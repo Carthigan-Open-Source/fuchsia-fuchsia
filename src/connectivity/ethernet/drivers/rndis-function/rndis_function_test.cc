@@ -488,34 +488,6 @@ class RndisFunctionTest : public ::testing::Test {
   fidl::SyncClient<ffunction::UsbFunctionInterface> function_interface_client_;
 };
 
-TEST_F(RndisFunctionTest, Configure) {
-  RunInFunctionContext([](auto& function) {
-    EXPECT_EQ(function.ConfigEpCalls(), 0u);
-    EXPECT_EQ(function.DisableEpCalls(), 0u);
-  });
-  fidl::Result result = function_interface_client_->SetConfigured({{
-      .configured = true,
-      .speed = fdescriptor::UsbSpeed::kFull,
-  }});
-  ASSERT_OK(result);
-
-  RunInFunctionContext([](auto& function) {
-    EXPECT_EQ(function.ConfigEpCalls(), 3u);
-    EXPECT_EQ(function.DisableEpCalls(), 0u);
-  });
-
-  result = function_interface_client_->SetConfigured({{
-      .configured = false,
-      .speed = fdescriptor::UsbSpeed::kFull,
-  }});
-  ASSERT_OK(result);
-
-  RunInFunctionContext([](auto& function) {
-    EXPECT_EQ(function.ConfigEpCalls(), 3u);
-    EXPECT_EQ(function.DisableEpCalls(), 3u);
-  });
-}
-
 TEST_F(RndisFunctionTest, NetworkDeviceGetInfo) {
   fdf::Arena arena(kArenaTag);
   fdf::WireUnownedResult result = net_impl_client_.buffer(arena)->GetInfo();

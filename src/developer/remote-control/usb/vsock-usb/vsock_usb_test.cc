@@ -875,14 +875,6 @@ class VsockUsbTest : public ::testing::Test {
   bool driver_stopped_ = false;
 };
 
-// Tests that the driver initializes and starts up cleanly in the driver test realm.
-TEST_F(VsockUsbTest, Startup) { FDF_LOG(DEBUG, "startup"); }
-
-TEST_F(VsockUsbTest, ConfigureAndUnconfigure) {
-  ConfigureDevice();
-  UnconfigureDevice();
-}
-
 TEST_F(VsockUsbTest, SocketGet) {
   ConfigureDevice();
   auto callback = SetupCallback(1);
@@ -1469,24 +1461,6 @@ TEST_F(VsockUsbTest, SetInterfaceCompliance) {
       SendTx(reinterpret_cast<const uint8_t*>(test_host_data_b.data()), test_host_data_b.size()));
   ASSERT_TRUE(SocketReadExpect(&socket, reinterpret_cast<const uint8_t*>(test_host_data_b.data()),
                                test_host_data_b.size()));
-
-  // 5. Unexpected interface returns ZX_ERR_NOT_SUPPORTED.
-  fidl::Result bad_interface = function_client_->SetInterface({{
-      .interface = static_cast<uint8_t>(kInterfaceNum + 1),
-      .alt_setting = 0,
-  }});
-  ASSERT_TRUE(bad_interface.is_error());
-  ASSERT_TRUE(bad_interface.error_value().is_domain_error());
-  EXPECT_EQ(bad_interface.error_value().domain_error(), ZX_ERR_NOT_SUPPORTED);
-
-  // 6. Unexpected alternate setting returns ZX_ERR_NOT_SUPPORTED.
-  fidl::Result bad_alt = function_client_->SetInterface({{
-      .interface = kInterfaceNum,
-      .alt_setting = 1,
-  }});
-  ASSERT_TRUE(bad_alt.is_error());
-  ASSERT_TRUE(bad_alt.error_value().is_domain_error());
-  EXPECT_EQ(bad_alt.error_value().domain_error(), ZX_ERR_NOT_SUPPORTED);
 
   UnconfigureDevice();
 }

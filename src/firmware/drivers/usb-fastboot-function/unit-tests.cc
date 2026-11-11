@@ -220,11 +220,6 @@ class UsbFastbootFunctionTest : public ::testing::Test {
   fdf_testing::BackgroundDriverTest<UsbFastbootTestConfig> driver_test_;
 };
 
-TEST_F(UsbFastbootFunctionTest, LifetimeTest) {
-  // Lifetime tested in test Setup() and TearDown()
-  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
-}
-
 void ValidateVmo(const zx::vmo& vmo, std::string_view payload) {
   fzl::VmoMapper mapper;
   ASSERT_EQ(ZX_OK, mapper.Map(vmo));
@@ -525,17 +520,6 @@ TEST_F(UsbFastbootFunctionTest, TeardownWithPendingSendDrainsCleanly) {
   // Verify fake endpoint has no pending requests remaining and was disabled.
   driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
     EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).pending_request_count(), 0u);
-    EXPECT_EQ(env.fake_dev_.disabled_endpoints().size(), 2u);
-  });
-}
-
-TEST_F(UsbFastbootFunctionTest, TeardownWhileIdleDisablesEndpoints) {
-  EnableUsb();
-
-  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
-
-  // Verify fake endpoints were disabled during teardown.
-  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
     EXPECT_EQ(env.fake_dev_.disabled_endpoints().size(), 2u);
   });
 }

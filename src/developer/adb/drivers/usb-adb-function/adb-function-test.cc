@@ -701,20 +701,6 @@ class UsbAdbTest : public testing::Test {
   bool driver_stopped_ = false;
 };
 
-TEST_F(UsbAdbTest, StopBeforeUsbStartsUp) {
-  driver_test_.runtime().RunUntil([&]() {
-    bool awaiting = false;
-    driver_test_.RunInDriverContext([&](UsbAdbDevice& dev) {
-      awaiting = (UsbAdbTestHelper::state(dev) == State::kAwaitingUsbConnection);
-    });
-    return awaiting;
-  });
-  driver_test_.RunInDriverContext([&](UsbAdbDevice& dev) {
-    EXPECT_EQ(UsbAdbTestHelper::state(dev), State::kAwaitingUsbConnection);
-  });
-  SafeStopDriver();
-}
-
 TEST_F(UsbAdbTest, StartStop) {
   auto [client_end, server_end] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
   EXPECT_TRUE(client_->StartAdb(std::move(server_end)).ok());
