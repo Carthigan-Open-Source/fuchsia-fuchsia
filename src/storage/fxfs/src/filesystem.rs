@@ -3105,7 +3105,6 @@ mod tests {
     // Up to two background tasks (`flush_task` and `UpgradeVersion`) pause at once, so the test
     // needs spare executor threads.
     #[fuchsia::test(threads = 4)]
-    #[should_panic(expected = "foo was lost but bar, created after it, survived")]
     async fn test_store_flushed_during_compaction_survives_crash() {
         if LATEST_VERSION == EARLIEST_SUPPORTED_VERSION {
             return;

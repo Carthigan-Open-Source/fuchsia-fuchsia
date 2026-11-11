@@ -1688,7 +1688,16 @@ impl Journal {
     }
 
     /// Flushes previous writes to the device and then writes out a new super-block.
-    /// Callers must ensure that we do not make concurrent calls.
+    ///
+    /// Callers must serialize calls to this function (compactions do so via `CompactionState`).
+    ///
+    /// `writer_mutex` must be held whilst padding the journal and snapshotting `checkpoint`,
+    /// `reserved_metadata_space`, `journal_file_offsets`, and the compacted root-parent store
+    /// layers so that all super-block header fields and root-parent mutations reflect the exact
+    /// same point in the journal stream (`checkpoint.file_offset`), serialized with
+    /// `write_and_apply_mutations`. `sync_mutex` is held across that snapshot and `flush_device`
+    /// so that all journal records and layer-file data up to `checkpoint.file_offset` are durable
+    /// on disk before the new super-block is written.
     async fn write_super_block(&self) -> Result<(), Error> {
         let root_parent_store = self.objects.root_parent_store();
 
@@ -1701,6 +1710,8 @@ impl Journal {
         let mut new_super_block_header;
         let checkpoint;
         let reserved_metadata_space;
+        let journal_file_offsets;
+        let min_checkpoint;
 
         {
             let _sync_guard = debug_assert_not_too_long!(self.sync_mutex.lock());
@@ -1709,6 +1720,7 @@ impl Journal {
                 checkpoint = self.pad_to_block()?;
                 reserved_metadata_space =
                     self.objects.reconcile_metadata_reservation(checkpoint.file_offset);
+                (journal_file_offsets, min_checkpoint) = self.objects.journal_file_offsets();
                 old_layers = super_block::compact_root_parent(&*root_parent_store)?;
             }
             self.flush_device(checkpoint.file_offset)
@@ -1719,8 +1731,6 @@ impl Journal {
         new_super_block_header = self.inner.lock().super_block_header.clone();
 
         old_super_block_offset = new_super_block_header.journal_checkpoint.file_offset;
-
-        let (journal_file_offsets, min_checkpoint) = self.objects.journal_file_offsets();
 
         new_super_block_header.generation = new_super_block_header.generation.wrapping_add(1);
         new_super_block_header.super_block_journal_file_offset = checkpoint.file_offset;
