@@ -201,11 +201,6 @@ if (is_fuchsia) {
       ]
 
       exclude_toolchain_tags = [ "instrumented" ]
-
-      # TODO(https://fxbug.dev/42077192): __ehdr_start bug in ld.bfd aarch64-elf
-      if (current_cpu == "arm64") {
-        exclude_toolchain_tags += [ "gcc" ]
-      }
     }
   }
 
