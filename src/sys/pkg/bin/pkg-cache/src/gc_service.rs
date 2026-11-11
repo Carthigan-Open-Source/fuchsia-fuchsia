@@ -20,10 +20,9 @@ use std::sync::Arc;
 /// Garbage collects blobs that are not protected by the base or cache packages, the package index,
 /// or open packages.
 ///
-/// Locking: a garbage collection pass waits for upgradable packages to be initialized, then
-/// acquires `gc_pass`, then locks the package index for reading until it is done deleting blobs
-/// (see `PackageIndex` and `PackageIndex::read_for_gc`). Only garbage collection acquires
-/// `gc_pass`.
+/// Locking: a garbage collection pass waits for upgradable packages to be initialized, acquires
+/// `gc_pass`, then calls [`PackageIndex::acquire_gc_lock`] and keeps the returned `GcGuard` until
+/// blob deletion completes. Only garbage collection acquires `gc_pass`.
 pub(crate) struct GcService {
     blobfs: blobfs::Client,
     base_packages: Arc<BaseIndex>,
@@ -165,9 +164,9 @@ impl GcService {
             // blobs are added to the index before their presence in blobfs is checked, so locking
             // the index until we are done deleting blobs guarantees we will never delete a blob
             // that resolution thinks it can skip fetching.
-            let package_index = self.package_index.read_for_gc(initialized).await;
+            let gc_guard = self.package_index.acquire_gc_lock(initialized).await;
 
-            let () = package_index.protected_blobs().await.iter().for_each(|blob| {
+            let () = gc_guard.protected_blobs().await.iter().for_each(|blob| {
                 eligible_blobs.remove(blob);
             });
 
@@ -197,6 +196,8 @@ impl GcService {
                 }
             }
             info!("Garbage collection done. Deleted {} blobs.", eligible_blobs.len() - errors);
+            // Explicitly drop to guarantee that the guard lives longer than blob deletion.
+            drop(gc_guard);
             Ok(())
         }
         .await
@@ -1240,8 +1241,8 @@ mod tests {
             &mut blobfs_dir_stream,
             [old_content, old_meta, new_content, new_meta, unowned],
         );
-        // Advance `gc_fut` into `package_index.protected_blobs().await`, where it locks the index
-        // for reading and pauses reading `old_meta`.
+        // Advance `gc_fut` into `protected_blobs.await`, where it holds `gc_guard` and pauses
+        // reading `old_meta`.
         assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
         let get_old_meta = expect_get_vmo(&mut executor, &mut blob_reader_stream, old_meta);
 
@@ -1258,7 +1259,8 @@ mod tests {
 
         // The pass protects both the upgradable package from the start of the pass (`old_meta`) and
         // the open package (`new_meta`), deleting only `unowned`. While `Unlink` is in flight,
-        // `set_fut` must still wait because the pass holds `GcView` until blob deletion completes.
+        // `set_fut` must still wait because the pass holds `gc_guard` until blob deletion
+        // completes.
         let unlink_responder = match executor.run_until_stalled(&mut blobfs_dir_stream.next()) {
             Poll::Ready(Some(Ok(fio::DirectoryRequest::Unlink {
                 name,
@@ -1417,14 +1419,8 @@ mod tests {
 
         // Both `OpenPackageTracking` operations finish before `set_retained_index` finishes reading
         // meta.fars, removing `meta0` and `meta1` from the writing index.
-        assert_matches!(
-            executor.run_until_stalled(&mut pin!(gc_service.package_index.stop_writing(guard0))),
-            Poll::Ready(Ok(()))
-        );
-        assert_matches!(
-            executor.run_until_stalled(&mut pin!(gc_service.package_index.stop_writing(guard1))),
-            Poll::Ready(Ok(()))
-        );
+        drop(guard0);
+        drop(guard1);
 
         // A GC pass running in this window still scans `meta0` and `meta1` because their retained
         // entries are `Partial`, protecting `content0` and `content1_b`.
@@ -1484,10 +1480,7 @@ mod tests {
         let get_meta = expect_get_vmo(&mut executor, &mut blob_reader_stream, meta);
 
         // Finish the `OpenPackageTracking` write so `meta` is no longer in the writing index.
-        assert_matches!(
-            executor.run_until_stalled(&mut pin!(gc_service.package_index.stop_writing(guard))),
-            Poll::Ready(Ok(()))
-        );
+        drop(guard);
 
         // A GC pass running before `retain_package` finishes reading `meta` still reads `meta`
         // itself and protects `content1`.
@@ -1616,8 +1609,7 @@ mod tests {
 
         let mut protected_fut = pin!(async {
             let init = gc_service.package_index.wait_until_upgradable_packages_initialized().await;
-            let view = gc_service.package_index.read_for_gc(init).await;
-            view.protected_blobs().await
+            gc_service.package_index.acquire_gc_lock(init).await.protected_blobs().await
         });
         assert_eq!(
             executor.run_until_stalled(&mut protected_fut),

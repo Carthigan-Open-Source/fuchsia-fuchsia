@@ -108,7 +108,7 @@ pub fn expect_get_vmo(
     expected_hash: Hash,
 ) -> fidl_fuchsia_fxfs::BlobReaderGetVmoResponder {
     match executor
-        .run_until_stalled(&mut pin!(expect_get_vmo_async(blob_reader_stream, expected_hash,)))
+        .run_until_stalled(&mut pin!(expect_get_vmo_async(blob_reader_stream, expected_hash)))
     {
         Poll::Ready(responder) => responder,
         Poll::Pending => panic!("BlobReaderRequest::GetVmo stalled"),

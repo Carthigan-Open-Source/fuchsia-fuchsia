@@ -90,6 +90,7 @@ impl PackageFetcher {
                         context.trace_id,
                     )
                     .await
+                    .map_err(Arc::new)
                 }
             },
         );
@@ -152,51 +153,15 @@ async fn fetch(
     open_packages: &crate::RootDirCache,
     inspect: finspect::Node,
     trace_id: ftrace::Id,
-) -> Result<MaybeCachedRootDir, Arc<Error>> {
-    let _guard = ftrace::async_enter!(
+) -> Result<MaybeCachedRootDir, Error> {
+    let _trace_guard = ftrace::async_enter!(
         trace_id,
         c"app",
         c"fetch",
         "hash" => pkg_id.to_string().as_str(),
         "gc_protection" => format!("{gc_protection:?}").as_str()
     );
-    let gc_guard = package_index.start_writing(pkg_id, gc_protection).await;
-    let fetch_ret = fetch_impl(
-        pkg_id,
-        blob_source,
-        package_index,
-        gc_protection,
-        blobfs_client,
-        blob_fetcher,
-        root_dir_factory,
-        open_packages,
-        inspect,
-        trace_id,
-    )
-    .await;
-    let stop_ret = package_index.stop_writing(gc_guard).await;
-    match (fetch_ret, stop_ret) {
-        (fetch_ret, Ok(())) => fetch_ret,
-        (Ok(_), Err(e)) => Err(Error::ClearWritingIndex(e)),
-        (Err(fetch_err), Err(stop_err)) => {
-            Err(Error::FetchAndClearFailed { source: Box::new(fetch_err), stop_err })
-        }
-    }
-    .map_err(Arc::new)
-}
-
-async fn fetch_impl(
-    pkg_id: fuchsia_merkle::Hash,
-    blob_source: http::Uri,
-    package_index: &crate::index::PackageIndex,
-    gc_protection: fpkg::GcProtection,
-    blobfs_client: &blobfs::Client,
-    blob_fetcher: &crate::blob_fetcher::BlobFetcher,
-    root_dir_factory: &crate::root_dir::RootDirFactory,
-    open_packages: &crate::RootDirCache,
-    inspect: finspect::Node,
-    trace_id: ftrace::Id,
-) -> Result<MaybeCachedRootDir, Error> {
+    let _writing_guard = package_index.start_writing(pkg_id, gc_protection).await;
     inspect.record_int("start_boot_ns", zx::BootInstant::get().into_nanos());
     inspect.record_string("package_hash", pkg_id.to_string());
     inspect.record_string("gc_protection", format!("{gc_protection:?}"));
@@ -323,16 +288,6 @@ pub(crate) enum Error {
     #[error("creating root dir with open package tracking")]
     CreatingTrackedRootDir(#[source] package_directory::Error),
 
-    #[error("clearing the writing index after fetch complete")]
-    ClearWritingIndex(#[source] crate::index::StopError),
-
-    #[error("clearing the writing index failed {stop_err:?} after the fetch failed")]
-    FetchAndClearFailed {
-        #[source]
-        source: Box<Error>,
-        stop_err: crate::index::StopError,
-    },
-
     #[error("pushing request into queue")]
     PushQueue(#[source] work_queue::Closed),
 }
@@ -348,8 +303,6 @@ impl From<&Error> for fpkg::ResolveError {
             ReadingSubpackages { .. } => Err::Io,
             ProtectBlobs(_) => Err::Internal,
             CreatingTrackedRootDir(_) => Err::Io,
-            ClearWritingIndex(_) => Err::Internal,
-            FetchAndClearFailed { source, .. } => (&**source).into(),
             PushQueue(_) => Err::Internal,
         }
     }
@@ -366,8 +319,6 @@ impl From<&Error> for fidl_fuchsia_component_resolution::ResolverError {
             ReadingSubpackages { .. } => Err::Io,
             ProtectBlobs(_) => Err::Internal,
             CreatingTrackedRootDir(_) => Err::Io,
-            ClearWritingIndex(_) => Err::Internal,
-            FetchAndClearFailed { source, .. } => (&**source).into(),
             PushQueue(_) => Err::Internal,
         }
     }

@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use super::retained::{RetainedBlobs, RetainedIndex};
-use super::writing::{CleanupGuard, WritingIndex};
+use super::writing::WritingIndex;
 use crate::frozen_index::BaseIndex;
 use crate::required_blobs::{RequiredBlobs, find_required_blobs_best_effort};
 use crate::upgradable_packages::UpgradablePackages;
@@ -11,28 +11,52 @@ use fidl_fuchsia_pkg as fpkg;
 use fuchsia_hash::Hash;
 use fuchsia_inspect as finspect;
 use fuchsia_url::fuchsia_pkg::UnpinnedAbsolutePackageUrl;
+use futures::channel::mpsc;
 use futures::future::{BoxFuture, FutureExt as _};
 use log::error;
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 /// The packages, other than the base, cache, and open packages, that pkg-cache protects from
-/// garbage collection: the packages being written, the retained packages and blobs, and the
-/// upgradable packages.
+/// garbage collection:
+/// * the packages being written
+/// * the retained packages and blobs
+/// * the upgradable packages.
 ///
-/// `PackageIndex` owns the only lock on this state, and uses it to serialize changes to the state
-/// with garbage collection:
-/// * Methods that change the state hold the lock for writing without awaiting while holding it, so
-///   each change is atomic with respect to a garbage collection pass. Methods that read meta.fars
-///   to determine the required blobs of retained packages do so without holding the lock, after
-///   the packages are protected.
-/// * A garbage collection pass holds the lock for reading from when it determines which blobs are
-///   protected until it is done deleting blobs (see `Self::read_for_gc`). Because callers add
-///   blobs to the index before checking whether they are present in blobfs (see
-///   `Self::add_blobs`), a pass never deletes a blob that a caller found to be present.
-/// * Nothing waits for upgradable packages to be initialized while holding the lock.
+/// The pkg-cache properties that inform the design of this type are as follows:
+/// a. blob fetchers add blobs to this index before checking their presence in storage
+/// b. garbage collection determines which blobs to delete by first obtaining the list of all
+///    present blobs from storage and then obtaining the list of all protected blobs from this type,
+///    which it subtracts from the former
+/// c. some modifications to this index must be performed in pairs (e.g. adding and then removing a
+///    package to the writing index during resolution) that span await points
+///
+/// To guarantee that blob fetchers never skip fetching a blob that is present but about to be
+/// deleted by garbage collection (i.e. to make sure a. and b. work together), additive mutations to
+/// this type need to be blocked during garbage collection, which spans await points (garbage
+/// collection reads meta.fars to determine subpackage and content blob hashes and unlinks blobs
+/// from storage, both of which are async).
+///
+/// To prevent dropped futures from losing the paired cleanup actions in c., [`CleanupGuard`]
+/// triggers subtractive cleanup synchronously on drop.
+///
+/// To meet these two requirements with a single lock, [`locked::LockedIndices`] wraps [`Indices`]
+/// and an `mpsc::UnboundedReceiver` inside one `async_lock::Mutex` in a private submodule:
+/// * Every access to [`Indices`] goes through [`locked::LockedIndices::lock`], which acquires the
+///   async mutex and synchronously drains all pending [`Cleanup`] messages before returning the
+///   guard.
+/// * A garbage collection pass calls [`Self::acquire_gc_lock`] and holds the returned [`GcGuard`]
+///   (and therefore the async mutex) until blob deletion finishes, blocking all other index
+///   accesses for the duration of the pass.
+/// * [`CleanupGuard::drop`] sends [`Cleanup`] messages synchronously onto the
+///   `mpsc::UnboundedSender` without blocking. Deferring subtractive cleanup until the next lock
+///   acquisition only ever extends blob protection, and draining on lock guarantees any subsequent
+///   [`Self::acquire_gc_lock`] or [`Self::record_lazy_inspect`] observes all prior drops without
+///   needing a background cleanup task (keeping unread queue length bounded by peak concurrent
+///   guards).
 pub struct PackageIndex {
-    state: async_lock::RwLock<State>,
+    indices: locked::LockedIndices,
     blobfs: blobfs::Client,
     upgradable_packages: Option<UpgradablePackages>,
 }
@@ -40,7 +64,7 @@ pub struct PackageIndex {
 impl std::fmt::Debug for PackageIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PackageIndex")
-            .field("state", &self.state)
+            .field("indices", &self.indices)
             .field("upgradable_packages_enabled", &self.upgradable_packages.is_some())
             .finish_non_exhaustive()
     }
@@ -55,29 +79,76 @@ pub enum AddBlobsError {
 /// Proof that upgradable packages are initialized or disabled, obtained from
 /// `PackageIndex::wait_until_upgradable_packages_initialized`.
 ///
-/// `PackageIndex::read_for_gc` requires this, so garbage collection waits for upgradable packages
-/// to be initialized before it locks the index, and never collects upgradable packages before they
-/// are known.
-#[derive(Debug)]
+/// `PackageIndex::acquire_gc_lock` requires this, so garbage collection waits for upgradable
+/// packages to be initialized before it locks the index, and never collects upgradable packages
+/// before they are known.
+#[derive(Clone, Copy, Debug)]
 pub struct UpgradablePackagesInitialized(());
+
+/// Subtractive cleanup action enqueued synchronously when a [`CleanupGuard`] is dropped and
+/// applied on the next [`locked::LockedIndices::lock`] acquisition.
+#[derive(Clone, Copy, Debug)]
+enum Cleanup {
+    StopWriting(Hash),
+}
+
+/// RAII guard returned by [`PackageIndex::start_writing`] that keeps a package protected from
+/// garbage collection until dropped.
+///
+/// To guarantee continuous protection from garbage collection, callers caching a package with
+/// [`fpkg::GcProtection::OpenPackageTracking`] should insert the package into open package tracking
+/// before dropping this guard.
+#[derive(Debug)]
+#[must_use = "dropping CleanupGuard removes GC protection"]
+pub struct CleanupGuard {
+    active: Option<(Cleanup, mpsc::UnboundedSender<Cleanup>)>,
+}
+
+impl CleanupGuard {
+    fn new(cleanup: Cleanup, sender: mpsc::UnboundedSender<Cleanup>) -> Self {
+        Self { active: Some((cleanup, sender)) }
+    }
+
+    fn noop() -> Self {
+        Self { active: None }
+    }
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        if let Some((cleanup, sender)) = &self.active {
+            let _: Result<(), _> = sender.unbounded_send(*cleanup);
+        }
+    }
+}
 
 impl PackageIndex {
     /// Creates an empty `PackageIndex` that reads meta.fars from `blobfs` to determine the
     /// required blobs of retained and upgradable packages. Upgradable packages are disabled if
     /// `upgradable_packages` is `None`.
     pub fn new(blobfs: blobfs::Client, upgradable_packages: Option<UpgradablePackages>) -> Self {
-        Self { state: async_lock::RwLock::new(State::new()), blobfs, upgradable_packages }
+        Self { indices: locked::LockedIndices::new(Indices::new()), blobfs, upgradable_packages }
     }
 
     /// Notifies the appropriate indices that the package with the given hash is going to be
-    /// written, ensuring the meta.far blob is protected by the index.
-    /// The returned `CleanupGuard` must be given back to `Self::stop_writing`.
+    /// written, ensuring the meta.far blob is protected by the index until the returned
+    /// [`CleanupGuard`] is dropped (for [`fpkg::GcProtection::OpenPackageTracking`]).
     pub async fn start_writing(
         &self,
         pkg: Hash,
         gc_protection: fpkg::GcProtection,
-    ) -> Option<CleanupGuard> {
-        self.state.write().await.start_writing(pkg, gc_protection)
+    ) -> CleanupGuard {
+        let mut indices = self.indices.lock().await;
+        match gc_protection {
+            // Retained protection uses the retained package index instead of the writing and
+            // open package indices so that the system-updater can have finer-grained control
+            // over blob deletion during OTA.
+            fpkg::GcProtection::Retained => CleanupGuard::noop(),
+            fpkg::GcProtection::OpenPackageTracking => {
+                indices.writing.start(pkg);
+                CleanupGuard::new(Cleanup::StopWriting(pkg), self.indices.cleanup_sender())
+            }
+        }
     }
 
     /// Associate additional blobs (e.g. subpackage meta.fars and content blobs) with a package
@@ -92,23 +163,14 @@ impl PackageIndex {
         additional_blobs: HashSet<Hash>,
         gc_protection: fpkg::GcProtection,
     ) -> Result<(), AddBlobsError> {
-        self.state.write().await.add_blobs(package_hash, additional_blobs, gc_protection)
+        self.indices.lock().await.add_blobs(package_hash, additional_blobs, gc_protection)
     }
 
     /// Records the complete set of required blobs (content blobs and transitive subpackage
     /// meta.fars and content blobs) for a package that has finished being fetched, marking its
     /// retained index entry [`RequiredBlobs::Complete`] if the package is retained.
     pub async fn complete_retained_blobs(&self, package_hash: Hash, blobs: HashSet<Hash>) {
-        self.state.write().await.complete_retained_blobs(package_hash, blobs);
-    }
-
-    /// Notifies the appropriate indices that the package corresponding to `guard` that was
-    /// obtained from an earlier call to `Self::start_writing` is no longer being written.
-    pub async fn stop_writing(
-        &self,
-        guard: Option<CleanupGuard>,
-    ) -> Result<(), super::writing::StopError> {
-        self.state.write().await.stop_writing(guard)
+        self.indices.lock().await.complete_retained_blobs(package_hash, blobs);
     }
 
     /// Replaces the retained index with one that tracks the given meta.far hashes.
@@ -116,20 +178,20 @@ impl PackageIndex {
     /// The packages are protected from garbage collection as soon as the new retained index is
     /// swapped in. This then determines their required blobs from the meta.fars already in blobfs,
     /// so that garbage collection passes don't have to. A pass that runs in between determines them
-    /// itself (see `GcView::protected_blobs`).
+    /// itself (see [`GcGuard::protected_blobs`]).
     pub async fn set_retained_index(&self, meta_hashes: HashSet<Hash>) {
         let partial = {
-            let mut state = self.state.write().await;
-            let () = state.replace_retained_packages(meta_hashes);
-            state.retained.packages_with_partial_blobs().collect::<HashSet<_>>()
+            let mut indices = self.indices.lock().await;
+            let () = indices.replace_retained_packages(meta_hashes);
+            indices.retained.packages_with_partial_blobs().collect::<HashSet<_>>()
         };
         if partial.is_empty() {
             return;
         }
 
-        // Read and parse the meta.fars without holding the lock.
+        // Read and parse the meta.fars without holding the index lock.
         let populated = super::retained::populate_retained_index(&self.blobfs, partial).await;
-        let () = self.state.write().await.retained.add_known_blobs(populated);
+        let () = self.indices.lock().await.retained.add_known_blobs(populated);
     }
 
     /// Adds the package with the given meta.far hash to the retained index.
@@ -138,35 +200,35 @@ impl PackageIndex {
     /// `Self::set_retained_index`, this then determines its required blobs from the meta.fars
     /// already in blobfs.
     pub async fn retain_package(&self, meta_hash: Hash) {
-        {
-            let mut state = self.state.write().await;
-            let () = state.add_retained_package(meta_hash);
-            if state.retained.has_complete_blobs(&meta_hash) {
-                return;
-            }
+        let already_complete = {
+            let mut indices = self.indices.lock().await;
+            let () = indices.add_retained_package(meta_hash);
+            indices.retained.has_complete_blobs(&meta_hash)
+        };
+        if already_complete {
+            return;
         }
 
-        // Read and parse the meta.fars without holding the lock.
+        // Read and parse the meta.fars without holding the index lock.
         let blobs = find_required_blobs_best_effort(
             &self.blobfs,
             &meta_hash,
             &async_lock::RwLock::new(HashMap::new()),
         )
         .await;
-        let _: bool = self.state.write().await.retained.merge_blobs(&meta_hash, blobs);
+        let _: bool = self.indices.lock().await.retained.merge_blobs(&meta_hash, blobs);
     }
 
     /// Replaces the retained blobs with the given blob hashes.
     pub async fn set_retained_blobs(&self, blobs: HashSet<Hash>) {
-        self.state.write().await.set_retained_blobs(RetainedBlobs::new(blobs));
+        self.indices.lock().await.retained_blobs = RetainedBlobs::new(blobs);
     }
 
     /// Associates upgradable package URLs with the hashes they should resolve to.
     ///
-    /// Holds the lock for writing so the upgradable package set does not change during a garbage
-    /// collection pass, which means this waits for any pass in progress to finish. Callers must
-    /// keep newly associated packages protected from garbage collection until this returns, e.g.
-    /// by keeping them open.
+    /// Waits for any active garbage collection pass to finish so the upgradable package set does
+    /// not change during a pass. Callers must keep newly associated packages protected from garbage
+    /// collection until this returns, e.g. by keeping them open.
     pub async fn set_upgradable_urls(
         &self,
         pinned_urls: Vec<fpkg::PackageUrl>,
@@ -176,7 +238,7 @@ impl PackageIndex {
             error!("SetUpgradableUrls called but upgradable packages are not enabled in pkg-cache");
             return Err(fpkg::SetUpgradableUrlsError::Internal);
         };
-        let _state = self.state.write().await;
+        let _indices = self.indices.lock().await;
         upgradable_packages.set_upgradable_urls(pinned_urls, base_packages)
     }
 
@@ -204,10 +266,13 @@ impl PackageIndex {
         UpgradablePackagesInitialized(())
     }
 
-    /// Locks the index for reading for a garbage collection pass. The index cannot change until
-    /// the returned `GcView` is dropped, so the pass must keep it until it is done deleting blobs.
-    pub async fn read_for_gc(&self, _: UpgradablePackagesInitialized) -> GcView<'_> {
-        GcView { index: self, state: self.state.read().await }
+    /// Locks the index for a garbage collection pass.
+    ///
+    /// Drains any pending guard cleanups and returns a [`GcGuard`] holding the index mutex. Other
+    /// index accesses wait until the [`GcGuard`] is dropped, so the pass must keep it until blob
+    /// deletion completes.
+    pub async fn acquire_gc_lock(&self, _: UpgradablePackagesInitialized) -> GcGuard<'_> {
+        GcGuard { index: self, indices: self.indices.lock().await }
     }
 
     /// Returns a callback to be given to `finspect::Node::record_lazy_child`.
@@ -224,12 +289,13 @@ impl PackageIndex {
             async move {
                 let inspector = finspect::Inspector::default();
                 if let Some(this) = this.upgrade() {
-                    let state: State = (*this.state.read().await).clone();
+                    let indices = this.indices.lock().await;
                     let root = inspector.root();
-                    let () = root.record_child("retained", |n| state.retained.record_inspect(n));
-                    let () = root
-                        .record_child("retained-blobs", |n| state.retained_blobs.record_inspect(n));
-                    let () = root.record_child("writing", |n| state.writing.record_inspect(n));
+                    let () = root.record_child("retained", |n| indices.retained.record_inspect(n));
+                    let () = root.record_child("retained-blobs", |n| {
+                        indices.retained_blobs.record_inspect(n)
+                    });
+                    let () = root.record_child("writing", |n| indices.writing.record_inspect(n));
                 } else {
                     inspector.root().record_string("error", "the package index was dropped");
                 }
@@ -240,29 +306,32 @@ impl PackageIndex {
     }
 }
 
-/// Read access to a `PackageIndex` for a garbage collection pass, obtained from
-/// `PackageIndex::read_for_gc`. The index cannot change while this exists.
+/// Exclusive access to [`PackageIndex`] for a garbage collection pass, obtained from
+/// [`PackageIndex::acquire_gc_lock`].
+///
+/// All other [`PackageIndex`] index accesses wait until this guard is dropped, so the pass must
+/// keep it until blob deletion completes.
 #[derive(Debug)]
-pub struct GcView<'a> {
+#[must_use = "dropping GcGuard immediately unblocks index mutations during GC"]
+pub struct GcGuard<'a> {
     index: &'a PackageIndex,
-    state: async_lock::RwLockReadGuard<'a, State>,
+    indices: locked::IndicesGuard<'a>,
 }
 
-impl GcView<'_> {
+impl GcGuard<'_> {
     /// Returns the blobs protected by the index: the meta.fars of the packages being written and
     /// of the retained packages, the blobs known to be required by those packages, the retained
     /// blobs, and the upgradable packages and their required blobs.
     ///
-    /// Reads meta.fars from blobfs to determine the required blobs of the upgradable packages, and
-    /// of the retained packages whose required blobs have not all been determined yet, e.g. because
-    /// they were retained while their meta.fars were being read.
+    /// Reads meta.fars from blobfs to determine the required blobs of upgradable packages and of
+    /// retained packages whose required blobs were not yet complete.
     pub async fn protected_blobs(&self) -> HashSet<Hash> {
-        let mut protected = self.state.all_blobs();
+        let mut protected = self.indices.all_blobs();
 
-        let memoized_packages = async_lock::RwLock::new(HashMap::new());
-        for meta_hash in self.state.retained.packages_with_partial_blobs() {
+        let partial_memo = async_lock::RwLock::new(HashMap::new());
+        for meta_hash in self.indices.retained.packages_with_partial_blobs() {
             let blobs =
-                find_required_blobs_best_effort(&self.index.blobfs, &meta_hash, &memoized_packages)
+                find_required_blobs_best_effort(&self.index.blobfs, &meta_hash, &partial_memo)
                     .await;
             protected.extend(blobs.into_hashes());
         }
@@ -270,20 +339,19 @@ impl GcView<'_> {
         if let Some(upgradable_packages) = &self.index.upgradable_packages {
             protected.extend(upgradable_packages.list_blobs(&self.index.blobfs).await);
         }
+
         protected
     }
 }
 
-/// The indices protected by `PackageIndex`'s lock.
-#[derive(Clone, Debug)]
-struct State {
+#[derive(Debug)]
+struct Indices {
     retained: RetainedIndex,
     retained_blobs: RetainedBlobs,
     writing: WritingIndex,
 }
 
-impl State {
-    /// Creates an empty State.
+impl Indices {
     fn new() -> Self {
         Self {
             retained: RetainedIndex::new(),
@@ -292,18 +360,9 @@ impl State {
         }
     }
 
-    fn start_writing(
-        &mut self,
-        pkg: Hash,
-        gc_protection: fpkg::GcProtection,
-    ) -> Option<CleanupGuard> {
-        match gc_protection {
-            // The purpose of Retained protection Get's is to not automatically protect the package
-            // and instead to rely entirely on the client (the system-updater) to protect the
-            // package using the Retained index. This allows the system-updater to meet the GC
-            // requirements of the OTA process.
-            fpkg::GcProtection::Retained => None,
-            fpkg::GcProtection::OpenPackageTracking => Some(self.writing.start(pkg)),
+    fn apply_cleanup(&mut self, cleanup: Cleanup) {
+        match cleanup {
+            Cleanup::StopWriting(pkg) => self.writing.stop(&pkg),
         }
     }
 
@@ -329,21 +388,11 @@ impl State {
         let _: bool = self.retained.merge_blobs(&package_hash, RequiredBlobs::Complete(blobs));
     }
 
-    fn stop_writing(
-        &mut self,
-        guard: Option<super::writing::CleanupGuard>,
-    ) -> Result<(), super::writing::StopError> {
-        if let Some(guard) = guard {
-            let () = self.writing.stop(guard)?;
-        }
-        Ok(())
-    }
-
     fn set_retained_index(&mut self, mut index: RetainedIndex) {
         // Populate the new retained index with the relevant blobs from the writing index.
         let retained_packages = index.retained_packages().copied().collect::<Vec<_>>();
         for hash in retained_packages {
-            if let Some(blobs) = self.writing.get_required_blobs(&hash) {
+            if let Some(blobs) = self.writing.required_blobs(&hash) {
                 // TODO(https://fxbug.dev/42064103) Consider replacing this panic with an error, or
                 // e.g. adding a method to the retained index that makes both unnecessary.
                 assert!(index.add_blobs(&hash, blobs));
@@ -355,8 +404,8 @@ impl State {
         self.retained.replace(index);
     }
 
-    /// Replaces the retained index with one that tracks the given packages, with the required
-    /// blobs already known to the retained and writing indices.
+    /// Replaces the retained index with one that tracks the given packages, with the required blobs
+    /// already known to the retained and writing indices.
     fn replace_retained_packages(&mut self, meta_hashes: impl IntoIterator<Item = Hash>) {
         let mut index = RetainedIndex::new();
         for meta_hash in meta_hashes {
@@ -367,13 +416,9 @@ impl State {
 
     fn add_retained_package(&mut self, hash: Hash) {
         self.retained.add_package(hash);
-        if let Some(blobs) = self.writing.get_required_blobs(&hash) {
+        if let Some(blobs) = self.writing.required_blobs(&hash) {
             assert!(self.retained.add_blobs(&hash, blobs));
         }
-    }
-
-    fn set_retained_blobs(&mut self, blobs: RetainedBlobs) {
-        self.retained_blobs = blobs;
     }
 
     /// Returns all blobs protected by these indices whose hashes are known without reading
@@ -386,14 +431,79 @@ impl State {
     }
 }
 
+/// Encapsulates [`Indices`] and the guard-cleanup receiver behind a module privacy boundary so
+/// [`Indices`] cannot be accessed without first draining pending [`super::CleanupGuard`] drops.
+mod locked {
+    use super::{Cleanup, Deref, DerefMut, Indices, mpsc};
+
+    #[derive(Debug)]
+    pub(super) struct LockedIndices {
+        // Uses `Mutex` rather than `RwLock` because every lock acquisition drains
+        // `cleanup_receiver` (requiring `&mut Inner`).
+        inner: async_lock::Mutex<Inner>,
+        cleanup_sender: mpsc::UnboundedSender<Cleanup>,
+    }
+
+    #[derive(Debug)]
+    struct Inner {
+        indices: Indices,
+        cleanup_receiver: mpsc::UnboundedReceiver<Cleanup>,
+    }
+
+    #[derive(Debug)]
+    pub(super) struct IndicesGuard<'a> {
+        guard: async_lock::MutexGuard<'a, Inner>,
+    }
+
+    impl Deref for IndicesGuard<'_> {
+        type Target = Indices;
+
+        fn deref(&self) -> &Indices {
+            &self.guard.indices
+        }
+    }
+
+    impl DerefMut for IndicesGuard<'_> {
+        fn deref_mut(&mut self) -> &mut Indices {
+            &mut self.guard.indices
+        }
+    }
+
+    impl LockedIndices {
+        pub(super) fn new(indices: Indices) -> Self {
+            let (cleanup_sender, cleanup_receiver) = mpsc::unbounded();
+            Self {
+                inner: async_lock::Mutex::new(Inner { indices, cleanup_receiver }),
+                cleanup_sender,
+            }
+        }
+
+        /// Acquires the mutex and drains all pending [`Cleanup`] messages before returning access
+        /// to [`Indices`].
+        pub(super) async fn lock(&self) -> IndicesGuard<'_> {
+            let mut guard = self.inner.lock().await;
+            while let Ok(cleanup) = guard.cleanup_receiver.try_recv() {
+                guard.indices.apply_cleanup(cleanup);
+            }
+            IndicesGuard { guard }
+        }
+
+        pub(super) fn cleanup_sender(&self) -> mpsc::UnboundedSender<Cleanup> {
+            self.cleanup_sender.clone()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::frozen_index::CacheIndex;
     use crate::test_utils::{
-        add_meta_far_to_blobfs, expect_get_vmo_async, get_meta_far, respond_get_vmo,
+        add_meta_far_to_blobfs, expect_get_vmo_async, get_meta_far, next_get_vmo_async,
+        respond_get_vmo,
     };
     use assert_matches::assert_matches;
+    use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
     use futures::StreamExt as _;
     use maplit::hashmap;
@@ -404,11 +514,11 @@ mod tests {
         Hash::from([n; 32])
     }
 
-    #[test]
+    #[fuchsia::test]
     fn set_retained_index_hashes_are_extended_with_writing_index_hashes() {
-        let mut index = State::new();
-        let guard = index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking);
-        index
+        let mut indices = Indices::new();
+        indices.writing.start(hash(0));
+        indices
             .add_blobs(
                 hash(0),
                 HashSet::from([hash(1), hash(2)]),
@@ -416,62 +526,58 @@ mod tests {
             )
             .unwrap();
 
-        index.set_retained_index(RetainedIndex::from_packages(hashmap! {
+        indices.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(0) => RequiredBlobs::Partial(HashSet::from_iter([hash(1)])),
         }));
 
         assert_eq!(
-            index.retained.packages(),
+            indices.retained.packages(),
             hashmap! {
                 hash(0) => RequiredBlobs::Partial(HashSet::from_iter([hash(1), hash(2)])),
             }
         );
-
-        let () = index.stop_writing(guard).unwrap();
     }
 
-    #[test]
+    #[fuchsia::test]
     fn retained_index_is_not_informed_of_packages_it_does_not_track() {
-        let mut index = State::new();
+        let mut indices = Indices::new();
 
-        index.set_retained_index(RetainedIndex::from_packages(hashmap! {
+        indices.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(10)])),
             hash(1) => RequiredBlobs::Partial(HashSet::new()),
         }));
 
-        // install a package not tracked by the retained index
-        let guard = index.start_writing(hash(2), fpkg::GcProtection::OpenPackageTracking);
-        index
+        // Install a package not tracked by the retained index.
+        indices.writing.start(hash(2));
+        indices
             .add_blobs(hash(2), HashSet::from([hash(10)]), fpkg::GcProtection::OpenPackageTracking)
             .unwrap();
 
         assert_eq!(
-            index.retained.packages(),
+            indices.retained.packages(),
             hashmap! {
                 hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(10)])),
                 hash(1) => RequiredBlobs::Partial(HashSet::new()),
             }
         );
         assert_eq!(
-            index.writing.packages(),
+            indices.writing.packages(),
             hashmap! {
                 hash(2) => HashSet::from_iter([hash(10)]),
             }
         );
-        let () = index.stop_writing(guard).unwrap();
     }
 
-    #[test]
+    #[fuchsia::test]
     fn set_retained_index_to_self_is_nop() {
-        let mut index = State::new();
-        let guard0 = index.start_writing(hash(3), fpkg::GcProtection::OpenPackageTracking);
-        let guard1 = index.start_writing(hash(5), fpkg::GcProtection::OpenPackageTracking);
-
-        index
+        let mut indices = Indices::new();
+        indices.writing.start(hash(3));
+        indices.writing.start(hash(5));
+        indices
             .add_blobs(hash(3), HashSet::from([hash(10)]), fpkg::GcProtection::OpenPackageTracking)
             .unwrap();
 
-        index.set_retained_index(RetainedIndex::from_packages(hashmap! {
+        indices.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(11)])),
             hash(1) => RequiredBlobs::Partial(HashSet::new()),
             hash(2) => RequiredBlobs::Partial(HashSet::new()),
@@ -480,87 +586,84 @@ mod tests {
             hash(5) => RequiredBlobs::Partial(HashSet::new()),
         }));
 
-        index
+        indices
             .add_blobs(hash(5), HashSet::from([hash(12)]), fpkg::GcProtection::OpenPackageTracking)
             .unwrap();
 
-        let retained_index = index.retained.clone();
+        let retained_index = indices.retained.clone();
 
-        index.set_retained_index(retained_index.clone());
-        assert_eq!(index.retained, retained_index);
-
-        let () = index.stop_writing(guard0).unwrap();
-        let () = index.stop_writing(guard1).unwrap();
+        indices.set_retained_index(retained_index.clone());
+        assert_eq!(indices.retained, retained_index);
     }
 
-    #[test]
+    #[fuchsia::test]
     fn add_blobs_with_open_package_tracking_protection_adds_to_retained_and_writing() {
-        let mut index = State::new();
+        let mut indices = Indices::new();
 
-        let guard = index.start_writing(hash(2), fpkg::GcProtection::OpenPackageTracking);
-        index
+        indices.writing.start(hash(2));
+        indices
             .add_blobs(hash(2), HashSet::from([hash(10)]), fpkg::GcProtection::OpenPackageTracking)
             .unwrap();
-        index.set_retained_index(RetainedIndex::from_packages(hashmap! {
+        indices.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(2) => RequiredBlobs::Partial(HashSet::from_iter([hash(10)])),
         }));
 
-        index
+        indices
             .add_blobs(hash(2), HashSet::from([hash(11)]), fpkg::GcProtection::OpenPackageTracking)
             .unwrap();
 
         assert_eq!(
-            index.retained.packages(),
+            indices.retained.packages(),
             hashmap! {
                 hash(2) => RequiredBlobs::Partial(HashSet::from([hash(10), hash(11)]))
             }
         );
         assert_eq!(
-            index.writing.packages(),
+            indices.writing.packages(),
             hashmap! {
                 hash(2) => HashSet::from([hash(10), hash(11)])
             }
         );
-        let () = index.stop_writing(guard).unwrap();
     }
 
-    #[test]
+    #[fuchsia::test]
     fn add_blobs_with_retained_protection_adds_to_retained_index_only() {
-        let mut index = State::new();
+        let mut indices = Indices::new();
 
-        let guard = index.start_writing(hash(2), fpkg::GcProtection::OpenPackageTracking);
-        index.set_retained_index(RetainedIndex::from_packages(hashmap! {
+        indices.writing.start(hash(2));
+        indices.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(2) => RequiredBlobs::Partial(HashSet::new())
         }));
 
-        index.add_blobs(hash(2), HashSet::from([hash(11)]), fpkg::GcProtection::Retained).unwrap();
+        indices
+            .add_blobs(hash(2), HashSet::from([hash(11)]), fpkg::GcProtection::Retained)
+            .unwrap();
 
         assert_eq!(
-            index.retained.packages(),
+            indices.retained.packages(),
             hashmap! {
                 hash(2) => RequiredBlobs::Partial(HashSet::from([hash(11)]))
             }
         );
         assert_eq!(
-            index.writing.packages(),
+            indices.writing.packages(),
             hashmap! {
                 hash(2) => HashSet::new()
             }
         );
-        let () = index.stop_writing(guard).unwrap();
     }
 
-    #[test]
+    #[fuchsia::test]
     fn add_blobs_errors_if_writing_index_in_wrong_state() {
-        let mut index = State::new();
+        let mut indices = Indices::new();
 
         assert_matches!(
-            index.add_blobs(
+            indices.add_blobs(
                 hash(2),
                 HashSet::from([hash(11)]),
                 fpkg::GcProtection::OpenPackageTracking
             ),
-            Err(AddBlobsError::Writing(super::super::writing::AddBlobsError::UnknownPackage{
+            Err(AddBlobsError::Writing(super::super::writing::AddBlobsError::UnknownPackage {
                 pkg
             })) if pkg == hash(2)
         );
@@ -568,51 +671,50 @@ mod tests {
 
     #[fuchsia::test]
     fn complete_retained_blobs_marks_retained_package_complete_and_ignores_unretained() {
-        let mut index = State::new();
-        let guard = index.start_writing(hash(2), fpkg::GcProtection::OpenPackageTracking);
-        index.set_retained_index(RetainedIndex::from_packages(hashmap! {
+        let mut indices = Indices::new();
+        indices.writing.start(hash(2));
+        indices.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(0) => RequiredBlobs::Partial(HashSet::from([hash(10)])),
             hash(1) => RequiredBlobs::Complete(HashSet::from([hash(20)])),
         }));
 
-        index.complete_retained_blobs(hash(0), HashSet::from([hash(11), hash(12)]));
-        index.complete_retained_blobs(hash(1), HashSet::from([hash(20), hash(21)]));
-        index.complete_retained_blobs(hash(2), HashSet::from([hash(30)]));
+        indices.complete_retained_blobs(hash(0), HashSet::from([hash(11), hash(12)]));
+        indices.complete_retained_blobs(hash(1), HashSet::from([hash(20), hash(21)]));
+        indices.complete_retained_blobs(hash(2), HashSet::from([hash(30)]));
 
         assert_eq!(
-            index.retained.packages(),
+            indices.retained.packages(),
             hashmap! {
                 hash(0) => RequiredBlobs::Complete(HashSet::from([hash(10), hash(11), hash(12)])),
                 hash(1) => RequiredBlobs::Complete(HashSet::from([hash(20), hash(21)])),
             }
         );
         assert_eq!(
-            index.writing.packages(),
+            indices.writing.packages(),
             hashmap! {
                 hash(2) => HashSet::new(),
             }
         );
-        let () = index.stop_writing(guard).unwrap();
     }
 
-    #[test]
+    #[fuchsia::test]
     fn all_blobs_produces_union_of_retained_and_writing_all_blobs() {
-        let mut index = State::new();
+        let mut indices = Indices::new();
 
-        let guard0 = index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking);
+        indices.writing.start(hash(0));
 
-        index.set_retained_index(RetainedIndex::from_packages(hashmap! {
+        indices.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(0) => RequiredBlobs::Partial(HashSet::new()),
             hash(5) => RequiredBlobs::Partial(HashSet::new()),
             hash(6) => RequiredBlobs::Complete(HashSet::from_iter([hash(60), hash(61)])),
         }));
 
-        let guard1 = index.start_writing(hash(1), fpkg::GcProtection::OpenPackageTracking);
+        indices.writing.start(hash(1));
 
-        index
+        indices
             .add_blobs(hash(0), HashSet::from([hash(10)]), fpkg::GcProtection::OpenPackageTracking)
             .unwrap();
-        index
+        indices
             .add_blobs(
                 hash(1),
                 HashSet::from([hash(11), hash(61)]),
@@ -621,7 +723,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            index.all_blobs(),
+            indices.all_blobs(),
             HashSet::from([
                 hash(0),
                 hash(1),
@@ -633,27 +735,41 @@ mod tests {
                 hash(61)
             ])
         );
-        let () = index.stop_writing(guard0).unwrap();
-        let () = index.stop_writing(guard1).unwrap();
     }
 
-    #[test]
-    fn stop_writing_fowarded_to_writing_index() {
-        let mut index = State::new();
+    #[fuchsia::test]
+    async fn dropping_writing_guard_stops_writing() {
+        let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let index = PackageIndex::new(blobfs, None);
 
-        let guard = index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking);
-        let () = index.stop_writing(guard).unwrap();
-        assert_eq!(index.writing.packages(), hashmap! {})
+        let guard = index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking).await;
+        assert_eq!(
+            index.indices.lock().await.writing.packages(),
+            hashmap! { hash(0) => HashSet::new() }
+        );
+        drop(guard);
+        assert_eq!(index.indices.lock().await.writing.packages(), hashmap! {});
     }
 
-    #[test]
+    #[fuchsia::test]
+    async fn retained_gc_protection_writing_guard_is_noop() {
+        let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let index = PackageIndex::new(blobfs, None);
+
+        let guard = index.start_writing(hash(0), fpkg::GcProtection::Retained).await;
+        assert_eq!(index.indices.lock().await.writing.packages(), hashmap! {});
+        drop(guard);
+        assert_eq!(index.indices.lock().await.writing.packages(), hashmap! {});
+    }
+
+    #[fuchsia::test]
     fn add_retained_package_preserves_other_retained_packages_and_merges_writing_blobs() {
-        let mut index = State::new();
-        index.set_retained_index(RetainedIndex::from_packages(hashmap! {
+        let mut indices = Indices::new();
+        indices.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(10)])),
         }));
-        let guard = index.start_writing(hash(1), fpkg::GcProtection::OpenPackageTracking);
-        index
+        indices.writing.start(hash(1));
+        indices
             .add_blobs(
                 hash(1),
                 HashSet::from([hash(11), hash(12)]),
@@ -661,45 +777,41 @@ mod tests {
             )
             .unwrap();
 
-        index.add_retained_package(hash(1));
-        index.add_retained_package(hash(2));
+        indices.add_retained_package(hash(1));
+        indices.add_retained_package(hash(2));
 
         assert_eq!(
-            index.retained.packages(),
+            indices.retained.packages(),
             hashmap! {
                 hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(10)])),
                 hash(1) => RequiredBlobs::Partial(HashSet::from_iter([hash(11), hash(12)])),
                 hash(2) => RequiredBlobs::Partial(HashSet::new()),
             }
         );
-
-        let () = index.stop_writing(guard).unwrap();
     }
 
     #[fuchsia::test]
     fn replace_retained_packages_keeps_known_blobs_and_merges_writing_blobs() {
-        let mut index = State::new();
-        index.set_retained_index(RetainedIndex::from_packages(hashmap! {
+        let mut indices = Indices::new();
+        indices.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(10)])),
             hash(1) => RequiredBlobs::Complete(HashSet::from_iter([hash(11)])),
         }));
-        let guard = index.start_writing(hash(2), fpkg::GcProtection::OpenPackageTracking);
-        index
+        indices.writing.start(hash(2));
+        indices
             .add_blobs(hash(2), HashSet::from([hash(12)]), fpkg::GcProtection::OpenPackageTracking)
             .unwrap();
 
-        index.replace_retained_packages([hash(1), hash(2), hash(3)]);
+        indices.replace_retained_packages([hash(1), hash(2), hash(3)]);
 
         assert_eq!(
-            index.retained.packages(),
+            indices.retained.packages(),
             hashmap! {
                 hash(1) => RequiredBlobs::Complete(HashSet::from_iter([hash(11)])),
                 hash(2) => RequiredBlobs::Partial(HashSet::from_iter([hash(12)])),
                 hash(3) => RequiredBlobs::Partial(HashSet::new()),
             }
         );
-
-        let () = index.stop_writing(guard).unwrap();
     }
 
     #[fuchsia::test]
@@ -712,7 +824,7 @@ mod tests {
         index.set_retained_index(HashSet::from([hash(0), hash(1)])).await;
 
         assert_eq!(
-            index.state.read().await.retained.packages(),
+            index.indices.lock().await.retained.packages(),
             hashmap! {
                 hash(0) => RequiredBlobs::Partial(HashSet::new()),
                 hash(1) => RequiredBlobs::Complete(HashSet::from_iter([
@@ -737,7 +849,7 @@ mod tests {
         index.retain_package(hash(3)).await;
 
         assert_eq!(
-            index.state.read().await.retained.packages(),
+            index.indices.lock().await.retained.packages(),
             hashmap! {
                 hash(0) => RequiredBlobs::Partial(HashSet::new()),
                 hash(1) => RequiredBlobs::Complete(HashSet::from_iter([
@@ -754,7 +866,7 @@ mod tests {
     async fn retain_package_upgrades_partial_to_complete_and_preserves_existing_blobs() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
         let index = PackageIndex::new(blobfs, None);
-        index.state.write().await.set_retained_index(RetainedIndex::from_packages(hashmap! {
+        index.indices.lock().await.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(1) => RequiredBlobs::Partial(HashSet::from_iter([hash(10)])),
         }));
         add_meta_far_to_blobfs(&blobfs_fake, hash(1), "pkg-1", [hash(11)], [hash(2)]);
@@ -763,7 +875,7 @@ mod tests {
         index.retain_package(hash(1)).await;
 
         assert_eq!(
-            index.state.read().await.retained.packages(),
+            index.indices.lock().await.retained.packages(),
             hashmap! {
                 hash(1) => RequiredBlobs::Complete(HashSet::from_iter([
                     hash(10),
@@ -784,7 +896,7 @@ mod tests {
         index.retain_package(hash(1)).await;
 
         assert_eq!(
-            index.state.read().await.retained.packages(),
+            index.indices.lock().await.retained.packages(),
             hashmap! {
                 hash(1) => RequiredBlobs::Partial(HashSet::from_iter([hash(11), hash(2)])),
             }
@@ -792,14 +904,14 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn gc_view_protects_required_blobs_of_retained_packages_with_partial_blobs() {
+    async fn acquire_gc_lock_protects_required_blobs_of_retained_packages_with_partial_blobs() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
         add_meta_far_to_blobfs(&blobfs_fake, hash(4), "pkg-4", [hash(41)], [hash(5)]);
         let index = PackageIndex::new(blobfs, None);
 
         // Retain the packages before `hash(1)`'s meta.far and `hash(5)`'s subpackage meta.far are
         // in blobfs so their required blobs remain `Partial` in the retained index until
-        // `GcView::protected_blobs` reads blobfs. The meta.far of `hash(3)` is never added.
+        // `acquire_gc_lock` reads blobfs. The meta.far of `hash(3)` is never added.
         index.retain_package(hash(1)).await;
         index.retain_package(hash(3)).await;
         index.retain_package(hash(4)).await;
@@ -807,10 +919,10 @@ mod tests {
         add_meta_far_to_blobfs(&blobfs_fake, hash(2), "pkg-2", [hash(21)], []);
         add_meta_far_to_blobfs(&blobfs_fake, hash(5), "pkg-5", [hash(51)], []);
 
-        let view =
-            index.read_for_gc(index.wait_until_upgradable_packages_initialized().await).await;
+        let gc_guard =
+            index.acquire_gc_lock(index.wait_until_upgradable_packages_initialized().await).await;
         assert_eq!(
-            view.protected_blobs().await,
+            gc_guard.protected_blobs().await,
             HashSet::from([
                 hash(1),
                 hash(11),
@@ -826,7 +938,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn gc_view_protects_required_blobs_of_upgradable_packages() {
+    async fn acquire_gc_lock_protects_required_blobs_of_upgradable_packages() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
         add_meta_far_to_blobfs(&blobfs_fake, hash(1), "upgradable", [hash(11)], [hash(2)]);
         add_meta_far_to_blobfs(&blobfs_fake, hash(2), "subpackage", [hash(21)], []);
@@ -844,10 +956,10 @@ mod tests {
             .await
             .unwrap();
 
-        let view =
-            index.read_for_gc(index.wait_until_upgradable_packages_initialized().await).await;
+        let gc_guard =
+            index.acquire_gc_lock(index.wait_until_upgradable_packages_initialized().await).await;
         assert_eq!(
-            view.protected_blobs().await,
+            gc_guard.protected_blobs().await,
             HashSet::from([hash(1), hash(11), hash(2), hash(21)])
         );
     }
@@ -885,7 +997,7 @@ mod tests {
     async fn retain_package_and_set_retained_index_skip_blobfs_for_complete_packages() {
         let (blobfs, _blobfs_dir_stream, mut blob_reader_stream, _) = blobfs::Client::new_test();
         let index = PackageIndex::new(blobfs, None);
-        index.state.write().await.set_retained_index(RetainedIndex::from_packages(hashmap! {
+        index.indices.lock().await.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(1) => RequiredBlobs::Complete(HashSet::from_iter([hash(11)])),
         }));
 
@@ -919,7 +1031,7 @@ mod tests {
             Poll::Pending
         );
         assert_eq!(
-            index.state.read().await.retained.packages(),
+            index.indices.lock().await.retained.packages(),
             hashmap! {
                 hash(1) => RequiredBlobs::Complete(HashSet::from_iter([hash(11)])),
                 hash(2) => RequiredBlobs::Complete(HashSet::from_iter([hash(21)])),
@@ -942,7 +1054,7 @@ mod tests {
 
         respond_get_vmo(get_hash_1, &get_meta_far("pkg-1", [hash(11)], []));
         retain_fut.await;
-        assert_eq!(index.state.read().await.retained.packages(), hashmap! {});
+        assert_eq!(index.indices.lock().await.retained.packages(), hashmap! {});
 
         // Likewise, pause `set_retained_index({hash(2)})` while its meta.far read is in flight,
         // then clear the retained index before the read completes.
@@ -954,6 +1066,388 @@ mod tests {
 
         respond_get_vmo(get_hash_2, &get_meta_far("pkg-2", [hash(21)], []));
         set_fut.await;
-        assert_eq!(index.state.read().await.retained.packages(), hashmap! {});
+        assert_eq!(index.indices.lock().await.retained.packages(), hashmap! {});
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn writing_guard_drops_during_gc_while_other_accesses_wait() {
+        let (blobfs, _blobfs_dir_stream, mut blob_reader_stream, _) = blobfs::Client::new_test();
+        let base_packages = BaseIndex::new_test_only(HashSet::new(), []);
+        let index = Arc::new(PackageIndex::new(
+            blobfs,
+            Some(UpgradablePackages::new(Arc::new(CacheIndex::new_test_only(HashSet::new(), [])))),
+        ));
+        // Initialize upgradable packages so `acquire_gc_lock` can proceed, while leaving a
+        // subsequent `set_upgradable_urls` call to be tested against `GcGuard` below.
+        index.set_upgradable_urls(vec![], &base_packages).await.unwrap();
+
+        // `guard0` will be dropped during GC; `guard1` stays alive across GC so
+        // `add_blobs(hash(1), ..)` can queue behind `GcGuard` and succeed afterward.
+        let guard0 = index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking).await;
+        let guard1 = index.start_writing(hash(1), fpkg::GcProtection::OpenPackageTracking).await;
+
+        // `set_retained_index` and `retain_package` each lock `indices` twice (once to protect the
+        // meta.far hashes as `Partial`, and again after reading meta.fars from blobfs). Start one
+        // of each before GC, `set_retained_index` first so its replacement does not clear
+        // `hash(4)`, and pause them on their blobfs reads so their second lock acquisitions can be
+        // tested against `GcGuard`.
+        let mut in_flight_set_retained_fut =
+            pin!(index.set_retained_index(HashSet::from([hash(3)])));
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut in_flight_set_retained_fut).await,
+            Poll::Pending
+        );
+        let get_hash_3 = expect_get_vmo_async(&mut blob_reader_stream, hash(3)).await;
+
+        let mut in_flight_retain_fut = pin!(index.retain_package(hash(4)));
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut in_flight_retain_fut).await,
+            Poll::Pending
+        );
+        let get_hash_4 = expect_get_vmo_async(&mut blob_reader_stream, hash(4)).await;
+
+        // Acquire `GcGuard`. `protected_blobs()` attempts to read blobfs for `Partial` retained
+        // packages `hash(3)` and `hash(4)` (whose pre-GC callers are still mid-read) and still
+        // protects their meta.far hashes along with writing packages `hash(0)` and `hash(1)`.
+        let initialized = index.wait_until_upgradable_packages_initialized().await;
+        let gc_guard = index.acquire_gc_lock(initialized).await;
+        let (protected, gc_checked_partial) = futures::join!(gc_guard.protected_blobs(), async {
+            let mut checked = HashSet::new();
+            for _ in 0..2 {
+                let (blob_hash, responder) = next_get_vmo_async(&mut blob_reader_stream).await;
+                checked.insert(blob_hash);
+                responder.send(Err(zx::Status::NOT_FOUND.into_raw())).unwrap();
+            }
+            checked
+        });
+        assert_eq!(gc_checked_partial, HashSet::from([hash(3), hash(4)]));
+        assert_eq!(protected, HashSet::from([hash(0), hash(1), hash(3), hash(4)]));
+
+        // A second `acquire_gc_lock` and every other index access wait until `GcGuard` is dropped.
+        // `async_lock::Mutex` wakes contended waiters one at a time in FIFO order of first poll:
+        // 1. Poll `second_gc_fut` first so `drop(gc_guard)` wakes it when awaited alone below.
+        // 2. Poll `complete_retained_fut` and resume `in_flight_set_retained_fut` /
+        //    `in_flight_retain_fut` (by answering their blobfs reads so they hit their post-blobfs
+        //    locks) before `set_retained_index_fut`, so `hash(3)` and `hash(4)` are already
+        //    `Complete` when `set_retained_index_fut` runs and it only reads `hash(5)` from blobfs.
+        // 3. Poll `set_retained_index_fut` (`{3, 4, 5}`) before `retain_package_fut` (`6`) so
+        //    replacing the retained index keeps `3` and `4` without clobbering `6`.
+        // 4. Poll `inspect_fut` last so it observes all synchronous updates plus `5` and `6` in
+        //    their initial `Partial` state before their blobfs reads are answered.
+        let mut second_gc_fut = pin!(index.acquire_gc_lock(initialized));
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut second_gc_fut).await.is_pending());
+
+        let mut start_fut =
+            pin!(index.start_writing(hash(2), fpkg::GcProtection::OpenPackageTracking));
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut start_fut).await,
+            Poll::Pending
+        );
+
+        let mut add_fut = pin!(index.add_blobs(
+            hash(1),
+            HashSet::from([hash(11)]),
+            fpkg::GcProtection::OpenPackageTracking,
+        ));
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut add_fut).await,
+            Poll::Pending
+        );
+
+        let mut complete_retained_fut =
+            pin!(index.complete_retained_blobs(hash(3), HashSet::from([hash(31)])));
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut complete_retained_fut).await,
+            Poll::Pending
+        );
+
+        respond_get_vmo(get_hash_3, &get_meta_far("pkg-3", [hash(32)], []));
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut in_flight_set_retained_fut).await,
+            Poll::Pending
+        );
+
+        respond_get_vmo(get_hash_4, &get_meta_far("pkg-4", [hash(41)], []));
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut in_flight_retain_fut).await,
+            Poll::Pending
+        );
+
+        let mut set_retained_index_fut =
+            pin!(index.set_retained_index(HashSet::from([hash(3), hash(4), hash(5)])));
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut set_retained_index_fut).await,
+            Poll::Pending
+        );
+
+        let mut retain_package_fut = pin!(index.retain_package(hash(6)));
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut retain_package_fut).await,
+            Poll::Pending
+        );
+
+        let mut set_blobs_fut = pin!(index.set_retained_blobs(HashSet::from([hash(30)])));
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut set_blobs_fut).await,
+            Poll::Pending
+        );
+
+        let upgradable_url: UnpinnedAbsolutePackageUrl =
+            "fuchsia-pkg://fuchsia.com/upgradable".parse().unwrap();
+        let mut set_upgradable_fut = pin!(index.set_upgradable_urls(
+            vec![fpkg::PackageUrl { url: format!("{upgradable_url}?hash={}", hash(7)) }],
+            &base_packages,
+        ));
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut set_upgradable_fut).await,
+            Poll::Pending
+        );
+
+        let inspect_callback = index.record_lazy_inspect();
+        let mut inspect_fut = inspect_callback();
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut inspect_fut).await.is_pending());
+        // Neither `set_retained_index_fut` nor `retain_package_fut` has passed its initial lock to
+        // issue a `GetVmo` request for `hash(5)` or `hash(6)`.
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut blob_reader_stream.next()).await,
+            Poll::Pending
+        );
+
+        // Dropping an existing `CleanupGuard` enqueues cleanup synchronously without waiting on
+        // `GcGuard`, and neither the queued drop nor any blocked waiter mutates `PackageIndex`
+        // state while `GcGuard` is held (while `upgradable_hash` still reads without locking
+        // `indices`).
+        drop(guard0);
+        assert_eq!(
+            gc_guard.indices.writing.packages(),
+            hashmap! {
+                hash(0) => HashSet::new(),
+                hash(1) => HashSet::new(),
+            }
+        );
+        assert_eq!(
+            gc_guard.indices.retained.packages(),
+            hashmap! {
+                hash(3) => RequiredBlobs::Partial(HashSet::new()),
+                hash(4) => RequiredBlobs::Partial(HashSet::new()),
+            }
+        );
+        assert_eq!(gc_guard.indices.retained_blobs.all_blobs(), &HashSet::new());
+        assert_eq!(index.upgradable_hash(&upgradable_url).await, None);
+
+        // Once `GcGuard` is dropped, `second_gc_fut` acquires the lock, drains `guard0`'s drop, and
+        // re-blocks waiting accesses until `second_gc_guard` is also dropped.
+        drop(gc_guard);
+        let second_gc_guard = second_gc_fut.await;
+        let mut all_waiters = pin!(async {
+            futures::join!(
+                start_fut,
+                add_fut,
+                complete_retained_fut,
+                in_flight_set_retained_fut,
+                in_flight_retain_fut,
+                set_retained_index_fut,
+                retain_package_fut,
+                set_blobs_fut,
+                set_upgradable_fut,
+                inspect_fut,
+            )
+        });
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut all_waiters).await.is_pending());
+        assert_eq!(
+            second_gc_guard.indices.writing.packages(),
+            hashmap! { hash(1) => HashSet::new() }
+        );
+        drop(second_gc_guard);
+
+        // Dropping `second_gc_guard` unblocks the remaining waiters in FIFO order: single-lock
+        // waiters complete (including `inspect_fut`, which snapshots `hash(5)` and `hash(6)` while
+        // they are `Partial` awaiting `GetVmo`), leaving `all_waiters` stalled only on the blobfs
+        // reads for `hash(5)` and `hash(6)`. Answering those `GetVmo` requests then lets
+        // `set_retained_index_fut` and `retain_package_fut` finish their post-blobfs lock updates.
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut all_waiters).await.is_pending());
+
+        let meta_fars = HashMap::from([
+            (hash(5), get_meta_far("pkg-5", [hash(51)], [])),
+            (hash(6), get_meta_far("pkg-6", [hash(61)], [])),
+        ]);
+        let mut requested_hashes = HashSet::new();
+        for _ in 0..2 {
+            let (blob_hash, responder) = next_get_vmo_async(&mut blob_reader_stream).await;
+            requested_hashes.insert(blob_hash);
+            respond_get_vmo(responder, &meta_fars[&blob_hash]);
+        }
+        assert_eq!(requested_hashes, HashSet::from([hash(5), hash(6)]));
+
+        let (guard2, add_res, (), (), (), (), (), (), set_upgradable_res, inspect_res) =
+            all_waiters.await;
+        assert_matches!(add_res, Ok(()));
+        assert_matches!(set_upgradable_res, Ok(()));
+        assert_data_tree!(
+            inspect_res.unwrap(),
+            root: {
+                "retained": {
+                    "entries": {
+                        hash(3).to_string() => {
+                            "state": "complete-blob-set",
+                            "blobs-count": 2u64,
+                        },
+                        hash(4).to_string() => {
+                            "state": "complete-blob-set",
+                            "blobs-count": 1u64,
+                        },
+                        hash(5).to_string() => {
+                            "state": "partial-blob-set",
+                            "blobs-count": 0u64,
+                        },
+                        hash(6).to_string() => {
+                            "state": "partial-blob-set",
+                            "blobs-count": 0u64,
+                        },
+                    },
+                },
+                "retained-blobs": {
+                    "blobs-count": 1u64,
+                },
+                "writing": {
+                    hash(1).to_string() => {
+                        "count": 1u64,
+                    },
+                    hash(2).to_string() => {
+                        "count": 1u64,
+                    },
+                },
+            }
+        );
+
+        {
+            let indices = index.indices.lock().await;
+            assert_eq!(
+                indices.writing.packages(),
+                hashmap! {
+                    hash(1) => HashSet::from([hash(11)]),
+                    hash(2) => HashSet::new(),
+                }
+            );
+            assert_eq!(
+                indices.retained.packages(),
+                hashmap! {
+                    hash(3) => RequiredBlobs::Complete(HashSet::from([hash(31), hash(32)])),
+                    hash(4) => RequiredBlobs::Complete(HashSet::from([hash(41)])),
+                    hash(5) => RequiredBlobs::Complete(HashSet::from([hash(51)])),
+                    hash(6) => RequiredBlobs::Complete(HashSet::from([hash(61)])),
+                }
+            );
+            assert_eq!(indices.retained_blobs.all_blobs(), &HashSet::from([hash(30)]));
+        }
+
+        assert_eq!(index.upgradable_hash(&upgradable_url).await, Some(hash(7)));
+
+        drop(guard1);
+        drop(guard2);
+        // `record_lazy_inspect` drains the queued `guard1` and `guard2` drops on lock acquisition
+        // before recording `"writing"`.
+        assert_data_tree!(
+            inspect_callback().await.unwrap(),
+            root: {
+                "retained": {
+                    "entries": {
+                        hash(3).to_string() => {
+                            "state": "complete-blob-set",
+                            "blobs-count": 2u64,
+                        },
+                        hash(4).to_string() => {
+                            "state": "complete-blob-set",
+                            "blobs-count": 1u64,
+                        },
+                        hash(5).to_string() => {
+                            "state": "complete-blob-set",
+                            "blobs-count": 1u64,
+                        },
+                        hash(6).to_string() => {
+                            "state": "complete-blob-set",
+                            "blobs-count": 1u64,
+                        },
+                    },
+                },
+                "retained-blobs": {
+                    "blobs-count": 1u64,
+                },
+                "writing": {},
+            }
+        );
+        let indices = index.indices.lock().await;
+        assert_eq!(indices.writing.packages(), hashmap! {});
+    }
+
+    #[fuchsia::test]
+    async fn drain_on_lock_processes_queued_drops_before_gc_and_retries() {
+        let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let index = PackageIndex::new(blobfs, None);
+        let initialized = index.wait_until_upgradable_packages_initialized().await;
+
+        // Dropping a guard immediately before `acquire_gc_lock` drains on lock so GC does not treat
+        // a cancelled write's blobs as still protected.
+        let guard = index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking).await;
+        index
+            .add_blobs(hash(0), HashSet::from([hash(10)]), fpkg::GcProtection::OpenPackageTracking)
+            .await
+            .unwrap();
+        drop(guard);
+        assert_eq!(
+            index.acquire_gc_lock(initialized).await.protected_blobs().await,
+            HashSet::new()
+        );
+
+        // With two concurrent guards for the same package, dropping one leaves the package
+        // protected until the second is also dropped.
+        let guard_a = index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking).await;
+        let guard_b = index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking).await;
+        index
+            .add_blobs(hash(0), HashSet::from([hash(10)]), fpkg::GcProtection::OpenPackageTracking)
+            .await
+            .unwrap();
+        drop(guard_a);
+        assert_eq!(
+            index.acquire_gc_lock(initialized).await.protected_blobs().await,
+            HashSet::from([hash(0), hash(10)])
+        );
+        drop(guard_b);
+        assert_eq!(
+            index.acquire_gc_lock(initialized).await.protected_blobs().await,
+            HashSet::new()
+        );
+
+        // If a guard drops during GC and a retry for the same hash queues behind `GcGuard`, the
+        // retry drains the prior guard's cleanup before starting the new entry.
+        let guard_old = index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking).await;
+        index
+            .add_blobs(hash(0), HashSet::from([hash(10)]), fpkg::GcProtection::OpenPackageTracking)
+            .await
+            .unwrap();
+        let gc_guard = index.acquire_gc_lock(initialized).await;
+        drop(guard_old);
+        let mut retry_fut =
+            pin!(index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking));
+        assert_matches!(futures::poll!(&mut retry_fut), Poll::Pending);
+        drop(gc_guard);
+
+        let guard_retry = retry_fut.await;
+        assert_eq!(
+            index.indices.lock().await.writing.packages(),
+            hashmap! { hash(0) => HashSet::new() }
+        );
+        drop(guard_retry);
+        assert_eq!(index.indices.lock().await.writing.packages(), hashmap! {});
+    }
+
+    #[fuchsia::test]
+    async fn cleanup_guard_drop_after_package_index_dropped_is_noop() {
+        let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let index = PackageIndex::new(blobfs, None);
+        let writing_guard =
+            index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking).await;
+        drop(index);
+        drop(writing_guard);
     }
 }
