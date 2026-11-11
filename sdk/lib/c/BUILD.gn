@@ -212,6 +212,14 @@ group("libc_source_set.deps") {
   }
 }
 
+# Every non-test libc_source_set() implicitly depends on this, and every
+# libc_test() asserts no dependency on it so production objects never leak into
+# unit test binaries.
+group("libc_non_test.deps") {
+  visibility = [ "./*" ]
+  public_deps = [ ":libc_source_set.deps" ]
+}
+
 # Every libc_test() implicitly depends on this.
 group("libc_test.deps") {
   visibility = [ "./*" ]

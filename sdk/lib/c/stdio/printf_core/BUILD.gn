@@ -60,7 +60,7 @@ libc_source_set("wrapper") {
   }
 
   sources = [ "wrapper.cc" ]
-  deps = [ ":printf_core" ]
+  libc_deps = [ ":printf_core" ]
 }
 
 config("wrapper.config") {

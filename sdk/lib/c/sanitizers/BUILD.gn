@@ -69,10 +69,12 @@ libc_source_set("memory-snapshot") {
     "../dlfcn:dlfcn-abi",
     "../ld:writable-segments",
     "../threads:thread",
-    "../threads:thread-list",
-    "../threads:thread-storage",
     "//zircon/system/ulib/zx",
     "//zircon/third_party/ulib/musl:musl_internal",
+  ]
+  libc_deps = [
+    "../threads:thread-list",
+    "../threads:thread-storage",
   ]
 }
 

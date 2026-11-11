@@ -65,8 +65,7 @@ llvm_libc_source_set("threads") {
   ]
 
   # Used by thrd_create*.
-  non_test_deps = [ "../zircon:zx-name.printf" ]
-  testonly_deps = [ "../zircon:zx-name.printf.testonly" ]
+  libc_deps = [ "../zircon:zx-name.printf" ]
 }
 
 # This doesn't need to be libc_source_set() because it's just a header.
@@ -274,7 +273,6 @@ libc_source_set("thread-create") {
   ]
   deps = [
     ":stack-abi",
-    ":thread-list",
     "..:weak",
     "//src/lib/elfldltl:headers",
   ]
