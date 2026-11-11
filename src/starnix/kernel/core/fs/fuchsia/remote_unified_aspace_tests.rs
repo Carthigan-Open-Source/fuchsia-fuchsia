@@ -59,6 +59,9 @@ async fn mock_remote_file_server(server: zx::Channel, stream: Option<zx::Stream>
                     .send(Ok((&attrs.mutable_attributes, &attrs.immutable_attributes)))
                     .unwrap();
             }
+            fio::FileRequest::GetExtendedAttribute { responder, .. } => {
+                responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw())).unwrap();
+            }
             fio::FileRequest::ReadAt { count, responder, .. } => {
                 let data = vec![0u8; count as usize];
                 responder.send(Ok(&data)).unwrap();

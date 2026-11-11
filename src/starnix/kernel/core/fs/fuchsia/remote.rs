@@ -21,8 +21,8 @@ use crate::vfs::{
     Anon, AppendLockWriteGuard, CacheMode, DEFAULT_BYTES_PER_BLOCK, DirEntry, DirectoryEntryType,
     DirentSink, FallocMode, FileHandle, FileObject, FileOps, FileSystem, FileSystemHandle,
     FileSystemOps, FileSystemOptions, FsNode, FsNodeFlags, FsNodeHandle, FsNodeInfo, FsNodeOps,
-    FsStr, FsString, LookupVec, MemoryRegularFile, NamespaceNode, RenameContext, SeekTarget,
-    StatxFlags, SymlinkTarget, XattrOp, XattrStorage, default_seek, fileops_impl_directory,
+    FsStr, FsString, LookupVec, MemoryRegularFile, RenameContext, SeekTarget, StatxFlags,
+    SymlinkTarget, XattrOp, XattrStorage, default_seek, fileops_impl_directory,
     fileops_impl_nonseekable, fileops_impl_noop_sync, fileops_impl_seekable, fs_node_impl_not_dir,
     fs_node_impl_symlink, fs_node_impl_xattr_delegate,
 };
@@ -57,7 +57,7 @@ use starnix_uapi::{
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
-use sync_io_client::{RemoteDirectory, RemoteIo, SyncIo, SyncIoDirectory};
+use sync_io_client::{RemoteIo, SyncIo, SyncIoDirectory};
 use syncio::zxio::{
     ZXIO_OBJECT_TYPE_DATAGRAM_SOCKET, ZXIO_OBJECT_TYPE_NONE, ZXIO_OBJECT_TYPE_PACKET_SOCKET,
     ZXIO_OBJECT_TYPE_RAW_SOCKET, ZXIO_OBJECT_TYPE_STREAM_SOCKET,
@@ -150,18 +150,23 @@ pub struct RemoteFs<I> {
 }
 
 impl<I: 'static> RemoteFs<I> {
-    /// Returns a reference to a RemoteFs given a reference to a FileSystem.
-    ///
-    /// # Panics
-    ///
-    /// This will panic if `fs`'s ops aren't `RemoteFs`, so this should only be called when this is
-    /// known to be the case.
-    fn from_fs(fs: &FileSystem) -> &RemoteFs<I> {
+    fn try_from_fs(fs: &FileSystem) -> Option<&RemoteFs<I>> {
         if let Some(remote_vol) = fs.downcast_ops::<RemoteVolume<I>>() {
-            remote_vol.remotefs()
+            Some(remote_vol.remotefs())
         } else {
-            fs.downcast_ops::<RemoteFs<I>>().unwrap()
+            fs.downcast_ops::<RemoteFs<I>>()
         }
+    }
+
+    fn root_rights(fs: &FileSystem) -> fio::Flags {
+        Self::try_from_fs(fs).map_or(
+            fio::PERM_READABLE | fio::Flags::PERM_INHERIT_WRITE | fio::Flags::PERM_INHERIT_EXECUTE,
+            |fs_ops| fs_ops.root_rights,
+        )
+    }
+
+    fn has_remote_ids(fs: &FileSystem) -> bool {
+        Self::try_from_fs(fs).is_some_and(|fs_ops| fs_ops.use_remote_ids)
     }
 }
 
@@ -236,43 +241,7 @@ impl<I: SyncIo> FileSystemOps for RemoteFs<I> {
         old_name: &FsStr,
         new_name: &FsStr,
     ) -> Result<(), Errno> {
-        let renamed = &context.renamed.node;
-        let replaced = context.replaced.map(|r| &r.node);
-        let old_parent = &context.old_parent().node;
-        let new_parent = &context.new_parent().node;
-        let old_parent_info = context.old_parent_info();
-        let new_parent_info = context.new_parent_info();
-        // Renames should fail if the src or target directory is
-        // encrypted and locked.
-        old_parent.fail_if_locked(current_task, old_parent_info)?;
-        if let Some(info) = new_parent_info {
-            new_parent.fail_if_locked(current_task, info)?;
-        }
-
-        let Some((old_parent_ops, new_parent_ops)) = old_parent
-            .downcast_ops::<RemoteNode<I>>()
-            .zip(new_parent.downcast_ops::<RemoteNode<I>>())
-        else {
-            return error!(EXDEV);
-        };
-
-        let mut nodes: SmallVec<[&FsNode; 4]> =
-            smallvec![&***old_parent, &***new_parent, &***renamed];
-        if let Some(r) = replaced {
-            nodes.push(r);
-        }
-
-        will_dirty::<I, _, _>(&nodes, || {
-            old_parent_ops
-                .node
-                .io
-                .rename(get_name_str(old_name)?, &new_parent_ops.node.io, get_name_str(new_name)?)
-                .map_err(|status| match status {
-                    zx::Status::BAD_STATE => errno!(EXDEV),
-                    zx::Status::ACCESS_DENIED => errno!(ENOKEY),
-                    s => map_sync_io_client_error(s),
-                })
-        })
+        RemoteNode::<I>::rename(current_task, context, old_name, new_name)
     }
 
     fn sync(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<(), Errno> {
@@ -406,12 +375,11 @@ impl<'a> LookupFactory<'a> {
         create_ops: impl FnOnce(I) -> Box<dyn FsNodeOps>,
     ) -> Result<FsNodeHandle, Errno> {
         let fs = self.fs;
-        let fs_ops = RemoteFs::<I>::from_fs(fs);
         let fio::NodeAttributes2 { mutable_attributes: mutable, immutable_attributes: immutable } =
             attributes;
 
         let id = immutable.id.unwrap_or(fio::INO_UNKNOWN);
-        let node_id = if fs_ops.use_remote_ids {
+        let node_id = if RemoteFs::<I>::has_remote_ids(fs) {
             if id == fio::INO_UNKNOWN {
                 return error!(ENOTSUP);
             }
@@ -440,7 +408,7 @@ impl<'a> LookupFactory<'a> {
                 FsNodeInfo {
                     rdev,
                     ..FsNodeInfo::new(
-                        get_mode_from_fidl(mutable, immutable, fs_ops.root_rights),
+                        get_mode_from_fidl(mutable, immutable, RemoteFs::<I>::root_rights(fs)),
                         owner,
                     )
                 },
@@ -731,6 +699,51 @@ impl<I: SyncIo> RemoteNode<I> {
         })
     }
 
+    fn rename(
+        current_task: &CurrentTask,
+        context: &mut RenameContext<'_>,
+        old_name: &FsStr,
+        new_name: &FsStr,
+    ) -> Result<(), Errno> {
+        let renamed = &context.renamed.node;
+        let replaced = context.replaced.map(|r| &r.node);
+        let old_parent = &context.old_parent().node;
+        let new_parent = &context.new_parent().node;
+        let old_parent_info = context.old_parent_info();
+        let new_parent_info = context.new_parent_info();
+        // Renames should fail if the src or target directory is
+        // encrypted and locked.
+        old_parent.fail_if_locked(current_task, old_parent_info)?;
+        if let Some(info) = new_parent_info {
+            new_parent.fail_if_locked(current_task, info)?;
+        }
+
+        let Some((old_parent_ops, new_parent_ops)) = old_parent
+            .downcast_ops::<RemoteNode<I>>()
+            .zip(new_parent.downcast_ops::<RemoteNode<I>>())
+        else {
+            return error!(EXDEV);
+        };
+
+        let mut nodes: SmallVec<[&FsNode; 4]> =
+            smallvec![&***old_parent, &***new_parent, &***renamed];
+        if let Some(r) = replaced {
+            nodes.push(r);
+        }
+
+        will_dirty::<I, _, _>(&nodes, || {
+            old_parent_ops
+                .node
+                .io
+                .rename(get_name_str(old_name)?, &new_parent_ops.node.io, get_name_str(new_name)?)
+                .map_err(|status| match status {
+                    zx::Status::BAD_STATE => errno!(EXDEV),
+                    zx::Status::ACCESS_DENIED => errno!(ENOKEY),
+                    s => map_sync_io_client_error(s),
+                })
+        })
+    }
+
     /// Shared implementation of `mknod()` and `mkdir()`.
     ///
     /// Creates a child of this directory named `name` with the given `protocol` (file or
@@ -754,7 +767,6 @@ impl<I: SyncIo> RemoteNode<I> {
         };
 
         let fs = node.fs();
-        let fs_ops = RemoteFs::<I>::from_fs(&fs);
         let mode = node_info.mode;
 
         // Ask the LSM for the label the new node should receive, so that it can be applied by the
@@ -796,7 +808,7 @@ impl<I: SyncIo> RemoteNode<I> {
                 .map_err(|status| from_status_like_fdio!(status, name_str))
         })?;
 
-        let node_id = if fs_ops.use_remote_ids { node_id } else { fs.allocate_ino() };
+        let node_id = if RemoteFs::<I>::has_remote_ids(&fs) { node_id } else { fs.allocate_ino() };
 
         let child = fs.create_node(node_id, ops, node_info);
         if let Some(context) = selinux_context {
@@ -944,23 +956,6 @@ pub fn new_remote_file(
     }
 }
 
-/// Unrooted [`FsNodeOps`] implementation for remote Fuchsia channels wrapped via
-/// [`new_remote_file`].
-struct AnonymousRemoteNode;
-
-impl FsNodeOps for AnonymousRemoteNode {
-    fs_node_impl_not_dir!();
-
-    fn create_file_ops(
-        &self,
-        _node: &FsNode,
-        _current_task: &CurrentTask,
-        _flags: OpenFlags,
-    ) -> Result<Box<dyn FileOps>, Errno> {
-        error!(ENOSYS)
-    }
-}
-
 /// [`FileSystemOps`] for the kernel-singleton `remotefs` instance hosting unrooted remote nodes.
 struct RemoteNullFs;
 
@@ -974,6 +969,21 @@ impl FileSystemOps for RemoteNullFs {
     }
 
     fn is_storage_backed(&self) -> bool {
+        true
+    }
+
+    fn rename(
+        &self,
+        _fs: &FileSystem,
+        current_task: &CurrentTask,
+        context: &mut RenameContext<'_>,
+        old_name: &FsStr,
+        new_name: &FsStr,
+    ) -> Result<(), Errno> {
+        RemoteNode::<RemoteIo>::rename(current_task, context, old_name, new_name)
+    }
+
+    fn manages_timestamps(&self) -> bool {
         true
     }
 }
@@ -1024,6 +1034,9 @@ fn new_remote_fs_node_file(
     let mut rights = fio::Flags::empty();
     if flags.can_read() {
         rights |= fio::PERM_READABLE;
+        if is_dir {
+            rights |= fio::PERM_EXECUTABLE;
+        }
     }
     if flags.can_write() {
         rights |= fio::PERM_WRITABLE;
@@ -1038,24 +1051,20 @@ fn new_remote_fs_node_file(
         }
         _ => None,
     };
-    let ops: Box<dyn FileOps> = if is_dir {
-        Box::new(RemoteDirectoryObject::new(RemoteDirectory::new(
-            io.into_proxy().into_channel().into(),
-        )))
-    } else {
-        Box::new(AnonymousRemoteFileObject::new(io))
-    };
-
-    let node = fs.create_node_and_allocate_node_id(AnonymousRemoteNode, info);
+    let node = fs.create_node_and_allocate_node_id(RemoteNode::new(io, false), info);
     if let Some(data) = selinux_context {
         security::fs_node_notify_security_context(current_task, &node, FsStr::new(&data));
     }
     let dir_entry = DirEntry::new_unrooted(node);
     security::fs_node_init_with_dentry(current_task, &dir_entry)?;
-    FileObject::new(current_task, ops, NamespaceNode::new_anonymous(dir_entry), flags)
+    dir_entry.open_anonymous(current_task, flags)
 }
 
-/// Creates a [`FileOps`] from a [`zx::NullableHandle`].
+/// Creates a [`FileOps`] from a non-filesystem [`zx::NullableHandle`] (such as a socket, VMO, or
+/// counter).
+///
+/// Returns `ENOTSUP` for `fuchsia.io` file and directory handles, which require a [`RemoteNode`]
+/// created via [`new_remote_file`].
 pub fn new_remote_file_ops(
     current_task: &CurrentTask,
     handle: zx::NullableHandle,
@@ -1063,10 +1072,7 @@ pub fn new_remote_file_ops(
 ) -> Result<Box<dyn FileOps>, Errno> {
     match classify_remote_handle(current_task, handle, creds)? {
         RemoteHandle::Socket(socket) => Ok(SocketFile::new(socket)),
-        RemoteHandle::File(io) => Ok(Box::new(AnonymousRemoteFileObject::new(io))),
-        RemoteHandle::Directory(io) => Ok(Box::new(RemoteDirectoryObject::new(
-            RemoteDirectory::new(io.into_proxy().into_channel().into()),
-        ))),
+        RemoteHandle::File(_) | RemoteHandle::Directory(_) => error!(ENOTSUP),
         RemoteHandle::Counter(counter) => Ok(Box::new(counter)),
         RemoteHandle::Zxio { zxio, .. } => Ok(Box::new(RemoteZxioFileObject::new(zxio))),
     }
@@ -1192,10 +1198,12 @@ fn get_mode_from_fidl(
         if rights.contains(fio::PERM_READABLE) {
             permissions |= FileMode::IRUSR;
         }
-        if rights.contains(fio::PERM_WRITABLE) {
+        if rights.contains(fio::PERM_WRITABLE) || rights.contains(fio::Flags::PERM_INHERIT_WRITE) {
             permissions |= FileMode::IWUSR;
         }
-        if rights.contains(fio::PERM_EXECUTABLE) {
+        if rights.contains(fio::PERM_EXECUTABLE)
+            || rights.contains(fio::Flags::PERM_INHERIT_EXECUTE)
+        {
             permissions |= FileMode::IXUSR;
         }
         // Make sure the same permissions are granted to user, group, and other.
@@ -1349,7 +1357,6 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         let name = get_name_str(name)?;
 
         let fs = entry.node.fs();
-        let fs_ops = RemoteFs::<I>::from_fs(&fs);
 
         let mut query = MODE_ATTRIBUTES
             | NODE_INFO_ATTRIBUTES
@@ -1367,7 +1374,13 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
 
         self.node
             .io
-            .open(name, fs_ops.root_rights, None, query, LookupFactory::new(&fs, current_task))
+            .open(
+                name,
+                RemoteFs::<I>::root_rights(&fs),
+                None,
+                query,
+                LookupFactory::new(&fs, current_task),
+            )
             .map_err(|status| from_status_like_fdio!(status, name))?
     }
 
@@ -1382,7 +1395,6 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         names: &[&FsStr],
     ) -> LookupVec<Result<FsNodeHandle, Errno>> {
         let fs = entry.node.fs();
-        let fs_ops = RemoteFs::<I>::from_fs(&fs);
 
         let mut query = MODE_ATTRIBUTES
             | NODE_INFO_ATTRIBUTES
@@ -1406,7 +1418,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
 
         self.node
             .io
-            .open_pipelined(&names_str, fs_ops.root_rights, query, || {
+            .open_pipelined(&names_str, RemoteFs::<I>::root_rights(&fs), query, || {
                 LookupFactory::new(&fs, current_task)
             })
             .map(|r| r.map_err(|status| from_status_like_fdio!(status)).flatten())
@@ -1534,9 +1546,8 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         })?;
 
         let fs = node.fs();
-        let fs_ops = RemoteFs::<I>::from_fs(&fs);
 
-        let node_id = if fs_ops.use_remote_ids {
+        let node_id = if RemoteFs::<I>::has_remote_ids(&fs) {
             io.attr_get(fio::NodeAttributesQuery::ID)
                 .map_err(|status| from_status_like_fdio!(status))?
                 .1
@@ -1589,7 +1600,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         name: &FsStr,
         child: &FsNodeHandle,
     ) -> Result<(), Errno> {
-        if !RemoteFs::<I>::from_fs(&node.fs()).use_remote_ids {
+        if !RemoteFs::<I>::has_remote_ids(&node.fs()) {
             return error!(EPERM);
         }
         let name = get_name_str(name)?;
@@ -1874,8 +1885,7 @@ impl<I> Default for RemoteFileObject<I> {
 impl<I: SyncIo> RemoteFileObject<I> {
     /// # Panics
     ///
-    /// This will panic if the node's ops are not `RemoteNode`; `AnonymousRemoteFileObject` should
-    /// be used if this won't be the case.
+    /// This will panic if the node's ops are not `RemoteNode`.
     fn remote_node(file: &FileObject) -> &RemoteNode<I> {
         file.node().downcast_ops::<RemoteNode<I>>().unwrap()
     }
@@ -2028,79 +2038,7 @@ impl<I: SyncIo> FileOps for RemoteFileObject<I> {
     }
 }
 
-/// A file object that is not attached to a `RemoteFs`, which means it stores its own `RemoteIo`.
-pub struct AnonymousRemoteFileObject {
-    io: RemoteIo,
-
-    /// Cached read-only VMO handle.
-    read_only_memory: OnceCell<Arc<MemoryObject>>,
-
-    /// Cached read/exec VMO handle.
-    read_exec_memory: OnceCell<Arc<MemoryObject>>,
-}
-
-impl AnonymousRemoteFileObject {
-    fn new(io: RemoteIo) -> Self {
-        Self { io, read_only_memory: Default::default(), read_exec_memory: Default::default() }
-    }
-}
-
-impl FileOps for AnonymousRemoteFileObject {
-    fileops_impl_seekable!();
-
-    fn read(
-        &self,
-        _file: &FileObject,
-        _current_task: &CurrentTask,
-        offset: usize,
-        data: &mut dyn OutputBuffer,
-    ) -> Result<usize, Errno> {
-        self.io.read_to_output_buffer(offset as u64, data)
-    }
-
-    fn write(
-        &self,
-        _file: &FileObject,
-        _current_task: &CurrentTask,
-        offset: usize,
-        data: &mut dyn InputBuffer,
-    ) -> Result<usize, Errno> {
-        // As this is an anonymous file, there's no point marking the node info dirty because this
-        // isn't backed by `RemoteNode` or `RemoteSymlink`.
-        self.io.write_from_input_buffer(offset as u64, data)
-    }
-
-    fn get_memory(
-        &self,
-        file: &FileObject,
-        _current_task: &CurrentTask,
-        _length: Option<usize>,
-        prot: ProtectionFlags,
-    ) -> Result<Arc<MemoryObject>, Errno> {
-        get_or_init_remote_memory(file, &self.read_only_memory, &self.read_exec_memory, prot, |p| {
-            self.io.fetch_remote_memory(p)
-        })
-    }
-
-    fn to_handle(
-        &self,
-        _file: &FileObject,
-        _current_task: &CurrentTask,
-    ) -> Result<Option<zx::NullableHandle>, Errno> {
-        // This is an anonymous file (not backed by `RemoteNode`).  Any external updates to the
-        // file's attributes will not be tracked by Starnix.
-        self.io
-            .clone_proxy()
-            .map_err(map_sync_io_client_error)
-            .map(|p| Some(p.into_channel().into()))
-    }
-
-    fn sync(&self, _file: &FileObject, _current_task: &CurrentTask) -> Result<(), Errno> {
-        self.io.sync().map_err(map_sync_io_client_error)
-    }
-}
-
-pub struct RemoteZxioFileObject {
+struct RemoteZxioFileObject {
     /// The underlying Zircon I/O object.  This is shared, so we must take care not to use any
     /// stateful methods on the underlying object (reading and writing is fine).
     zxio: Zxio,
@@ -2229,9 +2167,10 @@ impl FileOps for RemoteZxioFileObject {
     }
 }
 
-/// Returns true if `file` is a `RemoteFileObject`.
+/// Returns true if `file` is backed by a remote Fuchsia object.
 pub fn is_remote_file(file: &FileObject) -> bool {
     file.downcast_file::<RemoteFileObject<RemoteIo>>().is_some()
+        || file.downcast_file::<RemoteZxioFileObject>().is_some()
 }
 
 /// [`FileOps`] implementation for Fuchsia stream/datagram pipes backed by [`Zxio`].
@@ -2866,6 +2805,14 @@ mod test {
                 .expect("new_remote_file");
             assert!(fd.node().is_dir());
             assert!(fd.to_handle(&current_task).expect("to_handle").is_some());
+            fd.name.open(&current_task, OpenFlags::RDONLY).expect("reopen directory");
+
+            let mut context = LookupContext::default();
+            let child = fd
+                .name
+                .lookup_child(&current_task, &mut context, "meta/contents".into())
+                .expect("lookup_child");
+            child.open(&current_task, OpenFlags::RDONLY).expect("open child");
         })
         .await;
     }
@@ -2881,6 +2828,7 @@ mod test {
                 .expect("new_remote_file");
             assert!(fd.node().is_reg());
             assert!(fd.to_handle(&current_task).expect("to_handle").is_some());
+            fd.name.open(&current_task, OpenFlags::RDONLY).expect("reopen file");
         })
         .await;
     }
