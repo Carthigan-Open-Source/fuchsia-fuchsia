@@ -770,6 +770,21 @@ void Node::SetController(fidl::ClientEnd<fcomponent::Controller> component_contr
 
 void Node::SetShouldDestroy() { should_destroy_ = true; }
 
+void Node::AddShutdownCompleteCallback(fit::callback<void()> callback) {
+  if (GetNodeState() == NodeState::kDestroyed) {
+    callback();
+    return;
+  }
+  shutdown_complete_callbacks_.push_back(std::move(callback));
+}
+
+void Node::RunShutdownCompleteCallbacks() {
+  auto callbacks = std::move(shutdown_complete_callbacks_);
+  for (auto& cb : callbacks) {
+    cb();
+  }
+}
+
 bool g_use_test_process_koid = false;
 
 void Node::OnBind() {
@@ -972,6 +987,7 @@ void Node::FinishShutdown(fit::callback<void()> shutdown_callback) {
   if (auto koid = token_koid(); koid.has_value()) {
     node_manager_.value()->memory_attributor().RemoveDriver(koid.value());
   }
+  RunShutdownCompleteCallbacks();
   if (shutdown_intent() == ShutdownIntent::kRestart) {
     fdf_log::debug("Node: {} finishing restart", name());
     shutdown_callback();

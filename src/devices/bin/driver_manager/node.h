@@ -376,6 +376,9 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
 
   void SetShouldDestroy();
 
+  void AddShutdownCompleteCallback(fit::callback<void()> callback);
+  void RunShutdownCompleteCallbacks();
+
   // Invoked when a bind sequence has been completed. It allows us to reply to outstanding bind
   // requests that may have originated from the node.
   void CompleteBind(zx::result<> result);
@@ -1063,6 +1066,7 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
 
   // Invoked when the node has been fully removed.
   fit::callback<void()> remove_complete_callback_;
+  std::vector<fit::callback<void()>> shutdown_complete_callbacks_;
   bool should_destroy_ = false;
   fidl::WireClient<fuchsia_component::Controller> component_controller_;
 

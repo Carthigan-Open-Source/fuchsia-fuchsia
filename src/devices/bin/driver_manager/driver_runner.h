@@ -380,8 +380,11 @@ class DriverRunner : public fidl::WireServer<fuchsia_driver_framework::Composite
   MemoryAttributor memory_attributor_;
 
   fidl::Client<fuchsia_hardware_power_statecontrol::Admin> statecontrol_admin_;
-  std::unordered_map<std::string, std::vector<fit::callback<void(zx::result<>)>>>
-      pending_driver_host_destructions_;
+  struct PendingDriverHostDestruction {
+    bool destroy_called = false;
+    std::vector<fit::callback<void(zx::result<>)>> callbacks;
+  };
+  std::unordered_map<std::string, PendingDriverHostDestruction> pending_driver_host_destructions_;
 };
 
 Collection ToCollection(const Node& node, fuchsia_driver_framework::DriverPackageType package_type);

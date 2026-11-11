@@ -57,6 +57,12 @@ namespace {
 constexpr auto kBootScheme = "fuchsia-boot://";
 constexpr std::string_view kRootDeviceName = "dev";
 
+std::string FormatDriverHostMoniker(std::string_view colocation_name) {
+  std::string_view suffix =
+      colocation_name.starts_with("#") ? colocation_name.substr(1) : colocation_name;
+  return std::format("driver-host-{}", suffix);
+}
+
 void InspectNode(inspect::Inspector& inspector, InspectStack& stack) {
   std::forward_list<inspect::Node> roots;
   std::unordered_set<const Node*> unique_nodes;
@@ -864,9 +870,7 @@ zx::result<DriverHost*> DriverRunner::CreateDriverHost(
   auto endpoints = fidl::Endpoints<fio::Directory>::Create();
   std::string name;
   if (!driver_host_name_for_colocation.empty()) {
-    std::string_view suffix = driver_host_name_for_colocation;
-    suffix = suffix.starts_with("#") ? suffix.substr(1) : suffix;
-    name = std::format("driver-host-{}", suffix);
+    name = FormatDriverHostMoniker(driver_host_name_for_colocation);
   } else {
     name = std::format("driver-host-{}", next_driver_host_id_++);
   }
@@ -1122,7 +1126,7 @@ zx::result<> DriverRunner::CreateDriverHostComponent(
 
   auto it = pending_driver_host_destructions_.find(moniker);
   if (it != pending_driver_host_destructions_.end()) {
-    it->second.push_back([do_create = std::move(do_create)](zx::result<> result) mutable {
+    it->second.callbacks.push_back([do_create = std::move(do_create)](zx::result<> result) mutable {
       if (result.is_ok()) {
         do_create();
       }
@@ -1137,35 +1141,32 @@ void DriverRunner::DestroyDriverHostComponent(std::string_view driver_host_name_
                                               fit::callback<void(zx::result<>)> completion_cb) {
   std::string name;
   if (!driver_host_name_for_colocation.empty()) {
-    std::string_view suffix = driver_host_name_for_colocation;
-    suffix = suffix.starts_with("#") ? suffix.substr(1) : suffix;
-    name = std::format("driver-host-{}", suffix);
+    name = FormatDriverHostMoniker(driver_host_name_for_colocation);
   } else {
     // Cannot reliably destroy an unnamed host here by name.
     completion_cb(zx::error(ZX_ERR_INVALID_ARGS));
     return;
   }
 
-  // Clear name_for_colocation on the dying host so GetDriverHost will not match it.
-  for (auto& host : driver_hosts_) {
-    if (host.name_for_colocation() == driver_host_name_for_colocation) {
-      host.set_name_for_colocation("");
+  auto [it, inserted] = pending_driver_host_destructions_.try_emplace(name);
+  if (inserted) {
+    // Clear name_for_colocation on the dying host so GetDriverHost will not match it.
+    for (auto& host : driver_hosts_) {
+      if (host.name_for_colocation() == driver_host_name_for_colocation) {
+        host.set_name_for_colocation("");
+      }
     }
+  }
+
+  if (completion_cb) {
+    it->second.callbacks.push_back(std::move(completion_cb));
   }
 
   // If destruction is already in flight for this moniker, coalesce callbacks.
-  auto it = pending_driver_host_destructions_.find(name);
-  if (it != pending_driver_host_destructions_.end()) {
-    if (completion_cb) {
-      it->second.push_back(std::move(completion_cb));
-    }
+  if (it->second.destroy_called) {
     return;
   }
-
-  auto& callbacks = pending_driver_host_destructions_[name];
-  if (completion_cb) {
-    callbacks.push_back(std::move(completion_cb));
-  }
+  it->second.destroy_called = true;
 
   fdecl::wire::ChildRef child_ref{
       .name = fidl::StringView::FromExternal(name),
@@ -1194,7 +1195,7 @@ void DriverRunner::DestroyDriverHostComponent(std::string_view driver_host_name_
 
         auto it = pending_driver_host_destructions_.find(moniker);
         if (it != pending_driver_host_destructions_.end()) {
-          auto pending = std::move(it->second);
+          auto pending = std::move(it->second.callbacks);
           pending_driver_host_destructions_.erase(it);
           for (auto& cb : pending) {
             cb(final_status);
@@ -1302,42 +1303,81 @@ zx::result<uint32_t> DriverRunner::RestartNodesColocatedWithDriverUrl(
   // their colocation name upfront.
   //
   // Unregistering `name_for_colocation_` immediately ensures that `GetDriverHost("tag")` will
-  // return nullptr while the dying driver host process is shutting down. When the restarting
-  // nodes re-bind/start, `GetDriverHost("tag")` will trigger `CreateDriverHost()` to spawn a
-  // fresh driver host process for the tag instead of reusing the dying host instance.
+  // return nullptr while the dying driver host process is shutting down, and registering the
+  // moniker in `pending_driver_host_destructions_` ensures that any new `CreateDriverHostComponent`
+  // call waits until the old component has been destroyed in ComponentManager.
   std::unordered_set<std::string> tags_to_destroy;
   for (DriverHost* host : driver_hosts) {
     if (std::string_view tag = host->name_for_colocation(); !tag.empty()) {
+      pending_driver_host_destructions_.try_emplace(FormatDriverHostMoniker(tag));
       tags_to_destroy.insert(std::string(tag));
       host->set_name_for_colocation("");
     }
   }
 
+  // Wait to destroy the old driver host components in ComponentManager until the restarting
+  // nodes have finished shutting down their drivers, so that ComponentManager's stop timeout
+  // does not race multi-layer driver teardown.
+  fit::function<void()> on_node_shutdown;
+  if (!tags_to_destroy.empty()) {
+    auto remaining = std::make_shared<size_t>(nodes_to_restart.size());
+    auto tags = std::make_shared<std::unordered_set<std::string>>(std::move(tags_to_destroy));
+    on_node_shutdown = [this, remaining = std::move(remaining), tags = std::move(tags)]() {
+      ZX_ASSERT(*remaining > 0);
+      if (--(*remaining) == 0) {
+        for (const auto& tag : *tags) {
+          DestroyDriverHostComponent(tag, [](zx::result<>) {});
+        }
+      }
+    };
+  }
+
   // Initiate node restart first so that the nodes start their shutdown flow and send StopDriver()
   // to their drivers.
   for (const auto& current : nodes_to_restart) {
+    std::shared_ptr<fit::callback<void()>> on_current_shutdown;
+    if (on_node_shutdown) {
+      on_current_shutdown = std::make_shared<fit::callback<void()>>(
+          [on_node_shutdown = on_node_shutdown.share()]() mutable { on_node_shutdown(); });
+      current->AddShutdownCompleteCallback([on_current_shutdown]() {
+        if (*on_current_shutdown) {
+          (*on_current_shutdown)();
+        }
+      });
+    }
     if (current->EvaluateRematchFlags(rematch_flags, url)) {
       if (current->type() == driver_manager::NodeType::kComposite) {
         fdf_log::debug("RestartNodesColocatedWithDriverUrl rebinding composite {}",
                        current->MakeComponentMoniker());
-        RebindComposite(current->name(), std::nullopt, [](zx::result<>) {});
+        RebindComposite(current->name(), std::nullopt,
+                        [weak_node = current->weak_from_this(), on_current_shutdown](zx::result<>) {
+                          auto node = weak_node.lock();
+                          if (!node || !node->GetNodeShutdownCoordinator().IsShuttingDown()) {
+                            if (on_current_shutdown && *on_current_shutdown) {
+                              (*on_current_shutdown)();
+                            }
+                          }
+                        });
         continue;
       }
 
       fdf_log::debug("RestartNodesColocatedWithDriverUrl restarting node with rematch {}",
                      current->MakeComponentMoniker());
-      current->RestartNodeWithRematch();
+      current->RestartNodeWithRematch("", [](zx::result<>) {});
+      if (on_current_shutdown && *on_current_shutdown &&
+          !current->GetNodeShutdownCoordinator().IsShuttingDown()) {
+        (*on_current_shutdown)();
+      }
       continue;
     }
 
     fdf_log::debug("RestartNodesColocatedWithDriverUrl restarting node {}",
                    current->MakeComponentMoniker());
     current->RestartNode();
-  }
-
-  // Destroy the old driver host components in ComponentManager.
-  for (const auto& tag : tags_to_destroy) {
-    DestroyDriverHostComponent(tag, [](zx::result<>) {});
+    if (on_current_shutdown && *on_current_shutdown &&
+        !current->GetNodeShutdownCoordinator().IsShuttingDown()) {
+      (*on_current_shutdown)();
+    }
   }
 
   // Count the number of nodes that matched the URL but didn't have a driver host yet.

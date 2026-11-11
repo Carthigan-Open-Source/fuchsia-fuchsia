@@ -1239,6 +1239,7 @@ TEST_P(DriverRunnerTest, RestartNodesCrossColocatedWithDriverUrl) {
                                 .use_dynamic_linker = use_dynamic_linker(),
                             },
                             std::move(start_handler2), third_driver_config);
+  driver2->SetDontCloseBindingInStop();
   StopListener& stop_listener2 = ServeStopListener(std::move(controller2));
 
   EXPECT_EQ(0u, driver_runner().bind_manager().NumOrphanedResources());
@@ -1260,12 +1261,39 @@ TEST_P(DriverRunnerTest, RestartNodesCrossColocatedWithDriverUrl) {
   EXPECT_EQ(1u, count.value());
   EXPECT_TRUE(RunLoopUntilIdle());
 
+  // dev.second has finished stopping, but dev.third's driver is still in Stop(), so the shared
+  // driver host component must not be destroyed yet, while its colocation name is already cleared
+  // so restarting nodes do not reuse the dying host.
   EXPECT_TRUE(stop_listener1.is_stopped());
+  EXPECT_FALSE(stop_listener2.is_stopped());
+  EXPECT_EQ(
+      nullptr,
+      static_cast<driver_manager::NodeManager&>(driver_runner()).GetDriverHost("shared-host"));
+  realm().AssertDestroyedChildren({
+      CreateChildRef("dev.second", "boot-drivers"),
+  });
+
+  // Queue creation of the new "shared-host" while dev.third is still in Stop(), then finish
+  // stopping dev.third so that DestroyDriverHostComponent runs after the new host is queued and
+  // preserves the new host's colocation name.
+  PrepareRealmForStartDriverHost(false);
+  zx::result new_host = static_cast<driver_manager::NodeManager&>(driver_runner())
+                            .CreateDriverHost(false, "shared-host");
+  ASSERT_EQ(ZX_OK, new_host.status_value());
+  EXPECT_EQ(
+      new_host.value(),
+      static_cast<driver_manager::NodeManager&>(driver_runner()).GetDriverHost("shared-host"));
+
+  driver2->CloseBinding();
+  EXPECT_TRUE(RunLoopUntilIdle());
   EXPECT_TRUE(stop_listener2.is_stopped());
+  EXPECT_EQ(
+      new_host.value(),
+      static_cast<driver_manager::NodeManager&>(driver_runner()).GetDriverHost("shared-host"));
 
   StopDriverComponent(std::move(root_driver->controller));
 
-  // The node was destroyed twice, along with the host.
+  // The nodes were destroyed twice, along with the old and recreated shared host.
   realm().AssertDestroyedChildren({
       CreateChildRef("root", "boot-drivers"),
       CreateChildRef("dev.second", "boot-drivers"),
