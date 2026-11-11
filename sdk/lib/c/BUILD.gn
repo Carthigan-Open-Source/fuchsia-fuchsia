@@ -141,8 +141,6 @@ config("llvm-libc.config") {
 config("testonly.config") {
   visibility = [ "./*" ]
   defines = [
-    "LIBC_COPT_TEST_USE_ZXTEST",
-
     # This namespace is different from the one used below for building libc
     # itself, mostly just for more visual clarity looking at backtraces from
     # unit test code and such.  Since the unit test code only ever gets linked
@@ -223,14 +221,23 @@ group("libc_non_test.deps") {
 group("libc_test.deps") {
   visibility = [ "./*" ]
   testonly = true
-  public_deps = [ ":libc_source_set.deps" ]
+  public_deps = [
+    ":libc_source_set.deps",
+    "test:unittest",
+  ]
 }
 
 # Every libc_test() implicitly depends on one of these two.
 group("zxtest") {
   visibility = [ "./*" ]
   testonly = true
+  public_configs = [ ":zxtest.config" ]
   public_deps = [ "//zircon/system/ulib/zxtest:zxtest-streams" ]
+}
+
+config("zxtest.config") {
+  visibility = [ ":zxtest" ]
+  defines = [ "LIBC_COPT_TEST_USE_ZXTEST" ]
 }
 
 # libc_test() targets with gtest=true use gtest rather than zxtest.  This is
@@ -245,14 +252,14 @@ group("gtest") {
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gmock",
   ]
+  if (is_fuchsia) {
+    public_deps += [ "//src/zircon/lib/zircon" ]
+  }
 }
 
-# When a libc_test() depends on :gtest, this will come after :testonly.config
-# so it can override it (defines come before cflags on compiler command lines).
 config("gtest.config") {
   visibility = [ ":gtest" ]
   defines = [ "LIBC_COPT_TEST_USE_GTEST" ]
-  cflags = [ "-ULIBC_COPT_TEST_USE_ZXTEST" ]
 }
 
 if (current_toolchain == default_toolchain) {

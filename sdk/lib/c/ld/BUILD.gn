@@ -172,7 +172,6 @@ libc_test("log-tests") {
   deps = [
     ":log.headers",
     "../test:safe-zero-construction",
-    "//zircon/system/ulib/zxtest",
   ]
 }
 
