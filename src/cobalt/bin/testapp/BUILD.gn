@@ -95,6 +95,7 @@ cc_test_executable("cobalt_key_rotation_test") {
     "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_hlcpp",
     "//sdk/fidl/fuchsia.net.http:fuchsia.net.http_hlcpp",
     "//sdk/fidl/fuchsia.net.reachability:fuchsia.net.reachability_cpp",
+    "//sdk/fidl/fuchsia.time:fuchsia.time_hlcpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",

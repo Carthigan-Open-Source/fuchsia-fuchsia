@@ -11,6 +11,7 @@
 #include <fuchsia/mem/cpp/fidl.h>
 #include <fuchsia/metrics/cpp/fidl.h>
 #include <fuchsia/net/http/cpp/fidl.h>
+#include <fuchsia/time/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/async/cpp/task.h>
@@ -24,7 +25,9 @@
 #include <lib/vfs/cpp/pseudo_dir.h>
 #include <lib/vfs/cpp/remote_dir.h>
 #include <lib/zx/channel.h>
+#include <lib/zx/clock.h>
 #include <lib/zx/socket.h>
+#include <lib/zx/time.h>
 
 #include <algorithm>
 #include <chrono>
@@ -55,13 +58,11 @@
 #include "src/lib/files/path.h"
 #include "src/lib/fsl/vmo/strings.h"
 #include "third_party/cobalt/src/lib/clearcut/clearcut.pb.h"
-#include "third_party/cobalt/src/lib/util/clock.h"
 #include "third_party/cobalt/src/lib/util/datetime_util.h"
 #include "third_party/cobalt/src/observation_store/observation_store_internal.pb.h"
 #include "third_party/cobalt/src/pb/cobalt_public_keys.pb.h"
 #include "third_party/cobalt/src/pb/encrypted_message.pb.h"
 #include "third_party/cobalt/src/pb/key.pb.h"
-#include "third_party/cobalt/src/public/lib/clock_interfaces.h"
 
 namespace cobalt::testapp {
 namespace {
@@ -77,14 +78,18 @@ constexpr char kCobaltNoEventAggregatorWorker[] = "#meta/cobalt_no_event_aggrega
 // key file with an embedded test Tink public keyset once legacy bundled static
 // keys are removed from the package.
 constexpr char kBundledDevelShufflerKeyPath[] = "/pkg/data/keys/shuffler_devel_public";
+// Fixed initial fake UTC timestamp: 2023-11-15T12:00:00Z (noon UTC, 12 hours
+// away from any UTC day boundary).
+constexpr int64_t kInitialFakeTimeSecs = 1700049600;
 constexpr int64_t kBootstrapExpiredOffsetSecs = 60;
 constexpr uint32_t kBootstrapExpiredShufflerKeyIndex = 10;
 constexpr uint32_t kBootstrapExpiredAnalyzerKeyIndex = 11;
 constexpr uint32_t kKeyAShufflerIndex = 100;
 constexpr uint32_t kKeyAAnalyzerIndex = 101;
+constexpr uint32_t kKeyBShufflerIndex = 200;
+constexpr uint32_t kKeyBAnalyzerIndex = 201;
+constexpr int64_t kKeyALifetimeSecs = 600;
 constexpr int64_t kStandardKeyLifetimeSecs = 3600;
-constexpr int64_t kSecondsPerDay = 86400;
-constexpr int64_t kMidnightSafetyMarginSecs = 15;
 constexpr auto kInspectLogInterval = std::chrono::seconds(5);
 
 // Summary of observation records currently stored on disk in
@@ -266,19 +271,42 @@ class FakeKeyRotationReachabilityMonitor : public fidl::Server<fuchsia_net_reach
   std::deque<fuchsia_net_reachability::Snapshot> queued_snapshots_;
 };
 
+class FakeKeyRotationTimeMaintenance : public fuchsia::time::Maintenance {
+ public:
+  explicit FakeKeyRotationTimeMaintenance(const zx::clock* utc_clock) : utc_clock_(utc_clock) {}
+
+  void GetWritableUtcClock(GetWritableUtcClockCallback callback) override {
+    zx::clock duplicate;
+    FX_CHECK(utc_clock_->duplicate(ZX_RIGHT_SAME_RIGHTS, &duplicate) == ZX_OK);
+    callback(std::move(duplicate));
+  }
+
+  fidl::InterfaceRequestHandler<fuchsia::time::Maintenance> GetHandler(
+      async_dispatcher_t* dispatcher) {
+    return bindings_.GetHandler(this, dispatcher);
+  }
+
+ private:
+  const zx::clock* const utc_clock_;
+  fidl::BindingSet<fuchsia::time::Maintenance> bindings_;
+};
+
 class KeyRotationFakeServicesComponent : public component_testing::LocalComponentImpl {
  public:
   KeyRotationFakeServicesComponent(async_dispatcher_t* dispatcher,
                                    FakeKeyRotationHttpLoader* http_loader,
                                    FakeKeyRotationReachabilityMonitor* reachability_monitor,
+                                   FakeKeyRotationTimeMaintenance* time_maintenance,
                                    std::string data_dir_path)
       : dispatcher_(dispatcher),
         http_loader_(http_loader),
         reachability_monitor_(reachability_monitor),
+        time_maintenance_(time_maintenance),
         data_dir_path_(std::move(data_dir_path)) {}
 
   void OnStart() override {
     FX_CHECK(outgoing()->AddPublicService(http_loader_->GetHandler(dispatcher_)) == ZX_OK);
+    FX_CHECK(outgoing()->AddPublicService(time_maintenance_->GetHandler(dispatcher_)) == ZX_OK);
     FX_CHECK(outgoing()->AddProtocol<fuchsia_net_reachability::Monitor>(
                  [this](fidl::ServerEnd<fuchsia_net_reachability::Monitor> server_end) {
                    reachability_monitor_->Bind(dispatcher_, std::move(server_end));
@@ -302,6 +330,7 @@ class KeyRotationFakeServicesComponent : public component_testing::LocalComponen
   async_dispatcher_t* const dispatcher_;
   FakeKeyRotationHttpLoader* const http_loader_;
   FakeKeyRotationReachabilityMonitor* const reachability_monitor_;
+  FakeKeyRotationTimeMaintenance* const time_maintenance_;
   const std::string data_dir_path_;
 };
 
@@ -344,7 +373,7 @@ class CobaltKeyRotationTest : public ::testing::Test {
  protected:
   CobaltKeyRotationTest()
       : context_(sys::ComponentContext::CreateAndServeOutgoingDirectory()),
-        clock_(std::make_unique<util::SystemClock>()),
+        time_maintenance_(&fake_utc_clock_),
         fake_services_loop_(&kAsyncLoopConfigNoAttachToCurrentThread),
         logger_(/*use_network=*/false, &cobalt_controller_, &inspect_archive_) {}
 
@@ -352,16 +381,12 @@ class CobaltKeyRotationTest : public ::testing::Test {
     tink_keyset_bytes_ = LoadTestTinkPublicKeysetBytes();
     ASSERT_EQ(ZX_OK, context_->svc()->Connect(inspect_archive_.NewRequest()));
 
-    // Avoid starting a test right on a UTC midnight boundary so day_index_ stays
-    // stable across the test body.
-    int64_t now_secs = util::ToUnixSeconds(clock_->now());
-    const int64_t secs_until_midnight = kSecondsPerDay - (now_secs % kSecondsPerDay);
-    if (secs_until_midnight < kMidnightSafetyMarginSecs) {
-      std::this_thread::sleep_for(std::chrono::seconds(secs_until_midnight + 1));
-      now_secs = util::ToUnixSeconds(clock_->now());
-    }
-    day_index_ = util::TimeToDayIndex(std::chrono::system_clock::to_time_t(clock_->now()),
-                                      MetricDefinition::UTC);
+    const zx::time initial_time(kInitialFakeTimeSecs * ZX_SEC(1));
+    zx_clock_create_args_v1_t clock_args{.backstop_time = initial_time.get()};
+    ASSERT_EQ(ZX_OK, zx::clock::create(0u, &clock_args, &fake_utc_clock_));
+    ASSERT_EQ(ZX_OK, fake_utc_clock_.update(zx::clock::update_args().set_value(initial_time)));
+    day_index_ =
+        util::TimeToDayIndex(static_cast<time_t>(kInitialFakeTimeSecs), MetricDefinition::UTC);
 
     ASSERT_TRUE(files::DeletePath(kKeyRotationDataDir, /*recursive=*/true));
     const std::string keys_dir = files::JoinPath(kKeyRotationDataDir, "keys");
@@ -374,7 +399,7 @@ class CobaltKeyRotationTest : public ::testing::Test {
     // fail-closed state without valid active keys.
     const std::string bootstrap_expired_keys =
         BuildPublicKeysBytes(kBootstrapExpiredShufflerKeyIndex, kBootstrapExpiredAnalyzerKeyIndex,
-                             now_secs - kBootstrapExpiredOffsetSecs);
+                             CurrentFakeTimeSecs() - kBootstrapExpiredOffsetSecs);
     const std::string cached_keys_path = files::JoinPath(keys_dir, "public_keys.pb");
     ASSERT_TRUE(files::WriteFile(cached_keys_path, bootstrap_expired_keys));
 
@@ -385,7 +410,7 @@ class CobaltKeyRotationTest : public ::testing::Test {
     realm_builder.AddLocalChild(kFakeServicesChild, [this]() {
       return std::make_unique<KeyRotationFakeServicesComponent>(
           fake_services_loop_.dispatcher(), &http_loader_, &reachability_monitor_,
-          kKeyRotationDataDir);
+          &time_maintenance_, kKeyRotationDataDir);
     });
 
     fuchsia::component::decl::Component cobalt_decl =
@@ -407,6 +432,17 @@ class CobaltKeyRotationTest : public ::testing::Test {
       }
     }
     ASSERT_TRUE(replaced_data_use) << "Failed to find /data storage use in cobalt_under_test decl";
+
+    fuchsia::component::decl::UseProtocol use_time_maintenance;
+    use_time_maintenance.set_source(
+        fuchsia::component::decl::Ref::WithParent(fuchsia::component::decl::ParentRef{}));
+    use_time_maintenance.set_source_name(fuchsia::time::Maintenance::Name_);
+    use_time_maintenance.set_target_path(std::string("/svc/") + fuchsia::time::Maintenance::Name_);
+    use_time_maintenance.set_dependency_type(fuchsia::component::decl::DependencyType::STRONG);
+    use_time_maintenance.set_availability(fuchsia::component::decl::Availability::REQUIRED);
+    cobalt_decl.mutable_uses()->push_back(
+        fuchsia::component::decl::Use::WithProtocol(std::move(use_time_maintenance)));
+
     realm_builder.ReplaceComponentDecl(kCobaltUnderTestChild, std::move(cobalt_decl));
 
     realm_builder.AddRoute(component_testing::Route{
@@ -414,6 +450,7 @@ class CobaltKeyRotationTest : public ::testing::Test {
             {
                 component_testing::Protocol{"fuchsia.net.http.Loader"},
                 component_testing::Protocol{"fuchsia.net.reachability.Monitor"},
+                component_testing::Protocol{fuchsia::time::Maintenance::Name_},
                 component_testing::Directory{
                     .name = kKeyRotationDataCapability,
                     .rights = fuchsia::io::RW_STAR_DIR,
@@ -663,13 +700,25 @@ class CobaltKeyRotationTest : public ::testing::Test {
     return counts;
   }
 
+  [[nodiscard]] int64_t CurrentFakeTimeSecs() const {
+    zx_time_t now_ns = 0;
+    FX_CHECK(fake_utc_clock_.read(&now_ns) == ZX_OK);
+    return now_ns / ZX_SEC(1);
+  }
+
+  void AdvanceFakeClockPast(int64_t expiration_timestamp_secs) {
+    const zx::time target_time((expiration_timestamp_secs + 1) * ZX_SEC(1));
+    ASSERT_EQ(ZX_OK, fake_utc_clock_.update(zx::clock::update_args().set_value(target_time)));
+  }
+
   const uint32_t project_id_ = cobalt_registry::kProjectId;
   uint32_t day_index_ = 0;
   std::string tink_keyset_bytes_;
   std::unique_ptr<sys::ComponentContext> context_;
-  std::unique_ptr<util::SystemClockInterface> clock_;
+  zx::clock fake_utc_clock_;
   FakeKeyRotationHttpLoader http_loader_;
   FakeKeyRotationReachabilityMonitor reachability_monitor_;
+  FakeKeyRotationTimeMaintenance time_maintenance_;
   std::optional<component_testing::RealmRoot> realm_root_;
   async::Loop fake_services_loop_;
   fuchsia::cobalt::ControllerSyncPtr cobalt_controller_;
@@ -704,8 +753,7 @@ TEST_F(CobaltKeyRotationTest, InitialBootWithoutValidKeysBuffersAndUploadsOnFetc
 
   // Serve Key A with a standard 1-hour lifetime and bring the network online so
   // KeyFetcher fetches Key A.
-  const int64_t key_a_expiration_secs =
-      util::ToUnixSeconds(clock_->now()) + kStandardKeyLifetimeSecs;
+  const int64_t key_a_expiration_secs = CurrentFakeTimeSecs() + kStandardKeyLifetimeSecs;
   SetPublicKeysBytes(
       BuildPublicKeysBytes(kKeyAShufflerIndex, kKeyAAnalyzerIndex, key_a_expiration_secs));
   SetNetworkConnected(/*connected=*/true);
@@ -727,6 +775,185 @@ TEST_F(CobaltKeyRotationTest, InitialBootWithoutValidKeysBuffersAndUploadsOnFetc
   const OnDiskObservationCounts post_key_a_disk_counts = CountOnDiskObservations();
   EXPECT_EQ(0u, post_key_a_disk_counts.project_unencrypted_count);
   EXPECT_FALSE(post_key_a_disk_counts.has_in_progress_file);
+}
+
+TEST_F(CobaltKeyRotationTest, LiveKeyRotationEncryptsWithNewKey) {
+  // Serve Key A and bring the network online.
+  const int64_t key_a_expiration_secs = CurrentFakeTimeSecs() + kKeyALifetimeSecs;
+  SetPublicKeysBytes(
+      BuildPublicKeysBytes(kKeyAShufflerIndex, kKeyAAnalyzerIndex, key_a_expiration_secs));
+  SetNetworkConnected(/*connected=*/true);
+
+  WaitForKeyRotationInspect("valid", "valid", kKeyAShufflerIndex, kKeyAAnalyzerIndex, "Success",
+                            /*expected_consecutive_failures=*/0);
+
+  // Generate and upload an observation under Key A.
+  ASSERT_TRUE(
+      logger_.LogInteger(cobalt_registry::kStreamingTimeNewMetricId,
+                         {kStreamingTimeNewTypeIndices[0], kStreamingTimeNewModuleNameIndices[0]},
+                         kStreamingTimeNewValues[0]));
+  ASSERT_TRUE(GenerateObsAndCheckCount(
+      {{{cobalt_registry::kStreamingTimeNewMetricId,
+         cobalt_registry::kStreamingTimeNewStreamingTimePerDeviceTotalReportId},
+        1}}));
+
+  bool send_success = false;
+  ASSERT_EQ(ZX_OK, cobalt_controller_->RequestSendSoon(&send_success));
+  EXPECT_TRUE(send_success);
+
+  const std::vector<uint32_t> key_a_uploaded_indices =
+      http_loader_.TakeUploadedShufflerKeyIndices();
+  ASSERT_FALSE(key_a_uploaded_indices.empty());
+  EXPECT_TRUE(std::all_of(key_a_uploaded_indices.begin(), key_a_uploaded_indices.end(),
+                          [](uint32_t idx) { return idx == kKeyAShufflerIndex; }));
+
+  // Advance fake time past Key A's expiration and stage Key B on the HTTP
+  // loader while keeping the network online.
+  AdvanceFakeClockPast(key_a_expiration_secs);
+  const int64_t key_b_expiration_secs = CurrentFakeTimeSecs() + kStandardKeyLifetimeSecs;
+  SetPublicKeysBytes(
+      BuildPublicKeysBytes(kKeyBShufflerIndex, kKeyBAnalyzerIndex, key_b_expiration_secs));
+
+  // Log and generate an observation after Key A expired. The first
+  // RequestSendSoon fails closed on expired Key A, buffering the observation
+  // unencrypted on disk until a reachability reconnect triggers key renewal to
+  // Key B.
+  ASSERT_TRUE(logger_.LogOccurrence(cobalt_registry::kFeaturesActiveNewMetricId,
+                                    {kFeaturesActiveNewSkillIndices[0]},
+                                    kFeaturesActiveNewCounts[0]));
+  ASSERT_TRUE(GenerateObsAndCheckCount(
+      {{{cobalt_registry::kFeaturesActiveNewMetricId,
+         cobalt_registry::kFeaturesActiveNewFeaturesActiveUniqueDevicesReportId},
+        1}}));
+
+  send_success = true;
+  ASSERT_EQ(ZX_OK, cobalt_controller_->RequestSendSoon(&send_success));
+  EXPECT_FALSE(send_success);
+
+  // Trigger key renewal through the reachability watcher and verify active keys
+  // rotate to Key B.
+  SetNetworkConnected(/*connected=*/false);
+  SetNetworkConnected(/*connected=*/true);
+  WaitForKeyRotationInspect("valid", "valid", kKeyBShufflerIndex, kKeyBAnalyzerIndex, "Success",
+                            /*expected_consecutive_failures=*/0);
+  EXPECT_TRUE(VerifyCachedPublicKeysOnDisk(kKeyBShufflerIndex, kKeyBAnalyzerIndex));
+
+  // Upload the observation buffered during the rotation trigger using Key B.
+  send_success = false;
+  ASSERT_EQ(ZX_OK, cobalt_controller_->RequestSendSoon(&send_success));
+  EXPECT_TRUE(send_success);
+
+  const std::vector<uint32_t> buffered_key_b_indices =
+      http_loader_.TakeUploadedShufflerKeyIndices();
+  ASSERT_FALSE(buffered_key_b_indices.empty());
+  EXPECT_TRUE(std::all_of(buffered_key_b_indices.begin(), buffered_key_b_indices.end(),
+                          [](uint32_t idx) { return idx == kKeyBShufflerIndex; }));
+
+  // Log, generate, and upload a brand-new post-rotation observation while Key B
+  // is active to verify post-rotation encryption.
+  ASSERT_TRUE(logger_.LogString(cobalt_registry::kErrorOccurredComponentsMetricId,
+                                {kErrorOccurredComponentsStatusIndices[0]},
+                                kApplicationComponentNames[0]));
+  ASSERT_TRUE(
+      GenerateObsAndCheckCount({{{cobalt_registry::kErrorOccurredComponentsMetricId,
+                                  cobalt_registry::kErrorOccurredComponentsErrorCountsReportId},
+                                 1}}));
+
+  send_success = false;
+  ASSERT_EQ(ZX_OK, cobalt_controller_->RequestSendSoon(&send_success));
+  EXPECT_TRUE(send_success);
+
+  const std::vector<uint32_t> post_rotation_key_b_indices =
+      http_loader_.TakeUploadedShufflerKeyIndices();
+  ASSERT_FALSE(post_rotation_key_b_indices.empty());
+  EXPECT_TRUE(std::all_of(post_rotation_key_b_indices.begin(), post_rotation_key_b_indices.end(),
+                          [](uint32_t idx) { return idx == kKeyBShufflerIndex; }));
+
+  const OnDiskObservationCounts post_key_b_disk_counts = CountOnDiskObservations();
+  EXPECT_EQ(0u, post_key_b_disk_counts.project_unencrypted_count);
+  EXPECT_FALSE(post_key_b_disk_counts.has_in_progress_file);
+}
+
+TEST_F(CobaltKeyRotationTest, OfflineKeyExpiryBuffersAndUploadsOnReconnect) {
+  // Boot and fetch Key A while online.
+  const int64_t key_a_expiration_secs = CurrentFakeTimeSecs() + kKeyALifetimeSecs;
+  SetPublicKeysBytes(
+      BuildPublicKeysBytes(kKeyAShufflerIndex, kKeyAAnalyzerIndex, key_a_expiration_secs));
+  SetNetworkConnected(/*connected=*/true);
+
+  WaitForKeyRotationInspect("valid", "valid", kKeyAShufflerIndex, kKeyAAnalyzerIndex, "Success",
+                            /*expected_consecutive_failures=*/0);
+
+  // Disconnect the network, advance fake time past Key A's expiration, and
+  // verify unencrypted observations accumulate on disk across multiple batches
+  // while upload attempts fail closed without dropping data.
+  SetNetworkConnected(/*connected=*/false);
+  AdvanceFakeClockPast(key_a_expiration_secs);
+
+  const uint32_t uploads_before_offline_send = http_loader_.PostRequestCount();
+
+  ASSERT_TRUE(logger_.LogOccurrence(cobalt_registry::kFeaturesActiveNewMetricId,
+                                    {kFeaturesActiveNewSkillIndices[0]},
+                                    kFeaturesActiveNewCounts[0]));
+  ASSERT_TRUE(GenerateObsAndCheckCount(
+      {{{cobalt_registry::kFeaturesActiveNewMetricId,
+         cobalt_registry::kFeaturesActiveNewFeaturesActiveUniqueDevicesReportId},
+        1}}));
+
+  bool send_success = true;
+  ASSERT_EQ(ZX_OK, cobalt_controller_->RequestSendSoon(&send_success));
+  EXPECT_FALSE(send_success);
+  EXPECT_EQ(uploads_before_offline_send, http_loader_.PostRequestCount());
+
+  const OnDiskObservationCounts offline_batch1_counts = CountOnDiskObservations();
+  EXPECT_GE(offline_batch1_counts.project_unencrypted_count, 1u);
+  EXPECT_EQ(0u, offline_batch1_counts.total_encrypted_count);
+
+  // Log and generate a second batch while still offline to verify accumulation.
+  ASSERT_TRUE(logger_.LogString(cobalt_registry::kErrorOccurredComponentsMetricId,
+                                {kErrorOccurredComponentsStatusIndices[0]},
+                                kApplicationComponentNames[0]));
+  ASSERT_TRUE(
+      GenerateObsAndCheckCount({{{cobalt_registry::kErrorOccurredComponentsMetricId,
+                                  cobalt_registry::kErrorOccurredComponentsErrorCountsReportId},
+                                 1}}));
+
+  send_success = true;
+  ASSERT_EQ(ZX_OK, cobalt_controller_->RequestSendSoon(&send_success));
+  EXPECT_FALSE(send_success);
+  EXPECT_EQ(uploads_before_offline_send, http_loader_.PostRequestCount());
+
+  const OnDiskObservationCounts offline_batch2_counts = CountOnDiskObservations();
+  EXPECT_EQ(offline_batch1_counts.project_unencrypted_count,
+            offline_batch2_counts.project_unencrypted_count);
+  EXPECT_TRUE(offline_batch2_counts.has_in_progress_file);
+  EXPECT_EQ(0u, offline_batch2_counts.total_encrypted_count);
+
+  // Serve Key B, restore HTTP reachability via fuchsia.net.reachability.Monitor,
+  // and verify KeyFetcher renews to Key B and uploads all accumulated
+  // observations.
+  const int64_t key_b_expiration_secs = CurrentFakeTimeSecs() + kStandardKeyLifetimeSecs;
+  SetPublicKeysBytes(
+      BuildPublicKeysBytes(kKeyBShufflerIndex, kKeyBAnalyzerIndex, key_b_expiration_secs));
+  SetNetworkConnected(/*connected=*/true);
+
+  WaitForKeyRotationInspect("valid", "valid", kKeyBShufflerIndex, kKeyBAnalyzerIndex, "Success",
+                            /*expected_consecutive_failures=*/0);
+  EXPECT_TRUE(VerifyCachedPublicKeysOnDisk(kKeyBShufflerIndex, kKeyBAnalyzerIndex));
+
+  send_success = false;
+  ASSERT_EQ(ZX_OK, cobalt_controller_->RequestSendSoon(&send_success));
+  EXPECT_TRUE(send_success);
+
+  const std::vector<uint32_t> key_b_uploaded_indices =
+      http_loader_.TakeUploadedShufflerKeyIndices();
+  ASSERT_GE(key_b_uploaded_indices.size(), 2u);
+  EXPECT_TRUE(std::all_of(key_b_uploaded_indices.begin(), key_b_uploaded_indices.end(),
+                          [](uint32_t idx) { return idx == kKeyBShufflerIndex; }));
+
+  const OnDiskObservationCounts post_key_b_disk_counts = CountOnDiskObservations();
+  EXPECT_EQ(0u, post_key_b_disk_counts.project_unencrypted_count);
+  EXPECT_FALSE(post_key_b_disk_counts.has_in_progress_file);
 }
 
 }  // namespace
