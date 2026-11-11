@@ -6,5 +6,8 @@ package(default_applicable_licenses = ["//:license"])
 
 exports_files(
     ["meta/realm_client.shard.cml"],
-    visibility = ["//src/testing/realm_client/rust:__pkg__"],
+    visibility = [
+        "//src/diagnostics/detect/integration/test_cases:__pkg__",
+        "//src/testing/realm_client/rust:__pkg__",
+    ],
 )
