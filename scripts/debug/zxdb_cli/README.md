@@ -433,3 +433,27 @@ replace `zxdb`; instead, it leverages `zxdb`'s DAP support (found in
 `src/lib/debug/dap/python`) to provide a machine-friendly interface. By bridging
 the gap between interactive streams and request-response patterns, it enables
 automated tools to use our standard debugging stack effectively.
+
+## Testing
+
+Test suites are located next to their respective subsystems:
+
+* `daemon/tests/`: Core daemon lifecycle and event waiter tests.
+* `daemon/handlers/tests/`: Unit tests for individual DAP command handlers.
+  These use `DaemonTestCase` in `daemon/tests/helpers.py`.
+* `cli/tests/`: Core CLI argument parsing, JSON serialization, and transport
+  tests.
+* `cli/commands/tests/`: Unit tests for CLI subcommands. These use
+  `CLITestCase` in `cli/tests/helpers.py`.
+* `daemon_manager/tests/`: Process management and connection handling tests.
+* `tests/`: End-to-end integration tests using `FakeDapServerMixin` in
+  `tests/fake_dap_server.py`. These tests verify live communication between
+  `zxdb-daemon` and `fx debug cli` across domain-scoped test modules.
+
+Add the test group to your build if needed, then run the full test suite with
+`fx test`:
+
+```bash
+fx add-test //scripts/debug/zxdb_cli:tests
+fx test scripts/debug/zxdb_cli
+```

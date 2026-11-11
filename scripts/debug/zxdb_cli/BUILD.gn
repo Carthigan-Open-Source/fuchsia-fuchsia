@@ -12,7 +12,7 @@ if (is_host) {
       "daemon:tests",
       "daemon_manager:tests",
       "shared:tests",
-      "tests:cli_integration_test",
+      "tests",
       "//src/lib/debug/dap:tests",
     ]
   }
