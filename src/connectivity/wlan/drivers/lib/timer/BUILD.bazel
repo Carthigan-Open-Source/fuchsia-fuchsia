@@ -1,0 +1,29 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "cpp",
+    srcs = ["cpp/timer.cc"],
+    hdrs = ["cpp/include/wlan/drivers/timer/timer.h"],
+    # TODO(https://fxbug.dev/443783563): Re-enable thread safety checks once
+    # std::unique_lock can participate in the analysis correctly.
+    copts = [
+        "-Wno-thread-safety-analysis",
+    ],  # @bazel2gn:raw_overwrite:[ "//build/config:Wno-thread-safety-analysis" ]
+    includes = ["cpp/include"],
+    public_configs = [":wlan_drivers_timer_cpp_config"],
+    visibility = ["//src/connectivity/wlan/drivers/lib/timer/cpp/test:__pkg__"],
+    deps = [
+        "//sdk/lib/async",
+        "//src/lib/ddk",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
