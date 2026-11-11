@@ -1929,57 +1929,23 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
         rtt_sampler.on_will_send_segment(now, next_seg..seq_max, *snd_max);
         congestion_control.on_will_send_segment(seg.len());
 
-        if seq_max.after(*snd_nxt) {
-            *snd_nxt = seq_max;
-        } else {
-            // Anything before SND.NXT is possibly a retransmission caused by
-            // loss recovery.
-            match loss_recovery {
-                LossRecoverySegment::Yes { rearm_retransmit: _, ref mode } => match mode {
-                    LossRecoveryMode::FastRecovery => counters.increment(|c| &c.fast_retransmits),
-                    LossRecoveryMode::SackRecovery => counters.increment(|c| &c.sack_retransmits),
-                },
-                LossRecoverySegment::No => (),
-            }
-        }
-        if seq_max.after(*snd_max) {
-            *snd_max = seq_max;
-        } else {
-            // Anything before SDN.MAX is considered a retransmitted segment.
-            counters.increment(|c| &c.retransmits);
-            if congestion_control.in_slow_start() {
-                counters.increment(|c| &c.slow_start_retransmits);
-            }
-        }
+        let SendSeqs { nxt, max } = SendSeqs { nxt: *snd_nxt, max: *snd_max }
+            .advance_and_update_counters(seq_max, &loss_recovery, congestion_control, counters);
+        *snd_nxt = nxt;
+        *snd_max = max;
 
         // Record the last pushed segment.
         if seg.header().push {
             *last_push = seg.header().seq;
         }
 
-        // Per https://tools.ietf.org/html/rfc6298#section-5:
-        //   (5.1) Every time a packet containing data is sent (including a
-        //         retransmission), if the timer is not running, start it
-        //         running so that it will expire after RTO seconds (for the
-        //         current value of RTO).
-        let update_rto = match timer {
-            Some(SendTimer::Retrans(_)) | Some(SendTimer::ZeroWindowProbe(_)) => {
-                // Loss recovery might have asked us to rearm either way, check
-                // with it.
-                match loss_recovery {
-                    LossRecoverySegment::Yes { rearm_retransmit, mode: _ } => rearm_retransmit,
-                    LossRecoverySegment::No => false,
-                }
-            }
-            Some(SendTimer::KeepAlive(_)) | Some(SendTimer::SWSProbe { at: _ }) | None => true,
-        };
-        if update_rto {
+        if should_rearm_retrans_timer(timer, &loss_recovery) {
             *timer = Some(SendTimer::Retrans(RetransTimer::new(
                 now,
                 rtt_estimator.rto(),
                 *user_timeout,
                 DEFAULT_MAX_RETRIES,
-            )))
+            )));
         }
         Some(TxSegment::without_gso(seg))
     }
@@ -2399,6 +2365,73 @@ enum PollTimersOutcome {
     WaitForZeroWindowProbe,
     /// Proceed with polling for a segment to send.
     Proceed { zero_window_probe: bool, override_sws: bool },
+}
+
+/// Snapshot of `SND.NXT` and `SND.MAX` updated when sending a segment.
+#[derive(Clone, Copy)]
+#[must_use]
+struct SendSeqs {
+    nxt: SeqNum,
+    max: SeqNum,
+}
+
+impl SendSeqs {
+    fn advance_and_update_counters<I: Instant>(
+        self,
+        seq_max: SeqNum,
+        loss_recovery: &LossRecoverySegment,
+        congestion_control: &CongestionControl<I>,
+        counters: &TcpCountersRefs<'_>,
+    ) -> Self {
+        let Self { mut nxt, mut max } = self;
+        if seq_max.after(nxt) {
+            nxt = seq_max;
+        } else {
+            // Anything before SND.NXT is possibly a retransmission caused by
+            // loss recovery.
+            match loss_recovery {
+                LossRecoverySegment::Yes { rearm_retransmit: _, mode } => match mode {
+                    LossRecoveryMode::FastRecovery => counters.increment(|c| &c.fast_retransmits),
+                    LossRecoveryMode::SackRecovery => counters.increment(|c| &c.sack_retransmits),
+                },
+                LossRecoverySegment::No => (),
+            }
+        }
+        if seq_max.after(max) {
+            max = seq_max;
+        } else {
+            // Anything before SND.MAX is considered a retransmitted segment.
+            counters.increment(|c| &c.retransmits);
+            if congestion_control.in_slow_start() {
+                counters.increment(|c| &c.slow_start_retransmits);
+            }
+        }
+        Self { nxt, max }
+    }
+}
+
+/// Returns whether the retransmission timer should be rearmed after sending a
+/// segment, as required by RFC 6298 or active loss recovery.
+fn should_rearm_retrans_timer<I>(
+    timer: &Option<SendTimer<I>>,
+    loss_recovery: &LossRecoverySegment,
+) -> bool {
+    // Per https://tools.ietf.org/html/rfc6298#section-5:
+    //   (5.1) Every time a packet containing data is sent (including a
+    //         retransmission), if the timer is not running, start it
+    //         running so that it will expire after RTO seconds (for the
+    //         current value of RTO).
+    match timer {
+        Some(SendTimer::Retrans(_)) | Some(SendTimer::ZeroWindowProbe(_)) => {
+            // Loss recovery might have asked us to rearm either way, check
+            // with it.
+            match loss_recovery {
+                LossRecoverySegment::Yes { rearm_retransmit, mode: _ } => *rearm_retransmit,
+                LossRecoverySegment::No => false,
+            }
+        }
+        Some(SendTimer::KeepAlive(_)) | Some(SendTimer::SWSProbe { at: _ }) | None => true,
+    }
 }
 
 impl<I: Instant, S: SendBuffer> Send<I, S, { FinQueued::NO }> {
