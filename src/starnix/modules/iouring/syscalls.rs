@@ -50,7 +50,7 @@ pub fn sys_io_uring_setup(
         1 => {
             let io_uring_group = limits.io_uring_group.load(atomic::Ordering::Relaxed).try_into();
             if io_uring_group.is_err()
-                || !current_task.current_creds().is_in_group(io_uring_group.unwrap())
+                || !current_task.current_creds().is_in_fs_group(io_uring_group.unwrap())
             {
                 security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
             }

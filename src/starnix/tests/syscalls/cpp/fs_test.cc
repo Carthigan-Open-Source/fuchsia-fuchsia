@@ -4,6 +4,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <lib/fit/defer.h>
 #include <sys/fsuid.h>
 #include <sys/ioctl.h>
@@ -955,6 +956,59 @@ TEST_F(AccessTest, FsUidIgnoredUnlessEaccess) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+// Group permission checks use the filesystem GID, which access() sets to the real GID and
+// AT_EACCESS leaves at the effective GID.
+TEST_F(AccessTest, ChecksGroupAgainstFsGid) {
+  std::string only_group_file;
+  ASSERT_TRUE(CreateFile("only_group", 0040, kOwnerUid, kOwnerGid, only_group_file));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(setresgid(kOwnerGid, kNonOwnerGid, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(kNonOwnerUid, kNonOwnerUid, 0), SyscallSucceeds());
+
+    EXPECT_THAT(access(only_group_file.c_str(), R_OK), SyscallSucceeds());
+    EXPECT_THAT(faccessat(AT_FDCWD, only_group_file.c_str(), R_OK, AT_EACCESS),
+                SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(setresgid(kNonOwnerGid, kOwnerGid, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(kNonOwnerUid, kNonOwnerUid, 0), SyscallSucceeds());
+
+    EXPECT_THAT(access(only_group_file.c_str(), R_OK), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(faccessat(AT_FDCWD, only_group_file.c_str(), R_OK, AT_EACCESS), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// setfsgid(2) changes the group used for file permission checks, but not for access().
+TEST_F(AccessTest, FsGidIgnoredUnlessEaccess) {
+  std::string only_group_file;
+  ASSERT_TRUE(CreateFile("only_group", 0040, kOwnerUid, kOwnerGid, only_group_file));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(setresgid(kNonOwnerGid, kNonOwnerGid, kOwnerGid), SyscallSucceeds());
+    ASSERT_THAT(setresuid(kNonOwnerUid, kNonOwnerUid, 0), SyscallSucceeds());
+    ASSERT_THAT(faccessat(AT_FDCWD, only_group_file.c_str(), R_OK, AT_EACCESS),
+                SyscallFailsWithErrno(EACCES));
+
+    ASSERT_EQ(setfsgid(kOwnerGid), static_cast<int>(kNonOwnerGid));
+    ASSERT_EQ(setfsgid(-1), static_cast<int>(kOwnerGid));
+
+    EXPECT_THAT(faccessat(AT_FDCWD, only_group_file.c_str(), R_OK, AT_EACCESS), SyscallSucceeds());
+    EXPECT_THAT(access(only_group_file.c_str(), R_OK), SyscallFailsWithErrno(EACCES));
+    fbl::unique_fd fd(open(only_group_file.c_str(), O_RDONLY));
+    EXPECT_TRUE(fd.is_valid()) << "open(O_RDONLY): " << std::strerror(errno);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
 // access() for root users should use permitted capabilities instead of effective capabilities.
 TEST_F(AccessTest, RootAccessCheckUsesPermittedCaps) {
   test_helper::ForkHelper helper;
@@ -1370,6 +1424,35 @@ TEST_P(FsMountTest, ChownSameOwnerAndGroupFails) {
     EXPECT_THAT(chown(user1_file.c_str(), kUser1Uid, -1), SyscallFailsWithErrno(EPERM));
   });
   EXPECT_TRUE(helper.WaitForChildren());
+
+  SAFE_SYSCALL(unlink(user1_file.c_str()));
+}
+
+// The owner of a file may change its group to a group that it is a member of, as determined by the
+// filesystem GID and the supplementary groups, not by the effective GID.
+TEST_P(FsMountTest, OwnerChownChecksGroupAgainstFsGid) {
+  std::string user1_file = files::JoinPath(mount_path_, "user1_file");
+  close(SAFE_SYSCALL(creat(user1_file.c_str(), S_IRWXU)));
+  SAFE_SYSCALL(chown(user1_file.c_str(), kUser1Uid, kUser1Gid));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([user1_file] {
+    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(setresgid(kUser2Gid, kUser1Gid, kUser1Gid), SyscallSucceeds());
+    ASSERT_EQ(setfsgid(kUser2Gid), static_cast<int>(kUser1Gid));
+    ASSERT_THAT(setresuid(kUser1Uid, kUser1Uid, kUser1Uid), SyscallSucceeds());
+    test_helper::DropAllCapabilities();
+    ASSERT_EQ(setfsgid(-1), static_cast<int>(kUser2Gid));
+
+    // The filesystem GID is a member of kUser2Gid, but not of the effective GID kUser1Gid.
+    EXPECT_THAT(chown(user1_file.c_str(), -1, kUser2Gid), SyscallSucceeds());
+    EXPECT_THAT(chown(user1_file.c_str(), -1, kUser1Gid), SyscallFailsWithErrno(EPERM));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  struct stat file_stat;
+  SAFE_SYSCALL(stat(user1_file.c_str(), &file_stat));
+  EXPECT_EQ(file_stat.st_gid, kUser2Gid);
 
   SAFE_SYSCALL(unlink(user1_file.c_str()));
 }

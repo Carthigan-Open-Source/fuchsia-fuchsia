@@ -356,8 +356,22 @@ impl Credentials {
         }
     }
 
+    /// Returns whether `gid` is the effective group ID or one of the supplementary group IDs.
+    ///
+    /// File permission checks must use [`Self::is_in_fs_group()`] instead.
     pub fn is_in_group(&self, gid: gid_t) -> bool {
         self.egid == gid || self.groups.contains(&gid)
+    }
+
+    /// Returns whether `gid` is the filesystem group ID or one of the supplementary group IDs.
+    ///
+    /// From <https://man7.org/linux/man-pages/man7/credentials.7.html>, the filesystem user and
+    /// group IDs:
+    ///
+    ///   in conjunction with the supplementary group IDs described below, are used to determine
+    ///   permissions for accessing files
+    pub fn is_in_fs_group(&self, gid: gid_t) -> bool {
+        self.fsgid == gid || self.groups.contains(&gid)
     }
 
     /// Updates the `securebits` field, taking into account *`_LOCKED` bits.

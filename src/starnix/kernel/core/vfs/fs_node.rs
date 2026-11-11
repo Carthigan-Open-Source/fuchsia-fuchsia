@@ -2074,7 +2074,7 @@ impl FsNode {
 
             let (euid, is_in_group) = {
                 let current_creds = current_task.current_creds();
-                (current_creds.euid, group.map(|gid| current_creds.is_in_group(gid)))
+                (current_creds.euid, group.map(|gid| current_creds.is_in_fs_group(gid)))
             };
 
             // The owner can change the group.
@@ -2619,10 +2619,7 @@ impl Releasable for FsNode {
 /// This is the case if `gid` is the task's fsgid or one of its supplementary groups, or if the
 /// task has `CAP_FSETID`. Note that the egid is intentionally not considered.
 fn can_retain_sgid(current_task: &CurrentTask, gid: gid_t) -> bool {
-    let in_group = {
-        let current_creds = current_task.current_creds();
-        gid == current_creds.fsgid || current_creds.groups.contains(&gid)
-    };
+    let in_group = current_task.current_creds().is_in_fs_group(gid);
     in_group || security::check_task_capable(current_task, CAP_FSETID).is_ok()
 }
 
@@ -2639,7 +2636,7 @@ fn check_access(
         let current_creds = current_task.current_creds();
         if current_creds.fsuid == node_uid {
             mode.user_access()
-        } else if current_creds.is_in_group(node_gid) {
+        } else if current_creds.is_in_fs_group(node_gid) {
             mode.group_access()
         } else {
             mode.other_access()
