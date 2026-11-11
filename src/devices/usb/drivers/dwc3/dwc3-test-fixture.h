@@ -135,6 +135,23 @@ class Dwc3TestHelper {
     drv.CmdStartNewConfig(ep, rsrc_id_base);
   }
   static void CmdEpTransferConfig(Dwc3& drv, Dwc3::Endpoint& ep) { drv.CmdEpTransferConfig(ep); }
+  static void SetInterruptModeration(Dwc3& drv, uint32_t imodi) {
+    drv.interrupt_moderation_ = imodi;
+  }
+  static void StartEvents(Dwc3& drv) { drv.StartEvents(); }
+  static zx::result<> PushEventToFifo(Dwc3& drv, uint32_t event) {
+    if (drv.event_fifo_.TotalSlots() == 0) {
+      if (zx::result res = drv.event_fifo_.Init(drv.bti_, /*cached=*/true); res.is_error()) {
+        return res;
+      }
+    }
+    uint32_t* slot = drv.event_fifo_.Fifo<uint32_t>::Advance(drv.event_fifo_.write_);
+    *slot = event;
+    if (drv.event_fifo_.Write(slot, 1) == 0) {
+      return zx::error(ZX_ERR_IO);
+    }
+    return zx::ok();
+  }
   static zx::result<> InitFifo(Dwc3& drv, uint8_t ep_num, bool cached = true) {
     auto* uep = drv.get_user_endpoint(ep_num);
     if (!uep)
