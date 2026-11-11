@@ -14329,7 +14329,7 @@ rustc_library("notify-v8_2_0") {
   deps += [ ":walkdir-v2_5_0" ]
   deps += [ ":libc-v0_2_190" ]
   deps += [ ":log-v0_4_34" ]
-  deps += [ ":notify-types-v2_1_0" ]
+  deps += [ ":notify-types-v2_2_0" ]
   if (false || false || false || false || false) {
     deps += [ ":kqueue-v1_2_0" ]
     deps += [ ":mio-v1_2_4" ]
@@ -14361,19 +14361,19 @@ rustc_library("notify-v8_2_0") {
   applicable_licenses = [ ":notify-v8_2_0.license" ]
 }
 
-license("notify-types-v2_1_0.license") {
+license("notify-types-v2_2_0.license") {
   public_package_name = "notify_types"
   license_files = [
-    "//third_party/rust_crates/vendor/notify-types-2.1.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/notify-types-2.1.0/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/notify-types-2.2.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/notify-types-2.2.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("notify-types-v2_1_0") {
+rustc_library("notify-types-v2_2_0") {
   crate_name = "notify_types"
-  source_root = "//third_party/rust_crates/vendor/notify-types-2.1.0/src/lib.rs"
-  output_name = "notify_types-a0247920a049faef"
-  edition = "2021"
+  source_root = "//third_party/rust_crates/vendor/notify-types-2.2.0/src/lib.rs"
+  output_name = "notify_types-afbbbd5e2e285337"
+  edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
@@ -14385,13 +14385,13 @@ rustc_library("notify-types-v2_1_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=a0247920a049faef",
-    "-Cextra-filename=-a0247920a049faef",
+    "-Cmetadata=afbbbd5e2e285337",
+    "-Cextra-filename=-afbbbd5e2e285337",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":notify-types-v2_1_0.license" ]
+  applicable_licenses = [ ":notify-types-v2_2_0.license" ]
 }
 
 license("nu-ansi-term-v0_50_3.license") {
