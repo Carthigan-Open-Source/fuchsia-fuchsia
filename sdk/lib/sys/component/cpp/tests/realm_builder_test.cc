@@ -399,29 +399,6 @@ TEST_F(RealmBuilderTest, RoutesProtocolFromDictionary) {
   EXPECT_EQ(response, fidl::StringPtr("hello"));
 }
 
-// TODO(https://fxbug.dev/296292544): Remove when build support for API level 16 is removed.
-#if FUCHSIA_API_LEVEL_LESS_THAN(17)
-class LocalEchoServerByPtr : public test::placeholders::Echo, public LocalComponent {
- public:
-  explicit LocalEchoServerByPtr(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
-
-  void EchoString(fidl::StringPtr value, EchoStringCallback callback) override {
-    callback(std::move(value));
-  }
-
-  void Start(std::unique_ptr<LocalComponentHandles> handles) override {
-    handles_ = std::move(handles);
-    ASSERT_EQ(handles_->outgoing()->AddPublicService(bindings_.GetHandler(this, dispatcher_)),
-              ZX_OK);
-  }
-
- private:
-  async_dispatcher_t* const dispatcher_;
-  fidl::BindingSet<test::placeholders::Echo> bindings_;
-  std::unique_ptr<LocalComponentHandles> handles_;
-};
-#endif
-
 class LocalEchoServer : public test::placeholders::Echo, public LocalComponentImpl {
  public:
   explicit LocalEchoServer(async_dispatcher_t* dispatcher, fit::closure on_start = nullptr,
@@ -465,52 +442,6 @@ class LocalEchoServer : public test::placeholders::Echo, public LocalComponentIm
   fidl::BindingSet<test::placeholders::Echo> bindings_;
   bool exit_after_serve_;
 };
-
-// TODO(https://fxbug.dev/296292544): Remove when build support for API level 16 is removed.
-#if FUCHSIA_API_LEVEL_LESS_THAN(17)
-// Tests and demonstrates that the deprecated AddLocalChild(LocalComponent*)
-// still works.
-//
-// The Realm does not manage the lifecycle of LocalComponents added by raw
-// pointer, which means the API cannot assume the pointer is always valid, and
-// in many existing use cases, the pointer does become invalid while the
-// Realm is still active.
-//
-// A mandatory assumption is that the pointer is valid when the Realm is built
-// and calls LocalComponent::Start(). After that, RealmBuilder will not
-// interact with the component.
-//
-// The component cannot be restarted.
-TEST_F(RealmBuilderTest, RoutesProtocolFromLocalComponentRawPointer) {
-  static constexpr char kEchoServer[] = "echo_server";
-  LocalEchoServerByPtr local_echo_server(dispatcher());
-  auto realm_builder = RealmBuilder::Create();
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  realm_builder.AddLocalChild(kEchoServer, &local_echo_server);
-#pragma clang diagnostic pop
-  realm_builder.AddRoute(
-      Route{.capabilities = {Protocol{fidl::DiscoverableProtocolName<test_placeholders::Echo>}},
-            .source = ChildRef{kEchoServer},
-            .targets = {ParentRef()}});
-  auto realm = realm_builder.Build(dispatcher());
-  auto cleanup = fit::defer([&]() {
-    bool complete = false;
-    realm.Teardown([&](fit::result<fuchsia::component::Error> result) { complete = true; });
-    RunLoopUntil([&]() { return complete; });
-  });
-  auto echo_client = realm.component().Connect<test_placeholders::Echo>();
-  ASSERT_TRUE(echo_client.is_ok());
-  fidl::Client echo(std::move(*echo_client), dispatcher());
-  bool was_called = false;
-  echo->EchoString({"hello"}).Then([&](fidl::Result<test_placeholders::Echo::EchoString>& result) {
-    was_called = true;
-    ASSERT_TRUE(result.is_ok());
-    ASSERT_EQ(result->response(), "hello");
-  });
-  RunLoopUntil([&]() { return was_called; });
-}
-#endif
 
 // Demonstrates the recommended pattern for implementing a restartable
 // LocalComponentImpl. A new LocalComponentImpl is returned when requested.
@@ -1375,18 +1306,6 @@ TEST(RealmBuilderUnittest, PanicsWhenArgsAreNullptr) {
         realm_builder.Build(nullptr);
       },
       "");
-
-#if FUCHSIA_API_LEVEL_LESS_THAN(17)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  ASSERT_DEATH(
-      {
-        auto realm_builder = RealmBuilder::Create();
-        realm_builder.AddLocalChild("some_valid_name", nullptr);
-      },
-      "");
-#pragma clang diagnostic pop
-#endif
 }
 
 TEST(DirectoryContentsUnittest, PanicWhenGivenInvalidPath) {

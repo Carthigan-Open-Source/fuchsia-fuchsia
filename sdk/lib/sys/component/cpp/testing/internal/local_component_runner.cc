@@ -117,9 +117,6 @@ void LocalComponentInstance::Exit(zx_status_t epitaph_value) {
     binding_.Close(epitaph_value);
   }
   if (on_exit_) {
-    // If on_exit is not set, this is a LocalComponent* type, which does not
-    // support exiting. Don't close the binding while the component is still
-    // running.
     auto on_exit = std::move(on_exit_);
     on_exit_ = nullptr;
     on_exit();

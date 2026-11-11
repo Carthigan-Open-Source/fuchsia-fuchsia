@@ -52,39 +52,6 @@ bool IsValidPath(std::string_view path) {
 }
 }  // namespace
 
-LocalComponent::~LocalComponent() = default;
-
-// TODO(https://fxbug.dev/296292544): Remove when build support for API level 16 is removed.
-#if FUCHSIA_API_LEVEL_LESS_THAN(17)
-LocalComponentImplBase::~LocalComponentImplBase() = default;
-
-fdio_ns_t* LocalComponentImplBase::ns() {
-  ZX_ASSERT_MSG(handles_,
-                "LocalComponentImplBase::ns() cannot be called until RealmBuilder calls OnStart()");
-  return handles_->ns();
-}
-
-sys::OutgoingDirectory* LocalComponentImplBase::outgoing() {
-  ZX_ASSERT_MSG(
-      handles_,
-      "LocalComponentImplBase::outgoing() cannot be called until RealmBuilder calls OnStart()");
-  return handles_->outgoing();
-}
-
-sys::ServiceDirectory LocalComponentImplBase::svc() {
-  ZX_ASSERT_MSG(
-      handles_,
-      "LocalComponentImplBase::svc() cannot be called until RealmBuilder calls OnStart()");
-  return handles_->svc();
-}
-
-void LocalComponentImplBase::Exit(zx_status_t return_code) {
-  ZX_ASSERT_MSG(
-      handles_,
-      "LocalComponentImplBase::Exit() cannot be called until RealmBuilder calls OnStart()");
-  return handles_->Exit(return_code);
-}
-#else
 fdio_ns_t* LocalComponentImplBase::ns() {
   ZX_ASSERT_MSG(
       initialized_,
@@ -151,8 +118,6 @@ LocalComponentImplBase::~LocalComponentImplBase() {
     ZX_ASSERT(fdio_ns_destroy(namespace_) == ZX_OK);
   }
 }
-
-#endif  // #if FUCHSIA_API_LEVEL_LESS_THAN(17)
 
 LocalComponentHandles::LocalComponentHandles(fdio_ns_t* ns, sys::OutgoingDirectory outgoing_dir)
     : namespace_(ns), outgoing_dir_(std::move(outgoing_dir)) {}

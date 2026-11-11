@@ -191,26 +191,6 @@ class LocalComponentImplBase {
   // This method is not valid until |OnStart()| is invoked.
   fdio_ns_t* ns();
 
-// TODO(https://fxbug.dev/296292544): Remove when build support for API level 16 is removed.
-#if FUCHSIA_API_LEVEL_LESS_THAN(17)
-  // Returns a wrapper around the component's outgoing directory. The mock
-  // component may publish capabilities using the returned object.
-  //
-  // This method is not valid until |OnStart()| is invoked.
-  sys::OutgoingDirectory* outgoing();
-
-  // Convenience method to construct a ServiceDirectory by opening a handle to
-  // "/svc" in the namespace object returned by `ns()`.
-  //
-  // This method is not valid until |OnStart()| is invoked.
-  sys::ServiceDirectory svc();
-
- private:
-  friend internal::LocalComponentRunner;
-  // The |LocalComponentHandles| are set by the |LocalComponentRunner| after
-  // construction by the factory, and before calling |OnStart()|
-  std::unique_ptr<LocalComponentHandles> handles_;
-#else
  protected:
   // Called by internal::LocalComponentInstance
   zx_status_t Initialize(fdio_ns_t* ns, zx::channel outgoing_dir, async_dispatcher_t* dispatcher,
@@ -227,13 +207,8 @@ class LocalComponentImplBase {
  private:
   friend internal::LocalComponentInstance;
   fit::function<void(zx_status_t)> on_exit_;
-#endif
 };
 
-// TODO(https://fxbug.dev/296292544): Remove when build support for API level 16 is removed.
-#if FUCHSIA_API_LEVEL_LESS_THAN(17)
-using LocalComponentImpl = LocalComponentImplBase;
-#else
 class LocalHlcppComponent : public LocalComponentImplBase {
  public:
   // Returns a wrapper around the component's outgoing directory. The mock
@@ -278,24 +253,7 @@ class LocalCppComponent : public LocalComponentImplBase {
   }
   std::unique_ptr<component::OutgoingDirectory> outgoing_dir_;
 };
-#endif
 // [END mock_interface_cpp]
-
-// The use of this class is DEPRECATED.
-//
-// The interface for backing implementations of components with a Source of Mock
-// when added by deprecated method AddLocalChild(..., LocalComponent*, ...).
-//
-// TODO(https://fxbug.dev/296292544): Remove class when build support for API level 16 is removed.
-class LocalComponent {
- public:
-  virtual ~LocalComponent();
-
-  // Invoked when the Component Manager issues a Start request to the component.
-  // |mock_handles| contains the outgoing directory and namespace of
-  // the component.
-  virtual void Start(std::unique_ptr<LocalComponentHandles> mock_handles) = 0;
-} ZX_REMOVED_SINCE(1, 9, 17, "Use LocalComponentFactory instead.");
 
 // Type for a function that returns a new |LocalComponentImplBase| when component
 // manager requests a new component instance.
@@ -303,19 +261,7 @@ class LocalComponent {
 // See |Realm.AddLocalChild| for more details.
 using LocalComponentFactory = fit::function<std::unique_ptr<LocalComponentImplBase>()>;
 
-// Type for either variation of implementation passed to AddLocalChild(): the
-// deprecated raw pointer, or one of the valid callback functions.
-#if FUCHSIA_API_LEVEL_LESS_THAN(17)
-// TODO(https://fxbug.dev/296292544): Remove variant when build support for API level 16 is removed.
-// Ignore warnings caused by the use of the deprecated `LocalComponent` type as it is part of the
-// implementation that supports the deprecated type.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-using LocalComponentKind = std::variant<LocalComponent*, LocalComponentFactory>;
-#pragma clang diagnostic pop
-#else
 using LocalComponentKind = std::variant<LocalComponentFactory>;
-#endif
 
 using StartupMode = fuchsia::component::decl::StartupMode;
 

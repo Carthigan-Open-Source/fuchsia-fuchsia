@@ -102,29 +102,6 @@ class Realm final {
   Realm& AddChild(const std::string& child_name, const std::string& url,
                   const ChildOptions& options = kDefaultChildOptions);
 
-  // This method signature is DEPRECATED.
-  //
-  // Add a component instance implementation by raw pointer to a
-  // LocalComponent-derived instance. This component implementation can only be
-  // started once.
-  //
-  // The caller is expected to keep the pointer valid for the lifetime of the
-  // component instance (typically the lifetime of the constructed RealmRoot,
-  // unless the component is intentionally stopped earlier). If not, calling
-  // FIDL bindings handled by the LocalComponent would cause undefined behavior.
-  //
-  // |Start()| will be called (asynchronously) sometime after calling
-  // |RealmBuilder::Build()|. Use |ChildOptions| |StartupMode::EAGER| to request
-  // component manager start the component automatically.
-  //
-  // Names must be unique. Duplicate names will result in a panic.
-  //
-  // TODO(https://fxbug.dev/296292544): Remove this method when build support
-  // for API level 16 is removed.
-  Realm& AddLocalChild(const std::string& child_name, LocalComponent* local_impl,
-                       const ChildOptions& options = kDefaultChildOptions)
-      ZX_REMOVED_SINCE(1, 9, 17, "Use AddLocalChild(..., LocalComponentFactory, ...) instead.");
-
   // Add a component by implementing a factory function that creates and returns
   // a new instance of a |LocalComponentImpl|-derived class. The factory
   // function will be called whenever the local child is started.
@@ -259,22 +236,9 @@ class RealmBuilder final {
   RealmBuilder& AddChild(const std::string& child_name, const std::string& url,
                          const ChildOptions& options = kDefaultChildOptions);
 
-  // This method signature is DEPRECATED. Use the LocalComponentFactory
-  // implementation of AddLocalChild instead.
-  //
-  // Add a component by raw pointer to a LocalComponent-derived instance.
-  // See |Realm.AddLocalChild| for more details.
-  //
-  // TODO(https://fxbug.dev/296292544): Remove this method when build support
-  // for API level 16 is removed.
-  RealmBuilder& AddLocalChild(const std::string& child_name, LocalComponent* local_impl,
-                              const ChildOptions& options = kDefaultChildOptions)
-      ZX_REMOVED_SINCE(1, 9, 17, "Use AddLocalChild(..., LocalComponentFactory, ...) instead.");
-
   // Add a component by LocalComponentFactory.
   //
   // See |Realm.AddLocalChild| for more details.
-
   RealmBuilder& AddLocalChild(const std::string& child_name, LocalComponentFactory local_impl,
                               const ChildOptions& options = kDefaultChildOptions);
 
