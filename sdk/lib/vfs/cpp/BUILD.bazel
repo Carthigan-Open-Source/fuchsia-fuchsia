@@ -30,6 +30,7 @@ idk_cc_source_library(
     # Widely used in GN, so GN visibility stays open via raw_overwrite; Bazel
     # visibility is limited to actual Bazel dependents.
     visibility = [
+        "//sdk/lib/component/testing/cpp:__pkg__",
         "//sdk/lib/sys/cpp:__pkg__",
         "//sdk/lib/sys/cpp/testing:__pkg__",
         "//sdk/lib/sys/service/cpp:__pkg__",
