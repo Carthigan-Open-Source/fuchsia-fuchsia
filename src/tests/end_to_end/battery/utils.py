@@ -9,13 +9,20 @@ import logging
 from collections.abc import Mapping
 
 import fidl_fuchsia_hardware_power_charger as f_charger
+from honeydew import errors as honeydew_errors
+from honeydew.affordances.drivers.battery_manager import (
+    BatterySpec,
+    BatteryStatus,
+)
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.ffx import types as ffx_types
 from honeydew.typing.custom_types import FidlEndpoint
+from honeydew.utils import control_flows
 from mobly import asserts
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
+BATTERY_SERVICE_CAPABILITY: str = "fuchsia.hardware.power.battery.Service"
 CHARGER_DEBUG_SERVICE_CAPABILITY: str = (
     "fuchsia.hardware.power.charger.DebugService"
 )
@@ -80,6 +87,61 @@ def discover_service_moniker(
         )
     assert moniker is not None
     return moniker
+
+
+def discover_battery_moniker(dut: fuchsia_device.FuchsiaDevice) -> str:
+    """Discovers the bound battery driver moniker by FIDL service capability."""
+    return discover_service_moniker(dut, BATTERY_SERVICE_CAPABILITY)
+
+
+def resolve_driver_url(dut: fuchsia_device.FuchsiaDevice, moniker: str) -> str:
+    """Resolves the component URL for a driver moniker via `ffx component show`."""
+    show_output = dut.ffx.run(
+        ["component", "show", moniker],
+        machine=ffx_types.MachineFormat.RAW,
+    )
+    for raw_line in show_output.splitlines():
+        line = raw_line.strip()
+        if line.startswith("URL:"):
+            url = line.split("URL:", 1)[1].strip()
+            if url:
+                return url
+    asserts.fail(
+        f"Could not resolve component URL for moniker `{moniker}` in:\n"
+        f"{show_output}"
+    )
+    return ""
+
+
+async def poll_rebound_fidl(
+    dut: fuchsia_device.FuchsiaDevice,
+    *,
+    expect_cycle_count: bool = False,
+) -> tuple[BatterySpec, BatteryStatus]:
+    """Reconnects to the battery FIDL service and queries spec and status.
+
+    Raises:
+        control_flows.RetriableError: If the battery driver is still rebinding
+            after restart.
+    """
+    try:
+        dut.fuchsia_controller.create_context()
+        await dut.battery.make_ready()
+        spec = await dut.battery.get_spec()
+        status = await dut.battery.get_status()
+    except (honeydew_errors.HoneydewError, RuntimeError) as err:
+        raise control_flows.RetriableError(
+            f"Battery FIDL service not yet ready after restart: {err}"
+        ) from err
+    if (
+        (expect_cycle_count and status.cycle_count is None)
+        or status.full_charge_capacity_uah is None
+        or status.remaining_capacity_uah is None
+    ):
+        raise control_flows.RetriableError(
+            f"Battery status incomplete after restart: {status}"
+        )
+    return spec, status
 
 
 def _connect_charger_debug(

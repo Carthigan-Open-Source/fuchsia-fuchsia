@@ -79,24 +79,65 @@ if (is_host) {
     }
     environments = [ iris_env ]
   }
+
+  python_mobly_test("composite_battery_restart_emu_test") {
+    main_source = "composite_battery_restart_test.py"
+    sources = [ "utils.py" ]
+    libraries = _common_battery_test_libraries
+    test_data_deps =
+        [ "//src/developer/ffx/tools/driver:ffx_driver_tool_test_data" ]
+    package_deps = [ "//src/power/testing/fake-battery/tool:package" ]
+    environments = [ emu_env ]
+  }
+
+  python_mobly_test("composite_battery_restart_test") {
+    main_source = "composite_battery_restart_test.py"
+    sources = [ "utils.py" ]
+    libraries = _common_battery_test_libraries
+    params = {
+      has_real_battery = false
+    }
+    test_data_deps =
+        [ "//src/developer/ffx/tools/driver:ffx_driver_tool_test_data" ]
+    environments = [ iris_env ]
+  }
+
+  python_mobly_test("composite_battery_restart_real_battery_test") {
+    main_source = "composite_battery_restart_test.py"
+    sources = [ "utils.py" ]
+    libraries = _common_battery_test_libraries
+    params = {
+      has_real_battery = true
+    }
+    test_data_deps =
+        [ "//src/developer/ffx/tools/driver:ffx_driver_tool_test_data" ]
+    environments = [ iris_env ]
+  }
 }
 
 group("e2e_battery_emu_tests") {
   testonly = true
   public_deps = [
     ":battery_emu_test($host_toolchain)",
+    ":composite_battery_restart_emu_test($host_toolchain)",
     "//src/power/testing/fake-battery/tool:package",
   ]
 }
 
 group("e2e_battery_infra_tests") {
   testonly = true
-  public_deps = [ ":battery_test_fc($host_toolchain)" ]
+  public_deps = [
+    ":battery_test_fc($host_toolchain)",
+    ":composite_battery_restart_test($host_toolchain)",
+  ]
 }
 
 group("e2e_battery_real_battery_tests") {
   testonly = true
-  public_deps = [ ":battery_real_battery_test($host_toolchain)" ]
+  public_deps = [
+    ":battery_real_battery_test($host_toolchain)",
+    ":composite_battery_restart_real_battery_test($host_toolchain)",
+  ]
 }
 
 group("e2e_battery_test") {
