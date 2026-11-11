@@ -249,6 +249,7 @@ lock_ordering! {
     ThreadGroupLimits => SeLinuxQueryCacheResetLock,
     ThreadGroupMutableStateLock => DeviceTerminalsLock,
     ThreadGroupMutableStateLock => TaskSchedulerStateLock,
+    ThreadGroupPendingSignalsLock => IntervalTimerState,
     ThreadGroupPtraceesLock => ThreadGroupMutableStateLock,
     ThreadLockupDetectorFirstSeenLock => ThreadLockupDetectorRegistryLock,
     TimerFileInfoLock => HrTimerManagerStateLock,

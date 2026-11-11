@@ -2764,11 +2764,17 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
                         || task_state.is_ptraced()
                 });
 
-        if queue_on_group {
+        let enqueued = if queue_on_group {
             let mut pending_signals = self.base.pending_signals.lock();
-            pending_signals.enqueue(signal_info.clone());
-            self.base.has_pending_signals.write(&pending_signals).store(true, Ordering::Relaxed);
-        }
+            let enqueued = pending_signals.enqueue(signal_info.clone());
+            self.base
+                .has_pending_signals
+                .write(&pending_signals)
+                .store(!pending_signals.is_empty(), Ordering::Relaxed);
+            enqueued
+        } else {
+            false
+        };
 
         let tasks: Vec<Pid> = self.tasks.iter().map(|info| info.tid.clone()).collect();
 
@@ -2801,9 +2807,10 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
             let is_masked = task_state.is_signal_masked(signal_info.signal);
             let was_masked = task_state.is_signal_masked_by_saved_mask(signal_info.signal);
 
-            let is_queued = (!ignores_signal
-                && (action != DeliveryAction::Ignore || is_masked || was_masked))
-                || task_state.is_ptraced();
+            let is_queued = enqueued
+                && ((!ignores_signal
+                    && (action != DeliveryAction::Ignore || is_masked || was_masked))
+                    || task_state.is_ptraced());
 
             if is_queued {
                 task_state.notify_signal_waiters(&signal_info.signal);

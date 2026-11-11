@@ -158,7 +158,10 @@ fn send_signal_prio(
             KernelSignalInfo::Freeze(_) => (None, None, false, false, false, None, None),
         };
 
-    if is_real_time && prio != SignalPriority::First {
+    if is_real_time
+        && prio != SignalPriority::First
+        && !signal_info.as_ref().is_some_and(SignalInfo::is_timer)
+    {
         if task_state.pending_signal_count()
             >= task.thread_group().get_rlimit(Resource::SIGPENDING) as usize
         {
@@ -175,18 +178,23 @@ fn send_signal_prio(
         || is_masked
         || was_masked
         || task_state.is_ptraced();
+    let mut enqueued = false;
     if is_queued {
         match kernel_signal_info {
             KernelSignalInfo::User(ref signal_info) => {
                 if prio == SignalPriority::First {
                     task_state.enqueue_signal_front(signal_info.clone());
+                    enqueued = true;
                 } else {
-                    task_state.enqueue_signal(signal_info.clone());
+                    enqueued = task_state.enqueue_signal(signal_info.clone());
                 }
-                task_state.set_flags(TaskFlags::SIGNALS_AVAILABLE, true);
+                if enqueued {
+                    task_state.set_flags(TaskFlags::SIGNALS_AVAILABLE, true);
+                }
             }
             KernelSignalInfo::Freeze(waiter) => {
-                task_state.enqueue_kernel_signal(KernelSignal::Freeze(waiter))
+                task_state.enqueue_kernel_signal(KernelSignal::Freeze(waiter));
+                enqueued = true;
             }
         }
     }
@@ -198,7 +206,7 @@ fn send_signal_prio(
     // delivery action requires interrupting the task.
     let can_deliver = !is_masked || signal_info.as_ref().is_some_and(|info| info.force);
     let must_interrupt = action.is_none_or(|action| action.must_interrupt(sigaction));
-    if is_queued && can_deliver && must_interrupt {
+    if enqueued && can_deliver && must_interrupt {
         // Note that any potential signal handler will be executed before the task returns from the
         // suspend (from the perspective of user space).
         task.interrupt();
@@ -322,9 +330,6 @@ pub fn dequeue_signal(current_task: &mut CurrentTask) {
 
         waiter.freeze(current_task);
     } else if let Some(ref siginfo) = siginfo {
-        if let SignalDetail::Timer { timer } = &siginfo.detail {
-            timer.on_signal_delivered();
-        }
         if let Some(status) = deliver_signal(
             &task,
             current_task.thread_state.arch_width(),

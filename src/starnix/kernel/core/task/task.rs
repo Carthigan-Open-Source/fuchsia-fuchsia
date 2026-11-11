@@ -540,10 +540,14 @@ impl TaskMutableState<Base = Task> {
         }
     }
 
-    /// Enqueues a signal at the back of the task's signal queue.
-    pub fn enqueue_signal(&mut self, signal: SignalInfo) {
-        self.signals.enqueue(signal);
-        self.set_flags(TaskFlags::SIGNALS_AVAILABLE, self.signals.is_any_pending());
+    /// Enqueues a signal at the back of the task's signal queue, returning whether a new entry
+    /// was added.
+    pub fn enqueue_signal(&mut self, signal: SignalInfo) -> bool {
+        let enqueued = self.signals.enqueue(signal);
+        if enqueued {
+            self.set_flags(TaskFlags::SIGNALS_AVAILABLE, self.signals.is_any_pending());
+        }
+        enqueued
     }
 
     /// Enqueues `signal` at the front of the task's signal queue.
@@ -725,12 +729,9 @@ impl TaskMutableState<Base = Task> {
     where
         F: Fn(&SignalInfo) -> bool,
     {
-        if let Some(signal) = self.signals.take_next_where(&predicate) {
-            self.set_flags(TaskFlags::SIGNALS_AVAILABLE, self.signals.is_any_pending());
-            Some(signal)
-        } else {
-            self.base.thread_group().take_next_signal_where(&predicate)
-        }
+        let signal = self.signals.take_next_where(&predicate);
+        self.set_flags(TaskFlags::SIGNALS_AVAILABLE, self.signals.is_any_pending());
+        signal.or_else(|| self.base.thread_group().take_next_signal_where(&predicate))
     }
 
     /// Removes and returns the next pending `signal` for this task.
