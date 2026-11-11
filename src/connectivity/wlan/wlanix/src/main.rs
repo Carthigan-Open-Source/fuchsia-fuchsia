@@ -3787,7 +3787,6 @@ mod tests {
     use netlink_packet_utils::parsers::parse_u32;
     use scheduled_scans::{ScheduledScanEvent, ScheduledScanState};
     use std::collections::HashSet;
-    use std::pin::Pin;
     use test_case::test_case;
     use wlan_common::security::wep::WepKey;
     use wlan_power_manager_testing::TestPowerManager;
@@ -3799,7 +3798,6 @@ mod tests {
 
     /// Composable test harness for `wlanix` unit tests. Declare `fasync::TestExecutor` before
     /// `WlanixTestHelper::new` so channels and daemon futures drop before the executor.
-    #[allow(dead_code)]
     struct WlanixTestHelper {
         wlanix_proxy: fidl_wlanix::WlanixProxy,
         wifi_state: Arc<Mutex<WifiState>>,
@@ -3814,7 +3812,6 @@ mod tests {
         daemon_tasks: FuturesUnordered<LocalBoxFuture<'static, DaemonExit>>,
     }
 
-    #[allow(dead_code)]
     impl WlanixTestHelper {
         /// Wires `serve_wlanix`, `handle_scheduled_scan_events`, and `serve_phy_events` without
         /// polling or running implicit setup transitions.
@@ -5825,22 +5822,6 @@ mod tests {
         assert_matches!(iface_calls.lock().last(), Some(ClientIfaceCall::SetSuspendMode(s)) if *s == desired);
     }
 
-    fn get_nl80211_mcast(
-        nl80211_proxy: &fidl_wlanix::Nl80211Proxy,
-        group: &str,
-    ) -> fidl_wlanix::Nl80211MulticastRequestStream {
-        let (mcast_client, mcast_stream) =
-            create_request_stream::<fidl_wlanix::Nl80211MulticastMarker>();
-        nl80211_proxy
-            .get_multicast(fidl_wlanix::Nl80211GetMulticastRequest {
-                group: Some(group.to_string()),
-                multicast: Some(mcast_client),
-                ..Default::default()
-            })
-            .expect("Failed to get multicast");
-        mcast_stream
-    }
-
     async fn next_mcast_message(
         stream: &mut fidl_wlanix::Nl80211MulticastRequestStream,
     ) -> GenlMessage<Nl80211> {
@@ -5872,119 +5853,33 @@ mod tests {
         genl_msg
     }
 
-    struct Nl80211TestValues {
-        nl80211_fut: Pin<Box<dyn Future<Output = ()>>>,
-        nl80211_proxy: fidl_wlanix::Nl80211Proxy,
-        telemetry_receiver: mpsc::Receiver<TelemetryEvent>,
-        state: Arc<Mutex<WifiState>>,
-        scheduled_scan_controller: Arc<ScheduledScanController>,
-        power_manager: Arc<TestPowerManager>,
-    }
-
-    fn setup_nl80211_test(exec: &mut fasync::TestExecutor) -> Nl80211TestValues {
-        setup_nl80211_test_with_iface_manager(exec, TestIfaceManager::new_with_client())
-    }
-
-    fn setup_nl80211_test_with_iface_manager(
-        exec: &mut fasync::TestExecutor,
-        iface_manager: TestIfaceManager,
-    ) -> Nl80211TestValues {
-        let (proxy, stream) = create_proxy_and_stream::<fidl_wlanix::Nl80211Marker>();
-        let state = Arc::new(Mutex::new(WifiState::default()));
-        let (telemetry_sender, telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
-        let telemetry_sender = TelemetrySender::new(telemetry_sender);
-        let power_manager = Arc::new(TestPowerManager::new());
-        let log_throttler =
-            Arc::new(Mutex::new(ThrottledErrorLogger::new(MIN_MINUTES_BETWEEN_FREQUENT_ERRORS)));
-        let (event_sender, event_receiver) = mpsc::unbounded();
-        let scheduled_scan_controller = Arc::new(ScheduledScanController::new(
-            telemetry_sender.clone(),
-            event_sender,
-            power_manager.clone(),
-        ));
-        let nl80211_fut = serve_nl80211(
-            stream,
-            Arc::clone(&state),
-            Arc::new(iface_manager),
-            power_manager.clone(),
-            telemetry_sender,
-            Arc::clone(&log_throttler),
-            Arc::clone(&scheduled_scan_controller),
-        );
-        let event_loop_fut = handle_scheduled_scan_events(Arc::clone(&state), event_receiver);
-        let combined_fut = async move {
-            let nl80211_fut = std::pin::pin!(nl80211_fut);
-            let event_loop_fut = std::pin::pin!(event_loop_fut);
-            futures::future::select(nl80211_fut, event_loop_fut).await;
-        };
-        let mut nl80211_fut = Box::pin(combined_fut);
-        assert_matches!(exec.run_until_stalled(&mut nl80211_fut), Poll::Pending);
-
-        Nl80211TestValues {
-            nl80211_fut,
-            nl80211_proxy: proxy,
-            telemetry_receiver,
-            state,
-            scheduled_scan_controller,
-            power_manager,
-        }
-    }
-
     #[fuchsia::test]
     fn get_nl80211() {
         let mut exec = fasync::TestExecutor::new();
-        let (proxy, stream) = create_proxy_and_stream::<fidl_wlanix::WlanixMarker>();
-        let state = Arc::new(Mutex::new(WifiState::default()));
-        let iface_manager = Arc::new(TestIfaceManager::new());
-        let (telemetry_sender_raw, _telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
-        let telemetry_sender = TelemetrySender::new(telemetry_sender_raw);
-        let log_throttler =
-            Arc::new(Mutex::new(ThrottledErrorLogger::new(MIN_MINUTES_BETWEEN_FREQUENT_ERRORS)));
-        let power_manager = Arc::new(TestPowerManager::new());
-        let (scheduled_scan_event_sender, _) = mpsc::unbounded();
-        let scheduled_scan_controller = Arc::new(ScheduledScanController::new(
-            telemetry_sender.clone(),
-            scheduled_scan_event_sender,
-            power_manager.clone(),
-        ));
-        let wlanix_fut = serve_wlanix(
-            stream,
-            state,
-            iface_manager,
-            power_manager,
-            telemetry_sender,
-            Arc::clone(&log_throttler),
-            scheduled_scan_controller,
-        );
-        let mut wlanix_fut = pin!(wlanix_fut);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
         let (nl_proxy, nl_server) = create_proxy::<fidl_wlanix::Nl80211Marker>();
-        proxy
+        test.wlanix_proxy
             .get_nl80211(fidl_wlanix::WlanixGetNl80211Request {
                 nl80211: Some(nl_server),
                 ..Default::default()
             })
             .expect("Failed to get Nl80211");
-        assert_matches!(exec.run_until_stalled(&mut wlanix_fut), Poll::Pending);
+        test.run_daemon_until_stalled(&mut exec);
         assert!(!nl_proxy.is_closed());
     }
 
     #[fuchsia::test]
     fn unsupported_mcast_group() {
         let mut exec = fasync::TestExecutor::new();
-
-        let mut test_values = setup_nl80211_test(&mut exec);
-
-        let mut mcast_stream = get_nl80211_mcast(&test_values.nl80211_proxy, "doesnt_exist");
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "doesnt_exist");
         // The stream should immediately terminate.
-        let next_mcast = mcast_stream.next();
-        let mut next_mcast = pin!(next_mcast);
-        assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Ready(None));
-
-        // serve_nl80211 should complete successfully.
-        drop(test_values.nl80211_proxy);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Ready(()));
+        assert_matches!(test.run(&mut exec, mcast_stream.next()), None);
+        // serve_nl80211 should remain open and complete cleanly once dropped.
+        assert!(!nl80211.is_closed());
+        drop(nl80211);
+        test.run_daemon_until_stalled(&mut exec);
     }
 
     #[fuchsia::test]
@@ -6020,7 +5915,8 @@ mod tests {
         }
 
         let mut exec = fasync::TestExecutor::new();
-        let mut test_values = setup_nl80211_test(&mut exec);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
 
         // Create an nl80211 message with invalid command
         let genl_message = GenlMessage::from_payload(TestNl80211 { cmd: 255, attrs: vec![] });
@@ -6029,26 +5925,21 @@ mod tests {
         let invalid_message =
             fidl_wlanix::Nl80211Message::Message(fidl_wlanix::Message { payload: buffer });
 
-        let query_resp_fut = test_values.nl80211_proxy.message_v2(&invalid_message);
-        let mut query_resp_fut = pin!(query_resp_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        assert_matches!(
-            exec.run_until_stalled(&mut query_resp_fut),
-            Poll::Ready(Ok(Err(zx::sys::ZX_ERR_INTERNAL)))
+        assert_eq!(
+            test.run(&mut exec, nl80211.message_v2(&invalid_message)).unwrap(),
+            Err(zx::sys::ZX_ERR_INTERNAL)
         );
     }
 
     #[fuchsia::test]
     fn get_interface() {
         let mut exec = fasync::TestExecutor::new();
-        let mut test_values = setup_nl80211_test(&mut exec);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
         let get_interface_message = build_nl80211_message(Nl80211Cmd::GetInterface, vec![]);
-        let get_interface_fut = test_values.nl80211_proxy.message_v2(&get_interface_message);
-        let mut get_interface_fut = pin!(get_interface_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut get_interface_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&get_interface_message)).unwrap().unwrap(),
+        );
 
         assert_eq!(responses.len(), 2);
         let message = expect_nl80211_message(&responses[0]);
@@ -6083,7 +5974,7 @@ mod tests {
 
         // Build stats and signal report for testing iface to use
         {
-            let client_iface = iface_manager.client_iface.lock().as_ref().unwrap().clone();
+            let client_iface = iface_manager.get_client_iface();
             let stats = fidl_fuchsia_wlan_stats::IfaceStats {
                 connection_stats: Some(fidl_fuchsia_wlan_stats::ConnectionStats {
                     tx_total: Some(tx_packets.into()),
@@ -6108,19 +5999,15 @@ mod tests {
             client_iface.signal_report.lock().replace(signal_report);
         }
 
-        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
-
+        let mut test = WlanixTestHelper::new(iface_manager);
+        let nl80211 = test.get_nl80211();
         let get_station_message = build_nl80211_message(
             Nl80211Cmd::GetStation,
             vec![Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into())],
         );
-        let get_station_fut = test_values.nl80211_proxy.message_v2(&get_station_message);
-
-        let mut get_station_fut = pin!(get_station_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut get_station_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&get_station_message)).unwrap().unwrap(),
+        );
         let message = assert_matches!(
             &responses[0],
             fidl_wlanix::Nl80211Message::Message(fidl_wlanix::Message { payload }) => payload
@@ -6221,40 +6108,33 @@ mod tests {
     #[fuchsia::test]
     fn trigger_scan() {
         let mut exec = fasync::TestExecutor::new();
-        let mut test_values = setup_nl80211_test(&mut exec);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "scan");
+        test.run_daemon_until_stalled(&mut exec);
 
-        let mut mcast_stream = get_nl80211_mcast(&test_values.nl80211_proxy, "scan");
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        let next_mcast = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast = pin!(next_mcast);
+        let mut next_mcast = pin!(next_mcast_message(&mut mcast_stream));
         assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
 
         let trigger_scan_message = build_nl80211_message(
             Nl80211Cmd::TriggerScan,
             vec![Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into())],
         );
-        let trigger_scan_fut = test_values.nl80211_proxy.message_v2(&trigger_scan_message);
-
-        let mut trigger_scan_fut = pin!(trigger_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        assert_matches!(test_values.telemetry_receiver.try_recv(), Ok(TelemetryEvent::ScanStart));
-
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut trigger_scan_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&trigger_scan_message)).unwrap().unwrap(),
+        );
         assert_eq!(responses.len(), 1);
         assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Ack(_));
 
+        assert_matches!(test.telemetry_receiver.try_recv(), Ok(TelemetryEvent::ScanStart));
         assert_matches!(
-            test_values.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::ScanResult { result: wlan_telemetry::ScanResult::Complete { .. } })
         );
 
         // Before the multicast receiver reads the channel, the duplicated wake lease baton keeps
         // `wlanix-trigger-scan` alive even after `TriggerScan` finishes in wlanix.
-        assert!(!test_values.power_manager.is_lease_dropped("wlanix-trigger-scan"));
+        assert!(!test.power_manager.is_lease_dropped("wlanix-trigger-scan"));
 
         // With our faked scan results we expect an immediate multicast notification.
         let mcast_msg =
@@ -6262,10 +6142,8 @@ mod tests {
         assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::NewScanResults);
 
         // Verify that wlanix-trigger-scan was acquired and has been released.
-        let power_manager_calls = test_values.power_manager.calls.lock();
-        assert!(power_manager_calls.contains(&"wlanix-trigger-scan".to_string()));
-        drop(power_manager_calls);
-        assert!(test_values.power_manager.is_lease_dropped("wlanix-trigger-scan"));
+        assert!(test.power_manager.calls.lock().contains(&"wlanix-trigger-scan".to_string()));
+        assert!(test.power_manager.is_lease_dropped("wlanix-trigger-scan"));
     }
 
     #[fuchsia::test]
@@ -6351,10 +6229,9 @@ mod tests {
     fn start_sched_scan() {
         use crate::nl80211::{Nl80211SchedScanMatchAttr, Nl80211SchedScanPlanAttr};
         let mut exec = fasync::TestExecutor::new();
-
-        let iface_manager = TestIfaceManager::new_with_client();
-        let client_iface = iface_manager.client_iface.lock().clone().unwrap();
-        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let client_iface = test.iface_manager.get_client_iface();
+        let nl80211 = test.get_nl80211();
 
         let start_sched_scan_message = build_nl80211_message(
             Nl80211Cmd::StartSchedScan,
@@ -6379,13 +6256,9 @@ mod tests {
                 ]]),
             ],
         );
-        let start_scan_fut = test_values.nl80211_proxy.message_v2(&start_sched_scan_message);
-        let mut start_scan_fut = pin!(start_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut start_scan_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&start_sched_scan_message)).unwrap().unwrap(),
+        );
         assert_eq!(responses.len(), 1);
         assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Ack(_));
 
@@ -6430,35 +6303,29 @@ mod tests {
     #[fuchsia::test]
     fn stop_sched_scan() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = TestIfaceManager::new_with_client();
-        let client_iface = iface_manager.client_iface.lock().clone().unwrap();
-        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let client_iface = test.iface_manager.get_client_iface();
+        let nl80211 = test.get_nl80211();
 
         let stop_sched_scan_message = build_nl80211_message(
             Nl80211Cmd::StopSchedScan,
             vec![Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into())],
         );
-        let stop_scan_fut = test_values.nl80211_proxy.message_v2(&stop_sched_scan_message);
-        let mut stop_scan_fut = pin!(stop_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut stop_scan_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&stop_sched_scan_message)).unwrap().unwrap(),
+        );
         assert_eq!(responses.len(), 1);
         assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Ack(_));
-
-        let calls = client_iface.calls.lock();
-        assert!(calls.is_empty());
+        assert!(client_iface.calls.lock().is_empty());
     }
 
     #[fuchsia::test]
     fn restart_sched_scan_holds_wake_lease_until_started() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = TestIfaceManager::new_with_client();
-        let client_iface = iface_manager.client_iface.lock().clone().unwrap();
-        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
-        let power_manager = Arc::clone(&test_values.power_manager);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let client_iface = test.iface_manager.get_client_iface();
+        let nl80211 = test.get_nl80211();
+        let power_manager = Arc::clone(&test.power_manager);
         let leases_taken = || {
             power_manager.calls.lock().iter().filter(|c| *c == "wlanix-start-sched-scan").count()
         };
@@ -6473,61 +6340,53 @@ mod tests {
         );
 
         // Start a first scheduled scan.
-        let first_start_fut = test_values.nl80211_proxy.message_v2(&start_sched_scan_message);
-        let mut first_start_fut = pin!(first_start_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        assert_matches!(exec.run_until_stalled(&mut first_start_fut), Poll::Ready(Ok(Ok(_))));
         assert_matches!(
-            test_values.scheduled_scan_controller.states.lock().get(&1),
+            test.run(&mut exec, nl80211.message_v2(&start_sched_scan_message)),
+            Ok(Ok(_))
+        );
+        assert_matches!(
+            test.scheduled_scan_controller.states.lock().get(&1),
             Some(ScheduledScanState::FirmwareScansActive { .. })
         );
         assert_eq!(leases_taken(), 1);
-        assert!(test_values.power_manager.is_lease_dropped("wlanix-start-sched-scan"));
+        assert!(test.power_manager.is_lease_dropped("wlanix-start-sched-scan"));
 
         // Start a second one, which replaces the first, and keep its start pending.
         let (mut yield_sender, yielding_rx) = mpsc::channel(1);
         *client_iface.start_sched_scan_yielding_rx.lock() = Some(yielding_rx);
-        let second_start_fut = test_values.nl80211_proxy.message_v2(&start_sched_scan_message);
-        let mut second_start_fut = pin!(second_start_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
+        let mut second_start_fut = pin!(nl80211.message_v2(&start_sched_scan_message));
+        test.run_daemon_until_stalled(&mut exec);
         assert_matches!(exec.run_until_stalled(&mut second_start_fut), Poll::Pending);
 
         // The first scan is already gone, and the wake lease covers the pending start.
         assert_matches!(
-            test_values.scheduled_scan_controller.states.lock().get(&1),
+            test.scheduled_scan_controller.states.lock().get(&1),
             Some(ScheduledScanState::Starting)
         );
         assert_eq!(leases_taken(), 2);
-        assert!(!test_values.power_manager.is_lease_dropped("wlanix-start-sched-scan"));
+        assert!(!test.power_manager.is_lease_dropped("wlanix-start-sched-scan"));
 
         // Once the start completes, the wake lease is dropped.
         yield_sender.try_send(()).expect("Failed to resume start_sched_scan");
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut second_start_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+        let responses = deserialize(test.run(&mut exec, &mut second_start_fut).unwrap().unwrap());
         assert_eq!(responses.len(), 1);
         assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Ack(_));
         assert_matches!(
-            test_values.scheduled_scan_controller.states.lock().get(&1),
+            test.scheduled_scan_controller.states.lock().get(&1),
             Some(ScheduledScanState::FirmwareScansActive { .. })
         );
-        assert!(test_values.power_manager.is_lease_dropped("wlanix-start-sched-scan"));
+        assert!(test.power_manager.is_lease_dropped("wlanix-start-sched-scan"));
     }
 
     #[fuchsia::test]
     fn test_start_sched_scan_fallback_to_software_scheduled_scan() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = TestIfaceManager::new_with_client();
-        let client_iface = iface_manager.client_iface.lock().clone().unwrap();
-
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
         // Make start_sched_scan fail with NOT_SUPPORTED
-        *client_iface.fail_start_sched_scan.lock() = true;
-
-        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
-
+        *test.iface_manager.get_client_iface().fail_start_sched_scan.lock() = true;
+        let nl80211 = test.get_nl80211();
         // Set charging to true to trigger the loop
-        test_values.scheduled_scan_controller.set_charging_state(true);
+        test.scheduled_scan_controller.set_charging_state(true);
 
         let attrs = vec![
             Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()),
@@ -6535,65 +6394,54 @@ mod tests {
             Nl80211Attr::SchedScanInterval(40),
         ];
         let start_sched_scan_message = build_nl80211_message(Nl80211Cmd::StartSchedScan, attrs);
-        let start_scan_fut = test_values.nl80211_proxy.message_v2(&start_sched_scan_message);
-        let mut start_scan_fut = pin!(start_scan_fut);
-
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        assert_matches!(exec.run_until_stalled(&mut start_scan_fut), Poll::Ready(Ok(Ok(_))));
-
+        assert_matches!(
+            test.run(&mut exec, nl80211.message_v2(&start_sched_scan_message)),
+            Ok(Ok(_))
+        );
         // Verify that state transitioned to SoftwareScansActive
         assert_matches!(
-            test_values.scheduled_scan_controller.states.lock().get(&1),
+            test.scheduled_scan_controller.states.lock().get(&1),
             Some(ScheduledScanState::SoftwareScansActive { .. })
         );
 
         // The failed firmware start still took a wake lease, and dropped it once it was done.
-        assert!(
-            test_values.power_manager.calls.lock().contains(&"wlanix-start-sched-scan".to_string())
-        );
-        assert!(test_values.power_manager.is_lease_dropped("wlanix-start-sched-scan"));
+        assert!(test.power_manager.calls.lock().contains(&"wlanix-start-sched-scan".to_string()));
+        assert!(test.power_manager.is_lease_dropped("wlanix-start-sched-scan"));
     }
 
     #[fuchsia::test]
     fn test_stop_sched_scan_clears_software_scheduled_scan() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = TestIfaceManager::new_with_client();
-        let iface = iface_manager.client_iface.lock().clone().unwrap();
-        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let iface = test.iface_manager.get_client_iface();
+        let nl80211 = test.get_nl80211();
 
         // Setup pending request and task
-        {
-            let mut s = test_values.scheduled_scan_controller.states.lock();
-            s.insert(
-                1,
-                ScheduledScanState::SoftwareScansActive {
-                    request: fidl_common::ScheduledScanRequest::default(),
-                    iface: Arc::clone(&iface) as Arc<dyn ClientIface>,
-                    task: fasync::Task::spawn(async {}),
-                },
-            );
-        }
+        test.scheduled_scan_controller.states.lock().insert(
+            1,
+            ScheduledScanState::SoftwareScansActive {
+                request: fidl_common::ScheduledScanRequest::default(),
+                iface: iface as Arc<dyn ClientIface>,
+                task: fasync::Task::spawn(async {}),
+            },
+        );
 
         let attrs =
             vec![Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into())];
         let stop_sched_scan_message = build_nl80211_message(Nl80211Cmd::StopSchedScan, attrs);
-        let stop_scan_fut = test_values.nl80211_proxy.message_v2(&stop_sched_scan_message);
-        let mut stop_scan_fut = pin!(stop_scan_fut);
-
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        assert_matches!(exec.run_until_stalled(&mut stop_scan_fut), Poll::Ready(Ok(Ok(_))));
-
+        assert_matches!(
+            test.run(&mut exec, nl80211.message_v2(&stop_sched_scan_message)),
+            Ok(Ok(_))
+        );
         // Verify that state transitioned to empty map
-        assert!(test_values.scheduled_scan_controller.states.lock().is_empty());
+        assert!(test.scheduled_scan_controller.states.lock().is_empty());
     }
 
     #[fuchsia::test]
     fn test_start_sched_scan_spawns_task() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = TestIfaceManager::new_with_client();
-        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
 
         let start_sched_scan_message = build_nl80211_message(
             Nl80211Cmd::StartSchedScan,
@@ -6603,18 +6451,13 @@ mod tests {
                 Nl80211Attr::SchedScanInterval(40),
             ],
         );
-        let start_scan_fut = test_values.nl80211_proxy.message_v2(&start_sched_scan_message);
-        let mut start_scan_fut = pin!(start_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut start_scan_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&start_sched_scan_message)).unwrap().unwrap(),
+        );
         assert_eq!(responses.len(), 1);
         assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Ack(_));
-
         assert_matches!(
-            test_values.scheduled_scan_controller.states.lock().get(&1),
+            test.scheduled_scan_controller.states.lock().get(&1),
             Some(ScheduledScanState::FirmwareScansActive { .. })
         );
     }
@@ -6622,8 +6465,8 @@ mod tests {
     #[fuchsia::test]
     fn test_stop_sched_scan_clears_state() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = TestIfaceManager::new_with_client();
-        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
 
         // Start it first
         let start_sched_scan_message = build_nl80211_message(
@@ -6634,39 +6477,30 @@ mod tests {
                 Nl80211Attr::SchedScanInterval(40),
             ],
         );
-        let start_scan_fut = test_values.nl80211_proxy.message_v2(&start_sched_scan_message);
-        let mut start_scan_fut = pin!(start_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        let _ = exec.run_until_stalled(&mut start_scan_fut);
+        let _ = test.run(&mut exec, nl80211.message_v2(&start_sched_scan_message));
 
         // Stop it
         let stop_sched_scan_message = build_nl80211_message(
             Nl80211Cmd::StopSchedScan,
             vec![Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into())],
         );
-        let stop_scan_fut = test_values.nl80211_proxy.message_v2(&stop_sched_scan_message);
-        let mut stop_scan_fut = pin!(stop_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut stop_scan_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&stop_sched_scan_message)).unwrap().unwrap(),
+        );
         assert_eq!(responses.len(), 1);
         assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Ack(_));
-
-        assert!(test_values.scheduled_scan_controller.states.lock().is_empty());
+        assert!(test.scheduled_scan_controller.states.lock().is_empty());
     }
 
     #[fuchsia::test]
     fn test_on_scheduled_scan_stopped() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = TestIfaceManager::new_with_client();
-        let client_iface = iface_manager.client_iface.lock().clone().unwrap();
-        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
-
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let client_iface = test.iface_manager.get_client_iface();
+        let nl80211 = test.get_nl80211();
         // Setup multicast channel
-        let (proxy, mut stream) = create_proxy_and_stream::<fidl_wlanix::Nl80211MulticastMarker>();
-        test_values.state.lock().scan_multicast_proxies.add_proxy(proxy);
+        let mut stream = test.get_nl80211_multicast(&nl80211, "scan");
+        test.run_daemon_until_stalled(&mut exec);
 
         // Start it
         let start_sched_scan_message = build_nl80211_message(
@@ -6677,47 +6511,28 @@ mod tests {
                 Nl80211Attr::SchedScanInterval(40),
             ],
         );
-        let start_scan_fut = test_values.nl80211_proxy.message_v2(&start_sched_scan_message);
-        let mut start_scan_fut = pin!(start_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        let _ = exec.run_until_stalled(&mut start_scan_fut);
+        let _ = test.run(&mut exec, nl80211.message_v2(&start_sched_scan_message));
 
-        // Get control handle
+        // Get control handle and send Epitaph instead of event
         let control_handle = client_iface.pno_transaction_handle.lock().take().unwrap();
-
-        // Send Epitaph instead of event
         control_handle.shutdown_with_epitaph(Ok(()));
+        test.run_daemon_until_stalled(&mut exec);
 
-        // Run executor to let task process it
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        // Verify state cleaned up
-        assert!(test_values.scheduled_scan_controller.states.lock().is_empty());
-
-        // Verify multicast message sent
-        let mut stream_fut = stream.next();
-        let event =
-            assert_matches!(exec.run_until_stalled(&mut stream_fut), Poll::Ready(Some(Ok(e))) => e);
-        match event {
-            fidl_wlanix::Nl80211MulticastRequest::Message { payload, .. } => {
-                let msg = payload.message.as_ref().unwrap();
-                let genl_msg = expect_nl80211_message(msg);
-                assert_eq!(genl_msg.header.cmd, Nl80211Cmd::SchedScanStopped as u8);
-            }
-            _ => panic!("unexpected event"),
-        }
+        // Verify state cleaned up and multicast message sent
+        assert!(test.scheduled_scan_controller.states.lock().is_empty());
+        let genl_msg = test.run(&mut exec, next_mcast_message(&mut stream));
+        assert_eq!(genl_msg.header.cmd, Nl80211Cmd::SchedScanStopped as u8);
     }
 
     #[fuchsia::test]
     fn test_on_scheduled_scan_results() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = TestIfaceManager::new_with_client();
-        let client_iface = iface_manager.client_iface.lock().clone().unwrap();
-        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
-
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let client_iface = test.iface_manager.get_client_iface();
+        let nl80211 = test.get_nl80211();
         // Setup multicast channel
-        let (proxy, mut stream) = create_proxy_and_stream::<fidl_wlanix::Nl80211MulticastMarker>();
-        test_values.state.lock().scan_multicast_proxies.add_proxy(proxy);
+        let mut stream = test.get_nl80211_multicast(&nl80211, "scan");
+        test.run_daemon_until_stalled(&mut exec);
 
         // Start it
         let start_sched_scan_message = build_nl80211_message(
@@ -6728,79 +6543,34 @@ mod tests {
                 Nl80211Attr::SchedScanInterval(40),
             ],
         );
-        let start_scan_fut = test_values.nl80211_proxy.message_v2(&start_sched_scan_message);
-        let mut start_scan_fut = pin!(start_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        let _ = exec.run_until_stalled(&mut start_scan_fut);
+        let _ = test.run(&mut exec, nl80211.message_v2(&start_sched_scan_message));
 
-        // Get control handle
+        // Get control handle, create a fake VMO with scan results, and send event
         let control_handle = client_iface.pno_transaction_handle.lock().take().unwrap();
-
-        // Create a fake VMO with scan results
         let results = vec![ifaces::test_utils::fake_scan_result()];
         let vmo = wlan_common::scan::write_vmo(results).unwrap();
-
-        // Send event
         control_handle.send_on_scheduled_scan_matches_available(vmo).unwrap();
-
-        // Run executor to let task process it
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
+        test.run_daemon_until_stalled(&mut exec);
 
         // Verify cache updated
         let calls = client_iface.calls.lock();
         assert!(calls.iter().any(|c| matches!(c, ClientIfaceCall::UpdateLastScanResults(_))));
+        drop(calls);
 
         // Verify multicast message sent
-        let mut stream_fut = stream.next();
-        let event =
-            assert_matches!(exec.run_until_stalled(&mut stream_fut), Poll::Ready(Some(Ok(e))) => e);
-        match event {
-            fidl_wlanix::Nl80211MulticastRequest::Message { payload, .. } => {
-                let msg = payload.message.as_ref().unwrap();
-                let genl_msg = expect_nl80211_message(msg);
-                assert_eq!(genl_msg.header.cmd, Nl80211Cmd::SchedScanResults as u8);
-            }
-            _ => panic!("unexpected event"),
-        }
+        let genl_msg = test.run(&mut exec, next_mcast_message(&mut stream));
+        assert_eq!(genl_msg.header.cmd, Nl80211Cmd::SchedScanResults as u8);
     }
 
     #[fuchsia::test]
     fn test_start_sched_scan_only_when_charging() {
         let mut exec = fasync::TestExecutor::new();
-        let state = Arc::new(Mutex::new(WifiState::default()));
-        let iface_manager = Arc::new(TestIfaceManager::new());
-        let _ = exec.run_singlethreaded(
-            iface_manager.create_client_iface(ifaces::test_utils::FAKE_IFACE_RESPONSE.phy_id),
-        );
-
-        let (telemetry_sender, _telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
-        let telemetry_sender = TelemetrySender::new(telemetry_sender);
-
-        let (proxy, stream) = create_proxy_and_stream::<fidl_wlanix::Nl80211Marker>();
-
-        let log_throttler =
-            Arc::new(Mutex::new(ThrottledErrorLogger::new(MIN_MINUTES_BETWEEN_FREQUENT_ERRORS)));
-        let power_manager = Arc::new(TestPowerManager::new());
-        let (scheduled_scan_event_sender, _) = mpsc::unbounded();
-        let scheduled_scan_controller = Arc::new(ScheduledScanController::new(
-            telemetry_sender.clone(),
-            scheduled_scan_event_sender,
-            power_manager.clone(),
-        ));
-        let nl80211_fut = serve_nl80211(
-            stream,
-            Arc::clone(&state),
-            Arc::clone(&iface_manager),
-            power_manager,
-            telemetry_sender,
-            Arc::clone(&log_throttler),
-            Arc::clone(&scheduled_scan_controller),
-        );
-        let mut nl80211_fut = Box::pin(nl80211_fut);
-        assert_matches!(exec.run_until_stalled(&mut nl80211_fut), Poll::Pending);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+        let client_calls = test.iface_manager.get_iface_call_history();
 
         // Not charging, scheduled scans should be rejected.
-        scheduled_scan_controller.set_charging_state(false);
+        test.scheduled_scan_controller.set_charging_state(false);
 
         let start_sched_scan_message = build_nl80211_message(
             Nl80211Cmd::StartSchedScan,
@@ -6809,71 +6579,42 @@ mod tests {
                 Nl80211Attr::SchedScanInterval(10000),
             ],
         );
-        let start_sched_scan_fut = proxy.message_v2(&start_sched_scan_message);
-
-        let mut start_sched_scan_fut = pin!(start_sched_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut nl80211_fut), Poll::Pending);
 
         // Check that the scan is rejected.
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut start_sched_scan_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&start_sched_scan_message)).unwrap().unwrap(),
+        );
         assert_eq!(responses.len(), 1);
         assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Ack(_));
 
         // Verify the iface_manager did receive a StartSchedScan call inside its history
-        let client_calls = iface_manager.get_iface_call_history();
         assert!(
-            client_calls
-                .lock()
-                .iter()
-                .any(|c| matches!(c, ifaces::test_utils::ClientIfaceCall::StartSchedScan { .. }))
+            client_calls.lock().iter().any(|c| matches!(c, ClientIfaceCall::StartSchedScan { .. }))
         );
 
         // Case 2: is_charging is true
-        scheduled_scan_controller.set_charging_state(true);
-        let start_sched_scan_message = build_nl80211_message(
-            Nl80211Cmd::StartSchedScan,
-            vec![
-                Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()),
-                Nl80211Attr::SchedScanInterval(10000),
-            ],
-        );
-        let start_sched_scan_fut = proxy.message_v2(&start_sched_scan_message);
-        let mut start_sched_scan_fut = pin!(start_sched_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut nl80211_fut), Poll::Pending);
-
+        test.scheduled_scan_controller.set_charging_state(true);
         // It should ack successfully
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut start_sched_scan_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&start_sched_scan_message)).unwrap().unwrap(),
+        );
         assert_eq!(responses.len(), 1);
         assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Ack(_));
 
         // It should have called start_sched_scan on the client interface mock
         assert!(
-            client_calls
-                .lock()
-                .iter()
-                .any(|c| matches!(c, ifaces::test_utils::ClientIfaceCall::StartSchedScan { .. }))
+            client_calls.lock().iter().any(|c| matches!(c, ClientIfaceCall::StartSchedScan { .. }))
         );
-
-        // Let it run background loop stalling
-        assert_matches!(exec.run_until_stalled(&mut nl80211_fut), Poll::Pending);
     }
 
     #[fuchsia::test]
     fn test_start_sched_scan_sends_results_workaround() {
-        use futures::TryStreamExt;
-        use ieee80211::Ssid;
         use wlan_common::fake_fidl_bss_description;
         use wlan_common::test_utils::fake_stas::FakeProtectionCfg;
 
         let mut exec = fasync::TestExecutor::new();
-        let state = Arc::new(Mutex::new(WifiState::default()));
-        let iface_manager = Arc::new(TestIfaceManager::new_with_client());
-        let client_iface = iface_manager.client_iface.lock().clone().unwrap();
-
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let client_iface = test.iface_manager.get_client_iface();
         // Make start_sched_scan fail with NOT_SUPPORTED to trigger workaround
         *client_iface.fail_start_sched_scan.lock() = true;
 
@@ -6891,82 +6632,31 @@ mod tests {
         };
         client_iface.scan_results.lock().push(scan_result);
 
-        let (telemetry_sender, _telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
-        let telemetry_sender = TelemetrySender::new(telemetry_sender);
-
-        let (proxy, stream) = create_proxy_and_stream::<fidl_wlanix::Nl80211Marker>();
-
+        let nl80211 = test.get_nl80211();
         // Set the scan multicast channel for sched scan results to be sent over
-        let (mcast_proxy, mut mcast_stream) =
-            create_proxy_and_stream::<fidl_wlanix::Nl80211MulticastMarker>();
-        state.lock().scan_multicast_proxies.add_proxy(mcast_proxy);
-
-        let log_throttler =
-            Arc::new(Mutex::new(ThrottledErrorLogger::new(MIN_MINUTES_BETWEEN_FREQUENT_ERRORS)));
-        let power_manager = Arc::new(TestPowerManager::new());
-        let (event_sender, event_receiver) = mpsc::unbounded();
-        let scheduled_scan_controller = Arc::new(ScheduledScanController::new(
-            telemetry_sender.clone(),
-            event_sender,
-            power_manager.clone(),
-        ));
-        let nl80211_fut = serve_nl80211(
-            stream,
-            Arc::clone(&state),
-            Arc::clone(&iface_manager),
-            power_manager,
-            telemetry_sender,
-            Arc::clone(&log_throttler),
-            Arc::clone(&scheduled_scan_controller),
-        );
-        let event_loop_fut = handle_scheduled_scan_events(Arc::clone(&state), event_receiver);
-        let combined_fut = async move {
-            let nl80211_fut = std::pin::pin!(nl80211_fut);
-            let event_loop_fut = std::pin::pin!(event_loop_fut);
-            futures::future::select(nl80211_fut, event_loop_fut).await;
-        };
-        let mut nl80211_fut = Box::pin(combined_fut);
-        assert_matches!(exec.run_until_stalled(&mut nl80211_fut), Poll::Pending);
-
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "scan");
+        test.run_daemon_until_stalled(&mut exec);
         // Set charging to true so scan starts
-        scheduled_scan_controller.set_charging_state(true);
-
-        let mut attrs = Vec::new();
-        attrs.push(Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()));
-        attrs.push(Nl80211Attr::SchedScanInterval(10000));
+        test.scheduled_scan_controller.set_charging_state(true);
 
         // Add match set for TestMatchSSID
-        let match_sets = vec![vec![Nl80211SchedScanMatchAttr::Ssid(b"TestMatchSSID".to_vec())]];
-        attrs.push(Nl80211Attr::SchedScanMatch(match_sets));
-
+        let attrs = vec![
+            Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()),
+            Nl80211Attr::SchedScanInterval(10000),
+            Nl80211Attr::SchedScanMatch(vec![vec![Nl80211SchedScanMatchAttr::Ssid(
+                b"TestMatchSSID".to_vec(),
+            )]]),
+        ];
         let start_sched_scan_message = build_nl80211_message(Nl80211Cmd::StartSchedScan, attrs);
-        let start_sched_scan_fut = proxy.message_v2(&start_sched_scan_message);
-        let mut start_sched_scan_fut = pin!(start_sched_scan_fut);
-
-        // Poll nl80211_fut to process message and spawn software PNO loop
-        assert_matches!(exec.run_until_stalled(&mut nl80211_fut), Poll::Pending);
-
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&start_sched_scan_message)).unwrap().unwrap(),
+        );
         // Verify that the sched scan command was acked.
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut start_sched_scan_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
         assert_eq!(responses.len(), 1);
         assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Ack(_));
 
-        // Progress the future running the software PNO loop (it triggers scan immediately)
-        assert_matches!(exec.run_until_stalled(&mut nl80211_fut), Poll::Pending);
-
         // Check if we received the multicast message
-        let mcast_msg = assert_matches!(
-            exec.run_until_stalled(&mut mcast_stream.try_next()),
-            Poll::Ready(Ok(Some(msg))) => msg
-        );
-
-        let mcast_payload = assert_matches!(
-            mcast_msg,
-            fidl_wlanix::Nl80211MulticastRequest::Message { payload, .. } => payload
-        );
-        let genl_msg = expect_nl80211_message(mcast_payload.message.as_ref().unwrap());
+        let genl_msg = test.run(&mut exec, next_mcast_message(&mut mcast_stream));
         assert_eq!(genl_msg.payload.cmd, Nl80211Cmd::SchedScanResults);
     }
 
@@ -6995,55 +6685,42 @@ mod tests {
         let mut exec = fasync::TestExecutor::new();
         let (iface_manager, scan_end_sender) =
             TestIfaceManager::new_with_client_and_scan_end_sender();
-        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
+        let mut test = WlanixTestHelper::new(iface_manager);
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "scan");
+        test.run_daemon_until_stalled(&mut exec);
 
-        let mut mcast_stream = get_nl80211_mcast(&test_values.nl80211_proxy, "scan");
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        let next_mcast = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast = pin!(next_mcast);
+        let mut next_mcast = pin!(next_mcast_message(&mut mcast_stream));
         assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
 
         let trigger_scan_message = build_nl80211_message(
             Nl80211Cmd::TriggerScan,
             vec![Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into())],
         );
-        let trigger_scan_fut = test_values.nl80211_proxy.message_v2(&trigger_scan_message);
-
-        let mut trigger_scan_fut = pin!(trigger_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        assert_matches!(test_values.telemetry_receiver.try_recv(), Ok(TelemetryEvent::ScanStart));
+        let trigger_scan_fut = nl80211.message_v2(&trigger_scan_message);
+        test.run_daemon_until_stalled(&mut exec);
+        assert_matches!(test.telemetry_receiver.try_recv(), Ok(TelemetryEvent::ScanStart));
 
         // While the scan is running, handle a GetStation request.
-        {
-            let get_station_message = build_nl80211_message(
-                Nl80211Cmd::GetStation,
-                vec![Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into())],
-            );
-            let get_station_fut = test_values.nl80211_proxy.message_v2(&get_station_message);
-
-            let mut get_station_fut = pin!(get_station_fut);
-            assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-            let responses = deserialize(assert_matches!(
-                exec.run_until_stalled(&mut get_station_fut),
-                Poll::Ready(Ok(Ok(r))) => r));
-            assert_eq!(responses.len(), 1);
-            assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Message(_));
-        }
+        let get_station_message = build_nl80211_message(
+            Nl80211Cmd::GetStation,
+            vec![Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into())],
+        );
+        let station_responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&get_station_message)).unwrap().unwrap(),
+        );
+        assert_eq!(station_responses.len(), 1);
+        assert_matches!(station_responses[0], fidl_wlanix::Nl80211Message::Message(_));
+        assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
 
         // Now the scan can wrap up.
         scan_end_sender.send(Ok(ScanEnd::Complete)).expect("Failed to send scan result");
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut trigger_scan_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+        let responses = deserialize(test.run(&mut exec, trigger_scan_fut).unwrap().unwrap());
         assert_eq!(responses.len(), 1);
         assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Ack(_));
 
         assert_matches!(
-            test_values.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::ScanResult { result: wlan_telemetry::ScanResult::Complete { .. } })
         );
 
@@ -7056,33 +6733,25 @@ mod tests {
     #[fuchsia::test]
     fn trigger_scan_no_iface_arg() {
         let mut exec = fasync::TestExecutor::new();
-        let mut test_values = setup_nl80211_test(&mut exec);
-
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
         let trigger_scan_message = build_nl80211_message(Nl80211Cmd::TriggerScan, vec![]);
-        let trigger_scan_fut = test_values.nl80211_proxy.message_v2(&trigger_scan_message);
-
-        let mut trigger_scan_fut = pin!(trigger_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        assert_matches!(
-            exec.run_until_stalled(&mut trigger_scan_fut),
-            Poll::Ready(Ok(Err(zx::sys::ZX_ERR_INVALID_ARGS)))
+        assert_eq!(
+            test.run(&mut exec, nl80211.message_v2(&trigger_scan_message)).unwrap(),
+            Err(zx::sys::ZX_ERR_INVALID_ARGS)
         );
     }
 
     #[fuchsia::test]
     fn trigger_scan_invalid_iface() {
         let mut exec = fasync::TestExecutor::new();
-        let mut test_values = setup_nl80211_test(&mut exec);
-
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
         let trigger_scan_message =
             build_nl80211_message(Nl80211Cmd::TriggerScan, vec![Nl80211Attr::IfaceIndex(123)]);
-        let trigger_scan_fut = test_values.nl80211_proxy.message_v2(&trigger_scan_message);
-
-        let mut trigger_scan_fut = pin!(trigger_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        assert_matches!(
-            exec.run_until_stalled(&mut trigger_scan_fut),
-            Poll::Ready(Ok(Err(zx::sys::ZX_ERR_NOT_FOUND)))
+        assert_eq!(
+            test.run(&mut exec, nl80211.message_v2(&trigger_scan_message)).unwrap(),
+            Err(zx::sys::ZX_ERR_NOT_FOUND)
         );
     }
 
@@ -7095,35 +6764,29 @@ mod tests {
         let mut exec = fasync::TestExecutor::new();
         let (iface_manager, scan_end_sender) =
             TestIfaceManager::new_with_client_and_scan_end_sender();
-        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
+        let mut test = WlanixTestHelper::new(iface_manager);
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "scan");
+        test.run_daemon_until_stalled(&mut exec);
 
-        let mut mcast_stream = get_nl80211_mcast(&test_values.nl80211_proxy, "scan");
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        let next_mcast = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast = pin!(next_mcast);
+        let mut next_mcast = pin!(next_mcast_message(&mut mcast_stream));
         assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
 
         let trigger_scan_message = build_nl80211_message(
             Nl80211Cmd::TriggerScan,
             vec![Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into())],
         );
-        let trigger_scan_fut = test_values.nl80211_proxy.message_v2(&trigger_scan_message);
-        let mut trigger_scan_fut = pin!(trigger_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        assert_matches!(exec.run_until_stalled(&mut trigger_scan_fut), Poll::Ready(_));
+        let _ = test.run(&mut exec, nl80211.message_v2(&trigger_scan_message)).unwrap();
         assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
-
-        assert_matches!(test_values.telemetry_receiver.try_recv(), Ok(TelemetryEvent::ScanStart));
+        assert_matches!(test.telemetry_receiver.try_recv(), Ok(TelemetryEvent::ScanStart));
 
         // After ending the scan we expect wlanix to broadcast the scan abort.
         scan_end_sender.send(scan_result).expect("Failed to send scan result");
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        let message = assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Ready(message) => message);
+        let message = test.run(&mut exec, next_mcast);
         assert_eq!(message.payload.cmd, Nl80211Cmd::ScanAborted);
 
         let scan_result = assert_matches!(
-            test_values.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::ScanResult { result }) => result
         );
         assert_eq!(scan_result, expected_telemetry_result);
@@ -7132,27 +6795,22 @@ mod tests {
     #[fuchsia::test]
     fn abort_scan_sends_telemetry() {
         let mut exec = fasync::TestExecutor::new();
-        let mut test_values = setup_nl80211_test(&mut exec);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "scan");
+        test.run_daemon_until_stalled(&mut exec);
 
-        let mut mcast_stream = get_nl80211_mcast(&test_values.nl80211_proxy, "scan");
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        let next_mcast = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast = pin!(next_mcast);
+        let mut next_mcast = pin!(next_mcast_message(&mut mcast_stream));
         assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
 
         let abort_scan_message = build_nl80211_message(
             Nl80211Cmd::AbortScan,
             vec![Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into())],
         );
-        let abort_scan_fut = test_values.nl80211_proxy.message_v2(&abort_scan_message);
-
-        let mut abort_scan_fut = pin!(abort_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        assert_matches!(exec.run_until_stalled(&mut abort_scan_fut), Poll::Ready(_));
+        let _ = test.run(&mut exec, nl80211.message_v2(&abort_scan_message)).unwrap();
 
         let scan_result = assert_matches!(
-            test_values.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::ScanResult { result }) => result
         );
         assert_eq!(scan_result, wlan_telemetry::ScanResult::Cancelled);
@@ -7161,19 +6819,15 @@ mod tests {
     #[fuchsia::test]
     fn get_scan_results() {
         let mut exec = fasync::TestExecutor::new();
-        let mut test_values = setup_nl80211_test(&mut exec);
-
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
         let get_scan_message = build_nl80211_message(
             Nl80211Cmd::GetScan,
             vec![Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into())],
         );
-        let get_scan_fut = test_values.nl80211_proxy.message_v2(&get_scan_message);
-
-        let mut get_scan_fut = pin!(get_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut get_scan_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&get_scan_message)).unwrap().unwrap(),
+        );
         assert_eq!(responses.len(), 2);
         assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Message(_));
         assert_matches!(responses[1], fidl_wlanix::Nl80211Message::Done(_));
@@ -7182,8 +6836,8 @@ mod tests {
     #[fuchsia::test]
     fn get_scan_results_with_invalid_channel() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = TestIfaceManager::new_with_client();
-        let client_iface = iface_manager.get_client_iface();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let client_iface = test.iface_manager.get_client_iface();
 
         let mut valid_scan = ifaces::test_utils::fake_scan_result();
         let valid_bssid = [1, 1, 1, 1, 1, 1];
@@ -7197,19 +6851,14 @@ mod tests {
 
         *client_iface.scan_results.lock() = vec![valid_scan, invalid_scan];
 
-        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
-
+        let nl80211 = test.get_nl80211();
         let get_scan_message = build_nl80211_message(
             Nl80211Cmd::GetScan,
             vec![Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into())],
         );
-        let get_scan_fut = test_values.nl80211_proxy.message_v2(&get_scan_message);
-
-        let mut get_scan_fut = pin!(get_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut get_scan_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&get_scan_message)).unwrap().unwrap(),
+        );
 
         // We expect only the valid result and the "Done" message. One "NewScanResults" message is
         // sent for each scan result.
@@ -7225,16 +6874,12 @@ mod tests {
     #[fuchsia::test]
     fn get_scan_results_no_iface_args() {
         let mut exec = fasync::TestExecutor::new();
-        let mut test_values = setup_nl80211_test(&mut exec);
-
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
         let get_scan_message = build_nl80211_message(Nl80211Cmd::GetScan, vec![]);
-        let get_scan_fut = test_values.nl80211_proxy.message_v2(&get_scan_message);
-
-        let mut get_scan_fut = pin!(get_scan_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        assert_matches!(
-            exec.run_until_stalled(&mut get_scan_fut),
-            Poll::Ready(Ok(Err(zx::sys::ZX_ERR_INVALID_ARGS)))
+        assert_eq!(
+            test.run(&mut exec, nl80211.message_v2(&get_scan_message)).unwrap(),
+            Err(zx::sys::ZX_ERR_INVALID_ARGS)
         );
     }
 
@@ -7246,17 +6891,13 @@ mod tests {
     #[fuchsia::test]
     fn get_reg() {
         let mut exec = fasync::TestExecutor::new();
-        let mut test_values = setup_nl80211_test(&mut exec);
-
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
         let get_reg_message =
-            build_nl80211_message(Nl80211Cmd::GetReg, vec![Nl80211Attr::Wiphy(123)]);
-        let get_reg_fut = test_values.nl80211_proxy.message_v2(&get_reg_message);
-
-        let mut get_reg_fut = pin!(get_reg_fut);
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut get_reg_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+            build_nl80211_message(Nl80211Cmd::GetReg, vec![Nl80211Attr::Wiphy(TEST_PHY_ID.into())]);
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&get_reg_message)).unwrap().unwrap(),
+        );
 
         assert_eq!(responses.len(), 1);
         let message = expect_nl80211_message(&responses[0]);
@@ -7269,50 +6910,16 @@ mod tests {
     #[test_case(COUNTRY_CODE_WORLDWIDE_COMMON; "00")]
     fn get_reg_worldwide_is_zeroes(country_code: [u8; 2]) {
         let mut exec = fasync::TestExecutor::new();
-        let (proxy, stream) = create_proxy_and_stream::<fidl_wlanix::Nl80211Marker>();
-
-        let state = Arc::new(Mutex::new(WifiState::default()));
-        let iface_manager = Arc::new(TestIfaceManager::new_with_client());
-        {
-            // Set the Fake IfaceManager to return country code WW
-            let set_country_fut = iface_manager.set_country(0, country_code);
-            let mut set_country_fut = pin!(set_country_fut);
-            assert_matches!(
-                exec.run_until_stalled(&mut set_country_fut),
-                Poll::Ready(Result::Ok(()))
-            );
-        }
-        let (telemetry_sender, _telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
-        let telemetry_sender = TelemetrySender::new(telemetry_sender);
-        let log_throttler =
-            Arc::new(Mutex::new(ThrottledErrorLogger::new(MIN_MINUTES_BETWEEN_FREQUENT_ERRORS)));
-        let power_manager = Arc::new(TestPowerManager::new());
-        let (scheduled_scan_event_sender, _) = mpsc::unbounded();
-        let scheduled_scan_controller = Arc::new(ScheduledScanController::new(
-            telemetry_sender.clone(),
-            scheduled_scan_event_sender,
-            power_manager.clone(),
-        ));
-        let nl80211_fut = serve_nl80211(
-            stream,
-            state,
-            iface_manager,
-            power_manager,
-            telemetry_sender,
-            Arc::clone(&log_throttler),
-            scheduled_scan_controller,
-        );
-        let mut nl80211_fut = pin!(nl80211_fut);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        // Set the Fake IfaceManager to return country code WW
+        exec.run_singlethreaded(test.iface_manager.set_country(0, country_code)).unwrap();
+        let nl80211 = test.get_nl80211();
 
         let get_reg_message =
-            build_nl80211_message(Nl80211Cmd::GetReg, vec![Nl80211Attr::Wiphy(123)]);
-        let get_reg_fut = proxy.message_v2(&get_reg_message);
-
-        let mut get_reg_fut = pin!(get_reg_fut);
-        assert_matches!(exec.run_until_stalled(&mut nl80211_fut), Poll::Pending);
-        let responses = deserialize(assert_matches!(
-            exec.run_until_stalled(&mut get_reg_fut),
-            Poll::Ready(Ok(Ok(r))) => r));
+            build_nl80211_message(Nl80211Cmd::GetReg, vec![Nl80211Attr::Wiphy(TEST_PHY_ID.into())]);
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&get_reg_message)).unwrap().unwrap(),
+        );
 
         assert_eq!(responses.len(), 1);
         let message = expect_nl80211_message(&responses[0]);
@@ -7329,72 +6936,29 @@ mod tests {
     #[fuchsia::test]
     fn test_serve_phy_events_on_country_code_change() {
         let mut exec = fasync::TestExecutor::new();
-        let state = Arc::new(Mutex::new(WifiState::default()));
-        let (phy_events_proxy, phy_events_server) =
-            create_proxy::<fidl_device_service::PhyEventWatcherMarker>();
-        let (_phy_events_stream, phy_events_handle) =
-            phy_events_server.into_stream_and_control_handle();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "regulatory");
+        test.run_daemon_until_stalled(&mut exec);
 
-        // Setup the regulatory multicast proxy
-        let (mcast_proxy, mut mcast_stream) =
-            create_proxy_and_stream::<fidl_wlanix::Nl80211MulticastMarker>();
-        state.lock().regulatory_multicast_proxies.add_proxy(mcast_proxy);
+        // There should be no multicast messages when there have been no events.
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(next_mcast_message(&mut mcast_stream))),
+            Poll::Pending
+        );
 
-        let serve_fut = serve_phy_events(phy_events_proxy, Arc::clone(&state));
-        let mut serve_fut = pin!(serve_fut);
-
-        assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
-
-        {
-            // There should be no multicase messages when there have been no events.
-            assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
-            let next_mcast_fut = next_mcast_message(&mut mcast_stream);
-            let mut next_mcast_fut = pin!(next_mcast_fut);
-            assert_matches!(exec.run_until_stalled(&mut next_mcast_fut), Poll::Pending);
-        }
-
-        // Test with "US". Send the code up from the phy.
-        phy_events_handle.send_on_country_code_change(1, b"US").expect("Failed to send event");
-
-        {
-            // We should see a multicast message.
-            assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
-            let next_mcast_fut = next_mcast_message(&mut mcast_stream);
-            let mut next_mcast_fut = pin!(next_mcast_fut);
-            let message = assert_matches!(
-                exec.run_until_stalled(&mut next_mcast_fut),
-                Poll::Ready(message) => message
-            );
-
+        for code in [b"US", b"CA"] {
+            // Send the code up from the phy and verify we see a multicast message.
+            test.phy_events.send_on_country_code_change(1, code).expect("Failed to send event");
+            let message = test.run(&mut exec, next_mcast_message(&mut mcast_stream));
             assert_eq!(message.payload.cmd, Nl80211Cmd::RegChange);
-            assert!(message.payload.attrs.contains(&Nl80211Attr::RegulatoryRegionAlpha2(*b"US")));
+            assert!(message.payload.attrs.contains(&Nl80211Attr::RegulatoryRegionAlpha2(*code)));
             assert!(message.payload.attrs.contains(&Nl80211Attr::RegulatoryRegionType(0)));
-        }
-
-        {
-            // There should be no more messages to get
-            assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
-            let next_mcast_fut = next_mcast_message(&mut mcast_stream);
-            let mut next_mcast_fut = pin!(next_mcast_fut);
-            assert_matches!(exec.run_until_stalled(&mut next_mcast_fut), Poll::Pending);
-        }
-
-        // Test with "CA". Send the code up from the phy.
-        phy_events_handle.send_on_country_code_change(1, b"CA").expect("Failed to send event");
-
-        {
-            // We should see another multicast message.
-            assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
-            let next_mcast_fut = next_mcast_message(&mut mcast_stream);
-            let mut next_mcast_fut = pin!(next_mcast_fut);
-            let message = assert_matches!(
-                exec.run_until_stalled(&mut next_mcast_fut),
-                Poll::Ready(message) => message
+            // There should be no more messages to get.
+            assert_matches!(
+                exec.run_until_stalled(&mut pin!(next_mcast_message(&mut mcast_stream))),
+                Poll::Pending
             );
-
-            assert_eq!(message.payload.cmd, Nl80211Cmd::RegChange);
-            assert!(message.payload.attrs.contains(&Nl80211Attr::RegulatoryRegionAlpha2(*b"CA")));
-            assert!(message.payload.attrs.contains(&Nl80211Attr::RegulatoryRegionType(0)));
         }
     }
 
@@ -7402,35 +6966,17 @@ mod tests {
     #[test_case(COUNTRY_CODE_WORLDWIDE_COMMON; "00")]
     fn test_on_country_code_change_world_wide_ww(country_code: [u8; 2]) {
         let mut exec = fasync::TestExecutor::new();
-        let state = Arc::new(Mutex::new(WifiState::default()));
-        let (phy_events_proxy, phy_events_server) =
-            create_proxy::<fidl_device_service::PhyEventWatcherMarker>();
-        let (_phy_events_stream, phy_events_handle) =
-            phy_events_server.into_stream_and_control_handle();
-
-        // Setup the regulatory multicast proxy
-        let (mcast_proxy, mut mcast_stream) =
-            create_proxy_and_stream::<fidl_wlanix::Nl80211MulticastMarker>();
-        state.lock().regulatory_multicast_proxies.add_proxy(mcast_proxy);
-
-        let serve_fut = serve_phy_events(phy_events_proxy, Arc::clone(&state));
-        let mut serve_fut = pin!(serve_fut);
-
-        assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "regulatory");
+        test.run_daemon_until_stalled(&mut exec);
 
         // Send up WW from the phy for worldwide mode
-        phy_events_handle
+        test.phy_events
             .send_on_country_code_change(1, &country_code)
             .expect("Failed to send event");
-
         // We should see a multicast message.
-        assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
-        let next_mcast_fut = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast_fut = pin!(next_mcast_fut);
-        let message = assert_matches!(
-            exec.run_until_stalled(&mut next_mcast_fut),
-            Poll::Ready(message) => message
-        );
+        let message = test.run(&mut exec, next_mcast_message(&mut mcast_stream));
 
         // Wlanix should send up 00 with the "country" domain type. 00 should be sent up as
         // is or if WW is sent up, it will be replaced with 00.
@@ -7917,31 +7463,20 @@ mod tests {
     #[fuchsia::test]
     fn test_serve_phy_events_on_critical_error() {
         let mut exec = fasync::TestExecutor::new();
-        let state = Arc::new(Mutex::new(WifiState::default()));
-        let (phy_events_proxy, phy_events_server) =
-            create_proxy::<fidl_device_service::PhyEventWatcherMarker>();
-        let (callback_proxy, mut callback_stream) =
-            create_proxy_and_stream::<fidl_wlanix::WifiEventCallbackMarker>();
-        let (_phy_events_stream, phy_events_handle) =
-            phy_events_server.into_stream_and_control_handle();
-
-        state.lock().callback.replace(callback_proxy);
-
-        let serve_fut = serve_phy_events(phy_events_proxy, Arc::clone(&state));
-        let mut serve_fut = pin!(serve_fut);
-
-        assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
+        let mut callback_stream = test.register_wifi_event_callback(&wifi);
+        test.run_daemon_until_stalled(&mut exec);
 
         // Simulate an OnCriticalError event.
-        phy_events_handle
+        test.phy_events
             .send_on_critical_error(1, fidl_internal::CriticalErrorReason::FwCrash)
             .expect("Failed to send event");
 
         // We should see a callback.
-        assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
         let callback = assert_matches!(
-            exec.run_until_stalled(&mut callback_stream.next()),
-            Poll::Ready(Some(Ok(callback))) => callback
+            test.run(&mut exec, callback_stream.next()),
+            Some(Ok(callback)) => callback
         );
         assert_matches!(
             callback,
@@ -8071,66 +7606,32 @@ mod tests {
     #[fuchsia::test]
     fn test_multiple_multicast_clients() {
         let mut exec = fasync::TestExecutor::new();
-        let mut test_values = setup_nl80211_test(&mut exec);
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+        let mut stream1 = test.get_nl80211_multicast(&nl80211, "scan");
+        let mut stream2 = test.get_nl80211_multicast(&nl80211, "scan");
+        test.run_daemon_until_stalled(&mut exec);
+        assert_eq!(test.wifi_state.lock().scan_multicast_proxies.len(), 2);
 
-        let (client_end1, mut stream1) =
-            fidl::endpoints::create_request_stream::<fidl_wlanix::Nl80211MulticastMarker>();
-        test_values
-            .nl80211_proxy
-            .get_multicast(fidl_wlanix::Nl80211GetMulticastRequest {
-                group: Some("scan".to_string()),
-                multicast: Some(client_end1),
-                ..Default::default()
-            })
-            .expect("failed to request multicast");
-
-        let (client_end2, mut stream2) =
-            fidl::endpoints::create_request_stream::<fidl_wlanix::Nl80211MulticastMarker>();
-        test_values
-            .nl80211_proxy
-            .get_multicast(fidl_wlanix::Nl80211GetMulticastRequest {
-                group: Some("scan".to_string()),
-                multicast: Some(client_end2),
-                ..Default::default()
-            })
-            .expect("failed to request multicast");
-
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-        assert_eq!(test_values.state.lock().scan_multicast_proxies.len(), 2);
-
-        // Send a multicast message
-        test_values.state.lock().scan_multicast_proxies.send_new_scan_results(0, None);
-
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        // Verify both clients received it
-        let mut stream1_fut = stream1.next();
+        // Send a multicast message and verify both clients receive it.
+        test.wifi_state.lock().scan_multicast_proxies.send_new_scan_results(0, None);
         assert_matches!(
-            exec.run_until_stalled(&mut stream1_fut),
-            Poll::Ready(Some(Ok(fidl_wlanix::Nl80211MulticastRequest::Message { .. })))
+            test.run(&mut exec, stream1.next()),
+            Some(Ok(fidl_wlanix::Nl80211MulticastRequest::Message { .. }))
+        );
+        assert_matches!(
+            test.run(&mut exec, stream2.next()),
+            Some(Ok(fidl_wlanix::Nl80211MulticastRequest::Message { .. }))
         );
 
-        let mut stream2_fut = stream2.next();
+        // Drop Client 1; sending another message prunes Client 1 and delivers to Client 2.
+        drop(stream1);
+        test.run_daemon_until_stalled(&mut exec);
+        test.wifi_state.lock().scan_multicast_proxies.send_new_scan_results(0, None);
+        assert_eq!(test.wifi_state.lock().scan_multicast_proxies.len(), 1);
         assert_matches!(
-            exec.run_until_stalled(&mut stream2_fut),
-            Poll::Ready(Some(Ok(fidl_wlanix::Nl80211MulticastRequest::Message { .. })))
-        );
-
-        // Now drop Client 1
-        std::mem::drop(stream1);
-
-        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
-
-        // Send another message
-        test_values.state.lock().scan_multicast_proxies.send_new_scan_results(0, None);
-        // Only Client 2 should be in the proxies vector now
-        assert_eq!(test_values.state.lock().scan_multicast_proxies.len(), 1);
-
-        // Verify Client 2 received the second message
-        let mut stream2_fut = stream2.next();
-        assert_matches!(
-            exec.run_until_stalled(&mut stream2_fut),
-            Poll::Ready(Some(Ok(fidl_wlanix::Nl80211MulticastRequest::Message { .. })))
+            test.run(&mut exec, stream2.next()),
+            Some(Ok(fidl_wlanix::Nl80211MulticastRequest::Message { .. }))
         );
     }
 
