@@ -1684,4 +1684,43 @@ mod tests {
         })
         .await;
     }
+
+    #[::fuchsia::test]
+    async fn test_membarrier_private_expedited_registration() {
+        spawn_kernel_and_run(async |current_task| {
+            let membarrier = |task: &CurrentTask, cmd| sys_membarrier(task, cmd, 0, 0);
+            let memory = uapi::membarrier_cmd_MEMBARRIER_CMD_PRIVATE_EXPEDITED;
+            let sync_core = uapi::membarrier_cmd_MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE;
+            let register_memory = uapi::membarrier_cmd_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED;
+            let register_sync_core =
+                uapi::membarrier_cmd_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
+
+            // Private expedited barriers need a registration of the address space.
+            assert_eq!(membarrier(&current_task, memory), error!(EPERM));
+            assert_eq!(membarrier(&current_task, sync_core), error!(EPERM));
+
+            // Each kind of barrier has its own registration.
+            assert_eq!(membarrier(&current_task, register_memory), Ok(0));
+            assert_eq!(membarrier(&current_task, memory), Ok(0));
+            assert_eq!(membarrier(&current_task, sync_core), error!(EPERM));
+
+            // A forked address space inherits the registrations, but does not share them.
+            let child = current_task.clone_task_for_test(0, None);
+            assert_eq!(membarrier(&child, memory), Ok(0));
+            assert_eq!(membarrier(&child, sync_core), error!(EPERM));
+            assert_eq!(membarrier(&child, register_sync_core), Ok(0));
+            assert_eq!(membarrier(&child, sync_core), Ok(0));
+            assert_eq!(membarrier(&current_task, sync_core), error!(EPERM));
+
+            // A thread sharing the address space shares its registrations.
+            let thread = current_task.clone_task_for_test(
+                (starnix_uapi::CLONE_VM | starnix_uapi::CLONE_THREAD | starnix_uapi::CLONE_SIGHAND)
+                    as u64,
+                None,
+            );
+            assert_eq!(membarrier(&thread, register_sync_core), Ok(0));
+            assert_eq!(membarrier(&current_task, sync_core), Ok(0));
+        })
+        .await;
+    }
 }

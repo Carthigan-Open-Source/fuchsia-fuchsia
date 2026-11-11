@@ -69,6 +69,7 @@ use std::collections::HashMap;
 use std::hash::Hasher;
 use std::mem::MaybeUninit;
 use std::ops::{ControlFlow, Deref, DerefMut, Range, RangeBounds};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use zerocopy::IntoBytes;
 
@@ -245,11 +246,32 @@ pub enum MembarrierType {
     SyncCore, // MEMBARRIER_CMD_..._SYNC_CORE
 }
 
-// Tracks the types of membarriers this address space is registered to receive.
-#[derive(Default, Clone)]
+/// Tracks the types of membarriers this address space is registered to receive.
+///
+/// These are atomics rather than part of `MemoryManagerState` so that `membarrier(2)`, which ART
+/// issues frequently (e.g. after updating JIT code), does not wait for the memory manager lock
+/// while other threads map or unmap memory. A registration is never cleared for the lifetime of the
+/// address space.
+#[derive(Default)]
 struct MembarrierRegistrations {
-    memory: bool,
-    sync_core: bool,
+    memory: AtomicBool,
+    sync_core: AtomicBool,
+}
+
+impl MembarrierRegistrations {
+    fn flag(&self, mtype: MembarrierType) -> &AtomicBool {
+        match mtype {
+            MembarrierType::Memory => &self.memory,
+            MembarrierType::SyncCore => &self.sync_core,
+        }
+    }
+
+    /// Copies the registrations of `parent` into the registrations of an address space forked from
+    /// it.
+    fn inherit_from(&self, parent: &Self) {
+        self.memory.store(parent.memory.load(Ordering::Acquire), Ordering::Release);
+        self.sync_core.store(parent.sync_core.load(Ordering::Acquire), Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -386,9 +408,6 @@ pub struct MemoryManagerForkableState {
     pub mmap_top: UserAddress,
     pub stack_origin: UserAddress,
     pub brk_origin: UserAddress,
-
-    // Membarrier registrations
-    membarrier_registrations: MembarrierRegistrations,
 }
 
 impl Deref for MemoryManagerState {
@@ -3339,34 +3358,6 @@ impl MemoryManagerState {
         if addr != range.end { error!(EFAULT) } else { Ok(()) }
     }
 
-    /// Register the address space managed by this memory manager for interest in
-    /// receiving private expedited memory barriers of the given kind.
-    pub fn register_membarrier_private_expedited(
-        &mut self,
-        mtype: MembarrierType,
-    ) -> Result<(), Errno> {
-        let registrations = &mut self.forkable_state.membarrier_registrations;
-        match mtype {
-            MembarrierType::Memory => {
-                registrations.memory = true;
-            }
-            MembarrierType::SyncCore => {
-                registrations.sync_core = true;
-            }
-        }
-        Ok(())
-    }
-
-    /// Checks if the address space managed by this memory manager is registered
-    /// for interest in private expedited barriers of the given kind.
-    pub fn membarrier_private_expedited_registered(&self, mtype: MembarrierType) -> bool {
-        let registrations = &self.forkable_state.membarrier_registrations;
-        match mtype {
-            MembarrierType::Memory => registrations.memory,
-            MembarrierType::SyncCore => registrations.sync_core,
-        }
-    }
-
     fn force_write_memory(
         &mut self,
         kernel: &Kernel,
@@ -4488,17 +4479,23 @@ impl MemoryManager {
 
     /// Register the address space managed by this memory manager for interest in
     /// receiving private expedited memory barriers of the given type.
+    ///
+    /// Registrations are never cleared, so they don't need the memory manager lock: a
+    /// `membarrier(2)` call that is ordered after this call (e.g. by the synchronization through
+    /// which its thread learned about the registration) observes it through the release/acquire
+    /// pair.
     pub fn register_membarrier_private_expedited(
         &self,
         mtype: MembarrierType,
     ) -> Result<(), Errno> {
-        self.state.write().register_membarrier_private_expedited(mtype)
+        self.membarrier_registrations.flag(mtype).store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Checks if the address space managed by this memory manager is registered
     /// for interest in private expedited barriers of the given kind.
     pub fn membarrier_private_expedited_registered(&self, mtype: MembarrierType) -> bool {
-        self.state.read().membarrier_private_expedited_registered(mtype)
+        self.membarrier_registrations.flag(mtype).load(Ordering::Acquire)
     }
 }
 
@@ -4639,6 +4636,9 @@ pub struct MemoryManager {
     /// see [`Self::get_stats`] for the caching contract.
     pub cached_stats:
         LockDepMutex<Option<(zx::MonotonicInstant, MemoryStats)>, MemoryManagerCachedStatsLock>,
+
+    /// The types of private expedited membarriers this address space is registered to receive.
+    membarrier_registrations: MembarrierRegistrations,
 }
 
 impl ArchSpecific for MemoryManager {
@@ -4780,6 +4780,7 @@ impl MemoryManager {
             drop_notifier: DropNotifier::default(),
             arch_width,
             cached_stats: LockDepMutex::default(),
+            membarrier_registrations: Default::default(),
         }))
     }
 
@@ -5066,6 +5067,7 @@ impl MemoryManager {
             target_state.forkable_state = state.forkable_state.clone();
         }
 
+        target.membarrier_registrations.inherit_from(&source_mm.membarrier_registrations);
         target.dumpable.store(source_mm.dumpable.load());
 
         Ok(target)
