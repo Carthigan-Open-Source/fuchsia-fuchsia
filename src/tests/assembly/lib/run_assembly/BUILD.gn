@@ -6,9 +6,6 @@ import("//build/python/python_library.gni")
 
 python_library("run_assembly") {
   testonly = true
-
-  # TODO(b/366268742): Enable MyPy type checking
-  enable_mypy = false
   sources = [
     "__init__.py",
     "lib.py",
