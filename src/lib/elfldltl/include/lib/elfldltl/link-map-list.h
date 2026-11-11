@@ -175,8 +175,8 @@ class LinkMapList<ElementType, Traits>::IteratorImpl {
   constexpr IteratorImpl(const IteratorImpl&) = default;
 
   // const_iterator is constructible from iterator.
-  template <bool C = Const, typename = std::enable_if_t<C>>
   constexpr IteratorImpl(const IteratorImpl<Reverse, false>& other)
+    requires Const
       : list_(other.list_), pos_(other.pos_) {}
 
   constexpr IteratorImpl& operator=(const IteratorImpl&) = default;

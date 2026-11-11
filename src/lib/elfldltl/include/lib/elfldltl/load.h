@@ -6,6 +6,7 @@
 #define SRC_LIB_ELFLDLTL_INCLUDE_LIB_ELFLDLTL_LOAD_H_
 
 #include <cassert>
+#include <concepts>
 #include <functional>
 #include <optional>
 #include <type_traits>
@@ -555,7 +556,7 @@ class LoadInfo {
   template <class OtherVariant, class OtherSegment, size_t I>
   struct SegmentTypeFromOtherHelper {
     using TryOther = std::variant_alternative_t<I, OtherVariant>;
-    static constexpr bool kMatch = std::is_same_v<TryOther, OtherSegment>;
+    static constexpr bool kMatch = std::same_as<TryOther, OtherSegment>;
 
     using This = std::variant_alternative_t<I, Segment>;
     using Next = SegmentTypeFromOtherHelper<OtherVariant, OtherSegment, I + 1>;
@@ -632,11 +633,11 @@ class LoadInfo {
     auto memsz = segment.memsz() - relro_size;
     auto filesz = segment.filesz() - relro_size;
 
-    if (std::is_same_v<SegmentType, DataSegment>) {
+    if (std::same_as<SegmentType, DataSegment>) {
       return {std::move(relro_segment), DataSegment{offset, vaddr, memsz, filesz}};
     }
 
-    assert((std::is_same_v<SegmentType, DataWithZeroFillSegment>));
+    assert((std::same_as<SegmentType, DataWithZeroFillSegment>));
     if (segment.filesz() - relro_size == 0) {
       return {std::move(relro_segment), ZeroFillSegment{vaddr, memsz}};
     }
@@ -716,13 +717,13 @@ class LoadInfo {
 // writable() method ever returns true.
 template <class SegmentType>
 inline constexpr bool kSegmentWritable =
-    !std::is_same_v<decltype(std::declval<SegmentType>().writable()), std::false_type>;
+    !std::same_as<decltype(std::declval<SegmentType>().writable()), std::false_type>;
 
 // Given some `LoadInfo::...Segment` type, this is true if and only if its
 // filesz() can ever return nonzero.
 template <class SegmentType>
 inline constexpr bool kSegmentHasFilesz =
-    std::is_same_v<decltype(std::declval<SegmentType>().filesz()), typename SegmentType::size_type>;
+    std::same_as<decltype(std::declval<SegmentType>().filesz()), typename SegmentType::size_type>;
 
 }  // namespace elfldltl
 

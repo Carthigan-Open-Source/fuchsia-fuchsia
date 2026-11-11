@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <cassert>
+#include <concepts>
 #include <limits>
 #include <optional>
 #include <span>
@@ -58,7 +59,7 @@ constexpr auto ReadPhdrsFromFile(
   };
   using Result = std::decay_t<decltype(read_phdrs(0).value())>;
   using OptionalResult = std::optional<Result>;
-  static_assert(std::is_same_v<OptionalResult, decltype(read_phdrs(0))>);
+  static_assert(std::same_as<OptionalResult, decltype(read_phdrs(0))>);
 
   // An empty phdr table is not an error, just an empty result.
   if (ehdr.phnum == 0) [[unlikely]] {

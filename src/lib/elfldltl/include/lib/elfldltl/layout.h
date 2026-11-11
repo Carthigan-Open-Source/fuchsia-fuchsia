@@ -44,7 +44,7 @@ struct LocalAbiTraits;
 // provided to do the bit-field extraction.
 
 template <typename T, typename... AnyOfThese>
-inline constexpr bool kIsAnyOf = (std::is_same_v<T, AnyOfThese> || ...);
+inline constexpr bool kIsAnyOf = (std::same_as<T, AnyOfThese> || ...);
 
 template <template <typename> typename Template>
 struct IsTemplateHelper {
