@@ -254,26 +254,57 @@ mod test {
         Ok((addr, server_fut))
     }
 
-    fn server(
-        code: u16,
-    ) -> anyhow::Result<(SocketAddr, impl futures::Future<Output = Vec<String>>)> {
-        server_with_data(format!("HTTP/1.1 {} OK\r\n\r\n", code).into_bytes())
+    #[derive(Clone, Copy, Debug)]
+    enum HttpStatus {
+        Ok,
+        NoContent,
+        BadRequest,
+        NotFound,
     }
 
-    #[test_case("http://reachability.test/", 200; "base path 200")]
-    #[test_case("http://reachability.test/path/", 200; "sub path 200")]
-    #[test_case("http://reachability.test/", 400; "base path 400")]
-    #[test_case("http://reachability.test/path/", 400; "sub path 400")]
+    impl HttpStatus {
+        const fn code_and_reason(self) -> (u16, &'static str) {
+            match self {
+                Self::Ok => (200, "OK"),
+                Self::NoContent => (204, "No Content"),
+                Self::BadRequest => (400, "Bad Request"),
+                Self::NotFound => (404, "Not Found"),
+            }
+        }
+
+        const fn code(self) -> u16 {
+            let (code, _reason) = self.code_and_reason();
+            code
+        }
+
+        fn response_bytes(self) -> Vec<u8> {
+            let (code, reason) = self.code_and_reason();
+            format!("HTTP/1.1 {code} {reason}\r\n\r\n").into_bytes()
+        }
+    }
+
+    fn server(
+        status: HttpStatus,
+    ) -> anyhow::Result<(SocketAddr, impl futures::Future<Output = Vec<String>>)> {
+        server_with_data(status.response_bytes())
+    }
+
+    #[test_case("http://reachability.test/", HttpStatus::Ok; "base path 200")]
+    #[test_case("http://reachability.test/path/", HttpStatus::Ok; "sub path 200")]
+    #[test_case("http://reachability.test/", HttpStatus::NoContent; "base path 204")]
+    #[test_case("http://reachability.test/", HttpStatus::BadRequest; "base path 400")]
+    #[test_case("http://reachability.test/path/", HttpStatus::BadRequest; "sub path 400")]
+    #[test_case("http://reachability.test/", HttpStatus::NotFound; "base path 404")]
     #[fuchsia::test]
-    async fn test_fetch(url_str: &'static str, code: u16) -> anyhow::Result<()> {
+    async fn test_fetch(url_str: &'static str, status: HttpStatus) -> anyhow::Result<()> {
         let url = url::Url::parse(url_str)?;
-        let (addr, server_fut) = server(code)?;
+        let (addr, server_fut) = server(status)?;
         let domain = url.host().expect("no host").to_string();
         let path = url.path().to_string();
 
         let (result, request) = futures::join!(fetch("", &domain, &path, &addr), server_fut);
 
-        assert_eq!(result.expect("fetch failed"), code);
+        assert_eq!(result.expect("fetch failed"), status.code());
         assert!(request.contains(&format!("HEAD {path} HTTP/1.1")));
         assert!(request.contains(&format!("host: {domain}")));
 
