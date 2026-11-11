@@ -3806,9 +3806,11 @@ mod tests {
         iface_manager: Arc<TestIfaceManager>,
         power_manager: Arc<TestPowerManager>,
         scheduled_scan_controller: Arc<ScheduledScanController>,
+        telemetry_sender: TelemetrySender,
         telemetry_receiver: mpsc::Receiver<TelemetryEvent>,
         phy_events: fidl_device_service::PhyEventWatcherControlHandle,
         _phy_events_stream: fidl_device_service::PhyEventWatcherRequestStream,
+        _battery_manager_stream: Option<fidl_fuchsia_power_battery::BatteryManagerRequestStream>,
         daemon_tasks: FuturesUnordered<LocalBoxFuture<'static, DaemonExit>>,
     }
 
@@ -3846,7 +3848,7 @@ mod tests {
                     Arc::clone(&wifi_state),
                     Arc::clone(&iface_manager),
                     Arc::clone(&power_manager),
-                    telemetry_sender,
+                    telemetry_sender.clone(),
                     log_throttler,
                     Arc::clone(&scheduled_scan_controller),
                 )
@@ -3870,9 +3872,11 @@ mod tests {
                 iface_manager,
                 power_manager,
                 scheduled_scan_controller,
+                telemetry_sender,
                 telemetry_receiver,
                 phy_events,
                 _phy_events_stream: phy_events_stream,
+                _battery_manager_stream: None,
                 daemon_tasks,
             }
         }
@@ -4094,6 +4098,51 @@ mod tests {
                 .expect("WifiChip::GetStaIface FIDL call failed");
             assert_eq!(res, Ok(()), "WifiChip::GetStaIface failed; requires client iface");
             sta_proxy
+        }
+
+        /// Starts `report_battery_updates_helper` in `daemon_tasks`, completes the initial
+        /// `Watch` and `GetBatteryInfo` handshake, and returns the `BatteryInfoWatcherProxy`.
+        #[track_caller]
+        fn enable_battery_manager(
+            &mut self,
+            exec: &mut fasync::TestExecutor,
+        ) -> fidl_fuchsia_power_battery::BatteryInfoWatcherProxy {
+            let (proxy, mut stream) =
+                create_proxy_and_stream::<fidl_fuchsia_power_battery::BatteryManagerMarker>();
+            self.daemon_tasks.push(
+                report_battery_updates_helper(
+                    proxy,
+                    Arc::clone(&self.wifi_state),
+                    self.telemetry_sender.clone(),
+                    Arc::clone(&self.scheduled_scan_controller),
+                )
+                .map(|res| ("report_battery_updates", res))
+                .boxed_local(),
+            );
+
+            let watcher = match self.run(exec, stream.next()) {
+                Some(Ok(fidl_fuchsia_power_battery::BatteryManagerRequest::Watch {
+                    watcher,
+                    ..
+                })) => watcher.into_proxy(),
+                other => panic!("expected BatteryManagerRequest::Watch, got {other:?}"),
+            };
+
+            // Respond to the daemon's startup GetBatteryInfo query to unblock the watcher loop.
+            let responder = match self.run(exec, stream.next()) {
+                Some(Ok(fidl_fuchsia_power_battery::BatteryManagerRequest::GetBatteryInfo {
+                    responder,
+                    ..
+                })) => responder,
+                other => panic!("expected BatteryManagerRequest::GetBatteryInfo, got {other:?}"),
+            };
+            responder
+                .send(&fidl_fuchsia_power_battery::BatteryInfo::default())
+                .expect("Failed to respond to GetBatteryInfo");
+            self.run_daemon_until_stalled(exec);
+            self._battery_manager_stream = Some(stream);
+
+            watcher
         }
     }
 
@@ -4871,78 +4920,64 @@ mod tests {
 
     #[fuchsia::test]
     fn test_supplicant_remove_interface() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let req = fidl_wlanix::SupplicantRemoveInterfaceRequest {
+            iface_name: Some(FAKE_IFACE_NAME.to_string()),
+            ..Default::default()
+        };
+        supplicant.remove_interface(req).expect("Failed to call RemoveInterface");
+        test.run_daemon_until_stalled(&mut exec);
 
-        test_helper
-            .supplicant_proxy
-            .remove_interface(fidl_wlanix::SupplicantRemoveInterfaceRequest {
-                iface_name: Some(FAKE_IFACE_NAME.to_string()),
-                ..Default::default()
-            })
-            .expect("Failed to call RemoveInterface");
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::Disconnect);
     }
 
     #[fuchsia::test]
     fn test_supplicant_sta_iface_disconnect() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
 
-        let mut disconnect_fut = test_helper.supplicant_sta_iface_proxy.disconnect();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut disconnect_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        test.run(&mut exec, sta_iface.disconnect()).expect("Disconnect failed");
+        let iface_calls = test.iface_manager.get_iface_call_history();
         assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::Disconnect);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut disconnect_fut),
-            Poll::Ready(Ok(()))
+        assert!(
+            test.power_manager.calls.lock().contains(&"wlanix-supplicant-disconnect".to_string())
         );
-
-        let power_manager_calls = test_helper.power_manager.calls.lock();
-        assert!(power_manager_calls.contains(&"wlanix-supplicant-disconnect".to_string()));
-        drop(power_manager_calls);
-        assert!(test_helper.power_manager.is_lease_dropped("wlanix-supplicant-disconnect"));
+        assert!(test.power_manager.is_lease_dropped("wlanix-supplicant-disconnect"));
     }
 
     #[fuchsia::test]
     fn test_supplicant_sta_iface_get_mac_address() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
 
-        let mut get_mac_address_fut = test_helper.supplicant_sta_iface_proxy.get_mac_address();
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_mac_address_fut),
-            Poll::Pending
-        );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let response = test.run(&mut exec, sta_iface.get_mac_address()).unwrap().unwrap();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::Query);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_mac_address_fut),
-            Poll::Ready(Ok(Ok(response))) => response);
         assert_eq!(response.mac_addr.unwrap(), FAKE_STA_ADDR);
     }
 
     #[fuchsia::test]
     fn test_supplicant_sta_iface_get_mac_address_after_iface_restart() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        test.run_daemon_until_stalled(&mut exec);
 
         // Increment the iface id to simulate an iface restart.
-        test_helper.iface_manager.set_iface_id(1234);
+        test.iface_manager.set_iface_id(1234);
 
         // Under the hood we pick up the new iface seamlessly.
-        let mut get_mac_address_fut = test_helper.supplicant_sta_iface_proxy.get_mac_address();
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_mac_address_fut),
-            Poll::Pending
-        );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let response = test.run(&mut exec, sta_iface.get_mac_address()).unwrap().unwrap();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::Query);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_mac_address_fut),
-            Poll::Ready(Ok(Ok(response))) => response);
         assert_eq!(response.mac_addr.unwrap(), FAKE_STA_ADDR);
     }
 
@@ -4960,77 +4995,68 @@ mod tests {
         mocked_mode: fidl_wlanix::BtCoexistenceMode,
         desired_mode: fidl_internal::BtCoexistenceMode,
     ) {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
-        let mut set_bt_coexistence_mode_fut = test_helper
-            .supplicant_sta_iface_proxy
-            .set_bt_coexistence_mode(&fidl_wlanix::SupplicantStaIfaceSetBtCoexistenceModeRequest {
-                mode: Some(mocked_mode),
-                ..Default::default()
-            });
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let req = fidl_wlanix::SupplicantStaIfaceSetBtCoexistenceModeRequest {
+            mode: Some(mocked_mode),
+            ..Default::default()
+        };
+        assert_eq!(test.run(&mut exec, sta_iface.set_bt_coexistence_mode(&req)).unwrap(), Ok(()));
+        let iface_calls = test.iface_manager.get_iface_call_history();
         assert_matches!(
-            test_helper.exec.run_until_stalled(&mut set_bt_coexistence_mode_fut),
-            Poll::Pending
+            &iface_calls.lock()[0],
+            ClientIfaceCall::SetBtCoexistenceMode { mode } if *mode == desired_mode
         );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::SetBtCoexistenceMode { mode } => assert_eq!(*mode, desired_mode));
     }
 
     #[fuchsia::test]
     fn test_supplicant_sta_iface_set_sta_country_code() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
         const COUNTRY_CODE: [u8; 2] = *b"WW";
-
-        let mut set_sta_country_fut = test_helper.supplicant_sta_iface_proxy.set_sta_country_code(
-            fidl_wlanix::SupplicantStaIfaceSetStaCountryCodeRequest {
-                code: Some(COUNTRY_CODE),
-                ..Default::default()
-            },
-        );
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut set_sta_country_fut),
-            Poll::Pending
-        );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::SetCountry(country) => assert_eq!(*country, COUNTRY_CODE));
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let req = fidl_wlanix::SupplicantStaIfaceSetStaCountryCodeRequest {
+            code: Some(COUNTRY_CODE),
+            ..Default::default()
+        };
+        assert_eq!(test.run(&mut exec, sta_iface.set_sta_country_code(req)).unwrap(), Ok(()));
+        let iface_calls = test.iface_manager.get_iface_call_history();
+        assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::SetCountry(c) if *c == COUNTRY_CODE);
     }
 
     #[fuchsia::test]
     fn test_supplicant_sta_open_network_connect_flow() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "mlme");
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = test.add_supplicant_sta_network(&sta_iface);
+        test.run_daemon_until_stalled(&mut exec);
 
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
-        let next_mcast = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast = pin!(next_mcast);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Pending);
+        let mut next_mcast = pin!(next_mcast_message(&mut mcast_stream));
+        assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
 
-        let result = test_helper.supplicant_sta_network_proxy.set_ssid(
-            &fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+        network
+            .set_ssid(&fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
                 ssid: Some(vec![b'f', b'o', b'o']),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-        assert_matches!(test_helper.supplicant_sta_network_proxy.clear_bssid(), Ok(()));
+            })
+            .expect("SetSsid failed");
+        network.clear_bssid().expect("ClearBssid failed");
 
-        let mut network_select_fut = test_helper.supplicant_sta_network_proxy.select();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut network_select_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        let power_manager_calls = test_helper.power_manager.calls.lock();
-        assert!(power_manager_calls.contains(&"wlanix-select-connect".to_string()));
-
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut network_select_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
+        assert!(test.power_manager.calls.lock().contains(&"wlanix-select-connect".to_string()));
         // The duplicated wake lease baton remains active while `Nl80211Multicast`
         // notifications are still unread in their channels.
-        assert!(!test_helper.power_manager.is_lease_dropped("wlanix-select-connect"));
+        assert!(!test.power_manager.is_lease_dropped("wlanix-select-connect"));
 
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         let (ssid, credential, bssid) = assert_matches!(
             iface_calls.lock()[0].clone(),
             ClientIfaceCall::ConnectToNetwork { ssid, credential, bssid, .. } => (ssid, credential, bssid)
@@ -5038,21 +5064,23 @@ mod tests {
         assert_eq!(ssid, vec![b'f', b'o', b'o']);
         assert_eq!(credential, Credential::None);
         assert_eq!(bssid, None);
-        let mut next_callback_fut = test_helper.supplicant_sta_iface_callback_stream.next();
-        let on_state_changed = assert_matches!(test_helper.exec.run_until_stalled(&mut next_callback_fut), Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }))) => payload);
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
         assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
         assert_eq!(on_state_changed.id, Some(1));
         assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
 
-        let mcast_msg = assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Ready(msg) => msg);
+        let mcast_msg = test.run(&mut exec, next_mcast);
         assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Connect);
         assert!(mcast_msg.payload.attrs.contains(&Nl80211Attr::Mac([42, 42, 42, 42, 42, 42])));
-        assert!(test_helper.power_manager.is_lease_dropped("wlanix-select-connect"));
-
+        assert!(test.power_manager.is_lease_dropped("wlanix-select-connect"));
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
-            Ok(TelemetryEvent::ConnectResult { result, bss, is_credential_rejected: _, is_owe_transition: _ }) => {
+            test.telemetry_receiver.try_recv(),
+            Ok(TelemetryEvent::ConnectResult { result, bss, .. }) => {
                 assert_eq!(result, fidl_ieee80211::StatusCode::Success);
                 assert_eq!(bss.ssid, Ssid::try_from("foo").unwrap());
                 assert_eq!(bss.bssid, Bssid::from([42, 42, 42, 42, 42, 42]));
@@ -5062,41 +5090,37 @@ mod tests {
 
     #[fuchsia::test]
     fn test_supplicant_sta_protected_network_connect_flow() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "mlme");
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = test.add_supplicant_sta_network(&sta_iface);
+        test.run_daemon_until_stalled(&mut exec);
 
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
-        let next_mcast = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast = pin!(next_mcast);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Pending);
+        let mut next_mcast = pin!(next_mcast_message(&mut mcast_stream));
+        assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
 
-        let result = test_helper.supplicant_sta_network_proxy.set_ssid(
-            &fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+        network
+            .set_ssid(&fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
                 ssid: Some(vec![b'f', b'o', b'o']),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-
+            })
+            .unwrap();
         let passphrase = vec![b'p', b'a', b's', b's'];
-        let result = test_helper.supplicant_sta_network_proxy.set_psk_passphrase(
-            &fidl_wlanix::SupplicantStaNetworkSetPskPassphraseRequest {
+        network
+            .set_psk_passphrase(&fidl_wlanix::SupplicantStaNetworkSetPskPassphraseRequest {
                 passphrase: Some(passphrase.clone()),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-        assert_matches!(test_helper.supplicant_sta_network_proxy.clear_bssid(), Ok(()));
+            })
+            .unwrap();
+        network.clear_bssid().unwrap();
 
-        let mut network_select_fut = test_helper.supplicant_sta_network_proxy.select();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut network_select_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut network_select_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
 
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         let (ssid, credential, bssid) = assert_matches!(
             iface_calls.lock()[0].clone(),
             ClientIfaceCall::ConnectToNetwork { ssid, credential, bssid, .. } => (ssid, credential, bssid)
@@ -5104,51 +5128,50 @@ mod tests {
         assert_eq!(ssid, vec![b'f', b'o', b'o']);
         assert_eq!(credential, Credential::Password(passphrase));
         assert_eq!(bssid, None);
-        let mut next_callback_fut = test_helper.supplicant_sta_iface_callback_stream.next();
-        let on_state_changed = assert_matches!(test_helper.exec.run_until_stalled(&mut next_callback_fut), Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }))) => payload);
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
 
-        let mcast_msg = assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Ready(msg) => msg);
+        let mcast_msg = test.run(&mut exec, next_mcast);
         assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Connect);
     }
 
     #[fuchsia::test]
     fn test_supplicant_sta_wpa3_network_connect_flow() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "mlme");
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = test.add_supplicant_sta_network(&sta_iface);
+        test.run_daemon_until_stalled(&mut exec);
 
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
-        let next_mcast = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast = pin!(next_mcast);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Pending);
+        let mut next_mcast = pin!(next_mcast_message(&mut mcast_stream));
+        assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
 
-        let result = test_helper.supplicant_sta_network_proxy.set_ssid(
-            &fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+        network
+            .set_ssid(&fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
                 ssid: Some(vec![b'f', b'o', b'o']),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-
+            })
+            .unwrap();
         let password = vec![b'p', b'a', b's', b's'];
-        let result = test_helper.supplicant_sta_network_proxy.set_sae_password(
-            &fidl_wlanix::SupplicantStaNetworkSetSaePasswordRequest {
+        network
+            .set_sae_password(&fidl_wlanix::SupplicantStaNetworkSetSaePasswordRequest {
                 password: Some(password.clone()),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-        assert_matches!(test_helper.supplicant_sta_network_proxy.clear_bssid(), Ok(()));
+            })
+            .unwrap();
+        network.clear_bssid().unwrap();
 
-        let mut network_select_fut = test_helper.supplicant_sta_network_proxy.select();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut network_select_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut network_select_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
 
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         let (ssid, credential, bssid) = assert_matches!(
             iface_calls.lock()[0].clone(),
             ClientIfaceCall::ConnectToNetwork { ssid, credential, bssid, .. } => (ssid, credential, bssid)
@@ -5156,74 +5179,70 @@ mod tests {
         assert_eq!(ssid, vec![b'f', b'o', b'o']);
         assert_eq!(credential, Credential::SaePassword(password));
         assert_eq!(bssid, None);
-        let mut next_callback_fut = test_helper.supplicant_sta_iface_callback_stream.next();
-        let on_state_changed = assert_matches!(test_helper.exec.run_until_stalled(&mut next_callback_fut), Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }))) => payload);
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
 
-        let mcast_msg = assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Ready(msg) => msg);
+        let mcast_msg = test.run(&mut exec, next_mcast);
         assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Connect);
     }
 
     #[fuchsia::test]
     fn test_supplicant_sta_wep_network_connect_flow() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "mlme");
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = test.add_supplicant_sta_network(&sta_iface);
+        test.run_daemon_until_stalled(&mut exec);
 
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
-        let next_mcast = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast = pin!(next_mcast);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Pending);
+        let mut next_mcast = pin!(next_mcast_message(&mut mcast_stream));
+        assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
 
-        let result = test_helper.supplicant_sta_network_proxy.set_ssid(
-            &fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+        network
+            .set_ssid(&fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
                 ssid: Some(vec![b'f', b'o', b'o']),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
+            })
+            .unwrap();
 
         // Save first WEP key
         let key1 = *b"wepke";
-        let index1 = 0;
-        let result = test_helper.supplicant_sta_network_proxy.set_wep_key(
-            &fidl_wlanix::SupplicantStaNetworkSetWepKeyRequest {
+        network
+            .set_wep_key(&fidl_wlanix::SupplicantStaNetworkSetWepKeyRequest {
                 key: Some(key1.to_vec()),
-                key_idx: Some(index1),
+                key_idx: Some(0),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
+            })
+            .unwrap();
 
         // Save a second WEP key and set this as the one to use
         let key2 = *b"other";
         let index2 = 2;
-        let result = test_helper.supplicant_sta_network_proxy.set_wep_key(
-            &fidl_wlanix::SupplicantStaNetworkSetWepKeyRequest {
+        network
+            .set_wep_key(&fidl_wlanix::SupplicantStaNetworkSetWepKeyRequest {
                 key: Some(key2.to_vec()),
                 key_idx: Some(index2),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-        let result = test_helper.supplicant_sta_network_proxy.set_wep_tx_key_idx(
-            &fidl_wlanix::SupplicantStaNetworkSetWepTxKeyIdxRequest {
+            })
+            .unwrap();
+        network
+            .set_wep_tx_key_idx(&fidl_wlanix::SupplicantStaNetworkSetWepTxKeyIdxRequest {
                 key_idx: Some(index2),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
+            })
+            .unwrap();
+        network.clear_bssid().unwrap();
 
-        assert_matches!(test_helper.supplicant_sta_network_proxy.clear_bssid(), Ok(()));
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
 
-        let mut network_select_fut = test_helper.supplicant_sta_network_proxy.select();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut network_select_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut network_select_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
-
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         let (ssid, credential, bssid) = assert_matches!(
             iface_calls.lock()[0].clone(),
             ClientIfaceCall::ConnectToNetwork { ssid, credential, bssid, .. } => (ssid, credential, bssid)
@@ -5234,49 +5253,48 @@ mod tests {
             assert_eq!(keys.get_key(), Some(WepKey::Wep40(key2)));
         });
         assert_eq!(bssid, None);
-        let mut next_callback_fut = test_helper.supplicant_sta_iface_callback_stream.next();
-        let on_state_changed = assert_matches!(test_helper.exec.run_until_stalled(&mut next_callback_fut), Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }))) => payload);
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
 
-        let mcast_msg = assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Ready(msg) => msg);
+        let mcast_msg = test.run(&mut exec, next_mcast);
         assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Connect);
     }
 
     #[fuchsia::test]
     fn test_supplicant_sta_network_connect_flow_with_bssid_set() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "mlme");
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = test.add_supplicant_sta_network(&sta_iface);
+        test.run_daemon_until_stalled(&mut exec);
 
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
-        let next_mcast = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast = pin!(next_mcast);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Pending);
+        let mut next_mcast = pin!(next_mcast_message(&mut mcast_stream));
+        assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
 
-        let result = test_helper.supplicant_sta_network_proxy.set_ssid(
-            &fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+        network
+            .set_ssid(&fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
                 ssid: Some(vec![b'f', b'o', b'o']),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-
-        let result = test_helper.supplicant_sta_network_proxy.set_bssid(
-            &fidl_wlanix::SupplicantStaNetworkSetBssidRequest {
+            })
+            .unwrap();
+        network
+            .set_bssid(&fidl_wlanix::SupplicantStaNetworkSetBssidRequest {
                 bssid: Some([1, 2, 3, 4, 5, 6]),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
+            })
+            .unwrap();
 
-        let mut network_select_fut = test_helper.supplicant_sta_network_proxy.select();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut network_select_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut network_select_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
 
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         let (ssid, credential, bssid) = assert_matches!(
             iface_calls.lock()[0].clone(),
             ClientIfaceCall::ConnectToNetwork { ssid, credential, bssid, .. } => (ssid, credential, bssid)
@@ -5284,95 +5302,86 @@ mod tests {
         assert_eq!(ssid, vec![b'f', b'o', b'o']);
         assert_eq!(credential, Credential::None);
         assert_eq!(bssid, Some(Bssid::from([1, 2, 3, 4, 5, 6])));
-        let mut next_callback_fut = test_helper.supplicant_sta_iface_callback_stream.next();
-        let on_state_changed = assert_matches!(test_helper.exec.run_until_stalled(&mut next_callback_fut), Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }))) => payload);
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
         assert_eq!(on_state_changed.bssid, Some([1, 2, 3, 4, 5, 6]));
         assert_eq!(on_state_changed.id, Some(1));
         assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
 
-        let mcast_msg = assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Ready(msg) => msg);
+        let mcast_msg = test.run(&mut exec, next_mcast);
         assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Connect);
     }
 
     #[fuchsia::test]
     fn test_supplicant_sta_network_connect_flow_with_bssid_set_and_cleared() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = test.add_supplicant_sta_network(&sta_iface);
+        test.run_daemon_until_stalled(&mut exec);
 
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
-        let next_mcast = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast = pin!(next_mcast);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Pending);
-
-        let result = test_helper.supplicant_sta_network_proxy.set_ssid(
-            &fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+        network
+            .set_ssid(&fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
                 ssid: Some(vec![b'f', b'o', b'o']),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-
-        let result = test_helper.supplicant_sta_network_proxy.set_bssid(
-            &fidl_wlanix::SupplicantStaNetworkSetBssidRequest {
+            })
+            .unwrap();
+        network
+            .set_bssid(&fidl_wlanix::SupplicantStaNetworkSetBssidRequest {
                 bssid: Some([1, 2, 3, 4, 5, 6]),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-        assert_matches!(test_helper.supplicant_sta_network_proxy.clear_bssid(), Ok(()));
+            })
+            .unwrap();
+        network.clear_bssid().unwrap();
 
-        let mut network_select_fut = test_helper.supplicant_sta_network_proxy.select();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut network_select_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut network_select_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
 
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         let bssid = assert_matches!(
             iface_calls.lock()[0].clone(),
             ClientIfaceCall::ConnectToNetwork { bssid, .. } => bssid
         );
         assert_eq!(bssid, None);
-        let mut next_callback_fut = test_helper.supplicant_sta_iface_callback_stream.next();
-        let on_state_changed = assert_matches!(test_helper.exec.run_until_stalled(&mut next_callback_fut), Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }))) => payload);
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
         assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
     }
 
     #[fuchsia::test]
     fn test_supplicant_sta_network_set_key_mgmt() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let network = test.add_supplicant_sta_network(&sta_iface);
 
-        let result = test_helper.supplicant_sta_network_proxy.set_key_mgmt(
-            &fidl_wlanix::SupplicantStaNetworkSetKeyMgmtRequest {
+        network
+            .set_key_mgmt(&fidl_wlanix::SupplicantStaNetworkSetKeyMgmtRequest {
                 key_mgmt_mask: Some(fidl_wlanix::KeyMgmtMask::WPA_PSK),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-
-        let result = test_helper.supplicant_sta_network_proxy.set_ssid(
-            &fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+            })
+            .unwrap();
+        network
+            .set_ssid(&fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
                 ssid: Some(vec![b'f', b'o', b'o']),
                 ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-        assert_matches!(test_helper.supplicant_sta_network_proxy.clear_bssid(), Ok(()));
+            })
+            .unwrap();
+        network.clear_bssid().unwrap();
 
-        let mut network_select_fut = test_helper.supplicant_sta_network_proxy.select();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut network_select_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut network_select_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
 
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         let key_mgmt = assert_matches!(
             iface_calls.lock()[0].clone(),
             ClientIfaceCall::ConnectToNetwork { key_mgmt, .. } => key_mgmt
@@ -5381,72 +5390,65 @@ mod tests {
     }
 
     fn establish_open_connection(
-        test_helper: &mut SupplicantTestHelper,
-        test_fut: &mut Pin<Box<impl Future<Output = ()>>>,
-        mcast_stream: &mut fidl_wlanix::Nl80211MulticastRequestStream,
+        test: &mut WlanixTestHelper,
+        exec: &mut fasync::TestExecutor,
+    ) -> (
+        fidl_wlanix::SupplicantStaIfaceProxy,
+        fidl_wlanix::SupplicantStaNetworkProxy,
+        fidl_wlanix::SupplicantStaIfaceCallbackRequestStream,
+        fidl_wlanix::Nl80211MulticastRequestStream,
     ) {
-        let result = test_helper.supplicant_sta_network_proxy.set_ssid(
-            &fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
-                ssid: Some(vec![b'f', b'o', b'o']),
-                ..Default::default()
-            },
+        let supplicant = test.get_supplicant();
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "mlme");
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = test.add_supplicant_sta_network(&sta_iface);
+        test.run_daemon_until_stalled(exec);
+        let ssid_req = fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+            ssid: Some(vec![b'f', b'o', b'o']),
+            ..Default::default()
+        };
+        network.set_ssid(&ssid_req).unwrap();
+        network.clear_bssid().unwrap();
+        assert_eq!(test.run(exec, network.select()).unwrap(), Ok(()));
+        let mcast_msg = test.run(exec, next_mcast_message(&mut mcast_stream));
+        assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Connect);
+        let on_state_changed = assert_matches!(
+            test.run(exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
         );
-        assert_matches!(result, Ok(()));
-        assert_matches!(test_helper.supplicant_sta_network_proxy.clear_bssid(), Ok(()));
-
-        let mut network_select_fut = test_helper.supplicant_sta_network_proxy.select();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut network_select_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(test_fut), Poll::Pending);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut network_select_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
-
-        {
-            let next_mcast = next_mcast_message(mcast_stream);
-            let mut next_mcast = pin!(next_mcast);
-            let mcast_msg = assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Ready(msg) => msg);
-            assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Connect);
-        }
-
-        let mut next_callback_fut = test_helper.supplicant_sta_iface_callback_stream.next();
-        let on_state_changed = assert_matches!(test_helper.exec.run_until_stalled(&mut next_callback_fut), Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }))) => payload);
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
+        (sta_iface, network, cb_stream, mcast_stream)
     }
 
     #[fuchsia::test]
     fn test_supplicant_sta_network_connect_flow_failure() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
-
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
         // Configure our iface manager to send a connect failure.
-        *test_helper.iface_manager.get_client_iface().connect_success.lock() = false;
+        *test.iface_manager.get_client_iface().connect_success.lock() = false;
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = test.add_supplicant_sta_network(&sta_iface);
+        test.run_daemon_until_stalled(&mut exec);
 
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
-        let next_mcast = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast = pin!(next_mcast);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Pending);
+        let ssid_req = fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+            ssid: Some(vec![b'f', b'o', b'o']),
+            ..Default::default()
+        };
+        network.set_ssid(&ssid_req).unwrap();
+        network.clear_bssid().unwrap();
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
 
-        let result = test_helper.supplicant_sta_network_proxy.set_ssid(
-            &fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
-                ssid: Some(vec![b'f', b'o', b'o']),
-                ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-        assert_matches!(test_helper.supplicant_sta_network_proxy.clear_bssid(), Ok(()));
-
-        let mut network_select_fut = test_helper.supplicant_sta_network_proxy.select();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut network_select_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
-
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         assert_matches!(iface_calls.lock()[0].clone(), ClientIfaceCall::ConnectToNetwork { .. });
-        let mut next_callback_fut = test_helper.supplicant_sta_iface_callback_stream.next();
-        let reject = assert_matches!(test_helper.exec.run_until_stalled(&mut next_callback_fut), Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnAssociationRejected { payload, .. }))) => payload);
+
+        let reject = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnAssociationRejected { payload, .. })) => payload
+        );
         assert_eq!(reject.bssid, Some([42, 42, 42, 42, 42, 42]));
         assert_eq!(reject.ssid, Some(vec![b'f', b'o', b'o']));
         assert_eq!(reject.status_code, Some(fidl_ieee80211::StatusCode::RefusedReasonUnspecified));
@@ -5455,27 +5457,21 @@ mod tests {
 
     #[fuchsia::test]
     fn test_supplicant_sta_disconnect_signal() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
-
-        establish_open_connection(&mut test_helper, &mut test_fut, &mut mcast_stream);
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let (_sta_iface, _network, mut cb_stream, mut mcast_stream) =
+            establish_open_connection(&mut test, &mut exec);
         // Metrics: for this test, we don't care about the contents of the ConnectResult
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
-            Ok(TelemetryEvent::ConnectResult {
-                result: _,
-                bss: _,
-                is_credential_rejected: _,
-                is_owe_transition: _,
-            })
+            test.telemetry_receiver.try_recv(),
+            Ok(TelemetryEvent::ConnectResult { .. })
         );
 
         let connection_length_nanos: u16 = rand::random();
-        test_helper
-            .exec
-            .set_fake_time(fasync::MonotonicInstant::from_nanos(connection_length_nanos.into()));
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(connection_length_nanos.into()));
 
-        *test_helper.iface_manager.get_client_iface().connected_network.lock() =
+        *test.iface_manager.get_client_iface().connected_network.lock() =
             Some(ifaces::ConnectedNetwork {
                 bssid: Bssid::from([42, 42, 42, 42, 42, 42]),
                 rssi: -68,
@@ -5488,49 +5484,39 @@ mod tests {
         });
         let mocked_is_sme_reconnecting = false;
         {
-            let client_iface = test_helper.iface_manager.get_client_iface();
+            let client_iface = test.iface_manager.get_client_iface();
             let transaction_handle = client_iface.transaction_handle.lock();
-            let control_handle = transaction_handle.as_ref().expect("No control handle found");
-            control_handle
+            transaction_handle
+                .as_ref()
+                .expect("No control handle found")
                 .send_on_disconnect(&fidl_sme::DisconnectInfo {
                     is_sme_reconnecting: mocked_is_sme_reconnecting,
                     disconnect_source: mocked_disconnect_source,
                 })
                 .expect("Failed to send OnDisconnect");
         }
+        test.run_daemon_until_stalled(&mut exec);
 
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let mut next_callback_fut = test_helper.supplicant_sta_iface_callback_stream.next();
-
-        let power_manager_calls = test_helper.power_manager.calls.lock();
-        assert!(power_manager_calls.contains(&"wlanix-process-disconnect".to_string()));
-        drop(power_manager_calls);
-
+        assert!(test.power_manager.calls.lock().contains(&"wlanix-process-disconnect".to_string()));
         assert_matches!(
-            test_helper.exec.run_until_stalled(&mut next_callback_fut),
-            Poll::Ready(Some(Ok(
-                fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnDisconnected { .. }
-            )))
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnDisconnected { .. }))
         );
-        let mut next_callback_fut = test_helper.supplicant_sta_iface_callback_stream.next();
         let on_state_changed = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut next_callback_fut),
-            Poll::Ready(Some(Ok(
-                fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }
-            ))) => payload);
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
         assert_eq!(
             on_state_changed.new_state,
             Some(fidl_wlanix::StaIfaceCallbackState::Disconnected)
         );
-        assert!(!test_helper.power_manager.is_lease_dropped("wlanix-process-disconnect"));
+        assert!(!test.power_manager.is_lease_dropped("wlanix-process-disconnect"));
 
-        let next_mcast = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast = pin!(next_mcast);
-        let mcast_msg = assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Ready(msg) => msg);
+        let mcast_msg = test.run(&mut exec, next_mcast_message(&mut mcast_stream));
         assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Disconnect);
-        assert!(test_helper.power_manager.is_lease_dropped("wlanix-process-disconnect"));
+        assert!(test.power_manager.is_lease_dropped("wlanix-process-disconnect"));
 
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         let disconnect_info = assert_matches!(
             iface_calls.lock().pop().expect("iface call history should not be empty"),
             ClientIfaceCall::OnDisconnect { info } => info
@@ -5538,7 +5524,7 @@ mod tests {
         assert_eq!(disconnect_info, mocked_disconnect_source);
 
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::Disconnect { info }) => {
                 assert_eq!(info.connected_duration, zx::BootDuration::from_nanos(connection_length_nanos.into()));
                 assert_eq!(info.is_sme_reconnecting, mocked_is_sme_reconnecting);
@@ -5570,25 +5556,19 @@ mod tests {
         reconnect_result: fidl_sme::ConnectResult,
         expect_disconnect: bool,
     ) {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
-
-        establish_open_connection(&mut test_helper, &mut test_fut, &mut mcast_stream);
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let (_sta_iface, _network, mut cb_stream, mut mcast_stream) =
+            establish_open_connection(&mut test, &mut exec);
         // Metrics: for this test, we don't care about the contents of the ConnectResult
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
-            Ok(TelemetryEvent::ConnectResult {
-                result: _,
-                bss: _,
-                is_credential_rejected: _,
-                is_owe_transition: _,
-            })
+            test.telemetry_receiver.try_recv(),
+            Ok(TelemetryEvent::ConnectResult { .. })
         );
 
         let connection_length_nanos: u16 = rand::random();
-        test_helper
-            .exec
-            .set_fake_time(fasync::MonotonicInstant::from_nanos(connection_length_nanos.into()));
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(connection_length_nanos.into()));
 
         let mocked_disconnect_source = fidl_sme::DisconnectSource::Ap(fidl_sme::DisconnectCause {
             mlme_event_name: fidl_sme::DisconnectMlmeEventName::DeauthenticateIndication,
@@ -5596,10 +5576,11 @@ mod tests {
         });
         let mocked_is_sme_reconnecting = true;
         {
-            let client_iface = test_helper.iface_manager.get_client_iface();
+            let client_iface = test.iface_manager.get_client_iface();
             let transaction_handle = client_iface.transaction_handle.lock();
-            let control_handle = transaction_handle.as_ref().expect("No control handle found");
-            control_handle
+            transaction_handle
+                .as_ref()
+                .expect("No control handle found")
                 .send_on_disconnect(&fidl_sme::DisconnectInfo {
                     is_sme_reconnecting: mocked_is_sme_reconnecting,
                     disconnect_source: mocked_disconnect_source,
@@ -5608,16 +5589,15 @@ mod tests {
         }
 
         // No callbacks for disconnect, since we're awaiting a reconnect result.
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let mut next_callback_fut = test_helper.supplicant_sta_iface_callback_stream.next();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut next_callback_fut), Poll::Pending);
-        let next_mcast = next_mcast_message(&mut mcast_stream);
-        let mut next_mcast = pin!(next_mcast);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Pending);
+        test.run_daemon_until_stalled(&mut exec);
+        let mut next_callback_fut = cb_stream.next();
+        assert_matches!(exec.run_until_stalled(&mut next_callback_fut), Poll::Pending);
+        let mut next_mcast = pin!(next_mcast_message(&mut mcast_stream));
+        assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
 
         // We should always log a disconnect to the metrics module, even if reconnect is pending
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::Disconnect { info }) => {
                 assert_eq!(info.connected_duration, zx::BootDuration::from_nanos(connection_length_nanos.into()));
                 assert_eq!(info.is_sme_reconnecting, mocked_is_sme_reconnecting);
@@ -5628,40 +5608,42 @@ mod tests {
         );
 
         // Send and process the reconnect result.
-        let client_iface = test_helper.iface_manager.get_client_iface();
-        let locked_handle = client_iface.transaction_handle.lock();
-        let handle = locked_handle.as_ref().unwrap();
-        handle
-            .send_on_connect_result(&reconnect_result)
-            .expect("Failed to send ConnectResult for reconnect");
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+        {
+            let client_iface = test.iface_manager.get_client_iface();
+            let locked_handle = client_iface.transaction_handle.lock();
+            locked_handle
+                .as_ref()
+                .unwrap()
+                .send_on_connect_result(&reconnect_result)
+                .expect("Failed to send ConnectResult for reconnect");
+        }
+        test.run_daemon_until_stalled(&mut exec);
 
-        let power_manager_calls = test_helper.power_manager.calls.lock();
+        let power_manager_calls = test.power_manager.calls.lock();
         assert!(power_manager_calls.contains(&"wlanix-process-disconnect".to_string()));
         assert!(power_manager_calls.contains(&"wlanix-process-connect-result".to_string()));
         drop(power_manager_calls);
 
         if expect_disconnect {
             assert_matches!(
-                test_helper.exec.run_until_stalled(&mut next_callback_fut),
+                exec.run_until_stalled(&mut next_callback_fut),
                 Poll::Ready(Some(Ok(
                     fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnDisconnected { .. }
                 )))
             );
             let on_state_changed = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut next_callback_fut),
-            Poll::Ready(Some(Ok(
-                fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }
-            ))) => payload);
+                test.run(&mut exec, cb_stream.next()),
+                Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+            );
             assert_eq!(
                 on_state_changed.new_state,
                 Some(fidl_wlanix::StaIfaceCallbackState::Disconnected)
             );
 
-            let mcast_msg = assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Ready(msg) => msg);
+            let mcast_msg = test.run(&mut exec, next_mcast);
             assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Disconnect);
 
-            let iface_calls = test_helper.iface_manager.get_iface_call_history();
+            let iface_calls = test.iface_manager.get_iface_call_history();
             let disconnect_info = assert_matches!(
                 iface_calls.lock().pop().expect("iface call history should not be empty"),
                 ClientIfaceCall::OnDisconnect { info } => info
@@ -5669,115 +5651,73 @@ mod tests {
             assert_eq!(disconnect_info, mocked_disconnect_source);
         } else {
             // Still no messages, since the reconnect was successful.
-            assert_matches!(
-                test_helper.exec.run_until_stalled(&mut next_callback_fut),
-                Poll::Pending
-            );
-            assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Pending);
+            assert_matches!(exec.run_until_stalled(&mut next_callback_fut), Poll::Pending);
+            assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
         }
 
         // Metrics: no further messages expected, regardless of if reconnect is successful
-        assert_matches!(test_helper.telemetry_receiver.try_recv(), Err(_));
+        assert_matches!(test.telemetry_receiver.try_recv(), Err(_));
     }
 
     #[fuchsia::test]
     fn test_supplicant_sta_rssi_threshold_breached() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let (_sta_iface, _network, _cb_stream, _mcast_stream) =
+            establish_open_connection(&mut test, &mut exec);
 
-        establish_open_connection(&mut test_helper, &mut test_fut, &mut mcast_stream);
-
-        let (wifi_proxy, wifi_server_end) = create_proxy::<fidl_wlanix::WifiMarker>();
-        test_helper
-            .wlanix_proxy
-            .get_wifi(fidl_wlanix::WlanixGetWifiRequest {
-                wifi: Some(wifi_server_end),
-                ..Default::default()
-            })
-            .expect("Failed to get wifi");
-
-        let (wifi_chip_proxy, wifi_chip_server_end) = create_proxy::<fidl_wlanix::WifiChipMarker>();
-        let mut get_chip_fut = wifi_proxy.get_chip(fidl_wlanix::WifiGetChipRequest {
-            chip_id: Some(CHIP_ID),
-            chip: Some(wifi_chip_server_end),
-            ..Default::default()
-        });
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_chip_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
-
-        let (wifi_sta_iface_proxy, wifi_sta_iface_server_end) =
-            create_proxy::<fidl_wlanix::WifiStaIfaceMarker>();
-        let mut get_sta_iface_fut =
-            wifi_chip_proxy.get_sta_iface(fidl_wlanix::WifiChipGetStaIfaceRequest {
-                iface_name: Some(IFACE_NAME.to_string()),
-                iface: Some(wifi_sta_iface_server_end),
-                ..Default::default()
-            });
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_sta_iface_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let wifi_sta_iface = test.get_wifi_sta_iface(&mut exec, &chip, IFACE_NAME);
 
         let (callback_client, mut callback_stream) =
             create_request_stream::<fidl_wlanix::WifiStaIfaceEventCallbackMarker>();
-        wifi_sta_iface_proxy
+        wifi_sta_iface
             .register_event_callback(fidl_wlanix::WifiStaIfaceRegisterEventCallbackRequest {
                 callback: Some(callback_client),
                 ..Default::default()
             })
             .expect("Failed to register event callback");
 
-        let mut start_fut = wifi_sta_iface_proxy.start_rssi_monitoring(
-            &fidl_wlanix::WifiStaIfaceStartRssiMonitoringRequest {
-                cmd_id: Some(42),
-                max_rssi_dbm: Some(-40),
-                min_rssi_dbm: Some(-80),
-                ..Default::default()
-            },
-        );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut start_fut),
-            Poll::Ready(Ok(Ok(())))
+        let start_req = fidl_wlanix::WifiStaIfaceStartRssiMonitoringRequest {
+            cmd_id: Some(42),
+            max_rssi_dbm: Some(-40),
+            min_rssi_dbm: Some(-80),
+            ..Default::default()
+        };
+        assert_eq!(
+            test.run(&mut exec, wifi_sta_iface.start_rssi_monitoring(&start_req)).unwrap(),
+            Ok(())
         );
 
         {
-            let client_iface = test_helper.iface_manager.get_client_iface();
+            let client_iface = test.iface_manager.get_client_iface();
             let transaction_handle = client_iface.transaction_handle.lock();
-            let control_handle = transaction_handle.as_ref().expect("No control handle found");
-            control_handle
+            transaction_handle
+                .as_ref()
+                .expect("No control handle found")
                 .send_on_rssi_threshold_breached(-85)
                 .expect("Failed to send OnRssiThresholdBreached");
         }
+        test.run_daemon_until_stalled(&mut exec);
 
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         let rssi_dbm = assert_matches!(
             iface_calls.lock().pop().expect("iface call history should not be empty"),
             ClientIfaceCall::OnRssiThresholdBreached { rssi_dbm } => rssi_dbm
         );
         assert_eq!(rssi_dbm, -85);
 
-        let power_manager_calls = test_helper.power_manager.calls.lock();
         assert!(
-            power_manager_calls.contains(&"wlanix-process-rssi-threshold-breached".to_string())
+            test.power_manager
+                .calls
+                .lock()
+                .contains(&"wlanix-process-rssi-threshold-breached".to_string())
         );
-        drop(power_manager_calls);
 
-        let mut next_callback_fut = callback_stream.next();
         let event = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut next_callback_fut),
-            Poll::Ready(Some(Ok(
-                fidl_wlanix::WifiStaIfaceEventCallbackRequest::OnRssiThresholdBreached {
-                    payload,
-                    ..
-                }
-            ))) => payload
+            test.run(&mut exec, callback_stream.next()),
+            Some(Ok(fidl_wlanix::WifiStaIfaceEventCallbackRequest::OnRssiThresholdBreached { payload, .. })) => payload
         );
         assert_eq!(event.cmd_id, Some(42));
         assert_eq!(event.curr_bssid, Some([42, 42, 42, 42, 42, 42]));
@@ -5786,10 +5726,10 @@ mod tests {
 
     #[fuchsia::test]
     fn test_supplicant_get_signal_poll_results_success() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
-
-        establish_open_connection(&mut test_helper, &mut test_fut, &mut mcast_stream);
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let (sta_iface, _network, _cb_stream, _mcast_stream) =
+            establish_open_connection(&mut test, &mut exec);
 
         // Mock the signal report response
         let mock_report = fidl_fuchsia_wlan_stats::SignalReport {
@@ -5806,23 +5746,11 @@ mod tests {
             }),
             ..Default::default()
         };
+        test.iface_manager.get_client_iface().signal_report.lock().replace(mock_report);
 
-        let client_iface = test_helper.iface_manager.client_iface.lock().as_ref().unwrap().clone();
-        client_iface.signal_report.lock().replace(mock_report);
-
-        let mut get_fut = test_helper.supplicant_sta_iface_proxy.get_signal_poll_results();
-
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        assert_matches!(iface_calls.lock().last().unwrap(), ClientIfaceCall::GetSignalReport);
-
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_fut),
-            Poll::Ready(Ok(response)) => response
-        );
-        let result = assert_matches!(response, Ok(res) => res);
+        let result = test.run(&mut exec, sta_iface.get_signal_poll_results()).unwrap().unwrap();
+        let iface_calls = test.iface_manager.get_iface_call_history();
+        assert_matches!(iface_calls.lock().last(), Some(ClientIfaceCall::GetSignalReport));
 
         assert_eq!(result.current_rssi_dbm, Some(-53));
         assert_eq!(result.tx_bitrate_mbps, Some(150)); // 300 / 2
@@ -5832,10 +5760,10 @@ mod tests {
 
     #[fuchsia::test]
     fn test_supplicant_sta_roam_result() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
-
-        establish_open_connection(&mut test_helper, &mut test_fut, &mut mcast_stream);
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let (_sta_iface, _network, _cb_stream, _mcast_stream) =
+            establish_open_connection(&mut test, &mut exec);
 
         let mocked_roam_result = fidl_sme::RoamResult {
             bssid: [0; 6],
@@ -5846,206 +5774,55 @@ mod tests {
             is_credential_rejected: false,
         };
         {
-            let client_iface = test_helper.iface_manager.get_client_iface();
+            let client_iface = test.iface_manager.get_client_iface();
             let transaction_handle = client_iface.transaction_handle.lock();
-            let control_handle = transaction_handle.as_ref().expect("No control handle found");
-            control_handle
+            transaction_handle
+                .as_ref()
+                .expect("No control handle found")
                 .send_on_roam_result(&mocked_roam_result)
                 .expect("Failed to send OnRoamResult");
         }
+        test.run_daemon_until_stalled(&mut exec);
 
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        let power_manager_calls = test_helper.power_manager.calls.lock();
-        assert!(power_manager_calls.contains(&"wlanix-process-roam-result".to_string()));
-        drop(power_manager_calls);
+        assert!(
+            test.power_manager.calls.lock().contains(&"wlanix-process-roam-result".to_string())
+        );
     }
 
     #[test_case(true)]
     #[test_case(false)]
     #[fuchsia::test(add_test_attr = false)]
     fn test_supplicant_set_power_save_mode(desired: bool) {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
 
-        let mut set_fut: fidl::client::QueryResponseFut<()> = test_helper
-            .supplicant_sta_iface_proxy
-            .set_power_save(fidl_fuchsia_wlan_wlanix::SupplicantStaIfaceSetPowerSaveRequest {
-                enable: Some(desired),
-                ..Default::default()
-            });
-        assert_matches!(test_helper.exec.run_until_stalled(&mut set_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        assert_matches!(&iface_calls.lock().last().unwrap(), ClientIfaceCall::SetPowerSaveMode(setting) => assert_eq!(*setting, desired));
-        assert_matches!(test_helper.exec.run_until_stalled(&mut set_fut), Poll::Ready(Ok(())));
+        let req = fidl_wlanix::SupplicantStaIfaceSetPowerSaveRequest {
+            enable: Some(desired),
+            ..Default::default()
+        };
+        test.run(&mut exec, sta_iface.set_power_save(req)).unwrap();
+        let iface_calls = test.iface_manager.get_iface_call_history();
+        assert_matches!(iface_calls.lock().last(), Some(ClientIfaceCall::SetPowerSaveMode(s)) if *s == desired);
     }
 
     #[test_case(true)]
     #[test_case(false)]
     #[fuchsia::test(add_test_attr = false)]
     fn test_supplicant_set_suspend_mode(desired: bool) {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
 
-        let mut set_fut: fidl::client::QueryResponseFut<()> =
-            test_helper.supplicant_sta_iface_proxy.set_suspend_mode_enabled(
-                fidl_fuchsia_wlan_wlanix::SupplicantStaIfaceSetSuspendModeEnabledRequest {
-                    enable: Some(desired),
-                    ..Default::default()
-                },
-            );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut set_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        assert_matches!(&iface_calls.lock().last().unwrap(), ClientIfaceCall::SetSuspendMode(setting)  => assert_eq!(*setting, desired));
-        assert_matches!(test_helper.exec.run_until_stalled(&mut set_fut), Poll::Ready(Ok(())));
-    }
-
-    struct SupplicantTestHelper {
-        wlanix_proxy: fidl_wlanix::WlanixProxy,
-        supplicant_proxy: fidl_wlanix::SupplicantProxy,
-        supplicant_sta_iface_proxy: fidl_wlanix::SupplicantStaIfaceProxy,
-        nl80211_proxy: fidl_wlanix::Nl80211Proxy,
-        supplicant_sta_network_proxy: fidl_wlanix::SupplicantStaNetworkProxy,
-        supplicant_sta_iface_callback_stream: fidl_wlanix::SupplicantStaIfaceCallbackRequestStream,
-        telemetry_receiver: mpsc::Receiver<TelemetryEvent>,
-        iface_manager: Arc<TestIfaceManager>,
-        power_manager: Arc<TestPowerManager>,
-        scheduled_scan_controller: Arc<ScheduledScanController>,
-        _event_receiver: mpsc::UnboundedReceiver<scheduled_scans::ScheduledScanEvent>,
-        battery_manager_stream: fidl_fuchsia_power_battery::BatteryManagerRequestStream,
-
-        // Note: keep the executor field last in the struct so it gets dropped last.
-        exec: fasync::TestExecutor,
-    }
-
-    impl SupplicantTestHelper {
-        fn get_battery_watcher(&mut self) -> fidl_fuchsia_power_battery::BatteryInfoWatcherProxy {
-            let mut next_fut = self.battery_manager_stream.next();
-            let watcher = assert_matches!(
-                self.exec.run_until_stalled(&mut next_fut),
-                Poll::Ready(Some(Ok(fidl_fuchsia_power_battery::BatteryManagerRequest::Watch { watcher, .. }))) => watcher.into_proxy()
-            );
-
-            // Respond to the daemon's startup GetBatteryInfo query to unblock the watcher loop
-            let mut next_fut = self.battery_manager_stream.next();
-            let responder = assert_matches!(
-                self.exec.run_until_stalled(&mut next_fut),
-                Poll::Ready(Some(Ok(fidl_fuchsia_power_battery::BatteryManagerRequest::GetBatteryInfo { responder, .. }))) => responder
-            );
-            responder
-                .send(&fidl_fuchsia_power_battery::BatteryInfo::default())
-                .expect("Failed to respond to GetBatteryInfo");
-
-            watcher
-        }
-    }
-
-    fn setup_supplicant_test() -> (SupplicantTestHelper, Pin<Box<impl Future<Output = ()>>>) {
-        let mut exec = fasync::TestExecutor::new_with_fake_time();
-        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
-
-        let (wlanix_proxy, wlanix_stream) = create_proxy_and_stream::<fidl_wlanix::WlanixMarker>();
-        let (supplicant_proxy, supplicant_server_end) =
-            create_proxy::<fidl_wlanix::SupplicantMarker>();
-        let result = wlanix_proxy.get_supplicant(fidl_wlanix::WlanixGetSupplicantRequest {
-            supplicant: Some(supplicant_server_end),
+        let req = fidl_wlanix::SupplicantStaIfaceSetSuspendModeEnabledRequest {
+            enable: Some(desired),
             ..Default::default()
-        });
-        assert_matches!(result, Ok(()));
-
-        let (nl80211_proxy, nl80211_server_end) = create_proxy::<fidl_wlanix::Nl80211Marker>();
-        let result = wlanix_proxy.get_nl80211(fidl_wlanix::WlanixGetNl80211Request {
-            nl80211: Some(nl80211_server_end),
-            ..Default::default()
-        });
-        assert_matches!(result, Ok(()));
-
-        let (supplicant_sta_iface_proxy, supplicant_sta_iface_server_end) =
-            create_proxy::<fidl_wlanix::SupplicantStaIfaceMarker>();
-        let result =
-            supplicant_proxy.add_sta_interface(fidl_wlanix::SupplicantAddStaInterfaceRequest {
-                iface: Some(supplicant_sta_iface_server_end),
-                iface_name: Some(FAKE_IFACE_NAME.to_string()),
-                ..Default::default()
-            });
-        assert_matches!(result, Ok(()));
-
-        let (supplicant_sta_iface_callback_client_end, supplicant_sta_iface_callback_stream) =
-            create_request_stream::<fidl_wlanix::SupplicantStaIfaceCallbackMarker>();
-        let result = supplicant_sta_iface_proxy.register_callback(
-            fidl_wlanix::SupplicantStaIfaceRegisterCallbackRequest {
-                callback: Some(supplicant_sta_iface_callback_client_end),
-                ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-
-        let (supplicant_sta_network_proxy, supplicant_sta_network_server_end) =
-            create_proxy::<fidl_wlanix::SupplicantStaNetworkMarker>();
-        let result = supplicant_sta_iface_proxy.add_network(
-            fidl_wlanix::SupplicantStaIfaceAddNetworkRequest {
-                network: Some(supplicant_sta_network_server_end),
-                ..Default::default()
-            },
-        );
-        assert_matches!(result, Ok(()));
-
-        let wifi_state = Arc::new(Mutex::new(WifiState::default()));
-        let iface_manager = Arc::new(TestIfaceManager::new_with_client());
-        let power_manager = Arc::new(TestPowerManager::new());
-        let (telemetry_sender_raw, telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
-        let telemetry_sender = TelemetrySender::new(telemetry_sender_raw);
-        let (event_sender, event_receiver) = mpsc::unbounded();
-        let scheduled_scan_controller = Arc::new(ScheduledScanController::new(
-            telemetry_sender.clone(),
-            event_sender,
-            power_manager.clone(),
-        ));
-        let log_throttler =
-            Arc::new(Mutex::new(ThrottledErrorLogger::new(MIN_MINUTES_BETWEEN_FREQUENT_ERRORS)));
-
-        let (battery_manager_proxy, battery_manager_stream) =
-            create_proxy_and_stream::<fidl_fuchsia_power_battery::BatteryManagerMarker>();
-
-        let test_fut = serve_wlanix(
-            wlanix_stream,
-            Arc::clone(&wifi_state),
-            Arc::clone(&iface_manager),
-            power_manager.clone(),
-            telemetry_sender.clone(),
-            Arc::clone(&log_throttler),
-            Arc::clone(&scheduled_scan_controller),
-        );
-        let battery_loop_fut = report_battery_updates_helper(
-            battery_manager_proxy,
-            Arc::clone(&wifi_state),
-            telemetry_sender.clone(),
-            Arc::clone(&scheduled_scan_controller),
-        );
-        let combined_fut = async move {
-            let serve_fut = std::pin::pin!(test_fut);
-            let battery_fut = std::pin::pin!(battery_loop_fut);
-            futures::future::select(serve_fut, battery_fut).await;
         };
-        let mut test_fut = Box::pin(combined_fut);
-        assert_eq!(exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        let test_helper = SupplicantTestHelper {
-            wlanix_proxy,
-            supplicant_proxy,
-            supplicant_sta_iface_proxy,
-            nl80211_proxy,
-            supplicant_sta_network_proxy,
-            supplicant_sta_iface_callback_stream,
-            telemetry_receiver,
-            iface_manager,
-            power_manager,
-            scheduled_scan_controller,
-            _event_receiver: event_receiver,
-            battery_manager_stream,
-            exec,
-        };
-        (test_helper, test_fut)
+        test.run(&mut exec, sta_iface.set_suspend_mode_enabled(req)).unwrap();
+        let iface_calls = test.iface_manager.get_iface_call_history();
+        assert_matches!(iface_calls.lock().last(), Some(ClientIfaceCall::SetSuspendMode(s)) if *s == desired);
     }
 
     fn get_nl80211_mcast(
@@ -7197,36 +6974,20 @@ mod tests {
     // TODO(b/498247761): Remove once firmware scheduled scans are supported.
     #[fuchsia::test]
     fn test_software_scheduled_scan_report_battery_updates() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
-        let watcher = test_helper.get_battery_watcher();
+        use fidl_fuchsia_power_battery::{BatteryInfo, ChargeStatus};
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let watcher = test.enable_battery_manager(&mut exec);
 
-        let info = fidl_fuchsia_power_battery::BatteryInfo {
-            charge_status: Some(fidl_fuchsia_power_battery::ChargeStatus::Charging),
-            ..Default::default()
-        };
-
-        // Run battery updates stream and verify state updated to charging
-        let send_fut = watcher.on_change_battery_info(&info, None);
-        let mut send_fut = std::pin::pin!(send_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut send_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut send_fut), Poll::Ready(Ok(())));
-
-        assert!(test_helper.scheduled_scan_controller.is_charging());
-
-        // Test transitioning to not charging
-        let info_not_charging = fidl_fuchsia_power_battery::BatteryInfo {
-            charge_status: Some(fidl_fuchsia_power_battery::ChargeStatus::Discharging),
-            ..Default::default()
-        };
-
-        let send_fut = watcher.on_change_battery_info(&info_not_charging, None);
-        let mut send_fut = std::pin::pin!(send_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut send_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut send_fut), Poll::Ready(Ok(())));
-
-        assert!(!test_helper.scheduled_scan_controller.is_charging());
+        // Run battery updates stream and verify charging state transitions
+        for (status, expected) in
+            [(ChargeStatus::Charging, true), (ChargeStatus::Discharging, false)]
+        {
+            let info = BatteryInfo { charge_status: Some(status), ..Default::default() };
+            test.run(&mut exec, watcher.on_change_battery_info(&info, None))
+                .expect("OnChangeBatteryInfo failed");
+            assert_eq!(test.scheduled_scan_controller.is_charging(), expected);
+        }
     }
 
     #[fuchsia::test]
@@ -8505,47 +8266,35 @@ mod tests {
 
     #[fuchsia::test]
     fn test_select_returns_before_connect_finishes() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
-        establish_open_connection(&mut test_helper, &mut test_fut, &mut mcast_stream);
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let (_sta_iface, network, mut cb_stream, _mcast_stream) =
+            establish_open_connection(&mut test, &mut exec);
 
         // Setup the connect mock to block until we send a signal
         let (mut tx, rx) = futures::channel::mpsc::channel(1);
-        {
-            let iface = test_helper.iface_manager.client_iface.lock();
-            let iface = iface.as_ref().unwrap();
-            *iface.connect_yielding_rx.lock() = Some(rx);
-        }
+        *test.iface_manager.get_client_iface().connect_yielding_rx.lock() = Some(rx);
 
-        // Issue a select request
-        let mut network_select_fut = test_helper.supplicant_sta_network_proxy.select();
+        // Issue a select request and assert it is pending before the daemon processes it
+        let mut network_select_fut = network.select();
+        assert_matches!(exec.run_until_stalled(&mut network_select_fut), Poll::Pending);
 
-        // Assert it is pending before `test_fut` processes it
-        assert_matches!(test_helper.exec.run_until_stalled(&mut network_select_fut), Poll::Pending);
-
-        // Poll `test_fut` to process the Select request.
-        // It will reply Ok(()) and then await connect_to_network (which is now blocked on rx).
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
+        // Settle the daemon so Select replies Ok(()) while connect_to_network blocks on rx
+        test.run_daemon_until_stalled(&mut exec);
         // Assert that the FIDL call returned before connect finished!
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut network_select_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
+        assert_matches!(exec.run_until_stalled(&mut network_select_fut), Poll::Ready(Ok(Ok(()))));
 
-        // Verify that the async callback HAS NOT BEEN SENT YET because we are still connecting.
-        let mut next_callback_fut = test_helper.supplicant_sta_iface_callback_stream.next();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut next_callback_fut), Poll::Pending);
+        // Verify that the async callback has not been sent yet while still connecting
+        let mut next_callback_fut = cb_stream.next();
+        assert_matches!(exec.run_until_stalled(&mut next_callback_fut), Poll::Pending);
 
-        // Unblock `connect_to_network`
+        // Unblock connect_to_network and settle the daemon so the callback is emitted
         tx.try_send(()).unwrap();
-
-        // Poll test_fut again so `connect_to_network` finishes and the callback is emitted.
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+        test.run_daemon_until_stalled(&mut exec);
 
         // Verify the callback arrived!
         let on_state_changed = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut next_callback_fut),
+            exec.run_until_stalled(&mut next_callback_fut),
             Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }))) => payload
         );
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
