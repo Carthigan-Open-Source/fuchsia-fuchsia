@@ -168,6 +168,25 @@ configs: {
     path_regex: "docs/.*\\.md"
     path_regex: "docs/.*\\.yaml"
   }
+  exclude_filters: {
+    path_regex: "docs/skills/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-skills-and-workflows"
+  display_name: "Fuchsia Skills & Workflows Review"
+  description: "Authoring and code review rubric for Fuchsia and Turquoise SKILL.md skills, saved dynamic workflows, and .agents discovery configurations."
+  tags: "code-review-agent"
+  skills: "docs/skills/fuchsia-skills-and-workflows"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: "(.*/)?SKILL\\.md"
+    path_regex: "(.*/)?skills/.+/(references|scripts|assets|examples)/.*"
+    path_regex: "(.*/)?(\\.agents|_agents)/(skills|workflows|code-review)/.*"
+    path_regex: "(.*/)?(\\.agents|_agents)/(skills|workflows|plugins|agents|rules)\\.json"
+  }
 }
 
 configs: {
