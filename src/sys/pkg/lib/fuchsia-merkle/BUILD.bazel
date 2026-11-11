@@ -10,6 +10,17 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 package(default_applicable_licenses = ["//:license"])
 
 rustc_library(
+    name = "fuchsia-merkle-core",
+    srcs = [
+        "core/src/lib.rs",
+    ],
+    crate_root = "core/src/lib.rs",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    visibility = ["//visibility:private"],
+)
+
+rustc_library(
     name = "fuchsia-merkle",
     srcs = [
         "src/lib.rs",
@@ -30,6 +41,7 @@ rustc_library(
         "//tools/lib:__subpackages__",
     ],
     deps = [
+        ":fuchsia-merkle-core",
         "//sdk/rust/zx-status",
         "//src/storage/lib/ptr_slice",
         "//src/sys/pkg/lib/fuchsia-hash",
