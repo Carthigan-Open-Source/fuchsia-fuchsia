@@ -62,6 +62,7 @@ group("tests") {
     # not aggregated by `:ffx_audio_tests`.
     "device:tests",
     "gen:tests",
+    "list-devices:tests",
     "play:tests",
     "record:tests",
   ]
