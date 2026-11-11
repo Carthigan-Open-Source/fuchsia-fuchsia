@@ -179,9 +179,7 @@ class FfxConfig:
                 Default value is None which means, it will not update
                 ssh_keepalive_timeout.
             emu_instance_dir: Directory where emulators are stored.
-                If None, checks FUCHSIA_FFX_EMU_INSTANCE_DIR, candidate
-                directories relative to shared_data and ambient host data,
-                and falls back to <logs_dir>/emu.
+                If None, FFX uses <shared_data>/emu/instances.
             usb_socket_path: Path to socket used to communicate with the USB
                 protocol driver.
             usb_driver_autostart: Whether to start the USB protocol driver if it
@@ -220,9 +218,7 @@ class FfxConfig:
         self._shared_data: str = self._resolve_shared_data(
             shared_data, logs_dir
         )
-        self._emu_instance_dir: str | None = self._resolve_emu_instance_dir(
-            emu_instance_dir, self._shared_data, logs_dir
-        )
+        self._emu_instance_dir: str | None = emu_instance_dir or None
 
         self._ssh_auth_sock: str | None = (
             ssh_auth_sock
@@ -319,35 +315,6 @@ class FfxConfig:
             raise
 
         return resolved_shared_data
-
-    def _resolve_emu_instance_dir(
-        self,
-        emu_instance_dir: str | None,
-        shared_data: str,
-        logs_dir: str,
-    ) -> str:
-        """Resolves the emu_instance_dir directory."""
-        resolved_emu_instance_dir: str | None = (
-            emu_instance_dir
-            if emu_instance_dir
-            else os.environ.get("FUCHSIA_FFX_EMU_INSTANCE_DIR") or None
-        )
-        if not resolved_emu_instance_dir:
-            data_home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser(
-                "~/.local/share"
-            )
-            candidates: list[str] = [
-                os.path.join(shared_data, "emu", "instances"),
-                os.path.join(os.path.dirname(shared_data), "emu", "instances"),
-                os.path.join(data_home, "Fuchsia", "ffx", "emu", "instances"),
-            ]
-            for candidate in candidates:
-                if os.path.exists(candidate):
-                    resolved_emu_instance_dir = candidate
-                    break
-            if not resolved_emu_instance_dir:
-                resolved_emu_instance_dir = os.path.join(logs_dir, "emu")
-        return resolved_emu_instance_dir
 
     def close(self) -> None:
         """Clean up method.
