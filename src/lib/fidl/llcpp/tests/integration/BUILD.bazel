@@ -3,10 +3,35 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":fidl_llcpp_dispatcher_handle_ownership_tests",
+        ":fidl_llcpp_flexible_tests",
+        ":fidl_llcpp_gen_api_tests",
+        ":fidl_llcpp_handle_raii_tests",
+        ":fidl_llcpp_handle_rights_tests",
+        ":fidl_llcpp_header_coding_tests",
+        ":fidl_llcpp_protocol_tests",
+        ":fidl_llcpp_unknown_interactions_tests",
+        ":fidl_llcpp_v2_integration_tests",
+        ":fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_test",
+    ],
+    visibility = ["//src/lib:__pkg__"],
+)
 
 fidl_library(
     name = "llcpptest.dispatcher.handle.ownership.test",
@@ -266,4 +291,63 @@ fx_unittest_package(
     name = "fidl_llcpp_header_coding_tests",
     unit_tests = [":fidl_llcpp_header_coding_tests_bin"],
     visibility = ["//src/lib:__pkg__"],
+)
+
+# TODO(https://fxbug.dev/503359085): Migrate to Bazel once
+# //sdk/lib/driver/testing/cpp and //src/devices/bin/driver_runtime
+# are available in Bazel.
+fx_cc_test_binary(
+    name = "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_bin",
+    srcs = ["zircon_channel_client_over_driver_dispatcher_test.cc"],
+    gn_output_name = "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests",
+    deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/testing/fidl/protocols_tests:test.empty.protocol_cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/sync:sync-cpp",
+        # TODO(https://fxbug.dev/447151364): Remove once idk_cc_shared_library
+        # propagates runtime_deps for //src/devices/bin/driver_runtime.
+        "//zircon/system/ulib/trace",  # @bazel2gn:skip
+        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest
+    ],
+)
+
+fx_packaged_binary(
+    name = "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_packaged_bin",
+    testonly = True,
+    binary = ":fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_bin",
+    binary_name = "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_manifest",
+    component_name = "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:death_test.shard.cml",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests.cml",
+)
+
+fx_test_component(
+    name = "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_component",
+    compiled_manifest = ":fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_manifest",
+    deps = [":fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_packaged_bin"],
+)
+
+fx_package(
+    name = "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests",
+    testonly = True,
+    test_components = [":fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_component"],
+)
+
+fx_test(
+    name = "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_test",
+    package = ":fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests",
 )

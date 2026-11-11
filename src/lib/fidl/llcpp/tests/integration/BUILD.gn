@@ -2,9 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/test.gni")
-
 group("integration") {
   testonly = true
   deps = [
@@ -19,32 +16,6 @@ group("integration") {
     ":fidl_llcpp_v2_integration_tests",
     ":fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests",
   ]
-}
-
-# TODO(https://fxbug.dev/503359085): Migrate to Bazel once
-# //sdk/lib/driver/testing/cpp and //src/devices/bin/driver_runtime
-# are available in Bazel.
-test("fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_bin") {
-  output_name = "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests"
-  sources = [ "zircon_channel_client_over_driver_dispatcher_test.cc" ]
-  deps = [
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/driver/runtime:driver_runtime_cpp",
-    "//sdk/lib/driver/testing/cpp",
-    "//sdk/testing/fidl/protocols_tests:test.empty.protocol_cpp",
-    "//src/lib/fxl/test:gtest_main",
-    "//src/lib/testing/predicates",
-    "//third_party/googletest:gtest",
-    "//zircon/system/ulib/sync:sync-cpp",
-  ]
-}
-
-fuchsia_unittest_package(
-    "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests") {
-  manifest =
-      "meta/fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests.cml"
-  deps =
-      [ ":fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_bin" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -373,5 +344,56 @@ fuchsia_unittest_package("fidl_llcpp_header_coding_tests") {
   visibility = [
     ":*",
     "//src/lib:*",
+  ]
+}
+
+cc_test_executable(
+    "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_bin") {
+  sources = [ "zircon_channel_client_over_driver_dispatcher_test.cc" ]
+  output_name = "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests"
+  deps = [
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    "//sdk/lib/driver/testing/cpp",
+    "//sdk/testing/fidl/protocols_tests:test.empty.protocol_cpp",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/predicates",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/sync:sync-cpp",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+renamed_binary(
+    "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_packaged_bin") {
+  testonly = true
+  source = "$root_out_dir/fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests"
+  source_deps =
+      [ ":fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_bin" ]
+  dest = "test/fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests"
+}
+
+fuchsia_component_manifest(
+    "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_manifest") {
+  component_name =
+      "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests"
+  manifest =
+      "meta/fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests.cml"
+}
+
+fuchsia_test_component(
+    "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_component") {
+  cm_label =
+      ":fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_manifest"
+  deps = [ ":fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_packaged_bin" ]
+}
+
+fuchsia_test_package(
+    "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests") {
+  package_name =
+      "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests-gn"
+  test_components = [
+    ":fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_component",
   ]
 }
