@@ -3699,3 +3699,17 @@ pub struct zx_rseq_t {
 }
 
 pub const ZX_INFO_INVALID_CPU: u32 = 0xFFFFFFFF;
+
+/// Offset of `stack_guard` from the compiler thread pointer in the `*-fuchsia` C/C++ ABI.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub const ZX_TLS_STACK_GUARD_OFFSET: isize = 0x10;
+/// Offset of `unsafe_sp` from the compiler thread pointer in the `*-fuchsia` C/C++ ABI.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub const ZX_TLS_UNSAFE_SP_OFFSET: isize = 0x18;
+
+/// Offset of `stack_guard` from the compiler thread pointer in the `*-fuchsia` C/C++ ABI.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub const ZX_TLS_STACK_GUARD_OFFSET: isize = -0x10;
+/// Offset of `unsafe_sp` from the compiler thread pointer in the `*-fuchsia` C/C++ ABI.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub const ZX_TLS_UNSAFE_SP_OFFSET: isize = -0x8;
