@@ -22,6 +22,7 @@ test_suite(
 rustc_library(
     name = "paver-core",
     srcs = [
+        "src/block.rs",
         "src/boot_manager.rs",
         "src/data_sink.rs",
         "src/lib.rs",
@@ -44,6 +45,7 @@ rustc_library(
         "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust_next",
         "//sdk/fidl/fuchsia.paver:fuchsia.paver_rust_next",
         "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_rust_next",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
         "//sdk/rust/zx",
         "//src/firmware/lib/zbi-rs",
         "//src/lib/fdio/rust:fdio",
