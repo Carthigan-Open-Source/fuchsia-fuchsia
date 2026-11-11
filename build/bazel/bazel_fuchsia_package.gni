@@ -100,6 +100,27 @@ template("bazel_fuchsia_package") {
         forward_variables_from(invoker.metadata, "*")
       }
 
+      # Match fuchsia_package() metadata barriers so package and distribution
+      # walks do not traverse into bazel_action() dependencies.
+      if (!defined(package_barrier)) {
+        package_barrier = []
+      }
+      if (!defined(distribution_entries_barrier)) {
+        distribution_entries_barrier = []
+      }
+      if (!defined(component_id_index_barrier)) {
+        component_id_index_barrier = []
+      }
+      if (!defined(test_component_manifest_barrier)) {
+        test_component_manifest_barrier = []
+      }
+      if (!defined(test_components_barrier)) {
+        test_components_barrier = []
+      }
+      if (!defined(test_component_manifest_program_barrier)) {
+        test_component_manifest_program_barrier = []
+      }
+
       # Package metadata, see define_package_metadata().
       package_names = [ package_name ]
       snapshot_entries =
