@@ -7419,9 +7419,6 @@ static zx_status_t brcmf_indicate_client_disconnect(struct brcmf_if* ifp,
   // Start of disconnect process. Reset disconnect_done.
   sync_completion_reset(&ifp->disconnect_done);
 
-  // TODO(https://fxbug.dev/42139586): Remove once this verbose logging is no longer needed in
-  // brcmf_indicate_client_disconnect(). This log should be moved to CONN
-  // for production code.
   BRCMF_INFO("client disconnect indicated. state %s, rssi, %d snr, %d",
              brcmf_get_client_connect_state_string(ifp), ndev->last_known_rssi_dbm,
              ndev->last_known_snr_db);
