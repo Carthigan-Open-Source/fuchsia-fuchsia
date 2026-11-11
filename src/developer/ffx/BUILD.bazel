@@ -55,6 +55,7 @@ test_suite(
         "//src/developer/ffx/build/tests:gn_ffx_test_data_runfiles_test",
         "//src/developer/ffx/build/tests:gn_ffx_test_data_test",
         "//src/developer/ffx/frontends/ffx:host_tests",
+        "//src/developer/ffx/lib/agent:tests",
         "//src/developer/ffx/lib/arg_parsing:lib_test",
         "//src/developer/ffx/lib/auth:auth_test",
         "//src/developer/ffx/lib/buildid:lib_test",
