@@ -278,3 +278,24 @@ pub trait RawUntrackedIrqLock: RawUntrackedLock {
     /// must remain live until this call returns.
     unsafe fn release_irq_restore(&self, state: Self::InterruptState);
 }
+
+/// Trait for untracked [`RawLock`] types (such as an untracked kernel `CriticalMutex`) that
+/// support manual, guardless release with per-acquisition state returned on acquisition.
+///
+/// Like [`RawUntrackedLock`], this must not be implemented for
+/// [`LockdepTracked`](crate::LockdepTracked).
+pub trait RawUntrackedStatefulLock: RawAssertHeldLock {
+    /// Per-acquisition state returned by a raw acquisition and consumed on release.
+    type State;
+
+    /// Releases the lock with per-acquisition `state`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must currently hold this lock exclusively without outstanding references
+    /// protected by this acquisition, `state` must be the [`Self::State`] returned by the
+    /// corresponding acquisition on the current thread, any platform preconditions of the raw
+    /// lock's release must be satisfied, and the allocation backing `self` must remain live until
+    /// this call returns.
+    unsafe fn release_with(&self, state: Self::State);
+}

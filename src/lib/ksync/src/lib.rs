@@ -237,7 +237,7 @@ pub use lockdep_tracked::{
 pub use phantom_mutex::PhantomMutex;
 pub use raw_lock::{
     ConstRawLock, ExclusiveLockPolicy, LockPolicy, RawAssertHeldLock, RawLock, RawSharedLock,
-    RawUntrackedIrqLock, RawUntrackedLock, TryLockPolicy,
+    RawUntrackedIrqLock, RawUntrackedLock, RawUntrackedStatefulLock, TryLockPolicy,
 };
 pub use singleton::SingletonMutex;
 

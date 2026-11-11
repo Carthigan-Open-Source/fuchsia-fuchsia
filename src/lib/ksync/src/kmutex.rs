@@ -4,7 +4,7 @@
 
 use crate::{
     ExclusiveLockPolicy, LockPolicy, LockToken, RawAssertHeldLock, RawLock, RawUntrackedIrqLock,
-    RawUntrackedLock, TryLockPolicy,
+    RawUntrackedLock, RawUntrackedStatefulLock, TryLockPolicy,
 };
 use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
@@ -264,6 +264,31 @@ impl<Class: LockClass, M: RawUntrackedIrqLock> KMutex<Class, M> {
         // live until the call returns.
         unsafe {
             self.mutex.release_irq_restore(state);
+        }
+    }
+}
+
+impl<Class: LockClass, M: RawUntrackedStatefulLock> KMutex<Class, M> {
+    /// Releases the underlying untracked lock with per-acquisition `state`, consuming `token`
+    /// (`TA_REL()`).
+    ///
+    /// # Safety
+    ///
+    /// - This lock must currently be exclusively held by the caller via an acquisition that
+    ///   produced `state`, and `token` must witness that acquisition, satisfying any platform
+    ///   preconditions of [`M::release_with`](RawUntrackedStatefulLock::release_with).
+    /// - No borrows of data guarded by this acquisition (derived from `token` or any other
+    ///   [`LockToken`]) may remain live.
+    /// - The allocation backing `self` must remain live until this call returns (see
+    ///   [`RawUntrackedStatefulLock::release_with`]).
+    #[inline]
+    pub unsafe fn release_with(&self, state: M::State, token: LockToken<'_, Class>) {
+        let _ = token;
+        // SAFETY: The caller guarantees that this lock is held with `state` and any platform
+        // preconditions satisfied, that no borrows of data guarded by this acquisition remain
+        // live, and that `self` stays live until the call returns.
+        unsafe {
+            self.mutex.release_with(state);
         }
     }
 }
@@ -2021,6 +2046,18 @@ mod tests {
         }
     }
 
+    impl RawUntrackedStatefulLock for MockIrqLock {
+        type State = u32;
+
+        /// # Safety
+        ///
+        /// `self` must be held by the caller in this single-threaded test.
+        unsafe fn release_with(&self, state: u32) {
+            assert!(self.held.swap(false, core::sync::atomic::Ordering::Release));
+            self.restored_irq.store(state, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     #[ksync::guarded]
     struct MockUntrackedIrqObj {
         #[mutex]
@@ -2066,6 +2103,18 @@ mod tests {
         }
         assert!(!obj.mu.raw_mutex().is_held());
         assert_eq!(obj.mu.raw_mutex().restored_irq.load(core::sync::atomic::Ordering::Relaxed), 42);
+
+        let saved = obj.mu.raw_mutex().acquire_irq_save_raw(77);
+        {
+            // SAFETY: `obj.mu` is held via `acquire_irq_save_raw` and `token` is consumed below.
+            let mut token = unsafe { obj.mu.assert_held() };
+            // SAFETY: `token` witnesses `obj.mu` on `obj`.
+            *unsafe { obj.guard_mu_mut(&mut token) }.val_mut() = 55;
+            // SAFETY: `obj.mu` is held with state `saved` and no guarded borrows remain live.
+            unsafe { obj.mu.release_with(saved, token) };
+        }
+        assert!(!obj.mu.raw_mutex().is_held());
+        assert_eq!(obj.mu.raw_mutex().restored_irq.load(core::sync::atomic::Ordering::Relaxed), 77);
 
         stack_pin_init!(let tracked = pin_init!(MockTrackedIrqObj {
             mu <- KMutex::init(),

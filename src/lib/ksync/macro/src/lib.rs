@@ -3216,12 +3216,13 @@ fn is_monitored_spinlock_type(tokens: &proc_macro2::TokenStream) -> bool {
 
 fn is_untracked_storage_type(tokens: &proc_macro2::TokenStream) -> bool {
     if let Ok(ty) = syn::parse2::<Type>(tokens.clone()) {
-        // The kernel's untracked `Mutex`, `SpinLock`, `MonitoredSpinLock`, and `BrwLock` types
-        // have generic names, so only match them as the final path segment (e.g. `Mutex` or
-        // `crate::kernel::mutex::Mutex`).
+        // The kernel's untracked `Mutex`, `CriticalMutex`, `SpinLock`, `MonitoredSpinLock`, and
+        // `BrwLock` types have generic names, so only match them as the final path segment (e.g.
+        // `Mutex` or `crate::kernel::mutex::Mutex`).
         // Matching is by name only: an alias of one under another name must be marked
         // `#[mutex(untracked)]` explicitly.
         is_type_last_named(&ty, "Mutex")
+            || is_type_last_named(&ty, "CriticalMutex")
             || is_type_last_named(&ty, "SpinLock")
             || is_type_last_named(&ty, "MonitoredSpinLock")
             || is_type_last_named(&ty, "BrwLock")
@@ -3916,11 +3917,13 @@ mod tests {
         assert!(!out_storage.contains("rust_lock_classes"), "unexpected section: {out_storage}");
         assert!(out_storage.contains("null_mut"), "expected null_mut ID: {out_storage}");
 
-        // The kernel's untracked `Mutex`, `SpinLock` and `MonitoredSpinLock`, named directly or by
-        // path.
+        // The kernel's untracked `Mutex`, `CriticalMutex`, `SpinLock` and `MonitoredSpinLock`,
+        // named directly or by path.
         for kernel_mutex in [
             quote! { Mutex },
             quote! { crate::kernel::mutex::Mutex },
+            quote! { CriticalMutex },
+            quote! { crate::kernel::mutex::CriticalMutex },
             quote! { SpinLock },
             quote! { crate::kernel::spinlock::SpinLock },
             quote! { MonitoredSpinLock },
@@ -3940,18 +3943,21 @@ mod tests {
             assert!(out_mutex.contains("null_mut"), "expected null_mut ID: {out_mutex}");
         }
 
-        // A type merely nested in a `Mutex` path segment is not the kernel's untracked `Mutex`.
-        let out_nested = guarded_impl(quote! {
-            struct NestedMutexPathObj {
-                #[mutex]
-                mu: KMutex<Mutex::Tracked>,
-                #[guarded_by(mu)]
-                val: u32,
-            }
-        })
-        .to_string();
-        assert!(!out_nested.contains("compile_error"), "unexpected error: {out_nested}");
-        assert!(out_nested.contains("rust_lock_classes"), "expected section: {out_nested}");
+        // A type merely nested in a `Mutex` or `CriticalMutex` path segment is not the kernel's
+        // untracked lock.
+        for nested_lock in [quote! { Mutex::Tracked }, quote! { CriticalMutex::Tracked }] {
+            let out_nested = guarded_impl(quote! {
+                struct NestedMutexPathObj {
+                    #[mutex]
+                    mu: KMutex<#nested_lock>,
+                    #[guarded_by(mu)]
+                    val: u32,
+                }
+            })
+            .to_string();
+            assert!(!out_nested.contains("compile_error"), "unexpected error: {out_nested}");
+            assert!(out_nested.contains("rust_lock_classes"), "expected section: {out_nested}");
+        }
 
         let out_explicit = guarded_impl(quote! {
             struct ExplicitUntrackedObj {
