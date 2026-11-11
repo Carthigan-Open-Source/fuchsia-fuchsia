@@ -40,6 +40,7 @@ test_suite(
         "//src/lib/testing/temp_test_env:lib_test",
         "//src/lib/transfer_manifest:transfer_manifest_test",
         "//src/lib/utf_conversion:host_tests",
+        "//src/lib/uuid:host_tests",
         "//src/lib/zxc/tests:zxc_host_unittests",
     ],
 )
@@ -126,6 +127,7 @@ test_suite(
         "//src/lib/testing/predicates:tests",
         "//src/lib/ui/carnelian:carnelian-tests",
         "//src/lib/utf_conversion:tests",
+        "//src/lib/uuid:tests",
         "//src/lib/vmo_store:tests",
         "//src/lib/watch_handler:watch-handler-tests",
         "//src/lib/zxc/tests:zxc-tests",
