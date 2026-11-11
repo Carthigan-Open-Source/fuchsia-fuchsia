@@ -91,20 +91,9 @@ fuchsia_component("vkcopy_test_child_component") {
   cm_label = ":vkcopy_child_manifest"
 }
 
-fuchsia_structured_config_values("default_config") {
-  cm_label = ":vkcopy_child_manifest"
-  values = {
-    gpu_vendor_id = 0
-    disabled_test_pattern = ""
-  }
-}
-
 fuchsia_package("vkcopy_test_child_package") {
   package_name = "vkcopy-test"
-  deps = [
-    ":default_config",
-    ":vkcopy_test_child_component",
-  ]
+  deps = [ ":vkcopy_test_child_component" ]
 }
 
 if (current_toolchain == default_toolchain) {
