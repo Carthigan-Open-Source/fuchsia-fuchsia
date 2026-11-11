@@ -21,6 +21,8 @@ test_suite(
     name = "target_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
+        "//src/lib/diagnostics/fidl_log_message_parser/integration:tests",
+        "//src/lib/diagnostics/fidl_log_message_parser/tests",
         "//src/lib/diagnostics/inspect/contrib/rust:fuchsia-inspect-contrib-tests",
         "//src/lib/diagnostics/inspect/derive/tests:fuchsia-inspect-derive-tests",
         "//src/lib/diagnostics/inspect/runtime/rust:tests",
