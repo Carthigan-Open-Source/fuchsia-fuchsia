@@ -537,13 +537,16 @@ impl DeviceRegistry {
         build_directory: impl FnOnce(&Device, &SimpleDirectoryMutator),
     ) -> Device {
         self.devices(metadata.mode).get(metadata.devt).expect("device is registered");
-        let device = self.objects.create_device(
-            name,
-            parent,
-            Some(subsystem.into()),
-            Some(metadata.clone()),
-            build_directory,
-        );
+        let device = self
+            .objects
+            .create_device(
+                name,
+                parent,
+                Some(subsystem.into()),
+                Some(metadata.clone()),
+                build_directory,
+            )
+            .expect("create sysfs device");
 
         if kernel.features.devtmpfs {
             if let Err(err) = devtmpfs_create_device(kernel, metadata) {
@@ -593,13 +596,10 @@ impl DeviceRegistry {
         subsystem: Option<DeviceSubsystem>,
         build_directory: impl FnOnce(&Device, &SimpleDirectoryMutator),
     ) -> Device {
-        let device = self.objects.create_device(
-            name,
-            parent,
-            subsystem,
-            /* metadata = */ None,
-            build_directory,
-        );
+        let device = self
+            .objects
+            .create_device(name, parent, subsystem, /* metadata = */ None, build_directory)
+            .expect("create sysfs device");
         self.dispatch_uevent(UEventAction::Add, device.clone());
         device
     }

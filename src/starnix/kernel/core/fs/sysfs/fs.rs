@@ -168,9 +168,6 @@ impl SysFs {
 
         dir.subdir("devices", dir_mode, |dir| {
             dir.subdir("leds", dir_mode, |_dir| {});
-            dir.subdir("virtual", dir_mode, |dir| {
-                dir.subdir("leds", dir_mode, |_dir| {});
-            });
         });
 
         fs

@@ -145,12 +145,17 @@ impl Device {
     }
 
     pub fn dir(&self) -> Option<Arc<SimpleDirectory>> {
+        self.dir.upgrade().filter(|dir| !dir.is_removed())
+    }
+
+    #[cfg(test)]
+    pub(super) fn raw_dir(&self) -> Option<Arc<SimpleDirectory>> {
         self.dir.upgrade()
     }
 
     /// Modifies this device's sysfs directory if the device is still registered in sysfs.
     pub fn edit_dir(&self, kernel: &Kernel, callback: impl FnOnce(&SimpleDirectoryMutator)) {
-        if let Some(dir) = self.dir.upgrade() {
+        if let Some(dir) = self.dir() {
             dir.edit(kernel.device_registry.objects.fs(), callback);
         }
     }

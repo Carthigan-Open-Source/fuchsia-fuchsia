@@ -10,6 +10,8 @@ use crate::vfs::pseudo::simple_directory::{SimpleDirectory, SimpleDirectoryMutat
 use crate::vfs::pseudo::stub_empty_file::StubEmptyFile;
 use crate::vfs::{FileSystemHandle, FsStr, FsString};
 use starnix_logging::bug_ref;
+use starnix_uapi::errno;
+use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use std::sync::{Arc, OnceLock};
 
@@ -98,8 +100,11 @@ impl KObjectStore {
                     /* parent = */ None,
                     /* subsystem = */ None,
                     /* metadata = */ None,
-                    |_, _| {},
+                    |_, dir| {
+                        dir.subdir("leds", 0o755, |_| {});
+                    },
                 )
+                .expect("can create virtual root device")
             })
             .clone()
     }
@@ -115,6 +120,7 @@ impl KObjectStore {
                     /* metadata = */ None,
                     build_device_directory,
                 )
+                .expect("can create platform root device")
             })
             .clone()
     }
@@ -132,6 +138,7 @@ impl KObjectStore {
                     /* metadata = */ None,
                     |_, _| {},
                 )
+                .expect("can create system root device")
             })
             .clone()
     }
@@ -149,6 +156,7 @@ impl KObjectStore {
                     /* metadata = */ None,
                     build_device_directory,
                 )
+                .expect("can create soc device")
             })
             .clone()
     }
@@ -271,16 +279,15 @@ impl KObjectStore {
         class
     }
 
-    /// Create a device and add that device to the store.
+    /// Creates a device in `sysfs` and links it into its subsystem and `/sys/dev` views.
     ///
-    /// Rather than use this function directly, you should register your device with the
-    /// [`DeviceRegistry`](crate::device::DeviceRegistry). The
-    /// [`DeviceRegistry`](crate::device::DeviceRegistry) will create the KObject for the device as
-    /// part of the registration process.
+    /// Returns `EEXIST` if the device directory or any of its subsystem, `/sys/block`, or
+    /// `/sys/dev` symlinks already exists, or `ENOENT` if `parent` has already been removed from
+    /// `sysfs`.
     ///
-    /// If you create the device yourself, userspace will not be able to instantiate the
-    /// device because the [`DeviceId`](starnix_uapi::device_id::DeviceId) will not be registered
-    /// with the [`DeviceRegistry`](crate::device::DeviceRegistry).
+    /// Rather than calling this method directly, add devices through
+    /// [`DeviceRegistry`](crate::device::DeviceRegistry) so device numbers and uevent notifications
+    /// are coordinated with `sysfs` creation.
     pub(super) fn create_device(
         &self,
         name: &FsStr,
@@ -288,65 +295,95 @@ impl KObjectStore {
         subsystem: Option<Subsystem>,
         metadata: Option<DeviceMetadata>,
         build_directory: impl FnOnce(&Device, &SimpleDirectoryMutator),
-    ) -> Device {
+    ) -> Result<Device, Errno> {
         let parent = match (parent, &subsystem) {
             (None, Some(Subsystem::Class(_))) => Some(self.virtual_device()),
             (parent, _) => parent,
         };
+        let parent_dir = match parent.as_ref() {
+            Some(parent) => parent.dir().ok_or_else(|| errno!(ENOENT))?,
+            None => self.ensure_dir(&[b"devices".into()]),
+        };
         let dir = if let Some(glue_dir) =
             Device::glue_dir_name_for(parent.as_ref(), subsystem.as_ref())
         {
-            let parent_dir = parent
-                .as_ref()
-                .and_then(Device::dir)
-                .expect("parent device directory exists in sysfs");
-            parent_dir.nested_subdir(self.fs(), glue_dir, 0o755, name, 0o755)
-        } else if let Some(parent) = parent.as_ref() {
-            let parent_dir = parent.dir().expect("parent device directory exists in sysfs");
-            parent_dir.subdir(self.fs(), name, 0o755)
+            parent_dir.create_nested_subdir(self.fs(), glue_dir, 0o755, name, 0o755)?
         } else {
-            self.ensure_dir(&[b"devices".into()]).subdir(self.fs(), name, 0o755)
+            parent_dir.create_subdir(self.fs(), name, 0o755)?
         };
         let device = Device::new(name.to_owned(), parent, subsystem, metadata, dir.clone());
+        let mut rollback =
+            scopeguard::guard(Vec::<(Arc<SimpleDirectory>, FsString)>::new(), |links| {
+                for (link_dir, link_name) in links.into_iter().rev() {
+                    link_dir.remove(link_name.as_ref());
+                }
+                self.remove_device_dir(&device);
+            });
+        for (link_dir, link_name, target) in
+            self.device_symlinks(&device, /* create_dirs = */ true)
+        {
+            link_dir.create_symlink(self.fs(), link_name.as_ref(), target.as_ref())?;
+            rollback.push((link_dir, link_name));
+        }
+        scopeguard::ScopeGuard::into_inner(rollback);
         dir.edit(self.fs(), |mutator| {
             build_directory(&device, mutator);
         });
-        self.add(&device);
-        device
+        Ok(device)
     }
 
-    fn add(&self, device: &Device) {
-        let name = device.name();
+    fn symlink_dir(&self, path: &[&FsStr], create: bool) -> Option<Arc<SimpleDirectory>> {
+        if create { Some(self.ensure_dir(path)) } else { self.lookup_dir(path) }
+    }
 
-        // Insert the newly created device into various views.
+    /// Returns `(link_dir, link_name, target)` entries for `device` in the order they should be
+    /// created (and reverse of the order they should be removed).
+    fn device_symlinks(
+        &self,
+        device: &Device,
+        create_dirs: bool,
+    ) -> Vec<(Arc<SimpleDirectory>, FsString, FsString)> {
+        let mut links = Vec::with_capacity(3);
+        let name = device.name().to_owned();
         match device.subsystem() {
             Some(Subsystem::Bus(bus)) => {
-                bus.devices().edit(self.fs(), |dir| {
-                    dir.symlink(name, device.path_from_depth(3).as_ref());
-                });
+                links.push((bus.devices().clone(), name.clone(), device.path_from_depth(3)));
             }
             Some(Subsystem::Class(class)) => {
-                class.devices().edit(self.fs(), |dir| {
-                    dir.symlink(name, device.path_from_depth(2).as_ref());
-                });
+                links.push((class.devices().clone(), name.clone(), device.path_from_depth(2)));
             }
             None => {}
         }
-
         if let Some(metadata) = device.metadata() {
-            let device_number = FsString::from(metadata.devt.to_string());
             let dev_subdir: &FsStr = match metadata.mode {
                 DeviceMode::Block => {
-                    self.ensure_dir(&[b"block".into()]).edit(self.fs(), |dir| {
-                        dir.symlink(name, device.path_from_depth(1).as_ref());
-                    });
+                    if let Some(dir) = self.symlink_dir(&[b"block".into()], create_dirs) {
+                        links.push((dir, name, device.path_from_depth(1)));
+                    }
                     b"block".into()
                 }
                 DeviceMode::Char => b"char".into(),
             };
-            self.ensure_dir(&[b"dev".into(), dev_subdir]).edit(self.fs(), |dir| {
-                dir.symlink(device_number.as_ref(), device.path_from_depth(2).as_ref());
-            });
+            if let Some(dir) = self.symlink_dir(&[b"dev".into(), dev_subdir], create_dirs) {
+                links.push((dir, metadata.devt.to_string().into(), device.path_from_depth(2)));
+            }
+        }
+        links
+    }
+
+    fn remove_device_dir(&self, device: &Device) {
+        let name = device.name();
+        let parent_dir = match device.parent() {
+            Some(parent) => parent.dir(),
+            None => self.lookup_dir(&[b"devices".into()]),
+        };
+        let Some(parent_dir) = parent_dir else {
+            return;
+        };
+        if let Some(glue_dir) = device.glue_dir_name() {
+            parent_dir.remove_from_subdir_if_empty(glue_dir, name);
+        } else {
+            parent_dir.remove(name);
         }
     }
 
@@ -356,45 +393,13 @@ impl KObjectStore {
     ///
     /// Most clients hold weak references to KObjects, which means those references will become
     /// invalid shortly after this function is called.
-    pub fn remove(&self, device: &Device) {
-        let name = device.name();
-        // Remove the device from its views in the reverse order in which it was added.
-        if let Some(metadata) = device.metadata() {
-            let device_number: FsString = metadata.devt.to_string().into();
-            let dev_subdir: &FsStr = match metadata.mode {
-                DeviceMode::Block => {
-                    if let Some(block_dir) = self.lookup_dir(&[b"block".into()]) {
-                        block_dir.remove(name);
-                    }
-                    b"block".into()
-                }
-                DeviceMode::Char => b"char".into(),
-            };
-            if let Some(dev_dir) = self.lookup_dir(&[b"dev".into(), dev_subdir]) {
-                dev_dir.remove(device_number.as_ref());
-            }
+    pub(super) fn remove(&self, device: &Device) {
+        for (link_dir, link_name, _) in
+            self.device_symlinks(device, /* create_dirs = */ false).into_iter().rev()
+        {
+            link_dir.remove(link_name.as_ref());
         }
-        match device.subsystem() {
-            Some(Subsystem::Bus(bus)) => {
-                bus.devices().remove(name);
-            }
-            Some(Subsystem::Class(class)) => {
-                class.devices().remove(name);
-            }
-            None => {}
-        }
-        // Finally, remove the device from the object store.
-        if let Some(glue_dir) = device.glue_dir_name() {
-            if let Some(parent_dir) = device.parent().and_then(Device::dir) {
-                parent_dir.remove_from_subdir_if_empty(glue_dir, name);
-            }
-        } else if let Some(parent) = device.parent() {
-            if let Some(parent_dir) = parent.dir() {
-                parent_dir.remove(name);
-            }
-        } else if let Some(devices_dir) = self.lookup_dir(&[b"devices".into()]) {
-            devices_dir.remove(name);
-        }
+        self.remove_device_dir(device);
     }
 }
 
@@ -422,5 +427,279 @@ fn add_stub_attributes(dir: &SimpleDirectoryMutator, names: &[&str]) {
             StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
             mode!(IFREG, 0o444),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::spawn_kernel_and_run;
+    use crate::vfs::{LookupContext, NamespaceNode};
+    use starnix_uapi::device_id::DeviceId;
+
+    fn create_test_device(
+        store: &KObjectStore,
+        name: &str,
+        parent: Option<Device>,
+        subsystem: Option<Subsystem>,
+        metadata: Option<DeviceMetadata>,
+    ) -> Result<Device, Errno> {
+        store.create_device(name.into(), parent, subsystem, metadata, build_device_directory)
+    }
+
+    fn test_metadata(name: &str, major: u32, minor: u32, mode: DeviceMode) -> DeviceMetadata {
+        DeviceMetadata::new(name.into(), DeviceId::new(major, minor), mode)
+    }
+
+    #[::fuchsia::test]
+    async fn create_device_rejects_duplicate_device_dir() {
+        spawn_kernel_and_run(async |current_task| {
+            let store = &current_task.kernel().device_registry.objects;
+
+            create_test_device(store, "root_dev", None, None, None).expect("create root_dev");
+            assert_eq!(
+                create_test_device(store, "root_dev", None, None, None).unwrap_err(),
+                errno!(EEXIST)
+            );
+            assert!(store.root.lookup("devices/root_dev/uevent".into()).is_some());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn create_device_rolls_back_on_subsystem_symlink_conflict() {
+        spawn_kernel_and_run(async |current_task| {
+            let store = &current_task.kernel().device_registry.objects;
+            let root = &store.root;
+            let root_dev =
+                create_test_device(store, "root_dev", None, None, None).expect("create root_dev");
+
+            let bus = store.get_or_create_bus("test_bus".into());
+            create_test_device(store, "bus_dev", None, Some(bus.clone().into()), None)
+                .expect("create bus_dev");
+            assert_eq!(
+                create_test_device(
+                    store,
+                    "bus_dev",
+                    Some(root_dev.clone()),
+                    Some(bus.into()),
+                    None
+                )
+                .unwrap_err(),
+                errno!(EEXIST)
+            );
+            assert!(root.lookup("devices/root_dev/bus_dev".into()).is_none());
+            assert!(root.lookup("devices/bus_dev/uevent".into()).is_some());
+            assert!(root.lookup("bus/test_bus/devices/bus_dev".into()).is_some());
+
+            // Class symlink collision when parent has no other children in `<class>` prunes the
+            // empty `<class>` glue directory under `root_dev`.
+            let class = store.get_or_create_class("test_class".into());
+            create_test_device(store, "class_dev", None, Some(class.clone().into()), None)
+                .expect("create class_dev");
+            assert_eq!(
+                create_test_device(
+                    store,
+                    "class_dev",
+                    Some(root_dev.clone()),
+                    Some(class.clone().into()),
+                    None,
+                )
+                .unwrap_err(),
+                errno!(EEXIST)
+            );
+            assert!(root.lookup("devices/root_dev/test_class".into()).is_none());
+            assert!(root.lookup("devices/virtual/test_class/class_dev/uevent".into()).is_some());
+            assert!(root.lookup("class/test_class/class_dev".into()).is_some());
+
+            // Class symlink collision when `<class>` glue directory already holds another child
+            // preserves that sibling while rolling back the failed entry.
+            create_test_device(
+                store,
+                "sibling_dev",
+                Some(root_dev.clone()),
+                Some(class.clone().into()),
+                None,
+            )
+            .expect("create sibling_dev");
+            assert_eq!(
+                create_test_device(store, "class_dev", Some(root_dev), Some(class.into()), None)
+                    .unwrap_err(),
+                errno!(EEXIST)
+            );
+            assert!(root.lookup("devices/root_dev/test_class/class_dev".into()).is_none());
+            assert!(root.lookup("devices/root_dev/test_class/sibling_dev/uevent".into()).is_some());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn create_device_rolls_back_on_block_symlink_conflict() {
+        spawn_kernel_and_run(async |current_task| {
+            let store = &current_task.kernel().device_registry.objects;
+            let root = &store.root;
+            let root_dev =
+                create_test_device(store, "root_dev", None, None, None).expect("create root_dev");
+            let bus = store.get_or_create_bus("test_bus".into());
+
+            create_test_device(
+                store,
+                "blk_collide",
+                None,
+                Some(store.block_class().into()),
+                Some(test_metadata("blk_collide", 250, 0, DeviceMode::Block)),
+            )
+            .expect("create blk1");
+            assert_eq!(
+                create_test_device(
+                    store,
+                    "blk_collide",
+                    Some(root_dev),
+                    Some(bus.into()),
+                    Some(test_metadata("blk_collide", 250, 1, DeviceMode::Block)),
+                )
+                .unwrap_err(),
+                errno!(EEXIST)
+            );
+            assert!(root.lookup("devices/root_dev/blk_collide".into()).is_none());
+            assert!(root.lookup("bus/test_bus/devices/blk_collide".into()).is_none());
+            assert!(root.lookup("dev/block/250:1".into()).is_none());
+            assert!(root.lookup("block/blk_collide".into()).is_some());
+            assert!(root.lookup("class/block/blk_collide".into()).is_some());
+            assert!(root.lookup("dev/block/250:0".into()).is_some());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn create_device_rolls_back_on_dev_symlink_conflict() {
+        spawn_kernel_and_run(async |current_task| {
+            let store = &current_task.kernel().device_registry.objects;
+            let root = &store.root;
+            let root_dev =
+                create_test_device(store, "root_dev", None, None, None).expect("create root_dev");
+            let class = store.get_or_create_class("test_class".into());
+
+            create_test_device(
+                store,
+                "chr1",
+                None,
+                Some(class.clone().into()),
+                Some(test_metadata("chr1", 251, 0, DeviceMode::Char)),
+            )
+            .expect("create chr1");
+            assert_eq!(
+                create_test_device(
+                    store,
+                    "chr2",
+                    Some(root_dev.clone()),
+                    Some(class.clone().into()),
+                    Some(test_metadata("chr2", 251, 0, DeviceMode::Char)),
+                )
+                .unwrap_err(),
+                errno!(EEXIST)
+            );
+            assert!(root.lookup("devices/root_dev/test_class/chr2".into()).is_none());
+            assert!(root.lookup("class/test_class/chr2".into()).is_none());
+            assert!(root.lookup("dev/char/251:0".into()).is_some());
+
+            create_test_device(
+                store,
+                "blk1",
+                None,
+                Some(store.block_class().into()),
+                Some(test_metadata("blk1", 250, 0, DeviceMode::Block)),
+            )
+            .expect("create blk1");
+            assert_eq!(
+                create_test_device(
+                    store,
+                    "blk_dup_devt",
+                    Some(root_dev),
+                    Some(store.block_class().into()),
+                    Some(test_metadata("blk_dup_devt", 250, 0, DeviceMode::Block)),
+                )
+                .unwrap_err(),
+                errno!(EEXIST)
+            );
+            assert!(root.lookup("devices/root_dev/block".into()).is_none());
+            assert!(root.lookup("class/block/blk_dup_devt".into()).is_none());
+            assert!(root.lookup("block/blk_dup_devt".into()).is_none());
+            assert!(root.lookup("dev/block/250:0".into()).is_some());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn create_device_rejects_removed_parent_even_when_cached() {
+        spawn_kernel_and_run(async |current_task| {
+            let store = &current_task.kernel().device_registry.objects;
+            let root = &store.root;
+            let root_dev =
+                create_test_device(store, "root_dev", None, None, None).expect("create root_dev");
+            let class = store.get_or_create_class("test_class".into());
+            let sibling_dev = create_test_device(
+                store,
+                "sibling_dev",
+                Some(root_dev.clone()),
+                Some(class.clone().into()),
+                None,
+            )
+            .expect("create sibling_dev");
+
+            // Populate VFS `DirEntry` caches for `root_dev` and `sibling_dev` without flushing
+            // `DelayedReleaser` after removal.
+            let sysfs_root = NamespaceNode::new_anonymous(store.fs().root().clone());
+            let mut context = LookupContext::default();
+            let _cached_root_dev = current_task
+                .lookup_path(&mut context, sysfs_root.clone(), "devices/root_dev".into())
+                .expect("lookup devices/root_dev in sysfs VFS");
+            let mut context = LookupContext::default();
+            let _cached_sibling_dev = current_task
+                .lookup_path(
+                    &mut context,
+                    sysfs_root,
+                    "devices/root_dev/test_class/sibling_dev".into(),
+                )
+                .expect("lookup sibling_dev in sysfs VFS");
+
+            store.remove(&sibling_dev);
+            store.remove(&root_dev);
+            assert!(root_dev.raw_dir().is_some());
+            assert!(root_dev.dir().is_none());
+            assert!(sibling_dev.raw_dir().is_some());
+            assert!(sibling_dev.dir().is_none());
+
+            assert_eq!(
+                create_test_device(store, "orphan_direct", Some(root_dev.clone()), None, None)
+                    .unwrap_err(),
+                errno!(ENOENT)
+            );
+            assert_eq!(
+                create_test_device(
+                    store,
+                    "orphan_class",
+                    Some(root_dev),
+                    Some(class.clone().into()),
+                    None,
+                )
+                .unwrap_err(),
+                errno!(ENOENT)
+            );
+            assert_eq!(
+                create_test_device(
+                    store,
+                    "orphan_under_class",
+                    Some(sibling_dev),
+                    Some(class.into()),
+                    None,
+                )
+                .unwrap_err(),
+                errno!(ENOENT)
+            );
+            assert!(root.lookup("class/test_class/orphan_class".into()).is_none());
+            assert!(root.lookup("class/test_class/orphan_under_class".into()).is_none());
+        })
+        .await;
     }
 }
