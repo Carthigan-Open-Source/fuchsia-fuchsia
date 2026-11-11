@@ -522,6 +522,7 @@ def detect_package_mode(
     after_gn: str | None,
     after_bazel: str | None,
     is_gn2gone_commit: bool = False,
+    before_bazel: str | None = None,
 ) -> str:
     """Classifies a touched package's migration mode."""
     had_sentinel = bool(before_gn and SENTINEL_RE.search(before_gn))
@@ -534,6 +535,18 @@ def detect_package_mode(
         return "case3_gn2gone"
     if is_gn2gone_commit and has_bazel and not has_sentinel:
         return "case3_gn2gone"
+    # A package that keeps its sentinel-less BUILD.gn and whose
+    # pre-existing BUILD.bazel (e.g. only a license target) is unchanged was
+    # not migrated: it is a GN package touched only to edit GN-side wiring
+    # (such as dropping a migrated child from a test list), not Case 1.
+    if (
+        has_bazel
+        and after_gn
+        and after_gn.strip()
+        and before_gn
+        and (before_bazel or "") == (after_bazel or "")
+    ):
+        return "gn_only"
     if has_bazel:
         return "case1_full_removal"
     return "gn_only"
@@ -1479,6 +1492,7 @@ def verify_parity(
             pstate.after_gn,
             pstate.after_bazel,
             is_gn2gone_commit=footers.is_gn2gone,
+            before_bazel=pstate.before_bazel,
         )
         kept_gn_by_pkg[norm_pkg] = _kept_gn_test_names_above_sentinel(
             pstate.after_gn, pstate.after_bazel

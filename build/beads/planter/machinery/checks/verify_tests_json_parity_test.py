@@ -1522,6 +1522,31 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
             ]
             self.assertEqual(cq_errors, [])
 
+    def test_16_unmigrated_gn_package_with_unchanged_bazel_is_not_case1(
+        self,
+    ) -> None:
+        gn = 'group("tests") {\n  deps = [ ":foo_bind_test" ]\n}\n'
+        gn_edited = 'group("tests") {\n  deps = []\n}\n'
+        license_bazel = 'fuchsia_licenses(name = "pkg")\n'
+        self.assertEqual(
+            vtp.detect_package_mode(
+                gn, gn_edited, license_bazel, before_bazel=license_bazel
+            ),
+            "gn_only",
+        )
+        # A newly written BUILD.bazel next to a kept GN file stays Case 1.
+        self.assertEqual(
+            vtp.detect_package_mode(gn, gn_edited, license_bazel),
+            "case1_full_removal",
+        )
+        # Deleting BUILD.gn stays Case 1 even if BUILD.bazel is unchanged.
+        self.assertEqual(
+            vtp.detect_package_mode(
+                gn, None, license_bazel, before_bazel=license_bazel
+            ),
+            "case1_full_removal",
+        )
+
     def test_15_multiline_planter_managed_args_gn_and_large_scoped_error(
         self,
     ) -> None:
