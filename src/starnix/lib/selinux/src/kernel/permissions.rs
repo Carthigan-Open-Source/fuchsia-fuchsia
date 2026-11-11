@@ -53,6 +53,10 @@ macro_rules! subset_enum {
         }
 
         paste! {
+            const _: () = {
+                $(let _ = PermissionSet::<[<$variant Permission>]>::from as fn(PermissionSet<$common_permission>) -> _;)*
+            };
+
             impl ForClass<$name> for $common_permission {
                 type Output = KernelPermission;
 
@@ -66,10 +70,9 @@ macro_rules! subset_enum {
             impl ForClass<$name> for PermissionSet<$common_permission> {
                 type Output = KernelPermissionSet;
 
+                #[inline]
                 fn for_class(&self, class: $name) -> KernelPermissionSet {
-                    match class {
-                        $($name::$variant => PermissionSet::<[<$variant Permission>]>::from(*self).into(),)*
-                    }
+                    KernelPermissionSet::new(class.into(), self.access_vector)
                 }
             }
         }
@@ -265,6 +268,7 @@ declare_kernel_classes! {
 }
 
 impl From<FsNodeClass> for KernelClass {
+    #[inline]
     fn from(class: FsNodeClass) -> Self {
         match class {
             FsNodeClass::File(file_class) => file_class.into(),
@@ -623,6 +627,13 @@ macro_rules! class_permission_enum {
         paste! {
             macro_rules! [<impl_from_ $name:snake>] {
                 ($d target:ident $d (for $d _kernel_class:ident)?) => {
+                    // Derived permission enums prepend the common permission variants in the same
+                    // order, so each common variant has the same numeric discriminant and
+                    // `AccessVector` bit position in both `$name` and `$target`.
+                    const _: () = {
+                        $(assert!($name::$variant as u8 == $d target::$variant as u8);)*
+                    };
+
                     impl From<$name> for $d target {
                         #[inline]
                         fn from(other: $name) -> Self {
@@ -635,23 +646,17 @@ macro_rules! class_permission_enum {
                     impl From<$name> for PermissionSet<$d target> {
                         #[inline]
                         fn from(other: $name) -> Self {
-                            $d target::from(other).into()
+                            PermissionSet::<$name>::from(other).into()
                         }
                     }
 
                     impl From<PermissionSet<$name>> for PermissionSet<$d target> {
                         #[inline]
                         fn from(other: PermissionSet<$name>) -> Self {
-                            let mut result = Self::empty();
-                            $(
-                                if other.access_vector
-                                    & PermissionSet::<$name>::from($name::$variant).access_vector
-                                    != AccessVector::NONE
-                                {
-                                    result |= $d target::$variant;
-                                }
-                            )*
-                            result
+                            Self {
+                                access_vector: other.access_vector,
+                                _marker: std::marker::PhantomData,
+                            }
                         }
                     }
                 };
@@ -837,6 +842,7 @@ impl<T: Into<FsNodeClass>> ForClass<T> for CommonFsNodePermission {
 impl<T: Into<FsNodeClass>> ForClass<T> for PermissionSet<CommonFsNodePermission> {
     type Output = KernelPermissionSet;
 
+    #[inline]
     fn for_class(&self, class: T) -> KernelPermissionSet {
         match class.into() {
             FsNodeClass::File(file_class) => {
