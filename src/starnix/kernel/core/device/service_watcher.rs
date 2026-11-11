@@ -8,9 +8,7 @@
 use crate::device::kobject::Device;
 use crate::task::{CurrentTask, Kernel};
 use anyhow::Context as _;
-use fidl::endpoints::{
-    MemberOpener, Proxy as _, ServiceMarker, ServiceProxy as _, SynchronousProxy,
-};
+use fidl::endpoints::{MemberOpener, Proxy, ServiceMarker, ServiceProxy as _, SynchronousProxy};
 use fidl_fuchsia_io as fio;
 use fuchsia_async as fasync;
 use fuchsia_component::client as fclient;
@@ -37,6 +35,14 @@ impl<P: SynchronousProxy + Send + Sync + 'static> MonitoredChannel for P {
     }
 }
 
+struct AsyncProxyChannel<P>(P);
+
+impl<P: Proxy + Send + Sync + 'static> MonitoredChannel for AsyncProxyChannel<P> {
+    fn as_channel(&self) -> &zx::Channel {
+        self.0.as_channel().as_ref()
+    }
+}
+
 /// Registration scope passed to a driver's `bind` callback for a discovered FIDL service instance.
 ///
 /// Devices registered through [`Self::add_scoped_device`] and cleanup callbacks registered via
@@ -58,6 +64,13 @@ impl ServiceBindingScope {
     /// remote peer closes its endpoint.
     pub fn monitor_channel<P: SynchronousProxy + Send + Sync + 'static>(&mut self, proxy: Arc<P>) {
         self.monitored_channel = Some(proxy);
+    }
+
+    /// Retains an async FIDL `proxy` for the duration of the binding and monitors its underlying
+    /// Zircon channel for `ZX_CHANNEL_PEER_CLOSED`, running all registered teardown hooks when the
+    /// remote peer closes its endpoint.
+    pub fn monitor_async_channel<P: Proxy + Send + Sync + 'static>(&mut self, proxy: P) {
+        self.monitored_channel = Some(Arc::new(AsyncProxyChannel(proxy)));
     }
 
     /// Registers `hook` to be invoked on the kernel's main async executor with
