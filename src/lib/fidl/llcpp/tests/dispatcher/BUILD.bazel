@@ -16,6 +16,16 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "tests",
+    tests = [
+        ":fidl_llcpp_dispatcher_tests",
+        ":fidl_llcpp_endpoints_tests_test",
+        ":fidl_llcpp_private_intrusive_wavl_tree_tests",
+    ],
+    visibility = ["//src/lib:__pkg__"],
+)
+
 fx_cc_library(
     name = "client_test_helpers",
     testonly = True,
