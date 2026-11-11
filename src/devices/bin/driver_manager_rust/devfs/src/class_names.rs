@@ -43,16 +43,6 @@ pub static CLASS_NAME_TO_SERVICE: phf::Map<&'static str, ServiceEntry> = phf_map
         service_name: "fuchsia.power.battery.InfoService",
         member_name: "device",
     },
-    "bt-emulator" => ServiceEntry {
-        state: State::DevfsAndService,
-        service_name: "fuchsia.hardware.bluetooth.EmulatorService",
-        member_name: "device",
-    },
-    "bt-hci" => ServiceEntry {
-        state: State::DevfsAndService,
-        service_name: "fuchsia.hardware.bluetooth.Service",
-        member_name: "vendor",
-    },
     "clock-impl" => ServiceEntry {
         state: State::DevfsAndService,
         service_name: "fuchsia.hardware.clock.measure.Service",
