@@ -552,16 +552,24 @@ mod test {
         let temp_root = std::env::temp_dir()
             .join(format!("doc_checker_main_ref_folder_{}", std::process::id()));
         let docs_dir = temp_root.join("docs");
+        // Distinct from root/api_docs so post_check must resolve via reference_docs_root.
+        let ref_dir = temp_root.join("generated_ref");
         std::fs::create_dir_all(&docs_dir)?;
+        std::fs::create_dir_all(&ref_dir)?;
 
         std::fs::write(
             docs_dir.join("_toc.yaml"),
-            "toc:\n- path: /docs/README.md\n  title: Docs\n",
+            "toc:\n- path: /docs/README.md\n  title: Docs\n- path: /api_docs/generated.md\n  title: API\n- include: /api_docs/_toc.yaml\n",
         )?;
         std::fs::write(
             docs_dir.join("README.md"),
             "# Docs\n\nSee [API](/api_docs/missing.md#sec).\n",
         )?;
+        std::fs::write(
+            ref_dir.join("_toc.yaml"),
+            "toc:\n- path: /api_docs/generated.md\n  title: API\n",
+        )?;
+        std::fs::write(ref_dir.join("generated.md"), "# Generated\n")?;
 
         let custom_opt = DocCheckerArgs {
             root: temp_root.clone(),
@@ -570,7 +578,7 @@ mod test {
             check_external_links: false,
             json: false,
             allow_fuchsia_src_links: false,
-            reference_docs_root: None,
+            reference_docs_root: Some(ref_dir),
             skip_link_check: false,
             allow_unreferenced_hidden: false,
             // Relative path with trailing slash must normalize to "/api_docs".
@@ -597,6 +605,13 @@ mod test {
         assert_eq!(custom_result?, None);
 
         let default_errors = default_result?.expect("default /reference must reject /api_docs");
+        assert!(
+            default_errors.iter().any(|e| {
+                e.message
+                    .contains("in-tree link to /api_docs/generated.md must be in '/docs' or '/reference' directory")
+            }),
+            "expected _toc.yaml error for unconfigured /api_docs, got {default_errors:?}"
+        );
         assert!(
             default_errors.iter().any(|e| {
                 e.message.contains("in-tree link to /api_docs/missing.md#sec could not be found")

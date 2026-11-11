@@ -12,8 +12,7 @@ use crate::link_checker::{
 };
 use crate::path_ext::{DocPathExt, is_reference_path, normalize_path};
 use crate::{
-    DEFAULT_REFERENCE_FOLDER, DocCheckError, DocCheckerArgs, DocLine, DocYamlCheck, ExemptionSet,
-    ReachabilityGraph,
+    DocCheckError, DocCheckerArgs, DocLine, DocYamlCheck, ExemptionSet, ReachabilityGraph,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -593,6 +592,7 @@ impl DocYamlCheck for YamlChecker {
                     filename,
                     yaml_value,
                     self.allow_fuchsia_src_links,
+                    &self.reference_folder,
                 ),
                 Some("_tools.yaml") => {
                     let (entries, errors) = check_tools(
@@ -669,11 +669,11 @@ impl DocYamlCheck for YamlChecker {
                 // remove paths to markdown
                 if let Some(path_list) = toc.get_paths() {
                     for p in path_list {
-                        if is_external_path(&p, Path::new(DEFAULT_REFERENCE_FOLDER)) {
+                        if is_external_path(&p, &self.reference_folder) {
                             if let Some(reference_root) = &self.reference_docs_root {
-                                if p.starts_with("/reference") {
-                                    let rel_path =
-                                        p.strip_prefix("/reference/").unwrap_or(p.as_str());
+                                if let Some(rel_path) =
+                                    reference_rel_path(&p, &self.reference_folder)
+                                {
                                     traversal.check_markdown_target(
                                         reference_root,
                                         rel_path,
@@ -683,7 +683,7 @@ impl DocYamlCheck for YamlChecker {
                                 }
                             }
                             if self.check_external_links {
-                                if p.starts_with("/reference") {
+                                if is_reference_path(&p, &self.reference_folder) {
                                     external_links.push(LinkReference {
                                         link: format!("https://{}{}", PUBLISHED_DOCS_HOST, p),
                                         location: DocLine {
@@ -726,8 +726,8 @@ impl DocYamlCheck for YamlChecker {
                     // All includes are /docs/... so just append the root.
                     let additional_paths = includes
                         .iter()
-                        //Ignoring yaml included from /reference.
-                        .filter(|p| !p.starts_with("/reference"))
+                        // Ignore yaml included from the configured reference folder.
+                        .filter(|p| !is_reference_path(p, &self.reference_folder))
                         .map(|p| self.root_dir.join(p.strip_prefix('/').unwrap_or(p.as_str())))
                         .filter(|p| {
                             if p == &current_yaml.included_file {
@@ -751,12 +751,9 @@ impl DocYamlCheck for YamlChecker {
                     if let Some(reference_root) = &self.reference_docs_root {
                         let ref_additional_paths = includes
                             .iter()
-                            //Only process /reference.
-                            .filter(|p| p.starts_with("/reference"))
-                            .map(|p| {
-                                reference_root
-                                    .join(p.strip_prefix("/reference/").unwrap_or(p.as_str()))
-                            })
+                            // Only process includes under the configured reference folder.
+                            .filter_map(|p| reference_rel_path(p, &self.reference_folder))
+                            .map(|rel_path| reference_root.join(rel_path))
                             .filter(|p| {
                                 if p == &current_yaml.included_file {
                                     traversal.errors.push(DocCheckError::new_error(
@@ -836,11 +833,11 @@ impl TocTraversal<'_> {
     fn check_markdown_target(
         &mut self,
         base_dir: &Path,
-        rel_path: &str,
+        rel_path: impl AsRef<Path>,
         p: &str,
         current_yaml: &IncludedYaml,
     ) {
-        let mut file_path = base_dir.join(rel_path);
+        let mut file_path = base_dir.join(rel_path.as_ref());
         if path_helper::is_dir(&file_path) {
             file_path.push("README.md");
         }
@@ -871,6 +868,13 @@ impl TocTraversal<'_> {
             self.visited.insert(file_path, current_yaml.clone());
         }
     }
+}
+
+/// Returns `p` relative to `reference_folder` after normalization, or `None` if `p` is not
+/// under `reference_folder`.
+fn reference_rel_path(p: &str, reference_folder: &Path) -> Option<PathBuf> {
+    let normalized = normalize_path(Path::new(p)).ok()?;
+    normalized.strip_prefix(reference_folder).ok().map(Path::to_path_buf)
 }
 
 fn is_external_path(p: &str, reference_folder: &Path) -> bool {
@@ -4484,6 +4488,53 @@ included:
             dep_errors[0].message,
             "Deprecation 'from' path must start with '/docs' or '/api_docs': /reference/old.md"
         );
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_yaml_post_check_custom_reference_folder() -> Result<()> {
+        // post_check resolves paths and includes under custom reference_folder against
+        // reference_docs_root.
+        let custom_ref = Path::new("/api_docs");
+        let temp_root = std::env::temp_dir()
+            .join(format!("doc_checker_yaml_custom_ref_{}", std::process::id()));
+        let docs_dir = temp_root.join("docs");
+        let ref_root = temp_root.join("generated_ref");
+        std::fs::create_dir_all(&docs_dir)?;
+        std::fs::create_dir_all(ref_root.join("sub"))?;
+
+        let root_toc = docs_dir.join("_toc.yaml");
+        let ref_toc = ref_root.join("_toc.yaml");
+        let ref_index = ref_root.join("index.md");
+        let ref_sub = ref_root.join("sub").join("page.md");
+        std::fs::write(
+            &root_toc,
+            "toc:\n- path: /api_docs/index.md\n  title: API\n- include: /api_docs/_toc.yaml\n",
+        )?;
+        std::fs::write(&ref_toc, "toc:\n- path: /api_docs/sub/page.md\n  title: Page\n")?;
+        std::fs::write(&ref_index, "# API\n")?;
+        std::fs::write(&ref_sub, "# Page\n")?;
+
+        let checker = YamlChecker {
+            root_dir: temp_root.clone(),
+            docs_folder: PathBuf::from("docs"),
+            project: "fuchsia".to_string(),
+            check_external_links: false,
+            allow_fuchsia_src_links: false,
+            reference_docs_root: Some(ref_root),
+            reference_folder: custom_ref.to_path_buf(),
+            external_links: vec![],
+            problems: vec![],
+            tools: HashSet::new(),
+            tools_entries: vec![],
+            reachability_graph: Default::default(),
+            exemption_set: Default::default(),
+            allow_unreferenced_hidden: false,
+        };
+        let post_result = checker.post_check(&[ref_index, ref_sub], &[root_toc, ref_toc]).await;
+        std::fs::remove_dir_all(&temp_root)?;
+        assert_eq!(post_result?, None);
 
         Ok(())
     }
