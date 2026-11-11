@@ -11,7 +11,6 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/connectivity/location:target_tests",
-        "//src/connectivity/network:target_tests",
         "//src/connectivity/overnet/tests/integration:tests",
     ],
 )
@@ -22,7 +21,6 @@ test_suite(
     tests = [
         "//src/connectivity/lib/at-commands:host_tests",
         "//src/connectivity/lib/at-commands/codegen:host_tests",
-        "//src/connectivity/network:host_tests",
         "//src/connectivity/overnet/tests/integration:host_tests",
     ],
 )

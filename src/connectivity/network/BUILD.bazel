@@ -56,8 +56,7 @@ build_flags(
 # LINT.ThenChange(BUILD.gn:performance_critical_rust_crate)
 
 # Network target-side tests defined in Bazel. These are exported to `fx test`
-# and infra builders through `:bazel_tests` in BUILD.gn and
-# //src/connectivity:target_tests.
+# and infra builders through `:bazel_tests` in BUILD.gn.
 test_suite(
     name = "target_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
@@ -70,25 +69,21 @@ test_suite(
         "//src/connectivity/network/lib/udp_serde:udp_serde_c_compilation-unittest",
         "//src/connectivity/network/mdns/util:tests",
         "//src/connectivity/network/net-cli:tests",
-        "//src/connectivity/network/netstack3/bench:netstack3-benchmarks-test",
-        "//src/connectivity/network/netstack3/core:netstack3-core-test-package",
+        "//src/connectivity/network/netstack3:target_tests",
         "//src/connectivity/network/testing/netemul/sync-manager:tests",
     ],
-    visibility = ["//src/connectivity:__pkg__"],
 )
 
 # Network host-side tests defined in Bazel. These are exported to `fx test` and
-# infra builders through `:bazel_tests` in BUILD.gn and
-# //src/connectivity:host_tests.
+# infra builders through `:bazel_tests` in BUILD.gn.
 test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//src/connectivity/network/dhcpv6/core:core_host_test",
         "//src/connectivity/network/net-cli:host_tests",
-        "//src/connectivity/network/netstack3/core:netstack3-core-host-test",
+        "//src/connectivity/network/netstack3:host_tests",
         "//src/connectivity/network/testing/conformance/expect:expect_test",
         "//src/connectivity/network/testing/conformance/expectation:expectation_test",
     ],
-    visibility = ["//src/connectivity:__pkg__"],
 )

@@ -4,8 +4,60 @@
 
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("//build/bazel/config/derived:compilation_modes.bzl", "is_release")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "target_tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tests = [
+        "//src/connectivity/network/netstack3/bench:tests",
+        "//src/connectivity/network/netstack3/core:tests",
+        "//src/connectivity/network/netstack3/core/base:tests",
+        "//src/connectivity/network/netstack3/core/datagram:tests",
+        "//src/connectivity/network/netstack3/core/device:tests",
+        "//src/connectivity/network/netstack3/core/device/tests",
+        "//src/connectivity/network/netstack3/core/filter:tests",
+        "//src/connectivity/network/netstack3/core/filter/tests",
+        "//src/connectivity/network/netstack3/core/icmp_echo:tests",
+        "//src/connectivity/network/netstack3/core/icmp_echo/tests",
+        "//src/connectivity/network/netstack3/core/ip:tests",
+        "//src/connectivity/network/netstack3/core/ip/tests",
+        "//src/connectivity/network/netstack3/core/lock-order:tests",
+        "//src/connectivity/network/netstack3/core/sync:tests",
+        "//src/connectivity/network/netstack3/core/tcp:tests",
+        "//src/connectivity/network/netstack3/core/udp:tests",
+        "//src/connectivity/network/netstack3/core/udp/tests",
+    ],
+    visibility = ["//src/connectivity/network:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tests = [
+        "//src/connectivity/network/netstack3/core:host_tests",
+        "//src/connectivity/network/netstack3/core/base:host_tests",
+        "//src/connectivity/network/netstack3/core/datagram:host_tests",
+        "//src/connectivity/network/netstack3/core/device:host_tests",
+        "//src/connectivity/network/netstack3/core/device/tests:host_tests",
+        "//src/connectivity/network/netstack3/core/filter:host_tests",
+        "//src/connectivity/network/netstack3/core/filter/tests:host_tests",
+        "//src/connectivity/network/netstack3/core/icmp_echo:host_tests",
+        "//src/connectivity/network/netstack3/core/icmp_echo/tests:host_tests",
+        "//src/connectivity/network/netstack3/core/ip:host_tests",
+        "//src/connectivity/network/netstack3/core/ip/tests:host_tests",
+        "//src/connectivity/network/netstack3/core/lock-order:host_tests",
+        "//src/connectivity/network/netstack3/core/macros:host_tests",
+        "//src/connectivity/network/netstack3/core/sync:host_tests",
+        "//src/connectivity/network/netstack3/core/tcp:host_tests",
+        "//src/connectivity/network/netstack3/core/tests:host_tests",
+        "//src/connectivity/network/netstack3/core/udp:host_tests",
+        "//src/connectivity/network/netstack3/core/udp/tests:host_tests",
+    ],
+    visibility = ["//src/connectivity/network:__pkg__"],
+)
 
 # LINT.IfChange(netstack3_configs)
 build_flags(
