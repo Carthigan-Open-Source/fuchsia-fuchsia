@@ -5314,7 +5314,7 @@ From //build/config/sanitizers/sanitizer_default_options.gni:38
 
 **Current value (from the default):** `false`
 
-From //src/graphics/magma/lib/magma/util/BUILD.gn:17
+From //src/graphics/magma/lib/magma/util/BUILD.gn:6
 
 ### magma_enable_tracing
 
@@ -6907,7 +6907,7 @@ public config (which may -include a file or add defines directly).
 
 **Current value (from the default):** `"//third_party/pigweed/src/pw_build:empty"`
 
-From //third_party/pigweed/src/pw_containers/BUILD.gn:31
+From //third_party/pigweed/src/pw_containers/BUILD.gn:32
 
 ### pw_emboss_build_dir_to_root
 
