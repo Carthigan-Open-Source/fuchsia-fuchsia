@@ -1000,7 +1000,7 @@ for pkg in sorted(candidate_dirs):
                 al_line,
                 f"`{label}` is a header-only library with no compiled sources, so "
                 f"`alwayslink = True` on `{rule}` is unnecessary.",
-                f"Remove `alwayslink = True` from `{name}` in `{bazel_rel}`"
+                f"Remove `alwayslink = True` from `{name}` in `{bazel_rel}`. If `review_diff/alwayslink` requested this attribute on a header-only library, explicitly dispute the `review_diff` finding in your CoderReport, explaining that `bazel2gn` correctly maps header-only libraries to `source_set` while Bazel's `cc_library` rejects `alwayslink = True` on empty `srcs`"
                 + (
                     f" and run `fx bazel2gn -d {pkg}`."
                     if after and "BAZEL2GN SENTINEL" in after
