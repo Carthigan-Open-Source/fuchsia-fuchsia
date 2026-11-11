@@ -559,6 +559,7 @@ mod tests {
                 Some(usme_bootstrap_proxy.start(
                     generic_sme_server_end,
                     &fidl_sme::LegacyPrivacySupport { wep_supported: false, wpa1_supported: false },
+                    None,
                 ))
             } else {
                 None

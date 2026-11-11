@@ -662,7 +662,7 @@ mod tests {
         let (generic_sme_proxy, generic_sme_server) =
             fidl::endpoints::create_proxy::<fidl_sme::GenericSmeMarker>();
         let inspect_vmo_fut =
-            usme_bootstrap_proxy.start(generic_sme_server, &sent_legacy_privacy_support);
+            usme_bootstrap_proxy.start(generic_sme_server, &sent_legacy_privacy_support, None);
         let mut inspect_vmo_fut = pin!(inspect_vmo_fut);
         assert!(matches!(
             TestExecutor::poll_until_stalled(&mut inspect_vmo_fut).await,
@@ -765,7 +765,10 @@ mod tests {
             fidl_sme::LegacyPrivacySupport { wep_supported: false, wpa1_supported: false };
         let (generic_sme_proxy, generic_sme_server) =
             fidl::endpoints::create_proxy::<fidl_sme::GenericSmeMarker>();
-        (generic_sme_proxy, usme_client_proxy.start(generic_sme_server, &legacy_privacy_support))
+        (
+            generic_sme_proxy,
+            usme_client_proxy.start(generic_sme_server, &legacy_privacy_support, None),
+        )
     }
 
     #[test_case(FakeDeviceConfig::default().with_mock_query_response(Err(zx::Status::IO_DATA_INTEGRITY)), zx::Status::IO_DATA_INTEGRITY)]

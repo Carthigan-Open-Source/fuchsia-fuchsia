@@ -447,7 +447,8 @@ async fn create_iface(
     // Pipeline the GenericSme channel and the legacy privacy support configuration, via
     // the bootstrap channel. This request will be handled after our call to
     // create_iface in the phy proxy, so we cannot await the result yet.
-    let bootstrap_result = usme_bootstrap_proxy.start(generic_sme_server, &legacy_privacy_support);
+    let bootstrap_result =
+        usme_bootstrap_proxy.start(generic_sme_server, &legacy_privacy_support, None);
 
     let phy_req = fidl_fuchsia_wlan_phy::WlanPhyCreateIfaceRequest {
         role: Some(role),

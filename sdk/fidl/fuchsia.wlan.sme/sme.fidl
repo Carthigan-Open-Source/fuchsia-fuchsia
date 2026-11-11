@@ -438,10 +438,32 @@ type LegacyPrivacySupport = struct {
     wpa1_supported bool;
 };
 
+/// Size in bytes of the per-boot salt used to redact network identifiers.
+/// Matches `fuchsia.diagnostics/SALT_SIZE`.
+const NETWORK_IDENTIFIER_SALT_SIZE uint32 = 32;
+
+/// How the SME redacts network identifiers (MAC addresses, BSSIDs and SSIDs)
+/// in its logs and Inspect.
+type NetworkIdentifierRedaction = flexible union {
+    /// Identifiers are masked: MAC addresses and BSSIDs keep their OUI and the
+    /// remaining octets are zeroed, and SSIDs are replaced by an all-zero
+    /// digest. Used when redaction is enabled but no salt is available.
+    1: masked struct {};
+    /// Identifiers are replaced by hashes keyed by this per-boot salt, so the
+    /// same identifier is redacted identically by every component.
+    2: salted array<uint8, NETWORK_IDENTIFIER_SALT_SIZE>;
+};
+
 closed protocol UsmeBootstrap {
     strict Start(resource struct {
         generic_sme_server server_end:GenericSme;
+        /// Platform configuration values for the SME, which runs in the WLAN
+        /// driver host and cannot read component configuration directly, are
+        /// passed from wlandevicemonitor here.
         legacy_privacy_support LegacyPrivacySupport;
+        /// How the SME redacts network identifiers. Absent when redaction is
+        /// disabled, in which case identifiers are logged unredacted.
+        network_identifier_redaction NetworkIdentifierRedaction:optional;
     }) -> (resource struct {
         inspect_vmo zx.Handle:VMO;
     });

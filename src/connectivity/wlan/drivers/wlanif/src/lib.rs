@@ -236,7 +236,7 @@ mod tests {
                             wep_supported: false,
                             wpa1_supported: false,
                         };
-                        let _ = usme_proxy.start(generic_sme_server, &legacy_privacy_support);
+                        let _ = usme_proxy.start(generic_sme_server, &legacy_privacy_support, None);
                     }
                     fidl_fullmac::WlanFullmacImpl_Request::Query { responder } => {
                         self.state.lock().calls.push(FullmacCall::Query);
