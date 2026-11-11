@@ -33,6 +33,7 @@ test_suite(
         "//src/sys/lib/component_debug/tests",
         "//src/sys/lib/elf_runner/tests/environ:elf_runner_environ_test",
         "//src/sys/lib/socket-to-stdio:socket-to-stdio-tests",
+        "//src/sys/lib/task-exceptions:tests",
         "//src/sys/process-resolver:process-resolver-unittests",
         "//src/sys/run_test_suite:run-test-suite-unit-tests",
         "//src/sys/run_test_suite/directory:test-output-directory-unit-tests",
