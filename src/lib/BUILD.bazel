@@ -70,6 +70,7 @@ test_suite(
         "//src/lib/fdomain/client:tests",
         "//src/lib/fdomain/example:tests",
         "//src/lib/fdomain/example_next:tests",
+        "//src/lib/fdomain/local:tests",
         "//src/lib/fidl/c:tests",
         "//src/lib/fidl/c/walker_tests:fidl-handle-closing-tests_test",
         "//src/lib/fidl/c/walker_tests:fidl-walker-tests",
