@@ -1217,10 +1217,6 @@ class FuchsiaBuildContext(object):
         return self.build_dir / "rbe_config.json"
 
     @property
-    def select_auth_script(self) -> pathlib.Path:
-        return self.source_dir / "build/auth/select_auth_method.py"
-
-    @property
     def gcloud_creds_script(self) -> pathlib.Path:
         return self.source_dir / "build/auth/gcloud_creds.py"
 
@@ -1329,25 +1325,6 @@ class FuchsiaBuildContext(object):
 
         return min(factors)
 
-    def _run_select_auth_script(self) -> str:
-        """Invokes select_auth_method.py to determine the auth type."""
-        select_script = self.select_auth_script
-        try:
-            output = self.check_python_output(
-                [str(select_script)],
-                stderr=None,  # Let warnings flow through to the console directly
-            )
-            lines = output.splitlines()
-            if lines:
-                return lines[-1]
-            raise BuildConfigurationError(
-                "Authentication selection script succeeded but returned no output."
-            )
-        except subprocess.CalledProcessError:
-            raise BuildConfigurationError(
-                "Failed to detect valid build authentication. See error messages above."
-            )
-
     @functools.cached_property
     def _detected_auth_type(self) -> str:
         """Automatically detect the host authentication type (loas, oauth, machine, or none)."""
@@ -1358,8 +1335,13 @@ class FuchsiaBuildContext(object):
         if mode == "machine":
             return "machine"
 
-        # Under 'user' or 'auto' mode: run our auth selection script
-        return self._run_select_auth_script()
+        # Under 'user' or 'auto' mode: use the cached or detected auth type
+        try:
+            return auth_env.resolve_build_auth_type(
+                env=self.env, fuchsia_dir=self.source_dir
+            )
+        except (RuntimeError, ValueError) as e:
+            raise BuildConfigurationError(str(e)) from e
 
     @functools.cached_property
     def rbe_auth_type(self) -> str:

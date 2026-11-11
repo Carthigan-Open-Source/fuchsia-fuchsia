@@ -16,6 +16,10 @@ ENV_RS_AUTH_TYPE = "FX_BUILD_RS_AUTH_TYPE"
 ENV_GOOGLE_APPLICATION_CREDENTIALS = "GOOGLE_APPLICATION_CREDENTIALS"
 ENV_USER = "USER"
 
+# LINT.IfChange(build_auth_config)
+_BUILD_AUTH_CONFIG = Path(".fx/config/build-auth")
+# LINT.ThenChange(//tools/devshell/rbe:build_auth_config)
+
 
 class AuthType(str, enum.Enum):
     """Supported authentication methods across Fuchsia build tools."""
@@ -94,6 +98,22 @@ def reclient_credshelper_path(fuchsia_dir: Path, host_tag: str) -> Path:
     )
 
 
+def cached_auth_type(fuchsia_dir: Path) -> str | None:
+    """Returns the auth type that `fx rbe` caches in .fx/config/build-auth."""
+    # TODO(https://fxbug.dev/573624782): Use //build/scripts:properties_lib
+    # once it has a Bazel target.
+    try:
+        text = (fuchsia_dir / _BUILD_AUTH_CONFIG).read_text(errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        key, _, value = line.partition("#")[0].partition("=")
+        value = value.strip().strip("'\"")
+        if key.strip() == "auth_type" and value:
+            return value
+    return None
+
+
 def _probe_system_auth_type(
     env: Mapping[str, str],
     fuchsia_dir: Path | None = None,
@@ -138,7 +158,8 @@ def resolve_build_auth_type(
       1. use_machine_credentials -> machine
       2. auth_type != 'auto' -> explicit auth_type
       3. env.get(service_env_var) -> inherited parent wrapper environment
-      4. detect_system_auth_type() -> host system detection (cached when env is None)
+      4. cached_auth_type() -> auth type cached by `fx rbe`
+      5. detect_system_auth_type() -> host system detection (cached when env is None)
     """
     if use_machine_credentials:
         return AuthType.MACHINE.value
@@ -150,6 +171,9 @@ def resolve_build_auth_type(
         env_auth = active_env.get(service_env_var)
         if env_auth and env_auth != AuthType.AUTO.value:
             resolved = env_auth
+
+    if resolved == AuthType.AUTO.value and fuchsia_dir:
+        resolved = cached_auth_type(fuchsia_dir) or resolved
 
     if resolved == AuthType.AUTO.value:
         if env is None:

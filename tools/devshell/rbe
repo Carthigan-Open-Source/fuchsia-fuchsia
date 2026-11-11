@@ -406,7 +406,9 @@ function get_auth_type() {
   done
 
   # Use the cached result unless -f forces an update to the cache.
+  # LINT.IfChange(build_auth_config)
   local -r auth_config="${FUCHSIA_DIR}/.fx/config/build-auth"
+  # LINT.ThenChange(//build/auth/auth_env.py:build_auth_config)
   local -r auth_config_old="${FUCHSIA_DIR}/.fx/auth-config"
   if [[ -f "$auth_config_old" ]]
   then
@@ -512,7 +514,12 @@ function preflight_subcommand() {
   if [[ "$("$python" -S "$FUCHSIA_DIR/build/rbe/rbe_profile.py" auth-type)" == "none" ]]; then
     return 0
   fi
-  ensure_adc_file_exists && ensure_auth_for_reclient && ensure_auth_for_bazel
+  local auth_type
+  auth_type="$(get_auth_type)" || return 1
+  case "$auth_type" in
+    loas) ensure_loas ;;
+    oauth) ensure_adc_file_exists && ensure_oauth ;;
+  esac
 }
 
 # LINT.IfChange(reproxy_log_dirs)

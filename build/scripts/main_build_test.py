@@ -34,7 +34,7 @@ _FUCHSIA_ROOT = pathlib.Path(__file__).parent.parent.parent
 if str(_FUCHSIA_ROOT) not in sys.path:
     sys.path.insert(0, str(_FUCHSIA_ROOT))
 
-from build.auth import auth_env, gcloud
+from build.auth import auth_env, gcloud, select_auth_method
 from build.bazel.scripts import bazel_invocation as bazel_inv
 from build.rbe import build_summary, casfs, rbe_profile, rbe_settings
 from build.resultstore import rs_profile
@@ -118,13 +118,13 @@ class MainBuildTestBase(unittest.TestCase):
         )
         self.isolate_creds_patcher.start()
 
-        # Default mock for _run_select_auth_script to avoid subprocess FileNotFoundError
-        self.run_select_patcher = mock.patch.object(
-            main_build.FuchsiaBuildContext,
-            "_run_select_auth_script",
-            return_value="oauth",
+        # Default mock for host auth detection (gcertstatus, SrcFS probes)
+        self.select_auth_patcher = mock.patch.object(
+            select_auth_method,
+            "select_auth_method",
+            return_value=select_auth_method.AuthType.OAUTH,
         )
-        self.mock_run_select = self.run_select_patcher.start()
+        self.select_auth_patcher.start()
 
     def tearDown(self) -> None:
         self.read_json_patcher.stop()
@@ -132,7 +132,7 @@ class MainBuildTestBase(unittest.TestCase):
         self.rs_load_patcher.stop()
         self.rbe_settings_load_patcher.stop()
         self.isolate_creds_patcher.stop()
-        self.run_select_patcher.stop()
+        self.select_auth_patcher.stop()
 
     @contextlib.contextmanager
     def mock_invocation_context(
@@ -206,10 +206,6 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             context.rbe_settings_file, build_dir / "rbe_settings.json"
         )
         self.assertEqual(context.rbe_config_json, build_dir / "rbe_config.json")
-        self.assertEqual(
-            context.select_auth_script,
-            source_dir / "build/auth/select_auth_method.py",
-        )
         self.assertEqual(context.args_gn, build_dir / "args.gn")
         self.assertEqual(context.args_json, build_dir / "args.json")
         self.assertEqual(
@@ -271,12 +267,12 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             new_callable=mock.PropertyMock,
             return_value=True,
         ), mock.patch.object(
-            main_build.FuchsiaBuildContext,
-            "_run_select_auth_script",
-            return_value="oauth",
-        ) as mock_run:
+            select_auth_method,
+            "select_auth_method",
+            return_value=select_auth_method.AuthType.OAUTH,
+        ) as mock_select:
             self.assertEqual(context._detected_auth_type, "oauth")
-            mock_run.assert_called_once()
+            mock_select.assert_called_once()
 
     def test_auth_type_loas_detected(self) -> None:
         context = self.create_context()
@@ -286,12 +282,12 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             new_callable=mock.PropertyMock,
             return_value=True,
         ), mock.patch.object(
-            main_build.FuchsiaBuildContext,
-            "_run_select_auth_script",
-            return_value="loas",
-        ) as mock_run:
+            select_auth_method,
+            "select_auth_method",
+            return_value=select_auth_method.AuthType.LOAS,
+        ) as mock_select:
             self.assertEqual(context._detected_auth_type, "loas")
-            mock_run.assert_called_once()
+            mock_select.assert_called_once()
 
     def test_needs_auth_matrix(self) -> None:
         """Verifies needs_auth across combinations of RBE, ResultStore, and auth_types."""
@@ -394,45 +390,22 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                     ctx.auth_env[auth_env.ENV_RS_AUTH_TYPE], "none"
                 )
 
-    def test_run_select_auth_script_success(self) -> None:
-        self.run_select_patcher.stop()
-        try:
-            context = self.create_context()
-            context.env = {"FOO": "BAR"}
-            with mock.patch.object(
-                context,
-                "check_python_output",
-                return_value="some output\noauth\n",
-            ) as mock_sub:
-                self.assertEqual(context._run_select_auth_script(), "oauth")
-                mock_sub.assert_called_once_with(
-                    [str(context.select_auth_script)],
-                    stderr=None,
-                )
-        finally:
-            self.run_select_patcher.start()
-
-    def test_run_select_auth_script_error(self) -> None:
-        self.run_select_patcher.stop()
-        try:
-            context = self.create_context()
-            with mock.patch.object(
-                context,
-                "check_python_output",
-                side_effect=subprocess.CalledProcessError(
-                    1, cmd="cmd", stderr="My strict auth error"
-                ),
+    def test_auth_type_detection_error(self) -> None:
+        context = self.create_context()
+        with mock.patch.object(
+            main_build.FuchsiaBuildContext,
+            "needs_auth",
+            new_callable=mock.PropertyMock,
+            return_value=True,
+        ), mock.patch.object(
+            select_auth_method,
+            "select_auth_method",
+            side_effect=ValueError("please run: 'fx rbe auth'"),
+        ):
+            with self.assertRaisesRegex(
+                main_build.BuildConfigurationError, "fx rbe auth"
             ):
-                with self.assertRaises(
-                    main_build.BuildConfigurationError
-                ) as cm:
-                    context._run_select_auth_script()
-                self.assertEqual(
-                    str(cm.exception),
-                    "Failed to detect valid build authentication. See error messages above.",
-                )
-        finally:
-            self.run_select_patcher.start()
+                _ = context._detected_auth_type
 
     def test_rbe_settings_missing_throws(self) -> None:
         context = self.create_context(rbe=None)
@@ -1079,7 +1052,7 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             self.assertEqual(context._detected_auth_type, "machine")
 
     def test_auth_type_explicit_user(self) -> None:
-        """Verifies that explicit 'user' auth_mode resolves through the selection script."""
+        """Verifies that explicit 'user' auth_mode resolves through host detection."""
         context = self.create_context(auth_mode="user", resultstore="all")
         with mock.patch.object(
             main_build.FuchsiaBuildContext,
@@ -1087,9 +1060,9 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             new_callable=mock.PropertyMock,
             return_value=True,
         ), mock.patch.object(
-            main_build.FuchsiaBuildContext,
-            "_run_select_auth_script",
-            return_value="oauth",
+            select_auth_method,
+            "select_auth_method",
+            return_value=select_auth_method.AuthType.OAUTH,
         ):
             self.assertEqual(context._detected_auth_type, "oauth")
 
@@ -1103,14 +1076,14 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             new_callable=mock.PropertyMock,
             return_value=True,
         ), mock.patch.object(
-            main_build.FuchsiaBuildContext,
-            "_run_select_auth_script",
-            return_value="machine",
+            select_auth_method,
+            "select_auth_method",
+            return_value=select_auth_method.AuthType.MACHINE,
         ):
             self.assertEqual(context._detected_auth_type, "machine")
 
     def test_auth_type_auto_on_workstation(self) -> None:
-        """Verifies that 'auto' auth_mode on a workstation resolves through the selection script."""
+        """Verifies that 'auto' auth_mode on a workstation resolves through host detection."""
         context = self.create_context(auth_mode="auto", resultstore="all")
         context.env = {}
         with mock.patch.object(
@@ -1119,11 +1092,60 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             new_callable=mock.PropertyMock,
             return_value=True,
         ), mock.patch.object(
-            main_build.FuchsiaBuildContext,
-            "_run_select_auth_script",
-            return_value="loas",
+            select_auth_method,
+            "select_auth_method",
+            return_value=select_auth_method.AuthType.LOAS,
         ):
             self.assertEqual(context._detected_auth_type, "loas")
+
+    def test_auth_type_uses_cached_build_auth_config(self) -> None:
+        """Verifies that .fx/config/build-auth avoids host auth detection."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_dir = pathlib.Path(temp_dir)
+            auth_cfg = source_dir / ".fx/config/build-auth"
+            auth_cfg.parent.mkdir(parents=True)
+            auth_cfg.write_text("auth_type=loas\n")
+
+            context = self.create_context(
+                source_dir=source_dir, auth_mode="auto", resultstore="all"
+            )
+            with mock.patch.object(
+                main_build.FuchsiaBuildContext,
+                "needs_auth",
+                new_callable=mock.PropertyMock,
+                return_value=True,
+            ), mock.patch.object(
+                select_auth_method,
+                "select_auth_method",
+            ) as mock_select:
+                self.assertEqual(context._detected_auth_type, "loas")
+                mock_select.assert_not_called()
+
+    def test_auth_type_invalid_cached_value_raises(self) -> None:
+        """Verifies that an unknown cached auth type fails the build configuration."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_dir = pathlib.Path(temp_dir)
+            auth_cfg = source_dir / ".fx/config/build-auth"
+            auth_cfg.parent.mkdir(parents=True)
+            auth_cfg.write_text("auth_type=bogus\n")
+
+            context = self.create_context(
+                source_dir=source_dir, auth_mode="auto", resultstore="all"
+            )
+            with mock.patch.object(
+                main_build.FuchsiaBuildContext,
+                "needs_auth",
+                new_callable=mock.PropertyMock,
+                return_value=True,
+            ):
+                with self.assertRaisesRegex(
+                    main_build.BuildConfigurationError, "bogus"
+                ):
+                    _ = context._detected_auth_type
 
 
 class BuildInvocationTest(MainBuildTestBase):

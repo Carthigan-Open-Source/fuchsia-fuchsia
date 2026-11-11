@@ -5,6 +5,7 @@
 """Unit tests for build.auth.auth_env."""
 
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -165,11 +166,92 @@ class DetectSystemAuthTypeTest(unittest.TestCase):
             self.assertEqual(mock_select.call_count, 1)
 
 
+class CachedAuthTypeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.fuchsia_dir = Path(temp_dir.name)
+        self.config = self.fuchsia_dir / ".fx/config/build-auth"
+        self.config.parent.mkdir(parents=True)
+
+    def test_returns_cached_value(self) -> None:
+        self.config.write_text("# comment\nauth_type=oauth\n")
+        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "oauth")
+
+    def test_missing_file_or_key(self) -> None:
+        self.assertIsNone(auth_env.cached_auth_type(self.fuchsia_dir))
+        self.config.write_text("loas_cert_type=unrestricted\n")
+        self.assertIsNone(auth_env.cached_auth_type(self.fuchsia_dir))
+
+    def test_strips_whitespace_comments_and_quotes(self) -> None:
+        for content in (
+            "auth_type = oauth\n",
+            "auth_type=oauth  # set by hand\n",
+            "auth_type='oauth'\n",
+            ' auth_type="oauth" \n',
+        ):
+            self.config.write_text(content)
+            self.assertEqual(
+                auth_env.cached_auth_type(self.fuchsia_dir), "oauth", content
+            )
+
+    def test_invalid_utf8(self) -> None:
+        self.config.write_bytes(b"# \xff\nauth_type=loas\n")
+        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "loas")
+
+
 class ResolveBuildAuthTypeTest(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         auth_env.detect_system_auth_type.cache_clear()
         self.addCleanup(auth_env.detect_system_auth_type.cache_clear)
+
+    def test_cached_auth_type_used_when_auto(self) -> None:
+        from build.auth import select_auth_method
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fuchsia_dir = Path(temp_dir)
+            cfg = fuchsia_dir / ".fx/config/build-auth"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text("auth_type=oauth\n")
+
+            with mock.patch.object(
+                select_auth_method, "select_auth_method"
+            ) as mock_select:
+                res = auth_env.resolve_build_auth_type(
+                    auth_type="auto", env={}, fuchsia_dir=fuchsia_dir
+                )
+                mock_select.assert_not_called()
+            self.assertEqual(res, "oauth")
+
+            # The inherited parent environment still takes precedence.
+            res = auth_env.resolve_build_auth_type(
+                auth_type="auto",
+                env={auth_env.ENV_RBE_AUTH_TYPE: "loas"},
+                fuchsia_dir=fuchsia_dir,
+            )
+            self.assertEqual(res, "loas")
+
+    def test_cached_auto_falls_back_to_detection(self) -> None:
+        from build.auth import select_auth_method
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fuchsia_dir = Path(temp_dir)
+            cfg = fuchsia_dir / ".fx/config/build-auth"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text("auth_type=auto\n")
+
+            with mock.patch.object(
+                select_auth_method,
+                "select_auth_method",
+                return_value=select_auth_method.AuthType.LOAS,
+            ) as mock_select:
+                res = auth_env.resolve_build_auth_type(
+                    auth_type="auto", env={}, fuchsia_dir=fuchsia_dir
+                )
+                mock_select.assert_called_once()
+            self.assertEqual(res, "loas")
 
     def test_machine_credentials_precedence(self) -> None:
         res = auth_env.resolve_build_auth_type(
