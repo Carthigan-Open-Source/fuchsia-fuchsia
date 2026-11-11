@@ -87,7 +87,7 @@ source_set("log_buffer") {
   ]
 
   public_deps = [
-    "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
+    "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
     "//sdk/lib/fit-promise",
     "//src/developer/forensics/utils:storage_size",
     "//src/developer/forensics/utils/redact",
@@ -110,7 +110,7 @@ source_set("log_source") {
 
   public_deps = [
     "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
-    "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
+    "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
     "//sdk/lib/async",
     "//sdk/lib/fit-promise",
     "//sdk/lib/sys/cpp",

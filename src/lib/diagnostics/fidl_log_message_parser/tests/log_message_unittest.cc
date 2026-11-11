@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.diagnostics/cpp/fidl.h>
-#include <fuchsia/logger/cpp/fidl.h>
+#include <fidl/fuchsia.logger/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/stdcompat/string_view.h>
@@ -37,7 +37,7 @@ FormattedContent JsonFormattedContent(std::string_view json) {
 // Test compatibility shim: routes ConvertFormattedContentToLogMessages through
 // ConvertFormattedContentForTest which transcodes JSON payloads to FXT and decodes
 // them through the diagnostics hierarchy.
-inline fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
+inline fpromise::result<std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>,
                         std::string>
 ConvertFormattedContentToLogMessages(FormattedContent content) {
   return diagnostics::fidl_log_message_parser::testing::ConvertFormattedContentForTest(
@@ -108,10 +108,10 @@ class LogBatchIteratorTestHelper {
 
   void SetError(fuchsia_diagnostics::ReaderError error) { fake_iterator_.SetError(error); }
 
-  fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
+  fpromise::result<std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>,
                    std::string>
   GetNext() {
-    fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
+    fpromise::result<std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>,
                      std::string>
         out_result;
     bool done = false;
@@ -139,7 +139,7 @@ class FxtToLogMessageTranscoderForTest {
   explicit FxtToLogMessageTranscoderForTest(std::nullptr_t)
       : owned_helper_(std::make_unique<LogBatchIteratorTestHelper>()) {}
 
-  fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
+  fpromise::result<std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>,
                    std::string>
   Transcode(FormattedContent content) {
     if (content.IsUnknown()) {
@@ -211,9 +211,9 @@ TEST(LogMessage, StatePersistence) {
     ASSERT_EQ(1u, results.value().size());
     ASSERT_TRUE(results.value()[0].is_ok());
     auto& msg = results.value()[0].value();
-    EXPECT_EQ("test message", msg.msg);
-    ASSERT_EQ(1u, msg.tags.size());
-    EXPECT_EQ(kTestMoniker, msg.tags[0]);
+    EXPECT_EQ("test message", msg.msg());
+    ASSERT_EQ(1u, msg.tags().size());
+    EXPECT_EQ(kTestMoniker, msg.tags()[0]);
   }
 }
 
@@ -285,12 +285,12 @@ TEST(LogMessage, MonikerStringification) {
   auto messages =
       ConvertFormattedContentToLogMessages(JsonFormattedContent(kSampleLogPayload)).take_value();
   auto message = messages[0].value();
-  auto encoded_message =
-      fxl::StringPrintf("[%05d.%03d][%05" PRIu64 "][%05" PRIu64 "][%s] %s: %s\n",
-                        static_cast<int>(message.time.get() / 1000000000ULL),
-                        static_cast<int>((message.time.get() / 1000000ULL) % 1000ULL), message.pid,
-                        message.tid, fxl::JoinStrings(message.tags, ", ").c_str(),
-                        SeverityToString(message.severity).c_str(), message.msg.c_str());
+  auto encoded_message = fxl::StringPrintf(
+      "[%05d.%03d][%05" PRIu64 "][%05" PRIu64 "][%s] %s: %s\n",
+      static_cast<int>(message.time().get() / 1000000000ULL),
+      static_cast<int>((message.time().get() / 1000000ULL) % 1000ULL), message.pid(), message.tid(),
+      fxl::JoinStrings(message.tags(), ", ").c_str(), SeverityToString(message.severity()).c_str(),
+      message.msg().c_str());
   ASSERT_TRUE(cpp23::contains(encoded_message,
                               "[test_moniker] INFO: "
                               "[src/diagnostics/lib/cpp-log-decoder/test.cc(24)] test "
@@ -335,12 +335,12 @@ TEST(LogMessage, LegacyHostEncoding) {
   auto messages =
       ConvertFormattedContentToLogMessages(JsonFormattedContent(kSampleLogPayload)).take_value();
   auto message = messages[0].value();
-  auto encoded_message =
-      fxl::StringPrintf("[%05d.%03d][%05" PRIu64 "][%05" PRIu64 "][%s] %s: %s\n",
-                        static_cast<int>(message.time.get() / 1000000000ULL),
-                        static_cast<int>((message.time.get() / 1000000ULL) % 1000ULL), message.pid,
-                        message.tid, fxl::JoinStrings(message.tags, ", ").c_str(),
-                        SeverityToString(message.severity).c_str(), message.msg.c_str());
+  auto encoded_message = fxl::StringPrintf(
+      "[%05d.%03d][%05" PRIu64 "][%05" PRIu64 "][%s] %s: %s\n",
+      static_cast<int>(message.time().get() / 1000000000ULL),
+      static_cast<int>((message.time().get() / 1000000ULL) % 1000ULL), message.pid(), message.tid(),
+      fxl::JoinStrings(message.tags(), ", ").c_str(), SeverityToString(message.severity()).c_str(),
+      message.msg().c_str());
   ASSERT_TRUE(cpp23::contains(encoded_message,
                               "[test_moniker, some tag, some other tag] INFO: "
                               "[src/diagnostics/lib/cpp-log-decoder/test.cc(24)] test "
@@ -387,7 +387,7 @@ void RunValidationCases(std::vector<ValidationTestCase> cases) {
             << "Must have at least one output to check expected message against";
         for (const auto& res : results.value()) {
           ASSERT_TRUE(res.is_ok()) << test_case.input;
-          EXPECT_EQ(test_case.expected_message.value(), res.value().msg) << test_case.input;
+          EXPECT_EQ(test_case.expected_message.value(), res.value().msg()) << test_case.input;
         }
       }
       if (test_case.expected_tags.has_value()) {
@@ -395,10 +395,10 @@ void RunValidationCases(std::vector<ValidationTestCase> cases) {
             << "Must have at least one output to check expected tags against";
         for (const auto& res : results.value()) {
           ASSERT_TRUE(res.is_ok()) << test_case.input;
-          ASSERT_EQ(test_case.expected_tags.value().size(), res.value().tags.size())
+          ASSERT_EQ(test_case.expected_tags.value().size(), res.value().tags().size())
               << test_case.input;
-          for (size_t i = 0; i < res.value().tags.size(); i++) {
-            EXPECT_EQ(test_case.expected_tags.value()[i], res.value().tags[i])
+          for (size_t i = 0; i < res.value().tags().size(); i++) {
+            EXPECT_EQ(test_case.expected_tags.value()[i], res.value().tags()[i])
                 << "tag index " << i << " " << test_case.input;
           }
         }
@@ -408,7 +408,7 @@ void RunValidationCases(std::vector<ValidationTestCase> cases) {
             << "Must have at least one output to check expected dropped logs";
         for (const auto& res : results.value()) {
           ASSERT_TRUE(res.is_ok()) << test_case.input;
-          EXPECT_EQ(test_case.dropped_logs.value(), res.value().dropped_logs) << test_case.input;
+          EXPECT_EQ(test_case.dropped_logs.value(), res.value().dropped_logs()) << test_case.input;
         }
       }
       if (test_case.expected_error.has_value()) {
@@ -513,7 +513,7 @@ TEST(LogMessage, Valid) {
   ASSERT_TRUE(one_message_result.is_ok());
   ASSERT_TRUE(two_message_result.is_ok());
 
-  std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>> messages;
+  std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>> messages;
   messages.insert(messages.end(), one_message_result.value().begin(),
                   one_message_result.value().end());
   messages.insert(messages.end(), two_message_result.value().begin(),
@@ -521,59 +521,59 @@ TEST(LogMessage, Valid) {
   ASSERT_EQ(3u, messages.size());
   for (const auto& val : messages) {
     ASSERT_TRUE(val.is_ok());
-    EXPECT_EQ("Hello world arbitrary_kv=1024", val.value().msg);
-    EXPECT_EQ(200u, val.value().pid);
-    EXPECT_EQ(300u, val.value().tid);
-    ASSERT_EQ(1u, val.value().tags.size());
-    EXPECT_EQ("a", val.value().tags[0]);
-    EXPECT_EQ(1000u, val.value().time.get());
-    EXPECT_EQ(0u, val.value().dropped_logs);
-    EXPECT_EQ(static_cast<int32_t>(fuchsia::logger::LogLevelFilter::INFO), val.value().severity);
+    EXPECT_EQ("Hello world arbitrary_kv=1024", val.value().msg());
+    EXPECT_EQ(200u, val.value().pid());
+    EXPECT_EQ(300u, val.value().tid());
+    ASSERT_EQ(1u, val.value().tags().size());
+    EXPECT_EQ("a", val.value().tags()[0]);
+    EXPECT_EQ(1000u, val.value().time().get());
+    EXPECT_EQ(0u, val.value().dropped_logs());
+    EXPECT_EQ(static_cast<int32_t>(fuchsia_logger::LogLevelFilter::kInfo), val.value().severity());
   }
 }
 
 TEST(LogMessage, ValidSeverityTests) {
   struct TestCase {
     std::string input;
-    fuchsia::logger::LogLevelFilter severity;
+    fuchsia_logger::LogLevelFilter severity;
   };
 
   std::vector<TestCase> cases;
   cases.emplace_back(TestCase{
       .input = fxl::StringPrintf(VALID_MESSAGE_FOR_SEVERITY, "INFO"),
-      .severity = fuchsia::logger::LogLevelFilter::INFO,
+      .severity = fuchsia_logger::LogLevelFilter::kInfo,
   });
   cases.emplace_back(TestCase{
       .input = fxl::StringPrintf(VALID_MESSAGE_FOR_SEVERITY, "info"),
-      .severity = fuchsia::logger::LogLevelFilter::INFO,
+      .severity = fuchsia_logger::LogLevelFilter::kInfo,
   });
   cases.emplace_back(TestCase{
       .input = fxl::StringPrintf(VALID_MESSAGE_FOR_SEVERITY, "INFO"),
-      .severity = fuchsia::logger::LogLevelFilter::INFO,
+      .severity = fuchsia_logger::LogLevelFilter::kInfo,
   });
   cases.emplace_back(TestCase{
       .input = fxl::StringPrintf(VALID_MESSAGE_FOR_SEVERITY, "TRACE"),
-      .severity = fuchsia::logger::LogLevelFilter::TRACE,
+      .severity = fuchsia_logger::LogLevelFilter::kTrace,
   });
   cases.emplace_back(TestCase{
       .input = fxl::StringPrintf(VALID_MESSAGE_FOR_SEVERITY, "DEBUG"),
-      .severity = fuchsia::logger::LogLevelFilter::DEBUG,
+      .severity = fuchsia_logger::LogLevelFilter::kDebug,
   });
   cases.emplace_back(TestCase{
       .input = fxl::StringPrintf(VALID_MESSAGE_FOR_SEVERITY, "WARN"),
-      .severity = fuchsia::logger::LogLevelFilter::WARN,
+      .severity = fuchsia_logger::LogLevelFilter::kWarn,
   });
   cases.emplace_back(TestCase{
       .input = fxl::StringPrintf(VALID_MESSAGE_FOR_SEVERITY, "ERROR"),
-      .severity = fuchsia::logger::LogLevelFilter::ERROR,
+      .severity = fuchsia_logger::LogLevelFilter::kError,
   });
   cases.emplace_back(TestCase{
       .input = fxl::StringPrintf(VALID_MESSAGE_FOR_SEVERITY, "FATAL"),
-      .severity = fuchsia::logger::LogLevelFilter::FATAL,
+      .severity = fuchsia_logger::LogLevelFilter::kFatal,
   });
   cases.emplace_back(TestCase{
       .input = fxl::StringPrintf(VALID_MESSAGE_FOR_SEVERITY, "unknown"),
-      .severity = fuchsia::logger::LogLevelFilter::INFO,
+      .severity = fuchsia_logger::LogLevelFilter::kInfo,
   });
 
   for (const auto& test_case : cases) {
@@ -581,7 +581,7 @@ TEST(LogMessage, ValidSeverityTests) {
     ASSERT_TRUE(messages.is_ok());
     ASSERT_EQ(1u, messages.value().size());
     ASSERT_TRUE(messages.value()[0].is_ok());
-    EXPECT_EQ(static_cast<int32_t>(test_case.severity), messages.value()[0].value().severity);
+    EXPECT_EQ(static_cast<int32_t>(test_case.severity), messages.value()[0].value().severity());
   }
 }
 
@@ -1188,14 +1188,14 @@ TEST(LogMessage, DecodeFxtVmo) {
   ASSERT_TRUE(messages.value()[0].is_ok());
 
   const auto& log = messages.value()[0].value();
-  EXPECT_EQ(123u, log.pid);
-  EXPECT_EQ(456u, log.tid);
-  EXPECT_EQ(kTimestamp.get(), log.time.get());
-  EXPECT_EQ(FUCHSIA_LOG_INFO, log.severity);
-  EXPECT_EQ("hello fxt world", log.msg);
-  ASSERT_EQ(2u, log.tags.size());
-  EXPECT_EQ("tag1", log.tags[0]);
-  EXPECT_EQ("tag2", log.tags[1]);
+  EXPECT_EQ(123u, log.pid());
+  EXPECT_EQ(456u, log.tid());
+  EXPECT_EQ(kTimestamp.get(), log.time().get());
+  EXPECT_EQ(FUCHSIA_LOG_INFO, log.severity());
+  EXPECT_EQ("hello fxt world", log.msg());
+  ASSERT_EQ(2u, log.tags().size());
+  EXPECT_EQ("tag1", log.tags()[0]);
+  EXPECT_EQ("tag2", log.tags()[1]);
 }
 
 }  // namespace

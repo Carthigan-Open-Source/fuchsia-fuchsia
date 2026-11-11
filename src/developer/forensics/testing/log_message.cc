@@ -18,16 +18,16 @@ constexpr uint64_t kLogMessageThreadId = 7687;
 
 }  // namespace
 
-fuchsia::logger::LogMessage BuildLogMessage(const int32_t severity, const std::string& text,
-                                            const zx::duration timestamp_offset,
-                                            const std::vector<std::string>& tags) {
-  fuchsia::logger::LogMessage msg{};
-  msg.time = kLogMessageBaseTimestamp + timestamp_offset;
-  msg.pid = kLogMessageProcessId;
-  msg.tid = kLogMessageThreadId;
-  msg.tags = tags;
-  msg.severity = severity;
-  msg.msg = text;
+fuchsia_logger::LogMessage BuildLogMessage(const int32_t severity, const std::string& text,
+                                           const zx::duration timestamp_offset,
+                                           const std::vector<std::string>& tags) {
+  fuchsia_logger::LogMessage msg{};
+  msg.time(kLogMessageBaseTimestamp + timestamp_offset);
+  msg.pid(kLogMessageProcessId);
+  msg.tid(kLogMessageThreadId);
+  msg.tags(tags);
+  msg.severity(severity);
+  msg.msg(text);
   return msg;
 }
 

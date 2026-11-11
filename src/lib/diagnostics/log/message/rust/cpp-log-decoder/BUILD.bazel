@@ -72,8 +72,8 @@ rustc_staticlib(
     ],
 )
 
-# `log_decoder_api_cpp` uses `<lib/zx/time.h>` (`zx::time_boot`) and HLCPP FIDL
-# bindings (`fuchsia.logger_hlcpp`), which are Fuchsia-only.
+# `log_decoder_api_cpp` uses `<lib/zx/time.h>` (`zx::time_boot`) and FIDL
+# bindings (`fuchsia.logger_cpp`), which are Fuchsia-only.
 fx_cc_library(
     name = "log_decoder_api_cpp",
     srcs = ["log_decoder_api.cc"],
@@ -83,7 +83,7 @@ fx_cc_library(
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
-        "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
         "//sdk/lib/fit-promise",
     ],
     alwayslink = True,

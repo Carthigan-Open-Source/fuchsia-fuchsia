@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.diagnostics/cpp/fidl.h>
-#include <fuchsia/logger/cpp/fidl.h>
+#include <fidl/fuchsia.logger/cpp/fidl.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
@@ -27,7 +27,7 @@ void WriteLogs() {
   FX_LOGS(ERROR) << "Hello error";      // Line 27
 }
 
-std::vector<fuchsia::logger::LogMessage> GetLogs() {
+std::vector<fuchsia_logger::LogMessage> GetLogs() {
   // Synchronously get the logs from ArchiveAccessor.
   zx::result accessor_end = component::Connect<fuchsia_diagnostics::ArchiveAccessor>();
   EXPECT_TRUE(accessor_end.is_ok()) << accessor_end.status_string();
@@ -56,7 +56,7 @@ std::vector<fuchsia::logger::LogMessage> GetLogs() {
     ADD_FAILURE() << "GetNext failed: " << get_next_result.error_value();
     return {};
   }
-  std::vector<fuchsia::logger::LogMessage> ret;
+  std::vector<fuchsia_logger::LogMessage> ret;
   for (auto& content : get_next_result->batch()) {
     auto result = diagnostics::fidl_log_message_parser::ConvertFormattedContentToLogMessages(
         std::move(content));
@@ -93,29 +93,29 @@ TEST(fidl_log_message_parser, ConversionWorks) {
 
   ASSERT_EQ(logs.size(), EXPECTED_LOGS);
 
-  EXPECT_GT(logs[0].time.get(), 0u);
-  EXPECT_GT(logs[0].pid, 0u);
-  EXPECT_GT(logs[0].tid, 0u);
-  EXPECT_EQ(logs[0].msg, "[test.cc(25)] Hello info");
-  ASSERT_EQ(logs[0].tags.size(), 1u);
-  EXPECT_EQ(logs[0].tags[0], TAG);
-  EXPECT_EQ(logs[0].severity, static_cast<int8_t>(fuchsia::logger::LogLevelFilter::INFO));
+  EXPECT_GT(logs[0].time().get(), 0u);
+  EXPECT_GT(logs[0].pid(), 0u);
+  EXPECT_GT(logs[0].tid(), 0u);
+  EXPECT_EQ(logs[0].msg(), "[test.cc(25)] Hello info");
+  ASSERT_EQ(logs[0].tags().size(), 1u);
+  EXPECT_EQ(logs[0].tags()[0], TAG);
+  EXPECT_EQ(logs[0].severity(), static_cast<int8_t>(fuchsia_logger::LogLevelFilter::kInfo));
 
-  EXPECT_GT(logs[1].time.get(), 0u);
-  EXPECT_GT(logs[1].pid, 0u);
-  EXPECT_GT(logs[1].tid, 0u);
-  EXPECT_EQ(logs[1].msg,
+  EXPECT_GT(logs[1].time().get(), 0u);
+  EXPECT_GT(logs[1].pid(), 0u);
+  EXPECT_GT(logs[1].tid(), 0u);
+  EXPECT_EQ(logs[1].msg(),
             "[src/lib/diagnostics/fidl_log_message_parser/integration/test.cc(26)] Hello warning");
-  ASSERT_EQ(logs[1].tags.size(), 1u);
-  EXPECT_EQ(logs[1].tags[0], TAG);
-  EXPECT_EQ(logs[1].severity, static_cast<int8_t>(fuchsia::logger::LogLevelFilter::WARN));
+  ASSERT_EQ(logs[1].tags().size(), 1u);
+  EXPECT_EQ(logs[1].tags()[0], TAG);
+  EXPECT_EQ(logs[1].severity(), static_cast<int8_t>(fuchsia_logger::LogLevelFilter::kWarn));
 
-  EXPECT_GT(logs[2].time.get(), 0u);
-  EXPECT_GT(logs[2].pid, 0u);
-  EXPECT_GT(logs[2].tid, 0u);
-  EXPECT_EQ(logs[2].msg,
+  EXPECT_GT(logs[2].time().get(), 0u);
+  EXPECT_GT(logs[2].pid(), 0u);
+  EXPECT_GT(logs[2].tid(), 0u);
+  EXPECT_EQ(logs[2].msg(),
             "[src/lib/diagnostics/fidl_log_message_parser/integration/test.cc(27)] Hello error");
-  ASSERT_EQ(logs[2].tags.size(), 1u);
-  EXPECT_EQ(logs[2].tags[0], TAG);
-  EXPECT_EQ(logs[2].severity, static_cast<int8_t>(fuchsia::logger::LogLevelFilter::ERROR));
+  ASSERT_EQ(logs[2].tags().size(), 1u);
+  EXPECT_EQ(logs[2].tags()[0], TAG);
+  EXPECT_EQ(logs[2].severity(), static_cast<int8_t>(fuchsia_logger::LogLevelFilter::kError));
 }

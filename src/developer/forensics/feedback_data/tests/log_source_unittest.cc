@@ -4,7 +4,7 @@
 
 #include "src/developer/forensics/feedback_data/log_source.h"
 
-#include <fuchsia/logger/cpp/fidl.h>
+#include <fidl/fuchsia.logger/cpp/fidl.h>
 #include <lib/fpromise/result.h>
 #include <lib/syslog/cpp/log_level.h>
 #include <lib/zx/time.h>
@@ -70,11 +70,12 @@ bool operator==(const std::vector<LogSink::MessageOr>& lhs,
     if (lhs[i].is_error()) {
       return lhs[i].error() == rhs[i].error();
     }
-    const ::fuchsia::logger::LogMessage& l = lhs[i].value();
-    const ::fuchsia::logger::LogMessage& r = rhs[i].value();
+    const ::fuchsia_logger::LogMessage& l = lhs[i].value();
+    const ::fuchsia_logger::LogMessage& r = rhs[i].value();
 
-    if (!(l.pid == r.pid) && (l.tid == r.tid) && (l.time == r.time) && (l.severity == r.severity) &&
-        (l.dropped_logs == r.dropped_logs) && (l.tags == r.tags) && (l.msg == r.msg)) {
+    if (!(l.pid() == r.pid()) && (l.tid() == r.tid()) && (l.time() == r.time()) &&
+        (l.severity() == r.severity()) && (l.dropped_logs() == r.dropped_logs()) &&
+        (l.tags() == r.tags()) && (l.msg() == r.msg())) {
       return false;
     }
   }

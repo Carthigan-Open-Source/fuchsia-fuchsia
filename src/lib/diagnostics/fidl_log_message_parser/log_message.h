@@ -6,7 +6,7 @@
 #define SRC_LIB_DIAGNOSTICS_FIDL_LOG_MESSAGE_PARSER_LOG_MESSAGE_H_
 
 #include <fidl/fuchsia.diagnostics/cpp/fidl.h>
-#include <fuchsia/logger/cpp/fidl.h>
+#include <fidl/fuchsia.logger/cpp/fidl.h>
 #include <lib/async/dispatcher.h>
 #include <lib/fit/function.h>
 #include <lib/fpromise/result.h>
@@ -54,13 +54,13 @@ class LogBatchIterator {
   //   processing the entire payload from the BatchIterator).
   // - If the outer result is Ok, it contains a vector. Each element in the
   //   vector is an fpromise::result representing an individual log message:
-  //   - An Ok(fuchsia::logger::LogMessage) means a single log message was
+  //   - An Ok(fuchsia_logger::LogMessage) means a single log message was
   //     successfully decoded from the batch.
   //   - An Err(std::string) means that a specific item in the batch could not
-  //     be converted into a fuchsia::logger::LogMessage. This could be due to
+  //     be converted into a fuchsia_logger::LogMessage. This could be due to
   //     malformed data for that specific log entry.
   using GetNextCallback = fit::callback<void(
-      fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
+      fpromise::result<std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>,
                        std::string>)>;
 
   // Calls GetNext on the underlying BatchIterator and converts the results.
@@ -90,7 +90,7 @@ class LogBatchIterator {
 };
 
 // Prints formatted content to the log.
-fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
+fpromise::result<std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>,
                  std::string>
 ConvertFormattedContentToLogMessages(fuchsia_diagnostics::FormattedContent content,
                                      MessageParser* parser = nullptr);
@@ -100,7 +100,7 @@ ConvertFormattedContentToLogMessages(fuchsia_diagnostics::FormattedContent conte
 // as incrementally "more vebose than" the baseline.
 fuchsia_logging::RawLogSeverity GetSeverityFromVerbosity(uint8_t verbosity);
 
-fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
+fpromise::result<std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>,
                  std::string>
 ConvertFormattedFxtToLogMessages(std::span<const uint8_t> data, bool expect_extended_attribution);
 

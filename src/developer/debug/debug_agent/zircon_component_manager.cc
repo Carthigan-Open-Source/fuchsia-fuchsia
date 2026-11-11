@@ -123,9 +123,8 @@ std::string SeverityToString(int32_t severity) {
   return "INVALID";
 }
 
-void SendLogs(
-    DebugAgent* debug_agent,
-    const std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>& batch) {
+void SendLogs(DebugAgent* debug_agent,
+              const std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>& batch) {
   debug_ipc::NotifyIO notify;
   notify.timestamp = GetNowTimestamp();
   notify.process_koid = 0;
@@ -135,8 +134,8 @@ void SendLogs(
     if (msg.is_error()) {
       LOGS(Warn) << "Failed to parse log: " << msg.error();
     } else {
-      notify.data += SeverityToString(msg.value().severity) + ": ";
-      notify.data.insert(notify.data.end(), msg.value().msg.begin(), msg.value().msg.end());
+      notify.data += SeverityToString(msg.value().severity()) + ": ";
+      notify.data.insert(notify.data.end(), msg.value().msg().begin(), msg.value().msg().end());
       notify.data.push_back('\n');
     }
   }
@@ -493,7 +492,7 @@ class ZirconComponentManager::TestLauncher : public fxl::RefCountedThreadSafe<Te
 
   // Handle logs.
   void OnLog(fpromise::result<
-             std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>, std::string>
+             std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>, std::string>
                  result) {
     if (result.is_ok() && !result.value().empty()) {
       if (debug_agent_) {

@@ -107,7 +107,7 @@ source_set("log_message") {
   ]
 
   public_deps = [
-    "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
+    "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
     "//zircon/system/ulib/zx",
   ]
 }

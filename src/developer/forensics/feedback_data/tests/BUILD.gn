@@ -22,10 +22,8 @@ cc_test_executable("data_provider_unittest_exe") {
 
   deps = [
     "//sdk/fidl/fuchsia.boot:fuchsia.boot_hlcpp",
-    "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_hlcpp",
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
-    "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
     "//sdk/lib/async:async-cpp",
     "//src/developer/forensics/feedback/attachments",
     "//src/developer/forensics/feedback_data:constants",

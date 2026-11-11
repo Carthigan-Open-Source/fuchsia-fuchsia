@@ -113,7 +113,7 @@ cc_test_executable("log_format_unittest_exe") {
   sources = [ "log_format_unittest.cc" ]
 
   deps = [
-    "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
+    "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
     "//sdk/lib/syslog/cpp",
     "//src/developer/forensics/testing:gpretty_printers",
     "//src/developer/forensics/utils:logs",

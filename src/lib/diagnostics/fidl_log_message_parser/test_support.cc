@@ -30,27 +30,27 @@ const char kTagsLabel[] = "tags";
 const char kMessageLabel[] = "value";
 const char kVerbosityLabel[] = "verbosity";
 
-inline fuchsia::logger::LogLevelFilter StringToSeverity(const std::string& input) {
+inline fuchsia_logger::LogLevelFilter StringToSeverity(const std::string& input) {
   if (strcasecmp(input.c_str(), "trace") == 0) {
-    return fuchsia::logger::LogLevelFilter::TRACE;
+    return fuchsia_logger::LogLevelFilter::kTrace;
   }
   if (strcasecmp(input.c_str(), "debug") == 0) {
-    return fuchsia::logger::LogLevelFilter::DEBUG;
+    return fuchsia_logger::LogLevelFilter::kDebug;
   }
   if (strcasecmp(input.c_str(), "info") == 0) {
-    return fuchsia::logger::LogLevelFilter::INFO;
+    return fuchsia_logger::LogLevelFilter::kInfo;
   }
   if (strcasecmp(input.c_str(), "warn") == 0 || strcasecmp(input.c_str(), "warning") == 0) {
-    return fuchsia::logger::LogLevelFilter::WARN;
+    return fuchsia_logger::LogLevelFilter::kWarn;
   }
   if (strcasecmp(input.c_str(), "error") == 0) {
-    return fuchsia::logger::LogLevelFilter::ERROR;
+    return fuchsia_logger::LogLevelFilter::kError;
   }
   if (strcasecmp(input.c_str(), "fatal") == 0) {
-    return fuchsia::logger::LogLevelFilter::FATAL;
+    return fuchsia_logger::LogLevelFilter::kFatal;
   }
 
-  return fuchsia::logger::LOG_LEVEL_DEFAULT;
+  return fuchsia_logger::kLogLevelDefault;
 }
 
 std::string GetComponentName(const std::string& moniker) {
@@ -66,7 +66,7 @@ std::string GetComponentName(const std::string& moniker) {
 
 struct ParsedJsonLog {
   zx::basic_time<ZX_CLOCK_BOOT> timestamp{0};
-  int32_t severity{static_cast<int32_t>(fuchsia::logger::LogLevelFilter::INFO)};
+  int32_t severity{static_cast<int32_t>(fuchsia_logger::LogLevelFilter::kInfo)};
   uint64_t pid{0};
   uint64_t tid{0};
   std::vector<std::string> tags;
@@ -367,7 +367,7 @@ std::vector<zx::vmo> EncodeJsonBatchToFxtVmos(const std::vector<std::string>& js
   return vmos;
 }
 
-fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
+fpromise::result<std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>,
                  std::string>
 ConvertFormattedContentForTest(fuchsia_diagnostics::FormattedContent content) {
   if (content.fxt().has_value()) {
@@ -397,7 +397,7 @@ ConvertFormattedContentForTest(fuchsia_diagnostics::FormattedContent content) {
     return fpromise::error("Expected content to contain an array");
   }
 
-  std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>> output;
+  std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>> output;
   for (rapidjson::SizeType i = 0; i < d.Size(); ++i) {
     auto parsed = ParseSingleJsonLog(d[i]);
     if (parsed.is_error()) {

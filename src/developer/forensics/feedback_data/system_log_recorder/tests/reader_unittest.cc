@@ -30,7 +30,7 @@ namespace feedback_data {
 namespace system_log_recorder {
 namespace {
 
-::fpromise::result<fuchsia::logger::LogMessage, std::string> BuildLogMessage(
+::fpromise::result<fuchsia_logger::LogMessage, std::string> BuildLogMessage(
     const int32_t severity, const std::string& text,
     const zx::duration timestamp_offset = zx::duration(0),
     const std::vector<std::string>& tags = {}) {

@@ -83,7 +83,7 @@ if (is_fuchsia) {
       "log_decoder_api.h",
     ]
     public_deps = [
-      "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
+      "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
       "//sdk/lib/fit-promise",
     ]
   }

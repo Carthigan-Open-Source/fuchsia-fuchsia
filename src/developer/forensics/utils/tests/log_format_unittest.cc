@@ -4,7 +4,7 @@
 
 #include "src/developer/forensics/utils/log_format.h"
 
-#include <fuchsia/logger/cpp/fidl.h>
+#include <fidl/fuchsia.logger/cpp/fidl.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/time.h>
 
@@ -29,16 +29,16 @@ constexpr zx::duration kLogMessageBaseTimestamp = zx::sec(15604);
 constexpr uint64_t kLogMessageProcessId = 7559;
 constexpr uint64_t kLogMessageThreadId = 7687;
 
-fuchsia::logger::LogMessage BuildLogMessage(const int32_t severity, const std::string& text,
-                                            const zx::duration timestamp_offset = zx::nsec(0),
-                                            const std::vector<std::string>& tags = {}) {
-  fuchsia::logger::LogMessage msg{};
-  msg.time = zx::time_boot((kLogMessageBaseTimestamp + timestamp_offset).get());
-  msg.pid = kLogMessageProcessId;
-  msg.tid = kLogMessageThreadId;
-  msg.tags = tags;
-  msg.severity = severity;
-  msg.msg = text;
+fuchsia_logger::LogMessage BuildLogMessage(const int32_t severity, const std::string& text,
+                                           const zx::duration timestamp_offset = zx::nsec(0),
+                                           const std::vector<std::string>& tags = {}) {
+  fuchsia_logger::LogMessage msg{};
+  msg.time(zx::time_boot((kLogMessageBaseTimestamp + timestamp_offset).get()));
+  msg.pid(kLogMessageProcessId);
+  msg.tid(kLogMessageThreadId);
+  msg.tags(tags);
+  msg.severity(severity);
+  msg.msg(text);
   return msg;
 }
 
@@ -86,9 +86,9 @@ TEST(LogFormatTest, Check_CorrectTags) {
 }
 
 TEST(LogFormatTest, Check_InsertsDroppedLogMessageSingular) {
-  fuchsia::logger::LogMessage message = BuildLogMessage(FUCHSIA_LOG_INFO, "line 1", zx::msec(1),
-                                                        /*tags=*/{"foo", "bar"});
-  message.dropped_logs = 1;
+  fuchsia_logger::LogMessage message = BuildLogMessage(FUCHSIA_LOG_INFO, "line 1", zx::msec(1),
+                                                       /*tags=*/{"foo", "bar"});
+  message.dropped_logs(1);
 
   EXPECT_EQ(
       Format(message),
@@ -96,9 +96,9 @@ TEST(LogFormatTest, Check_InsertsDroppedLogMessageSingular) {
 }
 
 TEST(LogFormatTest, Check_InsertsDroppedLogMessageMultiple) {
-  fuchsia::logger::LogMessage message = BuildLogMessage(FUCHSIA_LOG_INFO, "line 1", zx::msec(1),
-                                                        /*tags=*/{"foo", "bar"});
-  message.dropped_logs = 2;
+  fuchsia_logger::LogMessage message = BuildLogMessage(FUCHSIA_LOG_INFO, "line 1", zx::msec(1),
+                                                       /*tags=*/{"foo", "bar"});
+  message.dropped_logs(2);
 
   EXPECT_EQ(
       Format(message),
@@ -270,13 +270,13 @@ using FormatRoundTripTest = TestWithParam<FormatRoundTripTestCase>;
 
 TEST_P(FormatRoundTripTest, FormatAndParseLogHeaderRoundTrip) {
   const FormatRoundTripTestCase& test_case = GetParam();
-  fuchsia::logger::LogMessage message =
+  fuchsia_logger::LogMessage message =
       BuildLogMessage(FUCHSIA_LOG_INFO, test_case.text,
                       /*timestamp_offset=*/zx::nsec(0), /*tags=*/{"foo", "bar"});
-  message.time = test_case.timestamp;
-  message.pid = test_case.pid;
-  message.tid = test_case.tid;
-  message.dropped_logs = test_case.dropped_logs;
+  message.time(test_case.timestamp);
+  message.pid(test_case.pid);
+  message.tid(test_case.tid);
+  message.dropped_logs(test_case.dropped_logs);
 
   const std::string formatted = Format(message);
   EXPECT_EQ(ParseLogHeader(formatted), test_case.expected_timestamp);

@@ -120,7 +120,7 @@ void LogCollector::GetNext() {
       return;
     }
 
-    for (fpromise::result<fuchsia::logger::LogMessage, std::string>& msg : result.value()) {
+    for (fpromise::result<fuchsia_logger::LogMessage, std::string>& msg : result.value()) {
       buffer_.Add(std::move(msg));
     }
 

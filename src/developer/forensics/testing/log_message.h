@@ -5,7 +5,7 @@
 #ifndef SRC_DEVELOPER_FORENSICS_TESTING_LOG_MESSAGE_H_
 #define SRC_DEVELOPER_FORENSICS_TESTING_LOG_MESSAGE_H_
 
-#include <fuchsia/logger/cpp/fidl.h>
+#include <fidl/fuchsia.logger/cpp/fidl.h>
 #include <lib/zx/time.h>
 
 #include <string>
@@ -18,9 +18,9 @@ namespace testing {
 //
 // The process and thread ids are constants. The timestamp is a constant plus the optionally
 // provided offset.
-fuchsia::logger::LogMessage BuildLogMessage(const int32_t severity, const std::string& text,
-                                            const zx::duration timestamp_offset = zx::duration(0),
-                                            const std::vector<std::string>& tags = {});
+fuchsia_logger::LogMessage BuildLogMessage(const int32_t severity, const std::string& text,
+                                           const zx::duration timestamp_offset = zx::duration(0),
+                                           const std::vector<std::string>& tags = {});
 
 }  // namespace testing
 }  // namespace forensics

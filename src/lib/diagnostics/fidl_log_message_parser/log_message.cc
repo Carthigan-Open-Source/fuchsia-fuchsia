@@ -25,7 +25,7 @@ namespace {
 
 fpromise::result<void, std::string> ConvertFormattedFxtToLogMessagesInternal(
     std::span<const uint8_t> data, bool expect_extended_attribution, MessageParser* parser,
-    std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>& output) {
+    std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>& output) {
   auto log_messages = fuchsia_decode_log_messages_to_struct(data.data(), data.size(),
                                                             expect_extended_attribution, parser);
   if (log_messages.error_str) {
@@ -46,7 +46,7 @@ fpromise::result<void, std::string> ConvertFormattedFxtToLogMessagesInternal(
 
 fpromise::result<void, std::string> ConvertFormattedContentToLogMessagesInternal(
     FormattedContent content, MessageParser* parser,
-    std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>& output) {
+    std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>& output) {
   if (content.fxt().has_value()) {
     uint64_t size = 0;
     zx_status_t status = content.fxt()->get_prop_content_size(&size);
@@ -114,7 +114,7 @@ void LogBatchIterator::GetNext(GetNextCallback callback) {
           return;
         }
 
-        std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>> all_messages;
+        std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>> all_messages;
         for (auto& content : result->batch()) {
           auto formatted = ConvertFormattedContentToLogMessagesInternal(
               std::move(content), parser_.get(), all_messages);
@@ -127,10 +127,10 @@ void LogBatchIterator::GetNext(GetNextCallback callback) {
       });
 }
 
-fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
+fpromise::result<std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>,
                  std::string>
 ConvertFormattedFxtToLogMessages(std::span<const uint8_t> data, bool expect_extended_attribution) {
-  std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>> messages;
+  std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>> messages;
   auto ret = ConvertFormattedFxtToLogMessagesInternal(data, expect_extended_attribution, nullptr,
                                                       messages);
   if (ret.is_error()) {
@@ -139,7 +139,7 @@ ConvertFormattedFxtToLogMessages(std::span<const uint8_t> data, bool expect_exte
   return fpromise::ok(std::move(messages));
 }
 
-fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
+fpromise::result<std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>>,
                  std::string>
 ConvertFormattedContentToLogMessages(FormattedContent content, MessageParser* parser) {
   std::unique_ptr<MessageParser, MessageParserDeleter> owned_parser;
@@ -147,7 +147,7 @@ ConvertFormattedContentToLogMessages(FormattedContent content, MessageParser* pa
     owned_parser.reset(fuchsia_new_message_parser());
     parser = owned_parser.get();
   }
-  std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>> messages;
+  std::vector<fpromise::result<fuchsia_logger::LogMessage, std::string>> messages;
   auto ret = ConvertFormattedContentToLogMessagesInternal(std::move(content), parser, messages);
   if (ret.is_error()) {
     return fpromise::error(ret.take_error());

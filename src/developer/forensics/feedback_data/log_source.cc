@@ -5,7 +5,7 @@
 #include "src/developer/forensics/feedback_data/log_source.h"
 
 #include <fidl/fuchsia.diagnostics/cpp/fidl.h>
-#include <fuchsia/logger/cpp/fidl.h>
+#include <fidl/fuchsia.logger/cpp/fidl.h>
 #include <lib/fit/defer.h>
 #include <lib/sys/cpp/service_directory.h>
 #include <lib/syslog/cpp/macros.h>
@@ -84,7 +84,7 @@ void LogSource::GetNext() {
       return;
     }
 
-    for (fpromise::result<fuchsia::logger::LogMessage, std::string>& formatted : result.value()) {
+    for (fpromise::result<fuchsia_logger::LogMessage, std::string>& formatted : result.value()) {
       if (formatted.is_error()) {
         sink_->Add(::fpromise::error(std::move(formatted.error())));
         continue;

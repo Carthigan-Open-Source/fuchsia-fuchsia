@@ -6,7 +6,7 @@
 #define SRC_DEVELOPER_FORENSICS_FEEDBACK_DATA_LOG_SOURCE_H_
 
 #include <fidl/fuchsia.diagnostics/cpp/fidl.h>
-#include <fuchsia/logger/cpp/fidl.h>
+#include <fidl/fuchsia.logger/cpp/fidl.h>
 #include <lib/async/dispatcher.h>
 #include <lib/fpromise/result.h>
 #include <lib/sys/cpp/service_directory.h>
@@ -22,7 +22,7 @@ namespace forensics::feedback_data {
 class LogSink {
  public:
   // A message is a FIDL LogMessage or an error string.
-  using MessageOr = ::fpromise::result<fuchsia::logger::LogMessage, std::string>;
+  using MessageOr = ::fpromise::result<fuchsia_logger::LogMessage, std::string>;
 
   // Adds |message| to the sink.
   //

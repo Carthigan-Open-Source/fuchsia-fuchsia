@@ -4,7 +4,7 @@
 
 #include "src/developer/forensics/feedback_data/system_log_recorder/writer.h"
 
-#include <fuchsia/logger/cpp/fidl.h>
+#include <fidl/fuchsia.logger/cpp/fidl.h>
 #include <lib/syslog/cpp/log_level.h>
 
 #include <memory>
@@ -44,7 +44,7 @@ class WriterTest : public UnitTestFixture {
   IdentityRedactor redactor_;
 };
 
-::fpromise::result<fuchsia::logger::LogMessage, std::string> BuildLogMessage(
+::fpromise::result<fuchsia_logger::LogMessage, std::string> BuildLogMessage(
     const int32_t severity, const std::string& text,
     const zx::duration timestamp_offset = zx::duration(0),
     const std::vector<std::string>& tags = {}) {
