@@ -197,7 +197,7 @@ class RemoteDynamicLinker {
 
       size_type load_bias;
     };
-    static_assert(!std::is_default_constructible_v<WithLoadBias>);
+    static_assert(!std::default_initializable<WithLoadBias>);
     static_assert(std::is_trivially_copyable_v<WithLoadBias>);
 
     // This type indicates that the module is already present in the process
@@ -214,7 +214,7 @@ class RemoteDynamicLinker {
 
       size_type load_bias;
     };
-    static_assert(!std::is_default_constructible_v<AlreadyLoaded>);
+    static_assert(!std::default_initializable<AlreadyLoaded>);
     static_assert(std::is_trivially_copyable_v<AlreadyLoaded>);
 
     // This is the type of the `.load` member: one of the above, with the
