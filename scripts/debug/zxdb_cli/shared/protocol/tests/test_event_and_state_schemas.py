@@ -1,0 +1,74 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import unittest
+from typing import Any
+
+from pydantic import ValidationError
+from shared.protocol.get_state import GetStateRequest, GetStateResponse
+from shared.protocol.threads import ThreadsRequest
+from shared.protocol.wait_for_event import WaitForEventRequest
+from shared.tests.helpers import ProtocolTestCase
+
+
+class TestWaitForEventRequestSchema(ProtocolTestCase):
+    def test_valid(self) -> None:
+        req = WaitForEventRequest(last_seen_seq=10, timeout=5)
+        self.assertEqual(req.last_seen_seq, 10)
+        self.assertEqual(req.timeout, 5)
+        self.assertIsNone(WaitForEventRequest.response_type)
+
+    def test_optional_timeout(self) -> None:
+        req = WaitForEventRequest(last_seen_seq=10)
+        self.assertEqual(req.last_seen_seq, 10)
+        self.assertIsNone(req.timeout)
+
+    def test_missing_last_seen_seq(self) -> None:
+        with self.assertRaises(ValidationError):
+            WaitForEventRequest(timeout=5)
+
+
+class TestGetStateAndThreadsSchemas(ProtocolTestCase):
+    def test_threads_request_schema(self) -> None:
+        req = self.assert_request_parses({"command": "threads"}, ThreadsRequest)
+        self.assertEqual(req.command, "threads")
+        self.assertEqual(ThreadsRequest.response_type, dict[str, Any])
+
+    def test_deserialize_get_state_with_watchpoints(self) -> None:
+        req = GetStateRequest()
+        self.assertEqual(GetStateRequest.response_type, GetStateResponse)
+        body = self.assert_deserializes_body(
+            req,
+            {
+                "threads": [{"id": 1, "name": "t1"}],
+                "processes": None,
+                "breakpoints": None,
+                "watchpoints": {
+                    "1001:0x1234:4": {
+                        "data_id": "1001:0x1234:4",
+                        "expression": "my_var",
+                        "thread_id": 1,
+                        "frame_index": 0,
+                        "access_type": "write",
+                        "verified": True,
+                        "message": None,
+                    }
+                },
+            },
+            GetStateResponse,
+        )
+        self.assertIsNotNone(body.watchpoints)
+        assert body.watchpoints is not None
+        wp = body.watchpoints["1001:0x1234:4"]
+        self.assertEqual(wp.data_id, "1001:0x1234:4")
+        self.assertEqual(wp.expression, "my_var")
+        self.assertEqual(wp.thread_id, 1)
+        self.assertEqual(wp.frame_index, 0)
+        self.assertEqual(wp.access_type, "write")
+        self.assertTrue(wp.verified)
+        self.assertIsNone(wp.message)
+
+
+if __name__ == "__main__":
+    unittest.main()

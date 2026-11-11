@@ -445,6 +445,10 @@ Test suites are located next to their respective subsystems:
   tests.
 * `cli/commands/tests/`: Unit tests for CLI subcommands. These use
   `CLITestCase` in `cli/tests/helpers.py`.
+* `shared/tests/`: Core protocol request dispatch and response envelope
+  deserialization tests.
+* `shared/protocol/tests/`: Unit tests for individual request and response
+  Pydantic schemas. These use `ProtocolTestCase` in `shared/tests/helpers.py`.
 * `daemon_manager/tests/`: Process management and connection handling tests.
 * `tests/`: End-to-end integration tests using `FakeDapServerMixin` in
   `tests/fake_dap_server.py`. These tests verify live communication between
