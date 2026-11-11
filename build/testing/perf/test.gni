@@ -23,6 +23,9 @@ performance_testing_environments = [
 # fuchsiaperf file and that requires no test-specific host-side logic, you can
 # use fuchsia_component_perf_test instead.
 #
+# If expected_metric_names_filepaths is non-empty, the test is marked with
+# `produces_perf_results = true` in tests.json. See test_spec().
+#
 # Parameters
 #   main_source (required)
 #     The entrypoint that contains the __main__ to execute the test.
@@ -157,6 +160,11 @@ template("python_perf_test") {
       }
       if (invoker.expected_metric_names_filepaths != []) {
         deps += [ ":${_runtime_deps_target}" ]
+
+        # Mark the test in tests.json as producing performance results, so
+        # that infrastructure can identify it. Tests with no expected metric
+        # names don't publish performance results, so they are not marked.
+        produces_perf_results = true
       }
 
       # Enabling on internal builders is primarily controlled by GN groups and
