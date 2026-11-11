@@ -124,6 +124,14 @@
             availability: "transitional",
             default: false,
         },
+        {
+            config: "fuchsia.ui.test.Renderer",
+            key: "renderer",
+            type: "string",
+            max_size: 16,
+            availability: "transitional",
+            default: "vulkan",
+        },
     ],
     offer: [
         // [START collection_offers]

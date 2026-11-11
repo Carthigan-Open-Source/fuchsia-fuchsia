@@ -72,6 +72,10 @@ class StarnixInputTestBase : public ui_testing::PortableUITest {
     ui_testing::PortableUITest::TearDown();
   }
 
+  // Starnix input tests exercise input routing and do not inspect rendered
+  // pixel output, so use Scenic's null renderer to avoid Vulkan setup/teardown.
+  std::string renderer() override { return "null"; }
+
   // Launches `input_dump.cc`, connecting its `stdout` to `out_socket`.
   // Then waits for `input_dump.cc` to report that it is ready to receive
   // input events.
