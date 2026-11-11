@@ -27,9 +27,10 @@ rustc_library(
     edition = "2024",
     visibility = ["//src/connectivity/bluetooth:__subpackages__"],
     deps = [
+        "//src/lib/line-editor",
         "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:bstr",
         "//third_party/rust_crates/vendor:futures",
-        "//third_party/rust_crates/vendor:rustyline",
     ],
 )
 

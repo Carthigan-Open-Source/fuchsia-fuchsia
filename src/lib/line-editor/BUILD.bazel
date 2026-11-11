@@ -22,7 +22,10 @@ rustc_library(
         "src/types.rs",
     ],
     edition = "2024",
-    visibility = ["//src/zircon/bin/zxsh:__pkg__"],
+    visibility = [
+        "//src/connectivity/bluetooth/lib/bt-repl:__pkg__",
+        "//src/zircon/bin/zxsh:__pkg__",
+    ],
     deps = [
         "//third_party/rust_crates/vendor:bstr",
         "//third_party/rust_crates/vendor:libc",
