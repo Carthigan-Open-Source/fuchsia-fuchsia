@@ -108,6 +108,5 @@ rustc_test(
 
 fx_unittest_package(
     name = "fdomain-client-tests",
-    package_name = "fdomain-client-tests",
     unit_tests = [":client_test"],
 )

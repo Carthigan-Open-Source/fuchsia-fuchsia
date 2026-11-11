@@ -96,6 +96,9 @@ def fx_package_common_impl(
       **kwargs: Additional keyword arguments forwarded to `build_fuchsia_package`.
     """
 
+    if package_name == name:
+        fail("The specified `package_name` (`%s`) matches the default. `package_name` only needs to be specified when overriding the default." % package_name)
+
     # The default value of non-mandatory inherited attributes is always overridden to be None,
     # regardless of the original attribute definition's default value. Thus, `testonly` must be
     # checked against `None` to distinguish an explicit `testonly = False` from an omitted value,

@@ -72,6 +72,5 @@ wrap_host_rust_test(
 
 fx_unittest_package(
     name = "regio-tests",
-    package_name = "regio-tests",
     unit_tests = [":regio_test"],
 )

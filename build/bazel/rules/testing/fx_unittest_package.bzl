@@ -22,6 +22,8 @@ def _fx_unittest_package_impl(
         **kwargs):
     if testonly != None and not testonly:
         fail("`fx_unittest_package()` targets are always testonly.")
+    if package_name == name:
+        fail("The specified `package_name` (`%s`) matches the default. `package_name` only needs to be specified when overriding the default." % package_name)
     tags = tags or []
     package_name = package_name or name
 

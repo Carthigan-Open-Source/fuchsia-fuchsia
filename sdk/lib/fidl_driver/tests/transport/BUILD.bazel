@@ -322,7 +322,6 @@ fx_test_component(
 
 fx_package(
     name = "fidl_driver_transport_tests",
-    package_name = "fidl_driver_transport_tests",
     testonly = True,
     test_components = [
         ":fidl_driver_client_test",
