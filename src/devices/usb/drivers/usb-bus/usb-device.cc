@@ -27,6 +27,19 @@ namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
 namespace usb_bus {
 
+namespace {
+
+// Delay between retry attempts during UsbDevice::Init(). By the time Init() runs, port reset has
+// already completed and the HCI driver has already read the device descriptor during address
+// assignment; post-attach debounce (tATTDB >= 100 ms, USB 2.0 section 7.1.7.3) and post-reset
+// recovery (tRSTRCY = 10 ms, USB 2.0 section 7.1.7.5) belong to the hub/port layer prior to
+// enumeration. This shorter 10 ms pause (on the scale of tRSTRCY) gives slow USB 1.x peripherals
+// and High-Speed hub Transaction Translators a brief recovery window between back-to-back EP0
+// control transfers when an initial request transiently STALLs or returns incomplete data.
+constexpr zx::duration kInitRetryDelay = zx::msec(10);
+
+}  // namespace
+
 class UsbWaiterImpl : public UsbWaiterInterface {
  public:
   zx_status_t Wait(sync_completion_t* completion, zx_duration_t duration) {
@@ -1156,7 +1169,7 @@ zx_status_t UsbDevice::Init(async_dispatcher_t* dispatcher) {
                __func__, fidl::ToUnderlying(type), index, length, zx_status_get_string(desc_status),
                *out_actual, *out_actual > 1 ? static_cast<uint8_t*>(data)[1] : 0, attempt + 1,
                kGetDescriptorMaxAttempts);
-        zx::nanosleep(zx::deadline_after(zx::msec(10)));
+        zx::nanosleep(zx::deadline_after(kInitRetryDelay));
       }
     }
     return desc_status;
