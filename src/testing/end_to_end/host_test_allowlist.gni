@@ -4,6 +4,8 @@
 
 # Used by Honeydew's Fuchsia Controller WLAN affordance
 wlan_fidls_allowlist = [
+  "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework",
+  "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token",
   "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf",
   "//sdk/fidl/fuchsia.net.filter:fuchsia.net.filter",
   "//sdk/fidl/fuchsia.net.matchers:fuchsia.net.matchers",

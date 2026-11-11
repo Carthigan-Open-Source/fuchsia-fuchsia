@@ -4,6 +4,7 @@
 library fuchsia.hardware.network;
 
 using fuchsia.device.fs;
+using fuchsia.driver.token;
 using zx;
 
 /// Maximum numbers of supported frame types for rx or tx.
@@ -141,6 +142,7 @@ service Service {
     // TODO(https://issues.fuchsia.dev/issues/501161302): Use the new
     // `fuchsia.driver.token.NodeBusTopology` instead.
     device_topology client_end:fuchsia.device.fs.TopologicalPath;
+    token client_end:fuchsia.driver.token.NodeToken;
 };
 
 /// Provides iteration over and updates for ports attached to a device.

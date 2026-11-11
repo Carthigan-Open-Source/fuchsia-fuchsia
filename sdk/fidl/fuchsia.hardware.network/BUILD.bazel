@@ -24,6 +24,7 @@ fidl_library(
     visibility = ["//visibility:public"],
     deps = [
         "//sdk/fidl/fuchsia.device.fs",
+        "//sdk/fidl/fuchsia.driver.token",
         "//sdk/fidl/fuchsia.net",
         "//sdk/fidl/fuchsia.power.broker",
         "//zircon/vdso/zx",

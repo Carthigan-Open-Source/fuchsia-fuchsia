@@ -6,6 +6,8 @@
 # be depended on by a ffx plugin/subtool.
 # TODO(https://fxbug.dev/42081073): Stabilize these and remove this list.
 ffx_subtool_fidl_partner_unstable_allowlist = [
+  "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework",
+  "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token",
   "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker",
   "//sdk/fidl/fuchsia.hardware.power.battery:fuchsia.hardware.power.battery",
   "//sdk/fidl/fuchsia.hardware.power.source:fuchsia.hardware.power.source",
