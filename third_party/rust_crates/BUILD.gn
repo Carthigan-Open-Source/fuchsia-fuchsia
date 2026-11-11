@@ -2674,11 +2674,11 @@ group("unicode-segmentation-1.13.3") {
 }
 
 group("unicode-width") {
-  public_deps = [ ":unicode-width-v0_2_2" ]
+  public_deps = [ ":unicode-width-v0_2_3" ]
 }
 
-group("unicode-width-0.2.2") {
-  public_deps = [ ":unicode-width-v0_2_2" ]
+group("unicode-width-0.2.3") {
+  public_deps = [ ":unicode-width-v0_2_3" ]
 }
 
 group("unicode-xid") {
@@ -10235,7 +10235,7 @@ rustc_library("getopts-v0_2_24") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":unicode-width-v0_2_2" ]
+  deps += [ ":unicode-width-v0_2_3" ]
 
   rustenv = []
 
@@ -16761,7 +16761,7 @@ rustc_library("pretty-v0_12_5") {
   deps = []
   deps += [ ":arrayvec-v0_5_2" ]
   deps += [ ":typed-arena-v2_0_2" ]
-  deps += [ ":unicode-width-v0_2_2" ]
+  deps += [ ":unicode-width-v0_2_3" ]
 
   rustenv = []
 
@@ -19567,7 +19567,7 @@ rustc_library("rustyline-v19_0_0") {
   deps += [ ":log-v0_4_34" ]
   deps += [ ":radix_trie-v0_3_0" ]
   deps += [ ":unicode-segmentation-v1_13_3" ]
-  deps += [ ":unicode-width-v0_2_2" ]
+  deps += [ ":unicode-width-v0_2_3" ]
   if (true) {
     deps += [ ":nix-v0_31_3" ]
     deps += [ ":utf8parse-v0_2_2" ]
@@ -24893,17 +24893,17 @@ rustc_library("unicode-width-v0_1_14") {
   applicable_licenses = [ ":unicode-width-v0_1_14.license" ]
 }
 
-license("unicode-width-v0_2_2.license") {
+license("unicode-width-v0_2_3.license") {
   public_package_name = "unicode_width"
   license_files =
-      [ "//third_party/rust_crates/vendor/unicode-width-0.2.2/LICENSE-APACHE" ]
+      [ "//third_party/rust_crates/vendor/unicode-width-0.2.3/LICENSE-APACHE" ]
 }
 
-rustc_library("unicode-width-v0_2_2") {
+rustc_library("unicode-width-v0_2_3") {
   crate_name = "unicode_width"
   source_root =
-      "//third_party/rust_crates/vendor/unicode-width-0.2.2/src/lib.rs"
-  output_name = "unicode_width-d04005bc7b57df56"
+      "//third_party/rust_crates/vendor/unicode-width-0.2.3/src/lib.rs"
+  output_name = "unicode_width-66173583504074ce"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -24915,15 +24915,15 @@ rustc_library("unicode-width-v0_2_2") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=d04005bc7b57df56",
-    "-Cextra-filename=-d04005bc7b57df56",
+    "-Cmetadata=66173583504074ce",
+    "-Cextra-filename=-66173583504074ce",
     "--cfg=feature=\"cjk\"",
     "--cfg=feature=\"default\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":unicode-width-v0_2_2.license" ]
+  applicable_licenses = [ ":unicode-width-v0_2_3.license" ]
 }
 
 license("unicode-xid-v0_2_6.license") {
@@ -25408,7 +25408,7 @@ rustc_library("vt100-v0_16_2") {
 
   deps = []
   deps += [ ":itoa-v1_0_18" ]
-  deps += [ ":unicode-width-v0_2_2" ]
+  deps += [ ":unicode-width-v0_2_3" ]
   deps += [ ":vte-v0_15_0" ]
 
   rustenv = []
