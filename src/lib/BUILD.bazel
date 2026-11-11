@@ -68,6 +68,7 @@ test_suite(
         "//src/lib/fake-clock/named-timer:tests",
         "//src/lib/fake-clock/svc:tests",
         "//src/lib/fdomain/client:tests",
+        "//src/lib/fdomain/container:tests",
         "//src/lib/fdomain/example:tests",
         "//src/lib/fdomain/example_next:tests",
         "//src/lib/fdomain/local:tests",
