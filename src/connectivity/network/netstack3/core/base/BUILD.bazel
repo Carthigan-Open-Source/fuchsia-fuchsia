@@ -45,6 +45,7 @@ _COMMON_SRCS = [
     "src/data_structures/ref_counted_hash_map.rs",
     "src/data_structures/socketmap.rs",
     "src/data_structures/token_bucket.rs",
+    "src/data_structures/vec_set.rs",
     "src/device.rs",
     "src/device/address.rs",
     "src/device/link.rs",

@@ -30,7 +30,7 @@
 //! + 40 byte IPv6 header). If a link supports an MTU greater than the maximum
 //! size of a non-jumbogram packet, the packet should not be fragmented.
 
-use alloc::collections::{BTreeSet, BinaryHeap};
+use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt::Debug;
@@ -42,7 +42,7 @@ use log::debug;
 use net_types::ip::{GenericOverIp, Ip, IpAddr, IpVersionMarker, Ipv4, Ipv6};
 use netstack3_base::{
     CoreTimerContext, HandleableTimer, InstantBindingsTypes, IpExt, LocalTimerHeap,
-    TimerBindingsTypes, TimerContext,
+    TimerBindingsTypes, TimerContext, VecSet,
 };
 use netstack3_hashmap::hash_map::{Entry, HashMap};
 use packet::{BufferViewMut, ParsablePacket as _};
@@ -407,7 +407,7 @@ struct FragmentCacheData {
     /// `missing_blocks` to a list with a single element representing all
     /// blocks, (0, MAX_VALUE). In this case, MAX_VALUE will be set to
     /// `core::u16::MAX`.
-    missing_blocks: BTreeSet<BlockRange>,
+    missing_blocks: VecSet<BlockRange>,
 
     /// Received fragment blocks.
     ///
@@ -441,12 +441,8 @@ struct FragmentCacheData {
 
 impl Default for FragmentCacheData {
     fn default() -> FragmentCacheData {
-        // NB: Use `insert` rather than `collect` because `BTreeSet`'s
-        // `FromIterator` impl sorts its input, pulling in the stable sort code.
-        let mut missing_blocks = BTreeSet::new();
-        let _: bool = missing_blocks.insert(BlockRange { start: 0, end: u16::MAX });
         FragmentCacheData {
-            missing_blocks,
+            missing_blocks: VecSet::with_single(BlockRange { start: 0, end: u16::MAX }),
             body_fragments: BinaryHeap::new(),
             header: None,
             total_size: 0,
