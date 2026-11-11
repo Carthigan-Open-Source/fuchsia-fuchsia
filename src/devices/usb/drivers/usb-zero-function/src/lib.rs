@@ -551,14 +551,12 @@ impl UsbZeroFunctionDevice {
         self.speed = if configured { Some(speed) } else { None };
         if configured {
             self.activate_endpoints(speed).await?;
-            let transfer_size = Self::max_packet_size_for_speed(speed).into();
             let res = match self.mode {
                 TestMode::SourceSink => {
                     run_source_sink(
                         self.ep_in.clone(),
                         self.ep_out.clone(),
                         &mut self.vmos_registered,
-                        transfer_size,
                     )
                     .await
                 }
@@ -566,7 +564,7 @@ impl UsbZeroFunctionDevice {
                     self.ep_in.clone(),
                     self.ep_out.clone(),
                     &mut self.vmos_registered,
-                    transfer_size,
+                    Self::max_packet_size_for_speed(speed).into(),
                     self.sg_config.clone(),
                 )
                 .await
@@ -1134,11 +1132,7 @@ async fn run_source_sink(
     ep_in: fusb_endpoint::EndpointProxy,
     ep_out: fusb_endpoint::EndpointProxy,
     vmos_registered: &mut bool,
-    transfer_size: u64,
 ) -> Result<(fasync::Task<()>, fasync::Task<()>), Status> {
-    if transfer_size > DEFAULT_VMO_SIZE {
-        return Err(Status::INVALID_ARGS);
-    }
     info!("Starting source/sink loop (Bulk Only)");
 
     // Register VMOs
@@ -1162,10 +1156,14 @@ async fn run_source_sink(
         }
     }
 
+    // Queue whole-VMO requests on both endpoints. The host sees the same
+    // stream of max-packet-size packets either way, but queueing one packet
+    // per request adds a completion round trip for every packet and caps bulk
+    // throughput far below what the link can carry.
     let sink_task =
         spawn_endpoint_pump_ring(ep_out, USB_ZERO_OUT_VMO_ID, DEFAULT_VMO_SIZE, QUEUE_DEPTH);
     let source_task =
-        spawn_endpoint_pump_ring(ep_in, USB_ZERO_IN_VMO_ID, transfer_size, QUEUE_DEPTH);
+        spawn_endpoint_pump_ring(ep_in, USB_ZERO_IN_VMO_ID, DEFAULT_VMO_SIZE, QUEUE_DEPTH);
 
     Ok((sink_task, source_task))
 }

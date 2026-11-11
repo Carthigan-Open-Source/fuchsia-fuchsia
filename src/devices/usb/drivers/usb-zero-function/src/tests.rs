@@ -545,14 +545,7 @@ async fn test_source_sink() {
     let ep_out_proxy = ep_out_client.into_proxy();
 
     let mut vmos_registered = false;
-    let _tasks = run_source_sink(
-        ep_in_proxy,
-        ep_out_proxy,
-        &mut vmos_registered,
-        USB_MAX_PACKET_SIZE_HIGH_SPEED.into(),
-    )
-    .await
-    .unwrap();
+    let _tasks = run_source_sink(ep_in_proxy, ep_out_proxy, &mut vmos_registered).await.unwrap();
 
     // Await setup events: ep_out registered (1), ep_in registered (1),
     // ep_out queued initial request (1), ep_in queued initial request (1)
@@ -606,6 +599,72 @@ async fn test_source_sink() {
     {
         let state = state_in.lock().unwrap();
         assert_eq!(state.requests.len(), QUEUE_DEPTH);
+    }
+}
+
+#[fuchsia::test]
+async fn test_set_configured_source_sink_queues_full_vmo_requests() {
+    let (iface_c, iface_s) = create_endpoints::<fusb_function::UsbFunctionInterfaceMarker>();
+    let (func_c, func_s) = create_endpoints::<fusb_function::UsbFunctionMarker>();
+    let (ep_in_c, ep_in_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+    let (ep_out_c, ep_out_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
+
+    let state_in = Arc::new(Mutex::new(MockEndpointState::default()));
+    let state_out = Arc::new(Mutex::new(MockEndpointState::default()));
+    let (event_in_tx, mut event_in_rx) = mpsc::unbounded();
+    let (event_out_tx, mut event_out_rx) = mpsc::unbounded();
+
+    let scope = Arc::new(fasync::Scope::new_with_name("test_ss_request_size"));
+    scope.spawn_local(run_mock_function(func_s.into_stream()));
+    scope.spawn_local(run_mock_endpoint(
+        ep_in_s.into_stream(),
+        state_in.clone(),
+        mpsc::unbounded().1,
+        event_in_tx,
+        scope.clone(),
+    ));
+    scope.spawn_local(run_mock_endpoint(
+        ep_out_s.into_stream(),
+        state_out.clone(),
+        mpsc::unbounded().1,
+        event_out_tx,
+        scope.clone(),
+    ));
+
+    let f_p = func_c.into_proxy();
+    let ep_i = ep_in_c.into_proxy();
+    let ep_o = ep_out_c.into_proxy();
+    scope.spawn_local(async move {
+        UsbZeroFunctionDevice::new(
+            f_p,
+            ep_i,
+            TEST_EP_IN_ADDR,
+            ep_o,
+            TEST_EP_OUT_ADDR,
+            0,
+            TestMode::SourceSink,
+        )
+        .handle_requests(iface_s.into_stream())
+        .await;
+    });
+
+    let proxy = iface_c.into_proxy();
+    assert_eq!(proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await.unwrap(), Ok(()));
+
+    // Each endpoint registers its VMOs, then queues its initial batch of requests.
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::VmoRegistered));
+    assert_eq!(event_in_rx.next().await, Some(MockEvent::RequestQueued));
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::VmoRegistered));
+    assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
+
+    // Both directions queue whole-VMO requests rather than one max-size
+    // packet (512 bytes at high speed) per request.
+    for state in [&state_in, &state_out] {
+        let state = state.lock().unwrap();
+        assert_eq!(state.requests.len(), QUEUE_DEPTH);
+        for req in &state.requests {
+            assert_eq!(req.data.as_ref().unwrap()[0].size, Some(DEFAULT_VMO_SIZE));
+        }
     }
 }
 
@@ -1109,14 +1168,8 @@ async fn test_source_sink_cancellation() {
     let ep_out_proxy = ep_out_client.into_proxy();
 
     let mut vmos_registered = false;
-    let (sink_task, source_task) = run_source_sink(
-        ep_in_proxy,
-        ep_out_proxy,
-        &mut vmos_registered,
-        USB_MAX_PACKET_SIZE_HIGH_SPEED.into(),
-    )
-    .await
-    .unwrap();
+    let (sink_task, source_task) =
+        run_source_sink(ep_in_proxy, ep_out_proxy, &mut vmos_registered).await.unwrap();
 
     assert_eq!(event_out_rx.next().await, Some(MockEvent::VmoRegistered));
     assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
@@ -1416,18 +1469,6 @@ async fn test_loopback_cancellation() {
 
 #[fuchsia::test]
 async fn test_transfer_size_exceeds_vmo_size() {
-    let (ep_in_client, _ep_in_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
-    let (ep_out_client, _ep_out_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
-    let mut vmos_registered = false;
-    let res = run_source_sink(
-        ep_in_client.into_proxy(),
-        ep_out_client.into_proxy(),
-        &mut vmos_registered,
-        DEFAULT_VMO_SIZE + 1,
-    )
-    .await;
-    assert_eq!(res.err(), Some(Status::INVALID_ARGS));
-
     let (ep_in_client, _ep_in_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
     let (ep_out_client, _ep_out_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
     let mut vmos_registered = false;
