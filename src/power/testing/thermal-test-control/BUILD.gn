@@ -17,14 +17,17 @@ cc_test_executable("thermal_test_control_bin") {
   sources = [
     "main.cc",
     "thermal_test_control.cc",
+    "thermal_test_control.h",
   ]
   deps = [
-    "//sdk/fidl/fuchsia.thermal:fuchsia.thermal_hlcpp",
+    "//sdk/fidl/fuchsia.thermal:fuchsia.thermal_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/sys/cpp",
+    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/fidl/cpp",
+    "//sdk/lib/fit",
     "//sdk/lib/syslog/cpp",
-    "//src/power/fidl/testing:test.thermal_hlcpp",
+    "//src/power/fidl/testing:test.thermal_cpp",
   ]
 }
 
@@ -33,16 +36,19 @@ cc_test_executable("thermal-test-control-test-bin") {
   output_name = "thermal_test_control_test_bin"
   sources = [
     "thermal_test_control.cc",
+    "thermal_test_control.h",
     "thermal_test_control_unittest.cc",
   ]
   deps = [
-    "//sdk/fidl/fuchsia.thermal:fuchsia.thermal_hlcpp",
-    "//sdk/lib/sys/cpp",
-    "//sdk/lib/sys/cpp/testing:cpp",
+    "//sdk/fidl/fuchsia.thermal:fuchsia.thermal_cpp",
+    "//sdk/lib/component/testing/cpp",
+    "//sdk/lib/fidl/cpp",
+    "//sdk/lib/fit",
     "//sdk/lib/syslog/cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
-    "//src/power/fidl/testing:test.thermal_hlcpp",
+    "//src/lib/testing/predicates",
+    "//src/power/fidl/testing:test.thermal_cpp",
     "//third_party/googletest:gtest",
   ]
 }
