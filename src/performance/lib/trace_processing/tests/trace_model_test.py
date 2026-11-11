@@ -262,6 +262,79 @@ class TraceModelTest(unittest.TestCase):
                     self.assertEqual(event.args, base_args or {})
                     self.assertIs(event.args, base.args)
 
+    def test_event_subclass_keyword_init_invariants(self) -> None:
+        # Verify the non-trivial memory/aliasing invariants on direct keyword
+        # construction: category/name interning, zero-copy reuse of pre-wrapped
+        # MappingProxyType args, and __slots__ (no per-instance __dict__).
+        t0 = trace_time.TimePoint(42)
+        d0 = trace_time.TimeDelta(10)
+        cat_a = "".join(("dynamic", "_cat"))
+        cat_b = "".join(("dynamic", "_cat"))
+        name_a = "".join(("dynamic", "_name"))
+        name_b = "".join(("dynamic", "_name"))
+        self.assertIsNot(cat_a, cat_b)
+        self.assertIsNot(name_a, name_b)
+
+        prewrapped_args = types.MappingProxyType({"shared": 7})
+        events: tuple[trace_model.Event, ...] = (
+            trace_model.InstantEvent(
+                trace_model.InstantEventScope.THREAD,
+                category=cat_a,
+                name=name_a,
+                start=t0,
+                pid=10,
+                tid=20,
+                args=prewrapped_args,
+            ),
+            trace_model.CounterEvent(
+                0,
+                category=cat_b,
+                name=name_b,
+                start=t0,
+                pid=10,
+                tid=20,
+                args=prewrapped_args,
+            ),
+            trace_model.DurationEvent(
+                d0,
+                category=cat_b,
+                name=name_b,
+                start=t0,
+                pid=10,
+                tid=20,
+                args=prewrapped_args,
+            ),
+            trace_model.AsyncEvent(
+                1,
+                d0,
+                category=cat_b,
+                name=name_b,
+                start=t0,
+                pid=10,
+                tid=20,
+                args=prewrapped_args,
+            ),
+            trace_model.FlowEvent(
+                "f1",
+                trace_model.FlowEventPhase.START,
+                category=cat_b,
+                name=name_b,
+                start=t0,
+                pid=10,
+                tid=20,
+                args=prewrapped_args,
+            ),
+        )
+
+        first = events[0]
+        for event in events:
+            with self.subTest(cls=type(event).__name__):
+                self.assertIs(event.category, first.category)
+                self.assertIs(event.name, first.name)
+                self.assertIs(event.args, prewrapped_args)
+                self.assert_args_not_modifiable(event)
+                self.assertFalse(hasattr(event, "__dict__"))
+
     def test_scheduling_record_args_immutable_mapping(self) -> None:
         t0 = trace_time.TimePoint(0)
         factories: list[
