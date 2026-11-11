@@ -142,8 +142,9 @@ configs: {
 configs: {
   id: "fuchsia-lacewing-e2e-tests"
   display_name: "Fuchsia Lacewing E2E Test Guidelines"
-  description: "Timeouts, deadlines, cancellations, and exception handling in Lacewing end-to-end tests."
+  description: "Hardware/driver E2E test layering, GN setup gating, FIDL capability discovery, sticky override cleanup, timeouts, deadlines, and cancellations in Lacewing end-to-end tests."
   tags: "code-review-agent"
+  skills: "src/tests/end_to_end/.agents/skills/lacewing-hardware-e2e-tests"
   skills: "src/testing/end_to_end/.agents/skills/lacewing-timeouts-deadlines-cancellations"
   include_filters: {
     project: "fuchsia"
@@ -151,7 +152,7 @@ configs: {
     # fuchsia paths.
     path_regex: "src/(tests|testing)/end_to_end/.*\\.(py|gn|gni)"
     # vendor/google paths.
-    path_regex: "(tests/end_to_end|testing/lacewing)/.*\\.py"
+    path_regex: "(tests/end_to_end|testing/lacewing)/.*\\.(py|gn|gni)"
   }
 }
 
