@@ -18,6 +18,7 @@ ffx_subtool_fidl_partner_unstable_allowlist = [
   "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block",
   "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume",
   "//sdk/fidl/fuchsia.net.matchers:fuchsia.net.matchers",
+  "//sdk/fidl/fuchsia.net.resources:fuchsia.net.resources",
 ]
 
 # Unstable FIDL libraries that are not in "host_tool" or greater but are

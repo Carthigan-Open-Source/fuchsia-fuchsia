@@ -327,6 +327,7 @@ fidl_library://fidl/fuchsia.net.interfaces
 fidl_library://fidl/fuchsia.net.matchers (unstable)
 fidl_library://fidl/fuchsia.net.mdns
 fidl_library://fidl/fuchsia.net.reachability
+fidl_library://fidl/fuchsia.net.resources (unstable)
 fidl_library://fidl/fuchsia.net.routes
 fidl_library://fidl/fuchsia.net.stackmigrationdeprecated
 fidl_library://fidl/fuchsia.pkg.resolution
