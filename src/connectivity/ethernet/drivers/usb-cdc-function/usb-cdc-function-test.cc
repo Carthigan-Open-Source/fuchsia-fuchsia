@@ -446,8 +446,6 @@ class FakeUsbFunction
 
 class Environment : public fdf_testing::Environment {
  public:
-  void CloseUsbFunctionServer() { usb_function_bindings_.CloseAll(ZX_ERR_PEER_CLOSED); }
-
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
 
@@ -2122,62 +2120,6 @@ TEST_F(UsbCdcTest, SetInterfaceAltSettingOneReconfiguresSafelyWhilePending) {
       zx::sec(5)));
 
   cleanup_client.call();
-}
-
-// Validates that expected peer closed errors (ZX_ERR_PEER_CLOSED) during endpoint disabling are
-// cleanly handled. Requires DisableAllEndpoints to recognize expected transport disconnect errors.
-TEST_F(UsbCdcTest, DisableAllEndpointsExpectedDisconnect) {
-  StartNetworkDevice();
-  ASSERT_NO_FATAL_FAILURE(SetConfiguredAndEnable());
-
-  // Set the mock to return an expected disconnect error (ZX_ERR_PEER_CLOSED)
-  // when the driver attempts to disable the endpoints during stop/teardown.
-  driver_test_.RunInEnvironmentTypeContext(
-      [](Environment& env) { env.fake_usb_fidl_.set_disable_endpoint_error(ZX_ERR_PEER_CLOSED); });
-
-  // Stop the driver. This will call DisableAllEndpoints(), which should
-  // hit the IsExpectedDisconnect branch and successfully log/skip it without failing.
-  zx::result<> stop_result = driver_test_.StopDriver();
-  ASSERT_OK(stop_result.status_value());
-  driver_stopped_ = true;
-}
-
-// Validates that framework/transport-level channel closures during driver teardown do not trigger
-// panics. Requires DisableAllEndpoints to handle framework transport errors safely.
-TEST_F(UsbCdcTest, DisableAllEndpointsFrameworkError) {
-  StartNetworkDevice();
-  ASSERT_NO_FATAL_FAILURE(SetConfiguredAndEnable());
-
-  // Close the UsbFunction FIDL server channel completely.
-  // This will cause any subsequent calls on function_ (DisableEndpoint) to fail with
-  // a framework/transport error of ZX_ERR_PEER_CLOSED.
-  driver_test_.RunInEnvironmentTypeContext([](Environment& env) { env.CloseUsbFunctionServer(); });
-
-  // Stop the driver. This will call DisableAllEndpoints(), which should
-  // hit the is_framework_error() branch and get the ZX_ERR_PEER_CLOSED status,
-  // identifying it as an expected disconnect and logging/skipping it.
-  zx::result<> stop_result = driver_test_.StopDriver();
-  ASSERT_OK(stop_result.status_value());
-  driver_stopped_ = true;
-}
-
-// Validates that physical unplug disconnects (ZX_ERR_IO_NOT_PRESENT) during endpoint disabling
-// succeed cleanly. Requires DisableAllEndpoints to recognize ZX_ERR_IO_NOT_PRESENT as a safe
-// disconnect error.
-TEST_F(UsbCdcTest, DisableAllEndpointsIoNotPresent) {
-  StartNetworkDevice();
-  ASSERT_NO_FATAL_FAILURE(SetConfiguredAndEnable());
-
-  // Set the mock to return ZX_ERR_IO_NOT_PRESENT simulating physical disconnect.
-  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
-    env.fake_usb_fidl_.set_disable_endpoint_error(ZX_ERR_IO_NOT_PRESENT);
-  });
-
-  // Stop the driver. This calls DisableAllEndpoints(), which should successfully log/skip
-  // it as an expected disconnect (ZX_ERR_IO_NOT_PRESENT) and succeed.
-  zx::result<> stop_result = driver_test_.StopDriver();
-  ASSERT_OK(stop_result.status_value());
-  driver_stopped_ = true;
 }
 
 // Validates that unbind/transport failures on endpoint channels mark the corresponding endpoint

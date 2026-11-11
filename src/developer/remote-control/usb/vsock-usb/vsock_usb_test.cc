@@ -1242,25 +1242,6 @@ TEST_F(VsockUsbTest, UnconfigureEndpointsDisableOtherError) {
       [](VsockUsbEnvironment& env) { env.fake_usb_->set_disable_ep_status(std::nullopt); });
 }
 
-// Tests that expected disconnect errors (e.g. ZX_ERR_PEER_CLOSED, ZX_ERR_IO_NOT_PRESENT)
-// during DisableEndpoint are treated as clean unconfiguration and return ZX_OK.
-TEST_F(VsockUsbTest, UnconfigureEndpointsDisableExpectedDisconnectSucceeds) {
-  ConfigureDevice();
-
-  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
-    env.fake_usb_->set_disable_ep_status(ZX_ERR_IO_NOT_PRESENT);
-  });
-
-  ExpectDisableEndpoints();
-  driver_test().RunInDriverContext([](VsockUsb& driver) {
-    zx_status_t status = VsockUsbTestHelper::UnconfigureEndpoints(driver);
-    EXPECT_EQ(status, ZX_OK);
-  });
-
-  driver_test().RunInEnvironmentTypeContext(
-      [](VsockUsbEnvironment& env) { env.fake_usb_->set_disable_ep_status(std::nullopt); });
-}
-
 // Tests that expected disconnect errors (e.g. ZX_ERR_PEER_CLOSED, ZX_ERR_IO_NOT_PRESENT,
 // ZX_ERR_CANCELED) during CancelAll are handled gracefully as expected teardown events.
 TEST_F(VsockUsbTest, UnconfigureEndpointsCancelAllExpectedDisconnectSucceeds) {
@@ -1606,30 +1587,6 @@ TEST_F(VsockUsbTest, SetInterfaceRestartsSessionAfterSocketCloseWhileEndpointsCo
   zx::socket socket1 = WaitForSocket(*callback);
   ASSERT_TRUE(socket1.is_valid());
 
-  UnconfigureDevice();
-}
-
-TEST_F(VsockUsbTest, ConfigureEndpointsRollsBackInEpOnOutEpFailure) {
-  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
-    env.fake_usb_->ExpectConfigureEndpoint(kBulkInEndpoint);
-    env.fake_usb_->ExpectConfigureEndpoint(kBulkOutEndpoint);
-    env.fake_usb_->ExpectDisableEndpoint(kBulkInEndpoint);
-    env.fake_usb_->set_fail_configure_ep(kBulkOutEndpoint);
-  });
-
-  fidl::Result res = function_client_->SetConfigured({{
-      .configured = true,
-      .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh,
-  }});
-  ASSERT_TRUE(res.is_error());
-  ASSERT_TRUE(res.error_value().is_domain_error());
-  EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_IO);
-
-  driver_test().RunInEnvironmentTypeContext(
-      [](VsockUsbEnvironment& env) { env.fake_usb_->set_fail_configure_ep(std::nullopt); });
-
-  // Verify that an immediate retry after rollback succeeds cleanly.
-  ConfigureDevice();
   UnconfigureDevice();
 }
 

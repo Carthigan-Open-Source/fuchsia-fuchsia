@@ -659,37 +659,6 @@ TEST_F(UsbFastbootFunctionTest, SetConfiguredFalseWithPendingSendDrainsAndCancel
   ASSERT_TRUE(driver_test_.StopDriver().is_ok());
 }
 
-TEST_F(UsbFastbootFunctionTest, ConfigureEndpointsRollsBackOnPartialFailure) {
-  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
-    // Cause ConfigureEndpoint to fail on the second endpoint (bulk IN).
-    env.fake_dev_.set_fail_configure_endpoint(kBulkInEp, ZX_ERR_IO_NOT_PRESENT);
-  });
-
-  // Calling SetConfigured(true) should fail.
-  fidl::Result result = function_client_->SetConfigured({{
-      .configured = true,
-      .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh,
-  }});
-  ASSERT_TRUE(result.is_error());
-  EXPECT_EQ(result.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
-
-  // Verify rollback: bulk OUT was configured, and then disabled during rollback.
-  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
-    // Both endpoints were attempted to be configured.
-    EXPECT_EQ(env.fake_dev_.configured_endpoints().size(), 2u);
-    // Rollback must have disabled the successfully configured bulk OUT endpoint.
-    EXPECT_EQ(env.fake_dev_.disabled_endpoints().size(), 1u);
-    if (!env.fake_dev_.disabled_endpoints().empty()) {
-      EXPECT_EQ(env.fake_dev_.disabled_endpoints()[0], kBulkOutEp);
-    }
-  });
-
-  // Client requests must fail as driver is not configured.
-  ASSERT_FALSE(client()->Receive(0)->is_ok());
-
-  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
-}
-
 TEST_F(UsbFastbootFunctionTest, StopWhileSetConfiguredFalseDrainingDoesNotDuplicateCancel) {
   EnableUsb();
 
@@ -729,42 +698,6 @@ TEST_F(UsbFastbootFunctionTest, StopWhileSetConfiguredFalseDrainingDoesNotDuplic
     EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).cancel_all_count(), 1u);
     EXPECT_EQ(env.fake_dev_.disabled_endpoints().size(), 2u);
   });
-}
-
-TEST_F(UsbFastbootFunctionTest, DisableEndpointExpectedDisconnectToleratedDuringTeardown) {
-  EnableUsb();
-
-  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
-    // Simulate peripheral driver disconnect / unplug error during teardown.
-    env.fake_dev_.set_fail_disable_endpoint(ZX_ERR_PEER_CLOSED);
-  });
-
-  // SetConfigured(false) during unbind or bus drop should tolerate expected disconnects.
-  fidl::Result result = function_client_->SetConfigured({{
-      .configured = false,
-      .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kUndefined,
-  }});
-  ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
-
-  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
-}
-
-TEST_F(UsbFastbootFunctionTest, RollbackToleratesExpectedDisconnectDuringTeardown) {
-  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
-    // Cause ConfigureEndpoint to fail on the second endpoint (bulk IN).
-    env.fake_dev_.set_fail_configure_endpoint(kBulkInEp, ZX_ERR_IO_NOT_PRESENT);
-    // Simulate peripheral driver disconnect during rollback DisableEndpoint call.
-    env.fake_dev_.set_fail_disable_endpoint(ZX_ERR_PEER_CLOSED);
-  });
-
-  fidl::Result result = function_client_->SetConfigured({{
-      .configured = true,
-      .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh,
-  }});
-  ASSERT_TRUE(result.is_error());
-  EXPECT_EQ(result.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
-
-  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
 }
 }  // namespace
 }  // namespace usb_fastboot_function

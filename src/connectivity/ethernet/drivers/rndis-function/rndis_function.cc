@@ -528,12 +528,18 @@ zx_status_t RndisFunction::Halt() {
   for (auto ep_info : GetEndpoints()) {
     fidl::Result result = function_->DisableEndpoint({ep_info.address});
     if (result.is_error()) {
+      zx_status_t error = result.error_value().is_framework_error()
+                              ? result.error_value().framework_error().status()
+                              : result.error_value().domain_error();
+      // The endpoint is already inactive once the device or usb-peripheral disconnects.
+      if (error == ZX_ERR_PEER_CLOSED || error == ZX_ERR_CANCELED ||
+          error == ZX_ERR_IO_NOT_PRESENT) {
+        continue;
+      }
       fdf::error("Failed to disable {} endpoint: {}", ep_info.name,
                  result.error_value().FormatDescription());
       if (status == ZX_OK) {
-        status = result.error_value().is_framework_error()
-                     ? result.error_value().framework_error().status()
-                     : result.error_value().domain_error();
+        status = error;
       }
     }
   }

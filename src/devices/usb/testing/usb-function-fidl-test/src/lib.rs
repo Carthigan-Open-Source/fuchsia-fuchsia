@@ -373,6 +373,61 @@ pub async fn verify_set_configured_lifecycle(
     }
 }
 
+/// Verifies that closing the UsbFunction server channel while the function is configured and
+/// active (producing a FIDL framework/transport PEER_CLOSED error on subsequent DisableEndpoint
+/// and Deconfigure calls) is tolerated cleanly during SetConfigured(false) and subsequent driver
+/// stop/teardown.
+pub async fn verify_function_closure_resilience(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+) {
+    let alt_interfaces: Vec<_> = parsed_config
+        .interfaces
+        .iter()
+        .filter(|i| i.alt_setting > 0 && !i.endpoints.is_empty())
+        .cloned()
+        .collect();
+
+    // 1. Configure the function and activate any alternate settings with endpoints so all
+    // endpoints are enabled before the UsbFunction channel closes.
+    let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
+    assert!(result.is_ok(), "SetConfigured(true) FIDL call failed");
+    assert!(result.unwrap().is_ok(), "SetConfigured(true) failed");
+    for alt_iface in &alt_interfaces {
+        let result = proxy.set_interface(alt_iface.interface_num, alt_iface.alt_setting).await;
+        assert!(result.is_ok(), "SetInterface FIDL call failed");
+        assert!(result.unwrap().is_ok(), "SetInterface failed");
+    }
+
+    // 2. Close the UsbFunction server channel so subsequent DisableEndpoint and Deconfigure
+    // calls fail at the FIDL transport layer with ZX_ERR_PEER_CLOSED (is_framework_error()).
+    mock.close_function_server().await;
+
+    // 3. Verify SetConfigured(false) tolerates the framework/transport PEER_CLOSED error on
+    // DisableEndpoint and still completes with ZX_OK. Subsequent realm.destroy() will also
+    // verify that driver Stop()/PrepareStop() (including DisableAllEndpoints and Deconfigure)
+    // completes cleanly with the UsbFunction server channel closed.
+    let result = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await;
+    assert!(
+        result.is_ok(),
+        "UsbFunctionInterface channel closed on SetConfigured(false) after UsbFunction closure"
+    );
+    assert!(
+        result.unwrap().is_ok(),
+        "SetConfigured(false) did not tolerate UsbFunction server channel closure"
+    );
+
+    let state = mock.state.lock();
+    for (addr, ep) in &state.endpoints {
+        assert!(
+            ep.state.lock().requests.is_empty(),
+            "Endpoint 0x{:02x} still has pending requests after SetConfigured(false) with UsbFunction closed",
+            addr
+        );
+    }
+}
+
 /// Verifies that the driver remains active and responsive when Endpoint channels close.
 pub async fn verify_endpoint_closure_resilience(
     mock: &mock::MockUsbFunction,
@@ -487,6 +542,141 @@ pub async fn verify_set_configured_idempotency_and_reconfigure(
     let result = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await;
     assert!(result.is_ok());
     assert!(result.unwrap().is_ok(), "SetConfigured(false) after reconfigure test failed");
+}
+
+/// Verifies ConfigureEndpoint error propagation, partial-failure rollback, recovery on retry,
+/// and DisableEndpoint disconnect-error tolerance (IO_NOT_PRESENT / PEER_CLOSED).
+pub async fn verify_endpoint_error_handling_and_rollback(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    default_endpoints: &[u8],
+) {
+    if default_endpoints.is_empty() {
+        return;
+    }
+
+    // 1. Failing the 1st ConfigureEndpoint call must fail SetConfigured(true) and leave 0
+    // endpoints configured.
+    {
+        let mut state = mock.state.lock();
+        state.fail_configure_endpoint_nth = Some((1, Status::NO_RESOURCES));
+    }
+    let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
+    assert!(result.is_ok());
+    assert!(
+        result.unwrap().is_err(),
+        "SetConfigured(true) succeeded despite 1st ConfigureEndpoint failure"
+    );
+    {
+        let state = mock.state.lock();
+        assert!(
+            state.configured_endpoints.is_empty(),
+            "Endpoints left configured after 1st ConfigureEndpoint failure"
+        );
+    }
+
+    // 2. For two-endpoint bulk functions, failing the 2nd ConfigureEndpoint call must roll back
+    // the 1st endpoint via DisableEndpoint (and tolerate PEER_CLOSED during rollback).
+    if default_endpoints.len() == 2 {
+        let start_events_len = {
+            let mut state = mock.state.lock();
+            state.fail_configure_endpoint_nth = Some((2, Status::IO_NOT_PRESENT));
+            state.events.len()
+        };
+        let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
+        assert!(result.is_ok());
+        assert!(
+            result.unwrap().is_err(),
+            "SetConfigured(true) succeeded despite 2nd ConfigureEndpoint failure"
+        );
+        {
+            let state = mock.state.lock();
+            assert!(
+                state.configured_endpoints.is_empty(),
+                "1st endpoint was not rolled back on 2nd ConfigureEndpoint failure"
+            );
+            let rolled_back = state.events[start_events_len..]
+                .iter()
+                .any(|e| matches!(e, MockEvent::DisableEndpoint { .. }));
+            assert!(
+                rolled_back,
+                "DisableEndpoint was not called during partial ConfigureEndpoint rollback"
+            );
+        }
+
+        // Rollback must also tolerate DisableEndpoint returning PEER_CLOSED.
+        {
+            let mut state = mock.state.lock();
+            state.fail_configure_endpoint_nth = Some((2, Status::IO_NOT_PRESENT));
+            state.fail_disable_endpoint_status = Some(Status::PEER_CLOSED);
+        }
+        let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_err());
+        {
+            let mut state = mock.state.lock();
+            state.fail_disable_endpoint_status = None;
+        }
+    }
+
+    // 3. Clearing the fault and retrying SetConfigured(true) must recover cleanly.
+    {
+        let mut state = mock.state.lock();
+        state.fail_configure_endpoint_nth = None;
+        state.fail_disable_endpoint_status = None;
+    }
+    let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
+    assert!(result.is_ok());
+    assert!(
+        result.unwrap().is_ok(),
+        "SetConfigured(true) retry failed after clearing ConfigureEndpoint error"
+    );
+    {
+        let state = mock.state.lock();
+        for addr in default_endpoints {
+            assert!(
+                state.configured_endpoints.contains_key(addr),
+                "Endpoint 0x{:02x} not configured on retry after rollback",
+                addr
+            );
+        }
+    }
+
+    // 4. DisableEndpoint returning IO_NOT_PRESENT or PEER_CLOSED during SetConfigured(false)
+    // must be tolerated without crashing or hanging the driver.
+    {
+        let mut state = mock.state.lock();
+        state.fail_disable_endpoint_status = Some(Status::IO_NOT_PRESENT);
+    }
+    let result = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await;
+    assert!(result.is_ok(), "FIDL channel closed on DisableEndpoint(IO_NOT_PRESENT)");
+    assert!(
+        result.unwrap().is_ok(),
+        "SetConfigured(false) did not tolerate DisableEndpoint(IO_NOT_PRESENT)"
+    );
+    {
+        let mut state = mock.state.lock();
+        state.fail_disable_endpoint_status = None;
+    }
+
+    // Reconfigure and verify PEER_CLOSED on DisableEndpoint is also tolerated.
+    let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
+    assert!(result.is_ok());
+    assert!(result.unwrap().is_ok());
+    {
+        let mut state = mock.state.lock();
+        state.fail_disable_endpoint_status = Some(Status::PEER_CLOSED);
+    }
+    let result = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await;
+    assert!(result.is_ok(), "FIDL channel closed on DisableEndpoint(PEER_CLOSED)");
+    assert!(
+        result.unwrap().is_ok(),
+        "SetConfigured(false) did not tolerate DisableEndpoint(PEER_CLOSED)"
+    );
+    {
+        let mut state = mock.state.lock();
+        state.fail_disable_endpoint_status = None;
+    }
 }
 
 /// Verifies UsbFunctionInterface.SetInterface configures and disables endpoints before replying.

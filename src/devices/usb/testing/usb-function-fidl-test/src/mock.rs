@@ -10,7 +10,7 @@ use fidl_fuchsia_hardware_usb_request as fusb_request;
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
 use futures::channel::{mpsc, oneshot};
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
 use zx::{Status, Vmo};
@@ -197,6 +197,9 @@ pub struct MockUsbFunctionState {
     pub endpoints: HashMap<u8, MockEndpoint>,
     pub configured_endpoints: HashMap<u8, fusb_function::EndpointConfiguration>,
     pub events: Vec<MockEvent>,
+    pub fail_configure_endpoint_nth: Option<(usize, Status)>,
+    pub fail_disable_endpoint_status: Option<Status>,
+    close_function_txs: Vec<oneshot::Sender<oneshot::Sender<()>>>,
 
     next_interface_num: u8,
     next_in_ep_num: u8,
@@ -219,12 +222,25 @@ impl MockUsbFunction {
                 endpoints: HashMap::new(),
                 configured_endpoints: HashMap::new(),
                 events: Vec::new(),
+                fail_configure_endpoint_nth: None,
+                fail_disable_endpoint_status: None,
+                close_function_txs: Vec::new(),
                 next_interface_num: 0,
                 next_in_ep_num: 1,
                 next_out_ep_num: 1,
                 next_string_index: 1,
             })),
             scope: fasync::Scope::new_with_name("mock_usb_function"),
+        }
+    }
+
+    pub async fn close_function_server(&self) {
+        let txs: Vec<_> = self.state.lock().close_function_txs.drain(..).collect();
+        for tx in txs {
+            let (done_tx, done_rx) = oneshot::channel();
+            if tx.send(done_tx).is_ok() {
+                let _ = done_rx.await;
+            }
         }
     }
 
@@ -244,9 +260,25 @@ impl MockUsbFunction {
     pub fn start(&self, server_end: ServerEnd<fusb_function::UsbFunctionMarker>) {
         let state = self.state.clone();
         let mut stream = server_end.into_stream();
+        let (close_tx, mut close_rx) = oneshot::channel::<oneshot::Sender<()>>();
+        state.lock().close_function_txs.push(close_tx);
 
         let _ = self.scope.spawn(async move {
-            while let Ok(Some(request)) = stream.try_next().await {
+            loop {
+                let request = futures::select! {
+                    req = stream.try_next().fuse() => req,
+                    done_tx = close_rx => {
+                        if let Ok(done_tx) = done_tx {
+                            drop(stream);
+                            let _ = done_tx.send(());
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let Ok(Some(request)) = request else {
+                    break;
+                };
                 match request {
                     fusb_function::UsbFunctionRequest::AllocResources {
                         interface_count,
@@ -347,6 +379,15 @@ impl MockUsbFunction {
                         responder,
                     } => {
                         let mut state_lock = state.lock();
+                        if let Some((nth, status)) = state_lock.fail_configure_endpoint_nth {
+                            if nth <= 1 {
+                                state_lock.fail_configure_endpoint_nth = None;
+                                let _ = responder.send(Err(status.into_raw()));
+                                continue;
+                            } else {
+                                state_lock.fail_configure_endpoint_nth = Some((nth - 1, status));
+                            }
+                        }
                         state_lock
                             .configured_endpoints
                             .insert(endpoint_address, endpoint_configuration);
@@ -367,7 +408,11 @@ impl MockUsbFunction {
                         state_lock
                             .events
                             .push(MockEvent::DisableEndpoint { ep_addr: endpoint_address });
-                        let _ = responder.send(Ok(()));
+                        if let Some(status) = state_lock.fail_disable_endpoint_status {
+                            let _ = responder.send(Err(status.into_raw()));
+                        } else {
+                            let _ = responder.send(Ok(()));
+                        }
                     }
                     fusb_function::UsbFunctionRequest::EndpointSetStall {
                         endpoint_address,

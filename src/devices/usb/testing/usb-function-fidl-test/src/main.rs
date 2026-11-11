@@ -18,7 +18,8 @@ use std::sync::Arc;
 use usb_function_fidl_test::mock::MockUsbFunction;
 use usb_function_fidl_test::{
     fusb_descriptor, parsed_config, verify_control_latency, verify_control_unsupported,
-    verify_endpoint_closure_resilience, verify_initialization,
+    verify_endpoint_closure_resilience, verify_endpoint_error_handling_and_rollback,
+    verify_function_closure_resilience, verify_initialization,
     verify_set_configured_idempotency_and_reconfigure, verify_set_configured_lifecycle,
     verify_set_interface_lifecycle, verify_set_interface_unsupported,
 };
@@ -110,9 +111,13 @@ async fn run_fidl_test() -> Result<()> {
     //   4. verify_set_interface_lifecycle (for any interface with alt_setting > 0):
     //      Configures driver, toggles alternate settings (alt -> 0), and returns driver to
     //      SetConfigured(false).
-    //   5. verify_endpoint_closure_resilience (must run last before teardown):
-    //      Drops all server-side MockEndpoint channels in `mock.state.endpoints` and verifies
-    //      the driver remains responsive on UsbFunctionInterface.
+    //   5. verify_function_closure_resilience and verify_endpoint_closure_resilience (must run
+    //      last before teardown):
+    //      Configures driver (and any alternate settings), closes the server-side UsbFunction
+    //      channel to verify SetConfigured(false) and subsequent Stop()/PrepareStop() tolerate
+    //      framework/transport PEER_CLOSED errors, then drops all server-side MockEndpoint
+    //      channels in `mock.state.endpoints` and verifies the driver remains responsive on
+    //      UsbFunctionInterface.
     verify_initialization(&mock);
 
     // Parse configuration dynamically from descriptors
@@ -128,6 +133,7 @@ async fn run_fidl_test() -> Result<()> {
     verify_set_configured_lifecycle(&mock, &interface_proxy, &default_endpoints).await;
     verify_set_configured_idempotency_and_reconfigure(&mock, &interface_proxy, &parsed_config)
         .await;
+    verify_endpoint_error_handling_and_rollback(&mock, &interface_proxy, &default_endpoints).await;
 
     let alt_interfaces: Vec<_> = parsed_config
         .interfaces
@@ -179,6 +185,7 @@ async fn run_fidl_test() -> Result<()> {
         assert!(result.unwrap().is_ok());
     }
 
+    verify_function_closure_resilience(&mock, &interface_proxy, &parsed_config).await;
     verify_endpoint_closure_resilience(&mock, &interface_proxy).await;
 
     realm.destroy().await?;
