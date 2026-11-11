@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 load("@io_bazel_rules_go//go:def.bzl", "go_library")
-load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "go_binary_host_tool")
 load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 
@@ -35,7 +35,7 @@ go_library(
         "third_party_target_map.json",
     ],
     importpath = "go.fuchsia.dev/fuchsia/build/tools/bazel2gn",
-    target_compatible_with = HOST_CONSTRAINTS,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     # gn2gone shares the sentinel string and discovery rules.
     visibility = ["//build/tools/gn2gone:__pkg__"],
     deps = [
@@ -48,7 +48,7 @@ go_binary_host_tool(
     srcs = [
         "cmd/main.go",
     ],
-    target_compatible_with = HOST_CONSTRAINTS,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":bazel2gn_lib",
         "//third_party/golibs:github.com/google/go-cmp/cmp",
@@ -83,7 +83,7 @@ host_go_test(
     embed = [
         ":bazel2gn_lib",
     ],
-    target_compatible_with = HOST_CONSTRAINTS,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//build/tools:__pkg__",
     ],
@@ -99,7 +99,7 @@ host_go_test(
         "cmd/main.go",
         "cmd/main_test.go",
     ],
-    target_compatible_with = HOST_CONSTRAINTS,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//build/tools:__pkg__",
     ],

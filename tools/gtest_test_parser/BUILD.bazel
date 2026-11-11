@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 load("//build/bazel/rules/rust:defs.bzl", "rustc_binary", "rustc_library")
 
@@ -18,7 +18,7 @@ rustc_library(
     ],
     crate_name = "gtest_test_parser",
     edition = "2024",
-    target_compatible_with = HOST_CONSTRAINTS,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//visibility:public"],
     deps = [
         "//third_party/rust_crates/vendor:regex",
@@ -36,7 +36,7 @@ host_rustc_test(
     ],
     crate_root = "src/lib.rs",
     edition = "2024",
-    target_compatible_with = HOST_CONSTRAINTS,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__pkg__"],
     deps = [
         "//third_party/rust_crates/vendor:regex",
@@ -51,7 +51,7 @@ rustc_binary(
         "src/main.rs",
     ],
     edition = "2024",
-    target_compatible_with = HOST_CONSTRAINTS,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//visibility:public"],
     deps = [
         ":gtest_test_parser_lib",
