@@ -9,6 +9,7 @@
 
 mod package;
 mod retained;
+mod upgradable;
 mod writing;
 
 pub use package::{AddBlobsError, PackageIndex, UpgradablePackagesInitialized};

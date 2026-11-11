@@ -319,7 +319,6 @@ async fn protect_open_blobs(
 mod tests {
     use super::*;
     use crate::test_utils::{expect_get_vmo, get_meta_far, next_get_vmo, respond_get_vmo};
-    use crate::upgradable_packages::UpgradablePackages;
     use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
     use fidl_fuchsia_fxfs as ffxfs;
@@ -334,24 +333,31 @@ mod tests {
     use std::task::Poll;
     use zx::Peered as _;
 
+    #[derive(Clone, Copy)]
+    enum UpgradablePackages {
+        Enabled,
+        Disabled,
+    }
+
     fn create_test_gc_service(
         executor: &mut fasync::TestExecutor,
     ) -> (Arc<GcService>, fio::DirectoryRequestStream, CommitStatusProviderRequestStream) {
-        create_test_gc_service_with_upgradable_packages(executor, None)
+        let (gc_service, blobfs_dir_stream, _blob_reader_stream, commit_stream) =
+            create_test_gc_service_with_blob_reader(executor, UpgradablePackages::Disabled);
+        (gc_service, blobfs_dir_stream, commit_stream)
     }
 
     fn create_test_gc_service_with_upgradable_packages(
         executor: &mut fasync::TestExecutor,
-        upgradable_packages: Option<UpgradablePackages>,
     ) -> (Arc<GcService>, fio::DirectoryRequestStream, CommitStatusProviderRequestStream) {
         let (gc_service, blobfs_dir_stream, _blob_reader_stream, commit_stream) =
-            create_test_gc_service_with_blob_reader(executor, upgradable_packages);
+            create_test_gc_service_with_blob_reader(executor, UpgradablePackages::Enabled);
         (gc_service, blobfs_dir_stream, commit_stream)
     }
 
     fn create_test_gc_service_with_blob_reader(
         executor: &mut fasync::TestExecutor,
-        upgradable_packages: Option<UpgradablePackages>,
+        upgradable_packages: UpgradablePackages,
     ) -> (
         Arc<GcService>,
         fio::DirectoryRequestStream,
@@ -366,11 +372,18 @@ mod tests {
         let mut setup_fut = pin!(async move {
             let bootfs = fidl::endpoints::create_proxy::<fio::DirectoryMarker>().0;
             let (_, open_packages) = crate::root_dir::new(bootfs, blobfs_clone).await.unwrap();
-            let package_index = Arc::new(PackageIndex::new(blobfs.clone(), upgradable_packages));
+            let cache_packages = Arc::new(CacheIndex::new_test_only(HashSet::new(), []));
+            let package_index = Arc::new(PackageIndex::new(
+                blobfs.clone(),
+                match upgradable_packages {
+                    UpgradablePackages::Enabled => Some(Arc::clone(&cache_packages)),
+                    UpgradablePackages::Disabled => None,
+                },
+            ));
             GcService::new(
                 blobfs,
                 Arc::new(BaseIndex::new_test_only(HashSet::new(), [])),
-                Arc::new(CacheIndex::new_test_only(HashSet::new(), [])),
+                cache_packages,
                 package_index,
                 open_packages,
                 commit_status_provider,
@@ -970,13 +983,8 @@ mod tests {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
 
-        let upgradable_packages =
-            UpgradablePackages::new(Arc::new(CacheIndex::new_test_only(HashSet::new(), [])));
         let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
-            create_test_gc_service_with_upgradable_packages(
-                &mut executor,
-                Some(upgradable_packages),
-            );
+            create_test_gc_service_with_upgradable_packages(&mut executor);
         let inspector = finspect::Inspector::default();
         let inspect =
             Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
@@ -998,7 +1006,7 @@ mod tests {
         }
         assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
 
-        // Advance past earliest_time without initializing UpgradablePackages yet.
+        // Advance past earliest_time without initializing upgradable packages yet.
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(15_000_000_000));
         p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0 | zx::Signals::USER_1).unwrap();
         assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
@@ -1011,7 +1019,7 @@ mod tests {
         );
 
         // Neither blobfs listing nor a package index lock should start until set_upgradable_urls
-        // has initialized UpgradablePackages, so the package index can still be changed.
+        // has initialized upgradable packages, so the package index can still be changed.
         assert!(executor.run_until_stalled(&mut blobfs_dir_stream.next()).is_pending());
         assert_matches!(
             executor.run_until_stalled(&mut pin!(
@@ -1045,13 +1053,8 @@ mod tests {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
 
-        let upgradable_packages =
-            UpgradablePackages::new(Arc::new(CacheIndex::new_test_only(HashSet::new(), [])));
         let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
-            create_test_gc_service_with_upgradable_packages(
-                &mut executor,
-                Some(upgradable_packages),
-            );
+            create_test_gc_service_with_upgradable_packages(&mut executor);
         let inspector = finspect::Inspector::default();
         let inspect =
             Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
@@ -1073,8 +1076,8 @@ mod tests {
         }
         assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
 
-        // Commit at 10s, start manual GC at 12s (which waits on UpgradablePackages without holding
-        // any locks), and let the post-commit GC deadline pass at 15s.
+        // Commit at 10s, start manual GC at 12s (which waits on upgradable packages without
+        // holding any locks), and let the post-commit GC deadline pass at 15s.
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000_000));
         p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0 | zx::Signals::USER_1).unwrap();
         assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
@@ -1093,7 +1096,7 @@ mod tests {
             }
         );
 
-        // Once UpgradablePackages initializes, manual GC completes a single blobfs pass and
+        // Once upgradable packages initialize, manual GC completes a single blobfs pass and
         // post-commit GC skips instead of running a second pass.
         assert_matches!(
             executor.run_until_stalled(&mut pin!(
@@ -1194,10 +1197,8 @@ mod tests {
     #[fuchsia::test]
     fn set_upgradable_urls_waits_for_gc_pass_in_progress() {
         let mut executor = fasync::TestExecutor::new();
-        let upgradable_packages =
-            UpgradablePackages::new(Arc::new(CacheIndex::new_test_only(HashSet::new(), [])));
         let (gc_service, mut blobfs_dir_stream, mut blob_reader_stream, mut commit_stream) =
-            create_test_gc_service_with_blob_reader(&mut executor, Some(upgradable_packages));
+            create_test_gc_service_with_blob_reader(&mut executor, UpgradablePackages::Enabled);
 
         const URL: &str = "fuchsia-pkg://fuchsia.com/upgradable";
         let old_content = fuchsia_hash::Hash::from([1u8; 32]);
@@ -1300,7 +1301,7 @@ mod tests {
     fn gc_protects_package_retained_by_set_retained_index_in_progress() {
         let mut executor = fasync::TestExecutor::new();
         let (gc_service, mut blobfs_dir_stream, mut blob_reader_stream, mut commit_stream) =
-            create_test_gc_service_with_blob_reader(&mut executor, None);
+            create_test_gc_service_with_blob_reader(&mut executor, UpgradablePackages::Disabled);
         let content = fuchsia_hash::Hash::from([1u8; 32]);
         let meta = fuchsia_hash::Hash::from([2u8; 32]);
         let unowned = fuchsia_hash::Hash::from([3u8; 32]);
@@ -1336,7 +1337,7 @@ mod tests {
     fn gc_protects_package_retained_by_retain_package_in_progress() {
         let mut executor = fasync::TestExecutor::new();
         let (gc_service, mut blobfs_dir_stream, mut blob_reader_stream, mut commit_stream) =
-            create_test_gc_service_with_blob_reader(&mut executor, None);
+            create_test_gc_service_with_blob_reader(&mut executor, UpgradablePackages::Disabled);
         let content = fuchsia_hash::Hash::from([1u8; 32]);
         let meta = fuchsia_hash::Hash::from([2u8; 32]);
         let unowned = fuchsia_hash::Hash::from([3u8; 32]);
@@ -1372,7 +1373,7 @@ mod tests {
     fn gc_protects_package_retained_by_set_retained_index_while_in_writing_index() {
         let mut executor = fasync::TestExecutor::new();
         let (gc_service, mut blobfs_dir_stream, mut blob_reader_stream, mut commit_stream) =
-            create_test_gc_service_with_blob_reader(&mut executor, None);
+            create_test_gc_service_with_blob_reader(&mut executor, UpgradablePackages::Disabled);
         let content0 = fuchsia_hash::Hash::from([1u8; 32]);
         let meta0 = fuchsia_hash::Hash::from([2u8; 32]);
         let meta0_far = get_meta_far("pkg0", [content0], []);
@@ -1448,7 +1449,7 @@ mod tests {
     fn gc_protects_package_retained_by_retain_package_while_in_writing_index() {
         let mut executor = fasync::TestExecutor::new();
         let (gc_service, mut blobfs_dir_stream, mut blob_reader_stream, mut commit_stream) =
-            create_test_gc_service_with_blob_reader(&mut executor, None);
+            create_test_gc_service_with_blob_reader(&mut executor, UpgradablePackages::Disabled);
         let content0 = fuchsia_hash::Hash::from([1u8; 32]);
         let content1 = fuchsia_hash::Hash::from([2u8; 32]);
         let meta = fuchsia_hash::Hash::from([3u8; 32]);
@@ -1588,7 +1589,7 @@ mod tests {
     fn retain_package_does_not_wait_for_other_retains() {
         let mut executor = fasync::TestExecutor::new();
         let (gc_service, _blobfs_dir_stream, mut blob_reader_stream, _commit_stream) =
-            create_test_gc_service_with_blob_reader(&mut executor, None);
+            create_test_gc_service_with_blob_reader(&mut executor, UpgradablePackages::Disabled);
         let meta0 = fuchsia_hash::Hash::from([1u8; 32]);
         let meta1 = fuchsia_hash::Hash::from([2u8; 32]);
         let content0 = fuchsia_hash::Hash::from([3u8; 32]);

@@ -56,7 +56,6 @@ mod package_fetcher;
 mod required_blobs;
 mod retained_packages_service;
 mod root_dir;
-mod upgradable_packages;
 
 use root_dir::{CachedRootDir, RootDir, RootDirCache, RootDirFactory};
 
@@ -263,9 +262,10 @@ async fn main_inner() -> Result<(), Error> {
     let cache_index = Arc::new(cache_index);
     inspector.root().record_lazy_child("base-packages", base_index.record_lazy_inspect());
     inspector.root().record_lazy_child("cache-packages", cache_index.record_lazy_inspect());
-    let upgradable_packages = enable_upgradable_packages
-        .then(|| upgradable_packages::UpgradablePackages::new(Arc::clone(&cache_index)));
-    let package_index = Arc::new(PackageIndex::new(blobfs.clone(), upgradable_packages));
+    let package_index = Arc::new(PackageIndex::new(
+        blobfs.clone(),
+        enable_upgradable_packages.then(|| Arc::clone(&cache_index)),
+    ));
     inspector.root().record_lazy_child("index", package_index.record_lazy_inspect());
     let scope = vfs::execution_scope::ExecutionScope::new();
     let (cobalt_sender, cobalt_fut) = ProtocolConnector::new_with_buffer_size(

@@ -3,10 +3,10 @@
 // found in the LICENSE file.
 
 use super::retained::{RetainedBlobs, RetainedIndex};
+use super::upgradable::UpgradableIndex;
 use super::writing::WritingIndex;
-use crate::frozen_index::BaseIndex;
+use crate::frozen_index::{BaseIndex, CacheIndex};
 use crate::required_blobs::{RequiredBlobs, find_required_blobs_best_effort};
-use crate::upgradable_packages::UpgradablePackages;
 use fidl_fuchsia_pkg as fpkg;
 use fuchsia_hash::Hash;
 use fuchsia_inspect as finspect;
@@ -57,15 +57,21 @@ use std::sync::Arc;
 ///   guards).
 pub struct PackageIndex {
     indices: locked::LockedIndices,
+    upgradable: Option<UpgradableConfig>,
     blobfs: blobfs::Client,
-    upgradable_packages: Option<UpgradablePackages>,
+}
+
+#[derive(Debug)]
+struct UpgradableConfig {
+    cache_packages: Arc<CacheIndex>,
+    initialized: async_lock::OnceCell<()>,
 }
 
 impl std::fmt::Debug for PackageIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PackageIndex")
             .field("indices", &self.indices)
-            .field("upgradable_packages_enabled", &self.upgradable_packages.is_some())
+            .field("upgradable", &self.upgradable)
             .finish_non_exhaustive()
     }
 }
@@ -126,8 +132,12 @@ impl PackageIndex {
     /// Creates an empty `PackageIndex` that reads meta.fars from `blobfs` to determine the
     /// required blobs of retained and upgradable packages. Upgradable packages are disabled if
     /// `upgradable_packages` is `None`.
-    pub fn new(blobfs: blobfs::Client, upgradable_packages: Option<UpgradablePackages>) -> Self {
-        Self { indices: locked::LockedIndices::new(Indices::new()), blobfs, upgradable_packages }
+    pub fn new(blobfs: blobfs::Client, upgradable_packages: Option<Arc<CacheIndex>>) -> Self {
+        let upgradable = upgradable_packages.map(|cache_packages| UpgradableConfig {
+            cache_packages,
+            initialized: async_lock::OnceCell::new(),
+        });
+        Self { indices: locked::LockedIndices::new(Indices::new()), upgradable, blobfs }
     }
 
     /// Notifies the appropriate indices that the package with the given hash is going to be
@@ -234,25 +244,29 @@ impl PackageIndex {
         pinned_urls: Vec<fpkg::PackageUrl>,
         base_packages: &BaseIndex,
     ) -> Result<(), fpkg::SetUpgradableUrlsError> {
-        let Some(upgradable_packages) = &self.upgradable_packages else {
+        let Some(upgradable) = &self.upgradable else {
             error!("SetUpgradableUrls called but upgradable packages are not enabled in pkg-cache");
             return Err(fpkg::SetUpgradableUrlsError::Internal);
         };
-        let _indices = self.indices.lock().await;
-        upgradable_packages.set_upgradable_urls(pinned_urls, base_packages)
+        let res =
+            self.indices.lock().await.upgradable.set_upgradable_urls(pinned_urls, base_packages);
+        let _: Result<&(), ()> = upgradable.initialized.set(()).await;
+        res
     }
 
-    /// Returns the hash that the given URL resolves to as an upgradable package, or `None` if
-    /// upgradable packages are disabled or the URL is not an upgradable package.
+    /// Returns the hash that `url` resolves to as an upgradable package, or `None` if upgradable
+    /// packages are disabled or `url` is not an upgradable package.
     ///
-    /// Waits for upgradable packages to be initialized, without locking the index.
+    /// Waits for upgradable packages to be initialized before resolving `url`.
     pub async fn upgradable_hash(&self, url: &UnpinnedAbsolutePackageUrl) -> Option<Hash> {
-        self.upgradable_packages.as_ref()?.get_hash(url).await
+        let upgradable = self.upgradable.as_ref()?;
+        let (): &() = upgradable.initialized.wait().await;
+        self.indices.lock().await.upgradable.get_hash(url, &upgradable.cache_packages)
     }
 
     /// Whether upgradable packages are enabled.
     pub fn upgradable_packages_enabled(&self) -> bool {
-        self.upgradable_packages.is_some()
+        self.upgradable.is_some()
     }
 
     /// Waits for upgradable packages to be initialized by the first call to
@@ -260,8 +274,8 @@ impl PackageIndex {
     pub async fn wait_until_upgradable_packages_initialized(
         &self,
     ) -> UpgradablePackagesInitialized {
-        if let Some(upgradable_packages) = &self.upgradable_packages {
-            let () = upgradable_packages.wait_until_initialized().await;
+        if let Some(upgradable) = &self.upgradable {
+            let (): &() = upgradable.initialized.wait().await;
         }
         UpgradablePackagesInitialized(())
     }
@@ -272,7 +286,7 @@ impl PackageIndex {
     /// index accesses wait until the [`GcGuard`] is dropped, so the pass must keep it until blob
     /// deletion completes.
     pub async fn acquire_gc_lock(&self, _: UpgradablePackagesInitialized) -> GcGuard<'_> {
-        GcGuard { index: self, indices: self.indices.lock().await }
+        GcGuard { blobfs: &self.blobfs, indices: self.indices.lock().await }
     }
 
     /// Returns a callback to be given to `finspect::Node::record_lazy_child`.
@@ -314,7 +328,7 @@ impl PackageIndex {
 #[derive(Debug)]
 #[must_use = "dropping GcGuard immediately unblocks index mutations during GC"]
 pub struct GcGuard<'a> {
-    index: &'a PackageIndex,
+    blobfs: &'a blobfs::Client,
     indices: locked::IndicesGuard<'a>,
 }
 
@@ -326,18 +340,26 @@ impl GcGuard<'_> {
     /// Reads meta.fars from blobfs to determine the required blobs of upgradable packages and of
     /// retained packages whose required blobs were not yet complete.
     pub async fn protected_blobs(&self) -> HashSet<Hash> {
-        let mut protected = self.indices.all_blobs();
+        // `find_required_blobs_best_effort` only returns content and subpackage blobs; the root
+        // `meta_hash`es are already in `protected` from `self.indices.all_known_blobs()`.
+        let mut protected = self.indices.all_known_blobs();
 
-        let partial_memo = async_lock::RwLock::new(HashMap::new());
+        let memoized_packages = async_lock::RwLock::new(HashMap::new());
         for meta_hash in self.indices.retained.packages_with_partial_blobs() {
             let blobs =
-                find_required_blobs_best_effort(&self.index.blobfs, &meta_hash, &partial_memo)
-                    .await;
+                find_required_blobs_best_effort(self.blobfs, &meta_hash, &memoized_packages).await;
             protected.extend(blobs.into_hashes());
         }
 
-        if let Some(upgradable_packages) = &self.index.upgradable_packages {
-            protected.extend(upgradable_packages.list_blobs(&self.index.blobfs).await);
+        for meta_hash in self.indices.upgradable.protected_packages() {
+            match find_required_blobs_best_effort(self.blobfs, &meta_hash, &memoized_packages).await
+            {
+                RequiredBlobs::Complete(blobs) => protected.extend(blobs),
+                RequiredBlobs::Partial(blobs) => {
+                    error!("upgradable package {meta_hash} missing or unreadable required blobs");
+                    protected.extend(blobs);
+                }
+            }
         }
 
         protected
@@ -349,6 +371,7 @@ struct Indices {
     retained: RetainedIndex,
     retained_blobs: RetainedBlobs,
     writing: WritingIndex,
+    upgradable: UpgradableIndex,
 }
 
 impl Indices {
@@ -357,6 +380,7 @@ impl Indices {
             retained: RetainedIndex::new(),
             retained_blobs: RetainedBlobs::default(),
             writing: WritingIndex::new(),
+            upgradable: UpgradableIndex::new(),
         }
     }
 
@@ -422,11 +446,13 @@ impl Indices {
     }
 
     /// Returns all blobs protected by these indices whose hashes are known without reading
-    /// meta.fars.
-    fn all_blobs(&self) -> HashSet<Hash> {
+    /// meta.fars (including the root meta.far hashes of partial retained packages and upgradable
+    /// packages, whose remaining required blobs must be read from blobfs).
+    fn all_known_blobs(&self) -> HashSet<Hash> {
         let mut all = self.retained.all_blobs();
         all.extend(self.retained_blobs.all_blobs());
         all.extend(self.writing.all_blobs());
+        all.extend(self.upgradable.protected_packages());
         all
     }
 }
@@ -497,7 +523,6 @@ mod locked {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frozen_index::CacheIndex;
     use crate::test_utils::{
         add_meta_far_to_blobfs, expect_get_vmo_async, get_meta_far, next_get_vmo_async,
         respond_get_vmo,
@@ -698,7 +723,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn all_blobs_produces_union_of_retained_and_writing_all_blobs() {
+    fn all_known_blobs_produces_union_of_all_sub_indices() {
         let mut indices = Indices::new();
 
         indices.writing.start(hash(0));
@@ -708,6 +733,16 @@ mod tests {
             hash(5) => RequiredBlobs::Partial(HashSet::new()),
             hash(6) => RequiredBlobs::Complete(HashSet::from_iter([hash(60), hash(61)])),
         }));
+        indices.retained_blobs = RetainedBlobs::new(HashSet::from([hash(70)]));
+        indices
+            .upgradable
+            .set_upgradable_urls(
+                vec![fpkg::PackageUrl {
+                    url: format!("fuchsia-pkg://fuchsia.com/upgradable?hash={}", hash(80)),
+                }],
+                &BaseIndex::new_test_only(HashSet::new(), []),
+            )
+            .unwrap();
 
         indices.writing.start(hash(1));
 
@@ -723,7 +758,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            indices.all_blobs(),
+            indices.all_known_blobs(),
             HashSet::from([
                 hash(0),
                 hash(1),
@@ -732,7 +767,9 @@ mod tests {
                 hash(10),
                 hash(11),
                 hash(60),
-                hash(61)
+                hash(61),
+                hash(70),
+                hash(80),
             ])
         );
     }
@@ -940,17 +977,37 @@ mod tests {
     #[fuchsia::test]
     async fn acquire_gc_lock_protects_required_blobs_of_upgradable_packages() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
-        add_meta_far_to_blobfs(&blobfs_fake, hash(1), "upgradable", [hash(11)], [hash(2)]);
+        add_meta_far_to_blobfs(&blobfs_fake, hash(1), "upgradable-complete", [hash(11)], [hash(2)]);
         add_meta_far_to_blobfs(&blobfs_fake, hash(2), "subpackage", [hash(21)], []);
+        // `hash(4)`'s subpackage meta.far and `hash(5)`'s root meta.far are missing from blobfs;
+        // best-effort lookup still protects the root hashes and all readable blobs.
+        add_meta_far_to_blobfs(&blobfs_fake, hash(3), "upgradable-partial", [hash(31)], [hash(4)]);
         let index = PackageIndex::new(
             blobfs,
-            Some(UpgradablePackages::new(Arc::new(CacheIndex::new_test_only(HashSet::new(), [])))),
+            Some(Arc::new(CacheIndex::new_test_only(HashSet::new(), []))),
         );
         let () = index
             .set_upgradable_urls(
-                vec![fpkg::PackageUrl {
-                    url: format!("fuchsia-pkg://fuchsia.com/upgradable?hash={}", hash(1)),
-                }],
+                vec![
+                    fpkg::PackageUrl {
+                        url: format!(
+                            "fuchsia-pkg://fuchsia.com/upgradable-complete?hash={}",
+                            hash(1)
+                        ),
+                    },
+                    fpkg::PackageUrl {
+                        url: format!(
+                            "fuchsia-pkg://fuchsia.com/upgradable-partial?hash={}",
+                            hash(3)
+                        ),
+                    },
+                    fpkg::PackageUrl {
+                        url: format!(
+                            "fuchsia-pkg://fuchsia.com/upgradable-missing?hash={}",
+                            hash(5)
+                        ),
+                    },
+                ],
                 &BaseIndex::new_test_only(HashSet::new(), []),
             )
             .await
@@ -960,7 +1017,16 @@ mod tests {
             index.acquire_gc_lock(index.wait_until_upgradable_packages_initialized().await).await;
         assert_eq!(
             gc_guard.protected_blobs().await,
-            HashSet::from([hash(1), hash(11), hash(2), hash(21)])
+            HashSet::from([
+                hash(1),
+                hash(11),
+                hash(2),
+                hash(21),
+                hash(3),
+                hash(31),
+                hash(4),
+                hash(5),
+            ])
         );
     }
 
@@ -1075,7 +1141,7 @@ mod tests {
         let base_packages = BaseIndex::new_test_only(HashSet::new(), []);
         let index = Arc::new(PackageIndex::new(
             blobfs,
-            Some(UpgradablePackages::new(Arc::new(CacheIndex::new_test_only(HashSet::new(), [])))),
+            Some(Arc::new(CacheIndex::new_test_only(HashSet::new(), []))),
         ));
         // Initialize upgradable packages so `acquire_gc_lock` can proceed, while leaving a
         // subsequent `set_upgradable_urls` call to be tested against `GcGuard` below.
@@ -1203,6 +1269,13 @@ mod tests {
             Poll::Pending
         );
 
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut pin!(
+                index.upgradable_hash(&upgradable_url)
+            ))
+            .await,
+            Poll::Pending
+        );
         let inspect_callback = index.record_lazy_inspect();
         let mut inspect_fut = inspect_callback();
         assert!(fasync::TestExecutor::poll_until_stalled(&mut inspect_fut).await.is_pending());
@@ -1215,8 +1288,7 @@ mod tests {
 
         // Dropping an existing `CleanupGuard` enqueues cleanup synchronously without waiting on
         // `GcGuard`, and neither the queued drop nor any blocked waiter mutates `PackageIndex`
-        // state while `GcGuard` is held (while `upgradable_hash` still reads without locking
-        // `indices`).
+        // state while `GcGuard` is held.
         drop(guard0);
         assert_eq!(
             gc_guard.indices.writing.packages(),
@@ -1233,7 +1305,7 @@ mod tests {
             }
         );
         assert_eq!(gc_guard.indices.retained_blobs.all_blobs(), &HashSet::new());
-        assert_eq!(index.upgradable_hash(&upgradable_url).await, None);
+        assert_eq!(gc_guard.indices.upgradable.protected_packages(), HashSet::new());
 
         // Once `GcGuard` is dropped, `second_gc_fut` acquires the lock, drains `guard0`'s drop, and
         // re-blocks waiting accesses until `second_gc_guard` is also dropped.
@@ -1376,8 +1448,7 @@ mod tests {
                 "writing": {},
             }
         );
-        let indices = index.indices.lock().await;
-        assert_eq!(indices.writing.packages(), hashmap! {});
+        assert_eq!(index.indices.lock().await.writing.packages(), hashmap! {});
     }
 
     #[fuchsia::test]
@@ -1439,6 +1510,50 @@ mod tests {
         );
         drop(guard_retry);
         assert_eq!(index.indices.lock().await.writing.packages(), hashmap! {});
+    }
+
+    #[fuchsia::test]
+    async fn upgradable_hash_waits_for_init_and_falls_back_to_cache_index() {
+        let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+
+        let upgradable_url: UnpinnedAbsolutePackageUrl =
+            "fuchsia-pkg://fuchsia.com/upgradable".parse().unwrap();
+        let cache_url: UnpinnedAbsolutePackageUrl =
+            "fuchsia-pkg://fuchsia.com/cache-fallback".parse().unwrap();
+        let base_packages = BaseIndex::new_test_only(HashSet::new(), []);
+        let cache_packages = Arc::new(CacheIndex::new_test_only(
+            HashSet::from([hash(9)]),
+            [(cache_url.clone(), hash(9))],
+        ));
+        let index = PackageIndex::new(blobfs, Some(cache_packages));
+
+        // Both `upgradable_hash` and `wait_until_upgradable_packages_initialized` wait until the
+        // first `set_upgradable_urls` call.
+        let mut lookup_fut = pin!(index.upgradable_hash(&upgradable_url));
+        let mut init_fut = pin!(index.wait_until_upgradable_packages_initialized());
+        assert_matches!(futures::poll!(&mut lookup_fut), Poll::Pending);
+        assert_matches!(futures::poll!(&mut init_fut), Poll::Pending);
+
+        index
+            .set_upgradable_urls(
+                vec![fpkg::PackageUrl { url: format!("{upgradable_url}?hash={}", hash(1)) }],
+                &base_packages,
+            )
+            .await
+            .unwrap();
+
+        let _initialized = init_fut.await;
+        assert_eq!(lookup_fut.await, Some(hash(1)));
+        assert_eq!(index.upgradable_hash(&cache_url).await, Some(hash(9)));
+
+        index
+            .set_upgradable_urls(
+                vec![fpkg::PackageUrl { url: format!("{upgradable_url}?hash={}", hash(3)) }],
+                &base_packages,
+            )
+            .await
+            .unwrap();
+        assert_eq!(index.upgradable_hash(&upgradable_url).await, Some(hash(3)));
     }
 
     #[fuchsia::test]
