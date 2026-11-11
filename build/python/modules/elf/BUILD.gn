@@ -38,6 +38,7 @@ python_library("elf") {
   visibility = [
     ":*",
     "//build/bazel/debug_symbols/tests:*",
+    "//build/bazel/rules/packages/tools:*",
     "//build/components:*",
   ]
   enable_mypy = false

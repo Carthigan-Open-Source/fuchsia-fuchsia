@@ -99,7 +99,8 @@ def common_build_fuchsia_package_impl(
         ffx_package_is_ffx,
         cmc_tool,
         fuchsia_debug_symbol_info,
-        api_level = ""):
+        api_level = "",
+        create_validations = None):
     """Common implementation for building fuchsia packages.
 
     This function generates actions to build and archive a Fuchsia package
@@ -119,6 +120,11 @@ def common_build_fuchsia_package_impl(
         fuchsia_debug_symbol_info: Pre-merged FuchsiaDebugSymbolInfo provider
           for the package.
         api_level: Optionally specify the target API level.
+        create_validations: Optional function that takes the
+          FuchsiaPackageInfo of the package, creates validation actions for
+          it, and returns their output files. These are added to the
+          `_validation` output group, so Bazel runs them whenever the package
+          is built, without delaying the package's consumers.
 
     Returns:
         A list of providers including DefaultInfo, FuchsiaPackageInfo,
@@ -351,21 +357,27 @@ def common_build_fuchsia_package_impl(
                 ),
             )
 
+    package_info = FuchsiaPackageInfo(
+        fuchsia_cpu = fuchsia_cpu_from_ctx(ctx),
+        far_file = far_file,
+        package_manifest = output_package_manifest,
+        files = [output_package_manifest, meta_far] + build_inputs,
+        package_name = ctx.attr.package_name,
+        meta_far = meta_far,
+        package_resources = package_resources,
+        packaged_components = packaged_components,
+        build_id_dirs = fuchsia_debug_symbol_info.build_id_dirs_mapping.values(),
+    )
+
+    output_groups = {
+        "build_id_dirs": depset(transitive = fuchsia_debug_symbol_info.build_id_dirs_mapping.values()),
+    }
+    if create_validations:
+        output_groups["_validation"] = depset(create_validations(package_info))
+
     return [
         DefaultInfo(files = depset(output_files), executable = stub_executable(ctx)),
-        FuchsiaPackageInfo(
-            fuchsia_cpu = fuchsia_cpu_from_ctx(ctx),
-            far_file = far_file,
-            package_manifest = output_package_manifest,
-            files = [output_package_manifest, meta_far] + build_inputs,
-            package_name = ctx.attr.package_name,
-            meta_far = meta_far,
-            package_resources = package_resources,
-            packaged_components = packaged_components,
-            build_id_dirs = fuchsia_debug_symbol_info.build_id_dirs_mapping.values(),
-        ),
+        package_info,
         fuchsia_debug_symbol_info,
-        OutputGroupInfo(
-            build_id_dirs = depset(transitive = fuchsia_debug_symbol_info.build_id_dirs_mapping.values()),
-        ),
+        OutputGroupInfo(**output_groups),
     ]

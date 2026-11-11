@@ -51,6 +51,12 @@ load("//build/testing/environments:device_types.bzl", "device_types")
 load(":fx_bootfs_files_package_test.bzl", "verify_bootfs_files_package")
 load(":fx_test_validation_tests.bzl", "fx_test_validation_tests")
 load(":gn_visibility_test.bzl", "gn_visibility_test")
+load(
+    ":package_validation_tests.bzl",
+    "expect_elf_failure_inputs_test",
+    "expect_package_validation_failure",
+    "package_validations_test",
+)
 load(":rules.bzl", "verify_names_in_fx_package")
 
 package(default_applicable_licenses = ["//:license"])
@@ -435,6 +441,136 @@ fx_test_validation_tests(
     package = ":example_test_package",
 )
 
+# Tests the build-time validations of `fx_package()`, which match those of
+# GN's `fuchsia_package()`. Each invalid package below opts out of the
+# validation that it fails, so building it tests the opt-out, and an
+# `expect_package_validation_failure()` runs that validation on it directly to
+# check that it fails. Every other package in this file passes both
+# validations.
+
+package_validations_test(
+    name = "verify_example_test_package_validations",
+    expect_elf_binaries = True,
+    expect_structured_config = True,
+    target_under_test = ":example_test_package",
+)
+
+filegroup(
+    name = "example_missing_libs_bin_file",
+    testonly = True,
+    srcs = [":example_test_bin"],
+    tags = ["manual"],
+)
+
+# Unlike `fx_packaged_binary()`, `resource()` neither strips the binary nor
+# adds the shared libraries that it needs to the package.
+resource(
+    name = "example_missing_libs_bin_resource",
+    testonly = True,
+    src = ":example_missing_libs_bin_file",
+    dest = "test/example_missing_libs_bin",
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "example_missing_libs_package",
+    testonly = True,
+    resources = [":example_missing_libs_bin_resource"],
+    tags = ["manual"],
+    validate_elf_binaries = False,
+)
+
+package_validations_test(
+    name = "verify_example_missing_libs_package_validations",
+    expect_elf_binaries = False,
+    expect_structured_config = True,
+    target_under_test = ":example_missing_libs_package",
+)
+
+expect_package_validation_failure(
+    name = "example_missing_libs_package_missing_dependency",
+    testonly = True,
+    expected_message = "test/example_missing_libs_bin missing dependency lib/",
+    package = ":example_missing_libs_package",
+    validation = "elf_binaries",
+)
+
+expect_package_validation_failure(
+    name = "example_missing_libs_package_no_debug_file",
+    testonly = True,
+    expected_message = "No debug file with build-id",
+    package = ":example_missing_libs_package",
+    validation = "elf_binaries",
+)
+
+fx_component_manifest(
+    name = "example_missing_config_values_manifest",
+    component_name = "example_missing_config_values",
+    manifest = "meta/example_missing_config_values.cml",
+    tags = ["manual"],
+)
+
+fx_component(
+    name = "example_missing_config_values_component",
+    compiled_manifest = ":example_missing_config_values_manifest",
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "example_missing_config_values_package",
+    components = [":example_missing_config_values_component"],
+    tags = ["manual"],
+    validate_structured_config = False,
+)
+
+package_validations_test(
+    name = "verify_example_missing_config_values_package_validations",
+    expect_elf_binaries = True,
+    expect_structured_config = False,
+    target_under_test = ":example_missing_config_values_package",
+)
+
+expect_package_validation_failure(
+    name = "example_missing_config_values_package_invalid_config",
+    expected_message = "meta/example_missing_config_values.cm: Validating structured configuration",
+    package = ":example_missing_config_values_package",
+    validation = "structured_config",
+)
+
+# Analyzed (not executed, hence `manual`) by the test below to verify that
+# `expect_package_validation_failure()` forwards `prebuilt_unstripped_files`
+# (such as sysroot `ld.so.1`) when `package` contains `fx_packaged_binary()`.
+expect_package_validation_failure(
+    name = "example_test_package_elf_failure_check",
+    testonly = True,
+    expected_message = "unused",
+    package = ":example_test_package",
+    tags = ["manual"],
+    validation = "elf_binaries",
+)
+
+expect_elf_failure_inputs_test(
+    name = "verify_expect_failure_forwards_prebuilt_unstripped_files",
+    package = ":example_test_package",
+    target_under_test = ":example_test_package_elf_failure_check",
+)
+
+filegroup(
+    name = "package_validation_tests",
+    testonly = True,
+    srcs = [
+        ":example_missing_config_values_package",
+        ":example_missing_config_values_package_invalid_config",
+        ":example_missing_libs_package",
+        ":example_missing_libs_package_missing_dependency",
+        ":example_missing_libs_package_no_debug_file",
+        ":verify_example_missing_config_values_package_validations",
+        ":verify_example_missing_libs_package_validations",
+        ":verify_example_test_package_validations",
+        ":verify_expect_failure_forwards_prebuilt_unstripped_files",
+    ],
+)
+
 filegroup(
     name = "build_only_tests",
     testonly = True,
@@ -446,6 +582,7 @@ filegroup(
         ":example_test_with_internet_environment",
         ":example_test_with_selected_environments",
         ":fx_test_validation_tests",
+        ":package_validation_tests",
         ":verify_example_build_only_test",
         ":verify_example_test_default_environments",
         ":verify_example_test_with_custom_environments",

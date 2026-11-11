@@ -268,6 +268,10 @@ func unskippedTestComponents(call *syntax.CallExpr) ([]string, error) {
 func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	var name, packageName string
 	var testComponents, components, subpackages, visArg *syntax.BinaryExpr
+	// Build-time package validation attributes (`validate_elf_binaries` maps
+	// to `!disable_elf_binaries_checks` in GN; `validate_structured_config` has
+	// the same name and meaning in both).
+	var validateElfBinaries, validateStructuredConfig *syntax.BinaryExpr
 	var fxTest *syntax.CallExpr
 
 	for _, arg := range call.Args {
@@ -304,6 +308,10 @@ func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 			components = binaryExpr
 		case "subpackages":
 			subpackages = binaryExpr
+		case "validate_elf_binaries":
+			validateElfBinaries = binaryExpr
+		case "validate_structured_config":
+			validateStructuredConfig = binaryExpr
 		case "visibility":
 			visArg = binaryExpr
 		case fxTestArg:
@@ -345,6 +353,21 @@ func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 		}
 		lines[0] = attr.gnName + " = " + lines[0]
 		body = append(body, lines...)
+	}
+
+	if validateElfBinaries != nil {
+		rhs, ok := unwrapParenExpr(validateElfBinaries.Y).(*syntax.Ident)
+		if !ok || (rhs.Name != "True" && rhs.Name != "False") {
+			return nil, fmt.Errorf("fx_package %q validate_elf_binaries must be True or False; use # @bazel2gn:skip and write the GN copy by hand", name)
+		}
+		body = append(body, fmt.Sprintf("disable_elf_binaries_checks = %t", rhs.Name == "False"))
+	}
+	if validateStructuredConfig != nil {
+		rhs, ok := unwrapParenExpr(validateStructuredConfig.Y).(*syntax.Ident)
+		if !ok || (rhs.Name != "True" && rhs.Name != "False") {
+			return nil, fmt.Errorf("fx_package %q validate_structured_config must be True or False; use # @bazel2gn:skip and write the GN copy by hand", name)
+		}
+		body = append(body, fmt.Sprintf("validate_structured_config = %t", rhs.Name == "True"))
 	}
 
 	if fxTest != nil {

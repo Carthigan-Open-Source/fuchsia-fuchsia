@@ -423,12 +423,15 @@ so `bazel2gn` translates test rules too:
 *   An `fx_package()` with un-skipped `test_components` maps to
     `fuchsia_test_package()`, with the same `-gn` suffix on the package name.
     `test_components` (which must be a list literal) and `subpackages` are
-    passed through, and `components` maps to `deps`. Any other attribute (such
-    as `resources` or `tools`) is an error. The `fx_test()` in the same
-    `BUILD.bazel` whose `package` is the `fx_package()` (at most one) sets the
-    GN `test_specs`: `max_log_severity` and `min_log_severity` map to
-    `log_settings.max_severity` and `log_settings.min_severity`,
-    `build_only` is passed through, and `environments` must be a list of
+    passed through, and `components` maps to `deps`. For package validations,
+    `validate_elf_binaries` (`True` or `False`) maps to GN
+    `disable_elf_binaries_checks` with the value inverted, and
+    `validate_structured_config` (`True` or `False`) is passed through. Any
+    other attribute (such as `resources` or `tools`) is an error. The
+    `fx_test()` in the same `BUILD.bazel` whose `package` is the `fx_package()`
+    (at most one) sets the GN `test_specs`: `max_log_severity` and `min_log_severity` map to
+    `log_settings.max_severity` and `log_settings.min_severity`, `build_only` is
+    passed through, and `environments` must be a list of
     `//build/testing/environments:<env>` labels, which map to the `<env>`
     variables of `//build/testing/environments.gni`. GN only supports
     `test_type` on components, so `fx_test(test_type = ...)` is set on each test

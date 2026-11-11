@@ -17,6 +17,7 @@ py_library(
     imports = [".."],
     visibility = [
         "//build/bazel/debug_symbols/tests:__pkg__",
+        "//build/bazel/rules/packages/tools:__pkg__",
         "//build/components:__pkg__",
     ],
 )

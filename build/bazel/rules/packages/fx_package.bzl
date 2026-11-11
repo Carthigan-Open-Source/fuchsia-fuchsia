@@ -11,6 +11,10 @@ load(
     "merge_debug_symbol_infos",
 )
 load(
+    "@fuchsia_rules_common//debug_symbols:providers.bzl",
+    "FuchsiaCollectedUnstrippedBinariesInfo",
+)
+load(
     "@fuchsia_rules_common//packages:package.bzl",
     "COMMON_BUILD_FUCHSIA_PACKAGE_ATTRIBUTES",
     "common_build_fuchsia_package_impl",
@@ -19,6 +23,28 @@ load(
     "@fuchsia_rules_common//packages:resources.bzl",
     "fuchsia_find_all_package_resources",
 )
+load(
+    ":package_validations.bzl",
+    "FuchsiaPackageValidationInfo",
+    "validate_package_elf_binaries",
+    "validate_package_structured_config",
+)
+
+def _prebuilt_unstripped_files(processed_binaries):
+    """Returns the unstripped files of binaries packaged from a prebuilt stripped file.
+
+    `find_and_process_unstripped_binaries()` only adds the binaries that it
+    strips itself to its `.build-id` directories.
+    """
+    if not processed_binaries:
+        return []
+    collected = processed_binaries[FuchsiaCollectedUnstrippedBinariesInfo]
+    return [
+        binary.unstripped_file
+        for binaries in collected.source_search_root_to_unstripped_binaries.values()
+        for binary in binaries.to_list()
+        if binary.stripped_file != None
+    ]
 
 def _build_fuchsia_package_impl(ctx):
     fuchsia_debug_symbol_info = merge_debug_symbol_infos(
@@ -30,6 +56,27 @@ def _build_fuchsia_package_impl(ctx):
         ctx.attr.tools,
     )
 
+    prebuilt_unstripped_files = _prebuilt_unstripped_files(ctx.attr.processed_binaries)
+
+    def create_validations(package_info):
+        validations = []
+        if ctx.attr.validate_elf_binaries:
+            validations.append(validate_package_elf_binaries(
+                ctx,
+                validate_package_tool = ctx.executable._validate_package_tool,
+                package_info = package_info,
+                debug_symbol_info = fuchsia_debug_symbol_info,
+                prebuilt_unstripped_files = prebuilt_unstripped_files,
+            ))
+        if ctx.attr.validate_structured_config:
+            validations.append(validate_package_structured_config(
+                ctx,
+                validate_package_tool = ctx.executable._validate_package_tool,
+                configc = ctx.executable._configc,
+                package_info = package_info,
+            ))
+        return validations
+
     return common_build_fuchsia_package_impl(
         ctx,
         ffx_package = ctx.executable._package_tool,
@@ -37,7 +84,12 @@ def _build_fuchsia_package_impl(ctx):
         cmc_tool = ctx.executable._cmc_tool,
         fuchsia_debug_symbol_info = fuchsia_debug_symbol_info,
         api_level = ctx.attr._current_api_level[BuildSettingInfo].value,
-    )
+        create_validations = create_validations,
+    ) + [
+        FuchsiaPackageValidationInfo(
+            prebuilt_unstripped_files = prebuilt_unstripped_files,
+        ),
+    ]
 
 build_fuchsia_package = rule(
     implementation = _build_fuchsia_package_impl,
@@ -46,8 +98,32 @@ build_fuchsia_package = rule(
     resources, tools, and subpackages.
 
     This rule invokes the common implementation with platform-built tools.
+
+    Like GN's `fuchsia_package()`, it verifies the package's ELF binaries and
+    validates its structured config. These run as Bazel validation actions,
+    in parallel with the actions that consume the package.
     """,
     attrs = COMMON_BUILD_FUCHSIA_PACKAGE_ATTRIBUTES | {
+        "validate_elf_binaries": attr.bool(
+            doc = """Set to False to skip the verification of the ELF binaries in this package.
+
+            The verification checks that every ELF binary outside of `data/`,
+            `lib/firmware/` and `meta/` finds its shared libraries in the
+            package, is stripped, and has its debug symbols available.
+            Corresponds to `!disable_elf_binaries_checks` on GN's
+            `fuchsia_package()`.""",
+            default = True,
+        ),
+        "validate_structured_config": attr.bool(
+            doc = """Set to False to skip the validation of the structured config of this package.
+
+            The validation checks that every component in the package that
+            declares structured config has its configuration values in the
+            package. Test packages that provide all values through RealmBuilder
+            set this to False. Matches the GN `fuchsia_package()` parameter of
+            the same name.""",
+            default = True,
+        ),
         "_package_tool": attr.label(
             default = "//src/sys/pkg/bin/package-tool",
             executable = True,
@@ -55,6 +131,16 @@ build_fuchsia_package = rule(
         ),
         "_cmc_tool": attr.label(
             default = "//tools/cmc:cmc",
+            executable = True,
+            cfg = "exec",
+        ),
+        "_configc": attr.label(
+            default = "//tools/configc",
+            executable = True,
+            cfg = "exec",
+        ),
+        "_validate_package_tool": attr.label(
+            default = "//build/bazel/rules/packages/tools:validate_package",
             executable = True,
             cfg = "exec",
         ),
