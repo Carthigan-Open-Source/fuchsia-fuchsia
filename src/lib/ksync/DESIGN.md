@@ -146,25 +146,22 @@ pub struct MyStruct {
 }
 
 // 3. Custom projection guard structures (stack-pinned)
-#[pin_data(PinnedDrop)]
 pub struct MyStructMuGuard<'a> {
     parent: &'a MyStruct,
-    #[pin]
     inner: ::ksync::KMutexGuard<'a, MyStructMuClass, TrackedMutex>,
+    _pin: ::core::marker::PhantomPinned,
 }
 
-#[pin_data(PinnedDrop)]
 pub struct MyStructLockReadGuard<'a> {
     parent: &'a MyStruct,
-    #[pin]
     inner: ::ksync::BrwLockPiReadGuard<'a, MyStructLockClass, TrackedBrwLockPi>,
+    _pin: ::core::marker::PhantomPinned,
 }
 
-#[pin_data(PinnedDrop)]
 pub struct MyStructLockWriteGuard<'a> {
     parent: &'a MyStruct,
-    #[pin]
     inner: ::ksync::BrwLockPiWriteGuard<'a, MyStructLockClass, TrackedBrwLockPi>,
+    _pin: ::core::marker::PhantomPinned,
 }
 
 // 4. Safe projection accessors and field projection structs
@@ -205,28 +202,19 @@ impl<'a> MyStructLockWriteGuard<'a> {
 
 // 5. Lock methods implemented on the parent struct returning PinInit blocks
 impl MyStruct {
-    #[inline]
+    #[inline(always)]
     pub fn lock_mu(&self) -> impl pin_init::PinInit<MyStructMuGuard<'_>, ::core::convert::Infallible> {
-        pin_init::pin_init!(MyStructMuGuard {
-            parent: self,
-            inner <- ::ksync::KMutexGuard::new(&self.mu),
-        })
+        MyStructMuGuard::__new(self, ::ksync::KMutexGuard::new(&self.mu))
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_lock(&self) -> impl pin_init::PinInit<MyStructLockReadGuard<'_>, ::core::convert::Infallible> {
-        pin_init::pin_init!(MyStructLockReadGuard {
-            parent: self,
-            inner <- ::ksync::BrwLockPiReadGuard::new(&self.lock),
-        })
+        MyStructLockReadGuard::__new(self, ::ksync::BrwLockPiReadGuard::new(&self.lock))
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn write_lock(&self) -> impl pin_init::PinInit<MyStructLockWriteGuard<'_>, ::core::convert::Infallible> {
-        pin_init::pin_init!(MyStructLockWriteGuard {
-            parent: self,
-            inner <- ::ksync::BrwLockPiWriteGuard::new(&self.lock),
-        })
+        MyStructLockWriteGuard::__new(self, ::ksync::BrwLockPiWriteGuard::new(&self.lock))
     }
 }
 ```

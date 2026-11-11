@@ -114,7 +114,7 @@ impl<T> GuardSlot<T> {
 }
 
 impl<T> Drop for GuardSlot<T> {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
         if self.is_init {
             // SAFETY: As we are being dropped, we only call this once. And since `self.is_init` is

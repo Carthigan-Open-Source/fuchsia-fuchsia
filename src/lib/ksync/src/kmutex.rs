@@ -6,7 +6,7 @@ use crate::{
     ExclusiveLockPolicy, LockPolicy, LockToken, RawAssertHeldLock, RawLock, RawUntrackedIrqLock,
     RawUntrackedLock, TryLockPolicy,
 };
-use core::marker::PhantomData;
+use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
 use core::ptr::addr_of_mut;
 use lockdep::LockClass;
@@ -290,10 +290,13 @@ pub struct KMutexGuard<
     state: P::GuardState,
 
     token: LockToken<'a, Class>,
+
+    _pin: PhantomPinned,
 }
 
 impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> KMutexGuard<'a, Class, M, P> {
     /// Creates a new stack-pinned validation guard initialization block.
+    #[inline(always)]
     pub fn new(mutex: &'a KMutex<Class, M>) -> impl PinInit<Self, core::convert::Infallible>
     where
         P: ExclusiveLockPolicy<M, AcquireArgs = ()>,
@@ -303,6 +306,7 @@ impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> KMutexGuard<'a
 
     /// Creates a new stack-pinned validation guard initialization block with policy acquire
     /// arguments.
+    #[inline(always)]
     pub fn new_with_args(
         mutex: &'a KMutex<Class, M>,
         args: P::AcquireArgs,
@@ -314,27 +318,41 @@ impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> KMutexGuard<'a
                 "Externally ordered lock policies require a nestable lock class"
             );
         }
-        // SAFETY: The closure correctly initializes all fields of the allocated `KMutexGuard`
-        // and satisfies all safety requirements of `pin_init_from_closure`.
+        KMutexGuardInit { mutex, args, _policy: PhantomData }
+    }
+
+    /// Initializes an uninitialized pinned `this` slot in place.
+    ///
+    /// # Safety
+    ///
+    /// `this` must be valid for writes of `Self`, properly aligned, and pinned in memory until its
+    /// destructor completes.
+    #[inline(always)]
+    unsafe fn init_slot(
+        this: *mut Self,
+        mutex: &'a KMutex<Class, M>,
+        args: P::AcquireArgs,
+    ) -> Result<(), core::convert::Infallible> {
+        // SAFETY: `this` is valid for writes and properly aligned per `# Safety`, so each field
+        // projection is valid and non-overlapping. `acquire` is called with `&mut *state_addr`
+        // pinned in place, after which the mutex is held for `'a`, justifying `LockToken::new`.
         unsafe {
-            pin_init_from_closure(move |this: *mut Self| -> Result<(), core::convert::Infallible> {
-                // SAFETY: `this` is a valid pointer to uninitialized memory allocated for
-                // `KMutexGuard`.
+            let mutex_addr = addr_of_mut!((*this).mutex);
+            core::ptr::write(mutex_addr, Some(mutex));
 
-                let mutex_addr = addr_of_mut!((*this).mutex);
-                core::ptr::write(mutex_addr, Some(mutex));
+            let state_addr = addr_of_mut!((*this).state);
+            core::ptr::write(state_addr, P::GuardState::default());
 
-                let state_addr = addr_of_mut!((*this).state);
-                core::ptr::write(state_addr, P::GuardState::default());
+            P::acquire(&mutex.mutex, &mut *state_addr, args);
 
-                P::acquire(&mutex.mutex, &mut *state_addr, args);
+            let token_addr = addr_of_mut!((*this).token);
+            core::ptr::write(token_addr, LockToken::new());
 
-                let token_addr = addr_of_mut!((*this).token);
-                core::ptr::write(token_addr, LockToken::new());
-
-                Ok(())
-            })
+            let pin_addr = addr_of_mut!((*this)._pin);
+            core::ptr::write(pin_addr, PhantomPinned);
         }
+
+        Ok(())
     }
 
     /// Attempts to create a new stack-pinned validation guard without blocking.
@@ -342,6 +360,7 @@ impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> KMutexGuard<'a
     /// # Errors
     ///
     /// Returns `Err(())` if the lock cannot be immediately acquired.
+    #[inline(always)]
     pub fn try_new(mutex: &'a KMutex<Class, M>) -> impl PinInit<Self, ()>
     where
         P: TryLockPolicy<M, AcquireArgs = ()>,
@@ -355,6 +374,7 @@ impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> KMutexGuard<'a
     /// # Errors
     ///
     /// Returns `Err(())` if the lock cannot be immediately acquired.
+    #[inline(always)]
     pub fn try_new_with_args(
         mutex: &'a KMutex<Class, M>,
         args: P::AcquireArgs,
@@ -370,29 +390,47 @@ impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> KMutexGuard<'a
             );
         }
 
-        // SAFETY: The closure initializes all fields of `KMutexGuard` when returning `Ok(())`,
-        // and drops `state` before returning `Err(())` when `try_acquire` fails.
+        KMutexGuardTryInit { mutex, args, _policy: PhantomData }
+    }
+
+    /// Attempts to initialize an uninitialized pinned `this` slot in place without blocking.
+    ///
+    /// # Safety
+    ///
+    /// `this` must be valid for writes of `Self`, properly aligned, and pinned in memory until its
+    /// destructor completes if `Ok(())` is returned.
+    #[inline(always)]
+    unsafe fn try_init_slot(
+        this: *mut Self,
+        mutex: &'a KMutex<Class, M>,
+        args: P::AcquireArgs,
+    ) -> Result<(), ()>
+    where
+        P: TryLockPolicy<M>,
+    {
+        // SAFETY: `this` is valid for writes and properly aligned per `# Safety`. If `try_acquire`
+        // fails, `state_addr` is dropped in place before returning `Err(())` with no other fields
+        // initialized; otherwise every field is initialized and the mutex is held for `'a`.
         unsafe {
-            pin_init_from_closure(move |this: *mut Self| -> Result<(), ()> {
-                // SAFETY: `this` is a valid pointer to uninitialized memory allocated and pinned
-                // in place for `KMutexGuard`.
-                let state_addr = addr_of_mut!((*this).state);
-                core::ptr::write(state_addr, P::GuardState::default());
+            let state_addr = addr_of_mut!((*this).state);
+            core::ptr::write(state_addr, P::GuardState::default());
 
-                if !P::try_acquire(&mutex.mutex, &mut *state_addr, args) {
-                    core::ptr::drop_in_place(state_addr);
-                    return Err(());
-                }
+            if !P::try_acquire(&mutex.mutex, &mut *state_addr, args) {
+                core::ptr::drop_in_place(state_addr);
+                return Err(());
+            }
 
-                let mutex_addr = addr_of_mut!((*this).mutex);
-                core::ptr::write(mutex_addr, Some(mutex));
+            let mutex_addr = addr_of_mut!((*this).mutex);
+            core::ptr::write(mutex_addr, Some(mutex));
 
-                let token_addr = addr_of_mut!((*this).token);
-                core::ptr::write(token_addr, LockToken::new());
+            let token_addr = addr_of_mut!((*this).token);
+            core::ptr::write(token_addr, LockToken::new());
 
-                Ok(())
-            })
+            let pin_addr = addr_of_mut!((*this)._pin);
+            core::ptr::write(pin_addr, PhantomPinned);
         }
+
+        Ok(())
     }
 
     /// Returns a shared reference to the lock proof `LockToken`.
@@ -487,11 +525,50 @@ impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> KMutexGuard<'a
     }
 }
 
+struct KMutexGuardInit<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> {
+    mutex: &'a KMutex<Class, M>,
+    args: P::AcquireArgs,
+    _policy: PhantomData<fn() -> P>,
+}
+
+// SAFETY: `KMutexGuard::init_slot` initializes all fields of `KMutexGuard` in place.
+unsafe impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>>
+    PinInit<KMutexGuard<'a, Class, M, P>, core::convert::Infallible>
+    for KMutexGuardInit<'a, Class, M, P>
+{
+    #[inline(always)]
+    unsafe fn __pinned_init(
+        self,
+        slot: *mut KMutexGuard<'a, Class, M, P>,
+    ) -> Result<(), core::convert::Infallible> {
+        // SAFETY: Forwarded from `PinInit::__pinned_init`.
+        unsafe { KMutexGuard::init_slot(slot, self.mutex, self.args) }
+    }
+}
+
+struct KMutexGuardTryInit<'a, Class: LockClass, M: RawLock, P: TryLockPolicy<M>> {
+    mutex: &'a KMutex<Class, M>,
+    args: P::AcquireArgs,
+    _policy: PhantomData<fn() -> P>,
+}
+
+// SAFETY: `KMutexGuard::try_init_slot` initializes all fields of `KMutexGuard` on `Ok(())` and
+// drops `state` in place before returning `Err(())` on failure.
+unsafe impl<'a, Class: LockClass, M: RawLock, P: TryLockPolicy<M>>
+    PinInit<KMutexGuard<'a, Class, M, P>, ()> for KMutexGuardTryInit<'a, Class, M, P>
+{
+    #[inline(always)]
+    unsafe fn __pinned_init(self, slot: *mut KMutexGuard<'a, Class, M, P>) -> Result<(), ()> {
+        // SAFETY: Forwarded from `PinInit::__pinned_init`.
+        unsafe { KMutexGuard::try_init_slot(slot, self.mutex, self.args) }
+    }
+}
+
 // Not `#[pin_data(PinnedDrop)]`, whose generated `Drop` is not `#[inline]`.
 impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> Drop
     for KMutexGuard<'a, Class, M, P>
 {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
         // SAFETY: A guard is only created pinned, by `new_with_args`, and `self` is not moved
         // after it is dropped.
