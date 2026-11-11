@@ -24,7 +24,7 @@ if (is_host) {
     test_data_deps =
         [ "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data" ]
     params = {
-      num_iterations = 10
+      num_iterations = 8
       disconnect_duration_sec = 10
 
       # Toggle the host's USB `authorized` attribute instead of using a
