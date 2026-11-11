@@ -161,6 +161,161 @@ TEST_F(ProcUptimeTest, UptimeByChar) {
   EXPECT_LE(v3, v2);
 }
 
+struct Loadavg {
+  double load1 = 0;
+  double load5 = 0;
+  double load15 = 0;
+  uint64_t runnable = 0;
+  uint64_t existing = 0;
+  pid_t last_pid = 0;
+};
+
+class ProcLoadavgTest : public ProcTestBase {
+ protected:
+  Loadavg ReadLoadavg() {
+    std::string contents;
+    EXPECT_TRUE(files::ReadFileToString(proc_path() + "/loadavg", &contents)) << strerror(errno);
+    Loadavg result;
+    int consumed = 0;
+    EXPECT_EQ(sscanf(contents.c_str(), "%lf %lf %lf %" SCNu64 "/%" SCNu64 " %d\n%n", &result.load1,
+                     &result.load5, &result.load15, &result.runnable, &result.existing,
+                     &result.last_pid, &consumed),
+              6)
+        << contents;
+    EXPECT_EQ(static_cast<size_t>(consumed), contents.size()) << contents;
+    EXPECT_GE(result.load1, 0.0);
+    EXPECT_GE(result.load5, 0.0);
+    EXPECT_GE(result.load15, 0.0);
+    EXPECT_GE(result.runnable, 1u);
+    EXPECT_GE(result.existing, result.runnable);
+    EXPECT_GT(result.last_pid, 0);
+    return result;
+  }
+};
+
+TEST_F(ProcLoadavgTest, ReadFormat) { ReadLoadavg(); }
+
+TEST_F(ProcLoadavgTest, TaskCountTracksProcessesAndThreads) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP()
+        << "Deterministic /proc/loadavg task accounting requires an isolated Starnix kernel";
+  }
+
+  constexpr size_t kNumChildren = 3;
+  constexpr size_t kNumThreads = 3;
+
+  const Loadavg before = ReadLoadavg();
+
+  int child_ready_pipe[2];
+  int child_exit_pipe[2];
+  ASSERT_THAT(pipe2(child_ready_pipe, O_CLOEXEC), SyscallSucceeds());
+  ASSERT_THAT(pipe2(child_exit_pipe, O_CLOEXEC), SyscallSucceeds());
+  fbl::unique_fd child_ready_read(child_ready_pipe[0]);
+  fbl::unique_fd child_ready_write(child_ready_pipe[1]);
+  fbl::unique_fd child_exit_read(child_exit_pipe[0]);
+  fbl::unique_fd child_exit_write(child_exit_pipe[1]);
+
+  std::vector<pid_t> child_pids;
+  auto cleanup_children = fit::defer([&] {
+    child_exit_write.reset();
+    for (pid_t pid : child_pids) {
+      kill(pid, SIGKILL);
+      waitpid(pid, nullptr, 0);
+    }
+  });
+
+  for (size_t i = 0; i < kNumChildren; ++i) {
+    pid_t pid = fork();
+    ASSERT_GE(pid, 0) << strerror(errno);
+    if (pid == 0) {
+      child_ready_read.reset();
+      child_exit_write.reset();
+      char byte = 'r';
+      if (write(child_ready_write.get(), &byte, 1) != 1) {
+        _exit(1);
+      }
+      child_ready_write.reset();
+      if (read(child_exit_read.get(), &byte, 1) < 0) {
+        _exit(2);
+      }
+      _exit(0);
+    }
+    child_pids.push_back(pid);
+  }
+  child_ready_write.reset();
+  child_exit_read.reset();
+
+  for (size_t i = 0; i < kNumChildren; ++i) {
+    char byte = 0;
+    ASSERT_EQ(read(child_ready_read.get(), &byte, 1), 1) << strerror(errno);
+  }
+
+  // Each single-threaded child process adds exactly one task (its thread-group leader).
+  const Loadavg with_children = ReadLoadavg();
+  EXPECT_EQ(with_children.existing, before.existing + kNumChildren);
+  EXPECT_GE(with_children.last_pid, child_pids.back());
+
+  int thread_ready_pipe[2];
+  int thread_exit_pipe[2];
+  ASSERT_THAT(pipe2(thread_ready_pipe, O_CLOEXEC), SyscallSucceeds());
+  ASSERT_THAT(pipe2(thread_exit_pipe, O_CLOEXEC), SyscallSucceeds());
+  fbl::unique_fd thread_ready_read(thread_ready_pipe[0]);
+  fbl::unique_fd thread_ready_write(thread_ready_pipe[1]);
+  fbl::unique_fd thread_exit_read(thread_exit_pipe[0]);
+  fbl::unique_fd thread_exit_write(thread_exit_pipe[1]);
+
+  std::vector<std::thread> threads;
+  std::vector<pid_t> thread_tids(kNumThreads, 0);
+  auto cleanup_threads = fit::defer([&] {
+    thread_exit_write.reset();
+    for (std::thread& t : threads) {
+      if (t.joinable()) {
+        t.join();
+      }
+    }
+  });
+
+  for (size_t i = 0; i < kNumThreads; ++i) {
+    threads.emplace_back([&, i] {
+      thread_tids[i] = static_cast<pid_t>(syscall(SYS_gettid));
+      char byte = 't';
+      SAFE_SYSCALL(write(thread_ready_write.get(), &byte, 1));
+      SAFE_SYSCALL(read(thread_exit_read.get(), &byte, 1));
+    });
+  }
+
+  for (size_t i = 0; i < kNumThreads; ++i) {
+    char byte = 0;
+    ASSERT_EQ(read(thread_ready_read.get(), &byte, 1), 1) << strerror(errno);
+  }
+
+  const Loadavg with_threads = ReadLoadavg();
+  EXPECT_EQ(with_threads.existing, with_children.existing + kNumThreads);
+
+  cleanup_threads.call();
+  for (pid_t tid : thread_tids) {
+    std::string tid_dir = fxl::StringPrintf("%s/self/task/%d", proc_path().c_str(), tid);
+    while (access(tid_dir.c_str(), F_OK) == 0) {
+      usleep(1000);
+    }
+  }
+
+  const Loadavg after_threads = ReadLoadavg();
+  EXPECT_EQ(after_threads.existing, with_children.existing);
+
+  child_exit_write.reset();
+  for (pid_t pid : child_pids) {
+    int status = 0;
+    ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceeds());
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+  }
+  child_pids.clear();
+  cleanup_children.cancel();
+
+  const Loadavg after_children = ReadLoadavg();
+  EXPECT_EQ(after_children.existing, before.existing);
+}
+
 class ProcSysNetTest : public ProcTestBase,
                        public ::testing::WithParamInterface<std::tuple<const char*, const char*>> {
  protected:
