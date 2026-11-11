@@ -291,40 +291,40 @@ func TestDeviceStartClosesSerialWatcherSocket(t *testing.T) {
 func TestDeviceResolveFastbootTransport(t *testing.T) {
 	ipv6Addr := &net.IPAddr{IP: net.ParseIP("fe80::1"), Zone: "eth0"}
 	for _, tc := range []struct {
-		name           string
-		fastbootSernum string
-		tcpFastboot    bool
-		ipv6           *net.IPAddr
-		wantTarget     string
-		wantTCPFlash   bool
-		wantErr        bool
+		name         string
+		serialNumber string
+		tcpFastboot  bool
+		ipv6         *net.IPAddr
+		wantTarget   string
+		wantTCPFlash bool
+		wantErr      bool
 	}{
 		{
-			name:           "usb_fastboot_uses_id_prefix",
-			fastbootSernum: "SER12345",
-			ipv6:           ipv6Addr,
-			wantTarget:     "id:SER12345",
+			name:         "usb_fastboot_uses_id_prefix",
+			serialNumber: "SER12345",
+			ipv6:         ipv6Addr,
+			wantTarget:   "id:SER12345",
 		},
 		{
-			name:         "tcp_fastboot_without_sernum_uses_ipv6",
+			name:         "tcp_fastboot_without_serial_number_uses_ipv6",
 			tcpFastboot:  true,
 			ipv6:         ipv6Addr,
 			wantTarget:   "fe80::1%eth0",
 			wantTCPFlash: true,
 		},
 		{
-			name:           "tcp_fastboot_takes_precedence_over_sernum",
-			fastbootSernum: "SER12345",
-			tcpFastboot:    true,
-			ipv6:           ipv6Addr,
-			wantTarget:     "fe80::1%eth0",
-			wantTCPFlash:   true,
+			name:         "tcp_fastboot_takes_precedence_over_serial_number",
+			serialNumber: "SER12345",
+			tcpFastboot:  true,
+			ipv6:         ipv6Addr,
+			wantTarget:   "fe80::1%eth0",
+			wantTCPFlash: true,
 		},
 		{
-			name:           "tcp_fastboot_without_ipv6_rejected",
-			fastbootSernum: "SER12345",
-			tcpFastboot:    true,
-			wantErr:        true,
+			name:         "tcp_fastboot_without_ipv6_rejected",
+			serialNumber: "SER12345",
+			tcpFastboot:  true,
+			wantErr:      true,
 		},
 		{
 			name:        "tcp_fastboot_with_empty_ip_rejected",
@@ -333,7 +333,7 @@ func TestDeviceResolveFastbootTransport(t *testing.T) {
 			wantErr:     true,
 		},
 		{
-			name:    "usb_fastboot_without_sernum_rejected",
+			name:    "usb_fastboot_without_serial_number_rejected",
 			ipv6:    ipv6Addr,
 			wantErr: true,
 		},
@@ -345,9 +345,9 @@ func TestDeviceResolveFastbootTransport(t *testing.T) {
 					ipv6:         tc.ipv6,
 				},
 				config: DeviceConfig{
-					FastbootSernum: tc.fastbootSernum,
-					TCPFastboot:    tc.tcpFastboot,
-					Network:        NetworkProperties{Nodename: "fuchsia-node-1"},
+					SerialNumber: tc.serialNumber,
+					TCPFastboot:  tc.tcpFastboot,
+					Network:      NetworkProperties{Nodename: "fuchsia-node-1"},
 				},
 			}
 			gotTarget, gotTCP, err := dev.resolveFastbootTransport()

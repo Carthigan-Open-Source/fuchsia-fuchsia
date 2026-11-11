@@ -52,8 +52,13 @@ const (
 
 // DeviceConfig contains the static properties of a target device.
 type DeviceConfig struct {
-	// FastbootSernum is the fastboot serial number of the device.
-	FastbootSernum string `json:"fastboot_sernum"`
+	// SerialNumber is the serial number of the device. If set, botanist
+	// flashes the device over USB fastboot, selecting it by this serial
+	// number, unless TCPFastboot is set.
+	//
+	// The JSON key is "fastboot_sernum" for historical reasons: fastboot was
+	// originally the only tool that used this field.
+	SerialNumber string `json:"fastboot_sernum"`
 
 	// Network is the network properties of the target.
 	Network NetworkProperties `json:"network"`
@@ -90,6 +95,13 @@ type DeviceConfig struct {
 
 	// Metadata for a monsoon device attached to test device
 	Monsoon *targetMonsoon `json:"monsoon,omitempty"`
+}
+
+// usesFastboot reports whether botanist flashes the device with fastboot
+// (over TCP if TCPFastboot is set, otherwise over USB selected by
+// SerialNumber) instead of paving it.
+func (c DeviceConfig) usesFastboot() bool {
+	return c.SerialNumber != "" || c.TCPFastboot
 }
 
 // NetworkProperties are the static network properties of a target.
@@ -141,7 +153,7 @@ func NewDevice(ctx context.Context, config DeviceConfig, opts Options) (*Device,
 	}
 	var s io.ReadWriteCloser
 	if config.SerialMux != "" {
-		if config.FastbootSernum == "" && !config.TCPFastboot {
+		if !config.usesFastboot() {
 			s, err = serial.NewSocket(ctx, config.SerialMux)
 			if err != nil {
 				return nil, fmt.Errorf("unable to open: %s: %w", config.SerialMux, err)
@@ -286,7 +298,7 @@ func (t *Device) Start(ctx context.Context, args []string, pbPath string, isBoot
 	}
 
 	// Boot Fuchsia.
-	if t.config.FastbootSernum != "" || t.config.TCPFastboot {
+	if t.config.usesFastboot() {
 		maxAllowedAttempts := max(t.config.MaxFlashAttempts, 1)
 		target, tcpFlash, err := t.resolveFastbootTransport()
 		if err != nil {
@@ -356,7 +368,7 @@ func (t *Device) Start(ctx context.Context, args []string, pbPath string, isBoot
 
 // resolveFastbootTransport returns the fastboot target and whether it uses TCP.
 func (t *Device) resolveFastbootTransport() (string, bool, error) {
-	// TCPFastboot takes precedence over FastbootSernum because fastboot over TCP
+	// TCPFastboot takes precedence over SerialNumber because fastboot over TCP
 	// discovers targets over mDNS without exposing a serial number.
 	if t.config.TCPFastboot {
 		ipv6, err := t.genericFuchsiaTarget.IPv6()
@@ -368,10 +380,10 @@ func (t *Device) resolveFastbootTransport() (string, bool, error) {
 		}
 		return ipv6.String(), true, nil
 	}
-	if t.config.FastbootSernum == "" {
-		return "", false, fmt.Errorf("missing fastboot serial number for target %s", t.Nodename())
+	if t.config.SerialNumber == "" {
+		return "", false, fmt.Errorf("missing serial number for USB fastboot target %s", t.Nodename())
 	}
-	return "id:" + t.config.FastbootSernum, false, nil
+	return "id:" + t.config.SerialNumber, false, nil
 }
 
 func (t *Device) flash(ctx context.Context, productBundle, target string, tcpFlash bool) error {

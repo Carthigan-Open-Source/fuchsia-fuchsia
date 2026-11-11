@@ -303,9 +303,9 @@ func (f *Ffx) GetDefaultTarget(ctx context.Context) (string, error) {
 
 // Flash uses "ffx target flash" to flash a product bundle into a device.
 // pubKeyPath is optional and ignored if empty.
-func (f *Ffx) Flash(ctx context.Context, fastbootSerial, productDir, pubKeyPath string) error {
+func (f *Ffx) Flash(ctx context.Context, serialNumber, productDir, pubKeyPath string) error {
 	ffxArgs := []string{
-		"--target", fastbootSerial,
+		"--target", serialNumber,
 		"target", "flash",
 		"--product-bundle", productDir}
 	if pubKeyPath != "" {
