@@ -118,6 +118,7 @@ expect_includes("includes") {
     ":*",
     "//sdk/lib/sys/component/cpp/testing:*",
     "//src/lib/fidl/rust/fidl-contrib:*",
+    "//src/lib/fuchsia-component-test/tests:*",
     "//src/storage/ext4/server:*",
     "//src/sys/component_manager/*",
   ]

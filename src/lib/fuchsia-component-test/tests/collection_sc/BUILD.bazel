@@ -58,6 +58,7 @@ fx_component(
     testonly = True,
     check_includes = False,
     compiled_manifest = ":manifest",
+    visibility = ["//src/lib/fuchsia-component-test/tests:__pkg__"],
     deps = [":bin_packaged_bin"],
 )
 

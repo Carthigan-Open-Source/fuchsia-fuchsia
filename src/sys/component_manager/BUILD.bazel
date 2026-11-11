@@ -32,6 +32,7 @@ exports_files(
     ],
     visibility = [
         "//bundles/assembly:__subpackages__",
+        "//src/lib/fuchsia-component-test/tests:__pkg__",
         "//src/sys/component_manager/tests:__subpackages__",
     ],
 )
@@ -428,7 +429,10 @@ fx_packaged_binary(
     name = "bin_with_tracing_packaged",
     binary = ":bin_with_tracing",
     binary_name = "component_manager_with_tracing",
-    visibility = ["//src/sys/component_manager:__subpackages__"],
+    visibility = [
+        "//src/lib/fuchsia-component-test/tests:__pkg__",
+        "//src/sys/component_manager:__subpackages__",
+    ],
 )
 
 # @bazel2gn:skip
@@ -478,7 +482,10 @@ fx_component(
     name = "component-manager-realm-builder-cmp",
     testonly = True,
     compiled_manifest = ":component-manager-realm-builder-cmp-manifest",
-    visibility = ["//src/sys/component_manager:__subpackages__"],
+    visibility = [
+        "//src/lib/fuchsia-component-test/tests:__pkg__",
+        "//src/sys/component_manager:__subpackages__",
+    ],
     deps = [
         ":bin_with_tracing_packaged",
         ":component_manager_realm_builder_config",
@@ -492,7 +499,10 @@ fx_component(
     name = "component-manager-realm-builder-debug-cmp",
     testonly = True,
     compiled_manifest = ":component-manager-realm-builder-cmp-manifest",
-    visibility = ["//src/sys/component_manager/tests:__subpackages__"],
+    visibility = [
+        "//src/lib/fuchsia-component-test/tests:__pkg__",
+        "//src/sys/component_manager/tests:__subpackages__",
+    ],
     deps = [
         ":bin_with_tracing_packaged",
         ":component_id_index_for_debug_config",

@@ -53,6 +53,10 @@ fuchsia_component("component") {
   testonly = true
   check_includes = false
   cm_label = ":manifest"
+  visibility = [
+    ":*",
+    "//src/lib/fuchsia-component-test/tests:*",
+  ]
   deps = [ ":bin" ]
 }
 

@@ -20,7 +20,10 @@ package(default_applicable_licenses = ["//:license"])
 cml_shard(
     name = "meta/nested_component_manager.shard",
     shard = "meta/nested_component_manager.shard.cml",
-    visibility = ["//src/sys/component_manager/tests:__subpackages__"],
+    visibility = [
+        "//src/lib/fuchsia-component-test/tests:__pkg__",
+        "//src/sys/component_manager/tests:__subpackages__",
+    ],
 )
 
 rustc_library(
@@ -67,6 +70,7 @@ expect_includes(
     visibility = [
         "//sdk/lib/sys/component/cpp/testing:__pkg__",
         "//src/lib/fidl/rust/fidl-contrib:__pkg__",
+        "//src/lib/fuchsia-component-test/tests:__pkg__",
         "//src/storage/ext4/server:__pkg__",
         "//src/sys/component_manager:__subpackages__",
     ],
