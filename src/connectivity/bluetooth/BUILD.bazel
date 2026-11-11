@@ -50,6 +50,7 @@ test_suite(
         "//src/connectivity/bluetooth/sunstone/sunstone-fuchsia:sunstone-bt-host-tests",
         "//src/connectivity/bluetooth/sunstone/sunstone-fuchsia:sunstone-fuchsia-tests",
         "//src/connectivity/bluetooth/testing/bt-affordances/affordances:tests",
+        "//src/connectivity/bluetooth/testing/mock-piconet-server:tests",
         "//src/connectivity/bluetooth/testing/test-call-manager:tests",
         "//src/connectivity/bluetooth/testing/test-harness-tests:tests",
         "//src/connectivity/bluetooth/testing/test-rfcomm-client:tests",
