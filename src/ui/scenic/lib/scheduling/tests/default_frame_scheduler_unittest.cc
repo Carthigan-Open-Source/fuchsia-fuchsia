@@ -968,5 +968,38 @@ TEST_F(FrameSchedulerTest, ScheduleAsapWithZeroTime_ShouldScheduleASAP) {
   EXPECT_TRUE(frame_presented_callback_.has_value());
 }
 
+TEST_F(FrameSchedulerTest, NextWakeupReflectsPendingFrameRenderTask) {
+  EXPECT_FALSE(scheduler_.next_wakeup().has_value());
+
+  constexpr SessionId kSessionId = 1;
+  const zx::time future_time = Now() + vsync_timing_->vsync_interval() * 3;
+  ScheduleUpdate(kSessionId, future_time, /*squashable=*/true, /*schedule_asap=*/false);
+
+  const std::optional<zx::time> scheduled_wakeup = scheduler_.next_wakeup();
+  ASSERT_TRUE(scheduled_wakeup.has_value());
+  EXPECT_GT(*scheduled_wakeup, Now());
+  EXPECT_LT(*scheduled_wakeup, future_time);
+
+  RunLoopUntil(*scheduled_wakeup - zx::nsec(1));
+  EXPECT_EQ(update_sessions_call_count_, 0u);
+  EXPECT_EQ(scheduler_.next_wakeup(), scheduled_wakeup);
+
+  RunLoopUntil(*scheduled_wakeup);
+  EXPECT_EQ(update_sessions_call_count_, 1u);
+  EXPECT_FALSE(scheduler_.next_wakeup().has_value());
+
+  const zx::time later_time = Now() + vsync_timing_->vsync_interval() * 4;
+  ScheduleUpdate(kSessionId, later_time, /*squashable=*/true, /*schedule_asap=*/false);
+  const std::optional<zx::time> later_wakeup = scheduler_.next_wakeup();
+  ASSERT_TRUE(later_wakeup.has_value());
+
+  constexpr SessionId kSecondSessionId = 2;
+  const zx::time earlier_time = Now() + vsync_timing_->vsync_interval() * 2;
+  ScheduleUpdate(kSecondSessionId, earlier_time, /*squashable=*/true, /*schedule_asap=*/false);
+  const std::optional<zx::time> earlier_wakeup = scheduler_.next_wakeup();
+  ASSERT_TRUE(earlier_wakeup.has_value());
+  EXPECT_LT(*earlier_wakeup, *later_wakeup);
+}
+
 }  // namespace
 }  // namespace scheduling::test

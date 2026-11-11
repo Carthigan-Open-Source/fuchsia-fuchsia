@@ -23,41 +23,46 @@ rules that no single header can express.
   blocking: no Vulkan call and no display coordinator round trip runs on a
   session thread. Both calls stay one-way, and a client may present an image
   right after creating it.
-- Pending imports run in priority order: images named by a present that no frame
-  has used yet go first, then images that frames have used, and never-named
-  images last, because a named-but-unused image is what the next frame or a
-  waiting present needs soonest. This order is a starting point, not a measured
-  optimum: it is one of the scheduling policies that a later requirement keeps
-  configurable and measurable, and a better order backed by a trace replaces it
-  (#changing).
+- Pending imports run in priority order (`#priority`): images named by a
+  present that no frame has used yet go first, then images that frames have
+  used, and never-named images last, because a named-but-unused image is what
+  the next frame or a waiting present needs soonest. This order is a starting
+  point, not a measured optimum: it is one of the scheduling policies that a
+  later requirement keeps configurable and measurable, and a better order
+  backed by a trace replaces it (#changing).
 - The main thread never waits for anything a client controls. A frame waits
   only for imports already under way (at most one GPU job per worker or
-  display imports already in flight) and runs any other import it needs itself.
+  display `ImportImage()` calls already made) and runs any other import it
+  needs itself.
 - Every lock main may wait on, in the importer or a renderer, is a `std::mutex`,
   not `std::call_once()` or a condition-variable wait, so main lends its
-  deadline to the holder through futex priority inheritance. Current cases: the
-  per-image GPU job lock (a frame waiting on a worker's in-flight job) and the
-  renderer's per-collection Vulkan properties cache (a worker and main racing on
-  a collection's first two images).
+  deadline to the holder through futex priority inheritance (`#lock-order`).
+  `#lock-order` lists them.
 - A frame never shows a hole for an image that is still importing.
 - A failed GPU import closes the session for both Flatland1 and Flatland2. A
   failed display import is not a client error: the image is composited on the
   GPU instead.
 - `ReleaseImage()`, `ReleaseImage2()`, `ReleaseImageImmediately()`, and
   `ReleaseImageImmediately2()` are safe while either import is in flight.
-- Scenic's shutdown order does not matter to the importer: `StopOnMain()`
-  leaves nothing alive that needs the Vulkan device, and any call arriving
-  after it is safe.
+- Aside from keeping `reply_loop` running until `StopOnMain()` returns so
+  `StopOnMain()` can drain in-flight display import replies on it
+  (`#cleanup-on-main`), Scenic's shutdown order does not matter to the
+  importer: `StopOnMain()` leaves nothing alive that needs the Vulkan device,
+  and any call arriving after it is safe.
 - Trusted sessions may present before their images finish importing; untrusted
-  sessions wait for both imports, because with `kOptimistic` a frame can reach
-  images whose imports have not finished, and must then send and wait for their
-  display imports or run their GPU imports inline on main; only trusted sessions
-  may add that work to main's frame budget.
+  sessions wait for both imports (`#readiness`), because with `kOptimistic` a
+  frame can reach images whose imports have not finished, and must then start
+  and wait for their display imports or run their GPU imports inline on main;
+  only trusted sessions may add that work to main's frame budget.
 - Importing does not add to system-wide CPU over-subscription: by default
   display and GPU imports do not run concurrently, and main runs a GPU import
-  only for a frame that needs it or in its idle window.
+  only for a frame that needs it or in its idle window (`#dispatcher`).
 - Scheduling policies are configurable, and the metrics needed to tune their
-  defaults from real workloads exist without a code change.
+  defaults from real workloads exist without a code change (`#config`,
+  `#metrics`).
+- While no import is pending (queued or in flight), main's frames and vsyncs
+  take none of the importer's mutexes, so a steady scene adds no lock traffic
+  to main (`#no-blocking-under-locks`).
 
 ## Every image is GPU-readable {#gpu-readable}
 
@@ -89,17 +94,18 @@ them without pulling in Escher or the importer's implementation. `:impl`
 provides `ImageImporterImpl`, which only `App` (and tests) name.
 
 - **`ImportedImage`** (one per client image, shared): owned jointly by the
-  session, every published `UberStruct` naming it, and any queued job.
-  Holders keep the pointer, so no per-frame or per-present path looks an
-  image up by ID. It holds the session's reply dispatcher weakly, so
-  unreleased images do not keep a destroyed session's dispatcher alive.
+  importer's registry until main-thread cleanup, the session, every published
+  `UberStruct` naming it, and any queued job or in-flight reply. Holders keep
+  the pointer, so no per-frame or per-present path looks an image up by ID. It
+  holds the session's reply dispatcher weakly, so unreleased images do not
+  keep a destroyed session's dispatcher alive.
 - **`ImportedCollection`** (one per client buffer collection, shared by the
   importer and each live image of it): the renderer's collection slot, the
   sysmem allocation result, and a count of live images.
 - **Destructors own nothing.** Either type can drop its last reference on any
   thread; unsampled `GpuImage` slots may be destroyed off main before
   `~ImportedImage()` runs, while sampled `GpuImage` slots and all other Vulkan
-  and sysmem resources must be released on main (`#owner-acts`). So those
+  and sysmem resources must be released on main (`#cleanup-on-main`). So those
   resources are released before destruction, and the destructors `FX_CHECK` that
   they were. An image is cleaned up once released with no import in flight; a
   collection is torn down once the client has released it and no live image
@@ -107,6 +113,10 @@ provides `ImageImporterImpl`, which only `App` (and tests) name.
 - **`ImageImporter`** (held by each session; thread-safe) and
   **`EngineImageImporter`** (held by `DisplayCompositor`; main thread only)
   split the importer by caller.
+- **`ImageImporterImpl`** implements both interfaces and
+  `allocation::BufferCollectionImporter` for client images. `App` owns it by
+  concrete type for construction, registration, and shutdown, and hands it out
+  only through the interfaces.
 
 ## Renderer contract {#renderer-contract}
 
@@ -157,9 +167,9 @@ from two separate atomic loads. A new state or bit must fit in the word; if it
 cannot, redesign this rule rather than add a second atomic that decisions read
 alongside it.
 
-Results written once (the GPU slot or error) are stored
+Results written once (the GPU slot or error, readiness latencies) are stored
 before the release-ordered CAS that publishes the terminal state, and read
-after an acquire load of the word. The frame stamp is a separate
+after an acquire load of the word. The frame stamp (`#priority`) is a separate
 relaxed atomic: a stale stamp only reorders background queues and never
 affects state. The state word and the frame stamp share their own cache line:
 they are the only fields written from several threads, and presents, frames, and
@@ -198,17 +208,231 @@ references, `released` also remains stable throughout the frame: immediate
 releases run on the main thread (and cannot interrupt an active frame), and all
 other client releases are fence-gated until no frame references the image.
 
+### Lock order and priority inheritance {#lock-order}
+
+Every lock main may wait on is a `std::mutex` (`#requirements`). Locks are
+acquired in this order, never in reverse:
+
+1. `ImportedImage::gpu_run_mutex_` (per image): held across a whole GPU import
+   job, so main waiting for that image in `PrepareForGpuComposition()` lends
+   its deadline to the thread running it.
+2. `VkGpuCollection::properties_mutex` (per collection): never acquires
+   importer locks.
+3. `ImageImporterImpl::collections_mutex_`
+4. `ImageImporterImpl::queue_mutex_`
+5. `ImageImporterImpl::pending_signal_mutex_`
+
+A thread holding `gpu_run_mutex_` releases it right after the terminal CAS,
+before taking `queue_mutex_` or `pending_signal_mutex_`. Main waits on a GPU
+import only through `gpu_run_mutex_`, so priority inheritance lends main's
+deadline to a worker that a frame catches mid-import. That helps only once a
+frame is already waiting, so GPU workers also run under a bounded deadline role
+of their own: background imports then make progress under fair-scheduled load,
+finishing before frames need them and without starving presents that wait on
+readiness events, while the cap keeps a burst of imports from starving main.
+Main waits on the optional display reply thread through `display_import_done_`,
+which priority inheritance does not cross, so that thread has a deadline role
+too. Both roles' budgets are placeholders until traces of the threads' CPU time
+size them (`core.profiles`).
+
+### Short, non-blocking critical sections {#no-blocking-under-locks}
+
+Nothing under `collections_mutex_`, `queue_mutex_`, or `pending_signal_mutex_`
+blocks on a FIDL round trip, Vulkan call, or kernel event. Two
+condition-variable waits use these locks, and both release their lock while
+waiting: GPU workers idling on `gpu_queue_nonempty_` (`queue_mutex_`), and main
+waiting for display replies on the reply thread (`pending_signal_mutex_`).
+
+Critical sections are bounded by the images of one present, one frame, or one
+collection's waiting list. Queue operations scan linearly (`O(queued jobs)`),
+which is cheap only because the queues hold pending imports, not all live
+images; a change that lets them grow with live images needs a different
+structure.
+
+Two exceptions walk every live image under `collections_mutex_` alone: the lazy
+`live_state` Inspect node, whose callback runs only when something reads
+Scenic's Inspect tree (rarely, and never on a frame or import path), and
+`StopOnMain()`, after the workers are joined. Each image costs two loads.
+
+Main learns whether any work is queued from an atomic count of queued jobs,
+which the queue helpers update under `queue_mutex_`, and it reads and writes
+`idle_` without a lock (main is its only writer). It takes `queue_mutex_` only
+to act on queued jobs. Locks outside the importer that main takes per frame,
+such as Inspect's, are outside this rule.
+
+### Main-thread cleanup and teardown {#cleanup-on-main}
+
+Vulkan and sysmem teardown for images and collections runs on main, and never
+inside a frame, so a frame's `kReady` images stay valid (`#owner-acts`) and
+Escher's single-threaded state is touched only on main.
+
+- **Sysmem participants:** a collection registers zero-constraint sysmem
+  participants to learn when allocation finishes. Each releases its channel as
+  soon as allocation completes (or at teardown), so closing it never makes
+  sysmem fail the client's collection.
+- **Image cleanup:** the importer's registry keeps every image alive until
+  main has cleaned it up, so the last reference never drops before cleanup
+  (`#ownership`). Cleanup runs inline when the release happens on main with no
+  import in flight; otherwise the releasing thread, worker, or reply handler
+  posts it to main's dispatcher, even when main is pumping the reply loop
+  inside a frame.
+- **`StopOnMain()`:** requires the reply loop to still be running, because it
+  waits for in-flight display imports. It stops new work, joins workers,
+  drains display replies, and cleans up every image and collection, leaving
+  nothing that needs the Vulkan device or calls back into the importer.
+- **Off-main GPU image destruction:** cleanup hands unsampled GPU slots
+  (`#renderer-contract`) to the GPU workers, which destroy them only when no
+  GPU import is eligible, so reaping never delays an import that could start
+  (though one that becomes eligible mid-destroy waits for it). With no
+  workers, or once `StopOnMain()` has begun, main destroys them inline.
+  Collection teardown does not wait for reaping: Vulkan images and memory may
+  outlive the buffer collection they came from, as sampled slots already do
+  through Escher's recycler.
+
+## Priority {#priority}
+
+Each image carries a frame stamp: zero until a present names it, then the
+frame that present targets (flagged as named by a present), then the last
+frame that used it while an import is unfinished. Jobs fall into three
+classes, highest priority first:
+
+1. **Named by an unapplied or current present.** A `kWaitForImports` image
+   keeps both its jobs here until both finish. A `kOptimistic` image keeps
+   only the job of the predicted next-frame kind here, and only until its
+   target frame passes.
+   - **Optimistic first, without aging:** within the class, `kOptimistic` jobs
+     (newest frame first) strictly outrank `kWaitForImports` jobs (oldest
+     first), so untrusted background presents never add latency to Composer
+     HAL frames. The cost: a sustained trusted stream delays untrusted
+     presents, which wait for their imports.
+   - **Passive expiry:** an optimistic layer culled by clipping or occlusion
+     never appears in a frame report, so nothing clears its flag. Comparing
+     its target frame at pop time drops it to class 2 once that frame passes,
+     with no per-frame work.
+2. **Used by a frame, or optimistic and expired or not predicted.**
+   Current-frame images first, then off-screen images in `off_screen_order`,
+   then `kOptimistic` before `kWaitForImports`.
+3. **Never named.** `kOptimistic` before `kWaitForImports`. Whether these run
+   in the background at all is `never_shown_imports`.
+
+Ties break by creation order.
+
+## Readiness policy and failure {#readiness}
+
+- **`kWaitForImports` (untrusted sessions):** a present waits until both
+  imports are terminal, so an untrusted client cannot push its imports onto
+  main during frames.
+- **`kOptimistic` (trusted sessions):** a present waits only until the image's
+  collection has allocated (or its GPU import has failed), so no frame meets
+  an unallocated collection, while frames finish any remaining import on
+  demand.
+- **Failure:** terminal failures (`kFailed`, `kReleased`) satisfy the wait
+  like success, so a failed import never stalls a session's `FenceQueue`.
+
+## Dispatcher and configuration {#dispatcher}
+
+- **Reply loop:** `CoordinatorProxy` calls are made on main, but its FIDL
+  client is bound to `reply_loop`, which the owner keeps running through all
+  frame methods and `StopOnMain()`. Main can then wait for display replies
+  inside a frame without running unrelated main-loop tasks, which is why
+  reply-triggered cleanup is posted to main. Replies run either on main, which
+  pumps `reply_loop` whenever the coordinator channel is readable, or, with
+  `display_reply_thread`, on a dedicated thread that notifies main when an
+  import completes. The thread costs a deadline role but removes the delay of
+  replies waiting for main (`#metrics`).
+- **Interleaving (`import_kinds`):** by default display and GPU jobs do not
+  run concurrently, to avoid CPU over-subscription. Main compares each queue's
+  best eligible job, favoring the kind it predicts the next frame will use,
+  and switches kinds only when no job of the active kind is in flight. The
+  prediction comes from the last frame's outcome and from whether a present
+  that has finished waiting for its imports names an image that cannot go
+  direct to display. A present still waiting does not change it, so a
+  fence-blocked present cannot demote another session's display imports or lose
+  its hint to a frame it is not in. The cost: while it waits, that present's
+  GPU imports get no boost from the hint, so they run after any display import
+  in flight and any Class 1 display job queued for the predicted kind; such
+  jobs come in bursts (new images), not every frame. Under
+  `kPredictedKindFirst`, a GPU job does not start while a higher-ranked display
+  job is queued, even if that display job is deferred (below): a display job
+  starts only when no GPU job is running, so a multi-millisecond GPU job
+  started during the deferral would delay that display `ImportImage()` call
+  once the deferral ends. Other GPU jobs run during the deferral, since GPU
+  imports do not contend with the display coordinator. The cost: a display job
+  queued after such a GPU job starts waits for it to finish.
+- **Pacing main's idle window:** idle-window display `ImportImage()` calls are
+  capped (`display_import_cap`) and deferred after each frame until that frame
+  is displayed (next bullet). While a wakeup is scheduled, main starts an
+  idle-window job only if its predicted duration (a median of recent samples,
+  seeded pessimistically until samples arrive) fits before the wakeup with
+  margin, and retries a job it deferred once that wakeup passes. The dispatcher
+  runs only as its own posted main-loop task, never inside a frame or another
+  component's callback: the frame scheduler's wakeup is accurate only between
+  tasks, and presents that arrived meanwhile must run first so they can move
+  the wakeup earlier. For the same reason, with no GPU workers main runs at
+  most one GPU job per task.
+- **Deferring display calls until the frame is displayed:** the display
+  coordinator serves every client, vsync, and render fence on one dispatcher
+  and calls the engine's `ImportImage()` synchronously, so each display
+  `ImportImage()` call stalls the whole coordinator while the engine imports
+  (about 1 ms in traces). After each committed frame, main therefore defers
+  idle-window `ImportImage()` calls until `OnVsync()` reports that frame's
+  config stamp as displayed. Before then, an import can delay a GPU-composited
+  frame's `SubmitConfig()`, which waits for the render fence, or the
+  `OnVsync()` in which Scenic signals clients' release fences. The deferral
+  also ends at the frame's target presentation time plus one vsync interval, so
+  a dark display cannot defer calls forever, and at once when a frame is
+  skipped. A frame's own `ImportImage()` calls are never deferred: it waits for
+  their replies before committing.
+
+### Configuration fields and policy string {#config}
+
+Each knob controls a tradeoff that depends on the product's hardware and
+workload. Values and defaults are on `ImageImporterImpl::Config`, and
+`ParseImageImportPolicy()` parses the policy keys; a new knob adds a row here
+saying what it trades.
+
+| `Config` field | Trades |
+|---|---|
+| `enable_direct_to_display` | Display scanout of client images vs. always compositing on the GPU, with no display imports |
+| `worker_pool_size` | GPU import throughput vs. threads competing for CPU (`0` runs GPU imports in main's idle window) |
+| `import_kinds` | CPU contention vs. import latency |
+| `off_screen_order` | Which off-screen images are ready first if shown again |
+| `never_shown_imports` | Background CPU vs. latency when a never-presented image is first shown |
+| `idle_after` | How soon after the last frame `when_idle` work may start |
+| `display_import_cap` | Idle-window display import throughput vs. coordinator work in flight when a frame starts |
+| `display_reply_thread` | Reply-handling delay on main vs. an extra deadline thread |
+
+Once routed from structured config (`#pending`), the policy string is parsed
+once at startup and any malformed string is fatal.
+
+## Tracing and Inspect {#metrics}
+
+- Inspect shows, without a trace, whether import is healthy and how the
+  policies perform: the resolved config, live counts (images, bytes, queued
+  and in-flight jobs), failure and wasted-import counts, prediction accuracy,
+  and histograms of time frames spent blocked on imports. These are what
+  policy defaults are tuned against (`#config`).
+- Traces show each image's life and every frame-path wait: one flow per image
+  from `ImportImage()` through readiness and first use to cleanup (ending with
+  a summary of its cost and use), and a slice for every wait in a frame
+  method.
+- Every Vulkan and FIDL call on the import, wrap, and release paths has its
+  own `TRACE_DURATION`, so per-driver costs can be read directly from traces.
+- A counter that marks a per-frame cost (`ImageImporter::FrameBlockedUs`) is
+  zeroed at the next vsync, so each nonzero sample marks only the frame it
+  delayed.
+- New functionality that adds a frame-path wait or scheduling decision adds a
+  trace signal; a new queue or resource lifetime adds an Inspect count; a new
+  policy knob adds a metric that shows whether its setting helps.
+
 ## Not yet in the tree {#pending}
 
-This section lists parts not yet implemented in the tree; it is deleted by the
-CL that lands the last of them. The following parts land in subsequent CLs under
-[fxb/580156981](https://fxbug.dev/580156981):
-
-- `:impl` (`ImageImporterImpl`): lock order,
-  asynchronous collection registration, coordinator reply loop handling,
-  three-class priority queues, `RunDispatcher()`, configuration policy
-  parsing, `StopOnMain()`, and importer-level Inspect/trace telemetry.
+The following parts land with the session and engine cutover:
 - Session, engine, and app cutover: `Flatland` session wiring (`kOptimistic`
-  on main for trusted sessions, `kWaitForImports` for untrusted), the 5-step
-  `DisplayCompositor::RenderFrame()` protocol, structured config routing, and
-  removal of `DisplayCompositor::lock_` and legacy client-image maps.
+  for trusted sessions, `FX_CHECK`ed to run on main, `kWaitForImports` for
+  untrusted), `DisplayCompositor::RenderFrame()` direct-to-display and
+  released-layer integration, structured config routing, and removal of
+  `DisplayCompositor::lock_` and legacy client-image maps.
+
+This section is deleted by the CL that lands the last of these parts
+([fxb/580156981](https://fxbug.dev/580156981)).

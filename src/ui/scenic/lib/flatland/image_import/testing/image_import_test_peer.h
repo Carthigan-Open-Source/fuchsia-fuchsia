@@ -66,6 +66,10 @@ class ImageImportTestPeer {
     SetWord(image, next);
   }
 
+  static std::optional<ImportImageError> GpuError(const ImportedImage& image) {
+    return image.gpu_error_;
+  }
+
   static void AddPendingEntry(ImportedImage& image, PendingEntry entry) {
     image.pending_.push_back(std::move(entry));
   }

@@ -190,6 +190,14 @@ blocking [fxb/446042966](https://fxbug.dev/446042966)).
 - A displayed layer may use an asynchronously imported image only after its
   import succeeds. The proxy forgets failed imports itself, so callers never
   release them.
+- An owner that pumps the reply dispatcher itself may wait on `channel_handle()`
+  only on the thread that pumps it, and cancels the wait before each pump: the
+  handle is borrowed from the FIDL binding, which closes it while tearing down
+  on that dispatcher, before the `SetOnFidlErrorCallback()` callback runs or, on
+  `AsyncTeardown()`, with no callback at all. This is the current
+  `AsyncClientBinding::FinishTeardown()`
+  (`sdk/lib/fidl/cpp/wire/async_binding.cc`), not a `fidl::WireSharedClient`
+  guarantee.
 
 ## Limitations {#limitations}
 

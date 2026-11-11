@@ -17,6 +17,7 @@
 #include <array>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -46,10 +47,11 @@ namespace display {
 // - Provides Inspect properties for monitoring API calls and cache behavior.
 //
 // Thread-safety: This class is thread-unsafe; concurrent access must be externally synchronized,
-// except for `current_image_count()` and asynchronous `ImportImage()` error replies on
-// `coordinator_`'s dispatcher, which lock internally. User `on_complete` callbacks run on
-// `coordinator_`'s dispatcher without holding any internal lock, so any `CoordinatorProxy` access
-// from a callback (other than `current_image_count()`) must be externally synchronized.
+// except for `SetOnFidlErrorCallback()`, `current_image_count()`, and asynchronous
+// `ImportImage()` error replies on `coordinator_`'s dispatcher, which lock internally. User
+// `on_complete` callbacks run on `coordinator_`'s dispatcher without holding any internal lock,
+// so any `CoordinatorProxy` access from a callback (other than `current_image_count()`) must be
+// externally synchronized.
 //
 // Key limitations:
 // - Although the API appears to support multiple displays, the implementation
@@ -77,6 +79,24 @@ class CoordinatorProxy {
       inspect::Node inspect_node = inspect::Node());
 
   ~CoordinatorProxy();
+
+  // Borrowed channel handle captured when constructed from a `fidl::ClientEnd`, or
+  // `ZX_HANDLE_INVALID` when constructed from a pre-bound `WireSharedClient` or after the FIDL
+  // binding unbinds. The handle may be used only on the thread that pumps `coordinator_`'s
+  // dispatcher, and it becomes `ZX_HANDLE_INVALID` once teardown completes, for any unbind
+  // reason, including `AsyncTeardown()`. Allows `ImageImporterImpl` to arm an `async::Wait`
+  // on main when pumping a separate reply loop without a dedicated reply thread.
+  zx_handle_t channel_handle() const;
+
+  // Registers `callback` to run once when the FIDL binding fails: from
+  // `on_fidl_error()` on `coordinator_`'s bound dispatcher, or synchronously on
+  // the caller's thread if the binding has already failed. User-initiated
+  // `AsyncTeardown()` does not run it. At most one callback may be pending:
+  // registering a non-null callback while another is pending is fatal, so clear
+  // it first with `nullptr`. Clearing does not wait for a callback already
+  // running on another thread. A proxy built from a pre-bound `WireSharedClient`
+  // has no event handler, so a callback registered on it never runs.
+  void SetOnFidlErrorCallback(fit::callback<void(fidl::UnbindInfo)> callback);
 
   // Corresponds to `fuchsia.hardware.display.Coordinator/ImportImage()`.
   // Two-way FIDL call is sent immediately, and the result is awaited synchronously.
@@ -299,6 +319,9 @@ class CoordinatorProxy {
   // destroyed.
   struct SharedState {
     std::mutex mutex;
+    zx_handle_t handle FXL_GUARDED_BY(mutex) = ZX_HANDLE_INVALID;
+    std::optional<fidl::UnbindInfo> unbind_info FXL_GUARDED_BY(mutex);
+    fit::callback<void(fidl::UnbindInfo)> on_fidl_error FXL_GUARDED_BY(mutex);
     // Pending async imports and completed imports share one set on purpose: callers must not call
     // `ReleaseImage()` until `on_complete` reports `ZX_OK`, and a violation is caught in the async
     // `ImportImage()` error reply.
@@ -309,6 +332,15 @@ class CoordinatorProxy {
       inspect_current_image_count.Set(images.size());
     }
   };
+  class EventHandler;
+
+  CoordinatorProxy(std::pair<fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>,
+                             std::shared_ptr<SharedState>>
+                       bound,
+                   CheckConfigHeuristics check_config_heuristics, inspect::Node inspect_node);
+  CoordinatorProxy(fidl::WireSharedClient<fuchsia_hardware_display::Coordinator> coordinator,
+                   std::shared_ptr<SharedState> shared_state,
+                   CheckConfigHeuristics check_config_heuristics, inspect::Node inspect_node);
 
   // Returns layer after checking that it exists.
   internal::Layer& GetLayer(const LayerId& layer_id);
@@ -407,7 +439,7 @@ class CoordinatorProxy {
   // forever after; this should be asserted by using `CheckDisplayId()`.
   DisplayId display_id_ = kInvalidDisplayId;
 
-  std::shared_ptr<SharedState> shared_state_ = std::make_shared<SharedState>();
+  std::shared_ptr<SharedState> shared_state_;
   fidl::WireSharedClient<fuchsia_hardware_display::Coordinator> coordinator_;
 
   std::unordered_map<LayerId, internal::Layer> layers_;

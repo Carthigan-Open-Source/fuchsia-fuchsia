@@ -2185,4 +2185,146 @@ TEST_F(CoordinatorProxyTest, AsyncBufferCollectionMethods) {
   }
 }
 
+TEST_F(CoordinatorProxyTest, ChannelHandleAndOnFidlErrorCallback) {
+  // 1. Peer close invokes the registered callback with `is_peer_closed()`, clears
+  // `channel_handle()`, and runs any later callback synchronously.
+  {
+    AsyncTestHarness harness(*this);
+    const zx_handle_t ch = harness.proxy->channel_handle();
+    EXPECT_NE(ch, ZX_HANDLE_INVALID);
+
+    std::optional<fidl::UnbindInfo> observed_error;
+    harness.proxy->SetOnFidlErrorCallback([&](fidl::UnbindInfo info) { observed_error = info; });
+
+    libsync::Completion closed;
+    async::PostTask(display_coordinator_loop_.dispatcher(), [&] {
+      harness.mock->ResetCoordinatorBinding();
+      closed.Signal();
+    });
+    closed.Wait();
+
+    // `fidl::ServerBindingRef::Close()` posts server teardown asynchronously onto
+    // `display_coordinator_loop_`; wait until the peer channel handle closes before
+    // pumping `reply_loop`.
+    zx_signals_t observed_signals = 0;
+    ASSERT_EQ(zx_object_wait_one(ch, ZX_CHANNEL_PEER_CLOSED, zx::deadline_after(zx::sec(5)).get(),
+                                 &observed_signals),
+              ZX_OK);
+
+    harness.reply_loop.RunUntilIdle();
+    ASSERT_TRUE(observed_error.has_value());
+    EXPECT_TRUE(observed_error->is_peer_closed());
+    EXPECT_EQ(harness.proxy->channel_handle(), ZX_HANDLE_INVALID);
+
+    // Registering after unbind invokes the callback immediately with the latched `UnbindInfo`.
+    std::optional<fidl::UnbindInfo> immediate_info;
+    harness.proxy->SetOnFidlErrorCallback([&](fidl::UnbindInfo info) { immediate_info = info; });
+    ASSERT_TRUE(immediate_info.has_value());
+    EXPECT_TRUE(immediate_info->is_peer_closed());
+  }
+
+  // 2. Clearing the callback with `SetOnFidlErrorCallback(nullptr)` before peer close suppresses
+  // invocation, and re-registering a replacement callback after clearing invokes the replacement.
+  {
+    AsyncTestHarness harness(*this);
+    const zx_handle_t ch = harness.proxy->channel_handle();
+    bool cleared_called = false;
+    harness.proxy->SetOnFidlErrorCallback([&](fidl::UnbindInfo) { cleared_called = true; });
+    harness.proxy->SetOnFidlErrorCallback(nullptr);
+
+    libsync::Completion closed;
+    async::PostTask(display_coordinator_loop_.dispatcher(), [&] {
+      harness.mock->ResetCoordinatorBinding();
+      closed.Signal();
+    });
+    closed.Wait();
+
+    zx_signals_t observed_signals = 0;
+    ASSERT_EQ(zx_object_wait_one(ch, ZX_CHANNEL_PEER_CLOSED, zx::deadline_after(zx::sec(5)).get(),
+                                 &observed_signals),
+              ZX_OK);
+    harness.reply_loop.RunUntilIdle();
+    EXPECT_FALSE(cleared_called);
+  }
+  {
+    AsyncTestHarness harness(*this);
+    const zx_handle_t ch = harness.proxy->channel_handle();
+    bool first_called = false;
+    bool second_called = false;
+    harness.proxy->SetOnFidlErrorCallback([&](fidl::UnbindInfo) { first_called = true; });
+    harness.proxy->SetOnFidlErrorCallback(nullptr);
+    harness.proxy->SetOnFidlErrorCallback([&](fidl::UnbindInfo) { second_called = true; });
+
+    libsync::Completion closed;
+    async::PostTask(display_coordinator_loop_.dispatcher(), [&] {
+      harness.mock->ResetCoordinatorBinding();
+      closed.Signal();
+    });
+    closed.Wait();
+
+    zx_signals_t observed_signals = 0;
+    ASSERT_EQ(zx_object_wait_one(ch, ZX_CHANNEL_PEER_CLOSED, zx::deadline_after(zx::sec(5)).get(),
+                                 &observed_signals),
+              ZX_OK);
+    harness.reply_loop.RunUntilIdle();
+    EXPECT_FALSE(first_called);
+    EXPECT_TRUE(second_called);
+  }
+
+  // 3. Destroying `CoordinatorProxy` clears any registered callback before peer close.
+  {
+    AsyncTestHarness harness(*this);
+    bool callback_called = false;
+    harness.proxy->SetOnFidlErrorCallback([&](fidl::UnbindInfo) { callback_called = true; });
+    auto keep_alive = harness.proxy->raw().Clone();
+    harness.proxy.reset();
+
+    libsync::Completion closed;
+    async::PostTask(display_coordinator_loop_.dispatcher(), [&] {
+      harness.mock->ResetCoordinatorBinding();
+      closed.Signal();
+    });
+    closed.Wait();
+
+    libsync::Completion drained;
+    async::PostTask(display_coordinator_loop_.dispatcher(), [&] { drained.Signal(); });
+    drained.Wait();
+    harness.reply_loop.RunUntilIdle();
+    EXPECT_FALSE(callback_called);
+  }
+
+  // 4. A proxy constructed from a pre-bound `WireSharedClient` reports `ZX_HANDLE_INVALID`, and a
+  // callback registered on it never runs on peer close.
+  {
+    auto [client_end, server_end] =
+        fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+    async::Loop prebound_loop(&kAsyncLoopConfigNeverAttachToThread);
+    fidl::WireSharedClient<fuchsia_hardware_display::Coordinator> shared_client(
+        std::move(client_end), prebound_loop.dispatcher());
+    CoordinatorProxy prebound_proxy(std::move(shared_client));
+    EXPECT_EQ(prebound_proxy.channel_handle(), ZX_HANDLE_INVALID);
+
+    bool prebound_callback_called = false;
+    prebound_proxy.SetOnFidlErrorCallback(
+        [&](fidl::UnbindInfo) { prebound_callback_called = true; });
+    server_end.reset();
+    prebound_loop.RunUntilIdle();
+    EXPECT_FALSE(prebound_callback_called);
+  }
+
+  // 5. `raw().AsyncTeardown()` does not invoke the registered callback and clears
+  // `channel_handle()` once teardown completes.
+  {
+    AsyncTestHarness harness(*this);
+    EXPECT_NE(harness.proxy->channel_handle(), ZX_HANDLE_INVALID);
+
+    bool callback_called = false;
+    harness.proxy->SetOnFidlErrorCallback([&](fidl::UnbindInfo) { callback_called = true; });
+    harness.proxy->raw().AsyncTeardown();
+    harness.reply_loop.RunUntilIdle();
+    EXPECT_FALSE(callback_called);
+    EXPECT_EQ(harness.proxy->channel_handle(), ZX_HANDLE_INVALID);
+  }
+}
+
 }  // namespace display::test

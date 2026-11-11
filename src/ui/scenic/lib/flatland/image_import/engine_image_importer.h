@@ -21,7 +21,7 @@ class ImportedImage;
 
 // Reason why a frame went direct to display or fell back to GPU composition,
 // ordered by the check sequence in `DisplayCompositor::RenderFrame()`
-// (DESIGN.md#requirements).
+// (DESIGN.md#metrics).
 enum class FrameOutcome : uint8_t {
   kDirect = 0,
   kGpuForced = 1,
@@ -33,7 +33,7 @@ enum class FrameOutcome : uint8_t {
 
 // Per-frame summary passed to `EngineImageImporter::OnFrameCommitted()` after
 // `DisplayCompositor::RenderFrame()` commits the frame's display config
-// (DESIGN.md#requirements).
+// (DESIGN.md#priority).
 struct FrameReport {
   FrameOutcome outcome = FrameOutcome::kDirect;
   std::span<ImportedImage* const> images;
@@ -82,7 +82,7 @@ class EngineImageImporter {
   // `ImportImage()` for missing display imports and waits until every image
   // reaches a terminal display state: returns `kDirect` when every image
   // reaches display `kReady`, or `kDisplayImportFailed` if any display import
-  // fails.
+  // fails (DESIGN.md#dispatcher).
   virtual FrameOutcome PrepareForDirectToDisplay(std::span<ImportedImage* const> images) = 0;
 
   // Ensures every image is GPU `kReady`, `kFailed`, or `kReleased`, running
@@ -95,14 +95,15 @@ class EngineImageImporter {
   // Called after each frame whose display config was committed, whether
   // composited directly or on the GPU; not called when the commit fails. Updates
   // frame stamps, composition prediction, and per-frame Inspect and trace
-  // metrics, and starts deferring idle-window display `ImportImage()` calls
-  // until this frame is displayed (DESIGN.md#requirements).
+  // metrics (DESIGN.md#priority, DESIGN.md#metrics), and starts deferring
+  // idle-window display `ImportImage()` calls until this frame is displayed
+  // (DESIGN.md#dispatcher).
   virtual void OnFrameCommitted(const FrameReport& report) = 0;
 
   // Called on every vsync with the stamp of the displayed config. Ends the
   // deferral of idle-window display `ImportImage()` calls once `stamp` reaches
-  // the last committed frame's stamp, and marks Scenic idle once `idle_after`
-  // has elapsed without a frame (DESIGN.md#requirements).
+  // the last committed frame's stamp (DESIGN.md#dispatcher), and marks Scenic
+  // idle once `idle_after` has elapsed without a frame (DESIGN.md#config).
   virtual void OnVsync(display::WireConfigStamp stamp, zx::time_monotonic timestamp) = 0;
 };
 

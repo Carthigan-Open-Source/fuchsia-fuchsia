@@ -11,6 +11,7 @@
 #include <lib/trace/event.h>
 #include <lib/zx/time.h>
 
+#include <optional>
 #include <queue>
 
 #include "src/lib/fxl/macros.h"
@@ -73,6 +74,12 @@ class DefaultFrameScheduler final : public FrameScheduler {
 
   // `FrameScheduler`
   void RemoveSession(SessionId session_id) override;
+
+  // Returns the scheduled frame wakeup time while `frame_render_task_` is pending, or
+  // `std::nullopt` when no frame wakeup is scheduled. Main thread only.
+  std::optional<zx::time> next_wakeup() const {
+    return frame_render_task_.is_pending() ? std::optional<zx::time>(wakeup_time_) : std::nullopt;
+  }
 
   constexpr static zx::duration kMinPredictedFrameDuration = zx::msec(0);
   constexpr static zx::duration kInitialRenderDuration = zx::msec(5);

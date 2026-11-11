@@ -304,4 +304,11 @@ TEST_F(CoordinatorProxyDeathTest, SyncImportImageErrorsDoNotRecordImage) {
   EXPECT_EQ(coordinator_proxy_->current_image_count(), 0u);
 }
 
+TEST_F(CoordinatorProxyDeathTest, OverwritePendingOnFidlErrorCallbackAborts) {
+  coordinator_proxy_->SetOnFidlErrorCallback([](fidl::UnbindInfo) {});
+  EXPECT_DEATH(coordinator_proxy_->SetOnFidlErrorCallback([](fidl::UnbindInfo) {}),
+               "cannot overwrite an existing callback without clearing first");
+  coordinator_proxy_->SetOnFidlErrorCallback(nullptr);
+}
+
 }  // namespace display::test

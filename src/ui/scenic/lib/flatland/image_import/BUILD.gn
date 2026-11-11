@@ -29,6 +29,34 @@ source_set("image_import") {
   ]
 }
 
+source_set("impl") {
+  sources = [
+    "image_importer_impl.cc",
+    "image_importer_impl.h",
+    "undisplayed_frame_deferral.cc",
+    "undisplayed_frame_deferral.h",
+  ]
+
+  public_deps = [
+    ":image_import",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/fit-promise",
+    "//src/lib/fxl",
+    "//src/ui/scenic/lib/display/coordinator_proxy",
+    "//src/ui/scenic/lib/flatland/renderer",
+    "//src/ui/scenic/lib/scheduling:duration_predictors",
+    "//zircon/system/ulib/inspect",
+  ]
+
+  deps = [
+    "//sdk/lib/scheduler/cpp",
+    "//sdk/lib/syslog/cpp",
+    "//src/ui/scenic/lib/display",
+    "//zircon/system/ulib/trace",
+  ]
+}
+
 source_set("testing") {
   testonly = true
   public = [ "testing/image_import_test_peer.h" ]

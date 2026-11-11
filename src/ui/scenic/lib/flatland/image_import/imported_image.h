@@ -117,6 +117,8 @@ struct PendingSignal {
   size_t countdown = 0;
   zx::time_monotonic created_at{0};
   bool has_wait_for_imports = false;
+  // Set only once a present naming a GPU-only image has finished waiting for its imports.
+  bool names_gpu_only = false;
 };
 
 // One entry per waiting image per `SignalWhenReady()` call, erased under
@@ -130,7 +132,8 @@ struct PendingEntry {
 inline constexpr size_t kCacheLineBytes = 64;
 
 // Jointly owned handle for one Flatland client image (DESIGN.md#ownership).
-class alignas(kCacheLineBytes) ImportedImage final {
+class alignas(kCacheLineBytes) ImportedImage final
+    : public std::enable_shared_from_this<ImportedImage> {
  public:
   // Opaque renderer-owned per-image GPU state (DESIGN.md#renderer-contract).
   class GpuImage {
@@ -197,7 +200,7 @@ class alignas(kCacheLineBytes) ImportedImage final {
   // (DESIGN.md#one-word).
   const allocation::ImageMetadata metadata_;
   std::shared_ptr<ImportedCollection> collection_;
-  // Read by `ImageImporterImpl` (DESIGN.md#pending) for telemetry and metrics.
+  // Read by `ImageImporterImpl` (DESIGN.md#metrics) for telemetry and metrics.
   const zx::time_monotonic created_;
   std::unique_ptr<GpuImage> gpu_image_;
   std::optional<ImportImageError> gpu_error_;
@@ -238,7 +241,7 @@ static_assert(alignof(ImportedImage) == kCacheLineBytes);
 // (`out` is cleared and reserved to `images.size()`, and `images` must not
 // overlap `out`'s buffer), switching from a linear scan to a
 // `std::pmr::unordered_set` above 32 unique images using a local stack arena
-// chained to `out.get_allocator().resource()`.
+// chained to `out.get_allocator().resource()` (DESIGN.md#readiness).
 void DeduplicateImages(std::span<ImportedImage* const> images,
                        std::pmr::vector<ImportedImage*>& out);
 

@@ -59,18 +59,69 @@ zx::result<> UnwrapCoordinatorResult(const Result& result, std::string_view meth
 
 }  // namespace
 
+class CoordinatorProxy::EventHandler final
+    : public fidl::WireAsyncEventHandler<fuchsia_hardware_display::Coordinator> {
+ public:
+  explicit EventHandler(std::shared_ptr<SharedState> state) : state_(std::move(state)) {}
+  ~EventHandler() override {
+    std::scoped_lock lock(state_->mutex);
+    state_->handle = ZX_HANDLE_INVALID;
+  }
+
+  void on_fidl_error(fidl::UnbindInfo info) override {
+    fit::callback<void(fidl::UnbindInfo)> callback;
+    {
+      std::scoped_lock lock(state_->mutex);
+      state_->handle = ZX_HANDLE_INVALID;
+      state_->unbind_info = info;
+      callback = std::move(state_->on_fidl_error);
+    }
+    if (callback) {
+      callback(info);
+    }
+  }
+
+ private:
+  std::shared_ptr<SharedState> state_;
+};
+
 CoordinatorProxy::CoordinatorProxy(
     fidl::ClientEnd<fuchsia_hardware_display::Coordinator> coordinator,
     async_dispatcher_t* dispatcher, CheckConfigHeuristics check_config_heuristics,
     inspect::Node inspect_node)
-    : CoordinatorProxy(fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>(
-                           std::move(coordinator), dispatcher),
-                       check_config_heuristics, std::move(inspect_node)) {}
+    : CoordinatorProxy(
+          [&] {
+            auto state = std::make_shared<SharedState>();
+            {
+              std::scoped_lock lock(state->mutex);
+              state->handle = coordinator.channel().get();
+            }
+            fidl::WireSharedClient<fuchsia_hardware_display::Coordinator> client(
+                std::move(coordinator), dispatcher, std::make_unique<EventHandler>(state));
+            return std::make_pair(std::move(client), std::move(state));
+          }(),
+          check_config_heuristics, std::move(inspect_node)) {}
+
+CoordinatorProxy::CoordinatorProxy(
+    std::pair<fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>,
+              std::shared_ptr<SharedState>>
+        bound,
+    CheckConfigHeuristics check_config_heuristics, inspect::Node inspect_node)
+    : CoordinatorProxy(std::move(bound.first), std::move(bound.second), check_config_heuristics,
+                       std::move(inspect_node)) {}
 
 CoordinatorProxy::CoordinatorProxy(
     fidl::WireSharedClient<fuchsia_hardware_display::Coordinator> coordinator,
     CheckConfigHeuristics check_config_heuristics, inspect::Node inspect_node)
-    : coordinator_(std::move(coordinator)),
+    : CoordinatorProxy(std::move(coordinator), std::make_shared<SharedState>(),
+                       check_config_heuristics, std::move(inspect_node)) {}
+
+CoordinatorProxy::CoordinatorProxy(
+    fidl::WireSharedClient<fuchsia_hardware_display::Coordinator> coordinator,
+    std::shared_ptr<SharedState> shared_state, CheckConfigHeuristics check_config_heuristics,
+    inspect::Node inspect_node)
+    : shared_state_(std::move(shared_state)),
+      coordinator_(std::move(coordinator)),
       check_config_cache_(kCheckConfigCacheSize),
       check_config_heuristics_(check_config_heuristics),
       inspect_node_(std::move(inspect_node)) {
@@ -113,9 +164,36 @@ CoordinatorProxy::CoordinatorProxy(
 
 CoordinatorProxy::~CoordinatorProxy() {
   std::scoped_lock lock(shared_state_->mutex);
+  shared_state_->handle = ZX_HANDLE_INVALID;
+  shared_state_->on_fidl_error = nullptr;
   // Reset the property so late asynchronous replies on `coordinator_`'s dispatcher do not access
   // an inspect property whose owning node in this `CoordinatorProxy` has been destroyed.
   shared_state_->inspect_current_image_count = inspect::UintProperty();
+}
+
+zx_handle_t CoordinatorProxy::channel_handle() const {
+  std::scoped_lock lock(shared_state_->mutex);
+  return shared_state_->handle;
+}
+
+void CoordinatorProxy::SetOnFidlErrorCallback(fit::callback<void(fidl::UnbindInfo)> callback) {
+  std::optional<fidl::UnbindInfo> already_unbound;
+  {
+    std::scoped_lock lock(shared_state_->mutex);
+    FX_CHECK(!callback || !shared_state_->on_fidl_error)
+        << "SetOnFidlErrorCallback() cannot overwrite an existing callback without clearing first";
+    if (!callback) {
+      shared_state_->on_fidl_error = nullptr;
+      return;
+    }
+    if (shared_state_->unbind_info.has_value()) {
+      already_unbound = shared_state_->unbind_info;
+    } else {
+      shared_state_->on_fidl_error = std::move(callback);
+      return;
+    }
+  }
+  callback(*already_unbound);
 }
 
 zx::result<> CoordinatorProxy::ImportImage(Extent2 image_dimensions, uint32_t image_tiling_type,
