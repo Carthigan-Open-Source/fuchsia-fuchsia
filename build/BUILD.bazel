@@ -19,6 +19,7 @@ test_suite(
     tests = [
         ":shac_test",
         "//build/assembly/tools/generate_assembly_scrutiny_configs:host_tests",
+        "//build/assembly/tools/mos_tool:host_tests",
         "//build/bazel/scripts:fetch_cipd_prebuilt_test",
         "//build/bazel/scripts:generate_fx_host_tool_test",
         "//build/go:verify_golden_go_proto_file_test",
