@@ -31,7 +31,6 @@ import args
 import config
 import console
 import dataparse
-import debugger
 import environment
 import event
 import execution
@@ -2068,6 +2067,7 @@ class AsyncMain:
         debugger_ready: asyncio.Condition = asyncio.Condition()
 
         if flags.debugger_should_spawn():
+            import debugger
 
             async def on_debugger_ready() -> None:
                 # TODO(b/329317913): Emit a debugger event here.
