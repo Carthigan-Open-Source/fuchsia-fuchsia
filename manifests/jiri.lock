@@ -786,13 +786,13 @@
     },
     {
         "package": "gn/gn/linux-amd64",
-        "version": "git_revision:4df39f484f1f49f5c7f6264adc88d27811cb7b00",
-        "instance_id": "I642wOTxGB-buTaLNbPpCmN_bRFdDuAkKjFK2MXID1QC"
+        "version": "git_revision:98fe95227d9fe45bf8efe3acdb48cf7181e9ba7a",
+        "instance_id": "Muw6ZDi8xq2alM9Y5zPhoxaXGoaTN_saO21l82hrugoC"
     },
     {
         "package": "gn/gn/linux-arm64",
-        "version": "git_revision:4df39f484f1f49f5c7f6264adc88d27811cb7b00",
-        "instance_id": "Ak2j7Nr90sM9XIWqBsxrAOLcnXYQse37V-w4dDh1kGQC"
+        "version": "git_revision:98fe95227d9fe45bf8efe3acdb48cf7181e9ba7a",
+        "instance_id": "iHUZawiamNFb0s8fzp2r5giW8PTIUyYzpKt-by5DeDoC"
     },
     {
         "package": "infra/3pp/tools/cpython3/linux-amd64",
