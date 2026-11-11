@@ -23,8 +23,9 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
    --only migration_sanity`) and `find_rdeps <dir>` in one shot (`find_rdeps` works before
    `BUILD.bazel` exists; pass `($host_toolchain)` to `fx gn desc` for `if (is_host)` / dynamic GN
    expressions). Do NOT read upstream `BUILD.bazel`/`.bzl` files one-by-one up front. Never
-   partially migrate `<dir>`: if out-of-scope upstream deps or unsupported host/E2E test
-   `environments`/`package_deps` block ANY non-dead target/test (`target_blocked_by_unmigrated_deps`),
+   partially migrate `<dir>`: if out-of-scope upstream deps, GN-only templates (e.g.
+   `kernel_rust_mod`), or unsupported host/E2E test `environments`/`package_deps` block ANY non-dead
+   target/test (`target_blocked_by_unmigrated_deps`),
    or an unwired GN target already fails to compile at `$PLANTER_CHANGE_BASE` (never edit sources
    or weaken `edition`/lints to mask bitrot), stop early, revert any partial edits, leave `<dir>`
    unmigrated (`modified_files: []`, `disputed_findings: []` even on `empty_migration_diff` retries,

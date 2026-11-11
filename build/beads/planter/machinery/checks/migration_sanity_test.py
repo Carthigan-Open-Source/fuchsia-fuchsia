@@ -343,6 +343,166 @@ class MigrationSanityIncludecodeAndEmptyBazelTest(unittest.TestCase):
             self.assertEqual(len(inc_findings), 1, del_findings)
             self.assertIn("unindexed_tag", inc_findings[0]["message"])
 
+    def test_multi_target_dirs_checks_all_batch_packages(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/lib/unmig/BUILD.gn": HEADER
+                    + 'source_set("unmig") {\n  sources = [ "unmig.cc" ]\n}\n',
+                    "src/devices/stall/BUILD.gn": HEADER
+                    + 'source_set("stall") {\n  deps = [ ":stall_rs" ]\n}\n'
+                    + 'kernel_rust_mod("stall_rs") {\n  sources = [ "lib.rs" ]\n}\n',
+                    "src/devices/blocked_mod/BUILD.gn": HEADER
+                    + 'source_set("blocked_mod") {\n  deps = [ ":mod_rs" ]\n}\n'
+                    + 'kernel_rust_mod("mod_rs") {\n'
+                    + '  deps = [ "//src/lib/unmig" ]\n'
+                    + "}\n",
+                    "src/lib/ksync/BUILD.gn": HEADER
+                    + 'rustc_library("ksync") {\n'
+                    + '  edition = "2024"\n'
+                    + '  sources = [ "src/lib.rs" ]\n'
+                    + "}\n"
+                    + "if (is_kernel) {\n"
+                    + '  kernel_rust_mod("ksync_kernel_tests") {\n'
+                    + "    testonly = true\n"
+                    + '    test_deps = [ ":ksync" ]\n'
+                    + "  }\n"
+                    + "}\n",
+                    "src/lib/unblocked/BUILD.gn": HEADER
+                    + 'source_set("unblocked") {\n  sources = [ "u.cc" ]\n}\n',
+                },
+            )
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": "src/devices/stall",
+                    "PLANTER_TARGET_DIRS": "src/devices/stall,src/devices/blocked_mod,src/lib/ksync,src/lib/unblocked",
+                    "PLANTER_CHANGE_BASE": base,
+                    "PLANTER_RESOLVED_CHANGE_BASE": base,
+                    "PLANTER_CHANGED_FILES": "",
+                }
+            )
+            out = subprocess.run(
+                ["bash", SCRIPT],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            findings = json.loads(out.stdout)
+            by_file = {
+                (f["file"], f["category"], f["severity"]): f for f in findings
+            }
+            for pkg_dir, blocker in (
+                (
+                    "src/devices/stall",
+                    "//src/devices/stall:stall_rs (kernel_rust_mod GN-only target)",
+                ),
+                (
+                    "src/devices/blocked_mod",
+                    "//src/devices/blocked_mod:mod_rs (kernel_rust_mod GN-only target)",
+                ),
+                (
+                    "src/lib/ksync",
+                    "//src/lib/ksync:ksync_kernel_tests (kernel_rust_mod GN-only target)",
+                ),
+            ):
+                blocked_key = (
+                    f"{pkg_dir}/BUILD.gn",
+                    "target_blocked_by_unmigrated_deps",
+                    "INFO",
+                )
+                self.assertIn(blocked_key, by_file, findings)
+                self.assertIn(blocker, by_file[blocked_key]["message"])
+                self.assertNotIn(
+                    (
+                        f"{pkg_dir}/BUILD.gn",
+                        "missing_target_bazel_file",
+                        "error",
+                    ),
+                    by_file,
+                    findings,
+                )
+            self.assertIn(
+                "//src/lib/unmig",
+                by_file[
+                    (
+                        "src/devices/blocked_mod/BUILD.gn",
+                        "target_blocked_by_unmigrated_deps",
+                        "INFO",
+                    )
+                ]["message"],
+            )
+            self.assertIn(
+                (
+                    "src/lib/unblocked/BUILD.gn",
+                    "missing_target_bazel_file",
+                    "error",
+                ),
+                by_file,
+                findings,
+            )
+
+    def test_multi_target_dirs_checks_unused_gn_imports_in_unchanged_dirs(
+        self,
+    ):
+        gn_text = (
+            HEADER
+            + 'import("//build/rust/rustc_library.gni")\n\n'
+            + 'group("group") {\n}\n\n'
+            + "## BAZEL2GN SENTINEL\n"
+        )
+        bazel_text = HEADER + 'cc_library(name = "lib")\n'
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/first/BUILD.gn": gn_text,
+                    "src/first/BUILD.bazel": bazel_text,
+                    "src/second/BUILD.gn": gn_text,
+                    "src/second/BUILD.bazel": bazel_text,
+                },
+            )
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": "src/first",
+                    "PLANTER_TARGET_DIRS": "src/first,src/second",
+                    "PLANTER_CHANGE_BASE": base,
+                    "PLANTER_RESOLVED_CHANGE_BASE": base,
+                    "PLANTER_CHANGED_FILES": "",
+                }
+            )
+            out = subprocess.run(
+                ["bash", SCRIPT],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            findings = json.loads(out.stdout)
+            unused_import_files = {
+                f["file"]
+                for f in findings
+                if f["category"] == "unused_gn_import"
+            }
+            self.assertEqual(
+                unused_import_files,
+                {"src/first/BUILD.gn", "src/second/BUILD.gn"},
+                findings,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

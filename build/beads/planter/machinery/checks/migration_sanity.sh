@@ -787,9 +787,7 @@ def git_lines(args):
     return [l.strip() for l in out.splitlines() if l.strip()]
 
 
-candidate_dirs = set()
-if target_dir:
-    candidate_dirs.update(pcl.with_overlaid_target_dirs([target_dir]))
+candidate_dirs = set(target_dirs)
 
 def normalize_git_rev(rev):
     """Map jj relative revsets (@, @-, @--) to git HEAD equivalents for git commands."""
@@ -1278,8 +1276,8 @@ GN_ONLY_ATTR_RE = re.compile(
 )
 GN_BLOCKED_CONSTRUCT_RE = re.compile(
     # bazel2gn translates fuchsia_structured_config_rust_lib (//build/tools/bazel2gn/constants.go),
-    # so only the other structured config templates are GN-only.
-    r"\b(?:loadable_module|network_unified_binary|fuchsia_structured_config_(?!rust_lib\b)[a-z0-9_]+)\s*\("
+    # so only the other structured config templates and kernel_rust_mod* are GN-only.
+    r"\b(?:loadable_module|network_unified_binary|kernel_rust_mod(?:_crate_root)?|fuchsia_structured_config_(?!rust_lib\b)[a-z0-9_]+)\s*\("
     r"|\(\$[a-zA-Z0-9_]*toolchain\)"
 )
 GN_SENTINEL_RE = re.compile(r"^##\s*BAZEL2GN SENTINEL|#LOCAL_BAZEL_BUILD_SENTINEL", re.M)
@@ -1832,6 +1830,8 @@ def inspect_gn_target_deps(gbody, pkg_dir, pre_targets, bazel_names):
                 )
             ):
                 gn_blocked_dep = True
+                if ltmpl in ("kernel_rust_mod", "kernel_rust_mod_crate_root"):
+                    body_queue.append(lbody)
             else:
                 body_queue.append(lbody)
 
@@ -2234,6 +2234,11 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
             if icu_desc not in local_blockers:
                 local_blockers.append(icu_desc)
             continue
+        if gtmpl in ("kernel_rust_mod", "kernel_rust_mod_crate_root"):
+            krm_desc = f"//{pkg_dir}:{gname} ({gtmpl} GN-only target)"
+            if krm_desc not in local_blockers:
+                local_blockers.append(krm_desc)
+            continue
         if gtmpl in local_templates:
             eff_tmpl, tmpl_body = local_templates[gtmpl]
             eff_body = tmpl_body + "\n" + gbody
@@ -2252,6 +2257,7 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
             if tmpl != "group"
             and tmpl not in GN_E2E_ONLY_TEST_TEMPLATES
             and tmpl not in GN_ICU_FLAVOR_TEMPLATES
+            and tmpl not in ("kernel_rust_mod", "kernel_rust_mod_crate_root")
         ]
         return bool(non_conv), non_conv, []
 
@@ -3044,7 +3050,7 @@ for pkg_dir in sorted(candidate_dirs):
     # migrated to BUILD.bazel or are already imported below the sentinel by
     # `//build/tools/bazel2gn/bazel_migration.gni`.
     def check_unused_gn_imports(g_info, grel, cur_pkg_dir):
-        if not g_info or (grel not in changed and cur_pkg_dir != target_dir):
+        if not g_info or (grel not in changed and cur_pkg_dir not in target_dirs):
             return
         has_sent = g_info["has_sentinel"]
         pre_tmpls = {v[0] for v in g_info["pre_targets"].values()}
