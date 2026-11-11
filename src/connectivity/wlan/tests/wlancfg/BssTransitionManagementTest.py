@@ -64,9 +64,7 @@ class TestParams:
     security: Security
 
 
-class WlanBssTransitionManagementTest(
-    fuchsia_wlan_base_test.FuchsiaWlanBaseTest
-):
+class BssTransitionManagementTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """Tests Fuchsia's Wireless Network Management (AKA 802.11v) BTM support.
 
     Testbed Requirements:

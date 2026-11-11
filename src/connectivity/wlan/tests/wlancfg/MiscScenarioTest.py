@@ -34,7 +34,7 @@ from openwrt_access_point.lib.access_point_config_mapper import (
 )
 
 
-class WlanMiscScenarioTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
+class MiscScenarioTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """Random scenario tests, usually to reproduce certain bugs, that do not
     fit into a specific test category, but should still be run in CI to catch
     regressions.

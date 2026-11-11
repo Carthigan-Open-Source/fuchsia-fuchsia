@@ -86,7 +86,7 @@ _DUT_SECURITY_TO_COMPATIBLE_AP_SECURITIES: dict[
 }
 
 
-class WlanPolicyInitiatedRoamTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
+class PolicyInitiatedRoamTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """Tests Fuchsia's WLAN Policy-initiated roam support.
 
     Testbed Requirements:

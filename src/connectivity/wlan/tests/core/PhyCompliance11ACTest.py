@@ -246,7 +246,7 @@ class TestParams:
     ac_capabilities: list[str]
 
 
-class WlanPhyCompliance11ACTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
+class PhyCompliance11ACTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """Tests for validating 11ac PHYs.
 
     For test matrix design and rationale, see http://go/wlan-test-optimization.

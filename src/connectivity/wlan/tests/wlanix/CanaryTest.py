@@ -16,7 +16,7 @@ from honeydew.typing.custom_types import FidlEndpoint
 from mobly import test_runner
 
 
-class WlanCanaryTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
+class CanaryTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     async def setup_class(self) -> None:
         await super().setup_class()
         self.wlan_device_monitor_proxy = (

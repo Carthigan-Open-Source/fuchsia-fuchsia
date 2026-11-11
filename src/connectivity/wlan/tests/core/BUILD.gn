@@ -164,8 +164,8 @@ python_mobly_test("sar_setting_test") {
   ]
 }
 
-python_mobly_test("wlan_scan_test") {
-  main_source = "WlanScanTest.py"
+python_mobly_test("scan_test") {
+  main_source = "ScanTest.py"
   libraries = [
     "//src/connectivity/wlan/tests/common",
     "//src/connectivity/wlan/tests/utils:wlan_test_utils",
@@ -180,8 +180,8 @@ python_mobly_test("wlan_scan_test") {
   data_sources = [ "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.wlan.test_scan_while_connected.txt" ]
 }
 
-python_mobly_test("wlan_driver_restart_test") {
-  main_source = "WlanDriverRestartTest.py"
+python_mobly_test("driver_restart_test") {
+  main_source = "DriverRestartTest.py"
   libraries = [
     "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
     "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
@@ -210,7 +210,7 @@ python_mobly_test("throughput_test") {
 }
 
 python_mobly_test("phy_compliance_ac_test") {
-  main_source = "WlanPhyCompliance11ACTest.py"
+  main_source = "PhyCompliance11ACTest.py"
   libraries = [
     "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_host_test_data",
     "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
@@ -225,7 +225,7 @@ python_mobly_test("phy_compliance_ac_test") {
 }
 
 python_mobly_test("phy_compliance_n_test") {
-  main_source = "WlanPhyCompliance11NTest.py"
+  main_source = "PhyCompliance11NTest.py"
   libraries = [
     "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_host_test_data",
     "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
@@ -240,7 +240,7 @@ python_mobly_test("phy_compliance_n_test") {
 }
 
 python_mobly_test("phy_compliance_abg_test") {
-  main_source = "WlanPhyComplianceABGTest.py"
+  main_source = "PhyComplianceABGTest.py"
   libraries = [
     "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_host_test_data",
     "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
@@ -255,7 +255,7 @@ python_mobly_test("phy_compliance_abg_test") {
 }
 
 python_mobly_test("rvr_test_2g_tx") {
-  main_source = "WlanRvrTest.py"
+  main_source = "RvrTest.py"
   params_source = "rvr_settings.yaml"
   test_cases = [ "test_rvr_11n_2g_20mhz_wpa2_tx_ipv4" ]
   package_deps = [ "//third_party/iperf:iperf3_pkg" ]
@@ -275,7 +275,7 @@ python_mobly_test("rvr_test_2g_tx") {
 }
 
 python_mobly_test("rvr_test_2g_rx") {
-  main_source = "WlanRvrTest.py"
+  main_source = "RvrTest.py"
   params_source = "rvr_settings.yaml"
   test_cases = [ "test_rvr_11n_2g_20mhz_wpa2_rx_ipv4" ]
   package_deps = [ "//third_party/iperf:iperf3_pkg" ]
@@ -295,7 +295,7 @@ python_mobly_test("rvr_test_2g_rx") {
 }
 
 python_mobly_test("rvr_test_5g_tx") {
-  main_source = "WlanRvrTest.py"
+  main_source = "RvrTest.py"
   params_source = "rvr_settings.yaml"
   test_cases = [ "test_rvr_11ac_5g_80mhz_wpa2_tx_ipv4" ]
   package_deps = [ "//third_party/iperf:iperf3_pkg" ]
@@ -315,7 +315,7 @@ python_mobly_test("rvr_test_5g_tx") {
 }
 
 python_mobly_test("rvr_test_5g_rx") {
-  main_source = "WlanRvrTest.py"
+  main_source = "RvrTest.py"
   params_source = "rvr_settings.yaml"
   test_cases = [ "test_rvr_11ac_5g_80mhz_wpa2_rx_ipv4" ]
   package_deps = [ "//third_party/iperf:iperf3_pkg" ]

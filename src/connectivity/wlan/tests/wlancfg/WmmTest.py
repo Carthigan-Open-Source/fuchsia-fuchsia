@@ -120,7 +120,7 @@ def eval_operator(
     return error <= accepted_error
 
 
-class WlanWmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
+class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """Tests WMM QoS Functionality (Station only)
 
     Testbed Requirements:
@@ -538,7 +538,7 @@ class WlanWmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             return
 
         output_path = self.log_path
-        output_file_name = "%s/WlanWmmTest/%s.html" % (
+        output_file_name = "%s/WmmTest/%s.html" % (
             output_path,
             self.current_test_info.name,
         )

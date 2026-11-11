@@ -106,7 +106,7 @@ class TestParams:
     ip_version: IpVersionType
 
 
-class WlanRebootTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
+class RebootTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """Tests wlan reconnects in different reboot scenarios.
 
     Testbed Requirement:

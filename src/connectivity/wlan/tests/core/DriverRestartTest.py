@@ -16,7 +16,7 @@ from mobly.asserts import assert_equal, assert_true
 logger = logging.getLogger(__name__)
 
 
-class WlanDriverRestartTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
+class DriverRestartTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     phy: wlan_core.Phy | None
 
     async def setup_test(self) -> None:

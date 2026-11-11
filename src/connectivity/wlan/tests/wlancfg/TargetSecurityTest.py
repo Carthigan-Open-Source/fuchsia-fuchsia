@@ -42,7 +42,7 @@ from openwrt_access_point.lib.access_point_config_mapper import (
 
 # TODO(https://fxbug.dev/68956): Add security protocol check to mixed mode tests
 # when info is available.
-class WlanTargetSecurityTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
+class TargetSecurityTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """Tests Fuchsia's target security concept and security upgrading
 
     Testbed Requirements:

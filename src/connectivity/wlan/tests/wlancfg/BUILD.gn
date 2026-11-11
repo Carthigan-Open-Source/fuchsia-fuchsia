@@ -70,8 +70,8 @@ python_mobly_test("policy_scan_test") {
   ]
 }
 
-python_mobly_test("wlan_misc_scenario_test") {
-  main_source = "//src/connectivity/wlan/tests/wlancfg/WlanMiscScenarioTest.py"
+python_mobly_test("misc_scenario_test") {
+  main_source = "//src/connectivity/wlan/tests/wlancfg/MiscScenarioTest.py"
   libraries = [
     "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
     "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
@@ -93,9 +93,8 @@ python_mobly_test("regulatory_compliance_test") {
       [ "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test" ]
 }
 
-python_mobly_test("wlan_target_security_test") {
-  main_source =
-      "//src/connectivity/wlan/tests/wlancfg/WlanTargetSecurityTest.py"
+python_mobly_test("target_security_test") {
+  main_source = "//src/connectivity/wlan/tests/wlancfg/TargetSecurityTest.py"
   libraries = [
     "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
     "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
@@ -113,9 +112,9 @@ python_mobly_test("vape_interop_test") {
   timeout_secs = 600
 }
 
-python_mobly_test("wlan_policy_initiated_roam_test") {
+python_mobly_test("policy_initiated_roam_test") {
   main_source =
-      "//src/connectivity/wlan/tests/wlancfg/WlanPolicyInitiatedRoamTest.py"
+      "//src/connectivity/wlan/tests/wlancfg/PolicyInitiatedRoamTest.py"
   libraries = [
     "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
     "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
@@ -165,8 +164,9 @@ python_mobly_test("channel_switch_test_with_soft_ap") {
   test_cases = [ "re:.*with_soft_ap.*" ]
 }
 
-python_mobly_test("wlan_wireless_network_management_test") {
-  main_source = "//src/connectivity/wlan/tests/wlancfg/WlanWirelessNetworkManagementTest.py"
+python_mobly_test("wireless_network_management_test") {
+  main_source =
+      "//src/connectivity/wlan/tests/wlancfg/WirelessNetworkManagementTest.py"
   libraries = [
     "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
     "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
@@ -174,9 +174,9 @@ python_mobly_test("wlan_wireless_network_management_test") {
   ]
 }
 
-python_mobly_test("wlan_bss_transition_management_test") {
+python_mobly_test("bss_transition_management_test") {
   main_source =
-      "//src/connectivity/wlan/tests/wlancfg/WlanBssTransitionManagementTest.py"
+      "//src/connectivity/wlan/tests/wlancfg/BssTransitionManagementTest.py"
   libraries = [
     "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
     "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
@@ -185,7 +185,7 @@ python_mobly_test("wlan_bss_transition_management_test") {
 }
 
 python_mobly_test("reboot_soft_test") {
-  main_source = "//src/connectivity/wlan/tests/wlancfg/WlanRebootTest.py"
+  main_source = "//src/connectivity/wlan/tests/wlancfg/RebootTest.py"
   libraries = [
     "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
     "//src/testing/end_to_end/honeydew",
@@ -197,7 +197,7 @@ python_mobly_test("reboot_soft_test") {
 
 # Requires a PDU-equipped testbed.
 python_mobly_test("reboot_hard_test") {
-  main_source = "//src/connectivity/wlan/tests/wlancfg/WlanRebootTest.py"
+  main_source = "//src/connectivity/wlan/tests/wlancfg/RebootTest.py"
   libraries = [
     "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
     "//src/testing/end_to_end/honeydew",
@@ -264,12 +264,12 @@ group("tests_for_release_testing") {
     # otherwise.
     ":regulatory_compliance_test",
 
-    # WlanPolicyInitiatedRoamTest should not be run as part of standard
+    # PolicyInitiatedRoamTest should not be run as part of standard
     # automation. The production wlancfg roaming policy for smart displays
     # explicitly prevents frequent roaming, making the test non-deterministic.
     # RoamRequestTest is the stable alternative.
     # See b/540853000 for details.
-    ":wlan_policy_initiated_roam_test",
+    ":policy_initiated_roam_test",
     ":wmm_test",
   ]
 }
@@ -285,7 +285,7 @@ python_mobly_test("suspend_resume_test") {
 }
 
 python_mobly_test("wmm_test") {
-  main_source = "//src/connectivity/wlan/tests/wlancfg/WlanWmmTest.py"
+  main_source = "//src/connectivity/wlan/tests/wlancfg/WmmTest.py"
 
   # Requires a second station and custom configuration. There are no available
   # testbeds to support this topology. This will remain an at-desk test until an

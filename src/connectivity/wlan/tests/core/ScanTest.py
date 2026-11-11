@@ -30,7 +30,7 @@ from wlan_test_utils import odpm_utils
 logger = logging.getLogger()
 
 
-class WlanScanTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
+class ScanTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     phy: wlan_core.Phy
 
     async def setup_class(self) -> None:

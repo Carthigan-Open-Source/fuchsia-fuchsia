@@ -127,7 +127,7 @@ class TestParams:
     additional_ap_parameters: HostapdOptions | None = None
 
 
-class WlanPhyComplianceABGTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
+class PhyComplianceABGTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """Tests for validating 11a, 11b, and 11g PHYs.
 
     For test matrix design and rationale, see http://go/wlan-test-optimization.

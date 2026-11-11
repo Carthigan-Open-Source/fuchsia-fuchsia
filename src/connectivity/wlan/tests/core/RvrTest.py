@@ -98,7 +98,7 @@ def write_csv_rvr_data(
             csv_fileId.write(f"{res.relative_attn},{res.throughput}\n")
 
 
-class WlanRvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
+class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """Tests running WLAN RvR.
 
     Test Bed Requirement:

@@ -47,9 +47,7 @@ from openwrt_access_point.lib.uci_bss_options import UciBssOptions
 
 # Antlion can see (via the wlan_features config directive) whether WNM features
 # are enabled, and runs or skips tests depending on presence of WNM features.
-class WlanWirelessNetworkManagementTest(
-    fuchsia_wlan_base_test.FuchsiaWlanBaseTest
-):
+class WirelessNetworkManagementTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """Tests Fuchsia's Wireless Network Management (AKA 802.11v) support.
 
     Testbed Requirements:

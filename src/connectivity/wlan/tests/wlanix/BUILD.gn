@@ -7,8 +7,8 @@ import("./test_lists.gni")
 
 assert(is_host, "WLAN end-to-end tests only supported for host testing")
 
-python_mobly_test("wlan_canary_test") {
-  main_source = "WlanCanaryTest.py"
+python_mobly_test("canary_test") {
+  main_source = "CanaryTest.py"
   libraries = [
     "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_python",
     "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
