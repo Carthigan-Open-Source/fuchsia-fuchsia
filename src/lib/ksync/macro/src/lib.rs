@@ -1271,8 +1271,14 @@ fn generate_pinned_guard_struct(
     let init_impl_generics = quote! { <'a, #init_impl_params> };
 
     quote! {
+        // Intentionally not `#[pin_data]`: `#[pin_data]` would generate a safe `project()` in the
+        // enclosing module exposing `inner: Pin<&mut KMutexGuard>` and `parent: &mut &'a Struct`,
+        // allowing safe code to retarget `inner` via `KMutexGuard::move_from` / `adopt_from` while
+        // `self` still hands out `&mut` references to `parent`'s guarded fields.
         #struct_vis struct #guard_ident #guard_decl_generics #where_clause {
             parent: &'a #struct_ident #ty_generics,
+            // Safety invariant: `inner` holds the lock on `parent` protecting the fields projected
+            // by this guard type and is never disarmed or retargeted while `Self` is alive.
             inner: #inner_type,
             _pin: ::core::marker::PhantomPinned,
         }
@@ -1292,9 +1298,13 @@ fn generate_pinned_guard_struct(
         }
 
         impl #guard_impl_generics #guard_ident #guard_ty_generics #where_clause {
+            /// # Safety
+            ///
+            /// The caller must ensure that `inner_init` initializes a guard holding the lock on
+            /// `parent` that synchronizes the fields projected by `#guard_ident`.
             #[doc(hidden)]
             #[inline(always)]
-            const fn __new<__KSyncInit, __KSyncErr>(
+            const unsafe fn __new<__KSyncInit, __KSyncErr>(
                 parent: &'a #struct_ident #ty_generics,
                 inner_init: __KSyncInit,
             ) -> #guard_init_ident<
@@ -2110,7 +2120,8 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                         ::ksync::ExclusiveLockPolicy<M, AcquireArgs = ()>,
 
                 {
-                    #guard_ident::__new(self, ::ksync::KMutexGuard::new(real_mutex))
+                    // SAFETY: Caller guarantees `real_mutex` synchronizes `self`.
+                    unsafe { #guard_ident::__new(self, ::ksync::KMutexGuard::new(real_mutex)) }
                 }
 
                 /// Acquires `real_mutex` using the default policy and provided arguments,
@@ -2135,7 +2146,13 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                     <M as ::ksync::RawLock>::DefaultPolicy:
                         ::ksync::ExclusiveLockPolicy<M>,
                 {
-                    #guard_ident::__new(self, ::ksync::KMutexGuard::new_with_args(real_mutex, args))
+                    // SAFETY: Caller guarantees `real_mutex` synchronizes `self`.
+                    unsafe {
+                        #guard_ident::__new(
+                            self,
+                            ::ksync::KMutexGuard::new_with_args(real_mutex, args),
+                        )
+                    }
                 }
 
                 /// Acquires `real_mutex` using policy `P` and provided arguments,
@@ -2160,7 +2177,13 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                     ::core::convert::Infallible,
                 >
                 {
-                    #guard_ident::__new(self, ::ksync::KMutexGuard::new_with_args(real_mutex, args))
+                    // SAFETY: Caller guarantees `real_mutex` synchronizes `self`.
+                    unsafe {
+                        #guard_ident::__new(
+                            self,
+                            ::ksync::KMutexGuard::new_with_args(real_mutex, args),
+                        )
+                    }
                 }
             }
         } else if is_monitored_spinlock_type(mutex_type) {
@@ -2177,7 +2200,13 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                     #guard_ident #return_ty_generics,
                     ::core::convert::Infallible,
                 > {
-                    #guard_ident::__new(self, ::ksync::KMutexGuard::new_with_args(&self.#mu_ident, tag))
+                    // SAFETY: `self.#mu_ident` is the lock belonging to `self`.
+                    unsafe {
+                        #guard_ident::__new(
+                            self,
+                            ::ksync::KMutexGuard::new_with_args(&self.#mu_ident, tag),
+                        )
+                    }
                 }
                 #[inline(always)]
                 #struct_vis fn #lock_policy_method_ident<
@@ -2189,7 +2218,13 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                     #guard_ident #policy_return_ty_generics,
                     ::core::convert::Infallible,
                 > {
-                    #guard_ident::__new(self, ::ksync::KMutexGuard::new_with_args(&self.#mu_ident, args))
+                    // SAFETY: `self.#mu_ident` is the lock belonging to `self`.
+                    unsafe {
+                        #guard_ident::__new(
+                            self,
+                            ::ksync::KMutexGuard::new_with_args(&self.#mu_ident, args),
+                        )
+                    }
                 }
                 #[inline(always)]
                 #struct_vis fn #try_lock_policy_method_ident<
@@ -2198,10 +2233,13 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                     &self,
                     args: P::AcquireArgs,
                 ) -> impl pin_init::PinInit<#guard_ident #policy_return_ty_generics, ()> {
-                    #guard_ident::__new(
-                        self,
-                        ::ksync::KMutexGuard::try_new_with_args(&self.#mu_ident, args),
-                    )
+                    // SAFETY: `self.#mu_ident` is the lock belonging to `self`.
+                    unsafe {
+                        #guard_ident::__new(
+                            self,
+                            ::ksync::KMutexGuard::try_new_with_args(&self.#mu_ident, args),
+                        )
+                    }
                 }
                 #[inline]
                 #struct_vis fn #lock_aliased_method_ident<
@@ -2286,7 +2324,10 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                     <#mutex_type as ::ksync::RawLock>::DefaultPolicy:
                         ::ksync::ExclusiveLockPolicy<#mutex_type, AcquireArgs = ()>,
                 {
-                    #guard_ident::__new(self, ::ksync::KMutexGuard::new(&self.#mu_ident))
+                    // SAFETY: `self.#mu_ident` is the lock belonging to `self`.
+                    unsafe {
+                        #guard_ident::__new(self, ::ksync::KMutexGuard::new(&self.#mu_ident))
+                    }
                 }
                 #[inline(always)]
                 #struct_vis fn #lock_with_method_ident(
@@ -2298,10 +2339,13 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                     #guard_ident #return_ty_generics,
                     ::core::convert::Infallible,
                 > {
-                    #guard_ident::__new(
-                        self,
-                        ::ksync::KMutexGuard::new_with_args(&self.#mu_ident, args),
-                    )
+                    // SAFETY: `self.#mu_ident` is the lock belonging to `self`.
+                    unsafe {
+                        #guard_ident::__new(
+                            self,
+                            ::ksync::KMutexGuard::new_with_args(&self.#mu_ident, args),
+                        )
+                    }
                 }
                 #[inline(always)]
                 #struct_vis fn #lock_policy_method_ident<
@@ -2312,7 +2356,10 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                     #guard_ident #policy_return_ty_generics,
                     ::core::convert::Infallible,
                 > {
-                    #guard_ident::__new(self, ::ksync::KMutexGuard::new(&self.#mu_ident))
+                    // SAFETY: `self.#mu_ident` is the lock belonging to `self`.
+                    unsafe {
+                        #guard_ident::__new(self, ::ksync::KMutexGuard::new(&self.#mu_ident))
+                    }
                 }
                 #[inline(always)]
                 #struct_vis fn #lock_policy_with_method_ident<
@@ -2324,10 +2371,13 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                     #guard_ident #policy_return_ty_generics,
                     ::core::convert::Infallible,
                 > {
-                    #guard_ident::__new(
-                        self,
-                        ::ksync::KMutexGuard::new_with_args(&self.#mu_ident, args),
-                    )
+                    // SAFETY: `self.#mu_ident` is the lock belonging to `self`.
+                    unsafe {
+                        #guard_ident::__new(
+                            self,
+                            ::ksync::KMutexGuard::new_with_args(&self.#mu_ident, args),
+                        )
+                    }
                 }
                 #[inline(always)]
                 #struct_vis fn #try_lock_policy_method_ident<
@@ -2335,7 +2385,10 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                 >(
                     &self,
                 ) -> impl pin_init::PinInit<#guard_ident #policy_return_ty_generics, ()> {
-                    #guard_ident::__new(self, ::ksync::KMutexGuard::try_new(&self.#mu_ident))
+                    // SAFETY: `self.#mu_ident` is the lock belonging to `self`.
+                    unsafe {
+                        #guard_ident::__new(self, ::ksync::KMutexGuard::try_new(&self.#mu_ident))
+                    }
                 }
                 #[inline]
                 #struct_vis fn #lock_aliased_method_ident<
@@ -3080,10 +3133,13 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                     #read_guard_ident #return_ty_generics,
                     ::core::convert::Infallible,
                 > {
-                    #read_guard_ident::__new(
-                        self,
-                        ::ksync::BrwLockPiReadGuard::new(&self.#lock_ident),
-                    )
+                    // SAFETY: `self.#lock_ident` is the lock belonging to `self`.
+                    unsafe {
+                        #read_guard_ident::__new(
+                            self,
+                            ::ksync::BrwLockPiReadGuard::new(&self.#lock_ident),
+                        )
+                    }
                 }
 
                 #[inline(always)]
@@ -3093,10 +3149,13 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                     #write_guard_ident #return_ty_generics,
                     ::core::convert::Infallible,
                 > {
-                    #write_guard_ident::__new(
-                        self,
-                        ::ksync::BrwLockPiWriteGuard::new(&self.#lock_ident),
-                    )
+                    // SAFETY: `self.#lock_ident` is the lock belonging to `self`.
+                    unsafe {
+                        #write_guard_ident::__new(
+                            self,
+                            ::ksync::BrwLockPiWriteGuard::new(&self.#lock_ident),
+                        )
+                    }
                 }
 
                 /// Creates a read-only token guard for accessing fields protected by this lock.

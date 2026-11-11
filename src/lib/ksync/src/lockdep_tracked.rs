@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 use crate::raw_lock::{
-    ConstRawLock, ExclusiveLockPolicy, LockPolicy, RawAssertHeldLock, RawLock, RawSharedLock,
-    TryLockPolicy,
+    AdoptableLockPolicy, ConstRawLock, ExclusiveLockPolicy, LockPolicy, RawAssertHeldLock, RawLock,
+    RawSharedLock, TryLockPolicy,
 };
 use core::ffi::c_void;
 use core::marker::PhantomData;
@@ -20,20 +20,23 @@ unsafe extern "C" {
         order: usize,
         assert_nestable: bool,
     );
+    fn cpp_lock_dep_move(src_entry_storage: *mut c_void, dst_entry_storage: *mut c_void);
     fn cpp_lock_dep_release(entry_storage: *mut c_void, flags: lockdep::LockFlags);
     fn cpp_lock_validate_release(entry_storage: *mut c_void, flags: lockdep::LockFlags);
     fn cpp_lock_validate_acquire(entry_storage: *mut c_void, flags: lockdep::LockFlags);
 }
 
-/// Opaque stack entry storage for a lockdep `AcquiredLockEntry`.
+/// Opaque pinned entry storage for a lockdep `AcquiredLockEntry`.
 ///
 /// C++ lockdep owns the contents between [`lockdep_acquire`] and the matching
 /// [`lockdep_release`] (the entry is linked into the thread's held-lock list and mutated by the
 /// validator), so Rust only ever hands out its address and never reads or writes the bytes.
+/// `PhantomData<*mut ()>` marks the storage `!Send` and `!Sync` because the entry is linked into
+/// thread-local (or per-CPU) `ThreadLockState`.
 #[cfg(feature = "lock_dep")]
 #[derive(Default)]
 #[repr(C, align(8))]
-struct LockEntryStorage(zr::OpaqueBytes<40>);
+struct LockEntryStorage(zr::OpaqueBytes<40>, PhantomData<*mut ()>);
 
 /// Records the acquisition of `lock` with lockdep, initializing `entry` with the given `order`.
 ///
@@ -45,9 +48,9 @@ struct LockEntryStorage(zr::OpaqueBytes<40>);
 /// # Safety
 ///
 /// `lock` must be initialized, `entry` must not currently hold a live `AcquiredLockEntry` (it
-/// must be freshly `Default`-initialized or have been destroyed by a prior [`lockdep_release`]),
-/// and the caller must guarantee that `entry` remains pinned on the stack until the matching
-/// [`lockdep_release`] completes.
+/// must be freshly `Default`-initialized or have been left inactive by a prior [`lockdep_release`]
+/// or [`lockdep_move`]), and the caller must guarantee that `entry` remains pinned in place until
+/// the matching [`lockdep_release`] (or a subsequent [`lockdep_move`]) completes.
 #[cfg(feature = "lock_dep")]
 #[inline]
 unsafe fn lockdep_acquire<L: RawLock, LP, const LOCK_FLAGS: lockdep::LockFlags>(
@@ -59,8 +62,8 @@ unsafe fn lockdep_acquire<L: RawLock, LP, const LOCK_FLAGS: lockdep::LockFlags>(
     // SAFETY: `lock.class_id` is null or a valid `LockClassId` (`RawLock::init`'s `# Safety`,
     // `const_init`, or the C++ `Lock<>` the lock mirrors; note that `LockClass` and `const_init`
     // are still safe until the follow-up making `LockClass` an `unsafe trait` and `const_init`
-    // `unsafe` lands); `entry` holds no live entry and stays pinned on the stack for the duration
-    // of the lock hold per this function's `# Safety`.
+    // `unsafe` lands); `entry` holds no live entry and stays pinned in place until released or
+    // moved per this function's `# Safety`.
     unsafe {
         cpp_lock_dep_acquire(
             lock.lock.as_mut_ptr(),
@@ -77,9 +80,10 @@ unsafe fn lockdep_acquire<L: RawLock, LP, const LOCK_FLAGS: lockdep::LockFlags>(
 ///
 /// # Safety
 ///
-/// `entry` must have been initialized by [`lockdep_acquire`], the current thread must hold the
-/// corresponding lock, and `flags` must equal the `LOCK_FLAGS` of that acquisition (it selects
-/// the `ThreadLockState` the entry is linked into).
+/// `entry` must hold a live, tracked `AcquiredLockEntry` (from [`lockdep_acquire`] or
+/// [`lockdep_move`]), the current thread must hold the corresponding lock, and `flags` must equal
+/// the `LOCK_FLAGS` of that acquisition (it selects the `ThreadLockState` the entry is linked
+/// into).
 #[cfg(feature = "lock_dep")]
 #[inline]
 unsafe fn lockdep_release(entry: &LockEntryStorage, flags: lockdep::LockFlags) {
@@ -95,8 +99,8 @@ unsafe fn lockdep_release(entry: &LockEntryStorage, flags: lockdep::LockFlags) {
 ///
 /// # Safety
 ///
-/// `entry` must have been initialized by [`lockdep_acquire`] and currently be tracked as held,
-/// and `flags` must equal the `LOCK_FLAGS` of that acquisition.
+/// `entry` must hold a live `AcquiredLockEntry` (from [`lockdep_acquire`] or [`lockdep_move`]) and
+/// currently be tracked as held, and `flags` must equal the `LOCK_FLAGS` of that acquisition.
 #[cfg(feature = "lock_dep")]
 #[inline]
 unsafe fn lockdep_untrack(entry: &LockEntryStorage, flags: lockdep::LockFlags) {
@@ -121,6 +125,27 @@ unsafe fn lockdep_retrack(entry: &LockEntryStorage, flags: lockdep::LockFlags) {
     // current thread per this function's `# Safety`.
     unsafe {
         cpp_lock_validate_acquire(entry.0.get().cast(), flags);
+    }
+}
+
+/// Moves a live `AcquiredLockEntry` from pinned slot `src` into pinned slot `dst`, updating its
+/// pointer in the current thread's `ThreadLockState` held-lock list via C++
+/// `AcquiredLockEntry(AcquiredLockEntry&&)`.
+///
+/// # Safety
+///
+/// `src` must hold a live, currently tracked `AcquiredLockEntry` initialized by
+/// [`lockdep_acquire`] (or a prior `lockdep_move`) on the calling thread (i.e. not currently
+/// untracked via [`lockdep_untrack`]), and `dst` must be a distinct (`!core::ptr::eq(src, dst)`),
+/// valid, uninitialized (or previously released/moved-from) pinned slot that remains pinned until
+/// the matching [`lockdep_release`] (or a subsequent `lockdep_move`) completes.
+#[cfg(feature = "lock_dep")]
+#[inline]
+unsafe fn lockdep_move(src: &LockEntryStorage, dst: &LockEntryStorage) {
+    // SAFETY: `src` holds a live, currently tracked `AcquiredLockEntry` on the calling thread and
+    // `dst` is a distinct, valid pinned target slot per this function's `# Safety`.
+    unsafe {
+        cpp_lock_dep_move(src.0.get().cast(), dst.0.get().cast());
     }
 }
 
@@ -279,9 +304,9 @@ unsafe impl<
         args: Self::AcquireArgs,
     ) {
         #[cfg(feature = "lock_dep")]
-        // SAFETY: `lock` is initialized, `state.entry` is freshly `Default`-initialized per the
-        // `LockPolicy::acquire` contract, and the caller guarantees `state` is pinned on the stack
-        // for the duration of the lock hold.
+        // SAFETY: `lock` is initialized, `state.entry` holds no live entry per the
+        // `LockPolicy::acquire` contract, and the caller guarantees `state` stays pinned in place
+        // until released or moved.
         unsafe {
             lockdep_acquire(lock, &state.entry, 0, false);
         }
@@ -307,8 +332,8 @@ unsafe impl<
     ) {
         #[cfg(feature = "lock_dep")]
         // SAFETY: `lock` is initialized, `state.entry` was destroyed by the `release` that
-        // precedes a `reacquire`, and the caller guarantees `state` is pinned on the stack for
-        // the duration of the lock hold.
+        // precedes a `reacquire`, and the caller guarantees `state` stays pinned in place until
+        // released or moved.
         unsafe {
             lockdep_acquire(lock, &state.entry, 0, false);
         }
@@ -321,8 +346,8 @@ unsafe impl<
     #[inline]
     unsafe fn untrack(lock: &LockdepTracked<L, LP, LOCK_FLAGS>, state: &mut Self::GuardState) {
         #[cfg(feature = "lock_dep")]
-        // SAFETY: Caller guarantees `state` was initialized by `acquire` (with `LOCK_FLAGS`) and
-        // is currently held.
+        // SAFETY: Caller guarantees `state` holds a live, tracked entry (acquired with
+        // `LOCK_FLAGS`) for a lock currently held by the calling thread.
         unsafe {
             lockdep_untrack(&state.entry, LOCK_FLAGS);
         }
@@ -347,10 +372,26 @@ unsafe impl<
     }
 
     #[inline]
+    unsafe fn move_state(src: &mut Self::GuardState, dst: &mut Self::GuardState) {
+        #[cfg(feature = "lock_dep")]
+        // SAFETY: Caller guarantees `src` holds a live, tracked acquisition on the calling thread
+        // and `dst` is a distinct (`src` and `dst` are disjoint `&mut` references), valid pinned
+        // slot.
+        unsafe {
+            lockdep_move(&src.entry, &dst.entry);
+        }
+        // SAFETY: Caller upholds the `LockPolicy::move_state` contract.
+        unsafe {
+            P::move_state(&mut src.state, &mut dst.state);
+        }
+    }
+
+    #[inline]
     unsafe fn release(lock: &LockdepTracked<L, LP, LOCK_FLAGS>, state: &mut Self::GuardState) {
         #[cfg(feature = "lock_dep")]
-        // SAFETY: The caller guarantees `state` matches the slot initialized in `acquire` (with
-        // `LOCK_FLAGS`) and that the current thread holds the lock.
+        // SAFETY: The caller guarantees `state` holds the active, tracked `GuardState` (from
+        // `acquire`, `try_acquire`, `reacquire`, or `move_state` with `LOCK_FLAGS`) and that the
+        // current thread holds the lock.
         unsafe {
             lockdep_release(&state.entry, LOCK_FLAGS);
         }
@@ -368,6 +409,15 @@ unsafe impl<
 // `TrackedCriticalMutex`).
 unsafe impl<L: RawLock, P: ExclusiveLockPolicy<L>, const LOCK_FLAGS: lockdep::LockFlags>
     ExclusiveLockPolicy<LockdepTracked<L, P, LOCK_FLAGS>> for LockdepTracked<L, P, LOCK_FLAGS>
+{
+}
+
+// SAFETY: `LockdepTracked::move_state` updates the entry's address in `ThreadLockState` via
+// `lockdep_move`, `lockdep_release` removes entries from `ThreadLockState` by pointer without
+// requiring LIFO order, and `P: AdoptableLockPolicy<L>` guarantees the inner policy is safe to
+// relocate and release out of LIFO order.
+unsafe impl<L: RawLock, P: AdoptableLockPolicy<L>, const LOCK_FLAGS: lockdep::LockFlags>
+    AdoptableLockPolicy<LockdepTracked<L, P, LOCK_FLAGS>> for LockdepTracked<L, P, LOCK_FLAGS>
 {
 }
 
@@ -456,9 +506,9 @@ unsafe impl<
         #[cfg(feature = "lock_dep")]
         {
             state.order = order;
-            // SAFETY: `lock` is initialized, `state.entry` is freshly `Default`-initialized per
-            // the `LockPolicy::acquire` contract, and the caller guarantees `state` is pinned on
-            // the stack for the duration of the lock hold.
+            // SAFETY: `lock` is initialized, `state.entry` holds no live entry per the
+            // `LockPolicy::acquire` contract, and the caller guarantees `state` stays pinned in
+            // place until released or moved.
             unsafe {
                 lockdep_acquire(lock, &state.entry, order, true);
             }
@@ -485,8 +535,8 @@ unsafe impl<
     ) {
         #[cfg(feature = "lock_dep")]
         // SAFETY: `lock` is initialized, `state.entry` was destroyed by the `release` that
-        // precedes a `reacquire`, and the caller guarantees `state` is pinned on the stack for
-        // the duration of the lock hold.
+        // precedes a `reacquire`, and the caller guarantees `state` stays pinned in place until
+        // released or moved.
         unsafe {
             lockdep_acquire(lock, &state.entry, state.order, true);
         }
@@ -499,8 +549,8 @@ unsafe impl<
     #[inline]
     unsafe fn untrack(lock: &LockdepTracked<L, LP, LOCK_FLAGS>, state: &mut Self::GuardState) {
         #[cfg(feature = "lock_dep")]
-        // SAFETY: Caller guarantees `state` was initialized by `acquire` (with `LOCK_FLAGS`) and
-        // is currently held.
+        // SAFETY: Caller guarantees `state` holds a live, tracked entry (acquired with
+        // `LOCK_FLAGS`) for a lock currently held by the calling thread.
         unsafe {
             lockdep_untrack(&state.entry, LOCK_FLAGS);
         }
@@ -525,10 +575,29 @@ unsafe impl<
     }
 
     #[inline]
+    unsafe fn move_state(src: &mut Self::GuardState, dst: &mut Self::GuardState) {
+        #[cfg(feature = "lock_dep")]
+        {
+            dst.order = core::mem::take(&mut src.order);
+            // SAFETY: Caller guarantees `src` holds a live, tracked acquisition on the calling
+            // thread and `dst` is a distinct (`src` and `dst` are disjoint `&mut` references),
+            // valid pinned slot.
+            unsafe {
+                lockdep_move(&src.entry, &dst.entry);
+            }
+        }
+        // SAFETY: Caller upholds the `LockPolicy::move_state` contract.
+        unsafe {
+            P::move_state(&mut src.state, &mut dst.state);
+        }
+    }
+
+    #[inline]
     unsafe fn release(lock: &LockdepTracked<L, LP, LOCK_FLAGS>, state: &mut Self::GuardState) {
         #[cfg(feature = "lock_dep")]
-        // SAFETY: The caller guarantees `state` matches the slot initialized in `acquire` (with
-        // `LOCK_FLAGS`) and that the current thread holds the lock.
+        // SAFETY: The caller guarantees `state` holds the active, tracked `GuardState` (from
+        // `acquire`, `reacquire`, or `move_state` with `LOCK_FLAGS`) and that the current thread
+        // holds the lock.
         unsafe {
             lockdep_release(&state.entry, LOCK_FLAGS);
         }
@@ -550,6 +619,19 @@ unsafe impl<
 {
 }
 
+// SAFETY: `OrderedLockPolicy<P>::move_state` transfers `order` and updates the entry's address in
+// `ThreadLockState` via `lockdep_move`, `lockdep_release` removes entries without requiring LIFO
+// order, and `P: AdoptableLockPolicy<L>` guarantees the inner policy is safe to relocate and
+// release out of LIFO order.
+unsafe impl<
+    L: RawLock,
+    P: AdoptableLockPolicy<L, AcquireArgs = ()>,
+    LP: ExclusiveLockPolicy<L>,
+    const LOCK_FLAGS: lockdep::LockFlags,
+> AdoptableLockPolicy<LockdepTracked<L, LP, LOCK_FLAGS>> for OrderedLockPolicy<P>
+{
+}
+
 impl<L: RawLock, P: TryLockPolicy<L>, const LOCK_FLAGS: lockdep::LockFlags>
     LockdepTracked<L, P, LOCK_FLAGS>
 {
@@ -564,9 +646,9 @@ impl<L: RawLock, P: TryLockPolicy<L>, const LOCK_FLAGS: lockdep::LockFlags>
         let acquired = unsafe { P::try_acquire(&lock.lock, &mut state.state, args) };
         if acquired {
             #[cfg(feature = "lock_dep")]
-            // SAFETY: `lock` is initialized, `state.entry` is freshly `Default`-initialized per
-            // the `TryLockPolicy::try_acquire` contract, and the caller guarantees `state` is
-            // pinned on the stack for the duration of the lock hold.
+            // SAFETY: `lock` is initialized, `state.entry` holds no live entry per the
+            // `TryLockPolicy::try_acquire` contract, and the caller guarantees `state` stays
+            // pinned in place until released or moved.
             unsafe {
                 lockdep_acquire(lock, &state.entry, 0, false);
             }
@@ -728,6 +810,16 @@ macro_rules! impl_lockdep_tracked_lock_policy {
             }
 
             #[inline]
+            unsafe fn move_state(src: &mut Self::GuardState, dst: &mut Self::GuardState) {
+                // SAFETY: Caller upholds the `LockPolicy::move_state` contract.
+                unsafe {
+                    <$crate::LockdepTracked<$l, $policy, LOCK_FLAGS> as $crate::LockPolicy<
+                        $crate::LockdepTracked<$l, $lp, LOCK_FLAGS>,
+                    >>::move_state(src, dst);
+                }
+            }
+
+            #[inline]
             unsafe fn release(
                 lock: &$crate::LockdepTracked<$l, $lp, LOCK_FLAGS>,
                 state: &mut Self::GuardState,
@@ -747,6 +839,16 @@ macro_rules! impl_lockdep_tracked_lock_policy {
             $crate::ExclusiveLockPolicy<$crate::LockdepTracked<$l, $lp, LOCK_FLAGS>> for $policy
         where
             $policy: $crate::ExclusiveLockPolicy<$l>,
+        {
+        }
+
+        // SAFETY: Delegates `move_state` and `release` to `LockdepTracked<$l, $policy,
+        // LOCK_FLAGS>`, and `$policy: AdoptableLockPolicy<$l>` guarantees relocating and
+        // non-LIFO release on the acquiring thread is sound.
+        unsafe impl<$($generics)* const LOCK_FLAGS: $crate::LockFlags>
+            $crate::AdoptableLockPolicy<$crate::LockdepTracked<$l, $lp, LOCK_FLAGS>> for $policy
+        where
+            $policy: $crate::AdoptableLockPolicy<$l>,
         {
         }
     };

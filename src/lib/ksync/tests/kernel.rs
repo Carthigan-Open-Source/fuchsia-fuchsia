@@ -240,14 +240,37 @@ mod ksync_tests {
 
         unsafe fn reacquire(lock: &TrackedCriticalMutex, state: &mut Self::GuardState) {
             // Reset `state` after the preceding `release` so that it satisfies `acquire`'s
-            // precondition of a freshly `Default`-initialized `GuardState` on the same pinned
+            // precondition of a freshly `Default`-initialized `GuardState` in the same pinned
             // slot. Deliberately reacquiring at order 0 instead of `state.order` is what this
             // policy tests; it only affects lockdep validation, not mutual exclusion.
             *state = Self::GuardState::default();
-            // SAFETY: `state` is freshly `Default`-initialized and remains pinned on the stack
-            // until the matching `release` call per `LockPolicy::reacquire`'s contract.
+            // SAFETY: `state` is freshly `Default`-initialized and remains pinned in place until
+            // the matching `release` (or `move_state`) call per `LockPolicy::reacquire`'s contract.
             unsafe {
                 <CriticalMutexOrderedPolicy as ksync::LockPolicy<_>>::acquire(lock, state, 0);
+            }
+        }
+
+        unsafe fn untrack(lock: &TrackedCriticalMutex, state: &mut Self::GuardState) {
+            // SAFETY: Caller upholds `LockPolicy::untrack`'s contract.
+            unsafe {
+                <CriticalMutexOrderedPolicy as ksync::LockPolicy<_>>::untrack(lock, state);
+            }
+        }
+
+        unsafe fn retrack(lock: &TrackedCriticalMutex, state: &mut Self::GuardState) {
+            // SAFETY: Caller upholds `LockPolicy::retrack`'s contract.
+            unsafe {
+                <CriticalMutexOrderedPolicy as ksync::LockPolicy<_>>::retrack(lock, state);
+            }
+        }
+
+        unsafe fn move_state(src: &mut Self::GuardState, dst: &mut Self::GuardState) {
+            // SAFETY: Caller upholds `LockPolicy::move_state`'s contract.
+            unsafe {
+                <CriticalMutexOrderedPolicy as ksync::LockPolicy<TrackedCriticalMutex>>::move_state(
+                    src, dst,
+                );
             }
         }
 
@@ -1556,6 +1579,239 @@ mod ksync_tests {
             expect_eq!(*g.value(), 40);
             *g.as_mut().value_mut() = 41;
             expect_eq!(*g.value(), 41);
+        }
+    }
+
+    /// test pinned Adoptable and KMutexGuard adoption and move
+    #[test]
+    fn adoptable_guard_test() {
+        type MutexAdoptable<'a> = ksync::Adoptable<'a, GuardedMutexObjMuClass, TrackedMutex>;
+        type MutexGuard<'a> = ksync::KMutexGuard<'a, GuardedMutexObjMuClass, TrackedMutex>;
+        expect_eq!(
+            core::mem::size_of::<MutexAdoptable<'_>>(),
+            core::mem::size_of::<MutexGuard<'_>>()
+        );
+        expect_eq!(
+            core::mem::align_of::<MutexAdoptable<'_>>(),
+            core::mem::align_of::<MutexGuard<'_>>()
+        );
+
+        let Ok(obj) = fbl::pin_make_ref_counted!(GuardedMutexObj {
+            mu <- ksync::KMutex::init(),
+            value: 5.into(),
+        }) else {
+            assert_true!(false);
+            return false;
+        };
+
+        fn adopt_and_increment(
+            obj: &GuardedMutexObj,
+            adoptable: core::pin::Pin<&mut MutexAdoptable<'_>>,
+        ) -> (bool, bool, u32) {
+            ksync::lock!(let mut guard = obj.mu.adopt(adoptable));
+            let is_locked = guard.is_locked_by(&obj.mu);
+            let ptr_eq = guard.mutex().is_some_and(|m| core::ptr::eq(m, &obj.mu));
+            let mut tg = obj.guard_mu_mut_from_guard(guard.as_mut());
+            let prev = *tg.value();
+            *tg.reborrow().value_mut() = 6;
+
+            guard.as_mut().call_untracked(|token| {
+                // SAFETY: `token` witnesses exclusive access to `obj.mu` on `obj`.
+                *unsafe { obj.guard_mu_mut(token) }.value_mut() = 7;
+            });
+            (is_locked, ptr_eq, prev)
+        }
+
+        {
+            ksync::lock!(let mut a1 = obj.mu.lock_adoptable());
+            expect_true!(a1.is_locked_by(&obj.mu));
+            ksync::lock!(let mut a2 = ksync::Adoptable::empty());
+            expect_true!(a2.is_none());
+            a2.as_mut().move_from(a1.as_mut());
+            expect_true!(a1.is_none());
+            expect_true!(a2.is_locked_by(&obj.mu));
+
+            let (is_locked, ptr_eq, prev) = adopt_and_increment(&obj, a2.as_mut());
+            expect_true!(is_locked);
+            expect_true!(ptr_eq);
+            expect_eq!(prev, 5);
+            expect_true!(a2.is_none());
+            expect_true!(!obj.mu.raw_mutex().is_held());
+        }
+
+        // Exercise `lock_adoptable_with`, `KMutexGuard::take`, `Adoptable::take_from`,
+        // `KMutexGuard::adopt_from`, `KMutexGuard::move_from`, and `MutexSpinMaxDurationPolicy`
+        // (`call_unlocked`).
+        {
+            ksync::lock!(let guard_with = obj.mu.lock_adoptable_with(()));
+            expect_true!(guard_with.mutex().is_some_and(|m| core::ptr::eq(m, &obj.mu)));
+        }
+        {
+            ksync::lock!(let mut g1 = obj.mu.lock());
+            ksync::lock!(let mut taken = g1.as_mut().take());
+            expect_true!(g1.is_none());
+            expect_true!(taken.is_locked_by(&obj.mu));
+
+            ksync::lock!(let mut g2 = ksync::KMutexGuard::adopt(taken.as_mut()));
+            expect_true!(taken.is_none());
+            expect_true!(g2.is_locked_by(&obj.mu));
+
+            g1.as_mut().move_from(g2.as_mut());
+            expect_true!(g2.is_none());
+            expect_true!(g1.is_locked_by(&obj.mu));
+
+            taken.as_mut().take_from(g1.as_mut());
+            expect_true!(g1.is_none());
+            expect_true!(taken.is_locked_by(&obj.mu));
+
+            g2.as_mut().adopt_from(taken.as_mut());
+            expect_true!(taken.is_none());
+            expect_true!(g2.is_locked_by(&obj.mu));
+        }
+        {
+            ksync::lock!(
+                let mut spin_guard =
+                    obj.mu.lock_adoptable_policy_with::<MutexSpinMaxDurationPolicy>(10_000)
+            );
+            expect_true!(spin_guard.is_locked_by(&obj.mu));
+            let held = spin_guard.as_mut().call_unlocked(|| obj.mu.raw_mutex().is_held());
+            expect_true!(!held);
+            expect_true!(obj.mu.raw_mutex().is_held());
+            // SAFETY: `spin_guard.token()` witnesses `obj.mu` on `obj`.
+            expect_eq!(*unsafe { obj.guard_mu(spin_guard.token()) }.value(), 7);
+        }
+
+        // Exercise `NoIrqSavePolicy` on `TrackedMonitoredSpinlock` (IRQ-safe per-CPU
+        // `ThreadLockState` entry relocation and `SourceTag` `GuardState` preservation across
+        // `move_from` and `call_unlocked`).
+        stack_pin_init!(let outer_irq = pin_init!(GuardedSpinlockObj {
+            mu <- ksync::KMutex::init(),
+            value: 0.into(),
+        }));
+        stack_pin_init!(let mon_spin = pin_init!(GuardedMonitoredSpinlockObj {
+            mu <- ksync::KMutex::init(),
+            value: 50.into(),
+        }));
+        {
+            ksync::lock!(let _irq_guard = outer_irq.lock_mu());
+            ksync::lock!(
+                let mut sa1 = mon_spin
+                    .mu
+                    .lock_adoptable_policy_with::<NoIrqSavePolicy>(ksync::source_tag!())
+            );
+            ksync::lock!(let mut sa2 = ksync::Adoptable::empty());
+            sa2.as_mut().move_from(sa1.as_mut());
+            expect_true!(sa1.is_none());
+            expect_true!(sa2.is_locked_by(&mon_spin.mu));
+            sa2.as_mut().call_unlocked(|| {});
+            ksync::lock!(let mut sg = mon_spin.mu.adopt(sa2.as_mut()));
+            expect_true!(sa2.is_none());
+            let mut tg = mon_spin.guard_mu_mut_from_guard(sg.as_mut());
+            expect_eq!(*tg.value(), 50);
+            *tg.reborrow().value_mut() = 55;
+        }
+
+        // Exercise `TrackedCriticalMutex` and `lock_adoptable_policy::<CriticalMutexPolicy>()`.
+        stack_pin_init!(let crit = pin_init!(GuardedCriticalMutexObj {
+            mu <- ksync::KMutex::init(),
+            value: 11.into(),
+        }));
+        {
+            ksync::lock!(let mut crit_guard = crit.mu.lock_adoptable());
+            let held = crit_guard.as_mut().call_unlocked(|| false);
+            expect_true!(!held);
+            crit_guard.as_mut().call_untracked(|token| {
+                // SAFETY: `token` witnesses exclusive access to `crit.mu` on `crit`.
+                *unsafe { crit.guard_mu_mut(token) }.value_mut() = 12;
+            });
+        }
+        {
+            ksync::lock!(let cg = crit.lock_mu());
+            expect_eq!(*cg.value(), 12);
+        }
+
+        stack_pin_init!(let untracked = pin_init!(GuardedUntrackedMutexObj {
+            mu <- ksync::KMutex::init(),
+            value: 1.into(),
+        }));
+        {
+            ksync::lock!(
+                let mut uguard = untracked.mu.lock_adoptable_policy::<CriticalMutexPolicy>()
+            );
+            expect_true!(uguard.is_locked_by(&untracked.mu));
+            // SAFETY: `uguard.token_mut()` witnesses exclusive access to `untracked.mu`.
+            *unsafe { untracked.guard_mu_mut(uguard.as_mut().token_mut()) }.value_mut() = 2;
+        }
+
+        stack_pin_init!(let a = pin_init!(GuardedNestableCriticalMutexObj {
+            mu <- ksync::KMutex::init(),
+            value: 10.into(),
+        }));
+        stack_pin_init!(let b = pin_init!(GuardedNestableCriticalMutexObj {
+            mu <- ksync::KMutex::init(),
+            value: 20.into(),
+        }));
+
+        {
+            ksync::lock!(
+                let mut ga = a.mu.lock_adoptable_policy_with::<CriticalMutexOrderedPolicy>(0)
+            );
+            ksync::lock!(
+                let mut gb = b.mu.lock_adoptable_policy_with::<CriticalMutexOrderedPolicy>(1)
+            );
+            ksync::lock!(let mut moved_gb = ksync::Adoptable::from_adoptable(gb.as_mut()));
+            expect_true!(gb.is_none());
+            moved_gb.as_mut().call_unlocked(|| {});
+            // SAFETY: The tokens witness `a.mu` on `a` and `b.mu` on `b` respectively.
+            let sum =
+                unsafe { *a.guard_mu(ga.token()).value() + *b.guard_mu(moved_gb.token()).value() };
+            // SAFETY: As above, with exclusive access.
+            *unsafe { b.guard_mu_mut(moved_gb.as_mut().token_mut()) }.value_mut() = sum;
+        }
+
+        {
+            ksync::lock!(let gb = b.lock_mu());
+            expect_eq!(*gb.value(), 30);
+        }
+        // SAFETY: FFI call to query the thread-local lockdep test result.
+        if unsafe { cpp_ksync_test_lock_validation_enabled() } {
+            // SAFETY: FFI call to query the thread-local lockdep test result.
+            expect_eq!(unsafe { cpp_ksync_test_lockdep_last_result() }, LOCKDEP_RESULT_SUCCESS);
+
+            struct LockdepExceptBlockGuard;
+            impl Drop for LockdepExceptBlockGuard {
+                fn drop(&mut self) {
+                    kprintln!("[===KSYNC LOCKDEP EXCEPT BLOCK END===]");
+                }
+            }
+            kprintln!("[===KSYNC LOCKDEP EXCEPT BLOCK START===]");
+            let _except_block = LockdepExceptBlockGuard;
+
+            stack_pin_init!(let na = pin_init!(GuardedNonFatalNestableCriticalMutexObj {
+                mu <- ksync::KMutex::init(),
+                value: 0.into(),
+            }));
+            stack_pin_init!(let nb = pin_init!(GuardedNonFatalNestableCriticalMutexObj {
+                mu <- ksync::KMutex::init(),
+                value: 0.into(),
+            }));
+
+            // Verify descending orders (`na` at 1, then `nb` at 0) are caught for `Adoptable`
+            // even after moving the first guard into a new pinned slot before acquiring the
+            // second.
+            {
+                ksync::lock!(
+                    let mut a_na =
+                        na.mu.lock_adoptable_policy_with::<CriticalMutexOrderedPolicy>(1)
+                );
+                ksync::lock!(let _moved_na = ksync::Adoptable::from_adoptable(a_na.as_mut()));
+                ksync::lock!(
+                    let _nb = nb.mu.lock_adoptable_policy_with::<CriticalMutexOrderedPolicy>(0)
+                );
+                // SAFETY: FFI call to query the thread-local lockdep test result.
+                let res = unsafe { cpp_ksync_test_lockdep_last_result() };
+                expect_eq!(res, LOCKDEP_RESULT_INVALID_NESTING);
+            }
         }
     }
 }

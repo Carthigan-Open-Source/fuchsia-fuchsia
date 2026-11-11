@@ -373,6 +373,23 @@ mod tests {
 
     #[test]
     fn test_brwlock_projections() {
+        // Compile-time check that `BrwLockPiReadGuard`, `BrwLockPiWriteGuard`, and the
+        // `#[ksync::guarded]` wrapper guards do not implement `Unpin`.
+        trait AmbiguousIfUnpin<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfUnpin<()> for T {}
+        impl<T: ?Sized + Unpin> AmbiguousIfUnpin<u8> for T {}
+
+        <crate::BrwLockPiReadGuard<'static, DatabaseLockClass, RawBrwLockPi> as AmbiguousIfUnpin<
+            _,
+        >>::check();
+        <crate::BrwLockPiWriteGuard<'static, DatabaseLockClass, RawBrwLockPi> as AmbiguousIfUnpin<
+            _,
+        >>::check();
+        <DatabaseLockReadGuard<'static> as AmbiguousIfUnpin<_>>::check();
+        <DatabaseLockWriteGuard<'static> as AmbiguousIfUnpin<_>>::check();
+
         stack_pin_init!(let db = pin_init!(Database {
             lock <- BrwLockPi::init(),
             data: Vec::new().into(),

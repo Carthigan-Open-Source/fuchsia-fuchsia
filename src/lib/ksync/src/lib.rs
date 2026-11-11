@@ -220,8 +220,8 @@ mod raw_userspace_brwlock;
 pub use brwlock::{BrwLockPi, BrwLockPiReadGuard, BrwLockPiWriteGuard};
 pub use kcell::{KCell, KCellInit, kcell_init};
 pub use kmutex::{
-    AliasedLock, KMutex, KMutexAliasedGuard, KMutexGuard, KMutexGuardMultiple, aliased_lock,
-    aliased_lock_policy, aliased_lock_policy_with, aliased_lock_with, guard_multiple,
+    Adoptable, AliasedLock, KMutex, KMutexAliasedGuard, KMutexGuard, KMutexGuardMultiple,
+    aliased_lock, aliased_lock_policy, aliased_lock_policy_with, aliased_lock_with, guard_multiple,
     guard_multiple_policy, guard_multiple_policy_with, guard_multiple_with,
 };
 pub use konce_cell::{KOnceCell, KOnceCellGuard};
@@ -236,8 +236,8 @@ pub use lockdep_tracked::{
 };
 pub use phantom_mutex::PhantomMutex;
 pub use raw_lock::{
-    ConstRawLock, ExclusiveLockPolicy, LockPolicy, RawAssertHeldLock, RawLock, RawSharedLock,
-    RawUntrackedIrqLock, RawUntrackedLock, RawUntrackedStatefulLock, TryLockPolicy,
+    AdoptableLockPolicy, ConstRawLock, ExclusiveLockPolicy, LockPolicy, RawAssertHeldLock, RawLock,
+    RawSharedLock, RawUntrackedIrqLock, RawUntrackedLock, RawUntrackedStatefulLock, TryLockPolicy,
 };
 pub use singleton::SingletonMutex;
 
