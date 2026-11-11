@@ -677,6 +677,48 @@ class UsbAdbTest : public testing::Test {
     });
   }
 
+  // Runs until |count| requests are queued on the fake bulk IN endpoint.
+  void WaitForBulkInPending(size_t count) {
+    driver_test_.runtime().RunUntil([&]() {
+      size_t pending = 0;
+      driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+        pending = env.fake_dev_->fake_endpoint(kBulkInEp).pending_request_count();
+      });
+      return pending == count;
+    });
+  }
+
+  // Returns whether usb-adb-function's Inspect event history contains |expected_event|.
+  bool HasFunctionEvent(const std::string& expected_event) {
+    inspect::Inspector inspector;
+    driver_test_.RunInDriverContext(
+        [&](UsbAdbDevice& dev) { inspector = UsbAdbTestHelper::GetInspector(dev); });
+    ReadInspect(inspector);
+    const auto* event_history = hierarchy().GetByPath({"usb-adb-function", "event_history"});
+    if (event_history == nullptr) {
+      return false;
+    }
+    for (const auto& child : event_history->children()) {
+      const auto* event_prop = child.node().get_property<inspect::StringPropertyValue>("event");
+      if (event_prop != nullptr && event_prop->value() == expected_event) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Queues |data| on |usb_impl| after arranging for its bulk IN request to complete, and waits for
+  // the transfer to finish.
+  void SendTxData(fidl::WireSyncClient<fadb::UsbAdbImpl>& usb_impl, std::vector<uint8_t> data) {
+    driver_test_.RunInEnvironmentTypeContext([size = data.size()](UsbAdbEnvironment& env) {
+      env.fake_dev_->fake_endpoint(kBulkInEp).RequestComplete(ZX_OK, size);
+    });
+    auto result =
+        usb_impl->QueueTx(fidl::VectorView<uint8_t>::FromExternal(data.data(), data.size()));
+    ASSERT_TRUE(result.ok());
+    ASSERT_TRUE(result->is_ok());
+  }
+
   // Simulates the host starting an adb session: the host's CNXN is passed to the client, and the
   // device replies. Defined below, after the adb header helpers.
   void StartHostSession(fidl::WireSyncClient<fadb::UsbAdbImpl>& usb_impl);
@@ -830,8 +872,10 @@ TEST_F(UsbAdbTest, RecvAdbMessage) {
 }
 
 // Returns an adb packet header (struct amessage) for |command| with a valid magic.
-std::vector<uint8_t> AdbHeader(uint32_t command) {
-  const uint32_t fields[] = {command, 0x01000001, 256 * 1024, 0, 0, command ^ 0xffffffff};
+std::vector<uint8_t> AdbHeader(uint32_t command, uint32_t data_length = 0) {
+  const uint32_t fields[] = {
+      command, 0x01000001, 256 * 1024, data_length, 0, command ^ 0xffffffff,
+  };
   std::vector<uint8_t> header(sizeof(fields));
   memcpy(header.data(), fields, sizeof(fields));
   return header;
@@ -839,6 +883,33 @@ std::vector<uint8_t> AdbHeader(uint32_t command) {
 
 constexpr uint32_t kAdbCnxn = 0x4e584e43;
 constexpr uint32_t kAdbWrte = 0x45545257;
+constexpr uint32_t kAdbAuth = 0x48545541;
+constexpr uint32_t kAdbStls = 0x534c5453;
+
+// Queues |data| on |usb_impl|. Sets |*ok| to whether the QueueTx succeeded, then sets |*done|.
+void QueueTxAsync(fidl::WireClient<fadb::UsbAdbImpl>& usb_impl, std::vector<uint8_t>& data,
+                  std::atomic<bool>* done, std::atomic<bool>* ok = nullptr) {
+  usb_impl->QueueTx(fidl::VectorView<uint8_t>::FromExternal(data.data(), data.size()))
+      .ThenExactlyOnce([done, ok](auto& result) {
+        if (ok != nullptr) {
+          *ok = result.ok() && result->is_ok();
+        }
+        *done = true;
+      });
+}
+
+// Issues |count| Receive() calls on |usb_impl| and appends the received sizes to |*sizes|.
+void ReceiveAsync(fidl::WireClient<fadb::UsbAdbImpl>& usb_impl, size_t count,
+                  std::vector<size_t>* sizes, std::atomic<size_t>* received) {
+  for (size_t i = 0; i < count; ++i) {
+    usb_impl->Receive().ThenExactlyOnce([sizes, received](auto& response) {
+      ASSERT_TRUE(response.ok());
+      ASSERT_TRUE(response->is_ok());
+      sizes->push_back(response->value()->data.size());
+      (*received)++;
+    });
+  }
+}
 
 void UsbAdbTest::StartHostSession(fidl::WireSyncClient<fadb::UsbAdbImpl>& usb_impl) {
   driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
@@ -852,26 +923,125 @@ void UsbAdbTest::StartHostSession(fidl::WireSyncClient<fadb::UsbAdbImpl>& usb_im
   ASSERT_NO_FATAL_FAILURE(SendTestData(usb_impl, 100));
 }
 
-TEST_F(UsbAdbTest, CnxnDuringHostSessionRestartsUsb) {
+TEST_F(UsbAdbTest, CnxnAtPacketBoundaryWithTxIdleResetsSessionInPlace) {
+  auto usb_impl_sync = NormalStartAdb();
+  EventHandler handler;
+  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl_sync, handler);
+
+  // The host starts a session and the device replies, leaving nothing in flight.
+  ASSERT_NO_FATAL_FAILURE(StartHostSession(usb_impl_sync));
+
+  auto usb_impl = fidl::WireClient<fadb::UsbAdbImpl>(
+      usb_impl_sync.TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  constexpr uint32_t kBannerSize = 32;
+  std::vector<uint8_t> new_cnxn_hdr = AdbHeader(kAdbCnxn, kBannerSize);
+  std::vector<uint8_t> new_cnxn_banner(kBannerSize, 'h');
+  std::vector<uint8_t> stale_wrte_hdr = AdbHeader(kAdbWrte, 22);
+  std::vector<uint8_t> stale_wrte_payload(22, 0xcd);
+
+  // Queues |data| and checks that it is dropped with ZX_OK, rather than sent ahead of the answer to
+  // the new CNXN.
+  auto expect_tx_dropped = [&](std::vector<uint8_t>& data) {
+    std::atomic<bool> done = false;
+    std::atomic<bool> ok = false;
+    QueueTxAsync(usb_impl, data, &done, &ok);
+    driver_test_.runtime().RunUntil([&]() { return done.load(); });
+    EXPECT_TRUE(ok.load());
+    driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+      EXPECT_EQ(env.fake_dev_->fake_endpoint(kBulkInEp).pending_request_count(), 0u);
+    });
+  };
+
+  // The idle host adb server is restarted three times in a row, as test frameworks do between
+  // tests, and the client answers each new CNXN differently. Each time, the new server sends a CNXN
+  // header and its banner at a clean bulk OUT packet boundary. With nothing in flight in either
+  // direction, the driver resets the session in place: it does not restart USB and passes the CNXN
+  // to the client.
+  for (uint32_t answer : {kAdbAuth, kAdbStls, kAdbCnxn}) {
+    SCOPED_TRACE(testing::Message() << "answer command " << answer);
+    std::vector<uint8_t> answer_hdr = AdbHeader(answer, 16);
+    std::vector<uint8_t> answer_payload(16, 'd');
+    std::atomic<size_t> rx_count = 0;
+    std::vector<size_t> rx_sizes;
+
+    // 1. Until the client has received the whole CNXN, anything it queues belongs to the previous
+    // session, even an answer to a CNXN.
+    driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+      env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, new_cnxn_hdr);
+    });
+    driver_test_.runtime().RunUntil([&]() {
+      size_t pending_replies = 0;
+      driver_test_.RunInDriverContext(
+          [&](UsbAdbDevice& dev) { pending_replies = UsbAdbTestHelper::PendingRepliesCount(dev); });
+      return pending_replies == 1u;
+    });
+    expect_tx_dropped(answer_hdr);
+    ReceiveAsync(usb_impl, 1, &rx_sizes, &rx_count);
+    driver_test_.runtime().RunUntil([&]() { return rx_count.load() == 1u; });
+    expect_tx_dropped(answer_hdr);
+    driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+      env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, new_cnxn_banner);
+    });
+    ReceiveAsync(usb_impl, 1, &rx_sizes, &rx_count);
+    driver_test_.runtime().RunUntil([&]() { return rx_count.load() == 2u; });
+    EXPECT_EQ(rx_sizes, (std::vector<size_t>{kAdbHeaderSize, kBannerSize}));
+
+    // 2. Packets for the previous session that the client queues before it answers the new CNXN
+    // are dropped. That includes a header whose payload never comes, because adbd cancelled its
+    // queued writes when it received the new CNXN.
+    expect_tx_dropped(stale_wrte_hdr);
+    expect_tx_dropped(stale_wrte_payload);
+    expect_tx_dropped(stale_wrte_hdr);
+
+    // 3. The client's answer to the new CNXN (CNXN, AUTH or STLS) is sent on bulk IN.
+    std::atomic<bool> answer_hdr_done = false;
+    std::atomic<bool> answer_hdr_ok = false;
+    std::atomic<bool> answer_payload_done = false;
+    std::atomic<bool> answer_payload_ok = false;
+    QueueTxAsync(usb_impl, answer_hdr, &answer_hdr_done, &answer_hdr_ok);
+    QueueTxAsync(usb_impl, answer_payload, &answer_payload_done, &answer_payload_ok);
+    WaitForBulkInPending(2);
+    driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+      env.fake_dev_->fake_endpoint(kBulkInEp).RequestComplete(ZX_OK, answer_hdr.size());
+      env.fake_dev_->fake_endpoint(kBulkInEp).RequestComplete(ZX_OK, answer_payload.size());
+    });
+    driver_test_.runtime().RunUntil(
+        [&]() { return answer_hdr_done.load() && answer_payload_done.load(); });
+    EXPECT_TRUE(answer_hdr_ok.load());
+    EXPECT_TRUE(answer_payload_ok.load());
+  }
+
+  driver_test_.RunInDriverContext(
+      [](UsbAdbDevice& dev) { EXPECT_EQ(UsbAdbTestHelper::state(dev), State::kOnline); });
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 0u); });
+  EXPECT_TRUE(HasFunctionEvent("host_reconnected: CNXN in-place"));
+  EXPECT_FALSE(HasFunctionEvent("reset_usb_on_stop"));
+
+  usb_impl = {};
+  SafeStopDriver();
+}
+
+TEST_F(UsbAdbTest, CnxnBeforeClientAnswersPreviousCnxnRestartsUsb) {
   auto usb_impl = NormalStartAdb();
   EventHandler handler;
   handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
   ExpectHandleOneEventSafe(usb_impl, handler);
+  ASSERT_NO_FATAL_FAILURE(StartHostSession(usb_impl));
 
-  // The host starts a session. Its CNXN is passed to the client as usual.
+  // 1. A restarted host adb server's CNXN resets the session in place, and the client receives it.
   driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
     env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, AdbHeader(kAdbCnxn));
   });
-  auto first = usb_impl->Receive();
-  ASSERT_TRUE(first.ok());
-  ASSERT_TRUE(first->is_ok());
-  EXPECT_EQ(first->value()->data.size(), AdbHeader(kAdbCnxn).size());
+  auto rx = usb_impl->Receive();
+  ASSERT_TRUE(rx.ok());
+  ASSERT_TRUE(rx->is_ok());
+  EXPECT_EQ(rx->value()->data.size(), kAdbHeaderSize);
 
-  // The device replies, which establishes the session.
-  ASSERT_NO_FATAL_FAILURE(SendTestData(usb_impl, 100));
-
-  // The host adb server restarts and sends a new CNXN without a USB disconnect. The driver restarts
-  // USB: the client is told the device is offline and its connection is closed.
+  // 2. The server is restarted again before the client answers that CNXN. The answer would go to
+  // the new server, so the driver restarts USB.
   handler.expected_statuses_.emplace(0);
   driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
     env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, AdbHeader(kAdbCnxn));
@@ -882,6 +1052,159 @@ TEST_F(UsbAdbTest, CnxnDuringHostSessionRestartsUsb) {
   WaitForState(State::kAwaitingUsbConnection);
   driver_test_.RunInEnvironmentTypeContext(
       [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 1u); });
+  EXPECT_TRUE(HasFunctionEvent("host_reconnected: CNXN in-place"));
+  EXPECT_TRUE(HasFunctionEvent("host_reconnected: CNXN tx-busy"));
+
+  usb_impl = {};
+  SafeStopDriver();
+}
+
+TEST_F(UsbAdbTest, CnxnWhileBulkInBusyRestartsUsb) {
+  auto usb_impl_sync = NormalStartAdb();
+  EventHandler handler;
+  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl_sync, handler);
+  ASSERT_NO_FATAL_FAILURE(StartHostSession(usb_impl_sync));
+
+  auto usb_impl = fidl::WireClient<fadb::UsbAdbImpl>(
+      usb_impl_sync.TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  // 1. The device is sending a packet when the host adb server is killed, so the packet is left
+  // unread on bulk IN. The new host connection may read it before its CNXN arrives.
+  std::vector<uint8_t> stale_wrte_hdr = AdbHeader(kAdbWrte, 22);
+  std::vector<uint8_t> stale_wrte_payload(22, 0xcd);
+  std::atomic<bool> stale_hdr_done = false;
+  std::atomic<bool> stale_payload_done = false;
+  QueueTxAsync(usb_impl, stale_wrte_hdr, &stale_hdr_done);
+  QueueTxAsync(usb_impl, stale_wrte_payload, &stale_payload_done);
+  WaitForBulkInPending(2);
+
+  // 2. The new host connection's CNXN arrives at a clean bulk OUT packet boundary. Because bulk IN
+  // is busy, the driver restarts USB.
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, AdbHeader(kAdbCnxn));
+  });
+  WaitForState(State::kAwaitingUsbConnection);
+  driver_test_.runtime().RunUntil(
+      [&]() { return stale_hdr_done.load() && stale_payload_done.load(); });
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 1u); });
+  EXPECT_TRUE(HasFunctionEvent("host_reconnected: CNXN tx-busy"));
+  EXPECT_FALSE(HasFunctionEvent("host_reconnected: CNXN in-place"));
+
+  usb_impl = {};
+  SafeStopDriver();
+}
+
+TEST_F(UsbAdbTest, CnxnWhileOutgoingPacketIsIncompleteRestartsUsb) {
+  auto usb_impl = NormalStartAdb();
+  EventHandler handler;
+  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl, handler);
+  ASSERT_NO_FATAL_FAILURE(StartHostSession(usb_impl));
+
+  // 1. The client has sent the header of a WRTE packet but not yet queued its payload when the host
+  // adb server is killed. A new host connection would receive the payload without its header.
+  ASSERT_NO_FATAL_FAILURE(SendTxData(usb_impl, AdbHeader(kAdbWrte, 100)));
+  WaitForBulkInPending(0);
+
+  // 2. The new host connection's CNXN arrives at a clean bulk OUT packet boundary while bulk IN is
+  // idle. Because the outgoing packet is incomplete, the driver restarts USB.
+  handler.expected_statuses_.emplace(0);
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, AdbHeader(kAdbCnxn));
+  });
+  ExpectHandleOneEventSafe(usb_impl, handler);
+  EXPECT_EQ(usb_impl.HandleOneEvent(handler).status(), ZX_ERR_PEER_CLOSED);
+
+  WaitForState(State::kAwaitingUsbConnection);
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 1u); });
+  EXPECT_TRUE(HasFunctionEvent("host_reconnected: CNXN tx-busy"));
+
+  usb_impl = {};
+  SafeStopDriver();
+}
+
+TEST_F(UsbAdbTest, CnxnDuringIncompletePayloadRestartsUsb) {
+  auto usb_impl = NormalStartAdb();
+  EventHandler handler;
+  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl, handler);
+
+  // The host starts a session and the device replies.
+  ASSERT_NO_FATAL_FAILURE(StartHostSession(usb_impl));
+
+  // The host begins sending a WRTE packet with a 2048-byte payload, delivers the header and the
+  // first 1024 bytes, and is then killed before sending the remaining 1024 bytes.
+  std::vector<uint8_t> wrte_hdr = AdbHeader(kAdbWrte, 2048);
+  std::vector<uint8_t> partial_payload(1024, 0xef);
+  driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, wrte_hdr);
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, partial_payload);
+  });
+  for (size_t expected_len : {kAdbHeaderSize, partial_payload.size()}) {
+    auto rx = usb_impl->Receive();
+    ASSERT_TRUE(rx.ok());
+    ASSERT_TRUE(rx->is_ok());
+    EXPECT_EQ(rx->value()->data.size(), expected_len);
+  }
+
+  // The restarted host adb server sends a new CNXN while the client's packet reader is still
+  // waiting for the remaining 1024 bytes of the interrupted WRTE payload. The driver restarts USB.
+  handler.expected_statuses_.emplace(0);
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, AdbHeader(kAdbCnxn));
+  });
+  ExpectHandleOneEventSafe(usb_impl, handler);
+  EXPECT_EQ(usb_impl.HandleOneEvent(handler).status(), ZX_ERR_PEER_CLOSED);
+
+  WaitForState(State::kAwaitingUsbConnection);
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 1u); });
+  EXPECT_TRUE(HasFunctionEvent("host_reconnected: CNXN rx-busy"));
+
+  usb_impl = {};
+  SafeStopDriver();
+}
+
+// Regression test for a reconnect loop: each new host connection received the start of the
+// client's reply to the previous connection's CNXN, and the in-place reset for its own CNXN then
+// dropped the rest of that reply, breaking the host's packet framing and making it reconnect again.
+TEST_F(UsbAdbTest, CnxnWithUndeliveredBulkOutDataRestartsUsb) {
+  auto usb_impl = NormalStartAdb();
+  EventHandler handler;
+  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl, handler);
+  ASSERT_NO_FATAL_FAILURE(StartHostSession(usb_impl));
+
+  // 1. The previous host connection sent a WRTE that the client has not read yet...
+  std::vector<uint8_t> wrte_hdr = AdbHeader(kAdbWrte, 10);
+  std::vector<uint8_t> wrte_payload(10, 0xab);
+  driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, wrte_hdr);
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, wrte_payload);
+  });
+  driver_test_.runtime().RunUntil([&]() {
+    size_t pending_replies = 0;
+    driver_test_.RunInDriverContext(
+        [&](UsbAdbDevice& dev) { pending_replies = UsbAdbTestHelper::PendingRepliesCount(dev); });
+    return pending_replies == 2u;
+  });
+
+  // 2. ...when a new host connection's CNXN arrives at a packet boundary. Because bulk OUT data is
+  // still waiting for the client, the driver restarts USB.
+  handler.expected_statuses_.emplace(0);
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, AdbHeader(kAdbCnxn));
+  });
+  ExpectHandleOneEventSafe(usb_impl, handler);
+  EXPECT_EQ(usb_impl.HandleOneEvent(handler).status(), ZX_ERR_PEER_CLOSED);
+
+  WaitForState(State::kAwaitingUsbConnection);
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 1u); });
+  EXPECT_TRUE(HasFunctionEvent("host_reconnected: CNXN rx-busy"));
 
   usb_impl = {};
   SafeStopDriver();
@@ -917,6 +1240,84 @@ TEST_F(UsbAdbTest, CnxnAfterInterruptedTransferRestartsUsb) {
   WaitForState(State::kAwaitingUsbConnection);
   driver_test_.RunInEnvironmentTypeContext(
       [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 1u); });
+  // Nothing else is in flight, so only the stale data in front of the CNXN makes bulk OUT busy.
+  EXPECT_TRUE(HasFunctionEvent("host_reconnected: CNXN rx-busy"));
+
+  usb_impl = {};
+  SafeStopDriver();
+}
+
+// Some hosts send a packet's header and payload in one transfer, or more than one packet in a
+// transfer, e.g. when they don't end a payload that fills whole USB packets with a zero-length
+// packet. The driver still tracks where packets start.
+TEST_F(UsbAdbTest, CnxnAfterCoalescedPacketsRestartsUsb) {
+  auto usb_impl = NormalStartAdb();
+  EventHandler handler;
+  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl, handler);
+  ASSERT_NO_FATAL_FAILURE(StartHostSession(usb_impl));
+
+  // 1. One transfer holds a whole WRTE packet with a 512-byte payload, then the header of the next
+  // WRTE packet and the first 10 bytes of its 100-byte payload.
+  std::vector<uint8_t> transfer = AdbHeader(kAdbWrte, kBulkMaxPacket);
+  transfer.resize(transfer.size() + kBulkMaxPacket, 0xab);
+  std::vector<uint8_t> next_hdr = AdbHeader(kAdbWrte, 100);
+  transfer.insert(transfer.end(), next_hdr.begin(), next_hdr.end());
+  transfer.resize(transfer.size() + 10, 0xcd);
+  driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, transfer);
+  });
+  auto rx = usb_impl->Receive();
+  ASSERT_TRUE(rx.ok());
+  ASSERT_TRUE(rx->is_ok());
+  EXPECT_EQ(rx->value()->data.size(), transfer.size());
+
+  // 2. The host adb server is killed, and the new server's CNXN arrives at a packet boundary.
+  // Because the client is still waiting for the rest of the second packet, the driver restarts USB.
+  handler.expected_statuses_.emplace(0);
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, AdbHeader(kAdbCnxn));
+  });
+  ExpectHandleOneEventSafe(usb_impl, handler);
+  EXPECT_EQ(usb_impl.HandleOneEvent(handler).status(), ZX_ERR_PEER_CLOSED);
+
+  WaitForState(State::kAwaitingUsbConnection);
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 1u); });
+  EXPECT_TRUE(HasFunctionEvent("host_reconnected: CNXN rx-busy"));
+
+  usb_impl = {};
+  SafeStopDriver();
+}
+
+// The host adb server is killed after sending its first CNXN's header but before its banner, so the
+// client is waiting for the banner when the new server's CNXN arrives. The device hasn't sent
+// anything yet, but the client holds part of a packet, so the driver restarts USB.
+TEST_F(UsbAdbTest, CnxnWhileFirstCnxnIsIncompleteRestartsUsb) {
+  auto usb_impl = NormalStartAdb();
+  EventHandler handler;
+  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl, handler);
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, AdbHeader(kAdbCnxn, 32));
+  });
+  auto rx = usb_impl->Receive();
+  ASSERT_TRUE(rx.ok());
+  ASSERT_TRUE(rx->is_ok());
+  EXPECT_EQ(rx->value()->data.size(), kAdbHeaderSize);
+
+  handler.expected_statuses_.emplace(0);
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, AdbHeader(kAdbCnxn));
+  });
+  ExpectHandleOneEventSafe(usb_impl, handler);
+  EXPECT_EQ(usb_impl.HandleOneEvent(handler).status(), ZX_ERR_PEER_CLOSED);
+
+  WaitForState(State::kAwaitingUsbConnection);
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 1u); });
+  EXPECT_TRUE(HasFunctionEvent("host_reconnected: CNXN rx-busy"));
 
   usb_impl = {};
   SafeStopDriver();
@@ -1062,6 +1463,65 @@ TEST_F(UsbAdbTest, OfflineTxDoesNotStartHostSession) {
   driver_test_.RunInEnvironmentTypeContext(
       [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 0u); });
 
+  SafeStopDriver();
+}
+
+// A packet header that the client queued while offline is sent once USB is online. The driver still
+// knows that the packet is incomplete until the client has queued the rest of its payload.
+TEST_F(UsbAdbTest, CnxnWhileOfflineQueuedPacketIsIncompleteRestartsUsb) {
+  auto [client_end, server_end] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
+  ASSERT_TRUE(client_->StartAdb(std::move(server_end)).ok());
+  auto usb_impl = fidl::WireClient<fadb::UsbAdbImpl>(
+      std::move(client_end), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  // 1. While offline, the client queues the header of a WRTE packet with a 100-byte payload.
+  std::vector<uint8_t> wrte_hdr = AdbHeader(kAdbWrte, 100);
+  std::atomic<bool> hdr_done = false;
+  QueueTxAsync(usb_impl, wrte_hdr, &hdr_done);
+  driver_test_.runtime().RunUntil([&]() {
+    size_t count = 0;
+    driver_test_.RunInDriverContext(
+        [&](UsbAdbDevice& dev) { count = UsbAdbTestHelper::TxPendingReqsCount(dev); });
+    return count == 1u;
+  });
+
+  // 2. USB comes online and the header is sent. The host's first CNXN reaches the client.
+  WaitConfigured();
+  EnableUsb();
+  WaitForBulkInPending(1);
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkInEp).RequestComplete(ZX_OK, kAdbHeaderSize);
+  });
+  driver_test_.runtime().RunUntil([&]() { return hdr_done.load(); });
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, AdbHeader(kAdbCnxn));
+  });
+  std::atomic<size_t> rx_count = 0;
+  std::vector<size_t> rx_sizes;
+  ReceiveAsync(usb_impl, 1, &rx_sizes, &rx_count);
+  driver_test_.runtime().RunUntil([&]() { return rx_count.load() == 1u; });
+
+  // 3. The client sends 60 of the 100 payload bytes, which starts the host session.
+  std::vector<uint8_t> partial_payload(60, 0xab);
+  std::atomic<bool> payload_done = false;
+  QueueTxAsync(usb_impl, partial_payload, &payload_done);
+  WaitForBulkInPending(1);
+  driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkInEp).RequestComplete(ZX_OK, partial_payload.size());
+  });
+  driver_test_.runtime().RunUntil([&]() { return payload_done.load(); });
+
+  // 4. The host adb server is restarted while the packet is incomplete. Bulk IN is idle, but the
+  // outgoing packet isn't complete, so the driver restarts USB.
+  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, AdbHeader(kAdbCnxn));
+  });
+  WaitForState(State::kAwaitingUsbConnection);
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 1u); });
+  EXPECT_TRUE(HasFunctionEvent("host_reconnected: CNXN tx-busy"));
+
+  usb_impl = {};
   SafeStopDriver();
 }
 
