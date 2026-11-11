@@ -60,7 +60,9 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
    - Never `# @bazel2gn:skip` a `visibility` attribute (the GN copy becomes public). If a GN
      `group("tests")` in another package needs the target, add that package to `visibility`.
 **Build-only scope**: Edit only `BUILD.gn` and `BUILD.bazel` files (plus a new custom test `.cml`
-when required). Planter must NEVER modify `//zircon/vdso/**` or `//build/**` (except
+when required, or minor string-literal additions/removals in existing lists in `.bzl`/`.gni` files
+outside `//build/`, which are routed to a designated Bazel reviewer with an unresolvable CL
+comment). Planter must NEVER modify `//zircon/vdso/**` or `//build/**` (except
 `//build/beads/**` and removing allowlist entries from
 `build/bazel/rules/rust/generate_unit_tests.bzl`), and must NEVER add or modify macros or rules in
 `.bzl` or `.gni` files. Note that needing to modify `//build/config/**` should be rare and Planter
@@ -68,8 +70,9 @@ does not handle it well, which can lead to lots of dispute comments; if a human 
 continue, `//build/config/**` changes must be separated into a separate CL and not treated as a
 migration. If a migration requires modifying `//build/` (such as `//build/config/**`,
 `//build/bazel/BUILD.gn`, or `//build/bazel/rules/**`), `//zircon/vdso/**`, or adding/modifying
-macros or rules in `.bzl`/`.gni` files, abort the migration immediately, revert all workspace
-changes (`modified_files: []`), and set `"macro_change_needed": true` and
+macros or rules in `.bzl`/`.gni` files beyond minor string-literal list changes outside `//build/`,
+abort the migration immediately, revert all workspace changes (`modified_files: []`), and set
+`"macro_change_needed": true` and
 `"macro_handoff_markdown": "# Macro/Rule Modification Handoff\n..."` in `CoderReport` detailing the
 exact prerequisite changes needed so another agent or developer can pick it up. Never edit
 `.rs`/`.cc`/`.h` sources except narrow

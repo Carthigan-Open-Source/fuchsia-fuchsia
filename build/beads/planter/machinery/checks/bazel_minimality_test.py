@@ -5064,9 +5064,16 @@ class BazelMinimalityScopeAndMacroTest(unittest.TestCase):
                     + '"""Rules."""\n\nX = []\n',
                     "build/foo/BUILD.gn": 'group("foo") {}\n',
                     "build/beads/planter/doc.md": "# Doc\n",
-                    "sdk/atom_lists.bzl": HEADER + '"""Atoms."""\n\nA = []\n',
+                    "sdk/atom_lists.bzl": HEADER
+                    + '"""Atoms."""\n\n'
+                    + "A = [\n"
+                    + '    "//src/keep:keep_idk",\n'
+                    + "]\n",
                     "sdk/fidl/category_lists.bzl": HEADER
-                    + '"""FIDL."""\n\nF = []\n',
+                    + '"""FIDL."""\n\n'
+                    + "F = [\n"
+                    + '    "//src/keep:keep_idk",\n'
+                    + "]\n",
                 },
             )
             edits = {
@@ -5078,9 +5085,17 @@ class BazelMinimalityScopeAndMacroTest(unittest.TestCase):
                 "build/foo/BUILD.gn": 'group("foo") { testonly = true }\n',
                 "build/beads/planter/doc.md": "# Updated\n",
                 "sdk/atom_lists.bzl": HEADER
-                + '"""Atoms."""\n\nA = ["//src/foo:foo_idk"]\n',
+                + '"""Atoms."""\n\n'
+                + "A = [\n"
+                + '    "//src/foo:foo_idk",\n'
+                + '    "//src/keep:keep_idk",\n'
+                + "]\n",
                 "sdk/fidl/category_lists.bzl": HEADER
-                + '"""FIDL."""\n\nF = ["//src/foo:foo_idk"]\n',
+                + '"""FIDL."""\n\n'
+                + "F = [\n"
+                + '    "//src/foo:foo_idk",\n'
+                + '    "//src/keep:keep_idk",\n'
+                + "]\n",
                 gen_rel: (
                     HEADER
                     + '"""Unit test allowlist."""\n\n'
@@ -5190,6 +5205,47 @@ class BazelMinimalityScopeAndMacroTest(unittest.TestCase):
                     "src/foo/defs.gni": "macro_or_rule_modification_forbidden",
                 },
             )
+
+    def test_minor_list_edits_allowed_outside_build(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "sdk/atom_lists.bzl": HEADER
+                    + '"""Atom lists."""\n\n'
+                    + "ATOMS = [\n"
+                    + '    "//sdk/lib/keep",\n'
+                    + '    "//sdk/lib/old",\n'
+                    + "]\n",
+                    "sdk/tests.gni": "sdk_tests = [\n"
+                    + '  "//sdk/lib/keep:tests",\n'
+                    + "]\n",
+                },
+            )
+            edits = {
+                "sdk/atom_lists.bzl": HEADER
+                + '"""Atom lists."""\n\n'
+                + "ATOMS = [\n"
+                + '    "//sdk/lib/keep",\n'
+                + '    "//sdk/lib/new",\n'
+                + "]\n",
+                "sdk/tests.gni": "sdk_tests = [\n"
+                + '  "//sdk/lib/keep:tests",\n'
+                + '  "//sdk/lib/new:tests",\n'
+                + "]\n",
+            }
+            for rel, content in edits.items():
+                with open(
+                    os.path.join(tmpdir, rel), "w", encoding="utf-8"
+                ) as f:
+                    f.write(content)
+            _git(tmpdir, "add", ".")
+            _git(tmpdir, "commit", "-q", "-m", "list edits")
+
+            findings = _run_minimality(
+                tmpdir, base, "sdk/lib/new", list(edits.keys())
+            )
+            self.assertEqual(findings, [])
 
 
 if __name__ == "__main__":

@@ -1479,6 +1479,34 @@ def is_allowed_bazel_rules_allowlist_removal(norm: str) -> bool:
     return True
 
 
+def is_minor_string_list_bzl_or_gni_edit(norm: str) -> bool:
+    """Allow only minor string-literal additions/removals in existing lists in .bzl/.gni files outside //build/."""
+    if not norm.endswith((".bzl", ".gni")) or norm.startswith(("build/", "zircon/vdso/")):
+        return False
+    base_txt = git_out(["show", f"{change_base}:{norm}"])
+    if not base_txt or not os.path.isfile(os.path.join(workdir, norm)):
+        return False
+    diff_lines = [
+        dl
+        for dl in git_lines(["diff", "--unified=0", change_base, "--", norm])
+        if dl[:1] in ("+", "-") and not dl.startswith(("+++", "---"))
+    ]
+    if not diff_lines:
+        return True
+    for dl in diff_lines:
+        body = dl[1:].strip()
+        if not body or body.startswith("#"):
+            continue
+        if not re.fullmatch(r'"[^"]+"\s*,?', body):
+            return False
+    try:
+        with open(os.path.join(workdir, norm), encoding="utf-8") as f:
+            cur_txt = f.read()
+    except OSError:
+        return False
+    return "[" in base_txt and "]" in base_txt and "[" in cur_txt and "]" in cur_txt
+
+
 # Check whether an upstream transitive dependency package only received narrow
 # AST-verified collateral BUILD.bazel edits (visibility, test_suite, or HOST_OS_CONSTRAINTS).
 def is_collateral_upstream_bazel_update(pkg_dir: str) -> bool:
@@ -2317,7 +2345,8 @@ def is_allowed_scope(path: str) -> bool:
     if norm in ALLOWED_GLOBAL_FILES:
         return True
     if norm.endswith((".bzl", ".gni")):
-        return False
+        if not is_minor_string_list_bzl_or_gni_edit(norm):
+            return False
     if not target_dirs:
         return True
     pkg_dir = os.path.dirname(norm)
@@ -2327,7 +2356,10 @@ def is_allowed_scope(path: str) -> bool:
         if (
             pkg_dir
             and td.startswith(pkg_dir + "/")
-            and os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel")
+            and (
+                os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel")
+                or norm.endswith((".bzl", ".gni"))
+            )
         ):
             return True
     if is_host_os_constraints_upgrade_edit(norm):
@@ -2349,7 +2381,7 @@ def is_allowed_scope(path: str) -> bool:
         return True
     if (
         os.path.basename(norm) in ("BUILD.bazel", "BUILD", "BUILD.gn")
-        or norm.endswith(".cml")
+        or norm.endswith((".bzl", ".gni", ".cml"))
     ) and references_in_scope_package_at_base(norm):
         # Collateral updates to an existing caller's BUILD.gn/BUILD.bazel (e.g. visibility,
         # test_suite registration, or bazel_host_tool wiring) are allowed, but full migration of
@@ -2412,6 +2444,10 @@ def is_allowed_scope(path: str) -> bool:
         and is_collateral_existing_bazel_edit(pkg_dir)
     ):
         return True
+    if norm in allowed_gni_files:
+        return True
+    if is_relative_name_registration_edit(norm):
+        return True
     if pkg_dir in allowed_lint_pkgs and os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel"):
         return True
     for prefix in ALLOWED_GLOBAL_PREFIXES:
@@ -2439,7 +2475,9 @@ def is_allowed_scope(path: str) -> bool:
     # Build files under bundles/ wire migrated targets and tests into CQ (test groups,
     # tests_barrier / bazel_target_test_suite_barrier of builder groups), which migrations
     # may need so exported bazel_test_suite tests reach tests.json only with their bundle.
-    if norm.startswith("bundles/") and os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel"):
+    if norm.startswith("bundles/") and (
+        os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel") or norm.endswith(".gni")
+    ):
         return True
     return is_rust_crates_build_file(norm)
 
@@ -2545,7 +2583,7 @@ for path in sorted(changed):
                     "abort the migration (`modified_files: []`)."
                 ),
             )
-        elif norm.endswith((".bzl", ".gni")):
+        elif norm.endswith((".bzl", ".gni")) and not is_minor_string_list_bzl_or_gni_edit(norm):
             _emit(
                 findings,
                 "macro_or_rule_modification_forbidden",
@@ -2554,7 +2592,8 @@ for path in sorted(changed):
                 1,
                 (
                     f"Planter must not add or modify macros or rules in '.bzl' or '.gni' files "
-                    f"('{path}')."
+                    f"('{path}'); only minor string-literal additions or removals in existing "
+                    "lists in '.bzl'/'.gni' files outside '//build/' are permitted."
                 ),
                 (
                     f"Revert '{path}' (`git checkout {change_base} -- {path}` or `rm -f {path}`). "
