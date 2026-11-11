@@ -26,9 +26,6 @@ rustc_binary(
     srcs = ["src/main.rs"],
     crate_name = "structured_config_rust_receiver",
     edition = "2024",
-    visibility = [
-        "//src/sys/component_manager/tests/structured_config/different_values:__pkg__",
-    ],
     deps = [
         ":config_lib",
         "//src/lib/diagnostics/inspect/runtime/rust",
