@@ -8,9 +8,9 @@ use crate::lsm_tree::merge::{Merger, MergerIterator};
 use crate::lsm_tree::types::{ItemRef, LayerIterator};
 use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ObjectProperties};
 use crate::object_store::object_record::{
-    BytesAndNodes, ChildValue, DirType, EncryptedCasefoldChild, EncryptedChild, EncryptionKey,
-    FscryptDirInfo, ObjectAttributes, ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind,
-    ObjectValue, Timestamp,
+    ChildValue, DirType, EncryptedCasefoldChild, EncryptedChild, EncryptionKey, FscryptDirInfo,
+    ObjectAttributes, ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectValue,
+    Timestamp,
 };
 use crate::object_store::transaction::{
     LockKey, LockKeys, Mutation, Options, ReservationOptions, Transaction, lock_keys,
@@ -766,7 +766,7 @@ impl<S: HandleOwner> Directory<S> {
             },
         )
         .await?;
-        self.copy_project_id_to_object_in_txn(transaction, handle.object_id())?;
+        self.inherit_project_id_in_txn(transaction, handle.object_id()).await?;
         Ok(handle)
     }
 
@@ -816,48 +816,33 @@ impl<S: HandleOwner> Directory<S> {
         .await
     }
 
-    // This applies the project id of this directory (if nonzero) to an object. The method assumes
-    // both this and child objects are already present in the mutations of the provided
-    // transactions and that the child is of of zero size. This is meant for use inside
-    // `create_child_file()` and `create_child_dir()` only, where such assumptions are safe.
-    fn copy_project_id_to_object_in_txn<'a>(
+    /// Inherits the parent directory's project ID for a newly created child object
+    /// within `transaction`.
+    ///
+    /// Reads the parent's project ID from in-flight transaction mutations (falling back
+    /// to the tree) and updates the child object's attributes and quota accounting via
+    /// `update_attributes_internal`. Callers currently only use this for newly created children,
+    /// whose `allocated_size` is 0 and only node count increments.
+    async fn inherit_project_id_in_txn(
         &self,
-        transaction: &mut Transaction<'a>,
-        object_id: u64,
+        transaction: &mut Transaction<'_>,
+        child_object_id: u64,
     ) -> Result<(), Error> {
-        let store_id = self.store().store_object_id();
-        // This mutation must already be in here as we've just modified the mtime.
         let ObjectValue::Object { attributes: ObjectAttributes { project_id, .. }, .. } =
-            transaction
-                .get_object_mutation(store_id, ObjectKey::object(self.object_id()))
-                .unwrap()
-                .item
-                .value
+            self.store().txn_get_object_mutation(transaction, self.object_id()).await?.item.value
         else {
-            return Err(anyhow!(FxfsError::Inconsistent));
+            bail!(FxfsError::Inconsistent);
         };
         if let Some(project_id) = project_id {
-            // This mutation must be present as well since we've just created the object. So this
-            // replaces it.
-            let mut mutation = transaction
-                .get_object_mutation(store_id, ObjectKey::object(object_id))
-                .unwrap()
-                .clone();
-            if let ObjectValue::Object {
-                attributes: ObjectAttributes { project_id: child_project_id, .. },
-                ..
-            } = &mut mutation.item.value
-            {
-                *child_project_id = Some(project_id);
-            } else {
-                return Err(anyhow!(FxfsError::Inconsistent));
-            }
-            transaction.add(store_id, Mutation::ObjectStore(mutation));
-            transaction.merge_bytes_and_nodes(
-                store_id,
-                ObjectKey::project_usage(self.store().root_directory_object_id(), project_id),
-                BytesAndNodes { bytes: 0, nodes: 1 },
-            );
+            self.store()
+                .update_attributes_internal(
+                    transaction,
+                    child_object_id,
+                    None,
+                    None,
+                    Some(Some(project_id)),
+                )
+                .await?;
         }
         Ok(())
     }
@@ -881,7 +866,7 @@ impl<S: HandleOwner> Directory<S> {
         let handle =
             ObjectStore::create_object(self.owner(), transaction, options, fscrypt_info).await?;
         self.add_child_file(transaction, name, &handle).await?;
-        self.copy_project_id_to_object_in_txn(transaction, handle.object_id())?;
+        self.inherit_project_id_in_txn(transaction, handle.object_id()).await?;
         Ok(handle)
     }
 
@@ -899,47 +884,7 @@ impl<S: HandleOwner> Directory<S> {
         )
         .await?;
 
-        // Copy project ID from self to the created file object.
-        let ObjectValue::Object { attributes: ObjectAttributes { project_id, .. }, .. } = self
-            .store()
-            .txn_get_object_mutation(&transaction, self.object_id())
-            .await
-            .unwrap()
-            .item
-            .value
-        else {
-            bail!(anyhow!(FxfsError::Inconsistent).context(
-                "Directory.create_child_unnamed_temporary_file: expected mutation object"
-            ));
-        };
-
-        if let Some(project_id) = project_id {
-            // Update the object mutation with parent's project ID.
-            let mut child_mutation = transaction
-                .get_object_mutation(
-                    self.store().store_object_id(),
-                    ObjectKey::object(handle.object_id()),
-                )
-                .unwrap()
-                .clone();
-            if let ObjectValue::Object {
-                attributes: ObjectAttributes { project_id: child_project_id, .. },
-                ..
-            } = &mut child_mutation.item.value
-            {
-                *child_project_id = Some(project_id);
-            } else {
-                bail!(anyhow!(FxfsError::Inconsistent).context(
-                    "Directory.create_child_unnamed_temporary_file: expected file object"
-                ));
-            }
-            transaction.add(self.store().store_object_id(), Mutation::ObjectStore(child_mutation));
-            transaction.merge_bytes_and_nodes(
-                self.store().store_object_id(),
-                ObjectKey::project_usage(self.store().root_directory_object_id(), project_id),
-                BytesAndNodes { bytes: 0, nodes: 1 },
-            );
-        }
+        self.inherit_project_id_in_txn(transaction, handle.object_id()).await?;
 
         // Add object to graveyard - the object should be removed on remount.
         self.store().add_to_graveyard(transaction, handle.object_id());

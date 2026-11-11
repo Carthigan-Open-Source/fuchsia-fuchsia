@@ -151,6 +151,13 @@ pub enum ObjectKeyDataV63 {
     PosixOwner { owner: PosixOwnerV63 },
 }
 
+impl ObjectKeyData {
+    /// Creates an ObjectKeyData for a ProjectUsage entry.
+    pub fn project_usage(project_id: ProjectId) -> Self {
+        Self::Project { project_id, property: ProjectProperty::Usage }
+    }
+}
+
 #[derive(
     Clone,
     Debug,
@@ -348,10 +355,7 @@ impl ObjectKey {
 
     /// Creates an ObjectKey for a ProjectUsage entry.
     pub fn project_usage(object_id: u64, project_id: ProjectId) -> Self {
-        Self {
-            object_id,
-            data: ObjectKeyData::Project { project_id, property: ProjectProperty::Usage },
-        }
+        Self { object_id, data: ObjectKeyData::project_usage(project_id) }
     }
 
     /// Creates an ObjectKey for a per-user or per-group usage entry.
