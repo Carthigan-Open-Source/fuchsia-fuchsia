@@ -43,15 +43,17 @@ constexpr zx::duration kRcpHardResetRetryWaitTime = zx::msec(700);
 OtRadioDevice::LowpanSpinelDeviceFidlImpl::LowpanSpinelDeviceFidlImpl(OtRadioDevice& ot_radio)
     : ot_radio_obj_(ot_radio) {}
 
-void OtRadioDevice::LowpanSpinelDeviceFidlImpl::Bind(
+fidl::ServerBindingRef<lowpan_spinel_fidl::Device> OtRadioDevice::LowpanSpinelDeviceFidlImpl::Bind(
     async_dispatcher_t* dispatcher, fidl::ServerEnd<lowpan_spinel_fidl::Device> channel) {
   fidl::OnUnboundFn<LowpanSpinelDeviceFidlImpl> on_unbound =
       [](LowpanSpinelDeviceFidlImpl* server, fidl::UnbindInfo /*unused*/,
          fidl::ServerEnd<lowpan_spinel_fidl::Device> /*unused*/) {
-        server->ot_radio_obj_.fidl_impl_obj_.release();
+        OtRadioDevice& ot_radio = server->ot_radio_obj_;
+        fbl::AutoLock lock(&ot_radio.fidl_lock_);
+        ot_radio.fidl_binding_.reset();
+        ot_radio.fidl_impl_obj_.reset();
       };
-  ot_radio_obj_.fidl_binding_ =
-      fidl::BindServer(dispatcher, std::move(channel), this, std::move(on_unbound));
+  return fidl::BindServer(dispatcher, std::move(channel), this, std::move(on_unbound));
 }
 
 void OtRadioDevice::ResetFrameInspectData() {
@@ -124,12 +126,14 @@ void OtRadioDevice::LowpanSpinelDeviceFidlImpl::SendFrame(SendFrameRequestView r
                  "ot_radio_obj_.outbound_cnt", ot_radio_obj_.outbound_cnt_);
   if (ot_radio_obj_.power_status_ == OT_SPINEL_DEVICE_OFF) {
     // TODO(https://fxbug.dev/42176667): Consider handling errors instead of ignoring them.
+    fbl::AutoLock lock(&ot_radio_obj_.fidl_lock_);
     if (ot_radio_obj_.fidl_binding_.has_value()) {
       (void)fidl::WireSendEvent(*ot_radio_obj_.fidl_binding_)
           ->OnError(lowpan_spinel_fidl::wire::Error::kClosed, false);
     }
   } else if (request->data.size() > kMaxFrameSize) {
     // TODO(https://fxbug.dev/42176667): Consider handling errors instead of ignoring them.
+    fbl::AutoLock lock(&ot_radio_obj_.fidl_lock_);
     if (ot_radio_obj_.fidl_binding_.has_value()) {
       (void)fidl::WireSendEvent(*ot_radio_obj_.fidl_binding_)
           ->OnError(lowpan_spinel_fidl::wire::Error::kOutboundFrameTooLarge, false);
@@ -139,8 +143,11 @@ void OtRadioDevice::LowpanSpinelDeviceFidlImpl::SendFrame(SendFrameRequestView r
     ot_radio_obj_.power_status_ = OT_SPINEL_DEVICE_OFF;
     ot_radio_obj_.hard_reset_end_.store(0);
     ot_radio_obj_.AssertResetPin();
-    if (ot_radio_obj_.fidl_binding_.has_value()) {
-      ot_radio_obj_.fidl_binding_->Close(ZX_ERR_IO_OVERRUN);
+    {
+      fbl::AutoLock lock(&ot_radio_obj_.fidl_lock_);
+      if (ot_radio_obj_.fidl_binding_.has_value()) {
+        ot_radio_obj_.fidl_binding_->Close(ZX_ERR_IO_OVERRUN);
+      }
     }
     completer.Close(ZX_ERR_IO_OVERRUN);
   } else {
@@ -154,6 +161,7 @@ void OtRadioDevice::LowpanSpinelDeviceFidlImpl::SendFrame(SendFrameRequestView r
       zxlogf(DEBUG, "Successfully Txed pkt, total tx pkt %lu", ot_radio_obj_.outbound_cnt_);
       if ((ot_radio_obj_.outbound_cnt_ & 1) == 0) {
         ot_radio_obj_.outbound_allowance_ += kOutboundAllowanceInc;
+        fbl::AutoLock lock(&ot_radio_obj_.fidl_lock_);
         if (ot_radio_obj_.fidl_binding_.has_value()) {
           (void)fidl::WireSendEvent(*ot_radio_obj_.fidl_binding_)
               ->OnReadyForSendFrames(kOutboundAllowanceInc);
@@ -182,6 +190,7 @@ OtRadioDevice::OtRadioDevice(zx_device_t* device)
 
 void OtRadioDevice::SetChannel(SetChannelRequestView request,
                                SetChannelCompleter::Sync& completer) {
+  fbl::AutoLock lock(&fidl_lock_);
   if (fidl_impl_obj_ != nullptr) {
     zxlogf(ERROR, "ot-radio: channel already set");
     completer.ReplyError(ZX_ERR_ALREADY_BOUND);
@@ -201,7 +210,7 @@ void OtRadioDevice::SetChannel(SetChannelRequestView request,
   hard_reset_end_.store(0);
 
   fidl_impl_obj_ = std::make_unique<LowpanSpinelDeviceFidlImpl>(*this);
-  fidl_impl_obj_->Bind(loop_.dispatcher(), std::move(request->req));
+  fidl_binding_ = fidl_impl_obj_->Bind(loop_.dispatcher(), std::move(request->req));
   completer.ReplySuccess();
 }
 
@@ -394,15 +403,20 @@ zx_status_t OtRadioDevice::HandleRadioRxFrame(uint8_t* frameBuffer, uint16_t len
   TRACE_DURATION(kOtRadioTraceCategory, __func__, "power_status_", power_status_,
                  "inbound_allowance_", inbound_allowance_.load(), "inbound_cnt_", inbound_cnt_);
   zxlogf(DEBUG, "ot-radio: received frame of len:%d", length);
-  if ((power_status_ == OT_SPINEL_DEVICE_ON) && fidl_binding_.has_value()) {
-    auto data = fidl::VectorView<uint8_t>::FromExternal(frameBuffer, length);
-    fidl::Status result = fidl::WireSendEvent(*fidl_binding_)->OnReceiveFrame(std::move(data));
-    InspectInboundFrame(frameBuffer, length);
-    if (!result.ok()) {
-      zxlogf(ERROR, "ot-radio: failed to send OnReceive() event due to %s",
-             result.FormatDescription().c_str());
+  if (power_status_ == OT_SPINEL_DEVICE_ON) {
+    fbl::AutoLock lock(&fidl_lock_);
+    if (fidl_binding_.has_value()) {
+      auto data = fidl::VectorView<uint8_t>::FromExternal(frameBuffer, length);
+      fidl::Status result = fidl::WireSendEvent(*fidl_binding_)->OnReceiveFrame(std::move(data));
+      InspectInboundFrame(frameBuffer, length);
+      if (!result.ok()) {
+        zxlogf(ERROR, "ot-radio: failed to send OnReceive() event due to %s",
+               result.FormatDescription().c_str());
+      }
+      inbound_cnt_++;
+    } else {
+      zxlogf(WARNING, "OtRadioDevice::HandleRadioRxFrame(): fidl_binding_ is not bound");
     }
-    inbound_cnt_++;
   } else {
     zxlogf(ERROR, "OtRadioDevice::HandleRadioRxFrame(): Radio is off");
   }
@@ -553,6 +567,7 @@ bool OtRadioDevice::ShouldRetryReset() {
     zxlogf(INFO, "ot-radio: rcp back online");
     hard_reset_end_.store(0);
     outbound_allowance_.store(kOutboundAllowanceInit);
+    fbl::AutoLock lock(&fidl_lock_);
     if (fidl_binding_.has_value()) {
       // TODO(https://fxbug.dev/42176667): Consider handling errors instead of ignoring them.
       (void)fidl::WireSendEvent(*fidl_binding_)->OnReadyForSendFrames(kOutboundAllowanceInit);
