@@ -37,12 +37,6 @@ target_dirs = [
 ]
 target_bazel_files = {os.path.join(d, "BUILD.bazel") for d in target_dirs}
 
-# Rules that are public by default in Bazel. shac's
-# bazel_visibility_for_public_by_default_types requires them to set
-# `visibility` explicitly, so a lone `"//visibility:private"` entry is not
-# redundant on them and omitting `visibility` is not a fix. Keep in sync with
-# PUBLIC_BY_DEFAULT_TYPES in scripts/shac/bazel_lint/checks/visibility_utils.py.
-
 # Normalize a visibility label to (package, kind), or None if it is not a package spec.
 def parse_spec(label, pkg):
     if label == "//visibility:public":
@@ -65,6 +59,12 @@ def covers(cover, spec):
     if c_kind != "__subpackages__" or s_kind == "public":
         return False
     return c_pkg == "" or s_pkg == c_pkg or s_pkg.startswith(c_pkg + "/")
+
+# Rules that are public by default in Bazel. shac's
+# bazel_visibility_for_public_by_default_types requires them to set
+# `visibility` explicitly, so a lone `"//visibility:private"` entry is not
+# redundant on them and omitting `visibility` is not a fix. Keep in sync with
+# PUBLIC_BY_DEFAULT_TYPES in scripts/shac/bazel_lint/checks/visibility_utils.py.
 
 PUBLIC_BY_DEFAULT_TYPES = frozenset({"config_setting", "exports_files"})
 
@@ -2330,14 +2330,20 @@ for rel_path in sorted(candidate_files):
                 vis_specs.append((val, spec, lineno))
 
         for val, spec, lineno in vis_specs:
-            if new_lines is not None and lineno not in new_lines:
-                continue
             if lineno > 0 and lineno <= len(src_lines) and "bazel2gn" in src_lines[lineno - 1]:
                 continue
-            cover_val = next((c_val for c_val, c_spec, _ in vis_specs if covers(c_spec, spec)), None)
+            cover_val = next(
+                (
+                    c_val
+                    for c_val, c_spec, _ in vis_specs
+                    if covers(c_spec, spec)
+                    and (val not in preexisting_vis or c_val not in preexisting_vis)
+                ),
+                None,
+            )
             if cover_val:
                 emit_finding(
-                    "redundant_visibility_entry",
+                    "redundant_covered_visibility_entry",
                     "error",
                     rel_path,
                     lineno,
