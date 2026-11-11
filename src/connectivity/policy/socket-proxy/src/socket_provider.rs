@@ -24,9 +24,6 @@ use std::sync::Arc;
 /// Manages the following inspect nodes:
 /// socket_provider:
 ///   sockets = 0
-///   datagram:
-///     proxied = 0
-///     unmarked = 0
 ///   raw:
 ///     proxied = 0
 ///     unmarked = 0
@@ -41,7 +38,6 @@ struct SocketProviderInspect {
     sockets: u32,
     stream: PerType,
     synchronous_datagram: PerType,
-    datagram: PerType,
     raw: PerType,
 }
 
@@ -86,7 +82,6 @@ macro_rules! impl_markable {
 impl_markable!(
     fposix_socket::StreamSocketProxy,
     fposix_socket::SynchronousDatagramSocketProxy,
-    fposix_socket::DatagramSocketProxy,
     fposix_socket_raw::SocketProxy,
 );
 
@@ -221,20 +216,19 @@ impl SocketProvider {
                             .await?
                             .map(|response| {
                                 match response {
-                                ProviderDatagramSocketWithOptionsResponse::DatagramSocket(client_end)
-                                => {
-                                    metrics.datagram.track(marks);
-                                    ProviderDatagramSocketResponse::DatagramSocket(client_end)
+                                    ProviderDatagramSocketWithOptionsResponse::SynchronousDatagramSocket(
+                                        client_end,
+                                    ) => {
+                                        metrics.synchronous_datagram.track(marks);
+                                        ProviderDatagramSocketResponse::SynchronousDatagramSocket(
+                                            client_end,
+                                        )
+                                    }
+                                    #[allow(unreachable_patterns)]
+                                    _ => {
+                                        unimplemented!("DatagramSocket is no longer supported")
+                                    }
                                 }
-                                ProviderDatagramSocketWithOptionsResponse::SynchronousDatagramSocket(
-                                    client_end,
-                                ) => {
-                                    metrics.synchronous_datagram.track(marks);
-                                    ProviderDatagramSocketResponse::SynchronousDatagramSocket(
-                                    client_end,
-                                    )
-                                },
-                            }
                             });
                         responder.send(datagram_socket)?
                     }
@@ -264,13 +258,11 @@ impl SocketProvider {
                                 .await?
                             .map(|response| {
                                 match response {
-                                ProviderDatagramSocketWithOptionsResponse::DatagramSocket(_)
-                                => {
-                                    metrics.datagram.track(marks);
-                                }
-                                ProviderDatagramSocketWithOptionsResponse::SynchronousDatagramSocket(_) => {
-                                    metrics.synchronous_datagram.track(marks);
-                                },
+                                    ProviderDatagramSocketWithOptionsResponse::SynchronousDatagramSocket(_) => {
+                                        metrics.synchronous_datagram.track(marks);
+                                    }
+                                    #[allow(unreachable_patterns)]
+                                    _ => {}
                                 };
                                 response
                             });

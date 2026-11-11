@@ -102,10 +102,6 @@ impl_socket_request_ext! {
         fposix_socket::SynchronousDatagramSocketSetMarkResponder,
         fposix_socket::SynchronousDatagramSocketGetMarkResponder
     ),
-    fposix_socket::DatagramSocketRequest => (
-        fposix_socket::DatagramSocketSetMarkResponder,
-        fposix_socket::DatagramSocketGetMarkResponder
-    ),
     fposix_socket_raw::SocketRequest => (
         fposix_socket_raw::SocketSetMarkResponder,
         fposix_socket_raw::SocketGetMarkResponder
@@ -233,10 +229,9 @@ async fn inner_provider_mock(
                                 }
                                 fposix_socket::ProviderRequest::DatagramSocket {
                                     domain: _,
-                                    proto,
+                                    proto: _,
                                     responder,
                                 } => {
-                                    use fposix_socket::ProviderDatagramSocketResponse::*;
                                     let mark_1 = Arc::new(Mutex::new(OptionalUint32::Unset(
                                         fposix_socket::Empty,
                                     )));
@@ -244,38 +239,14 @@ async fn inner_provider_mock(
                                         fposix_socket::Empty,
                                     )));
                                     marks.lock().await.push((mark_1.clone(), mark_2.clone()));
-                                    match proto {
-                                        fposix_socket::DatagramSocketProtocol::Udp => {
-                                            let (client, server) = create_endpoints::<
-                                                fposix_socket::DatagramSocketMarker,
-                                            >(
-                                            );
-                                            responder
-                                                .send(Ok(DatagramSocket(client)))
-                                                .expect("could not respond to DatagramSocket call");
-                                            run_stream_socket(
-                                                server.into_stream(),
-                                                mark_1,
-                                                mark_2,
-                                            )
-                                            .await?;
-                                        }
-                                        fposix_socket::DatagramSocketProtocol::IcmpEcho => {
-                                            let (client, server) = create_endpoints::<
-                                                fposix_socket::SynchronousDatagramSocketMarker,
-                                            >(
-                                            );
-                                            responder
-                                                .send(Ok(SynchronousDatagramSocket(client)))
-                                                .expect("could not respond to DatagramSocket call");
-                                            run_stream_socket(
-                                                server.into_stream(),
-                                                mark_1,
-                                                mark_2,
-                                            )
-                                            .await?;
-                                        }
-                                    }
+                                    let (client, server) = create_endpoints::<
+                                        fposix_socket::SynchronousDatagramSocketMarker,
+                                    >();
+                                    use fposix_socket::ProviderDatagramSocketResponse::*;
+                                    responder
+                                        .send(Ok(SynchronousDatagramSocket(client)))
+                                        .expect("could not respond to DatagramSocket call");
+                                    run_stream_socket(server.into_stream(), mark_1, mark_2).await?;
                                 }
                                 fposix_socket::ProviderRequest::StreamSocketWithOptions {
                                     domain: _,
@@ -303,7 +274,7 @@ async fn inner_provider_mock(
 
                                 fposix_socket::ProviderRequest::DatagramSocketWithOptions {
                                     domain: _,
-                                    proto,
+                                    proto: _,
                                     opts,
                                     responder,
                                 } => {
@@ -313,38 +284,18 @@ async fn inner_provider_mock(
                                         Arc::new(Mutex::new(mark_1)),
                                         Arc::new(Mutex::new(mark_2)),
                                     ));
-                                    match proto {
-                                        fposix_socket::DatagramSocketProtocol::Udp => {
-                                            let (client, server) = create_endpoints::<
-                                                fposix_socket::DatagramSocketMarker,
-                                            >(
-                                            );
-                                            responder
-                                                .send(Ok(DatagramSocket(client)))
-                                                .expect("could not respond to DatagramSocketWithOptions call");
-                                            run_stream_socket(
-                                                server.into_stream(),
-                                                Arc::new(Mutex::new(mark_1)),
-                                                Arc::new(Mutex::new(mark_2)),
-                                            )
-                                            .await?;
-                                        }
-                                        fposix_socket::DatagramSocketProtocol::IcmpEcho => {
-                                            let (client, server) = create_endpoints::<
-                                                fposix_socket::SynchronousDatagramSocketMarker,
-                                            >(
-                                            );
-                                            responder
-                                                .send(Ok(SynchronousDatagramSocket(client)))
-                                                .expect("could not respond to DatagramSocketWithOptions call");
-                                            run_stream_socket(
-                                                server.into_stream(),
-                                                Arc::new(Mutex::new(mark_1)),
-                                                Arc::new(Mutex::new(mark_2)),
-                                            )
-                                            .await?;
-                                        }
-                                    }
+                                    let (client, server) = create_endpoints::<
+                                        fposix_socket::SynchronousDatagramSocketMarker,
+                                    >();
+                                    responder.send(Ok(SynchronousDatagramSocket(client))).expect(
+                                        "could not respond to DatagramSocketWithOptions call",
+                                    );
+                                    run_stream_socket(
+                                        server.into_stream(),
+                                        Arc::new(Mutex::new(mark_1)),
+                                        Arc::new(Mutex::new(mark_2)),
+                                    )
+                                    .await?;
                                 }
                                 _ => unimplemented!("this method is not used in this test"),
                             }
@@ -411,7 +362,8 @@ async fn inner_provider_mock(
                     .unwrap_or_else(|e| eprintln!("Error encountered: {e:?}")),
             }
         }
-    }).await;
+    })
+    .await;
 
     Ok(())
 }
@@ -694,7 +646,7 @@ async fn assert_all_socket_types_have_mark(
             .map_err(|e| anyhow!("Could not get socket: {e:?}"))?;
         let socket = assert_matches!(
             response,
-            fposix_socket::ProviderDatagramSocketResponse::DatagramSocket(s) => s
+            fposix_socket::ProviderDatagramSocketResponse::SynchronousDatagramSocket(s) => s
         )
         .into_proxy();
         assert_eq!(socket.get_mark(MarkDomain::Mark1).await?, Ok(expected_mark));
