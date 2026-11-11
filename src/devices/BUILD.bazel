@@ -19,6 +19,7 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/devices/block/bin/ufsutil:tests",
+        "//src/devices/block/lib/common:tests",
         "//src/devices/block/tests/rpmb-integration-test:tests",
         "//src/devices/clock/lib/clocktree/tests:clocktree_test",
         "//src/devices/gpio/bin/gpioutil:gpioutil-test",
