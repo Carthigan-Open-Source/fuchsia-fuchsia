@@ -1636,7 +1636,8 @@ group("tool_paths.metadata") {
     # Unified python build orchestrator
     "//build/scripts/main_build.py",
 
-    # drop-in replacement for ninja that is wrapped with rsproxy for ResultStore
+    # DEPRECATED: drop-in replacement for ninja used by legacy callers.
+    # TODO(https://fxbug.dev/573624782): Delete after Go 'fint build' is deleted.
     "//build/resultstore/rs-sub-ninja.sh",
 
     # reclient is using fairly generic names (bootstrap, dumpstats). We may

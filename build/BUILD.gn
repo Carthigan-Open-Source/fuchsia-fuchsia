@@ -23,6 +23,7 @@ group("tests") {
     ":bazel_host_tests",
     ":build_tests_json_tests($host_toolchain)",
     ":regenerator_tests($host_toolchain)",
+    ":subbuild_tests($host_toolchain)",
     ":target_metadata_test($host_toolchain)",
     ":type_checked_scripts($host_toolchain)",
     ":type_checked_toolchain_copy($host_toolchain)",
@@ -81,6 +82,15 @@ if (is_host) {
       "//build/bazel/scripts:bazel_tests_utils",
       "//build/python/modules/serialization",
     ]
+  }
+
+  python_library("subbuild") {
+    sources = [ "subbuild.py" ]
+  }
+
+  python_build_time_tests("subbuild_tests") {
+    tests = [ "subbuild_test.py" ]
+    deps = [ ":subbuild" ]
   }
 
   # Python scripts under //build that aren't part of any other Python target,
@@ -197,7 +207,6 @@ if (is_host) {
       "sdk/generate_sysroot_idk_atom.py",
       "sdk/generate_version_history/generate_version_history_unittest.py",
       "sdk/verify_final_manifest.py",
-      "subbuild.py",
       "testing/boot_tests/create_efi_partition_config.py",
       "testing/boot_tests/rebase_metadata_paths.py",
       "testing/copy_unstripped_binaries.py",
