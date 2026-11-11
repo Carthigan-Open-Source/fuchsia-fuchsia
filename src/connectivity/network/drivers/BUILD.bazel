@@ -8,6 +8,7 @@ test_suite(
     name = "target_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
+        "//src/connectivity/network/drivers/network-device/device:tests",
         "//src/connectivity/network/drivers/network-device/mac:tests",
     ],
     visibility = ["//src/connectivity/network:__pkg__"],
