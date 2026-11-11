@@ -582,3 +582,121 @@ func TestGoCrashChecks(t *testing.T) {
 		})
 	}
 }
+
+func TestRustTufErrorCheck(t *testing.T) {
+	checks, err := LoadChecksFromYAML(embeddedCheckConfigsYAML)
+	if err != nil {
+		t.Fatalf("LoadChecksFromYAML failed: %v", err)
+	}
+
+	const (
+		tufErrorCheckName = "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/rust_tuf_error"
+		tufErrorLine      = "[00334.970744][pkg-resolver] WARN: failed to resolve fuchsia-pkg://example.com/just_meta_far: rust tuf error: metadata root at version 1 not found"
+		passedTufTest     = "fuchsia-pkg://fuchsia.com/pkg-resolver-integration-tests#meta/metrics.cm"
+		failedOtherTest   = "fuchsia-pkg://fuchsia.com/pkgctl-tests#meta/pkgctl-tests.cm"
+	)
+
+	t.Run("skips rust tuf error logged by passed test when another test fails", func(t *testing.T) {
+		test0Log := tufErrorLine + "\n"
+		test1Log := "unrelated failure\n"
+		fullLog := test0Log + test1Log
+		summary := runtests.TestSummary{
+			Tests: []runtests.TestDetails{
+				{
+					Name:   passedTufTest,
+					Status: runtests.TestSuccess,
+				},
+				{
+					Name:   failedOtherTest,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						FailureReason: runtests.FailureReasonFromMessage("timed out"),
+					},
+				},
+			},
+		}
+		to := TestingOutputs{
+			TestSummary:    &summary,
+			SwarmingOutput: []byte(fullLog),
+			SwarmingOutputPerTest: []TestLog{
+				{
+					TestName: passedTufTest,
+					Bytes:    []byte(test0Log),
+					FilePath: "test0/stdio.txt",
+					Index:    0,
+				},
+				{
+					TestName: failedOtherTest,
+					Bytes:    []byte(test1Log),
+					FilePath: "test1/stdio.txt",
+					Index:    len(test0Log),
+				},
+			},
+			SwarmingSummary: &SwarmingTaskSummary{
+				Results: &SwarmingRpcsTaskResult{
+					TaskId:  "task-123",
+					State:   "COMPLETED",
+					Failure: true,
+				},
+			},
+		}
+		got, _, err := RunChecks(checks, &to, "")
+		if err != nil {
+			t.Fatalf("RunChecks failed: %v", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("expected no matches when rust tuf error is in a passed test, got %+v", got)
+		}
+		if gotErrors := summary.Tests[1].FailureReason.Errors; len(gotErrors) != 1 || gotErrors[0].Message != "timed out" {
+			t.Errorf("sibling failing test FailureReason.Errors = %+v, want only original error", gotErrors)
+		}
+	})
+
+	t.Run("matches and attributes rust tuf error when logged by failed test", func(t *testing.T) {
+		test0Log := tufErrorLine + "\n"
+		summary := runtests.TestSummary{
+			Tests: []runtests.TestDetails{
+				{
+					Name:   failedOtherTest,
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						FailureReason: runtests.FailureReasonFromMessage("test failed"),
+					},
+				},
+			},
+		}
+		to := TestingOutputs{
+			TestSummary:    &summary,
+			SwarmingOutput: []byte(test0Log),
+			SwarmingOutputPerTest: []TestLog{
+				{
+					TestName: failedOtherTest,
+					Bytes:    []byte(test0Log),
+					FilePath: "test0/stdio.txt",
+					Index:    0,
+				},
+			},
+			SwarmingSummary: &SwarmingTaskSummary{
+				Results: &SwarmingRpcsTaskResult{
+					TaskId:  "task-123",
+					State:   "COMPLETED",
+					Failure: true,
+				},
+			},
+		}
+		got, _, err := RunChecks(checks, &to, "")
+		if err != nil {
+			t.Fatalf("RunChecks failed: %v", err)
+		}
+		if len(got) != 1 || got[0].Name != tufErrorCheckName {
+			t.Fatalf("RunChecks() = %+v, want single check %q", got, tufErrorCheckName)
+		}
+		wantTags := []build.TestTag{{Key: "test_name", Value: failedOtherTest}}
+		if diff := cmp.Diff(wantTags, got[0].Tags); diff != "" {
+			t.Errorf("Tags diff (-want +got):\n%s", diff)
+		}
+		if gotErrors := summary.Tests[0].FailureReason.Errors; len(gotErrors) != 2 || gotErrors[1].Message != tufErrorLine {
+			t.Errorf("failing test FailureReason.Errors = %+v, want enriched with %q", gotErrors, tufErrorLine)
+		}
+	})
+}
