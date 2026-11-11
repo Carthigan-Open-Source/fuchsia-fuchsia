@@ -88,7 +88,6 @@ group("unittests") {
   deps = [
     ":test_utils",
     ":weak-tests",
-    "errno:errno.testonly",
   ]
   foreach(subdir, libc_components + libc_testonly_components) {
     deps += [ "$subdir:unittests" ]
