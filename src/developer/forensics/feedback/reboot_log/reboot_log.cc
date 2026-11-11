@@ -13,7 +13,6 @@
 #include "src/developer/forensics/feedback/reboot_log/graceful_shutdown_info.h"
 #include "src/developer/forensics/feedback/reboot_log/hw_shutdown_reason.h"
 #include "src/developer/forensics/feedback/reboot_log/zircon_shutdown_reason.h"
-#include "src/developer/forensics/feedback/system_time_tracker.h"
 #include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/utils/redact/redactor.h"
 #include "src/lib/files/file.h"
@@ -352,7 +351,6 @@ void PersistDlog(const std::optional<std::string>& dlog, RedactorBase* redactor,
 RebootLog RebootLog::ParseRebootLog(const std::string& zircon_reboot_log_path,
                                     const std::string& graceful_shutdown_info_path,
                                     const std::string& legacy_graceful_reboot_log_path,
-                                    const std::string& previous_system_time_path,
                                     const std::optional<zx::time_boot> last_log_timestamp,
                                     const std::string& previous_boot_kernel_log_path,
                                     const std::string& final_shutdown_info_path,
@@ -392,13 +390,6 @@ RebootLog RebootLog::ParseRebootLog(const std::string& zircon_reboot_log_path,
       last_boot_runtime = graceful_info->runtime;
       fallback_uptime = graceful_info->uptime;
       fallback_runtime = graceful_info->runtime;
-    } else if (const std::optional<SystemTime> system_time =
-                   GetPreviousSystemTime(previous_system_time_path);
-               system_time.has_value()) {
-      last_boot_uptime = system_time->uptime;
-      last_boot_runtime = system_time->runtime;
-      fallback_uptime = system_time->uptime;
-      fallback_runtime = system_time->runtime;
     } else if (last_log_timestamp.has_value()) {
       // The last persisted log message precedes the reboot, so its timestamp only approximates the
       // uptime, and the logs don't contain the runtime.

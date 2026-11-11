@@ -121,11 +121,6 @@ class RebootLogTest : public UnitTestFixture {
                kDefaultGracefulUptime, kDefaultGracefulRuntime)));
   }
 
-  void WritePreviousSystemTimeContents(const std::string& contents) {
-    FX_CHECK(tmp_dir_.NewTempFileWithData(contents, &previous_system_time_path_))
-        << "Failed to create temporary previous system time file";
-  }
-
   std::string WriteLegacyGracefulRebootLogContents(
       fuchsia::hardware::power::statecontrol::ShutdownOptions options) {
     std::string path;
@@ -139,19 +134,17 @@ class RebootLogTest : public UnitTestFixture {
 
   RebootLog ParseRebootLog(const std::string& zircon_reboot_log_path,
                            const std::string& graceful_shutdown_info_path,
-                           const std::string& legacy_graceful_reboot_log_path,
-                           const std::string& previous_system_time_path, bool not_a_fdr,
+                           const std::string& legacy_graceful_reboot_log_path, bool not_a_fdr,
                            bool supports_user_initiated_poweroffs) {
-    return RebootLog::ParseRebootLog(
-        zircon_reboot_log_path, graceful_shutdown_info_path, legacy_graceful_reboot_log_path,
-        previous_system_time_path, last_log_timestamp_, previous_boot_kernel_log_path_,
-        final_shutdown_info_path_, not_a_fdr, supports_user_initiated_poweroffs,
-        /*first_component_instance=*/true, redactor_.get());
+    return RebootLog::ParseRebootLog(zircon_reboot_log_path, graceful_shutdown_info_path,
+                                     legacy_graceful_reboot_log_path, last_log_timestamp_,
+                                     previous_boot_kernel_log_path_, final_shutdown_info_path_,
+                                     not_a_fdr, supports_user_initiated_poweroffs,
+                                     /*first_component_instance=*/true, redactor_.get());
   }
 
   std::string zircon_reboot_log_path_;
   std::string graceful_shutdown_info_path_;
-  std::string previous_system_time_path_;
   std::optional<zx::time_boot> last_log_timestamp_;
   std::string previous_boot_kernel_log_path_;
   std::string final_shutdown_info_path_;
@@ -331,10 +324,10 @@ TEST_P(RebootLogReasonTest, Succeed) {
         NewShutdownOptions(ShutdownAction::REBOOT, {param.shutdown_reason.value()}));
   }
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), param.output_reboot_reason);
 }
@@ -376,10 +369,10 @@ TEST_P(ColdBootTest, UsesGracefulReasons) {
   WriteGracefulShutdownInfoContents(
       NewShutdownOptions(*param.shutdown_action, {ShutdownReason::USER_REQUEST}));
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToGracefulShutdownAction(),
             param.output_shutdown_action);
@@ -389,10 +382,10 @@ TEST_P(ColdBootTest, UsesGracefulReasons) {
 TEST_F(ColdBootTest, EmptyGracefulReasonsIsGenericGraceful) {
   WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::POWEROFF, {}));
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToGracefulShutdownAction(),
             GracefulShutdownAction::kPoweroff);
@@ -402,10 +395,10 @@ TEST_F(ColdBootTest, EmptyGracefulReasonsIsGenericGraceful) {
 TEST_F(ColdBootTest, EmptyGracefulReasonsRebootIsGenericGraceful) {
   WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::REBOOT, {}));
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToGracefulShutdownAction(),
             GracefulShutdownAction::kReboot);
@@ -413,20 +406,20 @@ TEST_F(ColdBootTest, EmptyGracefulReasonsRebootIsGenericGraceful) {
 }
 
 TEST_F(ColdBootTest, EmptyGracefulInfoIsCold) {
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_FALSE(reboot_log.GetFinalShutdownInfo().ToGracefulShutdownAction().has_value());
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), "COLD");
 }
 
 TEST_F(ColdBootTest, EmptyGracefulInfoIsSpontaneous) {
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/true));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/true));
 
   EXPECT_FALSE(reboot_log.GetFinalShutdownInfo().ToGracefulShutdownAction().has_value());
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), "SPONTANEOUS");
@@ -477,10 +470,10 @@ TEST_P(ShutdownActionTest, ActionParsed) {
     WriteGracefulShutdownInfoContents(NewShutdownOptions(*param.shutdown_action, {}));
   }
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToGracefulShutdownAction(),
             param.output_shutdown_action);
@@ -500,7 +493,7 @@ TEST_P(RebootLogReasonTest, LegacyTxtFallback) {
 
   const RebootLog reboot_log(ParseRebootLog(
       zircon_reboot_log_path_, graceful_shutdown_info_path_, legacy_graceful_reboot_log_path,
-      previous_system_time_path_, /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+      /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), param.output_reboot_reason);
 }
@@ -512,10 +505,10 @@ TEST_F(RebootLogReasonTest, Succeed_ZirconCleanGracefulFdr) {
   WriteGracefulShutdownInfoContents(
       NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::SYSTEM_UPDATE}));
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/false, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/false,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), "FACTORY DATA RESET");
 }
@@ -525,10 +518,10 @@ TEST_F(RebootLogReasonTest, Succeed_ZirconUnknownFdr) {
       "HW REBOOT REASON (UNKNOWN)\n\n"
       "ZIRCON REBOOT REASON (UNKNOWN)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098");
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/false, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/false,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(),
             "SPONTANEOUS DURING SHUTDOWN");
@@ -544,10 +537,10 @@ TEST_F(RebootLogReasonTest, Succeed_ZirconUnknownDuringShutdownKeepsAction) {
   WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::REBOOT_TO_BOOTLOADER,
                                                        {ShutdownReason::DEVELOPER_REQUEST}));
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(),
             "SPONTANEOUS DURING SHUTDOWN");
@@ -565,10 +558,10 @@ TEST_F(RebootLogReasonTest, Succeed_ZirconCleanGracefulNotParseable) {
       "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098");
   WriteGracefulShutdownInfoContents("NOT PARSEABLE");
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), "GENERIC GRACEFUL");
 
@@ -586,10 +579,10 @@ TEST_F(RebootLogReasonTest, Succeed_RebootReasonsUnset) {
   fuchsia::hardware::power::statecontrol::ShutdownOptions options;
   options.set_action(ShutdownAction::REBOOT);
   WriteGracefulShutdownInfoContents(std::move(options));
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), "GENERIC GRACEFUL");
 }
@@ -599,10 +592,10 @@ TEST_F(RebootLogReasonTest, Succeed_RebootReasonsEmpty) {
       "HW REBOOT REASON (UNKNOWN)\n\n"
       "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098");
   WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::REBOOT, {}));
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), "GENERIC GRACEFUL");
 }
@@ -612,10 +605,10 @@ TEST_F(RebootLogReasonTest, SucceedNoGracefulShutdownInfo) {
       "HW REBOOT REASON (UNKNOWN)\n\n"
       "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098");
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToGracefulShutdownAction(), std::nullopt);
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), "GENERIC GRACEFUL");
@@ -663,10 +656,10 @@ TEST_P(RebootLogMultiReasonTest, Succeed) {
 
   WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::REBOOT, param.reasons));
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), param.output_reboot_reason);
 }
@@ -767,10 +760,10 @@ TEST_P(RebootLogTimeTest, Succeed) {
     WriteZirconRebootLogContents(param.zircon_reboot_log.value());
   }
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   if (param.output_uptime.has_value()) {
     ASSERT_TRUE(reboot_log.GetFinalShutdownInfo().Uptime().has_value());
@@ -787,90 +780,20 @@ TEST_P(RebootLogTimeTest, Succeed) {
   }
 }
 
-TEST_F(RebootLogTest, FallbackToSystemTimeTracker_NoZirconValues) {
-  WritePreviousSystemTimeContents(R"({"uptime_ms":9876,"runtime_ms":8765})");
-
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
-
-  ASSERT_TRUE(reboot_log.GetFinalShutdownInfo().Uptime().has_value());
-  EXPECT_EQ(*reboot_log.GetFinalShutdownInfo().Uptime(), zx::msec(9876));
-  ASSERT_TRUE(reboot_log.GetFinalShutdownInfo().Runtime().has_value());
-  EXPECT_EQ(*reboot_log.GetFinalShutdownInfo().Runtime(), zx::msec(8765));
-
-  EXPECT_THAT(reboot_log.RebootLogStr(), HasSubstr("FALLBACK UPTIME (ms)\n9876"));
-  EXPECT_THAT(reboot_log.RebootLogStr(), HasSubstr("FALLBACK RUNTIME (ms)\n8765"));
-}
-
-TEST_F(RebootLogTest, FallbackToSystemTimeTracker_NegativeZirconValues) {
-  WriteZirconRebootLogContents(
-      "HW REBOOT REASON (UNKNOWN)\n\n"
-      "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n-1234\nRUNTIME (ms)\n-1098");
-  WritePreviousSystemTimeContents(R"({"uptime_ms":9876,"runtime_ms":8765})");
-
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
-
-  ASSERT_TRUE(reboot_log.GetFinalShutdownInfo().Uptime().has_value());
-  EXPECT_EQ(*reboot_log.GetFinalShutdownInfo().Uptime(), zx::msec(9876));
-  ASSERT_TRUE(reboot_log.GetFinalShutdownInfo().Runtime().has_value());
-  EXPECT_EQ(*reboot_log.GetFinalShutdownInfo().Runtime(), zx::msec(8765));
-
-  EXPECT_THAT(reboot_log.RebootLogStr(), HasSubstr("FALLBACK UPTIME (ms)\n9876"));
-  EXPECT_THAT(reboot_log.RebootLogStr(), HasSubstr("FALLBACK RUNTIME (ms)\n8765"));
-}
-
-TEST_F(RebootLogTest, NoPreviousSystemTimeFile) {
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+TEST_F(RebootLogTest, NoTimeSources) {
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_FALSE(reboot_log.GetFinalShutdownInfo().Uptime().has_value());
   EXPECT_FALSE(reboot_log.GetFinalShutdownInfo().Runtime().has_value());
-}
-
-TEST_F(RebootLogTest, NoFallbackToSystemTimeTracker_MissingRuntime) {
-  WriteZirconRebootLogContents(
-      "HW REBOOT REASON (UNKNOWN)\n\n"
-      "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n");
-  WritePreviousSystemTimeContents(R"({"uptime_ms":9876,"runtime_ms":8765})");
-
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
-
-  ASSERT_TRUE(reboot_log.GetFinalShutdownInfo().Uptime().has_value());
-  EXPECT_EQ(*reboot_log.GetFinalShutdownInfo().Uptime(), zx::msec(1234));
-  ASSERT_FALSE(reboot_log.GetFinalShutdownInfo().Runtime().has_value());
-}
-
-TEST_F(RebootLogTest, NoFallbackToSystemTimeTracker_MissingUptime) {
-  WriteZirconRebootLogContents(
-      "HW REBOOT REASON (UNKNOWN)\n\n"
-      "ZIRCON REBOOT REASON (NO CRASH)\n\nDOWNTIME (ms)\n1234\nRUNTIME (ms)\n5678");
-  WritePreviousSystemTimeContents(R"({"uptime_ms":9876,"runtime_ms":8765})");
-
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
-
-  ASSERT_FALSE(reboot_log.GetFinalShutdownInfo().Uptime().has_value());
-  ASSERT_TRUE(reboot_log.GetFinalShutdownInfo().Runtime().has_value());
-  EXPECT_EQ(*reboot_log.GetFinalShutdownInfo().Runtime(), zx::msec(5678));
 }
 
 struct FallbackTimeTestParam {
   std::string test_name;
   std::optional<std::string> zircon_reboot_log;
   std::optional<std::string> graceful_shutdown_info;
-  std::optional<std::string> previous_system_time;
   std::optional<zx::time_boot> last_log_timestamp;
   std::optional<zx::duration> expected_uptime;
   std::optional<zx::duration> expected_runtime;
@@ -891,7 +814,6 @@ INSTANTIATE_TEST_SUITE_P(
             .graceful_shutdown_info = ToJson(GracefulShutdownAction::kReboot,
                                              {GracefulShutdownReason::kUserRequest},
                                              kDefaultGracefulUptime, kDefaultGracefulRuntime),
-            .previous_system_time = std::nullopt,
             .last_log_timestamp = std::nullopt,
             .expected_uptime = kDefaultGracefulUptime,
             .expected_runtime = kDefaultGracefulRuntime,
@@ -907,76 +829,11 @@ INSTANTIATE_TEST_SUITE_P(
             .graceful_shutdown_info = ToJson(GracefulShutdownAction::kReboot,
                                              {GracefulShutdownReason::kUserRequest},
                                              kDefaultGracefulUptime, kDefaultGracefulRuntime),
-            .previous_system_time = std::nullopt,
             .last_log_timestamp = std::nullopt,
             .expected_uptime = kDefaultGracefulUptime,
             .expected_runtime = kDefaultGracefulRuntime,
             .expected_fallback_uptime = kDefaultGracefulUptime,
             .expected_fallback_runtime = kDefaultGracefulRuntime,
-            .expected_uptime_from_logs = false,
-        },
-        {
-            .test_name = "GracefulShutdownInfo_TakesPrecedenceOverSystemTimeTracker",
-            .zircon_reboot_log = std::nullopt,
-            .graceful_shutdown_info = ToJson(GracefulShutdownAction::kReboot,
-                                             {GracefulShutdownReason::kUserRequest},
-                                             kDefaultGracefulUptime, kDefaultGracefulRuntime),
-            .previous_system_time = R"({"uptime_ms":9876,"runtime_ms":8765})",
-            .last_log_timestamp = std::nullopt,
-            .expected_uptime = kDefaultGracefulUptime,
-            .expected_runtime = kDefaultGracefulRuntime,
-            .expected_fallback_uptime = kDefaultGracefulUptime,
-            .expected_fallback_runtime = kDefaultGracefulRuntime,
-            .expected_uptime_from_logs = false,
-        },
-        {
-            .test_name = "GracefulShutdownInfo_OnlyUptimePresentDoesNotMixWithSystemTimeTracker",
-            .zircon_reboot_log = std::nullopt,
-            .graceful_shutdown_info =
-                R"({"action": "REBOOT", "reasons": ["USER REQUEST"], "uptime_ms": 6543})",
-            .previous_system_time = R"({"uptime_ms":9876,"runtime_ms":8765})",
-            .last_log_timestamp = std::nullopt,
-            .expected_uptime = zx::msec(6543),
-            .expected_runtime = std::nullopt,
-            .expected_fallback_uptime = zx::msec(6543),
-            .expected_fallback_runtime = std::nullopt,
-            .expected_uptime_from_logs = false,
-        },
-        {
-            .test_name = "GracefulShutdownInfo_OnlyRuntimePresentDoesNotMixWithSystemTimeTracker",
-            .zircon_reboot_log = std::nullopt,
-            .graceful_shutdown_info =
-                R"({"action": "REBOOT", "reasons": ["USER REQUEST"], "runtime_ms": 5432})",
-            .previous_system_time = R"({"uptime_ms":9876,"runtime_ms":8765})",
-            .last_log_timestamp = std::nullopt,
-            .expected_uptime = std::nullopt,
-            .expected_runtime = zx::msec(5432),
-            .expected_fallback_uptime = std::nullopt,
-            .expected_fallback_runtime = zx::msec(5432),
-            .expected_uptime_from_logs = false,
-        },
-        {
-            .test_name = "SystemTimeTracker_GracefulShutdownInfoMissingTimes",
-            .zircon_reboot_log = std::nullopt,
-            .graceful_shutdown_info = R"({"action": "REBOOT", "reasons": ["SYSTEM UPDATE"]})",
-            .previous_system_time = R"({"uptime_ms":9876,"runtime_ms":8765})",
-            .last_log_timestamp = std::nullopt,
-            .expected_uptime = zx::msec(9876),
-            .expected_runtime = zx::msec(8765),
-            .expected_fallback_uptime = zx::msec(9876),
-            .expected_fallback_runtime = zx::msec(8765),
-            .expected_uptime_from_logs = false,
-        },
-        {
-            .test_name = "SystemTimeTracker_GracefulShutdownInfoNotParseable",
-            .zircon_reboot_log = std::nullopt,
-            .graceful_shutdown_info = "NOT PARSEABLE",
-            .previous_system_time = R"({"uptime_ms":9876,"runtime_ms":8765})",
-            .last_log_timestamp = std::nullopt,
-            .expected_uptime = zx::msec(9876),
-            .expected_runtime = zx::msec(8765),
-            .expected_fallback_uptime = zx::msec(9876),
-            .expected_fallback_runtime = zx::msec(8765),
             .expected_uptime_from_logs = false,
         },
         {
@@ -987,7 +844,6 @@ INSTANTIATE_TEST_SUITE_P(
             .graceful_shutdown_info = ToJson(GracefulShutdownAction::kReboot,
                                              {GracefulShutdownReason::kUserRequest},
                                              kDefaultGracefulUptime, kDefaultGracefulRuntime),
-            .previous_system_time = R"({"uptime_ms":9876,"runtime_ms":8765})",
             .last_log_timestamp = std::nullopt,
             .expected_uptime = zx::msec(1234),
             .expected_runtime = zx::msec(1098),
@@ -1003,7 +859,6 @@ INSTANTIATE_TEST_SUITE_P(
             .graceful_shutdown_info = ToJson(GracefulShutdownAction::kReboot,
                                              {GracefulShutdownReason::kUserRequest},
                                              kDefaultGracefulUptime, kDefaultGracefulRuntime),
-            .previous_system_time = R"({"uptime_ms":9876,"runtime_ms":8765})",
             .last_log_timestamp = std::nullopt,
             .expected_uptime = zx::msec(1234),
             .expected_runtime = std::nullopt,
@@ -1019,7 +874,6 @@ INSTANTIATE_TEST_SUITE_P(
             .graceful_shutdown_info = ToJson(GracefulShutdownAction::kReboot,
                                              {GracefulShutdownReason::kUserRequest},
                                              kDefaultGracefulUptime, kDefaultGracefulRuntime),
-            .previous_system_time = R"({"uptime_ms":9876,"runtime_ms":8765})",
             .last_log_timestamp = std::nullopt,
             .expected_uptime = std::nullopt,
             .expected_runtime = zx::msec(5678),
@@ -1031,7 +885,6 @@ INSTANTIATE_TEST_SUITE_P(
             .test_name = "Logs_NoOtherValues",
             .zircon_reboot_log = std::nullopt,
             .graceful_shutdown_info = std::nullopt,
-            .previous_system_time = std::nullopt,
             .last_log_timestamp = kDefaultLastLogTimestamp,
             .expected_uptime = kDefaultLastLogUptime,
             .expected_runtime = std::nullopt,
@@ -1045,7 +898,6 @@ INSTANTIATE_TEST_SUITE_P(
                                  "ZIRCON REBOOT REASON (NO CRASH)\n\n"
                                  "UPTIME (ms)\n-1234\nRUNTIME (ms)\n-1098",
             .graceful_shutdown_info = std::nullopt,
-            .previous_system_time = std::nullopt,
             .last_log_timestamp = kDefaultLastLogTimestamp,
             .expected_uptime = kDefaultLastLogUptime,
             .expected_runtime = std::nullopt,
@@ -1057,7 +909,6 @@ INSTANTIATE_TEST_SUITE_P(
             .test_name = "Logs_GracefulShutdownInfoMissingTimes",
             .zircon_reboot_log = std::nullopt,
             .graceful_shutdown_info = R"({"action": "REBOOT", "reasons": ["SYSTEM UPDATE"]})",
-            .previous_system_time = std::nullopt,
             .last_log_timestamp = kDefaultLastLogTimestamp,
             .expected_uptime = kDefaultLastLogUptime,
             .expected_runtime = std::nullopt,
@@ -1066,16 +917,37 @@ INSTANTIATE_TEST_SUITE_P(
             .expected_uptime_from_logs = true,
         },
         {
-            .test_name = "Logs_SystemTimeTrackerNotParseable",
+            .test_name = "Logs_GracefulShutdownInfoNotParseable",
             .zircon_reboot_log = std::nullopt,
-            .graceful_shutdown_info = std::nullopt,
-            .previous_system_time = "NOT PARSEABLE",
+            .graceful_shutdown_info = "NOT PARSEABLE",
             .last_log_timestamp = kDefaultLastLogTimestamp,
             .expected_uptime = kDefaultLastLogUptime,
             .expected_runtime = std::nullopt,
             .expected_fallback_uptime = kDefaultLastLogUptime,
             .expected_fallback_runtime = std::nullopt,
             .expected_uptime_from_logs = true,
+        },
+        {
+            .test_name = "NoFallback_GracefulShutdownInfoMissingTimesWithoutLogs",
+            .zircon_reboot_log = std::nullopt,
+            .graceful_shutdown_info = R"({"action": "REBOOT", "reasons": ["SYSTEM UPDATE"]})",
+            .last_log_timestamp = std::nullopt,
+            .expected_uptime = std::nullopt,
+            .expected_runtime = std::nullopt,
+            .expected_fallback_uptime = std::nullopt,
+            .expected_fallback_runtime = std::nullopt,
+            .expected_uptime_from_logs = false,
+        },
+        {
+            .test_name = "NoFallback_GracefulShutdownInfoNotParseableWithoutLogs",
+            .zircon_reboot_log = std::nullopt,
+            .graceful_shutdown_info = "NOT PARSEABLE",
+            .last_log_timestamp = std::nullopt,
+            .expected_uptime = std::nullopt,
+            .expected_runtime = std::nullopt,
+            .expected_fallback_uptime = std::nullopt,
+            .expected_fallback_runtime = std::nullopt,
+            .expected_uptime_from_logs = false,
         },
         {
             .test_name = "Logs_ZirconValuesTakePrecedence",
@@ -1083,7 +955,6 @@ INSTANTIATE_TEST_SUITE_P(
                                  "ZIRCON REBOOT REASON (NO CRASH)\n\n"
                                  "UPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
             .graceful_shutdown_info = std::nullopt,
-            .previous_system_time = std::nullopt,
             .last_log_timestamp = kDefaultLastLogTimestamp,
             .expected_uptime = zx::msec(1234),
             .expected_runtime = zx::msec(1098),
@@ -1097,7 +968,6 @@ INSTANTIATE_TEST_SUITE_P(
             .graceful_shutdown_info = ToJson(GracefulShutdownAction::kReboot,
                                              {GracefulShutdownReason::kUserRequest},
                                              kDefaultGracefulUptime, kDefaultGracefulRuntime),
-            .previous_system_time = std::nullopt,
             .last_log_timestamp = kDefaultLastLogTimestamp,
             .expected_uptime = kDefaultGracefulUptime,
             .expected_runtime = kDefaultGracefulRuntime,
@@ -1106,15 +976,15 @@ INSTANTIATE_TEST_SUITE_P(
             .expected_uptime_from_logs = false,
         },
         {
-            .test_name = "Logs_SystemTimeTrackerTakesPrecedence",
+            .test_name = "GracefulShutdownInfo_OnlyUptimePresentDoesNotMixWithLogs",
             .zircon_reboot_log = std::nullopt,
-            .graceful_shutdown_info = std::nullopt,
-            .previous_system_time = R"({"uptime_ms":9876,"runtime_ms":8765})",
+            .graceful_shutdown_info =
+                R"({"action": "REBOOT", "reasons": ["USER REQUEST"], "uptime_ms": 6543})",
             .last_log_timestamp = kDefaultLastLogTimestamp,
-            .expected_uptime = zx::msec(9876),
-            .expected_runtime = zx::msec(8765),
-            .expected_fallback_uptime = zx::msec(9876),
-            .expected_fallback_runtime = zx::msec(8765),
+            .expected_uptime = zx::msec(6543),
+            .expected_runtime = std::nullopt,
+            .expected_fallback_uptime = zx::msec(6543),
+            .expected_fallback_runtime = std::nullopt,
             .expected_uptime_from_logs = false,
         },
         {
@@ -1122,7 +992,6 @@ INSTANTIATE_TEST_SUITE_P(
             .zircon_reboot_log = std::nullopt,
             .graceful_shutdown_info =
                 R"({"action": "REBOOT", "reasons": ["USER REQUEST"], "runtime_ms": 5432})",
-            .previous_system_time = std::nullopt,
             .last_log_timestamp = kDefaultLastLogTimestamp,
             .expected_uptime = std::nullopt,
             .expected_runtime = zx::msec(5432),
@@ -1136,7 +1005,6 @@ INSTANTIATE_TEST_SUITE_P(
                                  "ZIRCON REBOOT REASON (NO CRASH)\n\n"
                                  "DOWNTIME (ms)\n1234\nRUNTIME (ms)\n5678",
             .graceful_shutdown_info = std::nullopt,
-            .previous_system_time = std::nullopt,
             .last_log_timestamp = kDefaultLastLogTimestamp,
             .expected_uptime = std::nullopt,
             .expected_runtime = zx::msec(5678),
@@ -1150,7 +1018,6 @@ INSTANTIATE_TEST_SUITE_P(
                                  "ZIRCON REBOOT REASON (NO CRASH)\n\n"
                                  "UPTIME (ms)\n1234\nRUNTIME (ms)\n",
             .graceful_shutdown_info = std::nullopt,
-            .previous_system_time = std::nullopt,
             .last_log_timestamp = kDefaultLastLogTimestamp,
             .expected_uptime = zx::msec(1234),
             .expected_runtime = std::nullopt,
@@ -1169,15 +1036,12 @@ TEST_P(RebootLogFallbackTimeTest, Succeed) {
   if (param.graceful_shutdown_info.has_value()) {
     WriteGracefulShutdownInfoContents(*param.graceful_shutdown_info);
   }
-  if (param.previous_system_time.has_value()) {
-    WritePreviousSystemTimeContents(*param.previous_system_time);
-  }
   last_log_timestamp_ = param.last_log_timestamp;
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().Uptime(), param.expected_uptime);
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().Runtime(), param.expected_runtime);
@@ -1206,10 +1070,10 @@ TEST_F(RebootLogTest, ParsesCriticalProcess) {
       "ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098\n"
       "ROOT JOB TERMINATED BY CRITICAL PROCESS DEATH: foo (1)");
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   const FinalShutdownInfo& shutdown_info = reboot_log.GetFinalShutdownInfo();
   ASSERT_TRUE(shutdown_info.IsCrash());
@@ -1289,10 +1153,10 @@ TEST_P(RebootLogStrTest, Succeed) {
         NewShutdownOptions(ShutdownAction::REBOOT, param.shutdown_reasons));
   }
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
 
   if (param.output_reboot_log_str.has_value()) {
     EXPECT_EQ(reboot_log.RebootLogStr(), param.output_reboot_log_str.value());
@@ -1306,10 +1170,10 @@ TEST_F(RebootLogStrTest, Succeed_SetGracefulFDR) {
   WriteGracefulShutdownInfoContents(
       NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::FACTORY_DATA_RESET}));
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/false));
   EXPECT_EQ(reboot_log.RebootLogStr(),
             "HW REBOOT REASON (UNKNOWN)\n\n"
             "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098\n"
@@ -1323,10 +1187,10 @@ TEST_F(RebootLogStrTest, Succeed_InferFDR) {
       "HW REBOOT REASON (UNKNOWN)\n\n"
       "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098");
 
-  const RebootLog reboot_log(
-      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
-                     /*not_a_fdr=*/false, /*supports_user_initiated_poweroffs=*/false));
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/false,
+                                            /*supports_user_initiated_poweroffs=*/false));
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), "FACTORY DATA RESET");
   EXPECT_EQ(reboot_log.RebootLogStr(),
             "HW REBOOT REASON (UNKNOWN)\n\n"
@@ -1363,7 +1227,7 @@ FINAL REBOOT REASON (ROOT JOB TERMINATION))";
       NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::CRITICAL_COMPONENT_FAILURE}));
 
   ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                 /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
+                 /*legacy_graceful_reboot_log_path=*/"",
                  /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
 
   std::string dlog;
@@ -1394,7 +1258,7 @@ TEST_F(RebootLogStrTest, Succeed_SetDlogWithEmbeddedNullCharacters) {
 
   const RebootLog reboot_log =
       ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
+                     /*legacy_graceful_reboot_log_path=*/"",
                      /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
 
   std::string dlog;
@@ -1425,7 +1289,7 @@ test dlog dump line2
 
   const RebootLog reboot_log =
       ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                     /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
+                     /*legacy_graceful_reboot_log_path=*/"",
                      /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
 
   std::string dlog;
@@ -1458,7 +1322,7 @@ ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)
       NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::CRITICAL_COMPONENT_FAILURE}));
 
   ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                 /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
+                 /*legacy_graceful_reboot_log_path=*/"",
                  /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
 
   std::string dlog;
@@ -1487,7 +1351,7 @@ ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)
       NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::CRITICAL_COMPONENT_FAILURE}));
 
   ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                 /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
+                 /*legacy_graceful_reboot_log_path=*/"",
                  /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
 
   EXPECT_FALSE(files::IsFile(previous_boot_kernel_log_path_));
@@ -1514,7 +1378,7 @@ ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)
       NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::CRITICAL_COMPONENT_FAILURE}));
 
   RebootLog::ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                            /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
+                            /*legacy_graceful_reboot_log_path=*/"",
                             /*last_log_timestamp=*/std::nullopt, previous_boot_kernel_log_path_,
                             final_shutdown_info_path_,
                             /*not_a_fdr=*/true,
@@ -1547,7 +1411,7 @@ FINAL REBOOT REASON (ROOT JOB TERMINATION))";
   WriteZirconRebootLogContents(std::string(kContents));
 
   RebootLog::ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                            /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
+                            /*legacy_graceful_reboot_log_path=*/"",
                             /*last_log_timestamp=*/std::nullopt, previous_boot_kernel_log_path_,
                             final_shutdown_info_path_,
                             /*not_a_fdr=*/true,
@@ -1585,7 +1449,7 @@ FINAL REBOOT REASON (ROOT JOB TERMINATION))";
 
   redactor_ = std::make_unique<SimpleRedactor>();
   ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
-                 /*legacy_graceful_reboot_log_path=*/"", previous_system_time_path_,
+                 /*legacy_graceful_reboot_log_path=*/"",
                  /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
 
   std::string dlog;
@@ -1598,22 +1462,22 @@ TEST_F(RebootLogTest, UsesPersistedFinalShutdownInfo) {
       "HW REBOOT REASON (UNKNOWN)\n\n"
       "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098");
 
-  RebootLog reboot_log = RebootLog::ParseRebootLog(
-      zircon_reboot_log_path_, graceful_shutdown_info_path_, "", previous_system_time_path_,
-      /*last_log_timestamp=*/std::nullopt, previous_boot_kernel_log_path_,
-      final_shutdown_info_path_,
-      /*not_a_fdr=*/false, /*supports_user_initiated_poweroffs=*/false,
-      /*first_component_instance=*/true, redactor_.get());
+  RebootLog reboot_log =
+      RebootLog::ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_, "",
+                                /*last_log_timestamp=*/std::nullopt, previous_boot_kernel_log_path_,
+                                final_shutdown_info_path_,
+                                /*not_a_fdr=*/false, /*supports_user_initiated_poweroffs=*/false,
+                                /*first_component_instance=*/true, redactor_.get());
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), "FACTORY DATA RESET");
   ASSERT_TRUE(files::IsFile(final_shutdown_info_path_));
 
-  reboot_log = RebootLog::ParseRebootLog(
-      zircon_reboot_log_path_, graceful_shutdown_info_path_, "", previous_system_time_path_,
-      /*last_log_timestamp=*/std::nullopt, previous_boot_kernel_log_path_,
-      final_shutdown_info_path_,
-      /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false,
-      /*first_component_instance=*/false, redactor_.get());
+  reboot_log =
+      RebootLog::ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_, "",
+                                /*last_log_timestamp=*/std::nullopt, previous_boot_kernel_log_path_,
+                                final_shutdown_info_path_,
+                                /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false,
+                                /*first_component_instance=*/false, redactor_.get());
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), "FACTORY DATA RESET");
 }
@@ -1623,12 +1487,12 @@ TEST_F(RebootLogTest, DoNotReparseIfFinalShutdownInfoIsUnparseable) {
 
   ASSERT_TRUE(files::WriteFile(final_shutdown_info_path_, "INVALID JSON"));
 
-  const RebootLog reboot_log = RebootLog::ParseRebootLog(
-      zircon_reboot_log_path_, graceful_shutdown_info_path_, "", previous_system_time_path_,
-      /*last_log_timestamp=*/std::nullopt, previous_boot_kernel_log_path_,
-      final_shutdown_info_path_,
-      /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false,
-      /*first_component_instance=*/false, redactor_.get());
+  const RebootLog reboot_log =
+      RebootLog::ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_, "",
+                                /*last_log_timestamp=*/std::nullopt, previous_boot_kernel_log_path_,
+                                final_shutdown_info_path_,
+                                /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false,
+                                /*first_component_instance=*/false, redactor_.get());
 
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), "NOT PARSEABLE");
 }

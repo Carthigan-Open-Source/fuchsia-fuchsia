@@ -90,7 +90,6 @@ source_set("main_service") {
     ":namespace_init",
     ":network_watcher",
     ":stop_signals",
-    ":system_time_tracker",
     "reboot_log",
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
@@ -221,25 +220,5 @@ source_set("stop_signals") {
   deps = [
     "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp_hlcpp_conversion",
     "//sdk/lib/syslog/cpp",
-  ]
-}
-
-source_set("system_time_tracker") {
-  sources = [
-    "system_time_tracker.cc",
-    "system_time_tracker.h",
-  ]
-
-  public_deps = [
-    "//sdk/lib/async:async-cpp",
-    "//src/lib/timekeeper",
-  ]
-
-  deps = [
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/feedback:constants",
-    "//src/lib/files",
-    "//src/lib/fxl",
-    "//third_party/rapidjson",
   ]
 }

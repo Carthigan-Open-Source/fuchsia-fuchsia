@@ -94,8 +94,8 @@ int main() {
     MoveFile(/*from=*/kLegacyCurrentGracefulRebootReasonFile,
              /*to=*/kLegacyPreviousGracefulRebootReasonFile);
     MoveFile(/*from=*/kCurrentGracefulShutdownInfoFile, /*to=*/kPreviousGracefulShutdownInfoFile);
-    MoveFile(/*from=*/kCurrentSystemTimePath, /*to=*/kPreviousSystemTimePath);
     files::DeletePath(kLegacyDiskBackedLogsMetadataPath, /*recursive=*/false);
+    files::DeletePath(kLegacySystemTimePath, /*recursive=*/false);
     MoveAndRecordBootId(uuid::Generate());
 
     if (std::string build_platform_version;
@@ -124,8 +124,8 @@ int main() {
 
   RebootLog reboot_log = RebootLog::ParseRebootLog(
       "/boot/log/last-panic.txt", kPreviousGracefulShutdownInfoFile,
-      kLegacyPreviousGracefulRebootReasonFile, kPreviousSystemTimePath, last_log_timestamp,
-      kPreviousBootKernelLogPath, kFinalShutdownInfoPath, TestAndSetNotAFdr(),
+      kLegacyPreviousGracefulRebootReasonFile, last_log_timestamp, kPreviousBootKernelLogPath,
+      kFinalShutdownInfoPath, TestAndSetNotAFdr(),
       feedback_config->supports_user_initiated_poweroffs, component.IsFirstInstance(),
       redactor.get());
 
@@ -156,9 +156,7 @@ int main() {
       fidl::ServerEnd<fuchsia_process_lifecycle::Lifecycle>(std::move(lifecycle_channel)),
       std::move(redactor),
       MainService::Options{
-          local_device_id_path, kCurrentGracefulShutdownInfoFile, kCurrentSystemTimePath,
-          /*enable_periodic_system_time_writes=*/feedback_config->disk_endurance ==
-              DiskEndurance::kHigh,
+          local_device_id_path, kCurrentGracefulShutdownInfoFile,
           LastReboot::Options{
               .is_first_instance = component.IsFirstInstance(),
               .reboot_log = std::move(reboot_log),

@@ -47,8 +47,6 @@ class MainServiceTest : public UnitTestFixture {
                       MainService::Options{
                           "",
                           "",
-                          "",
-                          /*enable_periodic_system_time_writes=*/false,
                           LastReboot::Options{
                               .is_first_instance = kIsFirstInstance,
                               .reboot_log = RebootLog(FinalShutdownInfo(FinalShutdownReason::kCold,
@@ -301,8 +299,6 @@ TEST_F(MainServiceShutdownTest, WritesGracefulShutdownInfo) {
       MainService::Options{
           /*local_device_id_path=*/"",
           graceful_shutdown_info_path,
-          /*current_system_time_write_path=*/"",
-          /*enable_periodic_system_time_writes=*/false,
           LastReboot::Options{
               .is_first_instance = kIsFirstInstance,
               .reboot_log = RebootLog(FinalShutdownInfo(FinalShutdownReason::kCold,

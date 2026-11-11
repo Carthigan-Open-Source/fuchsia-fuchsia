@@ -96,8 +96,6 @@ constexpr char kPreviousBootKernelLogPath[] = "/tmp/log.kernel.previous_boot.txt
 constexpr char kPreviousBootInspectPath[] = "/tmp/inspect.previous_boot.json";
 constexpr char kPreviousBootIdPath[] = "/tmp/boot_id.txt";
 constexpr char kCurrentBootIdPath[] = "/data/boot_id.txt";
-constexpr char kPreviousSystemTimePath[] = "/tmp/system_time.json";
-constexpr char kCurrentSystemTimePath[] = "/cache/system_time.json";
 constexpr char kBootIdTimelinePath[] = "/data/boot_id_timeline.txt";
 constexpr char kPreviousBuildPlatformVersionPath[] = "/tmp/build_platform_version.txt";
 constexpr char kCurrentBuildPlatformVersionPath[] = "/data/build_platform_version.txt";
@@ -106,16 +104,15 @@ constexpr char kCurrentBuildProductVersionPath[] = "/data/build_product_version.
 constexpr char kDataRegisterPath[] = "/tmp/data_register.json";
 constexpr char kKernelBootOptionsPath[] = "/boot/kernel/boot-options.txt";
 
-constexpr zx::duration kSystemTimeTrackerWritePeriod = zx::min(1);
-
 constexpr size_t kRedactionIdCacheCapacity = 1500;
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Legacy files
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
-// Feedback no longer writes this file, but older versions may have left it behind.
+// Feedback no longer writes these files, but older versions may have left them behind.
 constexpr char kLegacyDiskBackedLogsMetadataPath[] = "/cache/disk_backed_logs_metadata.json";
+constexpr char kLegacySystemTimePath[] = "/cache/system_time.json";
 
 }  // namespace forensics::feedback
 
