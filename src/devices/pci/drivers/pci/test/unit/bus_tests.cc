@@ -35,7 +35,9 @@
 
 #include "src/devices/pci/drivers/pci/bridge.h"
 #include "src/devices/pci/drivers/pci/bus.h"
+#include "src/devices/pci/drivers/pci/capabilities/msix.h"
 #include "src/devices/pci/drivers/pci/test/fakes/fake_root_service.h"
+#include "src/devices/pci/drivers/pci/test/fakes/test_device.h"
 #include "src/lib/testing/predicates/status.h"
 
 namespace pci {
@@ -1210,8 +1212,8 @@ TEST_F(PciBusTests, CompositeNodeSpecDomainErrorKeepsDevice) {
   EXPECT_EQ(child_count, 1u);
 }
 
-// A composite spec rejected with a framework error removes the node and drops the device.
-TEST_F(PciBusTests, CompositeNodeSpecFrameworkErrorRemovesDevice) {
+// A composite spec rejected with a framework error disables the device and removes its node.
+TEST_F(PciBusTests, CompositeNodeSpecFrameworkErrorDisablesDevice) {
   ecam()
       .get_device({.bus_id = 0, .device_id = 0, .function_id = 0})
       ->set_vendor_id(0x8086)
@@ -1220,13 +1222,42 @@ TEST_F(PciBusTests, CompositeNodeSpecFrameworkErrorRemovesDevice) {
       [](PciBusTestEnvironment& env) { env.composite_manager().set_epitaph(ZX_ERR_INTERNAL); });
 
   ASSERT_OK(StartDriver());
-  EXPECT_EQ(bus()->GetDeviceCount(), 0u);
+  EXPECT_EQ(bus()->GetDeviceCount(), 1u);
 
   driver_test().runtime().RunUntil([&]() {
     return driver_test().RunInNodeContext<size_t>([](fdf_testing::TestNode& node) {
       return node.children().at("bus").children().count("00_00_0");
     }) == 0u;
   });
+
+  zx::result device_client_end =
+      driver_test().Connect<fuchsia_hardware_pci::Service::Device>("00_00_0");
+  ASSERT_OK(device_client_end);
+  zx::result run_result = driver_test().RunOnBackgroundDispatcherSync([&]() {
+    fidl::SyncClient client(std::move(*device_client_end));
+    auto info_result = client->GetDeviceInfo();
+    EXPECT_TRUE(info_result.is_error());
+    EXPECT_TRUE(info_result.error_value().is_peer_closed());
+  });
+  ASSERT_OK(run_result);
+}
+
+// A device disabled during downstream configuration is not published.
+TEST_F(PciBusTests, DisabledDeviceIsUnpublished) {
+  auto cfg_buf = kFakeVirtioInputDeviceConfig;
+  cfg_buf[kFakeVirtioInputMsixCapabilityOffset + MsixCapability::kMsixTableRegisterOffset] =
+      kMaxBarCount;
+  ecam()
+      .get_config_view({.bus_id = 0, .device_id = 0, .function_id = 0})
+      .WriteBuffer(0, cfg_buf.data(), cfg_buf.size());
+
+  ASSERT_OK(StartDriver());
+  EXPECT_EQ(bus()->GetDeviceCount(), 1u);
+
+  size_t child_count = driver_test().RunInNodeContext<size_t>([](fdf_testing::TestNode& node) {
+    return node.children().at("bus").children().count("00_00_0");
+  });
+  EXPECT_EQ(child_count, 0u);
 
   zx::result device_client_end =
       driver_test().Connect<fuchsia_hardware_pci::Service::Device>("00_00_0");

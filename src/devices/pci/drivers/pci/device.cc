@@ -226,6 +226,16 @@ zx_status_t Device::InitLocked() {
     }
   }
 
+  disable.cancel();
+  return ZX_OK;
+}
+
+zx_status_t Device::Publish() {
+  fbl::AutoLock dev_lock(&dev_lock_);
+  if (disabled_) {
+    return ZX_OK;
+  }
+
   auto pci_bind_topo = static_cast<uint32_t>(BIND_PCI_TOPO_PACK(bus_id(), dev_id(), func_id()));
 
   const std::vector<fuchsia_driver_framework::NodeProperty2> pci_device_props = {
@@ -279,11 +289,13 @@ zx_status_t Device::InitLocked() {
                                              bus_info, std::move(composite_spec));
   if (node_res.is_error()) {
     fdf::error("[{}] Failed to add device node: {}", config()->addr(), node_res);
+    // Release dev_lock_ so virtual Bridge::Disable() can disable downstream devices.
+    dev_lock.release();
+    Disable();
     return node_res.status_value();
   }
   node_controller_ = std::move(*node_res);
 
-  disable.cancel();
   return ZX_OK;
 }
 
