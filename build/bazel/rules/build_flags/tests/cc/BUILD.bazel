@@ -225,6 +225,12 @@ fx_cc_shared_library(
     deps = [":fx_cc_library_for_test"],
 )
 
+fx_cc_shared_library(
+    name = "fx_cc_shared_library_shared_lib_name_for_test",
+    shared_lib_name = "libfx_cc_shared_library_custom_shared_lib_name.so",
+    deps = [":fx_cc_library_for_test"],
+)
+
 build_flags(
     name = "flags2",
     defines = ["SHOULD_NOT_BE_DEFINED"],
@@ -243,6 +249,7 @@ fx_cc_binary(
         ":fx_cc_binary_linkshared_transitive_features_for_test",
         ":fx_cc_shared_library_default_soname_for_test",
         ":fx_cc_shared_library_for_test",
+        ":fx_cc_shared_library_shared_lib_name_for_test",
         ":libfx_cc_binary_linkshared_so_name_transitive_features_for_test.so",
     ],
     disable_build_flags = [":flags2"],
@@ -258,6 +265,7 @@ host_test(
         ":fx_cc_binary_linkshared_transitive_features_for_test",
         ":fx_cc_shared_library_default_soname_for_test",
         ":fx_cc_shared_library_for_test",
+        ":fx_cc_shared_library_shared_lib_name_for_test",
         ":libfx_cc_binary_linkshared_so_name_transitive_features_for_test.so",
     ],
     test_args = [
@@ -267,6 +275,7 @@ host_test(
         "$(location :libfx_cc_binary_linkshared_so_name_transitive_features_for_test.so)=libfx_cc_binary_linkshared_so_name_transitive_features_for_test.so:libfx_cc_binary_linkshared_so_name_transitive_features_for_test.so",
         "$(location :fx_cc_shared_library_default_soname_for_test)=libfx_cc_shared_library_default_soname_for_test.so",
         "$(location :fx_cc_shared_library_for_test)=libcustom_soname.so",
+        "$(location :fx_cc_shared_library_shared_lib_name_for_test)=libfx_cc_shared_library_custom_shared_lib_name.so:libfx_cc_shared_library_custom_shared_lib_name.so",
     ],
 )
 

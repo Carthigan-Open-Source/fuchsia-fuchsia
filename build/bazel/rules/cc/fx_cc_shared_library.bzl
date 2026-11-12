@@ -57,6 +57,7 @@ def get_shared_library_name_and_soname(name, shared_lib_name = None):
 
 def _fx_cc_shared_library_impl(
         name,
+        shared_lib_name,
         public_configs,  # buildifier: disable=unused-variable - For GN conversion only.
         build_flags,
         disable_build_flags,
@@ -73,7 +74,7 @@ def _fx_cc_shared_library_impl(
 
     shared_lib_name, soname = get_shared_library_name_and_soname(
         name,
-        kwargs.get("shared_lib_name"),
+        shared_lib_name,
     )
 
     if transitive_features:
@@ -131,6 +132,15 @@ fx_cc_shared_library = macro(
     implementation = _fx_cc_shared_library_impl,
     inherit_attrs = _cc_shared_library_for_inherit_attrs,
     attrs = {
+        # Override the configurable `shared_lib_name` inherited from
+        # cc_shared_library(): symbolic macros see configurable values as
+        # select() objects, but shared_lib_name and soname must be known at
+        # loading time.
+        "shared_lib_name": attr.string(
+            doc = "The name of the output shared library file (including extension).",
+            default = "",
+            configurable = False,
+        ),
         "public_configs": attr.string_list(
             doc = "Unused in Bazel, for GN conversion only.",
             default = [],
