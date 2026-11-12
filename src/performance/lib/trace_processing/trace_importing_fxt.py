@@ -355,31 +355,26 @@ class _FxtImporter:
 
         for row in self._query_as(_SliceRow, sql):
             dur_ns = row.dur
-            ts_ns = row.ts
             arg_id = row.arg_set_id
             args = (
                 arg_set_id_to_args[arg_id]
                 if arg_id is not None and arg_id in arg_set_id_to_args
-                else {}
+                else None
             )
-            pid = row.pid
-            tid = row.tid
             is_async = bool(row.is_async)
+            start = trace_time.TimePoint(row.ts)
+            tid = 0 if is_async else row.tid
 
-            start = trace_time.TimePoint.from_epoch_delta(
-                trace_time.TimeDelta.from_nanoseconds(float(ts_ns))
-            )
-            dur_delta = trace_time.TimeDelta.from_nanoseconds(float(dur_ns))
             event: trace_model.Event
             if is_async:
                 event = trace_model.AsyncEvent(
                     id=0,
-                    duration=dur_delta,
+                    duration=trace_time.TimeDelta(dur_ns),
                     category=row.category,
                     name=row.name,
                     start=start,
-                    pid=pid,
-                    tid=0,
+                    pid=row.pid,
+                    tid=tid,
                     args=args,
                 )
             elif dur_ns == 0:
@@ -388,17 +383,17 @@ class _FxtImporter:
                     category=row.category,
                     name=row.name,
                     start=start,
-                    pid=pid,
+                    pid=row.pid,
                     tid=tid,
                     args=args,
                 )
             else:
                 event = trace_model.DurationEvent(
-                    duration=dur_delta,
+                    duration=trace_time.TimeDelta(dur_ns),
                     category=row.category,
                     name=row.name,
                     start=start,
-                    pid=pid,
+                    pid=row.pid,
                     tid=tid,
                     args=args,
                 )
@@ -517,11 +512,7 @@ class _FxtImporter:
                     id=group.track_id if group.track_id is not None else 0,
                     category="",
                     name=group.name,
-                    start=trace_time.TimePoint.from_epoch_delta(
-                        trace_time.TimeDelta.from_nanoseconds(
-                            float(group.ts_ns)
-                        )
-                    ),
+                    start=trace_time.TimePoint(group.ts_ns),
                     pid=group.pid,
                     tid=group.tid,
                     args=group.args,
@@ -935,10 +926,10 @@ class _FxtImporter:
 
         result_events.sort(
             key=lambda e: (
-                e.start,
+                e.start.to_epoch_nanoseconds(),
                 0
                 if isinstance(e, trace_model.DurationEvent)
-                and getattr(e, "duration", None) is not None
+                and e.duration is not None
                 else (
                     1
                     if isinstance(e, trace_model.FlowEvent)
