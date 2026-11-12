@@ -394,6 +394,154 @@ TEST_F(DispatcherTest, SyncDispatcherDisallowsParallelCallbacksReentrant) {
   }
 }
 
+// Stress tests that a synchronized dispatcher never executes two callbacks concurrently, while it
+// simultaneously receives inlined driver transport calls from multiple client threads, and port
+// wakeups (waits, irqs and tasks) on its port loop.
+TEST_F(DispatcherTest, SyncDispatcherMutualExclusionStress) {
+  constexpr uint32_t kNumClients = 4;
+  constexpr uint32_t kNumMessagesPerClient = 2000;
+  constexpr uint32_t kNumPortWakeups = 1000;
+
+  const void* server_driver = CreateFakeDriver();
+  fdf_dispatcher_t* server;
+  ASSERT_NO_FATAL_FAILURE(CreateDispatcher(0, __func__, "", server_driver, &server));
+  async_dispatcher_t* server_async = fdf_dispatcher_get_async_dispatcher(server);
+
+  // Tracks how many callbacks are currently executing on |server|.
+  std::atomic<uint32_t> in_callback = 0;
+  std::atomic_bool concurrent_callbacks = false;
+  auto run_callback = [&]() {
+    if (in_callback.fetch_add(1) != 0) {
+      concurrent_callbacks = true;
+    }
+    // Widen the window in which a concurrent callback could be observed.
+    for (volatile uint32_t i = 0; i < 200; i = i + 1) {
+    }
+    in_callback.fetch_sub(1);
+  };
+
+  // Driver transport: each client writes to its own channel, which is read by |server|.
+  std::vector<fdf::Channel> client_channels;
+  std::vector<fdf::Channel> server_channels;
+  for (uint32_t i = 0; i < kNumClients; i++) {
+    auto channels = fdf::ChannelPair::Create(0);
+    ASSERT_OK(channels.status_value());
+    client_channels.push_back(std::move(channels->end0));
+    server_channels.push_back(std::move(channels->end1));
+  }
+  std::atomic<uint32_t> num_messages_read = 0;
+  libsync::Completion all_messages_read;
+  std::vector<std::unique_ptr<fdf::ChannelRead>> channel_reads;
+  for (uint32_t i = 0; i < kNumClients; i++) {
+    channel_reads.push_back(std::make_unique<fdf::ChannelRead>(
+        server_channels[i].get(), 0,
+        [&](fdf_dispatcher_t* dispatcher, fdf::ChannelRead* channel_read, zx_status_t status) {
+          if (status != ZX_OK) {
+            return;
+          }
+          run_callback();
+          fdf::UnownedChannel channel(channel_read->channel());
+          auto read = channel->Read(0);
+          ASSERT_OK(read.status_value());
+          if (num_messages_read.fetch_add(1) + 1 == kNumClients * kNumMessagesPerClient) {
+            all_messages_read.Signal();
+          }
+          ASSERT_OK(channel_read->Begin(dispatcher));
+        }));
+    ASSERT_OK(channel_reads.back()->Begin(server));
+  }
+
+  // Port wakeups on |server|'s own port loop.
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+  std::atomic<uint32_t> num_waits = 0;
+  async::Wait wait(event.get(), ZX_USER_SIGNAL_0, 0,
+                   [&](async_dispatcher_t* dispatcher, async::Wait* wait, zx_status_t status,
+                       const zx_packet_signal_t* signal) {
+                     if (status != ZX_OK) {
+                       return;
+                     }
+                     run_callback();
+                     event.signal(ZX_USER_SIGNAL_0, 0);
+                     num_waits++;
+                     wait->Begin(dispatcher);
+                   });
+  ASSERT_OK(wait.Begin(server_async));
+
+  zx::interrupt irq_object;
+  ASSERT_OK(zx::interrupt::create(zx::resource(0), 0, ZX_INTERRUPT_VIRTUAL, &irq_object));
+  std::atomic<uint32_t> num_irqs = 0;
+  async::Irq irq(irq_object.get(), 0,
+                 [&](async_dispatcher_t* dispatcher, async::Irq* irq, zx_status_t status,
+                     const zx_packet_interrupt_t* interrupt) {
+                   if (status != ZX_OK) {
+                     return;
+                   }
+                   run_callback();
+                   irq_object.ack();
+                   num_irqs++;
+                 });
+  ASSERT_OK(irq.Begin(server_async));
+
+  std::atomic<uint32_t> num_tasks = 0;
+
+  std::vector<std::thread> threads;
+  for (uint32_t i = 0; i < kNumClients; i++) {
+    // CreateFakeDriver is not thread-safe, so grab the driver from the main thread.
+    threads.emplace_back([&, i, driver = CreateFakeDriver()]() {
+      // Use a different driver, so that the writes can be inlined into |server|.
+      thread_context::PushDriver(driver);
+      auto pop_driver = fit::defer([]() { thread_context::PopDriver(); });
+      fdf::Arena arena('TEST');
+      for (uint32_t j = 0; j < kNumMessagesPerClient; j++) {
+        ASSERT_OK(client_channels[i]
+                      .Write(0, arena, nullptr, 0, cpp20::span<zx_handle_t>())
+                      .status_value());
+      }
+    });
+  }
+  threads.emplace_back([&]() {
+    for (uint32_t i = 0; i < kNumPortWakeups; i++) {
+      ASSERT_OK(event.signal(0, ZX_USER_SIGNAL_0));
+      ASSERT_OK(irq_object.trigger(0, zx::time_boot()));
+      ASSERT_OK(async::PostTask(server_async, [&] {
+        run_callback();
+        num_tasks++;
+      }));
+    }
+  });
+
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  ASSERT_OK(all_messages_read.Wait(zx::time::infinite()));
+
+  // Waits, irqs and channel reads must be cancelled from the dispatcher's thread. As tasks are run
+  // in order, this also waits for all previously posted tasks to complete.
+  libsync::Completion cleanup_completion;
+  ASSERT_OK(async::PostTask(server_async, [&] {
+    for (auto& channel_read : channel_reads) {
+      channel_read->Cancel();
+    }
+    wait.Cancel();
+    ASSERT_OK(irq.Cancel());
+    cleanup_completion.Signal();
+  }));
+  ASSERT_OK(cleanup_completion.Wait(zx::time::infinite()));
+  WaitUntilIdle(server);
+
+  EXPECT_FALSE(concurrent_callbacks);
+  EXPECT_EQ(num_messages_read, kNumClients * kNumMessagesPerClient);
+  EXPECT_EQ(num_tasks, kNumPortWakeups);
+  EXPECT_GT(num_waits, 0u);
+  EXPECT_GT(num_irqs, 0u);
+
+  driver_runtime::DumpState state;
+  server->GetDispatcher()->Dump(&state);
+  // At least some of the driver transport calls should have been inlined on the client threads.
+  EXPECT_GT(state.debug_stats.num_inlined_requests, 0u);
+}
+
 //
 // Unsynchronized dispatcher tests
 //
