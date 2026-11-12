@@ -13,6 +13,7 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//sdk/lib/media/audio/cpp:media_audio_cpp_unittests",
+        "//src/media/audio/consumer:tests",
         "//src/media/audio/drivers/lib/audio-proto-utils:audio-proto-utils-tests",
         "//src/media/audio/lib/analysis:tests",
         "//src/media/audio/lib/clock:tests",
