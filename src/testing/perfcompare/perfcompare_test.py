@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -829,15 +830,23 @@ class RunLocalTest(TempDirTestCase):
                 dest_dir,
             ]
 
+        write_empty_json_cmd = "echo '[]' > %s" % shlex.quote(iter_temp_file)
         perfcompare.Main(
-            get_args() + ["--iter_cmd", "true", "--reboot_cmd", "true"], stdout
+            get_args()
+            + ["--iter_cmd", write_empty_json_cmd, "--reboot_cmd", "true"],
+            stdout,
         )
         # Check that the failure of the "false" command gets caught.
         self.assertRaises(
             subprocess.CalledProcessError,
             lambda: perfcompare.Main(
                 get_args()
-                + ["--iter_cmd", "false; true", "--reboot_cmd", "true"],
+                + [
+                    "--iter_cmd",
+                    "false; " + write_empty_json_cmd,
+                    "--reboot_cmd",
+                    "true",
+                ],
                 stdout,
             ),
         )
@@ -845,9 +854,119 @@ class RunLocalTest(TempDirTestCase):
             subprocess.CalledProcessError,
             lambda: perfcompare.Main(
                 get_args()
-                + ["--iter_cmd", "true", "--reboot_cmd", "false; true"],
+                + [
+                    "--iter_cmd",
+                    write_empty_json_cmd,
+                    "--reboot_cmd",
+                    "false; true",
+                ],
                 stdout,
             ),
+        )
+
+    # Check that "run_local" supports recursive "**" globs and deduplicates
+    # files reached through directory symlinks such as Lacewing's "latest"
+    # symlink.
+    def test_run_local_recursive_glob_and_symlink_dedup(self):
+        dest_dir = os.path.join(self.MakeTempDir(), "new_dir")
+        iter_temp_dir = self.MakeTempDir()
+        iter_temp_glob = os.path.join(iter_temp_dir, "**", "*.fuchsiaperf.json")
+        samples = [100, 110]
+
+        def DummyRunCmd(cmd, shell=False):
+            self.assertEqual(shell, True)
+            if cmd == "set -o errexit -o nounset; my_iter_cmd":
+                testbed_dir = os.path.join(
+                    iter_temp_dir, "0", "GeneratedLocalTestbed"
+                )
+                timestamp_dir = os.path.join(testbed_dir, "11-11-2026_12-00-00")
+                case_dir = os.path.join(
+                    timestamp_dir, "test_fuchsia_component", "ffx_test_0"
+                )
+                os.makedirs(case_dir, exist_ok=True)
+                latest_link = os.path.join(testbed_dir, "latest")
+                if os.path.lexists(latest_link):
+                    os.unlink(latest_link)
+                os.symlink("11-11-2026_12-00-00", latest_link)
+                WriteJsonFile(
+                    os.path.join(case_dir, "results.fuchsiaperf.json"),
+                    [
+                        {
+                            "label": "MyTest",
+                            "test_suite": "example_suite",
+                            "unit": "nanoseconds",
+                            "values": [samples.pop(0)],
+                        }
+                    ],
+                )
+
+        stdout = io.StringIO()
+        perfcompare.Main(
+            [
+                "run_local",
+                "--boots=2",
+                "--iter_file",
+                iter_temp_glob,
+                "--iter_cmd",
+                "my_iter_cmd",
+                "--reboot_cmd",
+                "my_reboot_cmd",
+                "--dest",
+                dest_dir,
+            ],
+            stdout,
+            run_cmd=DummyRunCmd,
+        )
+        for boot_name in ("boot000000", "boot000001"):
+            boot_dir = os.path.join(dest_dir, "by_boot", boot_name)
+            self.assertSequenceEqual(
+                os.listdir(boot_dir), ("results000000.fuchsiaperf.json",)
+            )
+            self.assertFalse(
+                os.path.islink(
+                    os.path.join(boot_dir, "results000000.fuchsiaperf.json")
+                )
+            )
+        self.assertIn("example_suite: MyTest", stdout.getvalue())
+
+    # "run_local" should fail on the first boot if --iter_cmd produces no
+    # files matching --iter_file rather than silently creating empty boot
+    # directories across all boots.
+    def test_error_if_no_iter_files_produced(self):
+        dest_dir = os.path.join(self.MakeTempDir(), "new_dir")
+        iter_temp_glob = os.path.join(self.MakeTempDir(), "*.fuchsiaperf.json")
+        commands = []
+
+        def DummyRunCmd(cmd, shell=False):
+            self.assertEqual(shell, True)
+            commands.append(cmd)
+
+        with self.assertRaisesRegex(AssertionError, "No output files matched"):
+            perfcompare.Main(
+                [
+                    "run_local",
+                    "--boots=4",
+                    "--iter_file",
+                    iter_temp_glob,
+                    "--iter_cmd",
+                    "my_iter_cmd",
+                    "--reboot_cmd",
+                    "my_reboot_cmd",
+                    "--dest",
+                    dest_dir,
+                ],
+                io.StringIO(),
+                run_cmd=DummyRunCmd,
+            )
+        self.assertSequenceEqual(
+            commands,
+            (
+                "set -o errexit -o nounset; my_reboot_cmd",
+                "set -o errexit -o nounset; my_iter_cmd",
+            ),
+        )
+        self.assertSequenceEqual(
+            os.listdir(os.path.join(dest_dir, "by_boot")), ()
         )
 
 
