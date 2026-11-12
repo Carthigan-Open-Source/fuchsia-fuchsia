@@ -243,7 +243,6 @@
                 "setpriority01", // https://fxbug.dev/287121196
                 "setrlimit03",
                 "settimeofday01",
-                "settimeofday02",
                 "setxattr03",
                 "splice07",
                 "sockioctl01",

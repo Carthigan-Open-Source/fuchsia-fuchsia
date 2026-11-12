@@ -7,6 +7,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 
 #include <gtest/gtest.h>
 #include <linux/capability.h>
@@ -375,6 +376,29 @@ TEST_P(PrctlCapbsetDropTest, Drop) {
 }
 
 INSTANTIATE_TEST_SUITE_P(CapabilitiesTest, PrctlCapbsetDropTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Allowed" : "Denied";
+                         });
+
+class SetTimeOfDayTest : public ::testing::TestWithParam<bool> {};
+
+/// When `capability { sys_time }` is granted, `settimeofday` passes capability checks and fails
+/// with `EINVAL` on out-of-range timezone bounds; when denied, it fails with `EPERM` before
+/// timezone bounds validation.
+TEST_P(SetTimeOfDayTest, InvalidTimezone) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  const bool allowed = GetParam();
+  const char* domain =
+      allowed ? "test_u:test_r:test_allow_sys_time_t:s0" : "test_u:test_r:test_deny_sys_time_t:s0";
+
+  ASSERT_TRUE(RunSubprocessAs(domain, [allowed] {
+    struct timezone bad_tz = {15 * 60 + 1, 0};
+    EXPECT_THAT(syscall(SYS_settimeofday, nullptr, &bad_tz),
+                SyscallFailsWithErrno(allowed ? EINVAL : EPERM));
+  }));
+}
+
+INSTANTIATE_TEST_SUITE_P(CapabilitiesTest, SetTimeOfDayTest, ::testing::Bool(),
                          [](const ::testing::TestParamInfo<bool>& info) {
                            return info.param ? "Allowed" : "Denied";
                          });

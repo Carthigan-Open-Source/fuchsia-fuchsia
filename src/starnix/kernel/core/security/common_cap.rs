@@ -24,7 +24,7 @@ use starnix_syscalls::SyscallResult;
 use starnix_uapi::auth::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_LINUX_IMMUTABLE,
     CAP_MAC_OVERRIDE, CAP_MKNOD, CAP_SETFCAP, CAP_SETPCAP, CAP_SYS_NICE, CAP_SYS_RAWIO,
-    Capabilities, Credentials, PtraceAccessMode, SecureBits,
+    CAP_SYS_TIME, Capabilities, Credentials, PtraceAccessMode, SecureBits,
 };
 use starnix_uapi::errors::Errno;
 use starnix_uapi::mount_flags::MountFlags;
@@ -230,6 +230,13 @@ pub(super) fn capable(current_task: &CurrentTask, capability: Capabilities) -> R
 
 pub(super) fn creds_capable(creds: &Credentials, capability: Capabilities) -> Result<(), Errno> {
     creds.cap_effective.contains(capability).then_some(()).ok_or_else(|| errno!(EPERM))
+}
+
+/// Checks whether `current_task` has [`CAP_SYS_TIME`] to set the system clock or timezone.
+///
+/// Corresponds to the `settime()` LSM hook.
+pub(super) fn settime(current_task: &CurrentTask) -> Result<(), Errno> {
+    security::check_task_capable(current_task, CAP_SYS_TIME)
 }
 
 /// Retrieves the `(effective, inheritable, permitted)` capability sets of `target`.

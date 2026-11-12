@@ -10,6 +10,9 @@
 #include <future>
 #include <thread>
 
+#include <linux/capability.h>
+
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
@@ -179,3 +182,67 @@ TEST(TimeTest, AdjustedTimeReflectedInVdso) {
   }
   EXPECT_LE(diff, 1);
 }
+
+namespace {
+
+struct SetTimeOfDayCase {
+  const char* name;
+  bool require_cap_sys_time;
+  bool pass_tv;
+  bool use_current_tv_sec;
+  struct timeval tv;
+  bool pass_tz;
+  struct timezone tz;
+  int expected_errno;
+};
+
+class SetTimeOfDayValidationTest : public ::testing::TestWithParam<SetTimeOfDayCase> {};
+
+TEST_P(SetTimeOfDayValidationTest, FailsWithExpectedErrno) {
+  const SetTimeOfDayCase& param = GetParam();
+  if (param.require_cap_sys_time && !test_helper::HasCapabilityPermitted(CAP_SYS_TIME)) {
+    GTEST_SKIP() << "CAP_SYS_TIME not permitted, skipping privileged validation case.";
+  }
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&param] {
+    if (param.require_cap_sys_time) {
+      test_helper::SetCapabilityEffective(CAP_SYS_TIME);
+    } else {
+      test_helper::UnsetCapabilityEffective(CAP_SYS_TIME);
+    }
+
+    struct timeval tv = param.tv;
+    if (param.use_current_tv_sec) {
+      struct timeval now{};
+      ASSERT_THAT(gettimeofday(&now, nullptr), SyscallSucceeds());
+      tv.tv_sec = now.tv_sec;
+    }
+    struct timezone tz = param.tz;
+
+    EXPECT_THAT(
+        syscall(SYS_settimeofday, param.pass_tv ? &tv : nullptr, param.pass_tz ? &tz : nullptr),
+        SyscallFailsWithErrno(param.expected_errno));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+constexpr SetTimeOfDayCase kSetTimeOfDayCases[] = {
+    {"CurrentTvWithoutCap", false, true, true, {}, false, {}, EPERM},
+    {"NullArgsWithoutCap", false, false, false, {}, false, {}, EPERM},
+    {"UsecTooLargeWithoutCap", false, true, true, {0, 1000000}, false, {}, EINVAL},
+    {"NegativeUsecWithoutCap", false, true, true, {0, -1}, false, {}, EINVAL},
+    {"NegativeSecWithoutCap", false, true, false, {-1, 0}, false, {}, EINVAL},
+    {"TzHighWithoutCap", false, false, false, {}, true, {15 * 60 + 1, 0}, EPERM},
+    {"TzLowWithoutCap", false, false, false, {}, true, {-15 * 60 - 1, 0}, EPERM},
+    {"TzHighWithCap", true, false, false, {}, true, {15 * 60 + 1, 0}, EINVAL},
+    {"TzLowWithCap", true, false, false, {}, true, {-15 * 60 - 1, 0}, EINVAL},
+};
+
+INSTANTIATE_TEST_SUITE_P(TimeTest, SetTimeOfDayValidationTest,
+                         ::testing::ValuesIn(kSetTimeOfDayCases),
+                         [](const ::testing::TestParamInfo<SetTimeOfDayCase>& info) {
+                           return info.param.name;
+                         });
+
+}  // namespace

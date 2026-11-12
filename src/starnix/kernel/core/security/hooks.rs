@@ -1898,6 +1898,14 @@ pub fn task_prctl(
     common_cap::task_prctl(current_task, option, arg2, arg3, arg4, arg5)
 }
 
+/// Checks if `current_task` is allowed to set the system time or timezone.
+///
+/// Corresponds to the `settime()` LSM hook.
+pub fn check_settime_access(current_task: &CurrentTask) -> Result<(), Errno> {
+    track_hook_duration!("security.hooks.check_settime_access");
+    common_cap::settime(current_task)
+}
+
 /// Checks if sending a signal is allowed.
 /// Corresponds to the `task_kill()` LSM hook.
 pub fn check_signal_access(
