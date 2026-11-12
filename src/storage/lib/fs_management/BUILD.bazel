@@ -13,5 +13,6 @@ exports_files(
         "//src/sys/pkg/bin/system-updater:__pkg__",
         "//src/sys/pkg/lib/package-directory:__pkg__",
         "//src/sys/pkg/tests/pkgdir/test_realm_proxy:__pkg__",
+        "//src/sys/pkg/tests/system-update-checker:__pkg__",
     ],
 )

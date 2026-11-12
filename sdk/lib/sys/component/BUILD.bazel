@@ -40,6 +40,7 @@ cml_shard(
         "//src/starnix/modules/usbfs:__pkg__",
         "//src/sys/cache_manager:__pkg__",
         "//src/sys/component_manager:__subpackages__",
+        "//src/sys/pkg/tests/system-update-checker:__pkg__",
         "//src/sys/run_test_suite:__subpackages__",
         "//src/sys/test_manager:__pkg__",
         "//src/sys/test_manager/tests:__pkg__",

@@ -26,6 +26,14 @@ cml_shard(
     ],
 )
 
+# @bazel2gn:skip
+alias(
+    name = "fuchsia-component-test",
+    testonly = True,
+    actual = ":fuchsia-component-test-lib",
+    visibility = ["//:__subpackages__"],
+)
+
 rustc_library(
     name = "fuchsia-component-test-lib",
     srcs = [

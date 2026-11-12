@@ -66,6 +66,7 @@ exports_files(
         "//src/sys/pkg/testing/mock-resolver:__pkg__",
         "//src/sys/pkg/tests/far:__pkg__",
         "//src/sys/pkg/tests/pkgdir/test_realm_proxy:__pkg__",
+        "//src/sys/pkg/tests/system-update-checker:__pkg__",
         "//src/sys/run_test_suite:__subpackages__",
         "//src/sys/test_manager/debug_data_processor:__pkg__",
         "//src/zircon/bin/zxsh:__pkg__",

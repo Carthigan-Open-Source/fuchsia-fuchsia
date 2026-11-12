@@ -15,6 +15,14 @@ exports_files(
 )
 
 test_suite(
+    name = "tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tests = [
+        "//src/sys/pkg/tests/system-update-checker:tests",
+    ],
+)
+
+test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
