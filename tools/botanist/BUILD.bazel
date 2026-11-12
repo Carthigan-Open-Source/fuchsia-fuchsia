@@ -9,6 +9,11 @@ load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["targets/emu_net_allowlist/allowlist.txt"],
+    visibility = ["//src/tests/emulator_internet:__pkg__"],
+)
+
 go_library(
     name = "botanist_lib",
     srcs = [

@@ -21,10 +21,6 @@ group("tests") {
     "disable_syscalls:tests",
     "dlog:tests",
 
-    # Emulator network isolation tests, for emulators with and without opt-in
-    # internet access.
-    "emulator_internet:tests",
-
     # component_tool is an e2e test for all products.
     "end_to_end/component_tool:tests",
 
@@ -52,5 +48,6 @@ group("tests") {
 }
 
 bazel_test_suite("bazel_tests") {
+  target_tests = [ "//src/tests:tests" ]
   host_tests = [ "//src/tests:host_tests" ]
 }
