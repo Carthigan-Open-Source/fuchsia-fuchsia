@@ -320,6 +320,10 @@
                 "FcntlSignalTest.SetSigDupUnregisterNew",
                 "FcntlLockTest.GetLockRespectsPIDNamespace",
 
+                // fifo_test
+                // TODO(https://fxbug.dev/585101988): Report FIFO POLLHUP per open reader using writer generation.
+                "FifoTest.HangupDependsOnWhenReaderOpened",
+
                 // fork_test
                 "ForkTest.Affinity",
                 "CloneTest.NewUserMountNamespace",
@@ -662,6 +666,9 @@
                 // TODO(https://fxbug.dev/578125841): Reject noncanonical fd and invalid task directory names.
                 "ProcSelfFd.NoncanonicalNames",
                 "ProcTask.InvalidTaskNames",
+
+                // TODO(https://fxbug.dev/585101896): Return EPERM for write checks on immutable proc task directories.
+                "ProcTask.ImmutableTaskDirectories",
 
                 // TODO(https://fxbug.dev/578599318): Preserve procfs lookup errors during creation, link, and rename.
                 "ProcTest.Create",
