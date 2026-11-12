@@ -12,16 +12,20 @@
 #include <stdlib.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/ptrace.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <csignal>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <latch>
 #include <new>
 #include <optional>
@@ -2063,4 +2067,368 @@ TEST(SignalHandling, InvalidSigsegvHandlerPcWithNodeferExhaustsAltStack) {
 }
 #endif  // (!__has_feature(address_sanitizer))
 
+// Helper that suspends a child process inside clone(CLONE_VFORK) in the kernel.
+//
+// Note on clone flags: SYS_clone is invoked with `CLONE_VFORK | SIGCHLD` without `CLONE_VM`.
+// Unlike userspace vfork(2) which shares the memory map, omitting CLONE_VM gives the vfork
+// child its own copy-on-write page table and stack while still holding the parent in kernel
+// wait until the child exits.
+//
+// A process waiting in CLONE_VFORK is held in the kernel in a killable wait and cannot return to
+// userspace to dequeue signals or run signal handlers until its vfork child exits. Default-fatal
+// signals wake killable waits on delivery, whereas blocked or non-fatal signals leave the killable
+// wait suspended until the vfork child exits.
+//
+// ScopedVforkBlocker synchronizes child setup, signals the vfork child to exit when
+// Release() is called, and reaps the reparented vfork grandchild on Reap() or destruction.
+class ScopedVforkBlocker {
+ public:
+  ScopedVforkBlocker() = default;
+  ScopedVforkBlocker(const ScopedVforkBlocker &) = delete;
+  ScopedVforkBlocker &operator=(const ScopedVforkBlocker &) = delete;
+  ~ScopedVforkBlocker() {
+    Release();
+    Reap();
+  }
+
+  // Suspends the calling thread inside clone(CLONE_VFORK).
+  // The vfork child notifies the parent via pipe when it is alive, and waits for a release
+  // token before calling _exit(0).
+  void BlockInChild() {
+    ready_pipe_.ReadSide().reset();
+    release_pipe_.WriteSide().reset();
+    pid_t vfork_child =
+        static_cast<pid_t>(syscall(SYS_clone, static_cast<unsigned long>(CLONE_VFORK | SIGCHLD),
+                                   nullptr, nullptr, nullptr, nullptr));
+    ASSERT_THAT(vfork_child, SyscallSucceeds());
+    if (vfork_child == 0) {
+      pid_t my_pid = getpid();
+      if (HANDLE_EINTR(write(ready_pipe_.WriteSide().get(), &my_pid, sizeof(my_pid))) !=
+          static_cast<ssize_t>(sizeof(my_pid))) {
+        _exit(1);
+      }
+      ready_pipe_.WriteSide().reset();
+      char c = 0;
+      (void)HANDLE_EINTR(read(release_pipe_.ReadSide().get(), &c, 1));
+      _exit(0);
+    }
+    for (;;) {
+      pause();
+    }
+  }
+
+  // Blocks until the vfork child is running and the caller is suspended in CLONE_VFORK.
+  void WaitUntilBlocked() {
+    ready_pipe_.WriteSide().reset();
+    release_pipe_.ReadSide().reset();
+    ASSERT_THAT(HANDLE_EINTR(read(ready_pipe_.ReadSide().get(), &vfork_child_pid_,
+                                  sizeof(vfork_child_pid_))),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(vfork_child_pid_))));
+  }
+
+  // Signals the vfork child to exit, unblocking the vfork parent if it was not killed.
+  void Release() { release_pipe_.WriteSide().reset(); }
+
+  // Reaps the reparented vfork grandchild.
+  void Reap() {
+    if (vfork_child_pid_ > 0) {
+      int status = 0;
+      (void)HANDLE_EINTR(waitpid(vfork_child_pid_, &status, 0));
+      vfork_child_pid_ = -1;
+    }
+  }
+
+ private:
+  test_helper::ScopedPipe ready_pipe_;
+  test_helper::ScopedPipe release_pipe_;
+  pid_t vfork_child_pid_ = -1;
+};
+
+bool WaitUntil(fit::function<bool()> predicate,
+               std::chrono::nanoseconds timeout = std::chrono::seconds(5)) {
+  auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (!predicate()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    usleep(1000);
+  }
+  return true;
+}
+
+void ExpectWaitidStatus(pid_t pid, int options, int expected_code, int expected_status) {
+  siginfo_t info = {};
+  ASSERT_TRUE(WaitUntil([&] {
+    info = {};
+    return HANDLE_EINTR(waitid(P_PID, pid, &info, options | WNOHANG)) == 0 && info.si_pid == pid;
+  }));
+  EXPECT_EQ(info.si_code, expected_code);
+  EXPECT_EQ(info.si_status, expected_status);
+}
+
+void ExpectChildExits(pid_t pid, test_helper::ForkHelper *helper,
+                      ScopedVforkBlocker *blocker = nullptr) {
+  bool exited = WaitUntil([pid] {
+    siginfo_t info = {};
+    return HANDLE_EINTR(waitid(P_PID, pid, &info, WEXITED | WNOWAIT | WNOHANG)) == 0 &&
+           info.si_pid == pid;
+  });
+  if (!exited && blocker != nullptr) {
+    blocker->Release();
+  }
+  ASSERT_TRUE(exited);
+  ASSERT_TRUE(helper->WaitForChildren());
+}
+
+void SetSignalMask(int how, std::initializer_list<int> sigs, sigset_t *out_mask = nullptr) {
+  sigset_t mask;
+  sigemptyset(&mask);
+  for (int sig : sigs) {
+    sigaddset(&mask, sig);
+  }
+  ASSERT_EQ(pthread_sigmask(how, &mask, nullptr), 0);
+  if (out_mask != nullptr) {
+    *out_mask = mask;
+  }
+}
+
+void SendSignal(pid_t pid, int sig, bool use_tgkill) {
+  if (use_tgkill) {
+    ASSERT_THAT(syscall(SYS_tgkill, pid, pid, sig), SyscallSucceeds());
+  } else {
+    ASSERT_THAT(kill(pid, sig), SyscallSucceeds());
+  }
+}
+
+struct KillableWaitFatalSignalTestCase {
+  int sig;
+  bool wakes_killable_wait;
+  bool use_tgkill;
+  const char *name;
+};
+
+class KillableWaitTerminationTest
+    : public ::testing::TestWithParam<KillableWaitFatalSignalTestCase> {};
+
+// Verifies killable kernel wait (CLONE_VFORK) behavior on fatal default dispositions:
+// - Unblocked signals with default action Terminate wake CLONE_VFORK immediately and terminate the
+//   process with `sig`.
+// - Unblocked signals with default action CoreDump do not wake CLONE_VFORK early, and terminate the
+//   process with `sig` once the vfork child finishes.
+TEST_P(KillableWaitTerminationTest, HandlesFatalDefaultSignals) {
+  const KillableWaitFatalSignalTestCase &test_case = GetParam();
+  ScopedVforkBlocker blocker;
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  helper.ExpectSignal(test_case.sig);
+
+  pid_t child_pid = helper.RunInForkedProcess([&blocker, &test_case] {
+    ASSERT_NE(signal(test_case.sig, SIG_DFL), SIG_ERR);
+    ASSERT_NO_FATAL_FAILURE(SetSignalMask(SIG_UNBLOCK, {test_case.sig}));
+
+    blocker.BlockInChild();
+  });
+
+  ASSERT_NO_FATAL_FAILURE(blocker.WaitUntilBlocked());
+
+  ASSERT_NO_FATAL_FAILURE(SendSignal(child_pid, test_case.sig, test_case.use_tgkill));
+  if (!test_case.wakes_killable_wait) {
+    usleep(10'000);
+    siginfo_t info = {};
+    ASSERT_THAT(HANDLE_EINTR(waitid(P_PID, child_pid, &info, WEXITED | WNOHANG)),
+                SyscallSucceeds());
+    EXPECT_EQ(info.si_pid, 0);
+    blocker.Release();
+  }
+  ExpectChildExits(child_pid, &helper, &blocker);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SignalHandling, KillableWaitTerminationTest,
+    ::testing::Values(
+        KillableWaitFatalSignalTestCase{SIGTERM, /*wakes_killable_wait=*/true, /*use_tgkill=*/false,
+                                        "DefaultTerminate_kill"},
+        KillableWaitFatalSignalTestCase{SIGTERM, /*wakes_killable_wait=*/true, /*use_tgkill=*/true,
+                                        "DefaultTerminate_tgkill"},
+        KillableWaitFatalSignalTestCase{SIGQUIT, /*wakes_killable_wait=*/false,
+                                        /*use_tgkill=*/false, "DefaultCoreDump_kill"},
+        KillableWaitFatalSignalTestCase{SIGQUIT, /*wakes_killable_wait=*/false, /*use_tgkill=*/true,
+                                        "DefaultCoreDump_tgkill"}),
+    [](const ::testing::TestParamInfo<KillableWaitFatalSignalTestCase> &info) {
+      return info.param.name;
+    });
+
+class SigtimedwaitConsumeTest : public ::testing::TestWithParam<bool /*use_tgkill*/> {};
+
+// Verifies that when a thread is blocked in sigtimedwait(2) for a default-terminate signal,
+// sending that signal consumes it in sigtimedwait(2) rather than terminating the process.
+TEST_P(SigtimedwaitConsumeTest, ConsumesWaitedTerminateSignalWithoutExiting) {
+  const bool use_tgkill = GetParam();
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+
+  pid_t child_pid = helper.RunInForkedProcess([] {
+    ASSERT_NE(signal(SIGTERM, SIG_DFL), SIG_ERR);
+    sigset_t wait_set;
+    ASSERT_NO_FATAL_FAILURE(SetSignalMask(SIG_BLOCK, {SIGTERM}, &wait_set));
+
+    siginfo_t info = {};
+    struct timespec timeout = {.tv_sec = 5, .tv_nsec = 0};
+    int received = HANDLE_EINTR(sigtimedwait(&wait_set, &info, &timeout));
+    _exit(received == SIGTERM ? 0 : 1);
+  });
+
+  // Wait until the child is blocked in sigtimedwait(2).
+  ASSERT_TRUE(test_helper::WaitUntilBlocked(child_pid, /*ignore_tracer=*/true));
+
+  ASSERT_NO_FATAL_FAILURE(SendSignal(child_pid, SIGTERM, use_tgkill));
+
+  ExpectChildExits(child_pid, &helper);
+}
+
+INSTANTIATE_TEST_SUITE_P(SignalHandling, SigtimedwaitConsumeTest,
+                         /*use_tgkill=*/::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool> &info) {
+                           return info.param ? "tgkill" : "kill";
+                         });
+
+class DefaultTerminateWhileStoppedTest : public ::testing::TestWithParam<bool /*use_tgkill*/> {};
+
+// Verifies that sending an unblocked default-terminate signal (SIGHUP) to a stopped process does
+// not terminate the process while stopped or overwrite the stopped status reported by waitid(2),
+// and that resuming the process with SIGCONT delivers the queued signal and terminates the process.
+TEST_P(DefaultTerminateWhileStoppedTest, DoesNotExitOrClobberStopSignal) {
+  const bool use_tgkill = GetParam();
+  auto rendezvous = test_helper::MakeRendezvous();
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  helper.ExpectSignal(SIGHUP);
+
+  pid_t child_pid = helper.RunInForkedProcess([&rendezvous] {
+    rendezvous.holder = test_helper::Holder();
+
+    ASSERT_NE(signal(SIGHUP, SIG_DFL), SIG_ERR);
+    ASSERT_NO_FATAL_FAILURE(SetSignalMask(SIG_UNBLOCK, {SIGHUP}));
+
+    rendezvous.poker.poke();
+
+    for (;;) {
+      pause();
+    }
+  });
+  rendezvous.poker = test_helper::Poker();
+
+  rendezvous.holder.hold();
+
+  // Stop the child with SIGSTOP and verify it enters the stopped state without consuming wait
+  // status.
+  ASSERT_THAT(kill(child_pid, SIGSTOP), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectWaitidStatus(child_pid, WSTOPPED | WNOWAIT, CLD_STOPPED, SIGSTOP));
+
+  // Sending an unblocked default-terminate signal (SIGHUP) while the process is stopped must leave
+  // the process stopped and must not overwrite the stopping signal reported by waitid(2).
+  ASSERT_NO_FATAL_FAILURE(SendSignal(child_pid, SIGHUP, use_tgkill));
+  ASSERT_NO_FATAL_FAILURE(ExpectWaitidStatus(child_pid, WEXITED | WSTOPPED, CLD_STOPPED, SIGSTOP));
+
+  // Continuing the child delivers the queued SIGHUP, terminating the process with SIGHUP.
+  ASSERT_THAT(kill(child_pid, SIGCONT), SyscallSucceeds());
+  ExpectChildExits(child_pid, &helper);
+}
+
+INSTANTIATE_TEST_SUITE_P(SignalHandling, DefaultTerminateWhileStoppedTest,
+                         /*use_tgkill=*/::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool> &info) {
+                           return info.param ? "tgkill" : "kill";
+                         });
+
+// Verifies that process-directed fatal signals wake a thread with the signal unblocked:
+// - If all threads block a process-directed signal, it remains queued without waking a killable
+//   wait or terminating the process.
+// - If a thread-directed signal is sent to a thread that blocks it, it remains queued on that
+//   thread without waking another thread that has it unblocked.
+// - If a process-directed signal has at least one thread with the signal unblocked, that thread
+//   wakes from its killable wait and terminates the thread group.
+TEST(SignalHandling, MultithreadedDefaultTerminateSelectsUnblockedThread) {
+  ScopedVforkBlocker blocker;
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  helper.ExpectSignal(SIGTERM);
+
+  pid_t child_pid = helper.RunInForkedProcess([&blocker] {
+    ASSERT_NE(signal(SIGHUP, SIG_DFL), SIG_ERR);
+    ASSERT_NE(signal(SIGINT, SIG_DFL), SIG_ERR);
+    ASSERT_NE(signal(SIGTERM, SIG_DFL), SIG_ERR);
+    ASSERT_NO_FATAL_FAILURE(SetSignalMask(SIG_BLOCK, {SIGHUP, SIGINT, SIGTERM}));
+
+    std::thread worker([&blocker] {
+      ASSERT_NO_FATAL_FAILURE(SetSignalMask(SIG_UNBLOCK, {SIGINT, SIGTERM}));
+      blocker.BlockInChild();
+    });
+    worker.detach();
+
+    for (;;) {
+      pause();
+    }
+  });
+
+  ASSERT_NO_FATAL_FAILURE(blocker.WaitUntilBlocked());
+
+  // Process-directed SIGHUP (blocked on all threads) must not terminate the process.
+  ASSERT_THAT(kill(child_pid, SIGHUP), SyscallSucceeds());
+  // Thread-directed SIGINT to leader (blocked on leader) must not terminate the process, even
+  // though worker has SIGINT unblocked.
+  ASSERT_THAT(syscall(SYS_tgkill, child_pid, child_pid, SIGINT), SyscallSucceeds());
+  // Process-directed SIGTERM finds the unblocked worker thread, waking its killable wait and
+  // terminating the thread group.
+  ASSERT_THAT(kill(child_pid, SIGTERM), SyscallSucceeds());
+
+  ExpectChildExits(child_pid, &helper, &blocker);
+}
+
+// Verifies that seizing a task with ptrace keeps it blocked in CLONE_VFORK on default-fatal
+// signals until the vfork child finishes, so the tracer receives signal-delivery-stop rather than
+// an immediate exit.
+TEST(SignalHandling, PtracedTaskDefersKillableWaitTermination) {
+  ScopedVforkBlocker blocker;
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  helper.ExpectSignal(SIGKILL);
+
+  pid_t child_pid = helper.RunInForkedProcess([&blocker] {
+    ASSERT_NE(signal(SIGTERM, SIG_DFL), SIG_ERR);
+    ASSERT_NO_FATAL_FAILURE(SetSignalMask(SIG_UNBLOCK, {SIGTERM}));
+
+    blocker.BlockInChild();
+  });
+
+  ASSERT_NO_FATAL_FAILURE(blocker.WaitUntilBlocked());
+
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, /* addr = */ nullptr, /* data = */ 0),
+              SyscallSucceeds());
+
+  // Sending SIGTERM (via tgkill or kill) to a ptraced task must not wake CLONE_VFORK early.
+  ASSERT_THAT(syscall(SYS_tgkill, child_pid, child_pid, SIGTERM), SyscallSucceeds());
+  ASSERT_THAT(kill(child_pid, SIGTERM), SyscallSucceeds());
+  usleep(10'000);
+  int status = 0;
+  ASSERT_THAT(HANDLE_EINTR(waitpid(child_pid, &status, WNOHANG)), SyscallSucceedsWithValue(0));
+
+  // Release the vfork child so the seized task leaves CLONE_VFORK and reaches
+  // signal-delivery-stop rather than exiting immediately.
+  blocker.Release();
+  ASSERT_TRUE(
+      WaitUntil([&] { return HANDLE_EINTR(waitpid(child_pid, &status, WNOHANG)) == child_pid; }));
+  EXPECT_TRUE(WIFSTOPPED(status));
+  EXPECT_EQ(WSTOPSIG(status), SIGTERM);
+
+  // Fallback SIGKILL terminates the process.
+  ASSERT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds());
+
+  ExpectChildExits(child_pid, &helper);
+}
 }  // namespace

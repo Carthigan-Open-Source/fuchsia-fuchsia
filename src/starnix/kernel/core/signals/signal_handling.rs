@@ -123,9 +123,6 @@ fn send_signal_prio(
                     drop(task_state);
                     // Synchronously transition the thread group to Exiting and interrupt all
                     // member tasks.
-                    // TODO(https://fxbug.dev/573607334): Immediately transition the thread group
-                    // to Exiting for other unblocked default-fatal signals
-                    // (DeliveryAction::Terminate when not ptraced).
                     task.thread_group().write().force_exit_for_sigkill(user_signal_info.clone());
                     return Ok(());
                 }

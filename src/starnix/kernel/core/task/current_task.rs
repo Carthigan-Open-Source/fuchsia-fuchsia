@@ -15,9 +15,10 @@ use crate::task::loader::{
     ResolvedProgram, load_executable, resolve_elf_interpreter, resolve_executable,
 };
 use crate::task::{
-    CurrentTaskCredentialsWriteGuard, ExitStatus, PageFaultExceptionReport, RobustListHeadPtr,
-    RunState, SeccompFilter, SeccompFilterContainer, SeccompState, SeccompStateValue, Task,
-    TaskFlags, TaskRunningState, ThreadState, Waiter, confirm_fs_syscall_trace_if,
+    CurrentTaskCredentialsWriteGuard, EventHandler, ExitStatus, PageFaultExceptionReport,
+    RobustListHeadPtr, RunState, SeccompFilter, SeccompFilterContainer, SeccompState,
+    SeccompStateValue, SignalHandler, SignalHandlerInner, Task, TaskFlags, TaskRunningState,
+    ThreadState, Waiter, confirm_fs_syscall_trace_if,
 };
 use crate::vfs::{
     AccessCheck, CreationStatus, DirEntry, DirectoryMode, FdFlags, FdNumber, FdTable, FileHandle,
@@ -54,8 +55,8 @@ use starnix_uapi::{
     CLONE_INTO_CGROUP, CLONE_NEWUTS, CLONE_PARENT, CLONE_PARENT_SETTID, CLONE_PTRACE, CLONE_SETTLS,
     CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VFORK, CLONE_VM, FUTEX_OWNER_DIED,
     FUTEX_TID_MASK, ROBUST_LIST_LIMIT, SECCOMP_FILTER_FLAG_LOG, SECCOMP_FILTER_FLAG_NEW_LISTENER,
-    SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_FILTER_FLAG_TSYNC_ESRCH, errno, error, pid_t, sock_filter,
-    ucred,
+    SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_FILTER_FLAG_TSYNC_ESRCH, errno, error,
+    from_status_like_fdio, pid_t, sock_filter, ucred,
 };
 use std::cell::{Ref, RefCell};
 use std::collections::VecDeque;
@@ -633,6 +634,10 @@ impl CurrentTask {
             if run_state.ignores_signals() {
                 // Tasks frozen or stopped ignore all other signals except SIGKILL.
                 if state.has_signal_pending(SIGKILL) {
+                    return error!(EINTR);
+                }
+            } else if run_state.is_killable() {
+                if state.has_fatal_signal_pending() {
                     return error!(EINTR);
                 }
             } else if state.is_interrupt_pending() {
@@ -2112,6 +2117,31 @@ impl CurrentTask {
     /// tasks before notifying any ptracer of this task's exit.
     pub fn kill_thread_group(&mut self, exit_status: ExitStatus) {
         Arc::clone(self.thread_group()).kill(exit_status, Some(self));
+    }
+
+    /// Blocks the caller until the task has exited or executed execve(). This is used to implement
+    /// vfork() and clone(... CLONE_VFORK, ...).
+    pub fn wait_for_execve(&self, task_to_wait: Weak<Task>) -> Result<(), Errno> {
+        let event = task_to_wait.upgrade().and_then(|t| t.vfork_event.clone());
+        if let Some(event) = event {
+            let waiter = Waiter::new();
+            let signal_handler = SignalHandler {
+                inner: SignalHandlerInner::None,
+                event_handler: EventHandler::None,
+                err_code: None,
+            };
+            let _canceler = waiter
+                .wake_on_zircon_signals(event.as_ref(), zx::Signals::USER_0, signal_handler)
+                .map_err(|status| from_status_like_fdio!(status))?;
+            // `wake_on_zircon_signals` is edge-triggered, so check whether `USER_0` was
+            // already asserted before the async wait was registered.
+            if event.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE_PAST).to_result()
+                == Err(zx::Status::TIMED_OUT)
+            {
+                waiter.wait_killable(self)?;
+            }
+        }
+        Ok(())
     }
 
     /// The flags indicates only the flags as in clone3(), and does not use the low 8 bits for the

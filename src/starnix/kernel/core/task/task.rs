@@ -5,7 +5,9 @@
 use crate::mm::{MemoryAccessor, MemoryAccessorExt, MemoryManager};
 use crate::mutable_state::{state_accessor, state_implementation};
 use crate::ptrace::{AtomicStopState, PtraceEventData, PtraceState, PtraceStatus, StopState};
-use crate::signals::{KernelSignal, SignalDetail, SignalInfo, SignalState};
+use crate::signals::{
+    DeliveryAction, KernelSignal, SignalDetail, SignalInfo, SignalState, action_for_signal,
+};
 use crate::task::memory_attribution::MemoryAttributionLifecycleEvent;
 use crate::task::run_state::RunState;
 use crate::task::tracing::ZirconIdentity;
@@ -687,7 +689,7 @@ impl TaskMutableState<Base = Task> {
             /* current_task = */ None,
             /* event = */ None,
         );
-        self.notify_signal_waiters(&SIGKILL);
+        self.signals.signal_wait.notify_all();
         self.thaw();
     }
 
@@ -724,6 +726,37 @@ impl TaskMutableState<Base = Task> {
             || self.base.thread_group().load_stopped().is_stopping_or_stopped()
     }
 
+    /// Returns `true` if any signal queued for this task or its thread group passes `predicate`.
+    fn has_any_signal_where<F>(&self, predicate: F) -> bool
+    where
+        F: Fn(&SignalInfo) -> bool,
+    {
+        self.signals.iter_queued().any(&predicate)
+            || self.base.thread_group().has_signal_queued_where(&predicate)
+    }
+
+    /// Returns whether this task has a deliverable fatal signal pending or is already exiting.
+    pub fn has_fatal_signal_pending(&self) -> bool {
+        let thread_group = self.base.thread_group();
+        if !thread_group.is_running() || self.base.is_exitted() || self.signals.has_queued(SIGKILL)
+        {
+            return true;
+        }
+        if self.base.load_stopped().is_stopping_or_stopped()
+            || thread_group.load_stopped().is_stopping_or_stopped()
+            || self.is_frozen()
+            || self.is_ptraced()
+        {
+            return false;
+        }
+        let signal_mask = self.signal_mask();
+        self.has_any_signal_where(|siginfo| {
+            (!signal_mask.has_signal(siginfo.signal) || siginfo.force)
+                && !thread_group.ignores_signal(siginfo)
+                && action_for_signal(siginfo, thread_group.signal_actions.get(siginfo.signal))
+                    == DeliveryAction::Terminate
+        })
+    }
     /// Returns the next pending signal that passes `predicate`.
     fn take_next_signal_where<F>(&mut self, predicate: F) -> Option<SignalInfo>
     where
@@ -1077,7 +1110,7 @@ pub struct Task {
     /// For vfork and clone() with CLONE_VFORK, this is set when the task exits or calls execve().
     /// It allows the calling task to block until the fork has been completed. Only populated
     /// when created with the CLONE_VFORK flag.
-    vfork_event: Option<Arc<zx::Event>>,
+    pub(super) vfork_event: Option<Arc<zx::Event>>,
 
     /// Variable that can tell you whether there are currently seccomp
     /// filters without holding a lock
@@ -1466,18 +1499,6 @@ impl Task {
                 log_warn!("Failed to set vfork signal {status}");
             }
         };
-    }
-
-    /// Blocks the caller until the task has exited or executed execve(). This is used to implement
-    /// vfork() and clone(... CLONE_VFORK, ...). The task must have created with CLONE_EXECVE.
-    pub fn wait_for_execve(&self, task_to_wait: Weak<Task>) -> Result<(), Errno> {
-        let event = task_to_wait.upgrade().and_then(|t| t.vfork_event.clone());
-        if let Some(event) = event {
-            event
-                .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
-                .map_err(|status| from_status_like_fdio!(status))?;
-        }
-        Ok(())
     }
 
     /// If needed, clear the child tid for this task.

@@ -128,8 +128,9 @@ pub fn do_clone(current_task: &mut CurrentTask, args: &clone_args) -> Result<pid
     current_task.ptrace().on_event(trace_kind, tid as u64);
 
     if args.flags & (CLONE_VFORK as u64) != 0 {
-        current_task.wait_for_execve(task_ref)?;
-        current_task.ptrace().on_event(PtraceOptions::TRACEVFORKDONE, tid as u64);
+        if current_task.wait_for_execve(task_ref).is_ok() {
+            current_task.ptrace().on_event(PtraceOptions::TRACEVFORKDONE, tid as u64);
+        }
     }
 
     Ok(tid)

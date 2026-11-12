@@ -801,11 +801,7 @@ impl ThreadGroup {
         // Keep `current_task` unexited (`!TaskFlags::EXITED`) until after `ptrace_event` so it can
         // block in `PTRACE_EVENT_EXIT`.
         let current_tid = current_task.as_ref().map(|task| task.tid.clone());
-        state.terminate_tasks(
-            exit_status.clone(),
-            SignalInfo::forced(SIGKILL),
-            current_tid.as_ref(),
-        );
+        state.terminate_tasks(exit_status.clone(), current_tid.as_ref());
 
         // From <https://man7.org/linux/man-pages/man2/ptrace.2.html>:
         //
@@ -2108,6 +2104,13 @@ impl ThreadGroup {
         self.pending_signals.lock().is_any_allowed_by_mask(mask)
     }
 
+    pub fn has_signal_queued_where<F>(&self, predicate: F) -> bool
+    where
+        F: Fn(&SignalInfo) -> bool,
+    {
+        self.pending_signals.lock().iter().any(predicate)
+    }
+
     pub fn take_next_signal_where<F>(&self, predicate: F) -> Option<SignalInfo>
     where
         F: Fn(&SignalInfo) -> bool,
@@ -2680,12 +2683,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
     /// wake and return to userspace, and that `process_mrelease(2)` cannot observe a non-running
     /// [`ThreadGroup`] before all member tasks are marked [`TaskFlags::EXITED`].
     #[allow(unused_mut, reason = "needed for some but not all macro outputs")]
-    fn terminate_tasks(
-        mut self,
-        exit_status: ExitStatus,
-        wake_signal: SignalInfo,
-        excluded_tid: Option<&Pid>,
-    ) {
+    fn terminate_tasks(mut self, exit_status: ExitStatus, excluded_tid: Option<&Pid>) {
         if self.base.is_running() {
             self.set_exiting(exit_status.clone());
         }
@@ -2706,7 +2704,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
 
         self.set_stopped(
             StopState::ForceWaking,
-            Some(wake_signal),
+            /* siginfo = */ None,
             /* finalize_only = */ false,
         );
 
@@ -2718,26 +2716,22 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
     #[allow(unused_mut, reason = "needed for some but not all macro outputs")]
     pub(crate) fn force_exit_for_sigkill(mut self, signal_info: SignalInfo) {
         let exit_status = ExitStatus::Kill(signal_info.signal);
-        self.terminate_tasks(exit_status, signal_info, /* excluded_tid = */ None);
+        self.terminate_tasks(exit_status, /* excluded_tid = */ None);
     }
 
     /// Sends the signal `signal_info` to this thread group.
     #[allow(unused_mut, reason = "needed for some but not all macro outputs")]
     pub fn send_signal(mut self, signal_info: SignalInfo) {
+        let any_task_ptraced = self
+            .tasks
+            .iter()
+            .filter_map(|info| info.tid.get_task().ok())
+            .any(|task| task.is_running() && task.read().is_ptraced());
         let ignores_signal = self.base.ignores_signal(&signal_info);
-        if ignores_signal
-            && (signal_info.signal == SIGKILL
-                || !self
-                    .tasks
-                    .iter()
-                    .filter_map(|info| info.tid.get_task().ok())
-                    .any(|task| task.is_running() && task.read().is_ptraced()))
-        {
+        if ignores_signal && (signal_info.signal == SIGKILL || !any_task_ptraced) {
             return;
         }
 
-        // TODO(https://fxbug.dev/573607334): Immediately transition the thread group to Exiting
-        // for other unblocked default-fatal signals (DeliveryAction::Terminate when not ptraced).
         if signal_info.signal == SIGKILL {
             self.force_exit_for_sigkill(signal_info);
             return;
@@ -2752,6 +2746,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
         // saved mask, as it can be accepted later (see the `SigtimedwaitTest.IgnoredUnmaskedSignal`
         // gvisor test), or when a task is ptraced, for the signal-delivery-stop.
         let queue_on_group = action != DeliveryAction::Ignore
+            || any_task_ptraced
             || self
                 .tasks
                 .iter()
@@ -2761,7 +2756,6 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
                     let task_state = task.read();
                     task_state.is_signal_masked(signal_info.signal)
                         || task_state.is_signal_masked_by_saved_mask(signal_info.signal)
-                        || task_state.is_ptraced()
                 });
 
         let enqueued = if queue_on_group {
@@ -2820,6 +2814,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
                 if !is_masked
                     && action.must_interrupt(Some(sigaction))
                     && (!has_interrupted_task || is_fatal)
+                    && (is_fatal || !task_state.run_state().is_killable())
                 {
                     // Interrupt every task if the action is fatal, or only one task for catchable
                     // signals.

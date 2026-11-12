@@ -234,7 +234,7 @@ impl QueuedSignals {
     }
 
     /// Returns an iterator over all the pending signals.
-    fn iter(&self) -> impl Iterator<Item = &SignalInfo> {
+    pub fn iter(&self) -> impl Iterator<Item = &SignalInfo> {
         self.queue.iter().chain(self.rt_queue.iter()).filter(|sig| !sig.is_stale_timer())
     }
 
@@ -367,6 +367,10 @@ impl SignalState {
     /// Returns whether any signals are queued and not blocked by the given mask.
     pub fn is_any_allowed_by_mask(&self, mask: SigSet) -> bool {
         self.queue.is_any_allowed_by_mask(mask)
+    }
+
+    pub fn iter_queued(&self) -> impl Iterator<Item = &SignalInfo> {
+        self.queue.iter()
     }
 
     pub fn pending(&self) -> SigSet {
