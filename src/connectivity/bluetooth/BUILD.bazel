@@ -47,6 +47,7 @@ test_suite(
         "//src/connectivity/bluetooth/profiles/bt-map-mce:tests",
         "//src/connectivity/bluetooth/profiles/bt-peripheral-hub:tests",
         "//src/connectivity/bluetooth/profiles/bt-rfcomm:tests",
+        "//src/connectivity/bluetooth/profiles/tests/bt-rfcomm-integration-tests:tests",
         "//src/connectivity/bluetooth/sunstone/sunstone-fuchsia:sunstone-bt-host-tests",
         "//src/connectivity/bluetooth/sunstone/sunstone-fuchsia:sunstone-fuchsia-tests",
         "//src/connectivity/bluetooth/testing/bt-affordances/affordances:tests",

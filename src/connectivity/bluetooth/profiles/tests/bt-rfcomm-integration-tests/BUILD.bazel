@@ -1,0 +1,101 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":bt-rfcomm-integration-tests"],
+    visibility = ["//src/connectivity/bluetooth:__pkg__"],
+)
+
+rustc_test(
+    name = "tests_bin",
+    srcs = ["src/main.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
+        "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
+        "//sdk/rust/zx",
+        "//src/connectivity/bluetooth/lib/bt-rfcomm",
+        "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
+        "//src/connectivity/bluetooth/lib/profile-client",
+        "//src/connectivity/bluetooth/testing/mock-piconet-server:lib",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        # GN depended on the default :fuchsia-component-test group; Bazel
+        # depends on the Rust library directly, and the package below adds
+        # the realm builder server component that the group carried.
+        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "tests_bin_packaged_bin",
+    testonly = True,
+    binary = ":tests_bin",
+    binary_name = "bt_rfcomm_integration_tests",
+)
+
+fx_component_manifest(
+    name = "bt_rfcomm_integration_tests_manifest",
+    testonly = True,
+    component_name = "bt_rfcomm_integration_tests",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/bt-rfcomm-integration-tests.cml",
+)
+
+fx_test_component(
+    name = "bt_rfcomm_integration_tests",
+    compiled_manifest = ":bt_rfcomm_integration_tests_manifest",
+    deps = [":tests_bin_packaged_bin"],
+)
+
+fx_package(
+    name = "bt-rfcomm-integration-tests-package",
+    package_name = "bt-rfcomm-integration-tests",
+    testonly = True,
+    components = [
+        # The RFCOMM v2 component.
+        "//src/connectivity/bluetooth/profiles/bt-rfcomm:component",
+
+        # Mock Piconet Server component.
+        "//src/connectivity/bluetooth/testing/mock-piconet-server:component",
+
+        # In GN, realm_builder_server_component is pulled in transitively via
+        # //src/lib/fuchsia-component-test.
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":bt_rfcomm_integration_tests"],
+)
+
+fx_test(
+    name = "bt-rfcomm-integration-tests",
+    package = ":bt-rfcomm-integration-tests-package",
+    # The profile integration tests tend to flake if tests are run in parallel.
+    parallel = 1,
+)

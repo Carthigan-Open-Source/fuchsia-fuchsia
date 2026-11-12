@@ -13,7 +13,6 @@ group("tests") {
     "bt-avrcp-integration-tests:tests",
     "bt-device-id-integration-tests:tests",
     "bt-hfp-audio-gateway-integration-tests:tests",
-    "bt-rfcomm-integration-tests:tests",
 
     # Fake cobalt component that is injected into the integration tests.
     "//src/cobalt/bin/testing/fake_cobalt",
