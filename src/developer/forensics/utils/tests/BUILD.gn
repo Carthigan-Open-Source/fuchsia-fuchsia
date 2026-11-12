@@ -122,6 +122,20 @@ cc_test_executable("log_format_unittest_exe") {
   ]
 }
 
+cc_test_executable("numbered_entries_unittest_exe") {
+  testonly = true
+
+  sources = [ "numbered_entries_unittest.cc" ]
+
+  deps = [
+    "//src/developer/forensics/testing:gtest_with_syslog_main",
+    "//src/developer/forensics/utils:numbered_entries",
+    "//src/lib/files",
+    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
+  ]
+}
+
 cc_test_executable("previous_boot_file_unittest_exe") {
   testonly = true
 
@@ -272,6 +286,13 @@ fuchsia_unittest_component("log_format_unittest") {
   deps = [ ":log_format_unittest_exe" ]
 }
 
+fuchsia_unittest_component("numbered_entries_unittest") {
+  deps = [
+    ":numbered_entries_unittest_exe",
+    "//src/sys/test_runners:tmp_storage",
+  ]
+}
+
 fuchsia_component("previous_boot_file_unittest") {
   testonly = true
 
@@ -323,6 +344,7 @@ fuchsia_test_package("feedback-utils-tests") {
     ":inspect_node_manager_unittest",
     ":instrumented_binding_set_unittest",
     ":log_format_unittest",
+    ":numbered_entries_unittest",
     ":previous_boot_file_unittest",
     ":promise_timeout_unittest",
     ":purge_memory_unittest",

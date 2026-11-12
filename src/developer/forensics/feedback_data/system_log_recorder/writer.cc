@@ -14,10 +14,10 @@
 #include <string>
 
 #include "src/developer/forensics/feedback_data/system_log_recorder/reader.h"
+#include "src/developer/forensics/utils/numbered_entries.h"
 #include "src/developer/forensics/utils/vmo.h"
 #include "src/lib/files/directory.h"
 #include "src/lib/files/path.h"
-#include "src/lib/fxl/strings/string_number_conversions.h"
 
 namespace forensics {
 namespace feedback_data {
@@ -37,20 +37,11 @@ SystemLogWriter::SystemLogWriter(const std::string& logs_dir, size_t max_num_fil
     return;
   }
 
-  std::vector<std::string> current_log_files;
-  files::ReadDirContents(logs_dir_, &current_log_files);
-
-  // Get the numbers the previous writer assigned to the files – there should only be previous
-  // files in case of a component restart.
-  for (const std::string& fname : current_log_files) {
-    size_t file_num = 0;
-    if (fxl::StringToNumberWithError(fname, &file_num)) {
-      file_queue_.push_back(file_num);
-    }
+  // Get the numbers the previous writer assigned to the files, sorted such that the oldest files
+  // will be deleted first. There should only be previous files in case of a component restart.
+  for (const uint64_t file_num : GetNumberedFiles(logs_dir_)) {
+    file_queue_.push_back(file_num);
   }
-
-  // Sort the files such that the oldest files will be deleted first.
-  std::sort(file_queue_.begin(), file_queue_.end());
 
   StartNewFile();
 }

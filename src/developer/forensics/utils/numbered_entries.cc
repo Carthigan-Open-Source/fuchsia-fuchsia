@@ -1,0 +1,49 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "src/developer/forensics/utils/numbered_entries.h"
+
+#include <algorithm>
+#include <optional>
+
+#include "src/lib/files/directory.h"
+#include "src/lib/files/file.h"
+#include "src/lib/files/path.h"
+#include "src/lib/fxl/strings/string_number_conversions.h"
+
+namespace forensics {
+namespace {
+
+// Returns the non-negative integer that |name| is named after, e.g. 12 for "12", or std::nullopt
+// if |name| isn't a non-negative integer.
+std::optional<uint64_t> ParseEntryNumber(const std::string& name) {
+  uint64_t number = 0;
+  if (!fxl::StringToNumberWithError(name, &number)) {
+    return std::nullopt;
+  }
+
+  return number;
+}
+
+}  // namespace
+
+std::vector<uint64_t> GetNumberedFiles(const std::string& dir) {
+  std::vector<std::string> names;
+  if (!files::ReadDirContents(dir, &names)) {
+    return {};
+  }
+
+  std::vector<uint64_t> numbers;
+  for (const std::string& name : names) {
+    const std::optional<uint64_t> number = ParseEntryNumber(name);
+    if (number.has_value() && files::IsFile(files::JoinPath(dir, name))) {
+      numbers.push_back(*number);
+    }
+  }
+
+  std::ranges::sort(numbers);
+  return numbers;
+}
+
+}  // namespace forensics

@@ -88,6 +88,18 @@ source_set("logs") {
   ]
 }
 
+source_set("numbered_entries") {
+  sources = [
+    "numbered_entries.cc",
+    "numbered_entries.h",
+  ]
+
+  deps = [
+    "//src/lib/files",
+    "//src/lib/fxl",
+  ]
+}
+
 source_set("previous_boot_file") {
   sources = [
     "previous_boot_file.cc",
