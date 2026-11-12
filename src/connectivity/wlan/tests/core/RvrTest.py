@@ -10,7 +10,6 @@ from datetime import timedelta
 from enum import StrEnum, auto, unique
 
 import fuchsia_wlan_base_test
-import honeydew.affordances.connectivity.wlan.core as wlan_core
 from attenuator import (
     Attenuator,
     get_attenuators_for_device,
@@ -19,6 +18,7 @@ from honeydew.affordances.connectivity.netstack.errors import (
     HoneydewNetstackError,
 )
 from honeydew.affordances.connectivity.netstack.types import PortClass
+from honeydew.affordances.connectivity.wlan.core import wlan_core
 from honeydew.affordances.connectivity.wlan.utils.errors import (
     HoneydewWlanError,
 )

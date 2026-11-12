@@ -10,9 +10,8 @@ from collections.abc import Mapping
 
 import fidl_fuchsia_hardware_power_charger as f_charger
 from honeydew import errors as honeydew_errors
-from honeydew.affordances.drivers.battery_manager import (
-    BatterySpec,
-    BatteryStatus,
+from honeydew.affordances.drivers.battery_manager.utils import (
+    types as battery_types,
 )
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.ffx import types as ffx_types
@@ -117,7 +116,7 @@ async def poll_rebound_fidl(
     dut: fuchsia_device.FuchsiaDevice,
     *,
     expect_cycle_count: bool = False,
-) -> tuple[BatterySpec, BatteryStatus]:
+) -> tuple[battery_types.BatterySpec, battery_types.BatteryStatus]:
     """Reconnects to the battery FIDL service and queries spec and status.
 
     Raises:

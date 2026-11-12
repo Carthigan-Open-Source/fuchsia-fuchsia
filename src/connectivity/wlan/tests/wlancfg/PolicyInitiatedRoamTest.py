@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import fuchsia_wlan_base_test
-import honeydew.affordances.connectivity.wlan.core as wlan_core
+from honeydew.affordances.connectivity.wlan.core import wlan_core
 from legacy_access_point.access_point import setup_ap
 from legacy_access_point.ap_lib import hostapd_constants
 from legacy_access_point.ap_lib.hostapd_security import (

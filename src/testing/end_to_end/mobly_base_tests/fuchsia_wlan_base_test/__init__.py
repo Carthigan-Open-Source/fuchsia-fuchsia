@@ -10,7 +10,7 @@ import attenuator
 import fuchsia_base_test
 import openwrt_access_point
 from attenuator import Attenuator
-from honeydew.affordances.connectivity import netstack
+from honeydew.affordances.connectivity.netstack import netstack
 from honeydew.affordances.connectivity.netstack.types import (
     InterfaceProperties,
     PortClass,

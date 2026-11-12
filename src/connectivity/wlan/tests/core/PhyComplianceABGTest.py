@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import fidl_fuchsia_wlan_internal as fidl_security
 import fuchsia_wlan_base_test
-import honeydew.affordances.connectivity.wlan.core as wlan_core
+from honeydew.affordances.connectivity.wlan.core import wlan_core
 from honeydew.affordances.connectivity.wlan.utils.errors import (
     HoneydewWlanError,
 )

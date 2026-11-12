@@ -10,9 +10,8 @@ from datetime import timedelta
 import fuchsia_base_test
 import utils
 from honeydew import errors as honeydew_errors
-from honeydew.affordances.drivers.battery_manager import (
-    BatterySpec,
-    BatteryStatus,
+from honeydew.affordances.drivers.battery_manager.utils import (
+    types as battery_types,
 )
 from honeydew.utils import control_flows
 from honeydew.utils.deadline import Deadline
@@ -83,14 +82,14 @@ class BatteryTest(fuchsia_base_test.FuchsiaBaseTest):
         asserts.assert_is_not_none(spec, msg="Battery spec should not be None")
         asserts.assert_is_instance(
             spec,
-            BatterySpec,
-            f"Expected BatterySpec, got {type(spec)}",
+            battery_types.BatterySpec,
+            f"Expected battery_types.BatterySpec, got {type(spec)}",
         )
         if spec.design_capacity_uah is not None:
             asserts.assert_greater(
                 spec.design_capacity_uah,
                 0,
-                "Expected positive design_capacity_uah in BatterySpec",
+                "Expected positive design_capacity_uah in battery_types.BatterySpec",
             )
 
     async def test_get_status(self) -> None:
@@ -103,11 +102,11 @@ class BatteryTest(fuchsia_base_test.FuchsiaBaseTest):
         )
         asserts.assert_is_instance(
             status,
-            BatteryStatus,
-            f"Expected BatteryStatus, got {type(status)}",
+            battery_types.BatteryStatus,
+            f"Expected battery_types.BatteryStatus, got {type(status)}",
         )
 
-    async def _poll_discharging_status(self) -> BatteryStatus:
+    async def _poll_discharging_status(self) -> battery_types.BatteryStatus:
         """Polls `battery.get_status()` until `current_ua` is negative."""
         status = await self.battery.get_status()
         if status.current_ua is None or status.current_ua >= 0:

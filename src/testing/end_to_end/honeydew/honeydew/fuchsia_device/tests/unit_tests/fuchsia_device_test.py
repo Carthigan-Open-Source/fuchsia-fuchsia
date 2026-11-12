@@ -20,13 +20,13 @@ import fidl_fuchsia_hardware_power_statecontrol as fhp_statecontrol
 import fidl_fuchsia_hwinfo as f_hwinfo
 import fidl_fuchsia_io as f_io
 import fuchsia_inspect
-import honeydew.affordances.connectivity.wlan.core as wlan_core
 from fuchsia_controller_py import FcTransportStatus, ZxStatus
 from honeydew import affordances_capable, errors
-from honeydew.affordances import location
 from honeydew.affordances.connectivity.bluetooth.gap import gap_using_fc
-from honeydew.affordances.connectivity.wlan import wlan_policy
+from honeydew.affordances.connectivity.wlan.core import wlan_core
+from honeydew.affordances.connectivity.wlan.wlan_policy import wlan_policy
 from honeydew.affordances.drivers.fake_battery import fake_battery_using_ffx
+from honeydew.affordances.location import location
 from honeydew.affordances.power.system_power_state_controller import (
     system_power_state_controller_using_starnix,
 )

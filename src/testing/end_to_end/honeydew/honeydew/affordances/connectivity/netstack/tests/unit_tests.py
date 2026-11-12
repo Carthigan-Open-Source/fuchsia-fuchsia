@@ -19,7 +19,7 @@ import fuchsia_controller_py as fc
 from fuchsia_controller_py import Channel, ZxStatus
 from honeydew import affordances_capable
 from honeydew import errors as honeydew_errors
-from honeydew.affordances.connectivity import netstack
+from honeydew.affordances.connectivity.netstack import netstack
 from honeydew.affordances.connectivity.netstack.errors import (
     HoneydewNetstackError,
 )

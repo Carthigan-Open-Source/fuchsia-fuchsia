@@ -23,27 +23,28 @@ import fidl_fuchsia_hwinfo as f_hwinfo
 import fidl_fuchsia_io as f_io
 import fuchsia_controller_py as fcp
 import fuchsia_inspect
-import honeydew.affordances.connectivity.wlan.core as wlan_core
 from honeydew import affordances_capable, errors
-from honeydew.affordances import location
-from honeydew.affordances.connectivity import netstack
 from honeydew.affordances.connectivity.bluetooth.gap import gap, gap_using_fc
 from honeydew.affordances.connectivity.bluetooth.le import le, le_using_fc
-from honeydew.affordances.connectivity.wlan import wlan_policy, wlan_policy_ap
-from honeydew.affordances.drivers import battery_manager
+from honeydew.affordances.connectivity.netstack import netstack
+from honeydew.affordances.connectivity.wlan.core import wlan_core
+from honeydew.affordances.connectivity.wlan.wlan_policy import wlan_policy
+from honeydew.affordances.connectivity.wlan.wlan_policy_ap import wlan_policy_ap
+from honeydew.affordances.drivers.battery_manager import battery_manager
 from honeydew.affordances.drivers.fake_battery import (
     fake_battery as fake_battery_affordance,
 )
 from honeydew.affordances.drivers.fake_battery import (
     fake_battery_using_ffx,
 )
-from honeydew.affordances.drivers.hardware import power as hardware_power
+from honeydew.affordances.drivers.hardware.power import power as hardware_power
 from honeydew.affordances.hello_world import (
     hello_world as hello_world_affordance,
 )
 from honeydew.affordances.hello_world import (
     hello_world_using_ffx,
 )
+from honeydew.affordances.location import location
 from honeydew.affordances.media import media as media_affordance
 from honeydew.affordances.media import media_using_fc
 from honeydew.affordances.power.system_power_state_controller import (
