@@ -150,9 +150,9 @@ TEST(SignalHandling, UseSigaltstackSucceeds) {
 // This intentionally creates deadly signals which can't pass on sanitizer runs.
 #if (!__has_feature(address_sanitizer))
 TEST(SignalHandlingDeathTest, ExitsKilledBySignal) {
-  std::vector<int> term_signals = {SIGABRT, SIGALRM, SIGBUS,  SIGFPE,  SIGHUP,  SIGILL,
-                                   SIGINT,  SIGPIPE, SIGPOLL, SIGPROF, SIGQUIT, SIGSEGV,
-                                   SIGSYS,  SIGTERM, SIGTRAP, SIGUSR1, SIGUSR2};
+  std::vector<int> term_signals = {SIGABRT, SIGALRM, SIGBUS,  SIGFPE,   SIGHUP,  SIGILL, SIGINT,
+                                   SIGPIPE, SIGPOLL, SIGPROF, SIGQUIT,  SIGSEGV, SIGSYS, SIGTERM,
+                                   SIGTRAP, SIGUSR1, SIGUSR2, SIGRTMIN, SIGRTMAX};
 
   for (const auto signal : term_signals) {
     EXPECT_EXIT(
@@ -2251,6 +2251,8 @@ INSTANTIATE_TEST_SUITE_P(
                                         "DefaultTerminate_kill"},
         KillableWaitFatalSignalTestCase{SIGTERM, /*wakes_killable_wait=*/true, /*use_tgkill=*/true,
                                         "DefaultTerminate_tgkill"},
+        KillableWaitFatalSignalTestCase{SIGRTMIN, /*wakes_killable_wait=*/true,
+                                        /*use_tgkill=*/false, "DefaultRealTime_kill"},
         KillableWaitFatalSignalTestCase{SIGQUIT, /*wakes_killable_wait=*/false,
                                         /*use_tgkill=*/false, "DefaultCoreDump_kill"},
         KillableWaitFatalSignalTestCase{SIGQUIT, /*wakes_killable_wait=*/false, /*use_tgkill=*/true,

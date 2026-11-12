@@ -266,9 +266,9 @@ pub fn action_for_signal(siginfo: &SignalInfo, sigaction: sigaction_t) -> Delive
     match handler {
         SIG_DFL => match siginfo.signal {
             SIGCHLD | SIGURG | SIGWINCH => DeliveryAction::Ignore,
-            sig if sig.is_real_time() => DeliveryAction::Ignore,
             SIGHUP | SIGINT | SIGKILL | SIGPIPE | SIGALRM | SIGTERM | SIGUSR1 | SIGUSR2
             | SIGPROF | SIGVTALRM | SIGSTKFLT | SIGIO | SIGPWR => DeliveryAction::Terminate,
+            sig if sig.is_real_time() => DeliveryAction::Terminate,
             SIGQUIT | SIGILL | SIGABRT | SIGFPE | SIGSEGV | SIGBUS | SIGSYS | SIGTRAP | SIGXCPU
             | SIGXFSZ => DeliveryAction::CoreDump,
             SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => DeliveryAction::Stop,
