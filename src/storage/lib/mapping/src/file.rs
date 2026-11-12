@@ -1214,7 +1214,14 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
                 .try_into()
                 .map_err(|_| anyhow!("Extent byte length exceeds u32"))?;
 
-            let payload_bytes = msg.payload_slice(offset, payload_len);
+            // `offset` comes from the client, so validate it before decoding. Extents are read as
+            // `u64`s and the payload region is page aligned, so `offset` must be 8-byte aligned.
+            if !offset.is_multiple_of(std::mem::align_of::<u64>() as u32) {
+                bail!("Payload offset {offset} is not 8-byte aligned");
+            }
+            let payload_bytes = msg
+                .try_payload_slice(offset, payload_len)
+                .ok_or_else(|| anyhow!("Payload slice is out of bounds"))?;
             let data_bytes = payload_bytes.subslice(0..extent_bytes_len);
             let data_extents = Extents::from_encoded(data_bytes.iter_as::<u64>(), device_offset)
                 .ok_or_else(|| anyhow!("Failed to decode data extents"))?;

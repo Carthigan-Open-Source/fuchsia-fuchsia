@@ -28,12 +28,16 @@ struct MappedVmo {
 impl MappedVmo {
     fn new(vmo: zx::Vmo) -> Result<Self, zx::Status> {
         let size = vmo.get_size()? as usize;
+        // The VMO may come from an untrusted peer. Refuse resizable VMOs so the peer cannot shrink
+        // the VMO underneath the mapping and fault the process on its next access.
         let addr = fuchsia_runtime::vmar_root_self().map(
             0,
             &vmo,
             0,
             size,
-            zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE,
+            zx::VmarFlags::PERM_READ
+                | zx::VmarFlags::PERM_WRITE
+                | zx::VmarFlags::REQUIRE_NON_RESIZABLE,
         )?;
         Ok(Self { vmo, addr, size })
     }
@@ -1067,6 +1071,10 @@ impl<'a, T: FromBytes + IntoBytes + KnownLayout + Copy> Message<'a, T> {
         self.receiver.payload_region_offset()
     }
 
+    pub fn try_payload_slice(&self, vmo_offset: u32, len: u32) -> Option<PtrByteSlice<'_>> {
+        self.receiver.try_payload_slice(vmo_offset, len)
+    }
+
     pub fn payload_slice(&self, vmo_offset: u32, len: u32) -> PtrByteSlice<'_> {
         self.receiver.payload_slice(vmo_offset, len)
     }
@@ -1464,28 +1472,40 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
         Ok(())
     }
 
+    /// Returns a raw slice pointer to the specified payload region, or `None` if the range is out
+    /// of bounds. `vmo_offset` is relative to the start of the payload region.
+    ///
+    /// Use this instead of [`Self::payload_slice`] when `vmo_offset` or `len` come from the peer.
+    pub fn try_payload_slice(&self, vmo_offset: u32, len: u32) -> Option<PtrByteSlice<'_>> {
+        let offset = self.inner.payload_region_offset().checked_add(vmo_offset as usize)?;
+        if offset.checked_add(len as usize)? > self.inner.vmo_size() {
+            return None;
+        }
+        // SAFETY:
+        // 1. `self.inner.addr()` is a valid base pointer to a mapped VMO memory space active
+        //    for the entire lifetime of this instance. The VMO is non-resizable (enforced when
+        //    mapping), so the mapping cannot shrink underneath us.
+        // 2. The overflow-checked bounds check above guarantees that `offset + len` lies within
+        //    the mapping, preventing out-of-bounds pointer derivation.
+        // 3. Returning a `PtrByteSlice` wrapper instead of a native `&[u8]` avoids violating
+        //    Rust's strict aliasing rules for shared memory, thereby preventing Undefined Behavior.
+        unsafe {
+            let dest_ptr = (self.inner.addr() + offset) as *const u8;
+            let slice = std::ptr::slice_from_raw_parts(dest_ptr, len as usize);
+            Some(PtrByteSlice::new(slice))
+        }
+    }
+
     /// Returns a raw slice pointer to the specified payload region.
     ///
     /// # Panics
     ///
-    /// Panics if the `vmo_offset + len` exceeds the bounds of the VMO.
+    /// Panics if the `vmo_offset + len` exceeds the bounds of the VMO. Use
+    /// [`Self::try_payload_slice`] for ranges supplied by the peer.
     // TODO(https://fxbug.dev/530494057): Refactor to encode the payload layout as part of the FIFO
     // messaging envelope to safely resolve bounds.
     pub fn payload_slice(&self, vmo_offset: u32, len: u32) -> PtrByteSlice<'_> {
-        // SAFETY:
-        // 1. `self.inner.addr()` is a valid base pointer to a mapped VMO memory space active
-        //    for the entire lifetime of this instance.
-        // 2. The explicit assertion guarantees that `offset + len` physically fits within
-        //    the bounded VMO boundaries, preventing out-of-bounds pointer derivation.
-        // 3. Returning a `PtrByteSlice` wrapper instead of a native `&[u8]` avoids violating
-        //    Rust's strict aliasing rules for shared memory, thereby preventing Undefined Behavior.
-        unsafe {
-            let offset = self.inner.payload_region_offset() + vmo_offset as usize;
-            assert!(offset + len as usize <= self.inner.vmo_size(), "Payload out of bounds");
-            let dest_ptr = (self.inner.addr() + offset) as *const u8;
-            let slice = std::ptr::slice_from_raw_parts(dest_ptr, len as usize);
-            PtrByteSlice::new(slice)
-        }
+        self.try_payload_slice(vmo_offset, len).expect("Payload out of bounds")
     }
 
     /// Returns a raw mutable slice pointer to the specified payload region.
@@ -1829,6 +1849,34 @@ mod tests {
         let app_msg2 = TestCommand::from_wire(*msg2);
         assert_eq!(app_msg2, TestCommand::NoPayload { val: 456 });
         msg2.pop().expect("pop failed");
+    }
+
+    #[fuchsia::test]
+    fn test_try_payload_slice_bounds() {
+        let page_size = zx::system_get_page_size();
+        let vmo = zx::Vmo::create(page_size as u64 * 2).expect("VMO creation failed");
+        let receiver = Receiver::<u32>::new(vmo, 4).expect("Receiver creation failed");
+        let payload_size = (page_size as usize * 2 - receiver.payload_region_offset()) as u32;
+
+        assert_eq!(
+            receiver.try_payload_slice(0, payload_size).map(|s| s.len()),
+            Some(payload_size as usize)
+        );
+        assert_eq!(receiver.try_payload_slice(payload_size, 0).map(|s| s.len()), Some(0));
+        assert!(receiver.try_payload_slice(0, payload_size + 1).is_none());
+        assert!(receiver.try_payload_slice(payload_size, 1).is_none());
+        assert!(receiver.try_payload_slice(u32::MAX, u32::MAX).is_none());
+    }
+
+    #[fuchsia::test]
+    fn test_rejects_resizable_vmo() {
+        let page_size = zx::system_get_page_size() as u64;
+        let new_vmo = || {
+            zx::Vmo::create_with_opts(zx::VmoOptions::RESIZABLE, page_size * 2)
+                .expect("VMO creation failed")
+        };
+        assert!(Receiver::<u32>::new(new_vmo(), 4).is_err());
+        assert!(SyncSender::<u32>::new(new_vmo(), 8, 4).is_err());
     }
 
     #[fuchsia::test]
