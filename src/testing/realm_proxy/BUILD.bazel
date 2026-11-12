@@ -15,7 +15,10 @@ cml_shard(
         "//sdk/lib/syslog:client.shard",
     ],
     shard = "service/meta/realm_proxy.shard.cml",
-    visibility = ["//src/sys/pkg/tests/pkgdir/test_realm_proxy:__pkg__"],
+    visibility = [
+        "//sdk/ctf/tests/examples/fidl/fuchsia.examples/testing/realm-factory:__pkg__",
+        "//src/sys/pkg/tests/pkgdir/test_realm_proxy:__pkg__",
+    ],
 )
 
 rustc_library(
