@@ -8,7 +8,7 @@ use crate::mm::{MlockShadowProcess, PAGE_SIZE, ProtectionFlags, VMEX_RESOURCE};
 use crate::security;
 use crate::signals::{SignalInfo, send_standard_signal};
 use crate::task::{CurrentTask, Kernel};
-use crate::vfs::buffers::{InputBuffer, OutputBuffer};
+use crate::vfs::buffers::{InputBuffer, OutputBuffer, with_iovec_segments};
 use crate::vfs::{
     Anon, AppendLockWriteGuard, DirEntry, FallocMode, FileHandle, FileObject, FileOps,
     FileSystemHandle, FsNode, FsNodeFlags, FsNodeInfo, FsNodeLinkBehavior, FsNodeOps, FsString,
@@ -30,6 +30,11 @@ use starnix_uapi::seal_flags::SealFlags;
 use starnix_uapi::signals::SIGXFSZ;
 use starnix_uapi::{errno, error};
 use std::sync::Arc;
+
+/// Reads of at least this many bytes are copied directly from the backing memory into the user
+/// buffers. Smaller reads go through an intermediate buffer, which is cheaper than preparing the
+/// user buffers for direct access.
+const DIRECT_READ_THRESHOLD: usize = 4096;
 
 pub struct MemoryRegularNode {
     /// The memory that backs this file.
@@ -324,23 +329,120 @@ impl MemoryRegularFile {
         offset: usize,
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
-        let actual = {
+        if data.available() >= DIRECT_READ_THRESHOLD && memory.as_vmo().is_some() {
+            Self::read_direct(memory, file, offset, data)
+        } else {
+            Self::read_buffered(memory, file, offset, data)
+        }
+    }
+
+    /// Reads from `memory` into `data` through an intermediate kernel buffer.
+    fn read_buffered(
+        memory: &MemoryObject,
+        file: &FileObject,
+        offset: usize,
+        data: &mut dyn OutputBuffer,
+    ) -> Result<usize, Errno> {
+        let info = file.node().info();
+        let file_length = info.size;
+        let want_read = data.available();
+        if offset < file_length {
+            let to_read =
+                if file_length < offset + want_read { file_length - offset } else { want_read };
+            let buf = memory.read_to_vec(offset as u64, to_read as u64).map_err(|_| errno!(EIO))?;
+            drop(info);
+            data.write_all(&buf[..])?;
+            Ok(to_read)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Reads from `memory` directly into the segments of `data`, without staging the bytes in an
+    /// intermediate kernel buffer.
+    ///
+    /// Falls back to `read_buffered` for small reads, for buffers that do not expose their
+    /// segments, or for any remaining bytes after a `read_raw` failure.
+    fn read_direct(
+        memory: &MemoryObject,
+        file: &FileObject,
+        offset: usize,
+        data: &mut dyn OutputBuffer,
+    ) -> Result<usize, Errno> {
+        let want_read = data.available();
+        {
             let info = file.node().info();
             let file_length = info.size;
-            let want_read = data.available();
-            if offset < file_length {
-                let to_read =
-                    if file_length < offset + want_read { file_length - offset } else { want_read };
+            if offset >= file_length {
+                return Ok(0);
+            }
+            let to_read = std::cmp::min(want_read, file_length - offset);
+            if to_read < DIRECT_READ_THRESHOLD {
                 let buf =
                     memory.read_to_vec(offset as u64, to_read as u64).map_err(|_| errno!(EIO))?;
                 drop(info);
                 data.write_all(&buf[..])?;
-                to_read
-            } else {
-                0
+                return Ok(to_read);
             }
+        }
+        let mut short_read = false;
+        // `with_iovec_segments` prepares the user VMAR mappings before invoking the closure, so
+        // acquiring the node info lock inside the closure respects `MemoryManagerStateLock =>
+        // FsNodeInfoLevel`. Holding the node info lock across `read_raw` keeps `info.size` and
+        // the backing VMO consistent against concurrent truncation or writes. An unmapped segment
+        // can still make `read_raw` fail, in which case the remaining bytes are retried through
+        // the buffered path after dropping the lock.
+        let direct = with_iovec_segments::<_, syncio::zxio::zx_iovec, _>(data, |iovecs| {
+            let info = file.node().info();
+            let file_length = info.size;
+            if offset >= file_length {
+                return Ok(0);
+            }
+            let to_read = std::cmp::min(want_read, file_length - offset);
+            let mut copied = 0;
+            for iovec in iovecs.iter() {
+                if copied == to_read {
+                    break;
+                }
+                let len = std::cmp::min(iovec.capacity, to_read - copied);
+                if len == 0 {
+                    continue;
+                }
+                // SAFETY: `iovec` is a segment of `data` with `len <= iovec.capacity`. A user
+                // segment is bounded to the user VMAR by `data` and written by `zx_vmo_read`,
+                // which captures faults and reports them as errors. A kernel segment, such as a
+                // `VecOutputBuffer` or `SpliceOutputBuffer`, is a valid writable allocation for
+                // `len` bytes.
+                let result = unsafe {
+                    memory.read_raw(iovec.buffer as *mut u8, len, (offset + copied) as u64)
+                };
+                if result.is_err() {
+                    short_read = true;
+                    break;
+                }
+                copied += len;
+            }
+            Ok(copied)
+        });
+        let copied = match direct {
+            Some(Ok(copied)) => copied,
+            None | Some(Err(_)) => return Self::read_buffered(memory, file, offset, data),
         };
-        Ok(actual)
+        if copied > 0 {
+            // SAFETY: We just successfully read `copied` bytes from the `MemoryObject`
+            // directly to the buffer segments.
+            unsafe { data.advance(copied) }?;
+        }
+        if !short_read {
+            return Ok(copied);
+        }
+
+        // Read the rest of the data through the kernel buffer.
+        match Self::read_buffered(memory, file, offset + copied, data) {
+            Ok(remaining_read) => Ok(copied + remaining_read),
+            Err(_) if copied > 0 => Ok(copied),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn write(
@@ -620,9 +722,58 @@ fn update_memory_file_size(
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::testing::spawn_kernel_and_run;
+    use crate::mm::{MemoryAccessorExt, TaskMemoryAccessor};
+    use crate::testing::{map_memory, spawn_kernel_and_run};
+    use crate::vfs::buffers::{
+        Buffer, OutputBufferCallback, PeekBufferSegmentsCallback, UserBuffersOutputBuffer,
+        VecInputBuffer, VecOutputBuffer,
+    };
     use crate::vfs::{LookupContext, Namespace};
+    use smallvec::smallvec;
+    use starnix_types::user_buffer::UserBuffer;
     use starnix_uapi::device_id::DeviceId;
+    use starnix_uapi::user_address::UserAddress;
+
+    #[derive(Debug)]
+    struct VectoredOnlyOutputBuffer<'a, M> {
+        inner: UserBuffersOutputBuffer<'a, M>,
+    }
+
+    impl<'a, M: TaskMemoryAccessor + std::fmt::Debug> Buffer for VectoredOnlyOutputBuffer<'a, M> {
+        fn segments_count(&self) -> Result<usize, Errno> {
+            self.inner.segments_count()
+        }
+
+        fn peek_each_segment(
+            &mut self,
+            callback: &mut PeekBufferSegmentsCallback<'_>,
+        ) -> Result<(), Errno> {
+            self.inner.peek_each_segment(callback)
+        }
+    }
+
+    impl<'a, M: TaskMemoryAccessor + std::fmt::Debug> OutputBuffer for VectoredOnlyOutputBuffer<'a, M> {
+        fn write_each(&mut self, _callback: &mut OutputBufferCallback<'_>) -> Result<usize, Errno> {
+            panic!("write_each called");
+        }
+
+        fn available(&self) -> usize {
+            self.inner.available()
+        }
+
+        fn bytes_written(&self) -> usize {
+            self.inner.bytes_written()
+        }
+
+        fn zero(&mut self) -> Result<usize, Errno> {
+            panic!("zero called");
+        }
+
+        unsafe fn advance(&mut self, length: usize) -> Result<(), Errno> {
+            // SAFETY: The caller guarantees that `length` bytes were written.
+            unsafe { self.inner.advance(length) }
+        }
+    }
 
     #[::fuchsia::test]
     async fn test_get_memory_cached_across_opens_and_exec() {
@@ -726,6 +877,140 @@ mod test {
             assert!(!Arc::ptr_eq(&rwx_mem, &rx_mem));
             assert!(rx_mem.get_rights().contains(zx::Rights::READ | zx::Rights::EXECUTE));
             assert!(!rx_mem.get_rights().contains(zx::Rights::WRITE));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_read_into_user_buffers() {
+        spawn_kernel_and_run(async |current_task| {
+            let fs = TmpFs::new_fs(current_task.kernel());
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            root.create_node(current_task, "file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create_node failed");
+            let mut context = LookupContext::default();
+            let file_node =
+                root.lookup_child(current_task, &mut context, "file".into()).expect("lookup");
+            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
+
+            const READ_SIZE: usize = 64 * 1024;
+            const LARGE_TAIL_SIZE: usize = DIRECT_READ_THRESHOLD + 100;
+            const SMALL_TAIL_SIZE: usize = 100;
+            let content: Vec<u8> =
+                (0..READ_SIZE + LARGE_TAIL_SIZE).map(|i| (i % 251) as u8).collect();
+            assert_eq!(
+                file.write_at(current_task, 0, &mut VecInputBuffer::new(&content)),
+                Ok(content.len())
+            );
+
+            let addr = map_memory(current_task, UserAddress::default(), READ_SIZE as u64);
+            let first_len: usize = 40 * 1024;
+            let second_addr = (addr + first_len).unwrap();
+
+            // A large read spanning two user buffers uses `read_direct` without calling
+            // `write_each`.
+            let mut buffer = VectoredOnlyOutputBuffer {
+                inner: UserBuffersOutputBuffer::unified_new(
+                    current_task,
+                    smallvec![
+                        UserBuffer { address: addr, length: first_len },
+                        UserBuffer { address: second_addr, length: READ_SIZE - first_len },
+                    ],
+                )
+                .expect("unified_new"),
+            };
+            assert_eq!(file.read_at(current_task, 0, &mut buffer), Ok(READ_SIZE));
+            assert_eq!(buffer.available(), 0);
+            assert_eq!(
+                current_task.read_memory_to_vec(addr, READ_SIZE).expect("read_memory_to_vec"),
+                &content[..READ_SIZE]
+            );
+
+            // A large read that reaches the end of the file with `>= DIRECT_READ_THRESHOLD` bytes
+            // remaining still uses `read_direct`.
+            let mut buffer = VectoredOnlyOutputBuffer {
+                inner: UserBuffersOutputBuffer::unified_new_at(current_task, addr, READ_SIZE)
+                    .expect("unified_new_at"),
+            };
+            assert_eq!(file.read_at(current_task, READ_SIZE, &mut buffer), Ok(LARGE_TAIL_SIZE));
+            assert_eq!(buffer.bytes_written(), LARGE_TAIL_SIZE);
+            assert_eq!(
+                current_task.read_memory_to_vec(addr, LARGE_TAIL_SIZE).expect("read_memory_to_vec"),
+                &content[READ_SIZE..]
+            );
+
+            // A large buffer reading fewer than `DIRECT_READ_THRESHOLD` bytes before EOF takes the
+            // buffered path.
+            let small_tail_offset = content.len() - SMALL_TAIL_SIZE;
+            let mut buffer = UserBuffersOutputBuffer::unified_new_at(current_task, addr, READ_SIZE)
+                .expect("unified_new_at");
+            assert_eq!(
+                file.read_at(current_task, small_tail_offset, &mut buffer),
+                Ok(SMALL_TAIL_SIZE)
+            );
+            assert_eq!(buffer.bytes_written(), SMALL_TAIL_SIZE);
+            assert_eq!(
+                current_task.read_memory_to_vec(addr, SMALL_TAIL_SIZE).expect("read_memory_to_vec"),
+                &content[small_tail_offset..]
+            );
+
+            // A read at the end of the file returns 0.
+            let mut buffer = VectoredOnlyOutputBuffer {
+                inner: UserBuffersOutputBuffer::unified_new_at(current_task, addr, READ_SIZE)
+                    .expect("unified_new_at"),
+            };
+            assert_eq!(file.read_at(current_task, content.len(), &mut buffer), Ok(0));
+
+            // `VecOutputBuffer` exposes kernel-backed segments to `read_direct`.
+            let mut buffer = VecOutputBuffer::new(2 * DIRECT_READ_THRESHOLD);
+            assert_eq!(file.read_at(current_task, 1, &mut buffer), Ok(2 * DIRECT_READ_THRESHOLD));
+            assert_eq!(buffer.data(), &content[1..1 + 2 * DIRECT_READ_THRESHOLD]);
+
+            // A buffer that does not expose segments falls back to the buffered path.
+            let mut buffer = UserBuffersOutputBuffer::syscall_new(
+                current_task.mm().unwrap(),
+                smallvec![UserBuffer { address: addr, length: 2 * DIRECT_READ_THRESHOLD }],
+            )
+            .expect("syscall_new");
+            assert_eq!(file.read_at(current_task, 2, &mut buffer), Ok(2 * DIRECT_READ_THRESHOLD));
+            assert_eq!(
+                current_task
+                    .read_memory_to_vec(addr, 2 * DIRECT_READ_THRESHOLD)
+                    .expect("read_memory_to_vec"),
+                &content[2..2 + 2 * DIRECT_READ_THRESHOLD]
+            );
+
+            // A two-segment read whose second segment is unmapped returns the bytes read into the
+            // first segment.
+            current_task
+                .mm()
+                .unwrap()
+                .unmap(second_addr, READ_SIZE - first_len)
+                .expect("unmap second segment");
+            let mut buffer = UserBuffersOutputBuffer::unified_new(
+                current_task,
+                smallvec![
+                    UserBuffer { address: addr, length: first_len },
+                    UserBuffer { address: second_addr, length: READ_SIZE - first_len },
+                ],
+            )
+            .expect("unified_new");
+            assert_eq!(file.read_at(current_task, 3, &mut buffer), Ok(first_len));
+            assert_eq!(buffer.bytes_written(), first_len);
+            assert_eq!(
+                current_task.read_memory_to_vec(addr, first_len).expect("read_memory_to_vec"),
+                &content[3..3 + first_len]
+            );
+
+            // Reading into an unmapped user buffer fails with `EFAULT` and leaves the buffer
+            // unchanged.
+            current_task.mm().unwrap().unmap(addr, first_len).expect("unmap first segment");
+            let mut buffer = UserBuffersOutputBuffer::unified_new_at(current_task, addr, first_len)
+                .expect("unified_new_at");
+            assert_eq!(file.read_at(current_task, 0, &mut buffer), error!(EFAULT));
+            assert_eq!(buffer.available(), first_len);
         })
         .await;
     }
