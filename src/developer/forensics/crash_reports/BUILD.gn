@@ -242,7 +242,7 @@ source_set("reporting_policy_watcher") {
   ]
 
   public_deps = [
-    "//sdk/fidl/fuchsia.settings:fuchsia.settings_hlcpp",
+    "//sdk/fidl/fuchsia.settings:fuchsia.settings_cpp",
     "//sdk/lib/async",
     "//sdk/lib/fit",
     "//sdk/lib/sys/cpp",
