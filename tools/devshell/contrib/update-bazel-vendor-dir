@@ -180,7 +180,6 @@ run_update_vendor_dir \
     --repo='@@package_metadata+' \
     --repo='@@platforms' \
     --repo='@@rules_cc+' \
-    --repo='@@rules_go+' \
     --repo='@@rules_java+' \
     --repo='@@rules_license+' \
     --repo='@@rules_python+' \
@@ -190,8 +189,6 @@ run_update_vendor_dir \
     --stub-repo='@@bazel_tools+remote_coverage_tools_extension+remote_coverage_tools' \
     --stub-repo='@@rules_kotlin+' \
     --exclude='**/MODULE.bazel.lock' \
-    --exclude='rules_go+/tests' \
-    --exclude='rules_go+/third_party' \
     --exclude='rules_python+/gazelle/python/testdata' \
     --exclude='rules_python+/tests' \
     --exclude='rules_rust+/*/cargo-bazel' \
