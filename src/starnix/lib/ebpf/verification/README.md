@@ -47,10 +47,9 @@ for the general verification architecture, `spec/` vs. `proof/` separation,
   - Abstract domain and instruction helper soundness (`u64_range_add_sound`,
     `u64_scalar_add_sound`, `u64_scalar_bitand_sound`,
     `ebpf_instruction_set_code_roundtrip`, `apply_endianness_be_involutive`).
-- **[`proof/Proof.lean`](proof/Proof.lean) - Engineer-Editable Proofs**:
-  - Proof bodies for the theorems in `spec/Contract.lean` (currently using
-    `sorry` placeholders while `allow_sorry_in_proof = True` in
-    [`BUILD.bazel`](BUILD.bazel)).
+- **[`proof/Proof.lean`](proof/Proof.lean) & [`proof/Proof/`](proof/Proof/) - Engineer-Editable Proofs**:
+  - Machine-checked Lean 4 proof modules discharging every theorem in
+    `spec/Contract.lean` with zero `sorry`s.
 
 ## Running `:ebpf_verification_test`
 

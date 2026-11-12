@@ -11,7 +11,6 @@ package(default_applicable_licenses = ["//:license"])
 
 rust_lean_verification_test(
     name = "ebpf_verification_test",
-    allow_sorry_in_proof = True,
     assumptions_lean = "spec/Assumptions.lean",
     charon_excludes = [
         "ebpf_core::_::{impl core::fmt::Debug for _}",
@@ -36,7 +35,26 @@ rust_lean_verification_test(
         "//src/starnix/lib/ebpf:core/src/visitor.rs",
     ],
     lakefile = "lakefile.lean",
-    proof_lean = ["proof/Proof.lean"],
+    proof_lean = [
+        "proof/Proof.lean",
+        "proof/Proof/AluAndJumpSoundness.lean",
+        "proof/Proof/ApiConverterLinkerExec.lean",
+        "proof/Proof/AtomicPacketSoundness.lean",
+        "proof/Proof/ComputationCtxOps.lean",
+        "proof/Proof/CondJumpSoundness.lean",
+        "proof/Proof/CtxContainers.lean",
+        "proof/Proof/DecodeAndPrescan.lean",
+        "proof/Proof/HelperAndLddwSoundness.lean",
+        "proof/Proof/InsnAluEndExit.lean",
+        "proof/Proof/LoopLemmas.lean",
+        "proof/Proof/MemLoadStoreSoundness.lean",
+        "proof/Proof/ScalarAlu.lean",
+        "proof/Proof/ScalarBase.lean",
+        "proof/Proof/ScalarProofs.lean",
+        "proof/Proof/StackAndCtxOps.lean",
+        "proof/Proof/StateInvariant.lean",
+        "proof/Proof/SubsumptionAndTopLevel.lean",
+    ],
     spec_lean = "spec/Spec.lean",
     visibility = ["//src/starnix/lib:__pkg__"],
 )
