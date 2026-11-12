@@ -18,7 +18,10 @@ package(default_applicable_licenses = ["//:license"])
 
 exports_files(
     ["create_raw_processes.shard.cml"],
-    visibility = ["//zircon/system/ulib/zx/test:__pkg__"],
+    visibility = [
+        "//zircon/system/ulib/zx/test:__pkg__",
+        "//zircon/system/utest/psutils:__pkg__",
+    ],
 )
 
 # Note: GN's `with_unit_tests = true` on `lib` was never wired into `group("tests")`,
