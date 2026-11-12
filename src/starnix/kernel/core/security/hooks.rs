@@ -1523,12 +1523,17 @@ pub fn socket_getpeersec_stream(
     socket: &Socket,
 ) -> Result<Vec<u8>, Errno> {
     track_hook_duration!("security.hooks.socket_getpeersec_stream");
+    // If no LSM provides a peer label then Linux reports `ENOPROTOOPT`, rather than an empty label.
     let Some(socket) = NonPrivateSocket::new(socket) else {
-        return Ok(Vec::default());
+        return error!(ENOPROTOOPT);
     };
-    if_selinux_else_default_ok(current_task, |security_server| {
-        selinux_hooks::socket::socket_getpeersec_stream(&security_server, current_task, socket)
-    })
+    if_selinux_else(
+        current_task,
+        |security_server| {
+            selinux_hooks::socket::socket_getpeersec_stream(&security_server, current_task, socket)
+        },
+        || error!(ENOPROTOOPT),
+    )
 }
 
 /// Returns an opaque [`SecurityContextToken`] with which the [`crate::vfs::Socket`] is labeled, to
@@ -3916,7 +3921,7 @@ mod tests {
                 check_socket_shutdown_access(current_task, socket, SocketShutdownFlags::READ),
                 Ok(())
             );
-            assert_eq!(socket_getpeersec_stream(current_task, socket), Ok(Vec::<u8>::new()));
+            assert_eq!(socket_getpeersec_stream(current_task, socket), error!(ENOPROTOOPT));
             assert_eq!(socket_getpeersec_dgram(current_task, socket), None);
         })
         .await;

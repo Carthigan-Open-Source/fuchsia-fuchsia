@@ -1172,6 +1172,44 @@ TEST(UnixSocket, FailedListenDoesNotCorruptPeercred) {
   }
 }
 
+// Returns true if an LSM that may report peer labels via `SO_PEERSEC` is enabled.
+bool HasPeerLabelingLsm() {
+  std::ifstream lsm_file("/sys/kernel/security/lsm");
+  std::string lsms;
+  if (!std::getline(lsm_file, lsms)) {
+    return false;
+  }
+  lsms = "," + lsms + ",";
+  for (const char* lsm : {",selinux,", ",apparmor,", ",smack,"}) {
+    if (lsms.find(lsm) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// If no LSM provides peer labels then Linux fails `SO_PEERSEC` with `ENOPROTOOPT`, rather than
+// reporting an empty label.
+TEST(UnixSocket, PeerSecWithoutLsm) {
+  if (HasPeerLabelingLsm()) {
+    GTEST_SKIP() << "Requires that no LSM provides peer labels.";
+  }
+
+  for (int type : {SOCK_STREAM, SOCK_SEQPACKET}) {
+    SCOPED_TRACE(fxl::StringPrintf("type: %d", type));
+    int fds[2] = {-1, -1};
+    ASSERT_THAT(socketpair(AF_UNIX, type, 0, fds), SyscallSucceeds());
+    fbl::unique_fd sv[2] = {fbl::unique_fd(fds[0]), fbl::unique_fd(fds[1])};
+
+    for (const auto& fd : sv) {
+      char label[256] = {};
+      socklen_t label_len = sizeof(label);
+      EXPECT_THAT(getsockopt(fd.get(), SOL_SOCKET, SO_PEERSEC, label, &label_len),
+                  SyscallFailsWithErrno(ENOPROTOOPT));
+    }
+  }
+}
+
 TEST(UnixSocket, MultipleCredentialsCmsgsDeduplicated) {
   for (int sock_type : {SOCK_STREAM, SOCK_DGRAM}) {
     int sv_raw[2];

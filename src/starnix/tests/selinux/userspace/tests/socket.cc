@@ -7,6 +7,8 @@
 #include <sys/un.h>
 
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -23,7 +25,24 @@
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 
-extern std::string DoPrePolicyLoadWork() { return "socket_policy"; }
+namespace {
+
+// `SO_PEERSEC` results for connected Unix-domain sockets created before the policy is loaded.
+std::vector<std::pair<int, fit::result<int, std::string>>> g_pre_policy_peersec;
+
+}  // namespace
+
+extern std::string DoPrePolicyLoadWork() {
+  for (int type : {SOCK_STREAM, SOCK_SEQPACKET}) {
+    int fds[2] = {-1, -1};
+    EXPECT_THAT(socketpair(AF_UNIX, type, 0, fds), SyscallSucceeds());
+    fbl::unique_fd fd1(fds[0]);
+    fbl::unique_fd fd2(fds[1]);
+    g_pre_policy_peersec.emplace_back(type, GetPeerSec(fd1.get()));
+  }
+
+  return "socket_policy";
+}
 
 namespace {
 
@@ -755,6 +774,15 @@ INSTANTIATE_TEST_SUITE_P(SocketPeerSecTests, SocketPeerSecConnectedTest,
                          [](const testing::TestParamInfo<int>& info) {
                            return SocketTypeToString(info.param);
                          });
+
+// Before a policy is loaded, sockets are labeled with the "kernel" initial SID, and Linux reports
+// the name of that initial SID as the peer label.
+TEST(SocketPeerSecTest, PrePolicyLoad) {
+  ASSERT_EQ(g_pre_policy_peersec.size(), 2u);
+  for (const auto& [type, peersec] : g_pre_policy_peersec) {
+    EXPECT_THAT(peersec, SyscallResultIsOk("kernel")) << SocketTypeToString(type);
+  }
+}
 
 TEST(SocketPeerSecTest, UnixDomainDatagram) {
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
