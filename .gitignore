@@ -100,6 +100,8 @@ tables_generator_tests_*.txt
 /third_party/acpica/src
 !/third_party/alacritty-migrating
 /third_party/alacritty-migrating/src
+!/third_party/android/platform/bootable/libbootloader
+/third_party/android/platform/bootable/libbootloader/src
 !/third_party/android/platform/system/libufdt
 /third_party/android/platform/system/libufdt/src
 !/third_party/android/platform/system/tools/mkbootimg

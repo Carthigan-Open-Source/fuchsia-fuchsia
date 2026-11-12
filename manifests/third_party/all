@@ -42,6 +42,10 @@
              path="third_party/android/platform/bionic"
              remote="https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/bionic"
              revision="ef05112f99bcdeb56941f3493cceb0abed0f9385"/>
+    <project name="third_party/android.googlesource.com/platform/bootable/libbootloader"
+             path="third_party/android/platform/bootable/libbootloader/src"
+             remote="https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/bootable/libbootloader"
+             revision="b5c99964b58cb360eea7b68d13566342d2465f0f"/>
     <project name="third_party/android.googlesource.com/platform/frameworks/native"
              path="third_party/android/platform/frameworks/native"
              remote="https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/frameworks/native"
