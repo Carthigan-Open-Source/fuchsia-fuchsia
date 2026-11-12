@@ -744,10 +744,6 @@ type SendMsgMeta = table {
 @available(removed=NEXT)
 const FAST_UDP_WAIT_MANY_MAXIMUM_ITEMS uint32 = 63;
 
-/// Legacy protocol name. Use the generated discoverable protocol name instead.
-@available(removed=29)
-const DATAGRAM_SOCKET_PROTOCOL_NAME string = "fuchsia.posix.socket/DatagramSocket";
-
 /// A datagram socket.
 @available(removed=NEXT)
 @discoverable(server="platform")
@@ -842,11 +838,6 @@ closed protocol DatagramSocket {
     }) error fuchsia.posix.Errno;
 };
 
-/// Legacy protocol name. Use the generated discoverable protocol name instead.
-@available(removed=29)
-const SYNCHRONOUS_DATAGRAM_SOCKET_PROTOCOL_NAME string
-        = "fuchsia.posix.socket/SynchronousDatagramSocket";
-
 /// A synchronous datagram socket.
 ///
 /// This protocol defines synchronous methods for sending and receiving datagram
@@ -910,10 +901,6 @@ closed protocol SynchronousDatagramSocket {
         len int64;
     }) error fuchsia.posix.Errno;
 };
-
-/// Legacy protocol name. Use the generated discoverable protocol name instead.
-@available(removed=29)
-const STREAM_SOCKET_PROTOCOL_NAME string = "fuchsia.posix.socket/StreamSocket";
 
 /// A stream socket.
 ///
