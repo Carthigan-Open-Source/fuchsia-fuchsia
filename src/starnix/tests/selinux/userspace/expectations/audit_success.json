@@ -400,6 +400,98 @@
             ]
         },
         {
+            "name": "ConstraintsTest.BooleanOperatorsAndNestedExpressions",
+            "audit_expectations": [
+                "avc:  denied  { read } for scontext=test_constraints_u1:test_constraints_r2:test_constraints_bool_regular_s:s0 tcontext=test_constraints_u1:test_constraints_r1:test_constraints_bool_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { read } for scontext=test_constraints_u1:test_constraints_r1:test_constraints_bool_override_s:s0 tcontext=test_constraints_u3:test_constraints_r2:test_constraints_bool_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "ConstraintsTest.CommonVsClassSpecificAndUnconstrainedPermissions",
+            "audit_expectations": [
+                "avc:  denied  { read } for scontext=test_constraints_u2:test_constraints_r2:test_constraints_dir_s:s0 tcontext=test_constraints_u1:test_constraints_r1:test_constraints_dir_t:s0 tclass=dir permissive=0",
+                "avc:  denied  { rmdir } for scontext=test_constraints_u2:test_constraints_r2:test_constraints_dir_s:s0 tcontext=test_constraints_u1:test_constraints_r1:test_constraints_dir_t:s0 tclass=dir permissive=0",
+                "avc:  denied  { rmdir } for scontext=test_constraints_u1:test_constraints_r2:test_constraints_dir_s:s0 tcontext=test_constraints_u1:test_constraints_r1:test_constraints_dir_t:s0 tclass=dir permissive=0"
+            ]
+        },
+        {
+            "name": "ConstraintsTest.MlsConstrainDominance",
+            "audit_expectations": [
+                "avc:  denied  { write } for scontext=test_constraints_u1:test_r:test_constraints_mls_dom_s:s1:c0,c1 tcontext=test_constraints_u1:object_r:test_constraints_mls_dom_file_t:s1:c0 tclass=file permissive=0",
+                "avc:  denied  { read } for scontext=test_constraints_u1:test_r:test_constraints_mls_dom_s:s0:c0-s2:c0,c1 tcontext=test_constraints_u1:object_r:test_constraints_mls_dom_file_t:s1:c0 tclass=file permissive=0",
+                "avc:  denied  { write } for scontext=test_constraints_u1:test_r:test_constraints_mls_dom_s:s0:c0-s0:c0,c1 tcontext=test_constraints_u1:object_r:test_constraints_mls_dom_file_t:s1:c0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "ConstraintsTest.MlsConstrainEqualityAndInequality",
+            "audit_expectations": [
+                "avc:  denied  { write } for scontext=test_constraints_u1:test_r:test_constraints_mls_eq_s:s0:c0 tcontext=test_constraints_u1:object_r:test_constraints_mls_eq_file_t:s0:c0 tclass=file permissive=0",
+                "avc:  denied  { write } for scontext=test_constraints_u1:test_r:test_constraints_mls_eq_s:s0:c0-s1:c0 tcontext=test_constraints_u1:object_r:test_constraints_mls_eq_file_t:s0:c0-s1:c0 tclass=file permissive=0",
+                "avc:  denied  { read } for scontext=test_constraints_u1:test_r:test_constraints_mls_eq_s:s0 tcontext=test_constraints_u1:object_r:test_constraints_mls_eq_file_t:s0:c0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "ConstraintsTest.MlsConstrainIncomparableLevels",
+            "audit_expectations": [
+                "avc:  denied  { read } for scontext=test_constraints_u1:test_r:test_constraints_mls_incomp_s:s0:c1 tcontext=test_constraints_u1:object_r:test_constraints_mls_incomp_file_t:s0:c0 tclass=file permissive=0",
+                "avc:  denied  { write } for scontext=test_constraints_u1:test_r:test_constraints_mls_incomp_s:s0:c0,c1 tcontext=test_constraints_u1:object_r:test_constraints_mls_incomp_file_t:s0:c0 tclass=file permissive=0",
+                "avc:  denied  { read } for scontext=test_constraints_u1:test_r:test_constraints_mls_incomp_s:s1:c1 tcontext=test_constraints_u1:object_r:test_constraints_mls_incomp_file_t:s0:c0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "ConstraintsTest.MultipleConstraintsOnSamePermission",
+            "audit_expectations": [
+                "avc:  denied  { link } for scontext=test_constraints_u2:test_r:test_constraints_multi_ok_s:s0 tcontext=test_constraints_u1:object_r:test_constraints_multi_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { link } for scontext=test_constraints_u1:test_r:test_constraints_multi_bad_type_s:s0 tcontext=test_constraints_u1:object_r:test_constraints_multi_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "ConstraintsTest.RoleAttributeEqualityAndInequality",
+            "audit_expectations": [
+                "avc:  denied  { read } for scontext=test_constraints_u1:test_constraints_r1:test_constraints_role_s:s0 tcontext=test_constraints_u1:test_constraints_r1:test_constraints_role_ne_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for scontext=test_constraints_u1:test_constraints_r2:test_constraints_role_s:s0 tcontext=test_constraints_u1:test_constraints_r1:test_constraints_role_eq_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "ConstraintsTest.RoleNameSets",
+            "audit_expectations": [
+                "avc:  denied  { write } for scontext=test_constraints_u1:test_constraints_r2:test_constraints_role_set_s:s0 tcontext=test_constraints_u1:test_constraints_r2:test_constraints_role_set_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { write } for scontext=test_constraints_u1:test_constraints_r2:test_constraints_role_set_s:s0 tcontext=test_constraints_u1:test_constraints_r3:test_constraints_role_set_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { read } for scontext=test_constraints_u1:test_constraints_r3:test_constraints_role_set_s:s0 tcontext=test_constraints_u1:test_constraints_r1:test_constraints_role_set_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { read } for scontext=test_constraints_u1:test_r:test_constraints_role_set_s:s0 tcontext=test_constraints_u1:test_constraints_r1:test_constraints_role_set_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "ConstraintsTest.TypeAndAttributeNameSets",
+            "audit_expectations": [
+                "avc:  denied  { read } for scontext=test_u:test_r:test_constraints_type_attr_s:s0 tcontext=test_u:object_r:test_constraints_type_blocked_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { read } for scontext=test_u:test_r:test_constraints_type_unlisted_s:s0 tcontext=test_u:object_r:test_constraints_type_ok_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "ConstraintsTest.TypeAttributeEqualityAndInequality",
+            "audit_expectations": [
+                "avc:  denied  { write } for scontext=test_u:test_r:test_constraints_same_type_t:s0 tcontext=test_u:object_r:test_constraints_same_type_t:s0 tclass=file permissive=0",
+                "avc:  denied  { append } for scontext=test_u:test_r:test_constraints_same_type_t:s0 tcontext=test_u:object_r:test_constraints_diff_type_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "ConstraintsTest.UserAttributeEqualityAndInequality",
+            "audit_expectations": [
+                "avc:  denied  { read } for scontext=test_constraints_u1:test_r:test_constraints_user_s:s0 tcontext=test_constraints_u1:object_r:test_constraints_user_ne_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { lock } for scontext=test_constraints_u2:test_r:test_constraints_user_s:s0 tcontext=test_constraints_u1:object_r:test_constraints_user_eq_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "ConstraintsTest.UserNameSets",
+            "audit_expectations": [
+                "avc:  denied  { write } for scontext=test_constraints_u2:test_r:test_constraints_user_set_s:s0 tcontext=test_constraints_u3:object_r:test_constraints_user_set_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { write } for scontext=test_constraints_u2:test_r:test_constraints_user_set_s:s0 tcontext=test_u:object_r:test_constraints_user_set_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { read } for scontext=test_constraints_u3:test_r:test_constraints_user_set_s:s0 tcontext=test_constraints_u1:object_r:test_constraints_user_set_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { read } for scontext=test_u:test_r:test_constraints_user_set_s:s0 tcontext=test_constraints_u1:object_r:test_constraints_user_set_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
             "name": "ExecModTest.ForkPreservesCowModifiedInChild",
             "audit_expectations": [
                 "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:mprotect_execmod_no_test_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"

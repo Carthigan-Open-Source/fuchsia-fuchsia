@@ -55,6 +55,10 @@ userspace_policy("cgroupfs_policy") {
   sources = [ "cgroupfs_policy.conf" ]
 }
 
+userspace_policy("constraints_policy") {
+  sources = [ "constraints_policy.conf" ]
+}
+
 userspace_policy("fcntl_policy") {
   sources = [ "fcntl_policy.conf" ]
 }
@@ -207,6 +211,7 @@ group("policies") {
     ":bpf_policy",
     ":capabilities_policy",
     ":cgroupfs_policy",
+    ":constraints_policy",
     ":fcntl_policy",
     ":file_transition_policy",
     ":fs_test_policy",
