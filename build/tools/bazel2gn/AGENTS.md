@@ -42,6 +42,9 @@ motivation, and comment annotations.
     `compiled_action` `outs` and `depfile` (placed under `$target_gen_dir`
     unless overwritten), `args` (`$(location <label>)`, `$(execpath <label>)`,
     and `$(RULEDIR)`), `tool`, `tool_output_name`, `deps`, and `mnemonic`.
+-   [`ctf_fx_package.go`](./ctf_fx_package.go): Converts `ctf_fx_package`
+    into `ctf_fuchsia_package`, keeping `package_name` unchanged (no `-gn`
+    suffix) because CTF releases identify packages by name.
 -   [`fx_cc_shared_library.go`](./fx_cc_shared_library.go): Converts the
     `fx_cc_shared_library` output file name (`shared_lib_name`, or the
     default derived from `name`) into GN `shared_library` `output_name`,

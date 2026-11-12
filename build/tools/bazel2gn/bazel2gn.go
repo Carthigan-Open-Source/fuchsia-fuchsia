@@ -399,6 +399,12 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments, pkgPath 
 		}
 		return fxUnittestPackageToGN(expr)
 	}
+	if bazelRule == ctfFxPackageRule {
+		if len(rawAttrs) > 0 {
+			return nil, fmt.Errorf("raw_attribute annotation is not supported on %s", bazelRule)
+		}
+		return ctfFxPackageToGN(expr)
+	}
 	if bazelRule == "linux_resource" {
 		if len(rawAttrs) > 0 {
 			return nil, fmt.Errorf("raw_attribute annotation is not supported on %s", bazelRule)

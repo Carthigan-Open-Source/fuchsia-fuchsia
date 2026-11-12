@@ -113,6 +113,8 @@ filegroup(
         # Tests `fx_package()`, `fx_test_component()`, `fx_test()`,
         # `fx_unittest_component()`, and `fx_unittest_package()`.
         "//build/bazel/rules/packages/tests:quick_build_only_tests",
+        # Tests `ctf_fx_package()`.
+        "//sdk/ctf/build/tests:quick_build_only_tests",
         # Tests `fx_expectations()`, `fx_generated_expectations()`,
         # `preprocess_expectations()`, `fx_component_manifest_with_expectations()`,
         # and `fx_test_component_with_expectations()`.

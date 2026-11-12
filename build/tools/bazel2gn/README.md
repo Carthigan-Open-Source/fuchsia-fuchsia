@@ -475,6 +475,15 @@ so `bazel2gn` translates test rules too:
     a skipped one) is an error. Other `fx_test_component()`s and
     `fx_unittest_component()`s, `fx_package()`s without `test_components`, and
     `fx_test()` are ignored.
+*   `ctf_fx_package()` (from `//sdk/ctf/build/ctf_fx_package.bzl`) maps to
+    `ctf_fuchsia_package()`, which also defines the `<name>_archive` target
+    that GN `ctf-tests` groups depend on. The GN package name does **not** get
+    a `-gn` suffix, because CTF releases and the tests that subpackage a CTF
+    package identify it by name; only the GN copy is published or released
+    until the CTF release is built with Bazel. `package_name` defaults to
+    `name`, `components` maps to `deps`, and `subpackages`,
+    `test_component_names`, and `visibility` are passed through. Any other attribute (such as
+    `resources`) is an error.
 *   `fx_component_manifest_with_expectations()` and `fx_expectations()` map to
     `fuchsia_component_manifest_with_expectations()` and
     `fuchsia_expectations()` in

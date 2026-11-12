@@ -185,6 +185,10 @@ var bazelRuleToGNTemplate = map[string]string{
 	"fx_unittest_component":               noGNEquivalent,
 	"test_suite":                          noGNEquivalent,
 
+	// A package released in CTF keeps a GN copy until the CTF release is
+	// built with Bazel, see `ctfFxPackageToGN()`.
+	ctfFxPackageRule: "ctf_fuchsia_package",
+
 	// Tests of a library run in both build systems while the library has
 	// users in both, so these test rules get a GN copy. See
 	// https://fuchsia.dev/fuchsia-src/development/build/bazel_concepts/tests#tests-in-both-build-systems
