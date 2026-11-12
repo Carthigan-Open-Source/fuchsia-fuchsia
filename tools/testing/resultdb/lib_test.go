@@ -647,7 +647,7 @@ func TestTestCaseProperties_DoesNotInheritSuiteExonerationTags(t *testing.T) {
 		GNLabel:     "//src/foo:foo_test(//build/toolchain:x64)",
 		SourceLabel: "//src/foo:foo_test",
 		Tags: []build.TestTag{
-			{Key: "cpu", Value: "x64"},
+			{Key: "scope", Value: "hermetic"},
 			{Key: "luci_exoneration_v2_dry_run", Value: "false"},
 		},
 	}
@@ -665,7 +665,7 @@ func TestTestCaseProperties_DoesNotInheritSuiteExonerationTags(t *testing.T) {
 		"affected": false,
 		"format": "Rust",
 		"tags": {
-			"cpu": "x64",
+			"scope": "hermetic",
 			"luci_exoneration_v2_dry_run": "true",
 			"luci_exoneration_v2_flake_rate": "true"
 		}
@@ -691,7 +691,7 @@ func TestTestCaseProperties_DoesNotInheritSuiteExonerationTags(t *testing.T) {
 		"source_label": "//src/foo:foo_test",
 		"affected": false,
 		"format": "Rust",
-		"tags": {"cpu": "x64"}
+		"tags": {"scope": "hermetic"}
 	}`)
 	if diff := cmp.Diff(wantPassProps, gotPassProps, protocmp.Transform()); diff != "" {
 		t.Errorf("Passing case properties differ (-want +got):\n%s", diff)
