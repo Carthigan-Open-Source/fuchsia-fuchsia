@@ -88,6 +88,10 @@ foreach(lib_type, lib_types) {
       # performance is significantly worse, impacting pave and boot times on
       # debug builds. See
       # https://fxbug.dev/42133086.
+      #
+      # Removing default_optimize also drops LTO and the size-tuned ML inliner
+      # in compilation modes that enable them. BUILD.bazel mirrors this with
+      # "-fno-lto" and features = [ "-ml_inliner" ].
       configs -= [ "//build/config:default_optimize" ]
       configs += [ "//build/config:optimize_speed" ]
 
@@ -125,6 +129,10 @@ foreach(lib_type, lib_types) {
       # boringssl should always be optimized for speed because otherwise
       # performance is significantly
       # worse, impacting pave and boot times on debug builds (https://fxbug.dev/42133086)
+      #
+      # Removing default_optimize also drops LTO and the size-tuned ML inliner
+      # in compilation modes that enable them. BUILD.bazel mirrors this with
+      # "-fno-lto" and features = [ "-ml_inliner" ].
       configs -= [ "//build/config:default_optimize" ]
       configs += [ "//build/config:optimize_speed" ]
     }

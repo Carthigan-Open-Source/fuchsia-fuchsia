@@ -146,6 +146,9 @@ _CRYPTO_COPTS = _BORINGSSL_COPTS + select({
         # performance is significantly worse, impacting pave and boot times on
         # debug builds. See https://fxbug.dev/42133086.
         "-O3",
+        # Like GN removing //build/config:default_optimize, which also drops
+        # LTO in LTO-enabled compilation modes.
+        "-fno-lto",
         # TODO(https://fxbug.dev/42138737): profile instrumentation significantly affects performance.
         "-fno-profile-instr-generate",
         "-fno-coverage-mapping",
@@ -178,6 +181,9 @@ cc_library(
     hdrs = _CRYPTO_HDRS,
     copts = _CRYPTO_COPTS,
     cxxopts = _BORINGSSL_CXXOPTS,
+    # Like GN removing //build/config:default_optimize, also drop the
+    # size-tuned ML inliner of optimized builds, which "-O3" does not undo.
+    features = ["-ml_inliner"],
     includes = _BORINGSSL_INCLUDES,
     local_defines = _BORINGSSL_STATIC_LOCAL_DEFINES,
     visibility = ["//:__subpackages__"],
@@ -195,6 +201,9 @@ cc_library(
     hdrs = _CRYPTO_HDRS,
     copts = _CRYPTO_COPTS,
     cxxopts = _BORINGSSL_CXXOPTS,
+    # Like GN removing //build/config:default_optimize, also drop the
+    # size-tuned ML inliner of optimized builds, which "-O3" does not undo.
+    features = ["-ml_inliner"],
     includes = _BORINGSSL_INCLUDES,
     local_defines = _BORINGSSL_SHARED_LOCAL_DEFINES,
     visibility = ["//visibility:private"],
@@ -233,7 +242,12 @@ _SSL_COPTS = _BORINGSSL_COPTS + select({
     # boringssl should always be optimized for speed because otherwise
     # performance is significantly worse, impacting pave and boot times on
     # debug builds (https://fxbug.dev/42133086).
-    "@platforms//os:fuchsia": ["-O3"],
+    "@platforms//os:fuchsia": [
+        "-O3",
+        # Like GN removing //build/config:default_optimize, which also drops
+        # LTO in LTO-enabled compilation modes.
+        "-fno-lto",
+    ],
     "//conditions:default": [],
 })
 
@@ -251,6 +265,9 @@ cc_library(
     hdrs = ssl_headers,
     copts = _SSL_COPTS,
     cxxopts = _BORINGSSL_CXXOPTS,
+    # Like GN removing //build/config:default_optimize, also drop the
+    # size-tuned ML inliner of optimized builds, which "-O3" does not undo.
+    features = ["-ml_inliner"],
     includes = _BORINGSSL_INCLUDES,
     local_defines = _BORINGSSL_STATIC_LOCAL_DEFINES,
     visibility = ["//:__subpackages__"],
@@ -266,6 +283,9 @@ cc_library(
     hdrs = ssl_headers,
     copts = _SSL_COPTS,
     cxxopts = _BORINGSSL_CXXOPTS,
+    # Like GN removing //build/config:default_optimize, also drop the
+    # size-tuned ML inliner of optimized builds, which "-O3" does not undo.
+    features = ["-ml_inliner"],
     includes = _BORINGSSL_INCLUDES,
     local_defines = _BORINGSSL_SHARED_LOCAL_DEFINES,
     visibility = ["//visibility:private"],
