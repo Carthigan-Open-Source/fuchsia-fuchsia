@@ -24,6 +24,7 @@ test_suite(
         "//src/storage/lib/blob_metadata:tests",
         "//src/storage/lib/buffer/test:tests",
         "//src/storage/lib/key-bag:key-bag-tests",
+        "//src/storage/lib/operation/test:tests",
         "//src/storage/lib/range/test:range-test-pkg",
         "//src/storage/lib/sparse/rust:sparse-test",
         "//src/storage/lib/super_parser:super_parser_tests",

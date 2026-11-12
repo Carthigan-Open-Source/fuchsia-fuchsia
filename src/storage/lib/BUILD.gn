@@ -32,7 +32,6 @@ group("tests") {
     "ftl:tests",
     "key-bag:tests",
     "mapping:tests",
-    "operation:tests",
     "profile:tests",
     "pseudo_fs:tests",
     "ptr_slice:tests",
