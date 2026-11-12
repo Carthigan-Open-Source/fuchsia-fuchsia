@@ -570,7 +570,7 @@
              path="third_party/zlib"
              remote="https://fuchsia.googlesource.com/third_party/zlib"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="903e73377f5a7097bd56c05e1a3aa64230fcc606"/>
+             revision="3ee049020ceb58dcde03a44855e9528d3b9476d5"/>
     <project name="third_party/zstd"
              path="third_party/zstd/src"
              remote="https://fuchsia.googlesource.com/third_party/zstd"
