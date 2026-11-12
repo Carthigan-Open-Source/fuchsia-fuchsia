@@ -31,6 +31,7 @@ test_suite(
         "//tools/bundle_fetcher:bundler_lib_tests",
         "//tools/cargo-gnaw:cargo-gnaw-tests",
         "//tools/cargo-gnaw/tests:cargo_gnaw_golden_integration_host_test",
+        "//tools/cargo-osrb:host_tests",
         "//tools/check-licenses:tests",
         "//tools/clidoc:clidoc_bin_test",
         "//tools/cmc:host_tests",
