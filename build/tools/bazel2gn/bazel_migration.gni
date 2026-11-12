@@ -41,6 +41,7 @@ import("//build/toolchain/ifs_shared_library.gni")
 import("//build/zircon/zx_library.gni")
 import("//src/developer/ffx/build/ffx_plugin.gni")
 import("//src/lib/dso/fuchsia_dso.gni")
+import("//src/lib/fostr/build/fostr_fidl.gni")
 import(
     "//src/lib/testing/expectation/fuchsia_test_component_with_expectations.gni")
 import("//src/lib/testing/expectation/generated_expectations_file.gni")

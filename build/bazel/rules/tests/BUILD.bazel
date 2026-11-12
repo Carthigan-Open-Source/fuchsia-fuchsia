@@ -88,6 +88,8 @@ filegroup(
         "//build/bazel/rules/fidl/tests:build_only_tests",
         # Tests `bind_library()`.
         "//build/bazel/rules/bind/tests:build_only_tests",
+        # Tests `fostr_fidl()`.
+        "//src/lib/fostr/build/tests:build_only_tests",
         # Not yet built elsewhere.
         "//sdk/lib/zxio",
         # Tests `fx_cc_library_headers()`.
@@ -241,6 +243,7 @@ test_suite(
         "//build/bazel/rules/bind/tests:host_tests",
         "//build/bazel/rules/build_flags/tests:host_tests",
         "//build/bazel/rules/host_tests/tests:host_tests",
+        "//src/lib/fostr/build/tests:host_tests",
     ],
     visibility = ["//build/tools:__pkg__"],
 )

@@ -2445,6 +2445,77 @@ bind_library(
 	}
 }
 
+func TestFostrFidlConversion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		bazel  string
+		wantGN string
+	}{
+		{
+			name: "fostr_fidl with deps",
+			bazel: `load("//src/lib/fostr/build:fostr_fidl.bzl", "fostr_fidl")
+
+fostr_fidl(
+    name = "fuchsia.ui.input",
+    fidl_target = "//sdk/fidl/fuchsia.ui.input",
+    visibility = ["//src/ui:__subpackages__"],
+    deps = [
+        "//src/lib/fostr/fidl/fuchsia.input",
+        "//src/lib/fostr/fidl/fuchsia.math",
+    ],
+)
+`,
+			wantGN: `fostr_fidl("fuchsia.ui.input") {
+	fidl_target = "//sdk/fidl/fuchsia.ui.input"
+	visibility = [
+		":*",
+		"//src/ui/*",
+	]
+	deps = [
+		"//src/lib/fostr/fidl/fuchsia.input",
+		"//src/lib/fostr/fidl/fuchsia.math",
+	]
+}`,
+		},
+		{
+			name: "fostr_fidl with amendments",
+			bazel: `load("//src/lib/fostr/build:fostr_fidl.bzl", "fostr_fidl")
+
+fostr_fidl(
+    name = "fuchsia.math",
+    testonly = True,
+    additional_include = "src/lib/fostr/fidl/fuchsia.math/amendments.h",
+    amendments_path = ":amendments.json",
+    fidl_target = "//sdk/fidl/fuchsia.math:fuchsia.math",
+    template_path = "//src/lib/fostr/build:fostr.fidlmerge",
+    public_deps = [":amendments"],
+)
+`,
+			wantGN: `fostr_fidl("fuchsia.math") {
+	testonly = true
+	additional_include = "src/lib/fostr/fidl/fuchsia.math/amendments.h"
+	amendments_path = "amendments.json"
+	fidl_target = "//sdk/fidl/fuchsia.math:fuchsia.math"
+	template_path = "//src/lib/fostr/build/fostr.fidlmerge"
+	public_deps = [
+		":amendments",
+	]
+}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := toSyntaxFile(t, tc.bazel)
+			gotGN, err := bazelToGN(f)
+			if err != nil {
+				t.Fatalf("Unexpected failure converting Bazel build targets: %v", err)
+			}
+			if diff := cmp.Diff(gotGN, tc.wantGN); diff != "" {
+				t.Errorf("Diff found after GN conversion (-got +want):\n%s\nBazel source:\n%s", diff, tc.bazel)
+			}
+		})
+	}
+}
+
 func TestUnsupportedTestAttributes(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

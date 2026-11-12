@@ -914,7 +914,7 @@ func attrAssignmentToGN(expr *syntax.BinaryExpr, bazelRule string, compiledActio
 	switch attrName {
 	case "visibility":
 		transformers = append(transformers, bazelVisibilityToGN)
-	case "deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "source_deps":
+	case "deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "source_deps":
 		transformers = append(transformers, bazelDepToGN)
 	case "public_deps":
 		transformers = append(transformers, bazelDepToGN)
@@ -990,6 +990,11 @@ func attrAssignmentToGN(expr *syntax.BinaryExpr, bazelRule string, compiledActio
 	case "source":
 		// `bind_library()` takes a file label in Bazel and a file path in GN.
 		if bazelRule == "bind_library" {
+			transformers = append(transformers, bazelFilePathsToGN)
+		}
+	case "amendments_path", "template_path":
+		// `fostr_fidl()` takes file labels in Bazel and file paths in GN.
+		if bazelRule == "fostr_fidl" {
 			transformers = append(transformers, bazelFilePathsToGN)
 		}
 	case "ldflags":

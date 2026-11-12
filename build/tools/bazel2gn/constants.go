@@ -117,6 +117,7 @@ var bazelRuleToGNTemplate = map[string]string{
 
 	// FIDL
 	"fidl_library":        "fidl",
+	"fostr_fidl":          "fostr_fidl",
 	"measure_tape":        "measure_tape",
 	"zither_fidl_library": "fidl",
 
