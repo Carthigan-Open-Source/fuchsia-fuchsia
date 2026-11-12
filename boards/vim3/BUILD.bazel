@@ -48,6 +48,7 @@ fuchsia_board_input_bundle(
         "//src/devices/gpio/drivers/aml-gpio",
         "//src/devices/i2c/drivers/aml-i2c",
         "//src/devices/usb/drivers/aml-usb-phy",
+        "//src/devices/usb/drivers/dwc2",
     ] + ([] if use_vim3_dml else ["//src/devices/board/drivers/vim3-devicetree"]),
     version = build_info_version,
 )
