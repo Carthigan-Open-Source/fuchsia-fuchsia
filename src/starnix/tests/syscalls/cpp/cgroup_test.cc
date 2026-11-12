@@ -27,6 +27,7 @@ constexpr char TYPE_FILE[] = "cgroup.type";
 constexpr char PROCS_FILE[] = "cgroup.procs";
 constexpr char FREEZE_FILE[] = "cgroup.freeze";
 constexpr char EVENTS_FILE[] = "cgroup.events";
+constexpr char STAT_LOCAL_FILE[] = "cgroup.stat.local";
 constexpr char KILL_FILE[] = "cgroup.kill";
 constexpr char EVENTS_POPULATED[] = "populated 1";
 constexpr char EVENTS_NOT_POPULATED[] = "populated 0";
@@ -103,6 +104,7 @@ class CgroupTest : public ::testing::Test {
     std::string procs_path = path + "/" + PROCS_FILE;
     std::string freeze_path = path + "/" + FREEZE_FILE;
     std::string events_path = path + "/" + EVENTS_FILE;
+    std::string stat_local_path = path + "/" + STAT_LOCAL_FILE;
 
     struct stat buffer;
     ASSERT_THAT(stat(controllers_path.c_str(), &buffer), SyscallSucceeds());
@@ -111,10 +113,14 @@ class CgroupTest : public ::testing::Test {
     if (is_root) {
       ASSERT_THAT(stat(freeze_path.c_str(), &buffer), SyscallFailsWithErrno(ENOENT));
       ASSERT_THAT(stat(events_path.c_str(), &buffer), SyscallFailsWithErrno(ENOENT));
+      ASSERT_THAT(stat(stat_local_path.c_str(), &buffer), SyscallFailsWithErrno(ENOENT));
       ASSERT_THAT(stat(type_path.c_str(), &buffer), SyscallFailsWithErrno(ENOENT));
     } else {
       ASSERT_THAT(stat(freeze_path.c_str(), &buffer), SyscallSucceeds());
       ASSERT_THAT(stat(events_path.c_str(), &buffer), SyscallSucceeds());
+      if (test_helper::IsStarnix() || test_helper::IsKernelVersionAtLeast(6, 18)) {
+        ASSERT_THAT(stat(stat_local_path.c_str(), &buffer), SyscallSucceeds());
+      }
       ASSERT_THAT(stat(type_path.c_str(), &buffer), SyscallSucceeds());
     }
   }

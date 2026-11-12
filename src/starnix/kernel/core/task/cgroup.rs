@@ -232,6 +232,8 @@ pub struct CgroupFreezerState {
     /// the freezer state of its ancestors. A cgroup is considered frozen if either itself or any
     /// of its ancestors is frozen.
     pub effective_freezer_state: FreezerState,
+    /// Total monotonic duration this cgroup has spent in the frozen state.
+    pub frozen_duration: zx::MonotonicDuration,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -241,8 +243,30 @@ pub struct CpusetControllerState {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FreezerControllerState {
-    pub self_freezer_state: FreezerState,
-    pub inherited_freezer_state: FreezerState,
+    self_freezer_state: FreezerState,
+    inherited_freezer_state: FreezerState,
+    /// Start of the current frozen interval, if the cgroup is effectively frozen. The interval is
+    /// open until the cgroup becomes effectively thawed.
+    frozen_start_time: Option<zx::MonotonicInstant>,
+    /// Frozen time accumulated so far, exact as of the last `refresh_frozen_duration()` call.
+    /// Does not include the portion of the current interval since that call.
+    total_frozen_duration: zx::MonotonicDuration,
+}
+
+impl FreezerControllerState {
+    /// Folds the elapsed portion of the current frozen interval (if any) into
+    /// `total_frozen_duration`, restarts the interval from now, and returns the updated total.
+    ///
+    /// Safe to call at any point: mid-freeze it refreshes the running total; at thaw time the
+    /// caller clears `frozen_start_time` afterwards to close the interval.
+    fn refresh_frozen_duration(&mut self) -> zx::MonotonicDuration {
+        if let Some(start) = self.frozen_start_time {
+            let now = zx::MonotonicInstant::get();
+            self.total_frozen_duration += (now - start).max(zx::MonotonicDuration::ZERO);
+            self.frozen_start_time = Some(now);
+        }
+        self.total_frozen_duration
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -916,6 +940,9 @@ impl CgroupState {
         if prev_effective_freezer_state == FreezerState::Frozen {
             return;
         }
+        if let Some(freezer) = self.freezer_mut() {
+            freezer.frozen_start_time = Some(zx::MonotonicInstant::get());
+        }
 
         for pid in self.processes.iter() {
             let Ok(thread_group) = pid.get_thread_group() else {
@@ -939,6 +966,11 @@ impl CgroupState {
             freezer.inherited_freezer_state = inherited_freezer_state;
         }
         if self.get_effective_freezer_state() == FreezerState::Thawed {
+            if let Some(freezer) = self.freezer_mut() {
+                // Close the current frozen interval.
+                freezer.refresh_frozen_duration();
+                freezer.frozen_start_time = None;
+            }
             self.wait_queue.notify_all();
             for child in self.children.get_children() {
                 // This allow_subclass is safe because the lock is being acquired
@@ -1176,6 +1208,9 @@ impl CgroupOps for Cgroup {
         let _token = allow_subclass();
         if let Some(freezer) = new_child.state.lock().freezer_mut() {
             freezer.inherited_freezer_state = effective_freezer;
+            if effective_freezer == FreezerState::Frozen {
+                freezer.frozen_start_time = Some(zx::MonotonicInstant::get());
+            }
         }
         state.children.insert_child(name.into(), new_child)
     }
@@ -1296,11 +1331,15 @@ impl CgroupOps for Cgroup {
 
 impl FreezerOps for Cgroup {
     fn get_freezer_state(&self) -> CgroupFreezerState {
-        let state = self.state.lock();
-        let self_freezer_state = state.freezer().map(|f| f.self_freezer_state).unwrap_or_default();
+        let mut state = self.state.lock();
+        let (self_freezer_state, frozen_duration) = state
+            .freezer_mut()
+            .map(|f| (f.self_freezer_state, f.refresh_frozen_duration()))
+            .unwrap_or_default();
         CgroupFreezerState {
             self_freezer_state,
             effective_freezer_state: state.get_effective_freezer_state(),
+            frozen_duration,
         }
     }
 
@@ -1318,8 +1357,16 @@ impl FreezerOps for Cgroup {
     fn thaw(&self) {
         fuchsia_trace::duration!(CATEGORY_STARNIX, "CgroupThaw");
         let mut state = self.state.lock();
+        // Capture the effective state before updating `self_freezer_state`, since
+        // `propagate_thaw()` relies on the new self state to compute the effective state.
+        let prev_effective_freezer_state = state.get_effective_freezer_state();
         if let Some(freezer) = state.freezer_mut() {
             freezer.self_freezer_state = FreezerState::Thawed;
+        }
+        // Already effectively thawed: descendants already hold a Thawed inherited state and
+        // no frozen interval is open, so there is nothing to account for or propagate.
+        if prev_effective_freezer_state == FreezerState::Thawed {
+            return;
         }
         let inherited_freezer_state =
             state.freezer().map(|f| f.inherited_freezer_state).unwrap_or_default();

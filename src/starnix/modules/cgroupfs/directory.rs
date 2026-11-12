@@ -33,7 +33,7 @@ use crate::DirectoryNodes;
 use crate::controllers::{ControllersFile, SubtreeControlFile};
 use crate::cpuset::CpusetCpusFile;
 use crate::events::EventsFile;
-use crate::freeze::FreezeFile;
+use crate::freeze::{FreezeFile, StatLocalFile};
 use crate::fs::CgroupVersion;
 use crate::kill::KillFile;
 use crate::procs::ControlGroupNode;
@@ -42,6 +42,7 @@ const CONTROLLERS_FILE: &str = "cgroup.controllers";
 const PROCS_FILE: &str = "cgroup.procs";
 const FREEZE_FILE: &str = "cgroup.freeze";
 const EVENTS_FILE: &str = "cgroup.events";
+const STAT_LOCAL_FILE: &str = "cgroup.stat.local";
 const KILL_FILE: &str = "cgroup.kill";
 const TYPE_FILE: &str = "cgroup.type";
 const SUBTREE_CONTROL_FILE: &str = "cgroup.subtree_control";
@@ -175,6 +176,13 @@ impl CgroupDirectory {
                         EVENTS_FILE.into(),
                         fs.create_node_and_allocate_node_id(
                             EventsFile::new_node(cgroup.clone()),
+                            FsNodeInfo::new(mode!(IFREG, 0o444), owner.clone()),
+                        ),
+                    ),
+                    (
+                        STAT_LOCAL_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            StatLocalFile::new_node(cgroup.clone()),
                             FsNodeInfo::new(mode!(IFREG, 0o444), owner.clone()),
                         ),
                     ),
