@@ -36,6 +36,10 @@ use std::sync::Arc;
 /// user buffers for direct access.
 const DIRECT_READ_THRESHOLD: usize = 4096;
 
+/// Writes of at least this many bytes are copied from the user buffer directly into the VMO.
+/// Smaller writes go through a kernel buffer.
+const DIRECT_WRITE_THRESHOLD: usize = 4096;
+
 pub struct MemoryRegularNode {
     /// The memory that backs this file.
     memory: Arc<MemoryObject>,
@@ -452,79 +456,11 @@ impl MemoryRegularFile {
         offset: usize,
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno> {
-        let mut want_write = data.available();
-        let buf = data.peek_all()?;
-
-        let result = file.node().update_info(|info| {
-            let mut write_end = offset + want_write;
-            let mut update_content_size = false;
-
-            // We must hold the lock till the end of the operation to guarantee that
-            // there is no change to the seals.
-            let state = file.name.entry.node.write_guard_state.lock();
-
-            // Non-zero writes must pass the write seal check.
-            if want_write != 0 {
-                state.check_no_seal(SealFlags::WRITE | SealFlags::FUTURE_WRITE)?;
-            }
-
-            // Writing past the file size
-            if write_end > info.size {
-                // The grow seal check failed.
-                if let Err(e) = state.check_no_seal(SealFlags::GROW) {
-                    if offset >= info.size {
-                        // Write starts outside the file.
-                        // Forbid because nothing can be written without growing.
-                        return Err(e);
-                    } else if info.size == info.storage_size() {
-                        // Write starts inside file and EOF page does not need to grow.
-                        // End write at EOF.
-                        write_end = info.size;
-                        want_write = write_end - offset;
-                    } else {
-                        // Write starts inside file and EOF page needs to grow.
-                        let eof_page_start = info.storage_size() - (*PAGE_SIZE as usize);
-
-                        if offset >= eof_page_start {
-                            // Write starts in EOF page.
-                            // Forbid because EOF page cannot grow.
-                            return Err(e);
-                        }
-
-                        // End write at page before EOF.
-                        write_end = eof_page_start;
-                        want_write = write_end - offset;
-                    }
-                }
-            }
-
-            // Check against the FSIZE limit
-            let fsize_limit = current_task.thread_group().get_rlimit(Resource::FSIZE) as usize;
-            if write_end > fsize_limit {
-                if offset >= fsize_limit {
-                    // Write starts beyond the FSIZE limit.
-                    return error!(EFBIG);
-                }
-
-                // End write at FSIZE limit.
-                write_end = fsize_limit;
-                want_write = write_end - offset;
-            }
-
-            if write_end > info.size {
-                if write_end > info.storage_size() {
-                    update_memory_file_size(memory, info, write_end)?;
-                }
-                update_content_size = true;
-            }
-            memory.write(&buf[..want_write], offset as u64).map_err(|_| errno!(EIO))?;
-
-            if update_content_size {
-                info.size = write_end;
-            }
-            data.advance(want_write)?;
-            Ok(want_write)
-        });
+        let result = if data.available() >= DIRECT_WRITE_THRESHOLD && memory.as_vmo().is_some() {
+            Self::write_direct(memory, file, current_task, offset, data)
+        } else {
+            Self::write_buffered(memory, file, current_task, offset, data)
+        };
         if let Err(ref e) = result
             && *e == EFBIG
         {
@@ -533,6 +469,228 @@ impl MemoryRegularFile {
             send_standard_signal(current_task, SignalInfo::kernel(SIGXFSZ));
         }
         result
+    }
+
+    /// Writes `data` to `memory` by first copying all of it into a kernel buffer.
+    fn write_buffered(
+        memory: &MemoryObject,
+        file: &FileObject,
+        current_task: &CurrentTask,
+        offset: usize,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        let buf = data.peek_all()?;
+
+        let written = file.node().update_info(|info| {
+            Self::write_locked(
+                memory,
+                file,
+                current_task,
+                info,
+                offset,
+                buf.len(),
+                |want_write, _file_size| {
+                    memory.write(&buf[..want_write], offset as u64).map_err(|_| errno!(EIO))?;
+                    Ok(want_write)
+                },
+            )
+        })?;
+        data.advance(written)?;
+        Ok(written)
+    }
+
+    /// Writes `data` to `memory` by passing its segments to `zx_vmo_write`, without copying them
+    /// into a kernel buffer first.
+    ///
+    /// Falls back to `write_buffered` for the bytes Zircon can't write: all of them if `data`
+    /// doesn't expose its segments, or the rest of the write if Zircon fails to read a segment.
+    /// Zircon reports faults as errors instead of letting Starnix handle them, so the fallback is
+    /// what preserves `EFAULT` and userfaultfd behavior. If a segment faults partway through while
+    /// overwriting bytes before EOF, Zircon leaves its readable prefix in the VMO, but
+    /// `write_buffered` still rejects the whole segment with `EFAULT` until `InputBuffer` supports
+    /// partial segment reads (https://fxbug.dev/42068846).
+    fn write_direct(
+        memory: &MemoryObject,
+        file: &FileObject,
+        current_task: &CurrentTask,
+        offset: usize,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        let available = data.available();
+        let mut short_write = false;
+        // `with_iovec_segments` maps the user buffers in the user VMAR before the node locks are
+        // taken, so the lock order is the same as in `write_buffered`.
+        let direct = with_iovec_segments::<_, zx::sys::zx_iovec_t, _>(data, |iovecs| {
+            Ok(file.node().update_info(|info| {
+                Self::write_locked(
+                    memory,
+                    file,
+                    current_task,
+                    info,
+                    offset,
+                    available,
+                    |want_write, file_size| {
+                        let mut written = 0;
+                        for iovec in iovecs.iter() {
+                            if written == want_write {
+                                break;
+                            }
+                            let len = std::cmp::min(iovec.capacity, want_write - written);
+                            let segment_offset = offset + written;
+                            // SAFETY: `iovec` is a segment of `data`. A user segment is read
+                            // with user copy routines, which report faults as errors. A kernel
+                            // segment, such as a `VecInputBuffer`, is valid for `len` bytes.
+                            let result = unsafe {
+                                memory.write_raw(iovec.buffer, len, segment_offset as u64)
+                            };
+                            if result.is_err() {
+                                // Zircon may have written part of the segment before it failed.
+                                // Zero those bytes past the end of the file, so that they do not
+                                // become visible if the file grows later. Bytes copied before
+                                // `file_size` stay modified in the VMO, and `write_buffered` will
+                                // not count them because `InputBuffer` reads each segment as a
+                                // whole (https://fxbug.dev/42068846).
+                                let zero_start = std::cmp::max(segment_offset, file_size) as u64;
+                                let zero_end =
+                                    std::cmp::min((segment_offset + len) as u64, memory.get_size());
+                                if zero_end > zero_start {
+                                    // Best-effort: `write_raw` can also fail when the VMO itself
+                                    // rejects the write (for example after `ASHMEM_SET_SIZE`
+                                    // shrinks it), in which case `write_buffered` will report the
+                                    // error.
+                                    let _ = memory.op_range(
+                                        zx::VmoOp::ZERO,
+                                        zero_start,
+                                        zero_end - zero_start,
+                                    );
+                                }
+                                short_write = true;
+                                break;
+                            }
+                            written += len;
+                        }
+                        Ok(written)
+                    },
+                )
+            }))
+        });
+
+        let written = match direct {
+            Some(Ok(result)) => result?,
+            // `data` doesn't expose its segments, or they couldn't be mapped. `write_buffered`
+            // then reports any error the same way it does for small writes.
+            None | Some(Err(_)) => {
+                return Self::write_buffered(memory, file, current_task, offset, data);
+            }
+        };
+        data.advance(written)?;
+        if !short_write {
+            return Ok(written);
+        }
+
+        // Write the rest of the data through the kernel buffer.
+        match Self::write_buffered(memory, file, current_task, offset + written, data) {
+            Ok(remaining_written) => Ok(written + remaining_written),
+            Err(_) if written > 0 => Ok(written),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Checks the seals and the `FSIZE` limit for a write of `want_write` bytes at `offset`, and
+    /// grows `memory` if needed. Then calls `do_write` with the number of bytes to write and the
+    /// current file size. `do_write` returns the number of bytes that it wrote, and the file size
+    /// is updated to include them.
+    ///
+    /// `info` must be borrowed from `FsNode::update_info`, so that the info lock is held.
+    fn write_locked(
+        memory: &MemoryObject,
+        file: &FileObject,
+        current_task: &CurrentTask,
+        info: &mut FsNodeInfo,
+        offset: usize,
+        mut want_write: usize,
+        do_write: impl FnOnce(usize, usize) -> Result<usize, Errno>,
+    ) -> Result<usize, Errno> {
+        if want_write == 0 {
+            return Ok(0);
+        }
+
+        let mut write_end = offset + want_write;
+
+        // We must hold the lock till the end of the operation to guarantee that
+        // there is no change to the seals.
+        let state = file.name.entry.node.write_guard_state.lock();
+
+        // Non-zero writes must pass the write seal check.
+        state.check_no_seal(SealFlags::WRITE | SealFlags::FUTURE_WRITE)?;
+
+        // Writing past the file size
+        if write_end > info.size {
+            // The grow seal check failed.
+            if let Err(e) = state.check_no_seal(SealFlags::GROW) {
+                let page_size = *PAGE_SIZE as usize;
+                let eof_page_start = info.size - (info.size % page_size);
+                if offset >= info.size {
+                    // Write starts outside the file.
+                    // Forbid because nothing can be written without growing.
+                    return Err(e);
+                } else if info.size == eof_page_start {
+                    // Write starts inside file and EOF page does not need to grow.
+                    // End write at EOF.
+                    write_end = info.size;
+                    want_write = write_end - offset;
+                } else if offset >= eof_page_start {
+                    // Write starts in EOF page.
+                    // Forbid because EOF page cannot grow.
+                    return Err(e);
+                } else {
+                    // End write at page before EOF.
+                    write_end = eof_page_start;
+                    want_write = write_end - offset;
+                }
+            }
+        }
+
+        // Check against the FSIZE limit
+        let fsize_limit = current_task.thread_group().get_rlimit(Resource::FSIZE) as usize;
+        if write_end > fsize_limit {
+            if offset >= fsize_limit {
+                // Write starts beyond the FSIZE limit.
+                return error!(EFBIG);
+            }
+
+            // End write at FSIZE limit.
+            write_end = fsize_limit;
+            want_write = write_end - offset;
+        }
+
+        let prev_storage_size = info.storage_size();
+        if write_end > info.size && write_end > prev_storage_size {
+            update_memory_file_size(memory, info, write_end)?;
+        }
+        let written = match do_write(want_write, info.size) {
+            Ok(written) => written,
+            Err(e) => {
+                if info.storage_size() > prev_storage_size {
+                    let _ = update_memory_file_size(
+                        memory,
+                        info,
+                        std::cmp::max(prev_storage_size, info.size),
+                    );
+                }
+                return Err(e);
+            }
+        };
+
+        let written_end = offset + written;
+        if written > 0 && written_end > info.size {
+            info.size = written_end;
+        }
+        if written < want_write && info.storage_size() > prev_storage_size {
+            let _ =
+                update_memory_file_size(memory, info, std::cmp::max(prev_storage_size, info.size));
+        }
+        Ok(written)
     }
 
     pub fn get_memory(
@@ -722,17 +880,37 @@ fn update_memory_file_size(
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::mm::{MemoryAccessorExt, TaskMemoryAccessor};
+    use crate::mm::syscalls::do_mmap;
+    use crate::mm::{MemoryAccessor, MemoryAccessorExt, TaskMemoryAccessor};
     use crate::testing::{map_memory, spawn_kernel_and_run};
     use crate::vfs::buffers::{
-        Buffer, OutputBufferCallback, PeekBufferSegmentsCallback, UserBuffersOutputBuffer,
-        VecInputBuffer, VecOutputBuffer,
+        Buffer, OutputBufferCallback, PeekBufferSegmentsCallback, UserBuffersInputBuffer,
+        UserBuffersOutputBuffer, VecInputBuffer, VecOutputBuffer,
     };
-    use crate::vfs::{LookupContext, Namespace};
+    use crate::vfs::{FdFlags, LookupContext, Namespace, SeekTarget};
     use smallvec::smallvec;
     use starnix_types::user_buffer::UserBuffer;
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::user_address::UserAddress;
+    use starnix_uapi::{MAP_SHARED, PROT_READ, PROT_WRITE, rlimit};
+
+    /// Returns `len` bytes of a repeating, non-zero pattern.
+    fn test_pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8 + 1).collect()
+    }
+
+    /// Reads `len` bytes at `offset` from `file`.
+    fn read_file_at(
+        current_task: &CurrentTask,
+        file: &FileHandle,
+        offset: usize,
+        len: usize,
+    ) -> Vec<u8> {
+        let mut buffer = VecOutputBuffer::new(len);
+        let read = file.read_at(current_task, offset, &mut buffer).expect("read_at");
+        assert_eq!(read, len);
+        buffer.data().to_vec()
+    }
 
     #[derive(Debug)]
     struct VectoredOnlyOutputBuffer<'a, M> {
@@ -1011,6 +1189,313 @@ mod test {
                 .expect("unified_new_at");
             assert_eq!(file.read_at(current_task, 0, &mut buffer), error!(EFAULT));
             assert_eq!(buffer.available(), first_len);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_write_from_user_buffer() {
+        spawn_kernel_and_run(async |current_task| {
+            let file =
+                new_memfd(current_task, b"write_user".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd");
+            const LEN: usize = 64 * 1024;
+            let pattern = test_pattern(LEN);
+            let addr = map_memory(current_task, UserAddress::default(), LEN as u64);
+            current_task.write_memory(addr, &pattern).expect("write_memory");
+
+            // A single segment.
+            let mut data =
+                UserBuffersInputBuffer::unified_new_at(current_task, addr, LEN).expect("buffer");
+            assert_eq!(file.write(current_task, &mut data), Ok(LEN));
+            assert_eq!(data.available(), 0);
+            assert_eq!(file.node().info().size, LEN);
+            assert_eq!(read_file_at(current_task, &file, 0, LEN), pattern);
+
+            // Several segments, written at an unaligned offset past the end of the file.
+            let half = LEN / 2;
+            let mut data = UserBuffersInputBuffer::unified_new(
+                current_task,
+                smallvec![
+                    UserBuffer { address: (addr + half).unwrap(), length: half },
+                    UserBuffer { address: addr, length: half },
+                ],
+            )
+            .expect("buffer");
+            let offset = LEN + 3;
+            assert_eq!(file.write_at(current_task, offset, &mut data), Ok(LEN));
+            assert_eq!(file.node().info().size, offset + LEN);
+            assert_eq!(read_file_at(current_task, &file, LEN, 3), vec![0; 3]);
+            assert_eq!(read_file_at(current_task, &file, offset, half), pattern[half..]);
+            assert_eq!(read_file_at(current_task, &file, offset + half, half), pattern[..half]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_write_from_unmapped_user_buffer() {
+        spawn_kernel_and_run(async |current_task| {
+            let file = new_memfd(
+                current_task,
+                b"write_unmapped".into(),
+                SealFlags::empty(),
+                OpenFlags::RDWR,
+            )
+            .expect("new_memfd");
+            const LEN: usize = 64 * 1024;
+            let addr = map_memory(current_task, UserAddress::default(), LEN as u64);
+            current_task.mm().unwrap().unmap(addr, LEN).expect("unmap");
+
+            let mut data =
+                UserBuffersInputBuffer::unified_new_at(current_task, addr, LEN).expect("buffer");
+            assert_eq!(file.write(current_task, &mut data), error!(EFAULT));
+            assert_eq!(data.available(), LEN);
+            assert_eq!(file.node().info().size, 0);
+            assert_eq!(file.node().info().storage_size(), 0);
+
+            // A failing write or a 0-byte write past EOF must not extend the file or VMO size.
+            let mut data =
+                UserBuffersInputBuffer::unified_new_at(current_task, addr, LEN).expect("buffer");
+            assert_eq!(file.write_at(current_task, 1024, &mut data), error!(EFAULT));
+            assert_eq!(data.available(), LEN);
+            assert_eq!(file.node().info().size, 0);
+            assert_eq!(file.node().info().storage_size(), 0);
+
+            assert_eq!(file.write_at(current_task, 1024, &mut VecInputBuffer::new(&[])), Ok(0));
+            assert_eq!(file.node().info().size, 0);
+            assert_eq!(file.node().info().storage_size(), 0);
+
+            // A 2-page segment whose first page is mapped and second page is unmapped faults
+            // partway through `zx_vmo_write`. Bytes copied past EOF before the fault must be
+            // zeroed in the VMO (including within the existing EOF page) and not exposed if the
+            // file is later extended with `ftruncate`.
+            let page_size = *PAGE_SIZE as usize;
+            let two_pages = page_size * 2;
+            let partial_addr = map_memory(current_task, UserAddress::default(), two_pages as u64);
+            let pattern = test_pattern(page_size);
+            current_task.write_memory(partial_addr, &pattern).expect("write first page");
+            current_task
+                .mm()
+                .unwrap()
+                .unmap((partial_addr + page_size).unwrap(), page_size)
+                .expect("unmap second page");
+
+            const PREFIX_LEN: usize = 100;
+            let prefix = test_pattern(PREFIX_LEN);
+            assert_eq!(file.write(current_task, &mut VecInputBuffer::new(&prefix)), Ok(PREFIX_LEN));
+            assert_eq!(file.node().info().size, PREFIX_LEN);
+            assert_eq!(file.node().info().storage_size(), page_size);
+
+            let mut data =
+                UserBuffersInputBuffer::unified_new_at(current_task, partial_addr, two_pages)
+                    .expect("buffer");
+            assert_eq!(file.write(current_task, &mut data), error!(EFAULT));
+            assert_eq!(data.available(), two_pages);
+            assert_eq!(file.node().info().size, PREFIX_LEN);
+            assert_eq!(file.node().info().storage_size(), page_size);
+
+            file.ftruncate(current_task, (PREFIX_LEN + two_pages) as u64).expect("ftruncate");
+            assert_eq!(read_file_at(current_task, &file, 0, PREFIX_LEN), prefix);
+            assert_eq!(
+                read_file_at(current_task, &file, PREFIX_LEN, two_pages),
+                vec![0; two_pages]
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_write_seal_grow_with_inflated_storage_size() {
+        spawn_kernel_and_run(async |current_task| {
+            let file =
+                new_memfd(current_task, b"seal_grow".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd");
+            let page_size = *PAGE_SIZE as usize;
+            const INITIAL_LEN: usize = 100;
+            let initial = test_pattern(INITIAL_LEN);
+            assert_eq!(
+                file.write(current_task, &mut VecInputBuffer::new(&initial)),
+                Ok(INITIAL_LEN)
+            );
+
+            // Neither a 0-byte write nor a failing direct write past EOF inflates storage_size.
+            assert_eq!(file.write_at(current_task, 1 << 20, &mut VecInputBuffer::new(&[])), Ok(0));
+            assert_eq!(file.node().info().storage_size(), page_size);
+
+            let unmapped_len = page_size * 2;
+            let unmapped_addr =
+                map_memory(current_task, UserAddress::default(), unmapped_len as u64);
+            current_task.mm().unwrap().unmap(unmapped_addr, unmapped_len).expect("unmap");
+            let mut unmapped_data =
+                UserBuffersInputBuffer::unified_new_at(current_task, unmapped_addr, unmapped_len)
+                    .expect("buffer");
+            assert_eq!(file.write_at(current_task, 1 << 20, &mut unmapped_data), error!(EFAULT));
+            assert_eq!(file.node().info().storage_size(), page_size);
+
+            // Inflate the VMO beyond `info.size` with `fallocate(FALLOC_FL_KEEP_SIZE)` and seal
+            // against growing.
+            file.fallocate(
+                current_task,
+                FallocMode::Allocate { keep_size: true },
+                0,
+                (1 << 20) as u64,
+            )
+            .expect("fallocate");
+            assert_eq!(file.node().info().size, INITIAL_LEN);
+            assert_eq!(file.node().info().storage_size(), 1 << 20);
+            file.node()
+                .write_guard_state
+                .lock()
+                .try_add_seal(SealFlags::GROW)
+                .expect("add F_SEAL_GROW");
+
+            // Both direct (>= 4 KiB) and buffered (< 4 KiB) writes starting in the partial EOF
+            // page must fail with EPERM rather than growing the file or panicking.
+            let write_len = page_size * 2;
+            let addr = map_memory(current_task, UserAddress::default(), write_len as u64);
+            current_task.write_memory(addr, &test_pattern(write_len)).expect("write_memory");
+            let mut direct_data =
+                UserBuffersInputBuffer::unified_new_at(current_task, addr, write_len)
+                    .expect("buffer");
+            assert_eq!(file.write_at(current_task, 0, &mut direct_data), error!(EPERM));
+            assert_eq!(file.node().info().size, INITIAL_LEN);
+
+            assert_eq!(
+                file.write_at(current_task, 0, &mut VecInputBuffer::new(&[1u8; 200])),
+                error!(EPERM)
+            );
+            assert_eq!(file.node().info().size, INITIAL_LEN);
+            assert_eq!(read_file_at(current_task, &file, 0, INITIAL_LEN), initial);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_write_after_ashmem_set_size_shrink() {
+        spawn_kernel_and_run(async |current_task| {
+            let file = new_memfd(
+                current_task,
+                b"ashmem_shrink".into(),
+                SealFlags::empty(),
+                OpenFlags::RDWR,
+            )
+            .expect("new_memfd");
+            assert_eq!(file.write(current_task, &mut VecInputBuffer::new(&[1u8; 100])), Ok(100));
+            assert_eq!(file.ioctl(current_task, ASHMEM_SET_SIZE, 0u64.into()), Ok(SUCCESS));
+
+            let page_size = *PAGE_SIZE as usize;
+            let addr = map_memory(current_task, UserAddress::default(), page_size as u64);
+            current_task.write_memory(addr, &test_pattern(page_size)).expect("write_memory");
+            let mut data = UserBuffersInputBuffer::unified_new_at(current_task, addr, page_size)
+                .expect("buffer");
+            assert_eq!(file.write_at(current_task, 0, &mut data), error!(EIO));
+            assert_eq!(data.available(), page_size);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_write_clamped_by_fsize_limit() {
+        spawn_kernel_and_run(async |current_task| {
+            let file =
+                new_memfd(current_task, b"write_fsize".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd");
+            const LEN: usize = 64 * 1024;
+            const LIMIT: usize = 10000;
+            let pattern = test_pattern(LEN);
+            let addr = map_memory(current_task, UserAddress::default(), LEN as u64);
+            current_task.write_memory(addr, &pattern).expect("write_memory");
+            current_task
+                .thread_group()
+                .limits
+                .lock()
+                .set(Resource::FSIZE, rlimit { rlim_cur: LIMIT as u64, rlim_max: LIMIT as u64 });
+            let take_sigxfsz = |task: &CurrentTask| -> bool {
+                task.write().signals_mut().take_next_where(|sig| sig.signal == SIGXFSZ).is_some()
+            };
+
+            // The write is cut short at the limit, without a signal.
+            let mut data =
+                UserBuffersInputBuffer::unified_new_at(current_task, addr, LEN).expect("buffer");
+            assert_eq!(file.write(current_task, &mut data), Ok(LIMIT));
+            assert_eq!(data.available(), LEN - LIMIT);
+            assert_eq!(file.node().info().size, LIMIT);
+            assert_eq!(read_file_at(current_task, &file, 0, LIMIT), pattern[..LIMIT]);
+            assert!(!take_sigxfsz(current_task));
+
+            // A write that starts at the limit fails with EFBIG and raises SIGXFSZ.
+            let mut data =
+                UserBuffersInputBuffer::unified_new_at(current_task, addr, LEN).expect("buffer");
+            assert_eq!(file.write(current_task, &mut data), error!(EFBIG));
+            assert_eq!(data.available(), LEN);
+            assert_eq!(file.node().info().size, LIMIT);
+            assert!(take_sigxfsz(current_task));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_write_from_mapping_of_same_file() {
+        spawn_kernel_and_run(async |current_task| {
+            let file =
+                new_memfd(current_task, b"write_self".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd");
+            let page_size = *PAGE_SIZE as usize;
+            let len = page_size * 2;
+            let pattern = test_pattern(len);
+            assert_eq!(file.write(current_task, &mut VecInputBuffer::new(&pattern)), Ok(len));
+
+            let fd = current_task.add_file(file.clone(), FdFlags::empty()).expect("add_file");
+            let addr = do_mmap(
+                current_task,
+                UserAddress::default(),
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+            .expect("mmap");
+
+            // Append the mapped pages to the file, which grows the memory being read from.
+            assert_eq!(file.seek(current_task, SeekTarget::End(0)), Ok(len as i64));
+            let mut data =
+                UserBuffersInputBuffer::unified_new_at(current_task, addr, len).expect("buffer");
+            assert_eq!(file.write(current_task, &mut data), Ok(len));
+            assert_eq!(file.node().info().size, len * 2);
+            assert_eq!(read_file_at(current_task, &file, 0, len), pattern);
+            assert_eq!(read_file_at(current_task, &file, len, len), pattern);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_write_from_unmapped_preserves_existing_memory_file() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let pattern = test_pattern(page_size);
+            let vmo = zx::Vmo::create_with_opts(zx::VmoOptions::RESIZABLE, page_size as u64)
+                .expect("create vmo");
+            vmo.write(&pattern, 0).expect("write vmo");
+            let memory = Arc::new(MemoryObject::from(vmo));
+            let file = MemoryRegularFile::new_private_file(
+                current_task,
+                memory,
+                OpenFlags::RDWR,
+                "existing_vmo",
+            );
+            assert_eq!(file.node().info().size, page_size);
+            assert_eq!(file.node().info().storage_size(), 0);
+
+            let unmapped = map_memory(current_task, UserAddress::default(), page_size as u64);
+            current_task.mm().expect("mm").unmap(unmapped, page_size).expect("unmap");
+            let mut data =
+                UserBuffersInputBuffer::unified_new_at(current_task, unmapped, page_size)
+                    .expect("buffer");
+            assert_eq!(file.write_at(current_task, page_size, &mut data), error!(EFAULT));
+            assert_eq!(file.node().info().size, page_size);
+            assert_eq!(file.node().info().storage_size(), page_size);
+            assert_eq!(read_file_at(current_task, &file, 0, page_size), pattern);
         })
         .await;
     }
