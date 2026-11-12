@@ -75,6 +75,7 @@ tests_migrated_ffx_libraries = [
   "process",
   "safe_string",
   "ssh",
+  "symbol-index",
   "target_errors",
   "termio",
   "trace",
