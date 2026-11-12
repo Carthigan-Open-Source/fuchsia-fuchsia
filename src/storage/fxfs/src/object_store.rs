@@ -5298,7 +5298,7 @@ mod tests {
                 .await
                 .expect("symlink");
         }
-        assert_eq!(transaction.commit().await.expect("commit"), 0);
+        assert_eq!(transaction.commit().await.expect("commit").offset(), 0);
     }
 
     #[fuchsia::test]

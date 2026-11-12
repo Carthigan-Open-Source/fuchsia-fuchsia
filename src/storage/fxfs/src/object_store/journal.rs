@@ -2610,7 +2610,7 @@ mod tests {
                     .create_child_file(&mut transaction, &format!("a {i}"))
                     .await
                     .expect("create_child_file failed");
-                if transaction.commit().await.expect("commit failed") > super::CHUNK_SIZE {
+                if transaction.commit().await.expect("commit failed").offset() > super::CHUNK_SIZE {
                     break;
                 }
                 i += 1;
@@ -2638,7 +2638,9 @@ mod tests {
                     .create_child_file(&mut transaction, &format!("b {i}"))
                     .await
                     .expect("create_child_file failed");
-                if transaction.commit().await.expect("commit failed") > 2 * super::CHUNK_SIZE {
+                if transaction.commit().await.expect("commit failed").offset()
+                    > 2 * super::CHUNK_SIZE
+                {
                     break;
                 }
                 i += 1;

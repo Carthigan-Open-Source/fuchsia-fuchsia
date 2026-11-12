@@ -1826,51 +1826,29 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
     }
 
     /// Writes an attribute that should not already exist and therefore does not require trimming.
-    /// Breaks up the write into multiple transactions if `data.len()` is larger than
-    /// `WRITE_ATTR_BATCH_SIZE`. This always writes using a key wrapped with the volume data key.
+    /// This always writes using a key wrapped with the volume data key.
     ///
-    /// If the write spans multiple transactions, returns a `ScopeGuard` that **must** be defused
-    /// (via `scopeguard::ScopeGuard::into_inner`) inside `Transaction::commit_with_callback` when
-    /// committing the final transaction. If dropped without being defused, the guard queues an
-    /// attribute tombstone in the graveyard to clean up the partially written attribute.
+    /// If `data.len() <= WRITE_ATTR_BATCH_SIZE`, everything is added to `transaction` without
+    /// committing and returned to the caller.
+    ///
+    /// If `data.len() > WRITE_ATTR_BATCH_SIZE`, the write is split into multiple transactions:
+    /// - The first transaction adds the `AttributeKey::Attribute` entry and a graveyard entry,
+    ///   writes the first chunk, and commits.
+    /// - Intermediate transactions write subsequent chunks and commit via
+    ///   `CommittedTransaction::continue_transaction`.
+    /// - The final transaction writes the last chunk and removes the attribute from the graveyard,
+    ///   and is returned uncommitted to the caller.
+    ///
+    /// When split across multiple transactions, the returned transaction has an `on_abort`
+    /// callback set so that if it is dropped without committing, an attribute tombstone is
+    /// enqueued to the graveyard to clean up any already-committed extents.
     #[trace]
-    pub async fn write_new_attr(
+    pub async fn write_new_attr<'a>(
         &self,
-        transaction: &mut Transaction<'_>,
+        mut transaction: Transaction<'a>,
         attribute_id: AttributeId,
         data: &[u8],
-    ) -> Result<Option<scopeguard::ScopeGuard<(), impl FnOnce(()) + Send + use<S>>>, Error> {
-        self.write_new_attr_impl(
-            transaction,
-            attribute_id,
-            VOLUME_DATA_KEY_ID,
-            /* encrypt: */ true,
-            data,
-        )
-        .await
-    }
-
-    /// Writes a new attribute that has already been encrypted with `key_id`, without performing
-    /// encryption again. See `write_new_attr` for details on the returned `ScopeGuard`.
-    pub async fn write_new_attr_pre_encrypted(
-        &self,
-        transaction: &mut Transaction<'_>,
-        attribute_id: AttributeId,
-        key_id: u64,
-        data: &[u8],
-    ) -> Result<Option<scopeguard::ScopeGuard<(), impl FnOnce(()) + Send + use<S>>>, Error> {
-        self.write_new_attr_impl(transaction, attribute_id, key_id, /* encrypt: */ false, data)
-            .await
-    }
-
-    async fn write_new_attr_impl(
-        &self,
-        transaction: &mut Transaction<'_>,
-        attribute_id: AttributeId,
-        key_id: u64,
-        encrypt: bool,
-        data: &[u8],
-    ) -> Result<Option<scopeguard::ScopeGuard<(), impl FnOnce(()) + Send + use<S>>>, Error> {
+    ) -> Result<Transaction<'a>, Error> {
         transaction.add(
             self.store().store_object_id,
             Mutation::replace_or_insert_object(
@@ -1894,59 +1872,100 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
             );
         }
         let mut start_offset = 0;
-        let mut graveyard_guard = None;
         for (i, chunk) in chunks.enumerate() {
-            let rounded_len = self.block_size().align_up(chunk.len() as u64).unwrap();
-            let mut buffer = self.store().device.allocate_buffer(rounded_len as usize).await;
-            let mut slice = buffer.as_mut_ptr_slice();
-            slice.subslice_mut(0..chunk.len()).copy_from_slice(chunk);
-            slice.subslice_mut(chunk.len()..slice.len()).fill(0);
-            let (allocated, deallocated) = self
-                .multi_write_internal(
-                    transaction,
+            start_offset += self
+                .write_new_attr_chunk(
+                    &mut transaction,
                     attribute_id,
-                    Some(key_id),
-                    encrypt,
-                    &[start_offset..start_offset + rounded_len],
-                    buffer.as_mut(),
+                    VOLUME_DATA_KEY_ID,
+                    /* encrypt: */ true,
+                    start_offset,
+                    chunk,
                 )
                 .await?;
-            if allocated != 0 || deallocated != 0 {
-                self.update_allocated_size(transaction, allocated, deallocated).await?;
-            }
-            start_offset += rounded_len;
             // Do not commit the last chunk.
             if i < num_chunks - 1 {
-                transaction
-                    .commit_and_continue(|| {
-                        if i == 0 {
-                            let owner = self.owner.clone();
-                            let object_id = self.object_id();
-                            graveyard_guard = Some(scopeguard::guard((), move |()| {
-                                let store = owner.as_ref().as_ref();
-                                store
-                                    .filesystem()
-                                    .ensure_local()
-                                    .graveyard()
-                                    .queue_tombstone_attribute(
-                                        store.store_object_id(),
-                                        object_id,
-                                        attribute_id,
-                                    );
-                            }));
-                        }
-                    })
-                    .await?;
+                let mut committed = transaction.commit().await?;
+                if i == 0 {
+                    let owner = self.owner.clone();
+                    let object_id = self.object_id();
+                    committed.on_abort(move || {
+                        let store = owner.as_ref().as_ref();
+                        store.filesystem().ensure_local().graveyard().queue_tombstone_attribute(
+                            store.store_object_id(),
+                            object_id,
+                            attribute_id,
+                        );
+                    });
+                }
+                transaction = committed.continue_transaction().await?;
             }
         }
         if num_chunks > 1 {
             self.store().remove_attribute_from_graveyard(
-                transaction,
+                &mut transaction,
                 self.object_id(),
                 attribute_id,
             );
         }
-        Ok(graveyard_guard)
+        Ok(transaction)
+    }
+
+    /// Writes a new attribute that fits within a single transaction
+    /// (`data.len() <= WRITE_ATTR_BATCH_SIZE`) into `transaction`.
+    ///
+    /// If `encrypt` is true, `data` is encrypted using `key_id`; otherwise `data` is written as-is
+    /// (for pre-encrypted data such as fscrypt symlinks).
+    pub async fn write_new_attr_in_txn(
+        &self,
+        transaction: &mut Transaction<'_>,
+        attribute_id: AttributeId,
+        data: &[u8],
+        key_id: u64,
+        encrypt: bool,
+    ) -> Result<(), Error> {
+        assert!(data.len() <= WRITE_ATTR_BATCH_SIZE);
+        transaction.add(
+            self.store().store_object_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::attribute(self.object_id(), attribute_id, AttributeKey::Attribute),
+                ObjectValue::attribute(data.len() as u64, false),
+            ),
+        );
+        if !data.is_empty() {
+            self.write_new_attr_chunk(transaction, attribute_id, key_id, encrypt, 0, data).await?;
+        }
+        Ok(())
+    }
+
+    async fn write_new_attr_chunk(
+        &self,
+        transaction: &mut Transaction<'_>,
+        attribute_id: AttributeId,
+        key_id: u64,
+        encrypt: bool,
+        start_offset: u64,
+        chunk: &[u8],
+    ) -> Result<u64, Error> {
+        let rounded_len = self.block_size().align_up(chunk.len() as u64).unwrap();
+        let mut buffer = self.store().device.allocate_buffer(rounded_len as usize).await;
+        let mut slice = buffer.as_mut_ptr_slice();
+        slice.subslice_mut(0..chunk.len()).copy_from_slice(chunk);
+        slice.subslice_mut(chunk.len()..slice.len()).fill(0);
+        let (allocated, deallocated) = self
+            .multi_write_internal(
+                transaction,
+                attribute_id,
+                Some(key_id),
+                encrypt,
+                &[start_offset..start_offset + rounded_len],
+                buffer.as_mut(),
+            )
+            .await?;
+        if allocated != 0 || deallocated != 0 {
+            self.update_allocated_size(transaction, allocated, deallocated).await?;
+        }
+        Ok(rounded_len)
     }
 
     /// Writes an entire attribute. Returns whether or not the attribute needs to continue being
@@ -3184,19 +3203,12 @@ mod tests {
     async fn write_new_attr_multiple_txns() {
         let (fs, object) = test_filesystem_and_empty_object().await;
         let merkle_tree = vec![1; 3 * WRITE_ATTR_BATCH_SIZE];
-        let mut transaction = (*object).new_transaction(AttributeId::TEST_ID).await.unwrap();
-        let graveyard_guard = object
-            .write_new_attr(&mut transaction, AttributeId::TEST_ID, &merkle_tree)
+        let transaction = (*object).new_transaction(AttributeId::TEST_ID).await.unwrap();
+        let transaction = object
+            .write_new_attr(transaction, AttributeId::TEST_ID, &merkle_tree)
             .await
             .expect("failed to write merkle attribute");
-        transaction
-            .commit_with_callback(|_| {
-                if let Some(guard) = graveyard_guard {
-                    scopeguard::ScopeGuard::into_inner(guard);
-                }
-            })
-            .await
-            .unwrap();
+        transaction.commit().await.unwrap();
         assert_eq!(
             object.read_attr(AttributeId::TEST_ID).await.expect("read_attr failed"),
             Some(merkle_tree.into())
@@ -3446,20 +3458,13 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_write_new_attr_queues_tombstone_on_partial_commit_error() {
-        use futures::FutureExt;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::hooks::Hooks;
 
-        let pause_after_commit = Arc::new(AtomicBool::new(false));
-        let pause_clone = pause_after_commit.clone();
+        let fs;
+        let (mut hooks, fs_hooks) = Hooks::new();
         let device = DeviceHolder::new(FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE));
-        let fs = crate::filesystem::FxFilesystemBuilder::new()
-            .post_commit_hook(move || {
-                if pause_clone.load(Ordering::SeqCst) {
-                    std::future::pending().boxed()
-                } else {
-                    futures::future::ready(()).boxed()
-                }
-            })
+        fs = crate::filesystem::FxFilesystemBuilder::new()
+            .hooks(fs_hooks)
             .format(device)
             .await
             .expect("format failed");
@@ -3495,20 +3500,18 @@ mod tests {
         };
 
         let attr_id = AttributeId(64);
-        let attr_data = vec![0xABu8; 2 * WRITE_ATTR_BATCH_SIZE];
+        let attr_data = vec![0xABu8; 3 * WRITE_ATTR_BATCH_SIZE];
 
-        // 1. If `write_new_attr` is cancelled (dropped) while suspended in `commit_and_continue`
-        //    before Batch 0 actually commits, it must not queue a tombstone for the uncommitted
-        //    graveyard entry.
+        // 1. If `write_new_attr` is cancelled (dropped) while suspended in `commit` before Batch 0
+        //    actually commits, it must not queue a tombstone for the uncommitted graveyard entry.
         {
-            let mut transaction = file.new_transaction().await.expect("new_transaction");
+            let transaction = file.new_transaction().await.expect("new_transaction");
             let commit_guard = fs.lock_commits().await;
             {
                 let mut write_fut =
-                    std::pin::pin!(file.write_new_attr(&mut transaction, attr_id, &attr_data));
+                    std::pin::pin!(file.write_new_attr(transaction, attr_id, &attr_data));
                 assert!(futures::poll!(write_fut.as_mut()).is_pending());
             }
-            drop(transaction);
             drop(commit_guard);
             fs.graveyard().flush().await;
             assert!(file.read_attr(attr_id).await.expect("read_attr").is_none());
@@ -3516,19 +3519,17 @@ mod tests {
             assert_eq!(file.store().graveyard_count(), 0);
         }
 
-        // 2. If `write_new_attr` is cancelled (dropped) while suspended in `commit_and_continue`
-        //    after Batch 0 has committed, the graveyard guard armed in the commit callback must
-        //    queue a tombstone on drop.
+        // 2. If `write_new_attr` is cancelled (dropped) after Batch 0 has committed (while
+        //    suspended before Batch 1 commits), the abort callback registered on the committed
+        //    transaction must queue a tombstone on drop.
         {
-            let mut transaction = file.new_transaction().await.expect("new_transaction");
-            pause_after_commit.store(true, Ordering::SeqCst);
             {
+                let _guard = crate::testing::block_nth_commit(&mut hooks, &fs, 2);
+                let transaction = file.new_transaction().await.expect("new_transaction");
                 let mut write_fut =
-                    std::pin::pin!(file.write_new_attr(&mut transaction, attr_id, &attr_data));
+                    std::pin::pin!(file.write_new_attr(transaction, attr_id, &attr_data));
                 assert!(futures::poll!(write_fut.as_mut()).is_pending());
             }
-            drop(transaction);
-            pause_after_commit.store(false, Ordering::SeqCst);
             assert_eq!(
                 file.get_properties().await.unwrap().allocated_size,
                 WRITE_ATTR_BATCH_SIZE as u64
@@ -3542,24 +3543,23 @@ mod tests {
             assert_eq!(file.store().graveyard_count(), 0);
         }
 
-        // 3. If `commit_and_continue` returns an error after Batch 0 commits, the graveyard guard
+        // 3. If `continue_transaction` returns an error after Batch 0 commits, the abort callback
         //    must also queue a tombstone for the partially written attribute.
-        let mut transaction = file.new_transaction().await.expect("new_transaction");
+        let transaction = file.new_transaction().await.expect("new_transaction");
 
         // Leave WRITE_ATTR_BATCH_SIZE unreserved in the allocator: enough for Batch 0's data
-        // extent in `multi_write`, leaving 0 B when `commit_and_continue()` tries to top up
+        // extent in `multi_write`, leaving 0 B when `continue_transaction()` tries to top up
         // `transaction`'s reservation for Batch 1.
         let held = fs
             .allocator()
             .reserve_with(None, |limit| limit.saturating_sub(WRITE_ATTR_BATCH_SIZE as u64));
 
-        let is_err = file.write_new_attr(&mut transaction, attr_id, &attr_data).await;
+        let is_err = file.write_new_attr(transaction, attr_id, &attr_data).await;
         assert!(
             matches!(&is_err, Err(e) if FxfsError::NoSpace.matches(e)),
             "Expected NoSpace, got: {:?}",
             is_err.err()
         );
-        drop(transaction);
         drop(held);
 
         // Flushing the graveyard must process the queued attribute tombstone and remove the
@@ -3572,27 +3572,26 @@ mod tests {
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
         assert_eq!(file.store().graveyard_count(), 0);
 
-        // 4. If `write_new_attr` succeeds for a multi-batch write, dropping the returned guard
-        //    (and transaction) without defusing it inside `commit_with_callback` must queue a
+        // 4. If `write_new_attr` succeeds for a multi-batch write, dropping the returned
+        //    transaction without committing it must invoke its abort callback and queue a
         //    tombstone for cleanup.
         {
-            let mut transaction = file.new_transaction().await.expect("new_transaction");
-            let graveyard_guard = file
-                .write_new_attr(&mut transaction, attr_id, &attr_data)
+            let transaction = file.new_transaction().await.expect("new_transaction");
+            let transaction = file
+                .write_new_attr(transaction, attr_id, &attr_data)
                 .await
                 .expect("write_new_attr should succeed");
-            assert!(graveyard_guard.is_some());
-            drop(graveyard_guard);
             drop(transaction);
             fs.graveyard().flush().await;
             assert!(
                 file.read_attr(attr_id).await.expect("read_attr").is_none(),
-                "Partially written attribute should be tombstoned when commit guard is dropped"
+                "Partially written attribute should be tombstoned when transaction is dropped"
             );
             assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
             assert_eq!(file.store().graveyard_count(), 0);
         }
 
+        drop(hooks);
         fs.close().await.expect("close failed");
     }
 }

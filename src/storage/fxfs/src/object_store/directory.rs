@@ -959,7 +959,7 @@ impl<S: HandleOwner> Directory<S> {
                     );
                     if !inline {
                         // Write the fscrypt symlink ciphertext to `AttributeId::DATA` with
-                        // `FSCRYPT_KEY_ID` via `write_new_attr_pre_encrypted` rather than
+                        // `FSCRYPT_KEY_ID` via `write_new_attr_in_txn` rather than
                         // `write_new_attr`, because `link` is already encrypted in fscrypt symlink
                         // mode and the fscrypt symlink cipher does not support data-mode
                         // encryption.
@@ -970,19 +970,15 @@ impl<S: HandleOwner> Directory<S> {
                             HandleOptions::default(),
                             /* trace: */ false,
                         );
-                        // Symlinks fit within `WRITE_ATTR_BATCH_SIZE`, so
-                        // `write_new_attr_pre_encrypted` always completes in one transaction.
-                        assert!(
-                            handle
-                                .write_new_attr_pre_encrypted(
-                                    transaction,
-                                    AttributeId::DATA,
-                                    FSCRYPT_KEY_ID,
-                                    &link,
-                                )
-                                .await?
-                                .is_none()
-                        );
+                        handle
+                            .write_new_attr_in_txn(
+                                transaction,
+                                AttributeId::DATA,
+                                &link,
+                                FSCRYPT_KEY_ID,
+                                /* encrypt: */ false,
+                            )
+                            .await?;
                     }
                     transaction.add(
                         store_id,
@@ -1042,14 +1038,15 @@ impl<S: HandleOwner> Directory<S> {
                         HandleOptions::default(),
                         /* trace: */ false,
                     );
-                    // Symlinks fit within `WRITE_ATTR_BATCH_SIZE`, so `write_new_attr` always
-                    // completes in one transaction.
-                    assert!(
-                        handle
-                            .write_new_attr(transaction, AttributeId::DATA, &link)
-                            .await?
-                            .is_none()
-                    );
+                    handle
+                        .write_new_attr_in_txn(
+                            transaction,
+                            AttributeId::DATA,
+                            &link,
+                            VOLUME_DATA_KEY_ID,
+                            /* encrypt: */ true,
+                        )
+                        .await?;
                     cipher_set
                 } else {
                     None

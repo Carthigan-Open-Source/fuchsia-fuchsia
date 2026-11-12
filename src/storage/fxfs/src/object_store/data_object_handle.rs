@@ -708,9 +708,9 @@ impl<S: HandleOwner> DataObjectHandle<S> {
         // TODO(b/314194485): Eventually want streaming writes.
         // The merkle tree attribute should not require trimming because it should not
         // exist.
-        let graveyard_guard = self
+        transaction = self
             .handle
-            .write_new_attr(&mut transaction, AttributeId::FSVERITY_MERKLE, &merkle_tree)
+            .write_new_attr(transaction, AttributeId::FSVERITY_MERKLE, &merkle_tree)
             .await?;
         let descriptor_decoded =
             FsVerityDescriptor::new(&merkle_tree[..], self.block_size().get() as usize)?;
@@ -731,13 +731,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
             ),
             AssocObj::Borrowed(self),
         );
-        transaction
-            .commit_with_callback(|_| {
-                if let Some(guard) = graveyard_guard {
-                    scopeguard::ScopeGuard::into_inner(guard);
-                }
-            })
-            .await?;
+        transaction.commit().await?;
         scopeguard::ScopeGuard::into_inner(state_guard);
         Ok(())
     }
@@ -748,9 +742,9 @@ impl<S: HandleOwner> DataObjectHandle<S> {
     /// # Multi-batch partial commits
     ///
     /// Large allocations or mode switches exceeding `TRANSACTION_MUTATION_THRESHOLD` are split
-    /// across multiple transactions via `Transaction::commit_and_continue`. If a later batch fails
-    /// (for example with `FxfsError::NoSpace`) or the future is dropped after earlier batches have
-    /// committed, those earlier batches are **not** rolled back:
+    /// across multiple transactions via `CommittedTransaction::continue_transaction`. If a later
+    /// batch fails (for example with `FxfsError::NoSpace`) or the future is dropped after earlier
+    /// batches have committed, those earlier batches are **not** rolled back:
     /// - Extents switched to `ExtentMode::Overwrite` or newly allocated as
     ///   `ExtentMode::OverwritePartial` in committed batches remain allocated (and accounted in
     ///   `allocated_size` and in-memory `overwrite_ranges`).
@@ -903,7 +897,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                     ),
                     AssocObj::Borrowed(self),
                 );
-                transaction.commit_and_continue(|| {}).await?;
+                transaction = transaction.commit().await?.continue_transaction().await?;
             }
 
             current_max_size =
@@ -947,7 +941,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                         AssocObj::Borrowed(self),
                     );
                     self.update_allocated_size(&mut transaction, allocated, 0).await?;
-                    transaction.commit_and_continue(|| {}).await?;
+                    transaction = transaction.commit().await?.continue_transaction().await?;
                     allocated = 0;
                 }
 
@@ -1366,7 +1360,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
             assert_eq!(options.allow_allocations, true);
             if !transaction.is_empty() {
                 if end > self.get_size() {
-                    self.grow(&mut transaction, self.get_size(), end).await?;
+                    transaction = self.grow(transaction, self.get_size(), end).await?;
                 }
                 transaction.commit().await?;
             }
@@ -1466,16 +1460,16 @@ impl<S: HandleOwner> DataObjectHandle<S> {
 
     pub async fn grow<'a>(
         &'a self,
-        transaction: &mut Transaction<'a>,
+        mut transaction: Transaction<'a>,
         old_size: u64,
         size: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<Transaction<'a>, Error> {
         // Before growing the file, we must make sure that a previous trim has completed.
         let store = self.store();
         while matches!(
             store
                 .trim_some(
-                    transaction,
+                    &mut transaction,
                     self.object_id(),
                     self.attribute_id(),
                     TrimMode::FromOffset(old_size)
@@ -1483,7 +1477,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                 .await?,
             TrimResult::Incomplete
         ) {
-            transaction.commit_and_continue(|| {}).await?;
+            transaction = transaction.commit().await?.continue_transaction().await?;
         }
         // We might need to zero out the tail of the old last block.
         let block_size = self.block_size();
@@ -1527,7 +1521,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                         .await?;
                     buf.subslice_mut((old_size % block_size) as usize..buf.len()).fill(0);
                     self.multi_write(
-                        transaction,
+                        &mut transaction,
                         *attribute_id,
                         &[aligned_old_size..aligned_old_size + block_size],
                         buf.as_mut(),
@@ -1536,8 +1530,8 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                 }
             }
         }
-        self.txn_update_size(transaction, size, None).await?;
-        Ok(())
+        self.txn_update_size(&mut transaction, size, None).await?;
+        Ok(transaction)
     }
 
     /// Attempts to pre-allocate a `file_range` of bytes for this object.
@@ -1731,7 +1725,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
         let store = self.store();
         let mut transaction = self.new_transaction().await?;
         if self.handle.write_attr(&mut transaction, attribute_id, data).await?.0 {
-            transaction.commit_and_continue(|| {}).await?;
+            transaction = transaction.commit().await?.continue_transaction().await?;
             while matches!(
                 store
                     .trim_some(
@@ -1743,7 +1737,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                     .await?,
                 TrimResult::Incomplete
             ) {
-                transaction.commit_and_continue(|| {}).await?;
+                transaction = transaction.commit().await?.continue_transaction().await?;
             }
         }
         transaction.commit().await?;
@@ -1800,7 +1794,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
             let update_has_overwrite_ranges = self.truncate_overwrite_ranges(size)?;
             if self.shrink(&mut transaction, size, update_has_overwrite_ranges).await?.0 {
                 // The file needs to be trimmed.
-                transaction.commit_and_continue(|| {}).await?;
+                transaction = transaction.commit().await?.continue_transaction().await?;
                 let store = self.store();
                 while matches!(
                     store
@@ -1813,10 +1807,17 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                         .await?,
                     TrimResult::Incomplete
                 ) {
-                    if let Err(error) = transaction.commit_and_continue(|| {}).await {
-                        warn!(error:?; "Failed to trim after truncate");
-                        return Ok(());
-                    }
+                    let result = match transaction.commit().await {
+                        Ok(committed) => committed.continue_transaction().await,
+                        Err(e) => Err(e),
+                    };
+                    transaction = match result {
+                        Ok(transaction) => transaction,
+                        Err(error) => {
+                            warn!(error:?; "Failed to trim after truncate");
+                            return Ok(());
+                        }
+                    };
                 }
                 if let Err(error) = transaction.commit().await {
                     warn!(error:?; "Failed to trim after truncate");
@@ -1824,7 +1825,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                 return Ok(());
             }
         } else {
-            self.grow(&mut transaction, old_size, size).await?;
+            transaction = self.grow(transaction, old_size, size).await?;
         }
         transaction.commit().await?;
         Ok(())
@@ -3485,19 +3486,19 @@ mod tests {
                 ),
             );
 
-            // This write should span three transactions. This test mimics the behavior when the
-            // last transaction gets interrupted by a filesystem.close().
-            if let Some(guard) = handle
+            // Stop the background graveyard reaper before writing so the abort tombstone queued
+            // when `transaction` is dropped below is not processed before `fs.close()`. This write
+            // spans three transactions and mimics the last transaction being interrupted by an
+            // unclean shutdown.
+            fs.graveyard().wait_for_reap().await;
+            let _transaction = handle
                 .write_new_attr(
-                    &mut transaction,
+                    transaction,
                     AttributeId::FSVERITY_MERKLE,
                     &vec![0; 2 * WRITE_ATTR_BATCH_SIZE],
                 )
                 .await
-                .expect("failed to write merkle attribute")
-            {
-                scopeguard::ScopeGuard::into_inner(guard);
-            }
+                .expect("failed to write merkle attribute");
 
             handle.object_id()
             // Drop the transaction to simulate interrupting the merkle tree creation as well as to
@@ -5548,6 +5549,99 @@ mod tests {
         );
         drop(held);
 
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_verity_drop_safety() {
+        use crate::hooks::Hooks;
+
+        let fs;
+        let (mut hooks, fs_hooks) = Hooks::new();
+        let device = DeviceHolder::new(FakeDevice::new(32768, TEST_DEVICE_BLOCK_SIZE));
+        fs =
+            FxFilesystemBuilder::new().hooks(fs_hooks).format(device).await.expect("format failed");
+        let root_store = fs.root_store();
+        let handle = {
+            let mut transaction =
+                root_store.new_transaction(lock_keys![], Options::default()).await.expect("txn");
+            let handle = ObjectStore::create_object(
+                &root_store,
+                &mut transaction,
+                HandleOptions::default(),
+                None,
+            )
+            .await
+            .expect("create_object failed");
+            transaction.commit().await.expect("commit failed");
+            handle
+        };
+
+        // Allocate one block so `overwrite_ranges` is non-empty, then sparse-truncate to 33 MiB so
+        // that a SHA-512 Merkle tree exceeds `WRITE_ATTR_BATCH_SIZE` (512 KiB) and spans two
+        // commits: Commit 1 in `write_new_attr` Batch 0, and Commit 2 in `enable_verity`'s final
+        // `commit`.
+        handle.allocate(0..4096).await.expect("allocate failed");
+        handle.truncate(33 * 1024 * 1024).await.expect("truncate failed");
+        assert!(!handle.overwrite_ranges_is_empty());
+
+        let verity_options = || fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha512),
+            salt: Some(vec![]),
+            ..Default::default()
+        };
+
+        // 1. Cancelled before Commit 1 (`write_new_attr` Batch 0) commits: `state_guard` resets
+        //    `VerityStarted` to `Standard`, and no tombstone is queued.
+        {
+            let commit_guard = fs.lock_commits().await;
+            {
+                let mut fut = std::pin::pin!(handle.enable_verity(verity_options()));
+                assert!(futures::poll!(fut.as_mut()).is_pending());
+            }
+            drop(commit_guard);
+            assert!(!handle.is_verified_file());
+            assert!(!handle.overwrite_ranges_is_empty());
+            fs.graveyard().flush().await;
+            assert!(handle.read_attr(AttributeId::FSVERITY_MERKLE).await.unwrap().is_none());
+            assert_eq!(root_store.graveyard_count(), 0);
+        }
+
+        // 2. Cancelled after `write_new_attr` commits Batch 0 and returns (while the transaction's
+        //    abort callback is armed and state is `VerityPending`), before Commit 2 commits:
+        //    dropping the transaction queues a tombstone and `state_guard` resets `VerityPending`
+        //    to `Standard`.
+        {
+            {
+                let _guard = crate::testing::block_nth_commit(&mut hooks, &fs, 2);
+                let mut fut = std::pin::pin!(handle.enable_verity(verity_options()));
+                assert!(futures::poll!(fut.as_mut()).is_pending());
+            }
+            assert!(!handle.is_verified_file());
+            assert!(!handle.overwrite_ranges_is_empty());
+            assert!(handle.read_attr(AttributeId::FSVERITY_MERKLE).await.unwrap().is_some());
+            fs.graveyard().flush().await;
+            assert!(handle.read_attr(AttributeId::FSVERITY_MERKLE).await.unwrap().is_none());
+            assert_eq!(root_store.graveyard_count(), 0);
+        }
+
+        // 3. `enable_verity` runs to completion: the final `commit` drops `CommittedTransaction`
+        //    without running `on_abort` and `state_guard` is defused, so the file remains verified
+        //    and the Merkle tree is not tombstoned.
+        handle.enable_verity(verity_options()).await.expect("enable_verity failed");
+        assert!(handle.is_verified_file());
+        fs.graveyard().flush().await;
+        let merkle_attr = handle
+            .read_attr(AttributeId::FSVERITY_MERKLE)
+            .await
+            .unwrap()
+            .expect("merkle attr missing");
+        assert!(merkle_attr.len() > WRITE_ATTR_BATCH_SIZE);
+        assert!(merkle_attr.len() <= 2 * WRITE_ATTR_BATCH_SIZE);
+        assert_eq!(root_store.graveyard_count(), 0);
+
+        drop(hooks);
+        fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
     }
 }

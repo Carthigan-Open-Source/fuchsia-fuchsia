@@ -828,6 +828,7 @@ impl FxFilesystem {
         } else {
             self.journal.commit(transaction).await?
         };
+        transaction.mark_committed();
 
         std::mem::drop(guards);
         self.completed_transactions.add(1);
