@@ -726,6 +726,16 @@ impl TaskMutableState<Base = Task> {
             || self.base.thread_group().load_stopped().is_stopping_or_stopped()
     }
 
+    /// Removes all queued task-specific signals for which `predicate` returns `true` and updates
+    /// [`TaskFlags::SIGNALS_AVAILABLE`].
+    pub fn remove_signals_where<F>(&mut self, predicate: F)
+    where
+        F: Fn(&SignalInfo) -> bool,
+    {
+        self.signals.remove_where(predicate);
+        self.set_flags(TaskFlags::SIGNALS_AVAILABLE, self.signals.is_any_pending());
+    }
+
     /// Returns `true` if any signal queued for this task or its thread group passes `predicate`.
     fn has_any_signal_where<F>(&self, predicate: F) -> bool
     where
@@ -1118,6 +1128,10 @@ pub struct Task {
 
     /// Tell you whether you are tracing syscall entry / exit without a lock.
     pub trace_syscalls: AtomicBool,
+
+    /// Whether this task has dequeued a stop signal and is acquiring the [`ThreadGroup`] write
+    /// lock to initiate group-stop.
+    pub(crate) stop_in_delivery: AtomicBool,
 }
 
 /// The decoded cross-platform parts we care about for page fault exception reports.
@@ -1328,6 +1342,7 @@ impl Task {
                 persistent_info: TaskPersistentInfoState::new(tid, pid, command, creds),
                 seccomp_filter_state,
                 trace_syscalls: AtomicBool::new(false),
+                stop_in_delivery: AtomicBool::new(false),
             };
 
             #[cfg(any(test, debug_assertions))]

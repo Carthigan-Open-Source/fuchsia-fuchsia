@@ -17,7 +17,8 @@ use crate::signals::{
 use crate::task::memory_attribution::MemoryAttributionLifecycleEvent;
 use crate::task::{
     CurrentTask, ExitStatus, Kernel, Pid, PidEntry, PidTableGuard, Task, TaskFlags,
-    TaskMutableState, TaskPersistentInfo, TypedWaitQueue, WaitResult, ZombieProcess, ZombieState,
+    TaskMutableState, TaskPersistentInfo, TaskWriteGuard, TypedWaitQueue, WaitResult,
+    ZombieProcess, ZombieState,
 };
 use crate::time::{IntervalTimerHandle, TimerTable};
 use fuchsia_rcu::subtle::RcuPtr;
@@ -40,7 +41,8 @@ use starnix_uapi::errors::Errno;
 use starnix_uapi::personality::PersonalityFlags;
 use starnix_uapi::resource_limits::{Resource, ResourceLimits};
 use starnix_uapi::signals::{
-    SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGTERM, SIGTTOU, SigSet, Signal, UncheckedSignal,
+    SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SigSet, Signal,
+    UncheckedSignal,
 };
 use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{
@@ -493,6 +495,16 @@ impl ThreadGroupParent {
     /// Upgrades the parent reference to an [`Arc<ThreadGroup>`].
     pub fn upgrade(&self) -> Arc<ThreadGroup> {
         self.thread_group.upgrade().expect("ThreadGroupParent references must always be valid")
+    }
+
+    /// Notifies the parent [`ThreadGroup`] that a child status transition occurred.
+    ///
+    /// Callers must not hold the child's [`ThreadGroup`] or [`Task`] locks.
+    pub(crate) fn notify_child_status(self) {
+        self.upgrade()
+            .write()
+            .lifecycle_waiters
+            .notify_value(ThreadGroupLifecycleWaitValue::ChildStatus);
     }
 
     /// Returns the specific [`Task`] in the original parent [`ThreadGroup`] that created this
@@ -1440,43 +1452,27 @@ impl ThreadGroup {
         })
     }
 
-    /// Check whether the stop state is compatible with `new_stopped`. If it is return it,
-    /// otherwise, return None.
-    fn check_stopped_state(
-        &self,
-        new_stopped: StopState,
-        finalize_only: bool,
-    ) -> Option<StopState> {
+    /// Check whether the stop state is compatible with `new_stopped`. If it is not, return the
+    /// current stop state; otherwise return `None`.
+    fn check_stopped_state(&self, new_stopped: StopState) -> Option<StopState> {
         let stopped = self.load_stopped();
-        if finalize_only && !stopped.is_stopping_or_stopped() {
-            return Some(stopped);
-        }
-
         if stopped.is_illegal_transition(new_stopped) {
             return Some(stopped);
         }
 
-        return None;
+        None
     }
 
-    /// Set the stop status of the process.  If you pass |siginfo| of |None|,
-    /// does not update the signal.  If |finalize_only| is set, will check that
-    /// the set will be a finalize (Stopping -> Stopped or Stopped -> Stopped)
-    /// before executing it.
+    /// Sets the stop status of the process. If `siginfo` is `None`, does not update the signal.
     ///
     /// Returns the latest stop state after any changes.
-    pub fn set_stopped(
-        &self,
-        new_stopped: StopState,
-        siginfo: Option<SignalInfo>,
-        finalize_only: bool,
-    ) -> StopState {
+    pub fn set_stopped(&self, new_stopped: StopState, siginfo: Option<SignalInfo>) -> StopState {
         // Perform an early return check to see if we can avoid taking the lock.
-        if let Some(stopped) = self.check_stopped_state(new_stopped, finalize_only) {
+        if let Some(stopped) = self.check_stopped_state(new_stopped) {
             return stopped;
         }
 
-        self.write().set_stopped(new_stopped, siginfo, finalize_only)
+        self.write().set_stopped(new_stopped, siginfo)
     }
 
     /// Returns the controlling terminal of this thread group, if any.
@@ -2121,6 +2117,16 @@ impl ThreadGroup {
         r
     }
 
+    /// Removes all queued process-directed signals for which `predicate` returns `true`.
+    pub fn remove_signals_where<F>(&self, predicate: F)
+    where
+        F: Fn(&SignalInfo) -> bool,
+    {
+        let mut signals = self.pending_signals.lock();
+        signals.remove_where(predicate);
+        self.has_pending_signals.write(&signals).store(!signals.is_empty(), Ordering::Relaxed);
+    }
+
     /// Drive this `ThreadGroup` to exit, allowing it time to handle SIGTERM before sending SIGKILL.
     /// A deferred shutdown process (still handling a core-dump signal it got during shutdown, or
     /// created during shutdown) may run until `deferred_shutdown_deadline` before it is sent
@@ -2614,28 +2620,17 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
         non_running
     }
 
-    /// Set the stop status of the process.  If you pass |siginfo| of |None|,
-    /// does not update the signal.  If |finalize_only| is set, will check that
-    /// the set will be a finalize (Stopping -> Stopped or Stopped -> Stopped)
-    /// before executing it.
+    /// Transitions this [`ThreadGroup`] to `new_stopped` without releasing `self`.
     ///
-    /// Returns the latest stop state after any changes.
-    pub fn set_stopped(
-        mut self,
+    /// Returns the resulting stop state and the parent [`ThreadGroup`] to notify via
+    /// [`ThreadGroupParent::notify_child_status`] after all locks are dropped.
+    pub(crate) fn update_stopped_state(
+        &mut self,
         new_stopped: StopState,
         siginfo: Option<SignalInfo>,
-        finalize_only: bool,
-    ) -> StopState {
-        if let Some(stopped) = self.base.check_stopped_state(new_stopped, finalize_only) {
-            return stopped;
-        }
-
-        // Thread groups don't transition to group stop if they are waking, because waking
-        // means something told it to wake up (like a SIGCONT) but hasn't finished yet.
-        if self.base.load_stopped() == StopState::Waking
-            && (new_stopped == StopState::GroupStopping || new_stopped == StopState::GroupStopped)
-        {
-            return self.base.load_stopped();
+    ) -> (StopState, Option<ThreadGroupParent>) {
+        if let Some(stopped) = self.base.check_stopped_state(new_stopped) {
+            return (stopped, None);
         }
 
         // TODO(https://g-issues.fuchsia.dev/issues/306438676): When thread
@@ -2655,22 +2650,153 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
         };
 
         let parent = (!new_stopped.is_in_progress()).then(|| self.parent.clone()).flatten();
+        (new_stopped, parent)
+    }
 
+    /// Finalizes an in-progress group stop into [`StopState::GroupStopped`] without releasing
+    /// `self`.
+    ///
+    /// If the [`ThreadGroup`] is no longer stopping or stopped, returns the current stop state
+    /// unchanged. Otherwise returns the resulting stop state and any parent [`ThreadGroup`] to
+    /// notify after all locks are dropped.
+    pub(crate) fn finalize_group_stop(&mut self) -> (StopState, Option<ThreadGroupParent>) {
+        let stopped = self.base.load_stopped();
+        if !stopped.is_stopping_or_stopped() {
+            return (stopped, None);
+        }
+        self.update_stopped_state(StopState::GroupStopped, /* siginfo = */ None)
+    }
+
+    /// Sets the stop status of the process. If `siginfo` is `None`, does not update the signal.
+    ///
+    /// Returns the latest stop state after any changes.
+    pub fn set_stopped(mut self, new_stopped: StopState, siginfo: Option<SignalInfo>) -> StopState {
+        let (stopped, parent) = self.update_stopped_state(new_stopped, siginfo);
         // Drop the lock before locking the parent.
         std::mem::drop(self);
         if let Some(parent) = parent {
-            let parent = parent.upgrade();
-            parent
-                .write()
-                .lifecycle_waiters
-                .notify_value(ThreadGroupLifecycleWaitValue::ChildStatus);
+            parent.notify_child_status();
         }
-
-        new_stopped
+        stopped
     }
 
     fn store_stopped(&mut self, state: StopState) {
         self.base.stop_state.write(self).store(state, Ordering::Relaxed)
+    }
+
+    /// Transitions this [`ThreadGroup`] to [`StopState::GroupStopping`] and interrupts all running
+    /// member [`Task`]s (except `stopping_task`) so they enter group-stop, unless a concurrent
+    /// `SIGCONT` arrived after `stopping_task` dequeued the stop signal.
+    #[allow(unused_mut, reason = "needed for some but not all macro outputs")]
+    pub(crate) fn stop_tasks(mut self, stopping_task: &Task, siginfo: SignalInfo) {
+        if !stopping_task.stop_in_delivery.swap(false, Ordering::AcqRel)
+            || self.base.check_stopped_state(StopState::GroupStopping).is_some()
+        {
+            return;
+        }
+        let tasks: Vec<Arc<Task>> = self
+            .tasks()
+            .into_iter()
+            .filter(|task| task.is_running() && task.tid != stopping_task.tid)
+            .collect();
+
+        self.set_stopped(StopState::GroupStopping, Some(siginfo));
+        for task in tasks {
+            task.interrupt();
+        }
+    }
+
+    fn conflicting_signal_predicate(signal: Signal) -> Option<fn(&SignalInfo) -> bool> {
+        // From <https://man7.org/linux/man-pages/man7/signal.7.html>:
+        //
+        //   If SIGCONT is sent to a process that is stopped, it wakes the process up. If any
+        //   of the stop signals (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) are pending for the
+        //   process, they are discarded. Conversely, if any of the stop signals is sent to a
+        //   process, any pending SIGCONT signals are discarded.
+        if signal == SIGCONT {
+            Some(|info| matches!(info.signal, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU))
+        } else if matches!(signal, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) {
+            Some(|info| info.signal == SIGCONT)
+        } else {
+            None
+        }
+    }
+
+    fn clear_conflicting_signals_on_task(
+        task: &Task,
+        task_state: &mut TaskWriteGuard<'_>,
+        signal: Signal,
+    ) {
+        if let Some(predicate) = Self::conflicting_signal_predicate(signal) {
+            task_state.remove_signals_where(predicate);
+        }
+        if signal == SIGCONT {
+            task.stop_in_delivery.store(false, Ordering::Release);
+        }
+    }
+
+    fn wake_task_if_group_stopped(task_state: &mut TaskWriteGuard<'_>) -> bool {
+        let stopped = task_state.base.load_stopped();
+        if matches!(stopped, StopState::GroupStopping | StopState::GroupStopped) {
+            task_state.set_stopped(
+                StopState::Waking,
+                /* siginfo = */ None,
+                /* current_task = */ None,
+                /* event = */ None,
+            );
+            !task_state.is_ptrace_listening()
+        } else {
+            false
+        }
+    }
+
+    fn for_each_running_task(&self, mut f: impl FnMut(&Task, &mut TaskWriteGuard<'_>)) {
+        for task in self.tasks() {
+            if task.is_running() {
+                f(&task, &mut task.write());
+            }
+        }
+    }
+
+    #[allow(unused_mut, reason = "needed for some but not all macro outputs")]
+    fn finish_sigcont_stop_state(mut self, woke_any: bool, signal_info: SignalInfo) {
+        if woke_any {
+            self.set_stopped(StopState::Waking, Some(signal_info));
+        } else if self.base.load_stopped().is_stopping_or_stopped() {
+            self.set_stopped(StopState::Awake, Some(signal_info));
+        }
+    }
+
+    /// Clears pending signals across this [`ThreadGroup`] and all running member [`Task`]s that
+    /// conflict with `signal` (`SIGCONT` when `signal` is a stop signal, or stop signals when
+    /// `signal` is `SIGCONT`).
+    pub(crate) fn clear_conflicting_stop_or_continue_signals(&self, signal: Signal) {
+        let Some(predicate) = Self::conflicting_signal_predicate(signal) else {
+            return;
+        };
+
+        self.base.remove_signals_where(predicate);
+        self.for_each_running_task(|task, task_state| {
+            Self::clear_conflicting_signals_on_task(task, task_state, signal);
+        });
+    }
+
+    /// Discards pending stop signals (unless `SIGCONT` is ignored), wakes group-stopped member
+    /// [`Task`]s, and updates this [`ThreadGroup`]'s stop state.
+    #[allow(unused_mut, reason = "needed for some but not all macro outputs")]
+    pub(crate) fn wake_for_sigcont(mut self, signal_info: SignalInfo) {
+        if self.base.ignores_signal(&signal_info) {
+            return;
+        }
+        if let Some(predicate) = Self::conflicting_signal_predicate(SIGCONT) {
+            self.base.remove_signals_where(predicate);
+        }
+        let mut woke_any = false;
+        self.for_each_running_task(|task, task_state| {
+            Self::clear_conflicting_signals_on_task(task, task_state, SIGCONT);
+            woke_any |= Self::wake_task_if_group_stopped(task_state);
+        });
+        self.finish_sigcont_stop_state(woke_any, signal_info);
     }
 
     /// Synchronously transitions this [`ThreadGroup`] to [`ThreadGroupLifecycleState::Exiting`] and marks
@@ -2702,11 +2828,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
             task_state.force_wake_for_exit();
         }
 
-        self.set_stopped(
-            StopState::ForceWaking,
-            /* siginfo = */ None,
-            /* finalize_only = */ false,
-        );
+        self.set_stopped(StopState::ForceWaking, /* siginfo = */ None);
 
         for task in tasks {
             task.interrupt();
@@ -2735,6 +2857,12 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
         if signal_info.signal == SIGKILL {
             self.force_exit_for_sigkill(signal_info);
             return;
+        }
+
+        if !ignores_signal {
+            if let Some(predicate) = Self::conflicting_signal_predicate(signal_info.signal) {
+                self.base.remove_signals_where(predicate);
+            }
         }
 
         let sigaction = self.base.signal_actions.get(signal_info.signal);
@@ -2770,32 +2898,19 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
             false
         };
 
-        let tasks: Vec<Pid> = self.tasks.iter().map(|info| info.tid.clone()).collect();
-
-        // Set state to waking before interrupting any tasks.
-        if signal_info.signal == SIGCONT {
-            self.set_stopped(
-                StopState::Waking,
-                Some(signal_info.clone()),
-                /* finalize_only = */ false,
-            );
-        }
-
-        let mut has_interrupted_task = false;
-        for task in tasks.iter().flat_map(|pid| pid.get_task().ok()) {
-            if !task.is_running() {
-                continue;
-            }
-
+        let tasks: Vec<Arc<Task>> =
+            self.tasks().into_iter().filter(|task| task.is_running()).collect();
+        let mut task_to_interrupt = None;
+        let mut interrupt_all = false;
+        let mut woke_any = false;
+        for task in &tasks {
             let mut task_state = task.write();
 
-            if signal_info.signal == SIGCONT {
-                task_state.set_stopped(
-                    StopState::Waking,
-                    /* siginfo = */ None,
-                    /* current_task = */ None,
-                    /* event = */ None,
-                );
+            if !ignores_signal {
+                Self::clear_conflicting_signals_on_task(task, &mut task_state, signal_info.signal);
+                if signal_info.signal == SIGCONT {
+                    woke_any |= Self::wake_task_if_group_stopped(&mut task_state);
+                }
             }
 
             let is_masked = task_state.is_signal_masked(signal_info.signal);
@@ -2811,18 +2926,33 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
 
                 let is_fatal = action == DeliveryAction::Terminate && !task_state.is_ptraced();
 
-                if !is_masked
-                    && action.must_interrupt(Some(sigaction))
-                    && (!has_interrupted_task || is_fatal)
-                    && (is_fatal || !task_state.run_state().is_killable())
-                {
-                    // Interrupt every task if the action is fatal, or only one task for catchable
-                    // signals.
-                    drop(task_state);
-                    task.interrupt();
-                    has_interrupted_task = true;
+                if !is_masked && action.must_interrupt(Some(sigaction)) {
+                    if is_fatal {
+                        interrupt_all = true;
+                    } else if task_to_interrupt.is_none() && !task_state.run_state().is_killable() {
+                        task_to_interrupt = Some(Arc::clone(task));
+                    }
                 }
             }
+        }
+
+        // Transition the thread group to `Waking` after marking all member tasks as `Waking`
+        // under `self` so no woken sibling thread can observe a `GroupStopped` task state
+        // after another sibling has already finalized the thread group to `Awake`. If no task
+        // was group-stopped while the group was stopping/stopped, finalize straight to `Awake`
+        // so the group cannot wedge in `Waking` with no waking thread.
+        if !ignores_signal && signal_info.signal == SIGCONT {
+            self.finish_sigcont_stop_state(woke_any, signal_info);
+        } else {
+            drop(self);
+        }
+
+        if interrupt_all {
+            for task in tasks {
+                task.interrupt();
+            }
+        } else if let Some(task) = task_to_interrupt {
+            task.interrupt();
         }
     }
 }
@@ -2834,7 +2964,6 @@ mod test {
     use crate::signals::{dequeue_signal, send_signal};
     use crate::testing::*;
     use starnix_syscalls::SUCCESS;
-    use starnix_uapi::signals::SIGSTOP;
     use starnix_uapi::user_address::{UserAddress, UserRef};
     use starnix_uapi::{
         CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, PTRACE_CONT, PTRACE_KILL, PTRACE_O_EXITKILL,
@@ -3070,7 +3199,7 @@ mod test {
             // When `init` is ptraced, `SIGSTOP` is still queued so the tracer can observe
             // signal-delivery-stop, and is ignored if delivered after detach.
             current_task.write().set_stopped(StopState::Awake, None, None, None);
-            current_task.thread_group().set_stopped(StopState::Awake, None, false);
+            current_task.thread_group().set_stopped(StopState::Awake, None);
             assert_eq!(
                 current_task.thread_group().send_signal_unchecked(current_task, SIGSTOP.into()),
                 Ok(())
@@ -3495,7 +3624,7 @@ mod test {
             let child = parent.clone_task_for_test(0, Some(SIGCHLD));
             child.thread_group().setpgid(&child, &child, &child.pid).expect("setpgid");
 
-            child.thread_group().set_stopped(StopState::GroupStopped, None, false);
+            child.thread_group().set_stopped(StopState::GroupStopped, None);
             assert_eq!(child.thread_group().load_stopped(), StopState::GroupStopped);
             assert!(!child.read().has_signal_pending(SIGHUP));
 
@@ -3516,7 +3645,7 @@ mod test {
             let leaf = middle.clone_task_for_test(0, Some(SIGCHLD));
             leaf.thread_group().setpgid(&leaf, &leaf, &leaf.pid).expect("setpgid");
 
-            leaf.thread_group().set_stopped(StopState::GroupStopped, None, false);
+            leaf.thread_group().set_stopped(StopState::GroupStopped, None);
             assert_eq!(leaf.thread_group().load_stopped(), StopState::GroupStopped);
             assert!(!leaf.read().has_signal_pending(SIGHUP));
 
@@ -3646,7 +3775,7 @@ mod test {
             assert!(!child_pgid_entry.has_stopped_jobs(&scope));
 
             // Set stopped state on child thread group.
-            child.thread_group().set_stopped(StopState::GroupStopped, None, false);
+            child.thread_group().set_stopped(StopState::GroupStopped, None);
             assert!(child_pgid_entry.has_stopped_jobs(&scope));
 
             // Verify kill_orphaned_pgrp delivers SIGHUP and SIGCONT.
@@ -3821,7 +3950,7 @@ mod test {
             assert!(!c1_pgid_entry.will_become_orphaned_pgrp(&scope, None));
 
             // Mark C1 as stopped. C2 and C3 remain running.
-            c1.thread_group().set_stopped(StopState::GroupStopped, None, false);
+            c1.thread_group().set_stopped(StopState::GroupStopped, None);
             assert!(c1_pgid_entry.has_stopped_jobs(&scope));
 
             // When leader exits (ignored_tg = leader.thread_group()):
@@ -3874,7 +4003,7 @@ mod test {
             let scope = RcuReadScope::new();
 
             // Mark C1 as stopped.
-            c1.thread_group().set_stopped(StopState::GroupStopped, None, false);
+            c1.thread_group().set_stopped(StopState::GroupStopped, None);
 
             // Simulate leader exiting (ignored_tg = leader.thread_group()).
             // C1's parent is leader (exiting).
@@ -3915,7 +4044,7 @@ mod test {
             assert_eq!(leader.thread_group().setpgid(&leader, &c2, &c1.pid), Ok(()));
 
             // Mark C1 as stopped.
-            c1.thread_group().set_stopped(StopState::GroupStopped, None, false);
+            c1.thread_group().set_stopped(StopState::GroupStopped, None);
 
             // Set C1's parent to None (as if C1 was reparented to init) and remove C1 from leader's children.
             leader.thread_group().write().children.remove(&c1.tid);

@@ -28,6 +28,7 @@ use starnix_uapi::user_address::{ArchSpecific, UserAddress};
 use starnix_uapi::{
     SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_SIGINFO, SIG_DFL, SIG_IGN, errno, error, sigaction_t,
 };
+use std::sync::atomic::Ordering;
 
 /// Indicates where in the signal queue a signal should go.  Signals
 /// can jump the queue when being injected by tools like ptrace.
@@ -104,13 +105,14 @@ pub fn send_freeze_signal(task: &Task, waiter: Waiter) -> Result<(), Errno> {
     )
 }
 
-fn send_signal_prio(
-    task: &Task,
-    mut task_state: TaskWriteGuard<'_>,
+fn send_signal_prio<'a>(
+    task: &'a Task,
+    mut task_state: TaskWriteGuard<'a>,
     kernel_signal_info: KernelSignalInfo,
     prio: SignalPriority,
     force_wake: bool,
 ) -> Result<(), Errno> {
+    let mut tg_state = None;
     let (signal_info, signal, is_masked, was_masked, is_real_time, sigaction, action) =
         match kernel_signal_info {
             KernelSignalInfo::User(ref user_signal_info) => {
@@ -125,6 +127,27 @@ fn send_signal_prio(
                     // member tasks.
                     task.thread_group().write().force_exit_for_sigkill(user_signal_info.clone());
                     return Ok(());
+                }
+                if prio != SignalPriority::First
+                    && matches!(
+                        user_signal_info.signal,
+                        SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU | SIGCONT
+                    )
+                {
+                    drop(task_state);
+                    // Hold the thread group write lock across clearing conflicting signals,
+                    // enqueuing this signal, and updating stop state so concurrent stop/continue
+                    // signals cannot interleave out of order.
+                    let guard = task.thread_group().write();
+                    let ignores_signal = guard.base.ignores_signal(user_signal_info);
+                    if !ignores_signal && user_signal_info.signal != SIGCONT {
+                        guard.clear_conflicting_stop_or_continue_signals(user_signal_info.signal);
+                    }
+                    task_state = task.write();
+                    if !task_state.is_ptraced() && ignores_signal {
+                        return Ok(());
+                    }
+                    tg_state = Some(guard);
                 }
                 let signal = user_signal_info.signal;
                 // `SignalPriority::First` is used only to enqueue `ptrace` signals (re-injected
@@ -198,32 +221,36 @@ fn send_signal_prio(
 
     drop(task_state);
 
-    // Wake the task if the queued signal can be delivered immediately (i.e. it is unmasked, or is
-    // a `SignalPriority::First` forced signal that skipped `prepare_forced_signal` above) and its
-    // delivery action requires interrupting the task.
     let can_deliver = !is_masked || signal_info.as_ref().is_some_and(|info| info.force);
     let must_interrupt = action.is_none_or(|action| action.must_interrupt(sigaction));
-    if enqueued && can_deliver && must_interrupt {
-        // Note that any potential signal handler will be executed before the task returns from the
-        // suspend (from the perspective of user space).
-        task.interrupt();
-    }
 
     // Unstop the process for SIGCONT. Also unstop for forced waking, which the only caller
     // of send_signal_first wants it to do.
-    // TODO: Give SIGSTOP similar immediate-effect treatment.
-    if signal == Some(SIGCONT) || force_wake {
-        task.thread_group().set_stopped(
-            StopState::Waking,
-            signal_info,
-            /* finalize_only = */ false,
-        );
+    if signal == Some(SIGCONT) && prio != SignalPriority::First {
+        let guard = tg_state.expect("thread group lock held for SIGCONT");
+        guard.wake_for_sigcont(signal_info.expect("signal_info present for SIGCONT"));
+    } else {
+        drop(tg_state);
+        if force_wake {
+            task.thread_group().set_stopped(StopState::Waking, signal_info);
+        }
+    }
+    if force_wake {
         task.write().set_stopped(
             StopState::Waking,
             /* siginfo = */ None,
             /* current_task = */ None,
             /* event = */ None,
         );
+    }
+
+    // Wake the task if the queued signal can be delivered immediately (i.e. it is unmasked, or is
+    // a `SignalPriority::First` forced signal that skipped `prepare_forced_signal` above) and its
+    // delivery action requires interrupting the task.
+    if enqueued && can_deliver && must_interrupt {
+        // Note that any potential signal handler will be executed before the task returns from the
+        // suspend (from the perspective of user space).
+        task.interrupt();
     }
 
     Ok(())
@@ -287,10 +314,13 @@ pub fn dequeue_signal(current_task: &mut CurrentTask) {
         return;
     }
 
+    let group_state = task.thread_group().read();
     let mut task_state = task.write();
     // This code is occasionally executed as the task is stopping. Stopping /
     // stopped threads should not get signals.
-    if task.load_stopped().is_stopping_or_stopped() {
+    if group_state.base.load_stopped().is_stopping_or_stopped()
+        || task.load_stopped().is_stopping_or_stopped()
+    {
         return;
     }
 
@@ -320,6 +350,7 @@ pub fn dequeue_signal(current_task: &mut CurrentTask) {
     // A syscall may have been waiting with a temporary mask which should be used to dequeue the
     // signal, but after the signal has been dequeued the old mask should be restored.
     task_state.restore_signal_mask();
+    drop(group_state);
 
     if let Some(kernel_signal) = kernel_signal {
         let KernelSignal::Freeze(waiter) = kernel_signal;
@@ -432,8 +463,9 @@ fn deliver_signal(
                 return Some(ExitStatus::CoreDump(signal));
             }
             DeliveryAction::Stop => {
+                task.stop_in_delivery.store(true, Ordering::Release);
                 drop(task_state);
-                task.thread_group().set_stopped(StopState::GroupStopping, Some(siginfo), false);
+                task.thread_group().write().stop_tasks(task, siginfo);
             }
             DeliveryAction::Continue => {
                 // Nothing to do. Effect already happened when the signal was raised.

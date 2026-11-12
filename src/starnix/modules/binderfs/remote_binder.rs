@@ -2629,11 +2629,9 @@ mod tests {
                     request: TaskRequest::Return { spawn_thread: false },
                 }),
             );
-            worker_task.thread_group().set_stopped(
-                starnix_core::ptrace::StopState::GroupStopping,
-                None,
-                false,
-            );
+            worker_task
+                .thread_group()
+                .set_stopped(starnix_core::ptrace::StopState::GroupStopping, None);
             assert_eq!(worker_task.load_stopped(), starnix_core::ptrace::StopState::Awake);
 
             assert_matches::assert_matches!(

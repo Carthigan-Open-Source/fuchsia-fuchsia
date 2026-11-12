@@ -219,6 +219,23 @@ impl QueuedSignals {
         }
     }
 
+    /// Removes all queued signals for which `predicate` returns `true`.
+    pub fn remove_where<F>(&mut self, predicate: F)
+    where
+        F: Fn(&SignalInfo) -> bool,
+    {
+        for queue in [&mut self.queue, &mut self.rt_queue] {
+            queue.retain(|info| {
+                if predicate(info) {
+                    info.on_signal_discarded();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.iter().next().is_none()
     }
@@ -357,6 +374,14 @@ impl SignalState {
         F: Fn(&SignalInfo) -> bool,
     {
         self.queue.take_next_where(predicate)
+    }
+
+    /// Removes all queued signals for which `predicate` returns `true`.
+    pub fn remove_where<F>(&mut self, predicate: F)
+    where
+        F: Fn(&SignalInfo) -> bool,
+    {
+        self.queue.remove_where(predicate);
     }
 
     /// Returns whether any signals are pending (queued and either forced or not blocked).

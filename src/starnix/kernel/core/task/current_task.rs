@@ -67,7 +67,9 @@ use std::mem::MaybeUninit;
 use std::sync::{Arc, Weak};
 use zx::sys::zx_restricted_state_t;
 
-use super::ThreadGroupLifecycleWaitValue;
+use super::{
+    TaskWriteGuard, ThreadGroupLifecycleWaitValue, ThreadGroupParent, ThreadGroupWriteGuard,
+};
 
 pub struct TaskBuilder {
     /// The underlying task object.
@@ -516,42 +518,54 @@ impl CurrentTask {
     /// If waking, promotes from waking to awake.  If not waking, make waiter async
     /// wait until woken.  Returns true if woken.
     pub fn wake_or_wait_until_unstopped_async(&self, waiter: &Waiter) -> bool {
-        let group_state = self.thread_group().read();
+        let mut group_state = self.thread_group().write();
         let mut task_state = self.write();
 
         // Wake up if
-        //   a) we should wake up, meaning:
-        //      i) we're in group stop, and the thread group has exited group stop, or
+        //   a) the thread group is not stopping/stopped and either:
+        //      i) we're in group stop (and the thread group has exited group stop), or
         //      ii) we're waking up,
-        //   b) and ptrace isn't stopping us from waking up, but
+        //   b) and ptrace isn't stopping us from waking up, or
         //   c) always wake up if we got a SIGKILL.
-        let task_stop_state = self.load_stopped();
-        let group_stop_state = self.thread_group().load_stopped();
-        if ((task_stop_state == StopState::GroupStopped && group_stop_state.is_waking_or_awake())
-            || task_stop_state.is_waking_or_awake())
-            && (!task_state.is_ptrace_listening() || task_stop_state.is_force())
+        let mut task_stop_state = self.load_stopped();
+        let group_stop_state = group_state.base.load_stopped();
+        if task_stop_state.is_force()
+            || (!group_stop_state.is_stopping_or_stopped()
+                && !task_state.is_ptrace_listening()
+                && (task_stop_state == StopState::GroupStopped
+                    || task_stop_state.is_waking_or_awake()))
         {
-            let new_state = if task_stop_state.is_waking_or_awake() {
-                task_stop_state.finalize()
+            let new_state = if task_stop_state.is_force() {
+                StopState::ForceAwake
+            } else if task_stop_state.is_waking_or_awake() {
+                task_stop_state.finalize().unwrap_or(task_stop_state)
             } else {
-                group_stop_state.finalize()
+                group_stop_state.finalize().unwrap_or(group_stop_state)
             };
-            if let Ok(new_state) = new_state {
-                task_state.set_stopped(new_state, None, Some(self), None);
-                drop(group_state);
-                drop(task_state);
-                // It is possible for the stop state to be changed by another
-                // thread between when it is checked above and the following
-                // invocation, but set_stopped does sufficient checking while
-                // holding the lock to make sure that such a change won't result
-                // in corrupted state.
-                self.thread_group().set_stopped(new_state, None, false);
-                return true;
+            task_state.set_stopped(new_state, None, Some(self), None);
+            let final_group_state =
+                if group_stop_state.is_force() { StopState::ForceAwake } else { new_state };
+            let (_, parent) =
+                group_state.update_stopped_state(final_group_state, /* siginfo = */ None);
+            drop(task_state);
+            drop(group_state);
+            if let Some(parent) = parent {
+                parent.notify_child_status();
             }
+            return true;
         }
 
+        // If a sibling transitioned the thread group back into `GroupStopping` while this task
+        // was still in `Waking` or `Awake`, finalize the task (and thread group if still stopping)
+        // into `GroupStopped` before waiting so we don't miss a lifecycle notification.
+        let (group_stop_state, parent_to_notify) = self.finalize_group_stop_locked(
+            &mut group_state,
+            &mut task_state,
+            &mut task_stop_state,
+        );
+
         // We will wait.
-        if self.thread_group().load_stopped().is_stopped() || task_stop_state.is_stopped() {
+        if group_stop_state.is_stopped() || task_stop_state.is_stopped() {
             // If we've stopped or PTRACE_LISTEN has been sent, wait for a
             // signal or instructions from the tracer.
             group_state
@@ -571,6 +585,11 @@ impl CurrentTask {
             }
             task_state.wait_on_ptracer(&waiter);
             task_state.notify_ptracers();
+        }
+        drop(task_state);
+        drop(group_state);
+        if let Some(parent) = parent_to_notify {
+            parent.notify_child_status();
         }
         false
     }
@@ -2061,25 +2080,67 @@ impl CurrentTask {
         true
     }
 
+    /// If the thread group is stopping or stopped and this task is not in a ptrace-only stop,
+    /// finalizes the task (and thread group, if still stopping) into [`StopState::GroupStopped`].
+    ///
+    /// Returns the resulting thread-group stop state and any parent [`ThreadGroup`] to notify
+    /// after dropping locks.
+    fn finalize_group_stop_locked(
+        &self,
+        group_state: &mut ThreadGroupWriteGuard<'_>,
+        task_state: &mut TaskWriteGuard<'_>,
+        task_stop_state: &mut StopState,
+    ) -> (StopState, Option<ThreadGroupParent>) {
+        let mut group_stop_state = group_state.base.load_stopped();
+        if !group_stop_state.is_stopping_or_stopped()
+            || task_stop_state.ptrace_only()
+            || task_state.is_ptrace_listening()
+        {
+            return (group_stop_state, None);
+        }
+        let signal = group_state.last_signal.clone();
+        let (updated_group_state, parent) = group_state.finalize_group_stop();
+        group_stop_state = updated_group_state;
+        if group_stop_state == StopState::GroupStopped
+            && *task_stop_state != StopState::GroupStopped
+        {
+            let event = Some(PtraceEventData::new_from_event(PtraceEvent::Stop, 0));
+            task_state.set_stopped(StopState::GroupStopped, signal, Some(self), event);
+            *task_stop_state = StopState::GroupStopped;
+        }
+        (group_stop_state, parent)
+    }
+
     /// If the task is stopping, set it as stopped. Return whether the caller should stop.
     fn finalize_stop_state(&self) -> bool {
         let stopped = self.load_stopped();
-
-        // Stopping because the thread group is stopping.
-        // Try to flip to GroupStopped - will fail if we shouldn't.
-        if self.thread_group().set_stopped(StopState::GroupStopped, None, true)
-            == StopState::GroupStopped
+        if !stopped.is_stopping_or_stopped()
+            && !self.thread_group().load_stopped().is_stopping_or_stopped()
         {
-            let signal = self.thread_group().read().last_signal.clone();
-            // stopping because the thread group has stopped
-            let event = Some(PtraceEventData::new_from_event(PtraceEvent::Stop, 0));
-            self.write().set_stopped(StopState::GroupStopped, signal, Some(self), event);
+            return false;
+        }
+
+        let (task_stop_state, parent_to_notify) = {
+            let mut group_state = self.thread_group().write();
+            let mut task_state = self.write();
+            let mut task_stop_state = self.load_stopped();
+            let (_, parent) = self.finalize_group_stop_locked(
+                &mut group_state,
+                &mut task_state,
+                &mut task_stop_state,
+            );
+            (task_stop_state, parent)
+        };
+        if let Some(parent) = parent_to_notify {
+            parent.notify_child_status();
+        }
+        if task_stop_state == StopState::GroupStopped {
             return true;
         }
 
         // Stopping because the task is stopping
-        if stopped.is_stopping_or_stopped() {
-            if let Ok(stopped) = stopped.finalize() {
+        if task_stop_state.is_stopping_or_stopped() {
+            if let Ok(stopped) = task_stop_state.finalize() {
                 self.set_stopped_and_notify(stopped, None);
             }
             return true;
@@ -2096,7 +2157,7 @@ impl CurrentTask {
             // If we've exited, unstop the threads and return without notifying
             // waiters.
             if self.is_exitted() {
-                self.thread_group().set_stopped(StopState::ForceAwake, None, false);
+                self.thread_group().set_stopped(StopState::ForceAwake, None);
                 self.write().set_stopped(StopState::ForceAwake, None, Some(self), None);
                 return;
             }

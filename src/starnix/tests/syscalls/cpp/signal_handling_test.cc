@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h> /* Definition of O_* constants */
+#include <lib/fit/defer.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -19,6 +20,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -29,7 +31,9 @@
 #include <latch>
 #include <new>
 #include <optional>
+#include <string>
 #include <thread>
+#include <type_traits>
 
 #include <gtest/gtest.h>
 #include <linux/futex.h>
@@ -2431,6 +2435,401 @@ TEST(SignalHandling, PtracedTaskDefersKillableWaitTermination) {
   // Fallback SIGKILL terminates the process.
   ASSERT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds());
 
+  ExpectChildExits(child_pid, &helper);
+}
+
+template <typename T>
+class SharedMemory {
+  static_assert(std::is_trivially_destructible_v<T>);
+
+ public:
+  static fit::result<int, SharedMemory<T>> Create() {
+    auto mapping = test_helper::ScopedMMap::MMap(nullptr, sizeof(T), PROT_READ | PROT_WRITE,
+                                                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (mapping.is_error()) {
+      return mapping.take_error();
+    }
+    new (mapping.value().mapping()) T();
+    return fit::ok(SharedMemory<T>(std::move(mapping.value())));
+  }
+
+  T *get() const { return static_cast<T *>(mapping_.mapping()); }
+  T *operator->() const { return get(); }
+
+ private:
+  explicit SharedMemory(test_helper::ScopedMMap mapping) : mapping_(std::move(mapping)) {}
+
+  test_helper::ScopedMMap mapping_;
+};
+
+bool IsTaskStopped(pid_t pid, pid_t tid) {
+  std::string stat;
+  if (!files::ReadFileToString(fxl::StringPrintf("/proc/%d/task/%d/stat", pid, tid), &stat)) {
+    return false;
+  }
+  auto state = test_helper::GetTaskState(stat);
+  return state == "T" || state == "t";
+}
+
+void WaitForTaskStopped(pid_t pid, pid_t tid) {
+  ASSERT_TRUE(WaitUntil([pid, tid] { return IsTaskStopped(pid, tid); }));
+}
+
+void SpawnSpinnerThread(std::atomic<uint64_t> *counter, std::latch *ready_latch,
+                        std::atomic<pid_t> *tid_out) {
+  std::thread([counter, ready_latch, tid_out] {
+    tid_out->store(static_cast<pid_t>(syscall(SYS_gettid)), std::memory_order_release);
+    counter->fetch_add(1, std::memory_order_relaxed);
+    ready_latch->count_down();
+    for (;;) {
+      counter->fetch_add(1, std::memory_order_relaxed);
+      std::this_thread::yield();
+    }
+  }).detach();
+}
+
+// Verifies that delivering SIGSTOP to a multi-threaded process interrupts and stops all sibling
+// threads (both threads blocked in syscalls and threads executing in userspace), that SIGCONT
+// wakes all of them, and that subsequent SIGSTOP / SIGCONT transitions remain consistent.
+TEST(SignalHandling, MultithreadedSigstopStopsAllThreads) {
+  struct SharedState {
+    std::atomic<pid_t> blocker_tid{0};
+    std::atomic<pid_t> spinner_tid{0};
+    std::atomic<uint64_t> spinner_counter{0};
+    std::atomic<bool> blocker_progressed{false};
+  };
+  auto shared = ASSERT_RESULT_SUCCESS_AND_RETURN(SharedMemory<SharedState>::Create());
+
+  auto rendezvous = test_helper::MakeRendezvous();
+  test_helper::ScopedPipe unblock_pipe;
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  helper.ExpectSignal(SIGKILL);
+
+  pid_t child_pid = helper.RunInForkedProcess([shared = shared.get(), &rendezvous, &unblock_pipe] {
+    rendezvous.holder = test_helper::Holder();
+    unblock_pipe.WriteSide().reset();
+
+    std::latch ready_latch(2);
+    std::thread([shared, &unblock_pipe, &ready_latch] {
+      shared->blocker_tid.store(static_cast<pid_t>(syscall(SYS_gettid)), std::memory_order_release);
+      ready_latch.count_down();
+      char byte = 0;
+      (void)HANDLE_EINTR(read(unblock_pipe.ReadSide().get(), &byte, sizeof(byte)));
+      shared->blocker_progressed.store(true, std::memory_order_release);
+      for (;;) {
+        pause();
+      }
+    }).detach();
+
+    SpawnSpinnerThread(&shared->spinner_counter, &ready_latch, &shared->spinner_tid);
+
+    ready_latch.wait();
+    rendezvous.poker.poke();
+
+    for (;;) {
+      pause();
+    }
+  });
+  rendezvous.poker = test_helper::Poker();
+  unblock_pipe.ReadSide().reset();
+
+  rendezvous.holder.hold();
+
+  pid_t blocker_tid = shared->blocker_tid.load(std::memory_order_acquire);
+  pid_t spinner_tid = shared->spinner_tid.load(std::memory_order_acquire);
+  ASSERT_GT(blocker_tid, 0);
+  ASSERT_GT(spinner_tid, 0);
+
+  // Direct SIGSTOP at the leader thread; delivering it must stop the entire thread group.
+  ASSERT_THAT(syscall(SYS_tgkill, child_pid, child_pid, SIGSTOP), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectWaitidStatus(child_pid, WSTOPPED, CLD_STOPPED, SIGSTOP));
+  ASSERT_NO_FATAL_FAILURE(WaitForTaskStopped(child_pid, blocker_tid));
+  ASSERT_NO_FATAL_FAILURE(WaitForTaskStopped(child_pid, spinner_tid));
+
+  // Verify observable stopped behavior: writing to the pipe does not allow blocker_thread to
+  // make progress, and spinner_thread does not increment its counter.
+  uint64_t count_while_stopped = shared->spinner_counter.load(std::memory_order_relaxed);
+  char wake_byte = 'x';
+  ASSERT_THAT(write(unblock_pipe.WriteSide().get(), &wake_byte, sizeof(wake_byte)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(wake_byte))));
+  usleep(10000);
+  EXPECT_EQ(shared->spinner_counter.load(std::memory_order_relaxed), count_while_stopped);
+  EXPECT_FALSE(shared->blocker_progressed.load(std::memory_order_acquire));
+
+  // Sending SIGCONT must resume both the blocked thread and the spinning thread.
+  ASSERT_THAT(kill(child_pid, SIGCONT), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectWaitidStatus(child_pid, WCONTINUED, CLD_CONTINUED, SIGCONT));
+
+  ASSERT_TRUE(WaitUntil([&] {
+    return shared->blocker_progressed.load(std::memory_order_acquire) &&
+           shared->spinner_counter.load(std::memory_order_relaxed) > count_while_stopped;
+  }));
+
+  // Verify a second SIGSTOP / SIGCONT cycle stops and resumes the spinner thread cleanly.
+  ASSERT_THAT(kill(child_pid, SIGSTOP), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectWaitidStatus(child_pid, WSTOPPED, CLD_STOPPED, SIGSTOP));
+  ASSERT_NO_FATAL_FAILURE(WaitForTaskStopped(child_pid, spinner_tid));
+
+  count_while_stopped = shared->spinner_counter.load(std::memory_order_relaxed);
+  usleep(2000);
+  EXPECT_EQ(shared->spinner_counter.load(std::memory_order_relaxed), count_while_stopped);
+
+  ASSERT_THAT(kill(child_pid, SIGCONT), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectWaitidStatus(child_pid, WCONTINUED, CLD_CONTINUED, SIGCONT));
+
+  ASSERT_TRUE(WaitUntil([&] {
+    return shared->spinner_counter.load(std::memory_order_relaxed) >= count_while_stopped + 2;
+  }));
+
+  ASSERT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds());
+  ExpectChildExits(child_pid, &helper);
+}
+
+bool HasPendingSignal(int sig) {
+  sigset_t pending;
+  sigemptyset(&pending);
+  EXPECT_THAT(sigpending(&pending), SyscallSucceeds());
+  return sigismember(&pending, sig) == 1;
+}
+
+struct ConflictingSignalsTestCase {
+  int queued_sig;
+  int clearing_sig;
+  bool queue_via_tgkill;
+  bool clear_via_tgkill;
+  const char *name;
+};
+
+class ConflictingSignalsDiscardTest : public ::testing::TestWithParam<ConflictingSignalsTestCase> {
+};
+
+// Verifies that generating a stop signal discards any pending SIGCONT across both shared and
+// thread-specific queues, and vice-versa, per signal(7).
+TEST_P(ConflictingSignalsDiscardTest, DiscardsPendingConflictingSignal) {
+  const ConflictingSignalsTestCase &test_case = GetParam();
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+
+  pid_t child_pid = helper.RunInForkedProcess([&test_case] {
+    pid_t pid = getpid();
+
+    ASSERT_NE(signal(SIGTSTP, SIG_DFL), SIG_ERR);
+    ASSERT_NE(signal(SIGCONT, SIG_DFL), SIG_ERR);
+    // Block both signals so they remain pending rather than being delivered immediately.
+    ASSERT_NO_FATAL_FAILURE(SetSignalMask(SIG_BLOCK, {SIGTSTP, SIGCONT}));
+
+    std::atomic<pid_t> worker_tid{0};
+    std::latch ready_latch(1);
+    std::latch clear_latch(1);
+
+    std::thread worker([&] {
+      worker_tid.store(static_cast<pid_t>(syscall(SYS_gettid)), std::memory_order_release);
+      ready_latch.count_down();
+      clear_latch.wait();
+      EXPECT_FALSE(HasPendingSignal(test_case.queued_sig));
+    });
+    auto join_worker = fit::defer([&] {
+      clear_latch.count_down();
+      worker.join();
+    });
+
+    ready_latch.wait();
+    pid_t wtid = worker_tid.load(std::memory_order_acquire);
+
+    // Queue the initial signal on either the worker thread or the shared process queue.
+    if (test_case.queue_via_tgkill) {
+      ASSERT_THAT(syscall(SYS_tgkill, pid, wtid, test_case.queued_sig), SyscallSucceeds());
+    } else {
+      ASSERT_THAT(kill(pid, test_case.queued_sig), SyscallSucceeds());
+      EXPECT_TRUE(HasPendingSignal(test_case.queued_sig));
+    }
+
+    // Send the conflicting clearing signal on either the leader thread or the shared process queue.
+    ASSERT_NO_FATAL_FAILURE(SendSignal(pid, test_case.clearing_sig, test_case.clear_via_tgkill));
+
+    // Verify that the queued signal was discarded from pending signals.
+    EXPECT_FALSE(HasPendingSignal(test_case.queued_sig));
+    EXPECT_TRUE(HasPendingSignal(test_case.clearing_sig));
+  });
+
+  ExpectChildExits(child_pid, &helper);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SignalHandling, ConflictingSignalsDiscardTest,
+    ::testing::Values(
+        ConflictingSignalsTestCase{SIGTSTP, SIGCONT, /*queue_via_tgkill=*/true,
+                                   /*clear_via_tgkill=*/false, "ThreadStopClearedByProcessCont"},
+        ConflictingSignalsTestCase{SIGCONT, SIGTSTP, /*queue_via_tgkill=*/true,
+                                   /*clear_via_tgkill=*/false, "ThreadContClearedByProcessStop"},
+        ConflictingSignalsTestCase{SIGTSTP, SIGCONT, /*queue_via_tgkill=*/false,
+                                   /*clear_via_tgkill=*/true, "ProcessStopClearedByThreadCont"},
+        ConflictingSignalsTestCase{SIGCONT, SIGTSTP, /*queue_via_tgkill=*/false,
+                                   /*clear_via_tgkill=*/true, "ProcessContClearedByThreadStop"}),
+    [](const ::testing::TestParamInfo<ConflictingSignalsTestCase> &info) {
+      return info.param.name;
+    });
+
+// Verifies that back-to-back SIGSTOP and SIGCONT signals across multiple active threads never
+// leave any worker thread stuck half-stopped or corrupt subsequent group-stop transitions.
+TEST(SignalHandling, SigcontAbortsStoppingBeforeAllThreadsStop) {
+  constexpr size_t kWorkerCount = 3;
+  struct SharedState {
+    std::array<std::atomic<pid_t>, kWorkerCount> worker_tids{};
+    std::array<std::atomic<uint64_t>, kWorkerCount> worker_counters{};
+  };
+  auto shared = ASSERT_RESULT_SUCCESS_AND_RETURN(SharedMemory<SharedState>::Create());
+
+  auto rendezvous = test_helper::MakeRendezvous();
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  helper.ExpectSignal(SIGKILL);
+
+  pid_t child_pid = helper.RunInForkedProcess([shared = shared.get(), &rendezvous] {
+    rendezvous.holder = test_helper::Holder();
+
+    std::latch ready_latch(kWorkerCount);
+    for (size_t i = 0; i < kWorkerCount; ++i) {
+      SpawnSpinnerThread(&shared->worker_counters[i], &ready_latch, &shared->worker_tids[i]);
+    }
+
+    ready_latch.wait();
+    rendezvous.poker.poke();
+
+    for (;;) {
+      pause();
+    }
+  });
+  rendezvous.poker = test_helper::Poker();
+  rendezvous.holder.hold();
+
+  // Rapidly pair SIGSTOP with immediate SIGCONT so SIGCONT races with pending stop signals
+  // and in-flight GroupStopping transitions across workers.
+  constexpr int kBurstCount = 50;
+  for (int i = 0; i < kBurstCount; ++i) {
+    ASSERT_THAT(kill(child_pid, SIGSTOP), SyscallSucceeds());
+    ASSERT_THAT(kill(child_pid, SIGCONT), SyscallSucceeds());
+  }
+
+  auto drain_wait_statuses = [&] {
+    siginfo_t info = {};
+    while (HANDLE_EINTR(waitid(P_PID, child_pid, &info, WSTOPPED | WCONTINUED | WNOHANG)) == 0 &&
+           info.si_signo != 0) {
+      info = {};
+    }
+  };
+  drain_wait_statuses();
+
+  for (size_t i = 0; i < kWorkerCount; ++i) {
+    uint64_t baseline = shared->worker_counters[i].load(std::memory_order_relaxed);
+    ASSERT_TRUE(WaitUntil([&] {
+      return shared->worker_counters[i].load(std::memory_order_relaxed) >= baseline + 2;
+    }));
+  }
+  drain_wait_statuses();
+
+  // Verify a subsequent SIGSTOP still stops all threads and SIGCONT still resumes every worker.
+  ASSERT_THAT(kill(child_pid, SIGSTOP), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectWaitidStatus(child_pid, WSTOPPED, CLD_STOPPED, SIGSTOP));
+  for (size_t i = 0; i < kWorkerCount; ++i) {
+    pid_t tid = shared->worker_tids[i].load(std::memory_order_acquire);
+    ASSERT_GT(tid, 0);
+    ASSERT_NO_FATAL_FAILURE(WaitForTaskStopped(child_pid, tid));
+  }
+
+  std::array<uint64_t, kWorkerCount> stopped_counts{};
+  for (size_t i = 0; i < kWorkerCount; ++i) {
+    stopped_counts[i] = shared->worker_counters[i].load(std::memory_order_relaxed);
+  }
+  usleep(2000);
+  for (size_t i = 0; i < kWorkerCount; ++i) {
+    EXPECT_EQ(shared->worker_counters[i].load(std::memory_order_relaxed), stopped_counts[i]);
+  }
+
+  ASSERT_THAT(kill(child_pid, SIGCONT), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectWaitidStatus(child_pid, WCONTINUED, CLD_CONTINUED, SIGCONT));
+
+  for (size_t i = 0; i < kWorkerCount; ++i) {
+    ASSERT_TRUE(WaitUntil([&] {
+      return shared->worker_counters[i].load(std::memory_order_relaxed) > stopped_counts[i];
+    }));
+  }
+
+  ASSERT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds());
+  ExpectChildExits(child_pid, &helper);
+}
+
+// Verifies that while a thread group is stopped, a sibling thread does not dequeue or execute a
+// pending caught signal, and that the signal is delivered once SIGCONT resumes the process.
+TEST(SignalHandling, StoppedSiblingDoesNotDequeuePendingSignal) {
+  struct SharedState {
+    std::atomic<pid_t> worker_tid{0};
+    std::atomic<uint64_t> spinner_counter{0};
+    std::atomic<int> usr1_count{0};
+  };
+  auto shared = ASSERT_RESULT_SUCCESS_AND_RETURN(SharedMemory<SharedState>::Create());
+
+  static SharedState *g_shared = nullptr;
+  g_shared = shared.get();
+  auto clear_global = fit::defer([] { g_shared = nullptr; });
+
+  auto rendezvous = test_helper::MakeRendezvous();
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  helper.ExpectSignal(SIGKILL);
+
+  pid_t child_pid = helper.RunInForkedProcess([shared = shared.get(), &rendezvous] {
+    rendezvous.holder = test_helper::Holder();
+
+    struct sigaction sa = {};
+    sa.sa_handler = [](int) { g_shared->usr1_count.fetch_add(1, std::memory_order_release); };
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    ASSERT_THAT(sigaction(SIGUSR1, &sa, nullptr), SyscallSucceeds());
+
+    std::latch ready_latch(1);
+    SpawnSpinnerThread(&shared->spinner_counter, &ready_latch, &shared->worker_tid);
+
+    ready_latch.wait();
+    rendezvous.poker.poke();
+
+    for (;;) {
+      pause();
+    }
+  });
+  rendezvous.poker = test_helper::Poker();
+  rendezvous.holder.hold();
+
+  pid_t worker_tid = shared->worker_tid.load(std::memory_order_acquire);
+  ASSERT_GT(worker_tid, 0);
+
+  // Stop the entire child thread group.
+  ASSERT_THAT(kill(child_pid, SIGSTOP), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectWaitidStatus(child_pid, WSTOPPED, CLD_STOPPED, SIGSTOP));
+  ASSERT_NO_FATAL_FAILURE(WaitForTaskStopped(child_pid, worker_tid));
+
+  uint64_t count_while_stopped = shared->spinner_counter.load(std::memory_order_relaxed);
+
+  // Queue SIGUSR1 directly on the stopped worker thread and via the shared process queue; neither
+  // must run the signal handler until the group is continued.
+  ASSERT_THAT(syscall(SYS_tgkill, child_pid, worker_tid, SIGUSR1), SyscallSucceeds());
+  ASSERT_THAT(kill(child_pid, SIGUSR1), SyscallSucceeds());
+  usleep(10000);
+  EXPECT_EQ(shared->spinner_counter.load(std::memory_order_relaxed), count_while_stopped);
+  EXPECT_EQ(shared->usr1_count.load(std::memory_order_acquire), 0);
+
+  // Resume with SIGCONT and verify both queued SIGUSR1 instances are delivered.
+  ASSERT_THAT(kill(child_pid, SIGCONT), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectWaitidStatus(child_pid, WCONTINUED, CLD_CONTINUED, SIGCONT));
+
+  ASSERT_TRUE(WaitUntil([&] { return shared->usr1_count.load(std::memory_order_acquire) >= 2; }));
+
+  ASSERT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds());
   ExpectChildExits(child_pid, &helper);
 }
 }  // namespace
