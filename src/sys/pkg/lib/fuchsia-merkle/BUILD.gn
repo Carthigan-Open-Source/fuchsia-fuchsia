@@ -8,7 +8,7 @@ import("//build/rust/rustc_fuzzer.gni")
 
 bazel_test_suite("fuchsia-merkle-tests") {
   target_tests = [ "//src/sys/pkg/lib/fuchsia-merkle:fuchsia-merkle-tests" ]
-  host_tests = [ "//src/sys/pkg/lib/fuchsia-merkle:fuchsia-merkle_host_test" ]
+  host_tests = [ "//src/sys/pkg/lib/fuchsia-merkle:host_tests" ]
 }
 
 rustc_fuzzer("fuchsia-merkle-fuzzer") {

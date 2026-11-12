@@ -28,5 +28,6 @@ test_suite(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//src/sys/pkg/bin/package-tool:package-tool_test",
+        "//src/sys/pkg/lib/fuchsia-merkle:host_tests",
     ],
 )

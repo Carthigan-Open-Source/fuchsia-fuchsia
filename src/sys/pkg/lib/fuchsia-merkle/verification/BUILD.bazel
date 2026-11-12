@@ -1,0 +1,26 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/testing/formal_verification:rust_lean_verification_test.bzl",
+    "rust_lean_verification_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rust_lean_verification_test(
+    name = "fuchsia_merkle_verification_test",
+    allow_sorry_in_proof = True,
+    assumptions_lean = "spec/Assumptions.lean",
+    contract_lean = "spec/Contract.lean",
+    contract_lean_target = "FuchsiaMerkleContract",
+    crate_name = "fuchsia_merkle_core",
+    crate_srcs = [
+        "//src/sys/pkg/lib/fuchsia-merkle:core/src/lib.rs",
+    ],
+    lakefile = "lakefile.lean",
+    proof_lean = ["proof/Proof.lean"],
+    spec_lean = "spec/Spec.lean",
+    visibility = ["//src/sys/pkg/lib/fuchsia-merkle:__pkg__"],
+)
