@@ -14,7 +14,7 @@ use anyhow::Error;
 use fidl_fuchsia_wlan_device_service as fidl_svc;
 use fuchsia_component::server::ServiceFs;
 use fuchsia_inspect::{Inspector, InspectorConfig};
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::future::{BoxFuture, OptionFuture};
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use log::{error, info};
@@ -24,9 +24,10 @@ fn serve_phys(
     phys: Arc<device::PhyMap>,
     inspect_tree: Arc<inspect::WlanMonitorTree>,
     phy_event_sender: mpsc::Sender<(u16, device::PhyEvent)>,
+    existing_phys_discovered: oneshot::Sender<()>,
 ) -> BoxFuture<'static, Result<std::convert::Infallible, Error>> {
     info!("Serving real device environment");
-    let fut = device::serve_phys(phys, inspect_tree, phy_event_sender);
+    let fut = device::serve_phys(phys, inspect_tree, phy_event_sender, existing_phys_discovered);
     Box::pin(fut)
 }
 
@@ -63,7 +64,9 @@ async fn main() -> Result<(), Error> {
     let ifaces_tree = Arc::new(inspect::IfacesTree::new(inspector.clone()));
     let inspect_tree = Arc::new(inspect::WlanMonitorTree::new(inspector));
 
-    let phy_server = serve_phys(phys.clone(), inspect_tree.clone(), phy_event_sender);
+    let (existing_phys_sender, existing_phys_receiver) = oneshot::channel();
+    let phy_server =
+        serve_phys(phys.clone(), inspect_tree.clone(), phy_event_sender, existing_phys_sender);
 
     let iface_counter = Arc::new(service::IfaceCounter::new());
 
@@ -82,34 +85,41 @@ async fn main() -> Result<(), Error> {
     // The redaction mode and salt are fixed for the boot, so fetch them once here and pass them to
     // every SME at interface creation.
     let network_identifier_redaction = service::network_identifier_redaction(&cfg).await;
-    let fidl_fut = fs.map(Ok).try_for_each_concurrent(MAX_CONCURRENT, {
-        // Rebind these variables to borrows so the borrows can be moved into the FnMut.
-        let phys = &phys;
-        let ifaces_wrapper = &ifaces_wrapper;
-        let watcher_service = &watcher_service;
-        let phy_event_service = &phy_event_service;
-        let new_iface_sink = &new_iface_sink;
-        let iface_counter = &iface_counter;
-        let cfg = &cfg;
-        let network_identifier_redaction = network_identifier_redaction.as_ref();
-        move |mut s: fidl_svc::DeviceMonitorRequestStream| async move {
-            while let Ok(Some(request)) = s.try_next().await {
-                service::handle_monitor_request(
-                    request,
-                    phys,
-                    ifaces_wrapper,
-                    watcher_service,
-                    phy_event_service,
-                    new_iface_sink,
-                    iface_counter,
-                    cfg,
-                    network_identifier_redaction,
-                )
-                .await?
-            }
-            Ok(())
-        }
-    });
+    let fidl_fut = async {
+        // Wait for any PHYs already present in fuchsia.wlan.phy.Service at startup to be
+        // initialized and added to `phys` before serving DeviceMonitor requests.
+        let _ = existing_phys_receiver.await;
+        fs.map(Ok)
+            .try_for_each_concurrent(MAX_CONCURRENT, {
+                // Rebind these variables to borrows so the borrows can be moved into the FnMut.
+                let phys = &phys;
+                let ifaces_wrapper = &ifaces_wrapper;
+                let watcher_service = &watcher_service;
+                let phy_event_service = &phy_event_service;
+                let new_iface_sink = &new_iface_sink;
+                let iface_counter = &iface_counter;
+                let cfg = &cfg;
+                let network_identifier_redaction = network_identifier_redaction.as_ref();
+                move |mut s: fidl_svc::DeviceMonitorRequestStream| async move {
+                    while let Ok(Some(request)) = s.try_next().await {
+                        service::handle_monitor_request(
+                            request,
+                            phys,
+                            ifaces_wrapper,
+                            watcher_service,
+                            phy_event_service,
+                            new_iface_sink,
+                            iface_counter,
+                            cfg,
+                            network_identifier_redaction,
+                        )
+                        .await?
+                    }
+                    Ok(())
+                }
+            })
+            .await
+    };
 
     let new_iface_fut = service::handle_new_iface_stream(&phys, &ifaces_wrapper, new_iface_stream);
 
