@@ -61,7 +61,6 @@ rustc_library("lib") {
   deps += [
     "//src/connectivity/lib/net-types",
     "//src/connectivity/network/dhcpv4/protocol",
-    "//src/lib/network/fidl_fuchsia_net_ext",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:bstr",
     "//third_party/rust_crates:log",
@@ -97,7 +96,6 @@ if (is_fuchsia) {
     deps += [
       "//src/connectivity/lib/net-types",
       "//src/connectivity/network/dhcpv4/protocol",
-      "//src/lib/network/fidl_fuchsia_net_ext",
       "//third_party/rust_crates:anyhow",
       "//third_party/rust_crates:bstr",
       "//third_party/rust_crates:log",

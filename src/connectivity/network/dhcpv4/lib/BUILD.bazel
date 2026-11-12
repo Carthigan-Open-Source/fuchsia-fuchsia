@@ -46,7 +46,6 @@ rustc_library(
     deps = [
         "//src/connectivity/lib/net-types",
         "//src/connectivity/network/dhcpv4/protocol",
-        "//src/lib/network/fidl_fuchsia_net_ext",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:bstr",
         "//third_party/rust_crates/vendor:log",

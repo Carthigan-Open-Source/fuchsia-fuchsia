@@ -1069,16 +1069,6 @@ impl<DS: DataStore, TS: SystemTimeSource> ServerDispatcher for Server<DS, TS> {
                     self.params.lease_length.clone().into_fidl(),
                 ))
             }
-            fidl_fuchsia_net_dhcp::ParameterName::PermittedMacs => {
-                Ok(fidl_fuchsia_net_dhcp::Parameter::PermittedMacs(
-                    self.params.permitted_macs.clone().into_fidl(),
-                ))
-            }
-            fidl_fuchsia_net_dhcp::ParameterName::StaticallyAssignedAddrs => {
-                Ok(fidl_fuchsia_net_dhcp::Parameter::StaticallyAssignedAddrs(
-                    self.params.static_assignments.clone().into_fidl(),
-                ))
-            }
             fidl_fuchsia_net_dhcp::ParameterName::ArpProbe => {
                 Ok(fidl_fuchsia_net_dhcp::Parameter::ArpProbe(self.params.arp_probe))
             }
@@ -1151,24 +1141,6 @@ impl<DS: DataStore, TS: SystemTimeSource> ServerDispatcher for Server<DS, TS> {
                         }
                     }
             }
-            fidl_fuchsia_net_dhcp::Parameter::PermittedMacs(permitted_macs) => {
-                self.params.permitted_macs =
-                    crate::configuration::PermittedMacs::from_fidl(permitted_macs)
-            }
-            fidl_fuchsia_net_dhcp::Parameter::StaticallyAssignedAddrs(static_assignments) => {
-                self.params.static_assignments =
-                    match crate::configuration::StaticAssignments::try_from_fidl(static_assignments)
-                    {
-                        Ok(static_assignments) => static_assignments,
-                        Err(e) => {
-                            info!(
-                                "dispatch_set_parameter() got invalid StaticallyAssignedAddrs argument: {}",
-                                e
-                            );
-                            return Err(Status::INVALID_ARGS);
-                        }
-                    }
-            }
             fidl_fuchsia_net_dhcp::Parameter::ArpProbe(arp_probe) => {
                 self.params.arp_probe = arp_probe
             }
@@ -1208,8 +1180,6 @@ impl<DS: DataStore, TS: SystemTimeSource> ServerDispatcher for Server<DS, TS> {
             server_ips,
             managed_addrs,
             lease_length,
-            permitted_macs,
-            static_assignments,
             arp_probe,
             bound_device_names,
         } = &self.params;
@@ -1217,10 +1187,6 @@ impl<DS: DataStore, TS: SystemTimeSource> ServerDispatcher for Server<DS, TS> {
             fidl_fuchsia_net_dhcp::Parameter::IpAddrs(server_ips.clone().into_fidl()),
             fidl_fuchsia_net_dhcp::Parameter::AddressPool(managed_addrs.clone().into_fidl()),
             fidl_fuchsia_net_dhcp::Parameter::Lease(lease_length.clone().into_fidl()),
-            fidl_fuchsia_net_dhcp::Parameter::PermittedMacs(permitted_macs.clone().into_fidl()),
-            fidl_fuchsia_net_dhcp::Parameter::StaticallyAssignedAddrs(
-                static_assignments.clone().into_fidl(),
-            ),
             fidl_fuchsia_net_dhcp::Parameter::ArpProbe(*arp_probe),
             fidl_fuchsia_net_dhcp::Parameter::BoundDeviceNames(bound_device_names.clone()),
         ])
@@ -1571,9 +1537,7 @@ pub fn get_server_id_from(req: &Message) -> Option<Ipv4Addr> {
 
 #[cfg(test)]
 pub mod tests {
-    use crate::configuration::{
-        LeaseLength, ManagedAddresses, PermittedMacs, StaticAssignments, SubnetMask,
-    };
+    use crate::configuration::{LeaseLength, ManagedAddresses, SubnetMask};
     use crate::protocol::{
         DhcpOption, FidlCompatible as _, IntoFidlExt as _, Message, MessageType, OpCode,
         OptionCode, ProtocolError,
@@ -1589,7 +1553,6 @@ pub mod tests {
     use bstr::BString;
     use datastore::{ActionRecordingDataStore, DataStoreAction, FailingDataStore};
     use dhcp_protocol::{AtLeast, AtMostBytes};
-    use fidl_fuchsia_net_ext::IntoExt as _;
     use net_declare::net::prefix_length_v4;
     use net_declare::{fidl_ip_v4, std_ip_v4};
     use net_types::ethernet::Mac as MacAddr;
@@ -1763,8 +1726,6 @@ pub mod tests {
                 pool_range_start: net_declare::std::ip_v4!("192.168.0.0"),
                 pool_range_stop: net_declare::std::ip_v4!("192.168.0.0"),
             },
-            permitted_macs: PermittedMacs(Vec::new()),
-            static_assignments: StaticAssignments(HashMap::new()),
             arp_probe: false,
             bound_device_names: Vec::new(),
         })
@@ -4128,9 +4089,7 @@ pub mod tests {
 
     #[test]
     fn server_dispatcher_set_option_saves_to_stash() {
-        let prefix_length = DEFAULT_PREFIX_LENGTH;
-        let fidl_mask =
-            fidl_fuchsia_net_dhcp::Option_::SubnetMask(prefix_length.get_mask().into_ext());
+        let fidl_mask = fidl_fuchsia_net_dhcp::Option_::SubnetMask(fidl_ip_v4!("255.255.255.0"));
         let params = default_server_params().expect("failed to get default serve parameters");
         let mut server: Server = super::Server {
             records: HashMap::new(),
@@ -4145,7 +4104,7 @@ pub mod tests {
             server.store.expect("missing store").actions().as_slice(),
             [
                 DataStoreAction::StoreOptions { opts },
-            ] if *opts == vec![DhcpOption::SubnetMask(prefix_length)]
+            ] if *opts == vec![DhcpOption::SubnetMask(DEFAULT_PREFIX_LENGTH)]
         );
     }
 
@@ -4189,20 +4148,6 @@ pub mod tests {
                 range_stop: Some(fidl_ip_v4!("192.168.0.254")),
                 ..Default::default()
             });
-        let mac = random_mac_generator().bytes();
-        let duplicated_static_assignment =
-            fidl_fuchsia_net_dhcp::Parameter::StaticallyAssignedAddrs(vec![
-                fidl_fuchsia_net_dhcp::StaticAssignment {
-                    host: Some(fidl_fuchsia_net::MacAddress { octets: mac.clone() }),
-                    assigned_addr: Some(random_ipv4_generator().into_fidl()),
-                    ..Default::default()
-                },
-                fidl_fuchsia_net_dhcp::StaticAssignment {
-                    host: Some(fidl_fuchsia_net::MacAddress { octets: mac.clone() }),
-                    assigned_addr: Some(random_ipv4_generator().into_fidl()),
-                    ..Default::default()
-                },
-            ]);
 
         let () =
             server.dispatch_set_parameter(valid_parameter()).expect("failed to set dhcp parameter");
@@ -4217,10 +4162,6 @@ pub mod tests {
             Err(zx::Status::INVALID_ARGS)
         );
         assert_eq!(server.dispatch_set_parameter(bad_prefix_length), Err(zx::Status::INVALID_ARGS));
-        assert_eq!(
-            server.dispatch_set_parameter(duplicated_static_assignment),
-            Err(zx::Status::INVALID_ARGS)
-        );
         assert_matches::assert_matches!(
             server.store.expect("missing store").actions().as_slice(),
             [DataStoreAction::StoreParameters { params }] if *params == server.params
@@ -4230,9 +4171,7 @@ pub mod tests {
     #[test]
     fn server_dispatcher_list_options_returns_set_options() {
         let mut server = new_test_minimal_server();
-        let mask = || {
-            fidl_fuchsia_net_dhcp::Option_::SubnetMask(DEFAULT_PREFIX_LENGTH.get_mask().into_ext())
-        };
+        let mask = || fidl_fuchsia_net_dhcp::Option_::SubnetMask(fidl_ip_v4!("255.255.255.0"));
         let hostname = || fidl_fuchsia_net_dhcp::Option_::HostName(String::from("testhostname"));
         assert_matches::assert_matches!(
             server.options_repo.insert(
@@ -4262,7 +4201,7 @@ pub mod tests {
         server.params.server_ips = vec![addr];
         let expected = fidl_fuchsia_net_dhcp::Parameter::IpAddrs(vec![addr.into_fidl()]);
         let result = server.dispatch_list_parameters().expect("failed to list dhcp options");
-        let params_fields_ct = 7;
+        let params_fields_ct = 5;
         assert_eq!(result.len(), params_fields_ct);
         assert!(result.contains(&expected));
     }
@@ -4433,8 +4372,6 @@ pub mod tests {
                 pool_range_start: client_ip,
                 pool_range_stop: net_declare::std::ip_v4!("192.168.0.2"),
             },
-            permitted_macs: PermittedMacs(Vec::new()),
-            static_assignments: StaticAssignments(HashMap::new()),
             arp_probe: false,
             bound_device_names: Vec::new(),
         };
