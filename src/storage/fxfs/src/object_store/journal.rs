@@ -990,6 +990,15 @@ impl Journal {
             if last_checkpoint.file_offset < inner.flushed_offset {
                 inner.discard_offset = Some(last_checkpoint.file_offset);
             }
+            if !filesystem.options().read_only {
+                // `Inner::zero_offset` is only tracked in memory. Since opening as writable
+                // flushes the device before replay, the loaded superblock is durable and any
+                // journal extents before its checkpoint can be reclaimed on the next `pre_commit`.
+                let zero_offset = block_size.align_down(super_block.journal_checkpoint.file_offset);
+                if zero_offset > 0 {
+                    inner.zero_offset = Some(zero_offset);
+                }
+            }
         }
 
         self.objects
@@ -1739,17 +1748,17 @@ impl Journal {
         new_super_block_header.journal_file_offsets = journal_file_offsets;
         new_super_block_header.reserved_metadata_space = reserved_metadata_space;
 
+        let filesystem = self.objects.root_parent_store().filesystem();
         self.super_block_manager
-            .save(
-                new_super_block_header.clone(),
-                self.objects.root_parent_store().filesystem(),
-                old_layers,
-            )
+            .save(new_super_block_header.clone(), filesystem.clone(), old_layers)
             .await?;
         {
             let mut inner = self.inner.lock();
             inner.super_block_header = new_super_block_header;
-            inner.zero_offset = Some(BLOCK_SIZE.align_down(old_super_block_offset));
+            let zero_offset = filesystem.block_size().align_down(old_super_block_offset);
+            if zero_offset > 0 {
+                inner.zero_offset = Some(zero_offset);
+            }
         }
 
         Ok(())
@@ -4582,6 +4591,130 @@ mod tests {
         );
         let restored = fs.allocator().reserve(None, current_res / 2).unwrap();
         restored.move_to(fs.object_manager().metadata_reservation(), current_res / 2);
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    // Regression test verifying that compacted journal extents are reclaimed after a remount
+    // even when no post-compaction transaction ran `Journal::pre_commit` before unmounting.
+    // Without restoring `Inner::zero_offset` on mount, repeated compaction-remount cycles leak
+    // compacted extents and eventually exhaust `metadata_reservation`.
+    #[fuchsia::test]
+    async fn test_zero_offset_preserved_across_remount() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
+        let mut fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        {
+            let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+            let store = root_volume
+                .new_volume("test", NewChildStoreOptions::default())
+                .await
+                .expect("new_volume failed");
+            let store_id = store.store_object_id();
+            let dir_id = store.root_directory_object_id();
+            let mut transaction = store
+                .new_transaction(lock_keys![LockKey::object(store_id, dir_id)], Options::default())
+                .await
+                .expect("new_transaction failed");
+            for i in 0..16 {
+                transaction.add(
+                    store_id,
+                    Mutation::replace_or_insert_object(
+                        ObjectKey::extended_attribute(dir_id, format!("attr_{i}").into_bytes()),
+                        ObjectValue::inline_extended_attribute(vec![0u8; 1024]),
+                    ),
+                );
+            }
+            transaction.commit().await.expect("commit failed");
+        }
+        fs.journal().force_compact().await.expect("force_compact failed");
+        fs.close().await.expect("close failed");
+
+        for cycle in 0..8u8 {
+            let device = fs.take_device().await;
+            device.reopen(false);
+            fs = FxFilesystem::open(device).await.expect("open failed");
+
+            let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+            let store =
+                root_volume.volume("test", StoreOptions::default()).await.expect("volume failed");
+            let store_id = store.store_object_id();
+            let dir_id = store.root_directory_object_id();
+
+            // Reserve all remaining free disk space so journal chunk allocations must come
+            // strictly from `metadata_reservation` (`M_total`).
+            let user_reservation = fs.allocator().reserve_with(None, |limit| limit);
+
+            for _ in 0..15 {
+                let mut transaction = store
+                    .new_transaction(
+                        lock_keys![LockKey::object(store_id, dir_id)],
+                        Options { reservation: ReservationOptions::Borrowed, ..Default::default() },
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                for i in 0..16 {
+                    transaction.add(
+                        store_id,
+                        Mutation::replace_or_insert_object(
+                            ObjectKey::extended_attribute(dir_id, format!("attr_{i}").into_bytes()),
+                            ObjectValue::inline_extended_attribute(vec![
+                                cycle.wrapping_add(1);
+                                1024
+                            ]),
+                        ),
+                    );
+                }
+                transaction.commit().await.expect("borrowed commit failed");
+            }
+
+            fs.journal().force_compact().await.expect("force_compact failed");
+            std::mem::drop(user_reservation);
+            fsck(fs.clone()).await.expect("fsck failed");
+            // Close immediately without committing another transaction, leaving `zero_offset`
+            // unconsumed until the next mount.
+            fs.close().await.expect("close failed");
+        }
+
+        let device = fs.take_device().await;
+        device.reopen(false);
+        fs = FxFilesystem::open(device).await.expect("open failed");
+        {
+            let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+            let store =
+                root_volume.volume("test", StoreOptions::default()).await.expect("volume failed");
+            let store_id = store.store_object_id();
+            let dir_id = store.root_directory_object_id();
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, dir_id)],
+                    Options { reservation: ReservationOptions::Borrowed, ..Default::default() },
+                )
+                .await
+                .expect("new_transaction failed");
+            transaction.add(
+                store_id,
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extended_attribute(dir_id, b"attr_0".to_vec()),
+                    ObjectValue::inline_extended_attribute(vec![0xff; 1024]),
+                ),
+            );
+            transaction.commit().await.expect("post-reopen commit failed");
+        }
+        let journal_handle = ObjectStore::open_object(
+            &fs.object_manager().root_parent_store(),
+            fs.super_block_header().journal_object_id,
+            super::journal_handle_options(),
+            None,
+        )
+        .await
+        .expect("open journal failed");
+        let allocated_size =
+            journal_handle.get_properties().await.expect("get_properties failed").allocated_size;
+        assert!(
+            allocated_size <= 4 * super::CHUNK_SIZE,
+            "expected compacted journal extents to be zeroed after remount, got allocated_size={}",
+            allocated_size,
+        );
         fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
     }
