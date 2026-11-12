@@ -77,6 +77,7 @@ lock_ordering! {
     EbpfStateLock => MemoryManagerStateLock,
     EpollStateLock => BinderProcsLevel,
     EpollStateLock => EventFdInnerLock,
+    EpollStateLock => FuseConnectionStateLock,
     EpollStateLock => MemoryPressureMonitor,
     EpollStateLock => PipeLock,
     EpollStateLock => SuspendResumeManagerInnerLock,
