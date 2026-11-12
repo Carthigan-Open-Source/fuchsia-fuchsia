@@ -78,11 +78,6 @@ constexpr zxio_object_type_t ProtocolToObjectType(std::string_view protocol) {
   if (protocol == kProtocolName<fuchsia_posix_socket::StreamSocket>) {
     return ZXIO_OBJECT_TYPE_STREAM_SOCKET;
   }
-  static_assert(kProtocolName<fuchsia_posix_socket::DatagramSocket> ==
-                "fuchsia.posix.socket.DatagramSocket");
-  if (protocol == kProtocolName<fuchsia_posix_socket::DatagramSocket>) {
-    return ZXIO_OBJECT_TYPE_DATAGRAM_SOCKET;
-  }
   static_assert(kProtocolName<fuchsia_posix_socket::SynchronousDatagramSocket> ==
                 "fuchsia.posix.socket.SynchronousDatagramSocket");
   if (protocol == kProtocolName<fuchsia_posix_socket::SynchronousDatagramSocket>) {
@@ -163,8 +158,6 @@ zx_status_t zxio_create_with_info(zx_handle_t raw_handle, const zx_info_handle_b
               storage, response.has_event() ? std::move(response.event()) : zx::eventpair{},
               fidl::ClientEnd<fuchsia_hardware_pty::Device>(queryable.TakeChannel()));
         }
-        case ZXIO_OBJECT_TYPE_DATAGRAM_SOCKET:
-          return ZX_ERR_NOT_SUPPORTED;
         case ZXIO_OBJECT_TYPE_STREAM_SOCKET: {
           const fidl::UnownedClientEnd<fuchsia_posix_socket::StreamSocket> socket(
               queryable.borrow().channel());
@@ -421,8 +414,6 @@ zx_status_t zxio_create_with_type(zxio_storage_t* storage, zxio_object_type_t ty
           storage, std::move(event),
           fidl::ClientEnd<fuchsia_posix_socket::SynchronousDatagramSocket>(std::move(client)));
     }
-    case ZXIO_OBJECT_TYPE_DATAGRAM_SOCKET:
-      return ZX_ERR_NOT_SUPPORTED;
     case ZXIO_OBJECT_TYPE_DIR: {
       zx::channel control(va_arg(args, zx_handle_t));
       if (storage == nullptr || !control.is_valid()) {

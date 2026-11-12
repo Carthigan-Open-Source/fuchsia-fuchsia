@@ -59,9 +59,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 use sync_io_client::{RemoteIo, SyncIo, SyncIoDirectory};
 use syncio::zxio::{
-    ZXIO_OBJECT_TYPE_DATAGRAM_SOCKET, ZXIO_OBJECT_TYPE_NONE, ZXIO_OBJECT_TYPE_PACKET_SOCKET,
-    ZXIO_OBJECT_TYPE_RAW_SOCKET, ZXIO_OBJECT_TYPE_STREAM_SOCKET,
-    ZXIO_OBJECT_TYPE_SYNCHRONOUS_DATAGRAM_SOCKET,
+    ZXIO_OBJECT_TYPE_NONE, ZXIO_OBJECT_TYPE_PACKET_SOCKET, ZXIO_OBJECT_TYPE_RAW_SOCKET,
+    ZXIO_OBJECT_TYPE_STREAM_SOCKET, ZXIO_OBJECT_TYPE_SYNCHRONOUS_DATAGRAM_SOCKET,
 };
 use syncio::{
     AllocateMode, XattrSetMode, Zxio, zxio_fsverity_descriptor_t, zxio_node_attr_has_t,
@@ -902,7 +901,6 @@ fn classify_remote_handle(
         }
         (zx::ObjectType::SOCKET, _)
         | (_, ZXIO_OBJECT_TYPE_SYNCHRONOUS_DATAGRAM_SOCKET)
-        | (_, ZXIO_OBJECT_TYPE_DATAGRAM_SOCKET)
         | (_, ZXIO_OBJECT_TYPE_STREAM_SOCKET)
         | (_, ZXIO_OBJECT_TYPE_RAW_SOCKET)
         | (_, ZXIO_OBJECT_TYPE_PACKET_SOCKET) => {

@@ -114,24 +114,6 @@ pub type zxio_storage_alloc = ::std::option::Option<
         out_context: *mut *mut ::std::os::raw::c_void,
     ) -> zx_status_t,
 >;
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone)]
-pub struct zxio_datagram_prelude_size {
-    pub tx: usize,
-    pub rx: usize,
-}
-#[allow(clippy::unnecessary_operation, clippy::identity_op)]
-const _: () = {
-    ["Size of zxio_datagram_prelude_size"]
-        [::std::mem::size_of::<zxio_datagram_prelude_size>() - 16usize];
-    ["Alignment of zxio_datagram_prelude_size"]
-        [::std::mem::align_of::<zxio_datagram_prelude_size>() - 8usize];
-    ["Offset of field: zxio_datagram_prelude_size::tx"]
-        [::std::mem::offset_of!(zxio_datagram_prelude_size, tx) - 0usize];
-    ["Offset of field: zxio_datagram_prelude_size::rx"]
-        [::std::mem::offset_of!(zxio_datagram_prelude_size, rx) - 8usize];
-};
-pub type zxio_datagram_prelude_size_t = zxio_datagram_prelude_size;
 pub type zxio_node_protocols_t = u64;
 pub type zxio_id_t = u64;
 pub type zxio_operations_t = u64;
