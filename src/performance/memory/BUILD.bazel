@@ -16,6 +16,7 @@ test_suite(
         "//src/performance/memory/heapdump/lib/heapdump_snapshot:heapdump-snapshot-tests",
         "//src/performance/memory/heapdump/lib/heapdump_vmo:tests",
         "//src/performance/memory/pprof:tests",
+        "//src/performance/memory/stacktrack/collector:tests",
         "//src/performance/memory/stacktrack/lib/stacktrack_snapshot:stacktrack-snapshot-tests",
         "//src/performance/memory/stacktrack/lib/stacktrack_vmo:tests",
         "//src/performance/memory/thrasher:tests",

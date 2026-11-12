@@ -19,6 +19,7 @@ package(default_applicable_licenses = ["//:license"])
 exports_files(
     ["create_raw_processes.shard.cml"],
     visibility = [
+        "//src/performance/memory/stacktrack/collector:__pkg__",
         "//zircon/system/ulib/zx/test:__pkg__",
         "//zircon/system/utest/psutils:__pkg__",
     ],
