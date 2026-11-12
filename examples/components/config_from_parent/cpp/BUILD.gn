@@ -31,18 +31,8 @@ fuchsia_structured_config_cpp_elf_lib("example_config") {
   cm_label = ":manifest"
 }
 
-fuchsia_structured_config_values("values_from_gn") {
-  cm_label = ":manifest"
-  values = {
-    greeting = "World!"
-  }
-}
-
 fuchsia_package("cpp_config_from_parent_example") {
-  deps = [
-    ":component",
-    ":values_from_gn",
-  ]
+  deps = [ ":component" ]
 }
 
 group("cpp") {
