@@ -76,7 +76,6 @@ source_set("testable_internals") {
     "persistent_status.h",
   ]
   public_deps = [
-    "//sdk/lib/syslog/cpp",
     "//src/lib/analytics/cpp/metric_properties",
     "//src/lib/uuid",
   ]

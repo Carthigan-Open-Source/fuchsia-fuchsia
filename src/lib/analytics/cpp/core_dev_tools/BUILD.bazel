@@ -18,7 +18,6 @@ fx_cc_library(
         "persistent_status.h",
     ],
     deps = [
-        "//sdk/lib/syslog/cpp",
         "//src/lib/analytics/cpp/metric_properties",
         "//src/lib/uuid",
     ],
