@@ -36,6 +36,7 @@
 #include "src/devices/pci/drivers/pci/bridge.h"
 #include "src/devices/pci/drivers/pci/bus.h"
 #include "src/devices/pci/drivers/pci/capabilities/msix.h"
+#include "src/devices/pci/drivers/pci/composite.h"
 #include "src/devices/pci/drivers/pci/test/fakes/fake_root_service.h"
 #include "src/devices/pci/drivers/pci/test/fakes/test_device.h"
 #include "src/lib/testing/predicates/status.h"
@@ -1191,6 +1192,40 @@ TEST_F(PciBusTests, AcpiDeviceCompositeSpecIncludesAcpiParent) {
   const auto& parents = specs[0].parents2();
   ASSERT_TRUE(parents.has_value());
   EXPECT_EQ(parents->size(), 2u);
+}
+
+// Functions with the same BDF in different segments get distinct composite specs that each
+// match only their own segment's PCI node.
+TEST(PciCompositeSpecTests, SpecIsSegmentScoped) {
+  auto make_spec = [](uint32_t segment_group) {
+    return pci::CreateCompositeNodeSpec(pci::CompositeInfo{
+        .vendor_id = 0x8086,
+        .device_id = 1,
+        .segment_group = segment_group,
+        .bus_id = 0x12,
+        .dev_id = 0x3,
+        .func_id = 0x4,
+    });
+  };
+  fuchsia_driver_framework::CompositeNodeSpec spec0 = make_spec(0);
+  fuchsia_driver_framework::CompositeNodeSpec spec1 = make_spec(1);
+
+  EXPECT_EQ(spec0.name(), "0000_12_03_4");
+  EXPECT_EQ(spec1.name(), "0001_12_03_4");
+
+  ASSERT_TRUE(spec1.parents2().has_value());
+  const auto& rules = spec1.parents2()->at(0).bind_rules();
+  auto segment_rule = std::ranges::find_if(
+      rules, [](const auto& rule) { return rule.key() == bind_fuchsia_pci::SEGMENT; });
+  ASSERT_NE(segment_rule, rules.end());
+  ASSERT_EQ(segment_rule->values().size(), 1u);
+  EXPECT_EQ(segment_rule->values()[0].int_value().value(), 1u);
+
+  const auto& properties = spec1.parents2()->at(0).properties();
+  auto segment_property = std::ranges::find_if(
+      properties, [](const auto& prop) { return prop.key() == bind_fuchsia_pci::SEGMENT; });
+  ASSERT_NE(segment_property, properties.end());
+  EXPECT_EQ(segment_property->value().int_value().value(), 1u);
 }
 
 // A composite spec rejected with a domain error leaves the device and its fragment node in place.

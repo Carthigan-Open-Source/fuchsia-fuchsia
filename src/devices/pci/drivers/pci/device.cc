@@ -276,13 +276,14 @@ zx_status_t Device::Publish() {
         .subclass = subclass(),
         .program_interface = prog_if(),
         .revision_id = rev_id(),
+        .segment_group = segment_group(),
         .bus_id = bus_id(),
         .dev_id = dev_id(),
         .func_id = func_id(),
         .has_acpi = has_acpi(),
     };
 
-    composite_spec = CreateCompositeNodeSpec(node_name(), pci_info);
+    composite_spec = CreateCompositeNodeSpec(pci_info);
   }
 
   zx::result node_res = bdi()->AddDeviceNode(node_name(), std::move(handler), pci_device_props,
