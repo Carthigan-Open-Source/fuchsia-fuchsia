@@ -35,6 +35,14 @@ from honeydew.affordances.drivers.fake_battery import (
     fake_battery as fake_battery_affordance,
 )
 from honeydew.affordances.drivers.hardware.power import power as hardware_power
+from honeydew.affordances.hello_fuchsia import (
+    hello_fuchsia as hello_fuchsia_affordance,
+)
+from honeydew.affordances.hello_fuchsia import (
+    hello_fuchsia_using_fc,
+    hello_fuchsia_using_ffx,
+)
+from honeydew.affordances.hello_fuchsia import types as hello_fuchsia_types
 from honeydew.affordances.hello_world import (
     hello_world as hello_world_affordance,
 )
@@ -740,6 +748,25 @@ class FuchsiaDevice(
         return hello_world_affordance.HelloWorld(
             device_name=self.device_name,
             ffx=self.ffx,
+        )
+
+    @properties.Affordance
+    def hello_fuchsia(self) -> hello_fuchsia_affordance.HelloFuchsia:
+        """Returns a HelloFuchsia affordance object.
+
+        Returns:
+            hello_fuchsia_using_fc.HelloFuchsiaUsingFc |
+            hello_fuchsia_using_ffx.HelloFuchsiaUsingFfx object
+        """
+        impl = self._get_hello_fuchsia_affordance_implementation()
+        if impl == hello_fuchsia_types.Implementation.FFX:
+            return hello_fuchsia_using_ffx.HelloFuchsiaUsingFfx(
+                device_name=self.device_name,
+                ffx=self.ffx,
+            )
+        return hello_fuchsia_using_fc.HelloFuchsiaUsingFc(
+            device_name=self.device_name,
+            fuchsia_controller=self.fuchsia_controller,
         )
 
     # List all the public methods
@@ -1677,4 +1704,32 @@ class FuchsiaDevice(
             raise errors.ConfigError(
                 f"Invalid value passed in config['affordances']['tracing']['implementation']. "
                 f"Valid values are: {list(map(str, tracing_types.Implementation))}"
+            ) from err
+
+    def _get_hello_fuchsia_affordance_implementation(
+        self,
+        should_exist: bool = False,
+    ) -> hello_fuchsia_types.Implementation:
+        """Parses the hello_fuchsia affordance config and returns which implementation to use."""
+        if self._config is None:
+            return hello_fuchsia_types.Implementation.FFX
+
+        hello_fuchsia_affordance_implementation: str | None = (
+            common.read_from_dict(
+                self._config,
+                key_path=("affordances", "hello_fuchsia", "implementation"),
+                should_exist=should_exist,
+            )
+        )
+        if hello_fuchsia_affordance_implementation is None:
+            return hello_fuchsia_types.Implementation.FFX
+
+        try:
+            return hello_fuchsia_types.Implementation(
+                hello_fuchsia_affordance_implementation
+            )
+        except ValueError as err:
+            raise errors.ConfigError(
+                f"Invalid value passed in config['affordances']['hello_fuchsia']['implementation']. "
+                f"Valid values are: {list(map(str, hello_fuchsia_types.Implementation))}"
             ) from err

@@ -26,6 +26,11 @@ from honeydew.affordances.connectivity.bluetooth.gap import gap
 from honeydew.affordances.connectivity.wlan.core import wlan_core
 from honeydew.affordances.connectivity.wlan.wlan_policy import wlan_policy
 from honeydew.affordances.drivers.fake_battery import fake_battery
+from honeydew.affordances.hello_fuchsia import (
+    hello_fuchsia_using_fc,
+    hello_fuchsia_using_ffx,
+)
+from honeydew.affordances.hello_fuchsia import types as hello_fuchsia_types
 from honeydew.affordances.hello_world import hello_world
 from honeydew.affordances.location import location
 from honeydew.affordances.power.system_power_state_controller import (
@@ -753,6 +758,119 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             hello_world.HelloWorld,
         )
         mock_ffx_check_connection.assert_called_once()
+
+    @mock.patch.object(
+        ffx.FFX,
+        "check_connection",
+        autospec=True,
+    )
+    def test_hello_fuchsia(
+        self,
+        mock_ffx_check_connection: mock.Mock,
+    ) -> None:
+        """Test case to make sure fuchsia_device supports hello_fuchsia affordance
+        implemented using ffx by default."""
+        self.assertIsInstance(
+            self.fd_fc_obj.hello_fuchsia,
+            hello_fuchsia_using_ffx.HelloFuchsiaUsingFfx,
+        )
+        mock_ffx_check_connection.assert_called_once()
+
+    @parameterized.expand(
+        [
+            param(
+                label="when_config_is_none",
+                config=None,
+                expected_impl=hello_fuchsia_types.Implementation.FFX,
+                expected_cls=hello_fuchsia_using_ffx.HelloFuchsiaUsingFfx,
+            ),
+            param(
+                label="when_hello_fuchsia_config_is_missing",
+                config={"affordances": {}},
+                expected_impl=hello_fuchsia_types.Implementation.FFX,
+                expected_cls=hello_fuchsia_using_ffx.HelloFuchsiaUsingFfx,
+            ),
+            param(
+                label="when_hello_fuchsia_config_is_fuchsia_controller",
+                config={
+                    "affordances": {
+                        "hello_fuchsia": {
+                            "implementation": "fuchsia-controller",
+                        },
+                    },
+                },
+                expected_impl=hello_fuchsia_types.Implementation.FUCHSIA_CONTROLLER,
+                expected_cls=hello_fuchsia_using_fc.HelloFuchsiaUsingFc,
+            ),
+            param(
+                label="when_hello_fuchsia_config_is_ffx",
+                config={
+                    "affordances": {
+                        "hello_fuchsia": {
+                            "implementation": "ffx",
+                        },
+                    },
+                },
+                expected_impl=hello_fuchsia_types.Implementation.FFX,
+                expected_cls=hello_fuchsia_using_ffx.HelloFuchsiaUsingFfx,
+            ),
+        ],
+        name_func=_custom_test_name_func,
+    )
+    def test_hello_fuchsia_implementation_selection(
+        self,
+        label: str,  # pylint: disable=unused-argument
+        config: dict[str, Any] | None,
+        expected_impl: hello_fuchsia_types.Implementation,
+        expected_cls: type[Any],
+    ) -> None:
+        """Test FuchsiaDevice._get_hello_fuchsia_affordance_implementation and .hello_fuchsia."""
+        original_config = self.fd_fc_obj._config
+        self.fd_fc_obj.__dict__.pop("hello_fuchsia", None)
+        try:
+            self.fd_fc_obj._config = config
+            self.assertEqual(
+                self.fd_fc_obj._get_hello_fuchsia_affordance_implementation(),
+                expected_impl,
+            )
+            with (
+                mock.patch.object(
+                    ffx.FFX,
+                    "check_connection",
+                    autospec=True,
+                ),
+                mock.patch.object(
+                    fc_transport.FuchsiaController,
+                    "check_connection",
+                    autospec=True,
+                ),
+            ):
+                self.assertIsInstance(
+                    self.fd_fc_obj.hello_fuchsia, expected_cls
+                )
+        finally:
+            self.fd_fc_obj.__dict__.pop("hello_fuchsia", None)
+            self.fd_fc_obj._config = original_config
+
+    def test_hello_fuchsia_invalid_config(self) -> None:
+        """Test FuchsiaDevice._get_hello_fuchsia_affordance_implementation raises ConfigError."""
+        original_config = self.fd_fc_obj._config
+        self.fd_fc_obj.__dict__.pop("hello_fuchsia", None)
+        try:
+            self.fd_fc_obj._config = {
+                "affordances": {
+                    "hello_fuchsia": {
+                        "implementation": "invalid-impl",
+                    },
+                },
+            }
+            with self.assertRaises(errors.ConfigError):
+                self.fd_fc_obj._get_hello_fuchsia_affordance_implementation()
+            with self.assertRaises(errors.ConfigError):
+                _ = self.fd_fc_obj.hello_fuchsia
+        finally:
+            self.fd_fc_obj.__dict__.pop("hello_fuchsia", None)
+            self.fd_fc_obj._config = original_config
 
     @mock.patch.object(
         ffx.FFX,
