@@ -12,10 +12,6 @@
     },
     children: [
         {
-            name: "config",
-            url: "#meta/critical-services_config.cm",
-        },
-        {
             name: "critical-services",
             url: "#meta/critical-services.cm",
             startup: "eager",
@@ -26,6 +22,16 @@
         },
     ],
     capabilities: [
+        {
+            config: "fuchsia.diagnostics.ExceptionHandlerAvailable",
+            type: "bool",
+            value: false,
+        },
+        {
+            config: "fuchsia.diagnostics.StorageStallWatchdogEnabled",
+            type: "bool",
+            value: false,
+        },
         {
             directory: "input",
             rights: [ "r*" ],
@@ -44,7 +50,7 @@
                 "fuchsia.diagnostics.ExceptionHandlerAvailable",
                 "fuchsia.diagnostics.StorageStallWatchdogEnabled",
             ],
-            from: "#config",
+            from: "self",
             to: "#critical-services",
         },
         {
