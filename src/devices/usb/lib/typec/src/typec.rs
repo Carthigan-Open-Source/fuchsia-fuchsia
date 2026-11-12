@@ -5,8 +5,8 @@
 //! Driver integration traits for [`TypecPort`], split into three roles:
 //! - [`PortController`]: hardware mechanism (CC and VBUS register operations), kept separate from
 //!   policy so register-layer crates can implement it independently of board wiring.
-//! - [`Typec`]: board and product policy (embedding [`TypecPort`] and handling attach, detach, and
-//!   unattached transitions).
+//! - [`Typec`]: board and product policy (embedding [`TypecPort`] and handling attach, Sink `Rp`,
+//!   detach, and unattached transitions).
 //! - [`TypecExt`]: blanket-implemented entry points and queries callers invoke on the driver,
 //!   kept separate from [`Typec`] so drivers cannot override state-machine invariants.
 
@@ -43,12 +43,14 @@ pub trait PortController: Send + Sync + 'static {
 /// Board and product policy a driver implements to integrate [`TypecPort`]: the state container
 /// and the callbacks the connection state machine invokes on transitions.
 ///
-/// Callbacks run sequentially on the port actor without holding the port lock. Sync [`TypecExt`]
-/// queries (which already reflect the candidate attachment during [`Self::on_partner_attached`],
-/// rolling back to `AttachWait` on `Err`) and [`TypecExt::sample_attachable_role`] are safe
-/// inside them; awaiting same-port actor commands (`handle_*`, `sync_initial_state`) or
-/// [`TypecExt::wait_for_debounce`] inside a callback (directly or via another task) deadlocks
-/// the actor; spawn an independent task if a follow-up command is needed.
+/// Callbacks run sequentially on the port actor without holding the port lock and should complete
+/// in bounded time so queued transitions and Spec response windows (such as `tSinkAdj`) are not
+/// delayed. Sync [`TypecExt`] queries (which already reflect the candidate attachment during
+/// [`Self::on_partner_attached`], rolling back to `AttachWait` on `Err`) and
+/// [`TypecExt::sample_attachable_role`] are safe inside them; awaiting same-port actor commands
+/// (`handle_*`, `sync_initial_state`) or [`TypecExt::wait_for_debounce`] inside a callback
+/// (directly or via another task) deadlocks the actor; spawn an independent task if a follow-up
+/// command is needed.
 pub trait Typec: PortController {
     /// Returns a reference to the driver's [`TypecPort`] state container.
     fn typec(&self) -> &TypecPort;
@@ -60,7 +62,9 @@ pub trait Typec: PortController {
 
     /// Invoked on transitioning to `Attached.SNK`, `DebugAccessory.SNK` (distinguished via
     /// [`TypecExt::accessory`]), or `Attached.SRC`: after `tCCDebounce`, or immediately for a
-    /// Source partner already attached with VBUS during [`TypecExt::sync_initial_state`].
+    /// Source partner already attached with VBUS during [`TypecExt::sync_initial_state`]. For
+    /// [`PowerRole::Sink`], read the initial committed `Rp` advertisement via
+    /// [`TypecExt::sink_rp_level`]; later changes arrive via [`Self::on_sink_rp_changed`].
     ///
     /// On `Err`, the port holds the partner in `AttachWait` until its CC terminations change and
     /// does not call [`Self::on_partner_detached`], so retry transient bus errors internally and
@@ -71,6 +75,21 @@ pub trait Typec: PortController {
         _wake_lease: Option<&zx::EventPair>,
     ) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
+    }
+
+    /// Invoked when the partner Source changes its `Rp` current advertisement (`Default`,
+    /// `Rp1_5A`, `Rp3_0A`) after attaching as a Sink (`Attached.SNK`, or `DebugAccessory.SNK`
+    /// whose level comes from its `Rp` pair per USB Type-C R2.5 Table B-2), once the new level has
+    /// been debounced for `tRpValueChange` (§4.5.2.3, §4.6.2.1). Read the attach-time level via
+    /// [`TypecExt::sink_rp_level`] inside [`Self::on_partner_attached`]; because the new level is
+    /// already committed when this runs, handle or retry any current-limit update failure
+    /// internally.
+    fn on_sink_rp_changed(
+        &self,
+        _rp: RpValue,
+        _wake_lease: Option<&zx::EventPair>,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
     }
 
     /// Invoked upon completing disconnect debounce and transitioning out of `Attached.*`.
@@ -185,8 +204,8 @@ pub trait TypecExt: Typec {
         self.typec().state.lock().machine.accessory()
     }
 
-    /// Returns the `Rp` level the attached Source advertised when it attached; later `Rp` changes
-    /// are not yet tracked. `None` unless attached as a Sink.
+    /// Returns the `Rp` level the attached Source advertises, as last reported through
+    /// [`Typec::on_sink_rp_changed`] or committed at attach; `None` unless attached as a Sink.
     fn sink_rp_level(&self) -> Option<RpValue> {
         self.typec().state.lock().machine.sink_rp_level()
     }
@@ -237,7 +256,8 @@ pub trait TypecExt: Typec {
         self.typec().state.lock().is_busy()
     }
 
-    /// Returns the [`DebounceDirection`] of the currently active debounce task, if any.
+    /// Returns the [`DebounceDirection`] of an active attach or disconnect debounce, if any
+    /// (`None` during a Sink `tRpValueChange` window, while [`Self::is_busy`] is `true`).
     fn active_debounce_direction(&self) -> Option<DebounceDirection> {
         self.typec().state.lock().active_direction()
     }

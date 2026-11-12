@@ -514,23 +514,27 @@ async fn test_cold_boot_while_toggling_runs_on_unattached() {
 }
 
 /// Verifies that each debounce uses its own configured duration: `tCCDebounce` for attach,
-/// `tPDDebounce` for `AttachWait.SNK` exit, and `tSRCDisconnect` for a Source disconnect.
+/// `tPDDebounce` for `AttachWait.SNK` exit, `tSRCDisconnect` for a Source disconnect, and
+/// `tRpValueChange` for a Sink `Rp` change.
 #[fuchsia::test]
 fn test_custom_debounce_durations_select_by_phase() {
     const ATTACH: zx::BootDuration = zx::BootDuration::from_millis(150);
     const SNK_EXIT: zx::BootDuration = zx::BootDuration::from_millis(15);
     const SOURCE_DISCONNECT: zx::BootDuration = zx::BootDuration::from_millis(10);
+    const RP_CHANGE: zx::BootDuration = zx::BootDuration::from_millis(12);
     let mut exec = fasync::TestExecutor::new_with_fake_time();
     exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
     let scope = fasync::Scope::new();
     let open = CcStatus::default();
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
+    let snk_cc1_3a0 = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
     let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
     let tcpc = FakeTcpc::new_with_port(
         TypecPort::new(scope.to_handle())
             .with_cc_debounce(ATTACH)
             .with_pd_debounce(SNK_EXIT)
-            .with_src_disconnect(SOURCE_DISCONNECT),
+            .with_src_disconnect(SOURCE_DISCONNECT)
+            .with_rp_value_change(RP_CHANGE),
         open,
     );
 
@@ -567,6 +571,8 @@ fn test_custom_debounce_durations_select_by_phase() {
     step(&mut exec, open, SNK_EXIT, TypecState::AttachWaitSnk, TypecState::UnattachedSnk);
 
     step(&mut exec, snk_cc1, ATTACH, TypecState::AttachWaitSnk, TypecState::AttachedSnk);
+    step(&mut exec, snk_cc1_3a0, RP_CHANGE, TypecState::AttachedSnk, TypecState::AttachedSnk);
+    assert_eq!(*tcpc.events.lock().last().unwrap(), "sink_rp:Rp3_0A:lease=false");
 
     // Detach Sink via VBUS loss, then check `ATTACH` and `SOURCE_DISCONNECT` on `Attached.SRC`.
     tcpc.set_cc(open);

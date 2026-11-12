@@ -27,6 +27,7 @@ async fn test_sink_and_source_debounce() {
         disconnect_count: 0u64,
         debounce_cancelled_count: 0u64,
         pending_timer: "none",
+        rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
         source_attach_failure_count: 0u64,
     });
@@ -107,6 +108,7 @@ async fn test_sink_and_source_debounce() {
         disconnect_count: 1u64,
         debounce_cancelled_count: 2u64,
         pending_timer: "none",
+        rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
         source_attach_failure_count: 0u64,
     });
@@ -132,7 +134,7 @@ async fn test_sink_and_source_debounce() {
 
 /// Verifies that same-pin `Rp` updates keep `tCCDebounce` running, `Attached.SNK` preserves its
 /// committed orientation across CC noise while VBUS stays present, and VBUS loss re-debounces on a
-/// swapped pin.
+/// swapped pin or DTS `Rp` pair.
 #[fuchsia::test]
 async fn test_attached_sink_same_pin_and_pin_swap_debounce() {
     let scope = fasync::Scope::new();
@@ -143,7 +145,7 @@ async fn test_attached_sink_same_pin_and_pin_swap_debounce() {
     let tcpc = FakeTcpc::new(&scope, open);
 
     // 1. Same-pin interrupt (`SnkDefault -> SnkPower3_0` on `CC1`) during `tCCDebounce` keeps the
-    // existing attach debounce running.
+    // existing attach debounce running; the rise commits after `tRpValueChange`.
     tcpc.events.lock().clear();
     let gate = tcpc.port.debounce_gate().lock().await;
     tcpc.set_cc(snk_cc1);
@@ -155,6 +157,16 @@ async fn test_attached_sink_same_pin_and_pin_swap_debounce() {
     tcpc.wait_for_debounce().await;
     assert!(tcpc.is_connected());
     assert_eq!(tcpc.cc_status(), snk_cc1_3a0);
+
+    // Same-pin dynamic Rp update while attached as Sink emits `on_sink_rp_changed` once the new
+    // level survives `tRpValueChange`.
+    tcpc.events.lock().clear();
+    tcpc.set_cc(snk_cc1);
+    tcpc.handle_cc_status(None).await.unwrap();
+    tcpc.wait_for_debounce().await;
+    assert_eq!(*tcpc.events.lock(), vec!["sink_rp:Default:lease=false"]);
+    assert_eq!(tcpc.active_debounce_direction(), None);
+    assert_eq!(tcpc.cc_status(), snk_cc1);
 
     // 2. While VBUS stays present, noisy `Ra/Ra` or opposite-pin `snk_cc2` samples keep
     // `Attached.SNK` at its committed `Normal` orientation (R2.5 §4.5.2.2.5.1-2).
@@ -177,6 +189,23 @@ async fn test_attached_sink_same_pin_and_pin_swap_debounce() {
     tcpc.handle_vbus_change(None).await.unwrap();
     assert!(tcpc.is_connected());
     assert_eq!(tcpc.orientation(), Some(fconnector::Orientation::Reverse));
+
+    // 4. Dynamic `Rp` change on an attached Sink Debug Accessory
+    // (`SnkPower3_0/SnkDefault -> SnkPower1_5/SnkDefault`) emits `on_sink_rp_changed(Rp1_5A)`.
+    let snk_dbg_3a0 = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::SnkDefault);
+    let snk_dbg_1a5 = CcStatus::new(CcPinState::SnkPower1_5, CcPinState::SnkDefault);
+    tcpc.set_cc(snk_dbg_3a0);
+    tcpc.set_vbus_present(false);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    tcpc.wait_for_debounce().await;
+    tcpc.set_vbus_present(true);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    assert_eq!(tcpc.accessory(), Some(Accessory::DebugAccessorySnk));
+    tcpc.events.lock().clear();
+    tcpc.set_cc(snk_dbg_1a5);
+    tcpc.handle_cc_status(None).await.unwrap();
+    tcpc.wait_for_debounce().await;
+    assert_eq!(*tcpc.events.lock(), vec!["sink_rp:Rp1_5A:lease=false"]);
 }
 
 /// Verifies that same-pin recovery cancels an uncommitted `Attached.SRC` disconnect debounce, and

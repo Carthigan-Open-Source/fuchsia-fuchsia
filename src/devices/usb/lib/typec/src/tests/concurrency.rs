@@ -324,11 +324,12 @@ async fn test_queued_cc_change_waits_for_attach_callback() {
 
 /// Verifies that `CC_STATUS` and VBUS commands queued while a callback is in flight execute
 /// sequentially in FIFO order on `port.scope` (even if an intermediate caller drops its future),
-/// hold each command's wake lease across its turn, and return independent per-turn results.
+/// hand wake leases to spawned debounce timers, and return independent per-turn results.
 #[fuchsia::test]
 async fn test_fifo_queued_commands_and_wake_leases() {
     let scope = fasync::Scope::new();
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
+    let snk_cc1_3a0 = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
     let tcpc = FakeTcpc::new(&scope, snk_cc1);
 
     let (attach_hold, attach_started_rx) = tcpc.attach.arm().await;
@@ -350,6 +351,7 @@ async fn test_fifo_queued_commands_and_wake_leases() {
         assert!(poll!(&mut dropped_cc).is_pending());
     }
 
+    tcpc.set_cc(snk_cc1_3a0);
     let mut vbus_1 = pin!(tcpc.handle_vbus_change(Some(vbus_lease)));
     assert!(poll!(&mut vbus_1).is_pending());
 
@@ -362,18 +364,33 @@ async fn test_fifo_queued_commands_and_wake_leases() {
     assert!(tcpc.port.state.lock().runner.actor_running);
     assert_eq!(tcpc.port.state.lock().runner.queue.len(), 3);
 
+    let debounce_gate = tcpc.port.debounce_gate().lock().await;
     drop(attach_hold);
     let (r1, v1) = futures::join!(cc_1, vbus_1);
     r1.unwrap();
     v1.unwrap();
     assert_eq!(tcpc.cc_read_count.load(Ordering::SeqCst), reads_before + 2);
-    for peer in [&cc_peer_1, &cc_peer_2, &vbus_peer] {
+    assert_eq!(
+        cc_peer_1.wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+        zx::WaitResult::TimedOut(zx::Signals::empty())
+    );
+    for peer in [&cc_peer_2, &vbus_peer] {
         assert!(
             peer.wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
                 .to_result()
                 .is_ok()
         );
     }
+
+    drop(debounce_gate);
+    tcpc.wait_for_debounce().await;
+    assert!(
+        cc_peer_1
+            .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+            .to_result()
+            .is_ok()
+    );
+    assert_eq!(*tcpc.events.lock(), vec!["attached:Sink:lease=false", "sink_rp:Rp3_0A:lease=true"]);
 
     // Queued callers each run their own hardware read and observe their own `Result`.
     let (cc_hold, cc_started_rx) = tcpc.cc_read.arm().await;

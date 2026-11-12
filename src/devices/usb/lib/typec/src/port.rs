@@ -26,6 +26,9 @@ pub(crate) const DEFAULT_T_PD_DEBOUNCE: zx::BootDuration = zx::BootDuration::fro
 /// `SRC.Open`; R2.5 Table 4-34).
 pub(crate) const DEFAULT_T_SRC_DISCONNECT: zx::BootDuration = zx::BootDuration::ZERO;
 
+/// Default `tRpValueChange` (15ms within the 10ms - 20ms window; R2.5 Table 4-34).
+pub(crate) const DEFAULT_T_RP_VALUE_CHANGE: zx::BootDuration = zx::BootDuration::from_millis(15);
+
 /// Connection state of a Type-C port, named as in USB Type-C R2.5 §4.5.2.2.
 ///
 /// New spec states may be added, so drivers should use the query methods
@@ -144,6 +147,8 @@ pub(crate) struct PortConfig {
     pub(crate) pd_debounce: zx::BootDuration,
     /// `tSRCDisconnect`, before `Attached.SRC` exits on `SRC.Open`.
     pub(crate) src_disconnect: zx::BootDuration,
+    /// `tRpValueChange`, before reporting a new `Attached.SNK` `Rp` level.
+    pub(crate) rp_value_change: zx::BootDuration,
 }
 
 /// USB Type-C Port state container embedded in a driver implementing [`crate::Typec`].
@@ -180,7 +185,8 @@ impl fmt::Debug for TypecPort {
         debug
             .field("cc_debounce", &self.config.cc_debounce)
             .field("pd_debounce", &self.config.pd_debounce)
-            .field("src_disconnect", &self.config.src_disconnect);
+            .field("src_disconnect", &self.config.src_disconnect)
+            .field("rp_value_change", &self.config.rp_value_change);
         if let Some(last_updated_time) = last_updated_time {
             debug.field("last_updated_time", &last_updated_time);
         }
@@ -190,7 +196,7 @@ impl fmt::Debug for TypecPort {
 
 impl TypecPort {
     /// Creates a new [`TypecPort`] with USB Type-C timing (`tCCDebounce` 170ms, `tPDDebounce`
-    /// 20ms, `tSRCDisconnect` 0ms) and `DebugAccessory.SNK` disabled.
+    /// 20ms, `tSRCDisconnect` 0ms, `tRpValueChange` 15ms) and `DebugAccessory.SNK` disabled.
     ///
     /// Cancelling `scope` aborts in-flight runner tasks and timers without invoking detach
     /// callbacks (whereas closing `scope` blocks new actor spawns and timers while letting an
@@ -203,6 +209,7 @@ impl TypecPort {
                 cc_debounce: DEFAULT_T_CC_DEBOUNCE,
                 pd_debounce: DEFAULT_T_PD_DEBOUNCE,
                 src_disconnect: DEFAULT_T_SRC_DISCONNECT,
+                rp_value_change: DEFAULT_T_RP_VALUE_CHANGE,
             },
             state: Mutex::new(PortState::new()),
             #[cfg(test)]
@@ -239,6 +246,15 @@ impl TypecPort {
     /// Out-of-range durations (such as `> 20ms`) are permitted for deterministic unit testing.
     pub const fn with_src_disconnect(mut self, t_src_disconnect: zx::BootDuration) -> Self {
         self.config.src_disconnect = t_src_disconnect;
+        self
+    }
+
+    /// Configures `tRpValueChange` (10ms - 20ms; defaults to 15ms), used before reporting a Sink
+    /// `Rp` change via [`crate::Typec::on_sink_rp_changed`] (R2.5 §4.5.2.3).
+    ///
+    /// Out-of-range durations (such as `0ms`) are permitted for deterministic unit testing.
+    pub const fn with_rp_value_change(mut self, t_rp_value_change: zx::BootDuration) -> Self {
+        self.config.rp_value_change = t_rp_value_change;
         self
     }
 

@@ -87,6 +87,7 @@ async fn test_attach_debounce_cancellation_and_pin_swap() {
         disconnect_count: 0u64,
         debounce_cancelled_count: 3u64,
         pending_timer: "none",
+        rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
         source_attach_failure_count: 0u64,
     });

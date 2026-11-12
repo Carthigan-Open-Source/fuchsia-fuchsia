@@ -13,7 +13,8 @@ mod spec;
 mod vbus;
 
 pub(in crate::tests) use crate::port::{
-    DEFAULT_T_CC_DEBOUNCE, DEFAULT_T_PD_DEBOUNCE, DEFAULT_T_SRC_DISCONNECT,
+    DEFAULT_T_CC_DEBOUNCE, DEFAULT_T_PD_DEBOUNCE, DEFAULT_T_RP_VALUE_CHANGE,
+    DEFAULT_T_SRC_DISCONNECT,
 };
 pub(in crate::tests) use crate::*;
 pub(in crate::tests) use anyhow::Result;

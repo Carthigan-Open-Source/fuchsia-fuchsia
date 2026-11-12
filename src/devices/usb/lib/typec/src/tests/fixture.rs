@@ -154,6 +154,7 @@ impl FakeTcpc {
             TypecPort::new(scope.to_handle())
                 .with_cc_debounce(zx::BootDuration::ZERO)
                 .with_pd_debounce(zx::BootDuration::ZERO)
+                .with_rp_value_change(zx::BootDuration::ZERO)
                 .with_sink_debug_accessory_mode(true),
             initial_cc,
         )
@@ -280,6 +281,14 @@ impl PortController for FakeTcpc {
 impl Typec for FakeTcpc {
     fn typec(&self) -> &TypecPort {
         &self.port
+    }
+
+    async fn on_sink_rp_changed(&self, rp: RpValue, wake_lease: Option<&zx::EventPair>) {
+        let _guard = ActiveCallbackGuard::enter(&self.active_callbacks);
+        if self.yield_in_callbacks.load(Ordering::SeqCst) {
+            fasync::yield_now().await;
+        }
+        self.events.lock().push(format!("sink_rp:{rp:?}:lease={}", wake_lease.is_some()));
     }
 
     async fn on_unattached(&self) {

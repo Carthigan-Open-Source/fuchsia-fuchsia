@@ -83,6 +83,391 @@ async fn test_debug_accessory_exits_only_on_vbus_loss() {
     assert_eq!(tcpc.events.lock().iter().filter(|e| e.starts_with("detached")).count(), 1);
 }
 
+/// Verifies that an `Rp` level rise during `tCCDebounce` is reported only after it has been
+/// stable for `tRpValueChange` (R2.5 §4.5.2.3.1.2), not at attach, and holds the caller's wake
+/// lease across both `on_partner_attached` and `on_sink_rp_changed`.
+#[fuchsia::test]
+fn test_rp_change_during_cc_debounce_honors_rp_value_change() {
+    const CC_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(10);
+    const RP_CHANGE: zx::BootDuration = zx::BootDuration::from_millis(20);
+    const HALF_DEBOUNCE: fasync::MonotonicDuration = fasync::MonotonicDuration::from_millis(5);
+    const BEFORE_RP_END: fasync::MonotonicDuration = fasync::MonotonicDuration::from_millis(19);
+    const ONE_MS: fasync::MonotonicDuration = fasync::MonotonicDuration::from_millis(1);
+
+    let mut exec = fasync::TestExecutor::new_with_fake_time();
+    let scope = fasync::Scope::new();
+    let tcpc = FakeTcpc::new_with_port(
+        TypecPort::new(scope.to_handle())
+            .with_cc_debounce(CC_DEBOUNCE)
+            .with_pd_debounce(zx::BootDuration::ZERO)
+            .with_rp_value_change(RP_CHANGE)
+            .with_sink_debug_accessory_mode(true),
+        OPEN,
+    );
+    {
+        let mut init = pin!(tcpc.sync_initial_state(None));
+        assert_matches!(exec.run_until_stalled(&mut init), Poll::Ready(Ok(())));
+    }
+    tcpc.events.lock().clear();
+
+    let (lease, observer) = zx::EventPair::create();
+    tcpc.set_cc(SNK_CC1);
+    {
+        let mut fut = pin!(tcpc.handle_cc_status(Some(lease)));
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
+    }
+    let _ = exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
+    exec.set_fake_time(exec.now() + HALF_DEBOUNCE);
+    assert!(!exec.wake_expired_timers());
+    tcpc.set_cc(SNK_CC1_3A0);
+    {
+        let mut fut = pin!(tcpc.handle_cc_status(None));
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
+    }
+
+    // `tCCDebounce` commits `Default` and starts `tRpValueChange`, keeping `lease` open.
+    let _ = exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
+    exec.set_fake_time(exec.now() + HALF_DEBOUNCE);
+    assert!(exec.wake_expired_timers());
+    {
+        let mut idle = pin!(tcpc.wait_for_debounce());
+        assert!(exec.run_until_stalled(&mut idle).is_pending());
+    }
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
+    assert_eq!(*tcpc.events.lock(), vec!["attached:Sink:lease=true"]);
+    assert_eq!(
+        observer
+            .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+            .to_result(),
+        Err(zx::Status::TIMED_OUT)
+    );
+
+    exec.set_fake_time(exec.now() + BEFORE_RP_END);
+    assert!(!exec.wake_expired_timers());
+    {
+        let mut idle = pin!(tcpc.wait_for_debounce());
+        assert!(exec.run_until_stalled(&mut idle).is_pending());
+    }
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
+    assert_eq!(
+        observer
+            .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+            .to_result(),
+        Err(zx::Status::TIMED_OUT)
+    );
+
+    exec.set_fake_time(exec.now() + ONE_MS);
+    assert!(exec.wake_expired_timers());
+    {
+        let mut idle = pin!(tcpc.wait_for_debounce());
+        assert_matches!(exec.run_until_stalled(&mut idle), Poll::Ready(()));
+    }
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Rp3_0A));
+    assert_eq!(*tcpc.events.lock(), vec!["attached:Sink:lease=true", "sink_rp:Rp3_0A:lease=true"]);
+    assert!(
+        observer
+            .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+            .is_ok()
+    );
+}
+
+/// Verifies that an `Rp` level drop during `tCCDebounce` attaches at the lower level without
+/// reporting the stale higher one: a Sink starts in `PowerDefault.SNK` and never draws more than
+/// the current advertisement (R2.5 §4.5.2.3, §4.5.2.3.2.1, §4.5.2.3.3.1).
+#[fuchsia::test]
+async fn test_rp_drop_during_cc_debounce_attaches_at_lower_level() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached(&scope).await;
+    tcpc.events.lock().clear();
+    let gate = tcpc.port.debounce_gate().lock().await;
+    tcpc.set_cc(SNK_CC1_3A0);
+    tcpc.handle_cc_status(None).await.unwrap();
+    tcpc.set_cc(SNK_CC1);
+    tcpc.handle_cc_status(None).await.unwrap();
+    drop(gate);
+    tcpc.wait_for_debounce().await;
+
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(*tcpc.events.lock(), vec!["attached:Sink:lease=false"]);
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
+    assert_eq!(tcpc.port.state.lock().machine.debounce_timer(), None);
+    assert!(!tcpc.is_busy());
+}
+
+/// Verifies that `sink_rp_level` reports the committed `Rp` level only while attached as a Sink,
+/// and a new level only once it has been stable for `tRpValueChange` (R2.5 §4.5.2.3).
+#[fuchsia::test]
+async fn test_sink_rp_level_reports_committed_level() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached(&scope).await;
+    assert_eq!(tcpc.sink_rp_level(), None);
+
+    settle(&tcpc, SNK_CC1).await;
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
+
+    let gate = tcpc.port.debounce_gate().lock().await;
+    tcpc.set_cc(SNK_CC1_3A0);
+    tcpc.handle_cc_status(None).await.unwrap();
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
+    drop(gate);
+    tcpc.wait_for_debounce().await;
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Rp3_0A));
+
+    tcpc.set_vbus_present(false);
+    tcpc.handle_vbus_change(None).await.unwrap();
+    tcpc.wait_for_debounce().await;
+    assert_eq!(tcpc.sink_rp_level(), None);
+
+    tcpc.set_vbus_present(true);
+    settle(&tcpc, OPEN).await;
+    settle(&tcpc, SRC_CC1).await;
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
+    assert_eq!(tcpc.sink_rp_level(), None);
+}
+
+/// Verifies that an `Rp` fall commits within a single `tRpValueChange` window even when ground
+/// offset under load makes CC chatter between `SNK.Default`, `SNK.Open`, and `SNK.Power1.5` faster
+/// than `tRpValueChange` (R2.5 §4.5.2.3.2.2, §4.5.2.3.3.2, Table 4-32 `tSinkAdj`), and that VBUS
+/// loss during an active `tRpValueChange` window detaches without firing `on_sink_rp_changed`.
+#[fuchsia::test]
+fn test_rp_fall_chatter_and_vbus_loss_cancellation() {
+    const SNK_CC1_1A5: CcStatus = CcStatus::new(SnkPower1_5, CcPinState::Open);
+
+    let mut exec = fasync::TestExecutor::new_with_fake_time();
+    exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+    let scope = fasync::Scope::new();
+    let rp_window = fasync::MonotonicDuration::from_nanos(DEFAULT_T_RP_VALUE_CHANGE.into_nanos());
+    let tcpc = FakeTcpc::new_with_port(
+        TypecPort::new(scope.to_handle())
+            .with_cc_debounce(zx::BootDuration::ZERO)
+            .with_pd_debounce(zx::BootDuration::ZERO),
+        SNK_CC1_3A0,
+    );
+    tcpc.set_vbus_level(VbusLevel::Present);
+    {
+        let mut init = pin!(tcpc.sync_initial_state(None));
+        assert_matches!(exec.run_until_stalled(&mut init), Poll::Ready(Ok(())));
+    }
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Rp3_0A));
+    tcpc.events.lock().clear();
+
+    // 1. Chatter across a `tRpValueChange` window (`Default -> Open -> 1.5A -> Default -> Open`)
+    // still commits `Default` at `rp_window` even when CC reads `Open` at expiry.
+    let samples = [SNK_CC1, OPEN, SNK_CC1_1A5, SNK_CC1, OPEN];
+    let step = fasync::MonotonicDuration::from_nanos(rp_window.into_nanos() / samples.len() as i64);
+    for (idx, sample) in samples.into_iter().enumerate() {
+        tcpc.set_cc(sample);
+        {
+            let mut fut = pin!(tcpc.handle_cc_status(None));
+            assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
+        }
+        let _ = exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
+        exec.set_fake_time(exec.now() + step);
+        assert_eq!(exec.wake_expired_timers(), idx + 1 == samples.len());
+    }
+    {
+        let mut idle = pin!(tcpc.wait_for_debounce());
+        assert_matches!(exec.run_until_stalled(&mut idle), Poll::Ready(()));
+    }
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
+    assert_eq!(*tcpc.events.lock(), vec!["sink_rp:Default:lease=false"]);
+
+    // 2. VBUS loss while `tRpValueChange` (`Default -> 3.0A`) is in flight detaches immediately
+    // and cancels the `Rp` timer so `on_sink_rp_changed` never fires after `on_partner_detached`.
+    tcpc.events.lock().clear();
+    tcpc.set_cc(SNK_CC1_3A0);
+    {
+        let mut fut = pin!(tcpc.handle_cc_status(None));
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
+    }
+    let _ = exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
+    assert_eq!(tcpc.port.state.lock().pending_timer(), "rp_value_change");
+
+    tcpc.set_cc(OPEN);
+    tcpc.set_vbus_level(VbusLevel::Safe0V);
+    {
+        let mut fut = pin!(tcpc.handle_vbus_change(None));
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
+    }
+    exec.set_fake_time(exec.now() + rp_window);
+    assert!(!exec.wake_expired_timers());
+    {
+        let mut idle = pin!(tcpc.wait_for_debounce());
+        assert_matches!(exec.run_until_stalled(&mut idle), Poll::Ready(()));
+    }
+    assert!(tcpc.typec_state().is_unattached());
+    assert_eq!(*tcpc.events.lock(), vec!["detached:lease=false"]);
+    assert_eq!(tcpc.port.state.lock().machine.telemetry.rp_change_count, 1);
+}
+
+/// Verifies that a new `Attached.SNK` `Rp` level is reported exactly when the default
+/// `tRpValueChange` debounce expires.
+#[fuchsia::test]
+fn test_default_rp_value_change() {
+    const ONE_MS: fasync::MonotonicDuration = fasync::MonotonicDuration::from_millis(1);
+
+    let mut exec = fasync::TestExecutor::new_with_fake_time();
+    exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+    let scope = fasync::Scope::new();
+    let rp_debounce = fasync::MonotonicDuration::from_nanos(DEFAULT_T_RP_VALUE_CHANGE.into_nanos());
+
+    let tcpc = FakeTcpc::new_with_port(
+        TypecPort::new(scope.to_handle())
+            .with_cc_debounce(zx::BootDuration::ZERO)
+            .with_pd_debounce(zx::BootDuration::ZERO),
+        SNK_CC1,
+    );
+    {
+        let mut boot = pin!(tcpc.sync_initial_state(None));
+        assert_matches!(exec.run_until_stalled(&mut boot), Poll::Ready(Ok(())));
+    }
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    tcpc.events.lock().clear();
+
+    tcpc.set_cc(SNK_CC1_3A0);
+    {
+        let mut fut = pin!(tcpc.handle_cc_status(None));
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
+    }
+    let mut wait_fut = pin!(tcpc.wait_for_debounce());
+    assert!(exec.run_until_stalled(&mut wait_fut).is_pending());
+
+    exec.set_fake_time(exec.now() + rp_debounce - ONE_MS);
+    assert!(!exec.wake_expired_timers());
+    assert!(exec.run_until_stalled(&mut wait_fut).is_pending());
+    assert!(tcpc.events.lock().is_empty());
+
+    exec.set_fake_time(exec.now() + ONE_MS);
+    assert!(exec.wake_expired_timers());
+    assert_matches!(exec.run_until_stalled(&mut wait_fut), Poll::Ready(()));
+    assert_eq!(*tcpc.events.lock(), vec!["sink_rp:Rp3_0A:lease=false"]);
+}
+
+/// Verifies that a `read_cc_status` error when `tRpValueChange` expires retries once and still
+/// commits a pending `Rp` fall when both reads fail, so the Sink lowers its draw within `tSinkAdj`
+/// without overwriting `cc_status` (R2.5 §4.5.2.3.3.2).
+#[fuchsia::test(logging = false)]
+fn test_rp_fall_commits_on_expiry_read_error() {
+    let mut exec = fasync::TestExecutor::new_with_fake_time();
+    exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+    let scope = fasync::Scope::new();
+    let rp_debounce = fasync::MonotonicDuration::from_nanos(DEFAULT_T_RP_VALUE_CHANGE.into_nanos());
+
+    let tcpc = FakeTcpc::new_with_port(
+        TypecPort::new(scope.to_handle())
+            .with_cc_debounce(zx::BootDuration::ZERO)
+            .with_pd_debounce(zx::BootDuration::ZERO),
+        SNK_CC1_3A0,
+    );
+    {
+        let mut boot = pin!(tcpc.sync_initial_state(None));
+        assert_matches!(exec.run_until_stalled(&mut boot), Poll::Ready(Ok(())));
+    }
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Rp3_0A));
+    tcpc.events.lock().clear();
+
+    tcpc.set_cc(SNK_CC1);
+    {
+        let mut fut = pin!(tcpc.handle_cc_status(None));
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
+    }
+    assert_eq!(tcpc.port.state.lock().pending_timer(), "rp_value_change");
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Rp3_0A));
+
+    let reads_before = tcpc.cc_read_count.load(Ordering::SeqCst);
+    tcpc.set_cc_err("persistent rp fall read error");
+    let mut wait_fut = pin!(tcpc.wait_for_debounce());
+    assert!(exec.run_until_stalled(&mut wait_fut).is_pending());
+    exec.set_fake_time(exec.now() + rp_debounce);
+    assert!(exec.wake_expired_timers());
+    assert_matches!(exec.run_until_stalled(&mut wait_fut), Poll::Ready(()));
+    assert_eq!(tcpc.cc_read_count.load(Ordering::SeqCst), reads_before + 2);
+    assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
+    assert_eq!(tcpc.cc_status(), SNK_CC1);
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
+    assert_eq!(*tcpc.events.lock(), vec!["sink_rp:Default:lease=false"]);
+}
+
+/// Verifies that a transient `read_cc_status` error when `tRpValueChange` expires on an `Rp` rise
+/// retries immediately once (preserving the caller's wake lease) and commits the rise, while a
+/// persistent read error drops the uncommitted rise and keeps the committed level.
+#[fuchsia::test(logging = false)]
+fn test_rp_rise_expiry_read_error_retries_once() {
+    let mut exec = fasync::TestExecutor::new_with_fake_time();
+    exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+    let scope = fasync::Scope::new();
+    let rp_debounce = fasync::MonotonicDuration::from_nanos(DEFAULT_T_RP_VALUE_CHANGE.into_nanos());
+
+    let tcpc = FakeTcpc::new_with_port(
+        TypecPort::new(scope.to_handle())
+            .with_cc_debounce(zx::BootDuration::ZERO)
+            .with_pd_debounce(zx::BootDuration::ZERO),
+        SNK_CC1,
+    );
+    {
+        let mut boot = pin!(tcpc.sync_initial_state(None));
+        assert_matches!(exec.run_until_stalled(&mut boot), Poll::Ready(Ok(())));
+    }
+    tcpc.events.lock().clear();
+
+    // 1. Transient expiry read error retries immediately once and commits `Rp3_0A` with the wake
+    // lease open.
+    let (lease, _observer) = zx::EventPair::create();
+    tcpc.set_cc(SNK_CC1_3A0);
+    {
+        let mut fut = pin!(tcpc.handle_cc_status(Some(lease)));
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
+    }
+    let _ = exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
+    let reads_before = tcpc.cc_read_count.load(Ordering::SeqCst);
+    tcpc.set_cc_err_once("first rp rise expiry read error");
+    let mut wait_fut = pin!(tcpc.wait_for_debounce());
+    assert!(exec.run_until_stalled(&mut wait_fut).is_pending());
+    exec.set_fake_time(exec.now() + rp_debounce);
+    assert!(exec.wake_expired_timers());
+    assert_matches!(exec.run_until_stalled(&mut wait_fut), Poll::Ready(()));
+    assert_eq!(tcpc.cc_read_count.load(Ordering::SeqCst), reads_before + 2);
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Rp3_0A));
+    assert_eq!(*tcpc.events.lock(), vec!["sink_rp:Rp3_0A:lease=true"]);
+
+    // 2. Persistent expiry read error fails both reads and keeps `Default`.
+    tcpc.set_cc(SNK_CC1);
+    {
+        let mut fut = pin!(tcpc.handle_cc_status(None));
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
+    }
+    let _ = exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
+    exec.set_fake_time(exec.now() + rp_debounce);
+    assert!(exec.wake_expired_timers());
+    {
+        let mut wait_fut = pin!(tcpc.wait_for_debounce());
+        assert_matches!(exec.run_until_stalled(&mut wait_fut), Poll::Ready(()));
+    }
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
+    tcpc.events.lock().clear();
+
+    tcpc.set_cc(SNK_CC1_3A0);
+    {
+        let mut fut = pin!(tcpc.handle_cc_status(None));
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
+    }
+    let _ = exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
+    let reads_before = tcpc.cc_read_count.load(Ordering::SeqCst);
+    tcpc.set_cc_err("persistent rp rise read error");
+    let mut wait_fut = pin!(tcpc.wait_for_debounce());
+    assert!(exec.run_until_stalled(&mut wait_fut).is_pending());
+    exec.set_fake_time(exec.now() + rp_debounce);
+    assert!(exec.wake_expired_timers());
+    assert_matches!(exec.run_until_stalled(&mut wait_fut), Poll::Ready(()));
+    assert_eq!(tcpc.cc_read_count.load(Ordering::SeqCst), reads_before + 2);
+    assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
+    assert_eq!(tcpc.cc_status(), SNK_CC1_3A0);
+    assert_eq!(tcpc.port.state.lock().pending_timer(), "none");
+    assert!(tcpc.events.lock().is_empty());
+}
+
 /// Verifies that `RpValue::typec_current_ua` reports USB Type-C Current @ 1.5 A and 3.0 A, and
 /// no fixed current for Default USB Power (R2.5 §4.6.2.1, Table 4-20).
 #[fuchsia::test]

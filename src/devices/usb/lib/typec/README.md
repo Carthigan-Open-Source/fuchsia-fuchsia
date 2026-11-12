@@ -34,10 +34,11 @@ States are named as in USB Type-C R2.5 §4.5.2.2 (`TypecState`, and Inspect `typ
 ```
 
 The state machine lives in `Machine::transition` (`src/state.rs`), matching on its private phase
-(`Unattached`, `AttachWait`, `Attached`) and incoming `Event`. Each transition returns a runner-level
-`Transition` (`Absorbed`, `Uncommitted`, `Attached`, or `Unattached`), while `Machine::debounce_timer`
-reports the active debounce window. The worker in `src/runner.rs` (`execute_transition`) dispatches
-driver callbacks, arms debounce timers, and holds partners whose attach failed.
+(`Unattached`, `AttachWait`, `AttachedSnk`, `AttachedSrc`) and incoming `Event`. Each transition
+returns a runner-level `Transition` (`Absorbed`, `Uncommitted`, `Attached`, `SinkRpChanged`, or
+`Unattached`), while `Machine::debounce_timer` reports the active debounce window. The worker in
+`src/runner.rs` (`execute_transition`) dispatches driver callbacks, arms debounce timers,
+and holds partners whose attach failed.
 
 ## Driver Integration
 
@@ -47,7 +48,7 @@ queries or Inspect helpers.
 
 ```rust
 use anyhow::Result;
-use typec::{CcStatus, PortController, PowerRole, Typec, TypecPort};
+use typec::{CcStatus, PortController, PowerRole, RpValue, Typec, TypecPort};
 
 pub struct MyTcpc {
     typec: TypecPort,
@@ -85,8 +86,13 @@ impl Typec for MyTcpc {
         _role: PowerRole,
         _wake_lease: Option<&zx::EventPair>,
     ) -> Result<()> {
-        // Enable Sink charging / USB device switch, or source VBUS and enter Source host mode.
+        // Enable Sink charging (reading initial `self.sink_rp_level()`) / USB device switch, or
+        // source VBUS and enter Source host mode.
         Ok(())
+    }
+
+    async fn on_sink_rp_changed(&self, _rp: RpValue, _wake_lease: Option<&zx::EventPair>) {
+        // Optional: a Source changed its Rp advertisement after attach (Default / 1.5A / 3.0A).
     }
 
     async fn on_partner_detached(&self, _wake_lease: Option<&zx::EventPair>) {
@@ -99,11 +105,11 @@ impl Typec for MyTcpc {
 | :--- | :--- |
 | **Construction** | `TypecPort::new(scope)` with optional `.with_sink_debug_accessory_mode(true)` |
 | **Initial Sync / Cold Boot** | `self.sync_initial_state(lease).await?`. A bootloader-attached Source partner commits `Attached.SNK` immediately if VBUS is present (otherwise debouncing `tCCDebounce`); a Sink partner still runs `tCCDebounce` (R2.5 §4.5.2.2.8.2); with no partner `on_unattached()` runs |
-| **CC change IRQ** (`ALERT.CCStatus`) | Clear the interrupt, then call `self.handle_cc_status(lease).await?`. `RpValue::typec_current_ua` returns the advertised current (R2.5 Table 4-20, Table B-2) |
+| **CC change IRQ** (`ALERT.CCStatus`) | Clear the interrupt, then call `self.handle_cc_status(lease).await?`. Sink `Rp` level changes report `Typec::on_sink_rp_changed` after `tRpValueChange` (15ms default, R2.5 §4.5.2.3); `RpValue::typec_current_ua` returns the advertised current (R2.5 Table 4-20, Table B-2) |
 | **VBUS change IRQ** (`ALERT.ExtendedStatus` / `PowerStatus`) | Clear the interrupt, then call `self.handle_vbus_change(lease).await?` (qualifies Source `vSafe0V` and Sink VBUS-present attaches, and detaches `Attached.SNK` / `DebugAccessory.SNK` on VBUS loss) |
 | **Partner Attach** | `Typec::on_partner_attached(role, lease)`: returning `Err` holds the partner in `AttachWait` until its CC terminations change without calling `on_partner_detached` |
 | **State Queries & Diagnostics** | `typec_state()`, `is_connected()`, `attached_power_role()`, `orientation()`, `accessory()`, `sink_rp_level()`, `cc_status()`, `is_disabled()`, `sample_attachable_role()`, `is_busy()`, `active_debounce_direction()`, and `record_typec_inspect(&node)`. `TypecState` is `#[non_exhaustive]`; use its query methods rather than matching variants |
-| **Unit Tests** | Drive timing boundaries with `fuchsia_async::TestExecutor::new_with_fake_time()`, or configure zero debounce durations with `.with_cc_debounce(zx::BootDuration::ZERO)` / `.with_pd_debounce(zx::BootDuration::ZERO)` and synchronize via `wait_for_debounce()` |
+| **Unit Tests** | Drive timing boundaries with `fuchsia_async::TestExecutor::new_with_fake_time()`, or configure zero debounce durations with `.with_cc_debounce(zx::BootDuration::ZERO)` / `.with_pd_debounce(zx::BootDuration::ZERO)` / `.with_rp_value_change(zx::BootDuration::ZERO)` and synchronize via `wait_for_debounce()` |
 
 ### Inspect Properties
 
@@ -113,12 +119,13 @@ impl Typec for MyTcpc {
 | `last_updated_time_ns` | int | Boot time of the last `typec_state` change |
 | `cc1_state` / `cc2_state` | string | CC line state as TCPCI names it (e.g. `SNK.Power1.5`, `SRC.Rd`); `Open` while disabled |
 | `typec_state` | string | Connection state as R2.5 names it (e.g. `AttachWait.SNK`) |
-| `active_debounce_direction` | string | `attach`, `disconnect`, or `none` |
+| `active_debounce_direction` | string | `attach`, `disconnect`, or `none` (including during `rp_value_change`) |
 | `attach_count` | uint | Committed attaches |
 | `disconnect_count` | uint | Confirmed detaches from an attached state |
 | `debounce_cancelled_count` | uint | Attach or disconnect debounces cancelled or superseded before committing |
-| `sink_rp_level` | string | `Default`, `1.5A`, or `3.0A` advertised by the Source when it attached; absent unless attached as a Sink |
-| `pending_timer` | string | Name of the sleeping timer (e.g. `cc_attach`, `snk_exit`, `disconnect`), or `none` |
+| `sink_rp_level` | string | `Default`, `1.5A`, or `3.0A`, as the attached Source advertises; absent unless attached as a Sink |
+| `pending_timer` | string | Name of the sleeping timer (e.g. `cc_attach`, `snk_exit`, `disconnect`, `rp_value_change`), or `none` |
+| `rp_change_count` | uint | Sink `Rp` level changes reported through `Typec::on_sink_rp_changed` |
 | `sink_attach_failure_count` | uint | Sink attaches whose `on_partner_attached` failed, holding the partner; not counted in `attach_count` |
 | `source_attach_failure_count` | uint | Source attaches that failed, holding the partner; not counted in `attach_count` |
 
@@ -128,10 +135,19 @@ impl Typec for MyTcpc {
   (`vSinkDisconnect`, R2.5 §4.5.2.2.5.2, §4.5.2.2.19.2). Without USB PD communication, CC reading
   `SNK.Open` while VBUS stays present (e.g. ground offset pulling Default `Rp` below `vRd-USB` under
   load) does not detach a Sink.
-- **Not yet supported:** Source-only `Unattached.SRC`, `tRpValueChange` dynamic `Rp` updates, VCONN
-  (R2.5 §4.5.2.2.9.1), and `UnorientedDebugAccessory.SRC`; all tracked in
-  TODO(https://fxbug.dev/575661321). `SRC.Ra/SRC.Ra` enters `AttachWait.SRC` and never attaches, as
-  in R2.5.
+- **Sink `Rp` changes:** an `Rp` rise is reported only after every sample matches for
+  `tRpValueChange` (15ms default within 10ms-20ms, R2.5 §4.5.2.3, Table 4-34), so one noisy
+  `CC_STATUS` sample never raises the reported level. An attach-time drop commits the lower level
+  immediately; if `SNK.Open` noise at expiry or two consecutive expiry read errors cancel a rise
+  without a later `CC_STATUS` edge, the Sink keeps the lower committed level. An `Rp` fall cancels
+  if CC returns `>=` the committed level (filtering short non-idle USB PD BMC dips, Table 4-34,
+  §4.5.2.3.2.2, §4.5.2.3.3.2), while keeping its `tRpValueChange` window running across `SNK.Open`
+  ground-offset chatter and lower-level steps so debouncing adds at most `tRpValueChange` (15ms),
+  leaving margin within the 60ms `tSinkAdj` budget (Table 4-32) provided `Typec` callbacks complete
+  promptly.
+- **Not yet supported:** Source-only `Unattached.SRC`, VCONN (R2.5 §4.5.2.2.9.1), and
+  `UnorientedDebugAccessory.SRC`; all tracked in TODO(https://fxbug.dev/575661321).
+  `SRC.Ra/SRC.Ra` enters `AttachWait.SRC` and never attaches, as in R2.5.
 
 ## Testing
 

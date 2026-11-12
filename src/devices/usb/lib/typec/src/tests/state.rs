@@ -36,6 +36,7 @@ fn test_typec_state_predicates() {
     assert_eq!(DebounceTimer::CcAttach.as_str(), "cc_attach");
     assert_eq!(DebounceTimer::SnkExit.as_str(), "snk_exit");
     assert_eq!(DebounceTimer::SrcDisconnect.as_str(), "disconnect");
+    assert_eq!(DebounceTimer::RpValueChange.as_str(), "rp_value_change");
 
     let cc = CcStatus::default();
     assert_eq!(Phase::Unattached.debounce_timer(), None);
@@ -59,28 +60,33 @@ fn test_typec_state_predicates() {
             .debounce_timer(),
         None
     );
+    assert_eq!(Phase::AttachedSrc { cc_status: cc, disconnecting: false }.debounce_timer(), None);
     assert_eq!(
-        Phase::Attached { role: PowerRole::Source, cc_status: cc, stage: AttachedStage::Steady }
+        Phase::AttachedSrc { cc_status: cc, disconnecting: true }.debounce_timer(),
+        Some(DebounceTimer::SrcDisconnect)
+    );
+    assert_eq!(
+        Phase::AttachedSnk { cc_status: cc, rp: RpValue::Default, stage: SinkStage::Steady }
             .debounce_timer(),
         None
     );
     assert_eq!(
-        Phase::Attached {
-            role: PowerRole::Source,
+        Phase::AttachedSnk {
             cc_status: cc,
-            stage: AttachedStage::Disconnecting,
+            rp: RpValue::Default,
+            stage: SinkStage::DebouncingRpRise { candidate: cc },
         }
         .debounce_timer(),
-        Some(DebounceTimer::SrcDisconnect)
+        Some(DebounceTimer::RpValueChange)
     );
     assert_eq!(
-        Phase::Attached {
-            role: PowerRole::Sink,
+        Phase::AttachedSnk {
             cc_status: cc,
-            stage: AttachedStage::Disconnecting,
+            rp: RpValue::Rp3_0A,
+            stage: SinkStage::DebouncingRpFall { floor: RpValue::Default },
         }
         .debounce_timer(),
-        None
+        Some(DebounceTimer::RpValueChange)
     );
 
     for (state, label) in [
@@ -155,23 +161,12 @@ fn test_machine_phase_projections_and_lifecycle_controls() {
     assert_eq!(machine.telemetry.debounce_cancelled_count, 2);
 
     machine.cc_status = CcStatus::default();
-    machine.set_phase(Phase::Attached {
-        role: PowerRole::Source,
-        cc_status: src_cc2,
-        stage: AttachedStage::Disconnecting,
-    });
+    machine.set_phase(Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true });
     assert_eq!(machine.typec_state(), TypecState::AttachedSrc);
     assert_eq!(machine.orientation(), Some(Orientation::Reverse));
     assert_eq!(machine.uncommitted_debounce_direction(), Some(DebounceDirection::Disconnect));
     machine.cancel_debounce();
-    assert_eq!(
-        machine.phase,
-        Phase::Attached {
-            role: PowerRole::Source,
-            cc_status: src_cc2,
-            stage: AttachedStage::Steady
-        }
-    );
+    assert_eq!(machine.phase, Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false });
     assert_eq!(machine.visible_cc_status(), src_cc2);
     assert_eq!(machine.uncommitted_debounce_direction(), None);
     assert_eq!(machine.telemetry.debounce_cancelled_count, 3);
@@ -198,18 +193,19 @@ fn test_machine_phase_projections_and_lifecycle_controls() {
     assert!(!machine.typec_state().is_attached());
     assert_eq!(machine.telemetry.debounce_cancelled_count, 3);
 
-    machine.set_phase(Phase::Attached {
-        role: PowerRole::Sink,
+    let lone_src_ra = CcStatus::new(CcPinState::SrcRa, CcPinState::Open);
+    machine.cc_status = lone_src_ra;
+    assert_eq!(machine.visible_cc_status(), lone_src_ra);
+    assert!(machine.set_disabled(true));
+    assert!(machine.set_disabled(false));
+    assert_eq!(machine.visible_cc_status(), CcStatus::default());
+
+    machine.set_phase(Phase::AttachedSnk {
         cc_status: snk_dbg,
-        stage: AttachedStage::Disconnecting,
+        rp: RpValue::Rp3_0A,
+        stage: SinkStage::Steady,
     });
     assert_eq!(machine.uncommitted_debounce_direction(), None);
-
-    machine.set_phase(Phase::Attached {
-        role: PowerRole::Sink,
-        cc_status: snk_dbg,
-        stage: AttachedStage::Steady,
-    });
     assert_eq!(machine.typec_state(), TypecState::DebugAccessorySnk);
     assert_eq!(machine.sink_rp_level(), Some(RpValue::Rp3_0A));
     assert!(machine.set_disabled(true));
@@ -250,14 +246,14 @@ fn test_machine_vbus_change_target() {
     );
 
     machine.phase =
-        Phase::Attached { role: PowerRole::Sink, cc_status: snk_cc1, stage: AttachedStage::Steady };
+        Phase::AttachedSnk { cc_status: snk_cc1, rp: RpValue::Default, stage: SinkStage::Steady };
     assert_eq!(
         machine.vbus_change_target(),
         Some(VbusTarget { role: PowerRole::Sink, expect_ready: false })
     );
 
     machine.phase =
-        Phase::Attached { role: PowerRole::Sink, cc_status: snk_dbg, stage: AttachedStage::Steady };
+        Phase::AttachedSnk { cc_status: snk_dbg, rp: RpValue::Rp3_0A, stage: SinkStage::Steady };
     assert_eq!(
         machine.vbus_change_target(),
         Some(VbusTarget { role: PowerRole::Sink, expect_ready: false })
@@ -266,11 +262,7 @@ fn test_machine_vbus_change_target() {
     assert_eq!(machine.vbus_change_target(), None);
     assert!(machine.set_disabled(false));
 
-    machine.phase = Phase::Attached {
-        role: PowerRole::Source,
-        cc_status: src_cc1,
-        stage: AttachedStage::Steady,
-    };
+    machine.phase = Phase::AttachedSrc { cc_status: src_cc1, disconnecting: false };
     assert_eq!(machine.vbus_change_target(), None);
 }
 
@@ -446,10 +438,10 @@ fn test_transition_table_arms() {
             },
             sink_debug: false,
             event: Event::DebounceExpired { cc: snk_cc1, vbus_ready: true },
-            next: Phase::Attached {
-                role: PowerRole::Sink,
+            next: Phase::AttachedSnk {
                 cc_status: snk_cc1,
-                stage: AttachedStage::Steady,
+                rp: RpValue::Default,
+                stage: SinkStage::Steady,
             },
             transition: Transition::Attached(PowerRole::Sink),
             deltas: Deltas::NONE,
@@ -565,11 +557,7 @@ fn test_transition_table_arms() {
             },
             sink_debug: false,
             event: Event::VbusChanged { cc: src_cc1, vbus_ready: true },
-            next: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc1,
-                stage: AttachedStage::Steady,
-            },
+            next: Phase::AttachedSrc { cc_status: src_cc1, disconnecting: false },
             transition: Transition::Attached(PowerRole::Source),
             deltas: Deltas::NONE,
         },
@@ -608,10 +596,10 @@ fn test_transition_table_arms() {
             },
             sink_debug: false,
             event: Event::VbusChanged { cc: snk_cc1, vbus_ready: true },
-            next: Phase::Attached {
-                role: PowerRole::Sink,
+            next: Phase::AttachedSnk {
                 cc_status: snk_cc1,
-                stage: AttachedStage::Steady,
+                rp: RpValue::Default,
+                stage: SinkStage::Steady,
             },
             transition: Transition::Attached(PowerRole::Sink),
             deltas: Deltas::NONE,
@@ -729,44 +717,60 @@ fn test_transition_table_arms() {
             transition: Transition::Unattached { detached: false, resample_cc: false },
             deltas: Deltas::NONE,
         },
-        // --- Phase::Attached ---
+        // --- Phase::AttachedSnk & Phase::AttachedSrc ---
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Sink,
+            initial: Phase::AttachedSnk {
                 cc_status: snk_cc1,
-                stage: AttachedStage::Steady,
+                rp: RpValue::Default,
+                stage: SinkStage::Steady,
             },
             sink_debug: false,
             event: Event::CcChanged(snk_cc1_3a0),
-            next: Phase::Attached {
-                role: PowerRole::Sink,
+            next: Phase::AttachedSnk {
                 cc_status: snk_cc1,
-                stage: AttachedStage::Steady,
+                rp: RpValue::Default,
+                stage: SinkStage::DebouncingRpRise { candidate: snk_cc1_3a0 },
             },
-            transition: Transition::Absorbed,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Sink,
+            initial: Phase::AttachedSnk {
+                cc_status: snk_cc1_3a0,
+                rp: RpValue::Rp3_0A,
+                stage: SinkStage::Steady,
+            },
+            sink_debug: false,
+            event: Event::CcChanged(snk_cc1),
+            next: Phase::AttachedSnk {
+                cc_status: snk_cc1_3a0,
+                rp: RpValue::Rp3_0A,
+                stage: SinkStage::DebouncingRpFall { floor: RpValue::Default },
+            },
+            transition: Transition::Uncommitted,
+            deltas: Deltas::NONE,
+        },
+        Case {
+            initial: Phase::AttachedSnk {
                 cc_status: snk_cc1,
-                stage: AttachedStage::Steady,
+                rp: RpValue::Default,
+                stage: SinkStage::Steady,
             },
             sink_debug: false,
             event: Event::VbusChanged { cc: open, vbus_ready: true },
-            next: Phase::Attached {
-                role: PowerRole::Sink,
+            next: Phase::AttachedSnk {
                 cc_status: snk_cc1,
-                stage: AttachedStage::Steady,
+                rp: RpValue::Default,
+                stage: SinkStage::Steady,
             },
             transition: Transition::Absorbed,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Sink,
+            initial: Phase::AttachedSnk {
                 cc_status: snk_cc1,
-                stage: AttachedStage::Steady,
+                rp: RpValue::Default,
+                stage: SinkStage::Steady,
             },
             sink_debug: false,
             event: Event::VbusChanged { cc: snk_cc1, vbus_ready: false },
@@ -775,10 +779,10 @@ fn test_transition_table_arms() {
             deltas: Deltas { disconnect: 1, ..Deltas::NONE },
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Sink,
+            initial: Phase::AttachedSnk {
                 cc_status: snk_cc1,
-                stage: AttachedStage::Steady,
+                rp: RpValue::Default,
+                stage: SinkStage::Steady,
             },
             sink_debug: false,
             event: Event::VbusChanged { cc: open, vbus_ready: false },
@@ -787,171 +791,103 @@ fn test_transition_table_arms() {
             deltas: Deltas { disconnect: 1, ..Deltas::NONE },
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Sink,
+            initial: Phase::AttachedSnk {
                 cc_status: snk_cc1,
-                stage: AttachedStage::Steady,
+                rp: RpValue::Default,
+                stage: SinkStage::Steady,
             },
             sink_debug: false,
             event: Event::CcChanged(open),
-            next: Phase::Attached {
-                role: PowerRole::Sink,
+            next: Phase::AttachedSnk {
                 cc_status: snk_cc1,
-                stage: AttachedStage::Steady,
+                rp: RpValue::Default,
+                stage: SinkStage::Steady,
             },
             transition: Transition::Absorbed,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Sink,
+            initial: Phase::AttachedSnk {
                 cc_status: snk_dbg,
-                stage: AttachedStage::Steady,
+                rp: RpValue::Rp3_0A,
+                stage: SinkStage::Steady,
             },
             sink_debug: true,
             event: Event::CcChanged(open),
-            next: Phase::Attached {
-                role: PowerRole::Sink,
+            next: Phase::AttachedSnk {
                 cc_status: snk_dbg,
-                stage: AttachedStage::Steady,
+                rp: RpValue::Rp3_0A,
+                stage: SinkStage::Steady,
             },
             transition: Transition::Absorbed,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Steady,
-            },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
             sink_debug: false,
             event: Event::CcChanged(src_dbg),
-            next: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Steady,
-            },
+            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
             transition: Transition::Absorbed,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Steady,
-            },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
             sink_debug: false,
             event: Event::CcChanged(ra_cc2),
-            next: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Steady,
-            },
+            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
             transition: Transition::Absorbed,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Steady,
-            },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
             sink_debug: false,
             event: Event::CcChanged(ra_cc1),
-            next: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Disconnecting,
-            },
+            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
             transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Steady,
-            },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
             sink_debug: false,
             event: Event::CcChanged(searching),
-            next: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Disconnecting,
-            },
+            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
             transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Steady,
-            },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
             sink_debug: false,
             event: Event::CcChanged(open),
-            next: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Disconnecting,
-            },
+            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
             transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Disconnecting,
-            },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
             sink_debug: false,
             event: Event::CcChanged(open),
-            next: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Disconnecting,
-            },
+            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
             transition: Transition::Absorbed,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Disconnecting,
-            },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
             sink_debug: false,
             event: Event::CcChanged(src_cc2),
-            next: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Steady,
-            },
+            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
             transition: Transition::Uncommitted,
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Disconnecting,
-            },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
             sink_debug: false,
             event: Event::DebounceExpired { cc: src_cc2, vbus_ready: false },
-            next: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Steady,
-            },
+            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
             transition: Transition::Uncommitted,
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Disconnecting,
-            },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
             sink_debug: false,
             event: Event::DebounceExpired { cc: open, vbus_ready: false },
             next: Phase::Unattached,
@@ -959,11 +895,7 @@ fn test_transition_table_arms() {
             deltas: Deltas { disconnect: 1, ..Deltas::NONE },
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Disconnecting,
-            },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
             sink_debug: false,
             event: Event::DebounceExpired { cc: src_cc1, vbus_ready: false },
             next: Phase::Unattached,
@@ -971,18 +903,10 @@ fn test_transition_table_arms() {
             deltas: Deltas { disconnect: 1, ..Deltas::NONE },
         },
         Case {
-            initial: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Steady,
-            },
+            initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
             sink_debug: false,
             event: Event::VbusChanged { cc: open, vbus_ready: false },
-            next: Phase::Attached {
-                role: PowerRole::Source,
-                cc_status: src_cc2,
-                stage: AttachedStage::Steady,
-            },
+            next: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: false },
             transition: Transition::Absorbed,
             deltas: Deltas::NONE,
         },
@@ -1065,7 +989,7 @@ fn test_debug_accessory_snk_exits_only_on_vbus_loss() {
     let snk_dbg = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::SnkDefault);
     let open = CcStatus::default();
     let attached =
-        Phase::Attached { role: PowerRole::Sink, cc_status: snk_dbg, stage: AttachedStage::Steady };
+        Phase::AttachedSnk { cc_status: snk_dbg, rp: RpValue::Rp3_0A, stage: SinkStage::Steady };
 
     let mut machine = Machine::new();
     machine.sink_debug_accessory_mode = true;
@@ -1221,7 +1145,7 @@ fn test_transition_initial() {
     assert_eq!(machine.transition_initial(snk_cc1, true), Transition::Attached(PowerRole::Sink));
     assert_eq!(
         machine.phase,
-        Phase::Attached { role: PowerRole::Sink, cc_status: snk_cc1, stage: AttachedStage::Steady }
+        Phase::AttachedSnk { cc_status: snk_cc1, rp: RpValue::Default, stage: SinkStage::Steady }
     );
     assert_eq!(machine.debounce_timer(), None);
     assert_eq!(machine.transition_initial(snk_cc1, true), Transition::Absorbed);

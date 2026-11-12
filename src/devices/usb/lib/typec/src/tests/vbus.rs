@@ -286,6 +286,28 @@ async fn test_on_partner_attached_error_rollback() {
     assert!(tcpc.is_connected());
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
     tcpc.reset_to_disconnected();
+
+    // 4. A failed attach after an `Rp` rise during `tCCDebounce` holds the partner without arming
+    // the `tRpValueChange` timer, so the attach is neither retried nor reported as an `Rp` change.
+    tcpc.events.lock().clear();
+    let failures_before = tcpc.port.state.lock().machine.telemetry.sink_attach_failure_count;
+    let gate = tcpc.port.debounce_gate().lock().await;
+    tcpc.set_cc(snk_cc1);
+    tcpc.handle_cc_status(None).await.unwrap();
+    tcpc.set_cc(snk_cc1_3a0);
+    tcpc.handle_cc_status(None).await.unwrap();
+    tcpc.fail_attach.store(true, Ordering::SeqCst);
+    drop(gate);
+    tcpc.wait_for_debounce().await;
+    assert!(tcpc.port.state.lock().machine.is_partner_held());
+    assert!(!tcpc.is_busy());
+    assert_eq!(
+        tcpc.port.state.lock().machine.telemetry.sink_attach_failure_count,
+        failures_before + 1
+    );
+    assert!(tcpc.events.lock().is_empty());
+    tcpc.fail_attach.store(false, Ordering::SeqCst);
+    tcpc.reset_to_disconnected();
 }
 
 /// Verifies that `read_cc_status` errors after attach debounce fall back to `Unattached` and after

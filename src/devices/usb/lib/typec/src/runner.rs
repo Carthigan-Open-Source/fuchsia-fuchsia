@@ -110,7 +110,7 @@ impl<T: Typec> PortActor<'_, T> {
     }
 
     pub(crate) async fn handle_timer_expired(self, id: u64, allow_recovery: bool) {
-        let (mut lease, is_attach) = {
+        let (mut lease, timer_kind) = {
             let mut state = self.state();
             let Some(lease) = state.runner.timer.take_if_id(id) else {
                 return;
@@ -118,16 +118,26 @@ impl<T: Typec> PortActor<'_, T> {
             if state.machine.is_disabled() {
                 return;
             }
-            (
-                lease,
-                state.machine.uncommitted_debounce_direction() == Some(DebounceDirection::Attach),
-            )
+            (lease, state.machine.debounce_timer())
         };
 
-        let cc = match self.read_cc_status().await {
+        let cc_res = if timer_kind == Some(DebounceTimer::RpValueChange) {
+            retry_once("read CC status after Sink Rp debounce", || self.read_cc_status()).await
+        } else {
+            self.read_cc_status().await
+        };
+        let cc = match cc_res {
             Ok(cc) => cc,
-            Err(e) if is_attach => {
+            Err(e) if timer_kind == Some(DebounceTimer::CcAttach) => {
                 self.handle_attach_debounce_read_error(allow_recovery, &mut lease, "CC", e).await;
+                return;
+            }
+            Err(e) if timer_kind == Some(DebounceTimer::RpValueChange) => {
+                log::warn!("Failed to read CC status after Sink Rp debounce retry: {e:?}");
+                let transition = self.state().settle_rp_debounce_read_error();
+                // Settling a Sink `Rp` window only yields `Absorbed`, `Uncommitted`, or
+                // `SinkRpChanged`.
+                let _ = self.execute_transition(transition, &mut lease, true).await;
                 return;
             }
             Err(e) => {
@@ -282,9 +292,26 @@ impl<T: Typec> PortActor<'_, T> {
                         state.runner.committed_callback = None;
                     }
                 }
+                Transition::SinkRpChanged(rp) => {
+                    self.on_sink_rp_changed(rp, wake_lease.as_ref()).await;
+                }
             }
             self.arm_debounce_timer(wake_lease, allow_recovery);
             return attach_res;
+        }
+    }
+}
+
+/// Runs `op`, logging at `warn!` and retrying once if the first attempt fails.
+async fn retry_once<T, Fut>(action: &str, mut op: impl FnMut() -> Fut) -> Result<T>
+where
+    Fut: std::future::Future<Output = Result<T>> + Send,
+{
+    match op().await {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            log::warn!("Failed to {action}; retrying once: {err:?}");
+            op().await
         }
     }
 }
@@ -343,8 +370,8 @@ impl PortState {
         self.runner.timer.is_active() || self.runner.actor_running
     }
 
-    /// Names the sleeping timer, for Inspect: an attach, `AttachWait.SNK` exit, or disconnect
-    /// debounce.
+    /// Names the sleeping timer, for Inspect: an attach, `AttachWait.SNK` exit, disconnect, or
+    /// Sink `Rp` change debounce.
     pub(crate) fn pending_timer(&self) -> &'static str {
         if self.runner.timer.is_active() {
             self.machine.debounce_timer().map_or("none", DebounceTimer::as_str)
@@ -353,8 +380,9 @@ impl PortState {
         }
     }
 
-    /// Returns the [`DebounceDirection`] of the debounce in flight: a sleeping timer, pending
-    /// uncommitted work, or a committed callback.
+    /// Returns the [`DebounceDirection`] of an attach or disconnect debounce in flight: a sleeping
+    /// timer, pending uncommitted work, or a committed callback (`None` during a Sink
+    /// `tRpValueChange` window).
     pub(crate) fn active_direction(&self) -> Option<DebounceDirection> {
         if !self.is_busy() {
             return None;
@@ -362,7 +390,7 @@ impl PortState {
         self.runner.committed_callback.or_else(|| self.machine.uncommitted_debounce_direction())
     }
 
-    /// Cancels any uncommitted attach or disconnect debounce.
+    /// Cancels any uncommitted attach, disconnect, or Sink `Rp` change debounce.
     fn cancel_debounce(&mut self) {
         self.with_machine(|m| m.cancel_debounce());
         self.cancel_timer();
@@ -459,6 +487,7 @@ impl PortState {
             }
             Transition::Absorbed
             | Transition::Uncommitted
+            | Transition::SinkRpChanged(_)
             | Transition::Unattached { detached: false, .. } => {}
         }
         transition
@@ -473,6 +502,13 @@ impl PortState {
     /// Runs [`crate::state::Machine::transition_initial`] and atomically prepares [`Self::runner`].
     fn transition_initial(&mut self, cc: CcStatus, vbus_ready: bool) -> Transition {
         let outcome = self.with_machine(|m| m.transition_initial(cc, vbus_ready));
+        self.apply_transition(outcome)
+    }
+
+    /// Settles a persistent `tRpValueChange` expiry read error in [`Self::machine`] and atomically
+    /// updates [`Self::runner`].
+    fn settle_rp_debounce_read_error(&mut self) -> Transition {
+        let outcome = self.with_machine(|m| m.settle_rp_debounce_read_error());
         self.apply_transition(outcome)
     }
 

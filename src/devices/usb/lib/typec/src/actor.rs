@@ -102,6 +102,7 @@ impl<'a, T: Typec> PortActor<'a, T> {
                 DebounceTimer::CcAttach => port.config.cc_debounce,
                 DebounceTimer::SnkExit => port.config.pd_debounce,
                 DebounceTimer::SrcDisconnect => port.config.src_disconnect,
+                DebounceTimer::RpValueChange => port.config.rp_value_change,
             };
             let (abort, abort_reg) = AbortHandle::new_pair();
             let id = state.runner.timer.replace(abort, wake_lease.take());

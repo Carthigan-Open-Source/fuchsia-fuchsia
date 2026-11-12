@@ -57,6 +57,7 @@ async fn test_inspect_sink_rp_level() {
         disconnect_count: 2u64,
         debounce_cancelled_count: 0u64,
         pending_timer: "none",
+        rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
         source_attach_failure_count: 0u64,
     });
@@ -64,6 +65,39 @@ async fn test_inspect_sink_rp_level() {
     // `Rp` level.
     let hierarchy = fuchsia_inspect::reader::read(&inspector).await.expect("read Inspect");
     assert!(hierarchy.get_property("sink_rp_level").is_none());
+}
+
+/// Verifies that Inspect reports a Sink session's committed `Rp` level, a pending
+/// `tRpValueChange` debounce, and the reported `Rp` change.
+#[fuchsia::test]
+async fn test_inspect_sink_session() {
+    let scope = fasync::Scope::new();
+    let tcpc = FakeTcpc::new(&scope, CcStatus::default());
+    tcpc.set_cc(CcStatus::new(CcPinState::SnkDefault, CcPinState::Open));
+    tcpc.handle_cc_status(None).await.unwrap();
+    tcpc.wait_for_debounce().await;
+
+    let gate = tcpc.port.debounce_gate().lock().await;
+    tcpc.set_cc(CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open));
+    tcpc.handle_cc_status(None).await.unwrap();
+    let inspector = fuchsia_inspect::Inspector::default();
+    tcpc.record_typec_inspect(inspector.root());
+    assert_data_tree!(inspector, root: contains {
+        typec_state: "Attached.SNK",
+        sink_rp_level: "Default",
+        pending_timer: "rp_value_change",
+        rp_change_count: 0u64,
+    });
+
+    drop(gate);
+    tcpc.wait_for_debounce().await;
+    let inspector = fuchsia_inspect::Inspector::default();
+    tcpc.record_typec_inspect(inspector.root());
+    assert_data_tree!(inspector, root: contains {
+        sink_rp_level: "3.0A",
+        pending_timer: "none",
+        rp_change_count: 1u64,
+    });
 }
 
 /// Verifies that `TypecPort` configures default debounce durations, read-only status queries, and
@@ -75,6 +109,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(default_port.config.cc_debounce, DEFAULT_T_CC_DEBOUNCE);
     assert_eq!(default_port.config.pd_debounce, DEFAULT_T_PD_DEBOUNCE);
     assert_eq!(default_port.config.src_disconnect, DEFAULT_T_SRC_DISCONNECT);
+    assert_eq!(default_port.config.rp_value_change, DEFAULT_T_RP_VALUE_CHANGE);
     assert!(!default_port.state.lock().machine.sink_debug_accessory_mode);
 
     const CUSTOM_SRC_DISCONNECT_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(5);
@@ -82,10 +117,12 @@ async fn test_port_config_and_minimal_trait_impl() {
         .with_cc_debounce(zx::BootDuration::ZERO)
         .with_pd_debounce(zx::BootDuration::ZERO)
         .with_src_disconnect(CUSTOM_SRC_DISCONNECT_DEBOUNCE)
+        .with_rp_value_change(zx::BootDuration::ZERO)
         .with_sink_debug_accessory_mode(true);
     assert_eq!(custom_port.config.cc_debounce, zx::BootDuration::ZERO);
     assert_eq!(custom_port.config.pd_debounce, zx::BootDuration::ZERO);
     assert_eq!(custom_port.config.src_disconnect, CUSTOM_SRC_DISCONNECT_DEBOUNCE);
+    assert_eq!(custom_port.config.rp_value_change, zx::BootDuration::ZERO);
     assert!(custom_port.state.lock().machine.sink_debug_accessory_mode);
     assert!(format!("{default_port:?}").contains("TypecPort"));
     {
@@ -113,6 +150,7 @@ async fn test_port_config_and_minimal_trait_impl() {
         disconnect_count: 0u64,
         debounce_cancelled_count: 0u64,
         pending_timer: "none",
+        rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
         source_attach_failure_count: 0u64,
     });
@@ -140,6 +178,7 @@ async fn test_port_config_and_minimal_trait_impl() {
 
     let minimal = Arc::new(MinimalTcpc(TypecPort::new(scope.to_handle()), snk_dbg));
     assert_eq!(minimal.sample_attachable_role().await.unwrap(), None);
+    minimal.on_sink_rp_changed(RpValue::Default, None).await;
     minimal.on_unattached().await;
     minimal.wait_for_debounce().await;
     assert!(!minimal.is_disabled());

@@ -4,6 +4,9 @@
 
 //! Synchronous USB Type-C connection state machine (USB Type-C R2.5, Section 4.5.2).
 
+mod sink;
+
+use self::sink::{SinkAttachSample, SinkStage};
 use crate::cc::{Accessory, CcPinState, CcStatus, PowerRole, RpValue};
 use crate::port::{DebounceDirection, TypecState};
 use fidl_next_fuchsia_hardware_usb_connector as fconnector;
@@ -16,8 +19,12 @@ enum Phase {
     Unattached,
     /// `AttachWait.{SNK,SRC}`: qualifying a partner termination before committing `Attached`.
     AttachWait { role: PowerRole, stage: AttachWaitStage },
-    /// `Attached.{SNK,SRC}` or `DebugAccessory.SNK`.
-    Attached { role: PowerRole, cc_status: CcStatus, stage: AttachedStage },
+    /// `Attached.SNK` or `DebugAccessory.SNK`: `cc_status` fixes the attach-time CC pins
+    /// (`orientation` and `accessory`), while `rp` tracks the committed Sink `Rp` advertisement.
+    AttachedSnk { cc_status: CcStatus, rp: RpValue, stage: SinkStage },
+    /// `Attached.SRC`: `cc_status` fixes the attach-time CC pins (`orientation`), while
+    /// `disconnecting` tracks an active `tSRCDisconnect` debounce.
+    AttachedSrc { cc_status: CcStatus, disconnecting: bool },
 }
 
 impl Phase {
@@ -30,21 +37,14 @@ impl Phase {
             Self::AttachWait { stage: AttachWaitStage::DebouncingSnkExit, .. } => {
                 Some(DebounceTimer::SnkExit)
             }
-            Self::Attached {
-                role: PowerRole::Source, stage: AttachedStage::Disconnecting, ..
-            } => Some(DebounceTimer::SrcDisconnect),
+            Self::AttachedSrc { disconnecting: true, .. } => Some(DebounceTimer::SrcDisconnect),
+            Self::AttachedSnk {
+                stage: SinkStage::DebouncingRpRise { .. } | SinkStage::DebouncingRpFall { .. },
+                ..
+            } => Some(DebounceTimer::RpValueChange),
             _ => None,
         }
     }
-}
-
-/// Sub-stage within [`Phase::Attached`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AttachedStage {
-    /// Partner is steadily attached.
-    Steady,
-    /// Debouncing a CC disconnect (`tSRCDisconnect`).
-    Disconnecting,
 }
 
 /// Sub-stage within [`Phase::AttachWait`].
@@ -75,6 +75,10 @@ pub(crate) struct Machine {
     phase: Phase,
     /// Whether an `Rp/Rp` Sink Debug Accessory (e.g. SuzyQ) may enter `Attached.SNK`.
     pub(crate) sink_debug_accessory_mode: bool,
+    /// In `AttachWait.SNK`, the earliest sample at the lowest `Rp` level seen since `tCCDebounce`
+    /// started; [`Self::commit_attached`] commits both its CC pins and `Rp` when `Rp` rose during
+    /// attach qualification and debounces the higher sample for `tRpValueChange` (R2.5 §4.5.2.3).
+    sink_attach_base: Option<SinkAttachSample>,
     /// Inspect-only counters and timestamp.
     pub(crate) telemetry: Telemetry,
 }
@@ -86,6 +90,7 @@ impl Machine {
             disabled: false,
             phase: Phase::Unattached,
             sink_debug_accessory_mode: false,
+            sink_attach_base: None,
             telemetry: Telemetry::new(),
         }
     }
@@ -99,13 +104,11 @@ impl Machine {
             Phase::Unattached => TypecState::UnattachedSnk,
             Phase::AttachWait { role: PowerRole::Sink, .. } => TypecState::AttachWaitSnk,
             Phase::AttachWait { role: PowerRole::Source, .. } => TypecState::AttachWaitSrc,
-            Phase::Attached { role: PowerRole::Sink, cc_status, .. }
-                if self.is_debug_accessory(cc_status) =>
-            {
+            Phase::AttachedSnk { cc_status, .. } if self.is_debug_accessory(cc_status) => {
                 TypecState::DebugAccessorySnk
             }
-            Phase::Attached { role: PowerRole::Sink, .. } => TypecState::AttachedSnk,
-            Phase::Attached { role: PowerRole::Source, .. } => TypecState::AttachedSrc,
+            Phase::AttachedSnk { .. } => TypecState::AttachedSnk,
+            Phase::AttachedSrc { .. } => TypecState::AttachedSrc,
         }
     }
 
@@ -137,11 +140,7 @@ impl Machine {
                 Some(DebounceDirection::Attach)
             }
             Phase::AttachWait { stage: AttachWaitStage::DebouncingSnkExit, .. }
-            | Phase::Attached {
-                role: PowerRole::Source,
-                stage: AttachedStage::Disconnecting,
-                ..
-            } => Some(DebounceDirection::Disconnect),
+            | Phase::AttachedSrc { disconnecting: true, .. } => Some(DebounceDirection::Disconnect),
             _ => None,
         }
     }
@@ -153,6 +152,15 @@ impl Machine {
 
     fn set_phase(&mut self, next_phase: Phase) {
         self.phase = next_phase;
+        if !matches!(
+            next_phase,
+            Phase::AttachWait {
+                role: PowerRole::Sink,
+                stage: AttachWaitStage::DebouncingCc | AttachWaitStage::WaitingForVbus,
+            }
+        ) {
+            self.sink_attach_base = None;
+        }
     }
 
     /// Returns the `CC_STATUS` that drives [`Self::orientation`] and [`Self::accessory`].
@@ -161,7 +169,9 @@ impl Machine {
             return None;
         }
         match self.phase {
-            Phase::Attached { cc_status, .. } => Some(cc_status),
+            Phase::AttachedSnk { cc_status, .. } | Phase::AttachedSrc { cc_status, .. } => {
+                Some(cc_status)
+            }
             Phase::AttachWait {
                 stage: AttachWaitStage::DebouncingCc | AttachWaitStage::WaitingForVbus,
                 ..
@@ -192,12 +202,11 @@ impl Machine {
     }
 
     /// `Rp` level the attached Source advertises, as last committed in `Attached.SNK` or
-    /// `DebugAccessory.SNK`; `None` unless attached as a Sink.
+    /// `DebugAccessory.SNK`: a new level counts only once stable for `tRpValueChange` (R2.5
+    /// §4.5.2.3). `None` unless attached as a Sink.
     pub(crate) fn sink_rp_level(&self) -> Option<RpValue> {
         match self.phase {
-            Phase::Attached { role: PowerRole::Sink, cc_status, .. } if !self.disabled => {
-                cc_status.sink_rp_level()
-            }
+            Phase::AttachedSnk { rp, .. } if !self.disabled => Some(rp),
             _ => None,
         }
     }
@@ -216,9 +225,12 @@ impl Machine {
             PowerRole::Source => &mut self.telemetry.source_attach_failure_count,
         };
         *failures += 1;
-        if matches!(self.phase, Phase::Attached { role: attached, .. } if attached == role)
-            && !self.disabled
-        {
+        let is_attached_in_role = matches!(
+            (role, self.phase),
+            (PowerRole::Sink, Phase::AttachedSnk { .. })
+                | (PowerRole::Source, Phase::AttachedSrc { .. })
+        );
+        if is_attached_in_role && !self.disabled {
             self.set_phase(Phase::AttachWait { role, stage: AttachWaitStage::Held });
             return true;
         }
@@ -236,24 +248,27 @@ impl Machine {
         Transition::Unattached { detached, resample_cc }
     }
 
-    /// Settles `phase` when cancelling an uncommitted debounce (`AttachedStage::Disconnecting`
-    /// returns to `AttachedStage::Steady`; `AttachWait` returns to `Unattached`).
+    /// Settles `phase` when cancelling an uncommitted debounce (`AttachedSrc { disconnecting: true
+    /// }` or `SinkStage::DebouncingRp*` returns to steady attachment while keeping the committed
+    /// `Rp` level; `Unattached` and `AttachWait` clear `cc_status` in `Unattached`).
     pub(crate) fn cancel_debounce(&mut self) {
         if self.uncommitted_debounce_direction().is_some() {
             self.telemetry.debounce_cancelled_count += 1;
         }
         match self.phase {
-            Phase::Attached { role, cc_status, stage: AttachedStage::Disconnecting } => {
+            Phase::AttachedSrc { cc_status, .. } => {
                 self.cc_status = cc_status;
-                self.set_phase(Phase::Attached { role, cc_status, stage: AttachedStage::Steady });
+                self.set_phase(Phase::AttachedSrc { cc_status, disconnecting: false });
             }
-            Phase::Attached { cc_status, stage: AttachedStage::Steady, .. } => {
-                self.cc_status = cc_status;
+            Phase::AttachedSnk {
+                cc_status,
+                rp,
+                stage: SinkStage::DebouncingRpRise { .. } | SinkStage::DebouncingRpFall { .. },
+            } => {
+                self.set_sink_stage(cc_status, rp, SinkStage::Steady);
             }
-            Phase::Unattached => {
-                self.cc_status = CcStatus::default();
-            }
-            Phase::AttachWait { .. } => {
+            Phase::AttachedSnk { stage: SinkStage::Steady, .. } => {}
+            Phase::Unattached | Phase::AttachWait { .. } => {
                 self.cc_status = CcStatus::default();
                 self.set_phase(Phase::Unattached);
             }
@@ -296,8 +311,11 @@ impl Machine {
             Phase::AttachWait { role, stage } => {
                 self.attach_wait_transition(role, stage, event, prev_cc)
             }
-            Phase::Attached { role, cc_status: committed_cc, stage } => {
-                self.attached_transition(role, committed_cc, stage, event)
+            Phase::AttachedSnk { cc_status: committed_cc, rp: committed_rp, stage } => {
+                self.sink_attached_transition(committed_cc, committed_rp, stage, event)
+            }
+            Phase::AttachedSrc { cc_status: committed_cc, disconnecting } => {
+                self.source_attached_transition(committed_cc, disconnecting, event)
             }
         }
     }
@@ -352,16 +370,21 @@ impl Machine {
             {
                 Transition::Absorbed
             }
-            // Same-pin `Rp` value or `Ra` change does not reset `tCCDebounce` or VBUS wait.
+            // Same-pin `Rp` value or `Ra` change does not reset `tCCDebounce` or VBUS wait; a
+            // new `Rp` level must still be stable for `tRpValueChange` once attached.
             (
                 AttachWaitStage::DebouncingCc | AttachWaitStage::WaitingForVbus,
                 Event::CcChanged(cc),
-            ) if self.matches_partner(role, prev_cc, cc) => Transition::Absorbed,
+            ) if self.matches_partner(role, prev_cc, cc) => {
+                self.note_sink_attach_sample(role, prev_cc, cc);
+                Transition::Absorbed
+            }
             // `tCCDebounce` elapsed: commit if VBUS is qualified (`vSafe0V` / `vVBUSPresent`),
             // otherwise wait in `AttachWait` for `Event::VbusChanged`.
             (AttachWaitStage::DebouncingCc, Event::DebounceExpired { cc, vbus_ready })
                 if self.matches_partner(role, prev_cc, cc) =>
             {
+                self.note_sink_attach_sample(role, prev_cc, cc);
                 if vbus_ready {
                     self.commit_attached(role, cc)
                 } else {
@@ -376,6 +399,7 @@ impl Machine {
             (AttachWaitStage::WaitingForVbus, Event::VbusChanged { cc, .. })
                 if self.matches_partner(role, prev_cc, cc) =>
             {
+                self.note_sink_attach_sample(role, prev_cc, cc);
                 self.commit_attached(role, cc)
             }
             // Partner role, CC pin, or Open state changed: re-evaluate `AttachWait`.
@@ -393,58 +417,39 @@ impl Machine {
         }
     }
 
-    fn attached_transition(
+    fn source_attached_transition(
         &mut self,
-        role: PowerRole,
         committed_cc: CcStatus,
-        stage: AttachedStage,
+        disconnecting: bool,
         event: Event,
     ) -> Transition {
         match event {
-            // Partner still present on the same CC pin(s): cancel any pending Source disconnect
-            // debounce and keep the `Rp` level committed at attach.
-            // TODO(https://fxbug.dev/575661321): Report `Rp` changes once stable for
-            // `tRpValueChange` (R2.5 §4.5.2.3).
+            // Partner `Rd` still present on the monitored CC pin: cancel any pending
+            // `tSRCDisconnect` debounce.
             Event::CcChanged(cc) | Event::DebounceExpired { cc, .. }
-                if self.keeps_attached_partner(role, committed_cc, cc) =>
+                if cc.keeps_attached_source(committed_cc) =>
             {
-                if stage == AttachedStage::Disconnecting {
+                if disconnecting {
                     self.telemetry.debounce_cancelled_count += 1;
-                    self.set_phase(Phase::Attached {
-                        role,
+                    self.set_phase(Phase::AttachedSrc {
                         cc_status: committed_cc,
-                        stage: AttachedStage::Steady,
+                        disconnecting: false,
                     });
                     Transition::Uncommitted
                 } else {
                     Transition::Absorbed
                 }
             }
-            // `Attached.SNK` and `DebugAccessory.SNK` exit only on VBUS loss (`vSinkDisconnect`,
-            // R2.5 §4.5.2.2.5.2, §4.5.2.2.19.2); once the runner re-samples CC in
-            // `Unattached.SNK`, a still-asserted `Rp` re-enters `AttachWait.SNK` and `tCCDebounce`.
-            Event::VbusChanged { .. } if role == PowerRole::Sink => {
-                self.telemetry.disconnect_count += 1;
-                self.enter_unattached(true)
-            }
-            // Without USB PD, CC changes while VBUS remains present (e.g. ground offset pulling
-            // Default `Rp` into `SNK.Open` under load) do not detach a Sink (R2.5 §4.5.2.2.5.2,
-            // §4.5.2.2.19.2); the committed `Rp` level stays in effect.
-            Event::CcChanged(_) if role == PowerRole::Sink => Transition::Absorbed,
             // Keep the running `tSRCDisconnect` timer across non-matching CC bounces.
-            Event::CcChanged(_) if stage == AttachedStage::Disconnecting => Transition::Absorbed,
+            Event::CcChanged(_) if disconnecting => Transition::Absorbed,
             // Source partner `Rd` lost on the active CC pin: start `tSRCDisconnect` (R2.5
             // §4.5.2.2.9.2).
             Event::CcChanged(_) => {
-                self.set_phase(Phase::Attached {
-                    role,
-                    cc_status: committed_cc,
-                    stage: AttachedStage::Disconnecting,
-                });
+                self.set_phase(Phase::AttachedSrc { cc_status: committed_cc, disconnecting: true });
                 Transition::Uncommitted
             }
             // `tSRCDisconnect` elapsed without `Rd` returning: commit detach.
-            Event::DebounceExpired { .. } if stage == AttachedStage::Disconnecting => {
+            Event::DebounceExpired { .. } if disconnecting => {
                 self.telemetry.disconnect_count += 1;
                 self.enter_unattached(true)
             }
@@ -464,6 +469,8 @@ impl Machine {
                 let stage =
                     if attachable { AttachWaitStage::DebouncingCc } else { AttachWaitStage::Held };
                 self.set_phase(Phase::AttachWait { role, stage });
+                // A new `tCCDebounce` starts, so an `Rp` change seen before it is already settled.
+                self.sink_attach_base = None;
                 Transition::Uncommitted
             }
             None => match current_wait_role {
@@ -484,10 +491,34 @@ impl Machine {
     }
 
     /// Commits an `Attached.{SNK,SRC}` state transition.
+    ///
+    /// A Sink commits both the CC pins (`orientation`) and `Rp` from the earliest lowest-`Rp`
+    /// sample seen during `AttachWait.SNK`: a rise debounces the higher sample for
+    /// `tRpValueChange` (R2.5 §4.5.2.3), an equal-`Rp` DTS pin-pair step keeps the initial
+    /// orientation, and a drop commits the lower sample at once.
     fn commit_attached(&mut self, role: PowerRole, cc: CcStatus) -> Transition {
-        self.cc_status = cc;
-        self.set_phase(Phase::Attached { role, cc_status: cc, stage: AttachedStage::Steady });
-        Transition::Attached(role)
+        let sink_base = self.sink_attach_base.take();
+        match role {
+            PowerRole::Sink => {
+                let Some(cc_rp) = cc.sink_rp_level() else {
+                    debug_assert!(false, "attachable Sink CC must have an Rp level: {cc:?}");
+                    return self.enter_attach_wait(Some(PowerRole::Sink), cc);
+                };
+                let (cc_status, rp, stage) = match sink_base {
+                    Some(base) if base.rp < cc_rp => {
+                        (base.cc_status, base.rp, SinkStage::DebouncingRpRise { candidate: cc })
+                    }
+                    Some(base) if base.rp == cc_rp => (base.cc_status, cc_rp, SinkStage::Steady),
+                    _ => (cc, cc_rp, SinkStage::Steady),
+                };
+                self.set_phase(Phase::AttachedSnk { cc_status, rp, stage });
+                Transition::Attached(PowerRole::Sink)
+            }
+            PowerRole::Source => {
+                self.set_phase(Phase::AttachedSrc { cc_status: cc, disconnecting: false });
+                Transition::Attached(PowerRole::Source)
+            }
+        }
     }
 
     /// Returns the [`VbusTarget`] that VBUS change notifications should sample in the current
@@ -500,7 +531,7 @@ impl Machine {
             Phase::AttachWait { role, stage: AttachWaitStage::WaitingForVbus } => {
                 Some(VbusTarget { role, expect_ready: true })
             }
-            Phase::Attached { role: PowerRole::Sink, .. } => {
+            Phase::AttachedSnk { .. } => {
                 Some(VbusTarget { role: PowerRole::Sink, expect_ready: false })
             }
             _ => None,
@@ -513,21 +544,6 @@ impl Machine {
         !cc.looking4connection
             && self.attachable_role(cc) == Some(role)
             && prev_cc.shares_connected_cc_pin(cc)
-    }
-
-    /// Returns `true` when `cc` keeps an `Attached.{SNK,SRC}` partner on its committed CC pin(s)
-    /// (for `Attached.SRC`, monitoring only the single connected CC pin for `SRC.Open` per R2.5
-    /// §4.5.2.2.9.1–2).
-    fn keeps_attached_partner(
-        &self,
-        role: PowerRole,
-        committed_cc: CcStatus,
-        cc: CcStatus,
-    ) -> bool {
-        match role {
-            PowerRole::Sink => self.matches_partner(role, committed_cc, cc),
-            PowerRole::Source => cc.keeps_attached_source(committed_cc),
-        }
     }
 
     /// Returns the [`PowerRole`] `cc` may attach as on this port.
@@ -679,6 +695,8 @@ pub(crate) enum DebounceTimer {
     SnkExit,
     /// `tSRCDisconnect` before `Attached.SRC -> Unattached`.
     SrcDisconnect,
+    /// `tRpValueChange` before reporting a new `Attached.SNK` `Rp` level.
+    RpValueChange,
 }
 
 impl DebounceTimer {
@@ -687,6 +705,7 @@ impl DebounceTimer {
             Self::CcAttach => "cc_attach",
             Self::SnkExit => "snk_exit",
             Self::SrcDisconnect => "disconnect",
+            Self::RpValueChange => "rp_value_change",
         }
     }
 }
@@ -695,13 +714,16 @@ impl DebounceTimer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub(crate) enum Transition {
-    /// Event absorbed in the current stage; keep any running debounce timer untouched.
+    /// Event absorbed without changing the active debounce timer (sub-stage bounds such as
+    /// `SinkStage::DebouncingRpFall::floor` may tighten).
     Absorbed,
     /// Entered or updated an uncommitted stage; cancel any running debounce timer and arm
     /// [`Machine::debounce_timer`] if any.
     Uncommitted,
     /// Committed `Attached.{SNK,SRC}` for `role`.
     Attached(PowerRole),
+    /// Confirmed a new `Rp` current advertisement while attached as a Sink.
+    SinkRpChanged(RpValue),
     /// Entered `Unattached` (`detached` when leaving `Attached.*`; `resample_cc` when the
     /// triggering sample still carried a partner termination).
     Unattached { detached: bool, resample_cc: bool },
@@ -717,6 +739,8 @@ pub(crate) struct Telemetry {
     pub(crate) disconnect_count: u64,
     /// Debounce timers cancelled or superseded before committing.
     pub(crate) debounce_cancelled_count: u64,
+    /// Debounced Sink `Rp` level changes reported through `on_sink_rp_changed`.
+    pub(crate) rp_change_count: u64,
     /// Sink attaches whose `on_partner_attached` failed, holding the partner.
     pub(crate) sink_attach_failure_count: u64,
     /// Source attaches that failed, holding the partner.
@@ -730,6 +754,7 @@ impl Telemetry {
             attach_count: 0,
             disconnect_count: 0,
             debounce_cancelled_count: 0,
+            rp_change_count: 0,
             sink_attach_failure_count: 0,
             source_attach_failure_count: 0,
         }

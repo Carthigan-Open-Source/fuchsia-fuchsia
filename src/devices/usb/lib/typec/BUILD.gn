@@ -45,6 +45,7 @@ _LIB_SRCS = [
   "src/port.rs",
   "src/runner.rs",
   "src/state.rs",
+  "src/state/sink.rs",
   "src/typec.rs",
 ]
 
@@ -85,6 +86,7 @@ if (is_fuchsia) {
                 "src/tests/mod.rs",
                 "src/tests/spec.rs",
                 "src/tests/state.rs",
+                "src/tests/state_sink.rs",
                 "src/tests/vbus.rs",
               ]
     edition = "2024"

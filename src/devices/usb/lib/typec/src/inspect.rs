@@ -18,6 +18,7 @@ const INSPECTOR_PROP_DISCONNECT_COUNT: &str = "disconnect_count";
 const INSPECTOR_PROP_DEBOUNCE_CANCELLED_COUNT: &str = "debounce_cancelled_count";
 const INSPECTOR_PROP_SINK_RP_LEVEL: &str = "sink_rp_level";
 const INSPECTOR_PROP_PENDING_TIMER: &str = "pending_timer";
+const INSPECTOR_PROP_RP_CHANGE_COUNT: &str = "rp_change_count";
 const INSPECTOR_PROP_SINK_ATTACH_FAILURE_COUNT: &str = "sink_attach_failure_count";
 const INSPECTOR_PROP_SOURCE_ATTACH_FAILURE_COUNT: &str = "source_attach_failure_count";
 
@@ -46,6 +47,7 @@ pub(crate) fn record(state: &PortState, node: &fuchsia_inspect::Node) {
         node.record_string(INSPECTOR_PROP_SINK_RP_LEVEL, rp.as_str());
     }
     node.record_string(INSPECTOR_PROP_PENDING_TIMER, state.pending_timer());
+    node.record_uint(INSPECTOR_PROP_RP_CHANGE_COUNT, machine.telemetry.rp_change_count);
     node.record_uint(
         INSPECTOR_PROP_SINK_ATTACH_FAILURE_COUNT,
         machine.telemetry.sink_attach_failure_count,
