@@ -172,6 +172,10 @@ if (target_cpu == "arm64") {
 
     if (is_postsubmit || is_release) {
       allowed_environments = [ c4a_env ]
+
+      if (is_postsubmit && is_debug) {
+        allowed_environments += [ gce_env ]
+      }
     } else {
       build_only = true
     }
@@ -207,6 +211,11 @@ if (target_cpu == "x64") {
         # Add nuc11 to the set of hardware environments used by default
         # for tests in post-submit in release mode.
         default_environments += [ nuc11_env ]
+      }
+
+      if (is_postsubmit && is_debug) {
+        allowed_environments += [ gce_env ]
+        default_environments += [ gce_env ]
       }
     } else {
       build_only = true
