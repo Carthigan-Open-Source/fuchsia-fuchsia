@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import importlib
 import importlib.resources
 import os
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 import unittest.mock
 from typing import Any
 
+from google.protobuf.internal import api_implementation
 from perfetto.trace_processor.api import TraceProcessor as PerfettoTP
 from tp_shell import (
     FuchsiaPlatformDelegate,
@@ -204,6 +206,32 @@ class TraceProcessorServerTest(unittest.TestCase):
 
 
 class TpShellTest(unittest.TestCase):
+    def test_protobuf_uses_upb_backend(self) -> None:
+        """Verifies that google.protobuf uses the compiled C upb extension.
+
+        google.protobuf silently falls back to its pure-Python backend when
+        `google._upb._message` fails to import, which makes large query
+        results an order of magnitude slower to decode. Import the extension
+        directly first so a failure reports the underlying ImportError rather
+        than just the resulting backend name.
+        """
+        try:
+            importlib.import_module("google._upb._message")
+        except ImportError as e:
+            self.fail(
+                "The google._upb._message C extension built by "
+                "//src/performance/lib/tp_shell:_upb_message failed to load, "
+                f"so google.protobuf would fall back to pure Python: {e!r}"
+            )
+        self.assertEqual(
+            api_implementation.Type(),
+            "upb",
+            "google.protobuf did not select the upb backend even though "
+            "google._upb._message imports; check that the extension is "
+            "packaged under google/_upb_bin and PROTOCOL_BUFFERS_PYTHON_"
+            "IMPLEMENTATION is unset.",
+        )
+
     def test_single_query_and_cleanup(self) -> None:
         """Tests that a single query works and the processor is unusable after close."""
         source = importlib.resources.files("test_data").joinpath(
