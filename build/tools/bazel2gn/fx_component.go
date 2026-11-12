@@ -455,7 +455,18 @@ func resolveComponentTargets(f *syntax.File) error {
 			continue
 		}
 		fn, ok := call.Fn.(*syntax.Ident)
-		if !ok || !isConvertedFxComponentRule(fn.Name) {
+		if !ok {
+			continue
+		}
+		var targetAttr string
+		switch {
+		case isConvertedFxComponentRule(fn.Name):
+			targetAttr = "deps"
+		case fn.Name == "fx_unittest_package" || fn.Name == internalFxTestPackageRule || fn.Name == "fuchsia_package_resource_collection":
+			targetAttr = "resources"
+		case isResourceRule(fn.Name):
+			targetAttr = "data_deps"
+		default:
 			continue
 		}
 		skip, err := hasSkipAnnotation(stmt)
@@ -475,7 +486,7 @@ func resolveComponentTargets(f *syntax.File) error {
 				continue
 			}
 			attr, ok := attrName(arg)
-			if !ok || attr != "deps" {
+			if !ok || attr != targetAttr {
 				continue
 			}
 			kv := arg.(*syntax.BinaryExpr)

@@ -45,6 +45,19 @@ func unwrapParenExpr(expr syntax.Expr) syntax.Expr {
 
 // FileToGN converts all statements in a Bazel file to GN.
 func FileToGN(f *syntax.File) ([]string, error) {
+	return fileToGN(f, "", false)
+}
+
+// FileToGNForPackage converts all statements in a Bazel file belonging to
+// `pkgPath` (relative to Fuchsia root) to GN.
+func FileToGNForPackage(f *syntax.File, pkgPath string) ([]string, error) {
+	return fileToGN(f, strings.Trim(pkgPath, "/"), true)
+}
+
+func fileToGN(f *syntax.File, pkgPath string, hasPkgPath bool) ([]string, error) {
+	if pkgPath == "." {
+		pkgPath = ""
+	}
 	if err := inlineRustTestCrates(f); err != nil {
 		return nil, err
 	}
@@ -57,9 +70,12 @@ func FileToGN(f *syntax.File) ([]string, error) {
 	if err := resolveLinuxResourceTargets(f); err != nil {
 		return nil, err
 	}
+	if err := resolveResourceTargets(f); err != nil {
+		return nil, err
+	}
 	var lines []string
 	for _, stmt := range f.Stmts {
-		stmtLines, err := StmtToGN(stmt)
+		stmtLines, err := stmtToGN(stmt, pkgPath, hasPkgPath)
 		if err != nil {
 			return nil, stmtError(stmt, err)
 		}
@@ -100,6 +116,10 @@ func (e *FileError) Unwrap() error {
 //
 // [0] https://github.com/bazelbuild/starlark/blob/master/spec.md#statements
 func StmtToGN(stmt syntax.Stmt) ([]string, error) {
+	return stmtToGN(stmt, "", false)
+}
+
+func stmtToGN(stmt syntax.Stmt, pkgPath string, hasPkgPath bool) ([]string, error) {
 	// Skip the statement if it is mark for skipping by users.
 	shouldSkip, err := hasSkipAnnotation(stmt)
 	if err != nil {
@@ -118,7 +138,7 @@ func StmtToGN(stmt syntax.Stmt) ([]string, error) {
 		return nil, nil
 	case *syntax.ExprStmt:
 		if call, ok := v.X.(*syntax.CallExpr); ok {
-			return callExprToGN(call, v.Comments())
+			return callExprToGN(call, v.Comments(), pkgPath, hasPkgPath)
 		}
 		if hasRawAttributeAnnotation(v) {
 			return nil, fmt.Errorf("found raw_attribute annotation in unexpected location, it should be right above a target definition to take effect")
@@ -154,7 +174,7 @@ func exprToGN(expr syntax.Expr, transformers []transformer) ([]string, error) {
 		// NOTE: I'm not sure whether we need to plumb transformers here, so far it
 		// is not necessary. callExprToGN should be a top-level entry point for
 		// macro and rules.
-		return callExprToGN(v, v.Comments())
+		return callExprToGN(v, v.Comments(), "", false)
 	case *syntax.BinaryExpr:
 		return binaryExprToGN(v, transformers)
 	case *syntax.Ident:
@@ -281,7 +301,7 @@ func targetCompatibleWithToGNConditions(expr syntax.Expr) ([]string, error) {
 // be macro or Bazel rules known to the converter.
 //
 // [0] https://github.com/bazelbuild/starlark/blob/master/spec.md#function-and-method-calls
-func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments) ([]string, error) {
+func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments, pkgPath string, hasPkgPath bool) ([]string, error) {
 	fn, ok := expr.Fn.(*syntax.Ident)
 	if !ok {
 		return nil, fmt.Errorf("expected identifier for call expression, got %T", expr.Fn)
@@ -359,6 +379,10 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments) ([]strin
 		}
 	case compiledActionRule:
 		if err := validateCompiledAction(expr); err != nil {
+			return nil, err
+		}
+	case "resource", "fuchsia_package_resource", "resource_group", "fuchsia_package_resource_group", "resource_tree", "fuchsia_package_resource_collection":
+		if err := prepareResourceCall(expr, &gnTemplateName, pkgPath, hasPkgPath); err != nil {
 			return nil, err
 		}
 	}
@@ -918,8 +942,12 @@ func attrAssignmentToGN(expr *syntax.BinaryExpr, bazelRule string, compiledActio
 	switch attrName {
 	case "visibility":
 		transformers = append(transformers, bazelVisibilityToGN)
-	case "deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "source_deps":
+	case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "source_deps":
 		transformers = append(transformers, bazelDepToGN)
+	case "files":
+		if bazelRule == "resource_group" || bazelRule == "fuchsia_package_resource_group" {
+			transformers = append(transformers, bazelResourceGroupFilesToGN)
+		}
 	case "public_deps":
 		transformers = append(transformers, bazelDepToGN)
 		if bazelRule == "alias" {

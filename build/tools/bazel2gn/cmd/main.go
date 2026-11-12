@@ -258,7 +258,7 @@ func syncDirectory(ctx context.Context, bazelInputPath string, gnOutputPath stri
 		return &bazel2gn.FileError{Path: bazelInputPath, Err: fmt.Errorf("parsing: %w", err)}
 	}
 
-	finalLines, err := bazel2gn.FileToGN(bazelIn)
+	finalLines, err := bazel2gn.FileToGNForPackage(bazelIn, p.relDir)
 	if err != nil {
 		var fileErr *bazel2gn.FileError
 		if !errors.As(err, &fileErr) {

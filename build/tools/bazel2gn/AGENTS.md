@@ -73,6 +73,12 @@ motivation, and comment annotations.
     binary output names (`bin_output_name` / `arch32_bin_output_name`), and
     auto-wraps same-file Linux binaries consumed exclusively by
     `linux_resource` in `if (is_linux && !is_host)`.
+-   [`resource.go`](./resource.go): Validates and converts `resource`,
+    `fuchsia_package_resource`, `resource_group`,
+    `fuchsia_package_resource_group`, `resource_tree`, and
+    `fuchsia_package_resource_collection` into GN `resource`, `resource_group`,
+    `resource_tree`, and `group` targets, and rewrites same-file
+    `compiled_action` output references into `$target_gen_dir/...` with `deps`.
 -   [`rust_check_cfg.go`](./rust_check_cfg.go): Converts
     `rustc_check_cfg_build_flags` macro calls into GN `config` targets with
     `--check-cfg=cfg(...)` in `rustflags`.

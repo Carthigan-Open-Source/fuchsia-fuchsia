@@ -267,7 +267,7 @@ func unskippedTestComponents(call *syntax.CallExpr) ([]string, error) {
 // hand-written GN copy.
 func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	var name, packageName string
-	var testComponents, components, subpackages, visArg *syntax.BinaryExpr
+	var testComponents, components, resources, subpackages, visArg *syntax.BinaryExpr
 	// Build-time package validation attributes (`validate_elf_binaries` maps
 	// to `!disable_elf_binaries_checks` in GN; `validate_structured_config` has
 	// the same name and meaning in both).
@@ -306,6 +306,8 @@ func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 			testComponents = binaryExpr
 		case "components":
 			components = binaryExpr
+		case "resources":
+			resources = binaryExpr
 		case "subpackages":
 			subpackages = binaryExpr
 		case "validate_elf_binaries":
@@ -334,14 +336,37 @@ func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 		packageName = name
 	}
 
+	var depsArg *syntax.BinaryExpr
+	switch {
+	case components != nil && resources != nil:
+		cList, cOk := unwrapParenExpr(components.Y).(*syntax.ListExpr)
+		rList, rOk := unwrapParenExpr(resources.Y).(*syntax.ListExpr)
+		if cOk && rOk {
+			depsArg = attrExpr("deps", &syntax.ListExpr{
+				List: append(slices.Clone(cList.List), rList.List...),
+			})
+		} else {
+			depsArg = attrExpr("deps", &syntax.BinaryExpr{
+				X:  components.Y,
+				Op: syntax.PLUS,
+				Y:  resources.Y,
+			})
+		}
+	case components != nil:
+		depsArg = components
+	case resources != nil:
+		depsArg = resources
+	}
+
 	body := []string{fmt.Sprintf("package_name = %s", strconv.Quote(packageName+gnTestPackageNameSuffix))}
 	for _, attr := range []struct {
 		gnName string
 		arg    *syntax.BinaryExpr
 	}{
 		{"test_components", testComponents},
-		// GN `fuchsia_test_package()` takes non-test components in `deps`.
-		{"deps", components},
+		// GN `fuchsia_test_package()` takes non-test components and package
+		// resources in `deps`.
+		{"deps", depsArg},
 		{"subpackages", subpackages},
 	} {
 		if attr.arg == nil {

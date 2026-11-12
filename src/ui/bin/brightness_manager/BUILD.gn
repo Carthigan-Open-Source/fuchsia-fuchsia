@@ -109,9 +109,14 @@ rustc_binary("auto-brightness_bin") {
   test_deps = [ "//third_party/rust_crates:futures" ]
 }
 
-fuchsia_package_with_single_component("auto-brightness") {
-  deps = [ ":auto-brightness_bin" ]
+fuchsia_component("auto-brightness_component") {
+  component_name = "auto-brightness"
   manifest = "meta/auto-brightness.cml"
+  deps = [ ":auto-brightness_bin" ]
+}
+
+fuchsia_package("auto-brightness") {
+  deps = [ ":auto-brightness_component" ]
 }
 
 fuchsia_unittest_package("auto-brightness_tests") {

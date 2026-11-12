@@ -456,10 +456,10 @@ func TestFxTestPackageErrors(t *testing.T) {
 
 fx_package(
 	name = "foo-tests",
-	resources = [":data"],
+	tools = [":tool"],
 	test_components = [":component"],
 )`,
-			wantErr: `attribute "resources"`,
+			wantErr: `attribute "tools"`,
 		},
 		{
 			name: "test_components is not a list literal",

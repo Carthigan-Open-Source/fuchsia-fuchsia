@@ -297,6 +297,35 @@ when its package is Bazel-only and has no GN consumer (its
 `fx_component_manifest()` will then be skipped automatically unless used by
 another un-skipped target).
 
+#### Package resources
+
+`resource()` (and `fuchsia_package_resource()`), `resource_group()`,
+`fuchsia_package_resource_group()`, `resource_tree()`, and
+`fuchsia_package_resource_collection()` (from
+`//build/bazel/rules/packages:resources.bzl` (and SDK rules from
+`@fuchsia_rules_common//packages:resources.bzl`)) sync to GN's `resource()`,
+`resource_group()`, `resource_tree()`, and `group()` (from
+`//build/dist/resource.gni`):
+
+*   `resource()` supports both `src` + `dest` (converted to single-element
+    `sources` and `outputs` lists in GN) and `sources` +
+    `outputs = [".../{{source_file_part}}"]`. If a `src` or `sources` entry
+    refers to an output of a `compiled_action()` in the same `BUILD.bazel`,
+    `bazel2gn` rewrites it to `"$target_gen_dir/<out>"` and adds the
+    `compiled_action()` target to `deps`.
+*   `resource_group()` with `files = [{"source": ..., "dest": ...}]` converts
+    directly to GN `resource_group()`. `fuchsia_package_resource_group()` (or
+    `resource_group()` with `srcs` and `dest`) converts to GN `resource()` with
+    `outputs = ["<dest>/{{source_file_part}}"]` when `basename_only = True`, or
+    expands `srcs`, `dest`, and `strip_prefix` into `files` on GN
+    `resource_group()` otherwise.
+*   `resource_tree()` syncs directly to GN `resource_tree()`.
+*   `fuchsia_package_resource_collection()` syncs to GN `group()` with
+    `resources` mapped to `deps`.
+*   On C++ rules (`cc_library()`, `fx_cc_library()`, `cc_binary()`,
+    `fx_cc_binary()`, and `fx_cc_test_binary()`), `data` maps to GN
+    `data_deps`.
+
 #### Starnix Linux binaries
 
 Starnix Linux binaries and shared objects packaged into Fuchsia components use
@@ -417,17 +446,17 @@ so `bazel2gn` translates test rules too:
     `fuchsia_unittest_component()`s in a `fuchsia_test_package()` when it has
     several `unit_tests`. The GN package name gets a `-gn` suffix so it doesn't
     collide with the Bazel package in the package repository. Only `name`,
-    `package_name`, `unit_tests`, `max_log_severity`, `min_log_severity`,
-    `tags`, `testonly`, and `visibility` are supported; any other attribute
-    (such as `resources` or `environments`) is an error.
+    `package_name`, `unit_tests`, `resources`, `max_log_severity`,
+    `min_log_severity`, `tags`, `testonly`, and `visibility` are supported; any
+    other attribute (such as `environments`) is an error.
 *   An `fx_package()` with un-skipped `test_components` maps to
     `fuchsia_test_package()`, with the same `-gn` suffix on the package name.
     `test_components` (which must be a list literal) and `subpackages` are
-    passed through, and `components` maps to `deps`. For package validations,
-    `validate_elf_binaries` (`True` or `False`) maps to GN
+    passed through, and `components` and `resources` map to `deps`. For package
+    validations, `validate_elf_binaries` (`True` or `False`) maps to GN
     `disable_elf_binaries_checks` with the value inverted, and
     `validate_structured_config` (`True` or `False`) is passed through. Any
-    other attribute (such as `resources` or `tools`) is an error. The
+    other attribute (such as `tools`) is an error. The
     `fx_test()` in the same `BUILD.bazel` whose `package` is the `fx_package()`
     (at most one) sets the GN `test_specs`: `max_log_severity` and `min_log_severity` map to
     `log_settings.max_severity` and `log_settings.min_severity`, `build_only` is

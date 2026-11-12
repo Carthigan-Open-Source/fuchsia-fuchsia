@@ -154,13 +154,19 @@ var bazelRuleToGNTemplate = map[string]string{
 	"idk_rustc_binary_host_tool": "sdk_rustc_binary_host_tool",
 
 	// Other
-	"compiled_action":     "compiled_action",
-	"fidlgentest_go_test": "fidlgentest_go_test",
-	"genrule":             "action",
-	"linux_resource":      "linux_resource",
-	"metrics_registry":    "metrics_registry",
-	"package":             "package",
-	"stamp_group":         "group",
+	"compiled_action":                     "compiled_action",
+	"fidlgentest_go_test":                 "fidlgentest_go_test",
+	"fuchsia_package_resource":            "resource",
+	"fuchsia_package_resource_collection": "group",
+	"fuchsia_package_resource_group":      "resource_group",
+	"genrule":                             "action",
+	"linux_resource":                      "linux_resource",
+	"metrics_registry":                    "metrics_registry",
+	"package":                             "package",
+	"resource":                            "resource",
+	"resource_group":                      "resource_group",
+	"resource_tree":                       "resource_tree",
+	"stamp_group":                         "group",
 
 	// `exports_files()` is a concept specific to Bazel, so there is no need to convert it.
 	"exports_files": noGNEquivalent,
@@ -334,6 +340,7 @@ var ccLinkStubFromIfsFileAttrMap = map[string]string{
 // This map only includes attributes that have different names in Bazel and GN.
 var ccCommonAttrMap = map[string]string{
 	"copts": "configs", // Strings are converted to configs by `bazelCOptToGNConfig()`.
+	"data":  "data_deps",
 }
 
 // ccBinAttrMap maps from attribute names in Bazel CC binary rules to GN parameter names.
@@ -633,7 +640,10 @@ var attrMapsByRules = map[string]map[string]string{
 
 	// Others
 	"compiled_action": compiledActionAttrMap,
-	"genrule":         genruleAttrMap,
+	"fuchsia_package_resource_collection": {
+		"resources": "deps",
+	},
+	"genrule": genruleAttrMap,
 	"metrics_registry": {
 		"global_registry": "global",
 	},
