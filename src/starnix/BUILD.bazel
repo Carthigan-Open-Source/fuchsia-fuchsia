@@ -21,6 +21,7 @@ test_suite(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//src/starnix/lib:host_tests",
+        "//src/starnix/modules/kgsl/uapi_manual:host_tests",
         "//src/starnix/tools/tar_to_pkg:host_tests",
     ],
 )
