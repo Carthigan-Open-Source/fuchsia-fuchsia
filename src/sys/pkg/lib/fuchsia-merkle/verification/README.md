@@ -50,10 +50,12 @@ for the general verification architecture, `spec/` vs. `proof/` separation,
   - **P5 (Zero-Hash Extension Characterization)**: exact characterization of why
     callers must enforce the canonical leaf-count bound when constructing
     `MerkleVerifier` (https://fxbug.dev/579509305).
-- **[`proof/Proof.lean`](proof/Proof.lean) - Engineer-Editable Proofs**:
-  - Proof bodies for the theorems in `spec/Contract.lean` (currently using
-    `sorry` placeholders while `allow_sorry_in_proof = True` in
-    [`BUILD.bazel`](BUILD.bazel)).
+- **[`proof/Proof.lean`](proof/Proof.lean) & [`proof/Proof/`](proof/Proof/) - Machine-Checked Proofs**:
+  - Complete Lean 4 proofs discharging all 33 theorems in `spec/Contract.lean`
+    with zero `sorry`s and zero user-defined axioms (`SpecLemmas.lean`,
+    `Sha256Sim.lean`, `BuilderProofs.lean`, `VerifierCommon.lean`,
+    `MerkleVerifierProofs.lean`, `ReadSizedSliceProofs.lean`, and
+    `ReadSizedAlignedProofs.lean`).
 
 ## Running `:fuchsia_merkle_verification_test`
 

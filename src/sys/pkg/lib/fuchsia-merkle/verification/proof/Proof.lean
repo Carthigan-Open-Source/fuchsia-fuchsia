@@ -5,6 +5,13 @@
 import Assumptions
 import Spec
 import Extracted
+import Proof.SpecLemmas
+import Proof.Sha256Sim
+import Proof.BuilderProofs
+import Proof.VerifierCommon
+import Proof.MerkleVerifierProofs
+import Proof.ReadSizedSliceProofs
+import Proof.ReadSizedAlignedProofs
 
 /-!
 # Correctness Proofs for `fuchsia_merkle_core` (`proof/Proof.lean`)
@@ -17,6 +24,13 @@ namespace FuchsiaMerkle.Proof
 open Aeneas.Std
 open FuchsiaMerkle.Assumptions
 open FuchsiaMerkle.Spec
+
+private theorem rebuildRootSpec_of_valid
+    {H : Type} (sha256 : List U8 → Hash)
+    (hInst : fuchsia_merkle_core.Sha256State H) (R_H : H → List U8 → Prop)
+    (hsha : ValidSha256State sha256 hInst R_H) :
+    FuchsiaMerkle.RebuildRootSpec sha256 hInst :=
+  fun s hs => FuchsiaMerkle.rebuild_root_gen_spec sha256 hInst R_H s hsha hs
 
 -- ============================================================================
 -- Property P0: Block Identity Header Injectivity & Domain Separation
@@ -33,7 +47,7 @@ theorem make_identity_injective
     (h₂ : fuchsia_merkle_core.make_identity len₂ lvl₂ off₂ = .ok id₂)
     (heq : id₁ = id₂) :
     len₁ = len₂ ∧ lvl₁ = lvl₂ ∧ off₁ = off₂ := by
-  sorry
+  exact FuchsiaMerkle.make_identity_injective_lem hoff₁ hoff₂ hlvl₁ hlvl₂ h₁ h₂ heq
 
 theorem leaf_internal_domain_separation
     (len₁ len₂ : U32) (lvl off₁ off₂ : U64)
@@ -44,7 +58,8 @@ theorem leaf_internal_domain_separation
     (hlvl_lt : lvl.val < BLOCK_BYTES) :
     specIdentity len₁ 0#u64 off₁ ++ rest₁ ≠
       specIdentity len₂ lvl off₂ ++ rest₂ := by
-  sorry
+  exact FuchsiaMerkle.leaf_internal_domain_separation_lem
+    len₁ len₂ lvl off₁ off₂ rest₁ rest₂ hoff₁ hoff₂ hlvl_pos hlvl_lt
 
 theorem specRootFromLeaves_eq_imp_eq_or_collision
     (sha256 : List U8 → Hash)
@@ -53,7 +68,7 @@ theorem specRootFromLeaves_eq_imp_eq_or_collision
     (hbound : leaves₁.length * BLOCK_BYTES ≤ U64.max)
     (heq : specRootFromLeaves sha256 leaves₁ = specRootFromLeaves sha256 leaves₂) :
     leaves₁ = leaves₂ ∨ HashCollision sha256 := by
-  sorry
+  exact FuchsiaMerkle.specRootFromLeaves_eq_imp_eq_or_collision_lem hlen hbound heq
 
 -- ============================================================================
 -- Property P1: Total Panic & Arithmetic Overflow Freedom
@@ -65,7 +80,8 @@ theorem merkle_verifier_new_no_panic
     (root : Hash) (hashes : Slice Hash)
     (hsha : ValidSha256State sha256 hInst R_H) :
     ∃ res, fuchsia_merkle_core.MerkleVerifier.new hInst root hashes = .ok res := by
-  sorry
+  exact FuchsiaMerkle.merkle_verifier_new_no_panic_of_rebuild
+    (rebuildRootSpec_of_valid sha256 hInst R_H hsha) root hashes
 
 theorem merkle_verifier_verify_no_panic
     {H : Type} (sha256 : List U8 → Hash)
@@ -73,7 +89,7 @@ theorem merkle_verifier_verify_no_panic
     (mv : fuchsia_merkle_core.MerkleVerifier) (offset : Usize) (data : Slice U8)
     (hsha : ValidSha256State sha256 hInst R_H) :
     ∃ res, fuchsia_merkle_core.MerkleVerifier.verify hInst mv offset data = .ok res := by
-  sorry
+  exact FuchsiaMerkle.merkle_verifier_verify_no_panic_lem hsha mv offset data
 
 theorem merkle_verifier_verify_aligned_no_panic
     {Src : Type} (sha256 : List U8 → Hash)
@@ -84,7 +100,7 @@ theorem merkle_verifier_verify_aligned_no_panic
     ∃ res,
       fuchsia_merkle_core.MerkleVerifier.verify_aligned srcInst mv offset src unaligned_len =
         .ok res := by
-  sorry
+  exact FuchsiaMerkle.merkle_verifier_verify_aligned_no_panic_lem hsrc mv offset unaligned_len
 
 theorem read_sized_verifier_new_no_panic
     {H : Type} (sha256 : List U8 → Hash)
@@ -95,7 +111,10 @@ theorem read_sized_verifier_new_no_panic
     (hmv : fuchsia_merkle_core.MerkleVerifier.new hInst root hashes = .ok (.Ok mv)) :
     ∃ res,
       fuchsia_merkle_core.ReadSizedMerkleVerifier.new hInst mv read_size = .ok res := by
-  sorry
+  obtain ⟨hmv_inv, _, _⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  exact FuchsiaMerkle.read_sized_verifier_new_no_panic_of_inv hsha hmv_inv read_size
 
 theorem read_sized_verifier_verify_no_panic
     {H : Type} (sha256 : List U8 → Hash)
@@ -109,7 +128,12 @@ theorem read_sized_verifier_verify_no_panic
     (hrsv : fuchsia_merkle_core.ReadSizedMerkleVerifier.new hInst mv read_size = .ok (.Ok rsv)) :
     ∃ res,
       fuchsia_merkle_core.ReadSizedMerkleVerifier.verify hInst rsv offset data = .ok res := by
-  sorry
+  obtain ⟨hmv_inv, _, _⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  obtain ⟨hwf, _, _, _⟩ :=
+    FuchsiaMerkle.read_sized_verifier_new_inv hsha hmv_inv hrsv
+  exact FuchsiaMerkle.read_sized_verifier_verify_no_panic_of_wf hsha hwf offset data
 
 theorem read_sized_verifier_verify_aligned_no_panic
     {H Src : Type} (sha256 : List U8 → Hash)
@@ -126,7 +150,13 @@ theorem read_sized_verifier_verify_aligned_no_panic
     ∃ res,
       fuchsia_merkle_core.ReadSizedMerkleVerifier.verify_aligned
         hInst srcInst rsv offset src unaligned_len = .ok res := by
-  sorry
+  obtain ⟨hmv_inv, _, _⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  obtain ⟨hwf, _, _, _⟩ :=
+    FuchsiaMerkle.read_sized_verifier_new_inv hsha hmv_inv hrsv
+  exact FuchsiaMerkle.read_sized_verifier_verify_aligned_no_panic_of_wf
+    hsha hsrc hwf offset unaligned_len
 
 -- ============================================================================
 -- Property P2: Block Hashing, Streaming Builder Correctness, & Chunk Invariance
@@ -141,7 +171,7 @@ theorem hash_block_spec
     (hoff : offset.val % BLOCK_BYTES = 0) :
     fuchsia_merkle_core.hash_block hInst block offset =
       .ok (specHashBlock sha256 block.val offset) := by
-  sorry
+  exact FuchsiaMerkle.hash_block_gen_spec sha256 hInst R_H block offset hsha hlen hoff
 
 theorem hash_block_aligned_spec
     {H : Type} (sha256 : List U8 → Hash)
@@ -157,7 +187,8 @@ theorem hash_block_aligned_spec
       .ok (sha256 (specIdentity (u32OfNat u_len.val) 0#u64 offset ++
         data.val.take buf_len.val ++
         specZeroPad (BLOCK_BYTES - buf_len.val))) := by
-  sorry
+  exact FuchsiaMerkle.hash_block_aligned_gen_spec
+    sha256 hInst R_H offset data buf_len u_len hsha hbuf hpos hule hoff hdlen
 
 theorem rebuild_root_spec
     {H : Type} (sha256 : List U8 → Hash)
@@ -167,7 +198,7 @@ theorem rebuild_root_spec
     (hbound : leaf_hashes.val.length * BLOCK_BYTES ≤ U64.max) :
     fuchsia_merkle_core.rebuild_root hInst leaf_hashes =
       .ok (specRootFromLeaves sha256 leaf_hashes.val) := by
-  sorry
+  exact FuchsiaMerkle.rebuild_root_gen_spec sha256 hInst R_H leaf_hashes hsha hbound
 
 theorem merkle_root_builder_complete_spec
     {H C : Type} (sha256 : List U8 → Hash)
@@ -186,7 +217,8 @@ theorem merkle_root_builder_complete_spec
         fuchsia_merkle_core.MerkleRootBuilder.complete hInst cInst b data) =
         .ok (specMerkleRoot sha256 data.val, c') ∧
       R_C c' (specLeafHashes sha256 data.val) := by
-  sorry
+  exact FuchsiaMerkle.merkle_root_builder_complete_gen_spec
+    sha256 hInst R_H cInst maxLeaves R_C c₀ data hsha hcol hc₀ hcap hbound
 
 theorem buffered_streaming_spec
     {H C : Type} (sha256 : List U8 → Hash)
@@ -208,7 +240,8 @@ theorem buffered_streaming_spec
         fuchsia_merkle_core.BufferedMerkleRootBuilder.complete hInst cInst b₁) =
         .ok (specMerkleRoot sha256 (chunks.flatMap Slice.val), c') ∧
       R_C c' (specLeafHashes sha256 (chunks.flatMap Slice.val)) := by
-  sorry
+  exact FuchsiaMerkle.buffered_streaming_gen_spec
+    sha256 hInst R_H cInst maxLeaves R_C c₀ chunks hsha hcol hc₀ hcap hbound
 
 theorem buffered_chunk_invariance
     (sha256 : List U8 → Hash)
@@ -229,7 +262,7 @@ theorem buffered_chunk_invariance
       let b₁ ← bufferedWriteAll (StreamSha256 sha256) ListLeafCollector b₀ chunks₂
       fuchsia_merkle_core.BufferedMerkleRootBuilder.complete
         (StreamSha256 sha256) ListLeafCollector b₁) := by
-  sorry
+  exact FuchsiaMerkle.buffered_chunk_invariance_lem sha256 chunks₁ chunks₂ hsame hbound
 
 -- ============================================================================
 -- Property P3: Verifier Completeness Across Slice & Page-Aligned Buffers
@@ -245,7 +278,8 @@ theorem merkle_verifier_new_complete
     ∃ mv,
       fuchsia_merkle_core.MerkleVerifier.new hInst (specMerkleRoot sha256 B) hashes =
         .ok (.Ok mv) := by
-  sorry
+  exact FuchsiaMerkle.merkle_verifier_new_complete_of_rebuild
+    (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hleaves hbound
 
 theorem merkle_verifier_verify_complete_empty
     {H : Type} (sha256 : List U8 → Hash)
@@ -260,7 +294,11 @@ theorem merkle_verifier_verify_complete_empty
     (hdata : data.val = []) :
     fuchsia_merkle_core.MerkleVerifier.verify hInst mv 0#usize data =
       .ok (.Ok ()) := by
-  sorry
+  obtain ⟨hmv_inv, hmv_h, _⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  exact FuchsiaMerkle.merkle_verifier_verify_complete_empty_of_inv
+    hsha hmv_inv (by rw [hmv_h, hleaves]) hdata
 
 theorem merkle_verifier_verify_complete
     {H : Type} (sha256 : List U8 → Hash)
@@ -283,7 +321,12 @@ theorem merkle_verifier_verify_complete
     (hslice_eq : data.val = (B.drop offset.val).take data.val.length) :
     fuchsia_merkle_core.MerkleVerifier.verify hInst mv offset data =
       .ok (.Ok ()) := by
-  sorry
+  obtain ⟨hmv_inv, hmv_h, _⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  exact FuchsiaMerkle.merkle_verifier_verify_complete_of_inv
+    hsha hmv_inv (by rw [hmv_h, hleaves])
+    hoff hdne hsum_usize hin_blob halign_end hslice_eq
 
 theorem merkle_verifier_verify_aligned_complete
     {H Src : Type} (sha256 : List U8 → Hash)
@@ -315,7 +358,12 @@ theorem merkle_verifier_verify_aligned_complete
       slice.val.drop unaligned_len.val = specZeroPad (slice.val.length - unaligned_len.val)) :
     fuchsia_merkle_core.MerkleVerifier.verify_aligned srcInst mv offset src unaligned_len =
       .ok (.Ok ()) := by
-  sorry
+  obtain ⟨hmv_inv, hmv_h, _⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  exact FuchsiaMerkle.merkle_verifier_verify_aligned_complete_of_inv
+    hsrc hmv_inv (by rw [hmv_h, hleaves])
+    hoff hpage hunz hule hblocks hsum_usize hin_blob halign_end hprefix htail_zero
 
 theorem read_sized_verifier_new_complete
     {H : Type} (sha256 : List U8 → Hash)
@@ -330,7 +378,11 @@ theorem read_sized_verifier_new_complete
     ∃ rsv,
       fuchsia_merkle_core.ReadSizedMerkleVerifier.new hInst mv read_size =
         .ok (.Ok rsv) := by
-  sorry
+  obtain ⟨hmv_inv, _, _⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  exact FuchsiaMerkle.read_sized_verifier_new_complete_of_inv
+    hsha hmv_inv hrs_pos hrs_align hbph_bound
 
 theorem read_sized_verifier_verify_complete_empty
     {H : Type} (sha256 : List U8 → Hash)
@@ -348,7 +400,15 @@ theorem read_sized_verifier_verify_complete_empty
     (hdata : data.val = []) :
     fuchsia_merkle_core.ReadSizedMerkleVerifier.verify hInst rsv 0#usize data =
       .ok (.Ok ()) := by
-  sorry
+  obtain ⟨hmv_inv, hmv_h, _⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  obtain ⟨hwf, hrs_eq, _, hK, hrsv_h⟩ :=
+    FuchsiaMerkle.read_sized_verifier_new_inv hsha hmv_inv hrsv
+  cases hrs_eq
+  rw [hmv_h, hleaves] at hrsv_h
+  exact FuchsiaMerkle.read_sized_verifier_verify_complete_empty_of_wf
+    hsha hwf hK hrsv_h hdata
 
 theorem read_sized_verifier_verify_complete
     {H : Type} (sha256 : List U8 → Hash)
@@ -374,7 +434,15 @@ theorem read_sized_verifier_verify_complete
       offset.val + data.val.length = B.length) :
     fuchsia_merkle_core.ReadSizedMerkleVerifier.verify hInst rsv offset data =
       .ok (.Ok ()) := by
-  sorry
+  obtain ⟨hmv_inv, hmv_h, _⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  obtain ⟨hwf, hrs_eq, _, hK, hrsv_h⟩ :=
+    FuchsiaMerkle.read_sized_verifier_new_inv hsha hmv_inv hrsv
+  cases hrs_eq
+  rw [hmv_h, hleaves] at hrsv_h
+  exact FuchsiaMerkle.read_sized_verifier_verify_complete_of_wf
+    hsha hwf hK hrsv_h hdne hoff_rs hsum_usize hin_blob hdata halign_end
 
 theorem read_sized_verifier_verify_aligned_complete
     {H Src : Type} (sha256 : List U8 → Hash)
@@ -409,7 +477,16 @@ theorem read_sized_verifier_verify_aligned_complete
       offset.val + unaligned_len.val = B.length) :
     fuchsia_merkle_core.ReadSizedMerkleVerifier.verify_aligned
       hInst srcInst rsv offset src unaligned_len = .ok (.Ok ()) := by
-  sorry
+  obtain ⟨hmv_inv, hmv_h, _⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  obtain ⟨hwf, hrs_eq, _, hK, hrsv_h⟩ :=
+    FuchsiaMerkle.read_sized_verifier_new_inv hsha hmv_inv hrsv
+  cases hrs_eq
+  rw [hmv_h, hleaves] at hrsv_h
+  exact FuchsiaMerkle.read_sized_verifier_verify_aligned_complete_of_wf
+    hsha hsrc hwf hK hrsv_h hoff_rs hpage hunz hule hblocks hsum_usize
+    hin_blob hprefix htail_zero halign_end
 
 -- ============================================================================
 -- Property P4: End-to-End Collision-Resistant Soundness & Page-Tail Integrity
@@ -427,7 +504,8 @@ theorem merkle_verifier_new_sound
         .ok (.Ok mv))
     (hget : fuchsia_merkle_core.MerkleVerifier.impl.hashes mv = .ok out_hashes) :
     out_hashes.val = specLeafHashes sha256 B ∨ HashCollision sha256 := by
-  sorry
+  exact FuchsiaMerkle.merkle_verifier_new_sound_of_rebuild
+    (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hlen hmv hget
 
 theorem merkle_verifier_verify_sound
     {H : Type} (sha256 : List U8 → Hash)
@@ -446,7 +524,14 @@ theorem merkle_verifier_verify_sound
        offset.val + data.val.length ≤ B.length ∧
        data.val = (B.drop offset.val).take data.val.length)) ∨
     HashCollision sha256 := by
-  sorry
+  obtain ⟨hmv_inv, hmv_h, hroot_eq⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  rcases FuchsiaMerkle.specRootFromLeaves_eq_imp_eq_or_collision_lem
+      hlen (hmv_h ▸ hmv_inv.hbound) hroot_eq with hleaves | hcol
+  · exact FuchsiaMerkle.merkle_verifier_verify_sound_of_inv
+      hsha hmv_inv (by rw [hmv_h, hleaves]) hok
+  · exact Or.inr hcol
 
 theorem merkle_verifier_verify_aligned_sound
     {H Src : Type} (sha256 : List U8 → Hash)
@@ -473,7 +558,14 @@ theorem merkle_verifier_verify_aligned_sound
      slice.val.take unaligned_len.val = (B.drop offset.val).take unaligned_len.val ∧
      slice.val.drop unaligned_len.val = specZeroPad (slice.val.length - unaligned_len.val)) ∨
     HashCollision sha256 := by
-  sorry
+  obtain ⟨hmv_inv, hmv_h, hroot_eq⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  rcases FuchsiaMerkle.specRootFromLeaves_eq_imp_eq_or_collision_lem
+      hlen (hmv_h ▸ hmv_inv.hbound) hroot_eq with hleaves | hcol
+  · exact FuchsiaMerkle.merkle_verifier_verify_aligned_sound_of_inv
+      hsrc hmv_inv (by rw [hmv_h, hleaves]) hok
+  · exact Or.inr hcol
 
 theorem read_sized_verifier_new_sound
     {H : Type} (sha256 : List U8 → Hash)
@@ -488,7 +580,10 @@ theorem read_sized_verifier_new_sound
     0 < read_size.val ∧
     read_size.val % BLOCK_BYTES = 0 ∧
     (read_size.val / BLOCK_BYTES) * HASH_BYTES ≤ U32.max := by
-  sorry
+  obtain ⟨hmv_inv, _, _⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  exact FuchsiaMerkle.read_sized_verifier_new_sound_of_inv hsha hmv_inv hrsv
 
 theorem read_sized_verifier_verify_sound
     {H : Type} (sha256 : List U8 → Hash)
@@ -512,7 +607,17 @@ theorem read_sized_verifier_verify_sound
        offset.val + data.val.length ≤ B.length ∧
        data.val = (B.drop offset.val).take data.val.length)) ∨
     HashCollision sha256 ∨ HashZeroPreimage sha256 := by
-  sorry
+  obtain ⟨hmv_inv, hmv_h, hroot_eq⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  rcases FuchsiaMerkle.specRootFromLeaves_eq_imp_eq_or_collision_lem
+      hlen (hmv_h ▸ hmv_inv.hbound) hroot_eq with hleaves | hcol
+  · obtain ⟨hwf, hrs_eq, _, hK, hrsv_h⟩ :=
+      FuchsiaMerkle.read_sized_verifier_new_inv hsha hmv_inv hrsv
+    cases hrs_eq
+    rw [hmv_h, hleaves] at hrsv_h
+    exact FuchsiaMerkle.read_sized_verifier_verify_sound_of_wf hsha hwf hK hrsv_h hok
+  · exact Or.inr (Or.inl hcol)
 
 theorem read_sized_verifier_verify_sound_bounded
     {H : Type} (sha256 : List U8 → Hash)
@@ -539,7 +644,18 @@ theorem read_sized_verifier_verify_sound_bounded
     ((data.val = [] → B = [] ∧ offset.val = 0) ∧
      (data.val ≠ [] → data.val = (B.drop offset.val).take data.val.length)) ∨
     HashCollision sha256 := by
-  sorry
+  obtain ⟨hmv_inv, hmv_h, hroot_eq⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  rcases FuchsiaMerkle.specRootFromLeaves_eq_imp_eq_or_collision_lem
+      hlen (hmv_h ▸ hmv_inv.hbound) hroot_eq with hleaves | hcol
+  · obtain ⟨hwf, hrs_eq, _, hK, hrsv_h⟩ :=
+      FuchsiaMerkle.read_sized_verifier_new_inv hsha hmv_inv hrsv
+    cases hrs_eq
+    rw [hmv_h, hleaves] at hrsv_h
+    exact FuchsiaMerkle.read_sized_verifier_verify_sound_bounded_of_wf
+      hsha hwf hK hrsv_h hin_blob halign_end hok
+  · exact Or.inr hcol
 
 theorem read_sized_verifier_verify_aligned_sound
     {H Src : Type} (sha256 : List U8 → Hash)
@@ -569,7 +685,18 @@ theorem read_sized_verifier_verify_aligned_sound
      slice.val.take unaligned_len.val = (B.drop offset.val).take unaligned_len.val ∧
      slice.val.drop unaligned_len.val = specZeroPad (slice.val.length - unaligned_len.val)) ∨
     HashCollision sha256 ∨ HashZeroPreimage sha256 := by
-  sorry
+  obtain ⟨hmv_inv, hmv_h, hroot_eq⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  rcases FuchsiaMerkle.specRootFromLeaves_eq_imp_eq_or_collision_lem
+      hlen (hmv_h ▸ hmv_inv.hbound) hroot_eq with hleaves | hcol
+  · obtain ⟨hwf, hrs_eq, _, hK, hrsv_h⟩ :=
+      FuchsiaMerkle.read_sized_verifier_new_inv hsha hmv_inv hrsv
+    cases hrs_eq
+    rw [hmv_h, hleaves] at hrsv_h
+    exact FuchsiaMerkle.read_sized_verifier_verify_aligned_sound_of_wf
+      hsha hsrc hwf hK hrsv_h hok
+  · exact Or.inr (Or.inl hcol)
 
 theorem read_sized_verifier_verify_aligned_sound_bounded
     {H Src : Type} (sha256 : List U8 → Hash)
@@ -602,7 +729,18 @@ theorem read_sized_verifier_verify_aligned_sound_bounded
      slice.val.take unaligned_len.val = (B.drop offset.val).take unaligned_len.val ∧
      slice.val.drop unaligned_len.val = specZeroPad (slice.val.length - unaligned_len.val)) ∨
     HashCollision sha256 := by
-  sorry
+  obtain ⟨hmv_inv, hmv_h, hroot_eq⟩ :=
+    FuchsiaMerkle.merkle_verifier_new_inv_of_rebuild
+      (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hmv
+  rcases FuchsiaMerkle.specRootFromLeaves_eq_imp_eq_or_collision_lem
+      hlen (hmv_h ▸ hmv_inv.hbound) hroot_eq with hleaves | hcol
+  · obtain ⟨hwf, hrs_eq, _, hK, hrsv_h⟩ :=
+      FuchsiaMerkle.read_sized_verifier_new_inv hsha hmv_inv hrsv
+    cases hrs_eq
+    rw [hmv_h, hleaves] at hrsv_h
+    exact FuchsiaMerkle.read_sized_verifier_verify_aligned_sound_bounded_of_wf
+      hsha hsrc hwf hK hrsv_h hin_blob halign_end hok
+  · exact Or.inr hcol
 
 -- ============================================================================
 -- Property P5: Zero-Hash Leaf Extension Characterization
@@ -614,7 +752,7 @@ theorem specRootFromLeaves_append_zeroHash
     (hrem : leaves.length % CHILDREN_PER_NODE ≠ 0) :
     specRootFromLeaves sha256 (leaves ++ [zeroHash]) =
       specRootFromLeaves sha256 leaves := by
-  sorry
+  exact FuchsiaMerkle.specRootFromLeaves_append_zeroHash_lem sha256 leaves hge2 hrem
 
 theorem merkle_verifier_zero_hash_extension
     {H : Type} (sha256 : List U8 → Hash)
@@ -628,6 +766,7 @@ theorem merkle_verifier_zero_hash_extension
     ∃ mv,
       fuchsia_merkle_core.MerkleVerifier.new
         hInst (specRootFromLeaves sha256 leaves) extHashes = .ok (.Ok mv) := by
-  sorry
+  exact FuchsiaMerkle.merkle_verifier_zero_hash_extension_of_rebuild
+    (rebuildRootSpec_of_valid sha256 hInst R_H hsha) hge2 hrem hu64 hext_val
 
 end FuchsiaMerkle.Proof

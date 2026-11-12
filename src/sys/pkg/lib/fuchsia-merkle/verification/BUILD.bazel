@@ -11,7 +11,6 @@ package(default_applicable_licenses = ["//:license"])
 
 rust_lean_verification_test(
     name = "fuchsia_merkle_verification_test",
-    allow_sorry_in_proof = True,
     assumptions_lean = "spec/Assumptions.lean",
     contract_lean = "spec/Contract.lean",
     contract_lean_target = "FuchsiaMerkleContract",
@@ -20,7 +19,16 @@ rust_lean_verification_test(
         "//src/sys/pkg/lib/fuchsia-merkle:core/src/lib.rs",
     ],
     lakefile = "lakefile.lean",
-    proof_lean = ["proof/Proof.lean"],
+    proof_lean = [
+        "proof/Proof.lean",
+        "proof/Proof/BuilderProofs.lean",
+        "proof/Proof/MerkleVerifierProofs.lean",
+        "proof/Proof/ReadSizedAlignedProofs.lean",
+        "proof/Proof/ReadSizedSliceProofs.lean",
+        "proof/Proof/Sha256Sim.lean",
+        "proof/Proof/SpecLemmas.lean",
+        "proof/Proof/VerifierCommon.lean",
+    ],
     spec_lean = "spec/Spec.lean",
     visibility = ["//src/sys/pkg/lib/fuchsia-merkle:__pkg__"],
 )
