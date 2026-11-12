@@ -154,6 +154,19 @@ impl CommandQueueWithWaitQueue {
         self.poll_waiters.notify_fd_events(FdEvents::POLLIN);
     }
 
+    pub fn push_back_batch(&mut self, commands: impl IntoIterator<Item = QueuedCommand>) {
+        let mut pushed_any = false;
+        for command in commands {
+            crate::trace::on_command_enqueued(&command.command, command.trace_id);
+            self.commands.push_back(command);
+            pushed_any = true;
+        }
+        if pushed_any {
+            self.command_event.notify();
+            self.poll_waiters.notify_fd_events(FdEvents::POLLIN);
+        }
+    }
+
     /// Puts a dequeued command back at the front of the queue, so that it is dequeued next.
     ///
     /// Unlike `push_back`, this does not notify waiters: only the thread owning the queue dequeues

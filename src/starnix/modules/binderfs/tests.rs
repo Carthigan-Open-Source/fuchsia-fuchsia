@@ -10,7 +10,9 @@ pub mod tests {
         BinderObject, BinderObjectFlags, FlatBinderObject, Handle, LocalBinderObject,
         RefCountActions, SerializedBinderObject, StrongRefGuard, TransactionData,
     };
-    use crate::process::{BinderProcess, HandleTable};
+    use crate::process::{
+        ActiveTransaction, BinderProcess, HandleTable, RequestType, TransientTransactionState,
+    };
     use crate::resource_accessor::{
         RemoteIoctl, RemoteMemoryAccessor, RemoteResourceAccessor, ResourceAccessor,
     };
@@ -51,6 +53,7 @@ pub mod tests {
         WhatToMount, anon_fs,
     };
     use starnix_logging::log_warn;
+    use starnix_sync::WakeReason;
     use starnix_task_command::TaskCommand;
     use starnix_types::convert::IntoFidl;
     use starnix_types::ownership::{OwnedRef, Releasable, Share, TempRef, WeakRef};
@@ -9038,6 +9041,676 @@ pub mod tests {
                 .filter(|q| matches!(q.command, Command::ReleaseRef(_)))
                 .count();
             assert_eq!(release_cmds_many, 12, "all 12 deduplicated objects must be released once");
+
+            // Verify that flushing multiple non-terminal refcount commands when multiple threads
+            // are available dispatches the entire batch to a single available thread instead of
+            // scattering commands across multiple idle threads.
+            let aux_task = current_task.clone_task_for_test(
+                (starnix_uapi::CLONE_VM
+                    | starnix_uapi::CLONE_FS
+                    | starnix_uapi::CLONE_FILES
+                    | starnix_uapi::CLONE_SIGHAND
+                    | starnix_uapi::CLONE_THREAD) as u64,
+                None,
+            );
+            let aux_thread =
+                proc.proc.find_or_register_thread(&aux_task).expect("register aux_thread");
+            {
+                let mut proc_state = proc.proc.lock();
+                proc_state.max_thread_count = 4;
+                proc.thread.lock().registration = RegistrationState::Main;
+                aux_thread
+                    .lock()
+                    .handle_looper_registration(&mut proc_state, RegistrationState::Auxiliary)
+                    .expect("register auxiliary looper");
+            }
+            proc.proc.lock().command_queue.clear();
+            proc.thread.lock().command_queue.commands.clear();
+            aux_thread.lock().command_queue.commands.clear();
+
+            // Empty `push_back_batch` must not notify `command_event` or `POLLIN` waiters.
+            let empty_poll_waiter = Waiter::new();
+            let _empty_poll_canceler = proc.thread.lock().command_queue.wait_async_fd_events(
+                &empty_poll_waiter,
+                FdEvents::POLLIN,
+                EventHandler::None,
+            );
+            let empty_wait_guard = proc.thread.lock().begin_wait();
+            proc.thread.lock().command_queue.push_back_batch(std::iter::empty());
+            assert_eq!(
+                empty_wait_guard.block_until(None, zx::MonotonicInstant::ZERO),
+                Err(WakeReason::DeadlineExpired)
+            );
+            assert_eq!(
+                empty_poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Err(errno!(ETIMEDOUT))
+            );
+            while proc.proc.available_threads.pop().is_some() {}
+            let _ = proc.thread.lock().is_available();
+
+            let poll_waiter_main = Waiter::new();
+            let _poll_canceler_main = proc.thread.lock().command_queue.wait_async_fd_events(
+                &poll_waiter_main,
+                FdEvents::POLLIN,
+                EventHandler::None,
+            );
+            let poll_waiter_aux = Waiter::new();
+            let _poll_canceler_aux = aux_thread.lock().command_queue.wait_async_fd_events(
+                &poll_waiter_aux,
+                FdEvents::POLLIN,
+                EventHandler::None,
+            );
+            let poll_waiter_proc = Waiter::new();
+            let _poll_canceler_proc = proc.proc.process_waiters.wait_async_fd_events(
+                &poll_waiter_proc,
+                FdEvents::POLLIN,
+                EventHandler::None,
+            );
+
+            let wait_guard_aux = aux_thread.lock().begin_wait();
+            let wait_guard_main = proc.thread.lock().begin_wait();
+            assert!(proc.thread.lock().is_available());
+            assert!(aux_thread.lock().is_available());
+
+            let (obj_batch_1, guard_batch_1) = register_binder_object(
+                &proc.proc,
+                UserAddress::const_from(0x300),
+                UserAddress::const_from(0x301),
+            );
+            let (obj_batch_2, guard_batch_2) = register_binder_object(
+                &proc.proc,
+                UserAddress::const_from(0x310),
+                UserAddress::const_from(0x311),
+            );
+            obj_batch_1
+                .ack_acquire(&mut RefCountActions::default_released())
+                .expect("ack_acquire 1");
+            obj_batch_2
+                .ack_acquire(&mut RefCountActions::default_released())
+                .expect("ack_acquire 2");
+
+            let mut batch_actions = RefCountActions::default();
+            guard_batch_1.release(&mut batch_actions);
+            guard_batch_2.release(&mut batch_actions);
+            batch_actions.release(());
+
+            // `proc.thread` entered `available_threads` most recently, so it sits at the top of
+            // the stack and must receive the entire batch and be the sole worker thread woken via
+            // `EventWaitGuard` and `POLLIN`.
+            assert_eq!(proc.thread.lock().command_queue.len(), 2);
+            assert_eq!(aux_thread.lock().command_queue.len(), 0);
+            assert!(proc.proc.lock().command_queue.is_empty());
+            assert!(!proc.proc.available_threads.is_empty());
+
+            assert_eq!(wait_guard_main.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+
+            // Reading on `proc.thread` must serialize both `BR_RELEASE` commands in a single pass
+            // without `should_request_thread_locked` emitting `BR_SPAWN_LOOPER` while `aux_thread`
+            // remains in `available_threads`.
+            let read_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let bytes_read = device
+                .handle_thread_read(
+                    &proc.context(current_task),
+                    &UserBuffer { address: read_buffer_addr, length: *PAGE_SIZE as usize },
+                )
+                .expect("handle_thread_read batched releases");
+            let entry_size = std::mem::size_of::<uapi::binder_driver_return_protocol>()
+                + std::mem::size_of::<uapi::binder_ptr_cookie>();
+            assert_eq!(bytes_read, 2 * entry_size);
+            assert!(!proc.proc.lock().thread_requested);
+            assert!(proc.thread.lock().command_queue.is_empty());
+            assert!(!proc.proc.available_threads.is_empty());
+
+            let mut released_ptrs = Vec::new();
+            for idx in 0..2usize {
+                let cmd_addr = (read_buffer_addr + idx * entry_size).unwrap();
+                let cmd: u32 =
+                    current_task.read_object(UserRef::new(cmd_addr)).expect("read BR_RELEASE code");
+                assert_eq!(cmd, uapi::binder_driver_return_protocol_BR_RELEASE);
+                let payload_addr = (cmd_addr
+                    + std::mem::size_of::<uapi::binder_driver_return_protocol>())
+                .unwrap();
+                let ptr_cookie: uapi::binder_ptr_cookie = current_task
+                    .read_object(UserRef::new(payload_addr))
+                    .expect("read binder_ptr_cookie");
+                released_ptrs.push((ptr_cookie.ptr, ptr_cookie.cookie));
+            }
+            released_ptrs.sort_unstable();
+            assert_eq!(released_ptrs, vec![(0x300, 0x301), (0x310, 0x311)]);
+
+            assert_eq!(
+                wait_guard_aux.block_until(None, zx::MonotonicInstant::ZERO),
+                Err(WakeReason::DeadlineExpired)
+            );
+            assert_eq!(
+                poll_waiter_main.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Ok(())
+            );
+            assert_eq!(
+                poll_waiter_main.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Err(errno!(ETIMEDOUT))
+            );
+            assert_eq!(
+                poll_waiter_aux.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Err(errno!(ETIMEDOUT))
+            );
+            assert_eq!(
+                poll_waiter_proc.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Err(errno!(ETIMEDOUT))
+            );
+
+            aux_thread.release(current_task.kernel());
+            proc.proc.unregister_thread(current_task.kernel(), &aux_task.tid);
+            aux_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn enqueue_non_terminal_commands_stale_available_threads_fallback() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let device = BinderDevice::default();
+            let proc = BinderProcessFixture::new(current_task, &device);
+            proc.thread.lock().registration = RegistrationState::Main;
+
+            // Populate `available_threads` with both a dead `WeakRef` and a live thread that is
+            // not currently blocked in `begin_wait()`. `unregister_thread` removes the thread's
+            // entry from `available_threads`, so push `dead_weak` after unregistering it.
+            let dead_task = create_task(kernel, "dead_binder_worker");
+            let dead_thread =
+                proc.proc.find_or_register_thread(&dead_task.task).expect("register dead_thread");
+            let dead_weak = dead_thread.weak_self.clone();
+            dead_thread.release(kernel);
+            proc.proc.unregister_thread(kernel, &dead_task.tid);
+            proc.proc.available_threads.push(dead_weak);
+
+            proc.proc.available_threads.push(proc.thread.weak_self.clone());
+            assert!(!proc.proc.available_threads.is_empty());
+            assert!(!proc.thread.lock().is_available());
+
+            let (obj_1, guard_1) = register_binder_object(
+                &proc.proc,
+                UserAddress::const_from(0x400),
+                UserAddress::const_from(0x401),
+            );
+            let (obj_2, guard_2) = register_binder_object(
+                &proc.proc,
+                UserAddress::const_from(0x410),
+                UserAddress::const_from(0x411),
+            );
+            obj_1.ack_acquire(&mut RefCountActions::default_released()).expect("ack_acquire 1");
+            obj_2.ack_acquire(&mut RefCountActions::default_released()).expect("ack_acquire 2");
+            proc.proc.lock().command_queue.clear();
+            proc.thread.lock().command_queue.commands.clear();
+
+            let process_poll_waiter = Waiter::new();
+            let _process_poll_canceler = proc.proc.process_waiters.wait_async_fd_events(
+                &process_poll_waiter,
+                FdEvents::POLLIN,
+                EventHandler::None,
+            );
+            let thread_poll_waiter = Waiter::new();
+            let _thread_poll_canceler = proc.thread.lock().command_queue.wait_async_fd_events(
+                &thread_poll_waiter,
+                FdEvents::POLLIN,
+                EventHandler::None,
+            );
+
+            // Releasing the batch pops the stale entries while holding the process lock and falls
+            // back directly to `process.command_queue`, waking `process_waiters`.
+            let mut actions = RefCountActions::default();
+            guard_1.release(&mut actions);
+            guard_2.release(&mut actions);
+            actions.release(());
+
+            assert!(proc.proc.available_threads.is_empty());
+            assert!(proc.thread.lock().command_queue.is_empty());
+            assert_eq!(
+                thread_poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Err(errno!(ETIMEDOUT))
+            );
+            let mut queued_release_addrs: Vec<_> = proc
+                .proc
+                .lock()
+                .command_queue
+                .iter()
+                .map(|queued| match queued.command {
+                    Command::ReleaseRef(local) => local.weak_ref_addr,
+                    ref other => panic!("unexpected command on process queue: {other:?}"),
+                })
+                .collect();
+            queued_release_addrs.sort();
+            assert_eq!(
+                queued_release_addrs,
+                vec![obj_1.local.weak_ref_addr, obj_2.local.weak_ref_addr]
+            );
+            assert_eq!(
+                process_poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Ok(())
+            );
+
+            dead_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn ref_count_actions_release_empty_commands_preserves_waiters_and_available_threads() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let proc = BinderProcessFixture::new(current_task, &device);
+            proc.thread.lock().registration = RegistrationState::Main;
+
+            // Prepare two objects for the idle-worker sub-case:
+            // - `obj_idle_ack`: `ack_acquire` while `guard_idle_ack` is still held.
+            // - `obj_idle_wait`: releasing `guard_idle_wait` while `weak_count` is `WaitingAck(1)`.
+            let (obj_idle_ack, guard_idle_ack) = register_binder_object(
+                &proc.proc,
+                UserAddress::const_from(0x450),
+                UserAddress::const_from(0x451),
+            );
+            let (obj_idle_wait, guard_idle_wait) = register_binder_object(
+                &proc.proc,
+                UserAddress::const_from(0x460),
+                UserAddress::const_from(0x461),
+            );
+            obj_idle_wait
+                .ack_acquire(&mut RefCountActions::default_released())
+                .expect("ack_acquire idle_wait");
+            let mut setup_weak_actions = RefCountActions::default();
+            let weak_guard_idle_wait = obj_idle_wait.inc_weak(&mut setup_weak_actions);
+            setup_weak_actions.release(());
+
+            proc.proc.lock().command_queue.clear();
+            proc.thread.lock().command_queue.commands.clear();
+
+            // Sub-case 1: An idle worker is sleeping in `available_threads`. Flushing a live owner
+            // group that emits zero commands must return early without popping/orphaning the idle
+            // worker or firing `POLLIN` wakeups.
+            let thread_poll_waiter = Waiter::new();
+            let _thread_poll_canceler = proc.thread.lock().command_queue.wait_async_fd_events(
+                &thread_poll_waiter,
+                FdEvents::POLLIN,
+                EventHandler::None,
+            );
+            let process_poll_waiter = Waiter::new();
+            let _process_poll_canceler = proc.proc.process_waiters.wait_async_fd_events(
+                &process_poll_waiter,
+                FdEvents::POLLIN,
+                EventHandler::None,
+            );
+            let wait_guard = proc.thread.lock().begin_wait();
+            assert!(!proc.proc.available_threads.is_empty());
+            assert!(proc.thread.lock().is_available());
+
+            let mut idle_ack_actions = RefCountActions::default();
+            obj_idle_ack.ack_acquire(&mut idle_ack_actions).expect("ack_acquire idle_ack");
+            idle_ack_actions.release(());
+
+            assert!(!proc.proc.available_threads.is_empty());
+            assert!(proc.thread.lock().is_available());
+
+            let mut idle_release_actions = RefCountActions::default();
+            guard_idle_wait.release(&mut idle_release_actions);
+            idle_release_actions.release(());
+
+            assert!(!proc.proc.available_threads.is_empty());
+            assert!(proc.thread.lock().is_available());
+            assert!(proc.thread.lock().command_queue.is_empty());
+            assert!(proc.proc.lock().command_queue.is_empty());
+            assert_eq!(
+                wait_guard.block_until(None, zx::MonotonicInstant::ZERO),
+                Err(WakeReason::DeadlineExpired)
+            );
+            assert_eq!(
+                thread_poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Err(errno!(ETIMEDOUT))
+            );
+            assert_eq!(
+                process_poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Err(errno!(ETIMEDOUT))
+            );
+
+            // Transition to an empty `available_threads` list.
+            proc.proc.available_threads.remove(&proc.thread.weak_self);
+            assert!(!proc.thread.lock().is_available());
+            assert!(proc.proc.available_threads.is_empty());
+
+            // Sub-case 2: `available_threads` is empty with a `POLLIN` waiter registered on
+            // `process_waiters`. Flushing a live owner group that emits zero commands must not
+            // fire a spurious `POLLIN` wakeup on `process_waiters`.
+            let (obj_empty_ack, guard_empty_ack) = register_binder_object(
+                &proc.proc,
+                UserAddress::const_from(0x470),
+                UserAddress::const_from(0x471),
+            );
+            let (obj_empty_wait, guard_empty_wait) = register_binder_object(
+                &proc.proc,
+                UserAddress::const_from(0x480),
+                UserAddress::const_from(0x481),
+            );
+            obj_empty_wait
+                .ack_acquire(&mut RefCountActions::default_released())
+                .expect("ack_acquire empty_wait");
+            let mut setup_weak_actions_2 = RefCountActions::default();
+            let weak_guard_empty_wait = obj_empty_wait.inc_weak(&mut setup_weak_actions_2);
+            setup_weak_actions_2.release(());
+            proc.proc.lock().command_queue.clear();
+            assert!(proc.proc.available_threads.is_empty());
+
+            let empty_avail_poll_waiter = Waiter::new();
+            let _empty_avail_poll_canceler = proc.proc.process_waiters.wait_async_fd_events(
+                &empty_avail_poll_waiter,
+                FdEvents::POLLIN,
+                EventHandler::None,
+            );
+
+            let mut empty_ack_actions = RefCountActions::default();
+            obj_empty_ack.ack_acquire(&mut empty_ack_actions).expect("ack_acquire empty_ack");
+            empty_ack_actions.release(());
+
+            assert!(proc.proc.lock().command_queue.is_empty());
+            assert_eq!(
+                empty_avail_poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Err(errno!(ETIMEDOUT))
+            );
+
+            let mut empty_release_actions = RefCountActions::default();
+            guard_empty_wait.release(&mut empty_release_actions);
+            empty_release_actions.release(());
+
+            assert!(proc.proc.lock().command_queue.is_empty());
+            assert_eq!(
+                empty_avail_poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Err(errno!(ETIMEDOUT))
+            );
+
+            // Cleanly release remaining guards so all objects are forgotten before teardown.
+            let mut cleanup_actions = RefCountActions::default();
+            guard_idle_ack.release(&mut cleanup_actions);
+            obj_idle_wait.ack_incref(&mut cleanup_actions).expect("ack_incref idle_wait");
+            weak_guard_idle_wait.release(&mut cleanup_actions);
+            guard_empty_ack.release(&mut cleanup_actions);
+            obj_empty_wait.ack_incref(&mut cleanup_actions).expect("ack_incref empty_wait");
+            weak_guard_empty_wait.release(&mut cleanup_actions);
+            cleanup_actions.release(());
+            assert!(proc.proc.lock().objects.is_empty());
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn ref_count_actions_release_skips_interleaved_dead_owner() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let mut owners = [
+                BinderProcessFixture::new(current_task, &device),
+                BinderProcessFixture::new(current_task, &device),
+                BinderProcessFixture::new(current_task, &device),
+            ];
+            // Sort by `owner.as_ptr()` so `owner_mid` is guaranteed to sit strictly between
+            // `owner_low` and `owner_high` when `RefCountActions::release` sorts and chunks.
+            owners.sort_by_key(|fixture| fixture.proc.weak_self.as_ptr() as usize);
+            let [owner_low, owner_mid, owner_high] = owners;
+            assert!(
+                (owner_low.proc.weak_self.as_ptr() as usize)
+                    < (owner_mid.proc.weak_self.as_ptr() as usize)
+            );
+            assert!(
+                (owner_mid.proc.weak_self.as_ptr() as usize)
+                    < (owner_high.proc.weak_self.as_ptr() as usize)
+            );
+
+            let (low_obj_1, low_guard_1) = register_binder_object(
+                &owner_low.proc,
+                UserAddress::const_from(0x100),
+                UserAddress::const_from(0x101),
+            );
+            let (low_obj_2, low_guard_2) = register_binder_object(
+                &owner_low.proc,
+                UserAddress::const_from(0x110),
+                UserAddress::const_from(0x111),
+            );
+            let (mid_obj_1, mid_guard_1) = register_binder_object(
+                &owner_mid.proc,
+                UserAddress::const_from(0x200),
+                UserAddress::const_from(0x201),
+            );
+            let (mid_obj_2, mid_guard_2) = register_binder_object(
+                &owner_mid.proc,
+                UserAddress::const_from(0x210),
+                UserAddress::const_from(0x211),
+            );
+            let (high_obj_1, high_guard_1) = register_binder_object(
+                &owner_high.proc,
+                UserAddress::const_from(0x300),
+                UserAddress::const_from(0x301),
+            );
+            let (high_obj_2, high_guard_2) = register_binder_object(
+                &owner_high.proc,
+                UserAddress::const_from(0x310),
+                UserAddress::const_from(0x311),
+            );
+
+            for obj in [&low_obj_1, &low_obj_2, &mid_obj_1, &mid_obj_2, &high_obj_1, &high_obj_2] {
+                obj.ack_acquire(&mut RefCountActions::default_released()).expect("ack_acquire");
+            }
+            owner_low.proc.lock().command_queue.clear();
+            owner_high.proc.lock().command_queue.clear();
+
+            // Tear down the middle owner process before releasing the interleaved batch.
+            drop(owner_mid);
+            assert!(mid_obj_1.owner.upgrade().is_none());
+            assert!(mid_obj_2.owner.upgrade().is_none());
+
+            let mut actions = RefCountActions::default();
+            high_guard_1.release(&mut actions);
+            mid_guard_1.release(&mut actions);
+            low_guard_1.release(&mut actions);
+            mid_guard_2.release(&mut actions);
+            high_guard_2.release(&mut actions);
+            low_guard_2.release(&mut actions);
+            actions.release(());
+
+            assert!(owner_low.proc.lock().find_object(&low_obj_1.local).is_none());
+            assert!(owner_low.proc.lock().find_object(&low_obj_2.local).is_none());
+            let low_released: BTreeMap<_, _> = owner_low
+                .proc
+                .lock()
+                .command_queue
+                .iter()
+                .filter_map(|queued| match queued.command {
+                    Command::ReleaseRef(local) => {
+                        Some((local.weak_ref_addr, local.strong_ref_addr))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(low_released.len(), 2);
+            assert!(low_released.contains_key(&low_obj_1.local.weak_ref_addr));
+            assert!(low_released.contains_key(&low_obj_2.local.weak_ref_addr));
+
+            assert!(owner_high.proc.lock().find_object(&high_obj_1.local).is_none());
+            assert!(owner_high.proc.lock().find_object(&high_obj_2.local).is_none());
+            let high_released: BTreeMap<_, _> = owner_high
+                .proc
+                .lock()
+                .command_queue
+                .iter()
+                .filter_map(|queued| match queued.command {
+                    Command::ReleaseRef(local) => {
+                        Some((local.weak_ref_addr, local.strong_ref_addr))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(high_released.len(), 2);
+            assert!(high_released.contains_key(&high_obj_1.local.weak_ref_addr));
+            assert!(high_released.contains_key(&high_obj_2.local.weak_ref_addr));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn process_teardown_releases_active_transactions_and_handles_across_dead_owner() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let device = BinderDevice::default();
+            let mut owners = [
+                BinderProcessFixture::new(current_task, &device),
+                BinderProcessFixture::new(current_task, &device),
+                BinderProcessFixture::new(current_task, &device),
+            ];
+            owners.sort_by_key(|fixture| fixture.proc.weak_self.as_ptr() as usize);
+            let [owner_low, owner_mid, owner_high] = owners;
+            let dying_client = BinderProcessFixture::new(current_task, &device);
+
+            // Register objects held via `dying_client.active_transactions` across `owner_low`,
+            // `owner_mid`, `owner_high`, and `dying_client` itself.
+            let (low_tx_obj, low_tx_guard) = register_binder_object(
+                &owner_low.proc,
+                UserAddress::const_from(0x500),
+                UserAddress::const_from(0x501),
+            );
+            let (mid_tx_obj, mid_tx_guard) = register_binder_object(
+                &owner_mid.proc,
+                UserAddress::const_from(0x510),
+                UserAddress::const_from(0x511),
+            );
+            let (high_tx_obj, high_tx_guard) = register_binder_object(
+                &owner_high.proc,
+                UserAddress::const_from(0x520),
+                UserAddress::const_from(0x521),
+            );
+            let (self_tx_obj, self_tx_guard) = register_binder_object(
+                &dying_client.proc,
+                UserAddress::const_from(0x530),
+                UserAddress::const_from(0x531),
+            );
+
+            // Register objects held via `dying_client.handles` (`HandleTable`) across `owner_low`,
+            // `owner_mid`, and `owner_high`.
+            let (low_handle_obj, low_handle_guard) = register_binder_object(
+                &owner_low.proc,
+                UserAddress::const_from(0x600),
+                UserAddress::const_from(0x601),
+            );
+            let (mid_handle_obj, mid_handle_guard) = register_binder_object(
+                &owner_mid.proc,
+                UserAddress::const_from(0x610),
+                UserAddress::const_from(0x611),
+            );
+            let (high_handle_obj, high_handle_guard) = register_binder_object(
+                &owner_high.proc,
+                UserAddress::const_from(0x620),
+                UserAddress::const_from(0x621),
+            );
+
+            for obj in [
+                &low_tx_obj,
+                &mid_tx_obj,
+                &high_tx_obj,
+                &self_tx_obj,
+                &low_handle_obj,
+                &mid_handle_obj,
+                &high_handle_obj,
+            ] {
+                obj.ack_acquire(&mut RefCountActions::default_released()).expect("ack_acquire");
+            }
+
+            let (low_handle, mid_handle, high_handle) = {
+                let mut client_state = dying_client.proc.lock();
+                let mut dummy_actions = RefCountActions::default_released();
+                let low_handle = client_state
+                    .handles
+                    .insert_for_transaction(low_handle_guard, &mut dummy_actions);
+                let mid_handle = client_state
+                    .handles
+                    .insert_for_transaction(mid_handle_guard, &mut dummy_actions);
+                let high_handle = client_state
+                    .handles
+                    .insert_for_transaction(high_handle_guard, &mut dummy_actions);
+                (low_handle, mid_handle, high_handle)
+            };
+
+            let mut transient_tx =
+                TransientTransactionState::new(dying_client.task(), &dying_client.proc);
+            transient_tx.push_guard(high_tx_guard);
+            transient_tx.push_guard(mid_tx_guard);
+            transient_tx.push_guard(low_tx_guard);
+            transient_tx.push_guard(self_tx_guard);
+            transient_tx.push_handle(low_handle);
+            transient_tx.push_handle(mid_handle);
+            transient_tx.push_handle(high_handle);
+            dying_client.proc.lock().active_transactions.insert(
+                UserAddress::const_from(0x700),
+                ActiveTransaction {
+                    request_type: RequestType::RequestResponse,
+                    is_pending: true,
+                    state: transient_tx.into_state(),
+                }
+                .into(),
+            );
+
+            // Make two worker threads available on `owner_high` so we also verify that
+            // `active_transactions` and `HandleTable` share a single `drop_actions` batch on the
+            // group ordered after the dead `owner_mid` chunk.
+            let high_aux_task = owner_high.task().clone_task_for_test(
+                (starnix_uapi::CLONE_VM
+                    | starnix_uapi::CLONE_FS
+                    | starnix_uapi::CLONE_FILES
+                    | starnix_uapi::CLONE_SIGHAND
+                    | starnix_uapi::CLONE_THREAD) as u64,
+                None,
+            );
+            let high_aux_thread = owner_high
+                .proc
+                .find_or_register_thread(&high_aux_task)
+                .expect("register high_aux_thread");
+            {
+                let mut high_state = owner_high.proc.lock();
+                owner_high.thread.lock().registration = RegistrationState::Main;
+                high_aux_thread
+                    .lock()
+                    .handle_looper_registration(&mut high_state, RegistrationState::Auxiliary)
+                    .expect("register high_aux_thread looper");
+            }
+
+            owner_low.proc.lock().command_queue.clear();
+            owner_high.proc.lock().command_queue.clear();
+            owner_high.thread.lock().command_queue.commands.clear();
+            high_aux_thread.lock().command_queue.commands.clear();
+
+            let high_wait_aux = high_aux_thread.lock().begin_wait();
+            let high_wait_main = owner_high.thread.lock().begin_wait();
+
+            // Kill `owner_mid` first so its chunk is already dead when `dying_client` tears down.
+            drop(owner_mid);
+            assert!(mid_tx_obj.owner.upgrade().is_none());
+            assert!(mid_handle_obj.owner.upgrade().is_none());
+
+            // Tear down `dying_client`, releasing both `active_transactions` and `HandleTable`.
+            drop(dying_client);
+
+            assert!(owner_low.proc.lock().find_object(&low_tx_obj.local).is_none());
+            assert!(owner_low.proc.lock().find_object(&low_handle_obj.local).is_none());
+            assert_eq!(owner_low.proc.lock().command_queue.len(), 2);
+
+            assert!(owner_high.proc.lock().find_object(&high_tx_obj.local).is_none());
+            assert!(owner_high.proc.lock().find_object(&high_handle_obj.local).is_none());
+            assert_eq!(owner_high.proc.lock().command_queue.len(), 0);
+            assert_eq!(owner_high.thread.lock().command_queue.len(), 2);
+            assert_eq!(high_aux_thread.lock().command_queue.len(), 0);
+            assert_eq!(high_wait_main.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+            assert_eq!(
+                high_wait_aux.block_until(None, zx::MonotonicInstant::ZERO),
+                Err(WakeReason::DeadlineExpired)
+            );
+
+            high_aux_thread.release(kernel);
+            owner_high.proc.unregister_thread(kernel, &high_aux_task.tid);
+            high_aux_task.write().set_exiting(ExitStatus::Exit(0));
         })
         .await;
     }

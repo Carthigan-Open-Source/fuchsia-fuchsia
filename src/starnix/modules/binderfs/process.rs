@@ -541,9 +541,9 @@ impl AvailableThreads {
     /// May briefly block while acquiring the inner lock.
     ///
     /// # Concurrency Notes
-    /// - In [`BinderProcess::enqueue_command`], this is called while holding
-    ///   [`BinderProcess::state`] (where popping and locking a [`BinderThread`] is not allowed) to
-    ///   check whether a thread became available after
+    /// - In [`BinderProcess::enqueue_command`], which avoids locking [`BinderProcess::state`] on
+    ///   the fast path, this is called after locking [`BinderProcess::state`] on the fallback path
+    ///   to check whether a thread became available after
     ///   [`BinderProcess::try_enqueue_on_available_thread`] returned `Err`. Because
     ///   `BinderDriver::handle_thread_read` drops `thread_state` (which calls [`push`](Self::push))
     ///   before dropping `proc_state`, any `push` ordered before `BinderProcess::state` is
@@ -822,9 +822,10 @@ impl BinderProcess {
                 Err(returned_queued) => {
                     {
                         let mut state = self.lock();
-                        // We must not call try_enqueue_on_available_thread while holding
-                        // the state lock, because that function acquires thread locks,
-                        // which causes a lock inversion against thread_read.
+                        // Re-check `available_threads` under `state`: a worker may have pushed
+                        // itself in `handle_thread_read` (before releasing `proc_state`) after
+                        // `try_enqueue_on_available_thread` returned `Err`. Retrying after dropping
+                        // `state` keeps thread selection off the process lock.
                         if !self.available_threads.is_empty() {
                             queued = returned_queued;
                             continue;
@@ -1395,6 +1396,59 @@ impl<'a> BinderProcessGuard<'a> {
     pub fn did_request_thread(&mut self) {
         self.thread_requested = true;
     }
+
+    /// Enqueues a batch of non-terminal commands (such as `IncRef`, `ReleaseRef`, `DecRef`) for the
+    /// process, consuming this lock guard.
+    ///
+    /// Unlike [`BinderProcess::enqueue_command`], which dispatches one command per available
+    /// thread, a single binder thread can drain an arbitrary number of non-terminal commands in one
+    /// `handle_thread_read` pass. Because both [`BinderAvailableThreadsLock`] and
+    /// `BinderThreadStateLock` sit strictly after [`BinderProcessStateLevel`] in the lock hierarchy
+    /// (and no thread can add itself to `available_threads` while the process lock is held),
+    /// candidate threads are popped and locked while still holding `self`: on a hit, `self` is
+    /// dropped right before pushing the batch onto that thread's queue; otherwise, the batch is
+    /// pushed onto `self.command_queue` directly without re-locking and process `POLLIN` waiters
+    /// are notified.
+    pub fn enqueue_non_terminal_commands(
+        mut self,
+        commands: smallvec::SmallVec<[QueuedCommand; 4]>,
+    ) {
+        if commands.is_empty() {
+            return;
+        }
+        let process = self.base;
+        for queued in &commands {
+            debug_assert!(!queued.command.is_terminal());
+            log_trace!(
+                "BinderProcess id={} enqueuing command {:?}",
+                process.identifier(),
+                queued.command
+            );
+        }
+        while let Some(weak_thread) = process.available_threads.pop() {
+            if let Some(thread) = weak_thread.upgrade() {
+                let mut thread_guard = thread.lock();
+                if thread_guard.is_available() {
+                    drop(self);
+                    for queued in &commands {
+                        log_trace!(
+                            "BinderThreadState id={} enqueuing command {:?}",
+                            thread_guard.tid,
+                            queued.command
+                        );
+                    }
+                    thread_guard.command_queue.push_back_batch(commands);
+                    return;
+                }
+            }
+        }
+        for queued in commands {
+            crate::trace::on_command_enqueued(&queued.command, queued.trace_id);
+            self.command_queue.push_back(queued);
+        }
+        drop(self);
+        process.process_waiters.notify_fd_events(starnix_uapi::vfs::FdEvents::POLLIN);
+    }
 }
 
 impl Releasable for BinderProcess {
@@ -1420,9 +1474,8 @@ impl Releasable for BinderProcess {
         for transaction in state.active_transactions.into_values() {
             transaction.release(&mut drop_actions);
         }
+        state.handles.release(&mut drop_actions);
         drop_actions.release(());
-
-        state.handles.release(());
 
         for thread in self.thread_pool.into_inner().into_values() {
             thread.release(context);
@@ -1446,12 +1499,10 @@ pub struct HandleTable {
 /// The HandleTable is released at the time the BinderProcess is released. At this moment, any
 /// reference to object owned by another BinderProcess need to be clean.
 impl Releasable for HandleTable {
-    type Context<'a> = ();
-    fn release<'a>(self, _: ()) {
+    type Context<'a> = &'a mut RefCountActions;
+    fn release<'a>(self, actions: &'a mut RefCountActions) {
         for (_, r) in self.table.into_iter() {
-            let mut actions = RefCountActions::default();
-            r.clean_refs(&mut actions);
-            actions.release(());
+            r.clean_refs(actions);
         }
     }
 }
