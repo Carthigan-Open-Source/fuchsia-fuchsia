@@ -54,15 +54,16 @@ class TraceModelTest(unittest.TestCase):
         child_durations: Sequence[trace_model.DurationEvent] = (),
         child_flows: Sequence[trace_model.FlowEvent] = (),
     ) -> trace_model.DurationEvent:
-        base = trace_model.Event(
-            "cat", name, trace_time.TimePoint(start), 1, 2, None
-        )
         return trace_model.DurationEvent(
             duration=trace_time.TimeDelta(duration),
             parent=parent,
             child_durations=child_durations,
             child_flows=child_flows,
-            base=base,
+            category="cat",
+            name=name,
+            start=trace_time.TimePoint(start),
+            pid=1,
+            tid=2,
         )
 
     def _make_flow(
@@ -75,16 +76,17 @@ class TraceModelTest(unittest.TestCase):
         previous_flow: trace_model.FlowEvent | None = None,
         next_flow: trace_model.FlowEvent | None = None,
     ) -> trace_model.FlowEvent:
-        base = trace_model.Event(
-            "cat", name, trace_time.TimePoint(start), 1, 2, None
-        )
         return trace_model.FlowEvent(
             id=flow_id,
             phase=phase,
             enclosing_duration=enclosing_duration,
             previous_flow=previous_flow,
             next_flow=next_flow,
-            base=base,
+            category="cat",
+            name=name,
+            start=trace_time.TimePoint(start),
+            pid=1,
+            tid=2,
         )
 
     def _make_model(self, events: list[trace_model.Event]) -> trace_model.Model:

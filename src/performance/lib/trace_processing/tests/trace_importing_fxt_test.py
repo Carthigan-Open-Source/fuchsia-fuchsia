@@ -234,36 +234,30 @@ class QueriesTest(unittest.TestCase):
         expected: list[trace_model.Event] = [
             trace_model.CounterEvent(
                 0,
-                trace_model.Event(
-                    category="",
-                    name="Rate",
-                    start=trace_time.TimePoint(1000),
-                    pid=0,
-                    tid=0,
-                    args={"CPU": 1000.0},
-                ),
+                category="",
+                name="Rate",
+                start=trace_time.TimePoint(1000),
+                pid=0,
+                tid=0,
+                args={"CPU": 1000.0},
             ),
             trace_model.CounterEvent(
                 3,
-                trace_model.Event(
-                    category="",
-                    name="Rate",
-                    start=trace_time.TimePoint(1000),
-                    pid=0,
-                    tid=0,
-                    args={"CPU": 360.0},
-                ),
+                category="",
+                name="Rate",
+                start=trace_time.TimePoint(1000),
+                pid=0,
+                tid=0,
+                args={"CPU": 360.0},
             ),
             trace_model.CounterEvent(
                 0,
-                trace_model.Event(
-                    category="",
-                    name="cpu_load",
-                    start=trace_time.TimePoint(1000),
-                    pid=0,
-                    tid=0,
-                    args={"value": 0.75},
-                ),
+                category="",
+                name="cpu_load",
+                start=trace_time.TimePoint(1000),
+                pid=0,
+                tid=0,
+                args={"value": 0.75},
             ),
         ]
         test_utils.assertEventListsEqual(self, events, expected)
@@ -551,18 +545,14 @@ class QueriesTest(unittest.TestCase):
         return trace_model.DurationEvent(
             duration=trace_time.TimeDelta.from_microseconds(duration_us),
             parent=parent,
-            child_durations=(),
-            child_flows=(),
-            base=trace_model.Event(
-                category=category,
-                name=name,
-                start=trace_time.TimePoint.from_epoch_delta(
-                    trace_time.TimeDelta.from_microseconds(start_us)
-                ),
-                pid=pid,
-                tid=tid,
-                args={},
+            category=category,
+            name=name,
+            start=trace_time.TimePoint.from_epoch_delta(
+                trace_time.TimeDelta.from_microseconds(start_us)
             ),
+            pid=pid,
+            tid=tid,
+            args={},
         )
 
     @staticmethod
@@ -584,8 +574,12 @@ class QueriesTest(unittest.TestCase):
                 phase=phase,
                 enclosing_duration=dur,
                 previous_flow=prev,
-                next_flow=None,
-                base=dur,
+                category=dur.category,
+                name=dur.name,
+                start=dur.start,
+                pid=dur.pid,
+                tid=dur.tid,
+                args=dur.args,
             )
             if prev is not None:
                 prev.next_flow = flow
@@ -607,10 +601,12 @@ class QueriesTest(unittest.TestCase):
                 assert event.duration is not None
                 return trace_model.DurationEvent(
                     duration=event.duration,
-                    parent=None,
-                    child_durations=(),
-                    child_flows=(),
-                    base=event,
+                    category=event.category,
+                    name=event.name,
+                    start=event.start,
+                    pid=event.pid,
+                    tid=event.tid,
+                    args=event.args,
                 )
         raise AssertionError(f"DurationEvent {name!r} (pid={pid}) not found")
 

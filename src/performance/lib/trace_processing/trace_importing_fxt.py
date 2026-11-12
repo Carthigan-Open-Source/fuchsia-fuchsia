@@ -366,15 +366,8 @@ class _FxtImporter:
             tid = row.tid
             is_async = bool(row.is_async)
 
-            base = trace_model.Event(
-                category=row.category,
-                name=row.name,
-                start=trace_time.TimePoint.from_epoch_delta(
-                    trace_time.TimeDelta.from_nanoseconds(float(ts_ns))
-                ),
-                pid=pid,
-                tid=0 if is_async else tid,
-                args=args,
+            start = trace_time.TimePoint.from_epoch_delta(
+                trace_time.TimeDelta.from_nanoseconds(float(ts_ns))
             )
             dur_delta = trace_time.TimeDelta.from_nanoseconds(float(dur_ns))
             event: trace_model.Event
@@ -382,20 +375,32 @@ class _FxtImporter:
                 event = trace_model.AsyncEvent(
                     id=0,
                     duration=dur_delta,
-                    base=base,
+                    category=row.category,
+                    name=row.name,
+                    start=start,
+                    pid=pid,
+                    tid=0,
+                    args=args,
                 )
             elif dur_ns == 0:
                 event = trace_model.InstantEvent(
                     scope=trace_model.InstantEventScope.THREAD,
-                    base=base,
+                    category=row.category,
+                    name=row.name,
+                    start=start,
+                    pid=pid,
+                    tid=tid,
+                    args=args,
                 )
             else:
                 event = trace_model.DurationEvent(
                     duration=dur_delta,
-                    parent=None,
-                    child_durations=(),
-                    child_flows=(),
-                    base=base,
+                    category=row.category,
+                    name=row.name,
+                    start=start,
+                    pid=pid,
+                    tid=tid,
+                    args=args,
                 )
             slice_events.append(event)
             slice_id = row.id
@@ -507,20 +512,19 @@ class _FxtImporter:
 
         counter_events: list[trace_model.Event] = []
         for group in counter_groups.values():
-            base = trace_model.Event(
-                category="",
-                name=group.name,
-                start=trace_time.TimePoint.from_epoch_delta(
-                    trace_time.TimeDelta.from_nanoseconds(float(group.ts_ns))
-                ),
-                pid=group.pid,
-                tid=group.tid,
-                args=group.args,
-            )
             counter_events.append(
                 trace_model.CounterEvent(
                     id=group.track_id if group.track_id is not None else 0,
-                    base=base,
+                    category="",
+                    name=group.name,
+                    start=trace_time.TimePoint.from_epoch_delta(
+                        trace_time.TimeDelta.from_nanoseconds(
+                            float(group.ts_ns)
+                        )
+                    ),
+                    pid=group.pid,
+                    tid=group.tid,
+                    args=group.args,
                 )
             )
 
@@ -643,7 +647,12 @@ class _FxtImporter:
                 enclosing_duration=enclosing,
                 previous_flow=None,
                 next_flow=None,
-                base=base_event,
+                category=base_event.category,
+                name=base_event.name,
+                start=base_event.start,
+                pid=base_event.pid,
+                tid=base_event.tid,
+                args=base_event.args,
             )
             if enclosing is not None:
                 flows_by_enclosing[enclosing].append(flow_event)
