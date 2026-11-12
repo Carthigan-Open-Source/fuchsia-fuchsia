@@ -9,7 +9,7 @@
 #include <gtest/gtest.h>
 
 #include "src/ui/lib/escher/geometry/types.h"
-#include "src/ui/lib/escher/renderer/batch_gpu_downloader.h"
+#include "src/ui/lib/escher/impl/vulkan_utils.h"
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
 #include "src/ui/lib/escher/util/image_utils.h"
 #include "src/ui/lib/escher/vk/buffer_factory.h"
@@ -35,6 +35,30 @@ std::pair<ImagePtr, vk::BufferImageCopy> Create1x1ImageAndRegion(EscherWeakPtr e
   region.imageExtent.depth = 1;
   region.bufferOffset = 0;
   return {std::move(image), std::move(region)};
+}
+
+// Copies the color contents of `image`, which holds `byte_size` tightly packed bytes, to host
+// memory and returns them. Waits for the GPU to become idle.
+std::vector<uint8_t> ReadbackColorImage(const EscherWeakPtr& escher, const ImagePtr& image,
+                                        vk::DeviceSize byte_size) {
+  BufferPtr readback_buffer = escher->buffer_cache()->NewHostBuffer(byte_size);
+  auto cmds = CommandBuffer::NewForTransfer(escher.get());
+  constexpr auto kStage = vk::PipelineStageFlagBits::eTransfer;
+  cmds->ImageBarrier(image, image->layout(), vk::ImageLayout::eTransferSrcOptimal, kStage,
+                     vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite, kStage,
+                     vk::AccessFlagBits::eTransferRead);
+  const vk::BufferImageCopy region =
+      impl::GetDefaultBufferImageCopy(image->width(), image->height());
+  cmds->vk().copyImageToBuffer(image->vk(), vk::ImageLayout::eTransferSrcOptimal,
+                               readback_buffer->vk(), 1, &region);
+  cmds->KeepAlive(readback_buffer);
+  cmds->KeepAlive(image);
+  EXPECT_TRUE(cmds->Submit(nullptr));
+  (void)escher->vk_device().waitIdle();
+  EXPECT_TRUE(escher->Cleanup());
+
+  const uint8_t* data = readback_buffer->host_ptr();
+  return std::vector<uint8_t>(data, data + byte_size);
 }
 
 }  // namespace
@@ -345,22 +369,7 @@ VK_TEST_F(BatchGpuUploaderTest, SubmitImageToCommandBuffer) {
   EXPECT_TRUE(uploaded);
 
   // Check if the uploaded content is correct.
-  auto downloader = BatchGpuDownloader::New(escher);
-  bool pixel_correct = false;
-  downloader->ScheduleReadImage(
-      image,
-      [&pixel_correct](const void* host_ptr, size_t size) {
-        const auto* pixel_downloaded = reinterpret_cast<const uint8_t*>(host_ptr);
-        pixel_correct = pixel_downloaded[0] == 150u && pixel_downloaded[1] == 88u &&
-                        pixel_downloaded[2] == 121u && pixel_downloaded[3] == 255u;
-      },
-      region);
-  bool downloaded = false;
-  downloader->Submit([&downloaded]() { downloaded = true; });
-
-  (void)escher->vk_device().waitIdle();
-  EXPECT_TRUE(escher->Cleanup());
-  EXPECT_TRUE(downloaded && pixel_correct);
+  EXPECT_EQ(ReadbackColorImage(escher, image, 4), (std::vector<uint8_t>{150, 88, 121, 255}));
 }
 
 VK_TEST_F(BatchGpuUploaderTest, ReuseAfterSubmission) {

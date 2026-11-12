@@ -205,8 +205,6 @@ template("escher_library") {
       "impl/uniform_buffer_pool.h",
       "impl/vulkan_utils.cc",
       "impl/vulkan_utils.h",
-      "renderer/batch_gpu_downloader.cc",
-      "renderer/batch_gpu_downloader.h",
       "renderer/batch_gpu_uploader.cc",
       "renderer/batch_gpu_uploader.h",
       "renderer/buffer_cache.cc",

@@ -25,9 +25,9 @@ namespace escher {
 // to the GPU driver.
 //
 // About synchronization:
-// We use semaphores for synchronization between BatchGpuDownloader/Uploader
-// and other gfx components, so we only need the barrier to synchronize all
-// transfer-related commands.
+// We use semaphores for synchronization between BatchGpuUploader and other gfx
+// components, so we only need the barrier to synchronize all transfer-related
+// commands.
 //
 // Currently users of BatchGpuUploader should manually enforce that the
 // BatchGpuUploader waits on other BatchGpuUploader or gfx::Engine if they write
@@ -36,9 +36,8 @@ namespace escher {
 // being signaled when command buffer finishes execution, which can be used for
 // synchronization.
 //
-// TODO(https://fxbug.dev/42098594) Add memory barriers so the BatchGpuUploader and
-// BatchGpuDownloader can handle synchronization of reads and writes on the same
-// Resource.
+// TODO(https://fxbug.dev/42098594) Add memory barriers so the BatchGpuUploader
+// can handle synchronization of reads and writes on the same Resource.
 //
 class BatchGpuUploader {
  public:
