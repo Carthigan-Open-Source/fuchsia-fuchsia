@@ -37,6 +37,7 @@ idk_cc_source_library(
         "//src/developer/build_info:__pkg__",
         "//src/lib/metrics_buffer:__pkg__",
         "//src/storage/conformance/conformance_harness/sdkcpp:__pkg__",
+        "//src/sys/early_boot_instrumentation:__pkg__",
         "//src/sys/early_boot_instrumentation/test:__pkg__",
         "//src/ui/a11y/lib/configuration/tests:__pkg__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]

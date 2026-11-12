@@ -119,7 +119,13 @@ fx_cc_library(
         ],
         "//conditions:default": [],
     }),
-    visibility = ["//src/sys/early_boot_instrumentation/test:__pkg__"],
+    # GN visibility remains unrestricted while unmigrated GN and kernel callers
+    # exist; Bazel visibility is narrowed to migrated callers.
+    # Includes //src/sys/early_boot_instrumentation.
+    visibility = [
+        "//src/sys/early_boot_instrumentation:__pkg__",
+        "//src/sys/early_boot_instrumentation/test:__pkg__",
+    ],
     deps = [
         ":headers",
     ] + select({

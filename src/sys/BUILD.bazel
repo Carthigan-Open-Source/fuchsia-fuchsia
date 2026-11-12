@@ -20,6 +20,7 @@ test_suite(
     tests = [
         "//src/sys/activity:activity-test",
         "//src/sys/cache_manager:cache_manager_tests",
+        "//src/sys/early_boot_instrumentation:tests",
         "//src/sys/fuzzing/common:fuzzing-common-error-tests",
         "//src/sys/fuzzing/common:fuzzing-common-tests",
         "//src/sys/fuzzing/fuzzctl:fuzzctl-tests",

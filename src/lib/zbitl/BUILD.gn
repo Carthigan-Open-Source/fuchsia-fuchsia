@@ -12,6 +12,7 @@ if (zircon_toolchain == false) {
 static_library("zbitl") {
   # GN visibility remains unrestricted while unmigrated GN and kernel callers
   # exist; Bazel visibility is narrowed to migrated callers.
+  # Includes //src/sys/early_boot_instrumentation.
   public_deps = [ ":headers" ]
   sources = [
     "checking.cc",
