@@ -16,6 +16,7 @@ test_suite(
         "//src/starnix/lib/crash_throttling:crash-throttling-tests",
         "//src/starnix/lib/ebpf:starnix-ebpf-tests",
         "//src/starnix/lib/expando:starnix-expando-tests",
+        "//src/starnix/lib/features:tests",
         "//src/starnix/lib/page_buf:page_buf_tests",
         "//src/starnix/lib/paged_ring_buffer:starnix-paged-ring-buffer-tests",
         "//src/starnix/lib/range_map:range_map_unittests",
