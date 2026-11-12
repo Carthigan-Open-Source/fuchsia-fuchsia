@@ -114,8 +114,8 @@ source_set("crash_server") {
     ":report",
     ":sized_data_reader",
     ":snapshot",
-    "//sdk/fidl/fuchsia.mem:fuchsia.mem_hlcpp",
-    "//sdk/fidl/fuchsia.net.http:fuchsia.net.http_hlcpp",
+    "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+    "//sdk/fidl/fuchsia.net.http:fuchsia.net.http_cpp",
     "//sdk/lib/syslog/cpp",
     "//src/lib/fxl",
     "//third_party/crashpad/src/util:net",
@@ -125,7 +125,6 @@ source_set("crash_server") {
   deps = [
     "//src/developer/forensics/feedback:constants",
     "//src/developer/forensics/utils:sized_data",
-    "//src/lib/fostr/fidl/fuchsia.net.http",
     "//src/lib/fsl",
   ]
 }
