@@ -47,10 +47,7 @@ fuchsia_test_package("elf_runner_tests") {
 group("tests") {
   testonly = true
 
-  deps = [
-    ":elf_runner_tests",
-    "tests",
-  ]
+  deps = [ ":elf_runner_tests" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
