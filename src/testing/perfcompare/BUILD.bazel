@@ -28,6 +28,7 @@ host_py_test(
     ],
     imports = ["."],
     main = "perfcompare_test.py",
+    main_callable = "TestMain",
     tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_data = ["perfcompare_test_output.txt"],

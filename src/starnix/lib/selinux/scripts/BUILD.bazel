@@ -37,6 +37,7 @@ host_py_test(
     ],
     imports = ["."],
     main = "merge_policies_test.py",
+    main_callable = "main",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_args = [
         "--testdata-dir",
