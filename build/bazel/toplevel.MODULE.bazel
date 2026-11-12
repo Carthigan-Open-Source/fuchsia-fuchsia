@@ -435,3 +435,12 @@ new_local_repository(
     build_file = "//src/fonts/freetype_ffi:third-party-freetype2.BUILD.bazel",
     path = "third_party/freetype2",
 )
+
+cobalt_repository = use_repo_rule(
+    "//build/bazel/rules/cobalt:repository_rules.bzl",
+    "cobalt_repository",
+)
+
+cobalt_repository(
+    name = "cobalt",
+)

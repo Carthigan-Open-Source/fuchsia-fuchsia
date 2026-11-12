@@ -275,6 +275,8 @@ func TestDepsConversion(t *testing.T) {
 			bazel: `cc_library(
 	name = "test",
 	deps = [
+		"@cobalt//:buckets_config",
+		"@cobalt//:cobalt_registry_proto",
 		"@com_google_googletest//:gtest",
 		"@com_googletest_gtest//:gtest",
 		"@com_google_googletest//:gtest_prod",
@@ -290,6 +292,8 @@ func TestDepsConversion(t *testing.T) {
 )`,
 			wantGN: `static_library("test") {
 	public_deps = [
+		"//third_party/cobalt/src/lib/client/cpp:buckets_config",
+		"//third_party/cobalt/src/registry:cobalt_registry_proto",
 		"//third_party/googletest:gtest",
 		"//third_party/googletest:gtest",
 		"//third_party/googletest:gtest_prod",

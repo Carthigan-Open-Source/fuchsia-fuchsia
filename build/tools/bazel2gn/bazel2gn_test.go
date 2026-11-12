@@ -47,6 +47,26 @@ func TestStmtToGN(t *testing.T) {
 		wantGN string
 	}{
 		{
+			name: "metrics_registry",
+			bazel: `load("//third_party/cobalt:metrics_registry.bzl", "metrics_registry")
+
+metrics_registry(
+	name = "scheduling_metrics_registry",
+	generate_binarypb = False,
+	generate_cc = True,
+	global_registry = True,
+	namespace = "cobalt_registry",
+	project_id = 13,
+)`,
+			wantGN: `metrics_registry("scheduling_metrics_registry") {
+	generate_binarypb = false
+	generate_cc = true
+	global = true
+	namespace = "cobalt_registry"
+	project_id = 13
+}`,
+		},
+		{
 			name: "Simple Go targets",
 			bazel: `load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
