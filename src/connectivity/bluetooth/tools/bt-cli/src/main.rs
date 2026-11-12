@@ -136,10 +136,10 @@ async fn set_device_class<'a>(
 }
 
 fn match_peer<'a>(pattern: &'a str, peer: &Peer) -> bool {
-    let pattern_upper = &pattern.to_uppercase();
-    peer.id.to_string().to_uppercase().contains(pattern_upper)
-        || peer.address.to_string().to_uppercase().contains(pattern_upper)
-        || peer.name.as_ref().is_some_and(|p| p.contains(pattern))
+    let pattern_lower = &pattern.to_lowercase();
+    peer.id.to_string().to_lowercase().contains(pattern_lower)
+        || peer.address.to_string().to_lowercase().contains(pattern_lower)
+        || peer.name.as_ref().is_some_and(|p| p.to_lowercase().contains(pattern_lower))
 }
 
 /// Order named peers as greater than unnamed peers, connected peers as greater than unconnected
@@ -819,6 +819,9 @@ mod tests {
 
         assert!(!match_peer("Sapphire", &nameless_peer));
         assert!(match_peer("Sapphire", &named_peer));
+        assert!(match_peer("sapphire", &named_peer));
+        assert!(match_peer("SAPPHIRE", &named_peer));
+        assert!(match_peer("sApPh", &named_peer));
 
         assert!(match_peer("", &nameless_peer));
         assert!(match_peer("", &named_peer));
@@ -1031,6 +1034,44 @@ mod tests {
             assert!(
                 named_output.find("Headphones").unwrap() < named_output.find("Speaker").unwrap()
             );
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_get_peers_case_insensitive_name() {
+        let mut state = State::new();
+        let _ = state.peers.insert(
+            PeerId(0xabcd),
+            named_peer(
+                PeerId(0xabcd),
+                Address::Public([0xAB, 0x89, 0x67, 0x45, 0x23, 0x01]),
+                Some("MOMENTUM 5b".to_string()),
+            ),
+        );
+        let _ = state.peers.insert(
+            PeerId(0xbeef),
+            named_peer(
+                PeerId(0xbeef),
+                Address::Public([0x11, 0x00, 0x55, 0x7E, 0xDE, 0xAD]),
+                Some("Sapphire".to_string()),
+            ),
+        );
+        let state = Mutex::new(state);
+
+        for full_details in [false, true] {
+            for filter in ["Moment", "moment", "MOMENT", "5B", "5b"] {
+                let output = get_peers(&[filter], &state, full_details);
+                assert!(output.contains("1/2 peers"));
+                assert!(output.contains("MOMENTUM 5b"));
+                assert!(!output.contains("Sapphire"));
+            }
+
+            for filter in ["sapphire", "SAPPHIRE", "sApPhIrE"] {
+                let output = get_peers(&[filter], &state, full_details);
+                assert!(output.contains("1/2 peers"));
+                assert!(output.contains("Sapphire"));
+                assert!(!output.contains("MOMENTUM 5b"));
+            }
         }
     }
 
