@@ -23,8 +23,8 @@ use starnix_logging::log_trace;
 use starnix_syscalls::SyscallResult;
 use starnix_uapi::auth::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_LINUX_IMMUTABLE,
-    CAP_MAC_OVERRIDE, CAP_MKNOD, CAP_SETFCAP, CAP_SETPCAP, CAP_SYS_RAWIO, Capabilities,
-    Credentials, PtraceAccessMode, SecureBits,
+    CAP_MAC_OVERRIDE, CAP_MKNOD, CAP_SETFCAP, CAP_SETPCAP, CAP_SYS_NICE, CAP_SYS_RAWIO,
+    Capabilities, Credentials, PtraceAccessMode, SecureBits,
 };
 use starnix_uapi::errors::Errno;
 use starnix_uapi::mount_flags::MountFlags;
@@ -486,6 +486,32 @@ pub(super) fn task_prctl(
         }
         _ => Ok(None),
     }
+}
+
+/// Validates that `source` holds at least `target`'s permitted capabilities or has
+/// [`CAP_SYS_NICE`], preventing an unprivileged task from degrading the scheduling priority,
+/// CPU affinity, or nice value of a same-UID task that holds additional permitted capabilities
+/// (for example, acquired from file capabilities).
+fn check_safe_nice(source: &CurrentTask, target: &Task) -> Result<(), Errno> {
+    // TODO(https://fxbug.dev/322893829): Also check that `source` and `target` are in the same
+    // user namespace once user namespaces are supported.
+    let same_user_namespace = true;
+    if same_user_namespace
+        && source.current_creds().cap_permitted.contains(target.real_creds().cap_permitted)
+    {
+        return Ok(());
+    }
+    security::check_task_capable(source, CAP_SYS_NICE)
+}
+
+/// Corresponds to the `task_setscheduler()` LSM hook.
+pub(super) fn task_setscheduler(source: &CurrentTask, target: &Task) -> Result<(), Errno> {
+    check_safe_nice(source, target)
+}
+
+/// Corresponds to the `task_setnice()` LSM hook.
+pub(super) fn task_setnice(source: &CurrentTask, target: &Task) -> Result<(), Errno> {
+    check_safe_nice(source, target)
 }
 
 /// Corresponds to the `inode_setxattr()` LSM hook.

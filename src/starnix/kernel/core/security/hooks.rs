@@ -1752,6 +1752,7 @@ pub fn check_task_getscheduler_access(source: &CurrentTask, target: &Task) -> Re
 /// Corresponds to the `task_setscheduler()` LSM hook.
 pub fn check_task_setscheduler_access(source: &CurrentTask, target: &Task) -> Result<(), Errno> {
     track_hook_duration!("security.hooks.task_setscheduler");
+    common_cap::task_setscheduler(source, target)?;
     if_selinux_else_default_ok(source, |security_server| {
         selinux_hooks::task::check_setsched_access(
             &selinux_hooks::build_permission_check(source, security_server),
@@ -1765,6 +1766,7 @@ pub fn check_task_setscheduler_access(source: &CurrentTask, target: &Task) -> Re
 /// Corresponds to the `task_setnice()` LSM hook.
 pub fn check_task_setnice_access(source: &CurrentTask, target: &Task) -> Result<(), Errno> {
     track_hook_duration!("security.hooks.check_task_setnice_access");
+    common_cap::task_setnice(source, target)?;
     if_selinux_else_default_ok(source, |security_server| {
         selinux_hooks::task::check_setsched_access(
             &selinux_hooks::build_permission_check(source, security_server),
