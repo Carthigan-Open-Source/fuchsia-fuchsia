@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+"""Defines SHAC checks for documentation files."""
+
 load("./common.star", "compiled_tool_path", "get_fuchsia_dir", "os_exec")
 
 def _doc_checker(ctx):
@@ -9,8 +11,6 @@ def _doc_checker(ctx):
     if ctx.scm.root != get_fuchsia_dir(ctx):
         # doc-checker is only relevant for fuchsia.git.
         return
-
-    affected_files = set(ctx.scm.affected_files())
 
     # doc-checker validates more than Markdown prose: it also checks YAML such
     # as _toc.yaml and the glossary, and in-tree links to images and other
@@ -22,6 +22,8 @@ def _doc_checker(ctx):
         include_deleted = True,
     ):
         return
+
+    affected_files = set(ctx.scm.affected_files())
 
     exe = compiled_tool_path(ctx, "doc-checker")
     res = os_exec(ctx, [exe, "--json", "--root", get_fuchsia_dir(ctx)], ok_retcodes = [0, 1]).wait()
