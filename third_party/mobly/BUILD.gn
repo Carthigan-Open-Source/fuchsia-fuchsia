@@ -4,6 +4,7 @@
 
 import("//build/python/python_library.gni")
 
+# LINT.IfChange(mobly)
 group("mobly") {
   testonly = true
 
@@ -105,3 +106,7 @@ python_library("mobly_no_testonly") {
     "//third_party/pyyaml:yaml",
   ]
 }
+# LINT.ThenChange(
+#     BUILD.bazel:mobly,
+#     //src/testing/end_to_end/stubs/BUILD.bazel:mobly,
+# )
