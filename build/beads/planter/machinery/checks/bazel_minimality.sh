@@ -1023,7 +1023,27 @@ newly_added_files = (
 def referenced_shared_configs():
     """Returns (allowed_gni_files, allowed_lint_pkgs) referenced by in-scope packages."""
     gni_files, lint_pkgs = set(), set()
-    for td in list(target_dirs) + sorted(dependency_dirs):
+    # Include in-scope ancestor packages modified in the same change so per-leaf
+    # passes on child packages retain `.gni` and `lint_config` references loaded by
+    # the migrated ancestor's `BUILD.bazel`.
+    ancestor_changed_pkgs = sorted(
+        {
+            os.path.dirname(p.strip("/"))
+            for p in changed
+            if os.path.basename(p.strip("/")) in ("BUILD.bazel", "BUILD.gn")
+            and os.path.dirname(p.strip("/"))
+            and any(
+                td.startswith(os.path.dirname(p.strip("/")) + "/")
+                for td in target_dirs
+            )
+        }
+    )
+    scan_dirs = list(
+        dict.fromkeys(
+            list(target_dirs) + sorted(dependency_dirs) + ancestor_changed_pkgs
+        )
+    )
+    for td in scan_dirs:
         try:
             with open(os.path.join(workdir, td, "BUILD.gn"), encoding="utf-8") as f:
                 gn_txt = f.read()
@@ -6607,40 +6627,168 @@ for rel_path, full_path in bazel_files:
             bz_pkg, has_colon, bz_target = bz_label[2:].partition(":")
             bz_pkg = bz_pkg.strip("/")
             bz_target = bz_target or os.path.basename(bz_pkg)
-            # Legitimate real-target overwrites:
-            # 1) Explicit target in the same package when GN uses the package-default label //<pkg>
-            #    and //<pkg> is not a pure forwarding group to :<bz_target>
-            # 2) Same-package C/C++ library for a GN-only *_static wrapper (not a missing FIDL *_rust_next binding)
-            # 3) Package-local forwarding group("...") in BUILD.gn that forwards to //<bz_pkg>
-            # 4) A cc_link_stub_from_ifs_file target in //<bz_pkg> whose ifs_file lives in
-            #    the overwritten GN target's package
-            def _is_ifs_link_stub_for_gn_label(stub_pkg: str, stub_name: str, gn_lbl: str) -> bool:
+            # Reject substituting a cc_link_stub_from_ifs_file ABI stub via path_overwrite
+            # for a real GN shared library (which omits the runtime .so from Bazel packages).
+            def _inspect_ifs_link_stub_overwrite(
+                stub_pkg: str, stub_name: str, gn_lbl: str
+            ):
+                import ast as _ast
+
                 if not gn_lbl.startswith("//"):
-                    return False
-                gn_pkg = gn_lbl[2:].split(":", 1)[0].strip("/")
-                if not gn_pkg:
-                    return False
+                    return None
+                gn_pkg_raw, gn_has_colon, gn_t_raw = gn_lbl[2:].partition(":")
+                gn_pkg = gn_pkg_raw.strip("/")
+                gn_target = (
+                    gn_t_raw.strip() if gn_has_colon else os.path.basename(gn_pkg)
+                )
+                if not gn_pkg or not gn_target or gn_pkg == stub_pkg:
+                    return None
                 stub_bz = os.path.join(workdir, stub_pkg, "BUILD.bazel")
                 if not os.path.isfile(stub_bz):
-                    return False
+                    return None
                 try:
                     with open(stub_bz, encoding="utf-8") as sf:
                         stub_txt = sf.read()
                 except OSError:
-                    return False
-                return (
-                    "cc_link_stub_from_ifs_file" in stub_txt
-                    and f'name = "{stub_name}"' in stub_txt
-                    and f'"//{gn_pkg}:' in stub_txt
+                    return None
+                is_ifs_stub = False
+                try:
+                    stub_tree = _ast.parse(stub_txt, filename=stub_bz)
+                    for node in _ast.walk(stub_tree):
+                        if not isinstance(node, _ast.Call):
+                            continue
+                        fn_name = (
+                            node.func.id
+                            if isinstance(node.func, _ast.Name)
+                            else (
+                                node.func.attr
+                                if isinstance(node.func, _ast.Attribute)
+                                else ""
+                            )
+                        )
+                        if fn_name not in (
+                            "cc_link_stub_from_ifs_file",
+                            "link_stub_from_ifs_file",
+                        ):
+                            continue
+                        for kw in node.keywords:
+                            if (
+                                kw.arg == "name"
+                                and isinstance(kw.value, _ast.Constant)
+                                and kw.value.value == stub_name
+                            ):
+                                is_ifs_stub = True
+                                break
+                        if is_ifs_stub:
+                            break
+                except SyntaxError:
+                    is_ifs_stub = (
+                        "cc_link_stub_from_ifs_file" in stub_txt
+                        and f'name = "{stub_name}"' in stub_txt
+                    )
+                if not is_ifs_stub:
+                    return None
+                gn_file = os.path.join(workdir, gn_pkg, "BUILD.gn")
+                if os.path.isfile(gn_file):
+                    try:
+                        with open(gn_file, encoding="utf-8") as gf:
+                            gn_txt = gf.read()
+                        if re.search(
+                            r'\bifs_shared_library\(\s*"'
+                            + re.escape(gn_target)
+                            + r'"\s*\)',
+                            gn_txt,
+                        ):
+                            return None
+                    except OSError:
+                        pass
+                real_bz_exists = False
+                real_bz_path = os.path.join(workdir, gn_pkg, "BUILD.bazel")
+                if os.path.isfile(real_bz_path):
+                    try:
+                        with open(real_bz_path, encoding="utf-8") as rf:
+                            real_bz_txt = rf.read()
+                        real_tree = _ast.parse(real_bz_txt, filename=real_bz_path)
+                        for node in _ast.walk(real_tree):
+                            if not isinstance(node, _ast.Call):
+                                continue
+                            for kw in node.keywords:
+                                if (
+                                    kw.arg == "name"
+                                    and isinstance(kw.value, _ast.Constant)
+                                    and kw.value.value == gn_target
+                                ):
+                                    real_bz_exists = True
+                                    break
+                            if real_bz_exists:
+                                break
+                    except (OSError, SyntaxError):
+                        pass
+                canonical_bz = (
+                    f"//{gn_pkg}"
+                    if gn_target == os.path.basename(gn_pkg)
+                    else f"//{gn_pkg}:{gn_target}"
                 )
+                return (gn_pkg, gn_target, canonical_bz, real_bz_exists)
 
-            is_missing_fidl_binding = bool(re.search(r":.+_(?:rust_next|rust|cpp|hlcpp|banjo)\b", gl))
+            ifs_stub_match = _inspect_ifs_link_stub_overwrite(bz_pkg, bz_target, gl)
+            if ifs_stub_match is not None:
+                gn_pkg_m, gn_target_m, canonical_bz_m, real_bz_exists = ifs_stub_match
+                ifs_msg = (
+                    f"Line {lineno} of '{rel_path}' substitutes ABI-only link stub "
+                    f"`\"{bz_label}\"` (`cc_link_stub_from_ifs_file`) for `{gl}` via "
+                    "`# @bazel2gn:path_overwrite:`. `cc_link_stub_from_ifs_file` links "
+                    "against an `.ifs` symbol stub without packaging the runtime `.so`, "
+                    "causing Bazel test packages and components to fail at runtime even "
+                    "though `fx bazel build` and GN succeed."
+                )
+                if real_bz_exists:
+                    ifs_rem = (
+                        f"Replace `\"{bz_label}\"` on line {lineno} of '{rel_path}' "
+                        f"with `\"{canonical_bz_m}\"` (removing "
+                        f"`# @bazel2gn:path_overwrite:{gl}`) and re-run "
+                        f"`fx bazel2gn -d {pkg_dir}` so Bazel links and packages the "
+                        "real shared library."
+                    )
+                else:
+                    ifs_rem = (
+                        f"Do not substitute `{bz_label}` (`cc_link_stub_from_ifs_file`) "
+                        f"for `{gl}`. If a prerequisite change migrating "
+                        f"`//{gn_pkg_m}:{gn_target_m}` is available (e.g. in Task Notes "
+                        "or `refs/planter/composite/`), restack `HEAD` onto it and "
+                        f"depend on `\"{canonical_bz_m}\"` directly without "
+                        f"`# @bazel2gn:path_overwrite:`; otherwise leave '{pkg_dir}' "
+                        f"unmigrated as blocked on `//{gn_pkg_m}:{gn_target_m}`."
+                    )
+                _emit(
+                    findings,
+                    "ifs_link_stub_substituted_for_shared_library",
+                    "error",
+                    rel_path,
+                    lineno,
+                    ifs_msg,
+                    ifs_rem,
+                )
+                continue
+
+            # Legitimate real-target overwrites:
+            # 1) Explicit target in the same package when GN uses the package-default label //<pkg>
+            #    and //<pkg> is not a pure forwarding group to :<bz_target>
+            # 2) Same-package C/C++ library for a GN-only *_static wrapper (not a missing FIDL *_rust_next binding),
+            #    or a Bazel `<stem>_cc` bind C++ library (`fuchsia_bind_cc_library`) mapped to GN `<stem>_cpp`
+            # 3) Package-local forwarding group("...") in BUILD.gn that forwards to //<bz_pkg>
+            is_bind_cc_to_cpp = (
+                bz_target.endswith("_cc")
+                and gl == f"//{bz_pkg}:{bz_target[:-3]}_cpp"
+            )
+            is_missing_fidl_binding = (
+                bool(re.search(r":.+_(?:rust_next|rust|cpp|hlcpp|banjo)\b", gl))
+                and not is_bind_cc_to_cpp
+            )
             related = False
             if gl == f"//{bz_pkg}" and has_colon:
                 related = True
             elif gl.startswith(f"//{bz_pkg}:") and not is_missing_fidl_binding:
-                related = True
-            elif _is_ifs_link_stub_for_gn_label(bz_pkg, bz_target, gl):
                 related = True
             elif gl.startswith(":"):
                 gn_local = gl[1:]

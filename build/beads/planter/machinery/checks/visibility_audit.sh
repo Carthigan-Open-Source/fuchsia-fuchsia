@@ -37,6 +37,43 @@ target_dirs = [
 ]
 target_bazel_files = {os.path.join(d, "BUILD.bazel") for d in target_dirs}
 
+
+# Whether `rel` (a file relative to workdir) changed on origin/main since
+# merge-base(HEAD, origin/main). Upstream edits to a shared visibility list
+# (often widening it) make a local entry both redundant and a rebase conflict.
+def changed_upstream(rel):
+    abs_path = os.path.join(workdir, rel)
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                os.path.dirname(abs_path),
+                "diff",
+                "--quiet",
+                "HEAD...origin/main",
+                "--",
+                os.path.basename(abs_path),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 1
+
+
+UPSTREAM_VISIBILITY_REMEDIATION = (
+    "This file also changed on origin/main since your base (the uncovered caller may exist only "
+    "upstream, and upstream may already have rewritten or widened this visibility list). First "
+    "rebase onto origin/main, drop any local visibility edit that upstream already covers, and "
+    "only then add entries that are still missing; editing the stale list causes "
+    "upstream_rebase_conflict in CQ. Then, if still uncovered: "
+)
+
 # Normalize a visibility label to (package, kind), or None if it is not a package spec.
 def parse_spec(label, pkg):
     if label == "//visibility:public":
@@ -952,6 +989,8 @@ def _load_dep_pkg_explicit_vis(dep_pkg):
 
         dname = None
         dvis_kw = None
+        dhdrs = []
+        dalwayslink = False
         for dkw in dnode.keywords:
             if (
                 dkw.arg == "name"
@@ -961,6 +1000,17 @@ def _load_dep_pkg_explicit_vis(dep_pkg):
                 dname = dkw.value.value
             elif dkw.arg == "visibility":
                 dvis_kw = dkw
+            elif dkw.arg == "hdrs":
+                dhdrs = [
+                    sub.value
+                    for sub in ast.walk(dkw.value)
+                    if isinstance(sub, ast.Constant)
+                    and isinstance(sub.value, str)
+                    and not sub.value.startswith(("//", "@", ":"))
+                ]
+            elif dkw.arg == "alwayslink":
+                if isinstance(dkw.value, ast.Constant) and dkw.value.value is True:
+                    dalwayslink = True
         if dname and dvis_kw is not None:
             parsed_entries = rl.extract_list_entries(
                 dvis_kw.value, dep_var_table, dvis_kw.lineno
@@ -970,6 +1020,8 @@ def _load_dep_pkg_explicit_vis(dep_pkg):
                     dvis_kw.lineno,
                     [v for (v, _) in parsed_entries],
                     dfn or "rule",
+                    dhdrs,
+                    dalwayslink,
                 )
     dep_pkg_vis_cache[dep_pkg] = vis_map
     return vis_map
@@ -1233,6 +1285,43 @@ def check_ifttt_paired_gn_blocks(changed_paths):
                 )
 
 
+pkg_cc_includes_cache = {}
+
+
+# Check whether a cross-package C/C++ library dependency has headers unused by caller_pkg.
+def _is_unused_cc_lib_dep(caller_pkg, decl_kind, dep_hdrs, alwayslink):
+    if alwayslink or not dep_hdrs:
+        return False
+    if not decl_kind.startswith(("cc_", "fx_cc_", "idk_cc_")):
+        return False
+    if caller_pkg not in pkg_cc_includes_cache:
+        pkg_abs = os.path.join(workdir, caller_pkg)
+        inc_re = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
+        cc_exts = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh", ".inc")
+        incs = set()
+        if os.path.isdir(pkg_abs):
+            for root, _, files in os.walk(pkg_abs):
+                for fn in files:
+                    if not fn.endswith(cc_exts):
+                        continue
+                    try:
+                        with open(
+                            os.path.join(root, fn),
+                            encoding="utf-8",
+                            errors="replace",
+                        ) as sf:
+                            incs.update(inc_re.findall(sf.read()))
+                    except OSError:
+                        continue
+        pkg_cc_includes_cache[caller_pkg] = incs
+    pkg_includes = pkg_cc_includes_cache[caller_pkg]
+    return not any(
+        inc == os.path.basename(h) or inc.endswith("/" + os.path.basename(h))
+        for h in dep_hdrs
+        for inc in pkg_includes
+    )
+
+
 # Emit inaccessible_cross_package_dep when a cross-package label is not visible to pkg_path.
 def check_cross_package_dep_visibility(node, target_name, rel_path, pkg_path):
     checked_pairs = set()
@@ -1261,8 +1350,18 @@ def check_cross_package_dep_visibility(node, target_name, rel_path, pkg_path):
             dep_vis_info = _load_dep_pkg_explicit_vis(dep_pkg).get(dep_target)
             if dep_vis_info is None:
                 continue
-            vis_lineno, vis_vals, decl_kind = dep_vis_info
+            vis_lineno, vis_vals = dep_vis_info[0], dep_vis_info[1]
+            decl_kind = dep_vis_info[2]
+            dep_hdrs = dep_vis_info[3] if len(dep_vis_info) > 3 else []
+            alwayslink = dep_vis_info[4] if len(dep_vis_info) > 4 else False
             if not _caller_covered_by_vis_entries(pkg_path, dep_pkg, vis_vals):
+                if kw.arg in ("deps", "implementation_deps") and _is_unused_cc_lib_dep(
+                    pkg_path, decl_kind, dep_hdrs, alwayslink
+                ):
+                    # Reported by cc_header_deps_and_annotations
+                    # (unused_cc_dep_visibility_puncture) so the unused dep is removed
+                    # rather than puncturing upstream visibility.
+                    continue
                 ref_line = getattr(sub, "lineno", node.lineno)
                 ifttt_note = ""
                 try:
@@ -1340,6 +1439,7 @@ for rel_path in sorted(candidate_files):
     package_targets = parsed["package_targets"]
     non_gn_synced_targets = parsed["non_gn_synced_targets"]
     test_rule_targets = parsed["test_rule_targets"]
+    shard_targets = parsed["shard_targets"]
     idk_targets = parsed["idk_targets"]
     bazel2gn_skipped_targets = parsed["bazel2gn_skipped_targets"]
     alias_map = parsed["alias_map"]
@@ -1372,6 +1472,7 @@ for rel_path in sorted(candidate_files):
         target_dir=target_dir,
         importer_cache=gni_importer_cache,
         grep_cache=gni_grep_cache,
+        shard_targets=shard_targets,
     )
 
     def check_pkg_default_visibility(pkg_node):
@@ -1490,7 +1591,7 @@ for rel_path in sorted(candidate_files):
             or (func_name == "fx_component_manifest" and is_testonly)
         )
         is_test_rule = is_individual_test_rule or is_test_suite_rule
-        is_test_support_pkg = rl.is_test_support_package(rel_path)
+        is_test_support_pkg = rl.is_test_support_package(pkg_path)
         is_shard_rule = func_name in ("cml_shard", "expect_includes")
         target_rdeps = set(
             per_target_rdeps.get(target_name, set())
@@ -1712,7 +1813,8 @@ for rel_path in sorted(candidate_files):
                         "'Dependency not allowed'."
                     ),
                     (
-                        f"Add {json.dumps(add_entries)} to the visibility of '{target_name}' (or use the "
+                        (UPSTREAM_VISIBILITY_REMEDIATION if changed_upstream(rel_path) else "")
+                        + f"Add {json.dumps(add_entries)} to the visibility of '{target_name}' (or use the "
                         f"find_rdeps per_target_recommended_visibility {json.dumps(rec_target_vis)}) and re-run "
                         "fx bazel2gn."
                     ),

@@ -16,6 +16,7 @@ if (is_host) {
     enable_mypy = false
     sources = [
       "bazel_minimality_test.py",
+      "macro_api_parity_test.py",
       "migration_sanity_test.py",
       "planter_check_lib.py",
       "planter_check_lib_test.py",
@@ -30,6 +31,7 @@ if (is_host) {
     sources = [
       "commit_message_format.sh",
       "cq_reachability.sh",
+      "package_boundary_labels.sh",
       "planter_check_lib.py",
       "rdeps_lib.py",
       "tests_json_parity.sh",

@@ -22,10 +22,12 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
 1. **Single-turn preflight**: Read `<dir>/BUILD.gn` alongside `inspect_gn_deps` (or `run_checks.sh
    --only migration_sanity`) and `find_rdeps <dir>` in one shot (`find_rdeps` works before
    `BUILD.bazel` exists; pass `($host_toolchain)` to `fx gn desc` for `if (is_host)` / dynamic GN
-   expressions). Do NOT read upstream `BUILD.bazel`/`.bzl` files one-by-one up front. Never
-   partially migrate `<dir>`: if out-of-scope upstream deps, GN-only templates (e.g.
-   `kernel_rust_mod`), or unsupported host/E2E test `environments`/`package_deps` block ANY non-dead
-   target/test (`target_blocked_by_unmigrated_deps`),
+   expressions). Do NOT read upstream `BUILD.bazel`/`.bzl` files one-by-one up front. When `<dir>`
+   already has `## BAZEL2GN SENTINEL` at `$PLANTER_CHANGE_BASE`, migrate all unblocked convertible
+   targets flagged by `duplicate_target_above_sentinel` even if blocked/GN-only targets remain above
+   the sentinel. Otherwise never partially migrate `<dir>`: if out-of-scope upstream deps, GN-only
+   templates (e.g. `kernel_rust_mod`), or unsupported host/E2E test `environments`/`package_deps`
+   block ANY non-dead target/test (`target_blocked_by_unmigrated_deps`),
    or an unwired GN target already fails to compile at `$PLANTER_CHANGE_BASE` (never edit sources
    or weaken `edition`/lints to mask bitrot), stop early, revert any partial edits, leave `<dir>`
    unmigrated (`modified_files: []`, `disputed_findings: []` even on `empty_migration_diff` retries,
@@ -69,10 +71,10 @@ comment). Planter must NEVER modify `//zircon/vdso/**` or `//build/**` (except
 does not handle it well, which can lead to lots of dispute comments; if a human tells Planter to
 continue, `//build/config/**` changes must be separated into a separate CL and not treated as a
 migration. If a migration requires modifying `//build/` (such as `//build/config/**`,
-`//build/bazel/BUILD.gn`, or `//build/bazel/rules/**`), `//zircon/vdso/**`, or adding/modifying
-macros or rules in `.bzl`/`.gni` files beyond minor string-literal list changes outside `//build/`,
-abort the migration immediately, revert all workspace changes (`modified_files: []`), and set
-`"macro_change_needed": true` and
+`//build/bazel/BUILD.gn`, `//build/bazel/toplevel.BUILD.bazel`, or `//build/bazel/rules/**`),
+`//zircon/vdso/**`, or adding/modifying macros or rules in `.bzl`/`.gni` files beyond minor
+string-literal list changes outside `//build/`, abort the migration immediately, revert all
+workspace changes (`modified_files: []`), and set `"macro_change_needed": true` and
 `"macro_handoff_markdown": "# Macro/Rule Modification Handoff\n..."` in `CoderReport` detailing the
 exact prerequisite changes needed so another agent or developer can pick it up. Never edit
 `.rs`/`.cc`/`.h` sources except narrow
@@ -92,8 +94,10 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 ## Target & Language Recipes
 
 ### 1. C/C++ (`fx_cc_*`, `idk_cc_*`)
-- Load `fx_cc_library` (`//build/bazel/rules/cc:fx_cc_library.bzl`), `fx_cc_binary`
-  (`:fx_cc_binary.bzl`), or `fx_cc_test_binary` (`:fx_cc_test_binary.bzl`); never use raw `@rules_cc` rules.
+- Load `fx_cc_{library,shared_library,binary,test_binary}` from
+  `//build/bazel/rules/cc:fx_cc_<rule>.bzl` and `fx_cc_{source,static,shared}_library_zx`
+  (`:fx_cc_<kind>_library_zx.bzl` for non-IDK `zx_library`); never use raw `@rules_cc` rules or
+  removed `//build/bazel/rules:zx_library.bzl`.
 - Set `alwayslink = True` on `fx_cc_library` iff the GN target was a non-header-only `source_set()`
   (omit for `static_library()` and header-only targets), and `gn_output_name = "<out>"` on
   `fx_cc_binary`/`fx_cc_test_binary` when GN `output_name != name` and `BUILD.gn` keeps it (omit in
@@ -102,8 +106,11 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 - Declare each header in one target: never add to `srcs` a header that a dep already exports in
   `hdrs`.
 - **GN `shared_library` is never `fx_cc_binary(linkshared = True)`** (it drops `CcInfo` headers):
-  map in-tree libraries to `fx_cc_library`, system libraries to `cc_shared_library_zx`, drivers to
-  `fuchsia_cc_driver`. Only test fixture `.so` files loaded via `dlopen()` may use `linkshared`.
+  map in-tree shared libraries to `fx_cc_shared_library` (synced to GN `shared_library` by
+  `bazel2gn`; move any GN `sources` into a companion `fx_cc_library(..., alwayslink = True)` in
+  `deps`; never use `# @bazel2gn:skip` `fx_cc_library` or `linkshared = True`, which is only for
+  standalone `dlopen()` test `.so` fixtures), system libraries to `fx_cc_shared_library_zx`, and
+  drivers to `fuchsia_cc_driver`.
 - **Platform constraints**: Guarded `if (is_fuchsia)`/`assert(is_fuchsia)` targets or unguarded
   Zircon/FIDL headers (comment why) set `target_compatible_with = ["@platforms//os:fuchsia"]`.
   Guarded `if (is_host)`/`assert(is_host)` targets (including `{go,py}_binary_host_tool`, not
@@ -376,9 +383,12 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 - Keep CLs `<= 5` dirs and `<= ~500` new lines. Co-migrate only direct child helper/test dirs,
   small same-area library helpers (complete dir; never cross-area, `third_party/`, `ffx_tool`/host
   tools with libraries, or multi-hop closures), a GN cycle, or a sole same-area consumer deleting
-  `BUILD.gn`. Update `visibility`/`hdrs` + `fx bazel2gn` on already-migrated deps; never partially
-  migrate `<dir>` (`target_blocked_by_unmigrated_deps`; see Workflow step 1, and report any
-  unavoidable local exception in `disputed_findings`).
+  `BUILD.gn`. On already-migrated deps, update `visibility`/`hdrs` + `fx bazel2gn` (or add
+  documented `# @bazel2gn:skip` `non_fuchsia_deps = ["//zircon/system/public"]` on
+  `idk_cc_source_library_zx` targets missing `<zircon/...>` headers on host,
+  https://fxbug.dev/429377203);
+  never partially migrate `<dir>` (`target_blocked_by_unmigrated_deps`; see Workflow step 1, and
+  report any unavoidable local exception in `disputed_findings`).
 - For `//third_party/rust_crates` Bazel failures, never hand-edit the generated
   `vendor/*/BUILD.bazel` files (`fx update-rustc-third-party` regenerates them) and never modify
   `//build/bazel/update-rustc-third-party/**`. If a migration requires updating
@@ -387,21 +397,24 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 
 ## Verification, `Test:` Footers & `CoderReport`
 1. Never leave `## BAZEL2GN SENTINEL` unsynced (`fx bazel2gn -d <dir>`). Run `run_checks.sh --skip-build`
-   first, then targeted `fx bazel build --config=fuchsia_platform //<dir>:all` or
-   `fx bazel test --config=host //<dir>:<test>` (never `fx bazel test` an `fx_test`). On
-   `upstream_rebase_conflict` (or a landed `unstacked_depends_on_commit` prerequisite), rebase onto
-   `refs/planter/composite/<task>` if present and not already on `HEAD` (dropping duplicate
-   prerequisite targets), else `git fetch origin main && git rebase origin/main`.
+   first, then `fx bazel build --config=fuchsia_platform @//<dir>[:<target>]` (omit `:<target>`
+   when `<target>` matches `<dir>`'s leaf name) or `fx bazel test --config=host @//<dir>:<test>`
+   (never `fx bazel test` an `fx_test`). On `upstream_rebase_conflict` (or a landed
+   `unstacked_depends_on_commit` prerequisite), rebase onto `refs/planter/composite/<task>` if
+   present and not already on `HEAD` (dropping duplicate prerequisite targets), else
+   `git fetch origin main && git rebase origin/main`.
 2. Outside a per-leaf pass, edit directly in `$PLANTER_WORKDIR` (never a tmp/alternate checkout).
    If `HEAD` has this task's `TAG: planter` commit, `git add` + `git commit --amend` keeping
    `Change-Id:` and `TAG:` (or `jj describe` in `.jj`) before final `run_checks.sh` with
-   `[bazel_migration]...` subject, body, `Test:`, and `Bazel-Migration-Target: //<dir>:<target>` per
-   migrated GN target (omit helpers). Without `TAG: planter` at `HEAD` in Git, never `git commit`:
-   Planter keeps `PLANTER_CHANGE_BASE=HEAD` on upload, so undo any non-`TAG: planter` commit via
-   mixed `git reset HEAD~1` (never `--hard`/`git restore`/`git clean`/`git stash`).
-3. Run **one** final `run_checks.sh` (no flags) in `$PLANTER_WORKDIR`; do not edit after. Set
-   `disputed_findings: []` if fixable/un-integrated checks fail, `outside_changes` are pending
-   (per-leaf pass), `--skip-build`/`--only` ran, budget expires, or it exits 0. Never dispute
+   `[bazel_migration]...` subject, body (never restating `Migrate //<dir>...`), `Test:`, and
+   `Bazel-Migration-Target: //<dir>:<target>` per migrated GN target (omit helpers). Without
+   `TAG: planter` at `HEAD` in Git, never `git commit`: Planter keeps `PLANTER_CHANGE_BASE=HEAD` on
+   upload, so undo any non-`TAG: planter` commit via mixed `git reset HEAD~1` (never
+   `--hard`/`git restore`/`git clean`/`git stash`).
+3. Run **one** final `run_checks.sh` (no flags; never run `build/beads/` scripts directly) in
+   `$PLANTER_WORKDIR`; do not edit after. Set `disputed_findings: []` if fixable/un-integrated
+   checks fail, `outside_changes` are pending (per-leaf pass), `--skip-build`/`--only` ran, budget
+   expires, or it exits 0 (drop prior-patchset disputes that now pass). Never dispute
    `INFO`/`Waiver:`, `empty_migration_diff`, `premature_pre_upload_git_commit`, `outside_changes`,
    `task_prompt`, or dropped tests. Else list **all** applicable items (one per
    `(source, category, file)`): check contradictions, `test_suite_layout/expanded_empty_test_suite`,
@@ -409,9 +422,12 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
    entries except `expanded_empty_test_suite`), with a human-facing `reason` (no
    `$PLANTER_PROJECT_DIR` and no literal internal vendor subpath label: say "downstream vendor
    targets" plus the builders/shac rule).
-4. **`test_footers` / `Test:`**: `["fx lint"]` if unmigrated or unwritable; else Task Note `Test:`,
-   `fx test //<dir>:<test>` (in `fx test --dry`), `fx bazel test --config=host @//<dir>:<test>`, or
-   `fx bazel build --config=host|--config=fuchsia_platform @//<dir>:<target>` (exit 0).
+4. **`test_footers` / `Test:`**: `["fx lint"]` if unmigrated or unwritable; else ALWAYS include a
+   passing `fx bazel test --config=host @//<dir>:<test>` or `fx bazel build --config=host|--config=fuchsia_platform @//<dir>[:<target>]`
+   (omit `:<target>` when `<target>` matches `<dir>`'s leaf name) alongside Task Note `Test:` or
+   `fx test //<dir>:<test>` (only when `fx test --dry` succeeds; never pass unpackaged
+   `fx_cc_test_binary`/`cc_test_executable`/`fx_unittest_component` targets to `fx test`) and
+   `"fx lint"` last.
 5. List files changed vs. `$PLANTER_CHANGE_BASE` (or `HEAD~1..HEAD` if `HEAD` has `TAG: planter`) in
    `modified_files`. Keep commit/summary text ASCII (`<= 65` subject, `<= 72` body; no `NO_IFTTT=...`).
 

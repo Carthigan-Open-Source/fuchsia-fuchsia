@@ -30,10 +30,15 @@ emit findings to re-litigate rules owned by passing checks:
   original `testonly` `fuchsia_component` for a component listed in `fx_package(test_components = [...])`
   (which requires `fx_test_component` in Bazel), or `fuchsia_component` replacing an original
   `fuchsia_test_component` without `test_type` for a test helper component not in `test_components`.
-- **`cc_test_executable()` as `fx_cc_binary(testonly = True)`** (`gn_target_type_parity`): When it
-  passes (INFO `cc_test_executable_converted`), do not flag `template_parity` for a GN
-  `cc_test_executable()` migrated to `fx_cc_binary(testonly = True)` that keeps
-  `build_flags = ["//build/config/lto:no-fat-lto-objects-linking"]`.
+- **C++ test binary template & `gn_output_name` parity** (`gn_target_type_parity`,
+  `gn_attr_parity`): When these checks pass, do not flag `template_parity` for a GN `test()` or
+  testonly `executable()` migrated to `fx_cc_test_binary` (which `bazel2gn` emits as
+  `cc_test_executable()` below `## BAZEL2GN SENTINEL`, INFO `test_became_cc_test_executable` /
+  `executable_became_cc_test_executable`) or a GN `cc_test_executable()` migrated to
+  `fx_cc_binary(testonly = True)` that keeps
+  `build_flags = ["//build/config/lto:no-fat-lto-objects-linking"]` (INFO
+  `cc_test_executable_converted`), and do not flag `attribute_alignment` when GN `output_name` is
+  carried via `gn_output_name` in `BUILD.bazel`.
 - **Header-only `source_set()` without `alwayslink`** (`gn_target_type_parity`,
   `migration_sanity`): When these checks pass, do not flag `alwayslink` or `template_parity` when a
   header-only GN `source_set()` (declaring only headers with no compiled C/C++/assembly sources)
@@ -44,17 +49,25 @@ emit findings to re-litigate rules owned by passing checks:
   `export_fuchsia_package_to_bazel` target (with no callers in
   `//bundles/assembly/bazel_inputs/BUILD.gn`) is dropped in a package migrated to `fx_package` or
   `fx_bootfs_files_package`.
-- **Cross-language GN metadata & unused C/C++ deps on Rust targets** (`gn_dep_parity`): When it
-  passes, do not flag `dep_alignment` when a C/C++ (`fx_cc_*`, `cc_*`) or component/package target
-  (`fx_component`, `fx_test_component`, `fx_package`) omits a GN `deps` entry on a Rust crate
-  (`rustc_library`) used in GN only for transitive `expect_includes` manifest metadata (especially
-  when the manifest already includes that `.shard.cml`), or when a pure-Rust target (`rustc_*`,
-  `host_rustc_test`) with no `extern` FFI blocks prunes unused non-Rust C/C++ library/header GN
-  `deps` (since Bazel `rustc_*` `deps` requires `CrateInfo` and `fx bazel2gn` syncs the pruned
-  `deps` list below `## BAZEL2GN SENTINEL`).
+- **Pure GN forwarding group expansion, cross-language GN metadata & unused C/C++ deps on Rust
+  targets** (`gn_dep_parity`, `bazel_minimality`): When these checks pass, do not flag
+  `dep_alignment` when a pure GN forwarding `group` in `<dep_pkg>/BUILD.gn` (setting only
+  `public_deps`, `deps`, `visibility`, or `testonly` with no configs or link settings, even if
+  defined above `## BAZEL2GN SENTINEL` or suggested with `# @bazel2gn:path_overwrite:` in task
+  notes) is replaced directly by the underlying `//<dep_pkg>:<target>` it forwards to without
+  `# @bazel2gn:path_overwrite:` (which `bazel_minimality`
+  `redundant_forwarding_group_path_overwrite` rejects), when a C/C++ (`fx_cc_*`, `cc_*`) or
+  component/package target (`fx_component`, `fx_test_component`, `fx_package`) omits a GN `deps`
+  entry on a Rust crate (`rustc_library`) used in GN only for transitive `expect_includes` manifest
+  metadata (especially when the manifest already includes that `.shard.cml`), or when a pure-Rust
+  target (`rustc_*`, `host_rustc_test`) with no `extern` FFI blocks prunes unused non-Rust C/C++
+  library/header GN `deps` (since Bazel `rustc_*` `deps` requires `CrateInfo` and `fx bazel2gn`
+  syncs the pruned `deps` list below `## BAZEL2GN SENTINEL`).
 - **Unit test non-crate `test_deps` parity** (`gn_dep_parity`, `test_data_attribute`,
   `migration_sanity`): When these checks pass, do not flag missing `test_deps` on a `rustc_test` or
-  `host_rustc_test` for pre-migration GN `test_deps` entries that are non-crate GN
+  `host_rustc_test` for pre-migration GN `test_deps` entries carried in `link_deps` (directly for
+  `CcInfo` shared libraries/DSOs or via `# @bazel2gn:skip` `cc_import` wrappers annotated with
+  `# @bazel2gn:path_overwrite:` for `CcSharedLibraryInfo` targets), or for non-crate GN
   package/component/resource targets (`fuchsia_package`, `fuchsia_package_with_single_component`,
   `fuchsia_component`, `fuchsia_test_component`, `resource`), unused `host_test_data` targets, or
   unused non-crate GN binary/host-tool targets (`executable`, `rustc_binary`, `go_binary`,
@@ -67,11 +80,13 @@ emit findings to re-litigate rules owned by passing checks:
   `*_binary_host_tool`, `ffx_tool`, or `idk_ffx_tool` (bridged via `bazel_host_tool` /
   `bazel_ffx_tool` in `BUILD.gn`, which builds in `toolchain_variant.base`).
 - **Formatting, Starlark style & non-build file scope** (`bazel_minimality`, `bazel_shac_lint`,
-  `gn_format`, `confidentiality_check`, `build_only_scope`, `lint_config_parity`): Do not nitpick
-  buildifier formatting, load paths, or copyright years, and defer to `build_only_scope` on
-  permitted narrow source/manifest edits (`LINT.IfChange`/`LINT.ThenChange`, `clippy_warn_all` test
-  lints, `<sdk/lib/...>` include fixes, new/relocated test `.cml`, and `#[cfg(test)]`/test-file
-  `host_test_data` `runtime_dir` path updates).
+  `macro_api_parity`, `gn_format`, `confidentiality_check`, `build_only_scope`,
+  `lint_config_parity`): Do not nitpick buildifier formatting, load paths, copyright years, or valid
+  `!= None`/`== None` checks on `None`-defaulted `attr.label()` or `inherit_attrs` symbolic macro
+  attributes, and defer to `build_only_scope` on permitted narrow source/manifest edits
+  (`LINT.IfChange`/`LINT.ThenChange`, `clippy_warn_all` test lints, `<sdk/lib/...>` include fixes,
+  new/relocated test `.cml`, and `#[cfg(test)]`/test-file `host_test_data` `runtime_dir` path
+  updates).
 
 ## 1. Target Completeness & Dual-Build Sentinel Sync
 1. **Complete Migration of Convertible Targets (No Partial Directory Migrations)**:
@@ -85,6 +100,11 @@ emit findings to re-litigate rules owned by passing checks:
      in `BUILD.bazel` (including partial migrations that leave targets or tests above the sentinel
      due to unmigrated external dependencies; when out-of-scope upstream deps block any target or
      test, the entire directory must remain unmigrated).
+   - Do **NOT** flag `unmatched_target` when a pre-migration GN target removed from `BUILD.gn` and
+     omitted from `BUILD.bazel` is dead code with zero callers across the tree (verify with
+     `find_rdeps`), especially when its `sources` and `public` headers are already compiled and
+     exported directly by another target in the same package (where keeping a separate Bazel target
+     would duplicate headers in `hdrs` across two targets in the same package).
    - Do NOT reject a same-package target kept hand-written above `## BAZEL2GN SENTINEL` because a
      GN-only construct legitimately kept there (e.g. the `<pkg>-gn` test package of skip
      condition 2) queries its outputs via `get_target_outputs()`, which GN requires to be defined
@@ -95,9 +115,17 @@ emit findings to re-litigate rules owned by passing checks:
      * A non-test binary or component consumed only by a Bazel-only `fx_package` (which
        `bazel2gn` does not translate).
      * A host binary wrapped by a pre-sentinel `bazel_host_tool()` target in `BUILD.gn`.
+     * A `cc_import(shared_library = ":<target>")` `CcInfo` wrapper adapting a
+       `CcSharedLibraryInfo` target for `rustc_*` `link_deps` with `# @bazel2gn:path_overwrite::<target>`.
      * A package-private `testonly` helper consumed only by Bazel-only tests in the same package.
-     * A target using a local GN-only construct that no `@bazel2gn` annotation can express
-       (explained in a comment and the coder summary/`disputed_findings`).
+     * A target using a local GN-only construct that no `@bazel2gn` annotation can express, or an
+       internal-category GN SDK library (`sdk_source_set`, `sdk_static_library`,
+       `sdk_shared_library`, or `zx_library` with `category = "internal"` or `"firmware_sdk"`, or
+       `sdk_publishable = "internal"`, which `idk_cc_*` in Bazel rejects because it only supports
+       `category = "partner"` while GN `:*_sdk` molecules such as `//sdk:bazel_internal_only_libs`
+       still depend on it, kept above `## BAZEL2GN SENTINEL` with `LINT.IfChange` while its
+       `fx_cc_library` in `BUILD.bazel` carries `# @bazel2gn:skip` and its tests are synced below
+       the sentinel via `fx bazel2gn`).
 2. **Case 1 (Full Removal) vs. Case 2 (Dual-Build Sentinel)**:
    - **Case 1**: When all non-test targets have no remaining GN consumers and all tests are exposed
      via a package `test_suite(name = "tests" | "host_tests")` wired into an area's aggregation
@@ -168,8 +196,17 @@ emit findings to re-litigate rules owned by passing checks:
 
 ## 3. Dependency Label & Edge-Kind Semantics
 1. **No Silently Dropped or Swapped Link-Affecting Dependencies**:
-   - Reject swapping a GN-only wrapper (such as `<lib>_static` above a dependency's sentinel) for
-     the underlying `<lib>` without `# @bazel2gn:path_overwrite:<original label>`.
+   - Reject swapping a link-affecting GN-only wrapper (such as `<lib>_static` or a wrapper carrying
+     `configs`, `public_configs`, `all_dependent_configs`, `libs`, or `complete_static_lib` above a
+     dependency's sentinel) for the underlying `<lib>` without
+     `# @bazel2gn:path_overwrite:<original label>`.
+   - Do **NOT** flag `dep_alignment` or require `# @bazel2gn:path_overwrite:` when a pure GN
+     forwarding `group` in `<dep_pkg>/BUILD.gn` (setting only `public_deps`, `deps`, `visibility`,
+     or `testonly` with no configs or link settings, including deprecated or default forwarding
+     groups above `## BAZEL2GN SENTINEL`) is replaced directly by the underlying
+     `//<dep_pkg>:<target>` it forwards to in `BUILD.bazel` and the `fx bazel2gn`-generated
+     `BUILD.gn` (even if task notes suggest `# @bazel2gn:path_overwrite:`, as `bazel_minimality`
+     `redundant_forwarding_group_path_overwrite` forbids that annotation).
    - Do **NOT** flag an external Bazel repository label as a dependency mismatch when
      `build/tools/bazel2gn/third_party_target_map.json` already maps it to the original
      `//third_party/...` GN label automatically (adding `# @bazel2gn:path_overwrite:...` for
@@ -280,5 +317,17 @@ emit findings to re-litigate rules owned by passing checks:
    allow targeted export repairs (`visibility` or missing `hdrs` entries + `fx bazel2gn` sync) on
    already-migrated in-tree dependencies required by the migrated targets, and collateral edits a
    passing check's remediation requires (e.g. `HOST_CONSTRAINTS` -> `HOST_OS_CONSTRAINTS`).
+3. **`.bzl` Rules, Macros & Functions (`//docs/development/languages/bazel/style/rules_macros.md`)**:
+   When a CL adds or modifies `.bzl` files (`macro_api_parity` and `bazel_shac_lint` enforce
+   mechanical syntax), reject (`passed=false`):
+   - New area-specific `.bzl` macros introduced solely to avoid writing out targets in `BUILD.bazel`
+     when standard rules/macros (`fx_cc_*`, `rustc_*`, `fx_package`, `fx_unittest_package`) or a
+     shared static `.bzl` list for synchronized dependencies suffice (DAMP over DRY in `BUILD.bazel`).
+   - New legacy `def` macros when symbolic `macro()` can express the targets (legacy macros are only
+     justified when generating outputs with dynamically varying count/names, accessing
+     `native.existing_rules()`/`package_name()`, or defining repository rules).
+   - Non-standard label-carrying attribute names (`rust_deps`, `images`, `scripts`, etc.) or string /
+     dict / JSON blobs embedding target labels, which hide dependencies from `bazel query` and Bazel
+     aspects (use standard `deps`, `data`, `tools`, `srcs`, or `attr.label*` attributes).
 
 Emit a JSON ReviewerVerdict: `{"passed": true|false, "findings": [...]}`.

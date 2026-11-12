@@ -4,8 +4,9 @@
 # found in the LICENSE file.
 #
 # Deterministic check mirroring the CQ static-checks shac Bazel lint rules
-# (bazel_bzl_require_load_visibility, bazel_disallowed_workspace_root_package_labels,
-# bazel_target_visibility, bazel_load_visibility, ...). It runs the checkout's own
+# (bazel_bzl_require_load_visibility, bazel_configurable_attributes,
+# bazel_disallowed_workspace_root_package_labels, bazel_target_visibility,
+# bazel_load_visibility, ...). It runs the checkout's own
 # scripts/shac/bazel_lint/main.py for every registered rule on each Bazel file
 # (BUILD.bazel, BUILD, *.bzl, *.bazel) the change adds or modifies, so these
 # failures surface in seconds even when the full shac run in build_verification
@@ -17,6 +18,7 @@ CHANGE_BASE="${PLANTER_RESOLVED_CHANGE_BASE:-${PLANTER_CHANGE_BASE:-HEAD}}"
 python3 - "$WORKDIR" "$CHANGE_BASE" <<'PYEOF'
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -24,12 +26,24 @@ workdir = os.path.abspath(sys.argv[1])
 change_base = sys.argv[2].strip() or "HEAD"
 lint_dir = os.path.join(workdir, "scripts", "shac", "bazel_lint")
 main_py = os.path.join(lint_dir, "main.py")
+bazel_star = os.path.join(workdir, "scripts", "shac", "bazel.star")
+
+HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 REMEDIATION_BY_RULE = {
     "bazel_bzl_require_load_visibility": (
         "Add a top-level load visibility() call after the load() statements of the .bzl\n"
         "file: visibility(\"private\") when only BUILD files of its own package load it,\n"
         "otherwise the narrowest list of loading packages or subtrees."
+    ),
+    "bazel_configurable_attributes": (
+        "Do not evaluate configurable symbolic macro attributes or `select()` values as\n"
+        "booleans (`if attr:`, `attr or []`, `bool(attr)`), compare them to non-`None`\n"
+        "values, place them in list/tuple/dict literals (`[attr]`), iterate/index/format\n"
+        "them, or pass them to non-configurable attributes (`name`, `tags`, `testonly`,\n"
+        "`visibility`). Use `+` / `|` (and `!= None` / `== None` on `None`-defaulted\n"
+        "`attr.label()` or `inherit_attrs` parameters), or set `configurable = False` in\n"
+        "`macro(attrs = {...})` per //docs/development/languages/bazel/style/rules_macros.md."
     ),
     "bazel_disallowed_workspace_root_package_labels": (
         "Never reference a file in a subdirectory through the root package ('//:<dir>/<file>').\n"
@@ -59,6 +73,62 @@ def git_lines(args):
     return [l.strip() for l in out.splitlines() if l.strip()]
 
 
+def git_ok(args):
+    try:
+        res = subprocess.run(
+            ["git", "-C", workdir] + args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+# Read rules registered with `enforcement = "unchanged_lines_warning_only"` in
+# scripts/shac/bazel.star so unchanged pre-existing lines downgrade to non-blocking
+# `info` notes in Planter (matching shac downgrading them to non-blocking warnings).
+def load_unchanged_warning_rules():
+    rules = set()
+    if not os.path.isfile(bazel_star):
+        return rules
+    try:
+        content = open(bazel_star, encoding="utf-8").read()
+    except OSError:
+        return rules
+    for m in re.finditer(
+        r'_make_bazel_lint_check\(\s*"([^"]+)"([^)]*)\)', content, re.S
+    ):
+        if "unchanged_lines_warning_only" in m.group(2) or (
+            "_ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY" in m.group(2)
+        ):
+            rules.add(m.group(1))
+    return rules
+
+
+UNCHANGED_WARNING_RULES = load_unchanged_warning_rules()
+changed_lines_cache = {}
+
+
+def get_changed_lines(rel_path):
+    if rel_path in changed_lines_cache:
+        return changed_lines_cache[rel_path]
+    if not git_ok(["cat-file", "-e", f"{change_base}:{rel_path}"]):
+        changed_lines_cache[rel_path] = None  # Newly added file: all lines changed.
+        return None
+    changed = set()
+    for raw in git_lines(["diff", "-U0", change_base, "--", rel_path]):
+        m = HUNK_RE.match(raw)
+        if not m:
+            continue
+        start = int(m.group(1))
+        count = 1 if m.group(2) is None else int(m.group(2))
+        if count > 0:
+            changed.update(range(start, start + count))
+    changed_lines_cache[rel_path] = changed
+    return changed
+
+
 # Read ignored directory prefixes from shac.textproto so bazel_shac_lint matches shac.
 def load_shac_ignored_prefixes():
     prefixes = ["third_party/bazel_vendor/", "third_party/rust_crates/vendor/"]
@@ -83,10 +153,13 @@ SHAC_IGNORED_PREFIXES = load_shac_ignored_prefixes()
 def is_bazel_file(path):
     base = os.path.basename(path)
     # shac skips paths listed in shac.textproto ignore entries, vendored Bazel
-    # repositories, and upstream third-party source trees.
+    # repositories, upstream third-party source trees, and symlinks.
     if path.startswith(SHAC_IGNORED_PREFIXES):
         return False
     if path.startswith("third_party/") and "/src/" in path:
+        return False
+    full = os.path.join(workdir, path)
+    if os.path.islink(full):
         return False
     return base in ("BUILD.bazel", "BUILD") or base.endswith(".bzl") or base.endswith(".bazel")
 
@@ -157,6 +230,21 @@ if files and os.path.isfile(main_py):
             level = f.get("level", "error")
             if level not in ("error", "warning"):
                 continue
+            filepath = f.get("filepath", "")
+            raw_line = f.get("line")
+            if (
+                rule in UNCHANGED_WARNING_RULES
+                and level == "error"
+                and raw_line
+                and filepath
+            ):
+                changed_set = get_changed_lines(filepath)
+                if changed_set is not None:
+                    end_ln = f.get("end_line") or raw_line
+                    if not any(
+                        ln in changed_set for ln in range(raw_line, end_ln + 1)
+                    ):
+                        level = "info"
             message = f.get("message", "")
             if f.get("url"):
                 message += f" See {f['url']}."
@@ -164,8 +252,8 @@ if files and os.path.isfile(main_py):
                 "source": "bazel_shac_lint",
                 "category": rule,
                 "severity": level,
-                "file": f.get("filepath", ""),
-                "line": f.get("line", 1) or 1,
+                "file": filepath,
+                "line": raw_line or 1,
                 "message": f"[shac {rule}] {message}",
                 "remediation": REMEDIATION_BY_RULE.get(rule, DEFAULT_REMEDIATION),
             })

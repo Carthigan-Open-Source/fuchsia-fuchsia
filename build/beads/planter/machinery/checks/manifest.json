@@ -46,7 +46,7 @@
         },
         {
             "name": "build_only_scope",
-            "description": "Blocks non-build source edits except allowed test .cml or README labels (non_build_file_modified).",
+            "description": "Blocks non-build source edits except allowed test .cml or README labels, flags unfinished git rebase/merge conflict states, and blocks unconditional GN pre-build deps on global Bazel host build entrypoints (non_build_file_modified, unfinished_git_operation, unconditional_host_gn_prebuild).",
             "script_file": "build_only_scope.sh",
             "enabled": true
         },
@@ -100,7 +100,7 @@
         },
         {
             "name": "test_suite_layout",
-            "description": "Enforces two-tier Bazel test_suite() and GN bazel_test_suite() layout, explicit tests = [...] lists, and human review when expanding an existing empty test_suite() (per_package_bazel_test_suite, bazel_test_suite_only_build_gn, nested_test_suite, implicit_test_suite, expanded_empty_test_suite).",
+            "description": "Enforces two-tier Bazel test_suite() and GN bazel_test_suite() layout, explicit tests = [...] lists, upward aggregation flow, host-configuration test_suite() compatibility, and human review when expanding an existing empty test_suite() (per_package_bazel_test_suite, bazel_test_suite_only_build_gn, nested_test_suite, implicit_test_suite, expanded_empty_test_suite, upward_bazel_test_suite_ref, fuchsia_target_in_host_test_suite).",
             "script_file": "test_suite_layout.sh",
             "enabled": true
         },
@@ -124,7 +124,7 @@
         },
         {
             "name": "cc_header_deps_and_annotations",
-            "description": "Requires comments on new @bazel2gn directives, disable_build_flags TODOs on rustc_* configs -= directives, LINT.IfChange guards on inlined file lists, preserved multi-line BUILD.gn explanatory comments and translated commented-out attributes on migrated targets, public header deps in `deps`, and upstream in-tree C/C++ headers declared in `hdrs` (undocumented_bazel2gn_directive, rustc_configs_remove_missing_todo, inlined_file_list_missing_ifttt, dropped_gn_comment_block, untranslated_gn_commented_attr, orphaned_test_env_todo_on_library, undeclared_upstream_cc_header, redundant_builtin_label_directive).",
+            "description": "Requires comments on new @bazel2gn directives, disable_build_flags TODOs on rustc_* configs -= directives, TODO(https://fxbug.dev/582031294) on cc_*_library_zx raw_attribute directives, LINT.IfChange guards on inlined file lists, preserved multi-line BUILD.gn explanatory comments and translated commented-out attributes on migrated targets, non-redundant BUILD.gn comments, public header deps in `deps`, upstream in-tree C/C++ headers declared in `hdrs`, unskipped non-duplicated `hdrs` on C/C++ library rules, and removal of unused C/C++ deps that puncture restricted upstream visibility (undocumented_bazel2gn_directive, rustc_configs_remove_missing_todo, zx_library_raw_attribute_missing_todo, inlined_file_list_missing_ifttt, dropped_gn_comment_block, redundant_gn_comment_block, untranslated_gn_commented_attr, orphaned_test_env_todo_on_library, undeclared_upstream_cc_header, redundant_builtin_label_directive, redundant_hdrs_bazel2gn_skip, duplicate_header_in_srcs_and_hdrs, unused_cc_dep_visibility_puncture).",
             "script_file": "cc_header_deps_and_annotations.sh",
             "enabled": true
         },
@@ -142,13 +142,13 @@
         },
         {
             "name": "macro_api_parity",
-            "description": "Audits changed symbolic macros and GN templates for API drift (macro_redeclares_inherited_attr, macro_list_attr_none_compare, gn_template_crate_name_not_forwarded).",
+            "description": "Enforces bazel/style/rules_macros.md on changed .bzl files (configurable symbolic macro attrs, non-None-default None comparisons, _impl defaults and naming, docstrings, keyword-only args, legacy macro visibility, kwargs extraction, target name variables, fx_ prefix, antipatterns), verifies loaded macro/function call kwargs, and audits package rules and GN templates for drift (macro_redeclares_inherited_attr, macro_configurable_attr_misuse, macro_non_none_default_none_compare, macro_impl_default_arg, rule_or_macro_impl_name, missing_bzl_documentation, bzl_docstring_concat, bzl_public_func_positional_defaults, legacy_macro_missing_target_visibility, macro_kwargs_attr_extraction, macro_inline_target_name_duplication, bzl_fuchsia_prefix_outside_sdk, bzl_antipattern, starlark_call_unexpected_kwarg, starlark_call_missing_kwarg, package_macro_duplicates_plumbing, bootfs_package_shared_lib_merkle_conflict, unexplained_no_gn_equivalent, gn_template_crate_name_not_forwarded).",
             "script_file": "macro_api_parity.sh",
             "enabled": true
         },
         {
             "name": "machinery_script_lint",
-            "description": "Audits active $PLANTER_PROJECT_DIR and modified repo planter shell/Python scripts, inline Python heredocs, and JSON manifests for syntax errors, undefined names/helper imports, and module-level use-before-assignment (machinery_shell_syntax_error, machinery_python_syntax_error, machinery_undefined_python_name, machinery_python_use_before_def, machinery_json_syntax_error).",
+            "description": "Audits active $PLANTER_PROJECT_DIR and modified repo planter shell/Python scripts, inline Python heredocs, and JSON manifests for syntax errors, undefined names/helper imports, module-level and function-local use-before-assignment, uncalled top-level check_* functions, duplicate function/class definitions, and duplicate dict keys (machinery_shell_syntax_error, machinery_python_syntax_error, machinery_undefined_python_name, machinery_python_use_before_def, machinery_uncalled_check_function, machinery_duplicate_python_def, machinery_duplicate_dict_key, machinery_json_syntax_error).",
             "script_file": "machinery_script_lint.sh",
             "enabled": true
         },

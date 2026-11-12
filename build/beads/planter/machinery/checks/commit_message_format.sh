@@ -406,52 +406,78 @@ def load_tests_json_labels():
     return bdir, None
 
 
-# Warn when a target directory defines a test package absent from <build_dir>/tests.json
-# during uncommitted working-tree rounds so the coder does not emit an `fx test` footer
-# that fails `test_verifier` (`missing_fx_test_target`).
-def check_unindexed_working_tree_test_packages():
-    if not dirs or (head and base_rev and head != base_rev):
+# Warn when a target directory defines a test package or unpackaged test binary/component
+# absent from <build_dir>/tests.json during uncommitted working-tree rounds so the coder
+# does not emit an `fx test` footer that fails `test_verifier` (`missing_fx_test_target`).
+def check_unindexed_working_tree_test_packages(has_committed_head=False):
+    if not dirs or has_committed_head:
         return
     bdir, tj_lbls = load_tests_json_labels()
     if not tj_lbls:
         return
-    pkg_rule_re = re.compile(
-        r'\b(?:fuchsia_test_package|fuchsia_unittest_package)\(\s*"([^"]+)"\s*\)'
+    gn_test_rule_re = re.compile(
+        r'\b(?:fuchsia_test_package|fuchsia_unittest_package|fuchsia_test_component|'
+        r'fuchsia_unittest_component|fuchsia_test|cc_test_executable|test|cc_test|'
+        r'rustc_test)\(\s*"([^"]+)"\s*\)'
+    )
+    bz_test_rule_re = re.compile(
+        r'\b(?:fx_unittest_package|fx_test|fx_unittest_component|fx_test_component|'
+        r'fx_cc_test_binary|fx_cc_test|cc_test|rustc_test)\s*\([^)]*?\bname\s*=\s*"([^"]+)"',
+        re.S,
     )
     for d in dirs:
         gn_p = os.path.join(workdir, d, "BUILD.gn")
         bz_p = os.path.join(workdir, d, "BUILD.bazel")
-        if not (os.path.isfile(gn_p) and os.path.isfile(bz_p)):
+        if not os.path.isfile(bz_p):
             continue
         try:
-            gn_txt = open(gn_p, encoding="utf-8").read()
             bz_txt = open(bz_p, encoding="utf-8").read()
+            gn_txt = open(gn_p, encoding="utf-8").read() if os.path.isfile(gn_p) else ""
         except OSError:
             continue
-        bz_names = re.findall(r'^\s*name\s*=\s*"([^"]+)"', bz_txt, re.M)
+        bz_names = [
+            n for n in re.findall(r'^\s*name\s*=\s*"([^"]+)"', bz_txt, re.M)
+            if n not in ("tests", "host_tests")
+        ]
         if not bz_names:
             continue
-        for m_pkg in pkg_rule_re.finditer(gn_txt):
-            t_pkg = m_pkg.group(1)
+        matches = [
+            (m.group(1), f"{d}/BUILD.gn", gn_txt[: m.start()].count("\n") + 1)
+            for m in gn_test_rule_re.finditer(gn_txt)
+        ]
+        if not matches:
+            matches = [
+                (m.group(1), f"{d}/BUILD.bazel", bz_txt[: m.start()].count("\n") + 1)
+                for m in bz_test_rule_re.finditer(bz_txt)
+            ]
+        seen_t = set()
+        for t_pkg, f_rel, ln_no in matches:
+            if t_pkg in seen_t:
+                continue
+            seen_t.add(t_pkg)
             lbl = f"//{d}:{t_pkg}"
             if lbl in tj_lbls or any(t.startswith(f"//{d}:") for t in tj_lbls):
                 continue
-            ln_no = gn_txt[: m_pkg.start()].count("\n") + 1
+            bz_t0 = bz_names[0]
+            bz_lbl = f"@//{d}" if bz_t0 == d.rsplit("/", 1)[-1] else f"@//{d}:{bz_t0}"
             findings.append({
                 "source": "commit_message_format",
                 "category": "unindexed_fx_test_package_in_tests_json",
                 "severity": "info",
-                "file": f"{d}/BUILD.gn",
+                "file": f_rel,
                 "line": ln_no,
                 "message": (
-                    f"Test package `{lbl}` is not present in `{bdir}/tests.json`, so "
-                    f"listing `fx test {lbl}` in `CoderReport.test_footers` or `Test:` "
-                    "footers will fail `test_verifier` with `missing_fx_test_target`."
+                    f"Test target `{lbl}` is not present in `{bdir}/tests.json` (e.g. an "
+                    "unpackaged `fx_cc_test_binary`/`cc_test_executable` or a test package "
+                    f"outside the configured build graph), so listing `fx test {lbl}` in "
+                    "`CoderReport.test_footers` or `Test:` footers will fail `test_verifier` "
+                    "with `missing_fx_test_target`."
                 ),
                 "remediation": (
-                    f"Do NOT include `fx test {lbl}` in `CoderReport.test_footers` or "
-                    f"`Test:` footers; verify migrated Bazel target(s) in `//{d}` with "
-                    f"`fx bazel build --config=fuchsia_platform @//{d}:{bz_names[0]}` "
+                    f"Do NOT include `fx test {lbl}` (or `fx test //{d}`) in "
+                    "`CoderReport.test_footers` or `Test:` footers (including during "
+                    f"per-leaf passes); verify migrated Bazel target(s) in `//{d}` with "
+                    f"`fx bazel build --config=fuchsia_platform {bz_lbl}` "
                     "instead."
                 ),
             })
@@ -534,11 +560,11 @@ def has_uncommitted_git_task_on_foreign_head():
     return bool(git("status", "--porcelain", "--", *check_dirs))
 
 
-check_unindexed_working_tree_test_packages()
 has_head_commit_to_validate = (
     bool(head and base_rev and head != base_rev)
     and not has_uncommitted_git_task_on_foreign_head()
 )
+check_unindexed_working_tree_test_packages(has_head_commit_to_validate)
 is_premature_git_commit = (
     check_premature_pre_upload_git_commit(git("log", "-1", "--format=%B", head))
     if has_head_commit_to_validate
@@ -1036,8 +1062,8 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             for pkg, name in re.findall(r"@?//([\w./\-]+):([\w.\-]+)", cmd):
                 if pkg.rsplit("/", 1)[-1] == name:
                     add("test_footer_redundant_label", ln,
-                        f"`Test:` footer label `//{pkg}:{name}` repeats the package name.",
-                        f"Write `//{pkg}` instead of `//{pkg}:{name}`.")
+                        f"`Test:` footer label `@//{pkg}:{name}` repeats the package name.",
+                        f"Write `@//{pkg}` instead of `@//{pkg}:{name}` (without repeating `:{name}`).")
         if (
             re.search(r"\bfx bazel2gn\b", cmd)
             or re.search(r"verify_bazel2gn", cmd)
@@ -1205,10 +1231,37 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             for f in changed_files
             if os.path.basename(f) in ("BUILD.gn", "BUILD.bazel", "BUILD")
         }
-        # Check whether a Bazel cutover test target was unwired in base BUILD.gn and
-        # remains unexported to any ancestor test_suite / bazel_test_suite (so fx test --dry
-        # cannot find it in tests.json).
+        # Check whether a Bazel test target is an unpackaged test binary/component
+        # (such as fx_cc_test_binary / cc_test_executable) or was unwired in base
+        # BUILD.gn and remains unexported to any ancestor test_suite / bazel_test_suite
+        # (so fx test --dry cannot find it in tests.json).
+        _, tj_lbls = load_tests_json_labels()
         def is_unwired_cutover_fx_test(pkg_p, t_name):
+            lbl = f"//{pkg_p}:{t_name}"
+            if tj_lbls and lbl in tj_lbls:
+                return False
+            bz_file = os.path.join(workdir, pkg_p, "BUILD.bazel")
+            if os.path.isfile(bz_file):
+                try:
+                    bz_txt = open(bz_file, encoding="utf-8").read()
+                except OSError:
+                    bz_txt = ""
+                unpackaged_pat = (
+                    r"\b(?:fx_cc_test_binary|fx_unittest_component|fx_test_component)\s*\("
+                    r"[^)]*?\bname\s*=\s*\"" + re.escape(t_name) + r"\""
+                )
+                pkg_wrap_pat = (
+                    r"\b(?:fx_unittest_package|fx_test|host_test)\s*\("
+                    r"[^)]*?\bname\s*=\s*\"" + re.escape(t_name) + r"\""
+                )
+                if re.search(unpackaged_pat, bz_txt, re.S) and not re.search(
+                    pkg_wrap_pat, bz_txt, re.S
+                ):
+                    return True
+            if tj_lbls and pkg_p in dirs and not any(
+                t == lbl or t.startswith(f"//{pkg_p}:") for t in tj_lbls
+            ):
+                return True
             if os.path.isfile(os.path.join(workdir, pkg_p, "BUILD.gn")):
                 return False
             base_gn = git("show", f"{base_rev}:{pkg_p}/BUILD.gn")
@@ -2655,11 +2708,15 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     out.add(f"{gname}_args_test")
             return out
 
-        orig_gn_names = collect_gn_migrated_names(base_gtxt)
+        base_pre_gtxt = (
+            base_gtxt.split("## BAZEL2GN SENTINEL", 1)[0] if base_gtxt else ""
+        )
+        orig_gn_names = collect_gn_migrated_names(base_pre_gtxt)
         base_gn_names = collect_gn_migrated_names(base_gtxt + "\n" + post_gtxt)
         blocks = list(re.finditer(r"^([A-Za-z_]\w*)\((?:[^\n#]*\)|.*?^\))", btxt, re.M | re.S))
         explicit_names = set()
         test_wrapped_pkgs = set()
+        pkg_test_comp_names = set()
         wrapped_bins = set()
         wrapped_test_bins = set()
         for m in blocks:
@@ -2671,6 +2728,11 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 p = re.search(r'^\s*package\s*=\s*":([^"]+)"', blk, re.M)
                 if p:
                     test_wrapped_pkgs.add(p.group(1))
+            if rule == "fx_package":
+                tc = re.search(r"test_components\s*=\s*\[(.*?)\]", blk, re.S)
+                if tc:
+                    for c_name in re.findall(r'":([^"]+)"', tc.group(1)):
+                        pkg_test_comp_names.add(c_name)
             if rule in ("host_test", "fx_packaged_binary", "fx_unittest_component"):
                 b = re.search(r'^\s*binary\s*=\s*":([^"]+)"', blk, re.M)
                 if b:
@@ -2735,10 +2797,13 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     f'in `{d}/BUILD.gn` (only copied/skipped in `BUILD.bazel`, not migrated from GN)'
                 )
                 continue
-            is_synth_comp = rule in synth_component_rules and tname not in orig_gn_names
+            is_synth_comp = (
+                rule in synth_component_rules and tname not in orig_gn_names
+            ) or (
+                rule == "fx_test_component" and tname not in pkg_test_comp_names
+            )
             if (
                 rule in helper_rules
-                or is_synth_comp
                 or (rule == "fx_package" and tname in test_wrapped_pkgs)
                 or tname in wrapped_bins
             ):
@@ -2756,7 +2821,11 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 (rule in test_data_rules or is_testonly_helper)
                 and tname not in base_gn_names
             )
-            if tname not in base_bazel_names and not is_synth_test_data:
+            if (
+                tname not in base_bazel_names
+                and not is_synth_test_data
+                and not is_synth_comp
+            ):
                 new_dir_targets.append(lbl)
                 new_dir_rules[lbl] = rule
                 m_crate = re.search(r'^\s*crate\s*=\s*":([^"]+)"', blk, re.M)
@@ -2764,7 +2833,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     m_crate and f"{m_crate.group(1)}_test" in base_gn_names
                 )
                 if (
-                    (tname in base_gn_names or is_migrated_crate_ut)
+                    (tname in orig_gn_names or is_migrated_crate_ut)
                     and tname not in wrapped_test_bins
                     and not is_implicit_args_subcrate_test(
                         blk, explicit_names, base_bazel_names
@@ -2803,7 +2872,8 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             fallback_dir_targets.extend(all_dir_targets)
         else:
             for lbl in all_dir_targets:
-                excluded_bmt[lbl] = "already existed in `BUILD.bazel` before this commit"
+                if lbl.split(":", 1)[-1] in base_bazel_names:
+                    excluded_bmt[lbl] = "already existed in `BUILD.bazel` before this commit"
     if not migrated_targets:
         migrated_targets.extend(fallback_dir_targets)
 
@@ -2879,8 +2949,22 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 re.search(r"\bfx\s+build\b", raw_tl) for _, raw_tl in test_lines
             ):
                 return
-            sample_dirs = [f"@//{d_pkg}" for d_pkg in bmt_dirs[:4]] or [f"@//{first}"]
-            sample_cmd = "fx bazel build --config=fuchsia_platform " + " ".join(sample_dirs)
+            def _format_bazel_cli_label(raw_lbl):
+                clean_lbl = raw_lbl.lstrip("@")
+                if ":" not in clean_lbl:
+                    return f"@{clean_lbl}"
+                pkg_part, tgt_part = clean_lbl[2:].split(":", 1)
+                if pkg_part.rsplit("/", 1)[-1] == tgt_part:
+                    return f"@//{pkg_part}"
+                return f"@//{pkg_part}:{tgt_part}"
+
+            cand_bmt = required_bmt_targets or migrated_targets
+            sample_lbls = (
+                list(dict.fromkeys(_format_bazel_cli_label(t) for t in cand_bmt[:4]))
+                or [f"@//{d_pkg}" for d_pkg in bmt_dirs[:4]]
+                or [f"@//{first}"]
+            )
+            sample_cmd = "fx bazel build --config=fuchsia_platform " + " ".join(sample_lbls)
             msg_text = (
                 "Commit message migrates Bazel target(s) without any `Test: fx bazel "
                 "build ...` or `Test: fx bazel test ...` footer verifying the migrated "
@@ -2888,10 +2972,11 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 "compiles the GN copy)."
             )
             rem_text = (
-                f"Add a `Test:` footer that builds or tests the migrated Bazel target(s) "
-                f"(e.g. `Test: {sample_cmd}`, or `--config=host` / `fx bazel test "
-                "--config=host` for host targets/tests), alongside any GN `fx build` "
-                "consumer verification and ending with `Test: fx lint`."
+                f"Run `{sample_cmd}` and add a `Test:` footer that builds or tests the "
+                f"migrated Bazel target(s) (e.g. `Test: {sample_cmd}`, omitting `:<target>` "
+                "when `<target>` matches the package directory name, or `--config=host` / "
+                "`fx bazel test --config=host` for host targets/tests), keeping `fx build` "
+                "/ `fx lint` as needed and ensuring `Bazel-Migration-Target:` is present."
             )
             add("missing_bazel_test_footer", footer_ln, msg_text, rem_text, severity="error")
 
@@ -3051,7 +3136,18 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                                         severity="error",
                                     )
                                     return
-                        if claims_gn_sync and gn_untouched and (d in sent or len(kept_by_dir) == 1):
+                        dir_named = bool(
+                            re.search(
+                                r"(?:^|//|[\s`'\"(])" + re.escape(d) + r"(?![/\w.\-])",
+                                sent,
+                            )
+                        )
+                        if (
+                            claims_gn_sync
+                            and gn_untouched
+                            and (d in dirs or is_dir_migrated_in_commit(d))
+                            and (dir_named or len(kept_by_dir) == 1)
+                        ):
                             msg_text = (
                                 f"Commit body claims to sync `{gn_rel}` via `fx bazel2gn`, "
                                 f"but `{gn_rel}` was not modified in this commit."

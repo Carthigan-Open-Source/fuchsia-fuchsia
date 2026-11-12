@@ -865,6 +865,50 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
                 for p in stack_files
             ):
                 return "HEAD~1"
+        # Advance past stacked prerequisite commits when edits in target_dirs
+        # live in the working tree on top of a prerequisite HEAD commit.
+        if (
+            is_mig_subj
+            and tdirs
+            and not head_touches_tdirs
+            and (
+                base == "HEAD"
+                or (
+                    base_sha
+                    and base_sha != head_sha
+                    and _is_ancestor(workdir, base_sha, head_sha)
+                )
+            )
+        ):
+            wt_candidates = (
+                _git_out(workdir, ["diff", "--name-only", "HEAD"]).splitlines()
+                + _git_out(
+                    workdir, ["diff", "--cached", "--name-only"]
+                ).splitlines()
+                + _git_out(
+                    workdir, ["ls-files", "--others", "--exclude-standard"]
+                ).splitlines()
+            )
+            wt_touches_tdirs = any(
+                f.strip() == td or f.strip().startswith(td + "/")
+                for td in tdirs
+                for f in wt_candidates
+                if f.strip()
+            )
+            if wt_touches_tdirs:
+                stack_out = (
+                    _git_out(workdir, ["diff", "--name-only", base_sha, "HEAD"])
+                    if base_sha
+                    else ""
+                )
+                stack_files = [
+                    ln.strip() for ln in stack_out.splitlines() if ln.strip()
+                ]
+                if not any(
+                    any(p == td or p.startswith(td + "/") for td in tdirs)
+                    for p in stack_files
+                ):
+                    return "HEAD"
 
     return base
 
@@ -901,6 +945,12 @@ def changed_files(workdir, change_base=None, target_dirs=None):
             )
         )
     )
+    # Filter out unmodified stacked prerequisite files outside target_dirs when eff_base is HEAD.
+    tdirs = (
+        _resolve_active_target_dirs(workdir, target_dirs)
+        if (workdir and os.path.isdir(workdir))
+        else []
+    )
     if (
         "PLANTER_CHANGED_FILES" in os.environ
         and pinned_matches_eff
@@ -915,11 +965,46 @@ def changed_files(workdir, change_base=None, target_dirs=None):
             )
         )
     ):
-        return [
+        env_files = [
             line.strip()
             for line in os.environ["PLANTER_CHANGED_FILES"].splitlines()
             if line.strip()
         ]
+        if eff_base == "HEAD" and tdirs and workdir and os.path.isdir(workdir):
+            head_files = [
+                line.strip()
+                for line in _git_out(
+                    workdir, ["diff", "--name-only", "HEAD~1", "HEAD"]
+                ).splitlines()
+                if line.strip()
+            ]
+            head_touches_tdirs = any(
+                f == td or f.startswith(td + "/")
+                for td in tdirs
+                for f in head_files
+            )
+            if head_files and not head_touches_tdirs:
+                wt_dirty = set(
+                    line.strip()
+                    for line in _git_out(
+                        workdir, ["diff", "--name-only", "HEAD"]
+                    ).splitlines()
+                    if line.strip()
+                )
+                wt_dirty.update(
+                    line.strip()
+                    for line in _git_out(
+                        workdir, ["ls-files", "--others", "--exclude-standard"]
+                    ).splitlines()
+                    if line.strip()
+                )
+                env_files = [
+                    p
+                    for p in env_files
+                    if p in wt_dirty
+                    or any(p == td or p.startswith(td + "/") for td in tdirs)
+                ]
+        return env_files
 
     if not workdir or not os.path.isdir(workdir):
         return []

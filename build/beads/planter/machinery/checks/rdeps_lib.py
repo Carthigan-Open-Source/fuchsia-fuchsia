@@ -93,7 +93,10 @@ CONVERTIBLE_GN_TEMPLATES = {
     "config",
     "bind_library",
     "cml_shard",
+    "expect_includes",
 }
+
+SHARD_RULES = frozenset({"cml_shard", "expect_includes"})
 
 GN_PACKAGE_TEMPLATES = {
     "fuchsia_package",
@@ -109,7 +112,6 @@ BAZEL_GN_SYNCED_TEST_RULES = {
 BAZEL_NON_GN_SYNCED_RULES = {
     "cc_test",
     "cml_shard",
-    "expect_includes",
     "fx_cc_test_binary",
     "fx_packaged_binary",
     "fx_test_component",
@@ -225,8 +227,12 @@ def sanitize_rdep_pkg(p):
 
 def is_test_support_package(pkg_path):
     p = (pkg_path or "").strip("/")
+    if p.endswith(("/BUILD.bazel", "/BUILD.gn", "/BUILD")):
+        p = os.path.dirname(p).strip("/")
     return (
-        p.startswith(("src/testing/", "src/lib/testing/", "testing/"))
+        p == "testing"
+        or p.startswith(("src/testing/", "src/lib/testing/", "testing/"))
+        or p.endswith("/testing")
         or "/testing/" in p
     )
 
@@ -821,6 +827,206 @@ def discover_git_repos(workdir):
     return repos
 
 
+# Collect top-level relative subtrees that may host nested Jiri git sub-repositories.
+def _subrepo_search_rel_roots(workdir):
+    candidates = ["third_party", "build/secondary", VG_ROOT.split("/")[0]]
+    seen = set()
+    rel_roots = []
+    for rel in candidates:
+        if rel not in seen and os.path.isdir(os.path.join(workdir, rel)):
+            seen.add(rel)
+            rel_roots.append(rel)
+    skip_top = {".git", ".hg", ".jiri_root", "out", "prebuilt"} | seen
+    try:
+        for entry in sorted(os.listdir(workdir)):
+            if entry in skip_top or entry.startswith("."):
+                continue
+            sub = os.path.join(workdir, entry)
+            if (
+                os.path.isdir(sub)
+                and not os.path.islink(sub)
+                and os.path.exists(os.path.join(sub, ".git"))
+            ):
+                rel_roots.append(entry)
+    except OSError:
+        pass
+    return rel_roots
+
+
+# Check whether a Bazel file sits inside a nested standalone Bazel workspace root.
+def _is_nested_bazel_workspace_file(workdir, abs_path):
+    if not abs_path.endswith((".bazel", ".bzl", "/BUILD")):
+        return False
+    norm_root = os.path.normpath(workdir)
+    cur = os.path.normpath(os.path.dirname(abs_path))
+    markers = ("MODULE.bazel", "REPO.bazel", "WORKSPACE", "WORKSPACE.bazel")
+    while cur and cur != norm_root and cur.startswith(norm_root + os.sep):
+        if any(os.path.isfile(os.path.join(cur, m)) for m in markers):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
+# Discover nested git repositories up to max_depth under subtrees when rg is unavailable.
+def _discover_nested_git_dirs(workdir, rel_roots, max_depth=3):
+    repos = []
+    skip_names = {
+        ".git",
+        ".hg",
+        ".jiri_root",
+        "out",
+        "bazel_vendor",
+        "cargo_vendor",
+    }
+    for rel_root in rel_roots:
+        top = os.path.join(workdir, rel_root)
+        base_depth = rel_root.strip("/").count("/")
+        for root, dirs, files in os.walk(top, followlinks=False):
+            rel = os.path.relpath(root, workdir).replace("\\", "/").strip("/")
+            if rel == "third_party/rust_crates/vendor":
+                dirs[:] = []
+                continue
+            if ".git" in dirs or ".git" in files:
+                repos.append(root)
+            if rel.count("/") - base_depth >= max_depth:
+                dirs[:] = []
+            else:
+                dirs[:] = [
+                    d
+                    for d in dirs
+                    if d not in skip_names and not d.startswith(".")
+                ]
+    return repos
+
+
+# Search nested Jiri git sub-repositories (e.g. under third_party/) skipped by root git grep.
+def grep_subrepo_files(workdir, pattern_args, file_globs):
+    rel_roots = _subrepo_search_rel_roots(workdir)
+    if not rel_roots or not pattern_args:
+        return set()
+    hits = set()
+    rg_bin = shutil.which(
+        "rg",
+        path=os.environ.get("PATH", "")
+        + os.pathsep
+        + os.path.expanduser("~/.cargo/bin"),
+    )
+    used_rg = False
+    if rg_bin:
+        rg_cmd = (
+            [
+                rg_bin,
+                "-l",
+                "--no-ignore",
+                "--no-ignore-parent",
+                "--no-require-git",
+                "--fixed-strings",
+            ]
+            + [arg for g in file_globs for arg in ("-g", g)]
+            + [
+                "-g",
+                "!.git/**",
+                "-g",
+                "!out/**",
+                "-g",
+                "!third_party/bazel_vendor/**",
+                "-g",
+                "!third_party/rust_crates/vendor/**",
+            ]
+            + list(pattern_args)
+            + rel_roots
+        )
+        try:
+            proc = subprocess.run(
+                rg_cmd,
+                cwd=workdir,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            if proc.returncode in (0, 1):
+                used_rg = True
+                for line in proc.stdout.splitlines():
+                    rel = re.sub(r"^\./", "", line.strip())
+                    if rel:
+                        abs_p = os.path.join(workdir, rel)
+                        if not _is_nested_bazel_workspace_file(workdir, abs_p):
+                            hits.add(abs_p)
+        except OSError:
+            pass
+    if not used_rg:
+        for sub_repo in _discover_nested_git_dirs(workdir, rel_roots):
+            try:
+                proc = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        sub_repo,
+                        "grep",
+                        "--untracked",
+                        "-l",
+                        "--fixed-strings",
+                    ]
+                    + list(pattern_args)
+                    + ["--"]
+                    + list(file_globs),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                for line in proc.stdout.splitlines():
+                    if line.strip():
+                        abs_p = os.path.join(sub_repo, line.strip())
+                        if not _is_nested_bazel_workspace_file(workdir, abs_p):
+                            hits.add(abs_p)
+            except OSError:
+                pass
+    return hits
+
+
+# Search matching files across root git repositories and nested Jiri sub-repositories.
+def grep_checkout_files(workdir, pattern_args, file_globs):
+    hits = set()
+    if not pattern_args:
+        return hits
+    for repo in discover_git_repos(workdir):
+        if not os.path.exists(os.path.join(repo, ".git")):
+            continue
+        try:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    repo,
+                    "grep",
+                    "--untracked",
+                    "-l",
+                    "--fixed-strings",
+                ]
+                + list(pattern_args)
+                + ["--"]
+                + list(file_globs),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            for line in proc.stdout.splitlines():
+                if line.strip():
+                    abs_p = os.path.join(repo, line.strip())
+                    if not _is_nested_bazel_workspace_file(workdir, abs_p):
+                        hits.add(abs_p)
+        except OSError:
+            pass
+    hits.update(grep_subrepo_files(workdir, pattern_args, file_globs))
+    return hits
+
+
 def sso_https_git_config_args(repo):
     """Builds git config arguments rewriting sso:// remotes to https:// when needed."""
     try:
@@ -1292,6 +1498,15 @@ def discover_referencing_build_files(
                             found.add(line.strip())
             except OSError:
                 pass
+
+    # Include referencing build files in nested Jiri git sub-repositories (e.g. third_party/).
+    found.update(
+        grep_subrepo_files(
+            workdir,
+            pattern_args,
+            ("*BUILD.gn", "*BUILD.bazel", "*.gni", "*.bzl"),
+        )
+    )
 
     for p in pkg_list:
         p_clean = p.strip("/")
@@ -1840,35 +2055,9 @@ def _propagate_gni_downstream_scopes(
 def _gni_basename_importers(workdir, basename, grep_cache):
     if basename in grep_cache:
         return grep_cache[basename]
-    hits = []
-    for repo in discover_git_repos(workdir):
-        if not os.path.exists(os.path.join(repo, ".git")):
-            continue
-        try:
-            proc = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    repo,
-                    "grep",
-                    "--untracked",
-                    "-l",
-                    "--fixed-strings",
-                    "-e",
-                    basename,
-                    "--",
-                    "*BUILD.gn",
-                    "*.gni",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except OSError:
-            continue
-        for line in proc.stdout.splitlines():
-            if line.strip():
-                hits.append(os.path.join(repo, line.strip()))
+    hits = sorted(
+        grep_checkout_files(workdir, ["-e", basename], ("*BUILD.gn", "*.gni"))
+    )
     grep_cache[basename] = hits
     return hits
 
@@ -2252,6 +2441,7 @@ def owning_bazel_target(
     default_target="",
     non_gn_synced_targets=(),
     test_rule_targets=(),
+    shard_targets=(),
 ):
     """Maps a referenced label name to the Bazel target that defines or generates it."""
     if sub in bazel_targets:
@@ -2280,6 +2470,7 @@ def owning_bazel_target(
             for t in bazel_targets
             if t not in non_gn_synced_targets
             and t not in test_rule_targets
+            and t not in shard_targets
             and t != "headers"
         ]
         if len(primary) == 1:
@@ -2373,6 +2564,7 @@ def parse_package_bazel_targets(tree, src_lines):
     non_gn_synced_targets = set()
     test_rule_targets = set()
     testonly_targets = set()
+    shard_targets = set()
     idk_targets = set()
     bazel2gn_skipped_targets = set()
     alias_map = {}
@@ -2425,6 +2617,8 @@ def parse_package_bazel_targets(tree, src_lines):
             bazel_targets.append(tname)
             if is_testonly:
                 testonly_targets.add(tname)
+            if func in SHARD_RULES:
+                shard_targets.add(tname)
             if func in ("fx_package", "fuchsia_package", "fx_unittest_package"):
                 package_targets.add(tname)
             if func in BAZEL_GN_SYNCED_TEST_RULES:
@@ -2454,9 +2648,31 @@ def parse_package_bazel_targets(tree, src_lines):
         "non_gn_synced_targets": non_gn_synced_targets,
         "test_rule_targets": test_rule_targets,
         "testonly_targets": testonly_targets,
+        "shard_targets": shard_targets,
         "idk_targets": idk_targets,
         "bazel2gn_skipped_targets": bazel2gn_skipped_targets,
         "alias_map": alias_map,
+    }
+
+
+# Return target names declared with cml_shard or expect_includes in BUILD.gn.
+def get_gn_shard_targets(workdir, pkg_path):
+    pkg_norm = (pkg_path or "").strip("/")
+    gn_file = os.path.join(workdir, pkg_norm, "BUILD.gn")
+    if not os.path.isfile(gn_file):
+        return set()
+    try:
+        with open(gn_file, "r", encoding="utf-8", errors="ignore") as f:
+            gn_clean = re.sub(r"#[^\n]*", "", f.read())
+    except OSError:
+        return set()
+    return {
+        m.group(1)
+        for m in re.finditer(
+            r'^\s*(?:cml_shard|expect_includes)\(\s*"([^"$]+)"\s*\)',
+            gn_clean,
+            flags=re.MULTILINE,
+        )
     }
 
 
@@ -2476,6 +2692,7 @@ def compute_package_rdeps(
     excluded_gn_only_out=None,
     importer_cache=None,
     grep_cache=None,
+    shard_targets=(),
 ):
     """Computes package-level and per-target reverse dependencies across the checkout."""
     pkg_norm = (pkg_path or "").strip("/")
@@ -2532,6 +2749,7 @@ def compute_package_rdeps(
                     )
                     if m.group(2) in bazel_targets
                 }
+                above_defined_targets = set()
                 for m in re.finditer(
                     r'^\s*([a-zA-Z0-9_]+)\(\s*"([^"]+)"\s*\)',
                     above_clean,
@@ -2540,6 +2758,7 @@ def compute_package_rdeps(
                     tmpl, t = m.group(1), m.group(2)
                     if tmpl == "template" or t in gn_forwarding_groups:
                         continue
+                    above_defined_targets.add(t)
                     if t not in bazel_targets:
                         gn_only_targets.add(t)
                     is_unmigrated_dep_target = (
@@ -2559,6 +2778,15 @@ def compute_package_rdeps(
                         gn_nonconvertible_targets.add(t)
                 non_gn_synced_targets.difference_update(below_synced_targets)
                 package_targets.difference_update(below_synced_targets)
+                # When a Bazel target named "tests" or "benchmarks" is synced below
+                # the sentinel (e.g. fx_package(name = "tests") generating
+                # fuchsia_test_package("tests")) and not defined above the sentinel,
+                # treat GN callers of :<name> as true rdeps rather than GN-only refs.
+                synced_only_targets = (
+                    below_synced_targets - above_defined_targets
+                )
+                gn_only_targets.difference_update(synced_only_targets)
+                gn_nonconvertible_targets.difference_update(synced_only_targets)
             else:
                 for m in re.finditer(
                     r'^\s*([a-zA-Z0-9_]+)\(\s*"([^"]+)"\s*\)',
@@ -2734,6 +2962,23 @@ def compute_package_rdeps(
                                     )
                     except Exception:
                         pass
+            for abs_c in sorted(
+                grep_subrepo_files(
+                    workdir, gni_pat_args, ("*BUILD.gn", "*.gni")
+                )
+            ):
+                if abs_c in file_cache or not os.path.isfile(abs_c):
+                    continue
+                try:
+                    with open(
+                        abs_c, "r", encoding="utf-8", errors="ignore"
+                    ) as cf:
+                        raw_c = cf.read()
+                    if raw_c:
+                        nc = re.sub(r"#[^\n]*", "", raw_c)
+                        file_cache[abs_c] = (nc, strip_non_dep_lists(nc, True))
+                except OSError:
+                    pass
         return out
 
     gni_template_map = collect_gni_template_matches(abs_label_re)
@@ -2899,6 +3144,7 @@ def compute_package_rdeps(
                 default_target,
                 non_gn_synced_targets,
                 test_rule_targets,
+                shard_targets=shard_targets,
             )
             if (
                 owner is None

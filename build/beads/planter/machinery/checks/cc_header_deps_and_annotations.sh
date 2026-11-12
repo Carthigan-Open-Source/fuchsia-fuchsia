@@ -28,9 +28,9 @@ set -euo pipefail
 #
 # 5. undeclared_upstream_cc_header: when a migrated C/C++ target #includes an
 #    existing in-tree header whose enclosing already-migrated BUILD.bazel omits
-#    that relative header path from `hdrs` (or adds it without `# @bazel2gn:skip`
-#    when the upstream BUILD.gn omits that header), flags the upstream mismatch
-#    with surgical `hdrs` remediation that preserves `gn check` and BUILD.gn sync.
+#    that relative header path from `hdrs` (or skips syncing it to a dual-build
+#    BUILD.gn via `# @bazel2gn:skip`), flags the upstream mismatch with surgical
+#    `hdrs` remediation that keeps BUILD.bazel and BUILD.gn in sync.
 #
 # 6. dropped_gn_comment_block: when migrating a package from BUILD.gn to
 #    BUILD.bazel, multi-line explanatory comment blocks removed from BUILD.gn
@@ -62,6 +62,10 @@ set -euo pipefail
 #     `<fidl/.../cpp/*test_base.h>`), since `fidl_cc_library.bzl` marks all
 #     `<fidl>_cpp_testing` targets unconditionally `testonly = True`.
 #
+# 11. redundant_gn_comment_block: newly added comment blocks in the hand-written
+#     prefix of BUILD.gn that repeat substantive explanation already covered by
+#     another comment block in the same BUILD.gn.
+#
 # A new directive that check 7, bazel_minimality (raw_attribute:output_name) or
 # migration_sanity (redundant_bazel2gn_skip on a noGNEquivalent rule) asks to
 # remove is not also flagged by check 1.
@@ -91,7 +95,7 @@ if not target_dirs:
         ).stdout.splitlines()
         seen_dirs = set()
         for df in diff_files:
-            if os.path.basename(df) == "BUILD.bazel":
+            if os.path.basename(df) in ("BUILD.bazel", "BUILD.gn"):
                 pkg_d = os.path.dirname(df).strip("/")
                 if pkg_d and pkg_d not in seen_dirs:
                     seen_dirs.add(pkg_d)
@@ -189,6 +193,18 @@ def documented(lines, idx):
         op = opening_line(lines, idx)
         if op is not None:
             anchors.append(op)
+    # Also accept a comment placed on the local placeholder filegroup("<name>")
+    # definition when `# @bazel2gn:path_overwrite:` is attached to `":<name>"`.
+    m_local_lbl = re.search(r'":([A-Za-z0-9_.-]+)"', code)
+    if m_local_lbl and "@bazel2gn:path_overwrite:" in lines[idx]:
+        fg_name = m_local_lbl.group(1)
+        fg_pat = re.compile(r'^\s*name\s*=\s*"' + re.escape(fg_name) + r'"')
+        for k, kline in enumerate(lines):
+            if fg_pat.search(kline):
+                op_fg = opening_line(lines, k)
+                if op_fg is not None and "filegroup" in lines[op_fg]:
+                    anchors.append(op_fg)
+                break
     for a in anchors:
         j = a - 1
         while j >= 0 and is_directive_only(lines[j]):
@@ -637,31 +653,35 @@ def find_enclosing_bazel_pkg(inc):
     return ""
 
 
-# Build remediation for an upstream BUILD.bazel header mismatch without leaking unowned GN headers.
-def _build_upstream_header_remediation(inc_pkg, up_bz_rel, rel_hdr, base_gn_omits_hdr):
+# Build remediation for an upstream BUILD.bazel / BUILD.gn header parity mismatch.
+def _build_upstream_header_remediation(inc_pkg, up_bz_rel, rel_hdr, missing_in_gn_only):
     up_gn_rel = f"{inc_pkg}/BUILD.gn"
-    if base_gn_omits_hdr:
+    gn_check_note = (
+        f" If claiming `\"{rel_hdr}\"` in `{up_gn_rel}` causes `gn check` to fail "
+        f"on an existing GN target that already `#include`s `{inc_pkg}/{rel_hdr}` "
+        f"without depending on `//{inc_pkg}`, add `\"//{inc_pkg}\"` to that "
+        "target's `deps` or `public_deps`."
+    )
+    if missing_in_gn_only:
         return (
-            f"Reset any broad rule or visibility rewrites in `{up_bz_rel}` and `{up_gn_rel}` "
-            f"(`git checkout HEAD~1 -- {up_bz_rel} {up_gn_rel}`), keep all pre-existing "
-            f"rules and `default_visibility` unchanged in `{up_bz_rel}`, and add only a "
-            f"documented `# @bazel2gn:skip` entry inside `hdrs = [...]` of the owning C/C++ "
-            f"library target in `{up_bz_rel}`:\n"
-            "  # Exposed in Bazel sandbox; omitted from GN public headers.\n"
-            f'  "{rel_hdr}",  # @bazel2gn:skip\n'
-            f"Leave `{up_gn_rel}` untouched (adding `{rel_hdr}` to GN `public` triggers "
-            "`gn check` failures in unrelated targets that include it transitively) and "
-            f"verify `fx bazel2gn --check -d {inc_pkg}` passes."
+            "Remove `# @bazel2gn:skip` (and any accompanying skip comment) from "
+            f'`"{rel_hdr}"` in `hdrs` of `{up_bz_rel}`, preserving all '
+            "pre-existing rules and `default_visibility` unchanged, then run "
+            f"`fx bazel2gn -d {inc_pkg}` so `{up_gn_rel}` includes "
+            f'`"{rel_hdr}"` in GN `public` as well.' + gn_check_note
         )
     return (
-        f"Make a minimal, surgical edit in `{up_bz_rel}` adding `\"{rel_hdr}\"` to `hdrs` "
-        "of the owning C/C++ library target (preserving all pre-existing rule macros and "
-        f"`default_visibility` unchanged), then run `fx bazel2gn -d {inc_pkg}` if "
-        f"`{up_gn_rel}` contains `BAZEL2GN SENTINEL`."
+        f'Make a minimal, surgical edit in `{up_bz_rel}` adding `"{rel_hdr}"` '
+        "(without `# @bazel2gn:skip`) to `hdrs` of the owning C/C++ library "
+        "target (preserving all pre-existing rule macros and "
+        "`default_visibility` unchanged), then run "
+        f"`fx bazel2gn -d {inc_pkg}` if `{up_gn_rel}` contains "
+        "`BAZEL2GN SENTINEL` so both Bazel and GN include the header."
+        + gn_check_note
     )
 
 
-# Check #included headers omitted from hdrs (or leaked into GN public) in upstream packages.
+# Check #included headers omitted from hdrs (or skipped from GN public) in upstream packages.
 def check_undeclared_upstream_cc_headers(d, rel, text):
     cc_call_re = re.compile(
         r"^((?:fx_cc_|cc_|idk_cc_)[a-z0-9_]*)\(\s*$", re.M
@@ -720,50 +740,394 @@ def check_undeclared_upstream_cc_headers(d, rel, text):
                         os.path.join(workdir, up_gn_rel), encoding="utf-8", errors="replace"
                     ) as gf:
                         cur_gn = gf.read()
-                pkg_cache[up_bz_rel] = (cur_bz, cur_gn, base_text(up_gn_rel))
-            up_bz_text, up_gn_text, base_gn_text = pkg_cache[up_bz_rel]
+                pkg_cache[up_bz_rel] = (cur_bz, cur_gn)
+            up_bz_text, up_gn_text = pkg_cache[up_bz_rel]
             if "glob(" in up_bz_text:
                 continue
             has_sentinel = "BAZEL2GN SENTINEL" in up_gn_text
-            base_gn_omits_hdr = has_sentinel and (
-                f'"{rel_hdr}"' not in (base_gn_text or up_gn_text)
-            )
-            leaked_into_gn = (
-                base_gn_omits_hdr
-                and f'"{rel_hdr}"' in up_gn_text
-                and f'"{rel_hdr}"' in up_bz_text
-            )
             missing_in_bz = f'"{rel_hdr}"' not in up_bz_text
-            if not missing_in_bz and not leaked_into_gn:
+            missing_in_gn_only = (
+                not missing_in_bz
+                and has_sentinel
+                and f'"{rel_hdr}"' not in up_gn_text
+            )
+            if not missing_in_bz and not missing_in_gn_only:
                 continue
-            key = (rel, inc_pkg, rel_hdr)
+            key = (inc_pkg, rel_hdr)
             if key in reported:
                 continue
             reported.add(key)
-            if leaked_into_gn:
+            if missing_in_gn_only:
+                hdr_line = next(
+                    (
+                        idx + 1
+                        for idx, ln in enumerate(up_bz_text.splitlines())
+                        if f'"{rel_hdr}"' in ln
+                    ),
+                    1,
+                )
+                finding_file = up_bz_rel
+                finding_line = hdr_line
                 msg = (
-                    f'{m.group(1)}(name = "{tname}") includes "{inc}" under dual-build '
-                    f'dependency "//{inc_pkg}", where "{rel_hdr}" was added to `hdrs` '
-                    f"in `{up_bz_rel}` without `# @bazel2gn:skip` and synced into "
-                    f"`{up_gn_rel}`, breaking `gn check` in unrelated targets because "
-                    f"`{up_gn_rel}` previously left `{rel_hdr}` unowned."
+                    f'`"{rel_hdr}"` in `{up_bz_rel}` (included as "{inc}" by '
+                    f'{m.group(1)}(name = "{tname}") in `{rel}`) is skipped from '
+                    f"GN generation and missing from `{up_gn_rel}`; real headers "
+                    f"needed by `//{inc_pkg}` must be included in GN (`public`) "
+                    "as well as Bazel (`hdrs`)."
                 )
             else:
+                finding_file = rel
+                finding_line = line
                 msg = (
-                    f'{m.group(1)}(name = "{tname}") includes "{inc}", which exists on disk '
-                    f'under already-migrated dependency "//{inc_pkg}" as "{rel_hdr}", but '
-                    f'"{rel_hdr}" is omitted from hdrs in {up_bz_rel} (causing Bazel sandbox '
-                    f"compile failure: fatal error: '{inc}' file not found)."
+                    f'{m.group(1)}(name = "{tname}") includes "{inc}", which '
+                    f'exists on disk under already-migrated dependency "//{inc_pkg}" '
+                    f'as "{rel_hdr}", but "{rel_hdr}" is omitted from hdrs in '
+                    f"{up_bz_rel} (causing Bazel sandbox compile failure: "
+                    f"fatal error: '{inc}' file not found)."
                 )
             rem = _build_upstream_header_remediation(
-                inc_pkg, up_bz_rel, rel_hdr, base_gn_omits_hdr
+                inc_pkg, up_bz_rel, rel_hdr, missing_in_gn_only
             )
             _emit(
                 findings,
                 "undeclared_upstream_cc_header",
                 "ERROR",
+                finding_file,
+                finding_line,
+                msg,
+                rem,
+            )
+
+    check_missing_or_skipped_cc_header_deps(d, rel, text)
+
+
+# Normalize a Bazel dependency label relative to `cur_pkg` into `//<pkg>:<target>`.
+def _norm_bz_cc_dep(lab, cur_pkg):
+    s = (lab or "").strip()
+    if not s or (s.startswith("@") and not s.startswith("@//")):
+        return ""
+    if s.startswith("@//"):
+        s = s[1:]
+    if s.startswith(":"):
+        return f"//{cur_pkg}:{s[1:]}"
+    if s.startswith("//"):
+        body = s[2:]
+        p, sep, t = body.partition(":")
+        p = p.strip("/")
+        t = t if sep else p.rsplit("/", 1)[-1]
+        return f"//{p}:{t}" if p and t else ""
+    return ""
+
+
+# Check C/C++ #include paths owned by an in-tree BUILD.bazel C/C++ library target
+# whose target is missing from `deps` or marked `# @bazel2gn:skip` on a dual-built target.
+def check_missing_or_skipped_cc_header_deps(d, rel, text):
+    cc_call_re = re.compile(
+        r"^((?:fx_cc_|cc_|idk_cc_)[a-z0-9_]*)\(\s*$", re.M
+    )
+    inc_re = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
+    pkg_info_cache = {}
+    reported = set()
+
+    def _get_pkg_cc_info(pkg):
+        if pkg in pkg_info_cache:
+            return pkg_info_cache[pkg]
+        bz_path = os.path.join(workdir, pkg, "BUILD.bazel")
+        gn_path = os.path.join(workdir, pkg, "BUILD.gn")
+        bz_txt = ""
+        gn_txt = ""
+        if os.path.isfile(bz_path):
+            with open(bz_path, encoding="utf-8", errors="replace") as bf:
+                bz_txt = bf.read()
+        if os.path.isfile(gn_path):
+            with open(gn_path, encoding="utf-8", errors="replace") as gf:
+                gn_txt = gf.read()
+        hdr_owners = {}
+        target_deps = {}
+        target_unskipped_deps = {}
+        if bz_txt and "glob(" not in bz_txt:
+            for cm in cc_call_re.finditer(bz_txt):
+                cblock = block_at(bz_txt, cm.end() - 1)
+                nm = re.search(r'^\s+name\s*=\s*"([^"]+)"', cblock, re.M)
+                if not nm:
+                    continue
+                cname = nm.group(1)
+                cnorm = f"//{pkg}:{cname}"
+                pre_start = max(0, cm.start() - 120)
+                target_skipped = "@bazel2gn:skip" in bz_txt[pre_start : cm.end()]
+                for h in list_attr(cblock, "hdrs") + list_attr(cblock, "textual_hdrs"):
+                    if not h.startswith((":", "//", "@")):
+                        hdr_owners.setdefault(h, []).append((cname, target_skipped))
+                cdeps = {
+                    _norm_bz_cc_dep(dep, pkg)
+                    for dep in list_attr(cblock, "deps")
+                } - {""}
+                target_deps[cnorm] = cdeps
+                skipped_in_block = set()
+                for ln in cblock.splitlines():
+                    if "@bazel2gn:skip" in ln:
+                        for q in re.findall(r'"([^"]+)"', ln):
+                            qn = _norm_bz_cc_dep(q, pkg)
+                            if qn:
+                                skipped_in_block.add(qn)
+                target_unskipped_deps[cnorm] = (
+                    set() if target_skipped else (cdeps - skipped_in_block)
+                )
+        info = (bz_txt, gn_txt, hdr_owners, target_deps, target_unskipped_deps)
+        pkg_info_cache[pkg] = info
+        return info
+
+    _, cur_gn_txt, _, _, _ = _get_pkg_cc_info(d)
+    cur_has_sentinel = "BAZEL2GN SENTINEL" in cur_gn_txt
+
+    for m in cc_call_re.finditer(text):
+        block = block_at(text, m.end() - 1)
+        name_m = re.search(r'^\s+name\s*=\s*"([^"]+)"', block, re.M)
+        if not name_m:
+            continue
+        tname = name_m.group(1)
+        rule_name = m.group(1)
+        line = text[: m.start()].count("\n") + 1
+        pre_start = max(0, m.start() - 120)
+        is_target_skipped = "@bazel2gn:skip" in text[pre_start : m.end()]
+
+        dep_labels = list_attr(block, "deps") + list_attr(block, "implementation_deps")
+        direct_norms = {_norm_bz_cc_dep(lab, d) for lab in dep_labels} - {""}
+        skipped_line_by_norm = {}
+        block_start_line = text[: m.end() - 1].count("\n") + 1
+        for idx, ln in enumerate(block.splitlines()):
+            if "@bazel2gn:skip" in ln:
+                for q in re.findall(r'"([^"]+)"', ln):
+                    qn = _norm_bz_cc_dep(q, d)
+                    if qn in direct_norms:
+                        skipped_line_by_norm[qn] = (q, block_start_line + idx)
+
+        reached_bz = set(direct_norms)
+        reached_gn = set(direct_norms - set(skipped_line_by_norm))
+        for _ in range(2):
+            for dn in list(reached_bz):
+                dpkg = dn[2:].split(":", 1)[0]
+                _, _, _, t_deps, _ = _get_pkg_cc_info(dpkg)
+                reached_bz |= t_deps.get(dn, set())
+            for dn in list(reached_gn):
+                dpkg = dn[2:].split(":", 1)[0]
+                _, _, _, _, t_unskipped = _get_pkg_cc_info(dpkg)
+                reached_gn |= t_unskipped.get(dn, set())
+
+        own_files = set(
+            list_attr(block, "srcs")
+            + list_attr(block, "hdrs")
+            + list_attr(block, "textual_hdrs")
+        )
+        for src_or_hdr in list_attr(block, "srcs") + list_attr(block, "hdrs"):
+            if src_or_hdr.startswith((":", "//", "@")):
+                continue
+            fpath = os.path.join(workdir, d, src_or_hdr)
+            if not os.path.isfile(fpath):
+                continue
+            with open(fpath, encoding="utf-8", errors="replace") as sf:
+                incs = inc_re.findall(sf.read())
+            for inc in sorted(set(incs)):
+                if "/" not in inc or not os.path.isfile(os.path.join(workdir, inc)):
+                    continue
+                inc_pkg = find_enclosing_bazel_pkg(inc)
+                if not inc_pkg or inc_pkg.startswith(
+                    ("third_party/", "prebuilt/", "out/", "build/", "sdk/")
+                ):
+                    continue
+                rel_hdr = os.path.relpath(
+                    os.path.join(workdir, inc), os.path.join(workdir, inc_pkg)
+                ).replace(os.sep, "/")
+                if inc_pkg == d and rel_hdr in own_files:
+                    continue
+                up_bz, up_gn, hdr_owners, _, _ = _get_pkg_cc_info(inc_pkg)
+                if not up_bz or "glob(" in up_bz:
+                    continue
+                owners = hdr_owners.get(rel_hdr, [])
+                if not owners:
+                    continue
+                non_skip_owners = [o for o, sk in owners if not sk]
+                cand_owners = non_skip_owners or [o for o, _ in owners]
+                owner_norms = {f"//{inc_pkg}:{o}" for o in cand_owners}
+
+                if not (owner_norms & reached_bz):
+                    primary_owner = cand_owners[0]
+                    if inc_pkg == d:
+                        sug_lbl = f":{primary_owner}"
+                    elif primary_owner == inc_pkg.rsplit("/", 1)[-1]:
+                        sug_lbl = f"//{inc_pkg}"
+                    else:
+                        sug_lbl = f"//{inc_pkg}:{primary_owner}"
+                    key = ("missing", rel, tname, inc_pkg, primary_owner)
+                    if key in reported:
+                        continue
+                    reported.add(key)
+                    msg = (
+                        f'{rule_name}(name = "{tname}") includes "{inc}" '
+                        f'(in `{src_or_hdr}`), which is exported in `hdrs` by '
+                        f'`//{inc_pkg}:{primary_owner}`, but "{tname}" does not '
+                        f'depend on `//{inc_pkg}:{primary_owner}` (causing Bazel '
+                        f'sandbox compilation or `gn check` to fail).'
+                    )
+                    rem = (
+                        f'Add `"{sug_lbl}"` (without `# @bazel2gn:skip`) to `deps` '
+                        f'of `{rule_name}(name = "{tname}")` in `{rel}` (and add '
+                        f'`target_compatible_with = HOST_CONSTRAINTS` or '
+                        f'`FUCHSIA_CONSTRAINTS` if `{tname}` is unrestricted and '
+                        f'`{sug_lbl}` is platform-restricted), then run '
+                        f'`fx bazel2gn -d {d}`.'
+                    )
+                    _emit(
+                        findings,
+                        "missing_cc_header_dep",
+                        "ERROR",
+                        rel,
+                        line,
+                        msg,
+                        rem,
+                    )
+                elif (
+                    not is_target_skipped
+                    and cur_has_sentinel
+                    and f'"{tname}"' in cur_gn_txt
+                    and f'"{rel_hdr}"' in up_gn
+                    and not (owner_norms & reached_gn)
+                    and (owner_norms & set(skipped_line_by_norm))
+                ):
+                    sk_norm = sorted(owner_norms & set(skipped_line_by_norm))[0]
+                    raw_dep_str, sk_line = skipped_line_by_norm[sk_norm]
+                    key = ("skipped", rel, tname, sk_norm)
+                    if key in reported:
+                        continue
+                    reported.add(key)
+                    msg = (
+                        f'{rule_name}(name = "{tname}") in `{rel}` marks dependency '
+                        f'`"{raw_dep_str}"` with `# @bazel2gn:skip`, omitting it from '
+                        f'`{d}/BUILD.gn` even though `{src_or_hdr}` includes '
+                        f'`"{inc}"` (claimed by `{inc_pkg}/BUILD.gn`), which causes '
+                        f'`gn check` (`fx build` / `fx gen`) to fail with '
+                        f'`Include not allowed`.'
+                    )
+                    rem = (
+                        f'Remove `# @bazel2gn:skip` from `"{raw_dep_str}"` on '
+                        f'`{rule_name}(name = "{tname}")` in `{rel}` and run '
+                        f'`fx bazel2gn -d {d}` so the C/C++ header dependency is '
+                        f'synced to `{d}/BUILD.gn`.'
+                    )
+                    _emit(
+                        findings,
+                        "skipped_cc_header_dep",
+                        "ERROR",
+                        rel,
+                        sk_line,
+                        msg,
+                        rem,
+                    )
+
+
+# Check upstream idk_cc_source_library_zx dependencies whose public headers
+# include <zircon/...> without non_fuchsia_deps = ["//zircon/system/public"]
+# when the migrated package builds or tests on host (https://fxbug.dev/429377203).
+def check_upstream_zx_host_public_deps(d, rel, text):
+    gn_path = os.path.join(workdir, d, "BUILD.gn")
+    gn_src = ""
+    if os.path.isfile(gn_path):
+        try:
+            with open(gn_path, encoding="utf-8", errors="replace") as gf:
+                gn_src = gf.read()
+        except OSError:
+            gn_src = ""
+    has_host_surface = (
+        any(
+            tok in text
+            for tok in (
+                "host_rustc_test",
+                "host_cc_test",
+                "host_test",
+                "HOST_OS_CONSTRAINTS",
+            )
+        )
+        or "$host_toolchain" in gn_src
+        or "is_host" in gn_src
+    )
+    if not has_host_surface:
+        return
+
+    dep_pkgs = set()
+    for lbl in re.findall(r'"//([A-Za-z0-9_./-]+)(?::[^"]*)?"', text):
+        pkg = lbl.strip("/")
+        if pkg and pkg not in target_dirs:
+            dep_pkgs.add(pkg)
+
+    zx_inc_re = re.compile(r'^\s*#\s*include\s*[<"](zircon/[^>"]+)[>"]', re.M)
+    for dep_pkg in sorted(dep_pkgs):
+        up_bz_rel = f"{dep_pkg}/BUILD.bazel"
+        up_bz_path = os.path.join(workdir, up_bz_rel)
+        if not os.path.isfile(up_bz_path):
+            continue
+        try:
+            with open(up_bz_path, encoding="utf-8", errors="replace") as uf:
+                up_bz = uf.read()
+        except OSError:
+            continue
+        if "idk_cc_source_library_zx(" not in up_bz:
+            continue
+        for zm in re.finditer(r"^idk_cc_source_library_zx\(\s*$", up_bz, re.M):
+            zblock = block_at(up_bz, zm.end() - 1)
+            if (
+                "non_fuchsia_deps" in zblock
+                or "//zircon/system/public" in zblock
+                or "//sdk/lib/zircon-assert" in zblock
+            ):
+                continue
+            zname_m = re.search(r'^\s+name\s*=\s*"([^"]+)"', zblock, re.M)
+            zname = zname_m.group(1) if zname_m else os.path.basename(dep_pkg)
+            missing_zx_hdr = None
+            for hdr in list_attr(zblock, "hdrs"):
+                hdr_path = os.path.join(workdir, dep_pkg, hdr)
+                if not os.path.isfile(hdr_path):
+                    continue
+                try:
+                    with open(hdr_path, encoding="utf-8", errors="replace") as hf:
+                        hdr_src = hf.read()
+                except OSError:
+                    continue
+                for zm_inc in zx_inc_re.findall(hdr_src):
+                    if os.path.isfile(
+                        os.path.join(workdir, "zircon/system/public", zm_inc)
+                    ):
+                        missing_zx_hdr = (hdr, zm_inc)
+                        break
+                if missing_zx_hdr:
+                    break
+            if not missing_zx_hdr:
+                continue
+            hdr_rel, zx_inc = missing_zx_hdr
+            msg = (
+                f"`{rel}` has host targets/tests depending on `//{dep_pkg}`, where "
+                f'`idk_cc_source_library_zx(name = "{zname}")` in `{up_bz_rel}` '
+                f"declares `{hdr_rel}` (`#include <{zx_inc}>`) without "
+                '`non_fuchsia_deps = ["//zircon/system/public"]` '
+                "(https://fxbug.dev/429377203), causing `--config=host` compiles to "
+                f"fail with `'{zx_inc}' file not found`."
+            )
+            rem = (
+                f'In `{up_bz_rel}`, add documented `# @bazel2gn:skip` '
+                '`non_fuchsia_deps = ["//zircon/system/public"]` to '
+                f'`idk_cc_source_library_zx(name = "{zname}")`:\n'
+                f"    # Needed on host in Bazel for <{zx_inc}> "
+                "(https://fxbug.dev/429377203).\n"
+                "    # @bazel2gn:skip\n"
+                '    non_fuchsia_deps = ["//zircon/system/public"],\n'
+                f"Leave `{dep_pkg}/BUILD.gn` unchanged (GN's `zx_library()` already "
+                "adds `//zircon/system/public` on `!is_fuchsia`)."
+            )
+            _emit(
+                findings,
+                "missing_upstream_zx_host_public_dep",
+                "ERROR",
                 rel,
-                line,
+                1,
                 msg,
                 rem,
             )
@@ -1035,6 +1399,135 @@ def check_dropped_gn_comments(d, rel, text):
                     msg,
                     rem,
                 )
+
+
+# Extract substantive prose tokens and cited GN labels/paths from a BUILD.gn comment block.
+def _gn_comment_tokens_and_refs(raw_lines):
+    bodies = [
+        ln.lstrip("#").strip()
+        for ln in raw_lines
+        if ln.lstrip("#").strip()
+        and not DIRECTIVE_RE.search(ln)
+        and "LINT.IfChange" not in ln
+        and "LINT.ThenChange" not in ln
+    ]
+    if not bodies:
+        return set(), set()
+    joined = " ".join(bodies)
+    low = joined.lower()
+    if "copyright " in low and (
+        "all rights reserved" in low
+        or "bsd-style license" in low
+        or "license file" in low
+    ):
+        return set(), set()
+    if any(
+        marker in joined
+        for marker in (
+            "BAZEL2GN SENTINEL",
+            "AUTO-GENERATED",
+            "Assignment had no effect",
+        )
+    ):
+        return set(), set()
+    code_like = sum(
+        1
+        for b in bodies
+        if b.endswith(("{", "}", "[", "]", ","))
+        or b.startswith(('"//', '":', "import("))
+    )
+    if code_like * 2 >= len(bodies):
+        return set(), set()
+    tokens = {
+        w
+        for w in re.findall(r"[a-z][a-z0-9_]{3,}", low)
+        if w not in GN_COMMENT_STOPWORDS
+    }
+    refs = {
+        m.rstrip(".,;:)]`'\"")
+        for m in re.findall(r"(?://[A-Za-z0-9_./:-]+|:[A-Za-z0-9_.-]+)", joined)
+    }
+    return tokens, refs
+
+
+# Check newly added target-level comment blocks in BUILD.gn that duplicate an
+# earlier or fuller comment block in the same hand-written BUILD.gn section.
+def check_redundant_gn_comments(d):
+    gn_rel = os.path.join(d, "BUILD.gn")
+    cur_gn_path = os.path.join(workdir, gn_rel)
+    if not os.path.isfile(cur_gn_path):
+        return
+    try:
+        with open(cur_gn_path, encoding="utf-8", errors="replace") as gf:
+            cur_gn = _handwritten_gn_prefix(gf.read())
+    except OSError:
+        return
+    if not cur_gn.strip():
+        return
+    base_gn = _handwritten_gn_prefix(base_text(gn_rel))
+    base_blocks = _extract_comment_blocks(base_gn)
+    base_norm = {"\n".join(ln.strip() for ln in blk[3]) for blk in base_blocks}
+    base_tok_sets = [
+        _gn_comment_tokens_and_refs(blk[3])[0] for blk in base_blocks
+    ]
+    cur_blocks = []
+    for blk in _extract_comment_blocks(cur_gn):
+        toks, refs = _gn_comment_tokens_and_refs(blk[3])
+        cur_blocks.append((blk, toks, refs))
+    target_call_re = re.compile(r'^\s*[a-z_][a-z0-9_]*\(\s*"[^"]+"\s*\)\s*\{')
+    for (start, end, _, raw, next_idx, next_line), toks, refs in cur_blocks:
+        if len(toks) < 6 or next_idx is None or not target_call_re.match(next_line):
+            continue
+        norm_blk = "\n".join(ln.strip() for ln in raw)
+        if norm_blk in base_norm:
+            continue
+        if any(
+            btoks and len(toks & btoks) / len(toks) >= 0.80
+            for btoks in base_tok_sets
+        ):
+            continue
+        covering = None
+        for (o_start, o_end, _, _, _, _), o_toks, o_refs in cur_blocks:
+            if o_start == start or not o_toks:
+                continue
+            is_earlier_or_fuller = len(o_toks) > len(toks) or (
+                len(o_toks) == len(toks) and o_start < start
+            )
+            if not is_earlier_or_fuller:
+                continue
+            if len(toks & o_toks) / len(toks) >= 0.80 and refs <= o_refs:
+                covering = (o_start + 1, o_end + 1)
+                break
+        if covering is None:
+            continue
+        cov_span = (
+            f"line {covering[0]}"
+            if covering[0] == covering[1]
+            else f"lines {covering[0]}-{covering[1]}"
+        )
+        cur_span = (
+            f"line {start + 1}"
+            if start == end
+            else f"lines {start + 1}-{end + 1}"
+        )
+        msg = (
+            f"Newly added target-level comment block at `{gn_rel}` ({cur_span}) "
+            f"repeats an explanation already covered at {cov_span} of `{gn_rel}`."
+        )
+        rem = (
+            f"Remove the duplicate target-level comment block at {cur_span} in "
+            f"`{gn_rel}`; the comment block at {cov_span} already explains why "
+            "the hand-written GN section is retained."
+        )
+        _emit(
+            findings,
+            "redundant_gn_comment_block",
+            "WARNING",
+            gn_rel,
+            start + 1,
+            msg,
+            rem,
+        )
 
 
 # Check for @bazel2gn directives that re-map external repo labels bazel2gn
@@ -1652,6 +2145,656 @@ for _d in target_dirs:
     _LOADED_BAZEL_TEXTS.append((_d, _rel, _text))
     SHARED_DOCUMENTED_DIRECTIVE_KEYS.update(collect_documented_directive_keys(_text))
 
+
+# ---------------------------------------------------------------------------
+# Check 12: Redundant @bazel2gn:skip on C/C++ library `hdrs` and duplicate
+# headers across `srcs` and `hdrs` (`redundant_hdrs_bazel2gn_skip`,
+# `duplicate_header_in_srcs_and_hdrs`).
+# ---------------------------------------------------------------------------
+
+_CC_HDR_SYNC_RULES = {
+    "cc_library",
+    "fx_cc_library",
+    "idk_cc_source_library",
+    "idk_cc_shared_library",
+    "idk_cc_static_library",
+    "cc_library_zx",
+    "cc_shared_library_zx",
+}
+
+
+def _iter_cc_lib_calls(text: str):
+    """Yield (rule_name, start_pos, end_pos, is_target_skipped) for C/C++ lib rules."""
+    lines = text.splitlines(keepends=True)
+    for m in re.finditer(r"(?m)^([A-Za-z_][A-Za-z0-9_]*)\s*\(", text):
+        rule_name = m.group(1)
+        if rule_name not in _CC_HDR_SYNC_RULES:
+            continue
+        start_pos = m.start()
+        line_idx = text.count("\n", 0, start_pos)
+        is_skipped = False
+        k = line_idx - 1
+        while k >= 0 and lines[k].strip().startswith("#"):
+            if re.search(r"#\s*@bazel2gn:skip\b", lines[k]):
+                is_skipped = True
+                break
+            k -= 1
+        pos = m.end()
+        depth = 1
+        n = len(text)
+        while pos < n and depth > 0:
+            ch = text[pos]
+            if ch == "#":
+                nl = text.find("\n", pos)
+                pos = n if nl == -1 else nl + 1
+            elif ch in ('"', "'"):
+                q = (
+                    text[pos : pos + 3]
+                    if text[pos : pos + 3] in ('"""', "'''")
+                    else ch
+                )
+                pos += len(q)
+                while pos < n:
+                    if text[pos] == "\\":
+                        pos += 2
+                    elif text.startswith(q, pos):
+                        pos += len(q)
+                        break
+                    else:
+                        pos += 1
+            elif ch in "([{":
+                depth += 1
+                pos += 1
+            elif ch in ")]}":
+                depth -= 1
+                pos += 1
+            else:
+                pos += 1
+        yield rule_name, start_pos, pos, is_skipped
+
+
+def _extract_list_strings(val_text: str) -> set[str]:
+    """Extract non-dict-key string literals from an attribute expression."""
+    cleaned = re.sub(r"#.*", "", val_text)
+    result: set[str] = set()
+    for m in re.finditer(r'"([^"]+)"(\s*:)?', cleaned):
+        if not m.group(2):
+            result.add(m.group(1))
+    return result
+
+
+def _extract_hdrs_entries(
+    val_text: str, start_line: int
+) -> list[tuple[str, bool, int]]:
+    """Return (header_str, is_skipped, line_no) for string entries in hdrs."""
+    entries: list[tuple[str, bool, int]] = []
+    pending_skip_line: int | None = None
+    for idx, raw_line in enumerate(val_text.splitlines()):
+        line_no = start_line + idx
+        has_inline_skip = bool(re.search(r"#\s*@bazel2gn:skip\b", raw_line))
+        stripped = raw_line.strip()
+        if stripped.startswith("#"):
+            if has_inline_skip:
+                pending_skip_line = line_no
+            continue
+        code_part = re.sub(r"#.*", "", raw_line)
+        found_str = False
+        for m in re.finditer(r'"([^"]+)"(\s*:)?', code_part):
+            if m.group(2):
+                continue
+            found_str = True
+            skip_ln = line_no if has_inline_skip else pending_skip_line
+            entries.append((m.group(1), skip_ln is not None, skip_ln or line_no))
+        if found_str or (stripped and not stripped.startswith("#")):
+            pending_skip_line = None
+    return entries
+
+
+def _parse_cc_call_attrs(text: str, start_pos: int, end_pos: int):
+    """Extract target name, srcs strings, and hdrs info from a C/C++ rule call."""
+    call_text = text[start_pos:end_pos]
+    base_line = text.count("\n", 0, start_pos) + 1
+    open_paren = call_text.find("(")
+    if open_paren == -1:
+        return None, set(), [], None, base_line
+
+    pos = open_paren + 1
+    n = len(call_text)
+    depth = 1
+    target_name = None
+    srcs_items: set[str] = set()
+    hdrs_items: list[tuple[str, bool, int]] = []
+    hdrs_attr_skip_line: int | None = None
+    hdrs_attr_line: int = base_line
+
+    while pos < n and depth > 0:
+        comment_skip_line: int | None = None
+        while pos < n:
+            ws_m = re.match(r"[ \t\r\n,]+", call_text[pos:])
+            if ws_m:
+                pos += ws_m.end()
+                continue
+            if call_text[pos] == "#":
+                nl = call_text.find("\n", pos)
+                end_c = n if nl == -1 else nl + 1
+                c_line = call_text[pos:end_c]
+                if re.search(r"#\s*@bazel2gn:skip\b", c_line):
+                    comment_skip_line = base_line + call_text.count("\n", 0, pos)
+                pos = end_c
+                continue
+            break
+        if pos >= n or call_text[pos] == ")":
+            break
+
+        attr_m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*", call_text[pos:])
+        if not attr_m:
+            pos += 1
+            continue
+
+        attr_name = attr_m.group(1)
+        attr_start = pos
+        attr_line = base_line + call_text.count("\n", 0, attr_start)
+        val_start = pos + attr_m.end()
+        pos = val_start
+
+        while pos < n and depth >= 1:
+            ch = call_text[pos]
+            if depth == 1 and ch in (",", ")"):
+                break
+            if ch == "#":
+                nl = call_text.find("\n", pos)
+                pos = n if nl == -1 else nl + 1
+            elif ch in ('"', "'"):
+                q = (
+                    call_text[pos : pos + 3]
+                    if call_text[pos : pos + 3] in ('"""', "'''")
+                    else ch
+                )
+                pos += len(q)
+                while pos < n:
+                    if call_text[pos] == "\\":
+                        pos += 2
+                    elif call_text.startswith(q, pos):
+                        pos += len(q)
+                        break
+                    else:
+                        pos += 1
+            elif ch in "([{":
+                depth += 1
+                pos += 1
+            elif ch in ")]}":
+                depth -= 1
+                pos += 1
+            else:
+                pos += 1
+
+        val_text = call_text[val_start:pos]
+        first_nl = call_text.find("\n", attr_start)
+        first_line = (
+            call_text[attr_start:]
+            if first_nl == -1
+            else call_text[attr_start:first_nl]
+        )
+        if re.search(r"#\s*@bazel2gn:skip\b", first_line):
+            comment_skip_line = attr_line
+
+        if attr_name == "name":
+            nm = re.search(r'"([^"]+)"', val_text)
+            if nm:
+                target_name = nm.group(1)
+        elif attr_name == "srcs":
+            srcs_items = _extract_list_strings(val_text)
+        elif attr_name == "hdrs":
+            hdrs_attr_line = attr_line
+            hdrs_attr_skip_line = comment_skip_line
+            val_line = base_line + call_text.count("\n", 0, val_start)
+            hdrs_items = _extract_hdrs_entries(val_text, val_line)
+
+    return (
+        target_name,
+        srcs_items,
+        hdrs_items,
+        hdrs_attr_skip_line,
+        hdrs_attr_line,
+    )
+
+
+def check_cc_hdrs_skip_and_srcs_duplication(d: str, rel: str, text: str) -> None:
+    """Flag unnecessary # @bazel2gn:skip on C/C++ `hdrs` and duplicate srcs/hdrs."""
+    base_bazel = base_text(rel)
+    base_skipped_targets: set[str] = set()
+    base_dup_pairs: set[tuple[str, str]] = set()
+    if base_bazel:
+        for _, b_start, b_end, _ in _iter_cc_lib_calls(base_bazel):
+            b_name, b_srcs, b_hdrs, b_attr_skip, _ = _parse_cc_call_attrs(
+                base_bazel, b_start, b_end
+            )
+            if not b_name:
+                continue
+            if b_attr_skip is not None or any(sk for _, sk, _ in b_hdrs):
+                base_skipped_targets.add(b_name)
+            for h, _, _ in b_hdrs:
+                if h in b_srcs:
+                    base_dup_pairs.add((b_name, h))
+
+    gn_rel = "BUILD.gn" if d == "." else f"{d}/BUILD.gn"
+    gn_ref_text = base_text(gn_rel)
+    if not gn_ref_text and os.path.isfile(gn_rel):
+        try:
+            with open(gn_rel, encoding="utf-8", errors="replace") as f:
+                gn_ref_text = f.read()
+        except OSError:
+            gn_ref_text = ""
+
+    for rule_name, start_pos, end_pos, is_target_skipped in _iter_cc_lib_calls(
+        text
+    ):
+        (
+            target_name,
+            srcs_items,
+            hdrs_items,
+            hdrs_attr_skip_line,
+            hdrs_attr_line,
+        ) = _parse_cc_call_attrs(text, start_pos, end_pos)
+        if not target_name:
+            continue
+
+        dup_hdrs = sorted(
+            {
+                h
+                for h, _, _ in hdrs_items
+                if h in srcs_items and (target_name, h) not in base_dup_pairs
+            }
+        )
+
+        if not is_target_skipped and target_name not in base_skipped_targets:
+            syncable_skips: list[tuple[str, int]] = []
+            for h, is_item_sk, item_ln in hdrs_items:
+                if hdrs_attr_skip_line is None and not is_item_sk:
+                    continue
+                in_gn = (
+                    not gn_ref_text
+                    or f'"{h}"' in gn_ref_text
+                    or f'"{os.path.basename(h)}"' in gn_ref_text
+                )
+                if h in srcs_items or (not h.startswith("//") and in_gn):
+                    syncable_skips.append(
+                        (h, hdrs_attr_skip_line or item_ln)
+                    )
+
+            if syncable_skips or (
+                hdrs_attr_skip_line is not None and not hdrs_items
+            ):
+                finding_line = (
+                    hdrs_attr_skip_line
+                    if hdrs_attr_skip_line is not None
+                    else syncable_skips[0][1]
+                )
+                findings[:] = [
+                    f
+                    for f in findings
+                    if not (
+                        f.get("category") == "undocumented_bazel2gn_directive"
+                        and f.get("file") == rel
+                        and f.get("line") == finding_line
+                    )
+                ]
+                sync_names = ", ".join(f'`"{h}"`' for h, _ in syncable_skips)
+                dup_names = ", ".join(f'`"{h}"`' for h in dup_hdrs)
+                if dup_hdrs:
+                    msg = (
+                        f"Target '{target_name}' ({rule_name}) annotates `hdrs` "
+                        f"with `# @bazel2gn:skip` while listing {dup_names} in "
+                        f"`srcs`. `bazel2gn` natively translates `hdrs` to "
+                        f"`public` in `BUILD.gn`, so skipping `hdrs` and "
+                        f"duplicating public headers in `srcs` is unnecessary."
+                    )
+                    rem = (
+                        f"Drop `# @bazel2gn:skip` (and any accompanying comment) "
+                        f"from `hdrs` on '{target_name}', remove {dup_names} "
+                        f"from `srcs` so public headers are listed only in "
+                        f"`hdrs`, and re-run `fx bazel2gn` (then verify the "
+                        f"regenerated `BUILD.gn` builds and passes `gn check`)."
+                    )
+                else:
+                    msg = (
+                        f"Target '{target_name}' ({rule_name}) annotates `hdrs` "
+                        f"with `# @bazel2gn:skip` ({sync_names or 'empty hdrs'}), "
+                        f"but `bazel2gn` natively translates `hdrs` to `public` "
+                        f"in `BUILD.gn`."
+                    )
+                    rem = (
+                        f"Drop `# @bazel2gn:skip` (and any accompanying comment) "
+                        f"from `hdrs` on '{target_name}' so `bazel2gn` handles "
+                        f"`hdrs`, then re-run `fx bazel2gn` and verify the "
+                        f"regenerated `BUILD.gn` builds and passes `gn check`."
+                    )
+                findings.append(
+                    {
+                        "category": "redundant_hdrs_bazel2gn_skip",
+                        "severity": "ERROR",
+                        "file": rel,
+                        "line": finding_line,
+                        "message": msg,
+                        "remediation": rem,
+                    }
+                )
+                continue
+
+        if dup_hdrs:
+            dup_names = ", ".join(f'`"{h}"`' for h in dup_hdrs)
+            findings.append(
+                {
+                    "category": "duplicate_header_in_srcs_and_hdrs",
+                    "severity": "ERROR",
+                    "file": rel,
+                    "line": hdrs_attr_line,
+                    "message": (
+                        f"Target '{target_name}' ({rule_name}) lists {dup_names} "
+                        f"in both `srcs` and `hdrs`. In Bazel C/C++ library "
+                        f"rules, headers in `hdrs` are already compiled and "
+                        f"exported (`bazel2gn` maps `hdrs` to `public` and "
+                        f"`srcs` to `sources`)."
+                    ),
+                    "remediation": (
+                        f"Keep {dup_names} only in `hdrs` on '{target_name}' "
+                        f"and remove the duplicate entry from `srcs` (then "
+                        f"re-run `fx bazel2gn` if `BUILD.gn` is synced)."
+                    ),
+                }
+            )
+
+
+# ---------------------------------------------------------------------------
+# Check 13: Unused cross-package C/C++ library dependencies that puncture or
+# violate restricted upstream BUILD.bazel visibility
+# (`unused_cc_dep_visibility_puncture`).
+# ---------------------------------------------------------------------------
+
+_CC_CALLER_RULES = _CC_HDR_SYNC_RULES | {
+    "cc_source_library_zx",
+    "idk_cc_source_library_zx",
+    "idk_cc_static_library_zx",
+    "cc_binary",
+    "fx_cc_binary",
+    "cc_test",
+    "fx_cc_test",
+    "fx_cc_test_binary",
+}
+
+
+# Check whether a concrete Bazel visibility entry list allows `caller_pkg`.
+def _vis_entries_cover_pkg(caller_pkg: str, dep_pkg: str, vis_entries) -> bool:
+    if not vis_entries:
+        return False
+    for entry in vis_entries:
+        if entry == "//visibility:public":
+            return True
+        if entry == "//visibility:private":
+            if caller_pkg == dep_pkg:
+                return True
+            continue
+        m = re.match(r"^(?://([^:]*))?:__(pkg|subpackages)__$", entry)
+        if not m:
+            return True
+        scope = dep_pkg if m.group(1) is None else m.group(1).strip("/")
+        kind = m.group(2)
+        if kind == "pkg" and caller_pkg == scope:
+            return True
+        if kind == "subpackages" and (
+            scope == ""
+            or caller_pkg == scope
+            or caller_pkg.startswith(scope + "/")
+        ):
+            return True
+    return False
+
+
+# Collect all #include paths across C/C++ sources and headers in package `d`.
+def _collect_pkg_cc_includes(d: str) -> set[str]:
+    pkg_abs = os.path.join(workdir, d)
+    if not os.path.isdir(pkg_abs):
+        return set()
+    cc_exts = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh", ".inc")
+    inc_re = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
+    includes: set[str] = set()
+    for root, _, files in os.walk(pkg_abs):
+        for fn in files:
+            if not fn.endswith(cc_exts):
+                continue
+            fpath = os.path.join(root, fn)
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as sf:
+                    includes.update(inc_re.findall(sf.read()))
+            except OSError:
+                continue
+    return includes
+
+
+# Parse C/C++ library targets (hdrs, alwayslink, visibility) from a BUILD.bazel string.
+def _parse_dep_cc_lib_targets(bz_src: str) -> dict[str, dict]:
+    try:
+        tree = ast.parse(bz_src)
+    except SyntaxError:
+        return {}
+    pkg_default_vis = None
+    raw_targets: dict[str, dict] = {}
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        call = stmt.value
+        fn = call.func.id if isinstance(call.func, ast.Name) else ""
+        if fn == "package":
+            for kw in call.keywords:
+                if kw.arg == "default_visibility" and isinstance(
+                    kw.value, ast.List
+                ):
+                    pkg_default_vis = [
+                        e.value
+                        for e in kw.value.elts
+                        if isinstance(e, ast.Constant)
+                        and isinstance(e.value, str)
+                    ]
+            continue
+        if not (
+            fn in _CC_CALLER_RULES
+            or fn.startswith(("cc_", "fx_cc_", "idk_cc_"))
+        ):
+            continue
+        tname = None
+        hdrs: list[str] = []
+        vis = None
+        alwayslink = False
+        local_deps: list[str] = []
+        for kw in call.keywords:
+            if (
+                kw.arg == "name"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                tname = kw.value.value
+            elif kw.arg == "hdrs":
+                hdrs = [
+                    sub.value
+                    for sub in ast.walk(kw.value)
+                    if isinstance(sub, ast.Constant)
+                    and isinstance(sub.value, str)
+                    and not sub.value.startswith(("//", "@", ":"))
+                ]
+            elif kw.arg == "visibility" and isinstance(kw.value, ast.List):
+                vis = [
+                    e.value
+                    for e in kw.value.elts
+                    if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                ]
+            elif kw.arg == "alwayslink":
+                if isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    alwayslink = True
+            elif kw.arg == "deps":
+                local_deps = [
+                    sub.value[1:]
+                    for sub in ast.walk(kw.value)
+                    if isinstance(sub, ast.Constant)
+                    and isinstance(sub.value, str)
+                    and sub.value.startswith(":")
+                ]
+        if tname:
+            raw_targets[tname] = {
+                "hdrs": hdrs,
+                "vis": vis if vis is not None else pkg_default_vis,
+                "alwayslink": alwayslink,
+                "local_deps": local_deps,
+            }
+    for info in raw_targets.values():
+        combined_hdrs = list(info["hdrs"])
+        for ldep in info["local_deps"]:
+            if ldep in raw_targets:
+                combined_hdrs.extend(raw_targets[ldep]["hdrs"])
+        info["all_hdrs"] = list(dict.fromkeys(combined_hdrs))
+    return raw_targets
+
+
+# Flag unused cross-package C/C++ library deps whose upstream visibility was restricted.
+def check_unused_cc_deps_with_restricted_visibility(
+    d: str, rel: str, text: str
+) -> None:
+    try:
+        tree = ast.parse(text, filename=rel)
+    except SyntaxError:
+        return
+    pkg_includes = _collect_pkg_cc_includes(d)
+    target_set = set(target_dirs)
+    dep_cache: dict[str, tuple[dict, dict]] = {}
+
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        call = stmt.value
+        rule_name = call.func.id if isinstance(call.func, ast.Name) else ""
+        if not (
+            rule_name in _CC_CALLER_RULES
+            or rule_name.startswith(("cc_", "fx_cc_", "idk_cc_"))
+        ):
+            continue
+        tname = None
+        for kw in call.keywords:
+            if (
+                kw.arg == "name"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                tname = kw.value.value
+                break
+        if not tname:
+            continue
+        for kw in call.keywords:
+            if kw.arg not in ("deps", "implementation_deps"):
+                continue
+            attr_name = kw.arg
+            for sub in ast.walk(kw.value):
+                if not (
+                    isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+                ):
+                    continue
+                lbl = sub.value.strip()
+                if not lbl.startswith("//") or lbl.startswith(
+                    ("//conditions:", "//visibility:")
+                ):
+                    continue
+                body = lbl[2:]
+                if ":" in body:
+                    dep_pkg, dep_target = body.split(":", 1)
+                else:
+                    dep_pkg = body.strip("/")
+                    dep_target = os.path.basename(dep_pkg)
+                dep_pkg = dep_pkg.strip("/")
+                if (
+                    not dep_pkg
+                    or dep_pkg == d
+                    or dep_pkg in target_set
+                    or dep_pkg.startswith(
+                        ("third_party/", "prebuilt/", "out/", "build/")
+                    )
+                ):
+                    continue
+                dep_bz_rel = f"{dep_pkg}/BUILD.bazel"
+                dep_bz_abs = os.path.join(workdir, dep_bz_rel)
+                if not os.path.isfile(dep_bz_abs):
+                    continue
+                if dep_bz_rel not in dep_cache:
+                    with open(
+                        dep_bz_abs, encoding="utf-8", errors="replace"
+                    ) as df:
+                        cur_src = df.read()
+                    b_src = base_text(dep_bz_rel) or cur_src
+                    dep_cache[dep_bz_rel] = (
+                        _parse_dep_cc_lib_targets(cur_src),
+                        _parse_dep_cc_lib_targets(b_src),
+                    )
+                cur_targets, base_targets = dep_cache[dep_bz_rel]
+                cur_info = cur_targets.get(dep_target)
+                base_info = base_targets.get(dep_target, cur_info)
+                if not cur_info or cur_info["alwayslink"]:
+                    continue
+                dep_hdrs = cur_info["all_hdrs"]
+                if not dep_hdrs:
+                    continue
+                base_vis = base_info["vis"] if base_info else None
+                if _vis_entries_cover_pkg(d, dep_pkg, base_vis):
+                    continue
+                hdr_used = any(
+                    inc == os.path.basename(h)
+                    or inc.endswith("/" + os.path.basename(h))
+                    for h in dep_hdrs
+                    for inc in pkg_includes
+                )
+                if hdr_used:
+                    continue
+                cur_covered = _vis_entries_cover_pkg(
+                    d, dep_pkg, cur_info["vis"]
+                )
+                hdrs_desc = ", ".join(f'`"{h}"`' for h in dep_hdrs[:3])
+                line_no = getattr(sub, "lineno", getattr(kw, "lineno", 1))
+                if cur_covered:
+                    msg = (
+                        f'`{rule_name}(name = "{tname}")` lists `"{lbl}"` in '
+                        f"`{attr_name}`, but no source or header in `{d}` "
+                        f"`#include`s any header from `{lbl}` (`hdrs`: "
+                        f"{hdrs_desc}), and keeping this unused dependency "
+                        f"requires puncturing restricted visibility in "
+                        f"`{dep_bz_rel}`."
+                    )
+                    rem = (
+                        f'Remove `"{lbl}"` from `{attr_name}` on `"{tname}"` '
+                        f"in `{rel}`, revert the visibility entry added for "
+                        f'`"//{d}"` in `{dep_bz_rel}`, and re-run '
+                        f"`fx bazel2gn -d {d}`."
+                    )
+                else:
+                    msg = (
+                        f'`{rule_name}(name = "{tname}")` lists `"{lbl}"` in '
+                        f"`{attr_name}`, which is not visible to `//{d}` in "
+                        f"`{dep_bz_rel}`, and no source or header in `{d}` "
+                        f"`#include`s any header from `{lbl}` (`hdrs`: "
+                        f"{hdrs_desc})."
+                    )
+                    rem = (
+                        f'Remove the unused `"{lbl}"` dependency from '
+                        f'`{attr_name}` on `"{tname}"` in `{rel}` (do not '
+                        f"widen visibility in `{dep_bz_rel}`) and re-run "
+                        f"`fx bazel2gn -d {d}`."
+                    )
+                _emit(
+                    findings,
+                    "unused_cc_dep_visibility_puncture",
+                    "ERROR",
+                    rel,
+                    line_no,
+                    msg,
+                    rem,
+                )
+
+
 for d, rel, text in _LOADED_BAZEL_TEXTS:
     check_directives(d, rel, text, SHARED_DOCUMENTED_DIRECTIVE_KEYS)
     check_redundant_builtin_label_directives(d, rel, text, BUILTIN_LABEL_MAP)
@@ -1660,12 +2803,19 @@ for d, rel, text in _LOADED_BAZEL_TEXTS:
     check_inlined_file_lists(d, rel, text)
     check_header_deps(d, rel, text)
     check_undeclared_upstream_cc_headers(d, rel, text)
+    check_upstream_zx_host_public_deps(d, rel, text)
+    check_cc_hdrs_skip_and_srcs_duplication(d, rel, text)
+    check_unused_cc_deps_with_restricted_visibility(d, rel, text)
     check_dropped_gn_comments(d, rel, text)
     check_stale_gn_retention_comments(d, rel, text)
     check_gn_template_generated_comments(d, rel, text)
     check_orphaned_library_test_env_todo(d, rel, text)
     check_untranslated_gn_commented_attrs(d, rel, text)
     check_pre_migration_history_comments(d, rel, text)
+
+# Audit hand-written BUILD.gn comments across target directories for redundancy.
+for _d in dict.fromkeys(target_dirs):
+    check_redundant_gn_comments(_d)
 
 print(json.dumps(findings, indent=2))
 PYEOF

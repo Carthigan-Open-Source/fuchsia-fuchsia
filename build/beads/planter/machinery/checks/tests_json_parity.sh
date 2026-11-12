@@ -89,7 +89,7 @@ project_dir = os.path.realpath(
 
 SOURCE = vtp.SOURCE
 # Bump when the cached baseline format or test normalization changes.
-BASELINE_VERSION = "4"
+BASELINE_VERSION = "5"
 # A change touching more files than this is not a migration on top of
 # $PLANTER_CHANGE_BASE (e.g. a stale base); reverting it would be slow and risky.
 MAX_REVERTED_PATHS = 2000
@@ -873,25 +873,55 @@ def path_conflict(rel):
     return False
 
 
-def run_gen():
-    """Runs `fx gen`; returns None on success or the tail of its output."""
+# Terminate an `fx gen` process group cleanly on timeout or interrupt so child
+# `gn` / `regenerator.py` processes do not hold pipes open or block tree restore.
+def _terminate_gen_process_group(proc):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2 if sig == signal.SIGTERM else 5)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
     try:
-        proc = subprocess.run(
+        proc.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def run_gen():
+    """Runs `fx gen` in its own process group; returns None on success or error tail."""
+    try:
+        proc = subprocess.Popen(
             [fx, "gen"],
             cwd=workdir,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=timeout,
+            start_new_session=True,
         )
+    except OSError as e:
+        return f"failed to start fx gen: {e}"
+    try:
+        out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        _terminate_gen_process_group(proc)
         return f"timed out after {timeout}s"
+    except BaseException:
+        _terminate_gen_process_group(proc)
+        raise
     if proc.returncode == 0:
         return None
-    return f"exit {proc.returncode}:\n" + "\n".join(
-        proc.stdout.splitlines()[-40:]
-    )
+    return f"exit {proc.returncode}:\n" + "\n".join(out.splitlines()[-40:])
 
 
 def run_gn_refs(lbl):
@@ -930,7 +960,16 @@ def merge_tests(primary_list, secondary_list):
 
 
 original_args = read(args_gn_rel)
-product_args = vtp.build_product_args_gn(original_args)
+after_gn_by_dir = {d: read(f"{d}/BUILD.gn") for d in sorted(touched_dirs)}
+base_sanitized_args = vtp.sanitize_args_gn(
+    original_args, gn_by_dir=base_gn_by_dir
+)
+product_args = vtp.build_product_args_gn(
+    original_args, gn_by_dir=base_gn_by_dir
+)
+after_product_args = vtp.build_product_args_gn(
+    original_args, gn_by_dir=after_gn_by_dir
+)
 
 commit_msg = ""
 msg_file = os.environ.get("PLANTER_COMMIT_MSG_FILE", "").strip()
@@ -949,19 +988,27 @@ else:
         commit_msg = ""
 
 jiri_digest = file_digest(os.path.join(workdir, ".jiri_root", "update_history", "latest"))
+# Key baseline cache on base commit + product args + jiri state so ancillary
+# touched_dirs edits without uncovered off-CQ GN test targets reuse the baseline
+# instead of re-reverting the live working tree.
+base_key = sha(
+    json.dumps(
+        [
+            BASELINE_VERSION,
+            base_commit,
+            os.path.realpath(args_gn),
+            sha(product_args.encode()),
+            jiri_digest,
+        ]
+    ).encode()
+)
 key_material = json.dumps(
     [
-        BASELINE_VERSION,
-        base_commit,
-        os.path.realpath(args_gn),
-        sha(product_args.encode()),
+        base_key,
         sha(json.dumps(sorted(touched_dirs)).encode()),
-        jiri_digest,
     ]
 )
-baseline_path = os.path.join(
-    state_dir, "baseline-" + sha(key_material.encode())[:24] + ".json"
-)
+baseline_path = os.path.join(state_dir, "baseline-" + base_key[:24] + ".json")
 result_cache_path = os.path.join(state_dir, "result-cache.json")
 result_key = sha(
     json.dumps(
@@ -997,14 +1044,51 @@ if not dry_run and not no_reuse:
             finish()
     except (OSError, ValueError):
         pass
-baseline = None
-try:
-    with open(baseline_path, encoding="utf-8") as f:
-        loaded = json.load(f)
-        if isinstance(loaded, dict) and "tests" in loaded and not loaded.get("error"):
-            baseline = loaded
-except (OSError, ValueError):
-    pass
+# Check whether a cached baseline already covers every GN test target in `gn_targets`.
+def _baseline_covers_gn_targets(loaded_data, gn_targets):
+    if (
+        not isinstance(loaded_data, dict)
+        or "tests" not in loaded_data
+        or loaded_data.get("error")
+    ):
+        return False
+    covered = set(loaded_data.get("covered_gn_labels") or ())
+    unchecked = [t for t in gn_targets if t["label"] not in covered]
+    if not unchecked:
+        return True
+    return not vtp.find_uncovered_gn_test_targets(unchecked, loaded_data["tests"])
+
+
+# Load a valid cached baseline for `base_key` without reverting working-tree files.
+def _load_reusable_baseline():
+    cand_paths = [baseline_path]
+    if os.path.isdir(state_dir):
+        try:
+            for name in sorted(os.listdir(state_dir)):
+                if name.startswith("baseline-") and name.endswith(".json"):
+                    full = os.path.join(state_dir, name)
+                    if full != baseline_path:
+                        cand_paths.append(full)
+        except OSError:
+            pass
+    for cpath in cand_paths:
+        try:
+            with open(cpath, encoding="utf-8") as f:
+                loaded = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(loaded, dict):
+            continue
+        if cpath != baseline_path and loaded.get("base_key") != base_key:
+            continue
+        if loaded.get("base_key") not in (None, base_key):
+            continue
+        if _baseline_covers_gn_targets(loaded, base_gn_targets):
+            return loaded
+    return None
+
+
+baseline = _load_reusable_baseline()
 
 if dry_run:
     plan = []
@@ -1287,9 +1371,14 @@ if baseline is None:
                 r for r in scoped_dev_roots if r not in primary_covered_roots
             ]
             scoped_args = vtp.build_scoped_args_gn(
-                original_args, scoped_host_roots, scoped_dev_roots
+                original_args,
+                scoped_host_roots,
+                scoped_dev_roots,
+                gn_by_dir=base_gn_by_dir,
             )
-            if scoped_args not in (original_args, product_args):
+            if (scoped_host_roots or scoped_dev_roots) and (
+                scoped_args != product_args
+            ):
                 rewrite_file(args_gn_rel, scoped_args.encode(), "100644")
                 scoped_res = gen_and_load()
                 if scoped_res.get("error") is not None:
@@ -1303,7 +1392,7 @@ if baseline is None:
                     if 1 < total_scoped <= 8:
                         for hr in scoped_host_roots:
                             cand_a = vtp.build_scoped_args_gn(
-                                original_args, [hr], []
+                                original_args, [hr], [], gn_by_dir=base_gn_by_dir
                             )
                             rewrite_file(args_gn_rel, cand_a.encode(), "100644")
                             r_res = gen_and_load()
@@ -1314,7 +1403,7 @@ if baseline is None:
                                 )
                         for dr in scoped_dev_roots:
                             cand_a = vtp.build_scoped_args_gn(
-                                original_args, [], [dr]
+                                original_args, [], [dr], gn_by_dir=base_gn_by_dir
                             )
                             rewrite_file(args_gn_rel, cand_a.encode(), "100644")
                             r_res = gen_and_load()
@@ -1343,6 +1432,11 @@ if baseline is None:
     ran_revert_or_custom_args = True
     baseline = with_written_files(writes, _compute_baseline)
     if baseline.get("error") is None:
+        baseline["base_key"] = base_key
+        baseline["covered_gn_labels"] = sorted(
+            {t["label"] for t in base_gn_targets}
+            | set(baseline.get("covered_gn_labels") or ())
+        )
         save_baseline(baseline)
 
 after = None
@@ -1358,13 +1452,17 @@ if baseline.get("error") is None:
         if _gn_root_pkg_has_build_gn(r)
     ]
     scoped_after_args = (
-        vtp.build_scoped_args_gn(original_args, scoped_host, scoped_dev)
+        vtp.build_scoped_args_gn(
+            original_args, scoped_host, scoped_dev, gn_by_dir=after_gn_by_dir
+        )
         if (scoped_host or scoped_dev)
-        else original_args
+        else after_product_args
     )
-    need_scoped_after = scoped_after_args not in (original_args, product_args)
+    need_scoped_after = bool(scoped_host or scoped_dev) and (
+        scoped_after_args != after_product_args
+    )
 
-    if product_args == original_args and not need_scoped_after:
+    if after_product_args == original_args and not need_scoped_after:
         after = gen_and_load()
     else:
         ran_revert_or_custom_args = True
@@ -1388,7 +1486,8 @@ if baseline.get("error") is None:
             return {"tests": merged_after}
 
         after = with_written_files(
-            {args_gn_rel: (product_args.encode(), "100644")}, _compute_after
+            {args_gn_rel: (after_product_args.encode(), "100644")},
+            _compute_after,
         )
 
 # Check whether a post-restore `fx gen` failure is caused solely by pre-refresh

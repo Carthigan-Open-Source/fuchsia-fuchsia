@@ -3495,7 +3495,7 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                 text=True,
             ).stdout
             self.assertIn(
-                "RESULT: PASS: no blocking findings in live `$PLANTER_PROJECT_DIR` checks (target directory is blocked by unmigrated upstream dependencies",
+                "RESULT: PASS: no blocking findings in live `$PLANTER_PROJECT_DIR` checks (target directory is already migrated at the change base, blocked by unmigrated upstream dependencies, or no longer exists in the checkout, and has no migration diff).",
                 rc_out,
             )
             self.assertIn(
@@ -4876,7 +4876,15 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                 encoding="utf-8",
             ) as f:
                 f.write(HEADER + 'group("tests") { testonly = true }\n')
-            tjp_ns = {"os": os, "workdir": tmpdir}
+            import verify_tests_json_parity as vtp
+
+            tjp_ns = {
+                "os": os,
+                "re": re,
+                "vtp": vtp,
+                "workdir": tmpdir,
+                "touched_dirs": {"third_party/foo"},
+            }
             exec(_extract_defs(tjp_py, ["_gn_root_pkg_has_build_gn"]), tjp_ns)
             self.assertTrue(
                 tjp_ns["_gn_root_pkg_has_build_gn"]("//third_party/foo:tests")
@@ -5246,6 +5254,212 @@ class BazelMinimalityScopeAndMacroTest(unittest.TestCase):
                 tmpdir, base, "sdk/lib/new", list(edits.keys())
             )
             self.assertEqual(findings, [])
+
+
+class MigrationSanityBlockerAndTestChecksTest(unittest.TestCase):
+    def _run_ms(self, repo: str, base_sha: str, target_dir: str) -> list[dict]:
+        ms_sh = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "migration_sanity.sh"
+        )
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")
+        }
+        env.update(
+            {
+                "PLANTER_WORKDIR": repo,
+                "PLANTER_TARGET_DIR": target_dir,
+                "PLANTER_TARGET_DIRS": target_dir,
+                "PLANTER_CHANGE_BASE": base_sha,
+                "PLANTER_RESOLVED_CHANGE_BASE": base_sha,
+            }
+        )
+        out = subprocess.run(
+            ["bash", ms_sh],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertIn(out.returncode, (0, 1), out.stderr)
+        return json.loads(out.stdout)
+
+    def test_bind_suffix_target_matching_and_is_kernel_stripping(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bind_gn = (
+                'bind_library("fuchsia.foo") {\n  source = "foo.bind"\n}\n'
+            )
+            bind_bz = (
+                HEADER
+                + 'load("//build/bazel/rules/bind:defs.bzl", "fuchsia_bind_cc_library", "fuchsia_bind_library")\n\n'
+                + 'fuchsia_bind_library(\n    name = "fuchsia.foo",\n    srcs = ["foo.bind"],\n)\n\n'
+                + 'fuchsia_bind_cc_library(\n    name = "fuchsia.foo_cc",\n    library = ":fuchsia.foo",\n)\n'
+            )
+            khelper_gn = (
+                'source_set("khelper") {\n'
+                '  sources = [ "k.cc" ]\n'
+                "  if (is_kernel) {\n"
+                '    deps = [ "//zircon/kernel/lib/ktl" ]\n'
+                "  }\n"
+                "}\n\n"
+                "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+            )
+            khelper_bz = (
+                HEADER
+                + 'load("@rules_cc//cc:defs.bzl", "cc_library")\n\n'
+                + 'cc_library(\n    name = "khelper",\n    srcs = ["k.cc"],\n)\n'
+            )
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/devices/bind/fuchsia.foo/BUILD.gn": bind_gn,
+                    "src/devices/bind/fuchsia.foo/BUILD.bazel": bind_bz,
+                    "src/lib/khelper/BUILD.gn": khelper_gn,
+                    "src/lib/khelper/BUILD.bazel": khelper_bz,
+                    "zircon/kernel/lib/ktl/BUILD.gn": 'source_set("ktl") {}\n',
+                    "src/drv_rs/BUILD.gn": (
+                        'rustc_library("drv_rs") {\n'
+                        '  sources = [ "src/lib.rs" ]\n'
+                        "  deps = [\n"
+                        '    "//src/devices/bind/fuchsia.foo:fuchsia.foo_rust",\n'
+                        '    "//src/lib/khelper",\n'
+                        "  ]\n"
+                        "}\n"
+                    ),
+                    "src/drv_cc/BUILD.gn": (
+                        'source_set("drv_cc") {\n'
+                        '  sources = [ "drv.cc" ]\n'
+                        "  deps = [\n"
+                        '    "//src/devices/bind/fuchsia.foo:fuchsia.foo_cpp",\n'
+                        '    "//src/lib/khelper",\n'
+                        "  ]\n"
+                        "}\n"
+                    ),
+                },
+            )
+            rs_findings = self._run_ms(tmpdir, base, "src/drv_rs")
+            blocked = [
+                f
+                for f in rs_findings
+                if f["category"] == "target_blocked_by_unmigrated_deps"
+            ]
+            self.assertEqual(len(blocked), 1, rs_findings)
+            self.assertIn(
+                "//src/devices/bind/fuchsia.foo", blocked[0]["message"]
+            )
+            self.assertNotIn("khelper", blocked[0]["message"])
+
+            cc_findings = self._run_ms(tmpdir, base, "src/drv_cc")
+            cc_cats = [f["category"] for f in cc_findings]
+            self.assertIn("missing_target_bazel_file", cc_cats, cc_findings)
+            self.assertNotIn(
+                "target_blocked_by_unmigrated_deps", cc_cats, cc_findings
+            )
+
+    def test_pre_sentinel_test_package_companion_dep_and_blocker_remediation(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/comp/BUILD.gn": (
+                        "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                        'fuchsia_component("comp") {}\n'
+                    ),
+                    "src/comp/BUILD.bazel": (
+                        HEADER
+                        + 'load("//build/bazel/rules/fuchsia:defs.bzl", "fuchsia_component")\n\n'
+                        + 'fuchsia_component(\n    name = "comp",\n    manifest = "meta/comp.cml",\n)\n'
+                    ),
+                    "src/unmig/BUILD.gn": 'rustc_library("unmig") {\n  sources = ["src/lib.rs"]\n}\n',
+                    "src/pkg_err/BUILD.gn": (
+                        'rustc_library("pkg_err") {\n  sources = [ "src/lib.rs" ]\n}\n'
+                        'rustc_test("pkg_err_test") {\n  sources = [ "src/lib.rs" ]\n}\n'
+                        'fuchsia_unittest_package("pkg_err-tests") {\n'
+                        '  deps = [ ":pkg_err_test", "//src/comp:comp" ]\n'
+                        "}\n"
+                    ),
+                    "src/pkg_err/src/lib.rs": "",
+                    "src/pkg_blk/BUILD.gn": (
+                        'rustc_library("pkg_blk") {\n  sources = [ "src/lib.rs" ]\n}\n'
+                        'rustc_test("pkg_blk_test") {\n'
+                        '  sources = [ "src/lib.rs" ]\n'
+                        '  deps = [ "//src/unmig" ]\n'
+                        "}\n"
+                        'fuchsia_unittest_package("pkg_blk-tests") {\n'
+                        '  deps = [ ":pkg_blk_test", "//src/comp:comp" ]\n'
+                        "}\n"
+                    ),
+                    "src/pkg_blk/src/lib.rs": "",
+                },
+            )
+            # Migrate library only in src/pkg_err and src/pkg_blk, leaving tests above sentinel.
+            for pkg in ("pkg_err", "pkg_blk"):
+                with open(
+                    os.path.join(tmpdir, f"src/{pkg}/BUILD.bazel"),
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+                    f.write(
+                        HEADER
+                        + 'load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")\n\n'
+                        + f'rustc_library(\n    name = "{pkg}",\n    srcs = ["src/lib.rs"],\n    edition = "2024",\n)\n'
+                    )
+            with open(
+                os.path.join(tmpdir, "src/pkg_err/BUILD.gn"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'rustc_test("pkg_err_test") {\n  sources = [ "src/lib.rs" ]\n}\n'
+                    'fuchsia_unittest_package("pkg_err-tests") {\n'
+                    '  deps = [ ":pkg_err_test", "//src/comp:comp" ]\n'
+                    "}\n\n"
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'rustc_library("pkg_err") {\n  sources = [ "src/lib.rs" ]\n}\n'
+                )
+            with open(
+                os.path.join(tmpdir, "src/pkg_blk/BUILD.gn"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'rustc_test("pkg_blk_test") {\n'
+                    '  sources = [ "src/lib.rs" ]\n'
+                    '  deps = [ "//src/unmig" ]\n'
+                    "}\n"
+                    'fuchsia_unittest_package("pkg_blk-tests") {\n'
+                    '  deps = [ ":pkg_blk_test", "//src/comp:comp" ]\n'
+                    "}\n\n"
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'rustc_library("pkg_blk") {\n  sources = [ "src/lib.rs" ]\n}\n'
+                )
+
+            err_findings = self._run_ms(tmpdir, base, "src/pkg_err")
+            pkg_not_mig = [
+                f
+                for f in err_findings
+                if f["category"] == "gn_test_package_not_migrated"
+                and f["file"] == "src/pkg_err/BUILD.gn"
+            ]
+            self.assertEqual(len(pkg_not_mig), 1, err_findings)
+            self.assertEqual(pkg_not_mig[0]["severity"], "error")
+
+            blk_findings = self._run_ms(tmpdir, base, "src/pkg_blk")
+            blk_pkg = [
+                f
+                for f in blk_findings
+                if f["category"] == "gn_test_package_not_migrated"
+                and f["file"] == "src/pkg_blk/BUILD.gn"
+            ]
+            self.assertEqual(len(blk_pkg), 1, blk_findings)
+            self.assertEqual(blk_pkg[0]["severity"], "error")
+            self.assertIn("//src/unmig", blk_pkg[0]["message"])
+            self.assertIn("disputed_findings: []", blk_pkg[0]["remediation"])
+            self.assertIn(
+                "never disputing `empty_migration_diff`",
+                blk_pkg[0]["remediation"],
+            )
 
 
 if __name__ == "__main__":

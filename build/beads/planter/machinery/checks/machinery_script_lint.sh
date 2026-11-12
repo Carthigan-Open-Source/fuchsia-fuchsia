@@ -13,9 +13,14 @@ set -euo pipefail
 # 2. Validates Python AST syntax (`machinery_python_syntax_error`).
 # 3. Checks lexical scopes via `symtable` and local helper module imports/attrs
 #    for undefined names (`machinery_undefined_python_name`).
-# 4. Checks module-level statement and top-level helper-call execution order for
-#    globals read before assignment (`machinery_python_use_before_def`).
-# 5. Validates JSON syntax for manifests (`machinery_json_syntax_error`).
+# 4. Checks module-level statement, module-scope helper-call, and function-local
+#    execution order for variables read before assignment
+#    (`machinery_python_use_before_def`).
+# 5. Checks `checks/*.sh` inline Python blocks for uncalled top-level `check_*`
+#    functions (`machinery_uncalled_check_function`), duplicate function/class
+#    definitions (`machinery_duplicate_python_def`), and duplicate dict keys
+#    (`machinery_duplicate_dict_key`).
+# 6. Validates JSON syntax for manifests (`machinery_json_syntax_error`).
 
 WORKDIR="${PLANTER_WORKDIR:-.}"
 CHANGE_BASE="${PLANTER_RESOLVED_CHANGE_BASE:-${PLANTER_CHANGE_BASE:-HEAD}}"
@@ -620,7 +625,8 @@ def check_lexical_undefined_names(code, tree, rel_path, base_line, findings):
     walk_scope(root_tbl, set())
 
 
-# Compute module-global names read (directly or transitively) by top-level functions.
+# Compute module-global names read (directly or transitively) by module-scope
+# functions, including helpers nested inside top-level control-flow blocks.
 def collect_top_func_globals(code, tree, rel_path):
     try:
         root_tbl = symtable.symtable(code, rel_path, "exec")
@@ -628,16 +634,37 @@ def collect_top_func_globals(code, tree, rel_path):
         return {}
     guarded_fns = set()
     top_fn_names = set()
-    for stmt in tree.body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            top_fn_names.add(stmt.name)
-            for sub in ast.walk(stmt):
-                if (
-                    isinstance(sub, ast.ExceptHandler)
-                    and isinstance(sub.type, ast.Name)
-                    and sub.type.id in ("NameError", "Exception", "BaseException")
-                ):
-                    guarded_fns.add(stmt.name)
+
+    def visit_mod_stmts(stmts):
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                top_fn_names.add(stmt.name)
+                for sub in ast.walk(stmt):
+                    if (
+                        isinstance(sub, ast.ExceptHandler)
+                        and isinstance(sub.type, ast.Name)
+                        and sub.type.id in ("NameError", "Exception", "BaseException")
+                    ):
+                        guarded_fns.add(stmt.name)
+            elif isinstance(
+                stmt,
+                (ast.For, ast.AsyncFor, ast.If, ast.While, ast.With, ast.AsyncWith),
+            ):
+                visit_mod_stmts(stmt.body)
+                visit_mod_stmts(getattr(stmt, "orelse", ()))
+            elif isinstance(stmt, ast.Try) or (
+                hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)
+            ):
+                visit_mod_stmts(stmt.body)
+                for handler in stmt.handlers:
+                    visit_mod_stmts(handler.body)
+                visit_mod_stmts(stmt.orelse)
+                visit_mod_stmts(stmt.finalbody)
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    visit_mod_stmts(case.body)
+
+    visit_mod_stmts(tree.body)
 
     inline_scope_names = {"listcomp", "dictcomp", "setcomp", "genexpr", "lambda"}
 
@@ -931,6 +958,463 @@ def check_module_order(code, tree, rel_path, base_line, findings):
     walk_stmts(tree.body)
 
 
+# Check function scopes for local variables referenced before any assignment path
+# (`UnboundLocalError` at runtime, which `symtable` treats as assigned in scope).
+def check_function_local_order(code, tree, rel_path, base_line, findings):
+    try:
+        root_tbl = symtable.symtable(code, rel_path, "exec")
+    except SyntaxError:
+        return
+    future_annotations = any(
+        isinstance(s, ast.ImportFrom)
+        and s.module == "__future__"
+        and any(a.name == "annotations" for a in s.names)
+        for s in tree.body
+    )
+    reported = set()
+
+    def bind_target(target, bound_set):
+        if isinstance(target, ast.Name):
+            bound_set.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                bind_target(elt, bound_set)
+        elif isinstance(target, ast.Starred):
+            bind_target(target.value, bound_set)
+
+    def bind_pattern(pat, bound_set):
+        for sub in ast.walk(pat):
+            if hasattr(ast, "MatchAs") and isinstance(sub, ast.MatchAs) and sub.name:
+                bound_set.add(sub.name)
+            elif hasattr(ast, "MatchStar") and isinstance(sub, ast.MatchStar) and sub.name:
+                bound_set.add(sub.name)
+            elif hasattr(ast, "MatchMapping") and isinstance(sub, ast.MatchMapping) and sub.rest:
+                bound_set.add(sub.rest)
+
+    def has_local_error_guard(fn_node):
+        found = False
+
+        def scan(sub):
+            nonlocal found
+            if found:
+                return
+            if sub is not fn_node and isinstance(
+                sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                return
+            if isinstance(sub, ast.ExceptHandler):
+                if sub.type is None:
+                    found = True
+                    return
+                for tnode in ast.walk(sub.type):
+                    if isinstance(tnode, ast.Name) and tnode.id in (
+                        "UnboundLocalError",
+                        "NameError",
+                        "Exception",
+                        "BaseException",
+                    ):
+                        found = True
+                        return
+            for child in ast.iter_child_nodes(sub):
+                scan(child)
+
+        scan(fn_node)
+        return found
+
+    def collect_scope_decls(fn_node):
+        decls = set()
+
+        def scan(sub):
+            if sub is not fn_node and isinstance(
+                sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                return
+            if isinstance(sub, (ast.Global, ast.Nonlocal)):
+                decls.update(sub.names)
+            for child in ast.iter_child_nodes(sub):
+                scan(child)
+
+        scan(fn_node)
+        return decls
+
+    def audit_fn(fn_node, fn_tbl):
+        if has_local_error_guard(fn_node):
+            return
+        local_vars = {
+            sym.get_name()
+            for sym in fn_tbl.get_symbols()
+            if sym.is_local()
+            and sym.is_assigned()
+            and not sym.is_global()
+            and not sym.is_free()
+        } - collect_scope_decls(fn_node)
+        if not local_vars:
+            return
+        may_assigned = {
+            arg.arg
+            for arg in (
+                fn_node.args.posonlyargs
+                + fn_node.args.args
+                + fn_node.args.kwonlyargs
+            )
+        }
+        if fn_node.args.vararg:
+            may_assigned.add(fn_node.args.vararg.arg)
+        if fn_node.args.kwarg:
+            may_assigned.add(fn_node.args.kwarg.arg)
+
+        def check_expr(node, local_bound, eager_genexp=False):
+            if node is None:
+                return
+            if isinstance(node, ast.NamedExpr):
+                check_expr(node.value, local_bound)
+                bind_target(node.target, may_assigned)
+                bind_target(node.target, local_bound)
+                return
+            if isinstance(node, ast.Lambda):
+                for d in node.args.defaults:
+                    check_expr(d, local_bound)
+                for d in node.args.kw_defaults:
+                    if d is not None:
+                        check_expr(d, local_bound)
+                return
+            if isinstance(node, ast.Call):
+                check_expr(node.func, local_bound)
+                is_eager = (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id in EAGER_GENEXP_CALLS
+                ) or (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in EAGER_GENEXP_METHODS
+                )
+                for arg in node.args:
+                    check_expr(arg, local_bound, eager_genexp=is_eager)
+                for kw in node.keywords:
+                    check_expr(kw.value, local_bound)
+                return
+            if isinstance(
+                node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+            ):
+                comp_bound = set(local_bound)
+                for idx, gen in enumerate(node.generators):
+                    check_expr(gen.iter, comp_bound)
+                    if (
+                        isinstance(node, ast.GeneratorExp)
+                        and not eager_genexp
+                        and idx == 0
+                    ):
+                        return
+                    bind_target(gen.target, comp_bound)
+                    for cond in gen.ifs:
+                        check_expr(cond, comp_bound)
+                if isinstance(node, ast.DictComp):
+                    check_expr(node.key, comp_bound)
+                    check_expr(node.value, comp_bound)
+                else:
+                    check_expr(node.elt, comp_bound)
+                return
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                key = (fn_node.name, fn_node.lineno, node.id)
+                if (
+                    node.id in local_vars
+                    and node.id not in may_assigned
+                    and node.id not in local_bound
+                    and key not in reported
+                ):
+                    reported.add(key)
+                    lineno = base_line + max(getattr(node, "lineno", 1), 1) - 1
+                    findings.append({
+                        "source": "machinery_script_lint",
+                        "category": "machinery_python_use_before_def",
+                        "severity": "error",
+                        "file": rel_path,
+                        "line": lineno,
+                        "message": (
+                            f"Local variable `{node.id}` in `{fn_node.name}()` of "
+                            f"'{rel_path}' is referenced before assignment, raising "
+                            "`UnboundLocalError` at runtime."
+                        ),
+                        "remediation": (
+                            f"Assign or initialize `{node.id}` before referencing "
+                            f"it around line {lineno} in `{fn_node.name}()` of "
+                            f"'{rel_path}'."
+                        ),
+                    })
+                return
+            for child in ast.iter_child_nodes(node):
+                check_expr(child, local_bound)
+
+        def handle_target(target):
+            if isinstance(target, ast.Name):
+                may_assigned.add(target.id)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for elt in target.elts:
+                    handle_target(elt)
+            elif isinstance(target, ast.Starred):
+                handle_target(target.value)
+            elif isinstance(target, ast.Attribute):
+                check_expr(target.value, set())
+            elif isinstance(target, ast.Subscript):
+                check_expr(target.value, set())
+                check_expr(target.slice, set())
+
+        def walk_fn_stmts(stmts):
+            for stmt in stmts:
+                if isinstance(stmt, ast.Import):
+                    for alias in stmt.names:
+                        may_assigned.add((alias.asname or alias.name).split(".")[0])
+                elif isinstance(stmt, ast.ImportFrom):
+                    for alias in stmt.names:
+                        if alias.name != "*":
+                            may_assigned.add(alias.asname or alias.name)
+                elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for dec in stmt.decorator_list:
+                        check_expr(dec, set())
+                    for d in stmt.args.defaults:
+                        check_expr(d, set())
+                    for d in stmt.args.kw_defaults:
+                        if d is not None:
+                            check_expr(d, set())
+                    if not future_annotations:
+                        for arg in (
+                            stmt.args.posonlyargs
+                            + stmt.args.args
+                            + stmt.args.kwonlyargs
+                        ):
+                            check_expr(arg.annotation, set())
+                        if stmt.args.vararg:
+                            check_expr(stmt.args.vararg.annotation, set())
+                        if stmt.args.kwarg:
+                            check_expr(stmt.args.kwarg.annotation, set())
+                        check_expr(stmt.returns, set())
+                    may_assigned.add(stmt.name)
+                elif isinstance(stmt, ast.ClassDef):
+                    for dec in stmt.decorator_list:
+                        check_expr(dec, set())
+                    for base in stmt.bases:
+                        check_expr(base, set())
+                    for kw in stmt.keywords:
+                        check_expr(kw.value, set())
+                    may_assigned.add(stmt.name)
+                elif isinstance(stmt, ast.Assign):
+                    check_expr(stmt.value, set())
+                    for t in stmt.targets:
+                        handle_target(t)
+                elif isinstance(stmt, ast.AnnAssign):
+                    if not future_annotations:
+                        check_expr(stmt.annotation, set())
+                    if stmt.value is not None:
+                        check_expr(stmt.value, set())
+                        handle_target(stmt.target)
+                elif isinstance(stmt, ast.AugAssign):
+                    check_expr(stmt.target, set())
+                    check_expr(stmt.value, set())
+                    handle_target(stmt.target)
+                elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    check_expr(stmt.iter, set(), eager_genexp=True)
+                    handle_target(stmt.target)
+                    walk_fn_stmts(stmt.body)
+                    walk_fn_stmts(stmt.orelse)
+                elif isinstance(stmt, (ast.While, ast.If)):
+                    check_expr(stmt.test, set())
+                    walk_fn_stmts(stmt.body)
+                    walk_fn_stmts(stmt.orelse)
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        check_expr(item.context_expr, set())
+                        if item.optional_vars is not None:
+                            handle_target(item.optional_vars)
+                    walk_fn_stmts(stmt.body)
+                elif isinstance(stmt, ast.Try) or (
+                    hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)
+                ):
+                    walk_fn_stmts(stmt.body)
+                    for handler in stmt.handlers:
+                        check_expr(handler.type, set())
+                        if handler.name:
+                            may_assigned.add(handler.name)
+                        walk_fn_stmts(handler.body)
+                    walk_fn_stmts(stmt.orelse)
+                    walk_fn_stmts(stmt.finalbody)
+                elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                    check_expr(stmt.subject, set())
+                    for case in stmt.cases:
+                        bind_pattern(case.pattern, may_assigned)
+                        check_expr(case.guard, set())
+                        walk_fn_stmts(case.body)
+                else:
+                    for child in ast.iter_child_nodes(stmt):
+                        check_expr(child, set())
+
+        walk_fn_stmts(fn_node.body)
+
+    def walk_scopes(scope_ast, scope_tbl):
+        child_tbls = {
+            (c.get_type(), c.get_name(), c.get_lineno()): c
+            for c in scope_tbl.get_children()
+            if c.get_type() in ("function", "class")
+        }
+
+        def descend(node):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    ctbl = child_tbls.get(("function", child.name, child.lineno))
+                    if ctbl is not None:
+                        audit_fn(child, ctbl)
+                        walk_scopes(child, ctbl)
+                elif isinstance(child, ast.ClassDef):
+                    ctbl = child_tbls.get(("class", child.name, child.lineno))
+                    if ctbl is not None:
+                        walk_scopes(child, ctbl)
+                else:
+                    descend(child)
+
+        descend(scope_ast)
+
+    walk_scopes(tree, root_tbl)
+
+
+# Check `checks/*.sh` inline Python heredocs for top-level `check_*` functions that
+# are never invoked anywhere outside their own definition.
+def check_uncalled_check_functions(tree, full_path, rel_path, base_line, findings):
+    if (
+        not full_path.endswith(".sh")
+        or os.path.basename(os.path.dirname(full_path)) != "checks"
+    ):
+        return
+    check_defs = [
+        stmt
+        for stmt in tree.body
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and stmt.name.startswith("check_")
+    ]
+    if not check_defs:
+        return
+    for stmt in check_defs:
+        own_ids = {id(sub) for sub in ast.walk(stmt)}
+        called_outside = any(
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id == stmt.name
+            and id(node) not in own_ids
+            for node in ast.walk(tree)
+        )
+        if called_outside:
+            continue
+        lineno = base_line + max(getattr(stmt, "lineno", 1), 1) - 1
+        findings.append({
+            "source": "machinery_script_lint",
+            "category": "machinery_uncalled_check_function",
+            "severity": "error",
+            "file": rel_path,
+            "line": lineno,
+            "message": (
+                f"Top-level check function `{stmt.name}` in '{rel_path}' is "
+                "never called, leaving its check logic dead at runtime."
+            ),
+            "remediation": (
+                f"Invoke `{stmt.name}(...)` in the module-level check driver "
+                f"below its definition in '{rel_path}', or remove `{stmt.name}` "
+                "if obsolete."
+            ),
+        })
+
+
+# Check module, function, and class bodies for duplicate function or class
+# definitions (such as 3-way merge conflicts leaving two helper definitions).
+def check_duplicate_python_defs(tree, rel_path, base_line, findings):
+    # Ignore typing.overload stubs and key property setter/deleter/getter methods
+    # separately so legitimate overloads and descriptors do not collide.
+    def def_entry_key(stmt):
+        if isinstance(stmt, ast.ClassDef):
+            return ("def", stmt.name)
+        for dec in stmt.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if isinstance(target, ast.Name) and target.id == "overload":
+                return None
+            if isinstance(target, ast.Attribute):
+                if target.attr == "overload":
+                    return None
+                if target.attr in ("setter", "deleter", "getter"):
+                    return (f"accessor:{target.attr}", stmt.name)
+        return ("def", stmt.name)
+
+    def check_stmts(stmts):
+        seen = {}
+        for stmt in stmts:
+            if not isinstance(
+                stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                continue
+            key = def_entry_key(stmt)
+            py_ln = max(getattr(stmt, "lineno", 1), 1)
+            lineno = base_line + py_ln - 1
+            if key is not None:
+                if key in seen:
+                    prev_ln = seen[key]
+                    kind = (
+                        "class" if isinstance(stmt, ast.ClassDef) else "function"
+                    )
+                    findings.append({
+                        "source": "machinery_script_lint",
+                        "category": "machinery_duplicate_python_def",
+                        "severity": "error",
+                        "file": rel_path,
+                        "line": lineno,
+                        "message": (
+                            f"Duplicate {kind} definition `{stmt.name}` in "
+                            f"'{rel_path}' at line {lineno} (already defined "
+                            f"at line {prev_ln}), silently overwriting the "
+                            "earlier definition."
+                        ),
+                        "remediation": (
+                            f"Remove or merge the duplicate `{stmt.name}` "
+                            f"definition at lines {prev_ln} and {lineno} in "
+                            f"'{rel_path}'."
+                        ),
+                    })
+                else:
+                    seen[key] = lineno
+            check_stmts(stmt.body)
+
+    check_stmts(tree.body)
+
+
+# Check Python dict literals for duplicate constant keys (such as 3-way merge
+# conflicts leaving two `"remediation":` or `"message":` entries in a finding dict).
+def check_duplicate_dict_keys(tree, rel_path, base_line, findings):
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Dict):
+            continue
+        seen = {}
+        for k in node.keys:
+            if not isinstance(k, ast.Constant):
+                continue
+            val_key = (type(k.value), k.value)
+            py_ln = max(getattr(k, "lineno", 1), 1)
+            lineno = base_line + py_ln - 1
+            if val_key in seen:
+                prev_ln = seen[val_key]
+                findings.append({
+                    "source": "machinery_script_lint",
+                    "category": "machinery_duplicate_dict_key",
+                    "severity": "error",
+                    "file": rel_path,
+                    "line": lineno,
+                    "message": (
+                        f"Duplicate dictionary key `{k.value!r}` in '{rel_path}' "
+                        f"at line {lineno} (already defined at line {prev_ln}), "
+                        "silently overwriting the earlier entry."
+                    ),
+                    "remediation": (
+                        f"Remove or merge the duplicate `{k.value!r}` key at "
+                        f"lines {prev_ln} and {lineno} in '{rel_path}'."
+                    ),
+                })
+            else:
+                seen[val_key] = lineno
+
+
 # Audit a single machinery script or JSON manifest.
 def audit_file(full_path, rel_path, findings):
     if full_path.endswith(".json"):
@@ -964,6 +1448,10 @@ def audit_file(full_path, rel_path, findings):
         check_lexical_undefined_names(py_code, tree, rel_path, base_line, findings)
         check_local_module_refs(tree, rel_path, base_line, local_exports, findings)
         check_module_order(py_code, tree, rel_path, base_line, findings)
+        check_function_local_order(py_code, tree, rel_path, base_line, findings)
+        check_uncalled_check_functions(tree, full_path, rel_path, base_line, findings)
+        check_duplicate_python_defs(tree, rel_path, base_line, findings)
+        check_duplicate_dict_keys(tree, rel_path, base_line, findings)
 
 
 findings = []

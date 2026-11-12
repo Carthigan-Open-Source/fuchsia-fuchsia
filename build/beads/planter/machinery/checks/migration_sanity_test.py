@@ -503,6 +503,60 @@ class MigrationSanityIncludecodeAndEmptyBazelTest(unittest.TestCase):
                 findings,
             )
 
+    def test_bind_library_synced_below_sentinel_not_flagged_as_unsynced(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gn_rel = "src/devices/bind/fuchsia.sample/BUILD.gn"
+            bz_rel = "src/devices/bind/fuchsia.sample/BUILD.bazel"
+            base = _init_repo(
+                tmpdir,
+                {
+                    gn_rel: HEADER
+                    + 'import("//build/bind/bind.gni")\n\n'
+                    + 'bind_library("fuchsia.sample") {\n'
+                    + '  source = "fuchsia.sample.bind"\n'
+                    + '  sdk_category = "partner"\n'
+                    + '  sdk_area = "Driver SDK"\n'
+                    + "}\n",
+                },
+            )
+            _write_file(
+                tmpdir,
+                bz_rel,
+                HEADER
+                + 'load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")\n\n'
+                + 'package(default_applicable_licenses = ["//:license"])\n\n'
+                + "bind_library(\n"
+                + '    name = "fuchsia.sample",\n'
+                + '    sdk_area = "Driver SDK",\n'
+                + '    sdk_category = "partner",\n'
+                + '    source = "fuchsia.sample.bind",\n'
+                + '    visibility = ["//sdk:__pkg__"],\n'
+                + ")\n",
+            )
+            _write_file(
+                tmpdir,
+                gn_rel,
+                HEADER
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n\n"
+                + 'import("//build/tools/bazel2gn/bazel_migration.gni")\n\n'
+                + 'bind_library("fuchsia.sample") {\n'
+                + '  sdk_area = "Driver SDK"\n'
+                + '  sdk_category = "partner"\n'
+                + '  source = "fuchsia.sample.bind"\n'
+                + '  visibility = [\n    ":*",\n    "//sdk:*",\n  ]\n'
+                + "}\n",
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/devices/bind/fuchsia.sample",
+                [gn_rel, bz_rel],
+            )
+            cats = [f["category"] for f in findings]
+            self.assertNotIn(
+                "unnecessary_bazel2gn_on_package_only_bazel", cats, findings
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

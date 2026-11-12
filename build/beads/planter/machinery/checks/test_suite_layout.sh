@@ -29,6 +29,9 @@ set -euo pipefail
 #    comment).
 # 5. upward_bazel_test_suite_ref: a descendant BUILD.gn newly depends on an
 #    ancestor package's bazel_test_suite() instead of bubbling tests up.
+# 6. fuchsia_target_in_host_test_suite: a host-constrained or host-built
+#    test_suite() includes a target that is or transitively pulls in a
+#    Fuchsia-only target.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
@@ -50,11 +53,7 @@ import planter_check_lib as pcl
 workdir = os.path.abspath(sys.argv[1])
 raw_dirs = sys.argv[2]
 change_base = sys.argv[3].strip() or "HEAD"
-target_dirs = [
-    d.strip().strip("/")
-    for d in re.split(r"[\s,]+", raw_dirs)
-    if d.strip().strip("/")
-]
+target_dirs = pcl.parse_target_dirs(raw_dirs, workdir)
 
 UMBRELLA_ANCESTORS = {"", "src", "sdk", "build", "third_party", "zircon"}
 SENTINEL_RE = re.compile(
@@ -213,6 +212,22 @@ TARGET_TEST_RULES = {
     "cc_test",
     "go_test",
 }
+FUCHSIA_ONLY_RULES = {
+    "fx_test",
+    "fx_unittest_package",
+    "fuchsia_unittest_package",
+    "fuchsia_test_package",
+    "fx_test_package",
+    "fuchsia_package",
+    "fx_package",
+    "fx_test_component",
+    "fuchsia_test_component",
+    "fuchsia_component",
+    "fx_unittest_component",
+    "fx_packaged_binary",
+    "fx_test_component_with_expectations",
+    "fx_component_manifest_with_expectations",
+}
 PACKAGING_HELPER_RULES = {
     "fx_unittest_package",
     "fuchsia_unittest_package",
@@ -257,6 +272,17 @@ def _has_host_constraints(kws):
     )
 
 
+def _has_fuchsia_constraints(kws):
+    tcw = kws.get("target_compatible_with")
+    if tcw is None:
+        return False
+    try:
+        src = ast.unparse(tcw)
+    except Exception:
+        src = ""
+    return "@platforms//os:fuchsia" in src
+
+
 def _extract_local_refs(node):
     if node is None:
         return []
@@ -282,6 +308,9 @@ def parse_bazel_file_info(src_text, rel_path=""):
         "target_tests": set(),
         "host_tests": set(),
         "all_targets": set(),
+        "fuchsia_only_targets": set(),
+        "host_group_refs": {},
+        "group_refs": {},
     }
     if not src_text.strip():
         return info
@@ -312,6 +341,15 @@ def parse_bazel_file_info(src_text, rel_path=""):
         t_name = name_node.value
         info["all_targets"].add(t_name)
         lineno = getattr(node, "lineno", 1)
+        if fn in FUCHSIA_ONLY_RULES or _has_fuchsia_constraints(kws):
+            info["fuchsia_only_targets"].add(t_name)
+        if fn in ("filegroup", "build_for_host", "test_suite"):
+            grp_lbls = []
+            for attr_nm in ("srcs", "deps", "tests"):
+                grp_lbls.extend(list_strings(kws.get(attr_nm)))
+            info["group_refs"][t_name] = (lineno, grp_lbls)
+            if fn == "build_for_host" or _has_host_constraints(kws):
+                info["host_group_refs"][t_name] = (lineno, grp_lbls)
         if fn in PACKAGING_HELPER_RULES:
             for attr_nm in PACKAGING_DEP_ATTRS:
                 for ref_nm in _extract_local_refs(kws.get(attr_nm)):
@@ -424,8 +462,19 @@ def parse_gn_bazel_test_suites(gn_text):
 # --- Aggregation test_suite() and group("tests") discovery ---
 
 
+def is_rules_build_only_suite(pkg, s_name):
+    """Return True when `//pkg:s_name` is a build-only rules suite not exported to GN."""
+    vis = bazel_info_of(pkg)["suite_vis"].get(s_name)
+    if not vis or not all(v.startswith("//build/bazel/") for v in vis):
+        return False
+    base_gn_txt = gn_code(read_base_file(os.path.join(pkg, "BUILD.gn")))
+    return not bool(SUITE_RE.search(base_gn_txt))
+
+
 def has_aggregation_bazel_suite(pkg):
-    for _, members in bazel_suites_of(pkg).values():
+    for s_name, (_, members) in bazel_suites_of(pkg).items():
+        if is_rules_build_only_suite(pkg, s_name):
+            continue
         for lbl in members or []:
             sp = split_label(lbl, pkg)
             if sp and sp[0] != pkg:
@@ -1189,12 +1238,133 @@ def check_upward_bazel_test_suite_ref(gn_rel):
         })
 
 
+# --- Check 6: fuchsia_target_in_host_test_suite ---
+
+_host_built_targets_cache = None
+
+
+def host_built_targets():
+    """Return {(pkg, target_name): host_entry_label} for targets built in host configuration."""
+    global _host_built_targets_cache
+    if _host_built_targets_cache is not None:
+        return _host_built_targets_cache
+    out = {}
+    seed_pkgs = ["build/bazel/rules/tests"]
+    queue = []
+    for s_pkg in seed_pkgs:
+        info = bazel_info_of(s_pkg)
+        for g_name, (_, lbls) in info["host_group_refs"].items():
+            entry_lbl = f"//{s_pkg}:{g_name}"
+            out[(s_pkg, g_name)] = entry_lbl
+            for lbl in lbls:
+                sp = split_label(lbl, s_pkg)
+                if sp and sp not in out:
+                    out[sp] = entry_lbl
+                    queue.append((sp[0], sp[1], entry_lbl))
+    while queue:
+        cur_pkg, cur_name, entry_lbl = queue.pop(0)
+        cur_info = bazel_info_of(cur_pkg)
+        _, grp_lbls = cur_info["group_refs"].get(cur_name, (0, []))
+        for lbl in grp_lbls:
+            sp = split_label(lbl, cur_pkg)
+            if sp and sp not in out:
+                out[sp] = entry_lbl
+                queue.append((sp[0], sp[1], entry_lbl))
+    _host_built_targets_cache = out
+    return out
+
+
+def find_fuchsia_only_target(pkg, t_name, seen):
+    """Return (f_pkg, f_name) if //pkg:t_name is or transitively includes a Fuchsia-only target."""
+    key = (pkg, t_name)
+    if key in seen:
+        return None
+    seen.add(key)
+    info = bazel_info_of(pkg)
+    if t_name in info["fuchsia_only_targets"]:
+        return key
+    suite_entry = info["suites"].get(t_name)
+    if not suite_entry:
+        return None
+    _, members = suite_entry
+    for lbl in members or []:
+        sp = split_label(lbl, pkg)
+        if not sp:
+            continue
+        found = find_fuchsia_only_target(sp[0], sp[1], seen)
+        if found is not None:
+            return found
+    return None
+
+
+def check_host_compatible_test_suite(bz_rel):
+    """Reject Fuchsia-only targets added to host-constrained or host-built test_suite()s."""
+    pkg_dir = os.path.dirname(bz_rel).strip("/")
+    pkg_info = bazel_info_of(pkg_dir)
+    cur_suites = pkg_info["suites"]
+    if not cur_suites:
+        return
+    base_suites = base_bazel_suites_of(pkg_dir)
+    hb_targets = host_built_targets()
+    for s_name, (lineno, members) in cur_suites.items():
+        if not members:
+            continue
+        is_host_suite = pkg_info["suite_host"].get(s_name, False)
+        host_caller = hb_targets.get((pkg_dir, s_name))
+        if not is_host_suite and not host_caller:
+            continue
+        old_members = set((base_suites.get(s_name) or (0, None))[1] or [])
+        for lbl in members:
+            if lbl in old_members:
+                continue
+            sp = split_label(lbl, pkg_dir)
+            if not sp:
+                continue
+            f_target = find_fuchsia_only_target(sp[0], sp[1], set())
+            if f_target is None:
+                continue
+            f_pkg, f_name = f_target
+            host_reason = (
+                f"is built in the host configuration by `{host_caller}`"
+                if host_caller
+                else "is constrained to the host platform (`HOST_OS_CONSTRAINTS`)"
+            )
+            anc_info = find_covering_ancestor_suite(pkg_dir, "target_tests")
+            if not anc_info and sp[0] != pkg_dir:
+                anc_info = find_covering_ancestor_suite(sp[0], "target_tests")
+            anc_hint = (
+                f" into `//{anc_info[0]}:{anc_info[1]}` in '{anc_info[0]}/BUILD.bazel'"
+                if anc_info
+                else " into the area's Fuchsia aggregation `test_suite()`"
+            )
+            msg = (
+                f"`test_suite(name = \"{s_name}\")` in '{bz_rel}' {host_reason}, "
+                f"but includes `{lbl}` which transitively pulls in Fuchsia-only "
+                f"target `//{f_pkg}:{f_name}` (`@platforms//os:fuchsia`), causing "
+                f"host builds to fail with target platform incompatibility."
+            )
+            rem = (
+                f"Remove `{lbl}` from `test_suite(name = \"{s_name}\")` in '{bz_rel}' "
+                f"and wire Fuchsia device test suite(s){anc_hint} instead (only "
+                f"host-compatible targets may be listed in `{s_name}`)."
+            )
+            findings.append({
+                "source": "test_suite_layout",
+                "category": "fuchsia_target_in_host_test_suite",
+                "severity": "error",
+                "file": bz_rel,
+                "line": lineno,
+                "message": msg,
+                "remediation": rem,
+            })
+
+
 # --- Main execution over changed BUILD.gn and BUILD.bazel files ---
 
 
-changed = set(git_lines(["diff", "--name-only", effective_base]))
-changed.update(git_lines(["diff", "--name-only", "HEAD"]))
-changed.update(git_lines(["ls-files", "--others", "--exclude-standard"]))
+changed = set(
+    pcl.changed_files(workdir, effective_base, target_dirs=target_dirs)
+)
 for td in target_dirs:
     for bname in ("BUILD.bazel", "BUILD.gn"):
         rel = os.path.join(td, bname)
@@ -1223,6 +1393,7 @@ for gn_rel in changed_gn:
 for bz_rel in changed_bz:
     check_nested_test_suite_in_bazel(bz_rel)
     check_implicit_test_suite(bz_rel)
+    check_host_compatible_test_suite(bz_rel)
 
 print(json.dumps(findings, indent=2))
 PYEOF

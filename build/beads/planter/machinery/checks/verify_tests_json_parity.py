@@ -488,6 +488,8 @@ def _kept_gn_test_names_above_sentinel(
     post_names = {m.group(2) for m in any_target_re.finditer(clean_post)}
     bazel_names = set(re.findall(r'\bname\s*=\s*"([^"]+)"', clean_bazel))
     # Record unmigrated pre-sentinel GN targets and fuzzer `*_package` subtargets.
+    # `fuchsia_fuzzer_package` registers `fuchsia_test` against `${package_name}_package`
+    # (`invoker.package_name` when set, otherwise `target_name`).
     fuzzer_pkg_templates = ("fuchsia_fuzzer_package", "fuzzer_package")
     for match in any_target_re.finditer(clean_pre):
         tmpl, tname = match.group(1), match.group(2)
@@ -496,12 +498,20 @@ def _kept_gn_test_names_above_sentinel(
         if tname not in post_names and tname not in bazel_names:
             kept.add(tname)
             if tmpl in fuzzer_pkg_templates or tmpl.endswith("_fuzzer_package"):
-                pkg_subtarget = f"{tname}_package"
-                if (
-                    pkg_subtarget not in post_names
-                    and pkg_subtarget not in bazel_names
-                ):
-                    kept.add(pkg_subtarget)
+                body = clean_pre[
+                    match.end() : _closing_brace(clean_pre, match.end() - 1)
+                ]
+                m_pkg = re.search(r'\bpackage_name\s*=\s*"([^"$]+)"', body)
+                pkg_stems = {tname}
+                if m_pkg:
+                    pkg_stems.add(m_pkg.group(1))
+                for stem in pkg_stems:
+                    pkg_subtarget = f"{stem}_package"
+                    if (
+                        pkg_subtarget not in post_names
+                        and pkg_subtarget not in bazel_names
+                    ):
+                        kept.add(pkg_subtarget)
     # Exclude `<pkg>-gn` dual-build wrapper packages from unmigrated GN-only set.
     target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
     for match in target_re.finditer(clean_pre):
@@ -509,11 +519,13 @@ def _kept_gn_test_names_above_sentinel(
         body = clean_pre[
             match.end() : _closing_brace(clean_pre, match.end() - 1)
         ]
-        if tname.endswith("-gn") or re.search(
-            r'\bpackage_name\s*=\s*"[^"]+-gn"', body
-        ):
+        m_pkg = re.search(r'\bpackage_name\s*=\s*"([^"$]+)"', body)
+        pkg_override = m_pkg.group(1) if m_pkg else ""
+        if tname.endswith("-gn") or pkg_override.endswith("-gn"):
             kept.discard(tname)
             kept.discard(f"{tname}_package")
+            if pkg_override:
+                kept.discard(f"{pkg_override}_package")
     return kept
 
 
@@ -914,9 +926,91 @@ def strip_planter_managed_args_gn(original_args: str) -> str:
     return "".join(kept_lines)
 
 
-def build_product_args_gn(original_args: str) -> str:
+def _gn_label_resolvable_in_touched_dirs(
+    lbl: str,
+    gn_by_dir: Mapping[str, str | None] | None,
+) -> bool:
+    """Returns False when `lbl` targets a touched directory lacking that GN target."""
+    if gn_by_dir is None:
+        return True
+    clean_lbl = (lbl or "").strip().split("(", 1)[0].strip()
+    if not clean_lbl.startswith("//"):
+        return True
+    pkg_part, sep, tgt_part = clean_lbl[2:].partition(":")
+    pkg_dir = pkg_part.strip("/")
+    if pkg_dir not in gn_by_dir:
+        return True
+    gn_txt = gn_by_dir.get(pkg_dir)
+    if not gn_txt:
+        return False
+    tgt_name = tgt_part.strip() if sep else pkg_dir.rsplit("/", 1)[-1]
+    if not tgt_name:
+        return True
+    clean_gn = _blank_gn_comments(gn_txt)
+    if re.search(rf'"{re.escape(tgt_name)}"', clean_gn):
+        return True
+    return tgt_name == "tests" and "standardized_test_groups" in clean_gn
+
+
+def sanitize_args_gn(
+    original_args: str,
+    gn_by_dir: Mapping[str, str | None] | None = None,
+) -> str:
+    """Strips `# planter-managed` entries and unresolvable touched-dir GN labels."""
+    stripped = strip_planter_managed_args_gn(original_args)
+    if not gn_by_dir:
+        return stripped
+    raw_lines = stripped.splitlines(keepends=True)
+    kept_lines: list[str] = []
+    i = 0
+    n = len(raw_lines)
+    while i < n:
+        line = raw_lines[i]
+        m_stmt = _GN_LABEL_ASSIGN_RE.match(_blank_gn_comments(line))
+        if not m_stmt:
+            kept_lines.append(line)
+            i += 1
+            continue
+        var_name, op = m_stmt.group(1), m_stmt.group(2)
+        end = _consume_gn_statement(raw_lines, i)
+        stmt_lines = raw_lines[i:end]
+        i = end
+        stmt_clean = "".join(_blank_gn_comments(ln) for ln in stmt_lines)
+        stmt_lbls = re.findall(r'"(//[^"\n]+)"', stmt_clean)
+        bad_lbls = [
+            lbl
+            for lbl in stmt_lbls
+            if not _gn_label_resolvable_in_touched_dirs(lbl, gn_by_dir)
+        ]
+        if not bad_lbls:
+            kept_lines.extend(stmt_lines)
+            continue
+        if len(bad_lbls) == len(stmt_lbls):
+            if op not in ("+=", "-="):
+                kept_lines.append(f"{var_name} = []\n")
+            continue
+        filtered_stmt: list[str] = []
+        for sln in stmt_lines:
+            sclean = _blank_gn_comments(sln)
+            line_lbls = re.findall(r'"(//[^"\n]+)"', sclean)
+            if line_lbls and all(
+                not _gn_label_resolvable_in_touched_dirs(lbl, gn_by_dir)
+                for lbl in line_lbls
+            ):
+                continue
+            for bl in bad_lbls:
+                sln = re.sub(rf'\s*"{re.escape(bl)}"\s*,?', "", sln)
+            filtered_stmt.append(sln)
+        kept_lines.extend(filtered_stmt)
+    return "".join(kept_lines)
+
+
+def build_product_args_gn(
+    original_args: str,
+    gn_by_dir: Mapping[str, str | None] | None = None,
+) -> str:
     """Appends true CQ product roots without per-directory `:tests` injection."""
-    base_args = strip_planter_managed_args_gn(original_args)
+    base_args = sanitize_args_gn(original_args, gn_by_dir=gn_by_dir)
     clean = _blank_gn_comments(base_args)
     lines: list[str] = []
     for var, root_lbl in (
@@ -936,15 +1030,28 @@ def build_scoped_args_gn(
     original_args: str,
     host_roots: Sequence[str],
     device_roots: Sequence[str],
+    gn_by_dir: Mapping[str, str | None] | None = None,
 ) -> str:
     """Appends enclosing group roots for off-CQ developer tests."""
-    base_args = strip_planter_managed_args_gn(original_args)
+    base_args = sanitize_args_gn(original_args, gn_by_dir=gn_by_dir)
     clean = _blank_gn_comments(base_args)
     host_filtered = sorted(
-        {lbl for lbl in host_roots if lbl and f'"{lbl}"' not in clean}
+        {
+            lbl
+            for lbl in host_roots
+            if lbl
+            and f'"{lbl}"' not in clean
+            and _gn_label_resolvable_in_touched_dirs(lbl, gn_by_dir)
+        }
     )
     dev_filtered = sorted(
-        {lbl for lbl in device_roots if lbl and f'"{lbl}"' not in clean}
+        {
+            lbl
+            for lbl in device_roots
+            if lbl
+            and f'"{lbl}"' not in clean
+            and _gn_label_resolvable_in_touched_dirs(lbl, gn_by_dir)
+        }
     )
     lines: list[str] = []
     for var, labels in (
@@ -1054,11 +1161,16 @@ def _extract_gn_groups(
     return out, host_edges, host_guarded_groups
 
 
+_STOP_CLIMB_PREFIXES = ("//:", "//bundles/", "//build/")
+MAX_GN_REFS_CALLS = 16
+
+
 def resolve_highest_enclosing_groups(
     uncovered_targets: Sequence[Mapping[str, Any]],
     gn_refs_fn: Callable[[str], Sequence[str]] | None,
     gn_files_by_pkg: Mapping[str, str],
     read_gn_fn: Callable[[str], str | None] | None = None,
+    max_gn_refs_calls: int = MAX_GN_REFS_CALLS,
 ) -> tuple[list[str], list[str]]:
     """Walks `fx gn refs` (with static BUILD.gn fallback) to top `group(...)`."""
     reverse_groups: dict[str, set[str]] = {}
@@ -1067,6 +1179,8 @@ def resolve_highest_enclosing_groups(
     host_only_pkgs: set[str] = set()
     host_guarded_groups: set[str] = set()
     indexed_pkgs: set[str] = set()
+    refs_cache: dict[str, list[str]] = {}
+    gn_refs_calls = 0
 
     def _index_pkg(pkg_dir: str, gn_text: str | None) -> None:
         clean_dir = pkg_dir.strip("/")
@@ -1090,65 +1204,93 @@ def resolve_highest_enclosing_groups(
     for pkg_dir, gn_text in gn_files_by_pkg.items():
         _index_pkg(pkg_dir, gn_text)
 
-    def _ensure_pkg_indexed(lbl: str) -> None:
+    def _ensure_pkg_and_ancestors_indexed(lbl: str) -> None:
         if read_gn_fn is None:
             return
         pkg = package_of(lbl)
         if not pkg:
             return
-        rel_dir = pkg[2:]
-        if rel_dir not in indexed_pkgs:
-            _index_pkg(rel_dir, read_gn_fn(rel_dir))
+        cur_dir = pkg[2:].strip("/")
+        while True:
+            if cur_dir not in indexed_pkgs:
+                _index_pkg(cur_dir, read_gn_fn(cur_dir))
+            if not cur_dir:
+                break
+            cur_dir = os.path.dirname(cur_dir)
+
+    if read_gn_fn is not None:
+        for prod_dir in ("bundles/buildbot/core", "bundles/buildbot/host"):
+            if prod_dir not in indexed_pkgs:
+                _index_pkg(prod_dir, read_gn_fn(prod_dir))
+
+    def _cached_gn_refs(lbl: str) -> list[str]:
+        nonlocal gn_refs_calls
+        if gn_refs_fn is None:
+            return []
+        if lbl in refs_cache:
+            return refs_cache[lbl]
+        if gn_refs_calls >= max_gn_refs_calls:
+            return []
+        gn_refs_calls += 1
+        res = list(gn_refs_fn(lbl))
+        refs_cache[lbl] = res
+        return res
 
     host_roots: set[str] = set()
     device_roots: set[str] = set()
-    refs_cache: dict[str, Sequence[str]] = {}
-    max_gn_refs_queries = 25
+    product_root_pkgs = {
+        PRODUCT_TARGET_ROOT,
+        PRODUCT_HOST_ROOT,
+    }
     product_root_labels = {
         normalize_label(PRODUCT_TARGET_ROOT),
         normalize_label(PRODUCT_HOST_ROOT),
     }
 
-    # Query `gn_refs_fn` with memoization and a hard subprocess cap so upward
-    # group discovery never stalls for tens of minutes on large GN graphs.
-    def _cached_gn_refs(lbl: str) -> Sequence[str]:
-        if gn_refs_fn is None:
-            return ()
-        if lbl in refs_cache:
-            return refs_cache[lbl]
-        if len(refs_cache) >= max_gn_refs_queries:
-            return ()
-        res = list(gn_refs_fn(lbl))
-        refs_cache[lbl] = res
-        return res
-
     for tgt in uncovered_targets:
         start_lbl = normalize_label(tgt["label"])
-        _ensure_pkg_indexed(start_lbl)
+        _ensure_pkg_and_ancestors_indexed(start_lbl)
         start_is_host = bool(tgt.get("is_host"))
         visited: set[tuple[str, bool]] = set()
         frontier: list[tuple[str, bool]] = [(start_lbl, start_is_host)]
         top_groups: set[tuple[str, bool]] = set()
+        reached_product_root = False
+        hit_non_buildbot_boundary = False
 
-        while frontier and len(visited) < 500:
+        while frontier and len(visited) < 200:
             cur, cur_is_host = frontier.pop(0)
             if (cur, cur_is_host) in visited:
                 continue
             visited.add((cur, cur_is_host))
 
-            if cur in product_root_labels and cur != start_lbl:
-                top_groups.add((cur, cur_is_host))
+            if cur != start_lbl and (
+                cur in product_root_labels
+                or package_of(cur) in product_root_pkgs
+            ):
+                reached_product_root = True
+                continue
+
+            if cur != start_lbl and cur.startswith(_STOP_CLIMB_PREFIXES):
+                hit_non_buildbot_boundary = True
                 continue
 
             parents_with_host: dict[str, bool] = {}
-            if gn_refs_fn is not None:
+            for grp_parent in reverse_groups.get(cur, set()):
+                _ensure_pkg_and_ancestors_indexed(grp_parent)
+                edge_host = cur_is_host or (cur, grp_parent) in host_edges
+                parents_with_host[grp_parent] = (
+                    parents_with_host.get(grp_parent, False) or edge_host
+                )
+            if gn_refs_fn is not None and (
+                cur not in known_groups or not parents_with_host
+            ):
                 for raw_ref in _cached_gn_refs(cur):
                     ref_has_host_tc = (
                         "(" in raw_ref and "host" in raw_ref.split("(", 1)[1]
                     )
                     norm_ref = normalize_label(raw_ref)
                     if norm_ref and norm_ref != cur:
-                        _ensure_pkg_indexed(norm_ref)
+                        _ensure_pkg_and_ancestors_indexed(norm_ref)
                         edge_host = (
                             cur_is_host
                             or ref_has_host_tc
@@ -1157,31 +1299,32 @@ def resolve_highest_enclosing_groups(
                         parents_with_host[norm_ref] = (
                             parents_with_host.get(norm_ref, False) or edge_host
                         )
-            for grp_parent in reverse_groups.get(cur, set()):
-                edge_host = cur_is_host or (cur, grp_parent) in host_edges
-                parents_with_host[grp_parent] = (
-                    parents_with_host.get(grp_parent, False) or edge_host
-                )
 
-            # Once inside a GN group (with `read_gn_fn` available to index
-            # parent BUILD.gn files), only ascend through enclosing GN groups.
-            require_group_parent = (
-                cur in known_groups and read_gn_fn is not None
-            )
-            next_steps = [
-                (p, p_host)
-                for p, p_host in sorted(parents_with_host.items())
-                if (
-                    p in known_groups
-                    or (
-                        not require_group_parent
-                        and gn_refs_fn is not None
-                        and (p, p_host) not in visited
-                    )
-                )
-            ]
+            next_steps: list[tuple[str, bool]] = []
+            for p, p_host in sorted(parents_with_host.items()):
+                if p.startswith("//bundles/buildbot/"):
+                    reached_product_root = True
+                    continue
+                if p.startswith(_STOP_CLIMB_PREFIXES):
+                    hit_non_buildbot_boundary = True
+                    continue
+                if cur in known_groups:
+                    p_pkg = package_of(p)[2:].strip("/")
+                    if p not in known_groups and (
+                        read_gn_fn is not None or p_pkg in indexed_pkgs
+                    ):
+                        continue
+                if p in known_groups or (
+                    gn_refs_fn is not None and (p, p_host) not in visited
+                ):
+                    next_steps.append((p, p_host))
+
             if not next_steps:
-                if cur in known_groups and cur != start_lbl:
+                if (
+                    cur in known_groups
+                    and cur != start_lbl
+                    and not reached_product_root
+                ):
                     top_groups.add((cur, cur_is_host))
                 continue
             for parent, p_host in next_steps:
@@ -1190,7 +1333,7 @@ def resolve_highest_enclosing_groups(
                 elif parent in known_groups:
                     top_groups.add((parent, p_host))
 
-        if not top_groups:
+        if not top_groups and not reached_product_root:
             # If the leaf has no enclosing group anywhere, root at the leaf's
             # own `:tests` group if defined, otherwise at the target itself.
             pkg = package_of(start_lbl)
@@ -1251,6 +1394,7 @@ def host_pkg_stems(rec: Mapping[str, Any]) -> set[tuple[str, str, str, str]]:
         "_unittests",
         "_tests",
         "_test",
+        "_bin",
     )
     generic = {
         "lib",

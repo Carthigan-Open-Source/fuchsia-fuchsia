@@ -180,6 +180,7 @@ GN_CONVERTIBLE_SYMMETRY_TEMPLATES = {
     "go_library",
     "python_library",
     "fidl",
+    "bind_library",
     "ffx_plugin",
     "ffx_tool",
     "sdk_source_set",
@@ -876,8 +877,8 @@ def append_lost_lto_config_error(
 # GN `test()` registers a host test when built on host; the `cc_test_executable()` that bazel2gn
 # generates for a Bazel `fx_cc_test_binary` doesn't. Returns True when a GN file at the change
 # base listed `//<pkg>:<name>($host_toolchain)` (in any spelling) and the current BUILD.gn has no
-# hand-written `host_test()` that depends on `:<name>`.
-def host_test_lost(pkg, name, after):
+# hand-written `host_test()` that depends on `:<name>` (or its backing `cc_test_executable`).
+def host_test_lost(pkg, name, after, extra_bin_names=()):
     lines = git_lines(["grep", "-n", "-F", f":{name}($host_toolchain)", change_base, "--", "*.gn", "*.gni"])
     host_ref = False
     for l in lines:
@@ -896,11 +897,39 @@ def host_test_lost(pkg, name, after):
     if not host_ref:
         return False
     code = blank_comments(after or "")
+    cand_names = {name} | set(extra_bin_names or ())
     for m in re.finditer(r'\bhost_test\(\s*"[^"]+"\s*\)\s*\{', code):
         body = code[m.end() - 1 : call_end(code, m.end() - 1)]
-        if re.search(r'"(?://' + re.escape(pkg) + r')?:' + re.escape(name) + r'"', body):
-            return False
+        for cname in cand_names:
+            if re.search(r'"(?://' + re.escape(pkg) + r')?:' + re.escape(cname) + r'"', body):
+                return False
     return True
+
+
+# Return same-package `cc_test_executable` target names in `after` that back a consolidated
+# test package `<name>` (either listed in `deps` of `fuchsia_unittest_package("<name>")` /
+# `fuchsia_test_package("<name>")` or setting `output_name = "<name>"`).
+def consolidated_cc_test_bins(after, name, new_map):
+    if not after:
+        return set()
+    cc_bins = {
+        tname for tname, (ttypes, _) in new_map.items() if "cc_test_executable" in ttypes
+    }
+    if not cc_bins:
+        return set()
+    matched = set()
+    for pkg_tmpl in ("fuchsia_unittest_package", "fuchsia_test_package"):
+        pkg_body = gn_target_body(after, pkg_tmpl, name)
+        if not pkg_body:
+            continue
+        for dm in re.finditer(r'"(?://[^":]+:|:)([^"($]+)', pkg_body):
+            if dm.group(1) in cc_bins:
+                matched.add(dm.group(1))
+    for bname in cc_bins:
+        bbody = gn_target_body(after, "cc_test_executable", bname)
+        if bbody and re.search(r'\boutput_name\s*=\s*"' + re.escape(name) + r'"', bbody):
+            matched.add(bname)
+    return matched or cc_bins
 
 
 # Check whether a pre-migration GN target was a unittest/test component that maps to
@@ -1118,7 +1147,33 @@ for pkg in sorted(candidate_dirs):
                 and new_types == {"cc_test_executable"}
                 and name in bazel_names
             )
-            if is_test_to_cc_test_executable and host_test_lost(pkg, orig_name, after):
+            # Accept a GN target name overloaded across `if (is_host)` (`test()` /
+            # `cc_test_executable()` / `executable()`) and `else` (`fuchsia_unittest_package()` /
+            # `fuchsia_test_package()`) when consolidated into a shared `cc_test_executable()`
+            # binary plus the device test package (and a `host_test()` when built on host).
+            consolidated_bins = (
+                consolidated_cc_test_bins(after, name, new)
+                if (
+                    old_types
+                    <= {
+                        "fuchsia_unittest_package",
+                        "fuchsia_test_package",
+                        "test",
+                        "cc_test_executable",
+                        "executable",
+                    }
+                    and bool(old_types & {"fuchsia_unittest_package", "fuchsia_test_package"})
+                    and bool(old_types & {"test", "cc_test_executable", "executable"})
+                    and new_types <= {"fuchsia_unittest_package", "fuchsia_test_package"}
+                    and name in bazel_names
+                )
+                else set()
+            )
+            is_consolidated_host_and_device_test_pkg = bool(consolidated_bins)
+            if (
+                is_test_to_cc_test_executable
+                or (is_consolidated_host_and_device_test_pkg and "test" in old_types)
+            ) and host_test_lost(pkg, orig_name, after, consolidated_bins):
                 _emit(
                     findings,
                     "host_test_lost",
@@ -1237,6 +1292,7 @@ for pkg in sorted(candidate_dirs):
             if new_types != old_types and not (
                 is_cc_test_executable_conversion
                 or is_test_to_cc_test_executable
+                or is_consolidated_host_and_device_test_pkg
                 or is_executable_to_cc_test_executable
                 or is_test_suite_conversion
                 or is_host_tool_conversion

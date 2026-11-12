@@ -1614,6 +1614,136 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
             sh_txt,
         )
 
+    def test_16_resolve_highest_enclosing_groups_bounds_gn_refs_and_stops_at_product_roots(
+        self,
+    ) -> None:
+        # 1. `test_data` fixture binaries transitively reachable from
+        #    `//bundles/buildbot/core` must NOT climb into `//:all_package_manifest_paths`
+        #    or `//build/images/...`, must memoize `gn_refs_fn` across sibling
+        #    targets, and must emit no redundant scoped developer roots.
+        calls: list[str] = []
+        refs_graph = {
+            "//src/sys/test_runners/gtest/test_data:sample_a": [
+                "//src/sys/test_runners/gtest/test_data:gtest-test-data"
+            ],
+            "//src/sys/test_runners/gtest/test_data:sample_b": [
+                "//src/sys/test_runners/gtest/test_data:gtest-test-data"
+            ],
+            "//src/sys/test_runners/gtest/test_data:gtest-test-data": [
+                "//src/sys/test_runners/gtest:tests"
+            ],
+            "//bundles/buildbot/core:hermetic_tests": [
+                "//:all_package_manifest_paths",
+                "//build/images/fuchsia:fuchsia",
+            ],
+            "//:all_package_manifest_paths": ["//:default"],
+        }
+
+        def tracked_refs(lbl: str) -> list[str]:
+            calls.append(lbl)
+            return refs_graph.get(lbl, [])
+
+        gn_files = {
+            "src/sys/test_runners/gtest/test_data": (
+                'test("sample_a") { sources = [ "a.cc" ] }\n'
+                'test("sample_b") { sources = [ "b.cc" ] }\n'
+                'fuchsia_package("gtest-test-data") { deps = [ ":sample_a", ":sample_b" ] }\n'
+            ),
+            "src/sys/test_runners/gtest": (
+                'group("tests") { deps = [ "test_data:gtest-test-data" ] }\n'
+            ),
+            "src/sys": 'group("tests") { deps = [ "test_runners/gtest:tests" ] }\n',
+            "bundles/buildbot/core": (
+                'group("hermetic_tests") { deps = [ "//src/sys:tests" ] }\n'
+            ),
+        }
+        uncovered = [
+            {
+                "label": "//src/sys/test_runners/gtest/test_data:sample_a",
+                "is_host": False,
+            },
+            {
+                "label": "//src/sys/test_runners/gtest/test_data:sample_b",
+                "is_host": False,
+            },
+        ]
+        host_roots, dev_roots = vtp.resolve_highest_enclosing_groups(
+            uncovered, tracked_refs, gn_files
+        )
+        self.assertEqual(host_roots, [])
+        self.assertEqual(dev_roots, [])
+        self.assertNotIn("//:all_package_manifest_paths", calls)
+        self.assertNotIn("//bundles/buildbot/core:hermetic_tests", calls)
+        self.assertEqual(
+            calls.count(
+                "//src/sys/test_runners/gtest/test_data:gtest-test-data"
+            ),
+            1,
+        )
+
+        # 2. Enclosing groups do not climb into non-group ZBI/assembly targets,
+        #    and `max_gn_refs_calls` caps total subprocess invocations.
+        chain_calls = 0
+
+        def runaway_refs(lbl: str) -> list[str]:
+            nonlocal chain_calls
+            chain_calls += 1
+            idx = (
+                int(lbl.rsplit("_", 1)[-1])
+                if "_" in lbl and lbl.rsplit("_", 1)[-1].isdigit()
+                else 0
+            )
+            return [f"//src/other:non_group_{idx + 1}"]
+
+        h2, d2 = vtp.resolve_highest_enclosing_groups(
+            [{"label": "//src/leaf:my_bin_test", "is_host": False}],
+            runaway_refs,
+            {"src/leaf": 'test("my_bin_test") {}\ngroup("tests") {}\n'},
+            max_gn_refs_calls=5,
+        )
+        self.assertEqual(chain_calls, 5)
+        self.assertEqual(d2, ["//src/leaf:tests"])
+        self.assertEqual(h2, [])
+
+        # Verify that a consolidated C++ test binary (`<stem>_tests_bin`) wrapped
+        # by `host_test` in GN without `gn_output_name` matches a baseline
+        # `test("<stem>_tests")` host entry 1:1 in Case 2 dual-build.
+        host_before = _host_entry(
+            "host_x64/widget_tests",
+            label="//src/lib/widget:widget_tests(//build/toolchain:host_x64)",
+            source_label="//src/lib/widget:widget_tests",
+        )
+        host_bz_after = _host_entry(
+            "host_x64/widget_tests_host_test",
+            label="@@//src/lib/widget:widget_tests_host_test",
+            source_label="//src/lib/widget:widget_tests_host_test",
+        )
+        host_gn_after = _host_entry(
+            "host_x64/widget_tests_bin",
+            label="//src/lib/widget:widget_tests_bin(//build/toolchain:host_x64)",
+            source_label="//src/lib/widget:widget_tests_bin",
+        )
+        widget_states = {
+            "//src/lib/widget": vtp.PackageState(
+                pkg_dir="src/lib/widget",
+                before_gn='if (is_host) { test("widget_tests") {} }\n',
+                after_gn=(
+                    'if (is_host) { host_test("widget_tests_host_test") {} }\n'
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'cc_test_executable("widget_tests_bin") {}\n'
+                ),
+                after_bazel='fx_cc_test_binary(name = "widget_tests_bin")\n',
+            )
+        }
+        self.assertEqual(
+            vtp.verify_parity(
+                [host_before],
+                [host_bz_after, host_gn_after],
+                widget_states,
+            ),
+            [],
+        )
+
 
 def main() -> None:
     global _CHECKS_DIR

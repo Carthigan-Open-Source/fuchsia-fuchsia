@@ -9,8 +9,9 @@ set -euo pipefail
 # 1. speculative_empty_unit_test: a Bazel rustc_test / host_rustc_test with
 #    crate = ":<lib>" (or with_unit_tests on the library) whose crate sources
 #    contain no test functions, when the library's GN target at
-#    $PLANTER_CHANGE_BASE had no with_unit_tests (or set with_unit_tests = true
-#    without ever wiring :<lib>_test into the GN build graph).
+#    $PLANTER_CHANGE_BASE had no with_unit_tests or standalone rustc_test (or
+#    set with_unit_tests = true without ever wiring :<lib>_test into the GN
+#    build graph).
 # 2. speculative_host_unit_test: a wrap_host_rust_test wrapper for a unit test
 #    that only ran on Fuchsia in base BUILD.gn.
 # 3. redundant_empty_unit_test_todo: a newly added # TODO comment in BUILD.bazel
@@ -357,6 +358,7 @@ def parse_bazel_rust_targets(d, text):
                 libs[name] = {
                     "rule": rule,
                     "line": stmt.lineno,
+                    "crate_name": _const_str(kws.get("crate_name")) or name.replace("-", "_"),
                     "sources": srcs,
                     "has_tests": sources_have_tests(srcs),
                     "has_with_unit_tests": has_wut,
@@ -441,15 +443,70 @@ def is_gn_unit_test_wired(d, no_comments, name):
     return False
 
 
-def base_gn_test_status(d, base_gn, name, crate_has_tests):
+# Check whether base BUILD.gn defined a standalone rustc_test / host_rustc_test
+# for crate `name` (by matching test target name stems or overlapping .rs sources).
+def base_gn_has_standalone_unit_test(
+    d, no_comments, name, lib_info=None, test_name=None, lib_gn_body=""
+):
+    pkg = os.path.join(workdir, d)
+    lib_rel_srcs = set()
+    if lib_info:
+        for p in lib_info.get("sources", ()):
+            rel = os.path.relpath(p, pkg).replace("\\", "/").lstrip("./")
+            if rel.endswith(".rs"):
+                lib_rel_srcs.add(rel)
+    if lib_gn_body:
+        for s in re.findall(r'"([^"]+\.rs)"', lib_gn_body):
+            lib_rel_srcs.add(s.lstrip("./"))
+    stems = {name, name.replace("-", "_")}
+    if lib_info and lib_info.get("crate_name"):
+        cn = lib_info["crate_name"]
+        stems.update((cn, cn.replace("-", "_")))
+    if lib_gn_body:
+        cm = re.search(r'\bcrate_name\s*=\s*"([^"]+)"', lib_gn_body)
+        if cm:
+            stems.update((cm.group(1), cm.group(1).replace("-", "_")))
+    cand_test_names = set()
+    for stem in stems:
+        for suffix in ("", "_test", "_tests", "_unittests", "_lib_test", "_bin_test"):
+            cand_test_names.add(f"{stem}{suffix}".replace("-", "_"))
+    if test_name:
+        cand_test_names.add(test_name.replace("-", "_"))
+
+    for tm in re.finditer(
+        r'\b(?:rustc_test|host_rustc_test)\(\s*"([^"]+)"\s*\)\s*\{', no_comments
+    ):
+        gn_tname = tm.group(1)
+        tbody = block_at(no_comments, tm.end() - 1, "{", "}")
+        gn_rs = {s.lstrip("./") for s in re.findall(r'"([^"]+\.rs)"', tbody)}
+        if gn_rs and lib_rel_srcs:
+            if gn_rs & lib_rel_srcs:
+                return True
+            continue
+        if gn_tname.replace("-", "_") in cand_test_names and f'":{name}"' not in tbody:
+            return True
+    return False
+
+
+def base_gn_test_status(d, base_gn, name, crate_has_tests, lib_info=None, test_name=None):
     if base_gn is None:
         return True, False, False
     no_comments = re.sub(r"#[^\n]*", "", base_gn)
     wired = is_gn_unit_test_wired(d, no_comments, name)
     m = re.search(r'\b(\w+)\(\s*"' + re.escape(name) + r'"\s*\)\s*\{', no_comments)
+    lib_gn_body = block_at(no_comments, m.end() - 1, "{", "}") if m else ""
+    if base_gn_has_standalone_unit_test(
+        d,
+        no_comments,
+        name,
+        lib_info=lib_info,
+        test_name=test_name,
+        lib_gn_body=lib_gn_body,
+    ):
+        return True, False, False
     if m:
         tmpl_name = m.group(1)
-        body = block_at(no_comments, m.end() - 1, "{", "}")
+        body = lib_gn_body
         if re.search(r"\bwith_unit_tests\s*=\s*false\b", body):
             return False, True, False
         gn_set_wut = bool(re.search(r"\bwith_(?:host_)?unit_tests\s*=\s*true\b", body))
@@ -566,7 +623,7 @@ def check_speculative_unit_tests(d, parsed, base_gn, base_parsed=None):
         ):
             continue
         had_tests, explicit_false, unwired_noop = base_gn_test_status(
-            d, base_gn, name, info["has_tests"]
+            d, base_gn, name, info["has_tests"], lib_info=info
         )
         if explicit_false or (not had_tests and not info["has_tests"]):
             report_empty_unit_test(
@@ -591,7 +648,7 @@ def check_speculative_unit_tests(d, parsed, base_gn, base_parsed=None):
         if lib not in libs or libs[lib]["rule"] not in SPECULATIVE_TEST_LIB_RULES:
             continue
         had_tests, explicit_false, unwired_noop = base_gn_test_status(
-            d, base_gn, lib, libs[lib]["has_tests"]
+            d, base_gn, lib, libs[lib]["has_tests"], lib_info=libs[lib], test_name=tname
         )
         if explicit_false or (not had_tests and not libs[lib]["has_tests"]):
             report_empty_unit_test(

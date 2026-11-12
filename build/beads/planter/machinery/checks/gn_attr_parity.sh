@@ -53,6 +53,10 @@ try:
     import planter_check_lib as pcl
 except ImportError:
     pcl = None
+try:
+    import rdeps_lib
+except ImportError:
+    rdeps_lib = None
 
 workdir = os.path.abspath(sys.argv[2])
 target_dir = sys.argv[3].strip().strip("/")
@@ -1072,9 +1076,12 @@ def check_testonly_dropped_from_gn(
         before_bt[-1], before_pkg_default_testonly
     ):
         return None
-    if cur is not None and before_bt is not None:
+    if cur is not None:
         cur_code = re.sub(r"#[^\n]*", "", cur[2])
-        if re.search(r"(?<![\w.])testonly\s*=\s*true\b", cur_code):
+        if re.search(r"(?<![\w.])testonly\s*=\s*true\b", cur_code) and (
+            before_bt is not None
+            or bool(_find_non_testonly_bazel_rdeps(pkg, {bt_name}).get(bt_name))
+        ):
             return None
     return {
         "source": "gn_attr_parity",
@@ -1100,9 +1107,175 @@ def check_testonly_dropped_from_gn(
     }
 
 
+NON_TESTONLY_EXEMPT_BAZEL_RULES = (
+    "assembly_input_bundle",
+    "cc_test_executable",
+    "fuchsia_test_component",
+    "fuchsia_unittest_component",
+    "fuchsia_unittest_package",
+    "fuchsia_test_package",
+    "fx_bootfs_files_package",
+    "host_shac_test",
+    "icu_assembly_input_bundle",
+    "platform_artifacts",
+    "prebuilt_package",
+    "test_suite",
+)
+INHERENTLY_TESTONLY_RULE_SUFFIXES = (
+    "_test",
+    "_tests",
+    "_test_binary",
+    "_test_package",
+    "_test_component",
+    "_unittest_component",
+    "_unittest_package",
+)
+NON_DEP_BAZEL_KWARGS = {
+    "applicable_licenses",
+    "binary_name",
+    "component_name",
+    "crate_name",
+    "name",
+    "package_name",
+    "visibility",
+}
+_non_testonly_rdeps_cache = {}
+
+
+# Find non-testonly BUILD.bazel targets across the checkout that depend on `//{pkg}:<name>`.
+def _find_non_testonly_bazel_rdeps(pkg, cand_names):
+    if not pkg or not cand_names or rdeps_lib is None:
+        return {}
+    cache_key = (pkg, tuple(sorted(cand_names)))
+    if cache_key in _non_testonly_rdeps_cache:
+        return _non_testonly_rdeps_cache[cache_key]
+    hits = {}
+    pkg_base = os.path.basename(pkg)
+    self_bz = os.path.abspath(os.path.join(workdir, pkg, "BUILD.bazel"))
+    ref_files = rdeps_lib.grep_checkout_files(
+        workdir, ["-e", f"//{pkg}"], ["BUILD.bazel", "*/BUILD.bazel"]
+    )
+    for ref_abs in sorted(ref_files):
+        if os.path.abspath(ref_abs) == self_bz or not os.path.isfile(ref_abs):
+            continue
+        try:
+            ref_src = open(ref_abs, encoding="utf-8").read()
+            ref_tree = ast.parse(ref_src, filename=ref_abs)
+        except Exception:
+            continue
+        ref_rel_dir = os.path.dirname(os.path.relpath(ref_abs, workdir)).replace(
+            os.sep, "/"
+        ).strip("/")
+        ref_pkg_def_to = bazel_has_default_testonly(ref_tree)
+        ref_top_vars = {}
+        for stmt in ref_tree.body:
+            if isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        ref_top_vars[tgt.id] = eval_starlark(stmt.value, ref_top_vars)
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                call = stmt.value
+                r_rule = call.func.id if isinstance(call.func, ast.Name) else None
+                if not r_rule:
+                    continue
+                if (
+                    r_rule in BAZEL_TEST_RULES
+                    or r_rule in NON_TESTONLY_EXEMPT_BAZEL_RULES
+                    or r_rule.endswith(INHERENTLY_TESTONLY_RULE_SUFFIXES)
+                ):
+                    continue
+                r_kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
+                if _bazel_target_has_testonly(r_kws, ref_pkg_def_to):
+                    continue
+                nm_node = r_kws.get("name")
+                r_name = (
+                    nm_node.value
+                    if isinstance(nm_node, ast.Constant) and isinstance(nm_node.value, str)
+                    else "?"
+                )
+                dep_labels = set()
+                for kw_name, kw_val in r_kws.items():
+                    if kw_name in NON_DEP_BAZEL_KWARGS:
+                        continue
+                    for raw_l in eval_starlark(kw_val, ref_top_vars):
+                        if isinstance(raw_l, str):
+                            dep_labels.add(raw_l.lstrip("@").strip())
+                for bt_name in cand_names:
+                    full_lbl = f"//{pkg}:{bt_name}"
+                    matched = full_lbl in dep_labels or (
+                        bt_name == pkg_base and f"//{pkg}" in dep_labels
+                    )
+                    if matched and bt_name not in hits:
+                        if ref_rel_dir == rdeps_lib.VG_ROOT or ref_rel_dir.startswith(
+                            rdeps_lib.VG_ROOT + "/"
+                        ):
+                            hits[bt_name] = "an existing non-testonly Bazel target"
+                        else:
+                            hits[bt_name] = f"`//{ref_rel_dir}:{r_name}`"
+    _non_testonly_rdeps_cache[cache_key] = hits
+    return hits
+
+
+# Flag newly added `testonly = True` on a Bazel target when non-testonly Bazel callers depend on it.
+def check_testonly_breaks_non_testonly_bazel_rdeps(
+    pkg,
+    gn_rel,
+    bazel_rel,
+    bazel_targets,
+    pkg_default_testonly,
+    before_bazel_targets,
+    before_pkg_default_testonly,
+):
+    cand_targets = {}
+    for bt_name, bt_val in sorted(bazel_targets.items()):
+        bt_rule, bt_line, _, bt_kws = bt_val
+        if (
+            bt_rule in BAZEL_TEST_RULES
+            or bt_rule in NON_TESTONLY_EXEMPT_BAZEL_RULES
+            or bt_rule.endswith(INHERENTLY_TESTONLY_RULE_SUFFIXES)
+        ):
+            continue
+        if not _bazel_target_has_testonly(bt_kws, pkg_default_testonly):
+            continue
+        before_bt = before_bazel_targets.get(bt_name)
+        if before_bt is not None and _bazel_target_has_testonly(
+            before_bt[-1], before_pkg_default_testonly
+        ):
+            continue
+        cand_targets[bt_name] = (bt_rule, bt_line)
+    if not cand_targets:
+        return []
+    broken_callers = _find_non_testonly_bazel_rdeps(pkg, set(cand_targets.keys()))
+    out = []
+    for bt_name, caller_desc in sorted(broken_callers.items()):
+        bt_rule, bt_line = cand_targets[bt_name]
+        _emit(
+            out,
+            "testonly_breaks_non_testonly_bazel_rdep",
+            "error",
+            bazel_rel,
+            bt_line,
+            (
+                f'Target `{bt_rule}(name = "{bt_name}")` in `{bazel_rel}` sets '
+                f"`testonly = True` (or `default_testonly = True`), but {caller_desc} "
+                f"depends on `//{pkg}:{bt_name}` without `testonly = True`, causing "
+                "Bazel analysis to fail (`non-test target ... depends on testonly "
+                f"target '//{pkg}:{bt_name}'`)."
+            ),
+            (
+                f'Omit `testonly = True` on `{bt_rule}(name = "{bt_name}")` in '
+                f"`{bazel_rel}` so non-testonly Bazel reverse dependencies continue "
+                f"to build, and preserve `testonly = true` in `{gn_rel}` via a "
+                "documented `# @bazel2gn:raw_attribute:testonly = true` comment "
+                f"directly above `{bt_name}` (then re-run `fx bazel2gn -d {pkg}`)."
+            ),
+        )
+    return out
+
+
 # Verify that a custom GN `name`, `output_name`, or `crate_name` on a migrated target at
-# $PLANTER_CHANGE_BASE is preserved on the generated GN target (via `crate_name` or
-# `binary_name` in BUILD.bazel for `rustc_test` / `rustc_binary`).
+# $PLANTER_CHANGE_BASE is preserved on the generated GN target (via `crate_name` on
+# `rustc_test` or `binary_name` on `rustc_binary` in BUILD.bazel).
 def check_custom_output_or_crate_name_dropped(
     pkg, gn_rel, bazel_rel, name, tmpl, bt_rule, bt_line, gn_top, cur, cur_top
 ):
@@ -1201,6 +1374,265 @@ def check_custom_output_or_crate_name_dropped(
             ),
         }
     return None
+
+
+GN_INV_TOKEN_RE = re.compile(
+    r"\}\s*else\s+if\s*\(((?:[^(){}\"]|\"(?:\\.|[^\"\\])*\"|\([^()\"{}]*\))+)\)\s*\{"
+    r"|\}\s*(else)\s*\{"
+    r"|\bif\s*\(((?:[^(){}\"]|\"(?:\\.|[^\"\\])*\"|\([^()\"{}]*\))+)\)\s*\{"
+    r"|\b([A-Za-z_]\w*)\(\s*\"([^\"$]+)\"\s*\)\s*\{"
+    r"|\"(?:\\.|[^\"\\])*\""
+    r"|\{|\}"
+)
+GN_BIN_TEMPLATES = (
+    "executable",
+    "test",
+    "cc_test_executable",
+    "rustc_binary",
+    "rustc_test",
+)
+
+
+# Parse GN target invocations with enclosing `if (...)` / `else` platform state.
+def _iter_gn_target_invocations_with_platform(text):
+    if not text:
+        return []
+    local_templates = _extract_local_gn_templates(text)
+    cleaned = "\n".join(
+        re.sub(r'("(?:\\.|[^"\\])*")|#.*$', lambda m: m.group(1) or "", ln)
+        for ln in text.splitlines()
+    )
+    file_is_host_only = bool(
+        re.search(r"(?m)^\s*assert\(\s*(?:is_host|!\s*is_fuchsia)\b", cleaned)
+    )
+    stack = []
+    invocations = []
+    for m in GN_INV_TOKEN_RE.finditer(cleaned):
+        tok = m.group(0)
+        line = cleaned.count("\n", 0, m.start()) + 1
+        if m.group(1) is not None:
+            if stack:
+                stack.pop()
+            stack.append(("if", _normalize_platform_cond(m.group(1))))
+        elif m.group(2) is not None:
+            prev_cond = stack.pop()[1] if stack else ""
+            if prev_cond == "is_host":
+                stack.append(("if", "is_fuchsia"))
+            elif prev_cond == "is_fuchsia":
+                stack.append(("if", "is_host"))
+            else:
+                stack.append(("if", "else"))
+        elif m.group(3) is not None:
+            stack.append(("if", _normalize_platform_cond(m.group(3))))
+        elif m.group(4) is not None:
+            tmpl, tname = m.group(4), m.group(5)
+            if tmpl in NOT_TARGETS:
+                stack.append(("other", ""))
+                continue
+            is_host_only = file_is_host_only or any(
+                item[0] == "if" and item[1] == "is_host" for item in stack
+            )
+            stack.append(("target", tmpl, tname, line, m.end(), is_host_only))
+        elif tok == "{":
+            stack.append(("other", ""))
+        elif tok == "}" and stack:
+            top = stack.pop()
+            if top[0] == "target":
+                _, tmpl, tname, tline, bstart, is_host_only = top
+                body = cleaned[bstart : m.start()]
+                if tmpl in local_templates:
+                    body = local_templates[tmpl] + "\n" + body
+                if re.search(r"\bassert\(\s*(?:is_host|!\s*is_fuchsia)\b", body):
+                    is_host_only = True
+                invocations.append((tmpl, tname, tline, body, is_host_only))
+    return invocations
+
+
+# Collect `host_test("<ht_name>")` blocks in `gn_text` mapped by their local binary dep.
+def _collect_gn_host_test_binary_paths(gn_text, pkg):
+    out = {}
+    if not gn_text:
+        return out
+    for m in GN_TARGET.finditer(gn_text):
+        if m.group(1) != "host_test":
+            continue
+        ht_name = m.group(2)
+        depth, i = 1, m.end()
+        while i < len(gn_text) and depth:
+            depth += {"{": 1, "}": -1}.get(gn_text[i], 0)
+            i += 1
+        body = gn_text[m.end() : i - 1]
+        body_start_line = gn_text.count("\n", 0, m.end()) + 1
+        bp_m = re.search(
+            r'^\s*binary_path\s*=\s*"\$root_out_dir/([^"$]+)"', body, re.M
+        )
+        if not bp_m:
+            continue
+        bp_val = bp_m.group(1).strip()
+        bp_line = body_start_line + body.count("\n", 0, bp_m.start())
+        dep_pat = (
+            r'"(?::|//'
+            + re.escape(pkg)
+            + r':)([A-Za-z0-9_.-]+)(?:\([^"]*\))?"'
+        )
+        for dep_m in re.finditer(dep_pat, body):
+            out.setdefault(dep_m.group(1), (ht_name, bp_val, bp_line))
+    return out
+
+
+# Check that `gn_output_name` on a Fuchsia-toolchain binary does not introduce a new
+# default-toolchain `output_name` colliding with a same-package target (such as
+# `fuchsia_unittest_package`) or copying an `is_host`-only binary name, and verify
+# that `host_test()` `binary_path` in BUILD.gn matches its binary target's output name.
+def check_fuchsia_toolchain_gn_output_name_cycle(
+    pkg,
+    gn_rel,
+    bazel_rel,
+    before,
+    after,
+    bazel_targets,
+    top_vars,
+    before_top_lists,
+    after_top_lists,
+    has_gn_sentinel=False,
+):
+    if not has_gn_sentinel or not before or not after:
+        return []
+    before_invs = _iter_gn_target_invocations_with_platform(before)
+    after_invs = _iter_gn_target_invocations_with_platform(after)
+
+    fuchsia_base_bin_outputs = set()
+    host_only_base_bin_outputs = set()
+    for tmpl, tname, _, body, is_host_only in before_invs:
+        if tmpl not in GN_BIN_TEMPLATES:
+            continue
+        gtop = parse_gn_top_attrs(body, before_top_lists)
+        out_vals = gtop.get("output_name") or (
+            gtop.get("name") if tmpl.startswith("rustc_") else None
+        )
+        eff_out = out_vals[0] if out_vals else tname
+        if is_host_only:
+            host_only_base_bin_outputs.add(eff_out)
+        else:
+            fuchsia_base_bin_outputs.add(eff_out)
+
+    fuchsia_non_bin_targets = {}
+    for tmpl, tname, _, _, is_host_only in before_invs + after_invs:
+        if not is_host_only and tmpl not in GN_BIN_TEMPLATES:
+            fuchsia_non_bin_targets.setdefault(tname, tmpl)
+
+    after_bin_outputs = {}
+    after_fuchsia_bins = {}
+    for tmpl, tname, tline, body, is_host_only in after_invs:
+        if tmpl not in GN_BIN_TEMPLATES:
+            continue
+        gtop = parse_gn_top_attrs(body, after_top_lists)
+        out_vals = gtop.get("output_name") or (
+            gtop.get("name") if tmpl.startswith("rustc_") else None
+        )
+        eff_out = (
+            out_vals[0]
+            if out_vals
+            else (tname.replace("-", "_") if tmpl.startswith("rustc_") else tname)
+        )
+        after_bin_outputs[tname] = (tmpl, eff_out, tline)
+        if not is_host_only:
+            after_fuchsia_bins[tname] = (tmpl, eff_out, tline)
+
+    host_test_by_bin = _collect_gn_host_test_binary_paths(after, pkg)
+    out_findings = []
+    flagged_bins = set()
+
+    for bt_name, bt_val in sorted(bazel_targets.items()):
+        if bt_name not in after_fuchsia_bins:
+            continue
+        bt_rule, bt_line, _, bt_kws = bt_val
+        gn_out_node = bt_kws.get("gn_output_name")
+        out_vals = (
+            eval_starlark(gn_out_node, top_vars) if gn_out_node is not None else []
+        )
+        out_name = (
+            out_vals[0]
+            if out_vals
+            else after_fuchsia_bins[bt_name][1]
+        )
+        if not out_name or out_name == bt_name:
+            continue
+        if out_name in fuchsia_base_bin_outputs:
+            continue
+        if (
+            out_name not in fuchsia_non_bin_targets
+            and out_name not in host_only_base_bin_outputs
+        ):
+            continue
+        flagged_bins.add(bt_name)
+        rep_line = (
+            getattr(gn_out_node, "lineno", bt_line)
+            if gn_out_node is not None
+            else bt_line
+        )
+        pkg_tmpl = fuchsia_non_bin_targets.get(out_name, "fuchsia_unittest_package")
+        ht_info = host_test_by_bin.get(bt_name)
+        ht_fix = (
+            f'update `binary_path = "$root_out_dir/{bt_name}"` in '
+            f'`host_test("{ht_info[0]}")` in `{gn_rel}`, and '
+            if ht_info and ht_info[1] != bt_name
+            else ""
+        )
+        msg = (
+            f'`{bt_rule}(name = "{bt_name}")` in `{bazel_rel}` sets '
+            f'`gn_output_name = "{out_name}"`, causing `bazel2gn` to emit '
+            f'`output_name = "{out_name}"` in the default Fuchsia toolchain in '
+            f"`{gn_rel}`. At the change base, no Fuchsia-toolchain binary used "
+            f'output name `"{out_name}"` (the Fuchsia binary was `"{bt_name}"`, '
+            f'wrapped by `{pkg_tmpl}("{out_name}")`), so emitting '
+            f'`$root_build_dir/{out_name}` records `{out_name}` in `.ninja_deps` '
+            "for `package_manifest.json` and forms a fatal 4-node Ninja startup "
+            f"dependency cycle with `build {out_name}: phony phony/{pkg}/{out_name}` "
+            "when switching back to a commit without this change "
+            "(https://fxbug.dev/584543989)."
+        )
+        rem = (
+            f'Remove `gn_output_name = "{out_name}"` from '
+            f'`{bt_rule}(name = "{bt_name}")` in `{bazel_rel}`, {ht_fix}'
+            f"re-run `fx bazel2gn -d {pkg}`."
+        )
+        _emit(
+            out_findings,
+            "fuchsia_toolchain_gn_output_name_cycle",
+            "error",
+            bazel_rel,
+            rep_line,
+            msg,
+            rem,
+        )
+
+    for bin_name, (ht_name, bp_val, bp_line) in sorted(host_test_by_bin.items()):
+        if bin_name in flagged_bins or bin_name not in after_bin_outputs:
+            continue
+        bin_tmpl, eff_out, _ = after_bin_outputs[bin_name]
+        if bp_val != eff_out:
+            msg = (
+                f'`host_test("{ht_name}")` in `{gn_rel}` sets '
+                f'`binary_path = "$root_out_dir/{bp_val}"`, but its binary '
+                f'dependency `:{bin_name}` (`{bin_tmpl}("{bin_name}")`) outputs '
+                f'`$root_out_dir/{eff_out}`.'
+            )
+            rem = (
+                f'Update `binary_path = "$root_out_dir/{eff_out}"` in '
+                f'`host_test("{ht_name}")` in `{gn_rel}`.'
+            )
+            _emit(
+                out_findings,
+                "gn_host_test_binary_path_mismatch",
+                "error",
+                gn_rel,
+                bp_line,
+                msg,
+                rem,
+            )
+
+    return out_findings
 
 
 CC_RULES = {
@@ -2337,7 +2769,16 @@ for pkg in sorted(d for d in dirs if d):
                 cur = new_targets.get(name) or new_targets.get(bt_name)
                 cur_top = parse_gn_top_attrs(cur[2], after_top_lists) if cur else None
                 dropped_name = check_custom_output_or_crate_name_dropped(
-                    pkg, gn_rel, bazel_rel, name, tmpl, bt_rule, bt_line, gn_top, cur, cur_top
+                    pkg,
+                    gn_rel,
+                    bazel_rel,
+                    name,
+                    tmpl,
+                    bt_rule,
+                    bt_line,
+                    gn_top,
+                    cur,
+                    cur_top,
                 )
                 if dropped_name:
                     findings.append(dropped_name)
@@ -2358,6 +2799,31 @@ for pkg in sorted(d for d in dirs if d):
                 )
                 if dropped_testonly:
                     findings.append(dropped_testonly)
+            findings.extend(
+                check_testonly_breaks_non_testonly_bazel_rdeps(
+                    pkg,
+                    gn_rel,
+                    bazel_rel,
+                    bazel_targets,
+                    pkg_def_testonly,
+                    before_bazel_targets,
+                    before_pkg_def_testonly,
+                )
+            )
+            findings.extend(
+                check_fuchsia_toolchain_gn_output_name_cycle(
+                    pkg,
+                    gn_rel,
+                    bazel_rel,
+                    before,
+                    after,
+                    bazel_targets,
+                    top_vars,
+                    before_top_lists,
+                    after_top_lists,
+                    has_gn_sentinel=has_after_sentinel,
+                )
+            )
 
 # Check for GN root_out_dir binary output_name collisions on migrated rustc_test targets
 def check_rust_test_output_name_collision():

@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -41,7 +42,7 @@ back, 0 otherwise.
   --list        list the checks and exit
   DIR...        target directories (default: $PLANTER_TARGET_DIRS)"""
 
-SERIAL_BUILD_CHECKS = ("build_verification", "tests_json_parity", "cutover_consistency")
+SERIAL_BUILD_CHECKS = ("tests_json_parity", "build_verification", "cutover_consistency")
 # Must match planter's upload gate (mergeReviewDiffFindings): only visibility_narrowed
 # honors check waivers. Listing other review_diff categories here hides blocking
 # diffengine findings during coder runs that planter's upload gate still rejects.
@@ -150,6 +151,102 @@ if allow_origin_fetch:
     for repo in rl.discover_git_repos(workdir):
         rl.maybe_refresh_repo_origin_main(repo)
 os.environ["PLANTER_SKIP_FETCH"] = "1"
+
+
+# Refresh `prebuilt/tools/shac/shac` from the CIPD version pinned in `manifests/jiri.lock`
+# or `manifests/prebuilts` when `shac.textproto` requires a newer `min_shac_version` (including
+# during `--skip-build` or `--only migration_sanity` preflight runs).
+def _refresh_stale_shac_prebuilt(wdir):
+    if not wdir or not os.path.isdir(wdir):
+        return
+    try:
+        with open(os.path.join(wdir, "shac.textproto"), encoding="utf-8", errors="replace") as f:
+            shac_cfg = f.read()
+    except OSError:
+        return
+    m_req = re.search(r'(?m)^\s*min_shac_version\s*:\s*"(\d+)\.(\d+)\.(\d+)"', shac_cfg)
+    if not m_req:
+        return
+    req_tuple = (int(m_req.group(1)), int(m_req.group(2)), int(m_req.group(3)))
+    shac_dir = os.path.join(wdir, "prebuilt", "tools", "shac")
+    shac_bin = os.path.join(shac_dir, "shac")
+    if os.path.isfile(shac_bin):
+        try:
+            ver_out = subprocess.check_output(
+                [shac_bin, "version"],
+                cwd=wdir,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=10,
+            )
+            m_cur = re.search(r"(\d+)\.(\d+)\.(\d+)", ver_out or "")
+            if m_cur and (int(m_cur.group(1)), int(m_cur.group(2)), int(m_cur.group(3))) >= req_tuple:
+                return
+        except Exception:
+            pass
+    arch = "arm64" if os.uname().machine in ("aarch64", "arm64") else "amd64"
+    cipd_pkg = f"fuchsia/shac/linux-{arch}"
+    pinned_ver = ""
+    try:
+        with open(os.path.join(wdir, "manifests", "jiri.lock"), encoding="utf-8", errors="replace") as f:
+            for entry in json.load(f):
+                if isinstance(entry, dict) and entry.get("package") == cipd_pkg:
+                    pinned_ver = str(entry.get("version", "")).strip()
+                    if pinned_ver:
+                        break
+    except Exception:
+        pass
+    if not pinned_ver:
+        try:
+            with open(os.path.join(wdir, "manifests", "prebuilts"), encoding="utf-8", errors="replace") as f:
+                m_pb = re.search(
+                    r'name="fuchsia/shac/\$\{platform\}"[\s\S]{0,300}?version="([^"]+)"',
+                    f.read(),
+                )
+                if m_pb:
+                    pinned_ver = m_pb.group(1).strip()
+        except OSError:
+            pass
+    cipd_bin = os.path.join(wdir, ".jiri_root", "bin", "cipd")
+    if not os.path.isfile(cipd_bin):
+        cipd_bin = shutil.which("cipd") or ""
+    if not pinned_ver or not cipd_bin or not os.path.isdir(shac_dir):
+        return
+    tmp_dir = None
+    tmp_bin = None
+    try:
+        tmp_dir = tempfile.mkdtemp(prefix="planter-cipd-shac-")
+        subprocess.run(
+            [cipd_bin, "export", "-root", tmp_dir, "-ensure-file", "-"],
+            input=f"{cipd_pkg} {pinned_ver}\n",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        exported_shac = os.path.join(tmp_dir, "shac")
+        if not os.path.isfile(exported_shac):
+            return
+        fd, tmp_bin = tempfile.mkstemp(dir=shac_dir, prefix=".shac-prebuilt.")
+        os.close(fd)
+        shutil.copyfile(exported_shac, tmp_bin)
+        os.chmod(tmp_bin, 0o755)
+        os.replace(tmp_bin, shac_bin)
+        tmp_bin = None
+    except Exception:
+        pass
+    finally:
+        if tmp_bin and os.path.lexists(tmp_bin):
+            try:
+                os.unlink(tmp_bin)
+            except OSError:
+                pass
+        if tmp_dir and os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+_refresh_stale_shac_prebuilt(workdir)
 
 # Preserve the caller's raw PLANTER_CHANGE_BASE before resolving PLANTER_RESOLVED_CHANGE_BASE
 # so child checks can detect premature pre-upload Git commits when PLANTER_CHANGE_BASE=HEAD.
@@ -556,14 +653,19 @@ def _format_clean_pass_summary(findings_list, changed_raw):
     has_changed = bool((changed_raw or "").strip())
     is_blocked_unmigrated = any(
         f.get("category")
-        in ("target_blocked_by_unmigrated_deps", "target_directory_missing")
+        in (
+            "target_blocked_by_unmigrated_deps",
+            "target_directory_missing",
+            "target_already_migrated",
+        )
         for f in findings_list
     )
     if not has_changed and is_blocked_unmigrated:
         return (
             "RESULT: PASS: no blocking findings in live `$PLANTER_PROJECT_DIR` "
-            "checks (target directory is blocked by unmigrated upstream "
-            "dependencies or no longer exists in the checkout, and has no "
+            "checks (target directory is already migrated at the change base, "
+            "blocked by unmigrated upstream dependencies, or no longer exists "
+            "in the checkout, and has no "
             "migration diff). Keep `modified_files` set to `[]`, `test_footers` "
             "set to `[\"fx lint\"]`, and `disputed_findings` set to `[]` in "
             "`CoderReport` (including on retry rounds). Planter's post-turn "
@@ -587,7 +689,9 @@ def _format_clean_pass_summary(findings_list, changed_raw):
         )
     return (
         "RESULT: PASS: no blocking findings in live `$PLANTER_PROJECT_DIR` "
-        "checks. Set `disputed_findings` to `[]` in `CoderReport`."
+        "checks. Set `disputed_findings` to `[]` in `CoderReport` (drop any "
+        "prior-patchset or Gerrit thread disputes for checks that now pass; "
+        "never run in-tree `build/beads/` check scripts directly)."
     )
 
 

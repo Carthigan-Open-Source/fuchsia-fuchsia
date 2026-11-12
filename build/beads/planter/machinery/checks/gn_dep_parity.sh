@@ -20,8 +20,10 @@ set -euo pipefail
 # 1. dep_label_substituted (error): a dependency was swapped for another target
 #    of the same package that still exists, e.g. a GN-only `<lib>_static`
 #    wrapper above the dependency's BAZEL2GN SENTINEL replaced by the `<lib>`
-#    it wraps. Such wrappers exist to add GN configs or link settings; the swap
-#    builds in Bazel but breaks GN links. Pure forwarding groups (whose
+#    it wraps, or a GN `shared_library` / `sdk_shared_library` /
+#    `loadable_module` replaced in BUILD.bazel by a sibling static/source_set
+#    library (directly or masked by `# @bazel2gn:path_overwrite:`). Pure
+#    forwarding groups (whose
 #    forwarded targets also do not count as newly added substitutes for other
 #    removed dependencies), GN groups replacing a migrated GN test target with
 #    `bazel_test_suite` and/or `<package_name>-gn`, `test_deps`-only entries on
@@ -63,7 +65,12 @@ if len(sys.argv) > 3 and sys.argv[3]:
     sys.path.insert(0, os.path.abspath(sys.argv[3]))
 import planter_check_lib as pcl
 
-change_base = (os.environ.get("PLANTER_RESOLVED_CHANGE_BASE") or os.environ.get("PLANTER_CHANGE_BASE") or "HEAD").strip()
+change_base = (
+    os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
+    or (pcl.resolve_change_base(workdir) if pcl is not None else "")
+    or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
+    or "HEAD"
+)
 
 GN_DEP_ATTRS = (
     "deps",
@@ -1024,6 +1031,14 @@ def collect_expanded_forwarding_groups(removed_labels, new_all):
     return expanded_groups, accounted
 
 
+_FILE_STAGING_TEMPLATES = (
+    "host_test_data",
+    "resource",
+    "resource_group",
+    "resource_tree",
+)
+
+
 # Filter added dependencies to compatible non-test GN targets in the same package
 # when checking for sibling library wrapper substitutions.
 def non_test_substitutes(added_labels, dep_pkg, removed_info=None):
@@ -1039,9 +1054,12 @@ def non_test_substitutes(added_labels, dep_pkg, removed_info=None):
             "renamed_binary",
         ):
             continue
-        # Runtime `host_test_data` targets stage files and never substitute for
-        # compiled library targets (or vice versa).
-        if (removed_tmpl == "host_test_data") != (cand_tmpl == "host_test_data"):
+        # File-staging targets (`host_test_data`, `resource`, `resource_group`,
+        # `resource_tree`) never substitute for compiled library/binary targets
+        # (or vice versa).
+        if (removed_tmpl in _FILE_STAGING_TEMPLATES) != (
+            cand_tmpl in _FILE_STAGING_TEMPLATES
+        ):
             continue
         out.append(cand)
     return out
@@ -1480,7 +1498,9 @@ def rust_crate_idents(label, seen=()):
     elif t_name.endswith("_rust_common"):
         idents.add("fidl_" + t_name[:-12].replace(".", "_").replace("-", "_") + "__common")
     elif t_name.endswith("_rust"):
-        idents.add("fidl_" + t_name[:-5].replace(".", "_").replace("-", "_"))
+        stem = t_name[:-5].replace(".", "_").replace("-", "_")
+        idents.add("fidl_" + stem)
+        idents.add("bind_" + stem)
     else:
         bzl_info = bazel_target_crate_info(dep_pkg, t_name)
         if bzl_info and bzl_info[0] == "alias":
@@ -1711,7 +1731,12 @@ _env_changed = os.environ.get("PLANTER_CHANGED_FILES")
 changed_all = (
     [l.strip() for l in _env_changed.splitlines() if l.strip()]
     if _env_changed is not None
-    else git_lines(["diff", "--name-only", change_base]) + git_lines(["ls-files", "--others", "--exclude-standard"])
+    else (
+        pcl.changed_files(workdir, change_base)
+        if pcl is not None
+        else git_lines(["diff", "--name-only", change_base])
+        + git_lines(["ls-files", "--others", "--exclude-standard"])
+    )
 )
 changed_set = set(changed_all)
 for p in changed_all:
@@ -1740,15 +1765,163 @@ def _emit(findings, category, severity, file, line, message, remediation=""):
     if remediation:
         d["remediation"] = remediation
     findings.append(d)
+
+
+SHARED_LIB_TEMPLATES = {"shared_library", "sdk_shared_library", "loadable_module"}
+STATIC_LIB_TEMPLATES = {
+    "source_set",
+    "static_library",
+    "sdk_source_set",
+    "sdk_static_library",
+    "library_headers",
+}
+BAZEL_STATIC_LIB_RULES = (
+    "fx_cc_library",
+    "fx_cc_library_headers",
+    "idk_cc_source_set",
+    "idk_cc_static_library",
+    "cc_library",
+)
+
+
+# Determine whether a label resolves to a static or source_set C/C++ library in GN or Bazel.
+def is_static_lib(label):
+    info, _ = resolve(label, now=True)
+    if info and info["tmpl"] in STATIC_LIB_TEMPLATES:
+        return True
+    dep_pkg, dep_name = split(label)
+    bz = new_text(f"{dep_pkg}/BUILD.bazel") or ""
+    if not bz:
+        return False
+    bz_clean = gn_code(bz)
+    for m in re.finditer(r"(?m)^\s*(%s)\s*\(" % "|".join(BAZEL_STATIC_LIB_RULES), bz_clean):
+        end_p = closing(bz_clean, m.end() - 1)
+        call_body = bz_clean[m.end() : end_p]
+        if re.search(r'\bname\s*=\s*"%s"' % re.escape(dep_name), call_body):
+            return True
+    return False
+
+
+# Format remediation for an unintended substitution of a static library for a GN shared library.
+def shared_to_static_remedy(pkg, gn_lbl, gn_tmpl, bz_lbls):
+    dep_pkg = split(gn_lbl)[0]
+    bz_str = ", ".join(f"`{b}`" for b in bz_lbls)
+    return (
+        f"Do not substitute static library target(s) ({bz_str}) for `{gn_lbl}` (`{gn_tmpl}`), "
+        f"even with `# @bazel2gn:path_overwrite:`. Unless `{gn_lbl}` itself is migrated to "
+        f"`fx_cc_shared_library` or `idk_cc_shared_library` in `//{dep_pkg}/BUILD.bazel`, "
+        f"treat `{gn_lbl}` as an unmigrated `{gn_tmpl}` blocker: keep its dependent target(s) "
+        f"unmigrated in `{pkg}/BUILD.gn` (or leave `//{pkg}` unmigrated if no other convertible "
+        f"targets remain) and revert any visibility widening on {bz_str} in `//{dep_pkg}`."
+    )
+
+
+# Check BUILD.bazel for static library dependencies substituted for a GN shared_library
+# (either masked via `# @bazel2gn:path_overwrite:` or in a deleted-BUILD.gn / skipped target).
+def check_bazel_shared_to_static_substitutions(pkg, old_targets, reported_pairs):
+    bz_rel = f"{pkg}/BUILD.bazel"
+    bz_text = new_text(bz_rel)
+    if not bz_text:
+        return
+    old_bz_text = old_text(bz_rel) or ""
+    old_bz_flat = {
+        re.sub(r"\s+", "", l) for l in old_bz_text.splitlines() if l.strip()
+    }
+    ow_re = re.compile(r'^\s*"([^"]+)"\s*,\s*#\s*@bazel2gn:path_overwrite:([^\s#]+)')
+    flagged_lines = set()
+    for lineno, line_txt in enumerate(bz_text.splitlines(), 1):
+        if pkg != target_dir and old_bz_flat and re.sub(r"\s+", "", line_txt) in old_bz_flat:
+            continue
+        m = ow_re.match(line_txt)
+        if not m:
+            continue
+        bz_raw, gn_raw = m.group(1).strip(), m.group(2).strip().strip('"')
+        bz_lbl = normalize(bz_raw, pkg)
+        gn_lbl = normalize(gn_raw, pkg)
+        if not bz_lbl or not gn_lbl or bz_lbl == gn_lbl:
+            continue
+        gn_info, _ = resolve(gn_lbl)
+        if not gn_info or gn_info["tmpl"] not in SHARED_LIB_TEMPLATES:
+            continue
+        if not is_static_lib(bz_lbl):
+            continue
+        flagged_lines.add(lineno)
+        reported_pairs.add((gn_lbl, bz_lbl))
+        msg = (
+            f"`{bz_rel}` depends on static library `{bz_lbl}` in Bazel while overwriting "
+            f"the GN dependency to {describe(gn_lbl, gn_info)} via "
+            f"`# @bazel2gn:path_overwrite:{gn_raw}`. Linking against a static/source_set "
+            f"target in Bazel while GN links dynamically against `{gn_info['tmpl']}` "
+            f"`{gn_lbl}` is an unintended linkage and behavior change."
+        )
+        _emit(
+            findings,
+            "dep_label_substituted",
+            "ERROR",
+            bz_rel,
+            lineno,
+            msg,
+            shared_to_static_remedy(pkg, gn_lbl, gn_info["tmpl"], [bz_lbl]),
+        )
+
+    old_shared_deps = {}
+    for ot in old_targets.values():
+        for d_set in gn_deps(ot, pkg).values():
+            for lbl in d_set:
+                gi, _ = resolve(lbl)
+                if gi and gi["tmpl"] in SHARED_LIB_TEMPLATES:
+                    old_shared_deps[lbl] = gi
+    if not old_shared_deps:
+        return
+    bz_clean = gn_code(bz_text)
+    for lineno, (raw_line, clean_line) in enumerate(
+        zip(bz_text.splitlines(), bz_clean.splitlines()), 1
+    ):
+        if lineno in flagged_lines:
+            continue
+        if pkg != target_dir and old_bz_flat and re.sub(r"\s+", "", raw_line) in old_bz_flat:
+            continue
+        for raw_s in GN_STRING.findall(clean_line):
+            bz_lbl = normalize(raw_s, pkg)
+            if not bz_lbl or not is_static_lib(bz_lbl):
+                continue
+            dep_pkg, bz_name = split(bz_lbl)
+            for gn_lbl, gn_info in sorted(old_shared_deps.items()):
+                gn_pkg, gn_name = split(gn_lbl)
+                if gn_pkg != dep_pkg or gn_name == bz_name:
+                    continue
+                if (gn_lbl, bz_lbl) in reported_pairs:
+                    continue
+                reported_pairs.add((gn_lbl, bz_lbl))
+                msg = (
+                    f"`{bz_rel}` depends on static library `{bz_lbl}` in place of "
+                    f"{describe(gn_lbl, gn_info)}. Substituting a static/source_set target "
+                    f"for a GN `{gn_info['tmpl']}` changes linkage from dynamic to static "
+                    "(an unintended behavior change)."
+                )
+                _emit(
+                    findings,
+                    "dep_label_substituted",
+                    "ERROR",
+                    bz_rel,
+                    lineno,
+                    msg,
+                    shared_to_static_remedy(pkg, gn_lbl, gn_info["tmpl"], [bz_lbl]),
+                )
+
+
 for pkg in sorted(candidate_dirs):
     gn_rel = f"{pkg}/BUILD.gn"
     before = old_text(gn_rel)
     if not before:
         continue
     old_targets = gn_targets(before, pkg=pkg, version="old")
+    reported_shared_to_static = set()
     after = new_text(gn_rel)
     if after is None:
-        # BUILD.gn deleted (full removal): no GN target can depend on this package anymore.
+        # BUILD.gn deleted (full removal): still verify BUILD.bazel did not swap a
+        # GN shared_library dependency for a sibling static library target.
+        check_bazel_shared_to_static_substitutions(pkg, old_targets, reported_shared_to_static)
         continue
     new_file = gn_rel
     new_targets = {
@@ -1863,6 +2036,15 @@ for pkg in sorted(candidate_dirs):
             )
             if is_migrated_test_or_group_dep(info, in_gn_now):
                 continue
+            # A file-staging `resource` / `resource_group` / `host_test_data` dependency moved
+            # from a compiled binary/test target to its companion component/package target in
+            # the same package (because Bazel binary rules reject resource groups) is preserved.
+            if (
+                info
+                and info["tmpl"] in _FILE_STAGING_TEMPLATES
+                and label in package_now
+            ):
+                continue
             raw_subs = sorted(l for l in unaccounted_added if split(l)[0] == dep_pkg)
             if is_migrated_test_group_dep(tmpl, label, info, old_all, raw_subs, new_all):
                 continue
@@ -1888,6 +2070,27 @@ for pkg in sorted(candidate_dirs):
             ):
                 continue
             if subs and in_gn_now and not gn_unit_test_gone:
+                is_shared_to_static = (
+                    info is not None
+                    and info["tmpl"] in SHARED_LIB_TEMPLATES
+                    and any(is_static_lib(s) for s in subs)
+                )
+                if is_shared_to_static:
+                    for s in subs:
+                        reported_shared_to_static.add((label, s))
+                    sub_remedy = shared_to_static_remedy(pkg, label, info["tmpl"], subs)
+                elif public and rust and info and info["public_configs"]:
+                    sub_remedy = (
+                        "Keep the exact original GN label and its public forwarding. "
+                        + rust_forwarding_remedy(label, info["public_configs"], pkg)
+                    )
+                else:
+                    sub_remedy = (
+                        f"Keep the exact original GN label: in {pkg}/BUILD.bazel depend on the "
+                        f"Bazel target that holds the code and put "
+                        f"`# @bazel2gn:path_overwrite:{label}` on that list entry, then run "
+                        f"`fx bazel2gn -d {pkg}`."
+                    )
                 _emit(
                     findings,
                     "dep_label_substituted",
@@ -1906,12 +2109,7 @@ for pkg in sorted(candidate_dirs):
                         if public
                         else ""
                     ),
-                    "Keep the exact original GN label and its public forwarding. "
-                    + rust_forwarding_remedy(label, info["public_configs"], pkg)
-                    if public and rust and info and info["public_configs"]
-                    else f"Keep the exact original GN label: in {pkg}/BUILD.bazel depend on the Bazel target that "
-                    f"holds the code and put `# @bazel2gn:path_overwrite:{label}` on that list entry, then run "
-                    f"`fx bazel2gn -d {pkg}`.",
+                    sub_remedy,
                 )
             elif exists_now and not subs and not gn_unit_test_gone and effective_dropped_link_settings(
                 info, public, rust or tmpl in ("ffx_plugin", "ffx_tool")
@@ -1971,6 +2169,10 @@ for pkg in sorted(candidate_dirs):
                 if not rust
                 else rust_forwarding_remedy(label, info["public_configs"], pkg),
             )
+
+    # Also check BUILD.bazel for static library dependencies substituted for a GN shared_library
+    # (for example when masked in BUILD.gn by `# @bazel2gn:path_overwrite:`).
+    check_bazel_shared_to_static_substitutions(pkg, old_targets, reported_shared_to_static)
 
     # Check that migrated Rust targets (including decomposed unit test targets) do not
     # add external crate dependencies absent from the base BUILD.gn, which fail compilation

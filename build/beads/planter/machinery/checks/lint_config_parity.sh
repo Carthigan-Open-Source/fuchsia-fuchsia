@@ -24,6 +24,17 @@ set -euo pipefail
 #    REPLACES the macro default lint set, while GN `configs += [...]` / GN
 #    lint_config APPENDS to the defaults; an area rust_lint_config must therefore
 #    include the default clippy and rustc lint sets.
+# 4. unrequested_disable_clippy (error): `disable_clippy = True` or
+#    `tags = ["noclippy"]` added to a Rust target in BUILD.bazel when the base
+#    BUILD.gn did not set `disable_clippy = true`.
+# 5. ineffective_gn_rustflags_lint_allow (error): `-A<lint>` in `rustc_flags` /
+#    `rustflags` on a bazel2gn-synced Rust target for a lint in GN's default Rust
+#    lint configs (`warn_default` / `deny_default` / `werror`), which GN places
+#    before `configs` on the rustc command line and overrides with `-W<lint>` and
+#    `-Dwarnings`.
+# 6. gn_non_test_deps_leaked_to_test (error): a `rustc_test` / `host_rustc_test`
+#    in BUILD.bazel that sets `crate = ":<lib>"` when `:<lib>` had `non_test_deps`
+#    in the base BUILD.gn, leaking test-excluded dependencies into the unit test.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
@@ -636,6 +647,217 @@ def read_base_gn(pkg_dir):
     return "", gn_rel
 
 
+GN_RUST_TEMPLATES = {
+    "rustc_library",
+    "rustc_staticlib",
+    "rustc_binary",
+}
+
+BAZEL_RUST_RULES = {
+    "rustc_library",
+    "rustc_binary",
+    "rustc_staticlib",
+    "rustc_proc_macro",
+    "rustc_cdylib",
+    "rustc_dylib",
+    "rustc_test",
+    "host_rustc_test",
+    "rust_library",
+    "rust_binary",
+    "rust_test",
+    "rust_proc_macro",
+    "rust_static_library",
+    "fuchsia_rust_dso",
+    "ffx_plugin",
+    "ffx_tool",
+    "idk_ffx_tool",
+    "rustc_binary_host_tool",
+    "idk_rustc_binary_host_tool",
+}
+
+# Lints configured in GN's default_common_rust_configs (warn_default / deny_default /
+# 2018_idioms) and //build/config:werror. In GN, target `rustflags` are placed on the
+# rustc command line BEFORE `configs`, so `-A<lint>` in `rustflags` is overridden by
+# the later `-W<lint>` / `-D<lint>` / `-Dwarnings` flags from `configs`.
+DEFAULT_GN_RUST_LINTS = {
+    "unused_crate_dependencies",
+    "missing_unsafe_on_extern",
+    "unsafe_attr_outside_unsafe",
+    "deref_nullptr",
+    "invalid_value",
+    "unused_must_use",
+    "rust_2018_idioms",
+    "warnings",
+}
+
+ALLOW_LINT_FLAG_RE = re.compile(
+    r"^(?:-A|--allow(?:=|\s+))(?:rustc::)?([A-Za-z0-9_-]+)$"
+)
+
+
+# Extract non_test_deps per Rust target from a base BUILD.gn file.
+def parse_base_gn_non_test_deps(clean_gn):
+    if not clean_gn:
+        return {}
+    out = {}
+    for m in GN_BLOCK_HEADER_RE.finditer(clean_gn):
+        tmpl, tname = m.group(1), m.group(2)
+        if tmpl not in GN_RUST_TEMPLATES:
+            continue
+        depth, idx = 1, m.end()
+        while idx < len(clean_gn) and depth > 0:
+            if clean_gn[idx] == "{":
+                depth += 1
+            elif clean_gn[idx] == "}":
+                depth -= 1
+            idx += 1
+        body = clean_gn[m.end() : idx - 1]
+        nt_m = re.search(r"\bnon_test_deps\s*\+?=\s*\[([^\]]*)\]", body, re.S)
+        if nt_m:
+            deps = re.findall(r'"([^"]+)"', nt_m.group(1))
+            if deps:
+                out[tname] = deps
+    return out
+
+
+# Check whether a target or attribute line in BUILD.bazel is preceded by # @bazel2gn:skip.
+def has_bazel2gn_skip_above(bzl_lines, lineno):
+    if lineno <= 0 or lineno > len(bzl_lines):
+        return False
+    if re.search(r"#\s*@bazel2gn:skip\b", bzl_lines[lineno - 1]):
+        return True
+    idx = lineno - 2
+    while idx >= 0:
+        s = bzl_lines[idx].strip()
+        if not s.startswith("#"):
+            break
+        if re.search(r"#\s*@bazel2gn:skip\b", s):
+            return True
+        idx -= 1
+    return False
+
+
+# Collect string constants from a Starlark list/expression AST node.
+def extract_list_strings(node):
+    if node is None:
+        return []
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, (ast.List, ast.Tuple)):
+        out = []
+        for el in node.elts:
+            out.extend(extract_list_strings(el))
+        return out
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return extract_list_strings(node.left) + extract_list_strings(node.right)
+    return []
+
+
+# Check a Rust target call for ineffective GN rustflags -A<lint> and leaked non_test_deps.
+def check_rust_target_lint_and_test_deps(
+    rel,
+    cur_pkg,
+    base_gn_rel,
+    node,
+    rule_name,
+    target_name,
+    bzl_lines,
+    has_gn_sentinel,
+    base_non_test_deps,
+):
+    call_line = getattr(node, "lineno", 1)
+    target_skipped = has_bazel2gn_skip_above(bzl_lines, call_line)
+    crate_lib = None
+    for kw in node.keywords:
+        if (
+            kw.arg == "crate"
+            and isinstance(kw.value, ast.Constant)
+            and isinstance(kw.value.value, str)
+            and kw.value.value.startswith(":")
+        ):
+            crate_lib = kw.value.value[1:]
+
+    if (
+        rule_name in ("rustc_test", "host_rustc_test")
+        and crate_lib
+        and crate_lib in base_non_test_deps
+        and not target_skipped
+    ):
+        nt_list = base_non_test_deps[crate_lib]
+        shown_nt = ", ".join(f'`"{d}"`' for d in nt_list)
+        _emit(
+            findings,
+            "gn_non_test_deps_leaked_to_test",
+            "error",
+            rel,
+            call_line,
+            (
+                f"Test target '{target_name}' in {rel} sets `crate = \":{crate_lib}\"`, "
+                "which causes both Bazel and `bazel2gn` (`inlineRustTestCrates`) to copy "
+                f"all `deps` of `:{crate_lib}` into `{target_name}`, including {shown_nt} "
+                f"from `non_test_deps` in `{base_gn_rel}` at the change base "
+                "(excluded from unit tests because it is unused under `#[cfg(test)]` and "
+                "triggers `-Dunused-crate-dependencies`)."
+            ),
+            (
+                f"Keep {shown_nt} in `deps` of `:{crate_lib}`, but on `{target_name}` in "
+                f"{rel} remove `crate = \":{crate_lib}\"` (and any "
+                '`rustc_flags = ["-Aunused-crate-dependencies"]` or `tags = ["noclippy"]`), '
+                f"explicitly set `srcs` (plus `crate_root` if non-default and `edition` "
+                f"matching `:{crate_lib}`), and set `deps` to the common library `deps` "
+                f"plus `test_deps` without {shown_nt}, then re-run `fx bazel2gn -d {cur_pkg}`."
+            ),
+        )
+
+    if not has_gn_sentinel or target_skipped or rule_name not in BAZEL_RUST_RULES:
+        return
+
+    for kw in node.keywords:
+        if kw.arg not in ("rustc_flags", "rustflags"):
+            continue
+        kw_line = getattr(kw, "lineno", call_line)
+        if has_bazel2gn_skip_above(bzl_lines, kw_line):
+            continue
+        for flag_str in extract_list_strings(kw.value):
+            m = ALLOW_LINT_FLAG_RE.match(flag_str.strip())
+            if not m:
+                continue
+            lint_norm = m.group(1).replace("-", "_")
+            if lint_norm not in DEFAULT_GN_RUST_LINTS:
+                continue
+            _emit(
+                findings,
+                "ineffective_gn_rustflags_lint_allow",
+                "error",
+                rel,
+                kw_line,
+                (
+                    f"Target '{target_name}' in {rel} passes `{flag_str}` in `{kw.arg}`, "
+                    f"which `bazel2gn` converts to `rustflags = [\"{flag_str}\"]` in "
+                    f"`{cur_pkg}/BUILD.gn`. In GN, target `rustflags` are placed on the "
+                    "rustc command line BEFORE `configs` (`//build/config/rust/lints:"
+                    "warn_default`, `deny_default`, and `//build/config:werror`), so GN's "
+                    f"default `-W{lint_norm}` and `-Dwarnings` flags override `{flag_str}` "
+                    "and fail the GN build on CQ."
+                ),
+                (
+                    f"Remove `{flag_str}` from `{kw.arg}` on `{target_name}` in {rel}. If "
+                    f"`{target_name}` is a `rustc_test` or `host_rustc_test` using "
+                    "`crate = \":<lib>\"` where `:<lib>` has dependencies only used under "
+                    "`#[cfg(not(test))]` (such as `non_test_deps` in the base BUILD.gn), "
+                    "remove `crate = \":<lib>\"` (and any `tags = [\"noclippy\"]`) and "
+                    "instead set `srcs` (plus `crate_root` if non-default and `edition` "
+                    "matching `:<lib>`) and `deps` directly on the test target with only "
+                    "the dependencies used by the test, then re-run "
+                    f"`fx bazel2gn -d {cur_pkg}`. Otherwise, if the base BUILD.gn target "
+                    "suppressed this lint via `configs += [\"//build/config/rust/lints:"
+                    "allow_...\"]`, use `build_flags` or `# @bazel2gn:raw_attribute:"
+                    "configs += [...]` instead of `rustc_flags`."
+                ),
+            )
+
+
+candidate_bzl_rels = []
 seen_bzl_rels = set()
 for scan_td in target_dirs:
     root = os.path.join(workdir, scan_td)
@@ -646,143 +868,194 @@ for scan_td in target_dirs:
             continue
         path = os.path.join(dirpath, "BUILD.bazel")
         rel = os.path.relpath(path, workdir)
-        if rel in seen_bzl_rels:
+        if rel not in seen_bzl_rels and not rel.startswith("build/config/rust/lints"):
+            seen_bzl_rels.add(rel)
+            candidate_bzl_rels.append(rel)
+for cp in cfiles:
+    if (
+        cp
+        and os.path.basename(cp) == "BUILD.bazel"
+        and cp not in seen_bzl_rels
+        and not cp.startswith("build/config/rust/lints")
+        and os.path.isfile(os.path.join(workdir, cp))
+    ):
+        seen_bzl_rels.add(cp)
+        candidate_bzl_rels.append(cp)
+
+for rel in candidate_bzl_rels:
+    cur_pkg = os.path.dirname(rel).strip("/")
+    tree = parse_rel(rel)
+    if tree is None:
+        continue
+    raw_bzl = read_rel(rel) or ""
+    bzl_lines = raw_bzl.splitlines()
+    cur_gn = read_rel(f"{cur_pkg}/BUILD.gn") or ""
+    has_gn_sentinel = "BAZEL2GN SENTINEL" in cur_gn
+    base_gn, base_gn_rel = read_base_gn(cur_pkg)
+    base_bzl = git(["show", f"{change_base}:{rel}"])
+    clean_base_gn = strip_gn_comments(base_gn)
+    base_editions = parse_base_gn_target_editions(clean_base_gn)
+    base_non_test_deps = parse_base_gn_non_test_deps(clean_base_gn)
+    check_rust_edition_and_safety_lints(
+        rel, cur_pkg, raw_bzl, tree, clean_base_gn, base_editions
+    )
+    for idx, bzl_line in enumerate(bzl_lines, start=1):
+        if re.search(
+            r"#\s*@bazel2gn:raw_attribute:.*\bexclude_toolchain_tags\s*\+?=",
+            bzl_line,
+        ):
+            _emit(
+                findings,
+                "raw_attribute_for_supported_bazel2gn_tag",
+                "error",
+                rel,
+                idx,
+                (
+                    f"Line {idx} in {rel} uses `# @bazel2gn:raw_attribute:` to emit "
+                    "`exclude_toolchain_tags`, which `bazel2gn` supports natively."
+                ),
+                (
+                    'Use `tags = ["exclude_toolchain_tags=<tag>", ...]` (plus '
+                    "`target_compatible_with = HOST_OS_CONSTRAINTS` when host-only, "
+                    "or `disable_instrumentation = True` on `fx_cc_*` for "
+                    '`"instrumented"`) instead of `# @bazel2gn:raw_attribute:`. '
+                    "If the binary is wrapped by `bazel_host_tool` in BUILD.gn "
+                    "and marked `# @bazel2gn:skip`, remove the `raw_attribute`."
+                ),
+            )
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
             continue
-        seen_bzl_rels.add(rel)
-        cur_pkg = os.path.dirname(rel).strip("/")
-        tree = parse_rel(rel)
-        if tree is None:
-            continue
-        raw_bzl = read_rel(rel) or ""
-        base_gn, base_gn_rel = read_base_gn(cur_pkg)
-        clean_base_gn = strip_gn_comments(base_gn)
-        base_editions = parse_base_gn_target_editions(clean_base_gn)
-        check_rust_edition_and_safety_lints(
-            rel, cur_pkg, raw_bzl, tree, clean_base_gn, base_editions
-        )
-        for idx, bzl_line in enumerate(raw_bzl.splitlines(), start=1):
-            if re.search(
-                r"#\s*@bazel2gn:raw_attribute:.*\bexclude_toolchain_tags\s*\+?=",
-                bzl_line,
+        rule_name = node.func.id if isinstance(node.func, ast.Name) else ""
+        is_testonly = False
+        lint_kw = None
+        disable_clippy_kw = None
+        noclippy_tag_kw = None
+        target_name = "<target>"
+        for kw in node.keywords:
+            if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                target_name = kw.value.value
+            elif kw.arg == "testonly" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                is_testonly = True
+            elif kw.arg == "lint_config":
+                lint_kw = kw
+            elif (
+                kw.arg == "disable_clippy"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is True
             ):
+                disable_clippy_kw = kw
+            elif (
+                kw.arg == "tags"
+                and rule_name in BAZEL_RUST_RULES
+                and "noclippy" in extract_list_strings(kw.value)
+            ):
+                noclippy_tag_kw = kw
+        check_rust_target_lint_and_test_deps(
+            rel,
+            cur_pkg,
+            base_gn_rel,
+            node,
+            rule_name,
+            target_name,
+            bzl_lines,
+            has_gn_sentinel,
+            base_non_test_deps,
+        )
+        clippy_suppression_kw = disable_clippy_kw or noclippy_tag_kw
+        if clippy_suppression_kw is not None:
+            if not re.search(r"\bdisable_clippy\s*=\s*true\b", base_gn) and not (
+                noclippy_tag_kw is not None
+                and disable_clippy_kw is None
+                and '"noclippy"' in base_bzl
+            ):
+                attr_desc = (
+                    "`disable_clippy = True`"
+                    if disable_clippy_kw is not None
+                    else '`tags = ["noclippy"]`'
+                )
                 _emit(
                     findings,
-                    "raw_attribute_for_supported_bazel2gn_tag",
+                    "unrequested_disable_clippy",
                     "error",
                     rel,
-                    idx,
+                    getattr(clippy_suppression_kw, "lineno", getattr(node, "lineno", 1)),
                     (
-                        f"Line {idx} in {rel} uses `# @bazel2gn:raw_attribute:` to emit "
-                        "`exclude_toolchain_tags`, which `bazel2gn` supports natively."
+                        f"Target '{target_name}' in {rel} sets {attr_desc}, "
+                        f"but `{base_gn_rel}` did not set `disable_clippy = true` at "
+                        "the change base. Disabling clippy loses lint coverage during migration."
                     ),
                     (
-                        'Use `tags = ["exclude_toolchain_tags=<tag>", ...]` (plus '
-                        "`target_compatible_with = HOST_OS_CONSTRAINTS` when host-only, "
-                        "or `disable_instrumentation = True` on `fx_cc_*` for "
-                        '`"instrumented"`) instead of `# @bazel2gn:raw_attribute:`. '
-                        "If the binary is wrapped by `bazel_host_tool` in BUILD.gn "
-                        "and marked `# @bazel2gn:skip`, remove the `raw_attribute`."
+                        f"Remove {attr_desc} from BUILD.bazel. If '{target_name}' is a "
+                        "`rustc_test` / `host_rustc_test` using `crate = \":<lib>\"` where "
+                        "`:<lib>` has `non_test_deps` (`#[cfg(not(test))]`-only dependencies "
+                        "that trigger `unused_crate_dependencies`), remove `crate = \":<lib>\"`, "
+                        '`tags = ["noclippy"]`, and `rustc_flags = ["-Aunused-crate-dependencies"]` '
+                        "and instead declare `srcs`, `edition`, and test `deps` (excluding "
+                        "`non_test_deps`) directly on the test target. If `clippy_warn_all` "
+                        "on a Rust test target in Bazel surfaces a `_CLIPPY_WARN_PRODUCTION` "
+                        "lint (such as `clippy::redundant_clone`, which GN `rustc_test` "
+                        "omitted), fix the lint or add a narrow `#[allow(clippy::<lint>)]` "
+                        "in the test source file instead of disabling clippy on the target."
                     ),
                 )
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
+        if lint_kw is None:
+            continue
+        is_test_target = is_testonly or rule_name in ("rustc_test", "rust_test")
+        req_clippy = default_clippy_dict if is_test_target else production_clippy_dict
+        for label, lineno in extract_label_strings(lint_kw.value):
+            if label == "//conditions:default":
                 continue
-            rule_name = node.func.id if isinstance(node.func, ast.Name) else ""
-            is_testonly = False
-            lint_kw = None
-            disable_clippy_kw = None
-            target_name = "<target>"
-            for kw in node.keywords:
-                if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                    target_name = kw.value.value
-                elif kw.arg == "testonly" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
-                    is_testonly = True
-                elif kw.arg == "lint_config":
-                    lint_kw = kw
-                elif (
-                    kw.arg == "disable_clippy"
-                    and isinstance(kw.value, ast.Constant)
-                    and kw.value.value is True
-                ):
-                    disable_clippy_kw = kw
-            if disable_clippy_kw is not None:
-                if not re.search(r"\bdisable_clippy\s*=\s*true\b", base_gn):
-                    _emit(
-                        findings,
-                        "unrequested_disable_clippy",
-                        "error",
-                        rel,
-                        getattr(disable_clippy_kw, "lineno", getattr(node, "lineno", 1)),
-                        (
-                            f"Target '{target_name}' in {rel} sets `disable_clippy = True`, "
-                            f"but `{base_gn_rel}` did not set `disable_clippy = true` at "
-                            "the change base. Disabling clippy loses lint coverage during migration."
-                        ),
-                        (
-                            "Remove `disable_clippy = True` from BUILD.bazel. If `clippy_warn_all` "
-                            "on a Rust test target in Bazel surfaces a `_CLIPPY_WARN_PRODUCTION` "
-                            "lint (such as `clippy::redundant_clone`, which GN `rustc_test` "
-                            "omitted), fix the lint or add a narrow `#[allow(clippy::<lint>)]` "
-                            "in the test source file instead of disabling clippy on the target."
-                        ),
-                    )
-            if lint_kw is None:
+            resolved = resolve_label(label, cur_pkg)
+            if not resolved:
                 continue
-            is_test_target = is_testonly or rule_name in ("rustc_test", "rust_test")
-            req_clippy = default_clippy_dict if is_test_target else production_clippy_dict
-            for label, lineno in extract_label_strings(lint_kw.value):
-                if label == "//conditions:default":
-                    continue
-                resolved = resolve_label(label, cur_pkg)
-                if not resolved:
-                    continue
-                lpkg, lname = resolved
-                if lpkg == LINTS_PKG:
-                    continue
-                target_res = resolve_lint_config_target(lpkg, lname)
-                if not target_res or target_res[2]["rule"] != "rust_lint_config":
-                    _emit(
-                        findings,
-                        "lint_config_semantics",
-                        "warning",
-                        rel,
-                        lineno,
-                        f'lint_config = "{label}" does not resolve to a `rust_lint_config` target. '
-                        "Bazel lint_config REPLACES the macro default lint set while GN appends to it.",
-                        "Point `lint_config` at a valid `rust_lint_config` target (or pre-existing alias) "
-                        "that includes the default clippy and rustc lint sets from //build/config/rust/lints.",
-                    )
-                    continue
-                def_pkg, def_name, tinfo = target_res
-                clippy_branches = tinfo.get("clippy") or []
-                rustc_branches = tinfo.get("rustc") or []
-                missing_clippy = sorted({
-                    k for k in req_clippy
-                    if k != "all" and (not clippy_branches or any(k not in b for b in clippy_branches))
-                })
-                missing_rustc = sorted({
-                    k for k in default_rustc_dict
-                    if not rustc_branches or any(k not in b for b in rustc_branches)
-                })
-                if missing_clippy or missing_rustc:
-                    missing_desc = []
-                    if missing_clippy:
-                        missing_desc.append(f"clippy lints ({', '.join(missing_clippy[:5])})")
-                    if missing_rustc:
-                        missing_desc.append(f"rustc lints ({', '.join(missing_rustc[:5])})")
-                    _emit(
-                        findings,
-                        "lint_config_semantics",
-                        "warning",
-                        rel,
-                        lineno,
-                        f'lint_config = "{label}" (resolving to //{def_pkg}:{def_name}) omits default '
-                        f"{' and '.join(missing_desc)} from //build/config/rust/lints. "
-                        "Bazel lint_config REPLACES the macro default lint set while GN appends to it, "
-                        "so omitting the defaults changes the effective lint set.",
-                        f"Compose `//{def_pkg}:{def_name}` with the default clippy/rustc lint constants from "
-                        "//build/config/rust/lints so the Bazel lint set matches GN's append semantics.",
-                    )
+            lpkg, lname = resolved
+            if lpkg == LINTS_PKG:
+                continue
+            target_res = resolve_lint_config_target(lpkg, lname)
+            if not target_res or target_res[2]["rule"] != "rust_lint_config":
+                _emit(
+                    findings,
+                    "lint_config_semantics",
+                    "warning",
+                    rel,
+                    lineno,
+                    f'lint_config = "{label}" does not resolve to a `rust_lint_config` target. '
+                    "Bazel lint_config REPLACES the macro default lint set while GN appends to it.",
+                    "Point `lint_config` at a valid `rust_lint_config` target (or pre-existing alias) "
+                    "that includes the default clippy and rustc lint sets from //build/config/rust/lints.",
+                )
+                continue
+            def_pkg, def_name, tinfo = target_res
+            clippy_branches = tinfo.get("clippy") or []
+            rustc_branches = tinfo.get("rustc") or []
+            missing_clippy = sorted({
+                k for k in req_clippy
+                if k != "all" and (not clippy_branches or any(k not in b for b in clippy_branches))
+            })
+            missing_rustc = sorted({
+                k for k in default_rustc_dict
+                if not rustc_branches or any(k not in b for b in rustc_branches)
+            })
+            if missing_clippy or missing_rustc:
+                missing_desc = []
+                if missing_clippy:
+                    missing_desc.append(f"clippy lints ({', '.join(missing_clippy[:5])})")
+                if missing_rustc:
+                    missing_desc.append(f"rustc lints ({', '.join(missing_rustc[:5])})")
+                _emit(
+                    findings,
+                    "lint_config_semantics",
+                    "warning",
+                    rel,
+                    lineno,
+                    f'lint_config = "{label}" (resolving to //{def_pkg}:{def_name}) omits default '
+                    f"{' and '.join(missing_desc)} from //build/config/rust/lints. "
+                    "Bazel lint_config REPLACES the macro default lint set while GN appends to it, "
+                    "so omitting the defaults changes the effective lint set.",
+                    f"Compose `//{def_pkg}:{def_name}` with the default clippy/rustc lint constants from "
+                    "//build/config/rust/lints so the Bazel lint set matches GN's append semantics.",
+                )
 
 print(json.dumps(findings, indent=2))
 PYEOF

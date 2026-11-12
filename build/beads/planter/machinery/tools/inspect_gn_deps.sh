@@ -35,6 +35,8 @@ cli_args = sys.argv[3:]
 DEP_LIST_ATTRS = (
     "deps",
     "public_deps",
+    "non_sdk_deps",
+    "non_sdk_public_deps",
     "test_deps",
     "data_deps",
     "proc_macro_deps",
@@ -406,6 +408,19 @@ def extract_gn_deps_and_inputs(gn_text, pkg_dir):
         pkg_dir=pkg_dir,
         wdir=globals().get("workdir", ""),
     )
+    # Ignore child aggregation edges inside `group("tests")` / `group("drivers")` when
+    # the package defines convertible library/binary/test targets.
+    if re.search(
+        r'\b(?!group\b|config\b|template\b|declare_args\b|foreach\b|if\b|else\b)[A-Za-z_]\w*\(\s*"[^"]+"\s*\)\s*\{',
+        clean_gn,
+    ):
+        chars = list(clean_gn)
+        for gm in re.finditer(r'\bgroup\(\s*"(?:tests|drivers)"\s*\)\s*\{', clean_gn):
+            b_close = pcl.find_closing_delim(clean_gn, gm.end() - 1, "{", "}")
+            for k in range(gm.start(), min(b_close + 1, len(chars))):
+                if chars[k] != "\n":
+                    chars[k] = " "
+        clean_gn = "".join(chars)
 
     def collect_attr_strings(attr_names):
         found = []
@@ -548,6 +563,11 @@ def load_bazel_package_info(dep_pkg, cache):
         if os.path.isfile(alt_bpath):
             rel_bpath = alt_rel
             bpath = alt_bpath
+        elif not dep_pkg and os.path.isfile(
+            os.path.join(workdir, "build", "bazel", "toplevel.BUILD.bazel")
+        ):
+            rel_bpath = "build/bazel/toplevel.BUILD.bazel"
+            bpath = os.path.join(workdir, rel_bpath)
         else:
             cache[dep_pkg] = None
             return None
@@ -670,6 +690,12 @@ def load_bazel_package_info(dep_pkg, cache):
             "visibility": vis,
             "host_only": host_only,
         }
+        if not dep_pkg:
+            refs = []
+            for rattr in ("srcs", "hdrs", "includes", "data", "source"):
+                if rattr in kws:
+                    refs.extend(pcl._extract_ast_strings(kws[rattr], var_table))
+            tmeta["path_refs"] = refs
         if rule in ("fidl_library", "zither_fidl_library"):
             cat_vals = pcl._extract_ast_strings(kws.get("category"), var_table)
             tmeta["fidl_flags"] = {
@@ -840,6 +866,73 @@ def resolve_rust_crate_dep(crate_name, cache):
     return f"//{vendor_pkg}:{crate_name} (unverified)", None, None
 
 
+# Load GN-to-Bazel third_party target mappings from third_party_target_map.json.
+def load_third_party_target_map(cache):
+    key = "__third_party_target_map__"
+    if key in cache:
+        return cache[key]
+    tp_path = os.path.join(workdir, "build/tools/bazel2gn/third_party_target_map.json")
+    rev = {}
+    if os.path.isfile(tp_path):
+        try:
+            with open(tp_path, encoding="utf-8") as tf:
+                raw = json.load(tf)
+            for bz_lbl, gn_lbl in raw.items():
+                if isinstance(bz_lbl, str) and isinstance(gn_lbl, str):
+                    rev.setdefault(gn_lbl, bz_lbl)
+        except Exception:
+            pass
+    cache[key] = rev
+    return rev
+
+
+# Resolve a third_party/<pkg> GN dependency without <pkg>/BUILD.bazel via third_party_target_map
+# or root-package targets in build/bazel/toplevel.BUILD.bazel.
+def resolve_unmigrated_third_party_dep(canon, dep_pkg, tname, caller_pkg, cache):
+    if canon == "//third_party/googletest:gtest_no_testonly":
+        return (
+            "mapped",
+            f"{canon} -> @com_google_googletest//:gtest "
+            "(# @bazel2gn:path_overwrite://third_party/googletest:gtest_no_testonly) "
+            "(external repo)",
+        )
+    tp_map = load_third_party_target_map(cache)
+    leaf = os.path.basename(dep_pkg)
+    for gn_key in (canon, f"//{dep_pkg}") if tname == leaf else (canon,):
+        if gn_key in tp_map:
+            return "mapped", f"{canon} -> {tp_map[gn_key]} (third_party_target_map)"
+    tl_info = load_bazel_package_info("", cache)
+    if not tl_info or tl_info.get("parse_error"):
+        return None, None
+    cand_names = {tname, leaf} if tname else {leaf}
+    matched_name, matched_meta = None, None
+    for cname, cmeta in tl_info["targets"].items():
+        refs = cmeta.get("path_refs") or ()
+        refs_tp = any(
+            isinstance(r, str) and (r == dep_pkg or r.startswith(dep_pkg + "/"))
+            for r in refs
+        )
+        if cname in cand_names and (refs_tp or cname == tname):
+            matched_name, matched_meta = cname, cmeta
+            break
+        if refs_tp and tname == leaf and matched_meta is None:
+            matched_name, matched_meta = cname, cmeta
+    if not matched_meta:
+        return None, None
+    if visibility_allows_caller(matched_meta["visibility"], "", caller_pkg, cache):
+        return (
+            "ready",
+            f"{canon} -> //:{matched_name} ({matched_meta['rule']} in "
+            f"{tl_info['build_file']}; requires # @bazel2gn:path_overwrite:{canon})",
+        )
+    vis_entry = build_visibility_edit_entry(
+        canon, "", matched_name, matched_meta, caller_pkg, cache
+    )
+    if str(vis_entry.get("bazel_build", "")).startswith("build/"):
+        vis_entry["macro_change_needed"] = True
+    return "visibility_blocked", vis_entry
+
+
 # Locate the owning Bazel package and check exports_files() for a GN input path.
 def inspect_gn_input_file(gn_input, caller_pkg, cache):
     rel_all = gn_input[2:].strip("/")
@@ -936,12 +1029,27 @@ def find_ancestor_test_suite(pkg_dir, cache):
     return None
 
 
-# Match a requested GN target name against targets in dep_pkg/BUILD.bazel (including FIDL and ffx_plugin).
+# Match a requested GN target name against targets in dep_pkg/BUILD.bazel (including FIDL, bind, and ffx_plugin).
 def match_bazel_target(tname, info):
     targets = info["targets"]
     if tname in targets:
         return tname, targets[tname]
+    if tname.endswith("_cpp"):
+        cc_bind_name = f"{tname[:-4]}_cc"
+        cc_bind_meta = targets.get(cc_bind_name)
+        if cc_bind_meta and cc_bind_meta["rule"] == "fuchsia_bind_cc_library":
+            smeta = dict(cc_bind_meta)
+            smeta["decl_name"] = cc_bind_name
+            smeta["path_overwrite"] = True
+            return cc_bind_name, smeta
     for cand_name, cand_meta in targets.items():
+        if cand_meta["rule"] == "bind_library" and tname in (
+            f"{cand_name}_cpp",
+            f"{cand_name}_rust",
+        ):
+            smeta = dict(cand_meta)
+            smeta["decl_name"] = cand_name
+            return tname, smeta
         if cand_meta["rule"] == "ffx_plugin" and tname.startswith(cand_name + "_"):
             suf = tname[len(cand_name) :]
             if suf in ("_args", "_suite", "_config") or (
@@ -1075,6 +1183,16 @@ def inspect_target_package(pkg_dir, in_scope_set, cache):
 
         info = load_bazel_package_info(dep_pkg, cache)
         if not info:
+            if dep_pkg.startswith("third_party/"):
+                tp_kind, tp_val = resolve_unmigrated_third_party_dep(
+                    canon, dep_pkg, tname, bazel_pkg_dir, cache
+                )
+                if tp_kind in ("mapped", "ready"):
+                    ready_deps.append(tp_val)
+                    continue
+                if tp_kind == "visibility_blocked":
+                    visibility_edits_needed.append(tp_val)
+                    continue
             if dep_pkg in in_scope_set:
                 if f"//{dep_pkg}" not in missing_in_scope:
                     missing_in_scope.append(f"//{dep_pkg}")
@@ -1115,7 +1233,14 @@ def inspect_target_package(pkg_dir, in_scope_set, cache):
                 )
 
         if pkg_vis_ok and rust_next_ok:
-            ready_deps.append(f"{canon} -> {bz_lbl} ({matched_meta['rule']})")
+            overwrite_note = (
+                f" (# @bazel2gn:path_overwrite:{canon})"
+                if matched_meta.get("path_overwrite")
+                else ""
+            )
+            ready_deps.append(
+                f"{canon} -> {bz_lbl}{overwrite_note} ({matched_meta['rule']})"
+            )
         else:
             if not pkg_vis_ok:
                 visibility_edits_needed.append(

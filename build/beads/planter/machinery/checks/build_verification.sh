@@ -342,6 +342,36 @@ if not changed:
 changed_set = set(changed)
 
 
+# Force a full product `fx build` when Assembly Input Bundles, BootFS file
+# packages, or scrutiny BootFS goldens are modified. Target-scoped GN builds
+# skip `bundles/assembly` (in EXCLUDED_GLOBAL_DIRS) and only build individual
+# AIB targets in isolation, which misses `ffx assembly product` failures such
+# as duplicate BootFS destination Merkle conflicts across AIBs.
+def _requires_full_product_assembly_build(changed_files, base_ref):
+    assembly_tokens = (
+        "fx_bootfs_files_package",
+        "bootfs_files_package",
+        "bootfs_files_for_assembly",
+        "assembly_input_bundle",
+    )
+    for rel_path in changed_files:
+        if rel_path.startswith("bundles/assembly/"):
+            return True
+        if rel_path.startswith(
+            "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/private/assembly/goldens/"
+        ):
+            return True
+        if os.path.basename(rel_path) in ("BUILD.bazel", "BUILD.gn"):
+            diff_out = "\n".join(git_lines(["diff", "-U0", base_ref, "--", rel_path]))
+            if any(tok in diff_out for tok in assembly_tokens):
+                return True
+    return False
+
+
+if _requires_full_product_assembly_build(changed_set, change_base):
+    os.environ["PLANTER_FULL_GN_BUILD"] = "1"
+
+
 all_changed_build_dirs = {
     os.path.dirname(p).strip("/")
     for p in changed
@@ -1071,6 +1101,16 @@ def dependent_labels():
         key = label if label in keys else next((k for k in keys if "host" in k), keys[0] if keys else None)
         if key and key not in labels:
             labels.append(key)
+    # Include user and userdebug scrutiny verification targets when assembly or bootfs
+    # packages/goldens change, since default eng builds do not verify user/userdebug goldens.
+    if os.environ.get("PLANTER_FULL_GN_BUILD", "").strip() in ("1", "true"):
+        for scrutiny_lbl in (
+            "//bundles/assembly/scrutiny:user",
+            "//bundles/assembly/scrutiny:userdebug",
+        ):
+            for k in toolchains.get(scrutiny_lbl, []):
+                if k not in labels:
+                    labels.append(k)
     notes = []
     if excluded_presen:
         shown_excl = " ".join(sorted(excluded_presen))
@@ -2027,6 +2067,105 @@ if uploaded_commit and not dry_run and os.environ.get("PLANTER_BUILD_NO_REUSE", 
         })
         print(json.dumps(findings, indent=2))
         sys.exit(0)
+
+# Check whether `prebuilt/tools/shac/shac` is older than `min_shac_version` in
+# `shac.textproto` and refresh it in place from the CIPD version pinned in
+# `manifests/jiri.lock` or `manifests/prebuilts`.
+def _parse_semver_tuple(raw_ver):
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", raw_ver or "")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def _read_pinned_shac_cipd_version(cipd_pkg):
+    lock_txt = read("manifests/jiri.lock") or ""
+    if lock_txt:
+        try:
+            for entry in json.loads(lock_txt):
+                if isinstance(entry, dict) and entry.get("package") == cipd_pkg:
+                    ver = str(entry.get("version", "")).strip()
+                    if ver:
+                        return ver
+        except Exception:
+            pass
+    prebuilts_txt = read("manifests/prebuilts") or ""
+    m = re.search(
+        r'name="fuchsia/shac/\$\{platform\}"[\s\S]{0,300}?version="([^"]+)"',
+        prebuilts_txt,
+    )
+    return m.group(1).strip() if m else ""
+
+
+def _refresh_stale_shac_prebuilt():
+    shac_cfg = read("shac.textproto") or ""
+    m_req = re.search(r'(?m)^\s*min_shac_version\s*:\s*"([^"]+)"', shac_cfg)
+    if not m_req:
+        return
+    req_tuple = _parse_semver_tuple(m_req.group(1))
+    if not req_tuple:
+        return
+    shac_dir = os.path.join(workdir, "prebuilt", "tools", "shac")
+    shac_bin = os.path.join(shac_dir, "shac")
+    cur_tuple = None
+    if os.path.isfile(shac_bin):
+        try:
+            ver_out = subprocess.check_output(
+                [shac_bin, "version"],
+                cwd=workdir,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=10,
+            )
+            cur_tuple = _parse_semver_tuple(ver_out)
+        except Exception:
+            cur_tuple = None
+    if cur_tuple is not None and cur_tuple >= req_tuple:
+        return
+    arch = "arm64" if os.uname().machine in ("aarch64", "arm64") else "amd64"
+    cipd_pkg = f"fuchsia/shac/linux-{arch}"
+    pinned_ver = _read_pinned_shac_cipd_version(cipd_pkg)
+    if not pinned_ver:
+        return
+    cipd_bin = os.path.join(workdir, ".jiri_root", "bin", "cipd")
+    if not os.path.isfile(cipd_bin):
+        cipd_bin = shutil.which("cipd") or ""
+    if not cipd_bin or not os.path.isdir(shac_dir):
+        return
+    tmp_dir = None
+    tmp_bin = None
+    try:
+        tmp_dir = tempfile.mkdtemp(prefix="planter-cipd-shac-")
+        subprocess.run(
+            [cipd_bin, "export", "-root", tmp_dir, "-ensure-file", "-"],
+            input=f"{cipd_pkg} {pinned_ver}\n",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        exported_shac = os.path.join(tmp_dir, "shac")
+        if not os.path.isfile(exported_shac):
+            return
+        fd, tmp_bin = tempfile.mkstemp(dir=shac_dir, prefix=".shac-prebuilt.")
+        os.close(fd)
+        shutil.copyfile(exported_shac, tmp_bin)
+        os.chmod(tmp_bin, 0o755)
+        os.replace(tmp_bin, shac_bin)
+        tmp_bin = None
+    except Exception:
+        pass
+    finally:
+        if tmp_bin and os.path.lexists(tmp_bin):
+            try:
+                os.unlink(tmp_bin)
+            except OSError:
+                pass
+        if tmp_dir and os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if not dry_run:
+    _refresh_stale_shac_prebuilt()
 
 reuse_path = None
 reuse_key = None
@@ -3381,9 +3520,26 @@ def _build_only_third_party_readme_shac_note(finding_lines):
 
 
 # Check whether a `shac check` failure (such as repo-wide `verify_bazel2gn`, stacked
-# ancestor commit messages, or pre-existing `unchanged_lines_warning_only` warnings on
-# untouched targets of modified files) only reports items outside the task's change.
+# ancestor commit messages, pre-existing `unchanged_lines_warning_only` warnings on
+# untouched targets of modified files, or a stale CIPD `shac` prebuilt older than
+# `shac.textproto`'s `min_shac_version`) only reports items outside the task's change.
 def unrelated_shac_failure(output):
+    m_ver = re.search(
+        r'shac:\s*min_shac_version specifies unsupported version\s*"([^"]+)",\s*running\s*(\S+)',
+        output,
+    )
+    if m_ver and "shac.textproto" not in changed_set:
+        req_v, cur_v = m_ver.group(1), m_ver.group(2)
+        return (
+            f"the checkout's local `shac` prebuilt binary ({cur_v}) is older "
+            f"than `min_shac_version: \"{req_v}\"` in `shac.textproto` (for example after "
+            "rebasing onto a newer `origin/main` revision without updating gitignored CIPD "
+            "prebuilts). Do not edit `shac.textproto` or report this pre-existing environment "
+            "mismatch in `disputed_findings` (set `disputed_findings` to `[]` in `CoderReport` "
+            "and omit `fx lint` from `Test:` footers when `modified_files` is non-empty and "
+            "`fx lint` exits non-zero); `bazel_shac_lint` and the remaining steps still verify "
+            "the change."
+        )
     if not dirs or any(
         p.startswith(("scripts/shac/", "build/tools/bazel2gn/")) for p in changed
     ):
@@ -4172,8 +4328,11 @@ for name, cmd in steps:
     if rbe_auth_failed and name != "shac_check":
         failed.add(name)
         continue
-    # Refresh `<build dir>/host_*/bazel2gn` before running `shac check` when `//build/tools/bazel2gn`
-    # or `bazel-bin/.../bazel2gn` is newer than the Ninja host binary.
+    # Refresh `<build dir>/host_*/bazel2gn` and `prebuilt/tools/shac/shac` before running
+    # `shac check` when `//build/tools/bazel2gn` is newer than the Ninja host binary or
+    # `shac.textproto` requires a newer `min_shac_version` than the local CIPD prebuilt.
+    if name == "shac_check":
+        _refresh_stale_shac_prebuilt()
     if name == "shac_check" and not rbe_auth_failed and _bazel2gn_host_tool_stale():
         try:
             subprocess.run(
