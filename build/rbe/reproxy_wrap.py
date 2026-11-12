@@ -24,6 +24,9 @@ _SCRIPT_RELPATH = _SCRIPT_PATH.relative_to(_DEFAULT_FUCHSIA_DIR)
 # Canonical relative path to the reproxy wrapper from repository root.
 REPROXY_WRAP: Path = _SCRIPT_RELPATH
 
+# Configuration file written by `fx build-metrics enable`
+_BUILD_METRICS_CONFIG: Path = Path(".fx/config/build-metrics")
+
 from build.auth import auth_env
 from build.scripts import python_subprocess, signal_utils
 
@@ -301,6 +304,55 @@ def _link_deterministic_rrpl(log_dir: Path) -> None:
             pass
 
 
+def _maybe_upload_reproxy_logs(
+    log_dir: Path,
+    bindir: Path,
+    build_uuid: str,
+    env: Mapping[str, str],
+    fuchsia_dir: Path | None = None,
+) -> None:
+    """Uploads reproxy logs to BigQuery after build completion if developer metrics collection is enabled.
+
+    Metrics collection is configured via `fx build-metrics enable` in
+    `.fx/config/build-metrics`, and can be disabled per-run with
+    `FX_REMOTE_BUILD_METRICS=0`.
+    """
+    if env.get("FX_REMOTE_BUILD_METRICS") == "0":
+        return
+
+    upload_script = _SCRIPT_DIR / "upload_reproxy_logs.sh"
+    if not upload_script.is_file():
+        return
+
+    root = fuchsia_dir or _DEFAULT_FUCHSIA_DIR
+    metrics_config = root / _BUILD_METRICS_CONFIG
+    try:
+        config_lines = metrics_config.read_text().splitlines()
+    except OSError:
+        return
+    if "BUILD_METRICS_ENABLED=1" not in config_lines:
+        return
+
+    try:
+        cloud_project = "fuchsia-engprod-metrics-prod"
+        dataset = "metrics"
+        subprocess.run(
+            [
+                str(upload_script),
+                f"--reclient-bindir={bindir}",
+                f"--uuid={build_uuid}",
+                f"--bq-logs-table={cloud_project}:{dataset}.rbe_client_command_logs_developer_raw",
+                f"--bq-metrics-table={cloud_project}:{dataset}.rbe_client_metrics_developer_raw",
+                str(log_dir),
+            ],
+            check=False,
+        )
+    except OSError as err:
+        sys.stderr.write(
+            f"[{_SCRIPT_NAME}] Warning: Failed to invoke metrics upload script: {err}\n"
+        )
+
+
 def _parse_args(
     argv: Sequence[str],
 ) -> tuple[argparse.Namespace, list[str], list[str]]:
@@ -511,30 +563,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"[{_SCRIPT_NAME}] Warning: Failed to generate build summary: {err}\n"
                     )
 
-        # Upload reproxy logs in the background if developer metrics collection is enabled.
-        # This matches the standalone fuchsia-reproxy-wrap.sh telemetry upload behavior.
-        upload_script = _SCRIPT_DIR / "upload_reproxy_logs.sh"
-        if (
-            upload_script.is_file()
-            and env.get("BUILD_METRICS_ENABLED", "1") != "0"
-            and env.get("FX_REMOTE_BUILD_METRICS", "1") != "0"
-        ):
-            try:
-                cloud_project = "fuchsia-engprod-metrics-prod"
-                dataset = "metrics"
-                subprocess.run(
-                    [
-                        str(upload_script),
-                        f"--reclient-bindir={bindir}",
-                        f"--uuid={build_uuid}",
-                        f"--bq-logs-table={cloud_project}:{dataset}.rbe_client_command_logs_developer_raw",
-                        f"--bq-metrics-table={cloud_project}:{dataset}.rbe_client_metrics_developer_raw",
-                        str(log_dir),
-                    ],
-                    check=False,
-                )
-            except OSError:
-                pass
+        _maybe_upload_reproxy_logs(
+            log_dir=log_dir,
+            bindir=bindir,
+            build_uuid=build_uuid,
+            env=env,
+            fuchsia_dir=fuchsia_dir,
+        )
 
     return exit_code
 
