@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 use delivery_blob::compression::{ChunkedArchiveError, DataBuffer};
+#[cfg(test)]
+use mapping::BlobRegistration as _;
 use mapping::{
     DeliveryCommand, DeliveryHandler, PENDING_DELIVERY_COMMANDS_CAPACITY, PagePrecommit,
     PageRequest, RawDeliveryCommand,
@@ -12,9 +14,9 @@ use std::sync::Arc;
 use storage_ptr_slice::MutPtrByteSlice;
 use vmo_fifo::{OwnedPayloadBuffer, SyncSender};
 
-// Leave 512 KiB of payload headroom on full-sized delivery VMOs (>= 1 MiB payload capacity, i.e.
-// the 2 MiB production delivery VMO) so metadata registrations (`register_blob`) running on block
-// completion threads never block behind in-flight page-in reservations.
+// Leave 512 KiB of payload headroom on full-sized delivery VMOs (>= 1 MiB payload capacity) so
+// blob metadata registrations (`prepare_register_blob`) do not have to wait behind in-flight
+// page-in reservations.
 const REGISTER_BLOB_HEADROOM_BYTES: usize = 512 * 1024;
 const MIN_CAPACITY_FOR_HEADROOM_BYTES: usize = 1024 * 1024;
 // Flush decompressed data to the verifier queue every 32 KiB (rounded up to a multiple of
@@ -57,10 +59,56 @@ impl Verifier {
             ChunkedArchiveError::IntegrityError
         })
     }
+
+    /// Registers a blob's Merkle tree leaf hashes with the verifier via the delivery queue.
+    #[cfg(test)]
+    pub fn register_blob(
+        &self,
+        key: u64,
+        merkle_leaves: &[[u8; 32]],
+        read_alignment: usize,
+    ) -> Result<(), anyhow::Error> {
+        self.prepare_register_blob(key, merkle_leaves.as_flattened().len())?
+            .commit(merkle_leaves, read_alignment)
+    }
+}
+
+/// A pre-allocated reservation in the delivery queue VMO for a `RegisterBlob` command.
+#[derive(Debug)]
+pub struct BlobRegistration {
+    key: u64,
+    payload: OwnedPayloadBuffer<RawDeliveryCommand>,
+}
+
+impl mapping::BlobRegistration for BlobRegistration {
+    fn commit(
+        mut self,
+        merkle_leaves: &[[u8; 32]],
+        read_alignment: usize,
+    ) -> Result<(), anyhow::Error> {
+        let leaf_bytes: &[u8] = merkle_leaves.as_flattened();
+        anyhow::ensure!(
+            leaf_bytes.len() <= self.payload.remaining_len(),
+            "Merkle leaves length ({}) exceeds reserved payload capacity ({})",
+            leaf_bytes.len(),
+            self.payload.remaining_len(),
+        );
+        let payload_offset = self.payload.offset();
+        self.payload.data_mut().subslice_mut(0..leaf_bytes.len()).copy_from_slice(leaf_bytes);
+        let cmd = DeliveryCommand::RegisterBlob {
+            key: self.key,
+            offset: payload_offset,
+            length: leaf_bytes.len() as u32,
+            read_alignment: read_alignment as u32,
+        };
+        self.payload.commit(cmd.into())?;
+        Ok(())
+    }
 }
 
 impl DeliveryHandler for Verifier {
     type Request = Buffer;
+    type BlobRegistration = BlobRegistration;
 
     /// Returns a [`PageRequest`] implementation for delivering page-in data.
     fn get_page_request(self: &Arc<Self>, key: u64, original_range: Range<u64>) -> Buffer {
@@ -143,25 +191,15 @@ impl DeliveryHandler for Verifier {
         Ok(())
     }
 
-    /// Registers a blob's Merkle tree leaf hashes with the verifier via the delivery queue.
-    fn register_blob(
+    /// Reserves space in the delivery queue VMO to register a blob (`key`) with at most
+    /// `max_leaf_bytes` of Merkle tree leaf hashes.
+    fn prepare_register_blob(
         &self,
         key: u64,
-        merkle_leaves: &[[u8; 32]],
-        read_alignment: usize,
-    ) -> Result<(), anyhow::Error> {
-        let leaf_bytes: &[u8] = merkle_leaves.as_flattened();
-        let mut payload = self.sender.reserve_owned_payload(leaf_bytes.len(), 0)?;
-        let payload_offset = payload.offset();
-        payload.data_mut().subslice_mut(0..leaf_bytes.len()).copy_from_slice(leaf_bytes);
-        let cmd = DeliveryCommand::RegisterBlob {
-            key,
-            offset: payload_offset,
-            length: leaf_bytes.len() as u32,
-            read_alignment: read_alignment as u32,
-        };
-        payload.commit(cmd.into())?;
-        Ok(())
+        max_leaf_bytes: usize,
+    ) -> Result<BlobRegistration, anyhow::Error> {
+        let payload = self.sender.reserve_owned_payload(max_leaf_bytes, 0)?;
+        Ok(BlobRegistration { key, payload })
     }
 }
 
@@ -850,5 +888,266 @@ mod tests {
             Verifier::new(zx::Vmo::create(0).unwrap()).unwrap_err(),
             zx::Status::INVALID_ARGS
         );
+    }
+
+    #[fuchsia::test]
+    fn test_verifier_prepare_register_blob_upper_bound_and_drop() {
+        let page = zx::system_get_page_size() as usize;
+        // 13 pages header/slots (53,248 bytes) + 1 page payload (one 1-page buddy block).
+        let delivery_queue = zx::Vmo::create((14 * page) as u64).unwrap();
+        let mut receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
+            delivery_queue.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .unwrap();
+
+        let verifier = Arc::new(Verifier::new(delivery_queue).unwrap());
+
+        // Reserve the single 1-page buddy block using the metadata storage upper bound (`page`),
+        // then drop the reservation uncommitted (simulating a failed metadata block read).
+        let dropped_reg = verifier.prepare_register_blob(800, page).expect("prepare dropped_reg");
+        drop(dropped_reg);
+        assert!(receiver.is_empty());
+
+        // The freed buddy block must be immediately reusable for the next registration, which
+        // commits a smaller actual leaf slice (64 bytes <= 4096 bytes reserved).
+        let reg = verifier.prepare_register_blob(801, page).expect("prepare reg");
+        let leaves = [[0x11u8; 32], [0x22u8; 32]];
+        reg.commit(&leaves, 32 * 1024).expect("commit reg");
+
+        let msg = receiver.peek().expect("peek msg");
+        assert_eq!(msg.opcode, mapping::DELIVERY_REGISTER_BLOB_COMMAND);
+        assert_eq!(msg.key, 801);
+        assert_eq!(msg.length, 64);
+        assert_eq!(msg.read_alignment, 32 * 1024);
+        let mut buf = vec![0u8; 64];
+        msg.payload_slice(msg.offset, msg.length).copy_to_slice(&mut buf);
+        assert_eq!(&buf[..32], &[0x11u8; 32]);
+        assert_eq!(&buf[32..], &[0x22u8; 32]);
+        msg.pop().expect("pop msg");
+    }
+
+    #[fuchsia::test]
+    fn test_verifier_concurrent_page_ins_and_metadata_registrations_under_contention() {
+        use mapping::reader::BlockService;
+        use mapping::{
+            BLOCK_SIZE, Extent, Extents, Files, MAPPINGS_COMMAND, RawMappingCommand,
+            TARGET_READ_AHEAD_SIZE, process_mapping_command,
+        };
+        use storage_device::buffer::OwnedBuffer;
+        use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
+
+        struct ContendedBlockService {
+            allocator: Arc<BufferAllocator>,
+            device_data: Vec<u8>,
+            tx: std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>,
+        }
+
+        impl BlockService for ContendedBlockService {
+            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+                let len = std::cmp::min(max_len, BLOCK_SIZE as usize);
+                self.allocator.allocate_buffer_sync_owned(len)
+            }
+
+            fn read_blocks(
+                &self,
+                device_offset: u64,
+                mut dest_buffer: OwnedBuffer,
+                on_complete: Box<dyn FnOnce(Result<OwnedBuffer, anyhow::Error>) + Send>,
+            ) -> Result<(), anyhow::Error> {
+                let start = device_offset as usize;
+                let end = start + dest_buffer.len();
+                dest_buffer.as_mut_ptr_slice().copy_from_slice(&self.device_data[start..end]);
+                let _ = self.tx.send(Box::new(move || {
+                    on_complete(Ok(dest_buffer));
+                }));
+                Ok(())
+            }
+        }
+
+        let page = zx::system_get_page_size() as usize;
+        // 13 pages header/slots + 32 pages (128 KiB) payload capacity (< 1 MiB, so headroom == 0).
+        // A single 128 KiB readahead window on `PagerThread` consumes 100% of `delivery_vmo`
+        // payload capacity, forcing `prepare_register_blob` and `PagerThread` to contend directly
+        // on both `delivery_vmo` and the 2-block (8 KiB) `BufferAllocator`.
+        let delivery_queue = zx::Vmo::create((45 * page) as u64).unwrap();
+        let mut delivery_receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
+            delivery_queue.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .unwrap();
+        let verifier = Verifier::new(delivery_queue).unwrap();
+        assert_eq!(verifier.headroom, 0);
+
+        // Device layout:
+        // - Blocks 0..32 (128 KiB): uncompressed data for blob 1.
+        // - Block 32 (4 KiB): serialized v64 `BlobMetadata` with 1 Merkle leaf (`[0xAB; 32]`,
+        //   serialized via `zerocopy_serialization` with byte length prefix `32`) and
+        //   `BlobFormat::Uncompressed` (`0`).
+        let data_size = TARGET_READ_AHEAD_SIZE as usize;
+        let mut device_data = vec![0x5Au8; data_size + BLOCK_SIZE as usize];
+        let mut encoded_meta = vec![64u8, 0, 0, 0, 32];
+        encoded_meta.extend_from_slice(&[0xABu8; 32]);
+        encoded_meta.push(0);
+        device_data[data_size..data_size + encoded_meta.len()].copy_from_slice(&encoded_meta);
+
+        // Single-threaded block completion worker and a tight 2-block (8 KiB) `BufferAllocator`.
+        let (completion_tx, completion_rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let completion_thread = std::thread::spawn(move || {
+            while let Ok(cb) = completion_rx.recv() {
+                cb();
+            }
+        });
+        let allocator = Arc::new(BufferAllocator::new(
+            BLOCK_SIZE as usize,
+            BufferSource::new(2 * BLOCK_SIZE as usize),
+        ));
+        let service = Arc::new(ContendedBlockService { allocator, device_data, tx: completion_tx });
+
+        let port = zx::Port::create();
+        let files = Arc::new(Files::new(
+            service.clone(),
+            verifier,
+            port.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+        ));
+        let _pager_thread = files.spawn_pager_thread("contended-pager");
+
+        // Map blob 1 via `process_mapping_command` with 0 metadata extents first so page-ins can
+        // immediately reserve the full 128 KiB `delivery_vmo` window while
+        // `process_mapping_command` registers new blobs.
+        let mapping_vmo = zx::Vmo::create(65536).unwrap();
+        let mut mapping_sender = vmo_fifo::SyncSender::<RawMappingCommand>::new(
+            mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            1024,
+            32,
+        )
+        .unwrap();
+        let mut mapping_receiver =
+            vmo_fifo::Receiver::<RawMappingCommand>::new(mapping_vmo, 32).unwrap();
+
+        let data_extents =
+            Extents::try_new([Extent::new(0..TARGET_READ_AHEAD_SIZE, Some(0))], 0).unwrap();
+        let meta_extents =
+            Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(TARGET_READ_AHEAD_SIZE))], 0)
+                .unwrap();
+        let mut data_only_payload = Vec::new();
+        for w in Extents::encode_extents(&data_extents) {
+            data_only_payload.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut with_meta_payload = data_only_payload.clone();
+        for w in Extents::encode_extents(&meta_extents) {
+            with_meta_payload.extend_from_slice(&w.to_le_bytes());
+        }
+
+        // Map key 1 (no metadata on disk) so it's immediately loaded for page faults.
+        {
+            let mut buf = mapping_sender.reserve_payload(data_only_payload.len()).unwrap();
+            let offset = buf.offset();
+            buf.data().copy_from_slice(&data_only_payload);
+            buf.commit(RawMappingCommand {
+                opcode: MAPPINGS_COMMAND,
+                offset,
+                key: 1,
+                stored_size: TARGET_READ_AHEAD_SIZE,
+                device_offset: 0,
+                metadata_count: 0,
+                extent_count: 1,
+            })
+            .unwrap();
+            let msg = mapping_receiver.peek().unwrap();
+            process_mapping_command(&msg, &files).unwrap();
+            msg.pop().unwrap();
+            // Pop key 1's initial empty RegisterBlob from the delivery queue.
+            let reg1 = delivery_receiver.peek().unwrap();
+            assert_eq!(reg1.opcode, mapping::DELIVERY_REGISTER_BLOB_COMMAND);
+            assert_eq!(reg1.key, 1);
+            reg1.pop().unwrap();
+        }
+
+        const PAGE_IN_ITERATIONS: usize = 6;
+        const METADATA_BLOBS: u64 = 12;
+
+        // Consumer thread draining `delivery_vmo` (both `DELIVERY_DATA_COMMAND` chunks from
+        // `PagerThread` and `DELIVERY_REGISTER_BLOB_COMMAND` from `process_mapping_command`).
+        let consumer_thread = std::thread::spawn(move || {
+            let mut data_bytes_delivered = 0usize;
+            let mut registered_blobs = 0u64;
+            while data_bytes_delivered < PAGE_IN_ITERATIONS * data_size
+                || registered_blobs < METADATA_BLOBS
+            {
+                let msg = delivery_receiver.peek().expect("delivery_receiver peek");
+                match msg.opcode {
+                    DELIVERY_DATA_COMMAND => {
+                        data_bytes_delivered += msg.length as usize;
+                    }
+                    mapping::DELIVERY_REGISTER_BLOB_COMMAND => {
+                        assert_eq!(msg.length, 32);
+                        registered_blobs += 1;
+                    }
+                    other => panic!("Unexpected delivery opcode: {other}"),
+                }
+                msg.pop().expect("delivery_receiver pop");
+            }
+        });
+
+        // Queue `PAGE_IN_ITERATIONS` user pager read packets for key 1 onto `port` while
+        // concurrently running `process_mapping_command` for `METADATA_BLOBS` blobs with on-disk
+        // metadata.
+        let pager = zx::Pager::create(zx::PagerOptions::empty()).unwrap();
+        let vmos: Vec<zx::Vmo> = (0..PAGE_IN_ITERATIONS)
+            .map(|_| {
+                pager.create_vmo(zx::VmoOptions::empty(), &port, 1, TARGET_READ_AHEAD_SIZE).unwrap()
+            })
+            .collect();
+        let fault_threads: Vec<_> = vmos
+            .iter()
+            .map(|vmo| {
+                let vmo = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                std::thread::spawn(move || {
+                    let mut byte = [0u8; 1];
+                    let _ = vmo.read(&mut byte, 0);
+                })
+            })
+            .collect();
+
+        for key in 100..(100 + METADATA_BLOBS) {
+            let mut buf = mapping_sender.reserve_payload(with_meta_payload.len()).unwrap();
+            let offset = buf.offset();
+            buf.data().copy_from_slice(&with_meta_payload);
+            buf.commit(RawMappingCommand {
+                opcode: MAPPINGS_COMMAND,
+                offset,
+                key,
+                stored_size: TARGET_READ_AHEAD_SIZE,
+                device_offset: 0,
+                metadata_count: 1,
+                extent_count: 1,
+            })
+            .unwrap();
+            let msg = mapping_receiver.peek().unwrap();
+            process_mapping_command(&msg, &files).unwrap();
+            msg.pop().unwrap();
+        }
+
+        // Wait for all 6 x 128 KiB page-ins and all 12 metadata registrations to complete through
+        // `delivery_vmo` without deadlocking!
+        consumer_thread.join().unwrap();
+        for key in 100..(100 + METADATA_BLOBS) {
+            while files.get_file(key).is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        // Detach the test VMOs so the faulting threads return cleanly.
+        for vmo in &vmos {
+            let _ = pager.detach_vmo(vmo);
+        }
+        for t in fault_threads {
+            let _ = t.join();
+        }
+        drop(_pager_thread);
+        drop(files);
+        drop(service);
+        completion_thread.join().unwrap();
     }
 }

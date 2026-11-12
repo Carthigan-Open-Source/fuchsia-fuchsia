@@ -169,6 +169,7 @@ impl DirectPager {
 
 impl DeliveryHandler for DirectPager {
     type Request = DirectPageRequest;
+    type BlobRegistration = ();
 
     fn get_page_request(
         self: &Arc<Self>,
@@ -185,6 +186,14 @@ impl DeliveryHandler for DirectPager {
             vaddr: 0,
             trace_flow_id: 0,
         }
+    }
+
+    fn prepare_register_blob(
+        &self,
+        _key: u64,
+        _max_leaf_bytes: usize,
+    ) -> Result<Self::BlobRegistration, Error> {
+        Ok(())
     }
 
     fn unregister_file(&self, key: u64) {

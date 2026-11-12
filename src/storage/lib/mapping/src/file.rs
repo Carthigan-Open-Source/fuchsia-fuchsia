@@ -405,6 +405,7 @@ impl File {
                         let dest = page_request.mut_ptr_slice().subslice_mut(0..commit_len);
                         let (mut head, mut tail) = dest.split_at_mut(valid_len);
                         head.copy_from_ptr_slice(buffer.as_ptr_slice().subslice(0..valid_len));
+                        drop(buffer);
                         tail.fill(0);
                         if page_request.commit(commit_len).is_err() {
                             return ControlFlow::Break(());
@@ -460,7 +461,8 @@ impl File {
                             trace_flow_id,
                             !forwards_trace_flow && remaining_compressed == 0,
                         );
-                        if decompressor.push(buffer.as_ptr_slice()).is_err() {
+                        let res = decompressor.push(buffer.as_ptr_slice());
+                        if res.is_err() {
                             return ControlFlow::Break(());
                         }
                         ControlFlow::Continue(())
@@ -493,39 +495,42 @@ impl File {
                                 return ControlFlow::Break(());
                             }
                         };
+                        let buffer_len = buffer.len();
                         storage_trace::duration!(
                             "storage",
                             "blob-decrypt",
-                            "len" => buffer.len() as u64
+                            "len" => buffer_len as u64
                         );
-                        let is_final_chunk = current_offset + buffer.len() as u64 >= end_offset;
+                        let is_final_chunk = current_offset + buffer_len as u64 >= end_offset;
                         trace_read_callback_flow(
                             trace_flow_id,
                             !forwards_trace_flow && is_final_chunk,
                         );
-                        let mut dest = page_request.mut_ptr_slice().subslice_mut(0..buffer.len());
+                        let mut dest = page_request.mut_ptr_slice().subslice_mut(0..buffer_len);
 
                         // Both `buffer` and `dest` are aligned to 64 bytes.
-                        if let Err(error) = cipher.decrypt_to(
+                        let decrypt_res = cipher.decrypt_to(
                             0,
                             0,
                             0,
                             current_offset,
                             buffer.as_ptr_slice(),
                             dest.reborrow(),
-                        ) {
+                        );
+                        drop(buffer);
+                        if let Err(error) = decrypt_res {
                             log::error!(error:?; "Failed to decrypt buffer");
                             return ControlFlow::Break(());
                         }
                         let valid_len = min(
-                            buffer.len() as u64,
+                            buffer_len as u64,
                             uncompressed_size.saturating_sub(current_offset),
                         ) as usize;
-                        dest.subslice_mut(valid_len..buffer.len()).fill(0);
-                        if page_request.commit(buffer.len()).is_err() {
+                        dest.subslice_mut(valid_len..buffer_len).fill(0);
+                        if page_request.commit(buffer_len).is_err() {
                             return ControlFlow::Break(());
                         }
-                        current_offset += buffer.len() as u64;
+                        current_offset += buffer_len as u64;
                         ControlFlow::Continue(())
                     },
                 );
@@ -651,9 +656,27 @@ impl<R> Default for FileEntry<R> {
     }
 }
 
+/// A pre-allocated reservation for registering a blob's Merkle tree leaf hashes with the
+/// downstream verifier.
+///
+/// Reserving space upfront on the submission thread before issuing metadata block reads ensures
+/// that all paths acquire resources in a consistent order (`delivery_vmo` -> `BufferAllocator`)
+/// and avoids blocking block-completion threads on `delivery_vmo` space.
+pub trait BlobRegistration: Send + 'static {
+    /// Commits the blob registration with `merkle_leaves` and `read_alignment`.
+    fn commit(self, merkle_leaves: &[[u8; 32]], read_alignment: usize) -> Result<(), Error>;
+}
+
+impl BlobRegistration for () {
+    fn commit(self, _merkle_leaves: &[[u8; 32]], _read_alignment: usize) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 /// Trait for handling deliveries (page request buffers and blob registrations) from [`Files`].
 pub trait DeliveryHandler: Send + Sync + 'static {
     type Request: PageRequest;
+    type BlobRegistration: BlobRegistration;
 
     /// Produces a [`PageRequest`] to receive decompressed or uncompressed page data.
     fn get_page_request(self: &Arc<Self>, key: u64, range: Range<u64>) -> Self::Request;
@@ -699,16 +722,13 @@ pub trait DeliveryHandler: Send + Sync + 'static {
         unreachable!()
     }
 
-    /// Registers a blob's Merkle tree leaf hashes and delivery read alignment with the
-    /// downstream verifier.
-    fn register_blob(
+    /// Reserves space to register a blob (`key`) with at most `max_leaf_bytes` of Merkle tree leaf
+    /// hashes with the downstream verifier.
+    fn prepare_register_blob(
         &self,
-        _key: u64,
-        _merkle_leaves: &[[u8; 32]],
-        _read_alignment: usize,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
+        key: u64,
+        max_leaf_bytes: usize,
+    ) -> Result<Self::BlobRegistration, Error>;
 
     /// Unregisters a file when it is closed.
     fn unregister_file(&self, _key: u64) {}
@@ -720,9 +740,18 @@ pub struct NoopDeliveryHandler;
 
 impl DeliveryHandler for NoopDeliveryHandler {
     type Request = NullPageRequest;
+    type BlobRegistration = ();
 
     fn get_page_request(self: &Arc<Self>, _key: u64, _range: Range<u64>) -> NullPageRequest {
         NullPageRequest
+    }
+
+    fn prepare_register_blob(
+        &self,
+        _key: u64,
+        _max_leaf_bytes: usize,
+    ) -> Result<Self::BlobRegistration, Error> {
+        Ok(())
     }
 }
 
@@ -981,15 +1010,14 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         &self.service
     }
 
-    /// Registers a blob's Merkle tree leaf hashes and delivery read alignment with the
-    /// downstream delivery handler.
-    pub fn register_blob(
+    /// Reserves space with the downstream delivery handler to register `key` with at most
+    /// `max_leaf_bytes` of Merkle tree leaf hashes.
+    pub fn prepare_register_blob(
         &self,
         key: u64,
-        merkle_leaves: &[[u8; 32]],
-        read_alignment: usize,
-    ) -> Result<(), Error> {
-        self.delivery_handler.register_blob(key, merkle_leaves, read_alignment)
+        max_leaf_bytes: usize,
+    ) -> Result<D::BlobRegistration, Error> {
+        self.delivery_handler.prepare_register_blob(key, max_leaf_bytes)
     }
 
     // Handles a page request from `PagerThread`.
@@ -1206,10 +1234,7 @@ pub fn read_blob_metadata(
     stored_data_size: u64,
     callback: impl FnOnce(DecodedBlobMetadata) + Send + 'static,
 ) {
-    let mut total_metadata_len = 0u64;
-    for extent in metadata_extents.iter_extents(0) {
-        total_metadata_len += extent.len();
-    }
+    let total_metadata_len = metadata_extents.logical_len();
     if total_metadata_len == 0 {
         callback(DecodedBlobMetadata {
             uncompressed_size: stored_data_size,
@@ -1234,6 +1259,7 @@ pub fn read_blob_metadata(
         let bytes = metadata_bytes.as_mut().unwrap();
         let copy_len = min(buffer.len(), total_metadata_len as usize - bytes.len());
         buffer.as_ptr_slice().subslice(0..copy_len).append_to(bytes);
+        drop(buffer);
         if bytes.len() < total_metadata_len as usize {
             return ControlFlow::Continue(());
         }
@@ -1366,23 +1392,40 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
                     .ok_or_else(|| anyhow!("Failed to decode metadata extents"))?;
 
             files.begin_loading(key);
-            let service = files.service().clone();
             let guard = LoadingFileGuard { files: Some(files.clone()), key };
-            let files_clone = files.clone();
+            // Child files do not have their own Merkle trees; their backing parent blob is
+            // verified instead. For root files, preallocate the delivery VMO space required to
+            // register the blob's Merkle leaves before issuing the metadata block read. This
+            // keeps all blocking reservations off the block-completion thread and ensures
+            // resources are acquired in the same order (`delivery_vmo` -> `BufferAllocator`) as on
+            // `PagerThread`.
+            //
+            // We use `metadata_extents.logical_len()` as a conservative upper bound for
+            // `max_leaf_bytes`: the on-disk metadata stores the uncompressed Merkle leaves plus
+            // headers and (when compressed) seek offsets. We do not currently have the precise
+            // uncompressed blob size upfront when compressed; we could change the mapping protocol
+            // to include it if needed in the future.
+            let registration = if !files.has_parent() {
+                let max_leaf_bytes: usize = metadata_extents
+                    .logical_len()
+                    .try_into()
+                    .map_err(|_| anyhow!("Metadata byte length exceeds usize"))?;
+                Some(files.prepare_register_blob(key, max_leaf_bytes)?)
+            } else {
+                None
+            };
+
+            let service = files.service().clone();
             read_blob_metadata(service.as_ref(), &metadata_extents, stored_size, move |metadata| {
                 let file = Arc::new(File::new(
                     data_extents,
                     metadata.uncompressed_size,
                     metadata.compression_info.into(),
                 ));
-                // Child files do not have their own Merkle trees; their backing parent blob is
-                // verified instead.
-                if !files_clone.has_parent() {
-                    if let Err(error) = files_clone.register_blob(
-                        key,
-                        &metadata.merkle_leaves,
-                        file.verification_alignment() as usize,
-                    ) {
+                if let Some(registration) = registration {
+                    if let Err(error) = registration
+                        .commit(&metadata.merkle_leaves, file.verification_alignment() as usize)
+                    {
                         log::error!(error:?; "Failed to register blob {key}");
                         return;
                     }
@@ -2118,20 +2161,33 @@ mod tests {
         let service = DelayedBlockService::new(device_data);
         let registered = Arc::new(std::sync::Mutex::new(None));
         let registered_clone = registered.clone();
-        struct TestRegisterHandler(Arc<std::sync::Mutex<Option<(u64, Vec<[u8; 32]>, usize)>>>);
+        struct TestRegistration {
+            key: u64,
+            max_leaf_bytes: usize,
+            registered: Arc<std::sync::Mutex<Option<(u64, usize, Vec<[u8; 32]>, usize)>>>,
+        }
+        impl BlobRegistration for TestRegistration {
+            fn commit(self, leaves: &[[u8; 32]], read_alignment: usize) -> Result<(), Error> {
+                *self.registered.lock().unwrap() =
+                    Some((self.key, self.max_leaf_bytes, leaves.to_vec(), read_alignment));
+                Ok(())
+            }
+        }
+        struct TestRegisterHandler(
+            Arc<std::sync::Mutex<Option<(u64, usize, Vec<[u8; 32]>, usize)>>>,
+        );
         impl DeliveryHandler for TestRegisterHandler {
             type Request = TestVecBuffer;
+            type BlobRegistration = TestRegistration;
             fn get_page_request(self: &Arc<Self>, _key: u64, _range: Range<u64>) -> Self::Request {
                 TestVecBuffer::new(4096).0
             }
-            fn register_blob(
+            fn prepare_register_blob(
                 &self,
                 key: u64,
-                leaves: &[[u8; 32]],
-                read_alignment: usize,
-            ) -> Result<(), Error> {
-                *self.0.lock().unwrap() = Some((key, leaves.to_vec(), read_alignment));
-                Ok(())
+                max_leaf_bytes: usize,
+            ) -> Result<Self::BlobRegistration, Error> {
+                Ok(TestRegistration { key, max_leaf_bytes, registered: self.0.clone() })
             }
         }
         let files = Arc::new(Files::new(
@@ -2187,13 +2243,14 @@ mod tests {
 
         // Once the block read completes and metadata is decoded, verify that:
         // - The file transitioned out of "loading" and is committed into `Files`.
-        // - The `register_blob` callback was invoked with the expected key, Merkle leaves, and
-        //   read_alignment.
+        // - The `BlobRegistration::commit` callback was invoked with the expected key, reserved
+        //   max_leaf_bytes, Merkle leaves, and read_alignment.
         assert!(!files.is_loading(42));
         assert!(files.get_file(42).is_some());
-        let (reg_key, reg_leaves, reg_read_alignment) =
+        let (reg_key, reg_max_leaf_bytes, reg_leaves, reg_read_alignment) =
             registered.lock().unwrap().take().expect("registered callback called");
         assert_eq!(reg_key, 42);
+        assert_eq!(reg_max_leaf_bytes, BLOCK_SIZE as usize);
         assert_eq!(reg_leaves, vec![leaf1, leaf2]);
         assert_eq!(reg_read_alignment, DEFAULT_VERIFICATION_ALIGNMENT as usize);
     }
@@ -2865,16 +2922,16 @@ mod tests {
         struct NoRegisterBlobHandler;
         impl DeliveryHandler for NoRegisterBlobHandler {
             type Request = TestVecBuffer;
+            type BlobRegistration = ();
             fn get_page_request(self: &Arc<Self>, _key: u64, range: Range<u64>) -> Self::Request {
                 TestVecBuffer::new_with_range(range).0
             }
-            fn register_blob(
+            fn prepare_register_blob(
                 &self,
                 _key: u64,
-                _merkle_leaves: &[[u8; 32]],
-                _read_alignment: usize,
-            ) -> Result<(), Error> {
-                panic!("register_blob should not be called for encrypted files");
+                _max_leaf_bytes: usize,
+            ) -> Result<Self::BlobRegistration, Error> {
+                panic!("prepare_register_blob should not be called for encrypted files");
             }
         }
 
@@ -3237,8 +3294,16 @@ mod tests {
         }
         impl DeliveryHandler for RecordingChildHandler {
             type Request = TestVecBuffer;
+            type BlobRegistration = ();
             fn get_page_request(self: &Arc<Self>, _key: u64, range: Range<u64>) -> Self::Request {
                 TestVecBuffer::new_with_range(range).0
+            }
+            fn prepare_register_blob(
+                &self,
+                _key: u64,
+                _max_leaf_bytes: usize,
+            ) -> Result<Self::BlobRegistration, Error> {
+                Ok(())
             }
             fn get_child_page_request(
                 self: &Arc<Self>,
@@ -3550,6 +3615,7 @@ mod tests {
 
         impl DeliveryHandler for ChildRecordingHandler {
             type Request = ChildRecordingRequest;
+            type BlobRegistration = ();
 
             fn get_page_request(self: &Arc<Self>, _key: u64, range: Range<u64>) -> Self::Request {
                 ChildRecordingRequest {
@@ -3559,6 +3625,14 @@ mod tests {
                     recorded: self.recorded.clone(),
                     on_record: self.on_record.clone(),
                 }
+            }
+
+            fn prepare_register_blob(
+                &self,
+                _key: u64,
+                _max_leaf_bytes: usize,
+            ) -> Result<Self::BlobRegistration, Error> {
+                Ok(())
             }
 
             fn get_child_page_request(
@@ -3834,5 +3908,419 @@ mod tests {
         );
         assert_eq!(rx.output(), vec![0u8; CHUNK_SIZE]);
         assert_eq!(rx.commits(), vec![(CHUNK_SIZE as u64, CHUNK_SIZE)]);
+    }
+
+    #[fuchsia::test]
+    fn test_process_mapping_command_orders_registration_before_metadata_buffer_and_drops_buffer_before_commit()
+     {
+        #[derive(Debug, PartialEq)]
+        enum Step {
+            PrepareRegisterBlob { key: u64, max_leaf_bytes: usize },
+            AllocateMetadataBuffer { max_len: usize },
+            CommitRegisterBlob { key: u64, leaf_count: usize, buffer_freed_before_commit: bool },
+        }
+
+        const ALLOCATOR_CAPACITY: usize = 4096;
+
+        struct OrderingBlockService {
+            allocator: Arc<BufferAllocator>,
+            data: Vec<u8>,
+            steps: Arc<Mutex<Vec<Step>>>,
+        }
+
+        impl BlockService for OrderingBlockService {
+            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+                self.steps.lock().push(Step::AllocateMetadataBuffer { max_len });
+                self.allocator.allocate_buffer_sync_owned(max_len)
+            }
+
+            fn read_blocks(
+                &self,
+                device_offset: u64,
+                mut dest_buffer: OwnedBuffer,
+                on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>,
+            ) -> Result<(), Error> {
+                let start = device_offset as usize;
+                let end = start + dest_buffer.len();
+                dest_buffer.as_mut_ptr_slice().copy_from_slice(&self.data[start..end]);
+                on_complete(Ok(dest_buffer));
+                Ok(())
+            }
+        }
+
+        struct OrderingRegistration {
+            key: u64,
+            allocator: Arc<BufferAllocator>,
+            steps: Arc<Mutex<Vec<Step>>>,
+        }
+
+        impl BlobRegistration for OrderingRegistration {
+            fn commit(
+                self,
+                merkle_leaves: &[[u8; 32]],
+                _read_alignment: usize,
+            ) -> Result<(), Error> {
+                // The 4096-byte pool only has room for 1 block, so `try_allocate_buffer(4096)`
+                // succeeds if and only if `read_blob_metadata` already dropped its `OwnedBuffer`
+                // before invoking the registration commit callback.
+                let buffer_freed_before_commit =
+                    self.allocator.try_allocate_buffer(ALLOCATOR_CAPACITY).is_ok();
+                self.steps.lock().push(Step::CommitRegisterBlob {
+                    key: self.key,
+                    leaf_count: merkle_leaves.len(),
+                    buffer_freed_before_commit,
+                });
+                Ok(())
+            }
+        }
+
+        struct OrderingDeliveryHandler {
+            allocator: Arc<BufferAllocator>,
+            steps: Arc<Mutex<Vec<Step>>>,
+        }
+
+        impl DeliveryHandler for OrderingDeliveryHandler {
+            type Request = TestVecBuffer;
+            type BlobRegistration = OrderingRegistration;
+
+            fn get_page_request(self: &Arc<Self>, _key: u64, range: Range<u64>) -> Self::Request {
+                TestVecBuffer::new_with_range(range).0
+            }
+
+            fn prepare_register_blob(
+                &self,
+                key: u64,
+                max_leaf_bytes: usize,
+            ) -> Result<Self::BlobRegistration, Error> {
+                self.steps.lock().push(Step::PrepareRegisterBlob { key, max_leaf_bytes });
+                Ok(OrderingRegistration {
+                    key,
+                    allocator: self.allocator.clone(),
+                    steps: self.steps.clone(),
+                })
+            }
+        }
+
+        let metadata = BlobMetadata {
+            merkle_leaves: vec![[0xAAu8; 32], [0xBBu8; 32]],
+            format: BlobFormat::Uncompressed,
+        };
+        let encoded_metadata = serialize_metadata(&metadata);
+        let mut device_data = vec![0u8; (2 * BLOCK_SIZE) as usize];
+        device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let allocator = Arc::new(BufferAllocator::new(
+            BLOCK_SIZE as usize,
+            BufferSource::new(ALLOCATOR_CAPACITY),
+        ));
+        let service = Arc::new(OrderingBlockService {
+            allocator: allocator.clone(),
+            data: device_data,
+            steps: steps.clone(),
+        });
+        let handler = OrderingDeliveryHandler { allocator, steps: steps.clone() };
+        let files = Arc::new(Files::new(service, handler, zx::Port::create()));
+
+        let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
+        let meta_extents =
+            Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(BLOCK_SIZE))], 0).unwrap();
+        let mut payload_bytes = Vec::new();
+        for w in
+            Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&meta_extents))
+        {
+            payload_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let vmo = zx::Vmo::create(65536).unwrap();
+        let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            1024,
+            16,
+        )
+        .unwrap();
+        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
+        let offset = payload_buf.offset();
+        payload_buf.data().copy_from_slice(&payload_bytes);
+        payload_buf
+            .commit(crate::RawMappingCommand {
+                opcode: crate::MAPPINGS_COMMAND,
+                offset,
+                key: 77,
+                stored_size: 4096,
+                device_offset: 0,
+                metadata_count: 1,
+                extent_count: 1,
+            })
+            .unwrap();
+        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
+        let msg = receiver.peek().unwrap();
+        process_mapping_command(&msg, &files).unwrap();
+
+        assert_eq!(
+            &*steps.lock(),
+            &[
+                Step::PrepareRegisterBlob { key: 77, max_leaf_bytes: BLOCK_SIZE as usize },
+                Step::AllocateMetadataBuffer { max_len: BLOCK_SIZE as usize },
+                Step::CommitRegisterBlob {
+                    key: 77,
+                    leaf_count: 2,
+                    buffer_freed_before_commit: true,
+                },
+            ]
+        );
+
+        // 2. Verify `metadata_count == 0` on a root session (`!files.has_parent()`):
+        // `prepare_register_blob(key, 0)` and synchronous `commit` with zero metadata buffer
+        // allocations.
+        steps.lock().clear();
+        let data_only_words: Vec<u64> = Extents::encode_extents(&data_extents).collect();
+        let mut data_only_bytes = Vec::new();
+        for w in data_only_words {
+            data_only_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut payload_buf = sender.reserve_payload(data_only_bytes.len()).unwrap();
+        let offset = payload_buf.offset();
+        payload_buf.data().copy_from_slice(&data_only_bytes);
+        payload_buf
+            .commit(crate::RawMappingCommand {
+                opcode: crate::MAPPINGS_COMMAND,
+                offset,
+                key: 78,
+                stored_size: 4096,
+                device_offset: 0,
+                metadata_count: 0,
+                extent_count: 1,
+            })
+            .unwrap();
+        msg.pop().unwrap();
+        let msg_78 = receiver.peek().unwrap();
+        process_mapping_command(&msg_78, &files).unwrap();
+        msg_78.pop().unwrap();
+        assert!(files.is_loaded(78));
+        assert_eq!(
+            &*steps.lock(),
+            &[
+                Step::PrepareRegisterBlob { key: 78, max_leaf_bytes: 0 },
+                Step::CommitRegisterBlob {
+                    key: 78,
+                    leaf_count: 0,
+                    buffer_freed_before_commit: true,
+                },
+            ]
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_process_mapping_command_failed_or_corrupt_metadata_drops_registration() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SingleSlotRegistration {
+            key: u64,
+            slot_in_use: Arc<AtomicBool>,
+            committed_keys: Arc<Mutex<Vec<u64>>>,
+        }
+
+        impl BlobRegistration for SingleSlotRegistration {
+            fn commit(
+                self,
+                _merkle_leaves: &[[u8; 32]],
+                _read_alignment: usize,
+            ) -> Result<(), Error> {
+                self.committed_keys.lock().push(self.key);
+                Ok(())
+            }
+        }
+
+        impl Drop for SingleSlotRegistration {
+            fn drop(&mut self) {
+                assert!(
+                    self.slot_in_use.swap(false, Ordering::SeqCst),
+                    "SingleSlotRegistration dropped when slot was not marked in use"
+                );
+            }
+        }
+
+        struct SingleSlotDeliveryHandler {
+            slot_in_use: Arc<AtomicBool>,
+            committed_keys: Arc<Mutex<Vec<u64>>>,
+        }
+
+        impl DeliveryHandler for SingleSlotDeliveryHandler {
+            type Request = TestVecBuffer;
+            type BlobRegistration = SingleSlotRegistration;
+
+            fn get_page_request(self: &Arc<Self>, _key: u64, range: Range<u64>) -> Self::Request {
+                TestVecBuffer::new_with_range(range).0
+            }
+
+            fn prepare_register_blob(
+                &self,
+                key: u64,
+                _max_leaf_bytes: usize,
+            ) -> Result<Self::BlobRegistration, Error> {
+                if self.slot_in_use.swap(true, Ordering::SeqCst) {
+                    bail!("delivery_vmo registration slot was not freed by previous failed read");
+                }
+                Ok(SingleSlotRegistration {
+                    key,
+                    slot_in_use: self.slot_in_use.clone(),
+                    committed_keys: self.committed_keys.clone(),
+                })
+            }
+        }
+
+        struct ConfigurableMetadataBlockService {
+            allocator: Arc<BufferAllocator>,
+            corrupt_data: Vec<u8>,
+            valid_data: Vec<u8>,
+            mode: Mutex<u8>, // 0 = I/O error, 1 = corrupt bincode, 2 = valid metadata
+            pending: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+        }
+
+        impl BlockService for ConfigurableMetadataBlockService {
+            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+                self.allocator.allocate_buffer_sync_owned(max_len)
+            }
+
+            fn read_blocks(
+                &self,
+                _device_offset: u64,
+                mut dest_buffer: OwnedBuffer,
+                on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>,
+            ) -> Result<(), Error> {
+                let mode = *self.mode.lock();
+                let len = dest_buffer.len();
+                match mode {
+                    0 => {
+                        self.pending.lock().push(Box::new(move || {
+                            drop(dest_buffer);
+                            on_complete(Err(anyhow!("simulated metadata block read I/O error")));
+                        }));
+                    }
+                    1 => {
+                        dest_buffer.as_mut_ptr_slice().copy_from_slice(&self.corrupt_data[..len]);
+                        self.pending.lock().push(Box::new(move || {
+                            on_complete(Ok(dest_buffer));
+                        }));
+                    }
+                    _ => {
+                        dest_buffer.as_mut_ptr_slice().copy_from_slice(&self.valid_data[..len]);
+                        self.pending.lock().push(Box::new(move || {
+                            on_complete(Ok(dest_buffer));
+                        }));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let valid_metadata =
+            BlobMetadata { merkle_leaves: vec![[0xCCu8; 32]], format: BlobFormat::Uncompressed };
+        let encoded_valid = serialize_metadata(&valid_metadata);
+        let mut valid_data = vec![0u8; BLOCK_SIZE as usize];
+        valid_data[..encoded_valid.len()].copy_from_slice(&encoded_valid);
+        let corrupt_data = vec![0xFFu8; BLOCK_SIZE as usize];
+
+        let allocator = Arc::new(BufferAllocator::new(
+            BLOCK_SIZE as usize,
+            BufferSource::new(BLOCK_SIZE as usize),
+        ));
+        let service = Arc::new(ConfigurableMetadataBlockService {
+            allocator,
+            corrupt_data,
+            valid_data,
+            mode: Mutex::new(0),
+            pending: Mutex::new(Vec::new()),
+        });
+        let slot_in_use = Arc::new(AtomicBool::new(false));
+        let committed_keys = Arc::new(Mutex::new(Vec::new()));
+        let files = Arc::new(Files::new(
+            service.clone(),
+            SingleSlotDeliveryHandler {
+                slot_in_use: slot_in_use.clone(),
+                committed_keys: committed_keys.clone(),
+            },
+            zx::Port::create(),
+        ));
+
+        let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
+        let meta_extents =
+            Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(BLOCK_SIZE))], 0).unwrap();
+        let mut payload_bytes = Vec::new();
+        for w in
+            Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&meta_extents))
+        {
+            payload_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let vmo = zx::Vmo::create(65536).unwrap();
+        let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            1024,
+            16,
+        )
+        .unwrap();
+        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
+
+        let send_and_process =
+            |key: u64,
+             sender: &mut vmo_fifo::SyncSender<crate::RawMappingCommand>,
+             receiver: &mut vmo_fifo::Receiver<crate::RawMappingCommand>| {
+                let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
+                let offset = payload_buf.offset();
+                payload_buf.data().copy_from_slice(&payload_bytes);
+                payload_buf
+                    .commit(crate::RawMappingCommand {
+                        opcode: crate::MAPPINGS_COMMAND,
+                        offset,
+                        key,
+                        stored_size: BLOCK_SIZE,
+                        device_offset: 0,
+                        metadata_count: 1,
+                        extent_count: 1,
+                    })
+                    .unwrap();
+                let msg = receiver.peek().unwrap();
+                process_mapping_command(&msg, &files).unwrap();
+                msg.pop().unwrap();
+            };
+
+        // 1. Metadata I/O error: `prepare_register_blob` reserves the single slot, and when the
+        // block read fails, the captured `BlobRegistration` is dropped and frees the slot.
+        *service.mode.lock() = 0;
+        send_and_process(80, &mut sender, &mut receiver);
+        assert!(slot_in_use.load(Ordering::SeqCst));
+        for cb in std::mem::take(&mut *service.pending.lock()) {
+            cb();
+        }
+        assert!(!slot_in_use.load(Ordering::SeqCst));
+        assert!(!files.is_loading(80));
+        assert!(!files.is_loaded(80));
+        assert!(committed_keys.lock().is_empty());
+
+        // 2. Corrupt bincode deserialization error: `prepare_register_blob` reuses the freed slot,
+        // and when deserialization fails, `BlobRegistration` is dropped and frees the slot again.
+        *service.mode.lock() = 1;
+        send_and_process(81, &mut sender, &mut receiver);
+        assert!(slot_in_use.load(Ordering::SeqCst));
+        for cb in std::mem::take(&mut *service.pending.lock()) {
+            cb();
+        }
+        assert!(!slot_in_use.load(Ordering::SeqCst));
+        assert!(!files.is_loading(81));
+        assert!(!files.is_loaded(81));
+        assert!(committed_keys.lock().is_empty());
+
+        // 3. Valid metadata read succeeds using the freed slot and commits registration.
+        *service.mode.lock() = 2;
+        send_and_process(82, &mut sender, &mut receiver);
+        for cb in std::mem::take(&mut *service.pending.lock()) {
+            cb();
+        }
+        assert!(!slot_in_use.load(Ordering::SeqCst));
+        assert!(files.is_loaded(82));
+        assert_eq!(&*committed_keys.lock(), &[82]);
     }
 }

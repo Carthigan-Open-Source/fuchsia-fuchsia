@@ -210,6 +210,11 @@ impl Extents {
         self.entries.is_empty()
     }
 
+    /// Returns the total logical length in bytes covered by this container (`O(1)`).
+    pub fn logical_len(&self) -> u64 {
+        self.entries.last().map_or(0, |e| e.end_logical_offset)
+    }
+
     /// Creates an `Extents` container from an iterator of `Extent`s, returning an `Error`
     /// if validation fails.
     pub fn try_new(
