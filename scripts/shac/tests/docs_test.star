@@ -132,6 +132,50 @@ def test_doc_checker_triggers_on_docs_and_filters_findings():
         ),
     ))
 
+def test_doc_checker_triggers_on_deleted_non_doc_file():
+    msg = "in-tree link to /src/devices/bind/fuchsia/fuchsia.bind could not be found"
+    res = _run_doc_checker(
+        files = {
+            "docs/bind.md": testing.file(affected = False),
+            "src/devices/bind/fuchsia/fuchsia.bind": testing.file(action = "D"),
+        },
+        retcode = 1,
+        findings = [
+            _doc_checker_finding("docs/bind.md", 98, "Error", msg),
+            _doc_checker_finding("docs/bind.md", 12, "Warning", "Ignored warning"),
+        ],
+    )
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            filepath = "docs/bind.md",
+            line = 98,
+            message = msg + "\n\nRun `fx doc-checker --local-links-only` to reproduce.",
+        ),
+    ))
+
+def test_doc_checker_triggers_on_renamed_non_doc_file():
+    msg = "in-tree link to /src/devices/bind/fuchsia/fuchsia.bind could not be found"
+    res = _run_doc_checker(
+        files = {
+            "docs/bind.md": testing.file(affected = False),
+            # git mv reports only the destination path with action = "R".
+            "src/devices/bind/fuchsia/fuchsia_renamed.bind": testing.file(action = "R"),
+        },
+        retcode = 1,
+        findings = [
+            _doc_checker_finding("docs/bind.md", 98, "Error", msg),
+        ],
+    )
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            filepath = "docs/bind.md",
+            line = 98,
+            message = msg + "\n\nRun `fx doc-checker --local-links-only` to reproduce.",
+        ),
+    ))
+
 def test_doc_checker_failure_without_findings():
     asserts.fails(
         lambda: _run_doc_checker(

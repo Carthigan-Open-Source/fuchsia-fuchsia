@@ -14,13 +14,17 @@ def _doc_checker(ctx):
 
     # doc-checker validates more than Markdown prose: it also checks YAML such
     # as _toc.yaml and the glossary, and in-tree links to images and other
-    # static assets under //docs. Trigger on any change beneath //docs so all
-    # of those are covered. Deletions must be included: removing a file is
-    # precisely what invalidates links elsewhere in the tree.
+    # static assets under //docs, as well as in-tree files outside //docs that
+    # documentation links to. Trigger on any change to Markdown or //docs, or
+    # whenever any file is deleted or renamed (which can invalidate in-tree
+    # links from //docs; git mv is reported at the new path with action "R").
     if not ctx.scm.affected_files(
         glob = ["*.md", "/docs/**"],
         include_deleted = True,
-    ):
+    ) and not any([
+        meta.action in ("D", "R")
+        for meta in ctx.scm.affected_files(include_deleted = True).values()
+    ]):
         return
 
     affected_files = set(ctx.scm.affected_files())
