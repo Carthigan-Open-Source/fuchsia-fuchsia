@@ -160,8 +160,11 @@ pub struct LockdepTrackedGuardState<S> {
 }
 
 /// Wraps a [`RawLock`] and [`LockPolicy`] with optional lockdep tracking state.
+///
+/// Aligned to 8 bytes so that `#[repr(C)]` FFI structs embedding a `LockdepTracked` lock maintain
+/// uniform 8-byte alignment across all lockdep configurations.
 #[pin_data]
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct LockdepTracked<
     L: RawLock,
     P = <L as RawLock>::DefaultPolicy,
