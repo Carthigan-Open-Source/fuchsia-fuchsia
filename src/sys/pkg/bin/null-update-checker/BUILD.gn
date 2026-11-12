@@ -57,6 +57,10 @@ fuchsia_component_manifest("manifest") {
 
 fuchsia_component("component") {
   cm_label = ":manifest"
+  visibility = [
+    ":*",
+    "//src/sys/pkg/tests/null-update-checker:*",
+  ]
   deps = [ ":bin" ]
 }
 

@@ -78,6 +78,7 @@ fx_component_manifest(
 fx_component(
     name = "component",
     compiled_manifest = ":manifest",
+    visibility = ["//src/sys/pkg/tests/null-update-checker:__pkg__"],
     deps = [
         ":null_update_checker_packaged_bin",
     ],
