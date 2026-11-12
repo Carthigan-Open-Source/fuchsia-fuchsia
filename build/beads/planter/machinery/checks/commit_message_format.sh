@@ -3376,6 +3376,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 "sdk_host_test",
                 "python_host_test",
                 "wrap_host_rust_test",
+                "golden_test",
                 "test_suite",
             }
             try:

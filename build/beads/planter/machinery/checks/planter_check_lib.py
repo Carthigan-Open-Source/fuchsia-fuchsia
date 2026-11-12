@@ -31,6 +31,7 @@ BAZEL_TEST_RULES = {
     "fx_unittest_component",
     "fx_unittest_package",
     "go_test",
+    "golden_test",
     "host_cc_test",
     "host_go_test",
     "host_py_test",

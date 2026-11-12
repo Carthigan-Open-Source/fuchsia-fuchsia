@@ -431,6 +431,7 @@ def _is_dep_restricted_to_platform(dep_pkg, dep_name, cond):
                 "ffx_plugin",
                 "ffx_tool",
                 "go_binary_host_tool",
+                "golden_test",
                 "host_cc_test",
                 "host_go_test",
                 "host_py_test",
@@ -1984,6 +1985,7 @@ BAZEL_TEST_RULES = (
     "host_go_test",
     "host_test",
     "go_test",
+    "golden_test",
 )
 
 

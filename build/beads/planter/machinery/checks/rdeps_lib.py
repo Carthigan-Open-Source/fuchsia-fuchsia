@@ -137,6 +137,7 @@ BAZEL_NON_GN_SYNCED_RULES = {
     "idk_rustc_binary_host_tool",
     "wrap_host_rust_test",
     "go_test",
+    "golden_test",
 }
 
 GN_IMPORT_RE = re.compile(r'\bimport\(\s*"([^"]+\.gni)"\s*\)')

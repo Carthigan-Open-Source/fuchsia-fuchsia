@@ -6361,6 +6361,7 @@ for rel_path, full_path in bazel_files:
         "fx_test",
         "fx_test_component",
         "fx_unittest_component",
+        "golden_test",
         "host_cc_test",
         "host_py_test",
         "host_shac_test",

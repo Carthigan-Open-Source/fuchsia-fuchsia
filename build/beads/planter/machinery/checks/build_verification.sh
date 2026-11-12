@@ -748,6 +748,7 @@ BAZEL_HOST_TEST_RULES = {
     "host_test",
     "host_cc_test",
     "host_shac_test",
+    "golden_test",
 }
 test_bazel_dirs_set = {d for d in bazel_dirs if _has_substantive_bazel_target_change(d)}
 host_test_targets = []
@@ -1742,7 +1743,7 @@ if has_local_commit and not worktree_dirty_vs_head:
             bz_test_re = (
                 r"\b(?:fx_unittest_package|fx_unittest_component|fx_test|fx_test_package|"
                 r"host_rustc_test|wrap_host_rust_test|host_go_test|host_py_test|host_test|"
-                r"host_cc_test|host_shac_test|rustc_test|go_test|cc_test|test_suite)\s*\("
+                r"host_cc_test|host_shac_test|golden_test|rustc_test|go_test|cc_test|test_suite)\s*\("
             )
             gn_test_re = (
                 r"\b(?:fuchsia_unittest_package|fuchsia_test_package|fuchsia_test|"

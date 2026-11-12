@@ -198,6 +198,7 @@ HOST_TEST_RULES = {
     "host_cc_test",
     "host_py_test",
     "host_shac_test",
+    "golden_test",
     "py_test",
     "sh_test",
 }

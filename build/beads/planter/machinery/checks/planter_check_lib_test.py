@@ -27,6 +27,7 @@ class PlanterCheckLibTest(unittest.TestCase):
         self.assertIn("third_party/rust_crates", pcl.EXCLUDED_GLOBAL_DIRS)
         self.assertIn("rustc_test", pcl.BAZEL_TEST_RULES)
         self.assertIn("fx_unittest_package", pcl.BAZEL_TEST_RULES)
+        self.assertIn("golden_test", pcl.BAZEL_TEST_RULES)
         self.assertIn("template", pcl.GN_NON_TARGET_KEYWORDS)
         self.assertIn("declare_args", pcl.GN_NON_TARGET_KEYWORDS)
         self.assertEqual(pcl.NOT_TARGETS, pcl.GN_NON_TARGET_KEYWORDS)

@@ -317,6 +317,7 @@ BAZEL_TEST_RULES = {
     "host_shac_test",
     "host_test",
     "host_test_data_files",
+    "golden_test",
 }
 UNSUPPORTED_TEST_BINARY_RULES = {
     "cc_test",
@@ -325,6 +326,7 @@ UNSUPPORTED_TEST_BINARY_RULES = {
     "host_shac_test",
     "host_test",
     "host_test_data_files",
+    "golden_test",
 }
 COMMENT_REASON_RE = re.compile(r"^#(?!\s*@bazel2gn\b)\s*\S")
 # Marker for a `# @bazel2gn:skip` on a test that a coder justified with exception (c) of
@@ -11984,9 +11986,11 @@ def _check_filegroup_and_test_suite_hygiene(bz_rel, pkg, tree):
         "host_test",
         "fx_unittest_package",
         "fx_test",
+        "golden_test",
         "test_suite",
     }
     host_only_test_rules = {
+        "golden_test",
         "host_go_test",
         "host_rustc_test",
         "host_cc_test",

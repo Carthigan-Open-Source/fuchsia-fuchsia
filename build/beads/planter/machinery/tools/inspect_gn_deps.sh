@@ -51,6 +51,7 @@ IMPLICIT_HOST_RULES = {
     "ffx_plugin",
     "ffx_tool",
     "go_binary_host_tool",
+    "golden_test",
     "host_go_test",
     "host_py_test",
     "host_rustc_test",

@@ -76,6 +76,7 @@ TEST_RULES = {
     "cc_test",
     "fx_cc_test_binary",
     "go_test",
+    "golden_test",
     "host_go_test",
     "host_rustc_test",
     "python_host_test",
@@ -146,6 +147,7 @@ HOST_TEST_RULES = {
     "host_cc_test",
     "host_test",
     "wrap_host_rust_test",
+    "golden_test",
 }
 # The GN copy bazel2gn generates for a test runs the GN build of the test, so it never stands
 # in for exporting the Bazel test: both run while the library is in both build systems.
