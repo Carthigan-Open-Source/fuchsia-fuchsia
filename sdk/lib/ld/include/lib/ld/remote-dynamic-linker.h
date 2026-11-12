@@ -143,7 +143,7 @@ namespace ld {
 // Various other methods are provided for interrogating the list of modules and
 // accessing the dynamic linker stub module and the ld::RemoteAbi object.
 
-template <class Elf = elfldltl::Elf<>, RemoteLoadZygote Zygote = RemoteLoadZygote::kNo,
+template <elfldltl::ElfApi Elf = elfldltl::Elf<>, RemoteLoadZygote Zygote = RemoteLoadZygote::kNo,
           elfldltl::ElfMachine Machine = elfldltl::ElfMachine::kNative>
 class RemoteDynamicLinker {
  public:
