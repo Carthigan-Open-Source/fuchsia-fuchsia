@@ -2325,9 +2325,10 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
             None => {}
         }
 
-        // If there's an empty advertised window but we want to send data, we
-        // need to start Zero Window Probing, overwriting any previous timer.
-        if *snd_wnd == WindowSize::ZERO && readable_bytes > 0 {
+        // If there's an empty advertised window but we want to send data or a
+        // FIN, we need to start Zero Window Probing, overwriting any previous
+        // timer.
+        if *snd_wnd == WindowSize::ZERO && (readable_bytes > 0 || fin_queued) {
             match timer {
                 Some(SendTimer::ZeroWindowProbe(_)) => {}
                 _ => {
@@ -7530,22 +7531,45 @@ mod test {
         assert_eq!(poll_send(&mut snd, &mut recv_params, true), None);
     }
 
-    #[test]
-    fn zero_window_probe() {
+    #[test_case(false; "data")]
+    #[test_case(true; "fin")]
+    fn zero_window_probe(fin_only: bool) {
         let mut clock = FakeInstantCtx::default();
         let counters = FakeTcpCounters::default();
         let mut send_buffer = RingBuffer::new(BUFFER_SIZE);
-        assert_eq!(send_buffer.enqueue_data(TEST_BYTES), TEST_BYTES.len());
-        // Set up the state machine to start with Established.
-        let mut state = State::Established(Established {
-            snd: Send(SendInner {
-                wnd: WindowSize::ZERO,
-                wnd_max: WindowSize::ZERO,
-                ..SendInner::default_for_test(send_buffer.clone())
-            })
-            .into(),
-            rcv: Recv::default_for_test(RingBuffer::new(BUFFER_SIZE)).into(),
+        if !fin_only {
+            assert_eq!(send_buffer.enqueue_data(TEST_BYTES), TEST_BYTES.len());
+        }
+        let snd = Send(SendInner {
+            wnd: WindowSize::ZERO,
+            wnd_max: WindowSize::ZERO,
+            ..SendInner::default_for_test(send_buffer)
         });
+        let rcv = Recv::default_for_test(RingBuffer::new(BUFFER_SIZE)).into();
+        let mut state: State<_, _, _, ()> = if fin_only {
+            State::FinWait1(FinWait1 { snd: snd.queue_fin().into(), rcv })
+        } else {
+            State::Established(Established { snd: snd.into(), rcv })
+        };
+        let expected_probe = |clock: &FakeInstantCtx| {
+            let options = default_segment_options(timestamp_now(clock), DEFAULT_TIMESTAMP);
+            if fin_only {
+                Segment::fin(
+                    TEST_ISS + 1,
+                    TEST_IRS + 1,
+                    UnscaledWindowSize::from_usize(BUFFER_SIZE),
+                    options,
+                )
+            } else {
+                Segment::with_data(
+                    TEST_ISS + 1,
+                    TEST_IRS + 1,
+                    UnscaledWindowSize::from_usize(BUFFER_SIZE),
+                    options,
+                    FragmentedPayload::new_contiguous(&TEST_BYTES[0..1]),
+                )
+            }
+        };
         assert_eq!(state.poll_send_with_default_options(clock.now(), &counters.refs()), None);
         assert_eq!(state.poll_send_at(), Some(clock.now().panicking_add(Rto::DEFAULT.get())));
 
@@ -7553,13 +7577,7 @@ mod test {
         clock.sleep(Rto::DEFAULT.get());
         assert_eq!(
             state.poll_send_with_default_options(clock.now(), &counters.refs()),
-            Some(Segment::with_data(
-                TEST_ISS + 1,
-                TEST_IRS + 1,
-                UnscaledWindowSize::from_usize(BUFFER_SIZE),
-                default_segment_options(timestamp_now(&clock), DEFAULT_TIMESTAMP),
-                FragmentedPayload::new_contiguous(&TEST_BYTES[0..1])
-            ))
+            Some(expected_probe(&clock))
         );
 
         // The receiver still has a zero window.
@@ -7588,13 +7606,7 @@ mod test {
         clock.sleep(Rto::DEFAULT.get());
         assert_eq!(
             state.poll_send_with_default_options(clock.now(), &counters.refs()),
-            Some(Segment::with_data(
-                TEST_ISS + 1,
-                TEST_IRS + 1,
-                UnscaledWindowSize::from_usize(BUFFER_SIZE),
-                default_segment_options(timestamp_now(&clock), DEFAULT_TIMESTAMP),
-                FragmentedPayload::new_contiguous(&TEST_BYTES[0..1])
-            ))
+            Some(expected_probe(&clock))
         );
 
         // The receiver now opens its receive window.
@@ -7602,7 +7614,7 @@ mod test {
             state.on_segment_with_default_options::<(), ClientlessBufferProvider>(
                 Segment::ack(
                     TEST_IRS + 1,
-                    TEST_ISS + 2,
+                    if fin_only { TEST_ISS + 1 } else { TEST_ISS + 2 },
                     UnscaledWindowSize::from(u16::MAX),
                     DEFAULT_SEGMENT_OPTIONS
                 ),
@@ -7612,9 +7624,10 @@ mod test {
             (None, None)
         );
         assert_eq!(state.poll_send_at(), None);
-        assert_eq!(
-            state.poll_send_with_default_options(clock.now(), &counters.refs()),
-            Some(Segment::new_assert_no_discard(
+        let expected_after_open = if fin_only {
+            expected_probe(&clock)
+        } else {
+            Segment::new_assert_no_discard(
                 SegmentHeader {
                     seq: TEST_ISS + 2,
                     ack: Some(TEST_IRS + 1),
@@ -7624,8 +7637,12 @@ mod test {
                     options: default_segment_options(timestamp_now(&clock), DEFAULT_TIMESTAMP)
                         .into(),
                 },
-                FragmentedPayload::new_contiguous(&TEST_BYTES[1..])
-            ))
+                FragmentedPayload::new_contiguous(&TEST_BYTES[1..]),
+            )
+        };
+        assert_eq!(
+            state.poll_send_with_default_options(clock.now(), &counters.refs()),
+            Some(expected_after_open)
         );
     }
 
