@@ -833,6 +833,8 @@ def sso_https_git_config_args(repo):
         return []
     if not url.startswith("sso://"):
         return []
+    if VG_ROOT in repo or VG_ROOT in url:
+        return []
     host = url[len("sso://") :].split("/", 1)[0].strip()
     if not host:
         return []
@@ -914,6 +916,8 @@ def maybe_refresh_repo_origin_main(repo, ttl_secs=FETCH_TTL_SECS):
     fetch_ok = False
     try:
         cfg_args = sso_https_git_config_args(repo)
+        fetch_env = os.environ.copy()
+        fetch_env["GIT_TERMINAL_PROMPT"] = "0"
         proc = subprocess.run(
             ["git", "-C", repo]
             + cfg_args
@@ -927,6 +931,7 @@ def maybe_refresh_repo_origin_main(repo, ttl_secs=FETCH_TTL_SECS):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=fetch_env,
             timeout=30,
             check=False,
         )

@@ -5,6 +5,8 @@
 
 set -uo pipefail
 
+export GIT_TERMINAL_PROMPT="${GIT_TERMINAL_PROMPT:-0}"
+
 # Runs the deterministic checks of checks/manifest.json the way planter runs them
 # after the coder reports: same scripts, arguments, environment, order, JSON
 # parsing, severity normalization and de-duplication.

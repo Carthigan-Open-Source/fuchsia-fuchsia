@@ -2456,6 +2456,45 @@ rustc_library(
                 rebase_committed[0]["remediation"],
             )
 
+    def test_sso_https_git_config_args_skips_vendor_google(self):
+        import rdeps_lib as rl
+
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run(
+                ["git", "init", td], check=True, stdout=subprocess.DEVNULL
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    td,
+                    "config",
+                    "remote.origin.url",
+                    "sso://turquoise-internal/vendor/google",
+                ],
+                check=True,
+            )
+            self.assertEqual(rl.sso_https_git_config_args(td), [])
+
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    td,
+                    "config",
+                    "remote.origin.url",
+                    "sso://fuchsia/third_party/foo",
+                ],
+                check=True,
+            )
+            self.assertEqual(
+                rl.sso_https_git_config_args(td),
+                [
+                    "-c",
+                    "url.https://fuchsia.googlesource.com/.insteadOf=sso://fuchsia/",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

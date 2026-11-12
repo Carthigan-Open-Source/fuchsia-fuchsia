@@ -1181,6 +1181,8 @@ def maybe_refresh_origin_main(parent_sha):
     # Fast-path: check remote refs/heads/main SHA first to avoid a full fetch when unchanged.
     cfg_args = rl.sso_https_git_config_args(workdir)
     remote_sha = ""
+    git_env = os.environ.copy()
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
     try:
         ls_proc = subprocess.run(
             ["git", "-C", workdir]
@@ -1189,6 +1191,7 @@ def maybe_refresh_origin_main(parent_sha):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=git_env,
             text=True,
             timeout=15,
             check=False,
@@ -1219,6 +1222,7 @@ def maybe_refresh_origin_main(parent_sha):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=git_env,
             timeout=90,
             check=False,
         )
