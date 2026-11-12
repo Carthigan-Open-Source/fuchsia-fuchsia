@@ -1457,6 +1457,7 @@ mod tests {
     use mapping::{DeliveryCommand, RawDeliveryCommand};
     use test_case::test_case;
     use vmo_fifo::SyncSender;
+    use zx::sys::zx_page_request_command_t::ZX_PAGER_VMO_READ;
 
     const TARGET_READ_AHEAD_SIZE: usize = mapping::TARGET_READ_AHEAD_SIZE as usize;
     const TEST_BLOB_SIZE: u64 = (TARGET_READ_AHEAD_SIZE * 2) as u64;
@@ -1570,50 +1571,6 @@ mod tests {
                 valid_leaves: flat_leaves,
                 blob_data,
             }
-        }
-
-        async fn register_blob(&self, read_alignment: usize) -> SyncSender<RawDeliveryCommand> {
-            let mut sender = SyncSender::<RawDeliveryCommand>::new(
-                self.delivery_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-                zx::system_get_page_size() as usize,
-                mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
-            )
-            .unwrap();
-            let mut payload = sender.reserve_payload(self.valid_leaves.len()).unwrap();
-            payload.data().copy_from_slice(&self.valid_leaves);
-            let offset = payload.offset();
-            payload
-                .commit(
-                    DeliveryCommand::RegisterBlob {
-                        key: TEST_VMO_KEY,
-                        offset,
-                        length: self.valid_leaves.len() as u32,
-                        read_alignment: read_alignment as u32,
-                    }
-                    .into(),
-                )
-                .unwrap();
-            let blob = self.pager_and_verifier.cache.get_by_key(TEST_VMO_KEY).unwrap();
-            while blob.merkle_verifier.get().is_none() {
-                fasync::Timer::new(std::time::Duration::from_millis(5)).await;
-            }
-            sender
-        }
-
-        fn register_child_vmo(&self, port: &zx::Port, child_key: u64, logical_len: u64) -> zx::Vmo {
-            let vmo = self
-                .pager_and_verifier
-                .cache
-                .pager
-                .create_vmo(zx::VmoOptions::empty(), port, child_key, logical_len)
-                .unwrap();
-            self.pager_and_verifier.cache.register_child_vmo(
-                TEST_VMO_KEY,
-                child_key,
-                vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-                logical_len,
-            );
-            vmo
         }
 
         async fn teardown(self) {
@@ -3768,14 +3725,100 @@ mod tests {
         let page_size = zx::system_get_page_size() as usize;
         let blob_data: Vec<u8> =
             (0..blob_size).map(|i| ((i / page_size) as u8).wrapping_add(1)).collect();
-        let env = TestEnv::new_with_data(blob_data).await;
-        let paged_vmo =
-            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
-        let mut sender = env.register_blob(chunk_size).await;
+        let (root, leaf_hashes) =
+            fuchsia_merkle::MerkleRootBuilder::new(Vec::new()).complete(&blob_data);
+        let valid_root: [u8; 32] = root.into();
+        let valid_leaves: Vec<u8> =
+            leaf_hashes.iter().flat_map(|hash| hash.as_bytes().iter().copied()).collect();
+
+        let (mapping_session, mut session_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fmapping::MappingSessionMarker>();
+        let scope = fasync::Scope::new();
+        scope.spawn(async move {
+            while let Some(request) = session_stream.try_next().await.expect("try_next failed") {
+                match request {
+                    fmapping::MappingSessionRequest::Open { key, identifier, responder } => {
+                        assert_eq!(key, TEST_VMO_KEY);
+                        assert_eq!(identifier, valid_root);
+                        responder.send(Ok(blob_size as u64)).expect("send failed");
+                    }
+                    fmapping::MappingSessionRequest::Close { responder, .. } => {
+                        responder.send(Ok(())).expect("send failed");
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Drive `Cache` directly via `vmo_fifo::Receiver` without spawning background
+        // `DeliveryQueueProcessor` worker threads so continuation prefixes committed in a loop are
+        // deterministically coalesced into a single delivery call.
+        let delivery_vmo = zx::Vmo::create(mapping::DELIVERY_VMO_SIZE).unwrap();
+        let mut sender = SyncSender::<RawDeliveryCommand>::new(
+            delivery_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            page_size,
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .unwrap();
+        let receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
+            delivery_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .unwrap();
+
+        let pager = Arc::new(zx::Pager::create(zx::PagerOptions::empty()).unwrap());
+        let port = zx::Port::create();
+        let cache =
+            Arc::new(Cache::new(mapping_session, pager, port, delivery_vmo, scope.to_handle(), 0));
+
+        let paged_vmo = cache.open_vmo(&valid_root).await.expect("open_vmo failed");
+        cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&valid_leaves[..]), chunk_size)
+            .expect("register_blob failed");
+
+        let register_child_vmo = |port: &zx::Port, child_key: u64, logical_len: u64| {
+            let vmo = cache
+                .pager
+                .create_vmo(zx::VmoOptions::empty(), port, child_key, logical_len)
+                .unwrap();
+            cache.register_child_vmo(
+                TEST_VMO_KEY,
+                child_key,
+                vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                logical_len,
+            );
+            vmo
+        };
+
+        let deliver_next_child = || -> Result<(), Error> {
+            let msg = receiver.claim().unwrap();
+            let DeliveryCommand::ChildData {
+                parent_offset,
+                offset,
+                length,
+                child_key,
+                child_target_offset,
+                in_chunk_offset,
+                child_length,
+            } = DeliveryCommand::try_from(*msg).unwrap()
+            else {
+                panic!("expected ChildData command");
+            };
+            cache.deliver_child_pages(delivery::ChildData::new(
+                msg,
+                parent_offset,
+                offset,
+                length,
+                child_key,
+                child_target_offset,
+                in_chunk_offset,
+                child_length,
+            ))
+        };
 
         // 1. Reserve a single 128 KiB payload and commit 4 contiguous 32 KiB `Data` prefixes.
         let mut buf = sender.reserve_payload(blob_size).unwrap();
-        buf.data().copy_from_slice(&env.blob_data);
+        buf.data().copy_from_slice(&blob_data);
         for i in 0..4 {
             let offset = buf.offset();
             buf.commit_prefix(
@@ -3792,19 +3835,30 @@ mod tests {
         }
         drop(buf);
 
+        let msg = receiver.claim().unwrap();
+        let DeliveryCommand::Data { key, target_offset, length, offset } =
+            DeliveryCommand::try_from(*msg).unwrap()
+        else {
+            panic!("expected Data command");
+        };
+        cache
+            .deliver_pages(UnverifiedPages::new(msg, key, target_offset, offset, length).unwrap())
+            .expect("deliver_pages failed");
+        assert!(receiver.is_empty());
+
         let mut read_buf = vec![0u8; blob_size];
         paged_vmo.read(&mut read_buf, 0).expect("read coalesced parent VMO");
-        assert_eq!(read_buf, env.blob_data);
+        assert_eq!(read_buf, blob_data);
 
         // 2. Register a child VMO starting at page 1 (offset 4096) of the parent blob, spanning
         // two contiguous 32 KiB parent chunks with zero-padding beyond `child_logical_len`.
         let child_port = zx::Port::create();
         let child_logical_len = (28 * 1024 + 28 * 1024 + 100) as u64;
         let child_aligned_len = 28 * 1024 + 32 * 1024;
-        let child_vmo = env.register_child_vmo(&child_port, 88, child_logical_len);
+        let child_vmo = register_child_vmo(&child_port, 88, child_logical_len);
 
         let mut child_buf = sender.reserve_payload(2 * chunk_size).unwrap();
-        child_buf.data().copy_from_slice(&env.blob_data[..2 * chunk_size]);
+        child_buf.data().copy_from_slice(&blob_data[..2 * chunk_size]);
         for (parent_off, child_off, in_chunk, child_len) in
             [(0, 0, 4096, 28 * 1024), (chunk_size as u64, (28 * 1024) as u64, 0, chunk_size as u32)]
         {
@@ -3827,28 +3881,36 @@ mod tests {
         }
         drop(child_buf);
 
+        deliver_next_child().expect("deliver_child_pages failed");
+        assert!(receiver.is_empty());
+
         let mut child_read = vec![0u8; child_aligned_len];
         child_vmo.read(&mut child_read, 0).expect("read coalesced child VMO");
         assert_eq!(
             &child_read[..child_logical_len as usize],
-            &env.blob_data[4096..4096 + child_logical_len as usize]
+            &blob_data[4096..4096 + child_logical_len as usize]
         );
         assert!(child_read[child_logical_len as usize..].iter().all(|&b| b == 0));
 
         // 3. Corrupting the second continuation chunk of a coalesced `ChildData` delivery must fail
-        // the pager request with `zx::Status::IO_DATA_INTEGRITY`.
-        let corrupt_vmo = env.register_child_vmo(&child_port, 89, (2 * chunk_size) as u64);
-        let mut reader = spawn_reader_expect_error(
+        // the pager request with `zx::Status::IO_DATA_INTEGRITY` without supplying the first chunk.
+        let corrupt_vmo = register_child_vmo(&child_port, 89, (2 * chunk_size) as u64);
+        let reader = spawn_reader_expect_error(
             &corrupt_vmo,
             0,
             2 * chunk_size,
             zx::Status::IO_DATA_INTEGRITY,
         );
-        reader.wait_started().await;
-        fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        let packet = child_port.wait(zx::MonotonicInstant::INFINITE).expect("child_port wait");
+        assert_eq!(packet.key(), 89);
+        let zx::PacketContents::Pager(pager_packet) = packet.contents() else {
+            panic!("expected pager packet");
+        };
+        assert_eq!(pager_packet.command(), ZX_PAGER_VMO_READ);
+        assert_eq!(pager_packet.range(), 0..(2 * chunk_size) as u64);
 
         let mut bad_buf = sender.reserve_payload(2 * chunk_size).unwrap();
-        let mut bad_bytes = env.blob_data[..2 * chunk_size].to_vec();
+        let mut bad_bytes = blob_data[..2 * chunk_size].to_vec();
         bad_bytes[chunk_size + 128] ^= 0xFF;
         bad_buf.data().copy_from_slice(&bad_bytes);
         for i in 0..2 {
@@ -3869,10 +3931,16 @@ mod tests {
                 )
                 .unwrap();
         }
+        drop(bad_buf);
+
+        assert!(deliver_next_child().is_err());
+        assert!(receiver.is_empty());
         reader.wait_and_verify().await;
+        assert_eq!(corrupt_vmo.info().unwrap().committed_bytes, 0);
 
         drop(paged_vmo);
-        env.teardown().await;
+        drop(cache);
+        scope.join().await;
     }
 
     #[fuchsia::test]
