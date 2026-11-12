@@ -3946,6 +3946,92 @@ async fn test_project_non_root_usage_metadata() {
 }
 
 #[fuchsia::test]
+async fn test_project_usage_overflow() {
+    let mut test = FsckTest::new().await;
+    let large_size = (i64::MAX as u64) - 10;
+    let tipping_size = 100;
+    let (store_id, project_id, large_object_id, tipping_object_id) = {
+        let fs = test.filesystem();
+        let store = fs.root_store();
+        let store_id = store.store_object_id();
+        let root_directory =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+        let project_id = ProjectId::new(8).unwrap();
+
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(
+                lock_keys![
+                    LockKey::object(store_id, root_directory.object_id()),
+                    LockKey::ProjectId { store_object_id: store_id, project_id },
+                ],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+
+        let mut object_ids = Vec::new();
+        for (name, size) in [("small", 0), ("large", large_size), ("tipping", tipping_size)] {
+            let file = root_directory
+                .create_child_file(&mut transaction, name)
+                .await
+                .expect("create_child_file failed");
+            let mut mutation = transaction
+                .get_object_mutation(store_id, ObjectKey::object(file.object_id()))
+                .unwrap()
+                .clone();
+            if let ObjectValue::Object {
+                attributes: ObjectAttributes { project_id: child_pid, allocated_size, .. },
+                ..
+            } = &mut mutation.item.value
+            {
+                *child_pid = Some(project_id);
+                *allocated_size = size;
+            } else {
+                panic!("Unexpected object type");
+            }
+            transaction.add(store_id, Mutation::ObjectStore(mutation));
+            object_ids.push(file.object_id());
+        }
+
+        transaction.merge_bytes_and_nodes(
+            store_id,
+            ObjectKey::project_usage(root_directory.object_id(), project_id),
+            BytesAndNodes { bytes: 0, nodes: 3 },
+        );
+        transaction.commit().await.expect("commit failed");
+        (store_id, project_id, object_ids[1], object_ids[2])
+    };
+
+    test.remount().await.expect("Remount failed");
+    test.run(TestOptions { volume_store_id: Some(store_id), ..Default::default() })
+        .await
+        .expect_err("Fsck should fail on project usage overflow");
+
+    // ProjectUsageOverflow identifies `large_object_id` as the largest object, and
+    // ProjectUsageInconsistent is suppressed for the overflowed project.
+    assert!(test.errors().contains(&FsckIssue::Warning(FsckWarning::ProjectUsageOverflow(
+        store_id,
+        project_id,
+        large_object_id,
+        large_size,
+    ))));
+    assert!(test.errors().contains(&FsckIssue::Error(FsckError::AllocatedSizeMismatch(
+        store_id,
+        large_object_id,
+        0,
+        large_size,
+    ))));
+    assert!(test.errors().contains(&FsckIssue::Error(FsckError::AllocatedSizeMismatch(
+        store_id,
+        tipping_object_id,
+        0,
+        tipping_size,
+    ))));
+    assert_eq!(test.errors().len(), 3);
+}
+
+#[fuchsia::test]
 async fn test_zombie_file() {
     let mut test = FsckTest::new().await;
 
