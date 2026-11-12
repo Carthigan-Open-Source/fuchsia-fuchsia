@@ -330,6 +330,10 @@
                 "CloneTest.CloneParentOrThreadWithExitSignalFails",
                 "CloneTest.CloneParentInitProcessFails",
 
+                // TODO(https://fxbug.dev/584255296): Support CLONE_NEWNS in clone3 and return EPERM before ENOSYS.
+                "CloneTest.Clone3NewNamespaceWithoutCapSysAdmin",
+                "CloneTest.Clone3NewUserAndNewNamespaceWithoutCapSysAdmin",
+
                 // fpsig_mut_test
                 // TODO(https://fxbug.dev/302340440): Save XMM registers in signal handlers on x64.
                 "FPSigTest.StateInFrame",
@@ -340,6 +344,12 @@
                 "PrivateFutexTest.WakeOp0Or",
                 "PrivateFutexTest.WakeOp0Andn",
                 "PrivateFutexTest.WakeOp0Xor",
+
+                // TODO(https://fxbug.dev/584255830): Reject mixing PI and ordinary futex waiters with EINVAL.
+                "SharedPrivate/PrivateAndSharedFutexTest.PIWaiters/0",
+                "SharedPrivate/PrivateAndSharedFutexTest.PIWaiters/1",
+                "SharedPrivate/PrivateAndSharedFutexTest.PIWithOrdinaryWaiter/0",
+                "SharedPrivate/PrivateAndSharedFutexTest.PIWithOrdinaryWaiter/1",
 
                 // getdents_test
                 // Assumes structure of root directory.
@@ -568,6 +578,17 @@
                 "NetworkNamespaceTest.LoopbackExists",
                 "NetworkNamespaceTest.Setns",
 
+                // TODO(https://fxbug.dev/468074994): Support network namespaces.
+                "NetworkNamespaceTest.LoopbackStartsDown",
+                "NetworkNamespaceTest.LoopbackAddressesAddedOnUp",
+                "NetworkNamespaceTest.IPv6FlushedOnDown",
+                "NetworkNamespaceTest.LinkChangeFlagsLikeLinux",
+                "NetworkNamespaceTest.LoopbackUpAcrossSave",
+
+                // open_test
+                // TODO(https://fxbug.dev/584256561): Return ENOTDIR when opening symlink to directory with trailing slash and O_DIRECTORY|O_NOFOLLOW.
+                "OpenTest.SymlinkDirectoryNoFollow",
+
                 // open_create_test
                 // TODO(https://fxbug.dev/578125840): Return ENOENT when creating a file in a deleted directory.
                 "CreateTest.CreateInDeletedDirFails",
@@ -702,6 +723,10 @@
                 "ProcSysNetIpv4Sack.CanReadAndWrite",
                 "ProcSysNetIpv4Recovery.CanReadAndWrite",
 
+                // TODO(https://fxbug.dev/584255018): Implement /proc/sys/net/ipv6/conf/*/keep_addr_on_down.
+                "ProcSysNetIpv6KeepAddrOnDown.Exists",
+                "ProcSysNetIpv6KeepAddrOnDown.CanReadAndWrite",
+
                 // proc_net_udp_test
                 "ProcNetUDP.Exists",
                 "ProcNetUDP.BoundSocketStateClosed",
@@ -740,6 +765,12 @@
                 "All/ProcPidUidGidMapTest.MapAnyIDsPrivileged/GID",
                 "All/ProcPidUidGidMapTest.MapAnyIDsPrivileged/UID",
                 "All/ProcSelfUidGidMapTest.IdentityMapOwnID/GID",
+
+                // pty_test
+                // TODO(https://fxbug.dev/584255298): Report foreground process group ID (tpgid) in /proc/[pid]/stat.
+                "JobControlTest.ProcStatControllingTTY",
+                "JobControlTest.ProcStatControllingTTYMaster",
+                "JobControlTest.ProcStatNoControllingTTY",
 
                 // ptrace tests
                 "PtraceTest.ChangeRegSetInOptSyscall",
@@ -928,7 +959,13 @@
                 "NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewRouteWithoutOif/*",
                 "NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewRouteViaAddress/*",
                 "NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewRouteLowestIndex/*",
+                "NetlinkRouteTest.LinkDownIPv6MulticastGroups",
+                "NetlinkRouteTest.VethLinkLocalAddrOnUpDown",
                 "NetworkNamespaceTest.CloneNewNetWithCloneNewUserDoesNotNeedCapSysAdmin",
+
+                // TODO(https://fxbug.dev/584255299): Dump RTM_GETROUTE routes in Linux FIB order.
+                "NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.GetRouteDumpOrder/0",
+                "NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.GetRouteDumpOrder/1",
 
                 // TODO(https://fxbug.dev/578125962): Support RTNLGRP address/route notifications and route type validation.
                 "NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.AddressMulticastGroup/*",
