@@ -22,7 +22,7 @@ package_info(
     name = "package_info",
     package_name = "xattr",
     package_url = "https://github.com/Stebalien/xattr",
-    package_version = "1.6.1",
+    package_version = "1.7.0",
 )
 
 license(
@@ -76,7 +76,7 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "1.6.1",
+    version = "1.7.0",
     deps = select({
         "@rules_rust//rust/platform:aarch64-unknown-linux-gnu": [
             "//third_party/rust_crates/vendor/rustix-1.1.6:rustix",  # cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "hurd"))

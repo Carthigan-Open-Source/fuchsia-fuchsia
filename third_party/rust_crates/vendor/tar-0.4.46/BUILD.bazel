@@ -79,7 +79,7 @@ rust_library(
     version = "0.4.46",
     deps = [
         "//third_party/rust_crates/vendor/filetime-0.2.29:filetime",
-        "//third_party/rust_crates/vendor/xattr-1.6.1:xattr",
+        "//third_party/rust_crates/vendor/xattr-1.7.0:xattr",
     ] + select({
         "@rules_rust//rust/platform:aarch64-unknown-fuchsia": [
             "//third_party/rust_crates/forks/libc-0.2.190:libc",  # cfg(unix)

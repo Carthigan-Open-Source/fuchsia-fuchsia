@@ -3620,14 +3620,14 @@ alias(
 )
 
 alias(
-    name = "xattr-1.6.1",
-    actual = "//third_party/rust_crates/vendor/xattr-1.6.1:xattr",
+    name = "xattr-1.7.0",
+    actual = "//third_party/rust_crates/vendor/xattr-1.7.0:xattr",
     tags = ["manual"],
 )
 
 alias(
     name = "xattr",
-    actual = "//third_party/rust_crates/vendor/xattr-1.6.1:xattr",
+    actual = "//third_party/rust_crates/vendor/xattr-1.7.0:xattr",
     tags = ["manual"],
 )
 

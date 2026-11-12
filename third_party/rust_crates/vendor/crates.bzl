@@ -574,7 +574,7 @@ _NORMAL_DEPENDENCIES = {
             "term_grid": Label("//third_party/rust_crates/vendor/term_grid-0.2.0:term_grid"),
             "tokio": Label("//third_party/rust_crates/vendor/tokio-1.54.1:tokio"),
             "tokio-stream": Label("//third_party/rust_crates/vendor/tokio-stream-0.1.19:tokio_stream"),
-            "xattr": Label("//third_party/rust_crates/vendor/xattr-1.6.1:xattr"),
+            "xattr": Label("//third_party/rust_crates/vendor/xattr-1.7.0:xattr"),
             "zip": Label("//third_party/rust_crates/vendor/zip-9.1.3:zip"),
         },
         "cfg(target_os = \"fuchsia\")": {
