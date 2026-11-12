@@ -2,12 +2,18 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 import("//build/components.gni")
+
+bazel_test_suite("bazel_tests") {
+  host_tests = [ "//src/fonts:fonts_host_tests" ]
+}
 
 group("tests") {
   testonly = true
   public_deps = [
+    ":bazel_tests",
     ":font_provider_hermetic_for_test",
     ":font_provider_unit_tests",
     "char_set:tests",
