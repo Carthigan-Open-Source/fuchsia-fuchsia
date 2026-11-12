@@ -1,0 +1,24 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+bind_library(
+    name = "fuchsia.ti.platform",
+    sdk_area = "Driver SDK",
+    sdk_category = "partner",
+    source = "fuchsia.ti.platform.bind",
+    visibility = [
+        "//sdk:__pkg__",
+        "//src/devices/board/drivers:__subpackages__",
+        "//src/devices/gpio/drivers/ti-tca6408a:__pkg__",
+        "//src/devices/power/drivers/nelson-brownout-protection:__pkg__",
+        "//src/devices/power/drivers/ti-ina231:__pkg__",
+        "//src/devices/temperature/drivers/tmp112:__pkg__",
+        "//src/media/audio/drivers/codecs:__subpackages__",
+        "//src/ui/backlight/drivers/ti-lp8556:__pkg__",
+    ],
+)
