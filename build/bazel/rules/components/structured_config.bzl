@@ -6,9 +6,9 @@
 
 These are translations of the templates defined in
 //build/components/fuchsia_structured_config.gni and
-//tools/configc/build/config.gni. They are kept close to their GN
-counterparts so that bazel2gn can convert a Bazel target to an equivalent
-call of the GN template.
+//tools/configc/build/config.gni. bazel2gn only converts
+fuchsia_structured_config_rust_lib(); the *_config_client_lib_source rules
+are Bazel-only.
 """
 
 load("@fuchsia_rules_common//components:providers.bzl", "FuchsiaComponentManifestInfo")
@@ -59,7 +59,7 @@ def _fidl_config_client_lib_source_impl(ctx):
     )
     return [DefaultInfo(files = depset([output]))]
 
-_fidl_config_client_lib_source = rule(
+fidl_config_client_lib_source = rule(
     doc = "Generates the FIDL source of a structured configuration client library.",
     implementation = _fidl_config_client_lib_source_impl,
     attrs = _CONFIGC_ATTRS | {
@@ -104,7 +104,7 @@ def _rust_config_client_lib_source_impl(ctx):
     )
     return [DefaultInfo(files = depset([output]))]
 
-_rust_config_client_lib_source = rule(
+rust_config_client_lib_source = rule(
     doc = "Generates the Rust source of a structured configuration client library.",
     implementation = _rust_config_client_lib_source_impl,
     toolchains = ["@rules_rust//rust:toolchain_type"],
@@ -135,7 +135,7 @@ def _fuchsia_structured_config_rust_lib_impl(
 
     # LINT.ThenChange(//build/components/fuchsia_structured_config.gni:rust_lib_names)
 
-    _fidl_config_client_lib_source(
+    fidl_config_client_lib_source(
         name = fidl_source_target,
         compiled_manifest = cm_label,
         fidl_library_name = fidl_library_name,
@@ -144,7 +144,7 @@ def _fuchsia_structured_config_rust_lib_impl(
         visibility = ["//visibility:private"],
     )
 
-    _rust_config_client_lib_source(
+    rust_config_client_lib_source(
         name = rust_source_target,
         compiled_manifest = cm_label,
         fidl_library_name = fidl_library_name,

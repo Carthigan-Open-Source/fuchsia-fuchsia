@@ -36,6 +36,7 @@ test_suite(
         "//tools/cmc:host_tests",
         "//tools/component_id_index:component_id_index_test",
         "//tools/component_manager_config:generate_config_bin_test",
+        "//tools/configc:golden_tests",
         "//tools/create:create_bin_test",
         "//tools/dart_test_parser:dart_test_parser_lib_tests",
         "//tools/debug/bloaty:bloaty_tests",

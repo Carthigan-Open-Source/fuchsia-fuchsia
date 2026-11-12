@@ -94,7 +94,6 @@ group("tests_no_e2e") {
     "//tools/cmc:tests",
     "//tools/component_id_index:tests($host_toolchain)",
     "//tools/component_manager_config:tests($host_toolchain)",
-    "//tools/configc:tests",
     "//tools/create:tests",
     "//tools/debug:tests($host_toolchain)",
     "//tools/devshell:tests($host_toolchain)",
