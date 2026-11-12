@@ -324,6 +324,27 @@ pub struct ContainerProgram {
     pub stop_last_on_shutdown: Vec<String>,
 }
 
+impl ContainerProgram {
+    /// Compiles `task_role_overrides` from this container's `program` block into [`RoleOverrides`].
+    pub fn build_role_overrides(&self) -> Result<RoleOverrides, Error> {
+        let mut task_mappings = RoleOverrides::new();
+        for m in &self.task_role_overrides {
+            task_mappings.add_with_filters(
+                m.process.clone(),
+                m.thread.clone(),
+                m.cgroup.clone(),
+                m.is_leader.as_ref().map(|v| **v),
+                m.min_nice.as_ref().map(|v| **v),
+                m.max_nice.as_ref().map(|v| **v),
+                m.uclamp_min.map(|UclampRange(min, max)| (min, max)),
+                m.system_mode.clone(),
+                m.role.clone(),
+            );
+        }
+        task_mappings.build().context("adding custom task role")
+    }
+}
+
 /// Inclusive `[min, max]` range (`0..=1024`) for matching a task's `uclamp.min` (`sched_util_min`).
 ///
 /// Supports `"min..=max"`, `"min-max"`, `"min"` (interpreted as `min..=1024`), or `["min", "max"]`
@@ -869,21 +890,7 @@ async fn create_container(
 
     // Check whether we actually have access to a role manager by trying to set our own
     // thread's role.
-    let mut task_mappings = RoleOverrides::new();
-    for m in &start_info.program.task_role_overrides {
-        task_mappings.add_with_filters(
-            m.process.clone(),
-            m.thread.clone(),
-            m.cgroup.clone(),
-            m.is_leader.as_ref().map(|v| **v),
-            m.min_nice.as_ref().map(|v| **v),
-            m.max_nice.as_ref().map(|v| **v),
-            m.uclamp_min.map(|UclampRange(min, max)| (min, max)),
-            m.system_mode.clone(),
-            m.role.clone(),
-        );
-    }
-    let task_mappings = task_mappings.build().context("adding custom task role")?;
+    let task_mappings = start_info.program.build_role_overrides()?;
     if !modules.is_enabled("system_mode")
         && start_info.program.task_role_overrides.iter().any(|m| m.system_mode.is_some())
     {
@@ -1306,9 +1313,12 @@ async fn serve_task_provider(mut job_requests: TaskProviderRequestStream) -> Res
 
 #[cfg(test)]
 mod test {
-    use super::{TaskSchedulerMapping, UclampRange, parse_rlimits, wait_for_init_file};
+    use super::{
+        ContainerProgram, TaskSchedulerMapping, UclampRange, parse_rlimits, wait_for_init_file,
+    };
     use fidl_fuchsia_data::{Dictionary, DictionaryEntry, DictionaryValue};
     use futures::{SinkExt, StreamExt};
+    use starnix_core::task::{DEFAULT_SYSTEM_MODE, SchedulerManager, SchedulerState};
     use starnix_core::testing::spawn_kernel_and_run;
     use starnix_core::vfs::FdNumber;
     use starnix_uapi::CLONE_FS;
@@ -1517,5 +1527,162 @@ mod test {
                 "for {invalid_vec:?}: expected error containing {expected_err:?}, got {err_msg:?}"
             );
         }
+    }
+
+    #[fuchsia::test]
+    fn test_build_role_overrides_forwards_all_filters() {
+        let entry = |key: &str, value: DictionaryValue| DictionaryEntry {
+            key: key.to_string(),
+            value: Some(Box::new(value)),
+        };
+        let str_entry = |key: &str, val: &str| entry(key, DictionaryValue::Str(val.to_string()));
+
+        let program_dict = Dictionary {
+            entries: Some(vec![
+                str_entry("name", "test_container"),
+                entry("init", DictionaryValue::StrVec(vec![])),
+                entry(
+                    "task_role_overrides",
+                    DictionaryValue::ObjVec(vec![
+                        Dictionary {
+                            entries: Some(vec![
+                                str_entry("role", "role.leader"),
+                                str_entry("process", "^app$"),
+                                str_entry("thread", "^app$"),
+                                str_entry("cgroup", "^/top-app$"),
+                                str_entry("is_leader", "true"),
+                            ]),
+                            ..Default::default()
+                        },
+                        Dictionary {
+                            entries: Some(vec![
+                                str_entry("role", "role.filtered"),
+                                str_entry("process", "^app$"),
+                                str_entry("thread", "^worker$"),
+                                str_entry("min_nice", "-4"),
+                                str_entry("max_nice", "4"),
+                                str_entry("uclamp_min", "100..=500"),
+                                str_entry("system_mode", "^LAUNCH$"),
+                            ]),
+                            ..Default::default()
+                        },
+                    ]),
+                ),
+            ]),
+            ..Default::default()
+        };
+
+        let program: ContainerProgram =
+            runner::serde::deserialize_program(&program_dict).expect("deserialize program");
+        let overrides = program.build_role_overrides().expect("build role overrides");
+
+        let default_state = SchedulerState::for_tests("SCHED_NORMAL", 0, 0, 0).expect("state");
+        assert_eq!(
+            SchedulerManager::resolve_role_name_for_tests(
+                &overrides,
+                "app",
+                "app",
+                "/top-app",
+                true,
+                &default_state,
+                DEFAULT_SYSTEM_MODE,
+            )
+            .expect("resolve")
+            .0,
+            "role.leader"
+        );
+        // Non-leader (even with inherited command name) or different cgroup must not match
+        // `role.leader`.
+        assert_eq!(
+            SchedulerManager::resolve_role_name_for_tests(
+                &overrides,
+                "app",
+                "app",
+                "/top-app",
+                false,
+                &default_state,
+                DEFAULT_SYSTEM_MODE,
+            )
+            .expect("resolve")
+            .0,
+            "fuchsia.starnix.fair.16"
+        );
+        assert_eq!(
+            SchedulerManager::resolve_role_name_for_tests(
+                &overrides,
+                "app",
+                "app",
+                "/",
+                true,
+                &default_state,
+                DEFAULT_SYSTEM_MODE,
+            )
+            .expect("resolve")
+            .0,
+            "fuchsia.starnix.fair.16"
+        );
+
+        let matching_worker =
+            SchedulerState::for_tests("SCHED_NORMAL", 4, 0, 250).expect("matching worker");
+        assert_eq!(
+            SchedulerManager::resolve_role_name_for_tests(
+                &overrides,
+                "app",
+                "worker",
+                "/",
+                false,
+                &matching_worker,
+                "LAUNCH",
+            )
+            .expect("resolve"),
+            ("role.filtered", true)
+        );
+        // Mismatched system_mode, uclamp_min, or nice bounds must fall back.
+        assert_eq!(
+            SchedulerManager::resolve_role_name_for_tests(
+                &overrides,
+                "app",
+                "worker",
+                "/",
+                false,
+                &matching_worker,
+                DEFAULT_SYSTEM_MODE,
+            )
+            .expect("resolve"),
+            ("fuchsia.starnix.fair.14", true)
+        );
+        let low_uclamp = SchedulerState::for_tests("SCHED_NORMAL", 0, 0, 99).expect("low uclamp");
+        assert_eq!(
+            SchedulerManager::resolve_role_name_for_tests(
+                &overrides,
+                "app",
+                "worker",
+                "/",
+                false,
+                &low_uclamp,
+                "LAUNCH",
+            )
+            .expect("resolve")
+            .0,
+            "fuchsia.starnix.fair.16"
+        );
+        let high_nice = SchedulerState::for_tests("SCHED_NORMAL", 5, 0, 250).expect("high nice");
+        assert_eq!(
+            SchedulerManager::resolve_role_name_for_tests(
+                &overrides, "app", "worker", "/", false, &high_nice, "LAUNCH",
+            )
+            .expect("resolve")
+            .0,
+            "fuchsia.starnix.fair.13"
+        );
+        let low_nice = SchedulerState::for_tests("SCHED_NORMAL", -5, 0, 250).expect("low nice");
+        assert_eq!(
+            SchedulerManager::resolve_role_name_for_tests(
+                &overrides, "app", "worker", "/", false, &low_nice, "LAUNCH",
+            )
+            .expect("resolve")
+            .0,
+            "fuchsia.starnix.fair.18"
+        );
     }
 }
