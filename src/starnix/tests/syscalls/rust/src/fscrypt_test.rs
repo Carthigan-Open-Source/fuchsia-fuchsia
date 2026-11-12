@@ -17,7 +17,10 @@ mod fscrypt_test {
     use serial_test::serial;
     use std::env::VarError;
     use std::ffi::OsString;
+    use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
     use zerocopy::{FromBytes, IntoBytes};
 
     fn add_encryption_key(root_dir: &std::fs::File) -> (i32, Vec<u8>) {
@@ -1704,5 +1707,79 @@ mod fscrypt_test {
         assert_eq!(returned_v2.master_key_identifier, identifier);
 
         std::fs::remove_dir_all(dir_path).expect("failed to remove policy_ex_dir");
+    }
+
+    #[test]
+    #[serial]
+    fn unlock_reopen_rename_across_nokey_and_plaintext_fds() {
+        let Some(root_path) = get_root_path() else { return };
+
+        let root_dir = std::fs::File::open(&root_path).expect("open root_path failed");
+        let dir_path = PathBuf::from(&root_path).join("unlock_reopen_rename_dir");
+        let _ = std::fs::remove_dir_all(&dir_path);
+        std::fs::create_dir_all(&dir_path).expect("create_dir_all failed");
+        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o1755))
+            .expect("set sticky bit failed");
+
+        let (ret, arg_vec) = add_encryption_key(&root_dir);
+        assert_eq!(ret, 0, "add encryption key failed: {:?}", std::io::Error::last_os_error());
+        let (arg_struct, raw_key) = fscrypt_add_key_arg::read_from_prefix(&arg_vec).unwrap();
+        // SAFETY: `add_encryption_key` sets `key_spec.type_` to `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`.
+        let identifier = unsafe { arg_struct.key_spec.u.identifier.value };
+
+        let dir = std::fs::File::open(&dir_path).expect("open dir failed");
+        assert_eq!(set_encryption_policy(&dir, identifier), 0);
+        drop(dir);
+
+        let sub_path = dir_path.join("sub");
+        std::fs::create_dir(&sub_path).expect("create sub failed");
+        std::fs::write(sub_path.join("src"), "updated").expect("write src failed");
+        std::fs::write(sub_path.join("dst"), "initial").expect("write dst failed");
+        std::fs::create_dir(sub_path.join("child_dir")).expect("create child_dir failed");
+
+        // Lock `dir_path`, drop caches so unwrapped keys are evicted, and open `sub` via its
+        // ciphertext no-key name so Starnix allocates an uncached `DirEntry`.
+        assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
+        std::fs::write("/proc/sys/vm/drop_caches", "2").expect("drop_caches failed");
+        let mut nokey_entries = std::fs::read_dir(&dir_path).expect("read_dir while locked failed");
+        let nokey_sub_entry = nokey_entries.next().unwrap().unwrap();
+        assert!(nokey_entries.next().is_none());
+        assert_ne!(nokey_sub_entry.file_name(), "sub");
+        let nokey_sub_dir =
+            std::fs::File::open(nokey_sub_entry.path()).expect("open no-key subdir failed");
+
+        // Re-add the same wrapping key and open `sub` via its plaintext name so `nokey_sub_dir`
+        // and `plain_sub_dir` hold distinct `DirEntry` handles for the same directory `FsNode`.
+        assert_eq!(add_encryption_key_with_key_bytes(&root_dir, raw_key).0, 0);
+        let plain_sub_dir = std::fs::File::open(&sub_path).expect("open plaintext subdir failed");
+        let _ = std::fs::File::open(sub_path.join("src")).expect("open plaintext src failed");
+
+        let nokey_sub_fd = PathBuf::from(format!("/proc/self/fd/{}", nokey_sub_dir.as_raw_fd()));
+        let plain_sub_fd = PathBuf::from(format!("/proc/self/fd/{}", plain_sub_dir.as_raw_fd()));
+
+        std::fs::rename(nokey_sub_fd.join("src"), plain_sub_fd.join("dst"))
+            .expect("rename across no-key and plaintext directory fds failed");
+        assert_eq!(std::fs::read_to_string(sub_path.join("dst")).unwrap(), "updated");
+        assert!(!sub_path.join("src").exists());
+
+        // Renaming across two hard links to the same file via the two handles is a no-op.
+        std::fs::hard_link(sub_path.join("dst"), sub_path.join("dst_link")).unwrap();
+        std::fs::rename(nokey_sub_fd.join("dst"), plain_sub_fd.join("dst_link")).unwrap();
+        assert!(sub_path.join("dst").exists() && sub_path.join("dst_link").exists());
+
+        // Moving `sub` into itself via `nokey_sub_dir` must fail with `EINVAL`, and moving a child
+        // directory over its ancestor `sub` must fail with `ENOTEMPTY`.
+        assert_eq!(
+            std::fs::rename(&sub_path, nokey_sub_fd.join("into_self")).unwrap_err().kind(),
+            ErrorKind::InvalidInput,
+        );
+        assert_eq!(
+            std::fs::rename(nokey_sub_fd.join("child_dir"), &sub_path).unwrap_err().kind(),
+            ErrorKind::DirectoryNotEmpty,
+        );
+
+        drop((plain_sub_dir, nokey_sub_dir));
+        std::fs::remove_dir_all(&dir_path).expect("remove_dir_all failed");
+        assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
     }
 }

@@ -596,7 +596,10 @@ impl DirEntry {
         self.notify_deletion();
     }
 
-    /// Returns whether this entry is a descendant of |other|.
+    /// Returns whether this entry is a descendant of |other|, comparing `DirEntry` identity.
+    ///
+    /// Use this for namespace and mount checks, where mounts are keyed by `DirEntry`. Use
+    /// [`Self::is_descendant_node_of`] for checks on the directory structure itself.
     pub fn is_descendant_of(self: &DirEntryHandle, other: &DirEntryHandle) -> bool {
         if Arc::ptr_eq(self, other) {
             return true;
@@ -610,6 +613,26 @@ impl DirEntry {
             current = entry.parent();
         }
         // We reached the root of the file system.
+        false
+    }
+
+    /// Returns whether this entry is a descendant of |other|, comparing `FsNode` identity.
+    ///
+    /// Two distinct `DirEntry` handles can wrap the same directory `FsNode` (e.g. a no-key
+    /// handle and a canonical plaintext handle for an encrypted directory). Rename lock ordering
+    /// and cycle detection must treat such handles as the same directory, so they use this
+    /// rather than [`Self::is_descendant_of`].
+    fn is_descendant_node_of(self: &DirEntryHandle, other: &DirEntryHandle) -> bool {
+        if Arc::ptr_eq(&self.node, &other.node) {
+            return true;
+        }
+        let mut current = self.parent();
+        while let Some(entry) = current {
+            if Arc::ptr_eq(&entry.node, &other.node) {
+                return true;
+            }
+            current = entry.parent();
+        }
         false
     }
 
@@ -677,6 +700,9 @@ impl DirEntry {
         // locks so that we do not deadlock when we drop them.
         let renamed;
         let mut maybe_replaced = None;
+        let mut peer_handles = SmallVec::<[DirEntryHandle; 2]>::new();
+        let mut evicted_peer_entries = SmallVec::<[DirEntryHandle; 2]>::new();
+        let is_cross_handle_casefold_self_rename;
 
         {
             // Before we take any locks, we need to take the rename mutex on
@@ -690,10 +716,13 @@ impl DirEntry {
             // trying to acquire these locks.
             let _lock = fs.rename_mutex.lock();
 
+            let same_parent_entry = Arc::ptr_eq(old_parent, new_parent);
+            let same_parent_node = Arc::ptr_eq(&old_parent.node, &new_parent.node);
+
             // We cannot simply grab the locks on old_parent and new_parent
             // independently because old_parent and new_parent might be the
-            // same directory entry. Instead, we use the RenameGuard helper to
-            // grab the appropriate locks.
+            // same directory entry (or distinct entries sharing an FsNode).
+            // Instead, we use the RenameGuard helper to grab the appropriate locks.
             let mut state = RenameGuard::lock(old_parent, new_parent);
 
             // Now that we know the old_parent child list cannot change, we
@@ -717,7 +746,7 @@ impl DirEntry {
             // This is done early (before parent locks) as a fail-fast
             // optimization since we already have the lookup result.
             if let Ok(replaced) = &lookup_replaced {
-                if old_parent.is_descendant_of(replaced) {
+                if old_parent.is_descendant_node_of(replaced) {
                     if flags.contains(RenameFlags::EXCHANGE) {
                         return error!(EINVAL);
                     } else {
@@ -733,9 +762,14 @@ impl DirEntry {
 
             // If new_parent is a descendant of renamed, the operation would
             // create a cycle. That's disallowed.
-            if new_parent.is_descendant_of(&renamed) {
+            if new_parent.is_descendant_node_of(&renamed) {
                 return error!(EINVAL);
             }
+
+            is_cross_handle_casefold_self_rename = !same_parent_entry
+                && same_parent_node
+                && state.old_parent_info().casefold
+                && canonicalize_name(old_basename) == canonicalize_name(new_basename);
 
             // Check whether the sticky bit on the old parent prevents us from
             // removing this child.
@@ -751,11 +785,20 @@ impl DirEntry {
                 )?;
             }
 
-            // Check whether the renamed entry is a mountpoint.
+            // Check whether the renamed entry (or a cached peer entry under another DirEntry
+            // handle for the same parent FsNode) is a mountpoint.
             // TODO: We should hold a read lock on the mount points for this
             //       namespace to prevent the child from becoming a mount point
             //       while this function is executing.
             renamed.require_no_mounts(mount)?;
+            if !same_parent_entry && same_parent_node {
+                if let Some(peer_renamed) =
+                    state.new_parent_children().children.get(old_basename).and_then(Weak::upgrade)
+                {
+                    peer_handles.push(peer_renamed);
+                    peer_handles.last().unwrap().require_no_mounts(mount)?;
+                }
+            }
 
             // We lookup the replaced entry before locking info to avoid deadlock, but we match
             // on the result here under the parent info locks. This ensures that checks on the
@@ -776,7 +819,9 @@ impl DirEntry {
                     }
 
                     if Arc::ptr_eq(&renamed.node, &replaced.node) {
-                        if !Arc::ptr_eq(&renamed, &replaced) {
+                        if !Arc::ptr_eq(&renamed, &replaced)
+                            && !is_cross_handle_casefold_self_rename
+                        {
                             // From <https://man7.org/linux/man-pages/man2/rename.2.html>:
                             //
                             // "If oldpath and newpath are existing hard links referring to the
@@ -785,7 +830,7 @@ impl DirEntry {
                             return Ok(());
                         }
 
-                        // Same DirEntry (e.g. case-only rename in a casefolded directory).
+                        // Same directory entry (e.g. case-only rename in a casefolded directory).
                         // With EXCHANGE, swapping an entry with itself is a no-op that succeeds.
                         // Without EXCHANGE, we must proceed to rename on the underlying filesystem
                         // to update the on-disk casing.
@@ -799,11 +844,23 @@ impl DirEntry {
                     // "oldpath can specify a directory.  In this case, newpath must"
                     // either not exist, or it must specify an empty directory."
                     if state.replaced_is_dir() {
-                        // Check whether the replaced entry is a mountpoint.
+                        // Check whether the replaced entry (or a cached peer entry under another
+                        // DirEntry handle for the same parent FsNode) is a mountpoint.
                         // TODO: We should hold a read lock on the mount points for this
                         //       namespace to prevent the child from becoming a mount point
                         //       while this function is executing.
                         replaced.require_no_mounts(mount)?;
+                        if !same_parent_entry && same_parent_node {
+                            if let Some(peer_replaced) = state
+                                .old_parent_children()
+                                .children
+                                .get(new_basename)
+                                .and_then(Weak::upgrade)
+                            {
+                                peer_handles.push(peer_replaced);
+                                peer_handles.last().unwrap().require_no_mounts(mount)?;
+                            }
+                        }
                     }
 
                     if !flags.intersects(RenameFlags::EXCHANGE | RenameFlags::REPLACE_ANY) {
@@ -849,10 +906,14 @@ impl DirEntry {
             }
 
             // In a casefolded directory, renaming an entry to a case variant of itself resolves
-            // `lookup_replaced` to the same DirEntry (`renamed`). At the filesystem level, no
-            // distinct directory entry is being overwritten or replaced, so clear `state.replaced`
-            // to `None` before invoking the filesystem operation.
-            if state.replaced.is_some_and(|r| Arc::ptr_eq(&renamed, r)) {
+            // `lookup_replaced` to the same directory entry (`renamed` or its peer handle on the
+            // same parent `FsNode`). At the filesystem level, no distinct directory entry is being
+            // overwritten or replaced, so clear `state.replaced` to `None` before invoking the
+            // filesystem operation.
+            if state
+                .replaced
+                .is_some_and(|r| Arc::ptr_eq(&renamed, r) || is_cross_handle_casefold_self_rename)
+            {
                 state.replaced = None;
             }
 
@@ -862,7 +923,21 @@ impl DirEntry {
                 fs.rename(current_task, &mut state, old_basename, new_basename)?;
             }
 
+            let mut record_evicted_peer = |weak: Option<Weak<DirEntry>>| {
+                if let Some(peer) = weak.and_then(|w| w.upgrade()) {
+                    if !Arc::ptr_eq(&peer, &renamed)
+                        && !maybe_replaced.as_ref().is_some_and(|r| Arc::ptr_eq(&peer, r))
+                    {
+                        evicted_peer_entries.push(peer);
+                    }
+                }
+            };
+
             if flags.contains(RenameFlags::EXCHANGE) {
+                if !same_parent_entry && same_parent_node {
+                    record_evicted_peer(state.new_parent_children().children.remove(old_basename));
+                    record_evicted_peer(state.old_parent_children().children.remove(new_basename));
+                }
                 // Reparent `replaced` when exchanging.
                 let replaced =
                     maybe_replaced.as_ref().expect("replaced expected with RENAME_EXCHANGE");
@@ -875,6 +950,10 @@ impl DirEntry {
                 // prevents removal from clobbering the freshly inserted entry when old and new
                 // names canonicalize to the same key.
                 state.old_parent_children().children.remove(old_basename);
+                if !same_parent_entry && same_parent_node {
+                    record_evicted_peer(state.new_parent_children().children.remove(old_basename));
+                    record_evicted_peer(state.old_parent_children().children.remove(new_basename));
+                }
             }
 
             // We need to update the parent and local name for the DirEntry
@@ -911,11 +990,19 @@ impl DirEntry {
             }
         };
 
+        for peer in &evicted_peer_entries {
+            fs.will_destroy_dir_entry(peer);
+        }
+
         fs.purge_old_entries();
 
         if let Some(replaced) = maybe_replaced {
             if !flags.contains(RenameFlags::EXCHANGE) && !Arc::ptr_eq(&renamed, &replaced) {
-                replaced.destroy(&current_task.kernel().mounts);
+                if is_cross_handle_casefold_self_rename {
+                    fs.will_destroy_dir_entry(&replaced);
+                } else {
+                    replaced.destroy(&current_task.kernel().mounts);
+                }
             }
         }
 
@@ -1393,7 +1480,8 @@ impl fmt::Debug for DirEntry {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum RenameRelationship {
-    Same,
+    SameEntry,
+    SameNode,
     NewIsDescendant,
     OldIsDescendant,
     Independent,
@@ -1412,9 +1500,19 @@ impl<'a> RenameGuard<'a> {
             Self {
                 old_parent_guard,
                 new_parent_guard: None,
-                relationship: RenameRelationship::Same,
+                relationship: RenameRelationship::SameEntry,
             }
-        } else if new_parent.is_descendant_of(old_parent) {
+        } else if Arc::ptr_eq(&old_parent.node, &new_parent.node) {
+            let (g1, g2) =
+                starnix_sync::ordered_write_lock(&old_parent.children, &new_parent.children);
+            let old_parent_guard = DirEntryLockedChildren { entry: old_parent, children: g1 };
+            let new_parent_guard = DirEntryLockedChildren { entry: new_parent, children: g2 };
+            Self {
+                old_parent_guard,
+                new_parent_guard: Some(new_parent_guard),
+                relationship: RenameRelationship::SameNode,
+            }
+        } else if new_parent.is_descendant_node_of(old_parent) {
             let old_parent_guard = old_parent.lock_children();
             let _token = allow_subclass();
             let new_parent_guard = new_parent.lock_children();
@@ -1423,7 +1521,7 @@ impl<'a> RenameGuard<'a> {
                 new_parent_guard: Some(new_parent_guard),
                 relationship: RenameRelationship::NewIsDescendant,
             }
-        } else if old_parent.is_descendant_of(new_parent) {
+        } else if old_parent.is_descendant_node_of(new_parent) {
             let new_parent_guard = new_parent.lock_children();
             let _token = allow_subclass();
             let old_parent_guard = old_parent.lock_children();
@@ -1448,7 +1546,7 @@ impl<'a> RenameGuard<'a> {
 
     /// Consumes the `RenameGuard` (which only holds children locks) and locks the `info`
     /// of the parent directories in a safe order to prevent deadlocks. Returns a
-    /// `RenameGuardLocked` which encapsulates all acquired locks (both children and info).
+    /// `RenameContext` which encapsulates all acquired locks (both children and info).
     fn lock_info(
         self,
         old_parent: &'a DirEntryHandle,
@@ -1457,7 +1555,9 @@ impl<'a> RenameGuard<'a> {
         replaced: Option<&'a DirEntryHandle>,
     ) -> RenameContext<'a> {
         let (g1, g2) = match self.relationship {
-            RenameRelationship::Same => (old_parent.node.info_lock().write(), None),
+            RenameRelationship::SameEntry | RenameRelationship::SameNode => {
+                (old_parent.node.info_lock().write(), None)
+            }
             RenameRelationship::NewIsDescendant => {
                 let g1 = old_parent.node.info_lock().write();
                 let _token = allow_subclass();
@@ -1568,8 +1668,9 @@ impl<'a> RenameContext<'a> {
     /// The references are returned as a tuple to allow them to be borrowed
     /// mutably at the same time (e.g., to update link counts in both).
     ///
-    /// If `new_parent` is the same as `old_parent`, the second element of the
-    /// tuple will be `None` to prevent mutable aliasing of the same guard.
+    /// If `new_parent` shares the same `FsNode` as `old_parent`, the second
+    /// element of the tuple will be `None` to prevent mutable aliasing of the
+    /// same guard.
     pub fn parent_infos_mut(
         &mut self,
     ) -> (&mut crate::vfs::FsNodeInfo, Option<&mut crate::vfs::FsNodeInfo>) {
@@ -1586,7 +1687,7 @@ impl<'a> RenameContext<'a> {
     /// Returns a shared reference to the `FsNodeInfo` of the new parent
     /// directory.
     ///
-    /// Returns `None` if `new_parent` is the same as `old_parent`.
+    /// Returns `None` if `new_parent` shares the same `FsNode` as `old_parent`.
     pub fn new_parent_info(&self) -> Option<&crate::vfs::FsNodeInfo> {
         self.new_parent_info_guard.as_deref()
     }
@@ -1747,6 +1848,9 @@ mod tests {
 
         /// The number of times that the entry of a `CountingFileNode` was revalidated.
         revalidate_count: AtomicUsize,
+
+        /// The number of times `FileSystemOps::rename` was invoked.
+        rename_count: AtomicUsize,
     }
 
     impl FileSystemOps for CountingTestFs {
@@ -1757,6 +1861,61 @@ mod tests {
         fn name(&self) -> &'static FsStr {
             "counting_test_fs".into()
         }
+
+        fn has_casefold_support(&self) -> bool {
+            true
+        }
+
+        fn rename(
+            &self,
+            _fs: &FileSystem,
+            _current_task: &CurrentTask,
+            context: &mut RenameContext<'_>,
+            old_name: &FsStr,
+            new_name: &FsStr,
+        ) -> Result<(), Errno> {
+            self.rename_count.fetch_add(1, Ordering::SeqCst);
+            if let Some(replaced) = context.replaced {
+                if context.replaced_is_dir() && !dir_entries(&replaced.node).lock().is_empty() {
+                    return error!(ENOTEMPTY);
+                }
+            }
+            let old_parent = context.old_parent().node.clone();
+            let new_parent = context.new_parent().node.clone();
+            let renamed = context.renamed.node.clone();
+            let (old_info, _) = context.parent_infos_mut();
+            let casefold = old_info.casefold;
+            {
+                let mut old_entries = dir_entries(&old_parent).lock();
+                if old_entries.remove(old_name).is_none() && casefold {
+                    if let Some(key) =
+                        old_entries.keys().find(|k| k.eq_ignore_ascii_case(old_name)).cloned()
+                    {
+                        old_entries.remove(&key);
+                    }
+                }
+            }
+            dir_entries(&new_parent).lock().insert(new_name.to_owned(), renamed);
+            Ok(())
+        }
+
+        fn exchange(
+            &self,
+            _fs: &FileSystem,
+            _current_task: &CurrentTask,
+            context: &mut RenameContext<'_>,
+            name1: &FsStr,
+            name2: &FsStr,
+        ) -> Result<(), Errno> {
+            let replaced = context.replaced.expect("exchange requires replaced entry");
+            dir_entries(&context.old_parent().node)
+                .lock()
+                .insert(name1.to_owned(), replaced.node.clone());
+            dir_entries(&context.new_parent().node)
+                .lock()
+                .insert(name2.to_owned(), context.renamed.node.clone());
+            Ok(())
+        }
     }
 
     /// Returns the `CountingTestFs` of `fs`.
@@ -1764,8 +1923,13 @@ mod tests {
         fs.downcast_ops::<CountingTestFs>().expect("not a CountingTestFs")
     }
 
+    fn dir_entries(node: &FsNode) -> &Mutex<BTreeMap<FsString, FsNodeHandle>> {
+        &node.downcast_ops::<CountingDirNode>().expect("not a CountingDirNode").entries
+    }
+
     struct CountingDirNode {
         lookup_count: Arc<AtomicUsize>,
+        entries: Mutex<BTreeMap<FsString, FsNodeHandle>>,
     }
 
     impl FsNodeOps for CountingDirNode {
@@ -1786,45 +1950,77 @@ mod tests {
         ) -> Result<FsNodeHandle, Errno> {
             self.lookup_count.fetch_add(1, Ordering::SeqCst);
             let fs = entry.node.fs();
-            let node = counting_fs(&fs).existing_nodes.lock().get(name).cloned();
-            node.ok_or_else(|| errno!(ENOENT))
+            let casefold = entry.node.info().casefold;
+            let in_dir = {
+                let entries = self.entries.lock();
+                entries.get(name).cloned().or_else(|| {
+                    casefold.then(|| {
+                        entries
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                            .map(|(_, v)| v.clone())
+                    })?
+                })
+            };
+            in_dir
+                .or_else(|| counting_fs(&fs).existing_nodes.lock().get(name).cloned())
+                .ok_or_else(|| errno!(ENOENT))
         }
 
         fn mknod(
             &self,
             node: &FsNode,
             _current_task: &CurrentTask,
-            _name: &FsStr,
+            name: &FsStr,
             mode: FileMode,
             dev: DeviceId,
             owner: FsCred,
         ) -> Result<FsNodeHandle, Errno> {
             let mut info = FsNodeInfo::new(mode, owner);
             info.rdev = dev;
-            Ok(node.fs().create_node_and_allocate_node_id(CountingFileNode, info))
+            let created = node.fs().create_node_and_allocate_node_id(CountingFileNode, info);
+            self.entries.lock().insert(name.to_owned(), created.clone());
+            Ok(created)
         }
 
         fn mkdir(
             &self,
             node: &FsNode,
             _current_task: &CurrentTask,
-            _name: &FsStr,
+            name: &FsStr,
             mode: FileMode,
             owner: FsCred,
         ) -> Result<FsNodeHandle, Errno> {
-            Ok(node.fs().create_node_and_allocate_node_id(
-                CountingDirNode { lookup_count: self.lookup_count.clone() },
+            let created = node.fs().create_node_and_allocate_node_id(
+                CountingDirNode {
+                    lookup_count: self.lookup_count.clone(),
+                    entries: Default::default(),
+                },
                 FsNodeInfo::new(mode, owner),
-            ))
+            );
+            self.entries.lock().insert(name.to_owned(), created.clone());
+            Ok(created)
+        }
+
+        fn link(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            name: &FsStr,
+            child: &FsNodeHandle,
+        ) -> Result<(), Errno> {
+            self.entries.lock().insert(name.to_owned(), child.clone());
+            Ok(())
         }
 
         fn unlink(
             &self,
             _node: &FsNode,
             _current_task: &CurrentTask,
-            _name: &FsStr,
+            name: &FsStr,
             _child: &FsNodeHandle,
         ) -> Result<(), Errno> {
+            self.entries.lock().remove(name);
             Ok(())
         }
 
@@ -1876,7 +2072,10 @@ mod tests {
         )
         .expect("create filesystem");
         let root_ino = fs.allocate_ino();
-        fs.create_root(root_ino, CountingDirNode { lookup_count: lookup_count.clone() });
+        fs.create_root(
+            root_ino,
+            CountingDirNode { lookup_count: lookup_count.clone(), entries: Default::default() },
+        );
         (fs, lookup_count)
     }
 
@@ -2027,6 +2226,92 @@ mod tests {
             entries.push(create("file32"));
             assert!(!is_cached(&entries[0]));
             assert!((17..33).all(|i| is_cached(&entries[i])));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_rename_across_distinct_entries_sharing_fs_node() {
+        spawn_kernel_and_run(async |current_task| {
+            let (fs, _lookup_count) = create_counting_fs(&current_task);
+            let root = Namespace::new(fs.clone()).root();
+
+            let create_file = |dir: &NamespaceNode, name: &str| {
+                dir.create_node(&current_task, name.into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                    .expect("create file")
+            };
+            let create_dir = |dir: &NamespaceNode, name: &str| {
+                dir.create_node(&current_task, name.into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                    .expect("create dir")
+            };
+            let lookup = |dir: &NamespaceNode, name: &str| {
+                dir.lookup_child(&current_task, &mut LookupContext::default(), name.into())
+            };
+            let alias = |dir: &NamespaceNode, alias_name: &str| NamespaceNode {
+                mount: root.mount.clone(),
+                entry: DirEntry::new_uncached(
+                    dir.entry.node.clone(),
+                    Some(root.entry.clone()),
+                    alias_name.into(),
+                ),
+            };
+            let rename =
+                |old_dir: &NamespaceNode, old: &str, new_dir: &NamespaceNode, new: &str| {
+                    NamespaceNode::rename(
+                        &current_task,
+                        old_dir,
+                        old.into(),
+                        new_dir,
+                        new.into(),
+                        RenameFlags::empty(),
+                    )
+                };
+
+            let dir1 = create_dir(&root, "dir");
+            let dir2 = alias(&dir1, "dir_alias");
+            let src = create_file(&dir1, "src");
+            let _dst = create_file(&dir1, "dst");
+            let _child_dir = create_dir(&dir1, "child_dir");
+
+            // Rename across `dir2` -> `dir1` succeeds without deadlocking and evicts `"src"` from
+            // `dir1`'s child cache.
+            rename(&dir2, "src", &dir1, "dst").expect("rename across alias handles");
+            assert_eq!(lookup(&dir1, "src").unwrap_err(), errno!(ENOENT));
+            assert!(Arc::ptr_eq(&lookup(&dir1, "dst").unwrap().entry.node, &src.entry.node));
+
+            // `RENAME_EXCHANGE` across `dir1` and `dir2` keeps both handles' caches consistent.
+            let other = create_file(&dir1, "other");
+            NamespaceNode::rename(
+                &current_task,
+                &dir1,
+                "dst".into(),
+                &dir2,
+                "other".into(),
+                RenameFlags::EXCHANGE,
+            )
+            .expect("exchange across alias handles");
+            assert!(Arc::ptr_eq(&lookup(&dir1, "dst").unwrap().entry.node, &other.entry.node));
+            assert!(Arc::ptr_eq(&lookup(&dir1, "other").unwrap().entry.node, &src.entry.node));
+
+            // Cycle and ancestor checks compare `FsNode` identity across distinct handles.
+            assert_eq!(rename(&root, "dir", &dir2, "into_self").unwrap_err(), errno!(EINVAL));
+            assert_eq!(rename(&dir2, "child_dir", &root, "dir").unwrap_err(), errno!(ENOTEMPTY));
+
+            // In a casefolded directory, renaming across hard links is a no-op, whereas a
+            // case-only rename proceeds to `fs.rename`.
+            let cf1 = create_dir(&root, "cf_dir");
+            cf1.entry.set_casefold(&current_task, true).expect("enable casefold");
+            let cf2 = alias(&cf1, "cf_dir_alias");
+            let shared = create_file(&cf1, "link1");
+            cf1.link(&current_task, "link2".into(), &shared.entry.node).expect("hard link");
+            let _foo = create_file(&cf1, "Foo");
+
+            let renames_before = counting_fs(&fs).rename_count.load(Ordering::SeqCst);
+            rename(&cf2, "link1", &cf1, "link2").expect("hard-link rename in casefold dir");
+            assert_eq!(counting_fs(&fs).rename_count.load(Ordering::SeqCst), renames_before);
+
+            rename(&cf2, "Foo", &cf1, "foo").expect("case-only rename across alias handles");
+            assert_eq!(counting_fs(&fs).rename_count.load(Ordering::SeqCst), renames_before + 1);
         })
         .await;
     }
