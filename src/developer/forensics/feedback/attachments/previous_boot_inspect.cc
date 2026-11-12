@@ -23,51 +23,70 @@ PreviousBootInspect::PreviousBootInspect(async_dispatcher_t* dispatcher,
                                          std::shared_ptr<sys::ServiceDirectory> services,
                                          std::unique_ptr<backoff::Backoff> backoff,
                                          RedactorBase* redactor, std::string path)
-    : backoff_(std::move(backoff)), redactor_(redactor), path_(std::move(path)) {
+    : dispatcher_(dispatcher),
+      services_(std::move(services)),
+      backoff_(std::move(backoff)),
+      redactor_(redactor),
+      path_(std::move(path)) {
   // Don't fetch previous boot Inspect if it has already been written to path_.
   if (files::IsFile(path_)) {
     return;
   }
 
-  data_provider_.set_error_handler([this, dispatcher, services](const zx_status_t status) {
-    FX_PLOGS(WARNING, status)
-        << "Lost connection to fuchsia.diagnostics.persistence.PreviousBootDataProvider";
-
-    async::PostDelayedTask(
-        dispatcher,
-        [self = ptr_factory_.GetWeakPtr(), dispatcher, services] {
-          if (self) {
-            self->WatchPreviousBootData(dispatcher, services);
-          }
-        },
-        backoff_->GetNext());
-  });
-
-  WatchPreviousBootData(dispatcher, std::move(services));
+  WatchPreviousBootData();
 }
 
-void PreviousBootInspect::WatchPreviousBootData(async_dispatcher_t* dispatcher,
-                                                std::shared_ptr<sys::ServiceDirectory> services) {
-  services->Connect(data_provider_.NewRequest(dispatcher));
+void PreviousBootInspect::on_fidl_error(const fidl::UnbindInfo error) {
+  FX_PLOGS(WARNING, error.status())
+      << "Lost connection to fuchsia.diagnostics.persistence.PreviousBootDataProvider";
+  data_provider_ = fidl::Client<fuchsia_diagnostics_persistence::PreviousBootDataProvider>();
 
-  fuchsia::diagnostics::persistence::PreviousBootDataProviderOptions options;
-  options.set_format(fuchsia::diagnostics::persistence::InspectFormat::JSON);
+  async::PostDelayedTask(
+      dispatcher_,
+      [self = ptr_factory_.GetWeakPtr()] {
+        if (self) {
+          self->WatchPreviousBootData();
+        }
+      },
+      backoff_->GetNext());
+}
 
-  data_provider_->WatchPreviousBootData(std::move(options), [this](auto result) {
-    if (result.is_response()) {
-      OnDataReceived(std::move(result.response().data));
-    } else {
-      OnError();
-    }
-  });
+void PreviousBootInspect::handle_unknown_event(
+    const fidl::UnknownEventMetadata<fuchsia_diagnostics_persistence::PreviousBootDataProvider>
+        metadata) {
+  FX_LOGS(WARNING) << "Unexpected event ordinal: " << metadata.event_ordinal;
+}
+
+void PreviousBootInspect::WatchPreviousBootData() {
+  auto [client, server] =
+      fidl::Endpoints<fuchsia_diagnostics_persistence::PreviousBootDataProvider>::Create();
+  services_->Connect(
+      fidl::DiscoverableProtocolName<fuchsia_diagnostics_persistence::PreviousBootDataProvider>,
+      server.TakeChannel());
+  data_provider_ = fidl::Client(std::move(client), dispatcher_, this);
+
+  fuchsia_diagnostics_persistence::PreviousBootDataProviderOptions options;
+  options.format(fuchsia_diagnostics_persistence::InspectFormat::kJson);
+
+  data_provider_->WatchPreviousBootData({{.options = std::move(options)}})
+      .Then(
+          [this](fidl::Result<
+                 fuchsia_diagnostics_persistence::PreviousBootDataProvider::WatchPreviousBootData>&
+                     result) {
+            // Errors other than kUnknownMethod unbind |data_provider_|, and on_fidl_error()
+            // handles reconnecting.
+            if (result.is_ok()) {
+              OnDataReceived(std::move(result->data()));
+            } else if (result.error_value().reason() == fidl::Reason::kUnknownMethod) {
+              OnError();
+            }
+          });
 }
 
 void PreviousBootInspect::OnError() {
   FX_LOGS(WARNING) << "Failed to watch previous boot inspect data";
   error_ = Error::kMissingValue;
-  if (data_provider_.is_bound()) {
-    data_provider_.Unbind();
-  }
+  data_provider_ = fidl::Client<fuchsia_diagnostics_persistence::PreviousBootDataProvider>();
   auto completers = std::move(completers_);
   for (auto& [ticket, completer] : completers) {
     if (completer != nullptr) {
@@ -76,12 +95,12 @@ void PreviousBootInspect::OnError() {
   }
 }
 
-void PreviousBootInspect::OnDataReceived(fuchsia::diagnostics::persistence::PreviousBootData data) {
-  if (!data.has_inspect() || !data.inspect().is_valid()) {
+void PreviousBootInspect::OnDataReceived(fuchsia_diagnostics_persistence::PreviousBootData data) {
+  if (!data.inspect().has_value() || !data.inspect()->is_valid()) {
     FX_LOGS(WARNING) << "Previous boot inspect data is missing or invalid";
     error_ = Error::kMissingValue;
   } else {
-    zx::channel channel = data.mutable_inspect()->TakeChannel();
+    zx::channel channel = data.inspect()->TakeChannel();
     int fd = -1;
     if (const zx_status_t status = fdio_fd_create(channel.release(), &fd); status != ZX_OK) {
       FX_PLOGS(WARNING, status) << "Failed to create fd from previous boot inspect file";
@@ -102,9 +121,7 @@ void PreviousBootInspect::OnDataReceived(fuchsia::diagnostics::persistence::Prev
     }
   }
 
-  if (data_provider_.is_bound()) {
-    data_provider_.Unbind();
-  }
+  data_provider_ = fidl::Client<fuchsia_diagnostics_persistence::PreviousBootDataProvider>();
 
   auto completers = std::move(completers_);
   for (auto& [ticket, completer] : completers) {
