@@ -171,7 +171,9 @@ host_script_test_data("fx_bash_tests") {
       files = [
         "//build/api/client",
         "//build/auth/apt.py",
+        "//build/auth/gcloud.py",
         "//build/auth/gcloud_creds.py",
+        "//build/auth/loas.py",
         "//build/auth/select_auth_method.py",
         "//build/bazel/config/bazel_top_dir",
         "//build/force_clean/force_clean_if_needed.py",
@@ -199,7 +201,6 @@ host_script_test_data("fx_bash_tests") {
         # Python modules directly imported by main_build.py
         # LINT.IfChange(main_build_python_imports)
         "//build/auth/auth_env.py",
-        "//build/auth/gcloud.py",
         "//build/bazel/scripts/bazel_invocation.py",
         "//build/profile/procfs.py",
         "//build/rbe/casfs.py",

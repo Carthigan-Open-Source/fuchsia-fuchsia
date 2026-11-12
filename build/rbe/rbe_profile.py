@@ -97,6 +97,15 @@ class RbeProfile:
                     f"worker_pools['{pool_name}'] must be a 'key=value' platform property string, got '{pool_spec}'"
                 )
 
+    @property
+    def quota_project(self) -> str:
+        """Extracts the GCP project ID from rbe_instance, or empty string if not found."""
+        if self.rbe_instance.startswith("projects/"):
+            parts = self.rbe_instance.split("/")
+            if len(parts) >= 2:
+                return parts[1]
+        return ""
+
     def to_env_dict(self) -> dict[str, str]:
         """Serializes properties to standard environment variables for subprocesses."""
         default_pool = self.worker_pools.get("default")

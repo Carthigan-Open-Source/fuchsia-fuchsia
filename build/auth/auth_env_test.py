@@ -4,13 +4,21 @@
 
 """Unit tests for build.auth.auth_env."""
 
+import contextlib
+import io
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from build.auth import auth_env
+from build.auth import (
+    auth_env,
+    gcloud,
+    gcloud_creds,
+    loas,
+    select_auth_method,
+)
 
 
 class AuthTypeTest(unittest.TestCase):
@@ -120,6 +128,230 @@ class RequiresGcertTest(unittest.TestCase):
         self.assertFalse(auth_env.requires_gcert(env))
 
 
+class AuthPredicatesTest(unittest.TestCase):
+    def test_is_user_auth(self) -> None:
+        self.assertTrue(auth_env.is_user_auth(auth_env.LOAS))
+        self.assertTrue(auth_env.is_user_auth("loas"))
+        self.assertTrue(auth_env.is_user_auth(auth_env.OAUTH))
+        self.assertTrue(auth_env.is_user_auth("oauth"))
+        self.assertFalse(auth_env.is_user_auth(auth_env.MACHINE))
+        self.assertFalse(auth_env.is_user_auth(auth_env.NONE))
+
+
+class SelectQuotaProjectTest(unittest.TestCase):
+    def test_rbe_takes_precedence_over_resultstore(self) -> None:
+        self.assertEqual(
+            auth_env._select_quota_project(
+                auth_env.OAUTH,
+                auth_env.OAUTH,
+                rbe_quota_project="rbe-proj",
+                rs_quota_project="rs-proj",
+            ),
+            "rbe-proj",
+        )
+
+    def test_resultstore_selected_when_rbe_not_user_auth(self) -> None:
+        self.assertEqual(
+            auth_env._select_quota_project(
+                auth_env.NONE,
+                auth_env.OAUTH,
+                rbe_quota_project="rbe-proj",
+                rs_quota_project="rs-proj",
+            ),
+            "rs-proj",
+        )
+
+    def test_non_user_auth_returns_none(self) -> None:
+        self.assertIsNone(
+            auth_env._select_quota_project(
+                auth_env.MACHINE,
+                auth_env.NONE,
+                rbe_quota_project="rbe-proj",
+                rs_quota_project="rs-proj",
+            )
+        )
+
+
+class EnsureCredentialsTest(unittest.TestCase):
+    @mock.patch.object(loas, "ensure_loas", autospec=True)
+    def test_loas_delegates_to_ensure_loas(self, mock_loas: mock.Mock) -> None:
+        self.assertIsNone(
+            auth_env.ensure_credentials(auth_env.LOAS, force=True)
+        )
+        mock_loas.assert_called_once_with(force=True, env=None)
+
+    @mock.patch.object(
+        loas,
+        "ensure_loas",
+        autospec=True,
+        side_effect=loas.LoasError("gcert failed"),
+    )
+    def test_loas_error_raises_runtime_error(
+        self, _mock_loas: mock.Mock
+    ) -> None:
+        with self.assertRaises(RuntimeError):
+            auth_env.ensure_credentials(auth_env.LOAS)
+
+    @mock.patch.object(
+        gcloud_creds,
+        "ensure_oauth",
+        autospec=True,
+        return_value=Path("/tmp/out/adc.json"),
+    )
+    def test_oauth_delegates_to_ensure_oauth(
+        self, mock_oauth: mock.Mock
+    ) -> None:
+        self.assertEqual(
+            auth_env.ensure_credentials(
+                auth_env.OAUTH,
+                out_dir=Path("/tmp/out"),
+                quota_project="rbe-proj",
+                gcloud_args=("--no-browser",),
+            ),
+            Path("/tmp/out/adc.json"),
+        )
+        mock_oauth.assert_called_once_with(
+            force=False,
+            out_dir=Path("/tmp/out"),
+            quota_project="rbe-proj",
+            gcloud_args=("--no-browser",),
+        )
+
+    def test_machine_and_none_return_none(self) -> None:
+        self.assertIsNone(auth_env.ensure_credentials(auth_env.MACHINE))
+        self.assertIsNone(auth_env.ensure_credentials(auth_env.NONE))
+
+    def test_unhandled_type_raises_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            auth_env.ensure_credentials("bogus")
+
+
+class ResolveCredentialsFileTest(unittest.TestCase):
+    def test_default_adc_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home_path = Path(temp_dir)
+            with mock.patch.object(
+                Path, "home", autospec=True, return_value=home_path
+            ):
+                self.assertIsNone(
+                    auth_env.resolve_credentials_file(
+                        auth_env.OAUTH,
+                        auth_env.NONE,
+                        out_dir=home_path / "out",
+                        env={},
+                    )
+                )
+                default_adc = home_path / gcloud.ADC_SUBPATH
+                default_adc.parent.mkdir(parents=True, exist_ok=True)
+                default_adc.write_text("{}")
+                self.assertEqual(
+                    auth_env.resolve_credentials_file(
+                        auth_env.OAUTH,
+                        auth_env.NONE,
+                        out_dir=home_path / "out",
+                        env={},
+                    ),
+                    default_adc,
+                )
+
+    @mock.patch.object(
+        gcloud_creds,
+        "isolate_credentials_safe",
+        autospec=True,
+        return_value=Path("/tmp/out/adc.json"),
+    )
+    def test_isolates_with_quota_project(self, mock_isolate: mock.Mock) -> None:
+        resolved_path = auth_env.resolve_credentials_file(
+            auth_env.OAUTH,
+            auth_env.NONE,
+            out_dir=Path("/tmp/out"),
+            rbe_quota_project="rbe-proj",
+            env={},
+        )
+        self.assertEqual(resolved_path, Path("/tmp/out/adc.json"))
+        mock_isolate.assert_called_once_with(
+            out_dir=Path("/tmp/out"),
+            quota_project="rbe-proj",
+            source_credentials_path=None,
+        )
+
+    def test_machine_returns_explicit_credentials(self) -> None:
+        self.assertEqual(
+            auth_env.resolve_credentials_file(
+                auth_env.MACHINE,
+                auth_env.NONE,
+                out_dir=Path("/tmp/out"),
+                env={auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS: "/sa.json"},
+            ),
+            Path("/sa.json"),
+        )
+
+
+class AuthEnvCliTest(unittest.TestCase):
+    @mock.patch.object(
+        auth_env,
+        "ensure_credentials",
+        autospec=True,
+        return_value=Path("/tmp/out/adc.json"),
+    )
+    def test_ensure_subcommand(self, mock_ensure: mock.Mock) -> None:
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            exit_code = auth_env.main(
+                [
+                    "ensure",
+                    "--auth-type=oauth",
+                    "--quota-project=rbe-proj",
+                    "--force",
+                    "--",
+                    "--no-browser",
+                ]
+            )
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(stdout.getvalue(), "")
+        mock_ensure.assert_called_once_with(
+            "oauth",
+            force=True,
+            out_dir=None,
+            quota_project="rbe-proj",
+            gcloud_args=["--no-browser"],
+        )
+
+    @mock.patch.object(
+        auth_env,
+        "resolve_credentials_file",
+        autospec=True,
+        return_value=Path("/tmp/out/adc.json"),
+    )
+    def test_resolve_creds_subcommand(self, mock_resolve: mock.Mock) -> None:
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            exit_code = auth_env.main(
+                (
+                    "resolve-creds",
+                    "--auth-type=oauth",
+                    "--out-dir=/tmp/out",
+                    "--quota-project=rbe-proj",
+                )
+            )
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(stdout.getvalue().strip(), "/tmp/out/adc.json")
+        mock_resolve.assert_called_once_with(
+            "oauth",
+            auth_env.AuthType.NONE,
+            out_dir=Path("/tmp/out").resolve(),
+            rbe_quota_project="rbe-proj",
+        )
+
+    def test_invalid_auth_type_choice_exits(self) -> None:
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit),
+        ):
+            auth_env.main(("ensure", "--auth-type=auto"))
+
+
 class CredentialsFileTest(unittest.TestCase):
     def test_missing_returns_none(self) -> None:
         self.assertIsNone(auth_env.credentials_file({}))
@@ -152,8 +384,6 @@ class DetectSystemAuthTypeTest(unittest.TestCase):
         self.addCleanup(auth_env.detect_system_auth_type.cache_clear)
 
     def test_detection_caches_result(self) -> None:
-        from build.auth import select_auth_method
-
         with mock.patch.object(
             select_auth_method,
             "select_auth_method",
@@ -208,8 +438,6 @@ class ResolveBuildAuthTypeTest(unittest.TestCase):
         self.addCleanup(auth_env.detect_system_auth_type.cache_clear)
 
     def test_cached_auth_type_used_when_auto(self) -> None:
-        from build.auth import select_auth_method
-
         with tempfile.TemporaryDirectory() as temp_dir:
             fuchsia_dir = Path(temp_dir)
             cfg = fuchsia_dir / ".fx/config/build-auth"
@@ -234,8 +462,6 @@ class ResolveBuildAuthTypeTest(unittest.TestCase):
             self.assertEqual(res, "loas")
 
     def test_cached_auto_falls_back_to_detection(self) -> None:
-        from build.auth import select_auth_method
-
         with tempfile.TemporaryDirectory() as temp_dir:
             fuchsia_dir = Path(temp_dir)
             cfg = fuchsia_dir / ".fx/config/build-auth"
@@ -280,8 +506,6 @@ class ResolveBuildAuthTypeTest(unittest.TestCase):
         self.assertEqual(res, "oauth")
 
     def test_system_detection_fallback(self) -> None:
-        from build.auth import select_auth_method
-
         with (
             mock.patch.object(
                 select_auth_method,
@@ -298,8 +522,6 @@ class ResolveBuildAuthTypeTest(unittest.TestCase):
             self.assertEqual(res, "loas")
 
     def test_system_detection_uses_explicit_env(self) -> None:
-        from build.auth import select_auth_method
-
         custom_env = {"SWARMING_BOT_ID": "bot-123"}
         with mock.patch.object(
             select_auth_method,

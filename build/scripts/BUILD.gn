@@ -16,8 +16,6 @@ if (is_host) {
       ":signal_utils_lib",
       ":top_build_wrap_lib",
       "//build/auth:auth_env",
-      "//build/auth:gcloud",
-      "//build/auth:gcloud_creds",
       "//build/bazel/scripts:bazel_invocation",
       "//build/profile:procfs",
       "//build/rbe:build_summary",
@@ -92,9 +90,8 @@ if (is_host) {
     tests = [ "main_build_test.py" ]
     deps = [
       ":main_build_lib",
-      "//build/auth:apt",
+      "//build/auth:auth_env",
       "//build/auth:gcloud",
-      "//build/auth:gcloud_creds",
     ]
   }
 

@@ -114,46 +114,16 @@ action="$1"
 shift
 action_args=("$@")
 
-function is_googler() {
-  which gcert > /dev/null 2>&1
+function run_auth_ensure() {
+  env PYTHONPATH="$FUCHSIA_DIR" "$python" -S "$FUCHSIA_DIR/build/auth/auth_env.py" ensure "$@"
 }
 
-gcloud=
-readonly gcloud_help_msg="Follow the instructions at go/gcloud-cli#getting-started"
-
-function ensure_gcloud() {
-  # go/gcloud-cli#getting-started
-  [[ -z "$gcloud" ]] || return 0
-  gcloud="$(which gcloud)" || {
-    echo "gcloud not found."
-    if is_googler
-    then
-      _cmd=(sudo apt install -y google-cloud-cli)
-      if ! [[ -t 0 ]] || is_invoked_by_agent; then
-        echo "To install gcloud, run: ${_cmd[*]}"
-        echo "$gcloud_help_msg"
-        return 1
-      fi
-      echo "Install gcloud with the following command?: ${_cmd[*]} [y/N]"
-      read -r yn
-      case "$yn" in
-        [yY] ) "${_cmd[@]}" && gcloud="$(which gcloud)" ; return "$?" ;;
-        * ) echo "$gcloud_help_msg" ;;
-      esac
-    else
-      echo "Follow the instructions at https://cloud.google.com/sdk/docs/install"
-    fi
-    return 1
-  }
+function get_rbe_quota_project() {
+  env PYTHONPATH="$FUCHSIA_DIR" "$python" -S "$FUCHSIA_DIR/build/rbe/rbe_profile.py" quota-project
 }
 
-readonly global_gcloud_auth_args=(auth application-default login)
 function gcloud_auth() {
-  # "$@" args are forwarded to 'gcloud auth application-default login'
-  ensure_gcloud &&
-    echo "running: gcloud ${global_gcloud_auth_args[*]}" "$@" &&
-    echo "If you see a warning about running on a \"Google Compute Engine virtual machine\", hit 'Y' to continue to use a personal account." &&
-    "$gcloud" "${global_gcloud_auth_args[@]}" "$@"
+  run_auth_ensure --auth-type=oauth --force -- "$@"
 }
 
 function reclient_auth_test() {
@@ -173,7 +143,7 @@ EOF
     # gcert only works in environments that get unrestricted LOAS credentials
     # whereas gcloud auth will always work.
     # https://fuchsia.dev/internal/intree/concepts/remote-builds#authentication
-    ensure_auth_for_reclient "$@" || {
+    ensure_auth "$@" || {
       echo "Failed to authenticate for reclient."
       return 1
     }
@@ -313,7 +283,7 @@ EOF
   done
   printf "\n======================================\n"
   echo "If the previous build attempt failed due to authentication, follow the prompts to authenticate."
-  ensure_auth_for_bazel "$@" || {
+  ensure_auth "$@" || {
     echo "Failed to authenticate for bazel."
     return 1
   }
@@ -385,7 +355,7 @@ function select_auth_method() {
   }
 
   # Print only the last line
-  "${subshell_trace[@]}" "$python" -S "$select_script" | tail -n 1
+  env PYTHONPATH="$FUCHSIA_DIR" "$python" -S "$select_script" | tail -n 1
 }
 
 function get_auth_type() {
@@ -461,45 +431,18 @@ function check_loas_subcommand() {
   style::echo --green "$auth_type"
 }
 
-function gcert_auth() {
-  gcert
-}
-
 function ensure_loas() {
-  gcertstatus -check_ssh=false --check_remaining=2h > /dev/null || gcert_auth
+  run_auth_ensure --auth-type=loas
 }
 
-# With the gcloud auth workflow, there is a risk that the current
-# credentials expire before the end of the build because OAuth tokens
-# only last one hour.
 function ensure_oauth() {
-  ensure_gcloud && {
-    # Check if Application Default Credentials are valid.
-    # We used to check `gcloud auth list`, but that doesn't guarantee
-    # that ADC is set up, especially for restricted users (TVCs) who
-    # need to use `gcloud auth application-default login` specifically.
-    "$gcloud" auth application-default print-access-token &>/dev/null || gcloud_auth
-  }
+  run_auth_ensure --auth-type=oauth -- "$@"
 }
 
-function ensure_auth_for_reclient() {
-  local -r auth_type="$(get_auth_type)" || {
-    exit 1
-  }
-  case "$auth_type" in
-    loas) ensure_loas ;;
-    oauth) ensure_oauth ;;
-  esac
-}
-
-function ensure_auth_for_bazel() {
-  local -r auth_type="$(get_auth_type)" || {
-    exit 1
-  }
-  case "$auth_type" in
-    loas) ensure_loas ;;
-    oauth) ensure_oauth ;;
-  esac
+function ensure_auth() {
+  local auth_type
+  auth_type="$(get_auth_type)" || return 1
+  run_auth_ensure --auth-type="$auth_type" -- "$@"
 }
 
 # For builds that use remote services like RBE, ResultStore,
@@ -511,15 +454,14 @@ function preflight_subcommand() {
   then return 0
   fi
   # Skip credential preflight if the active RBE profile specifies auth_type: none.
-  if [[ "$("$python" -S "$FUCHSIA_DIR/build/rbe/rbe_profile.py" auth-type)" == "none" ]]; then
+  if [[ "$(env PYTHONPATH="$FUCHSIA_DIR" "$python" -S "$FUCHSIA_DIR/build/rbe/rbe_profile.py" auth-type)" == "none" ]]; then
     return 0
   fi
   local auth_type
   auth_type="$(get_auth_type)" || return 1
-  case "$auth_type" in
-    loas) ensure_loas ;;
-    oauth) ensure_adc_file_exists && ensure_oauth ;;
-  esac
+  local quota_project
+  quota_project="$(get_rbe_quota_project)" || return 1
+  run_auth_ensure --auth-type="$auth_type" --out-dir="$FUCHSIA_DIR/out" --quota-project="$quota_project"
 }
 
 # LINT.IfChange(reproxy_log_dirs)

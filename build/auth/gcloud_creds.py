@@ -12,18 +12,19 @@ import argparse
 import json
 import pathlib
 import sys
+from collections.abc import Sequence
 from typing import Any, TextIO
 
 from build.auth import apt, gcloud
 
 # Type alias representing a parsed JSON dictionary.
-JsonDict = dict[str, Any]
+_JsonDict = dict[str, Any]
 
 # Filename for the workspace-isolated credentials copy.
-ISOLATED_ADC_FILENAME = gcloud.ADC_SUBPATH.name
+_ISOLATED_ADC_FILENAME = gcloud.ADC_SUBPATH.name
 
 # Package name for Google Cloud SDK on APT-based package managers.
-GOOGLE_CLOUD_CLI_PACKAGE = "google-cloud-cli"
+_GOOGLE_CLOUD_CLI_PACKAGE = "google-cloud-cli"
 
 _SCRIPT = pathlib.Path(__file__)
 
@@ -32,14 +33,14 @@ class GcloudCredsError(Exception):
     """Base exception for all Google Cloud credentials management and isolation failures."""
 
 
-def msg(text: str, file: TextIO | None = None) -> None:
+def _msg(text: str, file: TextIO | None = None) -> None:
     """Print a message prefixed with the script's basename."""
     if file is None:
         file = sys.stdout
     print(f"[{_SCRIPT.name}] {text}", file=file)
 
 
-def mutate_adc_quota_project(adc_data: JsonDict, quota_project: str) -> bool:
+def _mutate_adc_quota_project(adc_data: _JsonDict, quota_project: str) -> bool:
     """Injects or modifies the quota_project_id in ADC JSON data if applicable.
 
     Returns True if the credentials type is 'authorized_user' and was updated,
@@ -90,16 +91,16 @@ def isolate_credentials(
             f"No Application Default Credentials file found at '{adc_src}'"
         )
 
-    adc_data: JsonDict = json.loads(adc_src.read_text())
+    adc_data: _JsonDict = json.loads(adc_src.read_text())
     if not isinstance(adc_data, dict):
         raise json.JSONDecodeError(
             "Credentials JSON is not a dictionary structure", "", 0
         )
 
     # Only isolate and modify standard user default credentials (authorized_user).
-    if mutate_adc_quota_project(adc_data, quota_project):
+    if _mutate_adc_quota_project(adc_data, quota_project):
         out_dir.mkdir(parents=True, exist_ok=True)
-        local_adc_path = out_dir / ISOLATED_ADC_FILENAME
+        local_adc_path = out_dir / _ISOLATED_ADC_FILENAME
         local_adc_path.write_text(json.dumps(adc_data, indent=2))
         local_adc_path.chmod(0o600)
         return local_adc_path
@@ -126,17 +127,19 @@ def isolate_credentials_safe(
     except GcloudCredsError as e:
         # Avoid printing warnings for missing files, which is normal for unauthenticated users.
         if "No Application Default Credentials file found" not in str(e):
-            msg(
+            _msg(
                 f"Warning: Failed to isolate RBE credentials: {e}",
                 file=sys.stderr,
             )
     except (OSError, json.JSONDecodeError) as e:
-        msg(f"Warning: Failed to isolate RBE credentials: {e}", file=sys.stderr)
+        _msg(
+            f"Warning: Failed to isolate RBE credentials: {e}", file=sys.stderr
+        )
 
     return None
 
 
-def ensure_gcloud_installed() -> None:
+def _ensure_gcloud_installed() -> None:
     """Verifies gcloud is in the PATH, prompting/installing if missing and available.
 
     Raises:
@@ -145,9 +148,9 @@ def ensure_gcloud_installed() -> None:
     if gcloud.path():
         return
 
-    if apt.exists(GOOGLE_CLOUD_CLI_PACKAGE):
+    if apt.exists(_GOOGLE_CLOUD_CLI_PACKAGE):
         try:
-            apt.install(GOOGLE_CLOUD_CLI_PACKAGE, interactive=True)
+            apt.install(_GOOGLE_CLOUD_CLI_PACKAGE, interactive=True)
             # Re-verify path after successful install
             if not gcloud.path():
                 raise GcloudCredsError(
@@ -166,13 +169,35 @@ def ensure_gcloud_installed() -> None:
     )
 
 
-def run_gcloud_login() -> None:
+def _run_gcloud_login(extra_args: Sequence[str] = ()) -> None:
     """Launches interactive Google Cloud Application Default Credentials login."""
-    ensure_gcloud_installed()
+    _ensure_gcloud_installed()
     try:
-        gcloud.login()
+        gcloud.login(extra_args)
     except RuntimeError as e:
-        raise GcloudCredsError(str(e))
+        raise GcloudCredsError(str(e)) from e
+
+
+def ensure_oauth(
+    *,
+    force: bool = False,
+    out_dir: pathlib.Path | None = None,
+    quota_project: str | None = None,
+    gcloud_args: Sequence[str] = (),
+) -> pathlib.Path | None:
+    """Ensures valid gcloud ADC credentials and optionally returns an isolated copy."""
+    _ensure_gcloud_installed()
+    adc_src = gcloud.resolve_global_adc_path()
+    if force or not adc_src.is_file() or not gcloud.has_valid_adc_token():
+        _run_gcloud_login(gcloud_args)
+        adc_src = gcloud.get_default_adc_path()
+    if out_dir is not None and quota_project:
+        return isolate_credentials_safe(
+            out_dir=out_dir.resolve(),
+            quota_project=quota_project,
+            source_credentials_path=adc_src,
+        )
+    return None
 
 
 def _cmd_isolate(args: argparse.Namespace) -> int:
@@ -190,17 +215,17 @@ def _cmd_isolate(args: argparse.Namespace) -> int:
             print(local_adc)
         return 0
     except Exception as e:
-        msg(f"Error: {e}", file=sys.stderr)
+        _msg(f"Error: {e}", file=sys.stderr)
         return 1
 
 
 def _cmd_login(args: argparse.Namespace) -> int:
     """Executes the 'login' subcommand."""
     try:
-        run_gcloud_login()
+        _run_gcloud_login()
         return 0
     except Exception as e:
-        msg(f"Error: {e}", file=sys.stderr)
+        _msg(f"Error: {e}", file=sys.stderr)
         return 1
 
 
@@ -210,12 +235,12 @@ def _cmd_ensure(args: argparse.Namespace) -> int:
     if not adc_src.is_file():
         if args.interactive:
             try:
-                run_gcloud_login()
+                _run_gcloud_login()
             except Exception as e:
-                msg(f"Error: {e}", file=sys.stderr)
+                _msg(f"Error: {e}", file=sys.stderr)
                 return 1
         else:
-            msg(
+            _msg(
                 "Error: No credentials found and --interactive is not set.",
                 file=sys.stderr,
             )
@@ -231,7 +256,7 @@ def _cmd_ensure(args: argparse.Namespace) -> int:
             print(local_adc)
         return 0
     except Exception as e:
-        msg(f"Error: {e}", file=sys.stderr)
+        _msg(f"Error: {e}", file=sys.stderr)
         return 1
 
 

@@ -18,7 +18,12 @@ py_library(
         "//build/resultstore:__pkg__",
         "//build/scripts:__pkg__",
     ],
-    deps = [":select_auth_method"],
+    deps = [
+        ":gcloud",
+        ":gcloud_creds",
+        ":loas",
+        ":select_auth_method",
+    ],
 )
 
 py_library(
@@ -48,11 +53,21 @@ py_library(
 )
 
 py_library(
+    name = "loas",
+    srcs = ["loas.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//visibility:private"],
+)
+
+py_library(
     name = "select_auth_method",
     srcs = ["select_auth_method.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//build/scripts:__pkg__"],
-    deps = [":gcloud"],
+    deps = [
+        ":gcloud",
+        ":loas",
+    ],
 )
 
 host_py_test(
@@ -88,8 +103,19 @@ host_py_test(
 )
 
 host_py_test(
+    name = "loas_test",
+    srcs = ["loas_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":loas"],
+)
+
+host_py_test(
     name = "select_auth_method_test",
     srcs = ["select_auth_method_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [":select_auth_method"],
+    deps = [
+        ":gcloud",
+        ":loas",
+        ":select_auth_method",
+    ],
 )

@@ -45,6 +45,7 @@ class RbeProfileTest(unittest.TestCase):
         self.assertEqual(profile.profile_name, "fake-profile")
         self.assertEqual(profile.os_family, "fake-os")
         self.assertEqual(profile.auth_type, "fake-auth")
+        self.assertEqual(profile.quota_project, "fake-project")
 
     def test_rbe_profile_from_dict_success(self) -> None:
         data = {

@@ -4,11 +4,15 @@
 
 """Defines the canonical runtime environment contract for build authentication."""
 
+import argparse
 import enum
 import functools
 import os
-from collections.abc import Mapping
+import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+
+from build.auth import gcloud, gcloud_creds, loas, select_auth_method
 
 # Canonical environment variable names for build-level authentication.
 ENV_RBE_AUTH_TYPE = "FX_BUILD_RBE_AUTH_TYPE"
@@ -16,6 +20,8 @@ ENV_RS_AUTH_TYPE = "FX_BUILD_RS_AUTH_TYPE"
 ENV_GOOGLE_APPLICATION_CREDENTIALS = "GOOGLE_APPLICATION_CREDENTIALS"
 ENV_USER = "USER"
 
+# TODO(lijiaming): Move .fx/config/build-auth caching and migration out of
+# //tools/devshell/rbe into auth_env.py to eliminate this mutual IfChange.
 # LINT.IfChange(build_auth_config)
 _BUILD_AUTH_CONFIG = Path(".fx/config/build-auth")
 # LINT.ThenChange(//tools/devshell/rbe:build_auth_config)
@@ -40,6 +46,8 @@ OAUTH = AuthType.OAUTH
 MACHINE = AuthType.MACHINE
 NONE = AuthType.NONE
 AUTO = AuthType.AUTO
+
+_EXPLICIT_AUTH_CHOICES = tuple(t.value for t in AuthType if t != AuthType.AUTO)
 
 
 def make_auth_env(
@@ -80,10 +88,107 @@ def requires_gcert(env: Mapping[str, str]) -> bool:
     return is_loas(env)
 
 
+def is_user_auth(auth_type: str | AuthType) -> bool:
+    """Returns True if auth_type represents interactive user credentials."""
+    return auth_type in (AuthType.LOAS, AuthType.OAUTH)
+
+
 def credentials_file(env: Mapping[str, str]) -> Path | None:
     """Returns the path to GOOGLE_APPLICATION_CREDENTIALS if set."""
     path = env.get(ENV_GOOGLE_APPLICATION_CREDENTIALS)
     return Path(path) if path else None
+
+
+def _select_quota_project(
+    rbe_auth: str | AuthType,
+    rs_auth: str | AuthType,
+    rbe_quota_project: str | None = None,
+    rs_quota_project: str | None = None,
+) -> str | None:
+    """Selects the active quota project for credential isolation.
+
+    RBE takes precedence over ResultStore if both use user-based auth.
+    """
+    # TODO(lijiaming): Narrow from is_user_auth to AuthType.OAUTH in the
+    # follow-up CL once build/bazel/scripts/bazel_invocation.py attaches
+    # --config=gcertauth to CONFIG_RESULTSTORE_COMMON (_resultstore).
+    if is_user_auth(rbe_auth):
+        return rbe_quota_project
+    if is_user_auth(rs_auth):
+        return rs_quota_project
+    return None
+
+
+def resolve_credentials_file(
+    rbe_auth: str | AuthType,
+    rs_auth: str | AuthType,
+    *,
+    out_dir: Path,
+    rbe_quota_project: str | None = None,
+    rs_quota_project: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Isolates or resolves the GOOGLE_APPLICATION_CREDENTIALS path if needed."""
+    active_env = os.environ if env is None else env
+    explicit_creds = credentials_file(active_env)
+    # TODO(lijiaming): Intentionally uses is_user_auth (including LOAS) to
+    # preserve pre-existing main_build.py behavior while
+    # build/bazel/scripts/bazel_invocation.py does not yet attach
+    # --config=gcertauth to CONFIG_RESULTSTORE_COMMON (_resultstore); narrow
+    # to AuthType.OAUTH in the follow-up CL alongside bazel_invocation.py.
+    if is_user_auth(rbe_auth) or is_user_auth(rs_auth):
+        quota_project = _select_quota_project(
+            rbe_auth, rs_auth, rbe_quota_project, rs_quota_project
+        )
+        if quota_project:
+            isolated = gcloud_creds.isolate_credentials_safe(
+                out_dir=out_dir,
+                quota_project=quota_project,
+                source_credentials_path=explicit_creds,
+            )
+            if isolated is not None:
+                return isolated
+        if explicit_creds is not None:
+            return explicit_creds
+        try:
+            adc_path = gcloud.resolve_global_adc_path(env=active_env)
+            if adc_path.is_file():
+                return adc_path
+        except (RuntimeError, OSError):
+            pass
+        return None
+    return explicit_creds
+
+
+def ensure_credentials(
+    auth_type: str | AuthType,
+    *,
+    force: bool = False,
+    out_dir: Path | None = None,
+    quota_project: str | None = None,
+    gcloud_args: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Ensures active credentials for auth_type, returning isolated ADC path if any."""
+    if auth_type == AuthType.LOAS:
+        try:
+            loas.ensure_loas(force=force, env=env)
+        except loas.LoasError as err:
+            raise RuntimeError(str(err)) from err
+        return None
+    if auth_type == AuthType.OAUTH:
+        try:
+            return gcloud_creds.ensure_oauth(
+                force=force,
+                out_dir=out_dir,
+                quota_project=quota_project,
+                gcloud_args=gcloud_args,
+            )
+        except gcloud_creds.GcloudCredsError as err:
+            raise RuntimeError(str(err)) from err
+    if auth_type in (AuthType.MACHINE, AuthType.NONE):
+        return None
+    raise ValueError(f"Unhandled authentication type: {auth_type!r}")
 
 
 def reclient_credshelper_path(fuchsia_dir: Path, host_tag: str) -> Path:
@@ -114,19 +219,9 @@ def cached_auth_type(fuchsia_dir: Path) -> str | None:
     return None
 
 
-def _probe_system_auth_type(
-    env: Mapping[str, str],
-    fuchsia_dir: Path | None = None,
-) -> AuthType:
-    from build.auth import select_auth_method
-
-    root = fuchsia_dir or Path(__file__).resolve().parent.parent.parent
-    check_loas_script = root / "build/auth/check_loas_restrictions.sh"
+def _probe_system_auth_type(env: Mapping[str, str]) -> AuthType:
     try:
-        detected = select_auth_method.select_auth_method(
-            env=dict(env),
-            check_loas_script=check_loas_script,
-        )
+        detected = select_auth_method.select_auth_method(env=env)
         return AuthType(detected.value)
     except ValueError as err:
         raise RuntimeError(
@@ -135,14 +230,12 @@ def _probe_system_auth_type(
 
 
 @functools.cache
-def detect_system_auth_type(
-    fuchsia_dir: Path | None = None,
-) -> AuthType:
+def detect_system_auth_type() -> AuthType:
     """Probes the host system to determine the appropriate authentication type.
 
     Cached in-process to avoid redundant gcertstatus and gcloud subprocess invocations.
     """
-    return _probe_system_auth_type(os.environ, fuchsia_dir)
+    return _probe_system_auth_type(os.environ)
 
 
 def resolve_build_auth_type(
@@ -177,13 +270,110 @@ def resolve_build_auth_type(
 
     if resolved == AuthType.AUTO.value:
         if env is None:
-            detected = detect_system_auth_type(fuchsia_dir)
+            detected = detect_system_auth_type()
         else:
-            detected = _probe_system_auth_type(env, fuchsia_dir)
+            detected = _probe_system_auth_type(env)
         resolved = str(detected)
 
-    valid_types = {t.value for t in AuthType if t != AuthType.AUTO}
-    if resolved not in valid_types:
+    if resolved not in _EXPLICIT_AUTH_CHOICES:
         raise ValueError(f"Unhandled authentication type: {resolved!r}")
 
     return resolved
+
+
+def _cmd_ensure(parsed: argparse.Namespace, extra_args: Sequence[str]) -> int:
+    try:
+        ensure_credentials(
+            parsed.auth_type,
+            force=parsed.force,
+            out_dir=parsed.out_dir,
+            quota_project=parsed.quota_project,
+            gcloud_args=extra_args,
+        )
+    except (RuntimeError, ValueError) as err:
+        print(str(err), file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_resolve_creds(
+    parsed: argparse.Namespace, _extra_args: Sequence[str]
+) -> int:
+    resolved_creds = resolve_credentials_file(
+        parsed.auth_type,
+        AuthType.NONE,
+        out_dir=parsed.out_dir.resolve(),
+        rbe_quota_project=parsed.quota_project,
+    )
+    if resolved_creds is not None:
+        print(resolved_creds)
+    return 0
+
+
+def _main_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    ensure_parser = subparsers.add_parser(
+        "ensure",
+        help="Ensure active credentials for the specified build auth type.",
+    )
+    ensure_parser.add_argument(
+        "--auth-type",
+        required=True,
+        choices=_EXPLICIT_AUTH_CHOICES,
+        help="Resolved authentication type (loas, oauth, machine, none).",
+    )
+    ensure_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force interactive credential renewal.",
+    )
+    ensure_parser.add_argument(
+        "--out-dir",
+        type=Path,
+        help="Output directory for isolated ADC credentials.",
+    )
+    ensure_parser.add_argument(
+        "--quota-project",
+        help="Quota project ID for isolated user credentials.",
+    )
+    ensure_parser.set_defaults(func=_cmd_ensure)
+
+    resolve_parser = subparsers.add_parser(
+        "resolve-creds",
+        help="Isolate or resolve GOOGLE_APPLICATION_CREDENTIALS for an auth type.",
+    )
+    resolve_parser.add_argument(
+        "--auth-type",
+        required=True,
+        choices=_EXPLICIT_AUTH_CHOICES,
+        help="Resolved authentication type (loas, oauth, machine, none).",
+    )
+    resolve_parser.add_argument(
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="Output directory for isolated ADC credentials.",
+    )
+    resolve_parser.add_argument(
+        "--quota-project",
+        help="Quota project ID for isolated user credentials.",
+    )
+    resolve_parser.set_defaults(func=_cmd_resolve_creds)
+    return parser
+
+
+def main(argv: Sequence[str]) -> int:
+    if "--" in argv:
+        sep = argv.index("--")
+        cli_args, extra_args = argv[:sep], argv[sep + 1 :]
+    else:
+        cli_args, extra_args = argv, ()
+
+    parser = _main_arg_parser()
+    parsed = parser.parse_args(cli_args)
+    return parsed.func(parsed, extra_args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

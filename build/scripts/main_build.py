@@ -38,7 +38,7 @@ from typing import Any, Self, TextIO
 
 # Expects FUCHSIA_DIR to be present in sys.path (via PYTHONPATH).
 # LINT.IfChange(main_build_python_imports)
-from build.auth import auth_env, gcloud
+from build.auth import auth_env
 from build.bazel.scripts import bazel_invocation as bazel_inv
 from build.profile import procfs
 from build.rbe import build_summary, casfs, rbe_profile, rbe_settings
@@ -721,10 +721,9 @@ class FuchsiaBuildContext(object):
                 pass
 
         if not user:
-            if self.rbe_auth_type in (
-                "loas",
-                "oauth",
-            ) or self.resultstore_auth_type in ("loas", "oauth"):
+            if auth_env.is_user_auth(
+                self.rbe_auth_type
+            ) or auth_env.is_user_auth(self.resultstore_auth_type):
                 raise BuildConfigurationError(
                     "USER environment variable is not set and could not be "
                     "inferred. This is required for RBE/ResultStore user authentication."
@@ -806,77 +805,21 @@ class FuchsiaBuildContext(object):
                 return project_id
         return ""
 
-    def _isolate_gcloud_credentials(self) -> pathlib.Path | None:
-        """Invokes the credential isolation script to isolate Google Application Credentials.
-
-        Returns:
-            The Path to the isolated credentials file, or None if isolation failed
-            or was bypassed.
-        """
-        # Skip credential isolation if neither service requires user-based credentials.
-        if self.rbe_auth_type in (
-            "machine",
-            "none",
-        ) and self.resultstore_auth_type in ("machine", "none"):
-            return None
-
-        isolate_script = self.gcloud_creds_script
-        if not is_executable(isolate_script):
-            raise BuildConfigurationError(
-                f"Required in-tree credentials management script is missing or unreadable: {isolate_script}"
-            )
-
-        # Use ResultStore's quota project if RBE does not require user credentials.
-        quota_project = (
-            self.rbe_quota_project
-            if self.rbe_auth_type not in ("machine", "none")
-            else self.resultstore_quota_project
-        )
-        if not quota_project:
-            return None
-
-        try:
-            output = self.check_python_output(
-                [
-                    str(isolate_script),
-                    "isolate",
-                    "--out-dir",
-                    str(self.out_dir),
-                    "--quota-project",
-                    quota_project,
-                ],
-                stderr=None,
-            )
-            if output:
-                return pathlib.Path(output)
-        except subprocess.CalledProcessError:
-            pass
-
-        return None
-
     @functools.cached_property
     def auth_env(self) -> dict[str, str]:
         """Returns a dictionary of authentication-related environment variables."""
-        creds_path: pathlib.Path | str | None = None
-        if self.needs_auth:
-            # Isolate Google Application Credentials to avoid global quota_project_id contamination.
-            local_adc_path = self._isolate_gcloud_credentials()
-            if local_adc_path:
-                creds_path = local_adc_path
-            elif "GOOGLE_APPLICATION_CREDENTIALS" in self.env:
-                creds_path = self.env["GOOGLE_APPLICATION_CREDENTIALS"]
-            elif self.rbe_auth_type not in (
-                auth_env.MACHINE,
-                auth_env.NONE,
-            ) or self.resultstore_auth_type not in (
-                auth_env.MACHINE,
-                auth_env.NONE,
-            ):
-                try:
-                    default_adc = pathlib.Path.home() / gcloud.ADC_SUBPATH
-                    creds_path = default_adc
-                except (RuntimeError, KeyError):
-                    pass
+        creds_path = (
+            auth_env.resolve_credentials_file(
+                self.rbe_auth_type,
+                self.resultstore_auth_type,
+                out_dir=self.out_dir,
+                rbe_quota_project=self.rbe_quota_project,
+                rs_quota_project=self.resultstore_quota_project,
+                env=self.env,
+            )
+            if self.needs_auth
+            else None
+        )
 
         env = auth_env.make_auth_env(
             rbe_auth=self.rbe_auth_type,
@@ -1219,10 +1162,6 @@ class FuchsiaBuildContext(object):
     @property
     def rbe_config_json(self) -> pathlib.Path:
         return self.build_dir / "rbe_config.json"
-
-    @property
-    def gcloud_creds_script(self) -> pathlib.Path:
-        return self.source_dir / "build/auth/gcloud_creds.py"
 
     @property
     def build_timeout_script(self) -> pathlib.Path:

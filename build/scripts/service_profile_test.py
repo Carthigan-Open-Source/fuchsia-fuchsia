@@ -14,7 +14,7 @@ from unittest import mock
 import service_profile
 
 
-class DummyProfile:
+class FakeProfile:
     def __init__(
         self,
         endpoint: str,
@@ -26,9 +26,10 @@ class DummyProfile:
         self.threads = threads
         self.name = name
         self.auth_type = auth_type
+        self.quota_project = "fake-quota-proj"
 
     @classmethod
-    def from_dict(cls, data: service_profile.JSONObject) -> DummyProfile:
+    def from_dict(cls, data: service_profile.JSONObject) -> FakeProfile:
         return cls(
             endpoint=str(data.get("endpoint", "")),
             threads=int(str(data.get("threads", 0))),
@@ -71,7 +72,7 @@ class TestServiceProfileManager(unittest.TestCase):
             config_relpath=self.config_relpath,
         )
         self.manager = service_profile.ServiceProfileManager(
-            DummyProfile, self.spec
+            FakeProfile, self.spec
         )
 
     def tearDown(self) -> None:
@@ -217,6 +218,15 @@ class TestServiceProfileManager(unittest.TestCase):
             )
         self.assertEqual(ret, 0)
         self.assertEqual(buf.getvalue().strip(), "none")
+
+    def test_cli_quota_project_subcommand(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ret = self.manager.main(
+                [f"--fuchsia-dir={self.fuchsia_dir}", "quota-project"], {}
+            )
+        self.assertEqual(ret, 0)
+        self.assertEqual(buf.getvalue().strip(), "fake-quota-proj")
 
     def test_workspace_symlinks_empty_when_no_active_config(self) -> None:
         symlinks = self.manager.workspace_symlinks(self.fuchsia_dir)

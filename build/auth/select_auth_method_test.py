@@ -6,42 +6,34 @@
 """Unit tests for select_auth_method.py."""
 
 import pathlib
-import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
-from build.auth import gcloud, select_auth_method
+from build.auth import gcloud, loas, select_auth_method
 
 
 class SelectAuthMethodTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.check_loas_script = (
-            pathlib.Path(self.temp_dir.name) / "check_loas_restrictions.sh"
-        )
         self.cred_helper = pathlib.Path(self.temp_dir.name) / "credhelper"
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
     def test_machine_auth_on_bot(self) -> None:
-        # LUCI/Swarming environment variables present
         env = {"BUILDBUCKET_ID": "123"}
         method = select_auth_method.select_auth_method(
             env=env,
-            check_loas_script=self.check_loas_script,
             cred_helper=self.cred_helper,
         )
         self.assertEqual(method, "machine")
 
     def test_error_when_all_auth_methods_missing(self) -> None:
-        # No corporate LOAS, no local gcloud
         env = {"PATH": ""}
         with self.assertRaises(ValueError) as cm:
             select_auth_method.select_auth_method(
                 env=env,
-                check_loas_script=self.check_loas_script,
                 cred_helper=self.cred_helper,
             )
         self.assertIn(
@@ -49,64 +41,92 @@ class SelectAuthMethodTest(unittest.TestCase):
             str(cm.exception),
         )
 
-    @mock.patch.object(select_auth_method, "is_executable", return_value=True)
+    @mock.patch.object(
+        loas,
+        "check_loas_restrictions",
+        autospec=True,
+        return_value=loas.RestrictionType.UNRESTRICTED,
+    )
+    @mock.patch.object(
+        select_auth_method, "_is_executable", autospec=True, return_value=True
+    )
     def test_loas_unrestricted_with_helper(
-        self, mock_is_exec: mock.Mock
+        self, mock_is_exec: mock.Mock, mock_loas: mock.Mock
     ) -> None:
-        env = {"HOME": self.temp_dir.name}
-        with mock.patch.object(
-            subprocess, "check_output", return_value="unrestricted\n"
-        ):
-            method = select_auth_method.select_auth_method(
-                env=env,
-                check_loas_script=self.check_loas_script,
-                cred_helper=self.cred_helper,
-            )
-            self.assertEqual(method, "loas")
+        method = select_auth_method.select_auth_method(
+            env={"HOME": self.temp_dir.name},
+            cred_helper=self.cred_helper,
+        )
+        self.assertEqual(method, "loas")
 
     @mock.patch.object(
-        subprocess, "check_output", return_value="unrestricted\n"
+        loas,
+        "check_loas_restrictions",
+        autospec=True,
+        return_value=loas.RestrictionType.UNRESTRICTED,
+    )
+    @mock.patch.object(
+        select_auth_method, "_is_executable", autospec=True, return_value=False
     )
     def test_loas_unrestricted_without_helper_falls_back_to_oauth(
-        self, mock_sub: mock.Mock
+        self, mock_is_exec: mock.Mock, mock_loas: mock.Mock
     ) -> None:
-        # check_loas_script is executable, but cred_helper is not. Fallback to oauth.
         env = {"HOME": self.temp_dir.name}
         adc_file = pathlib.Path(self.temp_dir.name) / gcloud.ADC_SUBPATH
         adc_file.parent.mkdir(parents=True, exist_ok=True)
         adc_file.touch()
 
-        def mock_is_executable(path: pathlib.Path) -> bool:
-            return path == self.check_loas_script
+        method = select_auth_method.select_auth_method(
+            env=env,
+            cred_helper=self.cred_helper,
+        )
+        self.assertEqual(method, "oauth")
 
-        with mock.patch.object(
-            select_auth_method, "is_executable", side_effect=mock_is_executable
-        ):
-            method = select_auth_method.select_auth_method(
-                env=env,
-                check_loas_script=self.check_loas_script,
-                cred_helper=self.cred_helper,
-            )
-            self.assertEqual(method, "oauth")
-
-    def test_oauth_fallback_when_no_loas_but_has_local_creds(self) -> None:
-        # check_loas_restrictions.sh fails (returns ""), but local ADC credentials exist.
+    @mock.patch.object(
+        loas,
+        "check_loas_restrictions",
+        autospec=True,
+        side_effect=loas.LoasError("missing gcert"),
+    )
+    def test_oauth_fallback_when_no_loas_but_has_local_creds(
+        self, mock_loas: mock.Mock
+    ) -> None:
         env = {"HOME": self.temp_dir.name}
         adc_file = pathlib.Path(self.temp_dir.name) / gcloud.ADC_SUBPATH
         adc_file.parent.mkdir(parents=True, exist_ok=True)
         adc_file.touch()
 
-        with mock.patch.object(
-            subprocess,
-            "check_output",
-            side_effect=subprocess.CalledProcessError(1, "cmd"),
-        ):
-            method = select_auth_method.select_auth_method(
-                env=env,
-                check_loas_script=self.check_loas_script,
+        method = select_auth_method.select_auth_method(
+            env=env,
+            cred_helper=self.cred_helper,
+        )
+        self.assertEqual(method, "oauth")
+
+    @mock.patch.object(
+        loas,
+        "check_loas_restrictions",
+        autospec=True,
+        return_value=loas.RestrictionType.RESTRICTED,
+    )
+    def test_loas_restricted_falls_back_to_oauth_or_raises(
+        self, mock_loas: mock.Mock
+    ) -> None:
+        with self.assertRaises(ValueError):
+            select_auth_method.select_auth_method(
+                env={"HOME": self.temp_dir.name, "PATH": ""},
                 cred_helper=self.cred_helper,
             )
-            self.assertEqual(method, "oauth")
+
+        adc_file = pathlib.Path(self.temp_dir.name) / gcloud.ADC_SUBPATH
+        adc_file.parent.mkdir(parents=True, exist_ok=True)
+        adc_file.touch()
+        self.assertEqual(
+            select_auth_method.select_auth_method(
+                env={"HOME": self.temp_dir.name, "PATH": ""},
+                cred_helper=self.cred_helper,
+            ),
+            "oauth",
+        )
 
     def test_is_user_based_property(self) -> None:
         self.assertTrue(select_auth_method.AuthType.LOAS.is_user_based)

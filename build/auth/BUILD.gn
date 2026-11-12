@@ -15,6 +15,7 @@ if (is_host) {
       ":bazel_tests",
       ":gcloud_creds_test($host_toolchain)",
       ":gcloud_test($host_toolchain)",
+      ":loas_test($host_toolchain)",
       ":select_auth_method_test($host_toolchain)",
     ]
   }
@@ -25,6 +26,7 @@ if (is_host) {
       "//build/auth:auth_env_test",
       "//build/auth:gcloud_creds_test",
       "//build/auth:gcloud_test",
+      "//build/auth:loas_test",
       "//build/auth:select_auth_method_test",
     ]
   }
@@ -59,13 +61,18 @@ if (is_host) {
     ]
   }
 
+  python_build_time_tests("loas_test") {
+    tests = [ "loas_test.py" ]
+    deps = [ ":loas" ]
+  }
+
   python_build_time_tests("select_auth_method_test") {
     tests = [ "select_auth_method_test.py" ]
-    inputs = [
-      "select_auth_method.py",
-      "gcloud.py",
+    deps = [
+      ":gcloud",
+      ":loas",
+      ":select_auth_method",
     ]
-    deps = [ ":select_auth_method" ]
   }
 } else {
   # If evaluated on the target toolchain (e.g. via fx add-test), redirect the
@@ -111,7 +118,12 @@ if (is_host) {
       "//build/resultstore:*",
       "//build/scripts:*",
     ]
-    deps = [ ":select_auth_method" ]
+    deps = [
+      ":gcloud",
+      ":gcloud_creds",
+      ":loas",
+      ":select_auth_method",
+    ]
     enable_mypy = false
   }
 }
@@ -151,13 +163,23 @@ if (is_host) {
   }
 }
 if (is_host) {
+  python_library("loas") {
+    sources = [ "loas.py" ]
+    visibility = [ ":*" ]
+    enable_mypy = false
+  }
+}
+if (is_host) {
   python_library("select_auth_method") {
     sources = [ "select_auth_method.py" ]
     visibility = [
       ":*",
       "//build/scripts:*",
     ]
-    deps = [ ":gcloud" ]
+    deps = [
+      ":gcloud",
+      ":loas",
+    ]
     enable_mypy = false
   }
 }

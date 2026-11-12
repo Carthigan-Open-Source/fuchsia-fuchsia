@@ -473,6 +473,13 @@ class ServiceProfileManager(Generic[T]):
         print(getattr(prof, "auth_type", "none"))
         return 0
 
+    def _cmd_quota_project(
+        self, args: argparse.Namespace, environ: Mapping[str, str]
+    ) -> int:
+        prof = self.load(args.fuchsia_dir, environ)
+        print(getattr(prof, "quota_project", ""))
+        return 0
+
     def _cmd_run(
         self, args: argparse.Namespace, environ: Mapping[str, str]
     ) -> int:
@@ -554,6 +561,13 @@ class ServiceProfileManager(Generic[T]):
             help=f"Print the active {self.spec.service_name} profile's auth_type.",
         )
         parser_auth_type.set_defaults(func=self._cmd_auth_type)
+
+        # quota-project
+        parser_quota_project = subparsers.add_parser(
+            "quota-project",
+            help=f"Print the active {self.spec.service_name} profile's GCP quota project.",
+        )
+        parser_quota_project.set_defaults(func=self._cmd_quota_project)
 
         # run
         parser_run = subparsers.add_parser(

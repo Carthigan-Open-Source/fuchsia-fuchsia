@@ -11,7 +11,9 @@ BT_FILE_DEPS=(
     "scripts/fuchsia-vendored-python3.14"
     "scripts/hermetic-env"
     "build/auth/apt.py"
+    "build/auth/gcloud.py"
     "build/auth/gcloud_creds.py"
+    "build/auth/loas.py"
     "build/auth/select_auth_method.py"
     "build/force_clean/force_clean_if_needed.py"
     "build/profile/hardware_profiler.py"
@@ -31,7 +33,6 @@ BT_FILE_DEPS=(
     # Python modules directly imported by main_build.py
     # LINT.IfChange(main_build_python_imports)
     "build/auth/auth_env.py"
-    "build/auth/gcloud.py"
     "build/bazel/scripts/bazel_invocation.py"
     "build/profile/procfs.py"
     "build/rbe/casfs.py"

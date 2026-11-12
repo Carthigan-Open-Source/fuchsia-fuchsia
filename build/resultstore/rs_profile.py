@@ -61,6 +61,11 @@ class RsProfile:
                 return parts[1]
         return ""
 
+    @property
+    def quota_project(self) -> str:
+        """Returns the GCP quota project ID for this ResultStore profile."""
+        return self.rs_project
+
     def to_env_dict(self) -> dict[str, str]:
         """Serializes properties to standard environment variables for subprocesses."""
         return {

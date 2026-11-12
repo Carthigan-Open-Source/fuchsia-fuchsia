@@ -110,13 +110,14 @@ class MainBuildTestBase(unittest.TestCase):
         )
         self.mock_rbe_settings_load = self.rbe_settings_load_patcher.start()
 
-        # Mock credential isolation by default as it is not the focus of core context/invocation tests
-        self.isolate_creds_patcher = mock.patch.object(
-            main_build.FuchsiaBuildContext,
-            "_isolate_gcloud_credentials",
+        # Mock credential resolution by default as it is not the focus of core context/invocation tests
+        self.resolve_creds_patcher = mock.patch.object(
+            auth_env,
+            "resolve_credentials_file",
+            autospec=True,
             return_value=None,
         )
-        self.isolate_creds_patcher.start()
+        self.mock_resolve_creds = self.resolve_creds_patcher.start()
 
         # Default mock for host auth detection (gcertstatus, SrcFS probes)
         self.select_auth_patcher = mock.patch.object(
@@ -131,7 +132,7 @@ class MainBuildTestBase(unittest.TestCase):
         self.rbe_load_patcher.stop()
         self.rs_load_patcher.stop()
         self.rbe_settings_load_patcher.stop()
-        self.isolate_creds_patcher.stop()
+        self.resolve_creds_patcher.stop()
         self.select_auth_patcher.stop()
 
     @contextlib.contextmanager
@@ -779,6 +780,8 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
     )
     def test_auth_env_has_loas_true(self, mock_home: mock.Mock) -> None:
         """Verifies auth_env when needs_auth is True and has_loas() is True."""
+        expected_creds = pathlib.Path("/mock/home") / gcloud.ADC_SUBPATH
+        self.mock_resolve_creds.return_value = expected_creds
         context = self.create_context(resultstore="all")
         context.env = {"USER": "custom-user"}
         with mock.patch.object(
@@ -800,7 +803,7 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             self.assertEqual(env["USER"], "custom-user")
             self.assertEqual(
                 env["GOOGLE_APPLICATION_CREDENTIALS"],
-                str(pathlib.Path("/mock/home") / gcloud.ADC_SUBPATH),
+                str(expected_creds),
             )
 
     @mock.patch.object(
@@ -837,6 +840,8 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
         self, mock_home: mock.Mock
     ) -> None:
         """Verifies auth_env forwards USER when has_loas() is False and USER is explicitly set."""
+        expected_creds = pathlib.Path("/mock/home") / gcloud.ADC_SUBPATH
+        self.mock_resolve_creds.return_value = expected_creds
         context = self.create_context(resultstore="all")
         context.env = {"USER": "custom-bot"}
         with mock.patch.object(
@@ -855,34 +860,47 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             self.assertEqual(env["USER"], "custom-bot")
             self.assertEqual(
                 env["GOOGLE_APPLICATION_CREDENTIALS"],
-                str(pathlib.Path("/mock/home") / gcloud.ADC_SUBPATH),
+                str(expected_creds),
             )
 
     def test_auth_env_home_raises_runtime_error(self) -> None:
         """Verifies that auth_env handles Path.home() raising RuntimeError safely by omitting credentials."""
-        context = self.create_context(resultstore="all")
-        context.env = {"USER": "test-user"}
-        with mock.patch.object(
-            main_build.FuchsiaBuildContext,
-            "needs_auth",
-            new_callable=mock.PropertyMock,
-            return_value=True,
-        ), mock.patch.object(
-            main_build, "has_loas", return_value=False
-        ), mock.patch.object(
-            pathlib.Path, "home", side_effect=RuntimeError("Cannot find home")
-        ):
-            env = context.auth_env
-            self.assertEqual(env["FX_BUILD_RS_AUTH_TYPE"], "oauth")
-            self.assertEqual(env["FX_BUILD_RBE_AUTH_TYPE"], "none")
-            self.assertEqual(env["USER"], "test-user")
-            self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", env)
+        self.resolve_creds_patcher.stop()
+        try:
+            context = self.create_context(resultstore="all")
+            context.env = {"USER": "test-user"}
+            with (
+                mock.patch.object(
+                    main_build.FuchsiaBuildContext,
+                    "needs_auth",
+                    new_callable=mock.PropertyMock,
+                    return_value=True,
+                ),
+                mock.patch.object(main_build, "has_loas", return_value=False),
+                mock.patch.object(
+                    pathlib.Path,
+                    "home",
+                    side_effect=RuntimeError("Cannot find home"),
+                ),
+            ):
+                env = context.auth_env
+                self.assertEqual(env["FX_BUILD_RS_AUTH_TYPE"], "oauth")
+                self.assertEqual(env["FX_BUILD_RBE_AUTH_TYPE"], "none")
+                self.assertEqual(env["USER"], "test-user")
+                self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", env)
+        finally:
+            self.mock_resolve_creds = self.resolve_creds_patcher.start()
 
-    def test_auth_env_isolates_google_application_credentials(self) -> None:
+    @mock.patch.object(
+        auth_env, "cached_auth_type", autospec=True, return_value=None
+    )
+    def test_auth_env_isolates_google_application_credentials(
+        self, _mock_cached_auth: mock.Mock
+    ) -> None:
         """Verifies that auth_env isolates the ADC by generating a local copy in the out directory."""
         import tempfile
 
-        self.isolate_creds_patcher.stop()
+        self.resolve_creds_patcher.stop()
         try:
             with tempfile.TemporaryDirectory() as temp_dir:
                 temp_path = pathlib.Path(temp_dir)
@@ -947,7 +965,7 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                     self.assertEqual(data["type"], "authorized_user")
                     self.assertEqual(data["quota_project_id"], "fake-project")
         finally:
-            self.isolate_creds_patcher.start()
+            self.mock_resolve_creds = self.resolve_creds_patcher.start()
 
     def test_rbe_quota_project_fallback_when_no_config(self) -> None:
         """Verifies that rbe_quota_project falls back to empty string when config is missing."""
