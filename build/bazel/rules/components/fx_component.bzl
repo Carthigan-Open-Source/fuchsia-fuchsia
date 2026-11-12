@@ -209,7 +209,11 @@ def _compile_fx_manifest(ctx, output_name = None, include_sources_info = True):
     return res
 
 def _fx_component_manifest_impl(ctx):
-    return _compile_fx_manifest(ctx)
+    component_name = ctx.attr.component_name or ctx.label.name
+    return _compile_fx_manifest(
+        ctx,
+        output_name = "cml/{}/{}.cm".format(ctx.label.name, component_name),
+    )
 
 _FX_COMPONENT_MANIFEST_ATTRS = {
     "manifest": attr.label(
