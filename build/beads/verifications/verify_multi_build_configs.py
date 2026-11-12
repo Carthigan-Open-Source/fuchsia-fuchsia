@@ -246,9 +246,6 @@ class FintParamsConfig:
         if self.variants:
             vars_map["select_variant"] = list(self.variants)
 
-        # Skip running Bazel test queries during workspace regeneration.
-        vars_map["export_bazel_tests"] = False
-
         for raw_arg in self.gn_args:
             if not _should_keep_gn_arg(raw_arg):
                 continue

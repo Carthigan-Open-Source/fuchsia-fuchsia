@@ -188,9 +188,6 @@ defined, before they are exported as described above. See the
 [Running tests directly with Bazel](#running-tests-directly-with-bazel) section
 below.
 
-Note: Bazel tests do not show up in `tests.json` if the `export_bazel_tests`
-GN argument is overridden to `false`.
-
 ### Best practices
 
 For style and best practices on structuring Bazel tests and `test_suite()`

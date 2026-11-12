@@ -722,9 +722,8 @@ def write_bazel_test_packages_list(
     by `fx build` (via `all_package_manifests.list`) and `fx test` to publish
     Bazel test packages before running them.
 
-    It is written even when there are no Bazel test packages or when
-    `export_bazel_tests = false`, so that downstream consumers can always load
-    it as valid JSON.
+    It is written even when there are no Bazel test packages, so that
+    downstream consumers can always load it as valid JSON.
     """
     output = ninja_build_dir / bazel_test_packages.PACKAGES_LIST
     content = (

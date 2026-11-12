@@ -63,7 +63,6 @@ build_info_board = "x64"
 build_info_product = "core"
 build_only_labels = ["//build/beads/verifications:example_targets"]
 compilation_mode = "release"
-export_bazel_tests = false
 target_cpu = "x64"
 truncate_build_info_commit_date = true
 """,
