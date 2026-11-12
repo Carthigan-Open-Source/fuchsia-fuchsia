@@ -16,6 +16,7 @@ group("tests") {
     "attenuator:tests",
     "iperf:tests",
     "legacy_access_point:tests",
+    "openwrt_access_point:tests",
   ]
 }
 
