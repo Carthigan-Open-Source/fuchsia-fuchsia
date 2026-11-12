@@ -258,5 +258,6 @@ filegroup(
         ":gunit_runner_test_with_custom_args_packaged_bin",
         ":gunit_runner_test_with_environ_packaged_bin",
     ],
+    visibility = ["//src/sys/test_runners/gunit:__pkg__"],
 )
 # LINT.ThenChange(BUILD.gn:gunit_all_bins)

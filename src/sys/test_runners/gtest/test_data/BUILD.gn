@@ -103,6 +103,10 @@ group("gtest_all_bins") {
 # LINT.IfChange(gunit_all_bins)
 group("gunit_all_bins") {
   testonly = true
+  visibility = [
+    ":*",
+    "//src/sys/test_runners/gunit:*",
+  ]
   deps = [
     ":gunit_huge_runner_example",
     ":gunit_runner_no_tests",

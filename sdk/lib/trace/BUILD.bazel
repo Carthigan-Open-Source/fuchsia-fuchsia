@@ -57,6 +57,7 @@ cml_shard(
         "//src/storage/gpt/component:__pkg__",
         "//src/sys/test_runners/elf:__pkg__",
         "//src/sys/test_runners/gtest:__pkg__",
+        "//src/sys/test_runners/gunit:__pkg__",
         "//src/sys/test_runners/rust:__pkg__",
         "//src/sys/testing:__pkg__",
         "//src/sys/time/testing/wake-alarms:__pkg__",
