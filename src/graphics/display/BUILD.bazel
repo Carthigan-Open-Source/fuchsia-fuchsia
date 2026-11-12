@@ -9,6 +9,8 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/graphics/display/bin/display-tool:tests",
+        "//src/graphics/display/drivers/intel-display/testing:tests",
+        "//src/graphics/display/lib/api-protocols/cpp:tests",
         "//src/graphics/display/lib/designware-dsi:tests",
         "//src/graphics/display/lib/driver-utils:tests",
         "//src/graphics/display/lib/virtio-driver:tests",
