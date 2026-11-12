@@ -178,7 +178,7 @@ impl ListTool {
                     let mut context = self.context.clone();
                     context.override_target_specifier(&self.cmd.nodename);
                     let target_env = target_interface(&self.fho_env);
-                    let connector = target_env.init_connection_behavior(&context).await?;
+                    let connector = target_env.init(&context);
                     let resolution = connector.resolution().await?;
                     let discovery_timeout = std::time::Duration::from_millis(
                         context.get(ffx_config::keys::DISCOVERY_TIMEOUT_MS).unwrap_or(2000),
@@ -368,7 +368,7 @@ mod test {
         let connector = DirectConnector::from_resolution_for_test(resolution);
 
         let target_env = target_interface(&fho_env);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         let list_cmd = ListCommand::default();
         let tool = build_list_tool(list_cmd, &env, fho_env).await;
@@ -396,7 +396,7 @@ mod test {
                 std::future::pending()
             }));
         let target_env = target_interface(&fho_env);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         let list_cmd = ListCommand::default();
         let tool = build_list_tool(list_cmd, &env, fho_env).await;
@@ -421,7 +421,7 @@ mod test {
                 panic!("Resolution should not be called when no_probe is true");
             }));
         let target_env = target_interface(&fho_env);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         let list_cmd = ListCommand { no_probe: true, ..Default::default() };
         let tool = build_list_tool(list_cmd, &env, fho_env).await;
@@ -446,7 +446,7 @@ mod test {
                 panic!("Resolution should not be called when format is Addresses");
             }));
         let target_env = target_interface(&fho_env);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         let list_cmd =
             ListCommand { format: ffx_list_args::Format::Addresses, ..Default::default() };
@@ -541,7 +541,7 @@ mod test {
         let connector = DirectConnector::from_resolution_for_test(resolution);
 
         let target_env = target_interface(&fho_env);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         let list_cmd = ListCommand::default();
         let tool = ListTool { cmd: list_cmd, fho_env, context };

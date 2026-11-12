@@ -105,7 +105,8 @@ impl ShowTool {
         self,
         writer: &mut VerifiedMachineWriter<TargetShowInfo>,
     ) -> Result<(), ShowError> {
-        let connector = target_behavior::target_interface(&self.fho_env).behavior()?;
+        let target_env = target_behavior::target_interface(&self.fho_env);
+        let connector = target_env.init(self.fho_env.environment_context());
         // To add more show information, add a gather_*_show(*) call to this list
         // and add the result to the TargetShowInfo struct below.
         let (target, board, device, product, update, build) = futures::try_join!(
@@ -154,7 +155,7 @@ async fn gather_target_info_direct(
 async fn gather_target_show(
     rcs_proxy: RemoteControlProxyHolder,
     fho_env: &FhoEnvironment,
-    connector: DirectConnector,
+    connector: &DirectConnector,
     last_reboot_info_proxy: Deferred<LastRebootInfoProviderProxy>,
 ) -> Result<TargetData, ShowError> {
     let host = rcs_proxy.identify_host().await?.map_err(ShowError::RcsHostIdentification)?;
@@ -463,7 +464,7 @@ mod tests {
         let output = VerifiedMachineWriter::<TargetShowInfo>::new_test(None, &buffers);
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
         let target_env = target_behavior::target_interface(&fho_env);
-        target_env.set_behavior_for_test(DirectConnector::from_resolution_for_test(
+        target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(
             target_behavior::setup_fake_resolution(None).await,
         ));
         let tool = ShowTool {
@@ -643,7 +644,7 @@ mod tests {
             VerifiedMachineWriter::<TargetShowInfo>::new_test(Some(Format::JsonPretty), &buffers);
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
         let target_env = target_behavior::target_interface(&fho_env);
-        target_env.set_behavior_for_test(DirectConnector::from_resolution_for_test(
+        target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(
             target_behavior::setup_fake_resolution(None).await,
         ));
         let tool = ShowTool {
@@ -695,7 +696,7 @@ mod tests {
         let output = VerifiedMachineWriter::<TargetShowInfo>::new_test(None, &buffers);
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
         let target_env = target_behavior::target_interface(&fho_env);
-        target_env.set_behavior_for_test(DirectConnector::from_resolution_for_test(
+        target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(
             target_behavior::setup_fake_resolution(None).await,
         ));
         let tool = ShowTool {
@@ -755,7 +756,7 @@ mod tests {
         let output = VerifiedMachineWriter::<TargetShowInfo>::new_test(None, &buffers);
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
         let target_env = target_behavior::target_interface(&fho_env);
-        target_env.set_behavior_for_test(DirectConnector::from_resolution_for_test(
+        target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(
             target_behavior::setup_fake_resolution(None).await,
         ));
 
@@ -817,7 +818,7 @@ mod tests {
         let output = VerifiedMachineWriter::<TargetShowInfo>::new_test(None, &buffers);
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
         let target_env = target_behavior::target_interface(&fho_env);
-        target_env.set_behavior_for_test(DirectConnector::from_resolution_for_test(
+        target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(
             target_behavior::setup_fake_resolution(None).await,
         ));
         let tool = ShowTool {
@@ -861,7 +862,7 @@ mod tests {
         let output = VerifiedMachineWriter::<TargetShowInfo>::new_test(None, &buffers);
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
         let target_env = target_behavior::target_interface(&fho_env);
-        target_env.set_behavior_for_test(DirectConnector::from_resolution_for_test(
+        target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(
             target_behavior::setup_fake_resolution(None).await,
         ));
         let tool = ShowTool {

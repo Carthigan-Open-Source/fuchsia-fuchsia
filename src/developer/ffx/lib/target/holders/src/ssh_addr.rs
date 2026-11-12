@@ -15,7 +15,7 @@ impl TryFromEnv for SshAddrHolder {
     type Error = ffx_command_error::Error;
     async fn try_from_env(env: &FhoEnvironment) -> std::result::Result<Self, Self::Error> {
         let target_env = target_interface(env);
-        let connector = target_env.init_connection_behavior(env.environment_context()).await?;
+        let connector = target_env.init(env.environment_context());
         let addr = connector
             .resolution()
             .await

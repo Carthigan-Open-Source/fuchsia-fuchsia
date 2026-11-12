@@ -1095,7 +1095,7 @@ mod test {
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
         let target_env = target_interface(&env);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         Connector::try_from_env(&env).await.expect("Could not make RCS test connector")
     }
@@ -1113,7 +1113,7 @@ mod test {
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
         let target_env = target_interface(&env);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         Connector::try_from_env(&env).await.expect("Could not make RCS test connector")
     }
@@ -1131,7 +1131,7 @@ mod test {
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
         let target_env = target_interface(&env);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         Connector::try_from_env(&env).await.expect("Could not make RCS test connector")
     }
@@ -1649,7 +1649,7 @@ mod test {
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
         let target_env = target_interface(&env);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         let tmp_port_file = tempfile::NamedTempFile::new().unwrap();
 
@@ -1796,7 +1796,7 @@ mod test {
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
         let target_env = target_interface(&env);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         let tmp_port_file = tempfile::NamedTempFile::new().unwrap();
         let tmp_port_file_path = tmp_port_file.path().to_owned();
@@ -2100,7 +2100,7 @@ mod test {
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
         let target_env = target_interface(&env);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         let (listen_addr, repo_host) = if direct_target_connection {
             (REPO_UNSPECIFIED_IPV4_ADDR, HOST_ADDR)
@@ -2298,7 +2298,7 @@ mod test {
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
         let target_env = target_interface(&env);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         // Prepare serving the repo without passing the trusted root, and
         // passing of the trusted root 2.root.json explicitly
@@ -2367,7 +2367,7 @@ mod test {
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
         let target_env = target_interface(&env);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         let serve_cmd_with_root = StartCommand {
             repository: Some(REPO_NAME.to_string()),

@@ -50,20 +50,20 @@ impl<T> Connector<T>
 where
     T: TryFromEnv<Error = ffx_command_error::Error>,
 {
-    /// Try to get a `T` from the environment. Will wait for the target to
-    /// appear if it is non-responsive. If that occurs, `log_target_wait` will
-    /// be called prior to waiting.
+    /// Try to get a `T` from the environment using the configured discovery timeout.
+    ///
+    /// If the target is non-responsive or temporarily unreachable after an initial resolution,
+    /// `log_target_wait` is called with the resolved target spec (if known) and the non-fatal
+    /// error before waiting to retry. Returns `Err` if initial target resolution fails, if a
+    /// fatal connection error occurs, or if `log_target_wait` returns an error.
     pub async fn try_connect(
         &self,
         mut log_target_wait: impl FnMut(&Option<String>, &Option<Error>) -> Result<()>,
     ) -> Result<T> {
-        // TODO(b/540442481): Clean up naming (e.g. "Direct", "DirectConnector") in a follow-up CL
-        // now that direct connection is the only mechanism.
-        let connector =
-            self.target_env.init_connection_behavior(self.env.environment_context()).await?;
+        let connector = self.target_env.init(self.env.environment_context());
         direct_connector_try_connect::<T>(
             &self.env,
-            &connector,
+            connector,
             &mut log_target_wait,
             DiscoveryRetryMode::FailOnInitialMiss,
         )
@@ -71,16 +71,19 @@ where
     }
 
     /// Try to get a `T` from the environment with an indefinite discovery timeout.
-    /// Will wait indefinitely for the target to appear.
+    ///
+    /// Retries `TargetNotFound` resolution errors and non-fatal connection errors indefinitely,
+    /// invoking `log_target_wait` with the resolved target spec (if known) and the retryable
+    /// error before each wait. Returns `Err` if a fatal resolution or connection error occurs
+    /// or if `log_target_wait` returns an error.
     pub async fn try_connect_indefinitely(
         &self,
         mut log_target_wait: impl FnMut(&Option<String>, &Option<Error>) -> Result<()>,
     ) -> Result<T> {
-        let connector =
-            self.target_env.init_connection_behavior_indef(self.env.environment_context()).await?;
+        let connector = self.target_env.init_with_timeout(self.env.environment_context(), None);
         direct_connector_try_connect::<T>(
             &self.env,
-            &connector,
+            connector,
             &mut log_target_wait,
             DiscoveryRetryMode::RetryIndefinitely,
         )
@@ -173,6 +176,7 @@ where
 mod tests {
     use super::*;
     use ffx_config::environment::ExecutableKind;
+    use ffx_config::keys::{NETWORK_ENABLED, USB_ENABLED};
     use ffx_config::test_env;
     use std::cell::RefCell;
     use std::str::FromStr;
@@ -212,7 +216,7 @@ mod tests {
         let conn = ffx_target::Connection::new(PlaceholderConnector).await.unwrap();
         resolution.set_connection_for_test(Some(conn)).await;
         let connector = DirectConnector::from_resolution_for_test(resolution);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         let connector =
             Connector::<DummyHolder>::try_from_env(&fho_env).await.expect("create connector");
@@ -227,8 +231,8 @@ mod tests {
     #[fuchsia::test]
     async fn test_connector_try_connect_target_not_found_fails_immediately() {
         let env_failure = test_env()
-            .user_config("connectivity.enable_network", serde_json::json!(false))
-            .user_config("connectivity.enable_usb", serde_json::json!(false))
+            .user_config(NETWORK_ENABLED, serde_json::json!(false))
+            .user_config(USB_ENABLED, serde_json::json!(false))
             .user_config("discovery.mdns.enabled", serde_json::json!(false))
             .build()
             .unwrap();
@@ -287,7 +291,7 @@ mod tests {
             .into())
         });
         let connector = DirectConnector::from_resolution_for_test(resolution);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         let connector = Connector::<DummyHolder>::try_from_env(&fho_env).await.unwrap();
         let log_target_wait_called = RefCell::new(false);
@@ -322,7 +326,7 @@ mod tests {
             .into())
         });
         let connector = DirectConnector::from_resolution_for_test(resolution);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         let connector = Connector::<DummyHolder>::try_from_env(&fho_env).await.unwrap();
         let log_target_wait_called = RefCell::new(false);
@@ -370,7 +374,7 @@ mod tests {
             FhoEnvironment::new_with_args(&env_success.context, &["some", "test"]);
 
         let target_env = target_interface(&fho_env_success);
-        let connector = target_env.init_connection_behavior(&env_success.context).await.unwrap();
+        let connector = target_env.init(&env_success.context);
         let resolution = connector.resolution().await.unwrap();
 
         let conn = ffx_target::Connection::new(PlaceholderConnector).await.unwrap();

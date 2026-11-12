@@ -3,19 +3,12 @@
 // found in the LICENSE file.
 
 use discovery::DiscoverySources;
-#[cfg(test)]
-use discovery::{DiscoveryBuilder, TargetEvent, TargetHandle, TargetState};
-use ffx_command_error::{Result, bug};
 use ffx_config::EnvironmentContext;
 use ffx_config::environment::ExecutableKind;
-use ffx_target::{
-    DefaultTargetResolver, Resolution, build_discovery, build_discovery_builder_common,
-    build_discovery_from_config,
-};
+use ffx_target::{DefaultTargetResolver, Resolution, build_discovery, build_discovery_from_config};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::sync::OnceCell;
 
 struct DirectConnectorInner {
     context: EnvironmentContext,
@@ -62,6 +55,8 @@ impl From<DirectConnectError> for ffx_command_error::Error {
 
 // TODO(b/540442481): Clean up naming (e.g. "Direct", "DirectConnector") in a
 // follow-up CL now that direct connection is the only mechanism.
+/// Resolves a target from the environment and establishes a direct connection to it, caching the
+/// resolved target across uses and re-resolving when a connection fails or terminates.
 #[derive(Clone)]
 pub struct DirectConnector(Arc<DirectConnectorInner>);
 
@@ -74,6 +69,29 @@ impl fmt::Debug for DirectConnector {
 }
 
 impl DirectConnector {
+    fn from_resolver(context: &EnvironmentContext, resolver: DefaultTargetResolver) -> Self {
+        DirectConnector(Arc::new(DirectConnectorInner {
+            context: context.clone(),
+            resolution: futures::lock::Mutex::new(None),
+            resolver: futures::lock::Mutex::new(resolver),
+        }))
+    }
+
+    /// Creates a `DirectConnector` using the discovery timeout configured in `context`.
+    pub fn new(context: &EnvironmentContext) -> Self {
+        log::info!("Initializing DirectConnector");
+        let discovery = build_discovery_from_config(context);
+        Self::from_resolver(context, DefaultTargetResolver::new(discovery))
+    }
+
+    /// Creates a `DirectConnector` with an explicit discovery timeout (`None` for indefinite).
+    pub fn new_with_timeout(context: &EnvironmentContext, timeout: Option<Duration>) -> Self {
+        log::info!("Initializing DirectConnector with timeout {:?}", timeout);
+        let mut discovery = build_discovery_from_config(context);
+        discovery.set_timeout(timeout);
+        Self::from_resolver(context, DefaultTargetResolver::new(discovery))
+    }
+
     /// Creates a `DirectConnector` from a target resolution for test use.
     pub fn from_resolution_for_test(resolution: Resolution) -> Self {
         let context =
@@ -104,15 +122,17 @@ impl DirectConnector {
     // of compiler-generated future types. When this method is called within
     // other complex async contexts (e.g., the ffx log or update plugins),
     // the nested async blocks can otherwise exceed the compiler's recursion limit.
+    /// Returns the cached [`Resolution`] if it is still usable, or resolves the target from the
+    /// environment (bypassing the discovery cache if a previous resolution became unusable).
     pub fn resolution(
         &self,
     ) -> ffx_futures::LocalBoxFuture<'_, Result<Arc<Resolution>, TargetResolutionError>> {
         Box::pin(async move {
             let mut resolution = self.0.resolution.lock().await;
 
-            let use_cache = if let Some(resolution) = &*resolution {
-                if resolution.is_usable().await {
-                    return Ok(Arc::clone(resolution));
+            let use_cache = if let Some(res) = &*resolution {
+                if res.is_usable().await {
+                    return Ok(Arc::clone(res));
                 }
                 false
             } else {
@@ -140,8 +160,7 @@ impl DirectConnector {
     pub async fn connect(
         &self,
         context: &EnvironmentContext,
-    ) -> std::result::Result<(Arc<Resolution>, Arc<ffx_target::Connection>), DirectConnectError>
-    {
+    ) -> Result<(Arc<Resolution>, Arc<ffx_target::Connection>), DirectConnectError> {
         let mut resolution = self.resolution().await?;
         let mut conn_res = resolution.get_connection(context).await;
         if conn_res.is_err() && resolution.from_cache() {
@@ -174,16 +193,10 @@ impl DirectConnector {
         })
     }
 
+    /// Returns the active [`ffx_target::Connection`] if a resolution and connection have already
+    /// been established and the resolution lock is not currently contended.
     fn get_connection_if_already_established(&self) -> Option<Arc<ffx_target::Connection>> {
-        if let Some(guard) = self.0.resolution.try_lock() {
-            if let Some(resolution) = &*guard {
-                resolution.get_connection_if_already_established()
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        self.0.resolution.try_lock()?.as_ref()?.get_connection_if_already_established()
     }
 
     /// Creates a `DirectConnector` backed by a fake `fdomain_client::Client` for test use.
@@ -207,19 +220,21 @@ impl DirectConnector {
     }
 }
 
+/// Creates a fake [`Resolution`] pre-populated with a fake connection at `127.0.0.1:22` and an
+/// optional `host_address` for test use.
 pub async fn setup_fake_resolution(host_address: Option<String>) -> Resolution {
     let device_address =
         std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)), 22);
     let target_handle = discovery::TargetHandle {
         node_name: Some("test-target".to_string()),
         state: discovery::TargetState::Product {
-            addrs: vec![addr::TargetAddr::Net(device_address.clone())],
+            addrs: vec![addr::TargetAddr::Net(device_address)],
             serial: None,
         },
         manual: false,
     };
     let ret = Resolution::from_target_handle(target_handle).unwrap();
-    let host_ssh_address = host_address.map(|a| ffx_ssh::parse::HostAddr::from(a));
+    let host_ssh_address = host_address.map(ffx_ssh::parse::HostAddr::from);
     let fidl_pipe =
         ffx_target::FidlPipe::fake_with_host_ssh_address(Some(device_address), host_ssh_address);
     let conn = ffx_target::Connection::fake(fidl_pipe);
@@ -227,89 +242,40 @@ pub async fn setup_fake_resolution(host_address: Option<String>) -> Resolution {
     ret
 }
 
+/// FHO environment interface holding the lazily initialized [`DirectConnector`] for a subtool
+/// invocation and wrapping subtool errors with target connection diagnostics.
 #[derive(Clone, Default)]
-pub struct FhoTargetEnvironment(Arc<FhoTargetEnvironmentOuter>);
+pub struct FhoTargetEnvironment(Arc<OnceLock<DirectConnector>>);
 
-// TODO(b/540442481): Clean up naming (e.g. "Direct", "DirectConnector") in a
-// follow-up CL now that direct connection is the only mechanism.
-#[derive(Default)]
-pub struct FhoTargetEnvironmentOuter {
-    inner: FhoTargetEnvironmentInner,
-}
-
-impl std::ops::Deref for FhoTargetEnvironment {
-    type Target = FhoTargetEnvironmentOuter;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl FhoTargetEnvironmentOuter {
-    /// This attempts to wrap errors around a potential failure in the underlying connection being
-    /// used to facilitate FIDL protocols. This should NOT be used by developers, this is intended
-    /// to be used outside of the scope of an ffx subtool (outside of the `main` function).
-    fn maybe_wrap_connection_errors(&self, err: fho::Error) -> fho::Error {
-        self.inner.maybe_wrap_connection_errors(err)
+impl FhoTargetEnvironment {
+    /// Sets the target connector for test use. Panics if a connector is already initialized.
+    pub fn set_connector_for_test(&self, connector: DirectConnector) {
+        self.0.set(connector).expect("OnceLock::set(connector)")
     }
 
-    /// Initialize a direct connection behavior.
-    pub async fn init_connection_behavior(
+    /// Returns the shared [`DirectConnector`], initializing it with the discovery timeout from
+    /// `context` if not already initialized. If a connector has already been initialized, the
+    /// existing instance is returned without updating its timeout.
+    pub fn init(&self, context: &EnvironmentContext) -> &DirectConnector {
+        self.0.get_or_init(|| DirectConnector::new(context))
+    }
+
+    /// Returns the shared [`DirectConnector`], initializing it with `timeout` (`None` for
+    /// indefinite) if not already initialized. If a connector has already been initialized, the
+    /// existing instance is returned without updating its timeout.
+    pub fn init_with_timeout(
         &self,
         context: &EnvironmentContext,
-    ) -> Result<DirectConnector> {
-        self.init_direct_connection_behavior(context).await
-    }
-
-    /// Initialize connection behavior with an infinite discovery timeout.
-    pub async fn init_connection_behavior_indef(
-        &self,
-        context: &EnvironmentContext,
-    ) -> Result<DirectConnector> {
-        self.inner.init_direct_connection_behavior_indef(context).await
-    }
-
-    /// Explicitly create direct connection behavior.
-    pub async fn init_direct_connection_behavior(
-        &self,
-        context: &EnvironmentContext,
-    ) -> Result<DirectConnector> {
-        self.inner.init_direct_connection_behavior(context).await
-    }
-
-    /// Sets the target connector for test use. Panics if behavior is already initialized.
-    pub fn set_behavior_for_test(&self, new_behavior: DirectConnector) {
-        self.inner.set_behavior_for_test(new_behavior)
-    }
-
-    pub fn behavior(&self) -> Result<DirectConnector> {
-        self.inner.behavior()
-    }
-}
-
-pub struct FhoTargetEnvironmentInner {
-    /// Defines how to connect to a Fuchsia device. Multiple tasks can attempt
-    /// to initialize it at the same time, so we gate the initialization using
-    /// a OnceCell.
-    behavior: OnceCell<DirectConnector>,
-}
-
-impl Default for FhoTargetEnvironmentInner {
-    fn default() -> Self {
-        Self { behavior: OnceCell::new() }
-    }
-}
-
-impl FhoTargetEnvironmentInner {
-    /// Sets the target connector for test use. Panics if behavior is already initialized.
-    pub fn set_behavior_for_test(&self, new_behavior: DirectConnector) {
-        self.behavior.set(new_behavior).expect("OnceCell::set(behavior)")
+        timeout: Option<Duration>,
+    ) -> &DirectConnector {
+        self.0.get_or_init(|| DirectConnector::new_with_timeout(context, timeout))
     }
 
     /// This attempts to wrap errors around a potential failure in the underlying connection being
     /// used to facilitate FIDL protocols. This should NOT be used by developers, this is intended
     /// to be used outside of the scope of an ffx subtool (outside of the `main` function).
     fn maybe_wrap_connection_errors(&self, err: fho::Error) -> fho::Error {
-        if let Some(connector) = self.behavior.get() {
+        if let Some(connector) = self.0.get() {
             if let Some(conn) = connector.get_connection_if_already_established() {
                 match err {
                     fho::Error::User(e) => {
@@ -324,68 +290,6 @@ impl FhoTargetEnvironmentInner {
         }
         err
     }
-
-    /// Explicitly create direct connection behavior with a specific discovery timeout.
-    pub async fn init_direct_connection_behavior_indef(
-        &self,
-        context: &EnvironmentContext,
-    ) -> Result<DirectConnector> {
-        self.initialize_behavior_with(|| async {
-            log::info!("Initializing indef DirectConnector");
-            let discovery =
-                build_discovery_builder_common(context).with_timeout_msecs(None).build(context);
-            let resolver = DefaultTargetResolver::new(discovery);
-            let connector = DirectConnector(Arc::new(DirectConnectorInner {
-                context: context.clone(),
-                resolution: futures::lock::Mutex::new(None),
-                resolver: futures::lock::Mutex::new(resolver),
-            }));
-            Ok(connector)
-        })
-        .await
-    }
-
-    /// Explicitly create direct connection behavior. Note that we don't actually
-    /// resolve a connection here -- it will only be validated when requested via
-    /// `resolution().` Among other things, this allows unit-tests to test connection
-    /// logic without requiring a target.
-    pub async fn init_direct_connection_behavior(
-        &self,
-        context: &EnvironmentContext,
-    ) -> Result<DirectConnector> {
-        self.initialize_behavior_with(|| async {
-            log::info!("Initializing DirectConnector");
-            let discovery = build_discovery_from_config(context);
-            let resolver = DefaultTargetResolver::new(discovery);
-            let connector = DirectConnector(Arc::new(DirectConnectorInner {
-                context: context.clone(),
-                resolution: futures::lock::Mutex::new(None),
-                resolver: futures::lock::Mutex::new(resolver),
-            }));
-            Ok(connector)
-        })
-        .await
-    }
-
-    pub fn behavior(&self) -> Result<DirectConnector> {
-        self.behavior.get().cloned().ok_or(bug!("Connection behavior is not initialized"))
-    }
-
-    async fn initialize_behavior_with<F, Fut>(&self, creator: F) -> Result<DirectConnector>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<DirectConnector>>,
-    {
-        self.behavior
-            .get_or_try_init(move || async move {
-                log::debug!("initializing behavior");
-                let res = creator().await;
-                log::debug!("initializing behavior done");
-                res
-            })
-            .await
-            .cloned()
-    }
 }
 
 impl fho::EnvironmentInterface for FhoTargetEnvironment {
@@ -393,6 +297,8 @@ impl fho::EnvironmentInterface for FhoTargetEnvironment {
         self.maybe_wrap_connection_errors(err)
     }
 }
+
+/// Gets or inserts the [`FhoTargetEnvironment`] registered in `env`.
 pub fn target_interface(env: &fho::FhoEnvironment) -> FhoTargetEnvironment {
     if env.get_interface::<FhoTargetEnvironment>().is_none() {
         let target_interface = FhoTargetEnvironment::default();
@@ -404,54 +310,58 @@ pub fn target_interface(env: &fho::FhoEnvironment) -> FhoTargetEnvironment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use discovery::{DiscoveryBuilder, TargetEvent, TargetHandle, TargetState};
+    use ffx_config::keys::{DISCOVERY_CACHE_DIR_CONFIG, SSH_PRIVATE_KEY, TARGET_DEFAULT_KEY};
     use ffx_config::test_env;
     use std::str::FromStr;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[derive(Debug)]
+    struct InvalidConnector;
+    impl ffx_target::TargetConnector for InvalidConnector {
+        const CONNECTION_TYPE: &'static str = "invalid";
+        async fn connect(
+            &mut self,
+        ) -> Result<ffx_target::TargetConnection, ffx_target::TargetConnectionError> {
+            Ok(ffx_target::TargetConnection::FDomain(ffx_target::FDomainConnection::invalid()))
+        }
+    }
+
     #[fuchsia::test]
-    async fn test_connection_behavior_correct_in_strict() {
+    async fn test_init_in_strict() {
         let runtime_args =
             serde_json::json!({"target": {"default" : "127.0.0.1"}}).as_object().unwrap().clone();
         let ctx = EnvironmentContext::strict(ExecutableKind::Test, runtime_args).unwrap();
         let target_env = FhoTargetEnvironment::default();
-        let connector = target_env.init_connection_behavior(&ctx).await.unwrap();
+        let connector = target_env.init(&ctx);
         assert!(connector.resolution().await.is_ok());
     }
 
     #[fuchsia::test]
-    async fn test_connection_behavior_correct_in_non_strict() {
-        let env = test_env().runtime_config("target.default", "127.0.0.1").build().unwrap();
+    async fn test_init_in_non_strict() {
+        let env = test_env().runtime_config(TARGET_DEFAULT_KEY, "127.0.0.1").build().unwrap();
         let target_env = FhoTargetEnvironment::default();
-        let connector = target_env.init_connection_behavior(&env.context).await.unwrap();
+        let connector = target_env.init(&env.context);
         assert!(connector.resolution().await.is_ok());
     }
 
     #[fuchsia::test]
-    async fn test_direct_connection_behavior() {
-        let env = test_env().runtime_config("target.default", "127.0.0.1").build().unwrap();
-        let target_env = FhoTargetEnvironment::default();
-        let connector = target_env.init_direct_connection_behavior(&env.context).await.unwrap();
-        assert!(connector.resolution().await.is_ok());
-    }
-
-    #[fuchsia::test]
-    async fn set_behavior_succeeds_when_called_twice() {
+    async fn init_succeeds_when_called_twice() {
         let env = test_env().build().unwrap();
         let target_env = FhoTargetEnvironment::default();
-        let _behavior = target_env.init_connection_behavior(&env.context).await.unwrap();
-        let res = target_env.init_connection_behavior(&env.context).await;
-        assert!(matches!(res, Ok(_)))
+        let connector = target_env.init(&env.context);
+        let connector2 = target_env.init(&env.context);
+        assert!(std::ptr::eq(connector, connector2));
     }
 
     #[fuchsia::test]
-    async fn set_behavior_persists() {
+    async fn target_interface_persists() {
         let env = test_env().build().unwrap();
         let fho_env = fho::FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
         let target_env = target_interface(&fho_env);
-        assert!(target_env.behavior().is_err());
-        let _connector = target_env.init_connection_behavior(&env.context).await.unwrap();
+        let _connector = target_env.init_with_timeout(&env.context, None);
         let target_env = target_interface(&fho_env);
-        assert!(target_env.behavior().is_ok());
+        assert_eq!(target_env.init(&env.context).discovery_timeout().await, None);
     }
 
     fn write_test_cache(context: &EnvironmentContext, nodename: &str, ip: &str) {
@@ -488,20 +398,16 @@ mod tests {
         let mut builder = test_env();
         let cache_dir = builder.isolate_root().join("cache");
         let env = builder
-            .runtime_config("target.default", "test-target")
-            .runtime_config("target.discovery_cache_dir", cache_dir.to_str().unwrap())
+            .runtime_config(TARGET_DEFAULT_KEY, "test-target")
+            .runtime_config(DISCOVERY_CACHE_DIR_CONFIG, cache_dir.to_str().unwrap())
             .build()
             .unwrap();
 
         write_test_cache(&env.context, "test-target", "127.0.0.1:8082");
 
         let discovery = build_discovery(DiscoverySources::all(), &env.context);
-        let resolver = DefaultTargetResolver::new(discovery);
-        let connector = DirectConnector(Arc::new(DirectConnectorInner {
-            context: env.context.clone(),
-            resolution: futures::lock::Mutex::new(None),
-            resolver: futures::lock::Mutex::new(resolver),
-        }));
+        let connector =
+            DirectConnector::from_resolver(&env.context, DefaultTargetResolver::new(discovery));
 
         let res = connector.resolution().await;
         assert!(res.is_ok(), "Expected resolution to succeed using cache, got {:?}", res);
@@ -514,26 +420,14 @@ mod tests {
         let mut builder = test_env();
         let cache_dir = builder.isolate_root().join("cache");
         let env = builder
-            .runtime_config("target.default", "test-target")
-            .runtime_config("target.discovery_cache_dir", cache_dir.to_str().unwrap())
+            .runtime_config(TARGET_DEFAULT_KEY, "test-target")
+            .runtime_config(DISCOVERY_CACHE_DIR_CONFIG, cache_dir.to_str().unwrap())
             .build()
             .unwrap();
 
         write_test_cache(&env.context, "test-target", "127.0.0.1:8082");
 
-        #[derive(Debug)]
-        struct TerminatedConnector;
-        impl ffx_target::TargetConnector for TerminatedConnector {
-            const CONNECTION_TYPE: &'static str = "terminated";
-            async fn connect(
-                &mut self,
-            ) -> Result<ffx_target::TargetConnection, ffx_target::TargetConnectionError>
-            {
-                Ok(ffx_target::TargetConnection::FDomain(ffx_target::FDomainConnection::invalid()))
-            }
-        }
-
-        let conn = ffx_target::Connection::new(TerminatedConnector).await.unwrap();
+        let conn = ffx_target::Connection::new(InvalidConnector).await.unwrap();
         fuchsia_async::Timer::new(std::time::Duration::from_millis(10)).await;
         assert!(conn.is_terminated());
 
@@ -559,21 +453,9 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_direct_connector_reresolves_on_terminated_connection() {
-        let env = test_env().runtime_config("target.default", "127.0.0.1:8082").build().unwrap();
+        let env = test_env().runtime_config(TARGET_DEFAULT_KEY, "127.0.0.1:8082").build().unwrap();
 
-        #[derive(Debug)]
-        struct TerminatedConnector;
-        impl ffx_target::TargetConnector for TerminatedConnector {
-            const CONNECTION_TYPE: &'static str = "terminated";
-            async fn connect(
-                &mut self,
-            ) -> Result<ffx_target::TargetConnection, ffx_target::TargetConnectionError>
-            {
-                Ok(ffx_target::TargetConnection::FDomain(ffx_target::FDomainConnection::invalid()))
-            }
-        }
-
-        let conn = ffx_target::Connection::new(TerminatedConnector).await.unwrap();
+        let conn = ffx_target::Connection::new(InvalidConnector).await.unwrap();
         fuchsia_async::Timer::new(std::time::Duration::from_millis(10)).await;
         assert!(conn.is_terminated());
 
@@ -610,8 +492,8 @@ mod tests {
         let mut builder = test_env();
         let cache_dir = builder.isolate_root().join("cache");
         let env = builder
-            .runtime_config("target.default", "test-target")
-            .runtime_config("target.discovery_cache_dir", cache_dir.to_str().unwrap())
+            .runtime_config(TARGET_DEFAULT_KEY, "test-target")
+            .runtime_config(DISCOVERY_CACHE_DIR_CONFIG, cache_dir.to_str().unwrap())
             .build()
             .unwrap();
 
@@ -648,13 +530,13 @@ mod tests {
         let mut builder = test_env();
         let cache_dir = builder.isolate_root().join("cache");
         let env = builder
-            .runtime_config("target.default", "test-target")
-            .runtime_config("target.discovery_cache_dir", cache_dir.to_str().unwrap())
+            .runtime_config(TARGET_DEFAULT_KEY, "test-target")
+            .runtime_config(DISCOVERY_CACHE_DIR_CONFIG, cache_dir.to_str().unwrap())
             // Use `/bin/false` as `ssh.path` and a fake `ssh.priv` key so `SshConnector`
             // fails immediately with a non-fatal exit status ( simulating an unreachable
             // target after reboot without hanging on network timeouts).
             .runtime_config("ssh.path", "/bin/false")
-            .runtime_config("ssh.priv", cache_dir.to_str().unwrap())
+            .runtime_config(SSH_PRIVATE_KEY, cache_dir.to_str().unwrap())
             .build()
             .unwrap();
         std::fs::create_dir_all(&cache_dir).unwrap();
@@ -679,13 +561,8 @@ mod tests {
         tx1.unbounded_send(TargetEvent::Added(handle1.clone())).unwrap();
         drop(tx1); // Close the stream so discovery terminates immediately
         let discovery1 = DiscoveryBuilder::default().build_with_stream(&env.context, rx1);
-        let resolver1 = DefaultTargetResolver::new(discovery1);
-
-        let connector = DirectConnector(Arc::new(DirectConnectorInner {
-            context: env.context.clone(),
-            resolution: futures::lock::Mutex::new(None),
-            resolver: futures::lock::Mutex::new(resolver1),
-        }));
+        let connector =
+            DirectConnector::from_resolver(&env.context, DefaultTargetResolver::new(discovery1));
 
         // Resolve first time - should find Address 1
         let res1 = connector.resolution().await;
@@ -694,18 +571,7 @@ mod tests {
         assert_eq!(res1.target_spec(), "127.0.0.1:8082");
 
         // 2. Mock a successful connection
-        #[derive(Debug)]
-        struct PlaceholderConnector;
-        impl ffx_target::TargetConnector for PlaceholderConnector {
-            const CONNECTION_TYPE: &'static str = "placeholder";
-            async fn connect(
-                &mut self,
-            ) -> Result<ffx_target::TargetConnection, ffx_target::TargetConnectionError>
-            {
-                Ok(ffx_target::TargetConnection::FDomain(ffx_target::FDomainConnection::invalid()))
-            }
-        }
-        let conn = ffx_target::Connection::new(PlaceholderConnector).await.unwrap();
+        let conn = ffx_target::Connection::new(InvalidConnector).await.unwrap();
         res1.set_connection_for_test(Some(conn)).await;
 
         // Verify we can get the connection
@@ -763,7 +629,7 @@ mod tests {
         ffx_target::register_targets(&strict_ctx, &[target_v1]).unwrap();
 
         let target_env = FhoTargetEnvironment::default();
-        let connector = target_env.init_connection_behavior(&strict_ctx).await.unwrap();
+        let connector = target_env.init(&strict_ctx);
 
         // 1. Initial resolution resolves to 127.0.0.1:8082 from $SHARED_DATA/targets.json.
         let res1 = connector.resolution().await.unwrap();
@@ -795,10 +661,10 @@ mod tests {
         std::fs::write(&fake_key, "fake").unwrap();
 
         let env = builder
-            .runtime_config("target.default", "test-target")
-            .runtime_config("target.discovery_cache_dir", cache_dir.to_str().unwrap())
+            .runtime_config(TARGET_DEFAULT_KEY, "test-target")
+            .runtime_config(DISCOVERY_CACHE_DIR_CONFIG, cache_dir.to_str().unwrap())
             .runtime_config("ssh.path", "/bin/false")
-            .runtime_config("ssh.priv", fake_key.to_str().unwrap())
+            .runtime_config(SSH_PRIVATE_KEY, fake_key.to_str().unwrap())
             .build()
             .unwrap();
 
@@ -816,11 +682,8 @@ mod tests {
         }
         drop(tx);
         let discovery = DiscoveryBuilder::default().build_with_stream(&env.context, rx);
-        let connector = DirectConnector(Arc::new(DirectConnectorInner {
-            context: env.context.clone(),
-            resolution: futures::lock::Mutex::new(None),
-            resolver: futures::lock::Mutex::new(DefaultTargetResolver::new(discovery)),
-        }));
+        let connector =
+            DirectConnector::from_resolver(&env.context, DefaultTargetResolver::new(discovery));
         (env, connector)
     }
 
@@ -849,15 +712,52 @@ mod tests {
         assert!(!connector.has_resolved_target().await);
     }
 
-    // Tests that `FhoTargetEnvironment` can initialize a `DirectConnector` connection behavior
+    #[fuchsia::test]
+    async fn test_direct_connector_terminated_non_cache_offline_keeps_resolved_target() {
+        let env = test_env().runtime_config(TARGET_DEFAULT_KEY, "test-target").build().unwrap();
+
+        let addr = addr::TargetAddr::from_str("127.0.0.1:8082").unwrap();
+        let handle = TargetHandle {
+            node_name: Some("test-target".to_string()),
+            state: TargetState::Product { addrs: vec![addr], serial: None },
+            manual: false,
+        };
+        let (tx1, rx1) = futures::channel::mpsc::unbounded::<TargetEvent>();
+        tx1.unbounded_send(TargetEvent::Added(handle)).unwrap();
+        drop(tx1);
+        let discovery1 = DiscoveryBuilder::default().build_with_stream(&env.context, rx1);
+        let connector =
+            DirectConnector::from_resolver(&env.context, DefaultTargetResolver::new(discovery1));
+
+        // 1. Initial non-cache resolution succeeds and establishes a connection that terminates.
+        let res1 = connector.resolution().await.unwrap();
+        assert!(!res1.from_cache());
+        let conn = ffx_target::Connection::new(InvalidConnector).await.unwrap();
+        fuchsia_async::Timer::new(std::time::Duration::from_millis(10)).await;
+        assert!(conn.is_terminated());
+        res1.set_connection_for_test(Some(conn)).await;
+
+        // 2. Subsequent discovery finds no targets (e.g. target is rebooting).
+        let (tx2, rx2) = futures::channel::mpsc::unbounded::<TargetEvent>();
+        drop(tx2);
+        let discovery2 = DiscoveryBuilder::default().build_with_stream(&env.context, rx2);
+        *connector.0.resolver.lock().await = DefaultTargetResolver::new(discovery2);
+
+        // 3. Re-resolution fails with `TargetNotFound`, but `has_resolved_target()` stays `true`
+        // so `Connector::try_connect` continues waiting for the target to come back.
+        let err = connector.connect(&env.context).await.unwrap_err();
+        assert!(matches!(err, DirectConnectError::Resolution(_)), "got {err:?}");
+        assert!(connector.has_resolved_target().await);
+    }
+
+    // Tests that `FhoTargetEnvironment` can initialize a `DirectConnector`
     // with an explicit indefinite discovery timeout (`timeout: None`), and that `set_discovery_timeout`
     // can be called on the resulting `DirectConnector` to update its resolver's discovery timeout.
     #[fuchsia::test]
-    async fn test_init_direct_connection_behavior_with_indefinite_timeout() {
+    async fn test_init_with_timeout() {
         let env = test_env().build().unwrap();
         let target_env = FhoTargetEnvironment::default();
-        let connector =
-            target_env.0.inner.init_direct_connection_behavior_indef(&env.context).await.unwrap();
+        let connector = target_env.init_with_timeout(&env.context, None);
         assert_eq!(connector.discovery_timeout().await, None);
         connector.set_discovery_timeout(Some(Duration::from_millis(500))).await;
         assert_eq!(connector.discovery_timeout().await, Some(Duration::from_millis(500)));

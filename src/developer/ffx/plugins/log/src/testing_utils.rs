@@ -253,7 +253,7 @@ impl TestEnvironment {
         let resolution = ffx_target::Resolution::mock(|| unreachable!());
         resolution.set_connection_for_test(Some(conn)).await;
         let connector = DirectConnector::from_resolution_for_test(resolution);
-        target_env.set_behavior_for_test(connector);
+        target_env.set_connector_for_test(connector);
 
         Self { fho_env, state, event_rcv: Some(event_rcv), disconnect_snd }
     }

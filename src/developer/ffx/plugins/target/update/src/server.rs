@@ -497,7 +497,7 @@ pub(crate) mod tests {
             let fho_env = FhoEnvironment::new_with_args(&test_env.context, &["some", "test"]);
             let target_env = target_behavior::target_interface(&fho_env);
             let connector = DirectConnector::fake_with_fdomain_client(fdomain_client.clone()).await;
-            target_env.set_behavior_for_test(connector);
+            target_env.set_connector_for_test(connector);
 
             let rcs_proxy_connector =
                 Connector::try_from_env(&fho_env).await.expect("Could not make RCS test connector");

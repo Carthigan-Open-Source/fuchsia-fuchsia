@@ -348,7 +348,7 @@ impl IsolatedEmulator {
         let resolution = Resolution::from_target_handle(th)?;
         let connector = DirectConnector::from_resolution_for_test(resolution);
 
-        target_interface(&fho_env).set_behavior_for_test(connector);
+        target_interface(&fho_env).set_connector_for_test(connector);
         Ok(())
     }
 
