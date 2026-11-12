@@ -1594,6 +1594,14 @@ mod tests {
             }
         }
 
+        fn wait_for_page_request(&self, expected_range: Range<u64>) {
+            wait_for_page_request(
+                &self.pager_and_verifier.cache.port,
+                TEST_VMO_KEY,
+                expected_range,
+            );
+        }
+
         async fn teardown(self) {
             drop(self.pager_and_verifier);
             self.mapping_task.await;
@@ -1601,19 +1609,26 @@ mod tests {
         }
     }
 
+    fn next_page_request(port: &zx::Port, expected_key: u64) -> Range<u64> {
+        let packet = port.wait(zx::MonotonicInstant::INFINITE).expect("port wait failed");
+        assert_eq!(packet.key(), expected_key);
+        let zx::PacketContents::Pager(pager_packet) = packet.contents() else {
+            panic!("expected pager packet");
+        };
+        assert_eq!(pager_packet.command(), ZX_PAGER_VMO_READ);
+        pager_packet.range()
+    }
+
+    fn wait_for_page_request(port: &zx::Port, expected_key: u64, expected_range: Range<u64>) {
+        assert_eq!(next_page_request(port, expected_key), expected_range);
+    }
+
     struct ExpectedReadThread {
-        started_rx: Option<oneshot::Receiver<()>>,
         done_rx: oneshot::Receiver<()>,
         handle: std::thread::JoinHandle<()>,
     }
 
     impl ExpectedReadThread {
-        async fn wait_started(&mut self) {
-            if let Some(rx) = self.started_rx.take() {
-                rx.await.expect("reader thread failed to start");
-            }
-        }
-
         async fn wait_and_verify(self) {
             self.done_rx.await.expect("reader thread panicked or hung");
             self.handle.join().expect("join failed");
@@ -1628,18 +1643,16 @@ mod tests {
     ) -> ExpectedReadThread {
         let vmo_clone =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate_handle failed");
-        let (started_tx, started_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
 
         let handle = std::thread::spawn(move || {
             let mut buf = vec![0u8; size];
-            let _ = started_tx.send(());
             let err = vmo_clone.read(&mut buf, offset).expect_err("read should fail");
             assert_eq!(err, expected_status);
             let _ = done_tx.send(());
         });
 
-        ExpectedReadThread { started_rx: Some(started_rx), done_rx, handle }
+        ExpectedReadThread { done_rx, handle }
     }
 
     #[fuchsia::test]
@@ -2473,21 +2486,27 @@ mod tests {
 
         // Start client threads reading different pages within the delivery data chunk.
         // When verification fails, all waiting threads must fail with `IO_DATA_INTEGRITY`.
-        let page_size = zx::system_get_page_size() as usize;
-        let mut reader1 =
-            spawn_reader_expect_error(&paged_vmo, 0, page_size, zx::Status::IO_DATA_INTEGRITY);
-        let mut reader2 = spawn_reader_expect_error(
+        let page_size = zx::system_get_page_size() as u64;
+        let reader1 = spawn_reader_expect_error(
             &paged_vmo,
-            page_size as u64,
+            0,
+            page_size as usize,
+            zx::Status::IO_DATA_INTEGRITY,
+        );
+        let reader2 = spawn_reader_expect_error(
+            &paged_vmo,
             page_size,
+            page_size as usize,
             zx::Status::IO_DATA_INTEGRITY,
         );
 
-        // Wait for both client threads to start executing before giving them time to block on their
-        // page faults.
-        reader1.wait_started().await;
-        reader2.wait_started().await;
-        fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        // Wait for both client threads to fault and queue their page requests on the pager port.
+        let mut ranges = [
+            next_page_request(&env.pager_and_verifier.cache.port, TEST_VMO_KEY),
+            next_page_request(&env.pager_and_verifier.cache.port, TEST_VMO_KEY),
+        ];
+        ranges.sort_by_key(|r| r.start);
+        assert_eq!(ranges, [0..page_size, page_size..page_size * 2]);
 
         // Commit the corrupt chunk. Verification will fail, causing the blocked `vmo.read()`
         // calls for that chunk to return `IO_DATA_INTEGRITY`.
@@ -2542,18 +2561,15 @@ mod tests {
         // Start a reader on page 0 and deliver the valid first chunk (0..read_alignment).
         let paged_vmo_clone1 =
             paged_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate_handle failed");
-        let (started_tx1, started_rx1) = oneshot::channel();
         let (tx1, rx1) = oneshot::channel();
         let expected_page0 = env.blob_data[..page_size].to_vec();
         let thread1 = std::thread::spawn(move || {
             let mut buf = vec![0u8; page_size];
-            let _ = started_tx1.send(());
             paged_vmo_clone1.read(&mut buf, 0).expect("read should succeed");
             assert_eq!(buf, expected_page0);
             let _ = tx1.send(());
         });
-        started_rx1.await.expect("reader thread failed to start");
-        fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        env.wait_for_page_request(0..page_size as u64);
 
         let valid_chunk = &env.blob_data[..read_alignment];
         let mut payload =
@@ -2572,14 +2588,13 @@ mod tests {
         thread1.join().expect("join failed");
 
         // Test for failed page requests on the subsequent chunk.
-        let mut reader2 = spawn_reader_expect_error(
+        let reader2 = spawn_reader_expect_error(
             &paged_vmo,
             read_alignment as u64,
             page_size,
             zx::Status::IO_DATA_INTEGRITY,
         );
-        reader2.wait_started().await;
-        fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        env.wait_for_page_request(read_alignment as u64..(read_alignment + page_size) as u64);
 
         // Deliver corrupted second chunk (read_alignment..read_alignment * 2).
         let mut corrupted_chunk = env.blob_data[read_alignment..].to_vec();
@@ -2649,14 +2664,13 @@ mod tests {
         // delivered because delivery stops on verification failure.
         // Verify that when Chunk 2 fails verification, the page request fails and
         // `vmo.read()` returns `IO_DATA_INTEGRITY`.
-        let mut reader = spawn_reader_expect_error(
+        let reader = spawn_reader_expect_error(
             &paged_vmo,
             0,
             blob_size as usize,
             zx::Status::IO_DATA_INTEGRITY,
         );
-        reader.wait_started().await;
-        fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        env.wait_for_page_request(0..blob_size);
 
         // Deliver Chunk 1 (0..128 KiB) valid.
         let valid_chunk1 = &env.blob_data[..read_alignment];
@@ -2672,9 +2686,11 @@ mod tests {
         .into();
         payload.commit(raw_cmd).expect("commit failed");
 
-        // Allow the reader thread time to receive the supplied first chunk, copy it, and block on
-        // the second chunk's unpopulated pages.
-        fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        // Wait for the first chunk to be supplied so the kernel advances the request's
+        // `wake_offset_` to the second chunk before `ZX_PAGER_OP_FAIL` is issued on it.
+        while blob.vmo.info().expect("vmo info failed").committed_bytes < read_alignment as u64 {
+            fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        }
 
         // Deliver Chunk 2 (128..256 KiB) corrupted.
         let mut corrupted_chunk2 = env.blob_data[read_alignment..read_alignment * 2].to_vec();
@@ -2716,10 +2732,9 @@ mod tests {
         )
         .expect("SyncSender::new failed");
 
-        // Spawn reader thread to generate the initial page request
-        let mut reader = spawn_reader_expect_error(&paged_vmo, 0, 8192, zx::Status::BAD_STATE);
-        reader.wait_started().await;
-        fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        // Spawn reader thread to generate the initial page request.
+        let reader = spawn_reader_expect_error(&paged_vmo, 0, 8192, zx::Status::BAD_STATE);
+        env.wait_for_page_request(0..8192);
 
         // Intentionally push a Data chunk without sending RegisterBlob first
         let chunk = &env.blob_data[..8192];
@@ -3414,11 +3429,14 @@ mod tests {
                 {
                     if let fblock::MapperSessionRequest::OpenChildSession {
                         parent_key,
+                        port,
                         responder,
                         ..
                     } = request
                     {
-                        session_keys_tx.unbounded_send(parent_key).expect("unbounded_send failed");
+                        session_keys_tx
+                            .unbounded_send((parent_key, port.expect("missing child port")))
+                            .expect("unbounded_send failed");
                         responder.send(Ok(())).expect("send failed");
                     }
                 }
@@ -3469,7 +3487,7 @@ mod tests {
             .open_child_session(&hash, zx::Vmo::create(4096).expect("Vmo::create"), session1_server)
             .await
             .expect("open_child_session 1 failed");
-        let session1_parent_key =
+        let (session1_parent_key, session1_port) =
             futures::StreamExt::next(&mut session_keys_rx).await.expect("session1_key missing");
 
         let (session2_proxy, session2_server) =
@@ -3478,7 +3496,7 @@ mod tests {
             .open_child_session(&hash, zx::Vmo::create(4096).expect("Vmo::create"), session2_server)
             .await
             .expect("open_child_session 2 failed");
-        let session2_parent_key =
+        let (session2_parent_key, _session2_port) =
             futures::StreamExt::next(&mut session_keys_rx).await.expect("session2_key missing");
 
         assert_eq!(session1_parent_key, TEST_VMO_KEY);
@@ -3582,10 +3600,9 @@ mod tests {
         corrupted[4096] ^= 0xFF;
         bad_payload.data().copy_from_slice(&corrupted);
         let bad_off = bad_payload.offset();
-        let mut reader =
+        let reader =
             spawn_reader_expect_error(&vmo_sparse, 4096, 4096, zx::Status::IO_DATA_INTEGRITY);
-        reader.wait_started().await;
-        fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        wait_for_page_request(&session1_port, child_key_sparse, 4096..8192);
         bad_payload
             .commit(
                 DeliveryCommand::ChildData {
@@ -3710,10 +3727,9 @@ mod tests {
             100,
         );
 
-        let mut reader =
+        let reader =
             spawn_reader_expect_error(&child_vmo_bad, 0, page_size, zx::Status::IO_DATA_INTEGRITY);
-        reader.wait_started().await;
-        fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        wait_for_page_request(&child_port, child_key_bad, 0..page_size as u64);
 
         let mut dirty_buf = clean_buf;
         dirty_buf[payload_len - 1] = 0x5A;
@@ -3922,13 +3938,7 @@ mod tests {
             2 * chunk_size,
             zx::Status::IO_DATA_INTEGRITY,
         );
-        let packet = child_port.wait(zx::MonotonicInstant::INFINITE).expect("child_port wait");
-        assert_eq!(packet.key(), 89);
-        let zx::PacketContents::Pager(pager_packet) = packet.contents() else {
-            panic!("expected pager packet");
-        };
-        assert_eq!(pager_packet.command(), ZX_PAGER_VMO_READ);
-        assert_eq!(pager_packet.range(), 0..(2 * chunk_size) as u64);
+        wait_for_page_request(&child_port, 89, 0..(2 * chunk_size) as u64);
 
         let mut bad_buf = sender.reserve_payload(2 * chunk_size).unwrap();
         let mut bad_bytes = blob_data[..2 * chunk_size].to_vec();
