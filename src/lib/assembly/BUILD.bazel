@@ -30,6 +30,7 @@ test_suite(
         "//src/lib/assembly/driver_manifest:driver_manifest_test",
         "//src/lib/assembly/fxfs:fxfs_test",
         "//src/lib/assembly/image_assembly_config:image_assembly_config_test",
+        "//src/lib/assembly/image_assembly_config_builder:host_tests",
         "//src/lib/assembly/images_config:images_config_test",
         "//src/lib/assembly/named_file_map:named_file_map_test",
         "//src/lib/assembly/package_copy:package_copy_test",
