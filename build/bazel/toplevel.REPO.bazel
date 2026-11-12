@@ -55,6 +55,11 @@ ignore_directories([
     "build/bazel/update-rustc-third-party",
     "build/bazel_sdk",
 
+    # Gitignored staging area that build/rbe/proto/refresh.sh fills with
+    # upstream BUILD files. They only exist in checkouts that ran the
+    # script, and they load repositories this workspace doesn't define.
+    "build/rbe/proto",
+
     # Embedded tools that ship with the Bazel binary. Matched by name
     # rather than path so that symlinks into //prebuilt (e.g. in
     # vendor/google) are covered too.
