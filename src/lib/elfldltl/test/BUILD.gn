@@ -244,7 +244,7 @@ template("loader_test_lib") {
 
     if (is_linux) {
       configs -= [ "//build/config/linux:implicit-host-libs" ]
-      configs += [ "//build/config/zircon:nolibc" ]
+      configs += [ "//build/config/zircon:nolibc-nostartfiles" ]
     }
     if (is_fuchsia) {
       # These shared objects aren't necessarily static pie's, this config

@@ -489,7 +489,6 @@ if (current_toolchain == libc_toolchain) {
   # TODO(https://fxbug.dev/492249787): This is in an experimental state.
   shared_library("new-libc") {
     visibility = [ ":*" ]
-    testonly = true
 
     # Use the same SONAME string as the production libc, since the ABI is a
     # sufficient subset for the needs of (at least most) other shared libraries
@@ -517,25 +516,23 @@ if (current_toolchain == libc_toolchain) {
     configs += [ "//build/config/rbe:remote_link_scandeps_workaround" ]
   }
 
-  # TODO(https://fxbug.dev/492249787): Test targets using :new-libc can do so
-  # via this target to fix up manifest issues when going inside an in-package
-  # sandbox as //sdk/lib/ld/test/modules targets do.  $default_toolchain
-  # targets get implicit deps that always lead to the production libc, and
-  # that's pretty much impossible to avoid.  So instead, this can come into the
-  # explicit deps that are earlier in each target's deps list than other paths
-  # to the production libc.  The metadata walks for distribution_entries will
-  # only touch each target in the whole deps graph once.  So when the path
-  # through this target reaches :libc.so _first_, the metadata collection will
-  # yield its distribution_entries followed by the entry here that defangs it.
-  # Since it's only reached via a data_deps arc, :libc.so won't affect the
-  # dependent's link; but that will still count as the first path to it in the
-  # metadata walk.
-  group("new-libc-test") {
-    testonly = true
-
+  # TODO(https://fxbug.dev/492249787): Packages in $default_toolchain opting
+  # into :new-libc via //sdk/lib/c/experimental.gni depend on this target.
+  # Unlike :new-libc-test, this omits -nostartfiles and
+  # //sdk/lib/c/startup:nostartfiles so both C++ and Rust executables link the
+  # standard $sysroot/lib/Scrt1.o (which is hard-linked from the same
+  # user.basic crt1.o, while avoiding duplicate _start errors with rustc's
+  # built-in Fuchsia target spec that unconditionally links Scrt1.o).
+  #
+  # $default_toolchain targets also get implicit deps (via terminal_link_deps ->
+  # //zircon/public/sysroot:data) that install the production :libc.so at
+  # lib/ld.so.1, colliding with //sdk/lib/ld:startup.  The renamed_source entry
+  # below rewrites :libc.so to unused/libc.so in distribution_manifest.py
+  # (independent of deps order), while data_deps ensures :libc.so is always
+  # present in the manifest scope without affecting the dependent's link.
+  group("new-libc-bundle") {
     public_deps = [
       ":new-libc",
-      "//sdk/lib/c/startup:nostartfiles",
       "//sdk/lib/ld:startup",
     ]
 
@@ -571,7 +568,6 @@ if (current_toolchain == libc_toolchain) {
 
   toolchain_utils_action("new-libc.ifs") {
     visibility = [ ":*" ]
-    testonly = true
 
     sources = [ "libc.ifs" ]
     outputs = [ "$target_gen_dir/$target_name" ]
@@ -587,7 +583,6 @@ if (current_toolchain == libc_toolchain) {
 
   verify_public_symbols("new-libc.verify-abi") {
     visibility = [ ":*" ]
-    testonly = true
 
     deps = [
       ":new-libc",
@@ -604,10 +599,22 @@ if (current_toolchain == libc_toolchain) {
   }
 } else {
   # TODO(https://fxbug.dev/492249787): This is in an experimental state.
-  group("new-libc-test") {
-    testonly = true
-    public_deps = [ ":new-libc-test($libc_toolchain)" ]
+  group("new-libc-bundle") {
+    public_deps = [ ":new-libc-bundle($libc_toolchain)" ]
   }
+}
+
+# TODO(https://fxbug.dev/492249787): Standalone test targets (such as
+# libc_test_executable in //sdk/lib/ld/test/modules) link with -nostartfiles
+# and use //sdk/lib/c/startup:nostartfiles to supply crt1.o directly instead of
+# relying on the sysroot Scrt1.o.
+group("new-libc-test") {
+  testonly = true
+  public_configs = [ "//build/config:nostartfiles" ]
+  public_deps = [
+    ":new-libc-bundle",
+    "//sdk/lib/c/startup:nostartfiles",
+  ]
 }
 
 # This gets the actual shared_library() target defined above.

@@ -1691,7 +1691,7 @@ config("crel") {
 # These must also omit toolchain-provided instrumentation runtimes that will
 # themselves depend on libc.
 config("standalone") {
-  configs = [ "//build/config/zircon:nolibc" ]
+  configs = [ "//build/config/zircon:nolibc-nostartfiles" ]
 
   ldflags = []
   if (is_gcc) {

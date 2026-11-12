@@ -475,7 +475,7 @@ build_flags(
         # Make sure the unwinder isn't implicitly brought in for any reason.
         "-unwindlib=none",
     ],
-    subflags = ["//build/config/zircon:nolibc"],
+    subflags = ["//build/config/zircon:nolibc-nostartfiles"],
     visibility = ["//visibility:public"],
 )
 # LINT.ThenChange(BUILD.gn:standalone)
