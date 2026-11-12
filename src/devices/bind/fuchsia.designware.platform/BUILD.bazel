@@ -1,0 +1,21 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+bind_library(
+    name = "fuchsia.designware.platform",
+    sdk_area = "Driver SDK",
+    sdk_category = "partner",
+    source = "fuchsia.designware.platform.bind",
+    visibility = [
+        "//sdk:__pkg__",
+        "//sdk/lib/driver/devicetree/visitors/drivers/usb/usb-phy:__pkg__",
+        "//src/connectivity/ethernet/drivers/dwmac:__pkg__",
+        "//src/devices/usb/drivers:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+)
