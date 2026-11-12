@@ -102,6 +102,7 @@ test_suite(
         "//src/developer/ffx/plugins/audio/record:host_tests",
         "//src/developer/ffx/plugins/component/common:ffx_component_test",
         "//src/developer/ffx/plugins/component/create:host_tests",
+        "//src/developer/ffx/plugins/component/debug:host_tests",
         "//src/developer/ffx/plugins/component/destroy:host_tests",
         "//src/developer/ffx/plugins/component/graph:host_tests",
         "//src/developer/ffx/plugins/component/list:host_tests",
