@@ -24,6 +24,7 @@ test_suite(
     name = "target_tests",
     tests = [
         "//src/ui/bin/scene_manager:tests",
+        "//src/ui/bin/virtual_keyboard_manager/tests",
         "//src/ui/lib/debug_telemetry:tests",
         "//src/ui/lib/diagnostic_overlay:tests",
         "//src/ui/lib/focus_chain_provider:tests",
