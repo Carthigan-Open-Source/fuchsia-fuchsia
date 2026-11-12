@@ -655,6 +655,21 @@ TEST(FutexTest, LockPiHandoffIsNotLostWhenRacingWithSignal) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+// FUTEX_LOCK_PI fails with ESRCH when the futex word names a task that has exited but has not been
+// reaped yet.
+TEST(FutexTest, LockPiWithZombieOwnerFailsWithEsrch) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  pid_t zombie_pid = helper.RunInForkedProcess([] { _exit(0); });
+  ASSERT_TRUE(test_helper::WaitUntilZombie(zombie_pid));
+
+  std::atomic<uint32_t> futex_word(static_cast<uint32_t>(zombie_pid));
+  EXPECT_THAT(syscall(SYS_futex, &futex_word, FUTEX_LOCK_PI_PRIVATE, 0, nullptr),
+              SyscallFailsWithErrno(ESRCH));
+
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 TEST(FutexTest, CanRequeueAllWaiters) {
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([] {

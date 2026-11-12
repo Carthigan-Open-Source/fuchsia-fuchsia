@@ -879,6 +879,366 @@ TEST(PtraceTest, PtraceAttachSendSigstop) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+// `PTRACE_ATTACH` and `PTRACE_SEIZE` fail with EPERM on a zombie process.
+TEST(PtraceTest, AttachZombieProcessFailsWithEperm) {
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+
+  pid_t child_pid = helper.RunInForkedProcess([] { _exit(0); });
+  ASSERT_TRUE(test_helper::WaitUntilZombie(child_pid));
+
+  EXPECT_THAT(ptrace(PTRACE_ATTACH, child_pid, nullptr, nullptr), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(ptrace(PTRACE_SEIZE, child_pid, nullptr, nullptr), SyscallFailsWithErrno(EPERM));
+
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+// `PTRACE_ATTACH` and `PTRACE_SEIZE` fail with EPERM on an exited thread-group leader, even while
+// other threads in its thread group are still running.
+TEST(PtraceTest, AttachExitedLeaderFailsWithEperm) {
+  test_helper::Rendezvous worker_started = test_helper::MakeRendezvous();
+  test_helper::Rendezvous exit_worker = test_helper::MakeRendezvous();
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+
+  pid_t child_pid = helper.RunInForkedProcess([&] {
+    std::thread worker([&] {
+      worker_started.poker.poke();
+      exit_worker.holder.hold();
+      _exit(0);
+    });
+    worker.detach();
+    // Exit only the thread-group leader, leaving the worker thread running.
+    syscall(SYS_exit, 0);
+  });
+
+  worker_started.holder.hold();
+  ASSERT_TRUE(test_helper::WaitUntilZombie(child_pid));
+
+  EXPECT_THAT(ptrace(PTRACE_ATTACH, child_pid, nullptr, nullptr), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(ptrace(PTRACE_SEIZE, child_pid, nullptr, nullptr), SyscallFailsWithErrno(EPERM));
+
+  exit_worker.poker.poke();
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+// Requests that require a stopped tracee fail with ESRCH once the tracee has exited, even before
+// its tracer reaps it.
+TEST(PtraceTest, RequestsOnZombieTraceeFailWithEsrch) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  pid_t child_pid = helper.RunInForkedProcess([] {
+    ASSERT_EQ(ptrace(PTRACE_TRACEME, 0, 0, 0), 0);
+    raise(SIGSTOP);
+    _exit(0);
+  });
+
+  int status;
+  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) << "status " << status;
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+  ASSERT_TRUE(test_helper::WaitUntilZombie(child_pid));
+
+  EXPECT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallFailsWithErrno(ESRCH));
+  EXPECT_THAT(ptrace(PTRACE_SYSCALL, child_pid, 0, 0), SyscallFailsWithErrno(ESRCH));
+  EXPECT_THAT(ptrace(PTRACE_DETACH, child_pid, 0, 0), SyscallFailsWithErrno(ESRCH));
+
+  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "status " << status;
+}
+
+// A parent that traces only the thread-group leader still receives the thread group's exit status
+// when the leader exits before the other threads in its thread group.
+TEST(PtraceTest, TracerParentReceivesGroupExitWhenLeaderExitsFirst) {
+  constexpr int kGroupExitCode = 42;
+  test_helper::ScopedPipe pipe;
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  pid_t child_pid = helper.RunInForkedProcess([&pipe] {
+    pipe.WriteSide().reset();
+    ASSERT_EQ(ptrace(PTRACE_TRACEME, 0, 0, 0), 0);
+    raise(SIGSTOP);
+    // Threads are not traced, since PTRACE_O_TRACECLONE is not set.
+    std::thread worker([read_fd = pipe.ReadSide().get()] {
+      // Exit once the parent has observed the leader's exit. On Linux, the parent cannot observe
+      // the leader's exit until the whole thread group has exited, so exit after a timeout.
+      struct pollfd pfd = {.fd = read_fd, .events = POLLIN, .revents = 0};
+      poll(&pfd, 1, 1000);
+      _exit(kGroupExitCode);
+    });
+    worker.detach();
+    // Exit only the thread-group leader, leaving the worker thread running.
+    syscall(SYS_exit, 0);
+  });
+  pipe.ReadSide().reset();
+
+  int status;
+  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) << "status " << status;
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+
+  // Linux reports the thread group's exit once. Starnix may first report the leader's own exit to
+  // its tracer.
+  bool saw_group_exit = false;
+  pid_t pid;
+  while ((pid = waitpid(child_pid, &status, 0)) == child_pid) {
+    // Let the worker thread exit.
+    pipe.WriteSide().reset();
+    if (WIFEXITED(status) && WEXITSTATUS(status) == kGroupExitCode) {
+      saw_group_exit = true;
+    }
+  }
+  EXPECT_THAT(pid, SyscallFailsWithErrno(ECHILD));
+  EXPECT_TRUE(saw_group_exit);
+}
+
+// A parent that traces every thread of its child observes both the exit of a traced non-leader
+// thread that exits last and the thread group's exit, even when the leader exits first.
+TEST(PtraceTest, TracerParentReceivesThreadAndGroupExitWhenLeaderExitsFirst) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  // Run in a separate process, so that waiting for any child only observes the tracee.
+  helper.RunInForkedProcess([] {
+    constexpr int kGroupExitCode = 42;
+    test_helper::ScopedPipe pipe;
+    pid_t child_pid = fork();
+    if (child_pid == 0) {
+      pipe.WriteSide().reset();
+      if (ptrace(PTRACE_TRACEME, 0, 0, 0) != 0) {
+        _exit(EXIT_FAILURE);
+      }
+      raise(SIGSTOP);
+      std::thread worker([read_fd = pipe.ReadSide().get()] {
+        // Exit once the parent has observed the leader's exit. On Linux, the parent cannot observe
+        // the leader's exit until the whole thread group has exited, so exit after a timeout.
+        struct pollfd pfd = {.fd = read_fd, .events = POLLIN, .revents = 0};
+        poll(&pfd, 1, 1000);
+        _exit(kGroupExitCode);
+      });
+      worker.detach();
+      // Exit only the thread-group leader, leaving the worker thread running.
+      syscall(SYS_exit, 0);
+    }
+    ASSERT_THAT(child_pid, SyscallSucceeds());
+    pipe.ReadSide().reset();
+
+    int status;
+    ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+    ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) << "status " << status;
+    // Also trace the worker thread.
+    ASSERT_THAT(ptrace(PTRACE_SETOPTIONS, child_pid, 0, PTRACE_O_TRACECLONE), SyscallSucceeds());
+    ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+
+    pid_t worker_tid = 0;
+    bool saw_worker_exit = false;
+    bool saw_group_exit = false;
+    pid_t pid;
+    while ((pid = waitpid(-1, &status, __WALL)) > 0) {
+      if (WIFSTOPPED(status)) {
+        if (status >> 8 == (SIGTRAP | (PTRACE_EVENT_CLONE << 8))) {
+          unsigned long message;
+          ASSERT_THAT(ptrace(PTRACE_GETEVENTMSG, pid, 0, &message), SyscallSucceeds());
+          worker_tid = static_cast<pid_t>(message);
+        }
+        // Resume the tracee, suppressing the worker thread's initial SIGSTOP.
+        ASSERT_THAT(ptrace(PTRACE_CONT, pid, 0, 0), SyscallSucceeds());
+        continue;
+      }
+
+      ASSERT_TRUE(WIFEXITED(status)) << "status " << status;
+      if (pid == child_pid) {
+        if (WEXITSTATUS(status) == kGroupExitCode) {
+          EXPECT_FALSE(saw_group_exit);
+          saw_group_exit = true;
+        } else {
+          // Linux reports the thread group's exit once. Starnix may first report the leader's own
+          // exit to its tracer.
+          EXPECT_TRUE(test_helper::IsStarnix()) << "status " << status;
+          EXPECT_FALSE(saw_group_exit);
+        }
+      } else {
+        EXPECT_NE(worker_tid, 0);
+        EXPECT_EQ(pid, worker_tid);
+        EXPECT_EQ(WEXITSTATUS(status), kGroupExitCode);
+        EXPECT_FALSE(saw_worker_exit);
+        saw_worker_exit = true;
+      }
+      // Let the worker thread exit.
+      pipe.WriteSide().reset();
+    }
+    EXPECT_THAT(pid, SyscallFailsWithErrno(ECHILD));
+    EXPECT_TRUE(saw_worker_exit);
+    EXPECT_TRUE(saw_group_exit);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+// A parent cannot reap a child process whose last thread is traced by another process until the
+// tracer has reaped that thread.
+TEST(PtraceTest, ParentWaitsForTracerToReapLastThread) {
+  constexpr int kGroupExitCode = 42;
+
+  test_helper::ScopedPipe tid_pipe;
+  test_helper::Rendezvous exit_worker = test_helper::MakeRendezvous();
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  pid_t child_pid = helper.RunInForkedProcess([&] {
+    // Allow a non-parent tracer.
+    SAFE_SYSCALL(prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0));
+    std::thread worker([&] {
+      pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
+      SAFE_SYSCALL(write(tid_pipe.WriteSide().get(), &tid, sizeof(tid)));
+      exit_worker.holder.hold();
+      _exit(kGroupExitCode);
+    });
+    worker.detach();
+    // Exit only the untraced thread-group leader, leaving the worker thread running.
+    syscall(SYS_exit, 0);
+  });
+
+  // Only the child writes the worker's tid, so a child that dies early yields EOF instead of a
+  // hang.
+  tid_pipe.WriteSide().reset();
+  pid_t worker_tid;
+  ASSERT_THAT(read(tid_pipe.ReadSide().get(), &worker_tid, sizeof(worker_tid)),
+              SyscallSucceedsWithValue(sizeof(worker_tid)));
+
+  // Ensure that the worker thread is the last thread in the child to exit.
+  ASSERT_TRUE(test_helper::WaitUntilZombie(child_pid));
+
+  // Created after forking the child, so that the child does not hold their write sides.
+  test_helper::Rendezvous tracer_attached = test_helper::MakeRendezvous();
+  test_helper::Rendezvous worker_exited = test_helper::MakeRendezvous();
+  test_helper::Rendezvous reap_worker = test_helper::MakeRendezvous();
+
+  test_helper::ForkHelper tracer_helper;
+  tracer_helper.OnlyWaitForForkedChildren();
+  tracer_helper.KillChildrenOnDestroy();
+  tracer_helper.RunInForkedProcess([&] {
+    // Only the parent pokes this, so a parent that dies early yields POLLHUP instead of a hang.
+    reap_worker.poker = test_helper::Poker();
+
+    // Trace only the worker thread.
+    ASSERT_THAT(ptrace(PTRACE_SEIZE, worker_tid, 0, 0), SyscallSucceeds());
+    tracer_attached.poker.poke();
+
+    // Wait for the worker thread to exit without reaping it.
+    siginfo_t siginfo = {};
+    ASSERT_THAT(waitid(P_PID, worker_tid, &siginfo, WEXITED | WNOWAIT | __WALL), SyscallSucceeds());
+    EXPECT_EQ(siginfo.si_pid, worker_tid);
+    EXPECT_EQ(siginfo.si_code, CLD_EXITED);
+    EXPECT_EQ(siginfo.si_status, kGroupExitCode);
+    worker_exited.poker.poke();
+
+    reap_worker.holder.hold();
+    int status;
+    ASSERT_THAT(waitpid(worker_tid, &status, __WALL), SyscallSucceedsWithValue(worker_tid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kGroupExitCode) << "status " << status;
+  });
+
+  // Only the tracer pokes these, so a tracer that dies early yields POLLHUP instead of a hang.
+  tracer_attached.poker = test_helper::Poker();
+  worker_exited.poker = test_helper::Poker();
+
+  tracer_attached.holder.hold();
+  exit_worker.poker.poke();
+  worker_exited.holder.hold();
+
+  // Every thread in the child has exited, but the tracer has not reaped the last one yet.
+  int status;
+  EXPECT_THAT(waitpid(child_pid, &status, WNOHANG), SyscallSucceedsWithValue(0));
+
+  reap_worker.poker.poke();
+  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kGroupExitCode) << "status " << status;
+
+  EXPECT_TRUE(tracer_helper.WaitForChildren());
+}
+
+// A tracer that becomes the new parent of a child process, whose last thread it traces and has not
+// yet reaped, can reap both that thread and the child process.
+TEST(PtraceTest, TracerReparentedAsParentReapsLastThreadAndProcess) {
+  constexpr int kGroupExitCode = 42;
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  helper.RunInForkedProcess([&] {
+    // This process traces the child's last thread, and becomes the child's parent once the
+    // child's original parent exits.
+    SAFE_SYSCALL(prctl(PR_SET_CHILD_SUBREAPER, 1));
+
+    test_helper::ScopedPipe ids_pipe;
+    test_helper::Rendezvous exit_worker = test_helper::MakeRendezvous();
+    test_helper::Rendezvous exit_parent = test_helper::MakeRendezvous();
+
+    pid_t parent_pid = SAFE_SYSCALL(fork());
+    if (parent_pid == 0) {
+      pid_t child_pid = SAFE_SYSCALL(fork());
+      if (child_pid == 0) {
+        // Allow a non-parent tracer.
+        SAFE_SYSCALL(prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0));
+        std::thread worker([&] {
+          pid_t ids[] = {getpid(), static_cast<pid_t>(syscall(SYS_gettid))};
+          SAFE_SYSCALL(write(ids_pipe.WriteSide().get(), ids, sizeof(ids)));
+          exit_worker.holder.hold();
+          _exit(kGroupExitCode);
+        });
+        worker.detach();
+        // Exit only the untraced thread-group leader, leaving the worker thread running.
+        syscall(SYS_exit, 0);
+      }
+
+      // Exit without reaping the child.
+      exit_parent.holder.hold();
+      _exit(0);
+    }
+
+    // Only the child writes the ids, so a child that dies early yields EOF instead of a hang.
+    ids_pipe.WriteSide().reset();
+    pid_t ids[2];
+    ASSERT_THAT(read(ids_pipe.ReadSide().get(), ids, sizeof(ids)),
+                SyscallSucceedsWithValue(sizeof(ids)));
+    const pid_t child_pid = ids[0];
+    const pid_t worker_tid = ids[1];
+
+    // Ensure that the worker thread is the last thread in the child to exit.
+    ASSERT_TRUE(test_helper::WaitUntilZombie(child_pid));
+
+    // Trace only the worker thread, then let it exit.
+    ASSERT_THAT(ptrace(PTRACE_SEIZE, worker_tid, 0, 0), SyscallSucceeds());
+    exit_worker.poker.poke();
+
+    // Wait for the worker thread to exit without reaping it. The original parent cannot be
+    // notified of the child's exit until the worker thread is reaped.
+    siginfo_t siginfo = {};
+    ASSERT_THAT(waitid(P_PID, worker_tid, &siginfo, WEXITED | WNOWAIT | __WALL), SyscallSucceeds());
+    EXPECT_EQ(siginfo.si_pid, worker_tid);
+    EXPECT_EQ(siginfo.si_code, CLD_EXITED);
+    EXPECT_EQ(siginfo.si_status, kGroupExitCode);
+
+    // Exit the original parent, so the child is reparented to this process.
+    exit_parent.poker.poke();
+    int status;
+    ASSERT_THAT(waitpid(parent_pid, &status, 0), SyscallSucceedsWithValue(parent_pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "status " << status;
+
+    // Reaping the worker thread reports only the thread's exit.
+    ASSERT_THAT(waitpid(worker_tid, &status, __WALL), SyscallSucceedsWithValue(worker_tid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kGroupExitCode) << "status " << status;
+
+    // The child process can then be reaped by its new parent.
+    ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kGroupExitCode) << "status " << status;
+  });
+
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 TEST(PtraceTest, PtraceEventStopWithFork) {
   // TODO(https://fxbug.dev/317285180) don't skip on baseline
   if (!test_helper::IsStarnix()) {

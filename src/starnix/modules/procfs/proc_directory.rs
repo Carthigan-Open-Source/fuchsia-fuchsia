@@ -234,8 +234,7 @@ impl FsNodeOps for ProcDirectoryNode {
             None => {
                 let pid_string = std::str::from_utf8(name).map_err(|_| errno!(ENOENT))?;
                 let pid = pid_string.parse::<pid_t>().map_err(|_| errno!(ENOENT))?;
-                let pid_entry = current_task.kernel().pids.get(pid).map_err(|_| errno!(ENOENT))?;
-                let task = pid_entry.get_process_task().ok_or_else(|| errno!(ENOENT))?;
+                let task = current_task.get_task(pid).map_err(|_| errno!(ENOENT))?;
                 let fs = entry.node.fs();
                 if let Some(proc_fs) = fs.downcast_ops::<ProcFs>() {
                     if !proc_fs.has_pid_permissions(current_task, &task, HidePid::Invisible) {
@@ -243,17 +242,17 @@ impl FsNodeOps for ProcDirectoryNode {
                     }
                 }
                 let dir = match task.running_state() {
-                    Ok(running_state) if task.tid == pid_entry => {
-                        let cached = running_state.proc_pid_directory_cache.get_or_init(|| {
-                            pid_directory(current_task, &fs, &task, pid_entry.clone())
-                        });
+                    Ok(running_state) => {
+                        let cached = running_state
+                            .proc_pid_directory_cache
+                            .get_or_init(|| pid_directory(current_task, &fs, &task));
                         if cached.try_fs().is_some_and(|cached_fs| Arc::ptr_eq(&cached_fs, &fs)) {
                             cached.clone()
                         } else {
-                            pid_directory(current_task, &fs, &task, pid_entry)
+                            pid_directory(current_task, &fs, &task)
                         }
                     }
-                    _ => pid_directory(current_task, &fs, &task, pid_entry),
+                    _ => pid_directory(current_task, &fs, &task),
                 };
                 Ok(dir)
             }
@@ -300,7 +299,7 @@ impl FileOps for ProcDirectory {
             for pid in &pids[start..] {
                 if let (Some(proc_fs), Some((pid_gid, hide_pid))) = (proc_fs, mount_opts) {
                     if hide_pid >= HidePid::Invisible {
-                        let Some(task) = pid.get_process_task() else {
+                        let Ok(task) = pid.get_task() else {
                             continue;
                         };
                         if !proc_fs.has_pid_permissions_with_opts(

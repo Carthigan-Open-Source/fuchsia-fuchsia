@@ -204,16 +204,7 @@ TEST_F(ProcessMemoryReleaseTest, ExitedLeaderWithSiblingThreadSucceeds) {
               SyscallSucceeds());
 
   // Wait for the leader thread to finish exiting.
-  if (test_helper::IsStarnix()) {
-    // TODO(https://fxbug.dev/365540067): Use `WaitUntilZombie` once Starnix retains the exited
-    // leader's `/proc/<pid>/task/<pid>` entry until the thread group exits.
-    auto leader_stat_path = std::format("/proc/{}/task/{}/stat", child_pid, child_pid);
-    while (files::IsFile(leader_stat_path)) {
-      usleep(1000);
-    }
-  } else {
-    ASSERT_TRUE(test_helper::WaitUntilZombie(child_pid));
-  }
+  ASSERT_TRUE(test_helper::WaitUntilZombie(child_pid));
 
   // Resume the sibling thread so it initiates group exit and stops at PTRACE_EVENT_EXIT before
   // tearing down the shared address space.

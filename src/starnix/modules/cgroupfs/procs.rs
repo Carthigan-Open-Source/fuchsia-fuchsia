@@ -93,7 +93,7 @@ impl DynamicFileSource for ControlGroupFile {
             ControlGroupFileKind::Tasks => match pid {
                 0 => cgroup.add_task(current_task)?,
                 tid => {
-                    let task = current_task.kernel().pids.get(tid)?.get_task()?;
+                    let task = current_task.kernel().pids.get(tid)?.get_running_task()?;
                     cgroup.add_task(&task)?;
                 }
             },
@@ -103,7 +103,7 @@ impl DynamicFileSource for ControlGroupFile {
                     let pid_entry = current_task.kernel().pids.get(pid)?;
                     let thread_group = match pid_entry.get_thread_group() {
                         Ok(tg) => tg,
-                        Err(_) => Arc::clone(pid_entry.get_task()?.thread_group()),
+                        Err(_) => Arc::clone(pid_entry.get_running_task()?.thread_group()),
                     };
                     cgroup.add_process(&thread_group)?;
                 }

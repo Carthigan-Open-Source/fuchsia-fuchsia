@@ -2520,22 +2520,9 @@ TEST_F(ProcfsTest, LeaderlessThreadGroupAccessible) {
             static_cast<ssize_t>(sizeof(worker_tid)));
   tid_pipe_read.reset();
 
-  // Wait for the thread-group leader to exit. On Linux, the exited group leader remains in
-  // /proc/<pid>/task/<pid> in State: Z until the entire thread group exits; on Starnix, the
-  // exited leader's task entry is removed immediately (ENOENT).
-  std::string leader_status_path =
-      fxl::StringPrintf("/proc/%d/task/%d/status", child_pid, child_pid);
-  while (true) {
-    std::string leader_status;
-    if (!files::ReadFileToString(leader_status_path, &leader_status)) {
-      EXPECT_THAT(open(leader_status_path.c_str(), O_RDONLY), SyscallFailsWithErrno(ENOENT));
-      break;
-    }
-    if (!test_helper::IsStarnix() && leader_status.find("State:\tZ") != std::string::npos) {
-      break;
-    }
-    usleep(1000);
-  }
+  // Wait for the thread-group leader to exit. The exited group leader remains in
+  // /proc/<pid>/task/<pid> in state Z until the entire thread group exits.
+  ASSERT_TRUE(test_helper::WaitUntilZombie(child_pid));
 
   std::string status_path = fxl::StringPrintf("/proc/%d/status", child_pid);
   std::string status_contents;
@@ -2553,23 +2540,17 @@ TEST_F(ProcfsTest, LeaderlessThreadGroupAccessible) {
   ASSERT_TRUE(files::ReadFileToString(limits_path, &limits_contents)) << strerror(errno);
   EXPECT_FALSE(limits_contents.empty());
 
-  if (test_helper::IsStarnix()) {
-    std::string mounts_path = fxl::StringPrintf("/proc/%d/mounts", child_pid);
-    std::string mounts_contents;
-    ASSERT_TRUE(files::ReadFileToString(mounts_path, &mounts_contents)) << strerror(errno);
-    EXPECT_FALSE(mounts_contents.empty());
-
-    std::string mountinfo_path = fxl::StringPrintf("/proc/%d/mountinfo", child_pid);
-    std::string mountinfo_contents;
-    ASSERT_TRUE(files::ReadFileToString(mountinfo_path, &mountinfo_contents)) << strerror(errno);
-    EXPECT_FALSE(mountinfo_contents.empty());
-  }
+  // TODO(https://fxbug.dev/297440106): Like Linux, opening /proc/<pid>/mounts and
+  // /proc/<pid>/mountinfo should fail with EINVAL once the thread-group leader has exited, because
+  // they are resolved against the leader's mount namespace.
 
   std::string task_list_dir = fxl::StringPrintf("/proc/%d/task", child_pid);
   std::vector<std::string> task_entries;
   ASSERT_TRUE(files::ReadDirContents(task_list_dir, &task_entries));
   EXPECT_EQ(std::count(task_entries.begin(), task_entries.end(), std::to_string(worker_tid)), 1);
   if (test_helper::IsStarnix()) {
+    // TODO(https://fxbug.dev/297440106): Like Linux, list the exited leader in /proc/<pid>/task
+    // until the thread group exits.
     EXPECT_EQ(std::count(task_entries.begin(), task_entries.end(), std::to_string(child_pid)), 0);
   }
 

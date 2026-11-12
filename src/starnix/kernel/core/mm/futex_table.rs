@@ -486,10 +486,14 @@ impl FutexTable {
         // ESRCH  (FUTEX_LOCK_PI, FUTEX_LOCK_PI2, FUTEX_TRYLOCK_PI,
         //        FUTEX_CMP_REQUEUE_PI) The thread ID in the futex word at
         //        uaddr does not exist.
+        //
+        // An owner that has exited but has not been reaped yet (e.g. a zombie thread-group
+        // leader) is also reported as ESRCH. The owner may still exit concurrently, so its running
+        // state is checked again rather than unwrapped.
         let result = current_task
             .get_task(new_owner_tid as i32)
             .ok()
-            .and_then(|o| o.running_state().unwrap().thread.get().map(|t| Arc::clone(&t.thread)))
+            .and_then(|o| o.running_state().ok()?.thread.get().map(|t| Arc::clone(&t.thread)))
             .map_or_else(
                 || error!(ESRCH),
                 |owner| current_task.block_with_owner_until(event_guard, &owner, deadline),

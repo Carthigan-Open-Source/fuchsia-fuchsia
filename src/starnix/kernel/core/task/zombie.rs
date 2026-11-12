@@ -21,15 +21,21 @@ pub struct ZombieProcess {
     pub exit_signal: Option<Signal>,
     pub state: ZombieState,
 
-    /// Whether dropping this ZombieProcess should imply removing the pid from
-    /// the PidTable
+    /// Whether this is the thread group's canonical zombie.
+    ///
+    /// Releasing a canonical zombie removes the process, including its leader, from the PidTable.
+    /// Releasing a non-canonical (ptrace) zombie of a non-leader task removes that task's tid
+    /// from the PidTable. Releasing a non-canonical zombie of the leader removes nothing, since
+    /// the leader's entry is owned by the canonical zombie.
     pub is_canonical: bool,
 }
 
 impl PartialEq for ZombieProcess {
     fn eq(&self, other: &Self) -> bool {
-        // We assume only one set of ZombieProcess data per process, so this should cover it.
-        self.task.pid == other.task.pid && self.is_canonical == other.is_canonical
+        // We assume only one set of ZombieProcess data per task, so this should cover it. A
+        // canonical zombie's task is its thread-group leader, whose tid is the process's pid,
+        // whereas a ptrace zombie's task may be a non-leader thread.
+        self.task.tid == other.task.tid && self.is_canonical == other.is_canonical
     }
 }
 
@@ -43,7 +49,7 @@ impl PartialOrd for ZombieProcess {
 
 impl Ord for ZombieProcess {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (&self.task.pid, self.is_canonical).cmp(&(&other.task.pid, other.is_canonical))
+        (&self.task.tid, self.is_canonical).cmp(&(&other.task.tid, other.is_canonical))
     }
 }
 
@@ -63,9 +69,13 @@ impl ZombieProcess {
         })
     }
 
+    /// Returns the result of waiting on this zombie.
+    ///
+    /// The reported pid is the tid of the zombie's task, which is the process's pid for a
+    /// canonical zombie and the thread's tid for a ptrace zombie of a non-leader thread.
     pub fn to_wait_result(&self) -> WaitResult {
         WaitResult {
-            pid: self.task.pid.clone(),
+            pid: self.task.tid.clone(),
             uid: self.task.real_creds().uid,
             zombie_state: self.state.clone(),
             exit_signal: self.exit_signal,
@@ -84,7 +94,8 @@ impl ZombieProcess {
     pub fn matches_selector(&self, selector: &ProcessSelector) -> bool {
         match selector {
             ProcessSelector::Any => true,
-            ProcessSelector::Pid(pid) => &self.task.pid == pid,
+            // Like running tracees, ptrace zombies of non-leader threads are selected by tid.
+            ProcessSelector::Pid(pid) => &self.task.tid == pid,
             ProcessSelector::Pgid(pgid) => &self.task.thread_group().pgid() == pgid,
         }
     }
@@ -114,12 +125,20 @@ impl ZombieProcess {
 /// implement [`Releasable`] without tying the mutable reference lifetime to the guard's lifetime
 /// parameter, preserving variance and allowing reborrowing in loops and across sequential calls.
 pub trait ZombieReleaser {
+    /// Removes the zombie process with the given `pid`, including its leader, from the PID table.
     fn remove_zombie(&mut self, pid: &Pid);
+
+    /// Removes the exited non-leader task with the given `tid` from the PID table.
+    fn remove_task(&mut self, tid: &Pid);
 }
 
 impl<'a> ZombieReleaser for PidTableGuard<'a> {
     fn remove_zombie(&mut self, pid: &Pid) {
         self.remove_zombie(pid);
+    }
+
+    fn remove_task(&mut self, tid: &Pid) {
+        self.remove_task(tid);
     }
 }
 
@@ -129,6 +148,8 @@ impl Releasable for ZombieProcess {
     fn release<'a>(self, pids: &'a mut dyn ZombieReleaser) {
         if self.is_canonical {
             pids.remove_zombie(&self.task.pid);
+        } else if !self.task.is_leader() {
+            pids.remove_task(&self.task.tid);
         }
     }
 }

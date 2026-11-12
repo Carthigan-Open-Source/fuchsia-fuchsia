@@ -279,8 +279,6 @@ impl CurrentTask {
         // Moreover, this requires an Arc of the task to ensure the tasks of
         // the thread group are always valid.
         self.task.thread_group().remove(self.kernel().pids.lock(), &self.task);
-
-        self.ptrace_disconnect();
     }
 
     /// Returns the [`TaskRunningState`] for the [`Task`].

@@ -152,6 +152,20 @@ pub struct ThreadGroupMutableState {
     /// themselves before they are deleted.
     tasks: HashSet<TaskPersistentInfo>,
 
+    /// A strong reference to the leader task retained if the leader exits while other tasks in the
+    /// thread group are still running.
+    ///
+    /// This ensures that the leader task remains alive in memory until the thread group finishes
+    /// exiting and becomes a zombie.
+    ///
+    /// Note that this forms a reference cycle (`Task::thread_group` -> `ThreadGroup` ->
+    /// `leader_task`), so neither object is released until this field is explicitly cleared.
+    ///
+    /// TODO(https://fxbug.dev/297440106): The `PidTable` process entry should hold the leader
+    /// `Task` instead of the `ThreadGroup`. Since that entry is not removed until the process is
+    /// reaped, it would naturally keep the leader alive and this field could be removed.
+    leader_task: Option<Arc<Task>>,
+
     /// The children of this thread group.
     ///
     /// Holds `Pid` references to prevent cycles. Child thread groups must unregister
@@ -477,7 +491,7 @@ impl ThreadGroupParent {
         let upgraded = thread_group.upgrade();
         debug_assert!(upgraded.is_some());
         let creator_task =
-            upgraded.and_then(|tg| tg.leader.get_task().ok()).map(|t| t.weak_self.clone());
+            upgraded.and_then(|tg| tg.leader.get_running_task().ok()).map(|t| t.weak_self.clone());
         Self { thread_group, creator_task }
     }
 
@@ -676,6 +690,7 @@ impl ThreadGroup {
                     //   fork(2).
                     parent_death_signal: None,
                     tasks: HashSet::new(),
+                    leader_task: None,
                     children: HashSet::new(),
                     zombie_children: vec![],
                     zombie_ptracees: ZombiePtracees::new(),
@@ -861,7 +876,15 @@ impl ThreadGroup {
     /// It is important that the task is taken as an `Arc`. It ensures the tasks of the
     /// ThreadGroup are always valid as they are still valid when removed.
     pub fn remove(&self, mut pids: PidTableGuard<'_>, task: &Arc<Task>) {
-        task.set_ptrace_zombie(&mut pids);
+        // The task is no longer live, even if it remains in the PID table as a zombie.
+        pids.task_exited();
+
+        let is_ptrace_zombie = task.set_ptrace_zombie(&mut pids);
+
+        // Disconnect from the tracer while still holding the PID table lock, so that a tracer
+        // waiting on this task observes it either as an attached (possibly exited) tracee or as a
+        // queued zombie ptracee, but never as neither.
+        task.ptrace_disconnect();
 
         let mut state = self.write();
 
@@ -871,6 +894,15 @@ impl ThreadGroup {
             debug_assert!(!state.base.is_running());
             pids.remove_task(&task.tid);
             return;
+        }
+
+        // Untraced non-leader tasks are immediately reaped rather than becoming zombies.
+        if !task.is_leader() && !is_ptrace_zombie {
+            pids.remove_task(&task.tid);
+        }
+
+        if task.is_leader() && !state.tasks.is_empty() {
+            state.leader_task = Some(Arc::clone(task));
         }
 
         if state.tasks.is_empty() {
@@ -884,17 +916,15 @@ impl ThreadGroup {
             // Detach from any ptraced zombie tasks.
             let zombie_notifications = state.zombie_ptracees.detach_all(&mut pids);
 
-            // Replace PID table entry with a zombie before clearing `task.tid` so that
-            // lock-free RCU readers calling `PidEntry::get_process_task()` never observe
-            // an empty `ThreadGroup` before `ProcessEntry::Zombie` is published.
+            // Replace PID table entry with a zombie.
+            let leader_task = state.leader_task.take().unwrap_or_else(|| Arc::clone(task));
             let zombie = ZombieProcess::new(
-                task.clone(),
+                leader_task,
                 state.as_ref(),
                 exit_status,
                 state.exit_signal.clone(),
             );
-            pids.kill_process(&self.leader, Arc::downgrade(task));
-            pids.remove_task(&task.tid);
+            pids.kill_process(&self.leader);
 
             let disassociated_controlling_terminal =
                 if state.session == self.leader { state.controlling_terminal.take() } else { None };
@@ -1034,15 +1064,55 @@ impl ThreadGroup {
             if let Some(ref parent) = parent {
                 let parent = parent.upgrade();
 
-                let tracer_tg = task
-                    .read()
-                    .ptrace
-                    .as_ref()
-                    .and_then(|ptrace| ptrace.core_state.thread_group.upgrade());
+                // Returns the tracer to route a task's exit notification through. An unspawned
+                // task never queues a ptrace zombie, so it is reported directly to its parent,
+                // even if the parent is also its tracer.
+                let tracer_of = |tracee: &Task| {
+                    if !tracee.is_spawned() {
+                        return None;
+                    }
+                    tracee
+                        .read()
+                        .ptrace
+                        .as_ref()
+                        .and_then(|ptrace| ptrace.core_state.thread_group.upgrade())
+                };
+
+                // Choose the traced task, if any, whose ptrace zombie must be consumed by its
+                // tracer before the parent is notified of the thread group's exit.
+                //
+                // - While the leader's ptrace zombie has not been consumed, route the notification
+                //   through the leader's tracer. If that tracer is the parent, the leader's pending
+                //   ptrace zombie is discarded and the parent observes only the thread group's
+                //   exit.
+                // - Otherwise, if a non-leader task exited last and queued a ptrace zombie with a
+                //   tracer other than the parent, defer the notification until that tracer has
+                //   reaped it. If its tracer is the parent, the parent observes the task's exit
+                //   and the thread group's exit separately, so notify the parent directly.
+                // - Otherwise, notify the parent directly. The leader may have exited earlier and
+                //   its ptrace zombie may already have been consumed, in which case routing
+                //   through the leader's tracer would drop the thread group's exit notification.
+                //
+                // TODO(https://fxbug.dev/297440106): Like Linux's `delay_group_leader()`, defer the
+                // notification until every traced task's ptrace zombie has been reaped, not just
+                // the leader's or the last-exiting task's, and do not report the leader's own exit
+                // to its tracer separately from the thread group's exit.
+                let leader = Arc::clone(&zombie.task);
+                let (tracee, tracer_tg) = match tracer_of(&leader) {
+                    Some(tracer_tg) if tracer_tg.read().zombie_ptracees.has_tracee(&leader.tid) => {
+                        (leader, Some(tracer_tg))
+                    }
+                    _ if !task.is_leader() && is_ptrace_zombie => {
+                        let tracer_tg =
+                            tracer_of(task).filter(|tracer_tg| !Arc::ptr_eq(tracer_tg, &parent));
+                        (Arc::clone(task), tracer_tg)
+                    }
+                    _ => (leader, None),
+                };
 
                 let maybe_zombie = match tracer_tg {
                     Some(tracer_tg) => {
-                        tracer_tg.maybe_notify_tracer(task, &mut pids, &parent, zombie)
+                        tracer_tg.maybe_notify_tracer(&tracee, &mut pids, &parent, zombie)
                     }
                     None => Some(zombie),
                 };
@@ -1064,7 +1134,6 @@ impl ThreadGroup {
 
             self.write().set_exited();
         } else {
-            pids.remove_task(&task.tid);
             // From <https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html>:
             //
             //   The "parent" in this case is considered to be the thread that created
@@ -1111,7 +1180,7 @@ impl ThreadGroup {
     fn detach_ptracees(&self, pids: &mut PidTableGuard<'_>) {
         let tracee_tids = self.ptracees.lock().iter().map(|info| info.tid.clone()).collect_vec();
         for tracee_tid in tracee_tids {
-            let Ok(tracee) = tracee_tid.get_task() else {
+            let Ok(tracee) = tracee_tid.get_running_task() else {
                 continue;
             };
 
@@ -1137,6 +1206,12 @@ impl ThreadGroup {
         zombie: OwnedRef<ZombieProcess>,
         pids: &mut PidTableGuard<'_>,
     ) {
+        // Zombie notifications may be delivered after the thread group has exited. In this case,
+        // they must not be delivered, but the zombie must still be reaped to avoid leaking tasks.
+        if self.is_exited() {
+            zombie.release(pids);
+            return;
+        }
         let mut state = self.write();
 
         state.children.remove(&zombie.task.pid);
@@ -1199,11 +1274,6 @@ impl ThreadGroup {
             } else {
                 // The tracer is not the parent and the tracer has not consumed
                 // the notification.
-                if self.is_exited() {
-                    // The tracer exited concurrently. Notify the parent.
-                    return Some(zombie);
-                }
-
                 // THREAD SAFETY: Release the tracer state lock before acquiring the parent state
                 // lock to respect parent => child lock ordering.
                 drop(state);
@@ -1217,21 +1287,14 @@ impl ThreadGroup {
                 }
 
                 // Tell the tracer that there is a notification pending.
-                // THREAD SAFETY: Checking for concurrent exit with is_exited(), releasing the
-                // tracer state lock, then reacquiring the lock introduces a TOCTOU race. This
-                // hazard is safe because exit synchronizes on the PidTable lock, which is held
-                // continuously.
+                // THREAD SAFETY: Releasing the tracer state lock and then reacquiring it is safe
+                // because `pids` (the `PidTable` lock) is held continuously, preventing the tracer
+                // from exiting or detaching `zombie_ptracees` in the meantime.
                 let mut state = self.write();
                 state.zombie_ptracees.set_parent_of(&tracee.tid, Some(zombie), parent);
                 tracee.write().notify_ptracers();
                 return None;
             }
-        } else if self == parent {
-            // The tracer is the parent and has already consumed the parent
-            // notification.  No further action required.
-            state.children.remove(&tracee.pid);
-            zombie.release(pids);
-            return None;
         }
         // The tracer is not the parent and has already consumed the parent
         // notification.  Notify the parent.
@@ -1758,6 +1821,10 @@ impl ThreadGroup {
     /// For each task traced by this thread_group that matches the given
     /// selector, acquire its TaskMutableState and ptracees lock and execute the
     /// given function.
+    ///
+    /// This includes tracees that have exited but have not yet been queued as zombie ptracees and
+    /// disconnected from this tracer. Callers that require a live task must check
+    /// [`Task::is_running()`].
     pub fn get_ptracees_and(
         &self,
         selector: &ProcessSelector,
@@ -1791,10 +1858,20 @@ impl ThreadGroup {
         let waitable_entry = self.write().zombie_ptracees.get_waitable_entry(selector, options);
         match waitable_entry {
             None => (),
-            Some((zombie, None)) => return Some(zombie.to_wait_result()),
+            Some((zombie, None)) => {
+                let wait_result = zombie.to_wait_result();
+                if !options.keep_waitable_state {
+                    zombie.release(pids);
+                }
+                return Some(wait_result);
+            }
             Some((zombie, Some((tg, z)))) => {
                 if let Some(tg) = tg.upgrade() {
-                    if Arc::as_ptr(&tg) != self as *const Self {
+                    // If the tracer is also the recipient of the deferred process zombie `z`, the
+                    // tracer only needs to be told about the process exit separately when the
+                    // traced task is not the leader. Waiting on a traced leader reports the
+                    // process exit as well, so `z` can be released.
+                    if Arc::as_ptr(&tg) != self as *const Self || !zombie.task.is_leader() {
                         tg.do_zombie_notifications(z, pids);
                     } else {
                         {
@@ -1807,16 +1884,24 @@ impl ThreadGroup {
 
                         z.release(pids);
                     };
+                } else {
+                    log_warn!("Zombie {} reaped silently", z.task.get_pid());
+                    z.release(pids);
                 }
-                return Some(zombie.to_wait_result());
+                let wait_result = zombie.to_wait_result();
+                zombie.release(pids);
+                return Some(wait_result);
             }
         }
 
         let mut tasks = vec![];
 
-        // This checks to see if the target is a running ptracee.
+        // This checks to see if the target is a running ptracee. Exited tracees become waitable
+        // once they are queued as zombie ptracees.
         self.get_ptracees_and(selector, &mut |task: &Task, _| {
-            tasks.push(task.weak_self.clone());
+            if task.is_running() {
+                tasks.push(task.weak_self.clone());
+            }
         });
         for task in tasks {
             let Some(task_ref) = task.upgrade() else {
@@ -1835,7 +1920,10 @@ impl ThreadGroup {
                 // thread's information (if we are in a different stop).
 
                 // The shared information:
-                let info = process_state.tasks.iter().next().unwrap().clone();
+                // The tracee may have exited concurrently, leaving its thread group without tasks.
+                let Some(info) = process_state.tasks.iter().next().cloned() else {
+                    continue;
+                };
                 let uid = info.real_creds().uid;
                 let mut exit_status = None;
                 let exit_signal = process_state.exit_signal.clone();
@@ -2599,14 +2687,12 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
     /// Prefers a running task, but falls back to the first available non-running task.
     /// Returns `None` if the task list is empty or no tasks can be upgraded.
     fn get_signalable_task(&self) -> Option<Arc<Task>> {
-        let mut non_running = if let Ok(task) = self.base.leader.get_task() {
-            if task.is_running() {
-                return Some(task);
-            }
-            Some(task)
-        } else {
-            None
-        };
+        // An exited leader remains in the PidTable until its process is reaped, so only use it if
+        // it is still running. Otherwise, fall back to the tasks still in the thread group.
+        if let Ok(task) = self.base.leader.get_running_task() {
+            return Some(task);
+        }
+        let mut non_running = None;
         for container in &self.tasks {
             if let Ok(task) = container.tid.get_task() {
                 if task.is_running() {
@@ -3450,6 +3536,18 @@ mod test {
 
     #[::fuchsia::test]
     async fn test_ptrace_unspawned_child_drop() {
+        // An unspawned child never queues a zombie ptracee, so it is reported to its parent as a
+        // regular zombie child even when the parent is also its tracer.
+        fn reap_only_zombie_child(current_task: &CurrentTask, child_pid: &Pid) {
+            let mut pids = current_task.kernel().pids.lock();
+            let zombies = std::mem::take(&mut current_task.thread_group().write().zombie_children);
+            assert_eq!(zombies.len(), 1);
+            assert_eq!(&zombies[0].task.pid, child_pid);
+            for zombie in zombies {
+                zombie.release(&mut pids);
+            }
+        }
+
         spawn_kernel_and_run(async |current_task| {
             let mut child = create_task(current_task.kernel(), "tracee");
             let child_pid = child.pid.clone();
@@ -3460,7 +3558,7 @@ mod test {
             std::mem::drop(child);
 
             assert!(!current_task.thread_group().read().children.contains(&child_pid));
-            assert!(current_task.thread_group().read().zombie_children.is_empty());
+            reap_only_zombie_child(current_task, &child_pid);
 
             // Also verify the case where an unspawned non-leader thread in a multi-threaded child
             // (`tracee.tid != tracee.pid`) is traced by its parent and exits last.
@@ -3490,7 +3588,7 @@ mod test {
             std::mem::drop(child_thread);
 
             assert!(!current_task.thread_group().read().children.contains(&child_pid));
-            assert!(current_task.thread_group().read().zombie_children.is_empty());
+            reap_only_zombie_child(current_task, &child_pid);
         })
         .await;
     }

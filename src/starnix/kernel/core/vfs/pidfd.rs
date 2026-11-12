@@ -62,7 +62,7 @@ fn get_memory_manager_drop_event(pid: &Pid) -> Option<zx::EventPair> {
     let Some(ProcessEntryRef::Process(proc)) = pid.get_process() else {
         return None;
     };
-    let task = pid.get_task().or_else(|_| proc.read().get_running_task());
+    let task = pid.get_running_task().or_else(|_| proc.read().get_running_task());
     task.ok().and_then(|task| task.mm().ok()).map(|mm| mm.drop_notifier.event())
 }
 

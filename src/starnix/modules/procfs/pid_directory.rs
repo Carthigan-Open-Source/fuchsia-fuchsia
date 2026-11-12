@@ -393,12 +393,10 @@ pub fn pid_directory(
     current_task: &CurrentTask,
     fs: &FileSystemHandle,
     task: &Arc<Task>,
-    tid: Pid,
 ) -> FsNodeHandle {
     // proc(5): "The files inside each /proc/pid directory are normally
     // owned by the effective user and effective group ID of the process."
-    let fs_node =
-        TaskDirectory::new(fs, task, TaskContainer::from_thread_group(task.pid.clone(), tid));
+    let fs_node = TaskDirectory::new(fs, task, TaskContainer::from_thread_group(task));
 
     security::task_to_fs_node(current_task, task, &fs_node);
     fs_node

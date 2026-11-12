@@ -99,6 +99,34 @@ TEST(TimeTest, ThreadCpuClockOutsideThreadGroupIsInvalid) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+// The CPU-time clock of a thread-group leader that has exited while other threads in its thread
+// group are still running.
+TEST(TimeTest, ExitedLeaderThreadCpuClock) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.RunInForkedProcess([] {
+    pid_t leader_tid = GetTid();
+    std::thread worker([leader_tid] {
+      if (!test_helper::WaitUntilZombie(leader_tid)) {
+        _exit(1);
+      }
+      struct timespec tp;
+      int result = clock_gettime(ThreadCpuClock(leader_tid), &tp);
+      if (test_helper::IsStarnix()) {
+        // TODO(https://fxbug.dev/297440106): Like Linux, report the exited leader's final CPU
+        // time.
+        _exit(result == -1 && errno == EINVAL ? 0 : 2);
+      }
+      // Linux reports the final CPU time of an exited thread until it is reaped.
+      _exit(result == 0 ? 0 : 3);
+    });
+    worker.detach();
+    // Exit only the thread-group leader, leaving the worker thread running.
+    syscall(SYS_exit, 0);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 // TODO(https://fxbug.dev/350763590) remove no_sanitize attribute and diagnostic suppression
 TEST(TimeTest, GetTimeOfDayNullTvSomeTz) __attribute__((no_sanitize("nonnull-attribute"))) {
   struct timezone tz;

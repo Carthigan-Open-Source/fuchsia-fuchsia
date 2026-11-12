@@ -1169,11 +1169,12 @@ impl Task {
     }
 
     /// When the task exits, if there is a notification that needs to propagate
-    /// to a ptracer, make sure it will propagate.
-    pub fn set_ptrace_zombie(&self, pids: &mut crate::task::PidTableGuard<'_>) {
+    /// to a ptracer, make sure it will propagate. Returns whether the task was
+    /// added as a ptrace zombie.
+    pub fn set_ptrace_zombie(&self, pids: &mut crate::task::PidTableGuard<'_>) -> bool {
         if !self.is_spawned() {
             // A task that has not fully spawned cannot become a zombie.
-            return;
+            return false;
         }
 
         let exit_signal = self.thread_group().read().exit_signal.clone();
@@ -1189,7 +1190,7 @@ impl Task {
                 if tracer_tg.is_exited() {
                     // An exited tracer has already detached its ptracees and cannot accept new
                     // zombies.
-                    return;
+                    return false;
                 }
 
                 let exit_status = self.exit_status().unwrap_or_default();
@@ -1208,8 +1209,13 @@ impl Task {
                 };
 
                 tracer_state.zombie_ptracees.add(pids, self.tid.clone(), zombie);
+                // `set_stopped()` above notified the tracer before the zombie was queued. Notify
+                // it again now that the zombie is waitable.
+                self.write().notify_ptracers();
+                return true;
             };
         }
+        false
     }
 
     /// Disconnects this task from the tracer.
