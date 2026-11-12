@@ -6,10 +6,15 @@
 //! [`DebounceDirection`]), and debounce timing configuration.
 
 use crate::cc::PowerRole;
-use crate::state::Machine;
+use crate::runner::PortState;
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
 use std::fmt;
+
+#[cfg(test)]
+use futures::lock::Mutex as AsyncMutex;
+#[cfg(test)]
+use std::sync::{Arc, OnceLock};
 
 /// Default `tCCDebounce` (170ms within the 100ms - 200ms window; R2.5 Table 4-34).
 pub(crate) const DEFAULT_T_CC_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(170);
@@ -34,7 +39,8 @@ pub enum TypecState {
     #[default]
     UnattachedSnk,
     /// `AttachWait.SNK`: debouncing a Source's `Rp` (`tCCDebounce`) and waiting for VBUS. Also
-    /// holds an `Rp/Rp` Debug Accessory when Sink Debug Accessory Mode is disabled.
+    /// holds an `Rp/Rp` Debug Accessory when Sink Debug Accessory Mode is disabled. A Source whose
+    /// attach failed is held the same way.
     AttachWaitSnk,
     /// `Attached.SNK`: attached to a Source as a power Sink.
     AttachedSnk,
@@ -44,6 +50,7 @@ pub enum TypecState {
     DebugAccessorySnk,
     /// `AttachWait.SRC`: debouncing a Sink's `Rd` (`tCCDebounce`) and waiting for `vSafe0V`. Also
     /// holds an unsupported `Rd/Rd` or `Ra/Ra` partner until its terminations change.
+    /// A partner whose attach failed is held the same way.
     AttachWaitSrc,
     /// `Attached.SRC`: attached to a Sink (R2.5 §4.5.2.2.9).
     AttachedSrc,
@@ -114,8 +121,8 @@ impl TypecState {
 pub enum DebounceDirection {
     /// Debouncing a Sink or Source attachment (`tCCDebounce`).
     Attach,
-    /// Debouncing an `AttachWait.SNK` exit (`tPDDebounce`) or a Source CC disconnect
-    /// (`tSRCDisconnect`).
+    /// Debouncing an `AttachWait.SNK` exit (`tPDDebounce`), a Source CC disconnect
+    /// (`tSRCDisconnect`), or an in-flight detach callback.
     Disconnect,
 }
 
@@ -139,36 +146,17 @@ pub(crate) struct PortConfig {
     pub(crate) src_disconnect: zx::BootDuration,
 }
 
-/// Synchronized state of a [`TypecPort`].
-pub(crate) struct PortState {
-    pub(crate) machine: Machine,
-}
-
-impl PortState {
-    pub(crate) const fn new() -> Self {
-        Self { machine: Machine::new() }
-    }
-
-    /// Returns whether a debounce timer or async operation is currently in flight.
-    pub(crate) const fn is_busy(&self) -> bool {
-        false
-    }
-
-    /// Returns the [`DebounceDirection`] of the debounce currently in flight.
-    pub(crate) const fn active_direction(&self) -> Option<DebounceDirection> {
-        None
-    }
-}
-
 /// USB Type-C Port state container embedded in a driver implementing [`crate::Typec`].
 ///
-/// Holds the synchronized [`crate::CcStatus`], [`TypecState`], and debounce configuration; all
-/// state operations are accessed via [`crate::TypecExt`].
+/// Holds the synchronized [`crate::CcStatus`], [`TypecState`], debounce configuration, and
+/// runner state; all state operations are accessed via [`crate::TypecExt`].
 pub struct TypecPort {
-    /// Scope on which debounce timers and step tasks are spawned.
-    _scope: fasync::ScopeHandle,
+    /// Scope on which the port actor and debounce timers are spawned.
+    pub(crate) scope: fasync::ScopeHandle,
     pub(crate) config: PortConfig,
     pub(crate) state: Mutex<PortState>,
+    #[cfg(test)]
+    pub(crate) debounce_gate: OnceLock<Arc<AsyncMutex<()>>>,
 }
 
 impl fmt::Debug for TypecPort {
@@ -203,16 +191,29 @@ impl fmt::Debug for TypecPort {
 impl TypecPort {
     /// Creates a new [`TypecPort`] with USB Type-C timing (`tCCDebounce` 170ms, `tPDDebounce`
     /// 20ms, `tSRCDisconnect` 0ms) and `DebugAccessory.SNK` disabled.
+    ///
+    /// Cancelling `scope` aborts in-flight runner tasks and timers without invoking detach
+    /// callbacks (whereas closing `scope` blocks new actor spawns and timers while letting an
+    /// in-flight actor finish), so drivers shutting down must place hardware in a safe state
+    /// directly.
     pub fn new(scope: fasync::ScopeHandle) -> Self {
         Self {
-            _scope: scope,
+            scope,
             config: PortConfig {
                 cc_debounce: DEFAULT_T_CC_DEBOUNCE,
                 pd_debounce: DEFAULT_T_PD_DEBOUNCE,
                 src_disconnect: DEFAULT_T_SRC_DISCONNECT,
             },
             state: Mutex::new(PortState::new()),
+            #[cfg(test)]
+            debounce_gate: OnceLock::new(),
         }
+    }
+
+    /// Returns the gate that holds debounce timers in flight while it is locked.
+    #[cfg(test)]
+    pub(crate) fn debounce_gate(&self) -> &Arc<AsyncMutex<()>> {
+        self.debounce_gate.get_or_init(|| Arc::new(AsyncMutex::new(())))
     }
 
     /// Configures `tCCDebounce` (100ms - 200ms; defaults to 170ms).

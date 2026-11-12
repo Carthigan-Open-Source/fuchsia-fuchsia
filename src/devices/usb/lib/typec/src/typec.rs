@@ -2,30 +2,31 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Hardware operations ([`PortController`]), port callbacks ([`Typec`]), and extension methods
-//! ([`TypecExt`]) for [`TypecPort`].
+//! Driver integration traits for [`TypecPort`], split into three roles:
+//! - [`PortController`]: hardware mechanism (CC and VBUS register operations), kept separate from
+//!   policy so register-layer crates can implement it independently of board wiring.
+//! - [`Typec`]: board and product policy (embedding [`TypecPort`] and handling attach, detach, and
+//!   unattached transitions).
+//! - [`TypecExt`]: blanket-implemented entry points and queries callers invoke on the driver,
+//!   kept separate from [`Typec`] so drivers cannot override state-machine invariants.
 
+use crate::actor::{Action, CcSampleMode, run_command};
 use crate::cc::{Accessory, CcStatus, PowerRole, RpValue};
 use crate::port::{DebounceDirection, TypecPort, TypecState};
 use anyhow::Result;
 use fidl_next_fuchsia_hardware_usb_connector as fconnector;
 use log::debug;
 use std::future::Future;
-
-const INSPECTOR_PROP_IS_CONNECTED: &str = "is_connected";
-const INSPECTOR_PROP_LAST_UPDATED_TIME_NS: &str = "last_updated_time_ns";
-const INSPECTOR_PROP_CC1_STATE: &str = "cc1_state";
-const INSPECTOR_PROP_CC2_STATE: &str = "cc2_state";
-const INSPECTOR_PROP_TYPEC_STATE: &str = "typec_state";
-const INSPECTOR_PROP_ACTIVE_DEBOUNCE_DIRECTION: &str = "active_debounce_direction";
-const INSPECTOR_PROP_ATTACH_COUNT: &str = "attach_count";
-const INSPECTOR_PROP_DISCONNECT_COUNT: &str = "disconnect_count";
-const INSPECTOR_PROP_DEBOUNCE_CANCELLED_COUNT: &str = "debounce_cancelled_count";
-const INSPECTOR_PROP_SINK_RP_LEVEL: &str = "sink_rp_level";
+use std::sync::Arc;
 
 /// Hardware operations a port controller performs for [`TypecPort`], in USB Type-C terms.
+///
+/// [`TypecPort`] drives these methods sequentially on the port actor (plus read-only
+/// [`TypecExt::sample_attachable_role`]) without holding the port lock. Implementations should
+/// retry transient bus errors internally when their transport requires it.
 pub trait PortController: Send + Sync + 'static {
-    /// Reads the instantaneous CC line state and returns the decoded [`CcStatus`].
+    /// Reads the instantaneous CC line state and returns the decoded [`CcStatus`]. May be called
+    /// concurrently with actor turns through [`TypecExt::sample_attachable_role`].
     fn read_cc_status(&self) -> impl Future<Output = Result<CcStatus>> + Send;
 
     /// Reads whether VBUS is at `vSafe0V` (below 0.8 V).
@@ -39,8 +40,15 @@ pub trait PortController: Send + Sync + 'static {
     fn is_vbus_present(&self) -> impl Future<Output = Result<bool>> + Send;
 }
 
-/// Port policy a driver implements to integrate [`TypecPort`]: the state container and the
-/// callbacks the connection state machine invokes.
+/// Board and product policy a driver implements to integrate [`TypecPort`]: the state container
+/// and the callbacks the connection state machine invokes on transitions.
+///
+/// Callbacks run sequentially on the port actor without holding the port lock. Sync [`TypecExt`]
+/// queries (which already reflect the candidate attachment during [`Self::on_partner_attached`],
+/// rolling back to `AttachWait` on `Err`) and [`TypecExt::sample_attachable_role`] are safe
+/// inside them; awaiting same-port actor commands (`handle_*`, `sync_initial_state`) or
+/// [`TypecExt::wait_for_debounce`] inside a callback (directly or via another task) deadlocks
+/// the actor; spawn an independent task if a follow-up command is needed.
 pub trait Typec: PortController {
     /// Returns a reference to the driver's [`TypecPort`] state container.
     fn typec(&self) -> &TypecPort;
@@ -50,8 +58,13 @@ pub trait Typec: PortController {
         async {}
     }
 
-    /// Invoked upon completing `tCCDebounce` and transitioning to `Attached.SNK`,
-    /// `DebugAccessory.SNK` (distinguished via [`TypecExt::accessory`]), or `Attached.SRC`.
+    /// Invoked on transitioning to `Attached.SNK`, `DebugAccessory.SNK` (distinguished via
+    /// [`TypecExt::accessory`]), or `Attached.SRC`: after `tCCDebounce`, or immediately for a
+    /// Source partner already attached with VBUS during [`TypecExt::sync_initial_state`].
+    ///
+    /// On `Err`, the port holds the partner in `AttachWait` until its CC terminations change and
+    /// does not call [`Self::on_partner_detached`], so retry transient bus errors internally and
+    /// undo any partial setup before returning `Err` for an unrecoverable fault.
     fn on_partner_attached(
         &self,
         _role: PowerRole,
@@ -69,16 +82,88 @@ pub trait Typec: PortController {
     }
 }
 
-/// Extension methods on [`Typec`] drivers providing lifecycle controls, state queries, and Inspect
-/// telemetry export.
+/// Blanket-implemented driver API on [`Typec`] types, split into two execution modes:
+/// - **Actor commands (`self: &Arc<Self>`):** serialized in FIFO order on `port.scope` so
+///   callbacks never overlap and dropping a caller's future does not abort an in-flight
+///   transition. Do not `await` these from inside [`Typec`] callbacks. Interrupt loops should
+///   `.await` `handle_*` before acknowledging the hardware IRQ so bursts coalesce in the
+///   controller's alert register rather than queuing in software.
+/// - **Queries and Inspect (`&self`):** lock-only state snapshots (plus read-only
+///   [`Self::sample_attachable_role`]), safe from any context including [`Typec`] callbacks.
 pub trait TypecExt: Typec {
-    /// Returns the current [`TypecState`].
+    /// Waits for any in-flight debounce timer or async operation to complete. Intended for
+    /// deterministic synchronization in unit tests rather than production driver control flow.
+    fn wait_for_debounce(self: &Arc<Self>) -> impl Future<Output = ()> + Send + use<Self>
+    where
+        Self: Sized,
+    {
+        let this = Arc::clone(self);
+        async move {
+            loop {
+                let rx = this.typec().state.lock().register_idle_waiter();
+                let Some(rx) = rx else {
+                    break;
+                };
+                // Sender dropped without sending if the port scope closed while waiting.
+                let _ = rx.await;
+            }
+        }
+    }
+
+    /// Processes a hardware `CC_STATUS` alert interrupt.
+    fn handle_cc_status(
+        self: &Arc<Self>,
+        wake_lease: Option<zx::EventPair>,
+    ) -> impl Future<Output = Result<()>> + Send + use<Self>
+    where
+        Self: Sized,
+    {
+        run_command(Arc::clone(self), wake_lease, Action::CcStatus(CcSampleMode::Alert))
+    }
+
+    /// Processes a hardware VBUS status change interrupt:
+    /// - In `AttachWait.SRC`: qualifies Source attach once VBUS drops to 0 V (`vSafe0V`).
+    /// - In `AttachWait.SNK`: qualifies Sink attach once [`PortController::is_vbus_present`]
+    ///   reports VBUS.
+    /// - In `Attached.SNK` / `DebugAccessory.SNK`: immediately detaches the port if VBUS falls
+    ///   below `vSinkDisconnect` (returning any `CC_STATUS` read error after completing the
+    ///   detach).
+    fn handle_vbus_change(
+        self: &Arc<Self>,
+        wake_lease: Option<zx::EventPair>,
+    ) -> impl Future<Output = Result<()>> + Send + use<Self>
+    where
+        Self: Sized,
+    {
+        run_command(Arc::clone(self), wake_lease, Action::VbusChange)
+    }
+
+    /// Synchronizes port state once during driver startup with initial hardware `CC_STATUS`, when a
+    /// partner may already be attached (e.g. at cold boot). Commits a Source partner
+    /// (`Attached.SNK` / `DebugAccessory.SNK`) without `tCCDebounce` when VBUS is present
+    /// (otherwise debouncing `tCCDebounce`); a Sink partner still gets `tCCDebounce` (R2.5
+    /// §4.5.2.2.8.2); with no partner, runs [`Typec::on_unattached`]. Callers should use
+    /// [`Self::handle_cc_status`] and [`Self::handle_vbus_change`] at runtime so `tCCDebounce` is
+    /// enforced.
+    fn sync_initial_state(
+        self: &Arc<Self>,
+        wake_lease: Option<zx::EventPair>,
+    ) -> impl Future<Output = Result<()>> + Send + use<Self>
+    where
+        Self: Sized,
+    {
+        run_command(Arc::clone(self), wake_lease, Action::CcStatus(CcSampleMode::InitialSync))
+    }
+
+    /// Returns the current [`TypecState`], including an in-flight [`Typec::on_partner_attached`]
+    /// candidate (rolling back to `AttachWait` on `Err`).
     fn typec_state(&self) -> TypecState {
         self.typec().state.lock().machine.typec_state()
     }
 
     /// Returns `true` if the port is attached (`Attached.SNK`, `DebugAccessory.SNK`, or
-    /// `Attached.SRC`).
+    /// `Attached.SRC`), including an in-flight [`Typec::on_partner_attached`] candidate (rolling
+    /// back to `AttachWait` on `Err`).
     fn is_connected(&self) -> bool {
         self.typec_state().is_attached()
     }
@@ -144,29 +229,7 @@ pub trait TypecExt: Typec {
 
     /// Records the port's Type-C state and debounce telemetry properties onto `node`.
     fn record_typec_inspect(&self, node: &fuchsia_inspect::Node) {
-        let state = self.typec().state.lock();
-        let machine = &state.machine;
-        let typec_state = machine.typec_state();
-        node.record_bool(INSPECTOR_PROP_IS_CONNECTED, typec_state.is_attached());
-        node.record_int(
-            INSPECTOR_PROP_LAST_UPDATED_TIME_NS,
-            machine.telemetry.last_updated_time.into_nanos(),
-        );
-        let cc = machine.visible_cc_status();
-        node.record_string(INSPECTOR_PROP_CC1_STATE, cc.cc1.as_str());
-        node.record_string(INSPECTOR_PROP_CC2_STATE, cc.cc2.as_str());
-        node.record_string(INSPECTOR_PROP_TYPEC_STATE, typec_state.as_str());
-        let direction = state.active_direction().map_or("none", DebounceDirection::as_str);
-        node.record_string(INSPECTOR_PROP_ACTIVE_DEBOUNCE_DIRECTION, direction);
-        node.record_uint(INSPECTOR_PROP_ATTACH_COUNT, machine.telemetry.attach_count);
-        node.record_uint(INSPECTOR_PROP_DISCONNECT_COUNT, machine.telemetry.disconnect_count);
-        node.record_uint(
-            INSPECTOR_PROP_DEBOUNCE_CANCELLED_COUNT,
-            machine.telemetry.debounce_cancelled_count,
-        );
-        if let Some(rp) = machine.sink_rp_level() {
-            node.record_string(INSPECTOR_PROP_SINK_RP_LEVEL, rp.as_str());
-        }
+        crate::inspect::record(&self.typec().state.lock(), node);
     }
 
     /// Returns `true` if a debounce timer or async operation is currently in flight.

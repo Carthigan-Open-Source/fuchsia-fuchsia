@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use super::*;
 use crate::cc::{Accessory, CcPinState, CcStatus, PowerRole, RpValue};
 use crate::port::*;
-use crate::state::*;
 use fidl_next_fuchsia_hardware_usb_connector::Orientation;
 
 /// Verifies that `TypecState`, `DebounceDirection`, `DebounceTimer`, and `Phase::debounce_timer`
@@ -294,13 +294,12 @@ fn test_transition_table_arms() {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Deltas {
-        attach: u64,
         disconnect: u64,
         cancelled: u64,
     }
 
     impl Deltas {
-        const NONE: Self = Self { attach: 0, disconnect: 0, cancelled: 0 };
+        const NONE: Self = Self { disconnect: 0, cancelled: 0 };
     }
 
     struct Case {
@@ -327,7 +326,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(open),
             next: Phase::Unattached,
-            transition: Transition::Moved,
+            transition: Transition::Unattached { detached: false, resample_cc: false },
             deltas: Deltas::NONE,
         },
         Case {
@@ -335,7 +334,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(snk_cc1),
             next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
@@ -343,7 +342,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(ra_cc1),
             next: Phase::Unattached,
-            transition: Transition::Moved,
+            transition: Transition::Unattached { detached: false, resample_cc: false },
             deltas: Deltas::NONE,
         },
         Case {
@@ -351,7 +350,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(ra_ra),
             next: Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
@@ -359,7 +358,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(src_dbg),
             next: Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
@@ -367,7 +366,7 @@ fn test_transition_table_arms() {
             sink_debug: true,
             event: Event::CcChanged(snk_dbg),
             next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         // --- Phase::AttachWait (DebouncingCc) ---
@@ -390,7 +389,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(snk_cc2),
             next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
@@ -401,7 +400,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(snk_dbg),
             next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
@@ -415,7 +414,7 @@ fn test_transition_table_arms() {
                 role: PowerRole::Sink,
                 stage: AttachWaitStage::DebouncingSnkExit,
             },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
@@ -426,7 +425,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(open),
             next: Phase::Unattached,
-            transition: Transition::Moved,
+            transition: Transition::Unattached { detached: false, resample_cc: false },
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
@@ -437,7 +436,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(ra_cc1),
             next: Phase::Unattached,
-            transition: Transition::Moved,
+            transition: Transition::Unattached { detached: false, resample_cc: false },
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
@@ -452,8 +451,8 @@ fn test_transition_table_arms() {
                 cc_status: snk_cc1,
                 stage: AttachedStage::Steady,
             },
-            transition: Transition::Moved,
-            deltas: Deltas { attach: 1, ..Deltas::NONE },
+            transition: Transition::Attached(PowerRole::Sink),
+            deltas: Deltas::NONE,
         },
         Case {
             initial: Phase::AttachWait {
@@ -466,7 +465,7 @@ fn test_transition_table_arms() {
                 role: PowerRole::Sink,
                 stage: AttachWaitStage::WaitingForVbus,
             },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
@@ -477,7 +476,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::DebounceExpired { cc: snk_cc2, vbus_ready: true },
             next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
@@ -491,7 +490,7 @@ fn test_transition_table_arms() {
                 role: PowerRole::Sink,
                 stage: AttachWaitStage::DebouncingSnkExit,
             },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
@@ -502,7 +501,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(searching),
             next: Phase::Unattached,
-            transition: Transition::Moved,
+            transition: Transition::Unattached { detached: false, resample_cc: false },
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
@@ -516,7 +515,7 @@ fn test_transition_table_arms() {
                 role: PowerRole::Source,
                 stage: AttachWaitStage::WaitingForVbus,
             },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         // --- Phase::AttachWait (WaitingForVbus) ---
@@ -545,7 +544,7 @@ fn test_transition_table_arms() {
                 role: PowerRole::Sink,
                 stage: AttachWaitStage::DebouncingSnkExit,
             },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
@@ -556,7 +555,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(open),
             next: Phase::Unattached,
-            transition: Transition::Moved,
+            transition: Transition::Unattached { detached: false, resample_cc: false },
             deltas: Deltas::NONE,
         },
         Case {
@@ -571,8 +570,8 @@ fn test_transition_table_arms() {
                 cc_status: src_cc1,
                 stage: AttachedStage::Steady,
             },
-            transition: Transition::Moved,
-            deltas: Deltas { attach: 1, ..Deltas::NONE },
+            transition: Transition::Attached(PowerRole::Source),
+            deltas: Deltas::NONE,
         },
         Case {
             initial: Phase::AttachWait {
@@ -585,7 +584,7 @@ fn test_transition_table_arms() {
                 role: PowerRole::Source,
                 stage: AttachWaitStage::DebouncingCc,
             },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
@@ -614,8 +613,8 @@ fn test_transition_table_arms() {
                 cc_status: snk_cc1,
                 stage: AttachedStage::Steady,
             },
-            transition: Transition::Moved,
-            deltas: Deltas { attach: 1, ..Deltas::NONE },
+            transition: Transition::Attached(PowerRole::Sink),
+            deltas: Deltas::NONE,
         },
         Case {
             initial: Phase::AttachWait {
@@ -625,7 +624,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::VbusChanged { cc: snk_cc2, vbus_ready: true },
             next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         // --- Phase::AttachWait (DebouncingSnkExit & Held) ---
@@ -651,7 +650,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(snk_cc1),
             next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
@@ -662,7 +661,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::DebounceExpired { cc: open, vbus_ready: false },
             next: Phase::Unattached,
-            transition: Transition::Moved,
+            transition: Transition::Unattached { detached: false, resample_cc: false },
             deltas: Deltas::NONE,
         },
         Case {
@@ -673,7 +672,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::DebounceExpired { cc: snk_cc1, vbus_ready: false },
             next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
@@ -689,7 +688,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(snk_cc1_3a0),
             next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
@@ -700,7 +699,7 @@ fn test_transition_table_arms() {
                 role: PowerRole::Sink,
                 stage: AttachWaitStage::DebouncingSnkExit,
             },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
@@ -719,7 +718,7 @@ fn test_transition_table_arms() {
                 role: PowerRole::Source,
                 stage: AttachWaitStage::DebouncingCc,
             },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
@@ -727,7 +726,7 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::CcChanged(open),
             next: Phase::Unattached,
-            transition: Transition::Moved,
+            transition: Transition::Unattached { detached: false, resample_cc: false },
             deltas: Deltas::NONE,
         },
         // --- Phase::Attached ---
@@ -772,7 +771,19 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::VbusChanged { cc: snk_cc1, vbus_ready: false },
             next: Phase::Unattached,
-            transition: Transition::Moved,
+            transition: Transition::Unattached { detached: true, resample_cc: true },
+            deltas: Deltas { disconnect: 1, ..Deltas::NONE },
+        },
+        Case {
+            initial: Phase::Attached {
+                role: PowerRole::Sink,
+                cc_status: snk_cc1,
+                stage: AttachedStage::Steady,
+            },
+            sink_debug: false,
+            event: Event::VbusChanged { cc: open, vbus_ready: false },
+            next: Phase::Unattached,
+            transition: Transition::Unattached { detached: true, resample_cc: false },
             deltas: Deltas { disconnect: 1, ..Deltas::NONE },
         },
         Case {
@@ -852,7 +863,7 @@ fn test_transition_table_arms() {
                 cc_status: src_cc2,
                 stage: AttachedStage::Disconnecting,
             },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
@@ -868,7 +879,7 @@ fn test_transition_table_arms() {
                 cc_status: src_cc2,
                 stage: AttachedStage::Disconnecting,
             },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
@@ -884,7 +895,7 @@ fn test_transition_table_arms() {
                 cc_status: src_cc2,
                 stage: AttachedStage::Disconnecting,
             },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas::NONE,
         },
         Case {
@@ -916,7 +927,7 @@ fn test_transition_table_arms() {
                 cc_status: src_cc2,
                 stage: AttachedStage::Steady,
             },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
@@ -932,7 +943,7 @@ fn test_transition_table_arms() {
                 cc_status: src_cc2,
                 stage: AttachedStage::Steady,
             },
-            transition: Transition::Moved,
+            transition: Transition::Uncommitted,
             deltas: Deltas { cancelled: 1, ..Deltas::NONE },
         },
         Case {
@@ -944,7 +955,19 @@ fn test_transition_table_arms() {
             sink_debug: false,
             event: Event::DebounceExpired { cc: open, vbus_ready: false },
             next: Phase::Unattached,
-            transition: Transition::Moved,
+            transition: Transition::Unattached { detached: true, resample_cc: false },
+            deltas: Deltas { disconnect: 1, ..Deltas::NONE },
+        },
+        Case {
+            initial: Phase::Attached {
+                role: PowerRole::Source,
+                cc_status: src_cc2,
+                stage: AttachedStage::Disconnecting,
+            },
+            sink_debug: false,
+            event: Event::DebounceExpired { cc: src_cc1, vbus_ready: false },
+            next: Phase::Unattached,
+            transition: Transition::Unattached { detached: true, resample_cc: true },
             deltas: Deltas { disconnect: 1, ..Deltas::NONE },
         },
         Case {
@@ -985,9 +1008,9 @@ fn test_transition_table_arms() {
         let transition = machine.transition(case.event);
         assert_eq!(transition, case.transition, "table case {idx} transition mismatch");
         assert_eq!(machine.phase, case.next, "table case {idx} phase mismatch");
+        assert_eq!(machine.telemetry.attach_count, 0, "table case {idx} attach_count mismatch");
         assert_eq!(
             Deltas {
-                attach: machine.telemetry.attach_count,
                 disconnect: machine.telemetry.disconnect_count,
                 cancelled: machine.telemetry.debounce_cancelled_count,
             },
@@ -1007,29 +1030,30 @@ fn test_vbus_loss_and_commit_lifecycle() {
     let snk_cc1_3a0 = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
 
     let mut machine = Machine::new();
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Moved);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Uncommitted);
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_cc1, vbus_ready: true }),
-        Transition::Moved
+        Transition::Attached(PowerRole::Sink)
     );
     assert_eq!(machine.sink_rp_level(), Some(RpValue::Default));
 
     assert_eq!(
         machine.transition(Event::VbusChanged { cc: snk_cc1_3a0, vbus_ready: false }),
-        Transition::Moved
+        Transition::Unattached { detached: true, resample_cc: true }
     );
     assert_eq!(machine.phase, Phase::Unattached);
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Transition::Moved);
+    assert_eq!(machine.cc_status, CcStatus::default());
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Transition::Uncommitted);
     assert_eq!(
         machine.phase,
         Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc }
     );
 
     let mut machine = Machine::new();
-    assert_eq!(machine.transition(Event::CcChanged(src_cc1)), Transition::Moved);
+    assert_eq!(machine.transition(Event::CcChanged(src_cc1)), Transition::Uncommitted);
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: true }),
-        Transition::Moved
+        Transition::Attached(PowerRole::Source)
     );
     assert_eq!(machine.typec_state(), TypecState::AttachedSrc);
 }
@@ -1045,10 +1069,10 @@ fn test_debug_accessory_snk_exits_only_on_vbus_loss() {
 
     let mut machine = Machine::new();
     machine.sink_debug_accessory_mode = true;
-    assert_eq!(machine.transition(Event::CcChanged(snk_dbg)), Transition::Moved);
+    assert_eq!(machine.transition(Event::CcChanged(snk_dbg)), Transition::Uncommitted);
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_dbg, vbus_ready: true }),
-        Transition::Moved
+        Transition::Attached(PowerRole::Sink)
     );
     assert_eq!(machine.typec_state(), TypecState::DebugAccessorySnk);
     assert_eq!(machine.accessory(), Some(Accessory::DebugAccessorySnk));
@@ -1059,7 +1083,7 @@ fn test_debug_accessory_snk_exits_only_on_vbus_loss() {
 
     assert_eq!(
         machine.transition(Event::VbusChanged { cc: open, vbus_ready: false }),
-        Transition::Moved
+        Transition::Unattached { detached: true, resample_cc: false }
     );
     assert_eq!(machine.phase, Phase::Unattached);
 }
@@ -1086,6 +1110,7 @@ fn test_ignored_event_keeps_cc_status() {
         disabled.transition(Event::VbusChanged { cc: snk_cc1, vbus_ready: true }),
         Transition::Absorbed
     );
+    assert_eq!(disabled.transition_initial(snk_cc1, true), Transition::Absorbed);
     assert_eq!(disabled.phase, Phase::Unattached);
     assert_eq!(disabled.cc_status, open);
     assert_eq!(disabled.telemetry.attach_count, 0);
@@ -1104,7 +1129,7 @@ fn test_ignored_event_keeps_cc_status() {
     assert_eq!(machine.cc_status, snk_cc1);
 
     let mut machine = Machine::new();
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Moved);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Uncommitted);
     assert_eq!(
         machine.transition(Event::VbusChanged { cc: open, vbus_ready: true }),
         Transition::Absorbed
@@ -1112,7 +1137,7 @@ fn test_ignored_event_keeps_cc_status() {
     assert_eq!(machine.cc_status, snk_cc1);
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_cc1, vbus_ready: false }),
-        Transition::Moved
+        Transition::Uncommitted
     );
     assert_eq!(
         machine.phase,
@@ -1133,7 +1158,7 @@ fn test_ignored_event_keeps_cc_status() {
     assert_eq!(machine.cc_status, snk_cc1);
     assert_eq!(
         machine.transition(Event::VbusChanged { cc: snk_cc1, vbus_ready: true }),
-        Transition::Moved
+        Transition::Attached(PowerRole::Sink)
     );
     assert_eq!(
         machine.transition(Event::VbusChanged { cc: open, vbus_ready: true }),
@@ -1148,7 +1173,7 @@ fn test_ignored_event_keeps_cc_status() {
     // An `Rp/Rp` Debug Accessory with Sink Debug Accessory Mode off is held in `AttachWait.SNK`.
     let held = Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held };
     let mut machine = Machine::new();
-    assert_eq!(machine.transition(Event::CcChanged(snk_dbg)), Transition::Moved);
+    assert_eq!(machine.transition(Event::CcChanged(snk_dbg)), Transition::Uncommitted);
     assert_eq!(machine.phase, held);
     assert_eq!(
         machine.transition(Event::VbusChanged { cc: open, vbus_ready: true }),
@@ -1163,10 +1188,10 @@ fn test_ignored_event_keeps_cc_status() {
     assert_eq!(machine.phase, held);
 
     let mut machine = Machine::new();
-    assert_eq!(machine.transition(Event::CcChanged(src_cc1)), Transition::Moved);
+    assert_eq!(machine.transition(Event::CcChanged(src_cc1)), Transition::Uncommitted);
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: true }),
-        Transition::Moved
+        Transition::Attached(PowerRole::Source)
     );
     assert_eq!(
         machine.transition(Event::VbusChanged { cc: open, vbus_ready: false }),
@@ -1177,4 +1202,159 @@ fn test_ignored_event_keeps_cc_status() {
         Transition::Absorbed
     );
     assert_eq!(machine.cc_status, src_cc1);
+}
+
+/// Verifies that `Machine::transition_initial` skips `tCCDebounce` for a Source partner only when
+/// VBUS is already present (debouncing `tCCDebounce` otherwise), keeps `tCCDebounce` for a fresh
+/// Sink partner, qualifies an existing `WaitingForVbus` stage, and upgrades `Looking4Connection` in
+/// `Unattached` to `Transition::Unattached`.
+#[fuchsia::test]
+fn test_transition_initial() {
+    let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
+    let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
+    let searching = CcStatus::LOOKING4CONNECTION;
+
+    // 1. Initial-sync Sink with VBUS ready commits `Attached.SNK` immediately, and an idempotent
+    // repeat while already attached is absorbed.
+    let mut machine = Machine::new();
+    assert_eq!(machine.initial_vbus_role(snk_cc1), Some(PowerRole::Sink));
+    assert_eq!(machine.transition_initial(snk_cc1, true), Transition::Attached(PowerRole::Sink));
+    assert_eq!(
+        machine.phase,
+        Phase::Attached { role: PowerRole::Sink, cc_status: snk_cc1, stage: AttachedStage::Steady }
+    );
+    assert_eq!(machine.debounce_timer(), None);
+    assert_eq!(machine.transition_initial(snk_cc1, true), Transition::Absorbed);
+
+    // 2. Initial-sync Sink without VBUS debounces `tCCDebounce` (`DebouncingCc`) per R2.5
+    // §4.5.2.2.4.2; a follow-up `transition_initial` once VBUS is ready supersedes either
+    // `DebouncingCc` or `WaitingForVbus` into `Attached.SNK`.
+    let mut machine = Machine::new();
+    assert_eq!(machine.transition_initial(snk_cc1, false), Transition::Uncommitted);
+    assert_eq!(
+        machine.phase,
+        Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc }
+    );
+    assert_eq!(machine.debounce_timer(), Some(DebounceTimer::CcAttach));
+    assert_eq!(machine.transition_initial(snk_cc1, true), Transition::Attached(PowerRole::Sink));
+    assert_eq!(machine.typec_state(), TypecState::AttachedSnk);
+
+    let mut machine = Machine::new();
+    assert_eq!(machine.transition_initial(snk_cc1, false), Transition::Uncommitted);
+    assert_eq!(
+        machine.transition(Event::DebounceExpired { cc: snk_cc1, vbus_ready: false }),
+        Transition::Uncommitted
+    );
+    assert_eq!(
+        machine.phase,
+        Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::WaitingForVbus }
+    );
+    assert_eq!(machine.debounce_timer(), None);
+    assert_eq!(machine.transition_initial(snk_cc1, true), Transition::Attached(PowerRole::Sink));
+    assert_eq!(machine.typec_state(), TypecState::AttachedSnk);
+
+    // 3. Initial-sync Source partner still debounces `tCCDebounce` first, then qualifies `vSafe0V`
+    // once in `WaitingForVbus`.
+    let mut machine = Machine::new();
+    assert_eq!(machine.initial_vbus_role(src_cc1), None);
+    assert_eq!(machine.transition_initial(src_cc1, false), Transition::Uncommitted);
+    assert_eq!(
+        machine.phase,
+        Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::DebouncingCc }
+    );
+    assert_eq!(machine.debounce_timer(), Some(DebounceTimer::CcAttach));
+    assert_eq!(
+        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: false }),
+        Transition::Uncommitted
+    );
+    assert_eq!(machine.initial_vbus_role(src_cc1), Some(PowerRole::Source));
+    assert_eq!(machine.transition_initial(src_cc1, true), Transition::Attached(PowerRole::Source));
+    assert_eq!(machine.typec_state(), TypecState::AttachedSrc);
+
+    // 4. Initial-sync `Looking4Connection` in `Unattached` returns `Transition::Unattached` so
+    // `on_unattached` runs.
+    let mut machine = Machine::new();
+    assert_eq!(
+        machine.transition_initial(searching, false),
+        Transition::Unattached { detached: false, resample_cc: false }
+    );
+    assert_eq!(machine.phase, Phase::Unattached);
+    assert_eq!(machine.cc_status, searching);
+}
+
+/// Verifies that `hold_failed_attach` rolls back failed Sink and Source attaches into
+/// `AttachWaitStage::Held` without ever incrementing `attach_count`, `record_attached` increments
+/// `attach_count` on success, and `enter_unattached` reports `resample_cc` while clearing stale
+/// partner terminations from `cc_status`.
+#[fuchsia::test]
+fn test_hold_failed_attach_and_unattached_resample() {
+    let open = CcStatus::default();
+    let ra_cc1 = CcStatus::new(CcPinState::SrcRa, CcPinState::Open);
+    let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
+    let snk_cc1_3a0 = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
+    let snk_cc2 = CcStatus::new(CcPinState::Open, CcPinState::SnkDefault);
+    let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
+    let src_cc2 = CcStatus::new(CcPinState::Open, CcPinState::SrcRd);
+    let src_cc1_ra = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRa);
+
+    let mut machine = Machine::new();
+    assert_eq!(machine.transition_initial(snk_cc1, true), Transition::Attached(PowerRole::Sink));
+    assert_eq!(machine.telemetry.attach_count, 0);
+    assert!(machine.hold_failed_attach(PowerRole::Sink));
+    assert!(machine.is_partner_held());
+    assert_eq!(machine.typec_state(), TypecState::AttachWaitSnk);
+    assert_eq!(machine.telemetry.attach_count, 0);
+    assert_eq!(machine.telemetry.sink_attach_failure_count, 1);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Transition::Absorbed);
+    assert!(machine.is_partner_held());
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc2)), Transition::Uncommitted);
+    assert_eq!(
+        machine.phase,
+        Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc }
+    );
+    assert_eq!(
+        machine.transition(Event::DebounceExpired { cc: snk_cc2, vbus_ready: true }),
+        Transition::Attached(PowerRole::Sink)
+    );
+    machine.record_attached();
+    assert_eq!(machine.telemetry.attach_count, 1);
+
+    let mut machine = Machine::new();
+    assert_eq!(machine.transition(Event::CcChanged(src_cc1)), Transition::Uncommitted);
+    assert_eq!(
+        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: true }),
+        Transition::Attached(PowerRole::Source)
+    );
+    assert!(machine.hold_failed_attach(PowerRole::Source));
+    assert!(machine.is_partner_held());
+    assert_eq!(machine.telemetry.source_attach_failure_count, 1);
+    assert_eq!(machine.transition(Event::CcChanged(src_cc1_ra)), Transition::Absorbed);
+    assert!(machine.is_partner_held());
+    assert_eq!(
+        machine.transition(Event::CcChanged(open)),
+        Transition::Unattached { detached: false, resample_cc: false }
+    );
+    assert_eq!(machine.phase, Phase::Unattached);
+
+    // Lone `SRC.Ra` enters `Unattached` with `resample_cc: false` and preserves `ra_cc1`.
+    assert_eq!(
+        machine.transition(Event::CcChanged(ra_cc1)),
+        Transition::Unattached { detached: false, resample_cc: false }
+    );
+    assert_eq!(machine.cc_status, ra_cc1);
+
+    // Detaching when a partner termination (`src_cc2` on the opposite pin) is already present sets
+    // `resample_cc: true` and clears `cc_status` to `Open` until the runner resamples `CC_STATUS`.
+    assert_eq!(machine.transition(Event::CcChanged(src_cc1)), Transition::Uncommitted);
+    assert_eq!(
+        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: true }),
+        Transition::Attached(PowerRole::Source)
+    );
+    assert_eq!(machine.transition(Event::CcChanged(open)), Transition::Uncommitted);
+    assert_eq!(
+        machine.transition(Event::DebounceExpired { cc: src_cc2, vbus_ready: false }),
+        Transition::Unattached { detached: true, resample_cc: true }
+    );
+    assert_eq!(machine.phase, Phase::Unattached);
+    assert_eq!(machine.cc_status, open);
 }

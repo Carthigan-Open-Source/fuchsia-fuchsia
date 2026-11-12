@@ -33,10 +33,11 @@ States are named as in USB Type-C R2.5 §4.5.2.2 (`TypecState`, and Inspect `typ
                            Unattached.SNK
 ```
 
-The state machine lives in `Machine::transition` (`src/state.rs`), matching on the current spec
-state (`Unattached`, `AttachWait`, `Attached`) and incoming `Event`. Each transition updates
-`Phase` and returns a `Transition` (`Absorbed` or `Moved`), while `Phase::debounce_timer` reports
-the debounce timer active in the resulting phase.
+The state machine lives in `Machine::transition` (`src/state.rs`), matching on its private phase
+(`Unattached`, `AttachWait`, `Attached`) and incoming `Event`. Each transition returns a runner-level
+`Transition` (`Absorbed`, `Uncommitted`, `Attached`, or `Unattached`), while `Machine::debounce_timer`
+reports the active debounce window. The worker in `src/runner.rs` (`execute_transition`) dispatches
+driver callbacks, arms debounce timers, and holds partners whose attach failed.
 
 ## Driver Integration
 
@@ -97,7 +98,12 @@ impl Typec for MyTcpc {
 | Lifecycle Event | `TypecPort` / `TypecExt` Call |
 | :--- | :--- |
 | **Construction** | `TypecPort::new(scope)` with optional `.with_sink_debug_accessory_mode(true)` |
+| **Initial Sync / Cold Boot** | `self.sync_initial_state(lease).await?`. A bootloader-attached Source partner commits `Attached.SNK` immediately if VBUS is present (otherwise debouncing `tCCDebounce`); a Sink partner still runs `tCCDebounce` (R2.5 §4.5.2.2.8.2); with no partner `on_unattached()` runs |
+| **CC change IRQ** (`ALERT.CCStatus`) | Clear the interrupt, then call `self.handle_cc_status(lease).await?`. `RpValue::typec_current_ua` returns the advertised current (R2.5 Table 4-20, Table B-2) |
+| **VBUS change IRQ** (`ALERT.ExtendedStatus` / `PowerStatus`) | Clear the interrupt, then call `self.handle_vbus_change(lease).await?` (qualifies Source `vSafe0V` and Sink VBUS-present attaches, and detaches `Attached.SNK` / `DebugAccessory.SNK` on VBUS loss) |
+| **Partner Attach** | `Typec::on_partner_attached(role, lease)`: returning `Err` holds the partner in `AttachWait` until its CC terminations change without calling `on_partner_detached` |
 | **State Queries & Diagnostics** | `typec_state()`, `is_connected()`, `attached_power_role()`, `orientation()`, `accessory()`, `sink_rp_level()`, `cc_status()`, `is_disabled()`, `sample_attachable_role()`, `is_busy()`, `active_debounce_direction()`, and `record_typec_inspect(&node)`. `TypecState` is `#[non_exhaustive]`; use its query methods rather than matching variants |
+| **Unit Tests** | Drive timing boundaries with `fuchsia_async::TestExecutor::new_with_fake_time()`, or configure zero debounce durations with `.with_cc_debounce(zx::BootDuration::ZERO)` / `.with_pd_debounce(zx::BootDuration::ZERO)` and synchronize via `wait_for_debounce()` |
 
 ### Inspect Properties
 
@@ -112,6 +118,9 @@ impl Typec for MyTcpc {
 | `disconnect_count` | uint | Confirmed detaches from an attached state |
 | `debounce_cancelled_count` | uint | Attach or disconnect debounces cancelled or superseded before committing |
 | `sink_rp_level` | string | `Default`, `1.5A`, or `3.0A` advertised by the Source when it attached; absent unless attached as a Sink |
+| `pending_timer` | string | Name of the sleeping timer (e.g. `cc_attach`, `snk_exit`, `disconnect`), or `none` |
+| `sink_attach_failure_count` | uint | Sink attaches whose `on_partner_attached` failed, holding the partner; not counted in `attach_count` |
+| `source_attach_failure_count` | uint | Source attaches that failed, holding the partner; not counted in `attach_count` |
 
 ## Spec Notes
 

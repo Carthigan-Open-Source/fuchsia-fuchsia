@@ -3,10 +3,6 @@
 // found in the LICENSE file.
 
 //! Synchronous USB Type-C connection state machine (USB Type-C R2.5, Section 4.5.2).
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to the async port runner in the follow-up commit")
-)]
 
 use crate::cc::{Accessory, CcPinState, CcStatus, PowerRole, RpValue};
 use crate::port::{DebounceDirection, TypecState};
@@ -14,7 +10,7 @@ use fidl_next_fuchsia_hardware_usb_connector as fconnector;
 
 /// Connection phase of [`Machine`]; projected onto [`TypecState`] by [`Machine::typec_state`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Phase {
+enum Phase {
     /// Port is unattached or actively DRP-toggling (`Looking4Connection`).
     #[default]
     Unattached,
@@ -26,7 +22,7 @@ pub(crate) enum Phase {
 
 impl Phase {
     /// Returns the [`DebounceTimer`] active in `self`, if any.
-    pub(crate) const fn debounce_timer(self) -> Option<DebounceTimer> {
+    const fn debounce_timer(self) -> Option<DebounceTimer> {
         match self {
             Self::AttachWait { stage: AttachWaitStage::DebouncingCc, .. } => {
                 Some(DebounceTimer::CcAttach)
@@ -44,7 +40,7 @@ impl Phase {
 
 /// Sub-stage within [`Phase::Attached`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AttachedStage {
+enum AttachedStage {
     /// Partner is steadily attached.
     Steady,
     /// Debouncing a CC disconnect (`tSRCDisconnect`).
@@ -53,7 +49,7 @@ pub(crate) enum AttachedStage {
 
 /// Sub-stage within [`Phase::AttachWait`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AttachWaitStage {
+enum AttachWaitStage {
     /// Debouncing `tCCDebounce` before qualifying VBUS and entering `Attached`.
     DebouncingCc,
     /// `tCCDebounce` has expired; waiting only for VBUS qualification (`vVBUSPresent` for Sink,
@@ -64,6 +60,7 @@ pub(crate) enum AttachWaitStage {
     /// Holding a partner in `AttachWait.{SNK,SRC}` without an active debounce timer until its CC
     /// terminations change: `SRC.Ra/SRC.Ra` or an unsupported Debug Accessory (`SRC.Rd/SRC.Rd`, or
     /// `Rp/Rp` with `DebugAccessory.SNK` disabled).
+    /// A partner whose attach failed is held the same way.
     Held,
 }
 
@@ -75,7 +72,7 @@ pub(crate) struct Machine {
     /// Whether port CC terminations are currently disabled.
     pub(crate) disabled: bool,
     /// Current connection lifecycle phase; [`Self::typec_state`] projects it onto [`TypecState`].
-    pub(crate) phase: Phase,
+    phase: Phase,
     /// Whether an `Rp/Rp` Sink Debug Accessory (e.g. SuzyQ) may enter `Attached.SNK`.
     pub(crate) sink_debug_accessory_mode: bool,
     /// Inspect-only counters and timestamp.
@@ -122,6 +119,12 @@ impl Machine {
         self.disabled
     }
 
+    /// Returns `true` while a partner is held in `AttachWait` until its terminations change.
+    #[cfg(test)]
+    pub(crate) const fn is_partner_held(&self) -> bool {
+        matches!(self.phase, Phase::AttachWait { stage: AttachWaitStage::Held, .. })
+    }
+
     /// Returns the externally visible `CC_STATUS` (`Open` while disabled).
     pub(crate) fn visible_cc_status(&self) -> CcStatus {
         if self.disabled { CcStatus::default() } else { self.cc_status }
@@ -143,12 +146,13 @@ impl Machine {
         }
     }
 
-    pub(crate) fn set_phase(&mut self, next_phase: Phase) {
-        let prev_state = self.typec_state();
+    /// Returns the [`DebounceTimer`] active in the current phase, if any.
+    pub(crate) const fn debounce_timer(&self) -> Option<DebounceTimer> {
+        self.phase.debounce_timer()
+    }
+
+    fn set_phase(&mut self, next_phase: Phase) {
         self.phase = next_phase;
-        if self.typec_state() != prev_state {
-            self.telemetry.last_updated_time = zx::BootInstant::get();
-        }
     }
 
     /// Returns the `CC_STATUS` that drives [`Self::orientation`] and [`Self::accessory`].
@@ -198,9 +202,42 @@ impl Machine {
         }
     }
 
+    /// Increments `attach_count` once `on_partner_attached` succeeds.
+    pub(crate) fn record_attached(&mut self) {
+        self.telemetry.attach_count += 1;
+    }
+
+    /// Rolls back a failed `Attached` commit for `role` and, if the port is still enabled in
+    /// `Attached(role)`, holds the partner in `AttachWait` until its terminations change; returns
+    /// whether it entered the hold.
+    pub(crate) fn hold_failed_attach(&mut self, role: PowerRole) -> bool {
+        let failures = match role {
+            PowerRole::Sink => &mut self.telemetry.sink_attach_failure_count,
+            PowerRole::Source => &mut self.telemetry.source_attach_failure_count,
+        };
+        *failures += 1;
+        if matches!(self.phase, Phase::Attached { role: attached, .. } if attached == role)
+            && !self.disabled
+        {
+            self.set_phase(Phase::AttachWait { role, stage: AttachWaitStage::Held });
+            return true;
+        }
+        false
+    }
+
+    /// Enters `Phase::Unattached`, clearing any pre-`Unattached` partner termination from
+    /// [`Self::cc_status`] and reporting whether one was present (`resample_cc`).
+    fn enter_unattached(&mut self, detached: bool) -> Transition {
+        let resample_cc = self.classify(self.cc_status).is_some();
+        if resample_cc {
+            self.cc_status = CcStatus::default();
+        }
+        self.set_phase(Phase::Unattached);
+        Transition::Unattached { detached, resample_cc }
+    }
+
     /// Settles `phase` when cancelling an uncommitted debounce (`AttachedStage::Disconnecting`
     /// returns to `AttachedStage::Steady`; `AttachWait` returns to `Unattached`).
-    #[cfg(test)]
     pub(crate) fn cancel_debounce(&mut self) {
         if self.uncommitted_debounce_direction().is_some() {
             self.telemetry.debounce_cancelled_count += 1;
@@ -210,7 +247,9 @@ impl Machine {
                 self.cc_status = cc_status;
                 self.set_phase(Phase::Attached { role, cc_status, stage: AttachedStage::Steady });
             }
-            Phase::Attached { stage: AttachedStage::Steady, .. } => {}
+            Phase::Attached { cc_status, stage: AttachedStage::Steady, .. } => {
+                self.cc_status = cc_status;
+            }
             Phase::Unattached => {
                 self.cc_status = CcStatus::default();
             }
@@ -231,13 +270,11 @@ impl Machine {
             self.cancel_debounce();
         }
         self.disabled = disabled;
-        self.telemetry.last_updated_time = zx::BootInstant::get();
         true
     }
 
     /// Resets the port to disconnected (`disabled` flag preserved) and cancels any uncommitted
     /// debounce.
-    #[cfg(test)]
     pub(crate) fn reset_to_disconnected(&mut self) {
         if self.uncommitted_debounce_direction().is_some() {
             self.telemetry.debounce_cancelled_count += 1;
@@ -303,15 +340,15 @@ impl Machine {
             (AttachWaitStage::DebouncingSnkExit, Event::DebounceExpired { cc, .. })
                 if self.classify(cc).is_none() =>
             {
-                self.set_phase(Phase::Unattached);
-                Transition::Moved
+                self.enter_unattached(false)
             }
             // A held partner stays held until its terminations change.
             (AttachWaitStage::Held, Event::CcChanged(cc))
-                if matches!(
-                    self.classify(cc),
-                    Some(ClassifiedPartner { role: r, attachable: false }) if r == role
-                ) =>
+                if self.matches_partner(role, prev_cc, cc)
+                    || matches!(
+                        self.classify(cc),
+                        Some(ClassifiedPartner { role: r, attachable: false }) if r == role
+                    ) =>
             {
                 Transition::Absorbed
             }
@@ -332,7 +369,7 @@ impl Machine {
                         role,
                         stage: AttachWaitStage::WaitingForVbus,
                     });
-                    Transition::Moved
+                    Transition::Uncommitted
                 }
             }
             // VBUS became qualified after `tCCDebounce` had already completed.
@@ -378,7 +415,7 @@ impl Machine {
                         cc_status: committed_cc,
                         stage: AttachedStage::Steady,
                     });
-                    Transition::Moved
+                    Transition::Uncommitted
                 } else {
                     Transition::Absorbed
                 }
@@ -388,8 +425,7 @@ impl Machine {
             // `Unattached.SNK`, a still-asserted `Rp` re-enters `AttachWait.SNK` and `tCCDebounce`.
             Event::VbusChanged { .. } if role == PowerRole::Sink => {
                 self.telemetry.disconnect_count += 1;
-                self.set_phase(Phase::Unattached);
-                Transition::Moved
+                self.enter_unattached(true)
             }
             // Without USB PD, CC changes while VBUS remains present (e.g. ground offset pulling
             // Default `Rp` into `SNK.Open` under load) do not detach a Sink (R2.5 §4.5.2.2.5.2,
@@ -405,13 +441,12 @@ impl Machine {
                     cc_status: committed_cc,
                     stage: AttachedStage::Disconnecting,
                 });
-                Transition::Moved
+                Transition::Uncommitted
             }
             // `tSRCDisconnect` elapsed without `Rd` returning: commit detach.
             Event::DebounceExpired { .. } if stage == AttachedStage::Disconnecting => {
                 self.telemetry.disconnect_count += 1;
-                self.set_phase(Phase::Unattached);
-                Transition::Moved
+                self.enter_unattached(true)
             }
             _ => Transition::Absorbed,
         }
@@ -429,6 +464,7 @@ impl Machine {
                 let stage =
                     if attachable { AttachWaitStage::DebouncingCc } else { AttachWaitStage::Held };
                 self.set_phase(Phase::AttachWait { role, stage });
+                Transition::Uncommitted
             }
             None => match current_wait_role {
                 // `AttachWait.SNK -> Unattached.SNK` requires `tPDDebounce` (R2.5 §4.5.2.2.4.2).
@@ -437,24 +473,21 @@ impl Machine {
                         role: PowerRole::Sink,
                         stage: AttachWaitStage::DebouncingSnkExit,
                     });
+                    Transition::Uncommitted
                 }
                 // `AttachWait.SRC` exits immediately on `SRC.Open`, a DRP to `Unattached.SNK` (R2.5
                 // §4.5.2.2.8.2). In `Unattached`, `Looking4Connection == 0` with `Open` or lone
-                // `SRC.Ra` means autonomous DRP toggling halted and must be re-armed (`Moved`).
-                Some(PowerRole::Source) | None => {
-                    self.set_phase(Phase::Unattached);
-                }
+                // `SRC.Ra` means autonomous DRP toggling halted and must be re-armed.
+                Some(PowerRole::Source) | None => self.enter_unattached(false),
             },
         }
-        Transition::Moved
     }
 
     /// Commits an `Attached.{SNK,SRC}` state transition.
     fn commit_attached(&mut self, role: PowerRole, cc: CcStatus) -> Transition {
         self.cc_status = cc;
         self.set_phase(Phase::Attached { role, cc_status: cc, stage: AttachedStage::Steady });
-        self.telemetry.attach_count += 1;
-        Transition::Moved
+        Transition::Attached(role)
     }
 
     /// Returns the [`VbusTarget`] that VBUS change notifications should sample in the current
@@ -523,6 +556,78 @@ impl Machine {
         };
         unattachable_role.map(|role| ClassifiedPartner { role, attachable: false })
     }
+
+    /// Advances the state machine on initial hardware sync (`sync_initial_state`): skips
+    /// `tCCDebounce` for a Source partner already attached with VBUS (partner and VBUS were
+    /// already settled prior to driver startup, committing `Attached.SNK` directly), debounces
+    /// `tCCDebounce` when VBUS is absent, qualifies an existing `WaitingForVbus` stage once VBUS
+    /// is ready, and still enters `Unattached` when DRP toggling (`Looking4Connection`) left
+    /// the port unattached so `on_unattached` runs.
+    pub(crate) fn transition_initial(&mut self, cc: CcStatus, vbus_ready: bool) -> Transition {
+        if self.disabled {
+            return Transition::Absorbed;
+        }
+        let mut t = self.transition(Event::CcChanged(cc));
+        if vbus_ready
+            && matches!(
+                self.phase,
+                Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc }
+            )
+        {
+            // Entering `AttachWait` cannot detach from `Attached`.
+            debug_assert!(!matches!(t, Transition::Unattached { detached: true, .. }));
+            t = self.transition(Event::DebounceExpired { cc, vbus_ready });
+        } else if vbus_ready
+            && matches!(
+                self.phase,
+                Phase::AttachWait { stage: AttachWaitStage::WaitingForVbus, .. }
+            )
+        {
+            // Staying in `AttachWait` cannot detach from `Attached`.
+            debug_assert!(!matches!(t, Transition::Unattached { detached: true, .. }));
+            t = self.transition(Event::VbusChanged { cc, vbus_ready });
+        }
+        if t == Transition::Absorbed && self.phase == Phase::Unattached {
+            self.cc_status = cc;
+            t = self.enter_unattached(false);
+        }
+        t
+    }
+
+    /// Returns the VBUS predicate role to pre-sample during [`Self::transition_initial`].
+    ///
+    /// A fresh Sink partner always debounces `tCCDebounce` first (R2.5 §4.5.2.2.8.2), so `vSafe0V`
+    /// is pre-sampled only when the port is already waiting in `AttachWait.SRC` (`WaitingForVbus`).
+    pub(crate) fn initial_vbus_role(&self, cc: CcStatus) -> Option<PowerRole> {
+        match self.attachable_role(cc) {
+            Some(PowerRole::Source)
+                if !matches!(
+                    self.phase,
+                    Phase::AttachWait {
+                        role: PowerRole::Source,
+                        stage: AttachWaitStage::WaitingForVbus,
+                    }
+                ) =>
+            {
+                None
+            }
+            role => role,
+        }
+    }
+
+    /// Returns the [`PowerRole`] whose VBUS check must be sampled to qualify `cc` when
+    /// `tCCDebounce` expires in `AttachWait`, or `None` if `cc` does not match the current
+    /// attach candidate.
+    pub(crate) fn attach_debounce_vbus_role(&self, cc: CcStatus) -> Option<PowerRole> {
+        match self.phase {
+            Phase::AttachWait { role, stage: AttachWaitStage::DebouncingCc }
+                if self.matches_partner(role, self.cc_status, cc) =>
+            {
+                Some(role)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Partner role and whether its terminations can reach `Attached.*` rather than staying `Held`.
@@ -586,15 +691,20 @@ impl DebounceTimer {
     }
 }
 
-/// Outcome of a [`Machine`] transition.
+/// Runner-level outcome of a [`Machine`] transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub(crate) enum Transition {
     /// Event absorbed in the current stage; keep any running debounce timer untouched.
     Absorbed,
-    /// State or debounce window moved; cancel any running debounce timer, arm a fresh timer for
-    /// [`Phase::debounce_timer`], and apply `(prev_phase, next_phase)` in the runner.
-    Moved,
+    /// Entered or updated an uncommitted stage; cancel any running debounce timer and arm
+    /// [`Machine::debounce_timer`] if any.
+    Uncommitted,
+    /// Committed `Attached.{SNK,SRC}` for `role`.
+    Attached(PowerRole),
+    /// Entered `Unattached` (`detached` when leaving `Attached.*`; `resample_cc` when the
+    /// triggering sample still carried a partner termination).
+    Unattached { detached: bool, resample_cc: bool },
 }
 
 /// Inspect-only telemetry: transitions update it but never branch on it.
@@ -607,6 +717,10 @@ pub(crate) struct Telemetry {
     pub(crate) disconnect_count: u64,
     /// Debounce timers cancelled or superseded before committing.
     pub(crate) debounce_cancelled_count: u64,
+    /// Sink attaches whose `on_partner_attached` failed, holding the partner.
+    pub(crate) sink_attach_failure_count: u64,
+    /// Source attaches that failed, holding the partner.
+    pub(crate) source_attach_failure_count: u64,
 }
 
 impl Telemetry {
@@ -616,6 +730,13 @@ impl Telemetry {
             attach_count: 0,
             disconnect_count: 0,
             debounce_cancelled_count: 0,
+            sink_attach_failure_count: 0,
+            source_attach_failure_count: 0,
         }
     }
 }
+
+// Mounted inside `state` so transition-table tests can inspect private `Phase` directly.
+#[cfg(test)]
+#[path = "tests/state.rs"]
+mod tests;
