@@ -6,8 +6,8 @@ use crate::security;
 use crate::task::CurrentTask;
 use crate::vfs::{
     CheckAccessReason, DirectoryMode, FileHandle, FileObject, FsLockDepType, FsNodeHandle,
-    FsNodeLinkBehavior, FsStr, FsString, LookupVec, MountInfo, Mounts, NamespaceNode, PathBuilder,
-    UnlinkKind, inotify_hook, path,
+    FsNodeInfo, FsNodeLinkBehavior, FsStr, FsString, FscryptNodePolicy, LookupVec, MountInfo,
+    Mounts, NamespaceNode, PathBuilder, UnlinkKind, inotify_hook, path,
 };
 use atomic_bitflags::atomic_bitflags;
 use bitflags::bitflags;
@@ -85,11 +85,17 @@ atomic_bitflags! {
         /// Whether the entry has filesystems mounted on top of it.
         const HAS_MOUNTS = 1 << 1;
 
+        /// Whether this entry's name in its parent directory is a ciphertext "no-key" name
+        /// resolved while the parent lacked its encryption key. Such entries are never inserted
+        /// into their parent's `children` cache, cannot be renamed or unlinked once the parent's
+        /// encryption key is added, and must not cache child entries.
+        const IS_NOKEY_NAME = 1 << 2;
+
         /// Whether the entry has been used since it was inserted into the dentry cache of its
         /// file system, or since that cache last gave it a second chance. Set by
         /// `DirEntry::record_dcache_use` and cleared by `FileSystem::purge_old_entries` and
         /// `FileSystem::forget_dir_entry_uses`.
-        const DCACHE_REFERENCED = 1 << 2;
+        const DCACHE_REFERENCED = 1 << 3;
     }
 }
 
@@ -338,6 +344,24 @@ impl DirEntry {
         self.flags().contains(DirEntryFlags::IS_DEAD)
     }
 
+    /// Returns true if this DirEntry was resolved via a ciphertext no-key name while its parent
+    /// directory lacked its encryption key.
+    pub fn has_nokey_name(&self) -> bool {
+        self.flags().contains(DirEntryFlags::IS_NOKEY_NAME)
+    }
+
+    /// Returns true if this directory is allowed to cache children (neither a stale no-key entry
+    /// nor a locked encrypted directory).
+    fn can_cache_children(&self, current_task: &CurrentTask) -> bool {
+        !self.has_nokey_name() && self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
+    }
+
+    /// Returns true if this directory is allowed to cache children using a pre-acquired
+    /// `FsNodeInfo` guard.
+    fn can_cache_children_with_info(&self, current_task: &CurrentTask, info: &FsNodeInfo) -> bool {
+        !self.has_nokey_name() && self.node.fail_if_locked(current_task, info).is_ok()
+    }
+
     /// Look up a directory entry with the given name as direct child of this
     /// entry.
     pub fn component_lookup(
@@ -362,8 +386,25 @@ impl DirEntry {
         let mut nodes = LookupVec::new();
         let mut results = LookupVec::new();
         let mut current_parent = self.clone();
+        let mut unlocked_policy: Option<FscryptNodePolicy> = None;
         for i in 0..names.len() {
-            let next_node = nodes.pop();
+            let mut next_node = nodes.pop();
+            if next_node.is_some() {
+                match current_parent.node.info().encryption_policy {
+                    Some(policy) if unlocked_policy != Some(policy) => {
+                        // Do not consume prefetched child nodes across an encryption policy
+                        // boundary unless that policy was already unlocked before pipelining
+                        // started; re-run lookup from `current_parent` so `get_or_create_child`
+                        // observes its lock state directly.
+                        nodes.clear();
+                        next_node = None;
+                    }
+                    None => {
+                        unlocked_policy = None;
+                    }
+                    Some(_) => {}
+                }
+            }
             match current_parent.get_or_create_child(
                 current_task,
                 mount,
@@ -372,6 +413,11 @@ impl DirEntry {
                     let node = if let Some(node) = next_node {
                         node?
                     } else {
+                        unlocked_policy = {
+                            let info = d.node.info();
+                            info.encryption_policy
+                                .filter(|_| d.node.fail_if_locked(current_task, &info).is_ok())
+                        };
                         nodes = d.node.ops().lookup_pipelined(d, current_task, &names[i..]);
                         nodes.reverse();
                         nodes.pop().expect("lookup_pipelined must return at least one result")?
@@ -569,6 +615,12 @@ impl DirEntry {
             }
         }
 
+        if child_to_unlink.has_nokey_name()
+            && self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
+        {
+            return error!(ENOENT);
+        }
+
         self.node.unlink(current_task, mount, name, &child_to_unlink.node)?;
         self_children.children.remove(name);
 
@@ -703,6 +755,10 @@ impl DirEntry {
         let mut peer_handles = SmallVec::<[DirEntryHandle; 2]>::new();
         let mut evicted_peer_entries = SmallVec::<[DirEntryHandle; 2]>::new();
         let is_cross_handle_casefold_self_rename;
+        let mut register_replaced_in_dcache = false;
+        let mut evict_replaced_from_dcache = false;
+        let mut register_renamed_in_dcache = false;
+        let mut evict_renamed_from_dcache = false;
 
         {
             // Before we take any locks, we need to take the rename mutex on
@@ -734,8 +790,12 @@ impl DirEntry {
             // new_basename in new_parent. If so, there are additional checks
             // we need to perform.
             // This must be done BEFORE locking info to avoid self-deadlock.
+            let new_parent_was_locked =
+                new_parent.node.fail_if_locked(current_task, &new_parent.node.info()).is_err();
             let lookup_replaced =
                 state.new_parent_children().component_lookup(current_task, mount, new_basename);
+            let new_lookup_used_nokey = new_parent_was_locked
+                || new_parent.node.fail_if_locked(current_task, &new_parent.node.info()).is_err();
 
             // If the target entry is an ancestor of the source parent, the
             // rename would create a cycle (for EXCHANGE) or attempt to
@@ -917,11 +977,44 @@ impl DirEntry {
                 state.replaced = None;
             }
 
+            // Match Linux `__fscrypt_prepare_rename`: renaming into or out of a locked encrypted
+            // directory, or using a source/target lookup that ran while its parent lacked its
+            // encryption key before a concurrent unlock, fails with `ENOKEY`.
+            old_parent.node.fail_if_locked(current_task, state.old_parent_info())?;
+            if let Some(info) = state.new_parent_info() {
+                new_parent.node.fail_if_locked(current_task, info)?;
+            }
+            if renamed.has_nokey_name()
+                || maybe_replaced.as_ref().is_some_and(|r| r.has_nokey_name())
+                || new_lookup_used_nokey
+            {
+                return error!(ENOKEY);
+            }
+
             if flags.contains(RenameFlags::EXCHANGE) {
                 fs.exchange(current_task, &mut state, old_basename, new_basename)?;
             } else {
                 fs.rename(current_task, &mut state, old_basename, new_basename)?;
             }
+
+            let renamed_was_cached = state
+                .old_parent_children()
+                .children
+                .get(old_basename)
+                .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&renamed)));
+            let replaced_was_cached = maybe_replaced.as_ref().is_some_and(|r| {
+                state
+                    .new_parent_children()
+                    .children
+                    .get(new_basename)
+                    .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(r)))
+            });
+            let new_parent_info_ref =
+                state.new_parent_info().unwrap_or_else(|| state.old_parent_info());
+            let new_parent_can_cache =
+                new_parent.can_cache_children_with_info(current_task, new_parent_info_ref);
+            let old_parent_can_cache =
+                old_parent.can_cache_children_with_info(current_task, state.old_parent_info());
 
             let mut record_evicted_peer = |weak: Option<Weak<DirEntry>>| {
                 if let Some(peer) = weak.and_then(|w| w.upgrade()) {
@@ -943,7 +1036,16 @@ impl DirEntry {
                     maybe_replaced.as_ref().expect("replaced expected with RENAME_EXCHANGE");
                 replaced.set_parent(old_parent.clone());
                 replaced.local_name.update(old_basename.to_owned());
-                state.old_parent_children().children.insert(old_basename, Arc::downgrade(replaced));
+                if old_parent_can_cache {
+                    state
+                        .old_parent_children()
+                        .children
+                        .insert(old_basename, Arc::downgrade(replaced));
+                    register_replaced_in_dcache = !replaced_was_cached;
+                } else {
+                    state.old_parent_children().children.remove(old_basename);
+                    evict_replaced_from_dcache = replaced_was_cached;
+                }
             } else {
                 // Remove the renamed child from the old_parent's child list.
                 // In casefolded directories, removing old_basename before inserting new_basename
@@ -961,10 +1063,15 @@ impl DirEntry {
             renamed.set_parent(new_parent.clone());
             renamed.local_name.update(new_basename.to_owned());
 
-            // Actually add the renamed child to the new_parent's child list.
-            // This operation implicitly removes the replaced child (if any)
-            // from the child list.
-            state.new_parent_children().children.insert(new_basename, Arc::downgrade(&renamed));
+            // Add the renamed child to `new_parent`'s child cache unless `new_parent` cannot
+            // cache children (e.g. a stale no-key entry).
+            if new_parent_can_cache {
+                state.new_parent_children().children.insert(new_basename, Arc::downgrade(&renamed));
+                register_renamed_in_dcache = !renamed_was_cached;
+            } else {
+                state.new_parent_children().children.remove(new_basename);
+                evict_renamed_from_dcache = renamed_was_cached;
+            }
 
             // Lock ordering is enforced from parent-to-child, and therefore we need to
             // reset the lock ordering constraints when we reorder the tree nodes.
@@ -992,6 +1099,18 @@ impl DirEntry {
 
         for peer in &evicted_peer_entries {
             fs.will_destroy_dir_entry(peer);
+        }
+        if let Some(replaced) = maybe_replaced.as_ref() {
+            if register_replaced_in_dcache {
+                fs.did_create_dir_entry(replaced);
+            } else if evict_replaced_from_dcache {
+                fs.will_destroy_dir_entry(replaced);
+            }
+        }
+        if register_renamed_in_dcache {
+            fs.did_create_dir_entry(&renamed);
+        } else if evict_renamed_from_dcache {
+            fs.will_destroy_dir_entry(&renamed);
         }
 
         fs.purge_old_entries();
@@ -1129,11 +1248,10 @@ impl DirEntry {
         // the child is revalidated or evicted.
         let child = self.children.read().get(name).and_then(Weak::upgrade);
         if let Some(child) = child {
+            debug_assert!(!child.has_nokey_name());
             if child.ops.revalidate(current_task, &child)? {
-                // Do not cache a child in a locked directory
-                child.record_dcache_use(|| {
-                    self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
-                });
+                // Do not cache a child in a locked or no-key directory.
+                child.record_dcache_use(|| self.can_cache_children(current_task));
                 return Ok((child, CreationStatus::Existed));
             }
             // The cached child is stale. Evict it so that create_fn provides a fresh node.
@@ -1421,13 +1539,14 @@ impl<'a> DirEntryLockedChildren<'a> {
         ) -> Result<(FsNodeHandle, CreationStatus), Errno>,
     ) -> Result<(DirEntryHandle, CreationStatus), Errno> {
         if let Some(child) = self.children.get(name).and_then(Weak::upgrade) {
-            // Do not cache a child in a locked directory
-            child.record_dcache_use(|| {
-                self.entry.node.fail_if_locked(current_task, &self.entry.node.info()).is_ok()
-            });
+            debug_assert!(!child.has_nokey_name());
+            // Do not cache a child in a locked or no-key directory.
+            child.record_dcache_use(|| self.entry.can_cache_children(current_task));
             return Ok((child, CreationStatus::Existed));
         }
 
+        let parent_was_locked =
+            self.entry.node.fail_if_locked(current_task, &self.entry.node.info()).is_err();
         let (node, status) = create_fn(self.entry, mount, name)?;
 
         assert!(
@@ -1435,7 +1554,7 @@ impl<'a> DirEntryLockedChildren<'a> {
             "FsNode initialization did not populate the FileMode in FsNodeInfo."
         );
 
-        let child = DirEntry::new(node, Some(self.entry.clone()), name.to_owned());
+        let child = DirEntry::new_uncached(node, Some(self.entry.clone()), name.to_owned());
 
         if let Err(err) = security::fs_node_init_with_dentry(current_task, &child) {
             // Null out the `parent` reference from `child` otherwise dropping `child` will
@@ -1444,8 +1563,12 @@ impl<'a> DirEntryLockedChildren<'a> {
             return Err(err);
         }
 
-        // Do not cache a child in a locked directory
-        if self.entry.node.fail_if_locked(current_task, &self.entry.node.info()).is_ok() {
+        let parent_is_locked =
+            self.entry.node.fail_if_locked(current_task, &self.entry.node.info()).is_err();
+        if status == CreationStatus::Existed && (parent_was_locked || parent_is_locked) {
+            child.raise_flags(DirEntryFlags::IS_NOKEY_NAME);
+        } else if !parent_is_locked && self.entry.can_cache_children(current_task) {
+            child.node.fs().did_create_dir_entry(&child);
             self.children.insert(name, Arc::downgrade(&child));
         }
 
@@ -1735,8 +1858,8 @@ mod tests {
     use crate::vfs::pseudo::simple_directory::SimpleDirectory;
     use crate::vfs::{
         CacheConfig, CacheMode, FileOps, FileSystem, FileSystemHandle, FileSystemOps,
-        FileSystemOptions, FsNode, FsNodeInfo, FsNodeOps, LookupContext, MemoryDirectoryFile,
-        Namespace, SymlinkNode, WhatToMount, fs_node_impl_not_dir,
+        FileSystemOptions, FsNode, FsNodeOps, LookupContext, MemoryDirectoryFile, Namespace,
+        SymlinkNode, WhatToMount, fs_node_impl_not_dir,
     };
     use starnix_sync::Mutex;
     use starnix_types::vfs::default_statfs;
@@ -1846,6 +1969,10 @@ mod tests {
         /// filesystem but are not in the dcache.
         existing_nodes: Mutex<BTreeMap<FsString, FsNodeHandle>>,
 
+        /// Optional node whose encryption policy is cleared mid-lookup to simulate a concurrent
+        /// `FS_IOC_ADD_ENCRYPTION_KEY` racing with VFS lookup/rename/unlink.
+        unlock_node_on_lookup: Mutex<Option<FsNodeHandle>>,
+
         /// The number of times that the entry of a `CountingFileNode` was revalidated.
         revalidate_count: AtomicUsize,
 
@@ -1932,6 +2059,32 @@ mod tests {
         entries: Mutex<BTreeMap<FsString, FsNodeHandle>>,
     }
 
+    impl CountingDirNode {
+        fn lookup_in_dir(&self, dir_node: &FsNode, name: &FsStr) -> Result<FsNodeHandle, Errno> {
+            self.lookup_count.fetch_add(1, Ordering::SeqCst);
+            let fs = dir_node.fs();
+            let casefold = dir_node.info().casefold;
+            let in_dir = {
+                let entries = self.entries.lock();
+                entries.get(name).cloned().or_else(|| {
+                    casefold.then(|| {
+                        entries
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                            .map(|(_, v)| v.clone())
+                    })?
+                })
+            };
+            let node = in_dir.or_else(|| counting_fs(&fs).existing_nodes.lock().get(name).cloned());
+            if let Some(node_to_unlock) = counting_fs(&fs).unlock_node_on_lookup.lock().take() {
+                node_to_unlock.update_info(|info| {
+                    info.encryption_policy = None;
+                });
+            }
+            node.ok_or_else(|| errno!(ENOENT))
+        }
+    }
+
     impl FsNodeOps for CountingDirNode {
         fn create_file_ops(
             &self,
@@ -1948,23 +2101,34 @@ mod tests {
             _current_task: &CurrentTask,
             name: &FsStr,
         ) -> Result<FsNodeHandle, Errno> {
-            self.lookup_count.fetch_add(1, Ordering::SeqCst);
-            let fs = entry.node.fs();
-            let casefold = entry.node.info().casefold;
-            let in_dir = {
-                let entries = self.entries.lock();
-                entries.get(name).cloned().or_else(|| {
-                    casefold.then(|| {
-                        entries
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                            .map(|(_, v)| v.clone())
-                    })?
-                })
-            };
-            in_dir
-                .or_else(|| counting_fs(&fs).existing_nodes.lock().get(name).cloned())
-                .ok_or_else(|| errno!(ENOENT))
+            self.lookup_in_dir(&entry.node, name)
+        }
+
+        fn lookup_pipelined(
+            &self,
+            entry: &DirEntry,
+            _current_task: &CurrentTask,
+            names: &[&FsStr],
+        ) -> LookupVec<Result<FsNodeHandle, Errno>> {
+            let mut out = LookupVec::new();
+            let mut current_dir = entry.node.clone();
+            for name in names {
+                let Some(dir_ops) = current_dir.downcast_ops::<CountingDirNode>() else {
+                    out.push(error!(ENOTDIR));
+                    break;
+                };
+                match dir_ops.lookup_in_dir(&current_dir, name) {
+                    Ok(node) => {
+                        current_dir = node;
+                        out.push(Ok(current_dir.clone()));
+                    }
+                    Err(e) => {
+                        out.push(Err(e));
+                        break;
+                    }
+                }
+            }
+            out
         }
 
         fn mknod(
@@ -2312,6 +2476,172 @@ mod tests {
 
             rename(&cf2, "Foo", &cf1, "foo").expect("case-only rename across alias handles");
             assert_eq!(counting_fs(&fs).rename_count.load(Ordering::SeqCst), renames_before + 1);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_nokey_name_dir_entry() {
+        spawn_kernel_and_run(async |current_task| {
+            let (fs, lookup_count) = create_counting_fs(&current_task);
+            let root = Namespace::new(fs.clone()).root();
+
+            let create_file = |dir: &NamespaceNode, name: &str| {
+                dir.create_node(&current_task, name.into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                    .expect("create file")
+            };
+            let create_dir = |dir: &NamespaceNode, name: &str| {
+                dir.create_node(&current_task, name.into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                    .expect("create dir")
+            };
+            let lookup = |dir: &NamespaceNode, name: &str| {
+                dir.lookup_child(&current_task, &mut LookupContext::default(), name.into())
+            };
+            let rename =
+                |old_dir: &NamespaceNode, old: &str, new_dir: &NamespaceNode, new: &str| {
+                    NamespaceNode::rename(
+                        &current_task,
+                        old_dir,
+                        old.into(),
+                        new_dir,
+                        new.into(),
+                        RenameFlags::empty(),
+                    )
+                };
+            let set_locked = |dir: &NamespaceNode, is_locked: bool| {
+                dir.entry.node.update_info(|info| {
+                    info.encryption_policy = is_locked.then(FscryptNodePolicy::default);
+                });
+            };
+
+            let locked = create_dir(&root, "locked");
+            let setup_sub = create_dir(&locked, "nokey_sub");
+            create_file(&setup_sub, "leaf");
+            create_file(&locked, "locked_file");
+            drop(setup_sub);
+            locked.entry.remove_child("nokey_sub".into(), &current_task.kernel().mounts);
+            locked.entry.remove_child("locked_file".into(), &current_task.kernel().mounts);
+            set_locked(&locked, true);
+
+            // 1. A child resolved under a locked directory is marked `IS_NOKEY_NAME` and not
+            // cached in `locked`.
+            let before = lookup_count.load(Ordering::SeqCst);
+            let nokey_sub = lookup(&locked, "nokey_sub").expect("lookup nokey_sub");
+            assert_eq!(lookup_count.load(Ordering::SeqCst), before + 1);
+            assert!(nokey_sub.entry.has_nokey_name());
+            let _ = lookup(&locked, "nokey_sub").expect("second lookup while locked");
+            assert_eq!(lookup_count.load(Ordering::SeqCst), before + 2);
+            assert_eq!(
+                rename(&locked, "nokey_sub", &locked, "renamed_while_locked").unwrap_err(),
+                errno!(ENOKEY),
+            );
+
+            // 2. Unlock `locked`: `nokey_sub` still refrains from caching direct children, while
+            // plaintext children resolved under it do not inherit `IS_NOKEY_NAME`.
+            set_locked(&locked, false);
+            let before_leaf = lookup_count.load(Ordering::SeqCst);
+            let leaf1 = lookup(&nokey_sub, "leaf").expect("lookup leaf 1");
+            assert!(!leaf1.entry.has_nokey_name());
+            let leaf2 = lookup(&nokey_sub, "leaf").expect("lookup leaf 2");
+            assert_eq!(lookup_count.load(Ordering::SeqCst), before_leaf + 2);
+            assert!(!Arc::ptr_eq(&leaf1.entry, &leaf2.entry));
+
+            // 3. Concurrent unlock mid-lookup rejects `IS_NOKEY_NAME` entries with `ENOKEY` on
+            // `rename` and `ENOENT` on `unlink`.
+            set_locked(&locked, true);
+            *counting_fs(&fs).unlock_node_on_lookup.lock() = Some(locked.entry.node.clone());
+            assert_eq!(
+                rename(&locked, "nokey_sub", &locked, "new_name").unwrap_err(),
+                errno!(ENOKEY),
+            );
+
+            set_locked(&locked, true);
+            *counting_fs(&fs).unlock_node_on_lookup.lock() = Some(locked.entry.node.clone());
+            assert_eq!(
+                locked
+                    .unlink(
+                        &current_task,
+                        "locked_file".into(),
+                        UnlinkKind::NonDirectory,
+                        DirectoryMode::AllowAny,
+                    )
+                    .unwrap_err(),
+                errno!(ENOENT),
+            );
+
+            // 3b. Pipelined lookup across an unencrypted -> locked encrypted directory boundary
+            // discards prefetched nodes so the child under the locked directory is stamped
+            // `IS_NOKEY_NAME` and not cached.
+            let pipelined_enc = create_dir(&root, "pipelined_enc");
+            create_dir(&pipelined_enc, "nokey_sub");
+            set_locked(&pipelined_enc, true);
+            drop(pipelined_enc);
+            root.entry.remove_child("pipelined_enc".into(), &current_task.kernel().mounts);
+
+            let pipelined = root.entry.get_children_pipelined(
+                &current_task,
+                &root.mount,
+                &["pipelined_enc".into(), "nokey_sub".into()],
+            );
+            let pipelined_enc_entry = pipelined[0].as_ref().expect("pipelined_enc");
+            let pipelined_sub_entry = pipelined[1].as_ref().expect("pipelined nokey_sub");
+            assert!(!pipelined_enc_entry.has_nokey_name());
+            assert!(pipelined_sub_entry.has_nokey_name());
+
+            let canonical_sub = lookup(&locked, "nokey_sub").expect("lookup canonical_sub");
+            assert!(!Arc::ptr_eq(&canonical_sub.entry, &nokey_sub.entry));
+            assert!(!canonical_sub.entry.has_nokey_name());
+
+            let cached_leaf1 = lookup(&canonical_sub, "leaf").expect("lookup cached_leaf1");
+            let after_first = lookup_count.load(Ordering::SeqCst);
+            let cached_leaf2 = lookup(&canonical_sub, "leaf").expect("lookup cached_leaf2");
+            assert_eq!(lookup_count.load(Ordering::SeqCst), after_first);
+            assert!(Arc::ptr_eq(&cached_leaf1.entry, &cached_leaf2.entry));
+
+            // 4. Destination unlock mid-lookup (`lookup_replaced` TOCTOU) returns `ENOKEY` for
+            // both missing and existing destinations, and moving a directory with a submount into
+            // an `IS_NOKEY_NAME` parent preserves the submount without caching under `nokey_sub`.
+            let cached_dir = create_dir(&root, "cached_dir");
+            create_file(&cached_dir, "toctou_src");
+            set_locked(&locked, true);
+            *counting_fs(&fs).unlock_node_on_lookup.lock() = Some(locked.entry.node.clone());
+            assert_eq!(
+                rename(&cached_dir, "toctou_src", &locked, "missing_while_locked").unwrap_err(),
+                errno!(ENOKEY),
+            );
+            set_locked(&locked, true);
+            *counting_fs(&fs).unlock_node_on_lookup.lock() = Some(locked.entry.node.clone());
+            assert_eq!(
+                rename(&cached_dir, "toctou_src", &locked, "locked_file").unwrap_err(),
+                errno!(ENOKEY),
+            );
+
+            let moved_dir = create_dir(&cached_dir, "moved");
+            let submount_point = create_dir(&moved_dir, "mnt");
+            let (sub_fs, _) = create_counting_fs(&current_task);
+            submount_point
+                .mount(WhatToMount::Fs(sub_fs.clone()), MountpointFlags::empty())
+                .expect("mount sub_fs");
+
+            rename(&cached_dir, "moved", &nokey_sub, "moved_in_nokey")
+                .expect("rename plaintext dir into unlocked nokey parent");
+            assert!(!moved_dir.entry.has_nokey_name());
+            assert!(!submount_point.entry.has_nokey_name());
+            let lookups_before_nokey = lookup_count.load(Ordering::SeqCst);
+            let _ = lookup(&nokey_sub, "moved_in_nokey").expect("lookup moved_in_nokey");
+            assert_eq!(lookup_count.load(Ordering::SeqCst), lookups_before_nokey + 1);
+            let resolved_mnt = lookup(&moved_dir, "mnt").expect("lookup mnt after rename");
+            assert!(Arc::ptr_eq(&resolved_mnt.entry.node.fs(), &sub_fs));
+
+            // 5. Renaming an uncached plaintext entry out of `nokey_sub` into `cached_dir` caches
+            // it under `cached_dir`.
+            create_dir(&nokey_sub, "from_nokey");
+            rename(&nokey_sub, "from_nokey", &cached_dir, "into_cached")
+                .expect("rename from nokey parent into cached_dir");
+            let lookups_before = lookup_count.load(Ordering::SeqCst);
+            let moved_into_cached = lookup(&cached_dir, "into_cached").expect("lookup into_cached");
+            assert_eq!(lookup_count.load(Ordering::SeqCst), lookups_before);
+            assert!(!moved_into_cached.entry.has_nokey_name());
         })
         .await;
     }
