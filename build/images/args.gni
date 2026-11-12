@@ -28,7 +28,6 @@ declare_args() {
   vbmeta_b_partition = ""
   vbmeta_r_partition = ""
   fvm_partition = ""
-  fxfs_partition = ""
 
   # Whether to include images necessary to run Fuchsia in QEMU in build
   # archives.
@@ -39,9 +38,6 @@ declare_args() {
   # Valid values are integers, for example: 1
   # This arg is for local developer only, products should not set this arg.
   delivery_blob_type = 1
-
-  # Include an account partition in the FVM image if set to true.
-  include_account_in_fvm = false
 
   # bazel_product_bundle_[full|root|prefix|board] together identifies the
   # bazel_product_bundle target in GN target to use in Bazel assembly. The

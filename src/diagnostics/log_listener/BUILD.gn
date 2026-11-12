@@ -5,13 +5,6 @@
 import("//build/components.gni")
 import("//build/dist/renamed_binary.gni")
 
-declare_args() {
-  # Controls how many bytes of space on disk are used to persist device logs.
-  # Should be a string value that only contains digits.
-  max_log_disk_usage = "0"
-  log_startup_sleep = "30000"
-}
-
 renamed_binary("log_bin") {
   keep_original = true
   dest = "bin/log"
