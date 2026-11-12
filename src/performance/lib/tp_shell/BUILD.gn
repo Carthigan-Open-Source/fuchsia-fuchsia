@@ -17,6 +17,10 @@ import("//third_party/protobuf/proto_library.gni")
 # python_edition_defaults.py). The empty aggregator target ":protobuf_py"
 # combines all three to expose the complete "google.protobuf" package at
 # runtime.
+#
+# Targets that process traces should depend on ":tp_shell". Targets that only
+# need the "google.protobuf" runtime, e.g. to write protos, may depend on
+# ":protobuf_py" directly.
 python_library("protobuf_static_py") {
   visibility = [ ":*" ]
   library_name = "google"
@@ -68,7 +72,8 @@ python_library("protobuf_static_py") {
 
 # Compiles standard protobuf library .proto files to Python.
 # This target is restricted to this file to prevent external misuse;
-# external targets should depend on the public ":tp_shell" target instead.
+# external targets should depend on the public ":tp_shell" target (to process
+# traces) or ":protobuf_py" (for the protobuf runtime) instead.
 proto_library("common_python_protos") {
   visibility = [ ":*" ]
   proto_in_dir = "//third_party/protobuf/src/src"
@@ -247,7 +252,6 @@ if (is_host && is_linux) {
 }
 
 python_library("protobuf_py") {
-  visibility = [ ":*" ]
   library_name = "google"
   sources = []
   library_deps = [
