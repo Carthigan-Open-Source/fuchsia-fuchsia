@@ -18,6 +18,7 @@ test_suite(
         "//src/camera/bin/device_watcher:tests",
         "//src/camera/lib/actor:actor_base_unittest",
         "//src/camera/lib/fake_camera:fake_camera_unittest_test",
+        "//src/camera/lib/image_utils:tests",
         "//src/camera/lib/raw_formats:tests",
         "//src/camera/lib/tokens:tokens-unittest",
         "//src/camera/lib/virtual_camera:tests",
