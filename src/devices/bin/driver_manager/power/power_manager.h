@@ -15,6 +15,7 @@
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <lib/zx/eventpair.h>
+#include <lib/zx/result.h>
 
 #include <memory>
 #include <variant>
@@ -87,8 +88,10 @@ class PowerManager : public fidl::WireServer<fuchsia_power_broker::ElementRunner
   void OnBootupComplete();
   void OnNodeBound(std::shared_ptr<const Node> node);
   void OnNodeUnbinding(std::shared_ptr<const Node> node);
-  void CreateAllDriversPowerElement(std::shared_ptr<Node> root_node);
+  void CreateAllDriversPowerElement(std::weak_ptr<Node> root_node);
   void LeaseAllDrivers(const std::shared_ptr<Node>& root_node, fit::callback<void()> callback);
+  void StartSuspendSession(std::string_view topological_path, zx::eventpair token,
+                           fit::callback<void(zx::result<>)> cb);
   void CreatePowerElement(
       std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
       std::string_view name, fuchsia_power_broker::DependencyToken element_token,

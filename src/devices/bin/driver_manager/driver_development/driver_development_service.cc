@@ -660,6 +660,19 @@ void DriverDevelopmentService::RunHealthCheck(RunHealthCheckRequestView request,
       });
 }
 
+void DriverDevelopmentService::StartSuspendSession(StartSuspendSessionRequestView request,
+                                                   StartSuspendSessionCompleter::Sync& completer) {
+  driver_runner_.StartSuspendSession(
+      request->topological_path.get(), std::move(request->token),
+      [completer = completer.ToAsync()](zx::result<> result) mutable {
+        if (result.is_ok()) {
+          completer.ReplySuccess();
+        } else {
+          completer.ReplyError(result.error_value());
+        }
+      });
+}
+
 void DriverDevelopmentService::handle_unknown_method(
     fidl::UnknownMethodMetadata<fuchsia_driver_development::Manager> metadata,
     fidl::UnknownMethodCompleter::Sync& completer) {

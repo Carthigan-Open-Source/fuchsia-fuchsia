@@ -219,4 +219,37 @@ open protocol Manager {
         moniker string:NODE_MONIKER_MAX;
         request fuchsia.driver.framework.HealthCheckRequest;
     }) -> (fuchsia.driver.framework.HealthCheckResponse) error fuchsia.driver.framework.HealthCheckError;
+
+    /// Allows the driver node at the given |topological_path| and its descendants to
+    /// power down by removing the power dependencies that the AllDrivers element holds
+    /// on each bound leaf node in the subtree rooted at the node (or on the node itself
+    /// if it is a leaf).
+    ///
+    /// The driver remains suspended as long as |token| is held alive. Closing or dropping
+    /// the client end of |token| automatically resumes the driver subtree by restoring
+    /// its power dependencies. If the target node is restarted while suspended, its suspend
+    /// session is cancelled.
+    ///
+    /// Errors:
+    /// * `ZX_ERR_INTERNAL`: If an internal error occurred.
+    /// * `ZX_ERR_NOT_FOUND`: If no node matches |topological_path|, or a power
+    ///   dependency was not found in Power Broker.
+    /// * `ZX_ERR_BAD_STATE`: If the target node or a node in its subtree is
+    ///   not bound to a driver (for example, if the target or a descendant leaf
+    ///   driver is stopped, unbinding, or mid-restart).
+    /// * `ZX_ERR_NOT_SUPPORTED`: If driver suspend is not enabled on the
+    ///   system, or the target node is a hermetic power test node.
+    /// * `ZX_ERR_ACCESS_DENIED`: If modifying power dependencies is not
+    ///   authorized.
+    /// * `ZX_ERR_BAD_HANDLE`: If an invalid suspend session token handle was
+    ///   provided.
+    /// * `ZX_ERR_ALREADY_EXISTS`: If a suspend session is already running for
+    ///   the target node, an ancestor, or all leaf drivers in its subtree.
+    /// * `ZX_ERR_UNAVAILABLE`: If the system startup transition has not yet
+    ///   completed.
+    @available(added=HEAD)
+    flexible StartSuspendSession(resource struct {
+        topological_path string:NODE_MONIKER_MAX;
+        token zx.Handle:EVENTPAIR;
+    }) -> () error zx.Status;
 };
