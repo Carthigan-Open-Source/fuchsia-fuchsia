@@ -97,7 +97,7 @@ source_set("kernel_log") {
 
   public_deps = [
     ":attachments",
-    "//sdk/fidl/fuchsia.boot:fuchsia.boot_hlcpp",
+    "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
     "//sdk/lib/fit-promise",
     "//sdk/lib/sys/cpp",
     "//src/developer/forensics/utils/redact",
