@@ -121,6 +121,9 @@ typedef struct zxio_private {
 } zxio_private_t;
 
 // The storage backing a |zxio_t|.
+//
+// All implementations of |zxio_t| (and |zxio_storage_t|) must be trivially
+// movable (e.g., safe to move via memcpy and not self-referential).
 typedef struct zxio_storage {
   zxio_t io;
   zxio_private_t reserved;

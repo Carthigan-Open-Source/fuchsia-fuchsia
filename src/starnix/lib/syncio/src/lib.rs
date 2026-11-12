@@ -11,15 +11,13 @@ use bstr::BString;
 use fidl::encoding::const_assert_eq;
 use fidl::endpoints::SynchronousProxy;
 use fidl_fuchsia_io as fio;
-use pin_weak::sync::PinWeak;
 use std::cell::OnceCell;
 use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::mem::{MaybeUninit, size_of, size_of_val};
 use std::num::TryFromIntError;
 use std::os::raw::{c_char, c_int, c_uint, c_void};
-use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use zerocopy::{FromBytes, Immutable, IntoBytes, TryFromBytes};
 use zxio::{
     ZXIO_SELINUX_CONTEXT_STATE_DATA, ZXIO_SHUTDOWN_OPTIONS_READ, ZXIO_SHUTDOWN_OPTIONS_WRITE,
@@ -568,26 +566,21 @@ const_assert_eq!(AllocateMode::COLLAPSE_RANGE.bits(), zxio::ZXIO_ALLOCATE_COLLAP
 const_assert_eq!(AllocateMode::ZERO_RANGE.bits(), zxio::ZXIO_ALLOCATE_ZERO_RANGE);
 const_assert_eq!(AllocateMode::INSERT_RANGE.bits(), zxio::ZXIO_ALLOCATE_INSERT_RANGE);
 
-// `ZxioStorage` is marked as `PhantomPinned` in order to prevent unsafe moves
-// of the `zxio_storage_t`, because it may store self-referential types defined
-// in zxio.
+// All implementations of `zxio_t` (and `zxio_storage_t`) are required to be
+// trivially movable, so `ZxioStorage` does not need to be pinned.
 #[derive(Default)]
 struct ZxioStorage {
     storage: zxio::zxio_storage_t,
-    _pin: std::marker::PhantomPinned,
 }
 
 /// A handle to a zxio object.
-///
-/// Note: the underlying storage backing the object is pinned on the heap
-/// because it can contain self referential data.
 pub struct Zxio {
-    inner: Pin<Arc<ZxioStorage>>,
+    inner: Arc<ZxioStorage>,
 }
 
 impl Default for Zxio {
     fn default() -> Self {
-        Self { inner: Arc::pin(ZxioStorage::default()) }
+        Self { inner: Arc::new(ZxioStorage::default()) }
     }
 }
 
@@ -597,7 +590,7 @@ impl std::fmt::Debug for Zxio {
     }
 }
 
-pub struct ZxioWeak(PinWeak<ZxioStorage>);
+pub struct ZxioWeak(Weak<ZxioStorage>);
 
 impl ZxioWeak {
     pub fn upgrade(&self) -> Option<Zxio> {
@@ -983,7 +976,7 @@ impl Zxio {
     }
 
     pub fn downgrade(&self) -> ZxioWeak {
-        ZxioWeak(PinWeak::downgrade(self.inner.clone()))
+        ZxioWeak(Arc::downgrade(&self.inner))
     }
 
     pub fn read_at(&self, offset: u64, data: &mut [u8]) -> Result<usize, zx::Status> {
