@@ -56,6 +56,7 @@ source_set("tee-client-api-static") {
   ]
   visibility = [
     ":*",
+    "//src/security/bin/kms:*",
     "//src/security/lib/kms-stateless:*",
     "//src/security/lib/tee/rust:*",
     "//src/sys/pkg/bin/system-update-configurator:*",
