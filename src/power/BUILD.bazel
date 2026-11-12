@@ -17,6 +17,7 @@ exports_files(
 test_suite(
     name = "target_tests",
     tests = [
+        "//src/power/broker:tests",
         "//src/power/broker/client:tests",
         "//src/power/cpu-manager/energy_model_config/parser:energy-model-config-parser-tests",
     ],
