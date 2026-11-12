@@ -1120,11 +1120,10 @@ impl ResolvedInstanceState {
                         && coll.as_ref().map(|s| s as &str)
                             == moniker.collection().map(|s| s.as_ref())
                 }
-                DependencyNode::Collection(name) => match moniker.collection() {
-                    Some(n) => name == n.as_ref(),
-                    None => false,
-                },
-                DependencyNode::Capability(_)
+                // Collection nodes represent collection-wide dependencies shared across all
+                // instances in the collection rather than a single dynamic child.
+                DependencyNode::Collection(_)
+                | DependencyNode::Capability(_)
                 | DependencyNode::Self_
                 | DependencyNode::Environment(_) => false,
             }
