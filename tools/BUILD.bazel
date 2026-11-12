@@ -124,6 +124,7 @@ test_suite(
         "//tools/test_list_tool:test_list_tool_test",
         "//tools/test_pilot:host_tests",
         "//tools/test_pilot/test_pilot_lib:test_pilot_lib_test",
+        "//tools/testgen:host_tests",
         "//tools/testing/resultdb:resultdb_lib_tests",
         "//tools/testing/resultdb:resultdb_main_tests",
         "//tools/testing/runtests:runtests_tests",
