@@ -8,6 +8,7 @@ use mapping::{DELIVERY_VMO_SIZE, DeliveryCommand, RawDeliveryCommand};
 use std::collections::HashMap;
 use std::sync::Arc;
 use storage_ptr_slice::{MutPtrByteSlice, PtrByteSlice};
+use storage_units::page_size;
 use zx;
 
 fn is_payload_in_bounds(payload_region_offset: usize, offset: u32, length: u32) -> bool {
@@ -26,11 +27,9 @@ fn is_valid_payload_chunk(
     offset: u32,
     length: u32,
 ) -> bool {
-    let page_mask = zx::system_get_page_size() - 1;
+    let page_size = page_size();
     length > 0
-        && (blob_offset & page_mask as u64) == 0
-        && (offset & page_mask) == 0
-        && (length & page_mask) == 0
+        && page_size.is_aligned(blob_offset | (offset as u64) | (length as u64))
         && is_payload_in_bounds(payload_region_offset, offset, length)
 }
 
@@ -257,7 +256,7 @@ impl<'a> ChildData<'a> {
     // returns `(parent_offset, slice)` for the unverified parent portion, or `None` once caught up.
     pub fn next_chunk(&mut self) -> Option<(u64, PtrByteSlice<'_>)> {
         let expected_child_key = self.child_key;
-        let page_mask = zx::system_get_page_size() - 1;
+        let page_size = page_size();
         // To coalesce two `ChildData` chunks into a single `supply_pages` call on `delivery_vmo`,
         // the child slice of the previous chunk(s) must reach the exact end of the parent payload
         // (`in_chunk_offset + child_length == total_length`), and the next chunk's child slice
@@ -289,7 +288,7 @@ impl<'a> ChildData<'a> {
                     && in_chunk_offset == 0
                     && child_length > 0
                     && child_length <= length
-                    && (child_length & page_mask) == 0
+                    && page_size.is_aligned(child_length as u64)
                     && total_child_length.checked_add(child_length).is_some())
                 .then_some((length, child_length))
             }) else {

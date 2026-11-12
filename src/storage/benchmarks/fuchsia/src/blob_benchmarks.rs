@@ -20,6 +20,7 @@ use std::ops::Range;
 use storage_benchmarks::{
     Benchmark, CacheClearableFilesystem as _, OperationDuration, OperationTimer,
 };
+use storage_units::page_size;
 
 const RNG_SEED: u64 = 0xda782a0c3ce1819a;
 
@@ -351,7 +352,7 @@ fn create_compressible_data(size: usize, rng: &mut XorShiftRng) -> DeliveryBlob 
 
 /// Returns an iterator to the index of the first byte of every page in sequential order.
 fn sequential_page_iter(blob_size: usize) -> Vec<usize> {
-    let page_size = zx::system_get_page_size() as usize;
+    let page_size = page_size().get() as usize;
     (0..blob_size).step_by(page_size).collect::<Vec<usize>>()
 }
 
@@ -363,7 +364,7 @@ fn random_page_iter(blob_size: usize, rng: &mut XorShiftRng) -> Vec<usize> {
     const RUN_LENGTHS: [usize; 6] = [1, 3, 15, 40, 60, 80];
     const WEIGHTS: [usize; 6] = [25, 15, 40, 10, 6, 4];
     let distribution = WeightedIndex::new(WEIGHTS).unwrap();
-    let page_size = zx::system_get_page_size() as usize;
+    let page_size = page_size().get() as usize;
     let total_pages = (0..blob_size).step_by(page_size).len();
     // Only access 60% of the pages. Not all pages of an executable are typically accessed near the
     // start of a process. Accessing every page would favour filesystems with overly aggressive
@@ -615,7 +616,7 @@ mod tests {
     const PAGE_COUNT: usize = 32;
 
     fn page_size() -> usize {
-        zx::system_get_page_size() as usize
+        storage_units::page_size().get() as usize
     }
 
     async fn check_benchmark<T, U, V>(benchmark: T, filesystem_config: V, op_count: usize)

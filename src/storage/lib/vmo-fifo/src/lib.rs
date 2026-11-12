@@ -17,6 +17,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use storage_ptr_slice::{MutPtrByteSlice, PtrByteSlice};
+use storage_units::page_size;
 use zerocopy::{FromBytes, IntoBytes, KnownLayout};
 
 struct MappedVmo {
@@ -172,8 +173,8 @@ where
 
         let header = mapping.addr as *mut QueueHeader;
         let slots = (mapping.addr + HEADER_SIZE) as *mut T;
-        let page_size = zx::system_get_page_size() as usize;
-        let payload_region_offset = (required_size + page_size - 1) & !(page_size - 1);
+        let payload_region_offset =
+            page_size().align_up(required_size as u64).ok_or(zx::Status::INVALID_ARGS)? as usize;
 
         Ok(Self {
             mapping,

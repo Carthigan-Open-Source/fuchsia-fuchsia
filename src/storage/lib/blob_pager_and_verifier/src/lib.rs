@@ -58,6 +58,7 @@ use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock, Weak};
 use storage_ptr_slice::PtrByteSlice;
+use storage_units::page_size;
 use zx;
 
 /// Default maximum number of unreferenced blobs retained in the LRU cache, matching Fxfs's
@@ -574,21 +575,21 @@ impl Cache {
             return Ok(());
         };
         let parent_key = child_vmo.parent_key;
-        let page_size = zx::system_get_page_size() as u64;
-        if data.child_target_offset % page_size != 0 {
+        let page_size = page_size();
+        if !page_size.is_aligned(data.child_target_offset) {
             bail!(
                 "ChildInlineTail child_target_offset must be page aligned: {}",
                 data.child_target_offset
             );
         }
-        if data.tail_length == 0 || (data.tail_length as u64) > page_size {
+        if data.tail_length == 0 || (data.tail_length as u64) > page_size.get() {
             bail!("ChildInlineTail invalid tail_length: {}", data.tail_length);
         }
-        let child_page_aligned_size = child_vmo.len.next_multiple_of(page_size);
+        let child_page_aligned_size = page_size.align_up(child_vmo.len).unwrap();
         if data.child_target_offset >= child_page_aligned_size {
             return Ok(());
         }
-        let child_range = data.child_target_offset..data.child_target_offset + page_size;
+        let child_range = data.child_target_offset..data.child_target_offset + page_size.get();
 
         let res: Result<(), Error> = (|| {
             let cached_blob = match self.state.lock().blob_states_by_key.get(&parent_key) {
@@ -869,21 +870,21 @@ impl<'a> ChildPagesDelivery<'a> {
             return Ok(None);
         };
 
-        let page_size = zx::system_get_page_size() as u64;
-        if data.child_target_offset % page_size != 0 {
+        let page_size = page_size();
+        if !page_size.is_aligned(data.child_target_offset) {
             bail!(
                 "ChildData child_target_offset must be page aligned: {}",
                 data.child_target_offset
             );
         }
-        if data.child_length == 0 || (data.child_length as u64) % page_size != 0 {
+        if data.child_length == 0 || !page_size.is_aligned(data.child_length as u64) {
             bail!(
                 "ChildData child_length must be non-zero and page aligned: {}",
                 data.child_length
             );
         }
 
-        let child_page_aligned_size = child_vmo.len.next_multiple_of(page_size);
+        let child_page_aligned_size = page_size.align_up(child_vmo.len).unwrap();
         if data.child_target_offset >= child_page_aligned_size {
             return Ok(None);
         }
@@ -928,7 +929,7 @@ impl<'a> ChildPagesDelivery<'a> {
         }
 
         self.data.validate()?;
-        if self.data.in_chunk_offset % zx::system_get_page_size() != 0 {
+        if !page_size().is_aligned(self.data.in_chunk_offset as u64) {
             bail!("ChildData in_chunk_offset must be page aligned: {}", self.data.in_chunk_offset);
         }
 
@@ -998,8 +999,7 @@ impl delivery::DeliveryQueueProvider for Cache {
             return Ok(());
         };
 
-        let page_size = zx::system_get_page_size() as u64;
-        let page_aligned_size = cached_blob.len.div_ceil(page_size) * page_size;
+        let page_aligned_size = page_size().align_up(cached_blob.len).unwrap();
 
         let Some(verifier) = cached_blob.merkle_verifier.get() else {
             // If data arrives before `RegisterBlob` (or if registration failed), the blob has no
@@ -1524,8 +1524,8 @@ mod tests {
                 if let Some(fmapping::MappingProviderRequest::OpenSession { session, responder }) =
                     mapping_stream.try_next().await.expect("try_next failed")
                 {
-                    let mapping_vmo = zx::Vmo::create(zx::system_get_page_size().into())
-                        .expect("zx::Vmo::create failed");
+                    let mapping_vmo =
+                        zx::Vmo::create(page_size().get()).expect("zx::Vmo::create failed");
                     responder.send(Ok(mapping_vmo)).expect("send failed");
 
                     let mut session_stream = session.into_stream();
@@ -1663,9 +1663,7 @@ mod tests {
         let size = vmo.get_size().expect("get_size failed");
 
         // Pager VMO sizes are rounded up to the nearest page boundary.
-        let page_size = zx::system_get_page_size() as u64;
-        let expected_pages = (TEST_BLOB_SIZE + page_size - 1) / page_size;
-        assert_eq!(size, expected_pages * page_size);
+        assert_eq!(size, page_size().align_up(TEST_BLOB_SIZE).unwrap());
 
         // Explicitly drop the VMO so `ZX_VMO_ZERO_CHILDREN` fires and the mock mapping
         // server receives the `.close()` IPC. Otherwise `teardown` will deadlock waiting
@@ -2879,8 +2877,7 @@ mod tests {
             .expect("commit failed");
 
         let chunk2 = &test_payload[TARGET_READ_AHEAD_SIZE..];
-        let page_size = zx::system_get_page_size() as usize;
-        let chunk2_len_aligned = chunk2.len().div_ceil(page_size) * page_size;
+        let chunk2_len_aligned = page_size().align_up(chunk2.len() as u64).unwrap() as usize;
         let mut payload2 =
             sender.reserve_payload(chunk2_len_aligned).expect("reserve_payload failed");
         let payload2_data = payload2.data();
@@ -2904,9 +2901,8 @@ mod tests {
         paged_vmo.read(&mut read_buf, 0).expect("read paged_vmo failed");
         assert_eq!(read_buf, test_payload);
 
-        let page_size = zx::system_get_page_size() as u64;
         // Round the unaligned data size to the next page boundary
-        let out_of_bounds_offset = data_size.div_ceil(page_size) * page_size;
+        let out_of_bounds_offset = page_size().align_up(data_size).unwrap();
         // Attempt to read from an out of bounds offset
         let mut read_buf = vec![0u8; 1];
         let res = paged_vmo.read(&mut read_buf, out_of_bounds_offset);

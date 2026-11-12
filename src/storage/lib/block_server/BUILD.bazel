@@ -48,6 +48,7 @@ rustc_library(
         "//src/storage/lib/mapping",
         "//src/storage/lib/ptr_slice",
         "//src/storage/lib/storage_device",
+        "//src/storage/lib/units",
         "//src/storage/lib/vmo-fifo",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",

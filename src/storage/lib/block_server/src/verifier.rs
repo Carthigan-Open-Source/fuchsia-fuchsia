@@ -12,6 +12,7 @@ use mapping::{
 use std::ops::Range;
 use std::sync::Arc;
 use storage_ptr_slice::MutPtrByteSlice;
+use storage_units::page_size;
 use vmo_fifo::{OwnedPayloadBuffer, SyncSender};
 
 // Leave 512 KiB of payload headroom on full-sized delivery VMOs (>= 1 MiB payload capacity) so
@@ -39,7 +40,7 @@ impl Verifier {
         // the alignment of payload offsets to be page aligned.
         let sender = Arc::new(SyncSender::<RawDeliveryCommand>::new(
             delivery_queue,
-            zx::system_get_page_size() as usize,
+            page_size().get() as usize,
             PENDING_DELIVERY_COMMANDS_CAPACITY,
         )?);
         let headroom = if sender.payload_capacity() >= MIN_CAPACITY_FOR_HEADROOM_BYTES {
@@ -277,8 +278,7 @@ impl Buffer {
         trace_flow_id: u64,
     ) -> Result<(), ChunkedArchiveError> {
         let offset = self.read_range.start + self.delivered_len as u64;
-        let page_size = zx::system_get_page_size() as usize;
-        let aligned_size = size.next_multiple_of(page_size);
+        let aligned_size = page_size().align_up(size as u64).unwrap() as usize;
         let payload = self.payload.as_mut().expect("prepare must be called before commit");
         if aligned_size > size {
             payload.data_mut().subslice_mut(size..aligned_size).fill(0);
@@ -358,11 +358,10 @@ impl PageRequest for Buffer {
         self.read_alignment = read_alignment;
         let total_len = (self.read_range.end - self.read_range.start) as usize;
         self.total_len = total_len;
-        let page_size = zx::system_get_page_size() as usize;
         // Intermediate prefix flushes via `OwnedPayloadBuffer::commit_prefix` and
         // `DeliveryCommand::Data` must be page-aligned; only the final chunk of a request may have
         // an unaligned tail that gets zero-padded to a page boundary.
-        self.flush_threshold = if read_alignment.is_multiple_of(page_size) {
+        self.flush_threshold = if page_size().is_aligned(read_alignment as u64) {
             VERIFICATION_FLUSH_THRESHOLD.next_multiple_of(read_alignment)
         } else {
             usize::MAX

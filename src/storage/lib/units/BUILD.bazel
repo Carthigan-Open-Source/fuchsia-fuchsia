@@ -17,8 +17,7 @@ rustc_library(
     crate_name = "storage_units",
     edition = "2024",
     visibility = [
-        "//src/storage/fxfs:__subpackages__",
-        "//src/storage/lib/storage_device:__pkg__",
+        "//src/storage:__subpackages__",
     ],
     deps = select({
         "@platforms//os:fuchsia": ["//sdk/rust/zx"],

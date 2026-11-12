@@ -22,6 +22,7 @@ use std::collections::hash_map::{Entry, HashMap};
 use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 use storage_profile::{FileMessage, Message as _};
+use storage_units::{BlockSize, page_size};
 use vmo_fifo::Message;
 use zx::sys::zx_page_request_command_t::ZX_PAGER_VMO_READ;
 
@@ -193,30 +194,26 @@ impl File {
     }
 
     /// Expands `original_range` to `window_alignment` boundaries, clamped to the page-aligned end
-    /// of the file, or returns `None` if `original_range` is empty or starts past the end of the
-    /// file.
+    /// of the file, or returns `None` if `original_range` is empty, starts past the end of the
+    /// file, or aligning the file size overflows.
     fn aligned_read_range(
         &self,
         original_range: Range<u64>,
         window_alignment: u64,
     ) -> Option<Range<u64>> {
-        self.aligned_read_range_for_page_size(
-            original_range,
-            window_alignment,
-            zx::system_get_page_size() as u64,
-        )
+        self.aligned_read_range_for_page_size(original_range, window_alignment, page_size().into())
     }
 
     fn aligned_read_range_for_page_size(
         &self,
         original_range: Range<u64>,
         window_alignment: u64,
-        page_size: u64,
+        page_size: BlockSize,
     ) -> Option<Range<u64>> {
         if original_range.is_empty() {
             return None;
         }
-        let page_aligned_size = self.uncompressed_size.next_multiple_of(page_size);
+        let page_aligned_size = page_size.align_up(self.uncompressed_size)?;
         if original_range.start >= page_aligned_size {
             return None;
         }
@@ -283,7 +280,7 @@ impl File {
     ) {
         self.read_single_window_for_page_size(
             window_alignment,
-            zx::system_get_page_size() as u64,
+            page_size().into(),
             service,
             page_request,
             record_offset,
@@ -293,7 +290,7 @@ impl File {
     fn read_single_window_for_page_size(
         self: &Arc<Self>,
         window_alignment: u64,
-        page_size: u64,
+        page_size: BlockSize,
         service: &(impl BlockService + ?Sized),
         mut page_request: impl PageRequest,
         record_offset: &impl Fn(u64),
@@ -3808,7 +3805,13 @@ mod tests {
         // block-padded extents and zero-fills the remaining tail pages in a single commit.
         let (req, rx) =
             TestVecBuffer::new_with_range((WINDOW * 2) as u64..(WINDOW * 2 + 4096) as u64);
-        file.read_single_window_for_page_size(WINDOW as u64, 16384, &service, req, &|_| {});
+        file.read_single_window_for_page_size(
+            WINDOW as u64,
+            BlockSize::SIZE_16KIB,
+            &service,
+            req,
+            &|_| {},
+        );
         let mut expected = data[WINDOW * 2..].to_vec();
         expected.resize(16384, 0);
         assert_eq!(rx.output(), expected);
@@ -3825,7 +3828,13 @@ mod tests {
         let raw_file = Arc::new(File::new(raw_extents, uncompressed_len as u64, Transform::None));
         let raw_service = FakeBlockService::new(raw_device_data);
         let (req, rx) = TestVecBuffer::new_with_range(0..4096);
-        raw_file.read_single_window_for_page_size(16384, 16384, &raw_service, req, &|_| {});
+        raw_file.read_single_window_for_page_size(
+            16384,
+            BlockSize::SIZE_16KIB,
+            &raw_service,
+            req,
+            &|_| {},
+        );
         let mut expected_raw = uncompressed_bytes;
         expected_raw.resize(16384, 0);
         assert_eq!(rx.output(), expected_raw);
@@ -3834,7 +3843,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_read_single_window_decompress_16k_page_size_with_8k_chunks() {
-        const PAGE_SIZE: u64 = 16384;
+        const PAGE_SIZE: BlockSize = BlockSize::SIZE_16KIB;
         const CHUNK_SIZE: usize = 8192;
         const UNCOMPRESSED_LEN: usize = 12000;
         let data: Vec<u8> = (0..UNCOMPRESSED_LEN).map(|i| (i % 251) as u8).collect();
@@ -3869,9 +3878,9 @@ mod tests {
         let service = FakeBlockService::new(compressed_data.clone());
 
         let (req, rx) = TestVecBuffer::new_with_range(0..4096);
-        file.read_single_window_for_page_size(PAGE_SIZE, PAGE_SIZE, &service, req, &|_| {});
+        file.read_single_window_for_page_size(PAGE_SIZE.get(), PAGE_SIZE, &service, req, &|_| {});
         let mut expected = data;
-        expected.resize(PAGE_SIZE as usize, 0);
+        expected.resize(PAGE_SIZE.get() as usize, 0);
         assert_eq!(rx.output(), expected);
         assert_eq!(rx.commits(), vec![(0, CHUNK_SIZE), (CHUNK_SIZE as u64, CHUNK_SIZE)]);
 
@@ -3898,7 +3907,7 @@ mod tests {
         let single_file =
             Arc::new(File::new(single_extents, CHUNK_SIZE as u64, single_info.into()));
         let single_service = FakeBlockService::new(single_device_data);
-        let (req, rx) = TestVecBuffer::new_with_range(CHUNK_SIZE as u64..PAGE_SIZE);
+        let (req, rx) = TestVecBuffer::new_with_range(CHUNK_SIZE as u64..PAGE_SIZE.get());
         single_file.read_single_window_for_page_size(
             CHUNK_SIZE as u64,
             PAGE_SIZE,
@@ -4322,5 +4331,13 @@ mod tests {
         assert!(!slot_in_use.load(Ordering::SeqCst));
         assert!(files.is_loaded(82));
         assert_eq!(&*committed_keys.lock(), &[82]);
+    }
+
+    #[fuchsia::test]
+    fn test_aligned_read_range_for_page_size_overflow() {
+        let extents = Extents::try_new(std::iter::empty::<Extent>(), 0).unwrap();
+        let file = File::new(extents, u64::MAX, Transform::None);
+        const PAGE_SIZE: BlockSize = BlockSize::SIZE_4KIB;
+        assert_eq!(file.aligned_read_range_for_page_size(0..4096, 4096, PAGE_SIZE), None);
     }
 }
