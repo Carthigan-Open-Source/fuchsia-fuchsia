@@ -78,6 +78,7 @@ test_suite(
         "//tools/lib/cache:cache_tests",
         "//tools/lib/clock:clock_tests",
         "//tools/lib/cm_fidl_analyzer:host_tests",
+        "//tools/lib/cm_fidl_analyzer/tests:host_tests",
         "//tools/lib/cml:cml_test",
         "//tools/lib/color:color_tests",
         "//tools/lib/config_client:config_client_test",

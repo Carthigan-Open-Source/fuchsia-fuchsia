@@ -4,10 +4,7 @@
 
 group("tests") {
   testonly = true
-  public_deps = [
-    ":cm_fidl_analyzer_test($host_toolchain)",
-    "//tools/lib/cm_fidl_analyzer/tests($host_toolchain)",
-  ]
+  public_deps = [ ":cm_fidl_analyzer_test($host_toolchain)" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
