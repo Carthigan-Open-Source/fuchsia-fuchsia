@@ -142,27 +142,36 @@ fn match_peer<'a>(pattern: &'a str, peer: &Peer) -> bool {
         || peer.name.as_ref().is_some_and(|p| p.contains(pattern))
 }
 
-/// Order connected peers as greater than unconnected peers and bonded peers greater than unbonded
-/// peers.
+/// Order named peers as greater than unnamed peers, connected peers as greater than unconnected
+/// peers, and bonded peers as greater than unbonded peers, so more relevant peers appear last in
+/// the output.
 fn cmp_peers(a: &Peer, b: &Peer) -> Ordering {
-    (a.connected, a.bonded).cmp(&(b.connected, b.bonded))
+    (a.name.is_some(), a.connected, a.bonded).cmp(&(b.name.is_some(), b.connected, b.bonded))
 }
 
 fn get_peers<'a>(args: &'a [&'a str], state: &Mutex<State>, full_details: bool) -> String {
-    let find = match args.len() {
-        0 => "",
-        1 => args[0],
-        _ => {
-            let cmd = if full_details { Cmd::ShowPeers } else { Cmd::ListPeers };
-            return format!("usage: {}", cmd.usage());
+    let cmd = if full_details { Cmd::ShowPeers } else { Cmd::ListPeers };
+    let mut named_only = false;
+    let mut find: Option<&str> = None;
+    for &arg in args {
+        match arg {
+            "--named-only" | "-n" => named_only = true,
+            _ if arg.starts_with('-') => return format!("usage: {}", cmd.usage()),
+            _ if find.is_none() => find = Some(arg),
+            _ => return format!("usage: {}", cmd.usage()),
         }
-    };
+    }
     let state = state.lock();
     if state.peers.is_empty() {
         return String::from("No known peers");
     }
-    let mut peers: Vec<&Peer> = state.peers.values().filter(|p| match_peer(&find, p)).collect();
-    peers.sort_by(|a, b| cmp_peers(&*a, &*b));
+    let find = find.unwrap_or("");
+    let mut peers: Vec<&Peer> = state
+        .peers
+        .values()
+        .filter(|p| (!named_only || p.name.is_some()) && match_peer(find, p))
+        .collect();
+    peers.sort_by(|a, b| cmp_peers(a, b));
     let matched = format!("Showing {}/{} peers\n", peers.len(), state.peers.len());
     if peers.is_empty() {
         return matched;
@@ -176,7 +185,7 @@ fn get_peers<'a>(args: &'a [&'a str], state: &Mutex<State>, full_details: bool) 
 
     // Create table of results
     let mut table = Table::new();
-    table.set_format(*format::consts::FORMAT_NO_BORDER);
+    table.set_format(*format::consts::FORMAT_NO_BORDER_LINE_SEPARATOR);
     let _ = table.set_titles(row![
         "PeerId",
         "Address",
@@ -189,7 +198,7 @@ fn get_peers<'a>(args: &'a [&'a str], state: &Mutex<State>, full_details: bool) 
     for val in peers.into_iter() {
         let _ = table.add_row(peer_to_table_row(val));
     }
-    [matched, format!("{}", table)].join("\n")
+    format!("{matched}{table}")
 }
 
 /// Get the string representation of a peer from either an identifier or address
@@ -841,23 +850,44 @@ mod tests {
         // Fields for detailed view of peers
         let fields = Regex::new(r"Id(?s).*Address(?s).*Technology(?s).*Name(?s).*Appearance(?s).*Connected(?s).*Bonded(?s).*LE Services(?s).*BR/EDR Serv\.").unwrap();
 
-        // Empty arguments matches everything
-        assert!(fields.is_match(&get_peers(&[], &state)));
-        assert!(get_peers(&[], &state).contains("2/2 peers"));
-        assert!(get_peers(&[], &state).contains("01:23:45"));
-        assert!(get_peers(&[], &state).contains("AD:DE:7E"));
+        // Default (empty arguments) shows all peers, with named peers listed last.
+        let default_output = get_peers(&[], &state);
+        assert!(fields.is_match(&default_output));
+        assert!(default_output.contains("Showing 2/2 peers\n"));
+        let unnamed_pos = default_output.find("01:23:45").unwrap();
+        let named_pos = default_output.find("AD:DE:7E").unwrap();
+        assert!(unnamed_pos < named_pos);
+
+        // --named-only / -n hides unnamed peers.
+        for flag in ["--named-only", "-n"] {
+            let named_only_output = get_peers(&[flag], &state);
+            assert!(fields.is_match(&named_only_output));
+            assert!(named_only_output.contains("Showing 1/2 peers\n"));
+            assert!(!named_only_output.contains("01:23:45"));
+            assert!(named_only_output.contains("AD:DE:7E"));
+        }
 
         // No matches prints nothing.
         assert!(!fields.is_match(&get_peers(&["nomatch"], &state)));
-        assert!(get_peers(&["nomatch"], &state).contains("0/2 peers"));
+        assert!(get_peers(&["nomatch"], &state).contains("Showing 0/2 peers\n"));
         assert!(!get_peers(&["nomatch"], &state).contains("01:23:45"));
         assert!(!get_peers(&["nomatch"], &state).contains("AD:DE:7E"));
 
-        // We can match either one
-        assert!(get_peers(&["01:23"], &state).contains("1/2 peers"));
+        // We can match either peer without --named-only, and combine --named-only with a filter.
+        assert!(get_peers(&["01:23"], &state).contains("Showing 1/2 peers\n"));
         assert!(get_peers(&["01:23"], &state).contains("01:23:45"));
-        assert!(get_peers(&["abcd"], &state).contains("1/2 peers"));
+        assert!(get_peers(&["abcd"], &state).contains("Showing 1/2 peers\n"));
         assert!(get_peers(&["beef"], &state).contains("AD:DE:7E"));
+        assert!(get_peers(&["--named-only", "Sapphire"], &state).contains("AD:DE:7E"));
+        assert!(get_peers(&["Sapphire", "-n"], &state).contains("AD:DE:7E"));
+        assert_eq!(get_peers(&["--named-only", "01:23"], &state), "Showing 0/2 peers\n");
+        assert_eq!(get_peers(&["01:23", "-n"], &state), "Showing 0/2 peers\n");
+
+        // Unrecognized flags or extra positional arguments return usage.
+        let expected_usage = format!("usage: {}", Cmd::ShowPeers.usage());
+        assert_eq!(get_peers(&["--unknown"], &state), expected_usage);
+        assert_eq!(get_peers(&["--all"], &state), expected_usage);
+        assert_eq!(get_peers(&["01:23", "beef"], &state), expected_usage);
     }
 
     #[test]
@@ -883,27 +913,145 @@ mod tests {
         // Fields for table view of peers
         let fields = Regex::new(r"PeerId[ \t]*\|[ \t]*Address[ \t]*\|[ \t]*Technology[ \t]*\|[ \t]*Name[ \t]*\|[ \t]*Appearance[ \t]*\|[ \t]*Connected[ \t]*\|[ \t]*Bonded").unwrap();
 
-        // Empty arguments matches everything
-        assert!(fields.is_match(&get_peers(&[], &state)));
-        assert!(get_peers(&[], &state).contains("2/2 peers"));
-        assert!(get_peers(&[], &state).contains("01:23:45"));
-        assert!(get_peers(&[], &state).contains("AD:DE:7E"));
+        // Default (empty arguments) shows all peers without extra lines between rows, with named
+        // peers listed last.
+        let default_output = get_peers(&[], &state);
+        assert!(fields.is_match(&default_output));
+        assert!(default_output.starts_with("Showing 2/2 peers\n"));
+        let lines: Vec<&str> = default_output.lines().collect();
+        // Summary line, title row, single header separator, and 2 peer rows (no blank line or
+        // inter-row separators).
+        assert_eq!(lines.len(), 5);
+        assert!(lines[3].contains("01:23:45"));
+        assert!(lines[4].contains("AD:DE:7E"));
+
+        // --named-only / -n hides unnamed peers.
+        for flag in ["--named-only", "-n"] {
+            let named_only_output = get_peers(&[flag], &state);
+            assert!(fields.is_match(&named_only_output));
+            assert!(named_only_output.starts_with("Showing 1/2 peers\n"));
+            assert!(!named_only_output.contains("01:23:45"));
+            assert!(named_only_output.contains("AD:DE:7E"));
+            assert_eq!(named_only_output.lines().count(), 4);
+        }
 
         // No matches prints nothing.
         assert!(!fields.is_match(&get_peers(&["nomatch"], &state)));
-        assert!(get_peers(&["nomatch"], &state).contains("0/2 peers"));
+        assert!(get_peers(&["nomatch"], &state).contains("Showing 0/2 peers\n"));
         assert!(!get_peers(&["nomatch"], &state).contains("01:23:45"));
         assert!(!get_peers(&["nomatch"], &state).contains("AD:DE:7E"));
 
-        // We can match either one
-        assert!(get_peers(&["01:23"], &state).contains("1/2 peers"));
+        // We can match either peer without --named-only, and combine --named-only with a filter.
+        assert!(get_peers(&["01:23"], &state).contains("Showing 1/2 peers\n"));
         assert!(get_peers(&["01:23"], &state).contains("01:23:45"));
-        assert!(get_peers(&["abcd"], &state).contains("1/2 peers"));
+        assert!(get_peers(&["abcd"], &state).contains("Showing 1/2 peers\n"));
         assert!(get_peers(&["beef"], &state).contains("AD:DE:7E"));
+        assert!(get_peers(&["--named-only", "Sapphire"], &state).contains("AD:DE:7E"));
+        assert!(get_peers(&["Sapphire", "-n"], &state).contains("AD:DE:7E"));
+        assert_eq!(get_peers(&["--named-only", "01:23"], &state), "Showing 0/2 peers\n");
+        assert_eq!(get_peers(&["01:23", "-n"], &state), "Showing 0/2 peers\n");
+
+        // Unrecognized flags or extra positional arguments return usage.
+        let expected_usage = format!("usage: {}", Cmd::ListPeers.usage());
+        assert_eq!(get_peers(&["-z"], &state), expected_usage);
+        assert_eq!(get_peers(&["--all"], &state), expected_usage);
+        assert_eq!(get_peers(&["01:23", "beef"], &state), expected_usage);
+    }
+
+    #[fuchsia::test]
+    fn test_get_peers_named_only_and_sorting() {
+        // Empty peer map still reports no known peers.
+        let empty_state = Mutex::new(State::new());
+        assert_eq!(get_peers(&[], &empty_state, false), "No known peers");
+        assert_eq!(get_peers(&["--named-only"], &empty_state, false), "No known peers");
+
+        // All peers unnamed: default shows all of them; --named-only hides all of them.
+        let mut only_unnamed = State::new();
+        let _ = only_unnamed.peers.insert(
+            PeerId(0x1001),
+            named_peer(PeerId(0x1001), Address::Public([1, 0, 0, 0, 0, 0]), None),
+        );
+        let _ = only_unnamed.peers.insert(
+            PeerId(0x1002),
+            named_peer(PeerId(0x1002), Address::Public([2, 0, 0, 0, 0, 0]), None),
+        );
+        let _ = only_unnamed.peers.insert(
+            PeerId(0x1003),
+            named_peer(PeerId(0x1003), Address::Public([3, 0, 0, 0, 0, 0]), None),
+        );
+        let only_unnamed = Mutex::new(only_unnamed);
+        assert!(get_peers(&[], &only_unnamed, false).starts_with("Showing 3/3 peers\n"));
+        assert_eq!(get_peers(&["--named-only"], &only_unnamed, false), "Showing 0/3 peers\n");
+        assert_eq!(get_peers(&["-n"], &only_unnamed, false), "Showing 0/3 peers\n");
+
+        // Mixed unnamed and named peers: named peers always sort last (after unnamed peers, even
+        // connected + bonded ones), and connected + bonded peers sort last within each group.
+        let mut mixed = State::new();
+        let _ = mixed.peers.insert(
+            PeerId(0x2000),
+            custom_peer(PeerId(0x2000), Address::Public([0xDD, 0, 0, 0, 0, 0]), false, false, None),
+        );
+        let _ = mixed.peers.insert(
+            PeerId(0x2003),
+            custom_peer(PeerId(0x2003), Address::Public([0xCC, 0, 0, 0, 0, 0]), true, true, None),
+        );
+        let _ = mixed.peers.insert(
+            PeerId(0x2001),
+            named_peer(
+                PeerId(0x2001),
+                Address::Public([0xAA, 0, 0, 0, 0, 0]),
+                Some("Headphones".to_string()),
+            ),
+        );
+        let mut connected_named = named_peer(
+            PeerId(0x2002),
+            Address::Public([0xBB, 0, 0, 0, 0, 0]),
+            Some("Speaker".to_string()),
+        );
+        connected_named.connected = true;
+        connected_named.bonded = true;
+        let _ = mixed.peers.insert(PeerId(0x2002), connected_named);
+        let mixed = Mutex::new(mixed);
+
+        for full_details in [false, true] {
+            let all_output = get_peers(&[], &mixed, full_details);
+            assert!(all_output.starts_with("Showing 4/4 peers\n"));
+            let unnamed_disconnected_pos = all_output.find("00:00:00:00:00:DD").unwrap();
+            let unnamed_connected_pos = all_output.find("00:00:00:00:00:CC").unwrap();
+            let headphones_pos = all_output.find("Headphones").unwrap();
+            let speaker_pos = all_output.find("Speaker").unwrap();
+            assert!(unnamed_disconnected_pos < unnamed_connected_pos);
+            assert!(unnamed_connected_pos < headphones_pos);
+            assert!(headphones_pos < speaker_pos);
+
+            let named_output = get_peers(&["--named-only"], &mixed, full_details);
+            assert!(named_output.starts_with("Showing 2/4 peers\n"));
+            assert!(!named_output.contains("00:00:00:00:00:DD"));
+            assert!(!named_output.contains("00:00:00:00:00:CC"));
+            assert!(
+                named_output.find("Headphones").unwrap() < named_output.find("Speaker").unwrap()
+            );
+        }
     }
 
     #[test]
     fn cmp_peers_correctly_orders_peers() {
+        // Sorts named peers after unnamed peers (at the bottom of the list), both with matching
+        // connection state and when the unnamed peer is connected and bonded.
+        let named = named_peer(
+            PeerId(0x1111),
+            Address::Public([3, 0, 0, 0, 0, 0]),
+            Some("Sapphire".to_string()),
+        );
+        let unnamed_disconnected =
+            custom_peer(PeerId(0x2221), Address::Public([5, 0, 0, 0, 0, 0]), false, false, None);
+        let unnamed_connected =
+            custom_peer(PeerId(0x2222), Address::Public([4, 0, 0, 0, 0, 0]), true, true, None);
+        assert_eq!(cmp_peers(&unnamed_disconnected, &named), Ordering::Less);
+        assert_eq!(cmp_peers(&named, &unnamed_disconnected), Ordering::Greater);
+        assert_eq!(cmp_peers(&unnamed_connected, &named), Ordering::Less);
+        assert_eq!(cmp_peers(&named, &unnamed_connected), Ordering::Greater);
+
         // Sorts connected correctly
         let peer_a =
             custom_peer(PeerId(0xbeef), Address::Public([1, 0, 0, 0, 0, 0]), false, false, None);

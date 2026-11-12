@@ -92,15 +92,17 @@ gen_commands! {
         ),
         ListPeers = (
             "list-peers",
-            [],
+            ["--named-only|-n"],
             ["filter"],
-            "Show all known peers in a summarized view (optionally filtered)",
+            "Show all known peers in a summarized view \
+             (pass --named-only|-n to hide unnamed peers; optionally filtered)",
         ),
         ShowPeers = (
             "show-peers",
-            [],
+            ["--named-only|-n"],
             ["filter"],
-            "Show details for all known peers (optionally filtered)",
+            "Show details for all known peers \
+             (pass --named-only|-n to hide unnamed peers; optionally filtered)",
         ),
         Peer = (
             "peer",
@@ -238,5 +240,7 @@ mod tests {
         let source = command_source(Arc::new(Mutex::new(State::new())));
         assert!(source.command_names().contains(&"discoverable".to_string()));
         assert_eq!(source.hint("peer"), Some("<id|addr> ".to_string()));
+        assert_eq!(source.hint("list-peers"), Some("[--named-only|-n] <filter> ".to_string()));
+        assert_eq!(source.hint("show-peers"), Some("[--named-only|-n] <filter> ".to_string()));
     }
 }
