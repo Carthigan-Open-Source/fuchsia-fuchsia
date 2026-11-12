@@ -6,9 +6,10 @@
 #include <fidl/test/imported/cpp/fidl.h>
 
 #include <gtest/gtest.h>
-#include <src/lib/fxl/test/test_settings.h>
-#include <src/tests/fidl/compatibility/helpers.h>
-#include <src/tests/fidl/compatibility/hlcpp_client_app.h>
+
+#include "src/lib/fxl/test/test_settings.h"
+#include "src/tests/fidl/compatibility/helpers.h"
+#include "src/tests/fidl/compatibility/hlcpp_client_app.h"
 
 using fidl::test::compatibility::ArraysStruct;
 using fidl::test::compatibility::Echo_EchoArraysWithError_Result;

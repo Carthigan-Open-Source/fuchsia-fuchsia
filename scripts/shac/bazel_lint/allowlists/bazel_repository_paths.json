@@ -384,38 +384,6 @@
             ]
         },
         {
-            "path": "src/tests/fidl/compatibility/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/tests/fidl/compatibility/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "cpp"
-            ]
-        },
-        {
-            "path": "src/tests/fidl/compatibility/hlcpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "hlcpp"
-            ]
-        },
-        {
-            "path": "src/tests/fidl/compatibility/llcpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "llcpp"
-            ]
-        },
-        {
-            "path": "src/tests/fidl/compatibility/rust/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "rust"
-            ]
-        },
-        {
             "path": "src/tests/fidl/dynsuite/client_suite/harness/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [

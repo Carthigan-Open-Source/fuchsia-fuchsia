@@ -19,7 +19,7 @@ async fn config_server(stream: ConfigRequestStream) {
                         .iter()
                         .map(|s| format!("fidl-compatibility-test-{s}#meta/impl.cm"))
                         .collect::<Vec<_>>();
-                    // LINT.ThenChange(BUILD.gn)
+                    // LINT.ThenChange(BUILD.bazel)
                     responder.send(&impls).expect("sent response");
                 }
                 _ => {}
