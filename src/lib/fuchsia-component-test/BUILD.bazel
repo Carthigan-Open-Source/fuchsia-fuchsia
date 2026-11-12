@@ -79,6 +79,7 @@ expect_includes(
     visibility = [
         "//examples/components/runner/colocated/integration_tests:__pkg__",
         "//sdk/lib/sys/component/cpp/testing:__pkg__",
+        "//src/factory/factoryctl:__pkg__",
         "//src/lib/fidl/rust/fidl-contrib:__pkg__",
         "//src/lib/fuchsia-component-test/tests:__pkg__",
         "//src/storage/ext4/server:__pkg__",
