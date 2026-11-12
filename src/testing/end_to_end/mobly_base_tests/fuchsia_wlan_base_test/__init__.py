@@ -25,6 +25,9 @@ from openwrt_access_point import OpenWrtAP
 # Time to wait for a WLAN interface to become available.
 INTERFACE_TIMEOUT = 30
 
+# Default attenuation in dB for attenuator-equipped testbeds.
+DEFAULT_ATTENUATION = 15
+
 
 class FuchsiaWlanBaseTest(fuchsia_base_test.FuchsiaBaseTest):
     """Wlan base test class."""
@@ -75,9 +78,13 @@ class FuchsiaWlanBaseTest(fuchsia_base_test.FuchsiaBaseTest):
             )
             or []
         )
+        # Set a default attenuation for tests which don't explicitly control the attenuator.
+        self.reset_attenuators()
+
+    def reset_attenuators(self) -> None:
+        """Resets all attenuators to the default attenuation."""
         for attn in self.attenuators:
-            # Set a default attenuation for tests which don't explicitly control the attenuator.
-            attn.set_atten(15)
+            attn.set_atten(DEFAULT_ATTENUATION)
 
     async def setup_test(self) -> None:
         await super().setup_test()
@@ -131,6 +138,7 @@ class FuchsiaWlanBaseTest(fuchsia_base_test.FuchsiaBaseTest):
                 logging.warning(f"Failed to download iPerf server logs: {e}")
 
     async def teardown_test(self) -> None:
+        self.reset_attenuators()
         for openwrt_ap in self.openwrt_aps:
             try:
                 openwrt_ap.download_logs(
