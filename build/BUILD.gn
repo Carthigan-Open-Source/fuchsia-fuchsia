@@ -216,6 +216,7 @@ if (is_host) {
       "testing/formal_verification/lake_audit_test.py",
       "testing/formal_verification/verify.py",
       "testing/formal_verification/verify_test.py",
+      "testing/golden_test.py",
       "testing/python_build_time_tests.py",
       "testing/run_target_test_and_host_script.py",
       "testing/verify_files_match.py",
