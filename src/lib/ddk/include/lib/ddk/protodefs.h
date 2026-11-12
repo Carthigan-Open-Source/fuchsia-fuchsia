@@ -64,7 +64,7 @@ DDK_PROTOCOL_DEF(USB_DBC,                 44,   "usb-dbc", 0) // Debug Capabilit
 DDK_PROTOCOL_DEF(USB_TESTER,              45,   "usb-tester", 0)
 // 46 was usb-fwloader
 DDK_PROTOCOL_DEF(BT_HCI,                  47,   "bt-hci", 0)
-DDK_PROTOCOL_DEF(BT_EMULATOR,             48,   "bt-emulator", 0)  // Bluetooth hardware emulator interface
+// 48 was bt-emulator
 DDK_PROTOCOL_DEF(BT_TRANSPORT,            49,   "bt-transport", 0)
 DDK_PROTOCOL_DEF(BT_HOST,                 50,   "bt-host", 0)
 DDK_PROTOCOL_DEF(BT_GATT_SVC,             51,   "bt-gatt-svc", 0)
