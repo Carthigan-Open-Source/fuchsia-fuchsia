@@ -2,10 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-fuchsia_package("stash_ctl") {
-  deps = [ ":bin" ]
+bazel_fuchsia_package("stash_ctl") {
+  bazel_config = "fuchsia_platform"
+  package_name = "stash_ctl"
 }
 
 group("tests") {
