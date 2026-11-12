@@ -25,6 +25,7 @@ test_suite(
     tests = [
         "//src/ui/bin/scene_manager:tests",
         "//src/ui/bin/virtual_keyboard_manager/tests",
+        "//src/ui/input/lib/injector/tests",
         "//src/ui/lib/debug_telemetry:tests",
         "//src/ui/lib/diagnostic_overlay:tests",
         "//src/ui/lib/focus_chain_provider:tests",
