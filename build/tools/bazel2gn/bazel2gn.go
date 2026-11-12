@@ -556,14 +556,18 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments) ([]strin
 		// GN fails on a second assignment to the same variable, so reject raw
 		// attributes that set a variable bazel2gn already sets for this rule.
 		for _, e := range extra {
-			extraName := strings.TrimSpace(strings.SplitN(e, "=", 2)[0])
-			for _, raw := range rawAttrs {
-				if strings.TrimSpace(strings.SplitN(raw, "=", 2)[0]) == extraName {
-					return nil, fmt.Errorf("bazel2gn always sets `%s` on %s; remove the `# @bazel2gn:raw_attribute:%s` annotation", e, bazelRule, extraName)
-				}
+			if extraName := gnAssignedName(e); rawAttrsAssign(rawAttrs, extraName) {
+				return nil, fmt.Errorf("bazel2gn always sets `%s` on %s; remove the `# @bazel2gn:raw_attribute:%s` annotation", e, bazelRule, extraName)
 			}
 		}
 		ret = append(ret, indent(extra, 1)...)
+	}
+	// Unlike `extraGnExpressionByRules`, a raw attribute that sets the same
+	// variable replaces the default instead of failing.
+	for _, d := range defaultGnExpressionByRules[bazelRule] {
+		if !rawAttrsAssign(rawAttrs, gnAssignedName(d)) {
+			ret = append(ret, indent([]string{d}, 1)...)
+		}
 	}
 	ret = append(ret, indent(rawAttrs, 1)...)
 
@@ -1298,6 +1302,27 @@ func transformersFromComments(comments *syntax.Comments) ([]transformer, error) 
 		return nil, err
 	}
 	return append(before, suffix...), nil
+}
+
+// gnAssignedName returns the variable that a GN assignment such as
+// `enable_mypy = false` replaces. It returns "" for `+=` and `-=`, which modify
+// a variable's existing value instead of replacing it: a raw `x += ...` neither
+// conflicts with nor replaces a generated `x = ...`, and needs it to come first.
+func gnAssignedName(assignment string) string {
+	name, _, _ := strings.Cut(assignment, "=")
+	name = strings.TrimSpace(name)
+	if strings.HasSuffix(name, "+") || strings.HasSuffix(name, "-") {
+		return ""
+	}
+	return name
+}
+
+// rawAttrsAssign reports whether any of `rawAttrs` assigns the GN variable
+// `name`. It's always false for an empty `name` (from a `+=` or `-=`).
+func rawAttrsAssign(rawAttrs []string, name string) bool {
+	return name != "" && slices.ContainsFunc(rawAttrs, func(raw string) bool {
+		return gnAssignedName(raw) == name
+	})
 }
 
 // rawAttributesFromComments extracts raw GN lines from `@bazel2gn:raw_attribute:`

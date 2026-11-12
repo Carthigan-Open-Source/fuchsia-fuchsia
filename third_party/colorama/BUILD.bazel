@@ -16,7 +16,6 @@ license(
 )
 
 # TODO: Verify whether colorama should use target_compatible_with (was not gated by if (is_host) in GN).
-# @bazel2gn:raw_attribute:enable_mypy = false
 # @bazel2gn:raw_attribute:source_root = "colorama/colorama"
 py_library(
     name = "colorama",

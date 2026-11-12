@@ -16,9 +16,8 @@ license(
     license_text = "src/LICENSE",
 )
 
-# GN python_library specifies enable_mypy and source_root.
+# GN python_library specifies source_root.
 # TODO(https://fxbug.dev/570694755): Verify whether portpicker should use target_compatible_with (was not gated by if (is_host) in GN).
-# @bazel2gn:raw_attribute:enable_mypy = false
 # @bazel2gn:raw_attribute:source_root = "src/src"
 py_library(
     name = "portpicker",

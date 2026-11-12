@@ -49,4 +49,5 @@ python_library("assembly") {
     "//build/python/modules/depfile",
     "//build/python/modules/serialization",
   ]
+  enable_mypy = false
 }

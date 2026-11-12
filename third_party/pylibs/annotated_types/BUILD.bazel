@@ -16,8 +16,7 @@ license(
     license_text = "src/LICENSE",
 )
 
-# TODO(https://fxbug.dev/584376026): bazel2gn does not translate py_library to enable_mypy, library_name, source_root, or non-.py data in sources.
-# @bazel2gn:raw_attribute:enable_mypy = false
+# TODO(https://fxbug.dev/584376026): bazel2gn does not translate py_library to library_name, source_root, or non-.py data in sources.
 # @bazel2gn:raw_attribute:library_name = "annotated_types"
 # @bazel2gn:raw_attribute:source_root = "src/annotated_types"
 # @bazel2gn:raw_attribute:sources += [ "py.typed" ]

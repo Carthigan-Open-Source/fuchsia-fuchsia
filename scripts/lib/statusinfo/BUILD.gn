@@ -64,5 +64,6 @@ if (is_host) {
       "//tools/devshell/python/test-category:*",
     ]
     deps = [ "//third_party/colorama" ]
+    enable_mypy = false
   }
 }

@@ -27,7 +27,8 @@ motivation, and comment annotations.
 -   [`constants.go`](./constants.go): Rule-to-GN-template mappings
     (`bazelRuleToGNTemplate`, `noGNEquivalent`), attribute omissions
     (`attrsToOmitByRules`), attribute renames (`commonAttrMap`,
-    `attrMapsByRules`), extra GN expressions (`extraGnExpressionByRules`),
+    `attrMapsByRules`), extra GN expressions (`extraGnExpressionByRules`,
+    `defaultGnExpressionByRules`),
     assignment operators (`bazelAttrToGNAssignmentOps`), platform constraints,
     `coptToConfig`, third-party repo mappings, and `@bazel2gn:*` annotation
     prefixes.
@@ -131,7 +132,9 @@ When adding support for a Bazel rule or attribute, check all five touchpoints:
         shared across rules). Compose maps with `mustMergeMaps`; duplicate keys
         panic at startup.
     -   Add fixed GN assignments required by a rule (e.g., `sdk = "shared"`,
-        `testonly = true`) to `extraGnExpressionByRules`.
+        `testonly = true`) to `extraGnExpressionByRules`, and GN assignments
+        that a `# @bazel2gn:raw_attribute:` may override (e.g.
+        `enable_mypy = false`) to `defaultGnExpressionByRules`.
     -   Add attributes requiring `+=` or `-=` in GN (such as `configs`,
         `build_flags`, `disable_build_flags`) to `bazelAttrToGNAssignmentOps`.
 3.  **Value transformers ([`bazel2gn.go`](./bazel2gn.go) &

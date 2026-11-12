@@ -518,6 +518,36 @@ rustc_binary("bin") {
 }
 ```
 
+#### Python mypy
+
+Bazel type checks `py_library()` and `py_binary()` targets with
+[Pyrefly][pyrefly] through `pyrefly_aspect`, so `bazel2gn` adds
+`enable_mypy = false` to their GN copies instead of type checking the same
+sources again with [mypy][mypy]. Pyrefly skips targets under `third_party/` and
+`prebuilt/`, and targets tagged `no-pyrefly`, so such targets are not type
+checked by either build unless they override the default.
+Without mypy, a GN `python_library()` also stops providing type information to
+GN consumers that still run mypy, so they treat it as an untyped import. To keep
+running mypy in GN, override the default with a `# @bazel2gn:raw_attribute:`
+annotation:
+
+```bzl
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "lib",
+    srcs = ["lib.py"],
+)
+```
+
+is synced to:
+
+```gn
+python_library("lib") {
+  sources = [ "lib.py" ]
+  enable_mypy = true
+}
+```
+
 ### Starlark vs GN
 
 [Starlark][starlark] is the language of Bazel for defining build targets, while
@@ -833,3 +863,5 @@ directive:
 [goembed]: https://pkg.go.dev/embed
 [starlark]: https://bazel.build/rules/language
 [gnreference]: https://gn.googlesource.com/gn/+/main/docs/reference.md
+[mypy]: https://mypy-lang.org/
+[pyrefly]: https://pyrefly.org/

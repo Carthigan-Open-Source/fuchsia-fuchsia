@@ -112,6 +112,7 @@ if (is_host) {
       "//build/scripts:*",
     ]
     deps = [ ":select_auth_method" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -121,6 +122,7 @@ if (is_host) {
       ":*",
       "//build/scripts:*",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -131,6 +133,7 @@ if (is_host) {
       "//build/scripts:*",
     ]
     deps = [ ":apt" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -144,6 +147,7 @@ if (is_host) {
       ":apt",
       ":gcloud",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -154,5 +158,6 @@ if (is_host) {
       "//build/scripts:*",
     ]
     deps = [ ":gcloud" ]
+    enable_mypy = false
   }
 }

@@ -17,9 +17,8 @@ license(
 )
 
 # TODO(https://fxbug.dev/570694755): Verify whether tenacity should use target_compatible_with (was not gated by if (is_host) in GN).
-# GN python_library() uses enable_mypy and source_root, which have no Bazel py_library() equivalents
-# (Bazel uses imports = ["src"] and skips third_party/ in the pyrefly aspect).
-# @bazel2gn:raw_attribute:enable_mypy = false
+# GN python_library() uses source_root, which has no Bazel py_library() equivalent
+# (Bazel uses imports = ["src"]).
 # @bazel2gn:raw_attribute:source_root = "src/tenacity"
 py_library(
     name = "tenacity",

@@ -187,6 +187,7 @@ py_binary(
 	sources = [
 		"__init__.py",
 	]
+	enable_mypy = false
 }
 python_binary("generate_version_history_bin") {
 	sources = [
@@ -196,6 +197,7 @@ python_binary("generate_version_history_bin") {
 	deps = [
 		":generate_version_history",
 	]
+	enable_mypy = false
 }`,
 		},
 		{
@@ -3662,6 +3664,68 @@ cc_binary(
 		"main.cc",
 	]
 	output_name = "far"
+}`,
+		},
+		{
+			name: "raw_attribute replaces default enable_mypy on py_library",
+			bazel: `# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+	name = "lib",
+	srcs = ["lib.py"],
+)`,
+			wantGN: `python_library("lib") {
+	sources = [
+		"lib.py",
+	]
+	enable_mypy = true
+}`,
+		},
+		{
+			name: "raw_attribute replaces default enable_mypy on py_binary",
+			bazel: `# @bazel2gn:raw_attribute:enable_mypy=true
+py_binary(
+	name = "bin",
+	srcs = ["main.py"],
+	main = "main.py",
+)`,
+			wantGN: `python_binary("bin") {
+	sources = [
+		"main.py",
+	]
+	main_source = "main.py"
+	enable_mypy=true
+}`,
+		},
+		{
+			name: "unrelated raw_attribute keeps default enable_mypy",
+			bazel: `# @bazel2gn:raw_attribute:testonly = true
+py_library(
+	name = "lib",
+	srcs = ["lib.py"],
+)`,
+			wantGN: `python_library("lib") {
+	sources = [
+		"lib.py",
+	]
+	enable_mypy = false
+	testonly = true
+}`,
+		},
+		{
+			// `+=` modifies the default instead of replacing it, so the default
+			// must still come first.
+			name: "augmented raw_attribute keeps default enable_mypy",
+			bazel: `# @bazel2gn:raw_attribute:enable_mypy += true
+py_library(
+	name = "lib",
+	srcs = ["lib.py"],
+)`,
+			wantGN: `python_library("lib") {
+	sources = [
+		"lib.py",
+	]
+	enable_mypy = false
+	enable_mypy += true
 }`,
 		},
 		{

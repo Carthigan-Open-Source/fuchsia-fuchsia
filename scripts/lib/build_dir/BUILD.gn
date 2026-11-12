@@ -61,5 +61,6 @@ if (is_host) {
       "//scripts/lib/package_server:*",
       "//tools/devshell/python/status:*",
     ]
+    enable_mypy = false
   }
 }

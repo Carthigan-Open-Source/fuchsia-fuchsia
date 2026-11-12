@@ -44,4 +44,5 @@ python_library("serialization") {
     "//build/scripts:*",
     "//tools/devshell/*",
   ]
+  enable_mypy = false
 }

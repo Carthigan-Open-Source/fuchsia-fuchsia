@@ -41,5 +41,6 @@ if (is_host) {
       "//src/memory/tools/debug_json:*",
       "//src/memory/tools/images_json:*",
     ]
+    enable_mypy = false
   }
 }

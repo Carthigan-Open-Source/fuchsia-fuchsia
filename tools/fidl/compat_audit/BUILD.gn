@@ -37,6 +37,7 @@ if (is_host) {
       ":*",
       "//tools/fidl:*",
     ]
+    enable_mypy = false
     deps = [ "//tools/fidl/platform-ir:platform_ir_HEAD($default_toolchain)" ]
     data_sources = [ "$root_build_dir/platform-ir-HEAD.json" ]
     data_package_name = "compat_audit_data"

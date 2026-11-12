@@ -17,8 +17,7 @@ license(
 )
 
 # TODO(https://fxbug.dev/570694755): Verify whether parameterized should use target_compatible_with (was not gated by if (is_host) in GN).
-# GN python_library() uses enable_mypy and source_root instead of py_library() attributes.
-# @bazel2gn:raw_attribute:enable_mypy = false
+# GN python_library() uses source_root instead of py_library() attributes.
 # @bazel2gn:raw_attribute:source_root = "src/parameterized"
 py_library(
     name = "parameterized",

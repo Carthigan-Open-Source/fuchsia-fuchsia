@@ -401,17 +401,20 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   python_library("bazel_compdb_utils") {
     sources = [ "bazel_compdb_utils.py" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("git_test_utils") {
     sources = [ "git_test_utils.py" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("get_git_head_commit") {
     sources = [ "get_git_head_commit.py" ]
     deps = [ "//build/git:git_utils" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -423,22 +426,26 @@ if (is_host) {
       "//build/beads/scripts:*",
       "//build/ninja_implicit_inputs:*",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("compute_content_hash") {
     sources = [ "compute_content_hash.py" ]
     deps = [ ":get_git_head_commit" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("stdio_redirection") {
     sources = [ "stdio_redirection.py" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("thread_pool_helpers") {
     sources = [ "thread_pool_helpers.py" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -448,17 +455,20 @@ if (is_host) {
       ":build_utils",
       ":thread_pool_helpers",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("bazel_build_events") {
     sources = [ "bazel_build_events.py" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("generate_fx_host_tool") {
     sources = [ "generate_fx_host_tool.py" ]
     deps = [ ":runfiles_utils" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -468,6 +478,7 @@ if (is_host) {
       ":build_utils",
       ":runfiles_utils",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -477,6 +488,7 @@ if (is_host) {
       ":*",
       "//build/scripts:*",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -487,23 +499,27 @@ if (is_host) {
       ":bazel_invocation",
       ":build_utils",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("runfiles_utils") {
     sources = [ "runfiles_utils.py" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("bazel_rust_analyzer_utils") {
     sources = [ "bazel_rust_analyzer_utils.py" ]
     deps = [ ":build_utils" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("bazel_source_path_mapper") {
     sources = [ "bazel_source_path_mapper.py" ]
     deps = [ ":build_utils" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -514,11 +530,13 @@ if (is_host) {
       "//build/beads/scripts:*",
     ]
     deps = [ ":build_utils" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("bazel_build_flags") {
     sources = [ "bazel_build_flags.py" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -529,16 +547,19 @@ if (is_host) {
       ":build_utils",
       ":workspace_utils",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("bazel_repository_utils") {
     sources = [ "bazel_repository_utils.py" ]
     deps = [ ":build_utils" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("fetch_cipd_prebuilt") {
     sources = [ "fetch_cipd_prebuilt.py" ]
+    enable_mypy = false
   }
 }

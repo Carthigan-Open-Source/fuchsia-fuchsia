@@ -144,11 +144,13 @@ if (is_host) {
       ":ninja_artifacts",
       "//build/bazel/scripts:build_utils",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("build_api_filter") {
     sources = [ "build_api_filter.py" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -159,6 +161,7 @@ if (is_host) {
       "//build:*",
       "//build/bazel/scripts:*",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -169,6 +172,7 @@ if (is_host) {
       ":gn_ninja_outputs",
       "//build/bazel/scripts:build_utils",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -178,6 +182,7 @@ if (is_host) {
       ":gn_ninja_outputs",
       "//build/bazel/scripts:build_utils",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -187,6 +192,7 @@ if (is_host) {
       ":*",
       "//build/ninja_implicit_inputs:*",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -197,17 +203,20 @@ if (is_host) {
       "//build/beads/scripts:*",
       "//build/ninja_implicit_inputs:*",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("ninja_artifacts") {
     sources = [ "ninja_artifacts.py" ]
     deps = [ "//build/bazel/scripts:build_utils" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("script_commands") {
     sources = [ "script_commands.py" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -225,5 +234,6 @@ if (is_host) {
       ":script_commands",
       "//build/bazel/scripts:build_utils",
     ]
+    enable_mypy = false
   }
 }

@@ -99,5 +99,6 @@ if (is_host) {
     ]
     main_source = "sdk_ir.py"
     deps = [ "//build/python/modules/depfile" ]
+    enable_mypy = false
   }
 }

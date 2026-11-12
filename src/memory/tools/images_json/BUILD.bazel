@@ -11,7 +11,6 @@ package(default_applicable_licenses = ["//:license"])
 # TODO(b/366268742): Enable MyPy type checking
 # TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 # Note: Host-only target matching platform-only deps via target_compatible_with.
-# @bazel2gn:raw_attribute:enable_mypy = false
 py_library(
     name = "images_json",
     srcs = [

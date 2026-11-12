@@ -16,9 +16,8 @@ license(
     license_text = "src/LICENSE",
 )
 
-# Bazel py_library lacks GN's enable_mypy and source_root parameters
+# Bazel py_library lacks GN's source_root parameter
 # (TODO(https://fxbug.dev/570694755)).
-# @bazel2gn:raw_attribute:enable_mypy = false
 # @bazel2gn:raw_attribute:source_root = "//third_party/pyyaml/src/lib/yaml"
 py_library(
     name = "yaml",

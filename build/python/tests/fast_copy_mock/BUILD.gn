@@ -40,4 +40,5 @@ python_library("fast_copy_mock") {
     "//build/python/tests/assembly:*",
   ]
   deps = [ "//build/python/modules/assembly" ]
+  enable_mypy = false
 }

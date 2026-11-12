@@ -17,9 +17,8 @@ license(
 )
 
 # TODO(https://fxbug.dev/570694755): Verify whether snippet-uiautomator_testonly should use target_compatible_with (was not gated by if (is_host) in GN).
-# GN python_library requires explicit enable_mypy, library_name, and source_root
-# attributes that have no Bazel py_library counterpart.
-# @bazel2gn:raw_attribute:enable_mypy = false
+# GN python_library requires explicit library_name and source_root attributes
+# that have no Bazel py_library counterpart.
 # @bazel2gn:raw_attribute:library_name = "snippet_uiautomator"
 # @bazel2gn:raw_attribute:source_root = "src/snippet_uiautomator"
 py_library(

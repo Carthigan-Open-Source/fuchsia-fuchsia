@@ -407,6 +407,7 @@ if (is_host) {
       ":*",
       "//build/bazel/rules/idk/private:*",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -419,5 +420,6 @@ if (is_host) {
       ":*",
       "//build/sdk/generate_prebuild_idk/*",
     ]
+    enable_mypy = false
   }
 }

@@ -59,5 +59,6 @@ if (is_host) {
       "//scripts/disable_ctf_tests:*",
       "//sdk/ctf:*",
     ]
+    enable_mypy = false
   }
 }

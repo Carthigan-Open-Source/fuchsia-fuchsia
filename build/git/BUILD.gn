@@ -64,4 +64,5 @@ python_library("git_utils") {
     ":*",
     "//build/bazel/scripts:*",
   ]
+  enable_mypy = false
 }

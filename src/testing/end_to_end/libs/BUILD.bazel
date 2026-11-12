@@ -11,6 +11,9 @@ package(default_applicable_licenses = ["//:license"])
 # GN's explicit library_name = "libs" and source_root = "//src/testing/end_to_end/libs"
 # are the python_library defaults, matched here by name = "libs" and imports = [".."].
 # TODO(https://fxbug.dev/570694755): Verify whether libs should use target_compatible_with (was not gated by if (is_host) in GN).
+# Keep mypy in GN so GN-only consumers that run mypy (e.g. mobly_controller/*)
+# still get type information from this library.
+# @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "libs",
     srcs = [

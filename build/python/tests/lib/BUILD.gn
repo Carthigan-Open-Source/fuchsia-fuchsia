@@ -40,4 +40,5 @@ python_library("lib") {
     "//third_party/colorama/tests:*",
     "//third_party/jellyfish/tests:*",
   ]
+  enable_mypy = false
 }

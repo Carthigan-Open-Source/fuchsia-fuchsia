@@ -40,5 +40,6 @@ if (is_host) {
       "//scripts/lib/ffx_cmd:*",
       "//src/testing/end_to_end/honeydew:*",
     ]
+    enable_mypy = false
   }
 }

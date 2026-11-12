@@ -651,6 +651,18 @@ var extraGnExpressionByRules = map[string][]string{
 	"fx_cc_test_binary": {`testonly = true`, `emit_tool_path = false`},
 }
 
+// defaultGnExpressionByRules stores GN assignments that bazel2gn adds to targets
+// of a Bazel rule unless a `# @bazel2gn:raw_attribute:` annotation on the target
+// assigns the same variable, in which case the annotation replaces the default.
+var defaultGnExpressionByRules = map[string][]string{
+	// Bazel type checks Python targets with Pyrefly (`pyrefly_aspect`, opt out
+	// with `tags = ["no-pyrefly"]`), so running mypy on the GN copies of
+	// dual-built targets would only duplicate that check with a different type
+	// checker. Override with `# @bazel2gn:raw_attribute:enable_mypy = true`.
+	"py_binary":  {`enable_mypy = false`},
+	"py_library": {`enable_mypy = false`},
+}
+
 // These identifiers with the same meanings are represented differently in Bazel
 // and GN. specialIdentifiers maps from their Bazel representations to GN
 // representations.

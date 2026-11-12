@@ -67,6 +67,7 @@ if (is_host) {
       ":*",
       "//scripts/fxtest/python:*",
     ]
+    enable_mypy = false
     data_package_name = "data"
     data_sources = [
       "//tools/devshell/lib/agent_session_ids.txt",

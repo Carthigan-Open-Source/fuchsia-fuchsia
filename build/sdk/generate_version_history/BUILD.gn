@@ -42,6 +42,7 @@ if (is_host) {
       "//build:*",
       "//build/sdk/generate_version_history/*",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
@@ -54,5 +55,6 @@ if (is_host) {
       "//sdk:*",
     ]
     deps = [ ":generate_version_history" ]
+    enable_mypy = false
   }
 }

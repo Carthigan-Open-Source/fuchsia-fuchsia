@@ -96,17 +96,20 @@ if (is_host) {
       ":*",
       "//build/scripts:*",
     ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("system_profiler") {
     sources = [ "system_profiler.py" ]
     deps = [ ":procfs" ]
+    enable_mypy = false
   }
 }
 if (is_host) {
   python_library("hardware_profiler") {
     sources = [ "hardware_profiler.py" ]
     deps = [ ":procfs" ]
+    enable_mypy = false
   }
 }

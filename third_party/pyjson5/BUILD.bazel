@@ -17,7 +17,6 @@ license(
 )
 
 # TODO(https://fxbug.dev/570694755): Verify whether pyjson5 should use target_compatible_with (was not gated by if (is_host) in GN).
-# @bazel2gn:raw_attribute:enable_mypy = false
 # @bazel2gn:raw_attribute:library_name = "json5"
 # @bazel2gn:raw_attribute:source_root = "src/json5"
 py_library(
