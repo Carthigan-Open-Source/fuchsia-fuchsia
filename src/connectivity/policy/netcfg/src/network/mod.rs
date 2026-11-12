@@ -13,8 +13,8 @@ use fidl::endpoints::{ControlHandle as _, RequestStream as _};
 use futures::StreamExt as _;
 use log::{debug, error, info, warn};
 use policy_properties::NetworkTokenExt as _;
-use std::collections::HashMap;
 use std::collections::hash_map::{Entry, OccupiedEntry};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 mod reachability;
 mod token_registry;
@@ -443,8 +443,23 @@ impl RegisteredNetworks {
             }
             NetworkRegistryUpdate::UpdateDns(dns_servers) => {
                 let event = if self.dns_servers != dns_servers {
+                    let before: HashMap<NetworkId, Vec<fnet_name::DnsServer_>> = self
+                        .networks
+                        .keys()
+                        .map(|&id| (id, self.dns_servers_for_network(id)))
+                        .collect();
                     self.dns_servers = dns_servers;
-                    UpdateApplied::DnsChanged
+                    let changed_networks: BTreeSet<NetworkId> = before
+                        .into_iter()
+                        .filter_map(|(id, old_dns)| {
+                            (self.dns_servers_for_network(id) != old_dns).then_some(id)
+                        })
+                        .collect();
+                    if changed_networks.is_empty() {
+                        UpdateApplied::None
+                    } else {
+                        UpdateApplied::DnsChanged(changed_networks)
+                    }
                 } else {
                     UpdateApplied::None
                 };
@@ -532,6 +547,68 @@ impl RegisteredNetworks {
         }
     }
 
+    /// Returns the DNS servers scoped to `network_id`, followed by any static fallback
+    /// DNS servers, deduplicated by address.
+    fn dns_servers_for_network(&self, network_id: NetworkId) -> Vec<fnet_name::DnsServer_> {
+        let property_servers =
+            self.networks.get(&network_id).map(|p| p.dns_servers.as_slice()).unwrap_or_default();
+
+        // DNS servers for delegated networks are stored directly in property_servers
+        // on NetworkRegistry.Add/Update; reading them from self.dns_servers would return
+        // stale servers before NetCfg processes the update or miss them when a Fuchsia network
+        // is default. Only match Fuchsia dynamic sources (Dhcp, Ndp, Dhcpv6) here.
+        let registry_network_servers = self.dns_servers.iter().filter(move |d| match &d.source {
+            Some(
+                fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
+                    source_interface: Some(id),
+                    ..
+                })
+                | fnet_name::DnsServerSource::Ndp(fnet_name::NdpDnsServerSource {
+                    source_interface: Some(id),
+                    ..
+                })
+                | fnet_name::DnsServerSource::Dhcpv6(fnet_name::Dhcpv6DnsServerSource {
+                    source_interface: Some(id),
+                    ..
+                }),
+            ) => InterfaceId::try_from(*id).map(NetworkId::fuchsia) == Ok(network_id),
+            _ => false,
+        });
+
+        let fallback_static_servers = self.dns_servers.iter().filter(|d| match &d.source {
+            Some(
+                fnet_name::DnsServerSource::StaticSource(_)
+                | fnet_name::DnsServerSource::Delegated(fnet_name::DelegatedDnsServerSource {
+                    source_interface: None,
+                    ..
+                })
+                | fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
+                    source_interface: None,
+                    ..
+                })
+                | fnet_name::DnsServerSource::Ndp(fnet_name::NdpDnsServerSource {
+                    source_interface: None,
+                    ..
+                })
+                | fnet_name::DnsServerSource::Dhcpv6(fnet_name::Dhcpv6DnsServerSource {
+                    source_interface: None,
+                    ..
+                }),
+            )
+            | None => true,
+            _ => false,
+        });
+
+        let mut addresses = HashSet::new();
+        property_servers
+            .iter()
+            .chain(registry_network_servers)
+            .chain(fallback_static_servers)
+            .filter(|d| addresses.insert(d.address))
+            .cloned()
+            .collect()
+    }
+
     /// Returns the DNS servers for the default network if it is a Fuchsia network,
     /// otherwise returns a concatenation of DNS servers from all delegated networks.
     /// TODO(https://fxbug.dev/428712735): Remove once dns-resolver learns about DNS
@@ -552,7 +629,7 @@ impl RegisteredNetworks {
         }
     }
 
-    fn dns_servers_for_network<'a>(
+    fn inspect_dns_servers_for_network<'a>(
         &'a self,
         network_id: NetworkId,
         properties: &'a NetworkProperties,
@@ -622,7 +699,8 @@ impl RegisteredNetworks {
                     net_node.record_string("connectivity_state", connectivity_state.as_str());
                 }
 
-                let network_dns_servers = self.dns_servers_for_network(*network_id, properties);
+                let network_dns_servers =
+                    self.inspect_dns_servers_for_network(*network_id, properties);
 
                 if !network_dns_servers.is_empty() {
                     net_node.record_child("dns_servers", |dns_node| {
@@ -756,61 +834,8 @@ impl PropertyUpdates for fnp_properties::PropertyUpdate {
             return;
         }
 
-        let interface_id = network.network_id;
         self.dns_configuration = Some(fnp_properties::DnsConfiguration {
-            servers: Some(
-                network_registry
-                    .dns_servers
-                    .iter()
-                    .filter(|d| {
-                        match &d.source {
-                            Some(source) => match source {
-                                fnet_name::DnsServerSource::StaticSource(_) => true,
-                                // `extract_dns_servers` prefers IPv4 DNS
-                                // over IPv6 DNS when DNS servers are
-                                // provided by a delegated network.
-                                fnet_name::DnsServerSource::Delegated(
-                                    fnet_name::DelegatedDnsServerSource {
-                                        source_interface, ..
-                                    },
-                                ) => match (interface_id, source_interface) {
-                                    (_, None) => true,
-                                    (id1, Some(id2)) => {
-                                        Ok(id1)
-                                            == InterfaceId::try_from(*id2)
-                                                .map(|id| NetworkId::delegated(id))
-                                    }
-                                },
-                                fnet_name::DnsServerSource::Dhcp(
-                                    fnet_name::DhcpDnsServerSource { source_interface, .. },
-                                )
-                                | fnet_name::DnsServerSource::Ndp(
-                                    fnet_name::NdpDnsServerSource { source_interface, .. },
-                                )
-                                | fnet_name::DnsServerSource::Dhcpv6(
-                                    fnet_name::Dhcpv6DnsServerSource { source_interface, .. },
-                                ) => match (interface_id, source_interface) {
-                                    (_, None) => true,
-                                    (id1, Some(id2)) => {
-                                        Ok(id1)
-                                            == InterfaceId::try_from(*id2)
-                                                .map(|id| NetworkId::fuchsia(id))
-                                    }
-                                },
-
-                                _ => {
-                                    error!("unhandled DnsServerSource: {source:?}");
-                                    false
-                                }
-                            },
-
-                            // No source, assume static source, so include it.
-                            None => true,
-                        }
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            ),
+            servers: Some(network_registry.dns_servers_for_network(network.network_id)),
             ..Default::default()
         });
     }
@@ -890,8 +915,8 @@ enum UpdateApplied {
     /// No update was performed.
     None,
 
-    /// Whether the DNS servers changed.
-    DnsChanged,
+    /// The set of networks whose effective DNS servers changed.
+    DnsChanged(BTreeSet<NetworkId>),
 
     /// Network was added or updated, contains the NetworkId of the added network.
     NetworkChanged {
@@ -2150,10 +2175,6 @@ impl NetpolNetworksService {
             }
         }
 
-        if event != UpdateApplied::None {
-            self.current_generation.properties += 1;
-        }
-
         let mut property_watchers = HashMap::new();
         std::mem::swap(&mut self.property_watchers, &mut property_watchers);
 
@@ -2187,7 +2208,7 @@ impl NetpolNetworksService {
                 self.tokens.drop_if(|c| !c.is_default && c.network_id == network_id);
             }
             UpdateApplied::NetworkChanged { added: false, .. }
-            | UpdateApplied::DnsChanged
+            | UpdateApplied::DnsChanged(_)
             | UpdateApplied::None => {}
         }
 
@@ -2197,6 +2218,11 @@ impl NetpolNetworksService {
             std::mem::swap(&mut self.property_watchers, &mut property_watchers);
             self.maybe_notify_watchers();
             return;
+        }
+
+        let prev_generation = self.current_generation.properties;
+        if event != UpdateApplied::None {
+            self.current_generation.properties += 1;
         }
 
         if let UpdateApplied::NetworkChanged { network_id, .. } = event {
@@ -2240,8 +2266,14 @@ impl NetpolNetworksService {
                             }
                         }
                     }
-                    UpdateApplied::DnsChanged => {
-                        updates.add_dns(&self.network_registry, &network, registration.properties);
+                    UpdateApplied::DnsChanged(ref changed_networks) => {
+                        if changed_networks.contains(&network.network_id) {
+                            updates.add_dns(
+                                &self.network_registry,
+                                &network,
+                                registration.properties,
+                            );
+                        }
                     }
                     UpdateApplied::NetworkRemoved(_id) => {}
                     UpdateApplied::None => {}
@@ -2258,7 +2290,7 @@ impl NetpolNetworksService {
             // Update the client's generation state to keep them in sync with the global
             // properties generation.
             let has_updates = updates != fnp_properties::PropertyUpdate::default();
-            if self.generations_by_connection.properties(&id).is_some() {
+            if let Some(client_gen) = self.generations_by_connection.properties(&id) {
                 match (has_updates, registration.responder.take()) {
                     (true, Some(responder)) => {
                         // Sync generation and send update.
@@ -2268,8 +2300,14 @@ impl NetpolNetworksService {
                         }
                     }
                     (false, maybe_responder) => {
-                        // Sync generation to catch up and restore responder.
-                        self.generations_by_connection.set_properties(id, self.current_generation);
+                        // Only advance the client generation if it was already caught up prior to
+                        // this event. If the client is lagging behind prev_generation, it has an
+                        // unconsumed update from an earlier event while idle and must stay behind
+                        // so its next Watch call returns the pending update.
+                        if client_gen == prev_generation {
+                            self.generations_by_connection
+                                .set_properties(id, self.current_generation);
+                        }
                         registration.responder = maybe_responder;
                     }
                     (true, None) => {
@@ -4484,7 +4522,6 @@ mod tests {
             }
         );
     }
-
     async fn drive_request<T>(
         service: &mut NetpolNetworksService,
         request_future: impl Future<Output = Result<T, fidl::Error>>,
@@ -4564,5 +4601,417 @@ mod tests {
             drive_request(&mut service, lookup(STARNIX_HANDLE_UPDATED)).await,
             Err(fnp_properties::LookupError::NotFound)
         );
+    }
+
+    #[test]
+    fn test_dns_servers_for_network_scoping() {
+        let mut networks = RegisteredNetworks::default();
+
+        let _ = networks.apply(NetworkRegistryUpdate::ChangeNetwork(
+            FUCHSIA_ID_1,
+            NetworkUpdate::Properties(FUCHSIA_NET_1.added(true)),
+        ));
+        let _ = networks.apply(NetworkRegistryUpdate::ChangeNetwork(
+            FUCHSIA_ID_2,
+            NetworkUpdate::Properties(FUCHSIA_NET_2.added(true)),
+        ));
+        let delegated_dns = fnet_name::DnsServer_ {
+            address: Some(net_declare::fidl_socket_addr!("192.0.2.10:53")),
+            source: Some(fnet_name::DnsServerSource::Delegated(
+                fnet_name::DelegatedDnsServerSource {
+                    source_interface: Some(DELEGATED_ID_1.get().get()),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let _ = networks.apply(NetworkRegistryUpdate::ChangeNetwork(
+            DELEGATED_ID_1,
+            NetworkUpdate::Properties(DELEGATED_NET_1.change_with(
+                true,
+                Some(test_marks()),
+                Some(vec![delegated_dns.clone()]),
+                None,
+            )),
+        ));
+
+        let shared_addr = net_declare::fidl_socket_addr!("192.0.2.1:53");
+        let fuchsia_1_dhcp = fnet_name::DnsServer_ {
+            address: Some(shared_addr),
+            source: Some(fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
+                source_interface: Some(FUCHSIA_ID_1.get().get()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let fuchsia_2_dhcp = fnet_name::DnsServer_ {
+            address: Some(shared_addr),
+            source: Some(fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
+                source_interface: Some(FUCHSIA_ID_2.get().get()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let static_fallback = fnet_name::DnsServer_ {
+            address: Some(net_declare::fidl_socket_addr!("192.0.2.99:53")),
+            source: Some(fnet_name::DnsServerSource::StaticSource(
+                fnet_name::StaticDnsServerSource::default(),
+            )),
+            ..Default::default()
+        };
+        // Duplicate of shared_addr as a static server; should be deduplicated on Fuchsia networks
+        // that already have shared_addr from DHCP, while appearing on DELEGATED_ID_1.
+        let static_duplicate_of_shared = fnet_name::DnsServer_ {
+            address: Some(shared_addr),
+            source: Some(fnet_name::DnsServerSource::StaticSource(
+                fnet_name::StaticDnsServerSource::default(),
+            )),
+            ..Default::default()
+        };
+
+        // Update DNS with only FUCHSIA_ID_1's DHCP server first.
+        let result = networks.apply(NetworkRegistryUpdate::UpdateDns(vec![fuchsia_1_dhcp.clone()]));
+        assert_eq!(result.event, UpdateApplied::DnsChanged(BTreeSet::from([FUCHSIA_ID_1])));
+        assert_eq!(networks.dns_servers_for_network(FUCHSIA_ID_1), vec![fuchsia_1_dhcp.clone()]);
+        assert_eq!(networks.dns_servers_for_network(FUCHSIA_ID_2), vec![]);
+        assert_eq!(networks.dns_servers_for_network(DELEGATED_ID_1), vec![delegated_dns.clone()]);
+
+        // Now add FUCHSIA_ID_2's DHCP server (with the same address as FUCHSIA_ID_1's).
+        // Only FUCHSIA_ID_2's DNS server list changed.
+        let result = networks.apply(NetworkRegistryUpdate::UpdateDns(vec![
+            fuchsia_1_dhcp.clone(),
+            fuchsia_2_dhcp.clone(),
+        ]));
+        assert_eq!(result.event, UpdateApplied::DnsChanged(BTreeSet::from([FUCHSIA_ID_2])));
+        assert_eq!(networks.dns_servers_for_network(FUCHSIA_ID_1), vec![fuchsia_1_dhcp.clone()]);
+        assert_eq!(networks.dns_servers_for_network(FUCHSIA_ID_2), vec![fuchsia_2_dhcp.clone()]);
+
+        // Now include static fallback servers. Static servers apply to all networks, but
+        // `static_duplicate_of_shared` is deduplicated on FUCHSIA_ID_1 and FUCHSIA_ID_2.
+        let result = networks.apply(NetworkRegistryUpdate::UpdateDns(vec![
+            fuchsia_1_dhcp.clone(),
+            fuchsia_2_dhcp.clone(),
+            static_duplicate_of_shared.clone(),
+            static_fallback.clone(),
+        ]));
+        assert_eq!(
+            result.event,
+            UpdateApplied::DnsChanged(BTreeSet::from(
+                [FUCHSIA_ID_1, FUCHSIA_ID_2, DELEGATED_ID_1,]
+            ))
+        );
+        assert_eq!(
+            networks.dns_servers_for_network(FUCHSIA_ID_1),
+            vec![fuchsia_1_dhcp, static_fallback.clone()]
+        );
+        assert_eq!(
+            networks.dns_servers_for_network(FUCHSIA_ID_2),
+            vec![fuchsia_2_dhcp, static_fallback.clone()]
+        );
+        assert_eq!(
+            networks.dns_servers_for_network(DELEGATED_ID_1),
+            vec![delegated_dns, static_duplicate_of_shared, static_fallback]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_property_watcher_dns_updates_scoped_per_network() {
+        let mut service = NetpolNetworksService::default();
+
+        service
+            .update(NetworkRegistryUpdate::ChangeNetwork(
+                FUCHSIA_ID_1,
+                NetworkUpdate::Properties(FUCHSIA_NET_1.added(true)),
+            ))
+            .await;
+        service
+            .update(NetworkRegistryUpdate::ChangeNetwork(
+                FUCHSIA_ID_2,
+                NetworkUpdate::Properties(FUCHSIA_NET_2.added(true)),
+            ))
+            .await;
+
+        let token1 = service
+            .tokens
+            .ensure_token(NetworkTokenContents { network_id: FUCHSIA_ID_1, is_default: false })
+            .get()
+            .duplicate()
+            .unwrap();
+        let token2 = service
+            .tokens
+            .ensure_token(NetworkTokenContents { network_id: FUCHSIA_ID_2, is_default: false })
+            .get()
+            .duplicate()
+            .unwrap();
+
+        let (networks_proxy, networks_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fnp_properties::NetworksMarker>();
+        service.add_stream(networks_stream);
+
+        let (watcher1, server_end1) =
+            fidl::endpoints::create_proxy::<fnp_properties::PropertyWatcherMarker>();
+        let (watcher2, server_end2) =
+            fidl::endpoints::create_proxy::<fnp_properties::PropertyWatcherMarker>();
+
+        for (token, server_end) in [(token1, server_end1), (token2, server_end2)] {
+            let watch_req =
+                networks_proxy.watch_properties(fnp_properties::NetworksWatchPropertiesRequest {
+                    network: Some(token),
+                    properties: Some(fnp_properties::PropertyInterest::DNS_CONFIGURATION),
+                    watcher: Some(server_end),
+                    ..Default::default()
+                });
+            let req_event = service.select_next_some().await;
+            assert_eq!(
+                service.handle_event(req_event).await.expect("Failed to handle event"),
+                DelegatedNetworkUpdateResult::default()
+            );
+            assert_matches!(watch_req.await, Ok(Ok(())));
+        }
+
+        // Consume initial empty DNS snapshots for both watchers.
+        for watcher in [&watcher1, &watcher2] {
+            let watch_fut = watcher.watch();
+            let pw_event = service.select_next_some().await;
+            assert_eq!(
+                service.handle_event(pw_event).await.expect("Failed to handle event"),
+                DelegatedNetworkUpdateResult::default()
+            );
+            assert_eq!(
+                watch_fut.await.unwrap().unwrap(),
+                fnp_properties::PropertyUpdate {
+                    dns_configuration: Some(fnp_properties::DnsConfiguration {
+                        servers: Some(vec![]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+            );
+        }
+
+        // Start hanging watch calls on both watchers.
+        let mut watch_fut1 = watcher1.watch();
+        let pw_event1 = service.select_next_some().await;
+        assert_eq!(
+            service.handle_event(pw_event1).await.expect("Failed to handle event"),
+            DelegatedNetworkUpdateResult::default()
+        );
+        let mut watch_fut2 = watcher2.watch();
+        let pw_event2 = service.select_next_some().await;
+        assert_eq!(
+            service.handle_event(pw_event2).await.expect("Failed to handle event"),
+            DelegatedNetworkUpdateResult::default()
+        );
+        assert_matches!((&mut watch_fut1).now_or_never(), None);
+        assert_matches!((&mut watch_fut2).now_or_never(), None);
+
+        // Update DNS for FUCHSIA_ID_1 only.
+        let dns1 = fnet_name::DnsServer_ {
+            address: Some(net_declare::fidl_socket_addr!("192.0.2.1:53")),
+            source: Some(fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
+                source_interface: Some(FUCHSIA_ID_1.get().get()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        service.update(NetworkRegistryUpdate::UpdateDns(vec![dns1.clone()])).await;
+
+        // Only watcher1 should resolve; watcher2 must remain pending.
+        assert_eq!(
+            watch_fut1.await.unwrap().unwrap(),
+            fnp_properties::PropertyUpdate {
+                dns_configuration: Some(fnp_properties::DnsConfiguration {
+                    servers: Some(vec![dns1.clone()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        );
+        assert_matches!((&mut watch_fut2).now_or_never(), None);
+
+        // Now add the same DNS server address for FUCHSIA_ID_2.
+        let dns2 = fnet_name::DnsServer_ {
+            address: Some(net_declare::fidl_socket_addr!("192.0.2.1:53")),
+            source: Some(fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
+                source_interface: Some(FUCHSIA_ID_2.get().get()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut watch_fut1_next = watcher1.watch();
+        let pw_event1_next = service.select_next_some().await;
+        assert_eq!(
+            service.handle_event(pw_event1_next).await.expect("Failed to handle event"),
+            DelegatedNetworkUpdateResult::default()
+        );
+        service.update(NetworkRegistryUpdate::UpdateDns(vec![dns1, dns2.clone()])).await;
+
+        // Now watcher2 resolves with dns2, while watcher1 remains pending!
+        assert_eq!(
+            watch_fut2.await.unwrap().unwrap(),
+            fnp_properties::PropertyUpdate {
+                dns_configuration: Some(fnp_properties::DnsConfiguration {
+                    servers: Some(vec![dns2.clone()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        );
+        assert_matches!((&mut watch_fut1_next).now_or_never(), None);
+
+        // While watcher2 is idle (no Watch call in flight), update FUCHSIA_ID_2's DNS first,
+        // and then update FUCHSIA_ID_1's DNS. watcher2 must still receive its pending update
+        // when it next calls Watch, rather than having its generation overwritten by
+        // FUCHSIA_ID_1's update.
+        let dns2_updated = fnet_name::DnsServer_ {
+            address: Some(net_declare::fidl_socket_addr!("192.0.2.2:53")),
+            source: Some(fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
+                source_interface: Some(FUCHSIA_ID_2.get().get()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let dns1_updated = fnet_name::DnsServer_ {
+            address: Some(net_declare::fidl_socket_addr!("192.0.2.3:53")),
+            source: Some(fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
+                source_interface: Some(FUCHSIA_ID_1.get().get()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        service
+            .update(NetworkRegistryUpdate::UpdateDns(vec![
+                dns1_updated.clone(),
+                dns2_updated.clone(),
+            ]))
+            .await;
+        // watcher1 was hanging, so it resolves with dns1_updated; watcher2 is still idle.
+        assert_eq!(
+            watch_fut1_next.await.unwrap().unwrap(),
+            fnp_properties::PropertyUpdate {
+                dns_configuration: Some(fnp_properties::DnsConfiguration {
+                    servers: Some(vec![dns1_updated]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        );
+        // Trigger another update affecting only FUCHSIA_ID_1 while watcher2 is still idle.
+        let dns1_final = fnet_name::DnsServer_ {
+            address: Some(net_declare::fidl_socket_addr!("192.0.2.4:53")),
+            source: Some(fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
+                source_interface: Some(FUCHSIA_ID_1.get().get()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        service
+            .update(NetworkRegistryUpdate::UpdateDns(vec![dns1_final, dns2_updated.clone()]))
+            .await;
+
+        // Now watcher2 calls Watch and must immediately receive dns2_updated.
+        let watch_fut2_next = watcher2.watch();
+        let pw_event2_next = service.select_next_some().await;
+        assert_eq!(
+            service.handle_event(pw_event2_next).await.expect("Failed to handle event"),
+            DelegatedNetworkUpdateResult::default()
+        );
+        assert_eq!(
+            watch_fut2_next.await.unwrap().unwrap(),
+            fnp_properties::PropertyUpdate {
+                dns_configuration: Some(fnp_properties::DnsConfiguration {
+                    servers: Some(vec![dns2_updated.clone()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        );
+
+        // Now watcher2 is caught up and idle. Updating FUCHSIA_ID_1's DNS again must advance
+        // watcher2's generation so a subsequent Watch call on watcher2 hangs.
+        let dns1_after_catchup = fnet_name::DnsServer_ {
+            address: Some(net_declare::fidl_socket_addr!("192.0.2.5:53")),
+            source: Some(fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
+                source_interface: Some(FUCHSIA_ID_1.get().get()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        service
+            .update(NetworkRegistryUpdate::UpdateDns(vec![
+                dns1_after_catchup.clone(),
+                dns2_updated,
+            ]))
+            .await;
+
+        let mut watch_fut2_hanging = watcher2.watch();
+        let pw_event2_hanging = service.select_next_some().await;
+        assert_eq!(
+            service.handle_event(pw_event2_hanging).await.expect("Failed to handle event"),
+            DelegatedNetworkUpdateResult::default()
+        );
+        assert_matches!((&mut watch_fut2_hanging).now_or_never(), None);
+
+        // Catch up watcher1 to `dns1_after_catchup` so it is also idle before removing
+        // FUCHSIA_ID_2's DNS server.
+        let watch_fut1_catchup = watcher1.watch();
+        let pw_event1_catchup = service.select_next_some().await;
+        assert_eq!(
+            service.handle_event(pw_event1_catchup).await.expect("Failed to handle event"),
+            DelegatedNetworkUpdateResult::default()
+        );
+        assert_eq!(
+            watch_fut1_catchup.await.unwrap().unwrap(),
+            fnp_properties::PropertyUpdate {
+                dns_configuration: Some(fnp_properties::DnsConfiguration {
+                    servers: Some(vec![dns1_after_catchup.clone()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        );
+
+        // Removing FUCHSIA_ID_2's DNS server must resolve watcher2 with an empty list while
+        // leaving FUCHSIA_ID_1's watcher pending.
+        let mut watch_fut1_hanging = watcher1.watch();
+        let pw_event1_hanging = service.select_next_some().await;
+        assert_eq!(
+            service.handle_event(pw_event1_hanging).await.expect("Failed to handle event"),
+            DelegatedNetworkUpdateResult::default()
+        );
+        assert_matches!((&mut watch_fut1_hanging).now_or_never(), None);
+
+        service.update(NetworkRegistryUpdate::UpdateDns(vec![dns1_after_catchup])).await;
+        assert_eq!(
+            watch_fut2_hanging.await.unwrap().unwrap(),
+            fnp_properties::PropertyUpdate {
+                dns_configuration: Some(fnp_properties::DnsConfiguration {
+                    servers: Some(vec![]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        );
+        assert_matches!((&mut watch_fut1_hanging).now_or_never(), None);
+
+        // Clearing all remaining DNS servers must resolve watcher1 with an empty list.
+        let mut watch_fut2_empty_hanging = watcher2.watch();
+        let pw_event2_empty_hanging = service.select_next_some().await;
+        assert_eq!(
+            service.handle_event(pw_event2_empty_hanging).await.expect("Failed to handle event"),
+            DelegatedNetworkUpdateResult::default()
+        );
+        service.update(NetworkRegistryUpdate::UpdateDns(vec![])).await;
+        assert_eq!(
+            watch_fut1_hanging.await.unwrap().unwrap(),
+            fnp_properties::PropertyUpdate {
+                dns_configuration: Some(fnp_properties::DnsConfiguration {
+                    servers: Some(vec![]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        );
+        assert_matches!((&mut watch_fut2_empty_hanging).now_or_never(), None);
     }
 }
