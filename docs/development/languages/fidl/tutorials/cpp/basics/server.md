@@ -39,13 +39,13 @@ component and its containing package. For more information about building
 components, see [Build components][build-components].
 
 To get the server component up and running, there are three targets that are
-defined in `//examples/fidl/cpp/server/BUILD.gn`:
+defined in `//examples/fidl/cpp/server/BUILD.bazel`:
 
 1. The raw executable file for the server. This produces a binary with the
    specified output name that can run on Fuchsia:
 
-    ```gn
-    {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/cpp/server/BUILD.gn" region_tag="bin" %}
+    ```bazel
+    {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/cpp/server/BUILD.bazel" region_tag="bin" %}
     ```
 
 1. A component that is set up to run the server executable.
@@ -54,14 +54,14 @@ defined in `//examples/fidl/cpp/server/BUILD.gn`:
    configures `echo-server` as an executable component which runs
    `fidl_echo_cpp_server` in `:bin`.
 
-    ```gn
-    {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/cpp/server/BUILD.gn" region_tag="component" %}
+    ```bazel
+    {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/cpp/server/BUILD.bazel" region_tag="component" %}
     ```
 
     The server component manifest is located at
     `//examples/fidl/cpp/server/meta/server.cml`. The binary name in the
     manifest must match the output name of the `executable` defined in
-    `BUILD.gn`.
+    `BUILD.bazel`.
 
     ```json5
     {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/cpp/server/meta/server.cml" region_tag="example_snippet" %}
@@ -71,8 +71,8 @@ defined in `//examples/fidl/cpp/server/BUILD.gn`:
    distribution on Fuchsia. In this case, the package just contains a
    single component.
 
-    ```gn
-    {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/cpp/server/BUILD.gn" region_tag="package" %}
+    ```bazel
+    {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/cpp/server/BUILD.bazel" region_tag="package" %}
     ```
 
 ### Building the server {#build}
@@ -145,8 +145,8 @@ to perform the heavy lifting.
 
 To depend on the component runtime library:
 
-```gn
-{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/cpp/server/BUILD.gn" region_tag="bin" highlight="12" %}
+```bazel
+{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/cpp/server/BUILD.bazel" region_tag="bin" highlight="12" %}
 ```
 
 Import the library at the top of `examples/fidl/cpp/server/main.cc`:

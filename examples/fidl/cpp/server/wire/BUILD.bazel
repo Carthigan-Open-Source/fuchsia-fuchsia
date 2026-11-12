@@ -67,5 +67,6 @@ fx_component(
 fx_package(
     name = "echo-cpp-wire-server",
     components = [":echo-server"],
+    visibility = ["//examples/fidl/cpp:__pkg__"],
 )
 # [END rest]

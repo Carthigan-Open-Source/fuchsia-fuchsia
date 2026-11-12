@@ -29,6 +29,7 @@ cml_shard(
     includes = [":realm_builder_no_diagnostics.shard"],
     shard = "realm_builder.shard.cml",
     visibility = [
+        "//examples/fidl/echo-realm:__pkg__",
         "//src/connectivity/bluetooth/testing/mock-piconet-server:__pkg__",
         "//src/connectivity/lowpan/service:__pkg__",
         "//src/developer/process_explorer/tests:__pkg__",

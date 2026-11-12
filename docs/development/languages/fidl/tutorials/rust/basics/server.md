@@ -56,21 +56,21 @@ To create a component:
    }
    ```
 
-1. Declare a target for the server in `examples/fidl/rust/server/BUILD.gn`:
+1. Declare a target for the server in `examples/fidl/rust/server/BUILD.bazel`:
 
-   ```gn
-   {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/rust/server/BUILD.gn" region_tag="imports" %}
+   ```bazel
+   {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/rust/server/BUILD.bazel" region_tag="imports" %}
 
    # Declare an executable for the server. This produces a binary with the
    # specified output name that can run on Fuchsia.
-   rustc_binary("bin") {
-     output_name = "fidl_echo_rust_server"
-     edition = "2024"
+   rustc_binary(
+       name = "bin",
+       binary_name = "fidl_echo_rust_server",
+       srcs = ["src/main.rs"],
+       edition = "2024",
+   )
 
-     sources = [ "src/main.rs" ]
-   }
-
-   {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/rust/server/BUILD.gn" region_tag="rest" %}
+   {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/rust/server/BUILD.bazel" region_tag="rest" %}
    ```
 
    <!-- TODO(https://fxbug.dev/42136750) <<../../common/server/packages.md>> -->
@@ -226,8 +226,8 @@ connect to a protocol matching the specified name.
    ```
 1. Add them as build dependencies to the `rustc_binary` target. The full target looks like:
 
-   ```gn
-   {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/rust/server/BUILD.gn" region_tag="server" %}
+   ```bazel
+   {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/rust/server/BUILD.bazel" region_tag="server" %}
    ```
 
 ### Define the `main` function

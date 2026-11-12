@@ -19,8 +19,7 @@ test_suite(
         "//examples/cpp/synchronization_checker:cpp-examples-synchronization-checker-test",
         "//examples/diagnostics/inspect/rust-ergonomic:ergonomic-inspect-tests",
         "//examples/diagnostics/logs/rust:tests",
-        "//examples/fidl/calculator/cpp/client:calculator-client-cpp-parser-unittests",
-        "//examples/fidl/calculator/cpp/integration_test:calculator-integration-test-cpp",
+        "//examples/fidl:target_tests",
         "//examples/rust:rust-examples_test",
         "//examples/rust/cdylib:tests",
         "//examples/rust/rust_static_linking:static_linking_tests",
@@ -38,7 +37,6 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
-        "//examples/fidl/rust/fidl_crates:host_tests",
-        "//examples/fidl/rust/persistence:host_tests",
+        "//examples/fidl:host_tests",
     ],
 )
