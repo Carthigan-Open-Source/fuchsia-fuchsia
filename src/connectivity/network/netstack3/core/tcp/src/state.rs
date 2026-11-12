@@ -1770,12 +1770,15 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
         let available = u32::try_from(readable_bytes + usize::from(fin_queued) - offset)
             .unwrap_or_else(|_| WindowSize::MAX.into());
         // We can only send the minimum of the unused or congestion windows and
-        // the bytes that are available, additionally, if in zero window probe
-        // mode, allow at least one byte past the limit to be sent.
-        let can_send = unused_window
+        // the bytes that are available (with the congestion limit and MSS
+        // applying only to payload bytes, not a FIN), additionally, if in zero
+        // window probe mode, allow at least one byte past the limit to be sent.
+        let bytes = available
+            .saturating_sub(u32::from(fin_queued))
             .min(congestion_limit)
-            .min(available)
-            .min(u32::from(mss))
+            .min(u32::from(mss));
+        let can_send = unused_window
+            .min(bytes + u32::from(fin_queued && bytes + 1 == available))
             .max(u32::from(zero_window_probe));
 
         if can_send == 0 {
@@ -5240,13 +5243,14 @@ mod test {
                 },
             }),
         ] {
+            let fin = matches!(state, State::FinWait1(_) | State::Closing(_) | State::LastAck(_));
             assert_eq!(
                 state.poll_send_with_default_options(FakeInstant::default(), &counters.refs(),),
                 Some(Segment::new_assert_no_discard(
                     SegmentHeader {
                         seq: TEST_ISS + 1,
                         ack: Some(TEST_IRS + 1),
-                        control: None,
+                        control: fin.then_some(Control::FIN),
                         wnd: UnscaledWindowSize::from(0),
                         push: true,
                         options: DEFAULT_SEGMENT_OPTIONS.into(),
@@ -5267,7 +5271,8 @@ mod test {
                 ),
                 (None, None),
             );
-            assert_eq!(state.poll_send_at(), None);
+            // The retransmission timer stays armed for the unacknowledged FIN.
+            assert_eq!(state.poll_send_at(), fin.then_some(FakeInstant::from(Rto::DEFAULT.get())),);
             let snd = match state {
                 State::Closed(_)
                 | State::Listen(_)
@@ -5281,8 +5286,8 @@ mod test {
                 State::FinWait1(f) => f.snd.into_inner(),
                 State::Closing(c) => c.snd,
             };
-            assert_eq!(snd.nxt, TEST_ISS + 1 + TEST_BYTES.len());
-            assert_eq!(snd.max, TEST_ISS + 1 + TEST_BYTES.len());
+            assert_eq!(snd.nxt, TEST_ISS + 1 + TEST_BYTES.len() + usize::from(fin));
+            assert_eq!(snd.max, TEST_ISS + 1 + TEST_BYTES.len() + usize::from(fin));
             assert_eq!(snd.una, TEST_ISS + 1 + TEST_BYTES.len());
             assert_eq!(snd.buffer.limits().len, 0);
         }
@@ -7438,6 +7443,93 @@ mod test {
         assert_eq!(seg.header().control, None);
     }
 
+    #[test_case(true; "fin fits in window")]
+    #[test_case(false; "fin exceeds window")]
+    fn poll_send_fin_with_full_mss_segment(fin_fits_in_window: bool) {
+        let mss_len = usize::from(DEVICE_EFFECTIVE_MSS.get());
+        let buffer = RingBuffer::with_data(mss_len, &vec![0xaa; mss_len]);
+        let mut snd = Send::<FakeInstant, _, true>::default_for_test_at(TEST_ISS, buffer);
+        snd.0.wnd =
+            WindowSize::from_u32(u32::from(DEVICE_EFFECTIVE_MSS) + u32::from(fin_fits_in_window))
+                .unwrap();
+        let counters = FakeTcpCounters::default();
+        let mut recv_params = RecvParams {
+            ack: TEST_IRS + 1,
+            wnd: WindowSize::DEFAULT,
+            wnd_scale: WindowScale::ZERO,
+            ts_opt: default_ts_opt_state(TEST_IRS + 1),
+            last_ack_recv: None,
+        };
+        let mut segments = core::iter::from_fn(|| {
+            snd.poll_send(
+                &FakeStateMachineDebugId::default(),
+                &counters.refs(),
+                &mut recv_params,
+                FakeInstant::default(),
+                &SocketOptions::default_for_state_tests(),
+                Gso::Disabled,
+            )
+            .map(|TxSegment { segment: seg, gso_size: _ }| (seg.data().len(), seg.header().control))
+        });
+
+        // The FIN is sent with the last full-sized segment if it fits in the
+        // send window.
+        assert_eq!(segments.next(), Some((mss_len, fin_fits_in_window.then_some(Control::FIN))));
+        assert_eq!(segments.next(), None);
+    }
+
+    #[test]
+    fn poll_send_fin_with_full_congestion_window() {
+        let mss_len = usize::from(DEVICE_EFFECTIVE_MSS.get());
+        // The initial congestion window is 10 MSS.
+        let cwnd_segments = 10;
+        let cwnd_len = cwnd_segments * mss_len;
+        let buffer = RingBuffer::with_data(cwnd_len, &vec![0xaa; cwnd_len]);
+        let mut snd = SendInner::default_for_test_at(TEST_ISS, buffer);
+        assert_eq!(
+            usize::try_from(snd.congestion_control.inspect_cwnd().cwnd()).unwrap(),
+            cwnd_len
+        );
+        let counters = FakeTcpCounters::default();
+        let mut recv_params = RecvParams {
+            ack: TEST_IRS + 1,
+            wnd: WindowSize::DEFAULT,
+            wnd_scale: WindowScale::ZERO,
+            ts_opt: default_ts_opt_state(TEST_IRS + 1),
+            last_ack_recv: None,
+        };
+        let poll_send = |snd: &mut SendInner<FakeInstant, RingBuffer>,
+                         recv_params: &mut RecvParams<FakeInstant>,
+                         fin_queued| {
+            snd.poll_send(
+                fin_queued,
+                &FakeStateMachineDebugId::default(),
+                &counters.refs(),
+                recv_params,
+                FakeInstant::default(),
+                &SocketOptions::default_for_state_tests(),
+                Gso::Disabled,
+            )
+            .map(|TxSegment { segment: seg, gso_size: _ }| (seg.data().len(), seg.header().control))
+        };
+
+        // Fill the congestion window.
+        for _ in 0..cwnd_segments {
+            assert_eq!(poll_send(&mut snd, &mut recv_params, false), Some((mss_len, None)));
+        }
+        assert_eq!(poll_send(&mut snd, &mut recv_params, false), None);
+
+        // A standalone FIN is sent with a full congestion window, but only if
+        // it fits in the send window.
+        let in_flight = u32::try_from(snd.nxt - snd.una).unwrap();
+        snd.wnd = WindowSize::from_u32(in_flight).unwrap();
+        assert_eq!(poll_send(&mut snd, &mut recv_params, true), None);
+
+        snd.wnd = WindowSize::from_u32(in_flight + 1).unwrap();
+        assert_eq!(poll_send(&mut snd, &mut recv_params, true), Some((0, Some(Control::FIN))));
+        assert_eq!(poll_send(&mut snd, &mut recv_params, true), None);
+    }
+
     #[test]
     fn zero_window_probe() {
         let mut clock = FakeInstantCtx::default();
@@ -8550,13 +8642,14 @@ mod test {
                 },
             }),
         ] {
+            let fin = matches!(state, State::FinWait1(_) | State::Closing(_) | State::LastAck(_));
             assert_eq!(
                 state.poll_send_with_default_options(FakeInstant::default(), &counters.refs(),),
                 Some(Segment::new_assert_no_discard(
                     SegmentHeader {
                         seq: TEST_ISS + 1,
                         ack: Some(TEST_IRS + 1),
-                        control: None,
+                        control: fin.then_some(Control::FIN),
                         // We expect this to be wnd_size >> rcv_wnd_scale, which
                         // equals 1024 >> 8 == 4
                         wnd: UnscaledWindowSize::from(4),
