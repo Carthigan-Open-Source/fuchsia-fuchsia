@@ -1,14 +1,16 @@
 # Copyright 2025 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Unit tests for hello_world_using_ffx.py."""
+"""Unit tests for hello_world.py."""
 
 import unittest
 from collections.abc import Callable
 from unittest import mock
 
+from honeydew import errors
 from honeydew.affordances.hello_world import errors as hello_world_errors
-from honeydew.affordances.hello_world import hello_world_using_ffx
+from honeydew.affordances.hello_world import hello_world
+from honeydew.transports.ffx import errors as ffx_errors
 from honeydew.transports.ffx import ffx as ffx_transport
 from parameterized import param, parameterized
 
@@ -24,16 +26,24 @@ def _custom_test_name_func(
     return f"{test_func_name}_with_{test_label}"
 
 
-class HelloWorldUsingFfxTests(unittest.TestCase):
-    """Unit tests for the hello_world_using_ffx.py."""
+class HelloWorldTests(unittest.TestCase):
+    """Unit tests for the hello_world.py."""
 
     def setUp(self) -> None:
         super().setUp()
 
         self.ffx_obj = mock.MagicMock(spec=ffx_transport.FFX)
-        self.hello_world_obj = hello_world_using_ffx.HelloWorldUsingFfx(
+        self.hello_world_obj = hello_world.HelloWorld(
             device_name=_TARGET_NAME, ffx=self.ffx_obj
         )
+
+    def test_verify_supported_not_supported_error(self) -> None:
+        """Test for HelloWorld.verify_supported() raising NotSupportedError."""
+        self.ffx_obj.check_connection.side_effect = (
+            ffx_errors.FfxConnectionError("Connection failed")
+        )
+        with self.assertRaises(errors.NotSupportedError):
+            hello_world.HelloWorld(device_name=_TARGET_NAME, ffx=self.ffx_obj)
 
     @parameterized.expand(
         [
@@ -56,7 +66,7 @@ class HelloWorldUsingFfxTests(unittest.TestCase):
         name: str,
         expected_greeting: str,
     ) -> None:
-        """Test for HelloWorldUsingFfx.greeting() method."""
+        """Test for HelloWorld.greeting() method."""
         self.ffx_obj.get_target_name.return_value = _TARGET_NAME
 
         self.assertEqual(

@@ -1,27 +1,25 @@
 # Copyright 2023 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Unit tests for honeydew.affordances.ui.screenshot.screenshot_using_ffx.py."""
+"""Unit tests for honeydew.affordances.ui.screenshot.screenshot."""
 
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import png
-from honeydew.affordances.ui.screenshot import screenshot_using_ffx
+from honeydew.affordances.ui.screenshot import screenshot
 from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.utils import screenshot as screenshot_utils
 
 
-class ScreenshotUsingFfxTests(unittest.TestCase):
-    """Unit tests for honeydew.affordances.ffx.ui.screenshot.py."""
+class ScreenshotTests(unittest.TestCase):
+    """Unit tests for honeydew.affordances.ui.screenshot.screenshot."""
 
     def setUp(self) -> None:
         super().setUp()
         self.mock_ffx = mock.MagicMock(spec=ffx_transport.FFX)
-        self.screenshot_obj = screenshot_using_ffx.ScreenshotUsingFfx(
-            ffx=self.mock_ffx
-        )
+        self.screenshot_obj = screenshot.Screenshot(ffx=self.mock_ffx)
 
     def test_verify_supported(self) -> None:
         """Test if verify_supported works."""

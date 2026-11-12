@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 # pylint: disable=protected-access
-"""Unit tests for bluetooth_common_using_fc.py"""
+"""Unit tests for bluetooth_common.py"""
 
 import asyncio
 import types
@@ -16,7 +16,7 @@ import fidl_fuchsia_bluetooth_sys as f_btsys_controller
 import fuchsia_controller_py as fc
 from honeydew import affordances_capable
 from honeydew.affordances.connectivity.bluetooth.bluetooth_common import (
-    bluetooth_common_using_fc,
+    bluetooth_common,
 )
 from honeydew.affordances.connectivity.bluetooth.utils import (
     errors as bluetooth_errors,
@@ -81,8 +81,8 @@ def _custom_test_name_func(
     return f"{test_func_name}_{test_label}"
 
 
-class BluetoothCommonFCTests(unittest.IsolatedAsyncioTestCase):
-    """Unit tests for bluetooth_common_using_fc.py."""
+class BluetoothCommonTests(unittest.IsolatedAsyncioTestCase):
+    """Unit tests for bluetooth_common.py."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -103,12 +103,10 @@ class BluetoothCommonFCTests(unittest.IsolatedAsyncioTestCase):
             channel_create, self.fc_transport_obj
         )
 
-        self.bluetooth_common_fc_obj = (
-            bluetooth_common_using_fc.BluetoothCommonUsingFc(
-                device_name="fuchsia-emulator",
-                fuchsia_controller=self.fc_transport_obj,
-                reboot_affordance=self.reboot_affordance_obj,
-            )
+        self.bluetooth_common_obj = bluetooth_common.BluetoothCommon(
+            device_name="fuchsia-emulator",
+            fuchsia_controller=self.fc_transport_obj,
+            reboot_affordance=self.reboot_affordance_obj,
         )
 
     @parameterized.expand(
@@ -134,54 +132,48 @@ class BluetoothCommonFCTests(unittest.IsolatedAsyncioTestCase):
         # calling `sys_init()` on a session that is already initialized.
         if parameterized_dict.get("session_initialized"):
             with self.assertRaises(bluetooth_errors.BluetoothStateError):
-                self.bluetooth_common_fc_obj.sys_init()
+                self.bluetooth_common_obj.sys_init()
         else:
             assert (
-                self.bluetooth_common_fc_obj._access_controller_proxy
+                self.bluetooth_common_obj._access_controller_proxy is not None
+            )
+            assert (
+                self.bluetooth_common_obj._host_watcher_controller_proxy
                 is not None
             )
             assert (
-                self.bluetooth_common_fc_obj._host_watcher_controller_proxy
-                is not None
+                self.bluetooth_common_obj._pairing_controller_proxy is not None
             )
-            assert (
-                self.bluetooth_common_fc_obj._pairing_controller_proxy
-                is not None
-            )
-            assert not self.bluetooth_common_fc_obj.known_devices
+            assert not self.bluetooth_common_obj.known_devices
 
     async def test_reset_state(self) -> None:
         """Test for BluetoothGap.reset_state() method."""
         # Neither MagicMock or AsyncMock are suitable for mocking an asyncio.Task.
         # Use an asyncio.Future() instead since the base implementation is sufficient
         # for this test.
-        self.bluetooth_common_fc_obj._pairing_delegate_server = cast(
+        self.bluetooth_common_obj._pairing_delegate_server = cast(
             Any, asyncio.Future()
         )
 
-        await self.bluetooth_common_fc_obj.reset_state()
-        assert self.bluetooth_common_fc_obj._access_controller_proxy is None
-        assert (
-            self.bluetooth_common_fc_obj._host_watcher_controller_proxy is None
-        )
-        assert self.bluetooth_common_fc_obj._pairing_controller_proxy is None
-        assert self.bluetooth_common_fc_obj._session_initialized is False
-        assert self.bluetooth_common_fc_obj._pairing_delegate_server is None
+        await self.bluetooth_common_obj.reset_state()
+        assert self.bluetooth_common_obj._access_controller_proxy is None
+        assert self.bluetooth_common_obj._host_watcher_controller_proxy is None
+        assert self.bluetooth_common_obj._pairing_controller_proxy is None
+        assert self.bluetooth_common_obj._session_initialized is False
+        assert self.bluetooth_common_obj._pairing_delegate_server is None
 
     async def test_accept_pairing(self) -> None:
         """Test for BluetoothGap.accept_pairing() method."""
-        self.bluetooth_common_fc_obj._pairing_controller_proxy = (
-            mock.MagicMock()
-        )
-        await self.bluetooth_common_fc_obj.accept_pairing(
+        self.bluetooth_common_obj._pairing_controller_proxy = mock.MagicMock()
+        await self.bluetooth_common_obj.accept_pairing(
             BluetoothAcceptPairing.DEFAULT_INPUT_MODE,
             BluetoothAcceptPairing.DEFAULT_OUTPUT_MODE,
         )
-        assert self.bluetooth_common_fc_obj._pairing_delegate_server is not None
-        self.bluetooth_common_fc_obj._pairing_controller_proxy.set_pairing_delegate.assert_called_with(
+        assert self.bluetooth_common_obj._pairing_delegate_server is not None
+        self.bluetooth_common_obj._pairing_controller_proxy.set_pairing_delegate.assert_called_with(
             input_=1, output=1, delegate=mock.ANY
         )
-        self.assertEqual(self.bluetooth_common_fc_obj._async_op_count, 1)
+        self.assertEqual(self.bluetooth_common_obj._async_op_count, 1)
 
     @parameterized.expand(
         [
@@ -204,36 +196,36 @@ class BluetoothCommonFCTests(unittest.IsolatedAsyncioTestCase):
         self, parameterized_dict: dict[str, Any]
     ) -> None:
         """Test for BluetoothGap.connect_device() method."""
-        self.bluetooth_common_fc_obj._access_controller_proxy = mock.AsyncMock()
+        self.bluetooth_common_obj._access_controller_proxy = mock.AsyncMock()
         fake_identifier = f_bt.PeerId(value=0)
         with mock.patch(
             "asyncio.sleep", new_callable=mock.AsyncMock
         ) as mock_sleep:
-            await self.bluetooth_common_fc_obj.connect_device(
+            await self.bluetooth_common_obj.connect_device(
                 identifier=fake_identifier,
                 connection_type=parameterized_dict["transport"],
             )
             mock_sleep.assert_called_once_with(10)
 
-        self.bluetooth_common_fc_obj._access_controller_proxy.connect.assert_called_with(
+        self.bluetooth_common_obj._access_controller_proxy.connect.assert_called_with(
             id_=fake_identifier
         )
-        self.assertEqual(self.bluetooth_common_fc_obj._async_op_count, 2)
+        self.assertEqual(self.bluetooth_common_obj._async_op_count, 2)
 
     async def test_connect_device_wraps_expected_errors(self) -> None:
         """Test for BluetoothGap.connect_device() wrapping FIDL errors and
         timeouts in BluetoothError."""
-        self.bluetooth_common_fc_obj._access_controller_proxy = mock.AsyncMock()
+        self.bluetooth_common_obj._access_controller_proxy = mock.AsyncMock()
         for err in [
             fc.ZxStatus(fc.ZxStatus.ZX_ERR_PEER_CLOSED),
             TimeoutError(),
         ]:
             with self.subTest(err=err):
-                self.bluetooth_common_fc_obj._access_controller_proxy.connect.side_effect = (
+                self.bluetooth_common_obj._access_controller_proxy.connect.side_effect = (
                     err
                 )
                 with self.assertRaises(bluetooth_errors.BluetoothError):
-                    await self.bluetooth_common_fc_obj.connect_device(
+                    await self.bluetooth_common_obj.connect_device(
                         identifier=f_bt.PeerId(value=0),
                         connection_type=BluetoothConnectionType.CLASSIC,
                     )
@@ -243,44 +235,44 @@ class BluetoothCommonFCTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         """Test for BluetoothGap.connect_device() propagating unexpected
         exceptions (e.g. Mobly signals) raised by the FIDL call."""
-        self.bluetooth_common_fc_obj._access_controller_proxy = mock.AsyncMock()
-        self.bluetooth_common_fc_obj._access_controller_proxy.connect.side_effect = signals.TestAbortAll(
+        self.bluetooth_common_obj._access_controller_proxy = mock.AsyncMock()
+        self.bluetooth_common_obj._access_controller_proxy.connect.side_effect = signals.TestAbortAll(
             "abort"
         )
         with self.assertRaises(signals.TestAbortAll):
-            await self.bluetooth_common_fc_obj.connect_device(
+            await self.bluetooth_common_obj.connect_device(
                 identifier=f_bt.PeerId(value=0),
                 connection_type=BluetoothConnectionType.CLASSIC,
             )
 
     async def test_forget_device(self) -> None:
         """Test for BluetoothGap.forget_device() method."""
-        self.bluetooth_common_fc_obj._access_controller_proxy = mock.AsyncMock()
+        self.bluetooth_common_obj._access_controller_proxy = mock.AsyncMock()
         fake_identifier = f_bt.PeerId(value=0)
-        await self.bluetooth_common_fc_obj.forget_device(
+        await self.bluetooth_common_obj.forget_device(
             identifier=fake_identifier,
         )
-        self.bluetooth_common_fc_obj._access_controller_proxy.forget.assert_called_with(
+        self.bluetooth_common_obj._access_controller_proxy.forget.assert_called_with(
             id_=fake_identifier
         )
-        self.assertEqual(self.bluetooth_common_fc_obj._async_op_count, 1)
+        self.assertEqual(self.bluetooth_common_obj._async_op_count, 1)
 
     async def test_get_active_adapter_address(self) -> None:
         """Test for BluetoothGap.get_active_adapter_address() method."""
         with mock.patch.object(
-            self.bluetooth_common_fc_obj,
+            self.bluetooth_common_obj,
             "_get_active_address",
             new_callable=mock.AsyncMock,
             return_value=MacAddress("01:23:45:67:89:ab"),
         ):
             fake_address = (
-                await self.bluetooth_common_fc_obj.get_active_adapter_address()
+                await self.bluetooth_common_obj.get_active_adapter_address()
             )
             self.assertEqual(str(fake_address), "01:23:45:67:89:ab")
 
     async def test_async_get_active_adapter_address(self) -> None:
         """Test for BluetoothGap.get_active_adapter_address() async method."""
-        self.bluetooth_common_fc_obj._host_watcher_controller_proxy = (
+        self.bluetooth_common_obj._host_watcher_controller_proxy = (
             mock.MagicMock()
         )
         test = f_btsys_controller.HostWatcherWatchResponse(
@@ -294,29 +286,29 @@ class BluetoothCommonFCTests(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
-        self.bluetooth_common_fc_obj._host_watcher_controller_proxy.watch = (
+        self.bluetooth_common_obj._host_watcher_controller_proxy.watch = (
             mock.AsyncMock(return_value=test)
         )
-        res = await self.bluetooth_common_fc_obj._get_active_address()
+        res = await self.bluetooth_common_obj._get_active_address()
         self.assertEqual(str(res), "58:6f:6b:f9:0f:f8")
 
     async def test_get_known_remote_devices(self) -> None:
         """Test for BluetoothGap.get_known_remote_devices() method."""
-        self.bluetooth_common_fc_obj._access_controller_proxy = mock.MagicMock()
-        self.bluetooth_common_fc_obj._access_controller_proxy.watch_peers = (
+        self.bluetooth_common_obj._access_controller_proxy = mock.MagicMock()
+        self.bluetooth_common_obj._access_controller_proxy.watch_peers = (
             mock.AsyncMock(return_value=_SAMPLE_KNOWN_DEVICES_OUTPUT)
         )
-        data = await self.bluetooth_common_fc_obj.get_known_remote_devices()
+        data = await self.bluetooth_common_obj.get_known_remote_devices()
         self.assertEqual(data, _ACTUAL_KNOWN_DEVICE_OUTPUT)
-        self.assertEqual(self.bluetooth_common_fc_obj._async_op_count, 1)
+        self.assertEqual(self.bluetooth_common_obj._async_op_count, 1)
 
     async def test_get_connected_devices(self) -> None:
         """Test for BluetoothGap.get_connected_devices() method."""
-        self.bluetooth_common_fc_obj._access_controller_proxy = mock.MagicMock()
-        self.bluetooth_common_fc_obj._access_controller_proxy.watch_peers = (
+        self.bluetooth_common_obj._access_controller_proxy = mock.MagicMock()
+        self.bluetooth_common_obj._access_controller_proxy.watch_peers = (
             mock.AsyncMock(return_value=_SAMPLE_KNOWN_DEVICES_OUTPUT)
         )
-        data = await self.bluetooth_common_fc_obj.get_connected_devices()
+        data = await self.bluetooth_common_obj.get_connected_devices()
         self.assertEqual(data, ["16085008211800713200"])
 
     @parameterized.expand(
@@ -340,12 +332,12 @@ class BluetoothCommonFCTests(unittest.IsolatedAsyncioTestCase):
         self, parameterized_dict: dict[str, Any]
     ) -> None:
         """Test for BluetoothGap.pair_device() method."""
-        self.bluetooth_common_fc_obj._access_controller_proxy = mock.AsyncMock()
+        self.bluetooth_common_obj._access_controller_proxy = mock.AsyncMock()
         fake_identifier = f_bt.PeerId(value=0)
         with mock.patch(
             "asyncio.sleep", new_callable=mock.AsyncMock
         ) as mock_sleep:
-            await self.bluetooth_common_fc_obj.pair_device(
+            await self.bluetooth_common_obj.pair_device(
                 identifier=fake_identifier,
                 connection_type=parameterized_dict["transport"],
             )
@@ -354,10 +346,10 @@ class BluetoothCommonFCTests(unittest.IsolatedAsyncioTestCase):
         fake_options = f_btsys_controller.PairingOptions(
             le_security_level=None, bondable_mode=None, transport=None
         )
-        self.bluetooth_common_fc_obj._access_controller_proxy.pair.assert_called_with(
+        self.bluetooth_common_obj._access_controller_proxy.pair.assert_called_with(
             id_=fake_identifier, options=fake_options
         )
-        self.assertEqual(self.bluetooth_common_fc_obj._async_op_count, 2)
+        self.assertEqual(self.bluetooth_common_obj._async_op_count, 2)
 
     @parameterized.expand(
         [
@@ -397,24 +389,22 @@ class BluetoothCommonFCTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         """Test for BluetoothGap.request_discovery() method."""
         if parameterized_dict.get("token"):
-            self.bluetooth_common_fc_obj.discovery_token = mock.MagicMock()
-        self.bluetooth_common_fc_obj._access_controller_proxy = mock.AsyncMock()
+            self.bluetooth_common_obj.discovery_token = mock.MagicMock()
+        self.bluetooth_common_obj._access_controller_proxy = mock.AsyncMock()
         if parameterized_dict.get("token") and parameterized_dict.get(
             "discovery"
         ):
             with self.assertRaises(bluetooth_errors.BluetoothError):
-                await self.bluetooth_common_fc_obj.request_discovery(
+                await self.bluetooth_common_obj.request_discovery(
                     discovery=True
                 )
         elif parameterized_dict.get("discovery"):
-            await self.bluetooth_common_fc_obj.request_discovery(discovery=True)
-            self.bluetooth_common_fc_obj._access_controller_proxy.start_discovery.assert_called_once()
-            self.assertEqual(self.bluetooth_common_fc_obj._async_op_count, 1)
+            await self.bluetooth_common_obj.request_discovery(discovery=True)
+            self.bluetooth_common_obj._access_controller_proxy.start_discovery.assert_called_once()
+            self.assertEqual(self.bluetooth_common_obj._async_op_count, 1)
         else:
-            await self.bluetooth_common_fc_obj.request_discovery(
-                discovery=False
-            )
-            assert self.bluetooth_common_fc_obj.discovery_token is None
+            await self.bluetooth_common_obj.request_discovery(discovery=False)
+            assert self.bluetooth_common_obj.discovery_token is None
 
     @parameterized.expand(
         [
@@ -454,25 +444,21 @@ class BluetoothCommonFCTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         """Test for BluetoothGap.set_discoverable() method."""
         if parameterized_dict.get("token"):
-            self.bluetooth_common_fc_obj.discoverable_token = mock.MagicMock()
-        self.bluetooth_common_fc_obj._access_controller_proxy = mock.AsyncMock()
+            self.bluetooth_common_obj.discoverable_token = mock.MagicMock()
+        self.bluetooth_common_obj._access_controller_proxy = mock.AsyncMock()
         if not parameterized_dict.get("discoverable"):
-            await self.bluetooth_common_fc_obj.set_discoverable(
-                discoverable=False
-            )
-            assert self.bluetooth_common_fc_obj.discoverable_token is None
+            await self.bluetooth_common_obj.set_discoverable(discoverable=False)
+            assert self.bluetooth_common_obj.discoverable_token is None
             return
         if parameterized_dict.get("token"):
             with self.assertRaises(bluetooth_errors.BluetoothError):
-                await self.bluetooth_common_fc_obj.set_discoverable(
+                await self.bluetooth_common_obj.set_discoverable(
                     discoverable=True
                 )
         else:
-            await self.bluetooth_common_fc_obj.set_discoverable(
-                discoverable=True
-            )
-            self.bluetooth_common_fc_obj._access_controller_proxy.make_discoverable.assert_called_once()
-            self.assertEqual(self.bluetooth_common_fc_obj._async_op_count, 1)
+            await self.bluetooth_common_obj.set_discoverable(discoverable=True)
+            self.bluetooth_common_obj._access_controller_proxy.make_discoverable.assert_called_once()
+            self.assertEqual(self.bluetooth_common_obj._async_op_count, 1)
 
     @parameterized.expand(
         [
@@ -497,13 +483,13 @@ class BluetoothCommonFCTests(unittest.IsolatedAsyncioTestCase):
         """Test for BluetoothGap.run_pairing_delegate()."""
         if not parameterized_dict.get("server"):
             with self.assertRaises(bluetooth_errors.BluetoothError):
-                await self.bluetooth_common_fc_obj.run_pairing_delegate()
+                await self.bluetooth_common_obj.run_pairing_delegate()
         else:
             f: asyncio.Future[None] = asyncio.Future()
             f.set_result(None)
-            self.bluetooth_common_fc_obj._pairing_delegate_server = cast(Any, f)
-            await self.bluetooth_common_fc_obj.run_pairing_delegate()
-            self.assertEqual(self.bluetooth_common_fc_obj._async_op_count, 1)
+            self.bluetooth_common_obj._pairing_delegate_server = cast(Any, f)
+            await self.bluetooth_common_obj.run_pairing_delegate()
+            self.assertEqual(self.bluetooth_common_obj._async_op_count, 1)
 
 
 if __name__ == "__main__":

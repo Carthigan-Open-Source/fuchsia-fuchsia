@@ -1,14 +1,14 @@
 # Copyright 2023 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Unit tests for honeydew.affordances.ffx.ui.session.py."""
+"""Unit tests for honeydew.affordances.session.session."""
 
 import subprocess
 import unittest
 from unittest import mock
 
 from honeydew.affordances.session import errors as session_errors
-from honeydew.affordances.session import session_using_ffx
+from honeydew.affordances.session import session
 from honeydew.transports.ffx import errors as ffx_errors
 from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.transports.ffx import types as ffx_types
@@ -21,14 +21,14 @@ _TILE_URL = "fuchsia-pkg://fuchsia.com/foo#meta/bar.cm"
 
 
 # pylint: disable=protected-access
-class SessionFFXTests(unittest.TestCase):
-    """Unit tests for honeydew.affordances.ffx.ui.session.py."""
+class SessionTests(unittest.TestCase):
+    """Unit tests for honeydew.affordances.session.session."""
 
     def setUp(self) -> None:
         super().setUp()
 
         self.ffx_obj = mock.MagicMock(spec=ffx_transport.FFX)
-        self.session_obj = session_using_ffx.SessionUsingFfx(
+        self.session_obj = session.Session(
             device_name="fuchsia-emulator",
             ffx=self.ffx_obj,
             fuchsia_device_close=mock.MagicMock(),

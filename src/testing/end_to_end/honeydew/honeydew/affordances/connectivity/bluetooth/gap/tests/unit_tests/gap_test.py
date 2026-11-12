@@ -2,19 +2,19 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 # pylint: disable=protected-access
-"""Unit tests for gap_using_fc.py"""
+"""Unit tests for gap.py"""
 
 import unittest
 from unittest import mock
 
 from honeydew import affordances_capable
-from honeydew.affordances.connectivity.bluetooth.gap import gap, gap_using_fc
+from honeydew.affordances.connectivity.bluetooth.gap import gap
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
 )
 
 
-class BluetoothGapAsyncFCTests(unittest.IsolatedAsyncioTestCase):
+class BluetoothGapAsyncTests(unittest.IsolatedAsyncioTestCase):
     """Unittests for Bluetooth GAP over FC (Async)."""
 
     async def asyncSetUp(self) -> None:
@@ -26,15 +26,14 @@ class BluetoothGapAsyncFCTests(unittest.IsolatedAsyncioTestCase):
             spec=fc_transport.FuchsiaController
         )
 
-        self.bluetooth_gap_obj = gap_using_fc.GapUsingFc(
+        self.bluetooth_gap_obj = gap.Gap(
             device_name="fuchsia-emulator",
             fuchsia_controller=self.fc_transport_obj,
             reboot_affordance=self.reboot_affordance_obj,
         )
 
-    def test_gap_using_fc(self) -> None:
-        """Test case for gap_using_fc.py"""
-        self.assertIsInstance(self.bluetooth_gap_obj, gap_using_fc.GapUsingFc)
+    def test_gap(self) -> None:
+        """Test case for gap.py"""
         self.assertIsInstance(self.bluetooth_gap_obj, gap.Gap)
 
 

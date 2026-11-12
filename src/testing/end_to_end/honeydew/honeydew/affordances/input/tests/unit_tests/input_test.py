@@ -17,9 +17,6 @@ from honeydew.affordances.ui.user_input import types as ui_types
 from honeydew.affordances.ui.user_input import (
     user_input as user_input_affordance,
 )
-from honeydew.affordances.ui.user_input import (
-    user_input_using_fc,
-)
 from honeydew.device_classes import android_device
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.adb import adb as adb_transport
@@ -45,7 +42,7 @@ class InputTest(unittest.IsolatedAsyncioTestCase):
             user_input_affordance.UserInput, instance=True
         )
         self.mock_touch: Any = mock.create_autospec(
-            user_input_using_fc.TouchDeviceUsingFc, instance=True
+            user_input_affordance.TouchDevice, instance=True
         )
         self.mock_mouse: Any = mock.create_autospec(
             user_input_affordance.AsyncMouseDevice, instance=True

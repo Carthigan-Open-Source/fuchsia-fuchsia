@@ -24,8 +24,8 @@ import fidl_fuchsia_io as f_io
 import fuchsia_controller_py as fcp
 import fuchsia_inspect
 from honeydew import affordances_capable, errors
-from honeydew.affordances.connectivity.bluetooth.gap import gap, gap_using_fc
-from honeydew.affordances.connectivity.bluetooth.le import le, le_using_fc
+from honeydew.affordances.connectivity.bluetooth.gap import gap
+from honeydew.affordances.connectivity.bluetooth.le import le
 from honeydew.affordances.connectivity.netstack import netstack
 from honeydew.affordances.connectivity.wlan.core import wlan_core
 from honeydew.affordances.connectivity.wlan.wlan_policy import wlan_policy
@@ -34,19 +34,12 @@ from honeydew.affordances.drivers.battery_manager import battery_manager
 from honeydew.affordances.drivers.fake_battery import (
     fake_battery as fake_battery_affordance,
 )
-from honeydew.affordances.drivers.fake_battery import (
-    fake_battery_using_ffx,
-)
 from honeydew.affordances.drivers.hardware.power import power as hardware_power
 from honeydew.affordances.hello_world import (
     hello_world as hello_world_affordance,
 )
-from honeydew.affordances.hello_world import (
-    hello_world_using_ffx,
-)
 from honeydew.affordances.location import location
 from honeydew.affordances.media import media as media_affordance
-from honeydew.affordances.media import media_using_fc
 from honeydew.affordances.power.system_power_state_controller import (
     system_power_state_controller as system_power_state_controller_interface,
 )
@@ -54,16 +47,9 @@ from honeydew.affordances.power.system_power_state_controller import (
     system_power_state_controller_using_starnix,
 )
 from honeydew.affordances.rtc import rtc as rtc_affordance
-from honeydew.affordances.rtc import rtc_using_fc
 from honeydew.affordances.session import session as session_affordance
-from honeydew.affordances.session import (
-    session_using_ffx,
-)
 from honeydew.affordances.starnix import errors as starnix_errors
 from honeydew.affordances.starnix import starnix as starnix_affordance
-from honeydew.affordances.starnix import (
-    starnix_using_ffx,
-)
 from honeydew.affordances.tracing import tracing as tracing_affordance
 from honeydew.affordances.tracing import (
     tracing_using_fc,
@@ -73,19 +59,10 @@ from honeydew.affordances.tracing import types as tracing_types
 from honeydew.affordances.ui.screenshot import (
     screenshot as screenshot_affordance,
 )
-from honeydew.affordances.ui.screenshot import (
-    screenshot_using_ffx,
-)
 from honeydew.affordances.ui.user_input import (
     user_input as user_input_affordance,
 )
-from honeydew.affordances.ui.user_input import (
-    user_input_using_fc,
-)
-from honeydew.affordances.virtual_audio import (
-    audio,
-    audio_using_fuchsia_controller,
-)
+from honeydew.affordances.virtual_audio import audio
 from honeydew.auxiliary_devices.power_switch import (
     power_switch as power_switch_interface,
 )
@@ -467,7 +444,7 @@ class FuchsiaDevice(
         Returns:
             session.Session object
         """
-        return session_using_ffx.SessionUsingFfx(
+        return session_affordance.Session(
             device_name=self.device_name,
             ffx=self.ffx,
             fuchsia_device_close=self,
@@ -480,7 +457,7 @@ class FuchsiaDevice(
         Returns:
             screenshot.Screenshot object
         """
-        return screenshot_using_ffx.ScreenshotUsingFfx(self.ffx)
+        return screenshot_affordance.Screenshot(self.ffx)
 
     @properties.Affordance
     def virtual_audio(self) -> audio.VirtualAudio:
@@ -498,12 +475,10 @@ class FuchsiaDevice(
         Returns:
             audio.VirtualAudio object
         """
-        return (
-            audio_using_fuchsia_controller.VirtualAudioUsingFuchsiaController(
-                device_name=self.device_name,
-                fuchsia_controller=self.fuchsia_controller,
-                ffx_transport=self.ffx,
-            )
+        return audio.VirtualAudio(
+            device_name=self.device_name,
+            fuchsia_controller=self.fuchsia_controller,
+            ffx_transport=self.ffx,
         )
 
     @properties.Affordance
@@ -513,7 +488,7 @@ class FuchsiaDevice(
         Returns:
             starnix.Starnix object
         """
-        return starnix_using_ffx.StarnixUsingFfx(
+        return starnix_affordance.Starnix(
             device_name=self.device_name,
             ffx=self.ffx,
             inspect=self,
@@ -526,7 +501,7 @@ class FuchsiaDevice(
         """Returns a SystemPowerStateController affordance object.
 
         Returns:
-            system_power_state_controller_interface.SystemPowerStateController object
+            system_power_state_controller_using_starnix.SystemPowerStateControllerUsingStarnix object
 
         Raises:
             errors.NotSupportedError: If Fuchsia device does not support Starnix
@@ -546,17 +521,19 @@ class FuchsiaDevice(
         Returns:
             rtc.Rtc object
         """
-        return rtc_using_fc.RtcUsingFc(
+        return rtc_affordance.Rtc(
             fuchsia_controller=self.fuchsia_controller,
             reboot_affordance=self,
         )
 
     @properties.Affordance
-    def tracing(self) -> tracing_affordance.Tracing:
+    def tracing(
+        self,
+    ) -> tracing_affordance.Tracing:
         """Returns a tracing affordance object.
 
         Returns:
-            tracing.Tracing object
+            tracing_using_fc.TracingUsingFc | tracing_using_ffx.TracingUsingFfx object
         """
         impl = self._get_tracing_affordance_implementation()
         if impl == tracing_types.Implementation.FFX:
@@ -578,7 +555,7 @@ class FuchsiaDevice(
         Returns:
             user_input.UserInput object
         """
-        return user_input_using_fc.UserInputUsingFc(
+        return user_input_affordance.UserInput(
             device_name=self.device_name,
             fuchsia_controller=self.fuchsia_controller,
             ffx_transport=self.ffx,
@@ -591,7 +568,7 @@ class FuchsiaDevice(
         Returns:
             Bluetooth LE object
         """
-        return le_using_fc.LEUsingFc(
+        return le.LE(
             device_name=self.device_name,
             fuchsia_controller=self.fuchsia_controller,
             reboot_affordance=self,
@@ -604,7 +581,7 @@ class FuchsiaDevice(
         Returns:
             Bluetooth Gap object
         """
-        return gap_using_fc.GapUsingFc(
+        return gap.Gap(
             device_name=self.device_name,
             fuchsia_controller=self.fuchsia_controller,
             reboot_affordance=self,
@@ -690,7 +667,7 @@ class FuchsiaDevice(
         Returns:
             fake_battery.FakeBattery object
         """
-        return fake_battery_using_ffx.FakeBatteryUsingFfx(
+        return fake_battery_affordance.FakeBattery(
             device_name=self.device_name,
             ffx=self.ffx,
         )
@@ -747,7 +724,7 @@ class FuchsiaDevice(
         Returns:
             media.Media object
         """
-        return media_using_fc.MediaUsingFc(
+        return media_affordance.Media(
             device_name=self.device_name,
             fuchsia_controller=self.fuchsia_controller,
             ffx_transport=self.ffx,
@@ -760,7 +737,7 @@ class FuchsiaDevice(
         Returns:
             hello_world.HelloWorld object
         """
-        return hello_world_using_ffx.HelloWorldUsingFfx(
+        return hello_world_affordance.HelloWorld(
             device_name=self.device_name,
             ffx=self.ffx,
         )

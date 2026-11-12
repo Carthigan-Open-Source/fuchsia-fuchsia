@@ -22,25 +22,26 @@ import fidl_fuchsia_io as f_io
 import fuchsia_inspect
 from fuchsia_controller_py import FcTransportStatus, ZxStatus
 from honeydew import affordances_capable, errors
-from honeydew.affordances.connectivity.bluetooth.gap import gap_using_fc
+from honeydew.affordances.connectivity.bluetooth.gap import gap
 from honeydew.affordances.connectivity.wlan.core import wlan_core
 from honeydew.affordances.connectivity.wlan.wlan_policy import wlan_policy
-from honeydew.affordances.drivers.fake_battery import fake_battery_using_ffx
+from honeydew.affordances.drivers.fake_battery import fake_battery
+from honeydew.affordances.hello_world import hello_world
 from honeydew.affordances.location import location
 from honeydew.affordances.power.system_power_state_controller import (
     system_power_state_controller_using_starnix,
 )
-from honeydew.affordances.rtc import rtc_using_fc
-from honeydew.affordances.session import session_using_ffx
-from honeydew.affordances.starnix import starnix_using_ffx
+from honeydew.affordances.rtc import rtc
+from honeydew.affordances.session import session
+from honeydew.affordances.starnix import starnix
 from honeydew.affordances.tracing import (
     tracing_using_fc,
     tracing_using_ffx,
 )
 from honeydew.affordances.tracing import types as tracing_types
-from honeydew.affordances.ui.screenshot import screenshot_using_ffx
-from honeydew.affordances.ui.user_input import user_input_using_fc
-from honeydew.affordances.virtual_audio import audio_using_fuchsia_controller
+from honeydew.affordances.ui.screenshot import screenshot
+from honeydew.affordances.ui.user_input import user_input
+from honeydew.affordances.virtual_audio import audio
 from honeydew.auxiliary_devices.power_switch import (
     power_switch as power_switch_interface,
 )
@@ -531,16 +532,14 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
     def test_session(self) -> None:
         """Test case to make sure fuchsia_device supports session
         affordance implemented using FFX"""
-        self.assertIsInstance(
-            self.fd_fc_obj.session, session_using_ffx.SessionUsingFfx
-        )
+        self.assertIsInstance(self.fd_fc_obj.session, session.Session)
 
     def test_screenshot(self) -> None:
         """Test case to make sure fuchsia_device supports screenshot
         affordance implemented using FFX"""
         self.assertIsInstance(
             self.fd_fc_obj.screenshot,
-            screenshot_using_ffx.ScreenshotUsingFfx,
+            screenshot.Screenshot,
         )
 
     @mock.patch.object(
@@ -554,7 +553,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         affordance implemented using FFX"""
         self.assertIsInstance(
             self.fd_fc_obj.fake_battery,
-            fake_battery_using_ffx.FakeBatteryUsingFfx,
+            fake_battery.FakeBattery,
         )
 
     @mock.patch.object(
@@ -573,7 +572,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsInstance(
             self.fd_fc_obj.virtual_audio,
-            audio_using_fuchsia_controller.VirtualAudioUsingFuchsiaController,
+            audio.VirtualAudio,
         )
 
     @mock.patch.object(
@@ -627,13 +626,11 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         """Test case to make sure fuchsia_device supports
         starnix affordance implemented using starnix"""
-        self.assertIsInstance(
-            self.fd_fc_obj.starnix, starnix_using_ffx.StarnixUsingFfx
-        )
+        self.assertIsInstance(self.fd_fc_obj.starnix, starnix.Starnix)
         mock_ffx_run.assert_called_once()
 
     @mock.patch.object(
-        rtc_using_fc.RtcUsingFc,
+        rtc.Rtc,
         "__init__",
         autospec=True,
         return_value=None,
@@ -643,7 +640,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         implemented using fuchsia-controller"""
         self.assertIsInstance(
             self.fd_fc_obj.rtc,
-            rtc_using_fc.RtcUsingFc,
+            rtc.Rtc,
         )
         mock_rtc_fc_init.assert_called_once_with(
             self.fd_fc_obj.rtc,
@@ -743,6 +740,22 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
 
     @mock.patch.object(
         ffx.FFX,
+        "check_connection",
+        autospec=True,
+    )
+    def test_hello_world(
+        self,
+        mock_ffx_check_connection: mock.Mock,
+    ) -> None:
+        """Test case to make sure fuchsia_device supports hello_world affordance."""
+        self.assertIsInstance(
+            self.fd_fc_obj.hello_world,
+            hello_world.HelloWorld,
+        )
+        mock_ffx_check_connection.assert_called_once()
+
+    @mock.patch.object(
+        ffx.FFX,
         "run",
         autospec=True,
     )
@@ -754,18 +767,18 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         user_input affordance."""
 
         moniker = (
-            user_input_using_fc._INPUT_HELPER_COMPONENT
+            user_input._INPUT_HELPER_COMPONENT
         )  # pylint: disable=protected-access
         mock_output = {"instances": [{"moniker": moniker}]}
         mock_ffx_run.return_value = json.dumps(mock_output)
 
         self.assertIsInstance(
             self.fd_fc_obj.user_input,
-            user_input_using_fc.UserInputUsingFc,
+            user_input.UserInput,
         )
 
     @mock.patch.object(
-        gap_using_fc.GapUsingFc,
+        gap.Gap,
         "__init__",
         autospec=True,
         return_value=None,
@@ -775,7 +788,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         Fuchsia-Controller based bluetooth_gap affordance."""
         self.assertIsInstance(
             self.fd_fc_obj.bluetooth_gap,
-            gap_using_fc.GapUsingFc,
+            gap.Gap,
         )
         bt_gap_fc_init.assert_called_once_with(
             self.fd_fc_obj.bluetooth_gap,

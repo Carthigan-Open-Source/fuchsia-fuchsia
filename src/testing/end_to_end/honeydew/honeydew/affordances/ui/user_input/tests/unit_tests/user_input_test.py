@@ -1,7 +1,7 @@
 # Copyright 2023 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Unit tests for honeydew.affordances.fuchsia_controller.user_input.py."""
+"""Unit tests for honeydew.affordances.ui.user_input.user_input."""
 
 import types
 import unittest
@@ -13,7 +13,7 @@ import fuchsia_controller_py
 from honeydew import errors
 from honeydew.affordances.ui.user_input import errors as user_input_errors
 from honeydew.affordances.ui.user_input import types as ui_custom_types
-from honeydew.affordances.ui.user_input import user_input_using_fc
+from honeydew.affordances.ui.user_input import user_input
 from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
@@ -22,8 +22,8 @@ from honeydew.typing import custom_types
 
 
 # pylint: disable=protected-access
-class UserInputFCTests(unittest.IsolatedAsyncioTestCase):
-    """Unit tests for honeydew.affordances.fuchsia_controller.ui.user_input.py."""
+class UserInputTests(unittest.IsolatedAsyncioTestCase):
+    """Unit tests for honeydew.affordances.ui.user_input.user_input."""
 
     async def asyncSetUp(self) -> None:
         super().setUp()
@@ -47,12 +47,12 @@ class UserInputFCTests(unittest.IsolatedAsyncioTestCase):
     async def test_verify_supported_no_virtual_device_support_raise_error(
         self,
     ) -> None:
-        """Test for user_input_using_fc.UserInputUsingFc() method raise error without virtual device
+        """Test for user_input.UserInput() method raise error without virtual device
         support."""
 
         self.ffx_transport_obj.run.return_value = '{"instances": []}'
         with self.assertRaises(errors.NotSupportedError):
-            user_input_using_fc.UserInputUsingFc(
+            user_input.UserInput(
                 device_name="fuchsia-emulator",
                 fuchsia_controller=self.fc_transport_obj,
                 ffx_transport=self.ffx_transport_obj,
@@ -63,18 +63,18 @@ class UserInputFCTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_verify_supported_no_raise(self) -> None:
-        """Test for user_input_using_fc.UserInputUsingFc() method not raise error with virtual
+        """Test for user_input.UserInput() method not raise error with virtual
         device support."""
-        self.ffx_transport_obj.run.return_value = f'{{"instances": [{{"moniker": "{user_input_using_fc._INPUT_HELPER_COMPONENT}"}}]}}'
-        user_input_using_fc.UserInputUsingFc(
+        self.ffx_transport_obj.run.return_value = f'{{"instances": [{{"moniker": "{user_input._INPUT_HELPER_COMPONENT}"}}]}}'
+        user_input.UserInput(
             device_name="fuchsia-emulator",
             fuchsia_controller=self.fc_transport_obj,
             ffx_transport=self.ffx_transport_obj,
         )
 
-    def user_input(self) -> user_input_using_fc.UserInputUsingFc:
-        self.ffx_transport_obj.run.return_value = f'{{"instances": [{{"moniker": "{user_input_using_fc._INPUT_HELPER_COMPONENT}"}}]}}'
-        return user_input_using_fc.UserInputUsingFc(
+    def user_input(self) -> user_input.UserInput:
+        self.ffx_transport_obj.run.return_value = f'{{"instances": [{{"moniker": "{user_input._INPUT_HELPER_COMPONENT}"}}]}}'
+        return user_input.UserInput(
             device_name="fuchsia-emulator",
             fuchsia_controller=self.fc_transport_obj,
             ffx_transport=self.ffx_transport_obj,

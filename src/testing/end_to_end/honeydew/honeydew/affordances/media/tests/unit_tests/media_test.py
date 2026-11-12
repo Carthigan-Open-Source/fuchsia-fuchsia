@@ -1,7 +1,7 @@
 # Copyright 2026 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Unit tests for honeydew.affordances.media.media_using_fc.py."""
+"""Unit tests for honeydew.affordances.media.media."""
 
 import asyncio
 import json
@@ -11,7 +11,7 @@ from unittest import mock
 import fidl_fuchsia_media_sessions2 as media_session
 import fuchsia_controller_py as fc
 from honeydew import affordances_capable, errors
-from honeydew.affordances.media import media, media_using_fc
+from honeydew.affordances.media import media
 from honeydew.affordances.media.errors import MediaError
 from honeydew.transports.ffx import ffx
 from honeydew.transports.fuchsia_controller import (
@@ -92,13 +92,13 @@ class FakeActiveSessionServer(media_session.ActiveSessionServer):
 FakeActiveSessionServer.__abstractmethods__ = frozenset()
 
 
-class MediaFcTests(unittest.IsolatedAsyncioTestCase):
-    """Unit tests for the media_using_fc.MediaUsingFc class."""
+class MediaTests(unittest.IsolatedAsyncioTestCase):
+    """Unit tests for the media.Media class."""
 
     reboot_affordance_obj: mock.MagicMock = mock.MagicMock()
     fc_transport_obj: mock.MagicMock = mock.MagicMock()
     ffx_transport_obj: mock.MagicMock = mock.MagicMock()
-    media_obj: media_using_fc.MediaUsingFc = mock.MagicMock()
+    media_obj: media.Media = mock.MagicMock()
 
     def setUp(self) -> None:
         super().setUp()
@@ -114,7 +114,7 @@ class MediaFcTests(unittest.IsolatedAsyncioTestCase):
             {"instances": [{"moniker": "core/mediasession"}]}
         )
 
-        self.media_obj = media_using_fc.MediaUsingFc(
+        self.media_obj = media.Media(
             device_name="fuchsia-emulator",
             fuchsia_controller=self.fc_transport_obj,
             ffx_transport=self.ffx_transport_obj,

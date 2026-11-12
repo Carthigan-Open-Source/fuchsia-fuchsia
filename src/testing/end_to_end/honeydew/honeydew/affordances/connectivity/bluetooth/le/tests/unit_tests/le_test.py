@@ -3,7 +3,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 # pylint: disable=protected-access
-"""Unit tests for honeydew.affordances.fuchsia_controller.bluetooth.profiles.bluetooth_le.py"""
+"""Unit tests for honeydew.affordances.connectivity.bluetooth.le.le"""
 
 import asyncio
 import types
@@ -17,7 +17,7 @@ import fidl_fuchsia_bluetooth_gatt2 as f_gatt_controller
 import fidl_fuchsia_bluetooth_le as f_ble_controller
 import fuchsia_controller_py as fc
 from honeydew import affordances_capable
-from honeydew.affordances.connectivity.bluetooth.le import le_using_fc
+from honeydew.affordances.connectivity.bluetooth.le import le
 from honeydew.affordances.connectivity.bluetooth.utils import (
     errors as bluetooth_errors,
 )
@@ -139,7 +139,7 @@ class BluetoothLEAsyncTest(unittest.IsolatedAsyncioTestCase):
             channel_create, self.fc_transport_obj
         )
 
-        self.bluetooth_le_obj = le_using_fc.LEUsingFc(
+        self.bluetooth_le_obj = le.LE(
             device_name="fuchsia-emulator",
             fuchsia_controller=self.fc_transport_obj,
             reboot_affordance=self.reboot_affordance_obj,

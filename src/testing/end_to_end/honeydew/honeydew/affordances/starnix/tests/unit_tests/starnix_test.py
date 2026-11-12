@@ -1,7 +1,7 @@
 # Copyright 2025 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Unit tests for honeydew.affordances.starnix.starnix_using_ffx.py."""
+"""Unit tests for honeydew.affordances.starnix.starnix."""
 
 import json
 import pathlib
@@ -13,7 +13,7 @@ from unittest import mock
 import fuchsia_inspect
 from honeydew import affordances_capable, errors
 from honeydew.affordances.starnix import errors as starnix_errors
-from honeydew.affordances.starnix import starnix_using_ffx
+from honeydew.affordances.starnix import starnix
 from honeydew.transports.ffx import ffx as ffx_transport
 
 _DEVICE_NAME: str = "device"
@@ -26,32 +26,37 @@ _SAMPLE_KERNEL: dict[str, Any] = {
         "file_name": "fuchsia.inspect.Tree",
         "timestamp": 123456789,
     },
-    "moniker": f"{starnix_using_ffx._STARNIX_KERNEL_PREFIX}kernel_1",
+    "moniker": f"{starnix._STARNIX_KERNEL_PREFIX}kernel_1",
     "payload": {"root": {"kernel": {"pid": 1}}},
     "version": 1,
 }
 
 _SECOND_KERNEL: dict[str, Any] = {
     **_SAMPLE_KERNEL,
-    "moniker": f"{starnix_using_ffx._STARNIX_KERNEL_PREFIX}kernel_2",
+    "moniker": f"{starnix._STARNIX_KERNEL_PREFIX}kernel_2",
     "payload": {"root": {"kernel": {"pid": 2}}},
 }
 
 
 # pylint: disable=protected-access
-class StarnixUsingStarnixTests(unittest.TestCase):
-    """Unit tests for honeydew.affordances.starnix.starnix_using_ffx.py."""
+class StarnixTests(unittest.IsolatedAsyncioTestCase):
+    """Unit tests for honeydew.affordances.starnix.starnix."""
 
     def setUp(self) -> None:
         super().setUp()
+        # `Starnix.run_console_shell_cmd` is decorated with
+        # `@decorators.liveness_check`, which spawns a `multiprocessing.Process`
+        # (using forkserver in Python 3.14, which internally calls `os.read` and
+        # conflicts with `@mock.patch("os.read", ...)` in the tests below).
+        proc_patcher = mock.patch("multiprocessing.Process", autospec=True)
+        proc_patcher.start()
+        self.addCleanup(proc_patcher.stop)
 
         self.mock_ffx = mock.MagicMock(spec=ffx_transport.FFX)
         self.mock_ffx.run.return_value = json.dumps(
             {
                 "instances": [
-                    {
-                        "moniker": f"{starnix_using_ffx._STARNIX_KERNEL_PREFIX}kernel_1"
-                    }
+                    {"moniker": f"{starnix._STARNIX_KERNEL_PREFIX}kernel_1"}
                 ]
             }
         )
@@ -63,7 +68,7 @@ class StarnixUsingStarnixTests(unittest.TestCase):
         )
         self.mock_inspect.get_inspect_data.return_value = self.sample_collection
 
-        self.starnix_obj = starnix_using_ffx.StarnixUsingFfx(
+        self.starnix_obj = starnix.Starnix(
             ffx=self.mock_ffx,
             device_name=_DEVICE_NAME,
             inspect=self.mock_inspect,
@@ -78,7 +83,7 @@ class StarnixUsingStarnixTests(unittest.TestCase):
 
     @mock.patch(
         "os.read",
-        return_value=starnix_using_ffx._RegExPatterns.STARNIX_CMD_SUCCESS.pattern.encode(),
+        return_value=starnix._RegExPatterns.STARNIX_CMD_SUCCESS.pattern.encode(),
         autospec=True,
     )
     @mock.patch(
@@ -89,14 +94,14 @@ class StarnixUsingStarnixTests(unittest.TestCase):
     async def test_run_console_shell_cmd(
         self, mock_openpty: mock.Mock, mock_os_read: mock.Mock
     ) -> None:
-        """Test case for SystemPowerStateControllerUsingStarnix.run_console_shell_cmd()"""
+        """Test case for Starnix.run_console_shell_cmd()"""
         await self.starnix_obj.run_console_shell_cmd(cmd=["something"])
         mock_openpty.assert_called_once()
         mock_os_read.assert_called_once()
 
     @mock.patch(
         "os.read",
-        return_value=starnix_using_ffx._RegExPatterns.STARNIX_NOT_SUPPORTED.pattern.encode(),
+        return_value=starnix._RegExPatterns.STARNIX_NOT_SUPPORTED.pattern.encode(),
         autospec=True,
     )
     @mock.patch(
@@ -107,7 +112,7 @@ class StarnixUsingStarnixTests(unittest.TestCase):
     async def test_run_console_shell_cmd_exception(
         self, mock_openpty: mock.Mock, mock_os_read: mock.Mock
     ) -> None:
-        """Test case for SystemPowerStateControllerUsingStarnix.run_console_shell_cmd()
+        """Test case for Starnix.run_console_shell_cmd()
         raising NotSupportedError"""
         with self.assertRaises(errors.NotSupportedError):
             await self.starnix_obj.run_console_shell_cmd(cmd=["something"])
@@ -127,7 +132,7 @@ class StarnixUsingStarnixTests(unittest.TestCase):
     async def test_run_console_shell_cmd_ffx_error(
         self, mock_openpty: mock.Mock, mock_os_read: mock.Mock
     ) -> None:
-        """Test case for SystemPowerStateControllerUsingStarnix.run_console_shell_cmd()
+        """Test case for Starnix.run_console_shell_cmd()
         raising StarnixError"""
         with self.assertRaises(starnix_errors.StarnixError):
             await self.starnix_obj.run_console_shell_cmd(cmd=["something"])
@@ -140,7 +145,7 @@ class StarnixUsingStarnixTests(unittest.TestCase):
         self.assertEqual(kernels, list(self.sample_collection.data))
         self.assertIsInstance(kernels[0], fuchsia_inspect.InspectData)
         self.mock_inspect.get_inspect_data.assert_called_once_with(
-            monikers=[starnix_using_ffx._STARNIX_KERNELS_MONIKER]
+            monikers=[starnix._STARNIX_KERNELS_MONIKER]
         )
 
     def test_get_kernel_inspect_raises_when_zero_kernels(self) -> None:
@@ -204,7 +209,7 @@ class StarnixUsingStarnixTests(unittest.TestCase):
     def test_save_kernel_inspect_default_directory(self) -> None:
         """Verifies save_kernel_inspect() defaults to a temporary directory."""
         with mock.patch(
-            "honeydew.affordances.starnix.starnix_using_ffx.tempfile.mkdtemp",
+            "honeydew.affordances.starnix.starnix.tempfile.mkdtemp",
             return_value=str(self.tmp_path),
             autospec=True,
         ) as mock_mkdtemp:
@@ -222,9 +227,13 @@ class StarnixUsingStarnixTests(unittest.TestCase):
                 self.starnix_obj.save_kernel_inspect(self.tmp_path)
 
         with mock.patch(
-            "honeydew.affordances.starnix.starnix_using_ffx.json.dumps",
+            "honeydew.affordances.starnix.starnix.json.dumps",
             side_effect=TypeError("not serializable"),
             autospec=True,
         ):
             with self.assertRaises(starnix_errors.StarnixError):
                 self.starnix_obj.save_kernel_inspect(self.tmp_path)
+
+
+if __name__ == "__main__":
+    unittest.main()
