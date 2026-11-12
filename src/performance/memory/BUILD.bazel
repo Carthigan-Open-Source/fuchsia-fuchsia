@@ -11,6 +11,7 @@ test_suite(
     tests = [
         "//src/performance/memory/attribution/processing:tests",
         "//src/performance/memory/heapdump/instrumentation:rust-tests",
+        "//src/performance/memory/heapdump/instrumentation/tests",
         "//src/performance/memory/heapdump/lib/heapdump_snapshot:heapdump-snapshot-tests",
         "//src/performance/memory/heapdump/lib/heapdump_vmo:tests",
         "//src/performance/memory/pprof:tests",
