@@ -108,6 +108,7 @@ struct Process {
   zx::process handle;
   std::string name;
   std::vector<Thread> threads;
+  bool driver_host = false;
   // Whether it runs code from a package blob rather than bootfs.
   bool pager_backed_code = false;
 };
@@ -121,13 +122,25 @@ class ThreadPicker final : public TaskEnumerator {
 
   std::vector<Process> TakeProcesses() { return std::move(processes_); }
 
-  zx_status_t OnProcess(int, zx_handle_t process, zx_koid_t koid, zx_koid_t) override {
+  zx_status_t OnJob(int, zx_handle_t job, zx_koid_t koid, zx_koid_t) override {
+    // A driver host renames its process after its colocation group or its first driver, but its
+    // component job keeps the driver host component's name (driver_host.cm, driver_host_next.cm).
+    if (fsl::GetObjectName(job).contains("driver_host")) {
+      driver_host_jobs_.insert(koid);
+    }
+    return ZX_OK;
+  }
+
+  zx_status_t OnProcess(int, zx_handle_t process, zx_koid_t koid, zx_koid_t job) override {
     // Never suspend our own threads: one of them might hold a lock that the dump needs.
     if (koid == self_koid_) {
       return ZX_OK;
     }
-    Process& entry =
-        processes_.emplace_back(Process{.koid = koid, .name = fsl::GetObjectName(process)});
+    std::string name = fsl::GetObjectName(process);
+    // Hosts that driver_manager launches itself sit in its job, named driver-host-<name>.
+    const bool driver_host = driver_host_jobs_.contains(job) || name.contains("driver-host");
+    Process& entry = processes_.emplace_back(
+        Process{.koid = koid, .name = std::move(name), .driver_host = driver_host});
     zx_handle_duplicate(process, ZX_RIGHT_SAME_RIGHTS, entry.handle.reset_and_get_address());
     return ZX_OK;
   }
@@ -143,15 +156,14 @@ class ThreadPicker final : public TaskEnumerator {
     auto has = [](std::string_view s, std::string_view part) { return s.contains(part); };
     const zx_thread_state_t state = info.state;
     const bool busy = state != ZX_THREAD_STATE_BLOCKED_PORT;
-    const bool picked =
-        process.koid == focus_.pager_process_koid ||
-        (process.koid == focus_.faulting_process_koid &&
-         state == ZX_THREAD_STATE_BLOCKED_EXCEPTION) ||
-        state == ZX_THREAD_STATE_BLOCKED_PAGER || has(process.name, "fxfs") ||
-        (busy && (has(process.name, "driver_host") || has(process.name, "starnix_runner"))) ||
-        (has(process.name, "starnix_kernel") &&
-         (has(name, "crypt") || (busy && state != ZX_THREAD_STATE_BLOCKED_FUTEX &&
-                                 process.threads.size() < kMaxStarnixThreads)));
+    const bool picked = process.koid == focus_.pager_process_koid ||
+                        (process.koid == focus_.faulting_process_koid &&
+                         state == ZX_THREAD_STATE_BLOCKED_EXCEPTION) ||
+                        state == ZX_THREAD_STATE_BLOCKED_PAGER || has(process.name, "fxfs") ||
+                        (busy && (process.driver_host || has(process.name, "starnix_runner"))) ||
+                        (has(process.name, "starnix_kernel") &&
+                         (has(name, "crypt") || (busy && state != ZX_THREAD_STATE_BLOCKED_FUTEX &&
+                                                 process.threads.size() < kMaxStarnixThreads)));
     if (picked) {
       Thread& entry = process.threads.emplace_back(
           Thread{.koid = koid, .name = std::move(name), .state = state});
@@ -161,11 +173,13 @@ class ThreadPicker final : public TaskEnumerator {
   }
 
  protected:
+  bool has_on_job() const override { return true; }
   bool has_on_process() const override { return true; }
   bool has_on_thread() const override { return true; }
 
  private:
   const WedgeDumpFocus& focus_;
+  std::unordered_set<zx_koid_t> driver_host_jobs_;
   std::vector<Process> processes_;
   const zx_koid_t self_koid_ = fsl::GetCurrentProcessKoid();
 };
