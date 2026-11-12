@@ -2424,18 +2424,19 @@
             ]
         },
         {
-            "name": "SocketPeerSecTest.UnixDomainStream",
+            "name": "SocketPeerSecTests/SocketPeerSecConnectedTest.UnixDomain/SOCK_STREAM",
             "audit_expectations": [
                 "avc:  denied  { create } for scontext=test_u:test_r:socket_test_t:s0 tcontext=test_u:test_r:socket_test_peer_t:s0 tclass=unix_stream_socket permissive=1",
-                "avc:  denied  { getattr } for name=\"UNIX-STREAM\" dev=\"sockfs\" ino=945 scontext=test_u:test_r:socket_test_t:s0 tcontext=test_u:test_r:socket_test_peer_t:s0 tclass=unix_stream_socket permissive=1",
+                "avc:  denied  { getattr } for name=\"UNIX-STREAM\" dev=\"sockfs\" ino=1461 scontext=test_u:test_r:socket_test_t:s0 tcontext=test_u:test_r:socket_test_peer_t:s0 tclass=unix_stream_socket permissive=1",
                 "avc:  denied  { getopt } for scontext=test_u:test_r:socket_test_t:s0 tcontext=test_u:test_r:socket_test_peer_t:s0 tclass=unix_stream_socket permissive=1",
                 "avc:  denied  { getopt } for scontext=test_u:test_r:socket_test_t:s0 tcontext=test_u:test_r:unix_stream_socket_test_t:s0 tclass=unix_stream_socket permissive=1",
                 "avc:  denied  { bind } for scontext=test_u:test_r:socket_test_t:s0 tcontext=test_u:test_r:socket_test_peer_t:s0 tclass=unix_stream_socket permissive=1",
-                "avc:  denied  { listen } for path=\"/tmp/unix_domain_stream_test\" scontext=test_u:test_r:socket_test_t:s0 tcontext=test_u:test_r:socket_test_peer_t:s0 tclass=unix_stream_socket permissive=1",
+                "avc:  denied  { listen } for path=\"/tmp/testdirUiMOLk/listener\" scontext=test_u:test_r:socket_test_t:s0 tcontext=test_u:test_r:socket_test_peer_t:s0 tclass=unix_stream_socket permissive=1",
                 "avc:  denied  { connect } for scontext=test_u:test_r:socket_test_t:s0 tcontext=test_u:test_r:unix_stream_socket_test_t:s0 tclass=unix_stream_socket permissive=1",
-                "avc:  denied  { write } for name=\"unix_domain_stream_test\" dev=\"tmpfs\" ino=6 scontext=test_u:test_r:socket_test_t:s0 tcontext=test_u:object_r:sock_file_test_t:s0 tclass=sock_file permissive=1",
-                "avc:  denied  { connectto } for path=\"/tmp/unix_domain_stream_test\" scontext=test_u:test_r:unix_stream_socket_test_t:s0 tcontext=test_u:test_r:socket_test_peer_t:s0 tclass=unix_stream_socket permissive=1",
-                "avc:  denied  { accept } for path=\"/tmp/unix_domain_stream_test\" scontext=test_u:test_r:socket_test_t:s0 tcontext=test_u:test_r:socket_test_peer_t:s0 tclass=unix_stream_socket permissive=1"
+                "avc:  denied  { write } for name=\"listener\" dev=\"tmpfs\" ino=7 scontext=test_u:test_r:socket_test_t:s0 tcontext=test_u:object_r:sock_file_test_t:s0 tclass=sock_file permissive=1",
+                "avc:  denied  { connectto } for path=\"/tmp/testdirUiMOLk/listener\" scontext=test_u:test_r:unix_stream_socket_test_t:s0 tcontext=test_u:test_r:socket_test_peer_t:s0 tclass=unix_stream_socket permissive=1",
+                "avc:  denied  { accept } for path=\"/tmp/testdirUiMOLk/listener\" scontext=test_u:test_r:socket_test_t:s0 tcontext=test_u:test_r:socket_test_peer_t:s0 tclass=unix_stream_socket permissive=1",
+                "avc:  denied  { unlink } for name=\"listener\" dev=\"tmpfs\" ino=7 scontext=system_u:unconfined_r:unconfined_t:s0 tcontext=test_u:object_r:sock_file_test_t:s0 tclass=sock_file permissive=1"
             ]
         },
         {

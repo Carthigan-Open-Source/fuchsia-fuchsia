@@ -54,6 +54,8 @@ std::string SocketTypeToString(int type) {
       return "SOCK_DGRAM";
     case SOCK_RAW:
       return "SOCK_RAW";
+    case SOCK_SEQPACKET:
+      return "SOCK_SEQPACKET";
     default:
       return std::to_string(type);
   }
@@ -675,10 +677,16 @@ TEST(SocketTest, AcceptDenied) {
   }));
 }
 
-TEST(SocketPeerSecTest, UnixDomainStream) {
+// `SOCK_STREAM` and `SOCK_SEQPACKET` Unix-domain sockets share the "unix_stream_socket" class, and
+// report peer labels in the same way.
+class SocketPeerSecConnectedTest : public ::testing::TestWithParam<int> {};
+
+TEST_P(SocketPeerSecConnectedTest, UnixDomain) {
+  const int type = GetParam();
+  test_helper::ScopedTempDir temp_dir;
+  ASSERT_FALSE(temp_dir.path().empty());
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
-    auto listen_fd =
-        SocketWithLabel(AF_UNIX, SOCK_STREAM, 0, "test_u:test_r:socket_test_peer_t:s0");
+    auto listen_fd = SocketWithLabel(AF_UNIX, type, 0, "test_u:test_r:socket_test_peer_t:s0");
     ASSERT_TRUE(listen_fd.is_ok()) << listen_fd.error_value();
     EXPECT_THAT(GetLabel(listen_fd.value().get()),
                 SyscallResultIsOk("test_u:test_r:socket_test_peer_t:s0"));
@@ -688,16 +696,16 @@ TEST(SocketPeerSecTest, UnixDomainStream) {
                 SyscallResultIsOk("unlabeled_u:unlabeled_r:unlabeled_t:s0"));
 
     fbl::unique_fd client_fd;
-    ASSERT_TRUE((client_fd = fbl::unique_fd(socket(AF_UNIX, SOCK_STREAM, 0)))) << strerror(errno);
+    ASSERT_TRUE((client_fd = fbl::unique_fd(socket(AF_UNIX, type, 0)))) << strerror(errno);
     EXPECT_THAT(GetLabel(client_fd.get()),
                 SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
     EXPECT_THAT(GetPeerSec(client_fd.get()),
                 SyscallResultIsOk("unlabeled_u:unlabeled_r:unlabeled_t:s0"));
 
     // Bind the `listen_fd` to an address and start listening on it.
-    constexpr char kListenPath[] = "/tmp/unix_domain_stream_test";
+    const std::string listen_path = temp_dir.path() + "/listener";
     struct sockaddr_un sock_addr{.sun_family = AF_UNIX};
-    strncpy(sock_addr.sun_path, kListenPath, sizeof(sock_addr.sun_path) - 1);
+    strncpy(sock_addr.sun_path, listen_path.c_str(), sizeof(sock_addr.sun_path) - 1);
     ASSERT_THAT(bind(listen_fd.value().get(), (struct sockaddr*)&sock_addr, sizeof(sock_addr)),
                 SyscallSucceeds());
     ASSERT_THAT(listen(listen_fd.value().get(), kTestBacklog), SyscallSucceeds());
@@ -719,21 +727,11 @@ TEST(SocketPeerSecTest, UnixDomainStream) {
   }));
 }
 
-TEST(SocketPeerSecTest, UnixDomainDatagram) {
+TEST_P(SocketPeerSecConnectedTest, SocketPairUnix) {
+  const int type = GetParam();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
-    fbl::unique_fd fd;
-    ASSERT_TRUE((fd = fbl::unique_fd(socket(AF_UNIX, SOCK_DGRAM, 0)))) << strerror(errno);
-    EXPECT_THAT(GetLabel(fd.get()), SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
-
-    // Unix datagram sockets do not support `SO_PEERSEC`.
-    EXPECT_THAT(GetPeerSec(fd.get()), SyscallResultIsErrno(ENOPROTOOPT));
-  }));
-}
-
-TEST(SocketPeerSecTest, SocketPairUnixStream) {
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
-    int fds[2]{};
-    ASSERT_THAT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), SyscallSucceeds());
+    int fds[2] = {-1, -1};
+    ASSERT_THAT(socketpair(AF_UNIX, type, 0, fds), SyscallSucceeds());
 
     fbl::unique_fd fd1(fds[0]);
     fbl::unique_fd fd2(fds[1]);
@@ -749,6 +747,23 @@ TEST(SocketPeerSecTest, SocketPairUnixStream) {
                 SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
     EXPECT_THAT(GetPeerSec(fd2.get()),
                 SyscallResultIsOk("test_u:test_r:unix_stream_socket_test_t:s0"));
+  }));
+}
+
+INSTANTIATE_TEST_SUITE_P(SocketPeerSecTests, SocketPeerSecConnectedTest,
+                         ::testing::Values(SOCK_STREAM, SOCK_SEQPACKET),
+                         [](const testing::TestParamInfo<int>& info) {
+                           return SocketTypeToString(info.param);
+                         });
+
+TEST(SocketPeerSecTest, UnixDomainDatagram) {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:socket_test_t:s0", [&] {
+    fbl::unique_fd fd;
+    ASSERT_TRUE((fd = fbl::unique_fd(socket(AF_UNIX, SOCK_DGRAM, 0)))) << strerror(errno);
+    EXPECT_THAT(GetLabel(fd.get()), SyscallResultIsOk("test_u:test_r:unix_dgram_socket_test_t:s0"));
+
+    // Unix datagram sockets do not support `SO_PEERSEC`.
+    EXPECT_THAT(GetPeerSec(fd.get()), SyscallResultIsErrno(ENOPROTOOPT));
   }));
 }
 
