@@ -2978,16 +2978,6 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.posix.socket/Provider.DatagramSocketDeprecated",
-        "strictness": "strict",
-        "ordinal": "4073343718529375409",
-        "direction": "two_way",
-        "request": "fuchsia.posix.socket/ProviderDatagramSocketDeprecatedRequest",
-        "response": "fuchsia.posix.socket/Provider_DatagramSocketDeprecated_Response",
-        "error": "fuchsia.posix/Errno"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.posix.socket/Provider.GetInterfaceAddresses",
         "strictness": "strict",
         "ordinal": "209340051571066992",
@@ -3039,22 +3029,6 @@
         "name": "fuchsia.posix.socket/Provider",
         "openness": "closed",
         "transport": "channel"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.posix.socket/ProviderDatagramSocketDeprecatedRequest.domain",
-        "ordinal": "1",
-        "type": "fuchsia.posix.socket/Domain"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.posix.socket/ProviderDatagramSocketDeprecatedRequest.proto",
-        "ordinal": "2",
-        "type": "fuchsia.posix.socket/DatagramSocketProtocol"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.posix.socket/ProviderDatagramSocketDeprecatedRequest"
     },
     {
         "kind": "struct/member",
@@ -3127,17 +3101,6 @@
     {
         "kind": "struct",
         "name": "fuchsia.posix.socket/ProviderStreamSocketRequest"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.posix.socket/Provider_DatagramSocketDeprecated_Response.s",
-        "ordinal": "1",
-        "type": "client_end:fuchsia.posix.socket/SynchronousDatagramSocket"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.posix.socket/Provider_DatagramSocketDeprecated_Response",
-        "resourceness": "resource"
     },
     {
         "kind": "union/member",

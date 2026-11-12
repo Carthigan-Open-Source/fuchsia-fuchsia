@@ -1315,7 +1315,7 @@ closed protocol Provider {
         s client_end:StreamSocket;
     }) error fuchsia.posix.Errno;
     /// Requests a datagram socket with the specified parameters.
-    /// TODO(https://fxbug.dev/42165881): Remove this method once no more callers rely on it.
+    @available(removed=NEXT)
     @selector("fuchsia.posix.socket/Provider.DatagramSocket")
     strict DatagramSocketDeprecated(struct {
         domain Domain;
