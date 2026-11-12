@@ -26,6 +26,7 @@ pub enum MockEvent {
     SetConfiguredReply { configured: bool },
     SetInterfaceSend { interface: u8, alt_setting: u8 },
     SetInterfaceReply { interface: u8, alt_setting: u8 },
+    CancelAll { ep_addr: u8 },
 }
 
 #[derive(Debug)]
@@ -143,6 +144,27 @@ impl MockEndpoint {
                         }
                     }
                     fusb_endpoint::EndpointRequest::CancelAll { responder } => {
+                        let (hold, fail_status) = if let Some(ref gs) = global_state {
+                            let mut gs_lock = gs.lock();
+                            gs_lock.events.push(MockEvent::CancelAll { ep_addr });
+                            if gs_lock.hold_cancel_all {
+                                if let Some(ref sender) = gs_lock.held_cancel_notifier {
+                                    let _ = sender.unbounded_send(ep_addr);
+                                }
+                            }
+                            (gs_lock.hold_cancel_all, gs_lock.fail_cancel_all_status)
+                        } else {
+                            (false, None)
+                        };
+
+                        if hold {
+                            if let Some(ref gs) = global_state {
+                                let mut gs_lock = gs.lock();
+                                gs_lock.held_cancel_responders.push(responder);
+                            }
+                            continue;
+                        }
+
                         let mut state_lock = state.lock();
                         let requests = std::mem::take(&mut state_lock.requests);
                         let completions: Vec<fusb_endpoint::Completion> = requests
@@ -157,7 +179,11 @@ impl MockEndpoint {
                         if !completions.is_empty() {
                             let _ = completion_tx_clone.unbounded_send(completions);
                         }
-                        let _ = responder.send(Ok(()));
+                        if let Some(status) = fail_status {
+                            let _ = responder.send(Err(status.into_raw()));
+                        } else {
+                            let _ = responder.send(Ok(()));
+                        }
                     }
                 }
             }
@@ -200,6 +226,10 @@ pub struct MockUsbFunctionState {
     pub fail_configure_endpoint_nth: Option<(usize, Status)>,
     pub fail_disable_endpoint_status: Option<Status>,
     close_function_txs: Vec<oneshot::Sender<oneshot::Sender<()>>>,
+    pub fail_cancel_all_status: Option<Status>,
+    pub hold_cancel_all: bool,
+    pub held_cancel_responders: Vec<fusb_endpoint::EndpointCancelAllResponder>,
+    pub held_cancel_notifier: Option<mpsc::UnboundedSender<u8>>,
 
     next_interface_num: u8,
     next_in_ep_num: u8,
@@ -225,6 +255,10 @@ impl MockUsbFunction {
                 fail_configure_endpoint_nth: None,
                 fail_disable_endpoint_status: None,
                 close_function_txs: Vec::new(),
+                fail_cancel_all_status: None,
+                hold_cancel_all: false,
+                held_cancel_responders: Vec::new(),
+                held_cancel_notifier: None,
                 next_interface_num: 0,
                 next_in_ep_num: 1,
                 next_out_ep_num: 1,
@@ -244,6 +278,36 @@ impl MockUsbFunction {
         }
     }
 
+    pub fn release_held_cancel_all(&self) {
+        let mut state_lock = self.state.lock();
+        state_lock.hold_cancel_all = false;
+        state_lock.held_cancel_notifier = None;
+        for ep in state_lock.endpoints.values() {
+            ep.cancel_all();
+        }
+        let responders = std::mem::take(&mut state_lock.held_cancel_responders);
+        for responder in responders {
+            let _ = responder.send(Ok(()));
+        }
+    }
+
+    pub async fn wait_for_held_cancel_all(&self, hold_start_idx: usize) {
+        let (tx, mut rx) = mpsc::unbounded();
+        let already_held = {
+            let mut state = self.state.lock();
+            state.held_cancel_notifier = Some(tx);
+            state.events[hold_start_idx..]
+                .iter()
+                .any(|e| matches!(e, MockEvent::CancelAll { .. }) && state.hold_cancel_all)
+        };
+
+        if !already_held {
+            let _ = rx.next().await;
+        }
+
+        let mut state = self.state.lock();
+        state.held_cancel_notifier = None;
+    }
     pub async fn wait_for_interface(&self) -> fusb_function::UsbFunctionInterfaceProxy {
         let rx = {
             let mut state = self.state.lock();
@@ -402,8 +466,10 @@ impl MockUsbFunction {
                     } => {
                         let mut state_lock = state.lock();
                         state_lock.configured_endpoints.remove(&endpoint_address);
-                        if let Some(ep) = state_lock.endpoints.get(&endpoint_address) {
-                            ep.cancel_all();
+                        if !state_lock.hold_cancel_all {
+                            if let Some(ep) = state_lock.endpoints.get(&endpoint_address) {
+                                ep.cancel_all();
+                            }
                         }
                         state_lock
                             .events

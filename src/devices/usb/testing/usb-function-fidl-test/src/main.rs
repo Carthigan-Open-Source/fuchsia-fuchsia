@@ -17,11 +17,12 @@ use log::*;
 use std::sync::Arc;
 use usb_function_fidl_test::mock::MockUsbFunction;
 use usb_function_fidl_test::{
-    fusb_descriptor, parsed_config, verify_control_latency, verify_control_unsupported,
-    verify_endpoint_closure_resilience, verify_endpoint_error_handling_and_rollback,
-    verify_function_closure_resilience, verify_initialization,
-    verify_set_configured_idempotency_and_reconfigure, verify_set_configured_lifecycle,
-    verify_set_interface_lifecycle, verify_set_interface_unsupported,
+    fusb_descriptor, parsed_config, verify_cancel_all_teardown_and_error_tolerance,
+    verify_control_latency, verify_control_unsupported, verify_endpoint_closure_resilience,
+    verify_endpoint_error_handling_and_rollback, verify_function_closure_resilience,
+    verify_initialization, verify_set_configured_idempotency_and_reconfigure,
+    verify_set_configured_lifecycle, verify_set_interface_lifecycle,
+    verify_set_interface_unsupported,
 };
 
 async fn serve_usb_function(
@@ -185,6 +186,7 @@ async fn run_fidl_test() -> Result<()> {
         assert!(result.unwrap().is_ok());
     }
 
+    verify_cancel_all_teardown_and_error_tolerance(&mock, &interface_proxy, &parsed_config).await;
     verify_function_closure_resilience(&mock, &interface_proxy, &parsed_config).await;
     verify_endpoint_closure_resilience(&mock, &interface_proxy).await;
 

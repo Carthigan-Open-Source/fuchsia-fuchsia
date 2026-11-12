@@ -1242,36 +1242,6 @@ TEST_F(VsockUsbTest, UnconfigureEndpointsDisableOtherError) {
       [](VsockUsbEnvironment& env) { env.fake_usb_->set_disable_ep_status(std::nullopt); });
 }
 
-// Tests that expected disconnect errors (e.g. ZX_ERR_PEER_CLOSED, ZX_ERR_IO_NOT_PRESENT,
-// ZX_ERR_CANCELED) during CancelAll are handled gracefully as expected teardown events.
-TEST_F(VsockUsbTest, UnconfigureEndpointsCancelAllExpectedDisconnectSucceeds) {
-  ConfigureDevice();
-
-  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
-    env.fake_usb_->fake_endpoint(kBulkOutEndpoint).set_cancel_all_status(ZX_ERR_IO_NOT_PRESENT);
-    env.fake_usb_->fake_endpoint(kBulkInEndpoint).set_cancel_all_status(ZX_ERR_PEER_CLOSED);
-  });
-
-  ExpectDisableEndpoints();
-  driver_test().RunInDriverContext([](VsockUsb& driver) {
-    zx_status_t status = VsockUsbTestHelper::UnconfigureEndpoints(driver);
-    EXPECT_EQ(status, ZX_OK);
-  });
-
-  // Wait for async CancelAll callbacks and in-flight completions to finish on the driver.
-  driver_test().runtime().RunUntil([&]() {
-    bool completed = false;
-    driver_test().RunInDriverContext(
-        [&](VsockUsb& driver) { completed = VsockUsbTestHelper::CancelAllCompleted(driver); });
-    return completed;
-  });
-
-  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
-    env.fake_usb_->fake_endpoint(kBulkOutEndpoint).set_cancel_all_status(std::nullopt);
-    env.fake_usb_->fake_endpoint(kBulkInEndpoint).set_cancel_all_status(std::nullopt);
-  });
-}
-
 TEST_F(VsockUsbTest, ReadErrorRecordsFailedRxBytesAndRequeuesWhileOnline) {
   ConfigureDevice();
   auto callback = SetupCallback(1);

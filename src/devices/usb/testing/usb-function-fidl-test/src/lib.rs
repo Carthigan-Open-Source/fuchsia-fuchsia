@@ -679,6 +679,164 @@ pub async fn verify_endpoint_error_handling_and_rollback(
     }
 }
 
+/// Verifies Endpoint.CancelAll error tolerance (IO_NOT_PRESENT) and delayed CancelAll / in-flight
+/// request drain handling during SetConfigured(false).
+pub async fn verify_cancel_all_teardown_and_error_tolerance(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+) {
+    let alt_interfaces: Vec<_> = parsed_config
+        .interfaces
+        .iter()
+        .filter(|i| i.alt_setting > 0 && !i.endpoints.is_empty())
+        .cloned()
+        .collect();
+
+    let configure_and_activate = || async {
+        proxy
+            .set_configured(true, fusb_descriptor::UsbSpeed::High)
+            .await
+            .expect("SetConfigured(true) FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("SetConfigured(true) failed");
+        for alt_iface in &alt_interfaces {
+            proxy
+                .set_interface(alt_iface.interface_num, alt_iface.alt_setting)
+                .await
+                .expect("SetInterface FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("SetInterface failed");
+        }
+        fasync::Timer::new(std::time::Duration::from_millis(20)).await;
+
+        let has_queued_requests = |state: &crate::mock::MockUsbFunctionState,
+                                   active: &HashSet<u8>|
+         -> HashSet<u8> {
+            state
+                .endpoints
+                .iter()
+                .filter(|(addr, ep)| active.contains(addr) && !ep.state.lock().requests.is_empty())
+                .map(|(&addr, _)| addr)
+                .collect()
+        };
+
+        let need_control_kick = {
+            let state = mock.state.lock();
+            let active: HashSet<u8> = state.configured_endpoints.keys().copied().collect();
+            assert!(!active.is_empty(), "Expected active endpoints before deconfiguration");
+            has_queued_requests(&state, &active).is_empty()
+        };
+
+        if need_control_kick {
+            // Drivers like rndis-function only queue endpoint requests once host control activity
+            // arrives; send a 1-byte CDC/RNDIS SEND_ENCAPSULATED_COMMAND to trigger an in-flight
+            // notification request if supported.
+            let setup = fusb_descriptor::UsbSetup {
+                bm_request_type: 0x21,
+                b_request: 0x00,
+                w_value: 0,
+                w_index: 0,
+                w_length: 1,
+            };
+            let _ = proxy.control(&setup, &[0]).await;
+            fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+        }
+
+        let (active_endpoints, expected_cancel_endpoints) = {
+            let state = mock.state.lock();
+            let active: HashSet<u8> = state.configured_endpoints.keys().copied().collect();
+            let with_reqs = has_queued_requests(&state, &active);
+            (active, with_reqs)
+        };
+        (active_endpoints, expected_cancel_endpoints)
+    };
+
+    // Configure the function (and activate alternate settings if present) so endpoints are active
+    // and RX requests are queued, then inject IO_NOT_PRESENT on CancelAll during
+    // SetConfigured(false) and verify the driver tolerates it cleanly and cancels active
+    // endpoints before replying.
+    let (active_endpoints, expected_cancel_endpoints) = configure_and_activate().await;
+    let uncfg_send_idx = {
+        let mut state = mock.state.lock();
+        state.fail_cancel_all_status = Some(Status::IO_NOT_PRESENT);
+        state.events.push(MockEvent::SetConfiguredSend { configured: false });
+        state.events.len() - 1
+    };
+    proxy
+        .set_configured(false, fusb_descriptor::UsbSpeed::High)
+        .await
+        .expect("SetConfigured(false) FIDL call failed when CancelAll returned IO_NOT_PRESENT")
+        .map_err(Status::err_from_raw)
+        .expect("SetConfigured(false) failed when CancelAll returned IO_NOT_PRESENT");
+    let cancels_on_deconfig = {
+        let mut state = mock.state.lock();
+        state.fail_cancel_all_status = None;
+        let deconfig_events = &state.events[uncfg_send_idx + 1..];
+        for &ep in &active_endpoints {
+            let cancel_idx = deconfig_events
+                .iter()
+                .position(|e| matches!(e, MockEvent::CancelAll { ep_addr } if *ep_addr == ep));
+            if expected_cancel_endpoints.contains(&ep) {
+                assert!(
+                    cancel_idx.is_some(),
+                    "Active endpoint 0x{ep:02x} with in-flight requests did not receive CancelAll during SetConfigured(false)"
+                );
+            }
+            if let (Some(c_idx), Some(d_idx)) = (
+                cancel_idx,
+                deconfig_events.iter().position(
+                    |e| matches!(e, MockEvent::DisableEndpoint { ep_addr } if *ep_addr == ep),
+                ),
+            ) {
+                assert!(
+                    c_idx < d_idx,
+                    "Endpoint 0x{ep:02x} DisableEndpoint (idx {d_idx}) occurred before CancelAll (idx {c_idx})"
+                );
+            }
+        }
+        let any_cancel = deconfig_events.iter().any(|e| matches!(e, MockEvent::CancelAll { .. }));
+        state.events.push(MockEvent::SetConfiguredReply { configured: false });
+        any_cancel
+    };
+
+    if !cancels_on_deconfig {
+        return;
+    }
+
+    // Reconfigure, hold CancelAll completion in MockEndpoint, and verify SetConfigured(false)
+    // drains cleanly once held CancelAll calls are released.
+    let _ = configure_and_activate().await;
+    let hold_start_idx = {
+        let mut state = mock.state.lock();
+        state.hold_cancel_all = true;
+        state.events.len()
+    };
+
+    let release_fut = async {
+        mock.wait_for_held_cancel_all(hold_start_idx).await;
+        // Verify DisableEndpoint was not called while CancelAll was still held pending.
+        let premature_disable = mock.state.lock().events[hold_start_idx..]
+            .iter()
+            .any(|e| matches!(e, MockEvent::DisableEndpoint { .. }));
+        assert!(
+            !premature_disable,
+            "DisableEndpoint called while CancelAll was still held pending"
+        );
+        mock.release_held_cancel_all();
+    };
+
+    let (unconfig_res, ()) = futures::future::join(
+        proxy.set_configured(false, fusb_descriptor::UsbSpeed::High),
+        release_fut,
+    )
+    .await;
+    unconfig_res
+        .expect("SetConfigured(false) with held CancelAll FIDL call failed")
+        .map_err(Status::err_from_raw)
+        .expect("SetConfigured(false) with held CancelAll failed");
+}
+
 /// Verifies UsbFunctionInterface.SetInterface configures and disables endpoints before replying.
 pub async fn verify_set_interface_lifecycle(
     mock: &MockUsbFunction,

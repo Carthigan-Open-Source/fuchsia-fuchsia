@@ -1525,46 +1525,6 @@ TEST_F(UsbAdbTest, CnxnWhileOfflineQueuedPacketIsIncompleteRestartsUsb) {
   SafeStopDriver();
 }
 
-TEST_F(UsbAdbTest, VerifyShutdownCompletesWhenHardwareUnresponsive) {
-  auto usb_impl = NormalStartAdb();
-  EventHandler handler;
-  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
-  ExpectHandleOneEventSafe(usb_impl, handler);
-
-  auto iface_client_end = iface_client_.TakeClientEnd();
-  ASSERT_TRUE(iface_client_end.is_valid());
-  fidl::WireClient async_iface(std::move(iface_client_end),
-                               fdf::Dispatcher::GetCurrent()->async_dispatcher());
-
-  CancelAllUsbRequestsOnDeconfigure();
-
-  // Simulate hardware power-off or inactive controller endpoints where CancelAll
-  // returns ZX_ERR_IO_NOT_PRESENT. This is armed *before* teardown is triggered so the
-  // driver's CancelAll() deterministically observes the failure. Arming it afterwards
-  // would race the background dispatcher, which usually processes SetConfigured(false)
-  // first and therefore exercises the ZX_OK path instead.
-  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
-    env.fake_dev_->fake_endpoint(kBulkOutEp).set_cancel_status(ZX_ERR_IO_NOT_PRESENT);
-    env.fake_dev_->fake_endpoint(kBulkInEp).set_cancel_status(ZX_ERR_IO_NOT_PRESENT);
-  });
-
-  // The driver should reply ZX_OK to held SetConfigured(false) completers before Deconfigure()
-  // and complete shutdown cleanly.
-  std::atomic<bool> set_configured_replied = false;
-  async_iface->SetConfigured(false, fuchsia_hardware_usb_descriptor::wire::UsbSpeed::kHigh)
-      .ThenExactlyOnce([&](auto& result) {
-        EXPECT_TRUE(result.ok());
-        EXPECT_TRUE(result->is_ok());
-        set_configured_replied = true;
-      });
-
-  driver_test_.runtime().RunUntilIdle();
-
-  EXPECT_TRUE(driver_test_.StopDriver().is_ok());
-  driver_test_.runtime().RunUntil([&]() { return set_configured_replied.load(); });
-  driver_stopped_ = true;
-}
-
 TEST_F(UsbAdbTest, VerifyInspect) {
   auto usb_impl = NormalStartAdb();
 
