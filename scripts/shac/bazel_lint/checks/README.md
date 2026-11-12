@@ -384,6 +384,8 @@ traversal helpers:
 * `fc.tree: ast.Module` - Parsed Python/Starlark root AST node.
 * `fc.lines: list[str]` - File contents split into lines without trailing
   newlines (1-indexed line numbers correspond to `fc.lines[lineno - 1]`).
+* `fc.root: pathlib.Path` - The workspace root directory (defaults to
+  `Path.cwd()`).
 * `fc.loaded_symbols: dict[str, tuple[str, str]]` - Mapping from local symbol
   name to `(module_label, exported_symbol_name)` for all symbols imported via
   `load()`, where `module_label` is normalized via `normalize_repo_prefix()`

@@ -489,6 +489,14 @@ _bazel_load_visibility = _make_bazel_lint_check(
     applies_to_globs = _BZL_FILES,
 )
 
+# Requires //build/bazel/BAZEL_OWNERS review of `# @bazel2gn:*_overwrite` comment annotations.
+# TODO(https://fxbug.dev/584376026): Switch to "all" once rolled out.
+_bazel_migration_bazel2gn_overwrites = _make_bazel_lint_check(
+    "bazel_migration_bazel2gn_overwrites",
+    applies_to_globs = _BUILD_AND_BZL_FILES,
+    enforcement = "unchanged_lines_warning_only",
+)
+
 # Reports an error when default_visibility in package() uses broad visibility
 # and a warning when it uses narrower visibility.
 _bazel_package_default_visibility = _make_bazel_lint_check(
@@ -541,6 +549,7 @@ def register_bazel_checks():
     shac.register_check(_bazel_fuchsia_wrappers)
     shac.register_check(_bazel_host_constraints)
     shac.register_check(_bazel_load_visibility)
+    shac.register_check(_bazel_migration_bazel2gn_overwrites)
     shac.register_check(_bazel_package_default_visibility)
     shac.register_check(_bazel_repository_paths)
     shac.register_check(_bazel_target_visibility)
