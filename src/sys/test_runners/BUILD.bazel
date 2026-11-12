@@ -71,6 +71,7 @@ exports_files(
         "//src/sys/test_manager/debug_data_processor:__pkg__",
         "//src/sys/test_runners/gunit:__pkg__",
         "//src/zircon/bin/zxsh:__pkg__",
+        "//zircon/system/ulib/debugdata/test:__pkg__",
     ],
 )
 
