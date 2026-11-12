@@ -290,23 +290,17 @@ impl FileOps for ProcDirectory {
         let adjusted_offset = (sink.offset() - pid_offset as i64) as usize;
         // Sort the pids, to keep the traversal order consistent.
         let mut pids = current_task.kernel().pids.process_ids();
-        pids.sort();
+        pids.sort_by_key(|pid| pid.id);
 
         let proc_fs = file.fs.downcast_ops::<ProcFs>();
         let mount_opts = proc_fs.map(|fs| fs.load_mount_options());
 
         // The adjusted offset is used to figure out which task directories are to be listed.
-        if let Some(start) = pids.iter().position(|pid| *pid as usize >= adjusted_offset) {
+        if let Some(start) = pids.iter().position(|pid| pid.id as usize >= adjusted_offset) {
             for pid in &pids[start..] {
                 if let (Some(proc_fs), Some((pid_gid, hide_pid))) = (proc_fs, mount_opts) {
                     if hide_pid >= HidePid::Invisible {
-                        let Some(task) = current_task
-                            .kernel()
-                            .pids
-                            .get(*pid)
-                            .ok()
-                            .and_then(|p| p.get_process_task())
-                        else {
+                        let Some(task) = pid.get_process_task() else {
                             continue;
                         };
                         if !proc_fs.has_pid_permissions_with_opts(
@@ -326,7 +320,7 @@ impl FileOps for ProcDirectory {
                 let name = FsString::from(format!("{pid}"));
 
                 // The + 1 is to set the offset to the next possible pid for subsequent reads.
-                let next_offset = (*pid + pid_offset + 1) as i64;
+                let next_offset = (pid.id + pid_offset + 1) as i64;
                 sink.add(inode_num, next_offset, DirectoryEntryType::DIR, name.as_ref())?;
             }
         }

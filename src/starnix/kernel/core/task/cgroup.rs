@@ -17,7 +17,7 @@ use starnix_sync::{
 };
 use starnix_uapi::errors::Errno;
 use starnix_uapi::signals::SIGKILL;
-use starnix_uapi::{errno, error, pid_t};
+use starnix_uapi::{errno, error};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map, hash_map};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -332,7 +332,7 @@ pub trait CgroupOps: Send + Sync + 'static {
     fn remove_child(&self, name: &FsStr) -> Result<CgroupHandle, Errno>;
 
     /// Return all pids that belong to this cgroup.
-    fn get_pids(&self, kernel: &Kernel) -> Vec<pid_t>;
+    fn get_pids(&self, kernel: &Kernel) -> Vec<Pid>;
 
     /// Kills all processes in the cgroup and its descendants.
     fn kill(&self);
@@ -610,15 +610,11 @@ impl CgroupOps for CgroupRoot {
         Ok(children.get_children())
     }
 
-    fn get_pids(&self, kernel: &Kernel) -> Vec<pid_t> {
-        let controlled_pids: HashSet<pid_t> = self
-            .pid_table
-            .lock()
-            .keys()
-            .filter_map(|v| v.get_thread_group().ok().map(|tg| tg.leader.id))
-            .collect();
-        let kernel_pids = kernel.pids.process_ids();
-        kernel_pids.into_iter().filter(|pid| !controlled_pids.contains(pid)).collect()
+    fn get_pids(&self, kernel: &Kernel) -> Vec<Pid> {
+        let mut kernel_pids = kernel.pids.process_ids();
+        let controlled_pids = self.pid_table.lock();
+        kernel_pids.retain(|pid| !controlled_pids.contains_key(pid));
+        kernel_pids
     }
 
     fn kill(&self) {
@@ -1236,14 +1232,10 @@ impl CgroupOps for Cgroup {
         Ok(state.children.get_children())
     }
 
-    fn get_pids(&self, _kernel: &Kernel) -> Vec<pid_t> {
+    fn get_pids(&self, _kernel: &Kernel) -> Vec<Pid> {
         let mut state = self.state.lock();
         state.update_processes();
-        state
-            .processes
-            .iter()
-            .filter_map(|v| v.get_thread_group().ok().map(|tg| tg.leader.id))
-            .collect()
+        state.processes.iter().cloned().collect()
     }
 
     fn kill(&self) {
@@ -1431,7 +1423,7 @@ mod test {
             let process = current_task.clone_task_for_test(0, Some(SIGCHLD));
             cgroup.add_process(process.thread_group()).expect("add process to cgroup");
             cgroup.freeze();
-            assert_eq!(cgroup.get_pids(&kernel).first(), Some(process.get_pid()).as_ref());
+            assert_eq!(cgroup.get_pids(&kernel).first(), Some(&process.pid));
             assert_eq!(root.get_cgroup(&process.pid).unwrap().as_ptr(), Arc::as_ptr(&cgroup));
 
             let thread = process.clone_task_for_test(
