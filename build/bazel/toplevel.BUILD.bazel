@@ -309,13 +309,13 @@ filegroup(
 # packages root package labels without a slash.
 filegroup(
     name = "d3_v3_js",
-    srcs = ["scripts/third_party/d3_v3/d3.js"],
+    srcs = ["//scripts:third_party/d3_v3/d3.js"],
     visibility = ["//src/developer/ffx/plugins/assembly:__pkg__"],
 )
 
 filegroup(
     name = "d3_v3_license",
-    srcs = ["scripts/third_party/d3_v3/LICENSE"],
+    srcs = ["//scripts:third_party/d3_v3/LICENSE"],
     visibility = ["//src/developer/ffx/plugins/assembly:__pkg__"],
 )
 
