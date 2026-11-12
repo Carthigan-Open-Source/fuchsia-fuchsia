@@ -80,6 +80,13 @@ impl<'a> CoalescedPayload<'a> {
         offset: u32,
         length: u32,
     ) -> Self {
+        // `CoalescedPayload` is constructed and extended while `deliver_pages` or
+        // `deliver_child_pages` is the active duration slice, which is the final async stage of
+        // servicing a page fault.
+        let trace_flow_id = raw_msg.trace_flow_id;
+        if trace_flow_id != 0 {
+            storage_trace::flow_end!("storage", "page_fault", trace_flow_id.into());
+        }
         Self { raw_msg, blob_offset, offset, verified_length: 0, total_length: length }
     }
 
@@ -114,7 +121,20 @@ impl<'a> CoalescedPayload<'a> {
             offset: self.offset,
             total_length: self.total_length,
         };
-        let (len, extra) = self.raw_msg.try_claim_next(|next_raw| match_next(tail, next_raw))?;
+        let mut trace_flow_id = 0;
+        let (len, extra) = self.raw_msg.try_claim_next(|next_raw| {
+            let res = match_next(tail, next_raw)?;
+            trace_flow_id = next_raw.trace_flow_id;
+            Some(res)
+        })?;
+
+        // The driver flushes intermediate 32 KiB chunks with `trace_flow_id == 0` and attaches the
+        // page fault's `trace_flow_id` only to the final chunk of a request, so a claimed
+        // continuation slot (or a coalesced adjacent fault) may carry its own distinct flow ID that
+        // terminates in this `deliver_pages` / `deliver_child_pages` slice.
+        if trace_flow_id != 0 {
+            storage_trace::flow_end!("storage", "page_fault", trace_flow_id.into());
+        }
         self.total_length += len;
         Some(extra)
     }
@@ -289,6 +309,7 @@ pub struct ChildInlineTail {
     pub child_key: u64,
     pub child_target_offset: u64,
     pub tail_length: u32,
+    pub trace_flow_id: u64,
 }
 
 /// Trait providing data delivery and blob metadata registration for incoming delivery commands.
@@ -449,8 +470,22 @@ impl DeliveryQueueProcessor {
         provider: &dyn DeliveryQueueProvider,
     ) -> Result<(), Error> {
         match cmd {
-            DeliveryCommand::Data { key, target_offset, length, offset } => provider
-                .deliver_pages(UnverifiedPages::new(raw_msg, key, target_offset, offset, length)?),
+            DeliveryCommand::Data { key, target_offset, length, offset } => {
+                storage_trace::duration!(
+                    "storage",
+                    "deliver_pages",
+                    "key" => key,
+                    "offset" => target_offset,
+                    "len" => length
+                );
+                provider.deliver_pages(UnverifiedPages::new(
+                    raw_msg,
+                    key,
+                    target_offset,
+                    offset,
+                    length,
+                )?)
+            }
             DeliveryCommand::RegisterBlob { .. } => {
                 unreachable!("RegisterBlob is handled inside claim_with")
             }
@@ -462,22 +497,33 @@ impl DeliveryQueueProcessor {
                 child_target_offset,
                 in_chunk_offset,
                 child_length,
-            } => provider.deliver_child_pages(ChildData::new(
-                raw_msg,
-                parent_offset,
-                offset,
-                length,
-                child_key,
-                child_target_offset,
-                in_chunk_offset,
-                child_length,
-            )),
+            } => {
+                storage_trace::duration!(
+                    "storage",
+                    "deliver_child_pages",
+                    "key" => child_key,
+                    "offset" => child_target_offset,
+                    "len" => child_length
+                );
+                provider.deliver_child_pages(ChildData::new(
+                    raw_msg,
+                    parent_offset,
+                    offset,
+                    length,
+                    child_key,
+                    child_target_offset,
+                    in_chunk_offset,
+                    child_length,
+                ))
+            }
             DeliveryCommand::ChildInlineTail {
                 parent_byte_offset,
                 child_key,
                 child_target_offset,
                 tail_length,
             } => {
+                let trace_flow_id = raw_msg.trace_flow_id;
+
                 // Pop the header-only command from the FIFO before reading from the parent blob's
                 // VMO so `read_head` can advance even if the parent VMO read faults on an evicted
                 // or not-yet-supplied parent page.
@@ -488,6 +534,7 @@ impl DeliveryQueueProcessor {
                         child_key,
                         child_target_offset,
                         tail_length,
+                        trace_flow_id,
                     },
                     receiver,
                 )

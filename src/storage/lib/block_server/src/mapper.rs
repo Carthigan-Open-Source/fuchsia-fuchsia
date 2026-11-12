@@ -183,6 +183,7 @@ impl DeliveryHandler for DirectPager {
             committed_len: 0,
             transfer_vmo: None,
             vaddr: 0,
+            trace_flow_id: 0,
         }
     }
 
@@ -200,6 +201,7 @@ pub struct DirectPageRequest {
     committed_len: usize,
     transfer_vmo: Option<zx::Vmo>,
     vaddr: usize,
+    trace_flow_id: u64,
 }
 
 impl DataBuffer for DirectPageRequest {
@@ -265,6 +267,15 @@ impl PageRequest for DirectPageRequest {
         Ok(())
     }
 
+    fn with_trace_flow_id(mut self, trace_flow_id: u64) -> Self {
+        self.trace_flow_id = trace_flow_id;
+        self
+    }
+
+    fn trace_flow_id(&self) -> u64 {
+        self.trace_flow_id
+    }
+
     fn split_at(&mut self, mid: u64) -> Self {
         assert_eq!(self.vaddr, 0, "split_at must be called before prepare");
         assert!(mid > self.original_range.start && mid < self.original_range.end);
@@ -279,6 +290,7 @@ impl PageRequest for DirectPageRequest {
             committed_len: 0,
             transfer_vmo: None,
             vaddr: 0,
+            trace_flow_id: 0,
         }
     }
 }
@@ -480,7 +492,7 @@ async fn run_mapper_session_loop<M: MapperHandler + ?Sized, D: DeliveryHandler>(
                         child_port,
                         Some(parent_file),
                     ));
-                    let pager_thread = child_files.spawn_pager_thread();
+                    let pager_thread = child_files.spawn_pager_thread("child-pager");
                     scope.spawn(async move {
                         let _pager_thread = pager_thread;
                         if let Err(e) =
@@ -567,7 +579,7 @@ pub fn serve_mapper_session<M: MapperHandler + ?Sized>(
         (Some(port), Some(delivery_queue)) => {
             let verifier = handler.on_open_mapper_session(&mapping_vmo, delivery_queue)?;
             let files = Arc::new(Files::new(service.clone(), verifier, port));
-            let pager_thread = files.spawn_pager_thread();
+            let pager_thread = files.spawn_pager_thread("blob-pager");
             Ok(async move {
                 let _pager_thread = pager_thread;
                 run_mapper_session_loop(handler, service, session, mapping_vmo, files, None).await
@@ -580,7 +592,7 @@ pub fn serve_mapper_session<M: MapperHandler + ?Sized>(
             let direct_pager =
                 DirectPager::new(pager, port.duplicate_handle(zx::Rights::SAME_RIGHTS)?);
             let files = Arc::new(Files::new(service.clone(), direct_pager.clone(), port));
-            let pager_thread = files.spawn_pager_thread();
+            let pager_thread = files.spawn_pager_thread("pager");
             Ok(async move {
                 let _pager_thread = pager_thread;
                 run_mapper_session_loop(

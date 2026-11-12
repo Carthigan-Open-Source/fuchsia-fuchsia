@@ -46,6 +46,28 @@ fn read_ahead_size_for_chunk_size(compression_chunk_size: u64, target_read_ahead
     }
 }
 
+// Begins a `page_fault` trace flow and returns its non-zero ID when the `"storage"` trace
+// category is enabled, or `0` without calling `Id::new()` when tracing is disabled.
+fn begin_page_fault_flow() -> u64 {
+    let mut trace_flow_id = 0;
+    storage_trace::flow_begin!("storage", "page_fault", {
+        let id = storage_trace::Id::new();
+        trace_flow_id = id.into();
+        id
+    });
+    trace_flow_id
+}
+
+fn trace_read_callback_flow(trace_flow_id: u64, end_flow: bool) {
+    if trace_flow_id != 0 {
+        if end_flow {
+            storage_trace::flow_end!("storage", "page_fault", trace_flow_id.into());
+        } else {
+            storage_trace::flow_step!("storage", "page_fault", trace_flow_id.into());
+        }
+    }
+}
+
 /// Transformation applied to stored data before it can be presented to the reader.
 #[derive(Default)]
 pub enum Transform {
@@ -276,6 +298,7 @@ impl File {
         mut page_request: impl PageRequest,
         record_offset: &impl Fn(u64),
     ) {
+        let trace_flow_id = page_request.trace_flow_id();
         let Some(read_range) = self.aligned_read_range_for_page_size(
             page_request.range(),
             window_alignment,
@@ -310,6 +333,7 @@ impl File {
         // this thread right after the first asynchronous block read is submitted to overlap
         // `zx::VmarOp::COMMIT` with storage DMA.
         let precommit = page_request.precommit();
+        let forwards_trace_flow = page_request.forwards_trace_flow();
         enum ReadMode<'a> {
             Raw(u64),
             Decompress,
@@ -344,12 +368,25 @@ impl File {
                         let buffer = match res {
                             Ok(buffer) => buffer,
                             Err(error) => {
+                                storage_trace::duration!("storage", "blob-read-raw", "len" => 0u64);
+                                trace_read_callback_flow(trace_flow_id, true);
                                 if !is_cancelled(&error) {
                                     log::error!(error:?; "Failed to read blocks for mapped file");
                                 }
                                 return ControlFlow::Break(());
                             }
                         };
+                        storage_trace::duration!(
+                            "storage",
+                            "blob-read-raw",
+                            "len" => buffer.len() as u64
+                        );
+                        let is_final_chunk =
+                            current_offset + buffer.len() as u64 >= stored_end_offset;
+                        trace_read_callback_flow(
+                            trace_flow_id,
+                            !forwards_trace_flow && is_final_chunk,
+                        );
                         let valid_len = min(
                             buffer.len() as u64,
                             uncompressed_size.saturating_sub(current_offset),
@@ -386,6 +423,7 @@ impl File {
                     // is dropped.
                     return;
                 };
+                let mut remaining_compressed = aligned_range.end - aligned_range.start;
 
                 read_aligned_range_with_precommit(
                     &self.extents,
@@ -396,6 +434,12 @@ impl File {
                         let buffer = match res {
                             Ok(buffer) => buffer,
                             Err(error) => {
+                                storage_trace::duration!(
+                                    "storage",
+                                    "blob-decompress",
+                                    "len" => 0u64
+                                );
+                                trace_read_callback_flow(trace_flow_id, true);
                                 if !is_cancelled(&error) {
                                     log::error!(
                                         error:?;
@@ -410,6 +454,12 @@ impl File {
                             "blob-decompress",
                             "len" => buffer.len() as u64
                         );
+                        remaining_compressed =
+                            remaining_compressed.saturating_sub(buffer.len() as u64);
+                        trace_read_callback_flow(
+                            trace_flow_id,
+                            !forwards_trace_flow && remaining_compressed == 0,
+                        );
                         if decompressor.push(buffer.as_ptr_slice()).is_err() {
                             return ControlFlow::Break(());
                         }
@@ -419,6 +469,7 @@ impl File {
             }
             ReadMode::Decrypt(cipher) => {
                 let mut current_offset = read_range.start;
+                let end_offset = read_range.end;
                 let uncompressed_size = self.uncompressed_size;
                 let cipher = cipher.clone();
 
@@ -431,6 +482,8 @@ impl File {
                         let buffer = match res {
                             Ok(buffer) => buffer,
                             Err(error) => {
+                                storage_trace::duration!("storage", "blob-decrypt", "len" => 0u64);
+                                trace_read_callback_flow(trace_flow_id, true);
                                 if !is_cancelled(&error) {
                                     log::error!(
                                         error:?;
@@ -440,7 +493,18 @@ impl File {
                                 return ControlFlow::Break(());
                             }
                         };
+                        storage_trace::duration!(
+                            "storage",
+                            "blob-decrypt",
+                            "len" => buffer.len() as u64
+                        );
+                        let is_final_chunk = current_offset + buffer.len() as u64 >= end_offset;
+                        trace_read_callback_flow(
+                            trace_flow_id,
+                            !forwards_trace_flow && is_final_chunk,
+                        );
                         let mut dest = page_request.mut_ptr_slice().subslice_mut(0..buffer.len());
+
                         // Both `buffer` and `dest` are aligned to 64 bytes.
                         if let Err(error) = cipher.decrypt_to(
                             0,
@@ -488,6 +552,7 @@ impl File {
         self: &Arc<Self>,
         child_key: u64,
         original_range: Range<u64>,
+        mut trace_flow_id: u64,
         parent_file: &Arc<File>,
         service: &(impl BlockService + ?Sized),
         delivery_handler: &Arc<D>,
@@ -497,7 +562,15 @@ impl File {
         else {
             return false;
         };
+        storage_trace::duration!(
+            "storage",
+            "File::read_child_range",
+            "key" => child_key,
+            "offset" => child_read_range.start,
+            "len" => child_read_range.end - child_read_range.start
+        );
         let parent_align = parent_file.verification_alignment();
+        let has_trace_flow = trace_flow_id != 0;
 
         let mut started_async_io = false;
         for extent in self
@@ -511,18 +584,31 @@ impl File {
                 continue;
             }
             let slice_len = slice_end - slice_start;
+            let extent_flow_id = if trace_flow_id != 0 {
+                std::mem::take(&mut trace_flow_id)
+            } else if has_trace_flow {
+                begin_page_fault_flow()
+            } else {
+                0
+            };
             match extent.device_extent() {
                 crate::DeviceExtent::Sparse => {
-                    let _ =
-                        delivery_handler.deliver_child_sparse(child_key, slice_start, slice_len);
+                    let _ = delivery_handler.deliver_child_sparse(
+                        child_key,
+                        slice_start,
+                        slice_len,
+                        extent_flow_id,
+                    );
                 }
                 crate::DeviceExtent::Block(dev_offset) => {
                     let parent_start = dev_offset + (slice_start - extent.logical_range().start);
-                    let child_req = delivery_handler.get_child_page_request(
-                        child_key,
-                        slice_start,
-                        parent_start..(parent_start + slice_len),
-                    );
+                    let child_req = delivery_handler
+                        .get_child_page_request(
+                            child_key,
+                            slice_start,
+                            parent_start..(parent_start + slice_len),
+                        )
+                        .with_trace_flow_id(extent_flow_id);
                     parent_file.read_range_with_alignment(parent_align, service, child_req);
                     started_async_io = true;
                 }
@@ -534,6 +620,7 @@ impl File {
                         child_key,
                         slice_start,
                         tail_length,
+                        extent_flow_id,
                     );
                 }
             }
@@ -595,6 +682,7 @@ pub trait DeliveryHandler: Send + Sync + 'static {
         _child_key: u64,
         _child_target_offset: u64,
         _tail_length: u32,
+        _trace_flow_id: u64,
     ) {
         unreachable!()
     }
@@ -606,6 +694,7 @@ pub trait DeliveryHandler: Send + Sync + 'static {
         _child_key: u64,
         _child_target_offset: u64,
         _child_length: u64,
+        _trace_flow_id: u64,
     ) -> Result<(), Error> {
         unreachable!()
     }
@@ -805,15 +894,18 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         self.parent.is_some()
     }
 
-    /// Spawns a background thread to service pager requests for `self`.
-    pub fn spawn_pager_thread(self: &Arc<Self>) -> PagerThread<S, D> {
+    /// Spawns a background thread with `name` to service pager requests for `self`.
+    pub fn spawn_pager_thread(self: &Arc<Self>, name: &str) -> PagerThread<S, D> {
         let files = self.clone();
-        let thread = std::thread::spawn(move || {
-            if let Err(error) = fuchsia_scheduler::set_role_for_this_thread(PAGER_THREAD_ROLE) {
-                log::warn!(error:?; "Failed to set pager thread role");
-            }
-            files.run_pager_loop();
-        });
+        let thread = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                if let Err(error) = fuchsia_scheduler::set_role_for_this_thread(PAGER_THREAD_ROLE) {
+                    log::warn!(error:?; "Failed to set pager thread role");
+                }
+                files.run_pager_loop();
+            })
+            .expect("failed to spawn pager thread");
         PagerThread { files: self.clone(), thread: Some(thread) }
     }
 
@@ -824,6 +916,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
             let _ = file.read_child_range(
                 key,
                 req.range(),
+                req.trace_flow_id(),
                 parent_file,
                 self.service.as_ref(),
                 &self.delivery_handler,
@@ -852,6 +945,22 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
                     PAGER_WAKE_KEY => {
                         let requests = std::mem::take(&mut *self.deferred_page_requests.lock());
                         for (key, file, req) in requests {
+                            let range = req.range();
+                            storage_trace::duration!(
+                                "storage",
+                                "Files::dispatch_deferred_page_request",
+                                "key" => key,
+                                "offset" => range.start,
+                                "len" => range.end - range.start
+                            );
+                            let trace_flow_id = req.trace_flow_id();
+                            if trace_flow_id != 0 {
+                                storage_trace::flow_step!(
+                                    "storage",
+                                    "page_fault",
+                                    trace_flow_id.into()
+                                );
+                            }
                             self.dispatch_page_request(key, &file, req);
                         }
                     }
@@ -889,7 +998,16 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
     // If the file is currently loading or unmapped, queues the request to be fulfilled
     // when loaded.
     fn handle_page_request(&self, key: u64, range: Range<u64>) {
-        let req = self.delivery_handler.get_page_request(key, range);
+        storage_trace::duration!(
+            "storage",
+            "Files::handle_page_request",
+            "key" => key,
+            "offset" => range.start,
+            "len" => range.end - range.start
+        );
+        let trace_flow_id = begin_page_fault_flow();
+        let req =
+            self.delivery_handler.get_page_request(key, range).with_trace_flow_id(trace_flow_id);
         let mut map = self.map.lock();
         match map.entry(key) {
             Entry::Occupied(mut entry) => match entry.get_mut() {
@@ -2222,7 +2340,7 @@ mod tests {
             port.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
         ));
 
-        let _pager_thread = files.spawn_pager_thread();
+        let _pager_thread = files.spawn_pager_thread("pager");
 
         let pager = Pager::create(PagerOptions::empty()).unwrap();
         let vmo_blob = pager.create_vmo(VmoOptions::empty(), &port, 42, BLOCK_SIZE).unwrap();
@@ -2328,7 +2446,7 @@ mod tests {
             port.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
         ));
 
-        let _pager_thread = files.spawn_pager_thread();
+        let _pager_thread = files.spawn_pager_thread("pager");
 
         let pager = Pager::create(PagerOptions::empty()).unwrap();
         let vmo_blob = pager.create_vmo(VmoOptions::empty(), &port, 42, BLOCK_SIZE).unwrap();
@@ -2857,7 +2975,7 @@ mod tests {
             TestDeliveryHandler(move |_key, _range| page_request.lock().take().unwrap()),
             zx::Port::create(),
         ));
-        let _pager_thread = files.spawn_pager_thread();
+        let _pager_thread = files.spawn_pager_thread("pager");
 
         let data_extents =
             Extents::try_new([Extent::new(0..TARGET_READ_AHEAD_SIZE, Some(0))], 0).unwrap();
@@ -2921,7 +3039,7 @@ mod tests {
             TestDeliveryHandler(|_key, _range| TestVecBuffer::new(4096).0),
             port,
         ));
-        let thread = files.spawn_pager_thread();
+        let thread = files.spawn_pager_thread("pager");
         drop(thread);
     }
 
@@ -3075,7 +3193,7 @@ mod tests {
             }),
             zx::Port::create(),
         ));
-        let _pager_thread = files.spawn_pager_thread();
+        let _pager_thread = files.spawn_pager_thread("pager");
 
         files.start_recording().expect("start_recording failed");
 
@@ -3141,6 +3259,7 @@ mod tests {
                 child_key: u64,
                 child_target_offset: u64,
                 tail_length: u32,
+                _trace_flow_id: u64,
             ) {
                 self.events.lock().push(RecordedEvent::InlineTail {
                     parent_byte_offset,
@@ -3175,7 +3294,7 @@ mod tests {
 
         let handler = Arc::new(RecordingChildHandler { events: Mutex::new(Vec::new()) });
         let started_async =
-            child_file.read_child_range(10, 0..4096, &parent_file, &service, &handler);
+            child_file.read_child_range(10, 0..4096, 0, &parent_file, &service, &handler);
         assert!(started_async, "Expected Block extent to perform one aligned parent read");
         assert_eq!(service.read_count(), 1, "InlineTail must not perform any block I/O");
 
@@ -3487,7 +3606,7 @@ mod tests {
             zx::Port::create(),
             Some(parent_file),
         ));
-        let _pager_thread = child_files.spawn_pager_thread();
+        let _pager_thread = child_files.spawn_pager_thread("child-pager");
 
         // 1. Queue a 4 KiB child page request while the child file is not yet loaded, then insert
         // the child file so `PagerThread` dispatches it through `dispatch_page_request` ->

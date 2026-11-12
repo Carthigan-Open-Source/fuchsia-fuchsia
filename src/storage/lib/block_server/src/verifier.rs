@@ -75,6 +75,7 @@ impl DeliveryHandler for Verifier {
             delivered_len: 0,
             payload: None,
             child_target: None,
+            trace_flow_id: 0,
         }
     }
 
@@ -97,6 +98,7 @@ impl DeliveryHandler for Verifier {
             delivered_len: 0,
             payload: None,
             child_target: Some(ChildTarget { child_target_offset, parent_byte_range }),
+            trace_flow_id: 0,
         }
     }
 
@@ -108,6 +110,7 @@ impl DeliveryHandler for Verifier {
         child_key: u64,
         child_target_offset: u64,
         tail_length: u32,
+        trace_flow_id: u64,
     ) {
         let cmd = DeliveryCommand::ChildInlineTail {
             parent_byte_offset,
@@ -115,7 +118,7 @@ impl DeliveryHandler for Verifier {
             child_target_offset,
             tail_length,
         };
-        let _ = self.sender.push(cmd.into());
+        let _ = self.sender.push(RawDeliveryCommand::from(cmd).with_trace_flow_id(trace_flow_id));
     }
 
     /// Pushes a [`DeliveryCommand::ChildData`] command with `length == 0` onto the delivery queue
@@ -125,6 +128,7 @@ impl DeliveryHandler for Verifier {
         child_key: u64,
         child_target_offset: u64,
         child_length: u64,
+        trace_flow_id: u64,
     ) -> Result<(), anyhow::Error> {
         let cmd = DeliveryCommand::ChildData {
             parent_offset: 0,
@@ -135,7 +139,7 @@ impl DeliveryHandler for Verifier {
             in_chunk_offset: 0,
             child_length: child_length as u32,
         };
-        self.sender.push(cmd.into())?;
+        self.sender.push(RawDeliveryCommand::from(cmd).with_trace_flow_id(trace_flow_id))?;
         Ok(())
     }
 
@@ -191,6 +195,7 @@ pub struct Buffer {
     delivered_len: usize,
     payload: Option<OwnedPayloadBuffer<RawDeliveryCommand>>,
     child_target: Option<ChildTarget>,
+    trace_flow_id: u64,
 }
 
 impl Buffer {
@@ -228,7 +233,11 @@ impl Buffer {
         }
     }
 
-    fn deliver_chunk(&mut self, size: usize) -> Result<(), ChunkedArchiveError> {
+    fn deliver_chunk(
+        &mut self,
+        size: usize,
+        trace_flow_id: u64,
+    ) -> Result<(), ChunkedArchiveError> {
         let offset = self.read_range.start + self.delivered_len as u64;
         let page_size = zx::system_get_page_size() as usize;
         let aligned_size = size.next_multiple_of(page_size);
@@ -245,7 +254,10 @@ impl Buffer {
             payload_offset,
         );
         payload
-            .commit_prefix(aligned_size, cmd.into())
+            .commit_prefix(
+                aligned_size,
+                RawDeliveryCommand::from(cmd).with_trace_flow_id(trace_flow_id),
+            )
             .map_err(|_| ChunkedArchiveError::IntegrityError)?;
         self.delivered_len += size;
         Ok(())
@@ -283,11 +295,13 @@ impl DataBuffer for Buffer {
             // verification overlaps with decompressing the remainder of the readahead window.
             if undelivered >= self.flush_threshold {
                 let to_deliver = (undelivered / self.read_alignment) * self.read_alignment;
-                self.deliver_chunk(to_deliver)?;
+                self.deliver_chunk(to_deliver, 0)?;
             }
         } else if undelivered > 0 {
-            // Deliver any remaining bytes once the entire prepared range has been committed.
-            self.deliver_chunk(undelivered)?;
+            // Deliver any remaining bytes once the entire prepared range has been committed,
+            // attaching the page-fault flow ID to the final chunk.
+            let trace_flow_id = std::mem::take(&mut self.trace_flow_id);
+            self.deliver_chunk(undelivered, trace_flow_id)?;
         }
 
         Ok(())
@@ -330,6 +344,19 @@ impl PageRequest for Buffer {
         }
     }
 
+    fn with_trace_flow_id(mut self, trace_flow_id: u64) -> Self {
+        self.trace_flow_id = trace_flow_id;
+        self
+    }
+
+    fn trace_flow_id(&self) -> u64 {
+        self.trace_flow_id
+    }
+
+    fn forwards_trace_flow(&self) -> bool {
+        true
+    }
+
     fn split_at(&mut self, mid: u64) -> Self {
         assert!(self.payload.is_none(), "split_at must be called before prepare");
         assert!(mid > self.read_range.start && mid < self.read_range.end);
@@ -355,6 +382,7 @@ impl PageRequest for Buffer {
             delivered_len: 0,
             payload: None,
             child_target: head_child_target,
+            trace_flow_id: 0,
         }
     }
 }
@@ -726,8 +754,9 @@ mod tests {
         let child_key = 700u64;
 
         // 1. Sparse child delivery (`length == 0`).
-        verifier.deliver_child_sparse(child_key, 4096, 8192).expect("deliver_child_sparse");
+        verifier.deliver_child_sparse(child_key, 4096, 8192, 1001).expect("deliver_child_sparse");
         let msg_sparse = receiver.peek().expect("peek sparse");
+        assert_eq!(msg_sparse.trace_flow_id, 1001);
         assert_eq!(
             DeliveryCommand::try_from(*msg_sparse).unwrap(),
             DeliveryCommand::ChildData {
@@ -743,8 +772,9 @@ mod tests {
         msg_sparse.pop().expect("pop sparse");
 
         // 2. Child inline tail delivery.
-        verifier.deliver_child_inline_tail(16384, child_key, 12288, 512);
+        verifier.deliver_child_inline_tail(16384, child_key, 12288, 512, 1002);
         let msg_tail = receiver.peek().expect("peek inline tail");
+        assert_eq!(msg_tail.trace_flow_id, 1002);
         assert_eq!(
             DeliveryCommand::try_from(*msg_tail).unwrap(),
             DeliveryCommand::ChildInlineTail {
@@ -757,14 +787,19 @@ mod tests {
         msg_tail.pop().expect("pop inline tail");
 
         // 3. Child page request spanning 8192..45056 in parent prepared over 0..65536 (32 KiB
-        // alignment).
-        let mut child_req = verifier.get_child_page_request(child_key, 4096, 8192..45056);
+        // alignment): intermediate 32 KiB flush carries `trace_flow_id == 0`, and the final chunk
+        // carries the page-fault flow ID (`1003`).
+        let mut child_req =
+            verifier.get_child_page_request(child_key, 4096, 8192..45056).with_trace_flow_id(1003);
         child_req.prepare(0..65536, 32768).expect("prepare child_req");
+        child_req.mut_ptr_slice().subslice_mut(0..32768).fill(0xEE);
+        child_req.commit(32768).expect("commit child_req chunk 0");
         child_req.mut_ptr_slice().fill(0xEE);
-        child_req.commit(65536).expect("commit child_req");
+        child_req.commit(32768).expect("commit child_req chunk 1");
 
-        let msg_child = receiver.peek().expect("peek child data");
-        match DeliveryCommand::try_from(*msg_child).unwrap() {
+        let msg_child_0 = receiver.peek().expect("peek child data chunk 0");
+        assert_eq!(msg_child_0.trace_flow_id, 0);
+        match DeliveryCommand::try_from(*msg_child_0).unwrap() {
             DeliveryCommand::ChildData {
                 parent_offset,
                 length,
@@ -775,15 +810,38 @@ mod tests {
                 ..
             } => {
                 assert_eq!(parent_offset, 0);
-                assert_eq!(length, 65536);
+                assert_eq!(length, 32768);
                 assert_eq!(k, child_key);
                 assert_eq!(child_target_offset, 4096);
                 assert_eq!(in_chunk_offset, 8192);
-                assert_eq!(child_length, 45056 - 8192);
+                assert_eq!(child_length, 32768 - 8192);
             }
             other => panic!("unexpected command: {other:?}"),
         }
-        msg_child.pop().expect("pop child data");
+        msg_child_0.pop().expect("pop child data chunk 0");
+
+        let msg_child_1 = receiver.peek().expect("peek child data chunk 1");
+        assert_eq!(msg_child_1.trace_flow_id, 1003);
+        match DeliveryCommand::try_from(*msg_child_1).unwrap() {
+            DeliveryCommand::ChildData {
+                parent_offset,
+                length,
+                child_key: k,
+                child_target_offset,
+                in_chunk_offset,
+                child_length,
+                ..
+            } => {
+                assert_eq!(parent_offset, 32768);
+                assert_eq!(length, 32768);
+                assert_eq!(k, child_key);
+                assert_eq!(child_target_offset, 4096 + (32768 - 8192));
+                assert_eq!(in_chunk_offset, 0);
+                assert_eq!(child_length, 45056 - 32768);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        msg_child_1.pop().expect("pop child data chunk 1");
     }
 
     #[fuchsia::test]

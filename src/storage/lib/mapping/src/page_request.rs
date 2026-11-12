@@ -84,6 +84,23 @@ pub trait PageRequest: DataBuffer + Sized {
     fn precommit(&self) -> PagePrecommit {
         PagePrecommit::default()
     }
+
+    /// Associates a `trace_flow_id` (generated when the page fault arrived) with `self`.
+    fn with_trace_flow_id(self, _trace_flow_id: u64) -> Self {
+        self
+    }
+
+    /// Returns the trace flow ID associated with `self`, or `0` if none.
+    fn trace_flow_id(&self) -> u64 {
+        0
+    }
+
+    /// Returns `true` if `commit` forwards `trace_flow_id` to a downstream consumer (such as the
+    /// verifier delivery queue) that will emit `flow_end!`, or `false` if the flow terminates once
+    /// all bytes of this [`PageRequest`] have been committed in the driver.
+    fn forwards_trace_flow(&self) -> bool {
+        false
+    }
 }
 
 /// A no-op [`PageRequest`] for intermediate mapper sessions that do not run a kernel pager thread.

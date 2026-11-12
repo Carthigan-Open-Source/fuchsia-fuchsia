@@ -511,6 +511,7 @@ impl Cache {
         verifier: &ReadSizedMerkleVerifier,
         blob_offset: u64,
         slice: PtrByteSlice<'_>,
+        is_child: bool,
     ) -> Result<(), Error> {
         // For the final chunk of an unaligned blob, the buffer passed to `verify_aligned` is
         // page-aligned and zero-padded, and `verify_aligned` requires the slice not to extend into
@@ -524,15 +525,23 @@ impl Cache {
             bail!("Empty or out-of-bounds payload for blob {blob_key}");
         }
         let verify_len = std::cmp::min(slice.len(), unaligned_len.next_multiple_of(BLOCK_SIZE));
-        {
-            storage_trace::duration!("storage", "blob-verify", "len" => unaligned_len);
-            if let Err(e) = verifier.verify_aligned(
+        let verify_res = if is_child {
+            storage_trace::duration!("storage", "child-blob-verify", "len" => unaligned_len);
+            verifier.verify_aligned(
                 blob_offset as usize,
                 slice.subslice(0..verify_len),
                 unaligned_len,
-            ) {
-                bail!("Failed to verify payload for blob {blob_key}: {e:?}");
-            }
+            )
+        } else {
+            storage_trace::duration!("storage", "blob-verify", "len" => unaligned_len);
+            verifier.verify_aligned(
+                blob_offset as usize,
+                slice.subslice(0..verify_len),
+                unaligned_len,
+            )
+        };
+        if let Err(e) = verify_res {
+            bail!("Failed to verify payload for blob {blob_key}: {e:?}");
         }
         if verify_len < slice.len() && !is_zeroed(slice.subslice(verify_len..slice.len())) {
             bail!("Non-zero trailing bytes in payload for blob {blob_key}");
@@ -551,6 +560,16 @@ impl Cache {
     // message from the FIFO and ensure another delivery worker thread is available (and woken via
     // `receiver.will_maybe_reenter()`) to service incoming `DeliveryCommand::Data` messages.
     fn process_one_inline_tail(&self, data: delivery::ChildInlineTail) -> Result<(), Error> {
+        storage_trace::duration!(
+            "storage",
+            "deliver_child_inline_tail",
+            "key" => data.child_key,
+            "offset" => data.child_target_offset,
+            "len" => data.tail_length
+        );
+        if data.trace_flow_id != 0 {
+            storage_trace::flow_end!("storage", "page_fault", data.trace_flow_id.into());
+        }
         let Some(child_vmo) = self.lookup_child_vmo(data.child_key)? else {
             return Ok(());
         };
@@ -929,6 +948,7 @@ impl<'a> ChildPagesDelivery<'a> {
                 verifier,
                 parent_offset,
                 slice,
+                true,
             ) {
                 self.status = Some(zx::Status::IO_DATA_INTEGRITY);
                 return Err(err);
@@ -1014,6 +1034,7 @@ impl delivery::DeliveryQueueProvider for Cache {
                 verifier,
                 chunk_offset,
                 slice.subslice(0..bounded_bytes),
+                false,
             ) {
                 self.report_pager_failure(
                     &cached_blob.vmo,
@@ -4014,6 +4035,7 @@ mod tests {
             child_key: key,
             child_target_offset: 0,
             tail_length: 64,
+            trace_flow_id: 0,
         };
 
         // 1. Never-allocated keys (0 and >= next_key) and active keys of the wrong kind must still
