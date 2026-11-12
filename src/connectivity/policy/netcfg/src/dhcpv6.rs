@@ -4,11 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use {
-    fidl_fuchsia_net as fnet, fidl_fuchsia_net_dhcpv6 as fnet_dhcpv6,
-    fidl_fuchsia_net_dhcpv6_ext as fnet_dhcpv6_ext, fidl_fuchsia_net_ext as fnet_ext,
-    fidl_fuchsia_net_name as fnet_name,
-};
+use fidl_fuchsia_net as fnet;
+use fidl_fuchsia_net_dhcpv6 as fnet_dhcpv6;
+use fidl_fuchsia_net_dhcpv6_ext as fnet_dhcpv6_ext;
+use fidl_fuchsia_net_ext as fnet_ext;
+use fidl_fuchsia_net_name as fnet_name;
 
 use anyhow::Context as _;
 use async_utils::hanging_get::client::HangingGetStream;
@@ -423,6 +423,7 @@ mod tests {
                 }),
                 device_class,
                 provisioning,
+                metric: crate::Metric::default().into(),
             }
         }
     }

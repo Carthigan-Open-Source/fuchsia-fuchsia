@@ -262,6 +262,7 @@ struct NetworkProperties {
     connectivity_state: Option<fnp_properties::ConnectivityState>,
     name: String,
     network_type: fnp_properties::NetworkType,
+    metric: Option<u32>,
 }
 
 impl Default for NetworkProperties {
@@ -272,6 +273,7 @@ impl Default for NetworkProperties {
             connectivity_state: None,
             name: String::new(),
             network_type: fnp_properties::NetworkType::Unknown,
+            metric: None,
         }
     }
 }
@@ -284,8 +286,14 @@ impl NetworkProperties {
 
 impl std::fmt::Display for NetworkProperties {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let NetworkProperties { name, network_type, connectivity_state, delegated, dns_servers } =
-            self;
+        let NetworkProperties {
+            name,
+            network_type,
+            connectivity_state,
+            delegated,
+            dns_servers,
+            metric: _,
+        } = self;
 
         write!(f, "name={name}, type={}", network_type.as_str())?;
         if let Some(connectivity_state) = connectivity_state {
@@ -347,11 +355,17 @@ impl RegisteredNetworks {
 
     // Determine the active default network based on the starnix_default and network registry.
     // When one or more Fuchsia networks are present, they should be prioritized over Starnix
-    // networks. The 'most prioritized' Fuchsia network is the one with the lowest ID.
+    // networks. The most preferred Fuchsia network is the one with the lowest route metric,
+    // matching Netstack's main-table default route. Ties go to the lowest interface ID.
     fn calculate_active_default(&self) -> Option<NetworkId> {
         // Note: Fuchsia networks are only added to the NetworkRegistry if they meet
         // certain criteria (ex: have a default route and are online).
-        let first_fuchsia = self.networks.keys().filter(|id| id.is_fuchsia()).cloned().min();
+        let first_fuchsia = self
+            .networks
+            .iter()
+            .filter(|(id, _props)| id.is_fuchsia())
+            .min_by_key(|(id, props)| (props.metric.unwrap_or(u32::MAX), **id))
+            .map(|(id, _props)| *id);
         if let Some(fd) = first_fuchsia {
             return Some(fd);
         }
@@ -484,6 +498,7 @@ impl RegisteredNetworks {
             connectivity_state,
             name,
             network_type,
+            metric,
         } = event;
         let entry = self.networks.entry(network_id);
         let result = match (added, &entry, network_id, &delegated) {
@@ -514,12 +529,23 @@ impl RegisteredNetworks {
             // true so responders receive an explicit initial state.
             Entry::Vacant(_) => (true, true),
         };
+        let metric = match &entry {
+            Entry::Occupied(e) => {
+                if added {
+                    metric
+                } else {
+                    metric.or_else(|| e.get().metric)
+                }
+            }
+            Entry::Vacant(_) => metric,
+        };
         let properties = NetworkProperties {
             delegated,
             dns_servers,
             connectivity_state,
             name: name.clone(),
             network_type,
+            metric,
         };
         match &entry {
             Entry::Occupied(e) => {
@@ -874,6 +900,9 @@ pub struct NetworkPropertiesChange {
     pub name: String,
     /// The transport type of the network.
     pub network_type: fnp_properties::NetworkType,
+    /// Route metric Netstack uses for this Fuchsia network's default routes.
+    /// `None` for delegated networks.
+    pub metric: Option<u32>,
 }
 
 impl Default for NetworkPropertiesChange {
@@ -885,6 +914,7 @@ impl Default for NetworkPropertiesChange {
             connectivity_state: None,
             name: String::new(),
             network_type: fnp_properties::NetworkType::Unknown,
+            metric: None,
         }
     }
 }
@@ -1902,6 +1932,7 @@ impl NetpolNetworksService {
                                     connectivity_state: Some(valid.connectivity),
                                     name: valid.name,
                                     network_type: valid.network_type,
+                                    metric: None,
                                 }),
                             ))
                             .await;
@@ -1934,6 +1965,7 @@ impl NetpolNetworksService {
                                     connectivity_state: Some(valid.connectivity),
                                     name: valid.name,
                                     network_type: valid.network_type,
+                                    metric: None,
                                 }),
                             ))
                             .await;
@@ -2451,6 +2483,7 @@ mod tests {
                 connectivity_state,
                 name: self.name.to_string(),
                 network_type: self.network_type,
+                metric: None,
             }
         }
 
@@ -2517,10 +2550,11 @@ mod tests {
         }
     }
 
-    fn fuchsia_properties() -> NetworkProperties {
+    fn fuchsia_properties_with_metric(metric: u32) -> NetworkProperties {
         NetworkProperties {
             name: NAME_1.to_string(),
             network_type: fnp_properties::NetworkType::Ethernet,
+            metric: Some(metric),
             ..Default::default()
         }
     }
@@ -2533,7 +2567,12 @@ mod tests {
             connectivity_state: None,
             name: name.to_string(),
             network_type: fnp_properties::NetworkType::Ethernet,
+            metric: None,
         }
+    }
+
+    fn added_properties_with_metric(name: &str, metric: u32) -> NetworkPropertiesChange {
+        NetworkPropertiesChange { metric: Some(metric), ..added_properties(name) }
     }
 
     impl NetpolNetworksService {
@@ -2591,6 +2630,7 @@ mod tests {
                 connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
                 name: net.name.to_string(),
                 network_type: net.network_type,
+                metric: None,
             }
         );
 
@@ -2616,6 +2656,7 @@ mod tests {
                 connectivity_state: Some(fnp_properties::ConnectivityState::NoConnectivity),
                 name: net.name.to_string(),
                 network_type: net.network_type,
+                metric: None,
             }
         );
 
@@ -2644,6 +2685,7 @@ mod tests {
                 connectivity_state: Some(fnp_properties::ConnectivityState::NoConnectivity),
                 name: net.name.to_string(),
                 network_type: net.network_type,
+                metric: None,
             }
         );
     }
@@ -2711,16 +2753,16 @@ mod tests {
 
         // Add a Fuchsia network. This Fuchsia network should take over because of
         // Fuchsia network priority.
-        let _ = networks.networks.insert(FUCHSIA_ID_2, fuchsia_properties());
+        let _ = networks.networks.insert(FUCHSIA_ID_2, fuchsia_properties_with_metric(100));
         assert_eq!(
             networks.handle_default_network_update(),
             Some(DefaultChangedEvent { previous_default: Some(DELEGATED_ID_2) })
         );
         assert_eq!(networks.default_network, Some(FUCHSIA_ID_2));
 
-        // Add a Fuchsia network with a smaller ID. The smaller ID Fuchsia network
+        // Add a Fuchsia network with a lower metric. The lower metric Fuchsia network
         // should take over.
-        let _ = networks.networks.insert(FUCHSIA_ID_1, fuchsia_properties());
+        let _ = networks.networks.insert(FUCHSIA_ID_1, fuchsia_properties_with_metric(90));
         assert_eq!(
             networks.handle_default_network_update(),
             Some(DefaultChangedEvent { previous_default: Some(FUCHSIA_ID_2) })
@@ -2774,12 +2816,15 @@ mod tests {
     fn test_remove_fuchsia_network_fallback() {
         let mut networks = RegisteredNetworks::default();
         let marks = test_marks();
-        let fuchsia_added = NetworkPropertiesChange { added: true, ..Default::default() };
+        let fuchsia_added_1 =
+            NetworkPropertiesChange { added: true, metric: Some(90), ..Default::default() };
+        let fuchsia_added_2 =
+            NetworkPropertiesChange { added: true, metric: Some(100), ..Default::default() };
 
         // Add a Fuchsia network. This should become the default network.
         let result = networks.apply(NetworkRegistryUpdate::ChangeNetwork(
             FUCHSIA_ID_1,
-            NetworkUpdate::Properties(fuchsia_added.clone()),
+            NetworkUpdate::Properties(fuchsia_added_1),
         ));
         assert_matches!(
             result.event,
@@ -2791,7 +2836,7 @@ mod tests {
         // Add a second Fuchsia network. This should not change the default network.
         let result = networks.apply(NetworkRegistryUpdate::ChangeNetwork(
             FUCHSIA_ID_2,
-            NetworkUpdate::Properties(fuchsia_added),
+            NetworkUpdate::Properties(fuchsia_added_2),
         ));
         assert_matches!(
             result.event,
@@ -2865,11 +2910,17 @@ mod tests {
     fn remove_non_default_fuchsia_preserves_default() {
         let mut networks = RegisteredNetworks::default();
 
-        // Add both networks.
-        let _ = networks.networks.insert(FUCHSIA_ID_1, NetworkProperties::default());
-        let _ = networks.networks.insert(FUCHSIA_ID_2, NetworkProperties::default());
+        // Add both networks. FUCHSIA_ID_1 has a lower metric than FUCHSIA_ID_2.
+        let _ = networks.networks.insert(
+            FUCHSIA_ID_1,
+            NetworkProperties { metric: Some(90), ..NetworkProperties::default() },
+        );
+        let _ = networks.networks.insert(
+            FUCHSIA_ID_2,
+            NetworkProperties { metric: Some(100), ..NetworkProperties::default() },
+        );
 
-        // On election, FUCHSIA_ID_1 (the smaller ID) is elected as default.
+        // On election, FUCHSIA_ID_1 (the lower metric) is elected as default.
         assert_eq!(
             networks.handle_default_network_update(),
             Some(DefaultChangedEvent { previous_default: None })
@@ -2890,26 +2941,100 @@ mod tests {
         assert_eq!(networks.default_network, Some(FUCHSIA_ID_1));
     }
 
+    #[test]
+    fn default_election_prefers_lower_metric() {
+        let mut networks = RegisteredNetworks::default();
+
+        // Add FUCHSIA_ID_1 with a higher metric.
+        let result = networks.apply(NetworkRegistryUpdate::ChangeNetwork(
+            FUCHSIA_ID_1,
+            NetworkUpdate::Properties(NetworkPropertiesChange {
+                added: true,
+                metric: Some(100),
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(result.default_changed, Some(DefaultChangedEvent { previous_default: None }));
+        assert_eq!(networks.default_network, Some(FUCHSIA_ID_1));
+
+        // Add FUCHSIA_ID_2 with a lower metric. It should be elected as default over ID_1.
+        let result = networks.apply(NetworkRegistryUpdate::ChangeNetwork(
+            FUCHSIA_ID_2,
+            NetworkUpdate::Properties(NetworkPropertiesChange {
+                added: true,
+                metric: Some(90),
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(
+            result.default_changed,
+            Some(DefaultChangedEvent { previous_default: Some(FUCHSIA_ID_1) })
+        );
+        assert_eq!(networks.default_network, Some(FUCHSIA_ID_2));
+
+        // Removing FUCHSIA_ID_2 should fall back to FUCHSIA_ID_1.
+        let result = networks
+            .apply(NetworkRegistryUpdate::ChangeNetwork(FUCHSIA_ID_2, NetworkUpdate::Remove));
+        assert_eq!(result.event, UpdateApplied::NetworkRemoved(FUCHSIA_ID_2));
+        assert_eq!(
+            result.default_changed,
+            Some(DefaultChangedEvent { previous_default: Some(FUCHSIA_ID_2) })
+        );
+        assert_eq!(networks.default_network, Some(FUCHSIA_ID_1));
+    }
+
+    #[test]
+    fn default_election_equal_metric_prefers_lower_id() {
+        let mut networks = RegisteredNetworks::default();
+
+        // Add FUCHSIA_ID_2 first with metric 100.
+        let result = networks.apply(NetworkRegistryUpdate::ChangeNetwork(
+            FUCHSIA_ID_2,
+            NetworkUpdate::Properties(NetworkPropertiesChange {
+                added: true,
+                metric: Some(100),
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(result.default_changed, Some(DefaultChangedEvent { previous_default: None }));
+        assert_eq!(networks.default_network, Some(FUCHSIA_ID_2));
+
+        // Add FUCHSIA_ID_1 with the same metric. Because it has a lower ID, it wins ties.
+        let result = networks.apply(NetworkRegistryUpdate::ChangeNetwork(
+            FUCHSIA_ID_1,
+            NetworkUpdate::Properties(NetworkPropertiesChange {
+                added: true,
+                metric: Some(100),
+                ..Default::default()
+            }),
+        ));
+        assert_eq!(
+            result.default_changed,
+            Some(DefaultChangedEvent { previous_default: Some(FUCHSIA_ID_2) })
+        );
+        assert_eq!(networks.default_network, Some(FUCHSIA_ID_1));
+    }
+
     #[fuchsia::test]
     async fn remove_default_network_cleans_up_tokens() {
         let mut service = NetpolNetworksService::default();
 
-        // Add two Fuchsia networks via ChangeNetwork updates.
+        // Add two Fuchsia networks via ChangeNetwork updates. FUCHSIA_ID_1 has a lower metric.
         service
             .update(NetworkRegistryUpdate::ChangeNetwork(
                 FUCHSIA_ID_1,
-                NetworkUpdate::Properties(added_properties(NAME_1)),
+                NetworkUpdate::Properties(added_properties_with_metric(NAME_1, 90)),
             ))
             .await;
 
         service
             .update(NetworkRegistryUpdate::ChangeNetwork(
                 FUCHSIA_ID_2,
-                NetworkUpdate::Properties(added_properties(NAME_2)),
+                NetworkUpdate::Properties(added_properties_with_metric(NAME_2, 100)),
             ))
             .await;
 
-        // On election, FUCHSIA_ID_1 (the smaller ID) is elected as default.
+        // On election, FUCHSIA_ID_1 (the lower metric) is elected as default.
         assert_eq!(service.default_network(), Some(FUCHSIA_ID_1));
 
         // Ensure non-default tokens exist for both networks.
@@ -4448,6 +4573,7 @@ mod tests {
                     name: "wlan0".to_string(),
                     network_type: fnp_properties::NetworkType::Wifi,
                     connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
+                    metric: None,
                 }),
             ))
             .await;

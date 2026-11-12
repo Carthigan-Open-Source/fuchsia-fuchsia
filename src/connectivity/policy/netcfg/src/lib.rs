@@ -435,6 +435,7 @@ struct InterfaceState {
     device_class: DeviceClass,
     config: InterfaceConfigState,
     provisioning: interface::ProvisioningType,
+    metric: u32,
 }
 
 /// State for an interface.
@@ -477,6 +478,7 @@ impl InterfaceState {
         device_class: DeviceClass,
         dhcpv6_pd_config: Option<fnet_dhcpv6::PrefixDelegationConfig>,
         provisioning: interface::ProvisioningType,
+        metric: u32,
     ) -> Result<Self, errors::Error> {
         let interface_admin_auth =
             control.get_authorization_for_interface().await.map_err(|e| {
@@ -496,6 +498,7 @@ impl InterfaceState {
             }),
             device_class,
             provisioning,
+            metric,
         })
     }
 
@@ -504,24 +507,28 @@ impl InterfaceState {
         control: fidl_fuchsia_net_interfaces_ext::admin::Control,
         device_class: DeviceClass,
         provisioning: interface::ProvisioningType,
+        metric: u32,
     ) -> Self {
         Self {
             control,
             device_class,
             config: InterfaceConfigState::WlanAp(WlanApInterfaceState { interface_naming_id }),
             provisioning,
+            metric,
         }
     }
 
     fn new_blackhole(
         control: fidl_fuchsia_net_interfaces_ext::admin::Control,
         provisioning: interface::ProvisioningType,
+        metric: u32,
     ) -> Self {
         Self {
             control,
             device_class: DeviceClass::Blackhole,
             config: InterfaceConfigState::Blackhole(BlackholeInterfaceState),
             provisioning,
+            metric,
         }
     }
 
@@ -556,7 +563,7 @@ impl InterfaceState {
         dhcpv4_configuration_streams: &mut dhcpv4::ConfigurationStreamMap,
         dhcpv6_prefixes_streams: &mut dhcpv6::PrefixesStreamMap,
     ) -> Result<(), errors::Error> {
-        let Self { config, provisioning, device_class, .. } = self;
+        let Self { config, provisioning, device_class, metric, .. } = self;
         let fnet_interfaces_ext::Properties {
             online,
             has_default_ipv4_route,
@@ -592,6 +599,7 @@ impl InterfaceState {
                         connectivity_state: None,
                         name: properties.name.clone(),
                         network_type: (*device_class).into(),
+                        metric: Some(*metric),
                     }),
                 ))
                 .await;
@@ -1612,6 +1620,7 @@ impl<'a> NetCfg<'a> {
                                      device_class: _,
                                      config,
                                      provisioning: _,
+                                     metric: _,
                                  }| {
                                     match config {
                                         InterfaceConfigState::Host(HostInterfaceState {
@@ -2093,6 +2102,7 @@ impl<'a> NetCfg<'a> {
                             }),
                         control,
                         provisioning,
+                        metric,
                     }) => {
                         if previous_online.is_some() {
                             Self::handle_dhcpv4_client_update(
@@ -2137,6 +2147,7 @@ impl<'a> NetCfg<'a> {
                                                     connectivity_state: None,
                                                     name: name.clone(),
                                                     network_type: (*device_class).into(),
+                                                    metric: Some(*metric),
                                                 },
                                             ),
                                         ))
@@ -2649,7 +2660,7 @@ impl<'a> NetCfg<'a> {
                 })
             })?;
         let interface_state =
-            InterfaceState::new_blackhole(control, interface::ProvisioningType::Local);
+            InterfaceState::new_blackhole(control, interface::ProvisioningType::Local, metric);
 
         assert_matches!(
             self.interface_states
@@ -2753,6 +2764,7 @@ impl<'a> NetCfg<'a> {
             &device_info,
             dns_watchers,
             provisioning,
+            metric,
         )
         .await
         .context("error configuring ethernet interface")
@@ -2773,6 +2785,7 @@ impl<'a> NetCfg<'a> {
         device_info: &DeviceInfoRef<'_>,
         dns_watchers: &mut DnsServerWatchers<'_>,
         provisioning_type: ProvisioningType,
+        metric: u32,
     ) -> Result<(), errors::Error> {
         let ForwardedDeviceClasses { ipv4, ipv6 } = &self.forwarded_device_classes;
         let ipv4_forwarding = ipv4.contains(&device_info.device_class);
@@ -2826,6 +2839,7 @@ impl<'a> NetCfg<'a> {
                     control,
                     device_info.device_class,
                     provisioning_type,
+                    metric,
                 )),
             };
 
@@ -2886,6 +2900,7 @@ impl<'a> NetCfg<'a> {
                             device_info.device_class,
                             dhcpv6_pd_config,
                             provisioning_type,
+                            metric,
                         )
                         .await?,
                     )
@@ -4196,6 +4211,7 @@ mod tests {
                 port_class.try_into().unwrap(),
                 None,
                 interface::ProvisioningType::Local,
+                Metric::default().into(),
             ),
             expect_get_interface_auth(&mut control_request_stream)
         );
@@ -4359,6 +4375,7 @@ mod tests {
             control_client,
             port_class.try_into().unwrap(),
             interface::ProvisioningType::Local,
+            Metric::default().into(),
         );
         assert_matches::assert_matches!(
             netcfg.interface_states.insert(INTERFACE_ID, wlan_ap),
@@ -4455,6 +4472,7 @@ mod tests {
                 port_class.try_into().unwrap(),
                 None,
                 interface::ProvisioningType::Local,
+                Metric::default().into(),
             ),
             expect_get_interface_auth(&mut control)
         );
@@ -4784,6 +4802,7 @@ mod tests {
                         interface_naming_id: test_interface_naming_id(),
                     }),
                     provisioning: interface::ProvisioningType::Local,
+                    metric: Metric::default().into(),
                 },
             ),
             None
@@ -4844,6 +4863,7 @@ mod tests {
             port_class.try_into().unwrap(),
             None,
             interface::ProvisioningType::Local,
+            Metric::default().into(),
         );
         let mut control = control_server_end.into_stream();
         let (new_host_result, ()) =
@@ -4990,6 +5010,7 @@ mod tests {
             port_class.try_into().unwrap(),
             None,
             interface::ProvisioningType::Local,
+            Metric::default().into(),
         );
         let mut control = control_server_end.into_stream();
         let (new_host_result, ()) =
@@ -5129,6 +5150,7 @@ mod tests {
                 port_class.try_into().unwrap(),
                 None,
                 interface::ProvisioningType::Local,
+                Metric::default().into(),
             ),
             expect_get_interface_auth(&mut control_request_stream)
         );
@@ -5417,7 +5439,8 @@ mod tests {
                                 test_interface_naming_id(),
                                 control,
                                 device_class,
-                                interface::ProvisioningType::Local
+                                interface::ProvisioningType::Local,
+                                Metric::default().into(),
                             )
                         ),
                         None
@@ -5443,6 +5466,7 @@ mod tests {
                             device_class,
                             None,
                             interface::ProvisioningType::Local,
+                            Metric::default().into(),
                         ),
                         expect_get_interface_auth(&mut control_request_stream)
                     );
@@ -5860,6 +5884,7 @@ mod tests {
                     upstream
                         .then_some(fnet_dhcpv6::PrefixDelegationConfig::Empty(fnet_dhcpv6::Empty)),
                     interface::ProvisioningType::Local,
+                    Metric::default().into(),
                 ),
                 expect_get_interface_auth(&mut control_request_stream)
             );
@@ -5991,6 +6016,7 @@ mod tests {
                     ALLOWED_UPSTREAM_DEVICE_CLASS,
                     None,
                     *provisioning_action,
+                    Metric::default().into(),
                 ),
                 expect_get_interface_auth(&mut control_request_stream)
             );
@@ -6944,6 +6970,7 @@ mod tests {
                         interface_naming_id: test_interface_naming_id(),
                     }),
                     provisioning: interface::ProvisioningType::Local,
+                    metric: Metric::default().into(),
                 },
             ),
             None
