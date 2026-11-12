@@ -90,6 +90,7 @@ test_suite(
         "//tools/lib/osmisc:osmisc_tests",
         "//tools/lib/owners:owners_tests",
         "//tools/lib/reference_doc:reference_doc_test",
+        "//tools/lib/reference_doc/macro/derive-reference-doc-tests:cml-refdoc-golden_test",
         "//tools/lib/reference_doc/macro/derive-reference-doc-tests:derive-reference-doc_test",
         "//tools/lib/retry:retry_tests",
         "//tools/lib/serdedoc:serdedoc_test",
