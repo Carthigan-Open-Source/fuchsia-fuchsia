@@ -7,6 +7,7 @@
 import logging
 import re
 from datetime import timedelta
+from typing import NamedTuple
 
 from honeydew import errors
 from honeydew.affordances.power.system_power_state_controller import (
@@ -30,6 +31,8 @@ ODPM_SERVICE_CAPABILITY: str = "fuchsia.hardware.google.odpm.Service"
 EXPECTED_ODPM_RAIL_COUNT: int = 32
 MIN_BOOT_UPTIME_SECS: float = 22.0
 ODPM_CLI_TIMEOUT: timedelta = timedelta(seconds=10)
+CPUIDLE_BASE: str = "/sys/devices/system/cpu/cpu0/cpuidle"
+POWERSTATS_HAL_SERVICE: str = "android.hardware.power.stats.IPowerStats/default"
 _SCREEN_OFF_SETTLE_DURATION: timedelta = timedelta(seconds=3)
 _SUSPEND_RESUME_TIMEOUT: timedelta = timedelta(minutes=1)
 
@@ -39,6 +42,19 @@ _RAIL_READING_RE = re.compile(
 _POWERSTATS_CHANNEL_RE = re.compile(
     r"ChannelId:\s*(\d+),\s*ChannelName:\s*(\S+),\s*ChannelSubsystem:\s*(\S+)"
 )
+_DISPLAY_STATE_RESIDENCY_RE = re.compile(
+    r"^\s*Display\s+(OFF|(?:NBM|LPM):\d+x\d+@\d+)\s+"
+    r"(\d+)\s+ms\s+(\d+)\s+(\d+)\s+ms\s*$",
+    re.MULTILINE,
+)
+
+
+class DisplayStateResidency(NamedTuple):
+    """Single state residency row for the `Display` PowerStats entity."""
+
+    total_time_ms: int
+    total_entry_count: int
+    last_entry_timestamp_ms: int
 
 
 def parse_odpm_readings(output: str) -> dict[str, float]:
@@ -241,3 +257,52 @@ async def suspend_and_resume(
                     cleanup_cmd,
                     err,
                 )
+
+
+def parse_display_state_residencies(
+    output: str,
+) -> dict[str, DisplayStateResidency]:
+    """Parses `Display` state residency rows from `IPowerStats/default` dump."""
+    residencies: dict[str, DisplayStateResidency] = {}
+    for match in _DISPLAY_STATE_RESIDENCY_RE.finditer(output):
+        state_name = match.group(1)
+        residencies[state_name] = DisplayStateResidency(
+            total_time_ms=int(match.group(2)),
+            total_entry_count=int(match.group(3)),
+            last_entry_timestamp_ms=int(match.group(4)),
+        )
+    return residencies
+
+
+def read_display_state_residencies(
+    dut: android_device.AndroidDevice,
+) -> dict[str, DisplayStateResidency]:
+    """Queries live `IPowerStats/default` HAL state residencies for `Display`.
+
+    Caller must invoke this within `with dut.adb.use_adb_root():` so that
+    `dumpsys android.hardware.power.stats.IPowerStats/default` is permitted.
+    """
+    output = dut.adb.run(["shell", "dumpsys", POWERSTATS_HAL_SERVICE])
+    return parse_display_state_residencies(output)
+
+
+def read_cpuidle_state(
+    dut: android_device.AndroidDevice, state: str
+) -> tuple[str, int, int]:
+    """Reads `(name, residency_time_us, usage_count)` for a cpuidle state.
+
+    Args:
+        dut: Connected AndroidDevice DUT.
+        state: Sysfs state subdirectory name (e.g., `state0` or `state1`).
+
+    Returns:
+        Tuple of `(state_name, residency_time_us, entry_usage_count)`.
+    """
+    name = dut.adb.run(["shell", "cat", f"{CPUIDLE_BASE}/{state}/name"]).strip()
+    time_str = dut.adb.run(
+        ["shell", "cat", f"{CPUIDLE_BASE}/{state}/time"]
+    ).strip()
+    usage_str = dut.adb.run(
+        ["shell", "cat", f"{CPUIDLE_BASE}/{state}/usage"]
+    ).strip()
+    return name, int(time_str), int(usage_str)
