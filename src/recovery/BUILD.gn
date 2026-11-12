@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
+
 group("recovery") {
   testonly = true
   deps = [
@@ -26,11 +28,16 @@ group("tests_no_e2e") {
   assert_no_deps = e2e_test_libs
 
   deps = [
+    ":bazel_tests",
     "factory_reset:tests",
     "integration:tests",
     "lib:tests",
     "system:tests",
   ]
+}
+
+bazel_test_suite("bazel_tests") {
+  target_tests = [ "//src/recovery:target_tests" ]
 }
 
 group("e2e_tests") {
