@@ -6523,6 +6523,8 @@ impl ProcMapsFile {
     }
 }
 
+const MAPS_BATCH_SLACK_BYTES: usize = 256;
+
 impl SequenceFileSource for ProcMapsFile {
     type Cursor = UserAddress;
 
@@ -6538,18 +6540,20 @@ impl SequenceFileSource for ProcMapsFile {
             return Ok(None);
         };
         let fs_context = task.fs().ok();
+        let page_size = *PAGE_SIZE as usize;
+        sink.reserve(page_size.saturating_add(MAPS_BATCH_SLACK_BYTES));
         let state = mm.state.read();
-        if let Some((range, map)) = state.mappings.find_at_or_after(cursor) {
-            write_map(
-                &task,
-                fs_context.as_deref(),
-                sink,
-                &state,
-                range,
-                map,
-                &mut FilePathCache::default(),
-            )?;
-            return Ok(Some(range.end));
+        let fs_context_ref = fs_context.as_deref();
+        let target_len = sink.len().saturating_add(page_size);
+        let mut file_path_cache = FilePathCache::default();
+
+        for (range, map) in
+            state.mappings.range(cursor..).filter(|(range, _)| cursor <= range.start)
+        {
+            write_map(&task, fs_context_ref, sink, &state, range, map, &mut file_path_cache)?;
+            if sink.len() >= target_len {
+                return Ok(Some(range.end));
+            }
         }
         Ok(None)
     }
@@ -6634,6 +6638,8 @@ impl ProcSmapsFile {
     }
 }
 
+const ESTIMATED_SMAPS_ENTRY_BYTES: usize = 512;
+
 impl DynamicFileSource for ProcSmapsFile {
     fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
         let page_size_kb = *PAGE_SIZE / 1024;
@@ -6675,6 +6681,7 @@ impl DynamicFileSource for ProcSmapsFile {
         let committed_bytes_vec = mm.with_zx_mappings(current_task, |zx_mappings| {
             Self::compute_committed_bytes(&mm, &state, zx_mappings)
         });
+        sink.reserve(committed_bytes_vec.len() * ESTIMATED_SMAPS_ENTRY_BYTES);
 
         let mut share_count_cache: FxHashMap<zx::Koid, u64> = FxHashMap::default();
         let mut file_path_cache = FilePathCache::default();
@@ -7188,7 +7195,9 @@ mod tests {
     use crate::task::KernelFeatures;
     use crate::task::syscalls::sys_prctl;
     use crate::testing::*;
-    use crate::vfs::{FdFlags, FdNumber, FileMapping, fileops_impl_memory, new_memfd};
+    use crate::vfs::{
+        FdFlags, FdNumber, FileMapping, SeekTarget, VecOutputBuffer, fileops_impl_memory, new_memfd,
+    };
     use assert_matches::assert_matches;
     use itertools::assert_equal;
     use starnix_uapi::device_id::DeviceId;
@@ -10621,7 +10630,6 @@ mod tests {
         )
         .await;
     }
-
     #[::fuchsia::test]
     async fn test_get_stats_without_map_info_cache() {
         use crate::task::KernelFeatures;
@@ -10647,6 +10655,194 @@ mod tests {
             },
             KernelFeatures { cached_zx_map_info_bytes: 0, ..Default::default() },
         )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_proc_maps_batched_next() {
+        spawn_kernel_and_run(async |current_task| {
+            let root = current_task.fs().root();
+            let _ = root
+                .create_node(
+                    &current_task,
+                    "mapped_file_a".into(),
+                    FileMode::from_bits(0o777 | FileMode::IFREG.bits()),
+                    DeviceId::NONE,
+                )
+                .expect("create mapped_file_a");
+            let file_a = current_task
+                .open_file("mapped_file_a".into(), OpenFlags::RDWR)
+                .expect("open mapped_file_a");
+            let file_mapping_a = FileMapping::new(file_a, None).expect("file_mapping_a");
+
+            let _ = root
+                .create_node(
+                    &current_task,
+                    "mapped_file_b".into(),
+                    FileMode::from_bits(0o777 | FileMode::IFREG.bits()),
+                    DeviceId::NONE,
+                )
+                .expect("create mapped_file_b");
+            let file_b = current_task
+                .open_file("mapped_file_b".into(), OpenFlags::RDWR)
+                .expect("open mapped_file_b");
+            let file_mapping_b = FileMapping::new(file_b, None).expect("file_mapping_b");
+
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let num_mappings = (3 * page_size) / 40;
+            let base = mm
+                .state
+                .read()
+                .find_next_unused_range((num_mappings + 10) * 2 * page_size)
+                .unwrap();
+
+            for i in 0..num_mappings {
+                let addr = (base + (i * 2 * page_size)).unwrap();
+                assert_eq!(map_memory(&current_task, addr, *PAGE_SIZE), addr);
+            }
+
+            // Insert adjacent split-protection mappings of the same FileMapping (file_mapping_a),
+            // an interleaved anonymous mapping, and a distinct FileMapping (file_mapping_b) to
+            // exercise cached_file_path hits, preservation across anonymous mappings, and misses.
+            let file_base = (base + (num_mappings * 2 * page_size)).unwrap();
+            let flags_ro = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ,
+                MappingOptions::empty(),
+            );
+            let flags_rw = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::empty(),
+            );
+            let flags_anon = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ,
+                MappingOptions::ANONYMOUS,
+            );
+            {
+                let mut state = mm.state.write();
+                state.mappings.insert(
+                    file_base..(file_base + page_size).unwrap(),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_ro,
+                        MappingName::File(file_mapping_a.clone()),
+                        MappingMode::Eager,
+                    ),
+                );
+                state.mappings.insert(
+                    (file_base + page_size).unwrap()..(file_base + 2 * page_size).unwrap(),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_rw,
+                        MappingName::File(file_mapping_a.clone()),
+                        MappingMode::Eager,
+                    ),
+                );
+                state.mappings.insert(
+                    (file_base + 2 * page_size).unwrap()..(file_base + 3 * page_size).unwrap(),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_anon,
+                        MappingName::None,
+                        MappingMode::Eager,
+                    ),
+                );
+                state.mappings.insert(
+                    (file_base + 3 * page_size).unwrap()..(file_base + 4 * page_size).unwrap(),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_ro,
+                        MappingName::File(file_mapping_a.clone()),
+                        MappingMode::Eager,
+                    ),
+                );
+                state.mappings.insert(
+                    (file_base + 4 * page_size).unwrap()..(file_base + 5 * page_size).unwrap(),
+                    Mapping::with_name(
+                        MappingBacking::PrivateAnonymous,
+                        flags_ro,
+                        MappingName::File(file_mapping_b),
+                        MappingMode::Eager,
+                    ),
+                );
+            }
+
+            let source = ProcMapsFile {
+                mm: Arc::downgrade(&mm),
+                target: TaskContainer::from_task(&current_task.task),
+            };
+
+            let mut sink = DynamicFileBuf::default();
+            let cursor = source
+                .next(&current_task, UserAddress::default(), &mut sink)
+                .expect("first next failed")
+                .expect("expected remaining mappings after first batch");
+
+            // A single next() call should batch multiple mappings up to >= PAGE_SIZE bytes.
+            let first_len = sink.len();
+            assert!(first_len >= page_size);
+
+            // Calling next() again into a non-empty sink must batch another full PAGE_SIZE of
+            // mappings rather than stopping after a single mapping.
+            let second_cursor = source
+                .next(&current_task, cursor, &mut sink)
+                .expect("second next failed")
+                .expect("expected remaining mappings after second batch");
+            assert!(sink.len() >= first_len + page_size);
+            let first_two_batches = Vec::<u8>::from(sink);
+            let first_two_lines = first_two_batches.iter().filter(|&&b| b == b'\n').count();
+            assert!(first_two_lines > 2);
+
+            let mut all_batches_bytes = first_two_batches;
+            let mut total_lines = first_two_lines;
+            let mut next_cursor = Some(second_cursor);
+            while let Some(c) = next_cursor {
+                let mut batch_sink = DynamicFileBuf::default();
+                next_cursor = source.next(&current_task, c, &mut batch_sink).expect("next failed");
+                let batch_bytes = Vec::<u8>::from(batch_sink);
+                total_lines += batch_bytes.iter().filter(|&&b| b == b'\n').count();
+                all_batches_bytes.extend_from_slice(&batch_bytes);
+            }
+
+            assert_eq!(total_lines, mm.get_mapping_count());
+            let all_maps_str = std::str::from_utf8(&all_batches_bytes).unwrap();
+            assert_eq!(all_maps_str.lines().filter(|l| l.ends_with("/mapped_file_a")).count(), 3);
+            assert_eq!(all_maps_str.lines().filter(|l| l.ends_with("/mapped_file_b")).count(), 1);
+
+            // Verify small-buffer sequential reads and mid-batch seeks through DynamicFile
+            // match the batched output byte-for-byte.
+            let file = anon_test_file(
+                &current_task,
+                Box::new(ProcMapsFile::new(
+                    current_task.task.clone(),
+                    TaskContainer::from_task(&current_task.task),
+                )),
+                OpenFlags::RDONLY,
+            );
+            let mut small_reads_bytes = Vec::new();
+            loop {
+                let mut buf = VecOutputBuffer::new(128);
+                let n = file.read(&current_task, &mut buf).expect("small read failed");
+                if n == 0 {
+                    break;
+                }
+                small_reads_bytes.extend_from_slice(&buf.data()[..n]);
+            }
+            assert_eq!(small_reads_bytes, all_batches_bytes);
+
+            let seek_offset = page_size + 37;
+            file.seek(&current_task, SeekTarget::Set(seek_offset as i64)).expect("seek failed");
+            let mut seeked_bytes = Vec::new();
+            loop {
+                let mut buf = VecOutputBuffer::new(256);
+                let n = file.read(&current_task, &mut buf).expect("seeked read failed");
+                if n == 0 {
+                    break;
+                }
+                seeked_bytes.extend_from_slice(&buf.data()[..n]);
+            }
+            assert_eq!(seeked_bytes, &all_batches_bytes[seek_offset..]);
+        })
         .await;
     }
 }
