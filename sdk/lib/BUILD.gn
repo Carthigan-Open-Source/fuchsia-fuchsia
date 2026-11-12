@@ -34,6 +34,7 @@ group("tests") {
     "inspect:tests",
     "iob:tests",
     "ld:tests",
+    "memory_barriers:tests",
     "power:tests",
     "scheduler:tests",
     "stdcompat:tests",
