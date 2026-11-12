@@ -14,7 +14,6 @@ use std::ops::Deref;
 use std::sync::{Arc, Weak};
 
 use starnix_core::task::{CgroupOps, CgroupRoot, CurrentTask};
-use starnix_core::vfs::pseudo::simple_file::BytesFile;
 use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::pseudo::vec_directory::{VecDirectory, VecDirectoryEntry};
 use starnix_core::vfs::{
@@ -31,6 +30,7 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::{errno, error, mode};
 
 use crate::DirectoryNodes;
+use crate::controllers::{ControllersFile, SubtreeControlFile};
 use crate::cpuset::CpusetCpusFile;
 use crate::events::EventsFile;
 use crate::freeze::FreezeFile;
@@ -95,14 +95,14 @@ impl CgroupDirectory {
                 interface_files.insert(
                     CONTROLLERS_FILE.into(),
                     fs.create_node_and_allocate_node_id(
-                        BytesFile::new_node(b"".to_vec()),
+                        ControllersFile::new_node(self.cgroup.clone()),
                         FsNodeInfo::new(mode!(IFREG, 0o444), FsCred::root()),
                     ),
                 );
                 interface_files.insert(
                     SUBTREE_CONTROL_FILE.into(),
                     fs.create_node_and_allocate_node_id(
-                        BytesFile::new_node(b"".to_vec()),
+                        SubtreeControlFile::new_node(self.cgroup.clone()),
                         FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
                     ),
                 );
@@ -160,7 +160,7 @@ impl CgroupDirectory {
                     (
                         CONTROLLERS_FILE.into(),
                         fs.create_node_and_allocate_node_id(
-                            BytesFile::new_node(b"".to_vec()),
+                            ControllersFile::new_node(cgroup.clone()),
                             FsNodeInfo::new(mode!(IFREG, 0o444), owner.clone()),
                         ),
                     ),
@@ -198,10 +198,7 @@ impl CgroupDirectory {
                     (
                         SUBTREE_CONTROL_FILE.into(),
                         fs.create_node_and_allocate_node_id(
-                            StubBytesFile::new_node_with_data(
-                                bug_ref!("https://fxbug.dev/489194399"),
-                                b"".to_vec(),
-                            ),
+                            SubtreeControlFile::new_node(cgroup.clone()),
                             FsNodeInfo::new(mode!(IFREG, 0o644), owner.clone()),
                         ),
                     ),
