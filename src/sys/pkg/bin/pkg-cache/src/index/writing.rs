@@ -8,6 +8,12 @@ use log::error;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::{HashMap, HashSet};
 
+/// Proof that [`WritingIndex::start`] incremented the protection count for a package, to be
+/// returned to [`WritingIndex::stop`].
+#[derive(Debug)]
+#[must_use = "must be passed to WritingIndex::stop when done writing"]
+pub(super) struct StopWriting(Hash);
+
 /// Protects packages from GC while they are being written. This index does not protect packages
 /// from GC after they have been written, so, to guarantee continuous protection, clients should
 /// arrange for protection from another source, e.g. open package tracking, before informing the
@@ -29,10 +35,11 @@ impl WritingIndex {
     }
 
     /// Starts to protect `pkg`. Supports multiple outstanding calls to `start` for the same `pkg`.
-    /// `pkg` will be protected until each call to `start` has been paired with a call to
+    /// `pkg` will be protected until each returned [`StopWriting`] token has been passed to
     /// [`Self::stop`].
-    pub(super) fn start(&mut self, pkg: Hash) {
+    pub(super) fn start(&mut self, pkg: Hash) -> StopWriting {
         self.pkg_to_refcount_and_blobs.entry(pkg).or_insert_with(|| (0, HashSet::new())).0 += 1;
+        StopWriting(pkg)
     }
 
     /// Adds `blobs` to the set of blobs protected by `pkg`.
@@ -60,10 +67,10 @@ impl WritingIndex {
         ret
     }
 
-    /// Decrements the protection count for `pkg`, removing it from the index when the last
-    /// outstanding writer stops.
-    pub(super) fn stop(&mut self, pkg: &Hash) {
-        match self.pkg_to_refcount_and_blobs.entry(*pkg) {
+    /// Decrements the protection count for the package in [`StopWriting`], removing it from the
+    /// index when the last outstanding writer stops.
+    pub(super) fn stop(&mut self, StopWriting(pkg): StopWriting) {
+        match self.pkg_to_refcount_and_blobs.entry(pkg) {
             Occupied(mut entry) => {
                 let count = &mut entry.get_mut().0;
                 *count = count.saturating_sub(1);
@@ -71,9 +78,9 @@ impl WritingIndex {
                     entry.remove();
                 }
             }
-            // Self::stop is only triggered by super::package::CleanupGuard::drop, CleanupGuard is
-            // not Clone, and StopWriting guards are only created by super::package::PackageIndex
-            // immediately after it calls Self::start, so this branch should not be reachable.
+            // `StopWriting` is not `Clone`, is only created by `Self::start`, and `PackageIndex`
+            // never replaces its `WritingIndex`, so this branch should not be reachable in
+            // production.
             Vacant(_) => {
                 error!("WritingIndex cannot stop writing an unknown package {pkg}");
             }
@@ -122,14 +129,14 @@ mod tests {
         let mut index = WritingIndex::new();
         assert_eq!(index.all_blobs(), HashSet::new());
 
-        index.start(hash(0));
+        let stop = index.start(hash(0));
         assert_eq!(index.all_blobs(), HashSet::from_iter([hash(0)]));
 
         let () = index.add_blobs(&hash(0), &HashSet::from_iter([hash(1), hash(2)])).unwrap();
         assert_eq!(index.all_blobs(), HashSet::from_iter([hash(0), hash(1), hash(2)]));
         assert_eq!(index.required_blobs(&hash(0)), Some(&HashSet::from_iter([hash(1), hash(2)])));
 
-        index.stop(&hash(0));
+        index.stop(stop);
         assert_eq!(index.all_blobs(), HashSet::new());
         assert_eq!(index.pkg_to_refcount_and_blobs, HashMap::new());
     }
@@ -138,18 +145,18 @@ mod tests {
     fn refcount_prevents_removal() {
         let mut index = WritingIndex::new();
 
-        index.start(hash(0));
+        let stop0 = index.start(hash(0));
         let () = index.add_blobs(&hash(0), &HashSet::from_iter([hash(1), hash(2)])).unwrap();
 
-        index.start(hash(0));
+        let stop1 = index.start(hash(0));
         assert_eq!(index.all_blobs(), HashSet::from_iter([hash(0), hash(1), hash(2)]));
         assert_eq!(index.pkg_to_refcount_and_blobs[&hash(0)].0, 2);
 
-        index.stop(&hash(0));
+        index.stop(stop0);
         assert_eq!(index.all_blobs(), HashSet::from_iter([hash(0), hash(1), hash(2)]));
         assert_eq!(index.pkg_to_refcount_and_blobs[&hash(0)].0, 1);
 
-        index.stop(&hash(0));
+        index.stop(stop1);
         assert_eq!(index.all_blobs(), HashSet::new());
         assert_eq!(index.pkg_to_refcount_and_blobs, HashMap::new());
     }
@@ -157,27 +164,28 @@ mod tests {
     #[fuchsia::test]
     fn add_blobs_to_unknown_package() {
         let mut index = WritingIndex::new();
-        index.start(hash(0));
+        let stop = index.start(hash(0));
 
         assert_matches!(
             index.add_blobs(&hash(1), &HashSet::from_iter([hash(1), hash(2)])),
             Err(AddBlobsError::UnknownPackage { pkg }) if pkg == hash(1)
         );
 
-        index.stop(&hash(0));
+        index.stop(stop);
     }
 
     #[fuchsia::test]
     fn stop_unknown_package_does_not_panic() {
+        let stop = WritingIndex::new().start(hash(0));
         let mut index = WritingIndex::new();
-        index.stop(&hash(0));
+        index.stop(stop);
         assert_eq!(index.pkg_to_refcount_and_blobs, HashMap::new());
     }
 
     #[fuchsia::test]
     async fn inspect() {
         let mut index = WritingIndex::new();
-        index.start(hash(0));
+        let stop = index.start(hash(0));
         let () = index.add_blobs(&hash(0), &HashSet::from_iter([hash(1), hash(2)])).unwrap();
 
         let inspector = finspect::Inspector::default();
@@ -194,6 +202,6 @@ mod tests {
             }
         );
 
-        index.stop(&hash(0));
+        index.stop(stop);
     }
 }

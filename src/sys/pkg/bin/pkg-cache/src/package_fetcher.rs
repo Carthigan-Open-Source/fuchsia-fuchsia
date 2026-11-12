@@ -97,6 +97,14 @@ impl PackageFetcher {
         (queue.into_future(), Self { sender })
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_closed() -> Self {
+        let (_queue, sender) = work_queue::work_queue(1, |_pkg_id, _context| async move {
+            unreachable!("unexpected package fetch in closed PackageFetcher")
+        });
+        Self { sender }
+    }
+
     pub(crate) async fn fetch_with_open_package_tracking(
         &self,
         pkg_id: fuchsia_hash::Hash,

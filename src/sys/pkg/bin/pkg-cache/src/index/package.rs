@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 use super::retained::{RetainedBlobs, RetainedIndex};
-use super::upgradable::UpgradableIndex;
-use super::writing::WritingIndex;
+use super::upgradable::{ResolvedUpgradable, StopOpening, UpgradableIndex};
+use super::writing::{StopWriting, WritingIndex};
 use crate::frozen_index::{BaseIndex, CacheIndex};
 use crate::required_blobs::{RequiredBlobs, find_required_blobs_best_effort};
 use fidl_fuchsia_pkg as fpkg;
@@ -22,7 +22,8 @@ use std::sync::Arc;
 /// garbage collection:
 /// * the packages being written
 /// * the retained packages and blobs
-/// * the upgradable packages.
+/// * the upgradable packages
+/// * the upgradable packages currently being opened.
 ///
 /// The pkg-cache properties that inform the design of this type are as follows:
 /// a. blob fetchers add blobs to this index before checking their presence in storage
@@ -93,17 +94,18 @@ pub struct UpgradablePackagesInitialized(());
 
 /// Subtractive cleanup action enqueued synchronously when a [`CleanupGuard`] is dropped and
 /// applied on the next [`locked::LockedIndices::lock`] acquisition.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 enum Cleanup {
-    StopWriting(Hash),
+    StopWriting(StopWriting),
+    StopOpening(StopOpening),
 }
 
-/// RAII guard returned by [`PackageIndex::start_writing`] that keeps a package protected from
-/// garbage collection until dropped.
+/// RAII guard returned by [`PackageIndex::start_writing`] and [`PackageIndex::open_upgradable`]
+/// that keeps a package protected from garbage collection until dropped.
 ///
-/// To guarantee continuous protection from garbage collection, callers caching a package with
-/// [`fpkg::GcProtection::OpenPackageTracking`] should insert the package into open package tracking
-/// before dropping this guard.
+/// To guarantee continuous protection from garbage collection, callers caching or opening a package
+/// with [`fpkg::GcProtection::OpenPackageTracking`] should insert the package into open package
+/// tracking before dropping this guard.
 #[derive(Debug)]
 #[must_use = "dropping CleanupGuard removes GC protection"]
 pub struct CleanupGuard {
@@ -122,8 +124,8 @@ impl CleanupGuard {
 
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
-        if let Some((cleanup, sender)) = &self.active {
-            let _: Result<(), _> = sender.unbounded_send(*cleanup);
+        if let Some((cleanup, sender)) = self.active.take() {
+            let _: Result<(), _> = sender.unbounded_send(cleanup);
         }
     }
 }
@@ -155,8 +157,8 @@ impl PackageIndex {
             // over blob deletion during OTA.
             fpkg::GcProtection::Retained => CleanupGuard::noop(),
             fpkg::GcProtection::OpenPackageTracking => {
-                indices.writing.start(pkg);
-                CleanupGuard::new(Cleanup::StopWriting(pkg), self.indices.cleanup_sender())
+                let stop = indices.writing.start(pkg);
+                CleanupGuard::new(Cleanup::StopWriting(stop), self.indices.cleanup_sender())
             }
         }
     }
@@ -254,14 +256,30 @@ impl PackageIndex {
         res
     }
 
-    /// Returns the hash that `url` resolves to as an upgradable package, or `None` if upgradable
-    /// packages are disabled or `url` is not an upgradable package.
+    /// Returns the hash that `url` resolves to as an upgradable package along with a
+    /// [`CleanupGuard`] that keeps an upgraded package protected from garbage collection until
+    /// dropped, or `None` if upgradable packages are disabled or `url` is not an upgradable
+    /// package.
     ///
-    /// Waits for upgradable packages to be initialized before resolving `url`.
-    pub async fn upgradable_hash(&self, url: &UnpinnedAbsolutePackageUrl) -> Option<Hash> {
+    /// Waits for upgradable packages to be initialized before resolving `url`. An inert
+    /// [`CleanupGuard`] is returned when `url` resolves via the `CacheIndex` fallback, which is
+    /// permanently protected.
+    pub async fn open_upgradable(
+        &self,
+        url: &UnpinnedAbsolutePackageUrl,
+    ) -> Option<(Hash, CleanupGuard)> {
         let upgradable = self.upgradable.as_ref()?;
         let (): &() = upgradable.initialized.wait().await;
-        self.indices.lock().await.upgradable.get_hash(url, &upgradable.cache_packages)
+        let mut indices = self.indices.lock().await;
+        let (hash, guard) =
+            match indices.upgradable.start_opening(url, &upgradable.cache_packages)? {
+                ResolvedUpgradable::Upgradable(hash, stop) => (
+                    hash,
+                    CleanupGuard::new(Cleanup::StopOpening(stop), self.indices.cleanup_sender()),
+                ),
+                ResolvedUpgradable::CacheFallback(hash) => (hash, CleanupGuard::noop()),
+            };
+        Some((hash, guard))
     }
 
     /// Whether upgradable packages are enabled.
@@ -335,10 +353,10 @@ pub struct GcGuard<'a> {
 impl GcGuard<'_> {
     /// Returns the blobs protected by the index: the meta.fars of the packages being written and
     /// of the retained packages, the blobs known to be required by those packages, the retained
-    /// blobs, and the upgradable packages and their required blobs.
+    /// blobs, and the upgradable and opening packages and their required blobs.
     ///
-    /// Reads meta.fars from blobfs to determine the required blobs of upgradable packages and of
-    /// retained packages whose required blobs were not yet complete.
+    /// Reads meta.fars from blobfs to determine the required blobs of upgradable and opening
+    /// packages and of retained packages whose required blobs were not yet complete.
     pub async fn protected_blobs(&self) -> HashSet<Hash> {
         // `find_required_blobs_best_effort` only returns content and subpackage blobs; the root
         // `meta_hash`es are already in `protected` from `self.indices.all_known_blobs()`.
@@ -386,7 +404,8 @@ impl Indices {
 
     fn apply_cleanup(&mut self, cleanup: Cleanup) {
         match cleanup {
-            Cleanup::StopWriting(pkg) => self.writing.stop(&pkg),
+            Cleanup::StopWriting(stop) => self.writing.stop(stop),
+            Cleanup::StopOpening(stop) => self.upgradable.stop_opening(stop),
         }
     }
 
@@ -542,7 +561,7 @@ mod tests {
     #[fuchsia::test]
     fn set_retained_index_hashes_are_extended_with_writing_index_hashes() {
         let mut indices = Indices::new();
-        indices.writing.start(hash(0));
+        let _: StopWriting = indices.writing.start(hash(0));
         indices
             .add_blobs(
                 hash(0),
@@ -573,7 +592,7 @@ mod tests {
         }));
 
         // Install a package not tracked by the retained index.
-        indices.writing.start(hash(2));
+        let _: StopWriting = indices.writing.start(hash(2));
         indices
             .add_blobs(hash(2), HashSet::from([hash(10)]), fpkg::GcProtection::OpenPackageTracking)
             .unwrap();
@@ -596,8 +615,8 @@ mod tests {
     #[fuchsia::test]
     fn set_retained_index_to_self_is_nop() {
         let mut indices = Indices::new();
-        indices.writing.start(hash(3));
-        indices.writing.start(hash(5));
+        let _: StopWriting = indices.writing.start(hash(3));
+        let _: StopWriting = indices.writing.start(hash(5));
         indices
             .add_blobs(hash(3), HashSet::from([hash(10)]), fpkg::GcProtection::OpenPackageTracking)
             .unwrap();
@@ -625,7 +644,7 @@ mod tests {
     fn add_blobs_with_open_package_tracking_protection_adds_to_retained_and_writing() {
         let mut indices = Indices::new();
 
-        indices.writing.start(hash(2));
+        let _: StopWriting = indices.writing.start(hash(2));
         indices
             .add_blobs(hash(2), HashSet::from([hash(10)]), fpkg::GcProtection::OpenPackageTracking)
             .unwrap();
@@ -655,7 +674,7 @@ mod tests {
     fn add_blobs_with_retained_protection_adds_to_retained_index_only() {
         let mut indices = Indices::new();
 
-        indices.writing.start(hash(2));
+        let _: StopWriting = indices.writing.start(hash(2));
         indices.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(2) => RequiredBlobs::Partial(HashSet::new())
         }));
@@ -697,7 +716,7 @@ mod tests {
     #[fuchsia::test]
     fn complete_retained_blobs_marks_retained_package_complete_and_ignores_unretained() {
         let mut indices = Indices::new();
-        indices.writing.start(hash(2));
+        let _: StopWriting = indices.writing.start(hash(2));
         indices.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(0) => RequiredBlobs::Partial(HashSet::from([hash(10)])),
             hash(1) => RequiredBlobs::Complete(HashSet::from([hash(20)])),
@@ -726,7 +745,7 @@ mod tests {
     fn all_known_blobs_produces_union_of_all_sub_indices() {
         let mut indices = Indices::new();
 
-        indices.writing.start(hash(0));
+        let _: StopWriting = indices.writing.start(hash(0));
 
         indices.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(0) => RequiredBlobs::Partial(HashSet::new()),
@@ -744,7 +763,7 @@ mod tests {
             )
             .unwrap();
 
-        indices.writing.start(hash(1));
+        let _: StopWriting = indices.writing.start(hash(1));
 
         indices
             .add_blobs(hash(0), HashSet::from([hash(10)]), fpkg::GcProtection::OpenPackageTracking)
@@ -805,7 +824,7 @@ mod tests {
         indices.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(10)])),
         }));
-        indices.writing.start(hash(1));
+        let _: StopWriting = indices.writing.start(hash(1));
         indices
             .add_blobs(
                 hash(1),
@@ -834,7 +853,7 @@ mod tests {
             hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(10)])),
             hash(1) => RequiredBlobs::Complete(HashSet::from_iter([hash(11)])),
         }));
-        indices.writing.start(hash(2));
+        let _: StopWriting = indices.writing.start(hash(2));
         indices
             .add_blobs(hash(2), HashSet::from([hash(12)]), fpkg::GcProtection::OpenPackageTracking)
             .unwrap();
@@ -1047,9 +1066,9 @@ mod tests {
                 .await,
             Err(fpkg::SetUpgradableUrlsError::Internal)
         );
-        assert_eq!(
+        assert_matches!(
             index
-                .upgradable_hash(
+                .open_upgradable(
                     &"fuchsia-pkg://fuchsia.com/upgradable"
                         .parse::<UnpinnedAbsolutePackageUrl>()
                         .unwrap()
@@ -1271,7 +1290,7 @@ mod tests {
 
         assert_matches!(
             fasync::TestExecutor::poll_until_stalled(&mut pin!(
-                index.upgradable_hash(&upgradable_url)
+                index.open_upgradable(&upgradable_url)
             ))
             .await,
             Poll::Pending
@@ -1413,7 +1432,10 @@ mod tests {
             assert_eq!(indices.retained_blobs.all_blobs(), &HashSet::from([hash(30)]));
         }
 
-        assert_eq!(index.upgradable_hash(&upgradable_url).await, Some(hash(7)));
+        let (resolved_hash, opening_guard) = index.open_upgradable(&upgradable_url).await.unwrap();
+        assert_eq!(resolved_hash, hash(7));
+        assert!(opening_guard.active.is_some());
+        drop(opening_guard);
 
         drop(guard1);
         drop(guard2);
@@ -1448,7 +1470,9 @@ mod tests {
                 "writing": {},
             }
         );
-        assert_eq!(index.indices.lock().await.writing.packages(), hashmap! {});
+        let indices = index.indices.lock().await;
+        assert_eq!(indices.writing.packages(), hashmap! {});
+        assert_eq!(indices.upgradable.opening(), &hashmap! {});
     }
 
     #[fuchsia::test]
@@ -1513,13 +1537,18 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn upgradable_hash_waits_for_init_and_falls_back_to_cache_index() {
-        let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+    async fn open_upgradable_waits_for_init_and_protects_replaced_package_until_guard_dropped() {
+        let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        add_meta_far_to_blobfs(&blobfs_fake, hash(1), "upgradable", [hash(11)], [hash(2)]);
+        add_meta_far_to_blobfs(&blobfs_fake, hash(2), "subpackage", [hash(21)], []);
+        add_meta_far_to_blobfs(&blobfs_fake, hash(3), "upgradable", [hash(31)], []);
 
         let upgradable_url: UnpinnedAbsolutePackageUrl =
             "fuchsia-pkg://fuchsia.com/upgradable".parse().unwrap();
         let cache_url: UnpinnedAbsolutePackageUrl =
             "fuchsia-pkg://fuchsia.com/cache-fallback".parse().unwrap();
+        let unknown_url: UnpinnedAbsolutePackageUrl =
+            "fuchsia-pkg://fuchsia.com/unknown".parse().unwrap();
         let base_packages = BaseIndex::new_test_only(HashSet::new(), []);
         let cache_packages = Arc::new(CacheIndex::new_test_only(
             HashSet::from([hash(9)]),
@@ -1527,11 +1556,11 @@ mod tests {
         ));
         let index = PackageIndex::new(blobfs, Some(cache_packages));
 
-        // Both `upgradable_hash` and `wait_until_upgradable_packages_initialized` wait until the
+        // Both `open_upgradable` and `wait_until_upgradable_packages_initialized` wait until the
         // first `set_upgradable_urls` call.
-        let mut lookup_fut = pin!(index.upgradable_hash(&upgradable_url));
+        let mut open_fut_a = pin!(index.open_upgradable(&upgradable_url));
         let mut init_fut = pin!(index.wait_until_upgradable_packages_initialized());
-        assert_matches!(futures::poll!(&mut lookup_fut), Poll::Pending);
+        assert_matches!(futures::poll!(&mut open_fut_a), Poll::Pending);
         assert_matches!(futures::poll!(&mut init_fut), Poll::Pending);
 
         index
@@ -1542,10 +1571,26 @@ mod tests {
             .await
             .unwrap();
 
-        let _initialized = init_fut.await;
-        assert_eq!(lookup_fut.await, Some(hash(1)));
-        assert_eq!(index.upgradable_hash(&cache_url).await, Some(hash(9)));
+        let initialized = init_fut.await;
+        let (resolved_a, guard_a) = open_fut_a.await.unwrap();
+        assert_eq!(resolved_a, hash(1));
+        assert!(guard_a.active.is_some());
 
+        // A second concurrent `open_upgradable` increments the refcount for `hash(1)`.
+        let (resolved_b, guard_b) = index.open_upgradable(&upgradable_url).await.unwrap();
+        assert_eq!(resolved_b, hash(1));
+        assert!(guard_b.active.is_some());
+        assert_eq!(index.indices.lock().await.upgradable.opening(), &hashmap! { hash(1) => 2 });
+
+        // `CacheIndex` fallback resolves with an inert guard without inserting into `opening`
+        // (since `CacheIndex` is permanently protected), and unknown URLs resolve to `None`.
+        let (resolved_cache, cache_guard) = index.open_upgradable(&cache_url).await.unwrap();
+        assert_eq!(resolved_cache, hash(9));
+        assert!(cache_guard.active.is_none());
+        assert_matches!(index.open_upgradable(&unknown_url).await, None);
+        assert_eq!(index.indices.lock().await.upgradable.opening(), &hashmap! { hash(1) => 2 });
+
+        // Replace `upgradable_url` with `hash(3)` and drop one of the two guards for `hash(1)`.
         index
             .set_upgradable_urls(
                 vec![fpkg::PackageUrl { url: format!("{upgradable_url}?hash={}", hash(3)) }],
@@ -1553,16 +1598,50 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(index.upgradable_hash(&upgradable_url).await, Some(hash(3)));
+        drop(guard_a);
+        assert_eq!(index.indices.lock().await.upgradable.opening(), &hashmap! { hash(1) => 1 });
+
+        // GC locks the index with both `hash(3)` (current upgradable) and `hash(1)` (still held by
+        // `guard_b`) protected.
+        let gc_guard = index.acquire_gc_lock(initialized).await;
+        // Dropping `guard_b` while `GcGuard` is active queues cleanup without affecting the active
+        // `GcGuard`.
+        drop(guard_b);
+        assert_eq!(
+            gc_guard.protected_blobs().await,
+            HashSet::from([hash(1), hash(11), hash(2), hash(21), hash(3), hash(31)])
+        );
+        drop(gc_guard);
+
+        // A subsequent GC pass drains `guard_b`'s queued cleanup upon locking, so only `hash(3)`
+        // remains protected.
+        let next_gc_guard = index.acquire_gc_lock(initialized).await;
+        assert_eq!(next_gc_guard.indices.upgradable.opening(), &hashmap! {});
+        assert_eq!(next_gc_guard.protected_blobs().await, HashSet::from([hash(3), hash(31)]));
     }
 
     #[fuchsia::test]
     async fn cleanup_guard_drop_after_package_index_dropped_is_noop() {
         let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
-        let index = PackageIndex::new(blobfs, None);
+        let upgradable_url: UnpinnedAbsolutePackageUrl =
+            "fuchsia-pkg://fuchsia.com/upgradable".parse().unwrap();
+        let index = PackageIndex::new(
+            blobfs,
+            Some(Arc::new(CacheIndex::new_test_only(HashSet::new(), []))),
+        );
+        index
+            .set_upgradable_urls(
+                vec![fpkg::PackageUrl { url: format!("{upgradable_url}?hash={}", hash(1)) }],
+                &BaseIndex::new_test_only(HashSet::new(), []),
+            )
+            .await
+            .unwrap();
         let writing_guard =
             index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking).await;
+        let (_, opening_guard) = index.open_upgradable(&upgradable_url).await.unwrap();
+        assert!(opening_guard.active.is_some());
         drop(index);
         drop(writing_guard);
+        drop(opening_guard);
     }
 }
