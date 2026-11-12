@@ -2,9 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <fuchsia/component/test/cpp/fidl.h>
-#include <fuchsia/io/cpp/fidl.h>
-#include <fuchsia/mem/cpp/fidl.h>
+#include <fidl/fuchsia.component.decl/cpp/fidl.h>
+#include <fidl/fuchsia.component.test/cpp/fidl.h>
+#include <fidl/fuchsia.io/cpp/fidl.h>
+#include <fidl/fuchsia.mem/cpp/fidl.h>
 #include <lib/fdio/namespace.h>
 #include <lib/sys/component/cpp/testing/internal/errors.h>
 #include <lib/sys/component/cpp/testing/realm_builder_types.h>
@@ -12,11 +13,10 @@
 #include <lib/zx/channel.h>
 #include <lib/zx/vmo.h>
 #include <zircon/assert.h>
+#include <zircon/status.h>
 #include <zircon/types.h>
 
 #include <memory>
-
-#include "zircon/status.h"
 
 namespace component_testing {
 
@@ -24,27 +24,30 @@ namespace {
 
 constexpr char kSvcDirectoryPath[] = "/svc";
 
-constexpr uint64_t kSvcDirectoryFlags = uint64_t{fuchsia::io::PERM_READABLE};
+constexpr uint64_t kSvcDirectoryFlags = static_cast<uint64_t>(fuchsia_io::kPermReadable);
 
 #define ZX_SYS_COMPONENT_REPLACE_CONFIG_SINGLE_VALUE_DEF(MethodName, Type, FidlType) \
   ConfigValue ConfigValue::MethodName(Type value) {                                  \
-    fuchsia::component::decl::ConfigValueSpec spec;                                  \
-    spec.set_value(fuchsia::component::decl::ConfigValue::WithSingle(                \
-        fuchsia::component::decl::ConfigSingleValue::FidlType(std::move(value))));   \
+    fuchsia_component_decl::ConfigValueSpec spec{{                                   \
+        .value = fuchsia_component_decl::ConfigValue::WithSingle(                    \
+            fuchsia_component_decl::ConfigSingleValue::FidlType(std::move(value))),  \
+    }};                                                                              \
     return ConfigValue(std::move(spec));                                             \
   }
 
-#define ZX_SYS_COMPONENT_REPLACE_CONFIG_SINGLE_VALUE_CTOR_DEF(Type, FidlType)      \
-  ConfigValue::ConfigValue(Type value) {                                           \
-    spec.set_value(fuchsia::component::decl::ConfigValue::WithSingle(              \
-        fuchsia::component::decl::ConfigSingleValue::FidlType(std::move(value)))); \
-  }
+#define ZX_SYS_COMPONENT_REPLACE_CONFIG_SINGLE_VALUE_CTOR_DEF(Type, FidlType)           \
+  ConfigValue::ConfigValue(Type value)                                                  \
+      : spec({{                                                                         \
+            .value = fuchsia_component_decl::ConfigValue::WithSingle(                   \
+                fuchsia_component_decl::ConfigSingleValue::FidlType(std::move(value))), \
+        }}) {}
 
-#define ZX_SYS_COMPONENT_REPLACE_CONFIG_VECTOR_VALUE_CTOR_DEF(Type, FidlType)      \
-  ConfigValue::ConfigValue(Type value) {                                           \
-    spec.set_value(fuchsia::component::decl::ConfigValue::WithVector(              \
-        fuchsia::component::decl::ConfigVectorValue::FidlType(std::move(value)))); \
-  }
+#define ZX_SYS_COMPONENT_REPLACE_CONFIG_VECTOR_VALUE_CTOR_DEF(Type, FidlType)           \
+  ConfigValue::ConfigValue(Type value)                                                  \
+      : spec({{                                                                         \
+            .value = fuchsia_component_decl::ConfigValue::WithVector(                   \
+                fuchsia_component_decl::ConfigVectorValue::FidlType(std::move(value))), \
+        }}) {}
 
 // Checks that path doesn't contain leading nor trailing slashes.
 bool IsValidPath(std::string_view path) {
@@ -170,9 +173,11 @@ DirectoryContents& DirectoryContents::AddFile(std::string_view path, BinaryConte
   ZX_COMPONENT_ASSERT_STATUS_OK("AddFile/zx_vmo_create", zx::vmo::create(kDefaultVmoSize, 0, &vmo));
   ZX_COMPONENT_ASSERT_STATUS_OK("AddFile/zx_vmo_write",
                                 vmo.write(contents.buffer, contents.offset, contents.size));
-  fuchsia::mem::Buffer out_buffer{.vmo = std::move(vmo), .size = contents.size};
-  contents_.entries.emplace_back(fuchsia::component::test::DirectoryEntry{
-      .file_path = std::string(path), .file_contents = std::move(out_buffer)});
+  fuchsia_mem::Buffer out_buffer{{.vmo = std::move(vmo), .size = contents.size}};
+  contents_.entries().emplace_back(fuchsia_component_test::DirectoryEntry{{
+      .file_path = std::string(path),
+      .file_contents = std::move(out_buffer),
+  }});
   return *this;
 }
 
@@ -181,8 +186,8 @@ DirectoryContents& DirectoryContents::AddFile(std::string_view path, std::string
                  BinaryContents{.buffer = contents.data(), .size = contents.size(), .offset = 0});
 }
 
-fuchsia::component::test::DirectoryContents DirectoryContents::TakeAsFidl() {
-  return std::move(contents_);
+fuchsia_component_test::DirectoryContents DirectoryContents::TakeAsFidl() {
+  return std::exchange(contents_, {});
 }
 
 ZX_SYS_COMPONENT_REPLACE_CONFIG_SINGLE_VALUE_CTOR_DEF(std::string, WithString)
@@ -207,8 +212,10 @@ ZX_SYS_COMPONENT_REPLACE_CONFIG_VECTOR_VALUE_CTOR_DEF(std::vector<int32_t>, With
 ZX_SYS_COMPONENT_REPLACE_CONFIG_VECTOR_VALUE_CTOR_DEF(std::vector<int64_t>, WithInt64Vector)
 ZX_SYS_COMPONENT_REPLACE_CONFIG_VECTOR_VALUE_CTOR_DEF(std::vector<std::string>, WithStringVector)
 
-ConfigValue::ConfigValue(fuchsia::component::decl::ConfigValueSpec spec) : spec(std::move(spec)) {}
-fuchsia::component::decl::ConfigValueSpec ConfigValue::TakeAsFidl() { return std::move(spec); }
+ConfigValue::ConfigValue(fuchsia_component_decl::ConfigValueSpec spec) : spec(std::move(spec)) {}
+fuchsia_component_decl::ConfigValueSpec ConfigValue::TakeAsFidl() {
+  return std::exchange(spec, {});
+}
 ConfigValue& ConfigValue::operator=(ConfigValue&& other) noexcept {
   spec = std::move(other.spec);
   return *this;

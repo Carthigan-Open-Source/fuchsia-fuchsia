@@ -5,12 +5,18 @@
 #ifndef LIB_SYS_COMPONENT_CPP_TESTING_REALM_BUILDER_H_
 #define LIB_SYS_COMPONENT_CPP_TESTING_REALM_BUILDER_H_
 
+#include <fidl/fuchsia.component.decl/cpp/fidl.h>
+#include <fidl/fuchsia.component.runner/cpp/fidl.h>
+#include <fidl/fuchsia.component.test/cpp/fidl.h>
+#include <fidl/fuchsia.component/cpp/fidl.h>
+#include <fidl/fuchsia.io/cpp/fidl.h>
 #include <fuchsia/component/cpp/fidl.h>
 #include <fuchsia/component/decl/cpp/fidl.h>
 #include <fuchsia/component/runner/cpp/fidl.h>
 #include <fuchsia/component/test/cpp/fidl.h>
 #include <fuchsia/io/cpp/fidl.h>
 #include <lib/async/dispatcher.h>
+#include <lib/fidl/cpp/client.h>
 #include <lib/fidl/cpp/interface_handle.h>
 #include <lib/sys/component/cpp/testing/internal/local_component_runner.h>
 #include <lib/sys/component/cpp/testing/realm_builder_types.h>
@@ -196,7 +202,7 @@ class Realm final {
   friend class RealmBuilder;
 
  private:
-  explicit Realm(fuchsia::component::test::RealmSyncPtr realm_proxy,
+  explicit Realm(fidl::SyncClient<fuchsia_component_test::Realm> realm_proxy,
                  std::shared_ptr<internal::LocalComponentRunner::Builder> runner_builder,
                  std::vector<std::string> scope = {});
 
@@ -205,7 +211,7 @@ class Realm final {
   Realm& AddLocalChildImpl(const std::string& child_name, LocalComponentKind local_impl,
                            const ChildOptions& options = kDefaultChildOptions);
 
-  fuchsia::component::test::RealmSyncPtr realm_proxy_;
+  fidl::SyncClient<fuchsia_component_test::Realm> realm_proxy_;
   std::shared_ptr<internal::LocalComponentRunner::Builder> runner_builder_;
   std::vector<std::string> scope_;
 };
@@ -326,19 +332,19 @@ class RealmBuilder final {
   Realm& root();
 
  private:
-  RealmBuilder(std::shared_ptr<sys::ServiceDirectory> svc,
-               fuchsia::component::test::BuilderSyncPtr builder_proxy,
-               fuchsia::component::test::RealmSyncPtr test_realm_proxy);
+  RealmBuilder(fidl::ClientEnd<fuchsia_io::Directory> svc,
+               fidl::SyncClient<fuchsia_component_test::Builder> builder_proxy,
+               fidl::SyncClient<fuchsia_component_test::Realm> test_realm_proxy);
 
-  static RealmBuilder CreateImpl(std::optional<std::string_view> fragment_only_url = std::nullopt,
-                                 std::shared_ptr<sys::ServiceDirectory> svc = nullptr);
+  static RealmBuilder CreateImpl(std::optional<std::string_view> fragment_only_url,
+                                 fidl::ClientEnd<fuchsia_io::Directory> svc);
 
   bool realm_commited_ = false;
   bool start_on_build_ = true;
   std::string realm_collection_ = kDefaultCollection;
   std::optional<std::string> realm_name_ = std::nullopt;
-  std::shared_ptr<sys::ServiceDirectory> svc_;
-  fuchsia::component::test::BuilderSyncPtr builder_proxy_;
+  fidl::ClientEnd<fuchsia_io::Directory> svc_;
+  fidl::SyncClient<fuchsia_component_test::Builder> builder_proxy_;
   std::shared_ptr<internal::LocalComponentRunner::Builder> runner_builder_;
   Realm root_;
 };

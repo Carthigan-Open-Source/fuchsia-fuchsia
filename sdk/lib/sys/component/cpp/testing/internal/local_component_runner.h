@@ -5,31 +5,33 @@
 #ifndef LIB_SYS_COMPONENT_CPP_TESTING_INTERNAL_LOCAL_COMPONENT_RUNNER_H_
 #define LIB_SYS_COMPONENT_CPP_TESTING_INTERNAL_LOCAL_COMPONENT_RUNNER_H_
 
-#include <fuchsia/component/runner/cpp/fidl.h>
-#include <fuchsia/component/test/cpp/fidl.h>
+#include <fidl/fuchsia.component.runner/cpp/fidl.h>
+#include <fidl/fuchsia.component.test/cpp/fidl.h>
 #include <lib/async/dispatcher.h>
-#include <lib/fidl/cpp/binding.h>
-#include <lib/fidl/cpp/interface_handle.h>
-#include <lib/fidl/cpp/interface_request.h>
+#include <lib/fidl/cpp/wire/channel.h>
 #include <lib/fit/function.h>
 #include <lib/sys/component/cpp/testing/realm_builder_types.h>
 
 #include <map>
 #include <memory>
+#include <optional>
+#include <string>
 
 namespace component_testing {
 namespace internal {
 
 class LocalComponentRunner;
 
-class LocalComponentInstance final : public fuchsia::component::runner::ComponentController {
+class LocalComponentInstance final
+    : public fidl::Server<fuchsia_component_runner::ComponentController>,
+      public std::enable_shared_from_this<LocalComponentInstance> {
  public:
   // Constructed by the LocalComponentRunner when the runner receives a request
   // to start a local component.
-  explicit LocalComponentInstance(
-      fidl::InterfaceRequest<fuchsia::component::runner::ComponentController> controller,
+  static std::shared_ptr<LocalComponentInstance> Create(
+      fidl::ServerEnd<fuchsia_component_runner::ComponentController> controller,
       async_dispatcher_t* dispatcher, LocalComponentFactory component_factory,
-      fuchsia::component::runner::ComponentStartInfo start_info,
+      fuchsia_component_runner::ComponentStartInfo start_info,
       fit::function<void()> on_instance_exit);
 
   LocalComponentInstance(LocalComponentInstance&& other) = delete;
@@ -43,22 +45,26 @@ class LocalComponentInstance final : public fuchsia::component::runner::Componen
   void Start();
 
   // Returns true after Start() and before Exit().
-  bool IsRunning();
+  bool IsRunning() const;
 
  private:
-  // fuchsia::component::runner::ComponentController
-  void Stop() override;
+  explicit LocalComponentInstance(fit::function<void()> on_instance_exit);
 
-  // fuchsia::component::runner::ComponentController
-  void Kill() override { Exit(ZX_ERR_CANCELED); }
+  void Init(fidl::ServerEnd<fuchsia_component_runner::ComponentController> controller,
+            async_dispatcher_t* dispatcher, LocalComponentFactory component_factory,
+            fuchsia_component_runner::ComponentStartInfo start_info);
 
-  // fuchsia::component::runner::ComponentController
-  void handle_unknown_method(uint64_t ordinal, bool has_response) override;
+  // fidl::Server<fuchsia_component_runner::ComponentController>
+  void Stop(StopCompleter::Sync& completer) override;
+  void Kill(KillCompleter::Sync& completer) override { Exit(ZX_ERR_CANCELED); }
+  void handle_unknown_method(
+      fidl::UnknownMethodMetadata<fuchsia_component_runner::ComponentController> metadata,
+      fidl::UnknownMethodCompleter::Sync& completer) override;
 
   // Close the ComponentController and call the given on_exit function.
   void Exit(zx_status_t);
 
-  fidl::Binding<fuchsia::component::runner::ComponentController> binding_;
+  std::optional<fidl::ServerBindingRef<fuchsia_component_runner::ComponentController>> binding_;
 
   // If a |LocalComponentImplBase| calls `Exit()` during
   // `LocalComponentImplBase::OnStart()`, the LocalComponentInstance will _not_
@@ -82,11 +88,12 @@ class LocalComponentInstance final : public fuchsia::component::runner::Componen
 };
 
 using LocalComponents = std::map<std::string, LocalComponentKind>;
-using LocalComponentInstances = std::map<std::string, std::unique_ptr<LocalComponentInstance>>;
+using LocalComponentInstances = std::map<std::string, std::shared_ptr<LocalComponentInstance>>;
 
-class LocalComponentRunner final : fuchsia::component::runner::ComponentRunner {
+class LocalComponentRunner final {
  public:
   LocalComponentRunner(LocalComponents components, async_dispatcher_t* dispatcher);
+  ~LocalComponentRunner();
 
   LocalComponentRunner(LocalComponentRunner&& other) = delete;
   LocalComponentRunner& operator=(LocalComponentRunner&& other) = delete;
@@ -94,33 +101,15 @@ class LocalComponentRunner final : fuchsia::component::runner::ComponentRunner {
   LocalComponentRunner(const LocalComponentRunner& other) = delete;
   LocalComponentRunner& operator=(const LocalComponentRunner& other) = delete;
 
-  fidl::InterfaceHandle<fuchsia::component::runner::ComponentRunner> NewBinding();
-
-  void Start(
-      fuchsia::component::runner::ComponentStartInfo start_info,
-      fidl::InterfaceRequest<fuchsia::component::runner::ComponentController> controller) override;
+  fidl::ClientEnd<fuchsia_component_runner::ComponentRunner> NewBinding();
 
   class Builder;
 
  private:
-  void handle_unknown_method(uint64_t ordinal, bool method_has_response) override {}
+  class Server;
 
-  // Returns true if the runner has a component with the given name that is
-  // ready to be started (either it has not started, or it has stopped and
-  // can be started again).
-  bool ContainsReadyComponent(std::string name) const;
-
-  std::unique_ptr<LocalComponentImplBase> SetComponentToRunning(std::string name);
-  void SetComponentToReady(std::string name);
-
-  // The list of components that are not running but can be started.
-  LocalComponents ready_components_;
-  // The list of components that are running.
-  LocalComponents running_components_;
-
-  // ComponentInstance objects for components that have been started.
-  LocalComponentInstances running_component_instances_;
-  fidl::Binding<fuchsia::component::runner::ComponentRunner> binding_;
+  std::shared_ptr<Server> server_;
+  std::optional<fidl::ServerBindingRef<fuchsia_component_runner::ComponentRunner>> binding_;
   async_dispatcher_t* dispatcher_;
 };
 

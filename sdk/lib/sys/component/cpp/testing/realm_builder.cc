@@ -2,17 +2,19 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <fuchsia/component/cpp/fidl.h>
+#include <fidl/fuchsia.component.decl/cpp/fidl.h>
+#include <fidl/fuchsia.component.decl/cpp/hlcpp_conversion.h>
+#include <fidl/fuchsia.component.runner/cpp/fidl.h>
+#include <fidl/fuchsia.component.test/cpp/fidl.h>
+#include <fidl/fuchsia.component/cpp/fidl.h>
+#include <fidl/fuchsia.io/cpp/fidl.h>
 #include <fuchsia/component/decl/cpp/fidl.h>
-#include <fuchsia/component/runner/cpp/fidl.h>
-#include <fuchsia/component/test/cpp/fidl.h>
-#include <fuchsia/io/cpp/fidl.h>
 #include <lib/async/default.h>
 #include <lib/async/dispatcher.h>
+#include <lib/component/incoming/cpp/protocol.h>
 #include <lib/fdio/directory.h>
 #include <lib/fdio/io.h>
-#include <lib/fidl/cpp/interface_handle.h>
-#include <lib/fidl/cpp/interface_request.h>
+#include <lib/fidl/cpp/client.h>
 #include <lib/sys/component/cpp/testing/internal/convert.h>
 #include <lib/sys/component/cpp/testing/internal/errors.h>
 #include <lib/sys/component/cpp/testing/internal/local_component_runner.h>
@@ -20,7 +22,6 @@
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 #include <lib/sys/component/cpp/testing/realm_builder_types.h>
 #include <lib/sys/component/cpp/testing/scoped_child.h>
-#include <lib/sys/cpp/component_context.h>
 #include <lib/sys/cpp/service_directory.h>
 #include <zircon/assert.h>
 #include <zircon/availability.h>
@@ -30,6 +31,7 @@
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -38,16 +40,24 @@ namespace {
 constexpr char kFrameworkIntermediaryChildName[] = "realm_builder_server";
 constexpr char kChildPathSeparator[] = "/";
 
-fidl::InterfaceHandle<fuchsia::io::Directory> CreatePkgDirHandle() {
+fidl::ClientEnd<fuchsia_io::Directory> CreatePkgDirHandle() {
   int fd;
   ZX_COMPONENT_ASSERT_STATUS_OK(
       "fdio_open3_fd",
       // It's okay to cast Rights to Flags as there is a direct mapping.
-      fdio_open3_fd("/pkg", static_cast<uint64_t>(fuchsia::io::RX_STAR_DIR), &fd));
+      fdio_open3_fd("/pkg", static_cast<uint64_t>(fuchsia_io::kRxStarDir), &fd));
   zx_handle_t handle;
   ZX_COMPONENT_ASSERT_STATUS_OK("fdio_fd_transfer", fdio_fd_transfer(fd, &handle));
-  auto channel = zx::channel(handle);
-  return fidl::InterfaceHandle<fuchsia::io::Directory>(std::move(channel));
+  return fidl::ClientEnd<fuchsia_io::Directory>(zx::channel(handle));
+}
+
+fidl::ClientEnd<fuchsia_io::Directory> ToNaturalSvc(std::shared_ptr<sys::ServiceDirectory> svc) {
+  if (svc == nullptr) {
+    zx::result svc_root = component::OpenServiceRoot();
+    ZX_COMPONENT_ASSERT_STATUS_OK("component::OpenServiceRoot", svc_root.status_value());
+    return std::move(*svc_root);
+  }
+  return fidl::ClientEnd<fuchsia_io::Directory>(svc->CloneChannel().TakeChannel());
 }
 
 }  // namespace
@@ -56,10 +66,10 @@ fidl::InterfaceHandle<fuchsia::io::Directory> CreatePkgDirHandle() {
 
 Realm& Realm::AddChild(const std::string& child_name, const std::string& url,
                        const ChildOptions& options) {
-  fuchsia::component::test::Realm_AddChild_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
+  ZX_COMPONENT_ASSERT_RESULT_OK(
       "Realm/AddChild",
-      realm_proxy_->AddChild(child_name, url, internal::ConvertToFidl(options), &result), result);
+      realm_proxy_->AddChild(
+          {{.name = child_name, .url = url, .options = internal::ConvertToFidl(options)}}));
   return *this;
 }
 
@@ -71,190 +81,170 @@ Realm& Realm::AddLocalChild(const std::string& child_name, LocalComponentFactory
 Realm& Realm::AddLocalChildImpl(const std::string& child_name, LocalComponentKind local_impl,
                                 const ChildOptions& options) {
   runner_builder_->Register(GetResolvedName(child_name), std::move(local_impl));
-  fuchsia::component::test::Realm_AddLocalChild_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
+  ZX_COMPONENT_ASSERT_RESULT_OK(
       "Realm/AddLocalChild",
-      realm_proxy_->AddLocalChild(child_name, internal::ConvertToFidl(options), &result), result);
+      realm_proxy_->AddLocalChild(
+          {{.name = child_name, .options = internal::ConvertToFidl(options)}}));
   return *this;
 }
 
 Realm Realm::AddChildRealm(const std::string& child_name, const ChildOptions& options) {
-  fuchsia::component::test::RealmSyncPtr sub_realm_proxy;
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_component_test::Realm>::Create();
+  ZX_COMPONENT_ASSERT_RESULT_OK("Realm/AddChildRealm",
+                                realm_proxy_->AddChildRealm({{
+                                    .name = child_name,
+                                    .options = internal::ConvertToFidl(options),
+                                    .child_realm = std::move(server_end),
+                                }}));
   std::vector<std::string> sub_realm_scope = scope_;
   sub_realm_scope.push_back(child_name);
-  Realm sub_realm(std::move(sub_realm_proxy), runner_builder_, std::move(sub_realm_scope));
-
-  fuchsia::component::test::Realm_AddChildRealm_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Realm/AddChildRealm",
-      realm_proxy_->AddChildRealm(child_name, internal::ConvertToFidl(options),
-                                  sub_realm.realm_proxy_.NewRequest(), &result),
-      result);
-  return sub_realm;
+  return Realm(fidl::SyncClient<fuchsia_component_test::Realm>(std::move(client_end)),
+               runner_builder_, std::move(sub_realm_scope));
 }
 
 Realm Realm::AddChildRealmFromDecl(const std::string& child_name,
                                    fuchsia::component::decl::Component& decl,
                                    const ChildOptions& options) {
-  fuchsia::component::test::RealmSyncPtr sub_realm_proxy;
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_component_test::Realm>::Create();
+  ZX_COMPONENT_ASSERT_RESULT_OK("Realm/AddChildRealmFromDecl",
+                                realm_proxy_->AddChildRealmFromDecl({{
+                                    .name = child_name,
+                                    .decl = fidl::HLCPPToNatural(std::move(decl)),
+                                    .options = internal::ConvertToFidl(options),
+                                    .child_realm = std::move(server_end),
+                                }}));
   std::vector<std::string> sub_realm_scope = scope_;
   sub_realm_scope.push_back(child_name);
-  Realm sub_realm(std::move(sub_realm_proxy), runner_builder_, std::move(sub_realm_scope));
-
-  fuchsia::component::test::Realm_AddChildRealmFromDecl_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Realm/AddChildRealmFromDecl",
-      realm_proxy_->AddChildRealmFromDecl(child_name, std::move(decl),
-                                          internal::ConvertToFidl(options),
-                                          sub_realm.realm_proxy_.NewRequest(), &result),
-      result);
-  return sub_realm;
+  return Realm(fidl::SyncClient<fuchsia_component_test::Realm>(std::move(client_end)),
+               runner_builder_, std::move(sub_realm_scope));
 }
 
 Realm& Realm::AddRoute(Route route) {
-  auto capabilities = internal::ConvertToFidlVec<Capability, fuchsia::component::test::Capability>(
+  auto capabilities = internal::ConvertToFidlVec<Capability, fuchsia_component_test::Capability>(
       route.capabilities);
-  fuchsia::component::decl::Ref source;
-  std::string from_dictionary;
-  std::tie(source, from_dictionary) =
+  auto [source, from_dictionary] =
       internal::ConvertRefToFidl(route.source, internal::RefContext::SOURCE);
-  std::vector<Ref> route_targets;
-  for (auto t : std::move(route.targets)) {
-    route_targets.emplace_back(t);
-  }
-  std::vector<fuchsia::component::decl::Ref> target;
-  for (auto& t : internal::ConvertRefToFidlVec(route_targets, internal::RefContext::TARGET)) {
+  std::vector<fuchsia_component_decl::Ref> target;
+  for (auto& t : internal::ConvertRefToFidlVec(route.targets, internal::RefContext::TARGET)) {
     target.push_back(std::move(t.first));
   }
 
-#if FUCHSIA_API_LEVEL_AT_LEAST(29)
-  fuchsia::component::test::Realm_AddRouteFromDictionary_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Realm/AddRouteFromDictionary",
-      realm_proxy_->AddRouteFromDictionary(std::move(capabilities), std::move(source),
-                                           std::move(from_dictionary), std::move(target), &result),
-      result);
-#else
-  fuchsia::component::test::Realm_AddRoute_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Realm/AddRoute",
-      realm_proxy_->AddRoute(std::move(capabilities), std::move(source), std::move(target),
-                             &result),
-      result);
-#endif
+  ZX_COMPONENT_ASSERT_RESULT_OK("Realm/AddRouteFromDictionary",
+                                realm_proxy_->AddRouteFromDictionary({{
+                                    .capabilities = std::move(capabilities),
+                                    .from = std::move(source),
+                                    .from_dictionary = std::move(from_dictionary),
+                                    .to = std::move(target),
+                                }}));
   return *this;
 }
 
 Realm& Realm::RouteReadOnlyDirectory(const std::string& name, std::vector<Ref> to,
                                      DirectoryContents directory) {
-  std::vector<fuchsia::component::decl::Ref> to_fidl;
+  std::vector<fuchsia_component_decl::Ref> to_fidl;
   to_fidl.reserve(to.size());
   for (auto& ref : to) {
     to_fidl.push_back(internal::ConvertRefToFidl(ref, internal::RefContext::SOURCE).first);
   }
   auto directory_fidl = directory.TakeAsFidl();
 
-  fuchsia::component::test::Realm_ReadOnlyDirectory_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Realm/ReadOnlyDirectory",
-      realm_proxy_->ReadOnlyDirectory(name, std::move(to_fidl), std::move(directory_fidl), &result),
-      result);
+  ZX_COMPONENT_ASSERT_RESULT_OK("Realm/ReadOnlyDirectory",
+                                realm_proxy_->ReadOnlyDirectory({{
+                                    .name = name,
+                                    .to = std::move(to_fidl),
+                                    .directory_contents = std::move(directory_fidl),
+                                }}));
 
   return *this;
 }
 
 Realm& Realm::InitMutableConfigFromPackage(const std::string& name) {
-  fuchsia::component::test::Realm_InitMutableConfigFromPackage_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Realm/InitMutableConfigFromPackage",
-      realm_proxy_->InitMutableConfigFromPackage(name, &result), result);
+  ZX_COMPONENT_ASSERT_RESULT_OK("Realm/InitMutableConfigFromPackage",
+                                realm_proxy_->InitMutableConfigFromPackage({{.name = name}}));
   return *this;
 }
 
 Realm& Realm::InitMutableConfigToEmpty(const std::string& name) {
-  fuchsia::component::test::Realm_InitMutableConfigToEmpty_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK("Realm/InitMutableConfigToEmpty",
-                                           realm_proxy_->InitMutableConfigToEmpty(name, &result),
-                                           result);
+  ZX_COMPONENT_ASSERT_RESULT_OK("Realm/InitMutableConfigToEmpty",
+                                realm_proxy_->InitMutableConfigToEmpty({{.name = name}}));
   return *this;
 }
 
 Realm& Realm::SetConfigValue(const std::string& name, const std::string& key, ConfigValue value) {
-  fuchsia::component::test::Realm_SetConfigValue_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Realm/SetConfigValue", realm_proxy_->SetConfigValue(name, key, value.TakeAsFidl(), &result),
-      result);
+  ZX_COMPONENT_ASSERT_RESULT_OK(
+      "Realm/SetConfigValue",
+      realm_proxy_->SetConfigValue({{.name = name, .key = key, .value = value.TakeAsFidl()}}));
   return *this;
 }
 
 Realm& Realm::AddConfiguration(std::vector<ConfigCapability> configurations) {
   for (ConfigCapability& c : configurations) {
-    fuchsia::component::decl::Configuration config;
-    config.set_name(c.name);
-    config.set_value(std::move(*c.value.TakeAsFidl().mutable_value()));
-    fuchsia::component::test::Realm_AddCapability_Result result;
-    ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
+    fuchsia_component_decl::Configuration config{{
+        .name = c.name,
+        .value = std::move(*c.value.TakeAsFidl().value()),
+    }};
+    ZX_COMPONENT_ASSERT_RESULT_OK(
         "Realm/AddCapability",
-        realm_proxy_->AddCapability(
-            fuchsia::component::decl::Capability::WithConfig(std::move(config)), &result),
-        result);
+        realm_proxy_->AddCapability({{
+            .capability = fuchsia_component_decl::Capability::WithConfig(std::move(config)),
+        }}));
   }
 
   return *this;
 }
 
 Realm& Realm::AddCapability(fuchsia::component::decl::Capability capability) {
-  fuchsia::component::test::Realm_AddCapability_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Realm/AddCapability", realm_proxy_->AddCapability(std::move(capability), &result), result);
+  ZX_COMPONENT_ASSERT_RESULT_OK(
+      "Realm/AddCapability",
+      realm_proxy_->AddCapability({{.capability = fidl::HLCPPToNatural(std::move(capability))}}));
   return *this;
 }
 
 Realm& Realm::AddCollection(fuchsia::component::decl::Collection collection) {
-  fuchsia::component::test::Realm_AddCollection_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Realm/AddCollection", realm_proxy_->AddCollection(std::move(collection), &result), result);
+  ZX_COMPONENT_ASSERT_RESULT_OK(
+      "Realm/AddCollection",
+      realm_proxy_->AddCollection({{.collection = fidl::HLCPPToNatural(std::move(collection))}}));
   return *this;
 }
+
 Realm& Realm::AddEnvironment(fuchsia::component::decl::Environment environment) {
-  fuchsia::component::test::Realm_AddEnvironment_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Realm/AddEnvironment", realm_proxy_->AddEnvironment(std::move(environment), &result),
-      result);
+  ZX_COMPONENT_ASSERT_RESULT_OK("Realm/AddEnvironment",
+                                realm_proxy_->AddEnvironment({{
+                                    .environment = fidl::HLCPPToNatural(std::move(environment)),
+                                }}));
   return *this;
 }
 
 void Realm::ReplaceComponentDecl(const std::string& child_name,
                                  fuchsia::component::decl::Component decl) {
-  fuchsia::component::test::Realm_ReplaceComponentDecl_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Realm/ReplaceComponentDecl",
-      realm_proxy_->ReplaceComponentDecl(child_name, std::move(decl), &result), result);
+  ZX_COMPONENT_ASSERT_RESULT_OK("Realm/ReplaceComponentDecl",
+                                realm_proxy_->ReplaceComponentDecl({{
+                                    .name = child_name,
+                                    .component_decl = fidl::HLCPPToNatural(std::move(decl)),
+                                }}));
 }
 
 void Realm::ReplaceRealmDecl(fuchsia::component::decl::Component decl) {
-  fuchsia::component::test::Realm_ReplaceRealmDecl_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Realm/ReplaceRealmDecl", realm_proxy_->ReplaceRealmDecl(std::move(decl), &result), result);
+  ZX_COMPONENT_ASSERT_RESULT_OK(
+      "Realm/ReplaceRealmDecl",
+      realm_proxy_->ReplaceRealmDecl({{.component_decl = fidl::HLCPPToNatural(std::move(decl))}}));
 }
 
 fuchsia::component::decl::Component Realm::GetComponentDecl(const std::string& child_name) {
-  fuchsia::component::test::Realm_GetComponentDecl_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Realm/GetComponentDecl", realm_proxy_->GetComponentDecl(child_name, &result), result);
+  auto result = realm_proxy_->GetComponentDecl({{.name = child_name}});
+  ZX_COMPONENT_ASSERT_RESULT_OK("Realm/GetComponentDecl", result);
 
-  return std::move(result.response().component_decl);
+  return fidl::NaturalToHLCPP(std::move(result->component_decl()));
 }
 
 fuchsia::component::decl::Component Realm::GetRealmDecl() {
-  fuchsia::component::test::Realm_GetRealmDecl_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK("Realm/GetRealmDecl",
-                                           realm_proxy_->GetRealmDecl(&result), result);
+  auto result = realm_proxy_->GetRealmDecl();
+  ZX_COMPONENT_ASSERT_RESULT_OK("Realm/GetRealmDecl", result);
 
-  return std::move(result.response().component_decl);
+  return fidl::NaturalToHLCPP(std::move(result->component_decl()));
 }
 
-Realm::Realm(fuchsia::component::test::RealmSyncPtr realm_proxy,
+Realm::Realm(fidl::SyncClient<fuchsia_component_test::Realm> realm_proxy,
              std::shared_ptr<internal::LocalComponentRunner::Builder> runner_builder,
              std::vector<std::string> scope)
     : realm_proxy_(std::move(realm_proxy)),
@@ -276,49 +266,52 @@ std::string Realm::GetResolvedName(const std::string& child_name) {
 // Implementation methods for RealmBuilder.
 
 RealmBuilder RealmBuilder::Create(std::shared_ptr<sys::ServiceDirectory> svc) {
-  return CreateImpl(std::nullopt, std::move(svc));
+  return CreateImpl(std::nullopt, ToNaturalSvc(std::move(svc)));
 }
 
 RealmBuilder RealmBuilder::CreateFromRelativeUrl(std::string_view fragment_only_url,
                                                  std::shared_ptr<sys::ServiceDirectory> svc) {
-  return CreateImpl(fragment_only_url, std::move(svc));
+  return CreateImpl(fragment_only_url, ToNaturalSvc(std::move(svc)));
 }
 
 RealmBuilder RealmBuilder::CreateImpl(std::optional<std::string_view> fragment_only_url,
-                                      std::shared_ptr<sys::ServiceDirectory> svc) {
-  if (svc == nullptr) {
-    svc = sys::ServiceDirectory::CreateFromNamespace();
-  }
-
-  fuchsia::component::test::RealmBuilderFactorySyncPtr factory_proxy;
-  auto realm_proxy = internal::CreateRealmPtr(svc);
-  auto child_ref = fuchsia::component::decl::ChildRef{.name = kFrameworkIntermediaryChildName};
-  auto exposed_dir = internal::OpenExposedDir(realm_proxy.get(), child_ref);
-  zx_status_t status = fdio_service_connect_at(exposed_dir.channel().get(),
-                                               fuchsia::component::test::RealmBuilderFactory::Name_,
-                                               factory_proxy.NewRequest().TakeChannel().release());
-  ZX_COMPONENT_ASSERT_STATUS_OK("RealmBuilderFactory/Create", status);
-  fuchsia::component::test::BuilderSyncPtr builder_proxy;
-  fuchsia::component::test::RealmSyncPtr test_realm_proxy;
+                                      fidl::ClientEnd<fuchsia_io::Directory> svc) {
+  fidl::SyncClient<fuchsia_component::Realm> realm_proxy =
+      internal::CreateRealmClient(svc.borrow());
+  auto child_ref = fuchsia_component_decl::ChildRef{{.name = kFrameworkIntermediaryChildName}};
+  fidl::ClientEnd<fuchsia_io::Directory> exposed_dir =
+      internal::OpenExposedDir(realm_proxy, child_ref);
+  zx::result factory_end =
+      component::ConnectAt<fuchsia_component_test::RealmBuilderFactory>(exposed_dir);
+  ZX_COMPONENT_ASSERT_STATUS_OK("RealmBuilderFactory/Create", factory_end.status_value());
+  fidl::SyncClient<fuchsia_component_test::RealmBuilderFactory> factory_proxy(
+      std::move(*factory_end));
+  auto [realm_client_end, realm_server_end] =
+      fidl::Endpoints<fuchsia_component_test::Realm>::Create();
+  auto [builder_client_end, builder_server_end] =
+      fidl::Endpoints<fuchsia_component_test::Builder>::Create();
   if (fragment_only_url.has_value()) {
     ZX_ASSERT_MSG(!fragment_only_url.value().empty(), "fragment_only_url can't be empty");
 
-    fuchsia::component::test::RealmBuilderFactory_CreateFromRelativeUrl_Result result;
-    ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-        "RealmBuilderFactory/CreateFromRelativeUrl",
-        factory_proxy->CreateFromRelativeUrl(CreatePkgDirHandle(), fragment_only_url.value().data(),
-                                             test_realm_proxy.NewRequest(),
-                                             builder_proxy.NewRequest(), &result),
-        result);
+    ZX_COMPONENT_ASSERT_RESULT_OK("RealmBuilderFactory/CreateFromRelativeUrl",
+                                  factory_proxy->CreateFromRelativeUrl({{
+                                      .pkg_dir_handle = CreatePkgDirHandle(),
+                                      .relative_url = std::string(fragment_only_url.value()),
+                                      .realm_server_end = std::move(realm_server_end),
+                                      .builder_server_end = std::move(builder_server_end),
+                                  }}));
   } else {
-    fuchsia::component::test::RealmBuilderFactory_Create_Result result;
-    ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-        "RealmBuilderFactory/Create",
-        factory_proxy->Create(CreatePkgDirHandle(), test_realm_proxy.NewRequest(),
-                              builder_proxy.NewRequest(), &result),
-        result);
+    ZX_COMPONENT_ASSERT_RESULT_OK("RealmBuilderFactory/Create",
+                                  factory_proxy->Create({{
+                                      .pkg_dir_handle = CreatePkgDirHandle(),
+                                      .realm_server_end = std::move(realm_server_end),
+                                      .builder_server_end = std::move(builder_server_end),
+                                  }}));
   }
-  return RealmBuilder(svc, std::move(builder_proxy), std::move(test_realm_proxy));
+  return RealmBuilder(
+      std::move(svc),
+      fidl::SyncClient<fuchsia_component_test::Builder>(std::move(builder_client_end)),
+      fidl::SyncClient<fuchsia_component_test::Realm>(std::move(realm_client_end)));
 }
 
 RealmBuilder& RealmBuilder::AddChild(const std::string& child_name, const std::string& url,
@@ -422,21 +415,17 @@ RealmRoot RealmBuilder::Build(async_dispatcher_t* dispatcher) {
   }
   ZX_ASSERT_MSG(dispatcher != nullptr, "Builder::Build() called without configured dispatcher");
   auto local_component_runner = runner_builder_->Build(dispatcher);
-  fuchsia::component::test::Builder_Build_Result result;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Builder/Build", builder_proxy_->Build(local_component_runner->NewBinding(), &result),
-      result);
+  auto result = builder_proxy_->Build({{.runner = local_component_runner->NewBinding()}});
+  ZX_COMPONENT_ASSERT_RESULT_OK("Builder/Build", result);
   realm_commited_ = true;
 
-  auto scoped_child =
-      realm_name_.has_value()
-          ? ScopedChild::New(realm_collection_, realm_name_.value(),
-                             result.response().root_component_url, svc_)
-          : ScopedChild::New(realm_collection_, result.response().root_component_url, svc_);
+  auto scoped_child = ScopedChild::NewFromClientEnd(realm_collection_, realm_name_,
+                                                    result->root_component_url(), std::move(svc_));
 
   // Connect to fuchsia.component.Binder to automatically start Realm.
   if (start_on_build_) {
-    scoped_child.ConnectSync<fuchsia::component::Binder>();
+    zx::result binder = scoped_child.Connect<fuchsia_component::Binder>();
+    ZX_COMPONENT_ASSERT_STATUS_OK("ScopedChild/Connect<Binder>", binder.status_value());
   }
 
   return RealmRoot(std::move(local_component_runner), std::move(scoped_child), dispatcher);
@@ -444,9 +433,9 @@ RealmRoot RealmBuilder::Build(async_dispatcher_t* dispatcher) {
 
 Realm& RealmBuilder::root() { return root_; }
 
-RealmBuilder::RealmBuilder(std::shared_ptr<sys::ServiceDirectory> svc,
-                           fuchsia::component::test::BuilderSyncPtr builder_proxy,
-                           fuchsia::component::test::RealmSyncPtr test_realm_proxy)
+RealmBuilder::RealmBuilder(fidl::ClientEnd<fuchsia_io::Directory> svc,
+                           fidl::SyncClient<fuchsia_component_test::Builder> builder_proxy,
+                           fidl::SyncClient<fuchsia_component_test::Realm> test_realm_proxy)
     : svc_(std::move(svc)),
       builder_proxy_(std::move(builder_proxy)),
       runner_builder_(std::make_shared<internal::LocalComponentRunner::Builder>()),

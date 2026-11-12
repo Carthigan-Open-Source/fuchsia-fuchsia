@@ -5,6 +5,10 @@
 #ifndef LIB_SYS_COMPONENT_CPP_TESTING_REALM_BUILDER_TYPES_H_
 #define LIB_SYS_COMPONENT_CPP_TESTING_REALM_BUILDER_TYPES_H_
 
+#include <fidl/fuchsia.component.decl/cpp/fidl.h>
+#include <fidl/fuchsia.component.test/cpp/fidl.h>
+#include <fidl/fuchsia.io/cpp/fidl.h>
+#include <fidl/fuchsia.mem/cpp/fidl.h>
 #include <fuchsia/component/decl/cpp/fidl.h>
 #include <fuchsia/component/test/cpp/fidl.h>
 #include <fuchsia/io/cpp/fidl.h>
@@ -366,9 +370,9 @@ class DirectoryContents {
 
   // Take this object and convert it to its FIDL counterpart. Invoking this method
   // resets this object, erasing all previously-added file entries.
-  fuchsia::component::test::DirectoryContents TakeAsFidl();
+  fuchsia_component_test::DirectoryContents TakeAsFidl();
 
-  fuchsia::component::test::DirectoryContents contents_;
+  fuchsia_component_test::DirectoryContents contents_;
 };
 
 // Defines a structured configuration value. Used to replace configuration values of existing
@@ -417,9 +421,9 @@ class ConfigValue {
   // Friend class needed in order to invoke |TakeAsFidl|.
   friend class Realm;
 
-  fuchsia::component::decl::ConfigValueSpec TakeAsFidl();
-  explicit ConfigValue(fuchsia::component::decl::ConfigValueSpec spec);
-  fuchsia::component::decl::ConfigValueSpec spec;
+  fuchsia_component_decl::ConfigValueSpec TakeAsFidl();
+  explicit ConfigValue(fuchsia_component_decl::ConfigValueSpec spec);
+  fuchsia_component_decl::ConfigValueSpec spec;
 };
 
 // Defines a configuration capability.

@@ -21,8 +21,11 @@ source_set("test_utils") {
   ]
 
   deps = [
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
     "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_hlcpp",
+    "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_cpp",
     "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_hlcpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/fidl/fuchsia.io:fuchsia.io_hlcpp",
     "//sdk/lib/sys/component/cpp/testing:cpp",
   ]
@@ -90,9 +93,14 @@ cc_test_executable("internal_test_bin") {
 
   deps = [
     ":test_utils",
+    "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
     "//sdk/fidl/fuchsia.component:fuchsia.component_hlcpp",
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
     "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_hlcpp",
-    "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_hlcpp",
+    "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_cpp",
+    "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_cpp",
+    "//sdk/fidl/fuchsia.data:fuchsia.data_cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/fidl/fuchsia.io:fuchsia.io_hlcpp",
     "//sdk/lib/sys/component/cpp/testing:cpp",
     "//sdk/lib/sys/cpp",

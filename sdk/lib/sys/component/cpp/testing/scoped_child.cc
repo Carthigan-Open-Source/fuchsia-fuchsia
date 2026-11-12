@@ -2,13 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <fidl/fuchsia.component.decl/cpp/fidl.h>
+#include <fidl/fuchsia.component/cpp/fidl.h>
+#include <fidl/fuchsia.component/cpp/hlcpp_conversion.h>
+#include <fidl/fuchsia.io/cpp/fidl.h>
 #include <fuchsia/component/cpp/fidl.h>
-#include <fuchsia/component/decl/cpp/fidl.h>
 #include <fuchsia/io/cpp/fidl.h>
 #include <lib/async/default.h>
+#include <lib/component/incoming/cpp/protocol.h>
 #include <lib/fdio/directory.h>
 #include <lib/fdio/io.h>
-#include <lib/fit/defer.h>
 #include <lib/sys/component/cpp/testing/internal/errors.h>
 #include <lib/sys/component/cpp/testing/internal/realm.h>
 #include <lib/sys/component/cpp/testing/scoped_child.h>
@@ -21,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <utility>
 
 namespace component_testing {
 
@@ -32,6 +36,16 @@ std::size_t random_unsigned() {
   std::uniform_int_distribution<std::size_t> distribution;
   return distribution(generator);
 }
+
+fidl::ClientEnd<fuchsia_io::Directory> ToNaturalSvc(std::shared_ptr<sys::ServiceDirectory> svc) {
+  if (svc == nullptr) {
+    zx::result svc_root = component::OpenServiceRoot();
+    ZX_COMPONENT_ASSERT_STATUS_OK("component::OpenServiceRoot", svc_root.status_value());
+    return std::move(*svc_root);
+  }
+  return fidl::ClientEnd<fuchsia_io::Directory>(svc->CloneChannel().TakeChannel());
+}
+
 }  // namespace
 
 ScopedChild ScopedChild::New(fuchsia::component::RealmSyncPtr realm_proxy, std::string collection,
@@ -42,98 +56,93 @@ ScopedChild ScopedChild::New(fuchsia::component::RealmSyncPtr realm_proxy, std::
 
 ScopedChild ScopedChild::New(fuchsia::component::RealmSyncPtr realm_proxy, std::string collection,
                              std::string name, std::string url) {
-  fuchsia::component::ControllerSyncPtr controller_proxy;
-  internal::CreateChild(realm_proxy.get(), controller_proxy.NewRequest(), collection, name,
-                        std::move(url));
-  fuchsia::component::decl::ChildRef child_ref{.name = std::move(name),
-                                               .collection = std::move(collection)};
-  fuchsia::io::DirectorySyncPtr exposed_dir;
-  exposed_dir.Bind(internal::OpenExposedDir(realm_proxy.get(), child_ref));
-  return ScopedChild(sys::ServiceDirectory::CreateFromNamespace(), std::move(child_ref),
-                     std::move(exposed_dir), std::move(controller_proxy));
+  fidl::SyncClient<fuchsia_component::Realm> realm(
+      fidl::ClientEnd<fuchsia_component::Realm>(realm_proxy.Unbind().TakeChannel()));
+  auto [controller_client, controller_server] =
+      fidl::Endpoints<fuchsia_component::Controller>::Create();
+  internal::CreateChild(realm, std::move(controller_server), collection, name, std::move(url));
+  fuchsia_component_decl::ChildRef child_ref{{
+      .name = std::move(name),
+      .collection = std::move(collection),
+  }};
+  fidl::ClientEnd<fuchsia_io::Directory> exposed_dir = internal::OpenExposedDir(realm, child_ref);
+  zx::result svc = component::OpenServiceRoot();
+  ZX_COMPONENT_ASSERT_STATUS_OK("component::OpenServiceRoot", svc.status_value());
+  return ScopedChild(std::move(*svc), std::move(child_ref), std::move(exposed_dir),
+                     fidl::SyncClient<fuchsia_component::Controller>(std::move(controller_client)));
 }
 
 ScopedChild ScopedChild::New(std::string collection, std::string name, std::string url,
                              std::shared_ptr<sys::ServiceDirectory> svc) {
-  fuchsia::component::RealmSyncPtr realm_proxy;
-  svc->Connect(realm_proxy.NewRequest());
-  fuchsia::component::ControllerSyncPtr controller_proxy;
-  internal::CreateChild(realm_proxy.get(), controller_proxy.NewRequest(), collection, name,
-                        std::move(url));
-  fuchsia::component::decl::ChildRef child_ref{.name = std::move(name),
-                                               .collection = std::move(collection)};
-  fuchsia::io::DirectorySyncPtr exposed_dir;
-  exposed_dir.Bind(internal::OpenExposedDir(realm_proxy.get(), child_ref));
-  return ScopedChild(std::move(svc), std::move(child_ref), std::move(exposed_dir),
-                     std::move(controller_proxy));
+  return NewFromClientEnd(std::move(collection), std::move(name), std::move(url),
+                          ToNaturalSvc(std::move(svc)));
 }
 
 ScopedChild ScopedChild::New(std::string collection, std::string url,
                              std::shared_ptr<sys::ServiceDirectory> svc) {
-  std::string name = "auto-" + std::to_string(random_unsigned());
-  return New(std::move(collection), std::move(name), std::move(url), std::move(svc));
+  return NewFromClientEnd(std::move(collection), std::nullopt, std::move(url),
+                          ToNaturalSvc(std::move(svc)));
 }
 
-ScopedChild::ScopedChild(std::shared_ptr<sys::ServiceDirectory> svc,
-                         fuchsia::component::decl::ChildRef child_ref,
-                         fuchsia::io::DirectorySyncPtr exposed_dir,
-                         fuchsia::component::ControllerSyncPtr controller_proxy)
+ScopedChild ScopedChild::NewFromClientEnd(std::string collection, std::optional<std::string> name,
+                                          std::string url,
+                                          fidl::ClientEnd<fuchsia_io::Directory> svc) {
+  std::string resolved_name =
+      name.has_value() ? std::move(*name) : "auto-" + std::to_string(random_unsigned());
+  fidl::SyncClient<fuchsia_component::Realm> realm = internal::CreateRealmClient(svc.borrow());
+  auto [controller_client, controller_server] =
+      fidl::Endpoints<fuchsia_component::Controller>::Create();
+  internal::CreateChild(realm, std::move(controller_server), collection, resolved_name,
+                        std::move(url));
+  fuchsia_component_decl::ChildRef child_ref{{
+      .name = std::move(resolved_name),
+      .collection = std::move(collection),
+  }};
+  fidl::ClientEnd<fuchsia_io::Directory> exposed_dir = internal::OpenExposedDir(realm, child_ref);
+  return ScopedChild(std::move(svc), std::move(child_ref), std::move(exposed_dir),
+                     fidl::SyncClient<fuchsia_component::Controller>(std::move(controller_client)));
+}
+
+ScopedChild::ScopedChild(fidl::ClientEnd<fuchsia_io::Directory> svc,
+                         fuchsia_component_decl::ChildRef child_ref,
+                         fidl::ClientEnd<fuchsia_io::Directory> exposed_dir,
+                         fidl::SyncClient<fuchsia_component::Controller> controller_proxy)
     : svc_(std::move(svc)),
       child_ref_(std::move(child_ref)),
-      exposed_dir_(std::move(exposed_dir)),
-      controller_proxy_(std::move(controller_proxy)) {}
+      controller_proxy_(std::move(controller_proxy)) {
+  exposed_dir_.Bind(exposed_dir.TakeChannel());
+}
 
 ScopedChild::~ScopedChild() {
-  if (svc_ == nullptr) {
+  if (!svc_.is_valid()) {
     return;
   }
 
-  fuchsia::component::RealmSyncPtr sync_realm_proxy;
-  ZX_COMPONENT_ASSERT_STATUS_OK("sys::ServiceDirectory/Connect",
-                                svc_->Connect(sync_realm_proxy.NewRequest()));
-  internal::DestroyChild(sync_realm_proxy.get(), child_ref_);
+  fidl::SyncClient<fuchsia_component::Realm> sync_realm =
+      internal::CreateRealmClient(svc_.borrow());
+  internal::DestroyChild(sync_realm, child_ref_);
 }
 
 void ScopedChild::Teardown(async_dispatcher_t* dispatcher, TeardownCallback callback) {
   ZX_ASSERT(callback != nullptr);
 
-  if (svc_ == nullptr) {
+  if (!svc_.is_valid()) {
     callback(fit::ok());
     return;
   }
 
-  fuchsia::component::RealmPtr async_realm_proxy;
-  async_realm_proxy.set_error_handler(
-      [](zx_status_t status) { ZX_PANIC("%s", zx_status_get_string(status)); });
-  ZX_COMPONENT_ASSERT_STATUS_OK("sys::ServiceDirectory/Connect",
-                                svc_->Connect(async_realm_proxy.NewRequest(dispatcher)));
-
   internal::DestroyChild(
-      async_realm_proxy.get(), child_ref_,
-      [callback = std::move(callback),
-       // Stash a panic-on-drop callback into the closure; this asserts that callers do not shut
-       // down the dispatcher before the async call completes.
-       forbid_drop = fit::deferred_callback(
-           []() { ZX_PANIC("async callback dropped without being called"); }),
-       // We have to move the proxy into the callback so that the channel
-       // connection doesn't prematurely close.
-       _proxy = std::move(async_realm_proxy)](
-          fuchsia::component::Realm_DestroyChild_Result result) mutable {
-        forbid_drop.cancel();
-        switch (result.Which()) {
-          case fuchsia::component::Realm_DestroyChild_Result::kResponse:
-            callback(fit::ok());
-            break;
-          case fuchsia::component::Realm_DestroyChild_Result::kErr:
-            callback(fit::error(result.err()));
-            break;
-          case fuchsia::component::Realm_DestroyChild_Result::Invalid:
-            ZX_PANIC("Realm/DestroyChild returned invalid response");
+      svc_.borrow(), dispatcher, child_ref_,
+      [callback = std::move(callback)](fit::result<fuchsia_component::Error> result) mutable {
+        if (result.is_ok()) {
+          callback(fit::ok());
+        } else {
+          callback(fit::error(fidl::NaturalToHLCPP(result.error_value())));
         }
       });
 
   // Prevent the destructor from calling DestroyChild again.
-  svc_ = nullptr;
+  svc_.reset();
 }
 
 zx_status_t ScopedChild::Connect(const std::string& interface_name, zx::channel request) const {
@@ -141,18 +150,19 @@ zx_status_t ScopedChild::Connect(const std::string& interface_name, zx::channel 
                                  request.release());
 }
 
-std::string ScopedChild::GetChildName() const { return child_ref_.name; }
+std::string ScopedChild::GetChildName() const { return child_ref_.name(); }
 
 const fuchsia::io::DirectorySyncPtr& ScopedChild::exposed() const { return exposed_dir_; }
 
 ExecutionController ScopedChild::Start(fuchsia::component::StartChildArgs start_args) const {
-  fuchsia::component::Controller_Start_Result result;
   fuchsia::component::ExecutionControllerPtr execution_controller_proxy;
-  ZX_COMPONENT_ASSERT_STATUS_AND_RESULT_OK(
-      "Controller/Start",
-      controller_proxy_->Start(std::move(start_args), execution_controller_proxy.NewRequest(),
-                               &result),
-      result);
+  fidl::ServerEnd<fuchsia_component::ExecutionController> server_end(
+      execution_controller_proxy.NewRequest().TakeChannel());
+  ZX_COMPONENT_ASSERT_RESULT_OK("Controller/Start",
+                                controller_proxy_->Start({{
+                                    .args = fidl::HLCPPToNatural(std::move(start_args)),
+                                    .execution_controller = std::move(server_end),
+                                }}));
   return ExecutionController(std::move(execution_controller_proxy));
 }
 
