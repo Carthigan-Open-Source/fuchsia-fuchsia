@@ -7,6 +7,7 @@
                 "third_party",
                 "thirdparty",
                 "vendor",
+                "third_party/bazel_vendor/bazel_sdk_oot",
                 "third_party/bazel_vendor/fuchsia_in_tree",
                 "third_party/pylibs",
                 "third_party/golibs/vendor",
