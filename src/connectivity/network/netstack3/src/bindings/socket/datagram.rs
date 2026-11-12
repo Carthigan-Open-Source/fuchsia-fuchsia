@@ -3017,18 +3017,13 @@ mod tests {
             .await
             .unwrap()
             .expect("Socket succeeds");
-        match response {
-            fposix_socket::ProviderDatagramSocketResponse::SynchronousDatagramSocket(sock) => {
-                fposix_socket::SynchronousDatagramSocketProxy::new(fasync::Channel::from_channel(
-                    sock.into_channel(),
-                ))
-            }
-            // TODO(https://fxrev.dev/99905): Implement Fast UDP sockets in Netstack3.
-            fposix_socket::ProviderDatagramSocketResponse::DatagramSocket(sock) => {
-                let _: fidl::endpoints::ClientEnd<fposix_socket::DatagramSocketMarker> = sock;
-                panic!("expected SynchronousDatagramSocket, found DatagramSocket")
-            }
-        }
+        let sock = assert_matches!(
+            response,
+            fposix_socket::ProviderDatagramSocketResponse::SynchronousDatagramSocket(sock) => sock
+        );
+        fposix_socket::SynchronousDatagramSocketProxy::new(fasync::Channel::from_channel(
+            sock.into_channel(),
+        ))
     }
 
     async fn get_socket_and_event<A: TestSockAddr>(
@@ -3591,14 +3586,10 @@ mod tests {
             .await
             .unwrap()
             .expect("Socket call succeeds");
-        let socket = match response {
-            fposix_socket::ProviderDatagramSocketResponse::SynchronousDatagramSocket(sock) => sock,
-            // TODO(https://fxrev.dev/99905): Implement Fast UDP sockets in Netstack3.
-            fposix_socket::ProviderDatagramSocketResponse::DatagramSocket(sock) => {
-                let _: fidl::endpoints::ClientEnd<fposix_socket::DatagramSocketMarker> = sock;
-                panic!("expected SynchronousDatagramSocket, found DatagramSocket")
-            }
-        };
+        let socket = assert_matches!(
+            response,
+            fposix_socket::ProviderDatagramSocketResponse::SynchronousDatagramSocket(sock) => sock
+        );
         let fposix_socket::SynchronousDatagramSocketDescribeResponse { event, .. } =
             socket.into_proxy().describe().await.expect("Describe call succeeds");
         let _: zx::EventPair = event.expect("Describe call returns event");
@@ -3629,14 +3620,10 @@ mod tests {
             .await
             .unwrap()
             .expect("Socket call succeeds");
-        let socket = match response {
-            fposix_socket::ProviderDatagramSocketResponse::SynchronousDatagramSocket(sock) => sock,
-            // TODO(https://fxrev.dev/99905): Implement Fast UDP sockets in Netstack3.
-            fposix_socket::ProviderDatagramSocketResponse::DatagramSocket(sock) => {
-                let _: fidl::endpoints::ClientEnd<fposix_socket::DatagramSocketMarker> = sock;
-                panic!("expected SynchronousDatagramSocket, found DatagramSocket")
-            }
-        };
+        let socket = assert_matches!(
+            response,
+            fposix_socket::ProviderDatagramSocketResponse::SynchronousDatagramSocket(sock) => sock
+        );
         let info = socket.into_proxy().get_info().await.expect("get_info call succeeds");
         assert_eq!(info, Ok((domain, proto)));
 
