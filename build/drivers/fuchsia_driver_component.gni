@@ -29,8 +29,9 @@ import("//tools/cmc/build/cmc.gni")
 #   cm_label (optional)
 #     A `fuchsia_component_manifest` target label. Either this or `manifest` must be specified.
 #     Type: GN label, e.g. `:my_manifest`
-#   info (mandatory for //src and //zircon)
-#     Name of the file containing the driver information file.
+#   info (optional, deprecated)
+#     Name of the file containing the driver information file. Driver
+#     information files are deprecated; do not add new ones.
 #     Type: file
 #   applicable_licenses
 #   deps
@@ -65,10 +66,10 @@ template("fuchsia_driver_component") {
     splitted_path = string_split(driver_path, "/")
     base_folder = splitted_path[2]  # after removing "//"
     create_driver_doc = false
-    if (base_folder == "src" || base_folder == "zircon") {
-      # Public drivers (defined as drivers in //src and //zircon) must provide
-      # an 'info' field with a driver information file.
-      assert(defined(invoker.info), "Must include driver info")
+    if ((base_folder == "src" || base_folder == "zircon") &&
+        defined(invoker.info)) {
+      # TODO(https://fxbug.dev/584335219): Driver info files are deprecated
+      # and will be deleted, along with the driver documentation they feed.
       create_driver_doc = true
     } else {
       # Ignore info assignment if present, e.g. from //tools templates.
