@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet};
 
 use fidl_fuchsia_net::SocketAddress;
 use fidl_fuchsia_net_name::{
-    DhcpDnsServerSource, Dhcpv6DnsServerSource, DnsServer_, DnsServerSource, NdpDnsServerSource,
-    SocketProxyDnsServerSource, StaticDnsServerSource,
+    DelegatedDnsServerSource, DhcpDnsServerSource, Dhcpv6DnsServerSource, DnsServer_,
+    DnsServerSource, NdpDnsServerSource, StaticDnsServerSource,
 };
 
 pub use self::stream::*;
@@ -39,8 +39,8 @@ pub struct DnsServers {
     /// DNS servers obtained from NDP clients.
     ndp: HashMap<u64, Vec<DnsServer_>>,
 
-    /// DNS servers obtained from the socketproxy.
-    socketproxy: Vec<DnsServer_>,
+    /// DNS servers obtained from delegated networks.
+    delegated: Vec<DnsServer_>,
 }
 
 impl DnsServers {
@@ -52,7 +52,7 @@ impl DnsServers {
         source: DnsServersUpdateSource,
         servers: Vec<DnsServer_>,
     ) {
-        let Self { default, dhcpv4, dhcpv6, ndp, socketproxy } = self;
+        let Self { default, dhcpv4, dhcpv6, ndp, delegated } = self;
 
         match source {
             DnsServersUpdateSource::Default => *default = servers,
@@ -83,7 +83,7 @@ impl DnsServers {
                     ndp.insert(interface_id, servers)
                 };
             }
-            DnsServersUpdateSource::SocketProxy => *socketproxy = servers,
+            DnsServersUpdateSource::Delegated => *delegated = servers,
         }
     }
 
@@ -137,8 +137,8 @@ impl DnsServers {
     ///
     /// See `consolidated` for details on ordering.
     fn consolidate_filter_map<T, F: Fn(DnsServer_) -> Option<T>>(&self, f: F) -> Vec<T> {
-        let Self { default, dhcpv4, dhcpv6, ndp, socketproxy } = self;
-        let mut servers = socketproxy
+        let Self { default, dhcpv4, dhcpv6, ndp, delegated } = self;
+        let mut servers = delegated
             .iter()
             .chain(dhcpv4.values().flatten())
             .chain(ndp.values().flatten())
@@ -161,12 +161,11 @@ impl DnsServers {
 
     /// Returns the ordering of [`DnsServer_`]s.
     ///
-    /// The ordering from most to least preferred is is Socketproxy, DHCP, NDP, DHCPv6, then
+    /// The ordering from most to least preferred is is Delegated, DHCP, NDP, DHCPv6, then
     /// Static. Preference is currently informed by a goal of keeping servers discovered via the
     /// same internet protocol together and preferring network-supplied configurations over
-    /// product-supplied ones. Socketproxy DNS servers discovered on a Socketproxy-enabled product
-    /// are provided when the current default network was provisioned by an agent other
-    /// than Fuchsia.
+    /// product-supplied ones. Delegated DNS servers are provided when the current default
+    /// network was provisioned by an agent other than Fuchsia.
     ///
     /// TODO(https://fxbug.dev/42125772): We currently prioritize IPv4 servers over IPv6 as our
     /// DHCPv6 client does not yet support stateful address assignment. This can result in
@@ -176,7 +175,7 @@ impl DnsServers {
     /// An unspecified source will be treated as a static address.
     fn ordering(a: &DnsServer_, b: &DnsServer_) -> Ordering {
         let ordering = |source| match source {
-            Some(&DnsServerSource::SocketProxy(SocketProxyDnsServerSource {
+            Some(&DnsServerSource::Delegated(DelegatedDnsServerSource {
                 source_interface: _,
                 ..
             })) => 0,
@@ -222,7 +221,7 @@ mod tests {
             ndp: [(NDP_SERVER_INTERFACE_ID, vec![ndp_server(), ndp_server()])]
                 .into_iter()
                 .collect(),
-            socketproxy: vec![socketproxy_server1(), socketproxy_server2(), socketproxy_server1()],
+            delegated: vec![delegated_server1(), delegated_server2(), delegated_server1()],
         };
         // Ordering across (the DHCPv6) sources is not guaranteed, but both DHCPv6 sources
         // have the same set of servers with the same order. With deduplication, we know
@@ -230,8 +229,8 @@ mod tests {
         assert_eq!(
             servers.consolidated(),
             vec![
-                SOCKETPROXY_SOURCE_SOCKADDR1,
-                SOCKETPROXY_SOURCE_SOCKADDR2,
+                DELEGATED_SOURCE_SOCKADDR1,
+                DELEGATED_SOURCE_SOCKADDR2,
                 DHCPV4_SOURCE_SOCKADDR1,
                 DHCPV4_SOURCE_SOCKADDR2,
                 NDP_SOURCE_SOCKADDR,
@@ -248,12 +247,7 @@ mod tests {
         // is observed by a higher priority source, then use the higher source for
         // ordering.
         let servers = DnsServers {
-            default: vec![
-                static_server(),
-                dhcpv4_server1(),
-                dhcpv6_server1(),
-                socketproxy_server1(),
-            ],
+            default: vec![static_server(), dhcpv4_server1(), dhcpv6_server1(), delegated_server1()],
             dhcpv4: [
                 (DHCPV4_SERVER1_INTERFACE_ID, vec![dhcpv4_server1()]),
                 (DHCPV4_SERVER2_INTERFACE_ID, vec![dhcpv4_server1()]),
@@ -267,16 +261,16 @@ mod tests {
             .into_iter()
             .collect(),
             ndp: [(NDP_SERVER_INTERFACE_ID, vec![ndp_server()])].into_iter().collect(),
-            socketproxy: vec![socketproxy_server1()],
+            delegated: vec![delegated_server1()],
         };
         // No ordering is guaranteed across servers from different sources of the same
         // source-kind.
         let mut got = servers.consolidated();
         let mut got = got.drain(..);
-        let want_socketproxy = [SOCKETPROXY_SOURCE_SOCKADDR1];
+        let want_delegated = [DELEGATED_SOURCE_SOCKADDR1];
         assert_eq!(
-            HashSet::from_iter(got.by_ref().take(want_socketproxy.len())),
-            HashSet::from(want_socketproxy),
+            HashSet::from_iter(got.by_ref().take(want_delegated.len())),
+            HashSet::from(want_delegated),
         );
 
         let want_dhcpv4 = [DHCPV4_SOURCE_SOCKADDR1];
@@ -332,7 +326,7 @@ mod tests {
             ndp: [(NDP_SERVER_INTERFACE_ID, vec![ndp_server(), dhcpv6_with_ndp_address()])]
                 .into_iter()
                 .collect(),
-            socketproxy: vec![],
+            delegated: vec![],
         };
         let expected_servers =
             vec![dhcpv4_server1(), ndp_server(), dhcpv6_server1(), static_server()];
@@ -372,7 +366,7 @@ mod tests {
             ndp: [(NDP_SERVER_INTERFACE_ID, vec![ndp_with_dhcpv6_sockaddr1()])]
                 .into_iter()
                 .collect(),
-            socketproxy: vec![],
+            delegated: vec![],
         };
         let expected_servers = vec![ndp_with_dhcpv6_sockaddr1(), dhcpv6_server2(), static_server()];
         assert_eq!(servers.consolidate_filter_map(Some), expected_servers);
@@ -384,7 +378,7 @@ mod tests {
     #[test]
     fn test_dns_servers_ordering() {
         assert_eq!(
-            DnsServers::ordering(&socketproxy_server1(), &socketproxy_server1()),
+            DnsServers::ordering(&delegated_server1(), &delegated_server1()),
             Ordering::Equal
         );
         assert_eq!(DnsServers::ordering(&ndp_server(), &ndp_server()), Ordering::Equal);
@@ -402,13 +396,13 @@ mod tests {
             dhcpv4_server1(),
             static_server(),
             ndp_server(),
-            socketproxy_server1(),
+            delegated_server1(),
         ];
         servers.sort_by(DnsServers::ordering);
         assert_eq!(
             servers,
             vec![
-                socketproxy_server1(),
+                delegated_server1(),
                 dhcpv4_server1(),
                 ndp_server(),
                 dhcpv6_server1(),

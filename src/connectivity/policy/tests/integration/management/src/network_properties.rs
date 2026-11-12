@@ -1297,8 +1297,8 @@ async fn test_track_dns_changes_default_switch(name: &str) {
                                 port: DEFAULT_DNS_PORT,
                                 zone_index: 0,
                             })),
-                            source: Some(fnet_name::DnsServerSource::SocketProxy(
-                                fnet_name::SocketProxyDnsServerSource {
+                            source: Some(fnet_name::DnsServerSource::Delegated(
+                                fnet_name::DelegatedDnsServerSource {
                                     source_interface: Some(1),
                                     ..Default::default()
                                 },
@@ -1314,8 +1314,8 @@ async fn test_track_dns_changes_default_switch(name: &str) {
                                 port: DEFAULT_DNS_PORT,
                                 zone_index: 0,
                             })),
-                            source: Some(fnet_name::DnsServerSource::SocketProxy(
-                                fnet_name::SocketProxyDnsServerSource {
+                            source: Some(fnet_name::DnsServerSource::Delegated(
+                                fnet_name::DelegatedDnsServerSource {
                                     source_interface: Some(2),
                                     ..Default::default()
                                 },

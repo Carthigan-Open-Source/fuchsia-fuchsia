@@ -595,7 +595,7 @@ impl RegisteredNetworks {
         }
 
         // The cross-source set handed to the resolver, including static servers no network
-        // owns. Not `Self::consolidated_dns_servers`, the registry's SocketProxy contribution.
+        // owns. Not `Self::consolidated_dns_servers`, the registry's Delegated contribution.
         if !self.dns_servers.is_empty() {
             node.record_child("system_dns_servers", |system_node| {
                 for (i, server) in self.dns_servers.iter().enumerate() {
@@ -697,7 +697,7 @@ fn dns_source_info(source: &Option<fnet_name::DnsServerSource>) -> (&'static str
         Some(fnet_name::DnsServerSource::Dhcp(dhcp)) => ("Dhcpv4", dhcp.source_interface),
         Some(fnet_name::DnsServerSource::Dhcpv6(dhcpv6)) => ("Dhcpv6", dhcpv6.source_interface),
         Some(fnet_name::DnsServerSource::Ndp(ndp)) => ("Ndp", ndp.source_interface),
-        Some(fnet_name::DnsServerSource::SocketProxy(_)) => ("SocketProxy", None),
+        Some(fnet_name::DnsServerSource::Delegated(_)) => ("Delegated", None),
         Some(fnet_name::DnsServerSource::__SourceBreaking { .. }) | None => ("Unknown", None),
     }
 }
@@ -768,9 +768,9 @@ impl PropertyUpdates for fnp_properties::PropertyUpdate {
                                 fnet_name::DnsServerSource::StaticSource(_) => true,
                                 // `extract_dns_servers` prefers IPv4 DNS
                                 // over IPv6 DNS when DNS servers are
-                                // provided by the SocketProxy.
-                                fnet_name::DnsServerSource::SocketProxy(
-                                    fnet_name::SocketProxyDnsServerSource {
+                                // provided by a delegated network.
+                                fnet_name::DnsServerSource::Delegated(
+                                    fnet_name::DelegatedDnsServerSource {
                                         source_interface, ..
                                     },
                                 ) => match (interface_id, source_interface) {
@@ -2030,8 +2030,8 @@ impl NetpolNetworksService {
     ) -> Vec<fnet_name::DnsServer_> {
         let make_server = |address| fnet_name::DnsServer_ {
             address: Some(address),
-            source: Some(fnet_name::DnsServerSource::SocketProxy(
-                fnet_name::SocketProxyDnsServerSource {
+            source: Some(fnet_name::DnsServerSource::Delegated(
+                fnet_name::DelegatedDnsServerSource {
                     source_interface: Some(network_id),
                     ..Default::default()
                 },
@@ -4390,11 +4390,11 @@ mod tests {
             ))
             .await;
 
-        // Add a Delegated network (ID 100) with SocketProxy DNS.
-        let socketproxy_dns = fnet_name::DnsServer_ {
+        // Add a Delegated network (ID 100) with a DNS server.
+        let delegated_dns = fnet_name::DnsServer_ {
             address: Some(net_declare::fidl_socket_addr!("192.168.1.2:53")),
-            source: Some(fnet_name::DnsServerSource::SocketProxy(
-                fnet_name::SocketProxyDnsServerSource::default(),
+            source: Some(fnet_name::DnsServerSource::Delegated(
+                fnet_name::DelegatedDnsServerSource::default(),
             )),
             ..Default::default()
         };
@@ -4406,7 +4406,7 @@ mod tests {
                 NetworkUpdate::Properties(NetworkPropertiesChange {
                     added: true,
                     delegated: Some(DelegatedNetworkProperties { marks, ..Default::default() }),
-                    dns_servers: Some(vec![socketproxy_dns]),
+                    dns_servers: Some(vec![delegated_dns]),
                     name: "wlan0".to_string(),
                     network_type: fnp_properties::NetworkType::Wifi,
                     connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
@@ -4475,7 +4475,7 @@ mod tests {
                             dns_servers: {
                                 "0": {
                                     server: "192.168.1.2:53",
-                                    type: "SocketProxy",
+                                    type: "Delegated",
                                 },
                             },
                         },

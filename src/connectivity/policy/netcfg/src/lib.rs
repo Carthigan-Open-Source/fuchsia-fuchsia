@@ -1172,14 +1172,12 @@ impl<'a> NetCfg<'a> {
                     }
                 }
             }
-            // TODO(https://fxbug.dev/475916525): Update the name of this source once these
-            // servers are provided directly by Starnix.
-            // SocketProxy DNS updates are pushed directly via the NetworkRegistry protocol
+            // Delegated DNS updates are pushed directly via the NetworkRegistry protocol
             // rather than an active DNS server watcher stream. Thus, the watcher completion
             // handler is a no-op.
-            // We need to maintain this variant to allow for SocketProxy DNS servers to be
+            // We need to maintain this variant to allow for Delegated DNS servers to be
             // prioritized in dns-resolver over other DNS server sources.
-            DnsServersUpdateSource::SocketProxy => Ok(()),
+            DnsServersUpdateSource::Delegated => Ok(()),
         }
     }
 
@@ -1414,7 +1412,7 @@ impl<'a> NetCfg<'a> {
                             dns_servers: Some(dns_servers),
                         }) => {
                             self.update_dns_servers(
-                                dns_server_watcher::DnsServersUpdateSource::SocketProxy,
+                                dns_server_watcher::DnsServersUpdateSource::Delegated,
                                 dns_servers,
                             )
                             .await;
@@ -1544,7 +1542,7 @@ impl<'a> NetCfg<'a> {
                     DnsServersUpdateSource::Default
                     | DnsServersUpdateSource::Dhcpv4 { .. }
                     | DnsServersUpdateSource::Dhcpv6 { .. }
-                    | DnsServersUpdateSource::SocketProxy => {
+                    | DnsServersUpdateSource::Delegated => {
                         self.update_dns_servers(source, servers).await
                     }
                 };
@@ -2151,7 +2149,7 @@ impl<'a> NetCfg<'a> {
                                         dns_servers,
                                         dns_server_watch_responders,
                                         netpol_networks_service,
-                                        dns_server_watcher::DnsServersUpdateSource::SocketProxy,
+                                        dns_server_watcher::DnsServersUpdateSource::Delegated,
                                         updated_dns,
                                     )
                                     .await;
@@ -2176,7 +2174,7 @@ impl<'a> NetCfg<'a> {
                                         dns_servers,
                                         dns_server_watch_responders,
                                         netpol_networks_service,
-                                        dns_server_watcher::DnsServersUpdateSource::SocketProxy,
+                                        dns_server_watcher::DnsServersUpdateSource::Delegated,
                                         updated_dns,
                                     )
                                     .await;
