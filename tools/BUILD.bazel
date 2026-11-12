@@ -14,7 +14,7 @@ test_suite(
         "//tools/artifactory:artifactory_lib_tests",
         "//tools/artifactory:artifactory_main_tests",
         "//tools/auto_owners:host_tests",
-        "//tools/bazel-docgen:bazel_docgen_lib_tests",
+        "//tools/bazel-docgen:host_tests",
         "//tools/bindc:bindc_bin_test",
         "//tools/botanist:botanist_cmd_tests",
         "//tools/botanist:botanist_lib_tests",
