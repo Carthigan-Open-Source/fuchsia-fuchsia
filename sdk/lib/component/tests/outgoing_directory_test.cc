@@ -721,6 +721,99 @@ TEST_F(OutgoingDirectoryTest, AddServiceFailsIfEntryExists) {
             ZX_ERR_ALREADY_EXISTS);
 }
 
+// A duplicate AddService() must not disturb the instance that is already
+// published: its members keep serving afterwards.
+TEST_F(OutgoingDirectoryTest, AddServiceFailureLeavesExistingInstanceServed) {
+  EchoImpl regular_impl(/*reversed=*/false);
+  EchoImpl reversed_impl(/*reversed=*/true);
+  ASSERT_OK(GetOutgoingDirectory()
+                ->AddService<fuchsia_examples::EchoService>(
+                    fuchsia_examples::EchoService::InstanceHandler({
+                        .regular_echo = regular_impl.bind_handler(dispatcher()),
+                        .reversed_echo = reversed_impl.bind_handler(dispatcher()),
+                    }))
+                .status_value());
+
+  EXPECT_EQ(GetOutgoingDirectory()
+                ->AddService<fuchsia_examples::EchoService>(CreateNonEmptyServiceHandler())
+                .status_value(),
+            ZX_ERR_ALREADY_EXISTS);
+
+  zx::result open_result =
+      component::OpenServiceAt<fuchsia_examples::EchoService>(GetSvcClientEnd(GetRootClientEnd()));
+  ASSERT_TRUE(open_result.is_ok()) << open_result.status_string();
+  fuchsia_examples::EchoService::ServiceClient service = std::move(open_result.value());
+
+  for (bool reversed : {true, false}) {
+    bool message_echoed = false;
+    fidl::WireClient client = ConnectToServiceMember(service, reversed);
+    std::string_view expected_reply = reversed ? kTestStringReversed : kTestString;
+    client->EchoString(kTestString)
+        .ThenExactlyOnce(
+            [quit_loop = QuitLoopClosure(), &message_echoed, expected_reply = expected_reply](
+                fidl::WireUnownedResult<fuchsia_examples::Echo::EchoString>& reply) {
+              EXPECT_TRUE(reply.ok()) << "Reply failed with: " << reply.error().status_string();
+              EXPECT_EQ(reply.value().response.get(), expected_reply);
+              message_echoed = true;
+              quit_loop();
+            });
+
+    RunLoop();
+
+    EXPECT_TRUE(message_echoed);
+  }
+}
+
+// A failed AddService() removes only the members it added, leaving members that
+// were already published.
+TEST_F(OutgoingDirectoryTest, AddServiceFailureRemovesOnlyAddedMembers) {
+  constexpr char kInstancePath[] = "svc/fuchsia.examples.EchoService/default";
+  // Members are added in name order, so regular_echo is added before reversed_echo fails.
+  ASSERT_OK(GetOutgoingDirectory()
+                ->AddProtocolAt<fuchsia_examples::Echo>(
+                    kInstancePath, std::make_unique<EchoImpl>(/*reversed=*/true),
+                    fuchsia_examples::EchoService::ReversedEcho::Name)
+                .status_value());
+
+  EXPECT_EQ(GetOutgoingDirectory()
+                ->AddService<fuchsia_examples::EchoService>(CreateNonEmptyServiceHandler())
+                .status_value(),
+            ZX_ERR_ALREADY_EXISTS);
+
+  zx::result open_result =
+      component::OpenServiceAt<fuchsia_examples::EchoService>(GetSvcClientEnd(GetRootClientEnd()));
+  ASSERT_TRUE(open_result.is_ok()) << open_result.status_string();
+  fuchsia_examples::EchoService::ServiceClient service = std::move(open_result.value());
+
+  zx::result regular_echo = service.connect_regular_echo();
+  ASSERT_TRUE(regular_echo.is_ok()) << regular_echo.status_string();
+  RunLoopUntilIdle();
+  EXPECT_OK(
+      regular_echo->channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), nullptr));
+
+  bool message_echoed = false;
+  fidl::WireClient client = ConnectToServiceMember(service, /*reversed=*/true);
+  client->EchoString(kTestString)
+      .ThenExactlyOnce([quit_loop = QuitLoopClosure(), &message_echoed](
+                           fidl::WireUnownedResult<fuchsia_examples::Echo::EchoString>& reply) {
+        EXPECT_TRUE(reply.ok()) << "Reply failed with: " << reply.error().status_string();
+        EXPECT_EQ(reply.value().response.get(), kTestStringReversed);
+        message_echoed = true;
+        quit_loop();
+      });
+  RunLoop();
+  EXPECT_TRUE(message_echoed);
+
+  // Nothing of the failed call is left behind, so the service can be added once
+  // reversed_echo is removed.
+  ASSERT_OK(GetOutgoingDirectory()
+                ->RemoveProtocolAt(kInstancePath, fuchsia_examples::EchoService::ReversedEcho::Name)
+                .status_value());
+  EXPECT_OK(GetOutgoingDirectory()
+                ->AddService<fuchsia_examples::EchoService>(CreateNonEmptyServiceHandler())
+                .status_value());
+}
+
 TEST_F(OutgoingDirectoryTest, AddServiceFailsIfServiceHandlerEmpty) {
   EXPECT_EQ(GetOutgoingDirectory()
                 ->AddService<fuchsia_examples::EchoService>(
