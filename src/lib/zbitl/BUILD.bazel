@@ -119,6 +119,7 @@ fx_cc_library(
         ],
         "//conditions:default": [],
     }),
+    visibility = ["//src/sys/early_boot_instrumentation/test:__pkg__"],
     deps = [
         ":headers",
     ] + select({

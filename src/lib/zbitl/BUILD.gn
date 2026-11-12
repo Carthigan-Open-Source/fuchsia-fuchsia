@@ -10,6 +10,8 @@ if (zircon_toolchain == false) {
 
 # LINT.IfChange(zbitl)
 static_library("zbitl") {
+  # GN visibility remains unrestricted while unmigrated GN and kernel callers
+  # exist; Bazel visibility is narrowed to migrated callers.
   public_deps = [ ":headers" ]
   sources = [
     "checking.cc",
