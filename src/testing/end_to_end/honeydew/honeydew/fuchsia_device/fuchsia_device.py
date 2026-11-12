@@ -79,7 +79,8 @@ from honeydew.auxiliary_devices.usb_power_hub import (
 )
 from honeydew.transports.fastboot import fastboot
 from honeydew.transports.ffx import errors as ffx_errors
-from honeydew.transports.ffx import ffx, ffx_with_monitor
+from honeydew.transports.ffx import ffx as ffx_transport
+from honeydew.transports.ffx import ffx_impl, ffx_with_monitor
 from honeydew.transports.ffx.config import FfxConfigData
 from honeydew.transports.fuchsia_controller import errors as fc_errors
 from honeydew.transports.fuchsia_controller import (
@@ -334,11 +335,11 @@ class FuchsiaDevice(
 
     # List all transports
     @properties.Transport
-    def ffx(self) -> ffx.FFX:
+    def ffx(self) -> ffx_transport.FFX:
         """Returns the FFX transport object.
 
         Returns:
-            FFX or FFXWithMonitor transport instance.
+            FfxImpl or FFXWithMonitor transport instance.
 
         Raises:
             FfxCommandError: Failed to instantiate.
@@ -360,7 +361,7 @@ class FuchsiaDevice(
                 target_addr=self._device_info.address,
                 device_address_change=self,
             )
-        return ffx.FFX(
+        return ffx_impl.FfxImpl(
             target_name=self.device_name,
             config_data=self._ffx_config_data,
             target_addr=self._device_info.address,

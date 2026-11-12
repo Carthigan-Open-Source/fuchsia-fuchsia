@@ -43,7 +43,7 @@ from honeydew.transports.adb import adb as adb_transport
 from honeydew.transports.adb import errors as adb_errors
 from honeydew.transports.ffx import config as ffx_config
 from honeydew.transports.ffx import errors as ffx_errors
-from honeydew.transports.ffx import ffx
+from honeydew.transports.ffx import ffx_impl
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
 )
@@ -119,7 +119,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(adb_cache_pid_patcher.stop)
 
         ffx_monitor_patcher = mock.patch.object(
-            ffx.FFX,
+            ffx_impl.FfxImpl,
             "_check_running_monitor",
             return_value=False,
             autospec=True,
@@ -143,7 +143,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                 autospec=True,
             ),
             mock.patch.object(
-                ffx.FFX,
+                ffx_impl.FfxImpl,
                 "check_connection",
                 autospec=True,
             ),
@@ -190,7 +190,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         }
         with (
             mock.patch.object(
-                ffx.FFX,
+                ffx_impl.FfxImpl,
                 "check_connection",
                 autospec=True,
             ),
@@ -267,7 +267,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
         try:
             with mock.patch.object(
-                ffx.FFX,
+                ffx_impl.FfxImpl,
                 "get_target_address",
                 return_value=custom_types.IpPort(
                     ip=ipaddress.IPv6Address(
@@ -280,7 +280,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(self.ad_obj._is_pontis_target())
 
             with mock.patch.object(
-                ffx.FFX,
+                ffx_impl.FfxImpl,
                 "get_target_address",
                 side_effect=ffx_errors.FfxCommandError("FFX error"),
                 autospec=True,
@@ -486,7 +486,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "serial_number",
         new_callable=mock.PropertyMock,
         return_value="12345678",
@@ -928,7 +928,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "serial_number",
         new_callable=mock.PropertyMock,
         return_value="ffx-serial-1234",
@@ -969,13 +969,13 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "get_target_address",
         side_effect=ffx_errors.FfxCommandError("ffx error"),
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "serial_number",
         new_callable=mock.PropertyMock,
     )
@@ -1024,12 +1024,12 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "get_target_address",
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "serial_number",
         new_callable=mock.PropertyMock,
     )
@@ -1076,7 +1076,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "serial_number",
         new_callable=mock.PropertyMock,
     )
@@ -1115,7 +1115,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.ad_obj._config = orig_config
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "serial_number",
         new_callable=mock.PropertyMock,
         return_value=None,
@@ -1142,7 +1142,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.ad_obj._device_info = device_info
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "serial_number",
         new_callable=mock.PropertyMock,
         side_effect=ffx_errors.FfxCommandError("FFX error"),
@@ -1169,7 +1169,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.ad_obj._device_info = device_info
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "serial_number",
         new_callable=mock.PropertyMock,
         side_effect=signals.TestAbortAll("abort"),
@@ -1210,7 +1210,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         "check_connection",
         autospec=True,
     )
-    @mock.patch.object(ffx.FFX, "check_connection", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
     def test_health_check_adb_supported(
         self,
         mock_ffx_check_connection: mock.Mock,
@@ -1250,7 +1250,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         "check_connection",
         autospec=True,
     )
-    @mock.patch.object(ffx.FFX, "check_connection", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
     def test_health_check_adb_not_supported(
         self,
         mock_ffx_check_connection: mock.Mock,
@@ -1299,7 +1299,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         "check_connection",
         autospec=True,
     )
-    @mock.patch.object(ffx.FFX, "check_connection", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
     def test_health_check_on_pontis(
         self,
         mock_ffx_check_connection: mock.Mock,
@@ -1344,7 +1344,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         "check_connection",
         autospec=True,
     )
-    @mock.patch.object(ffx.FFX, "check_connection", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
     def test_health_check_adb_disabled(
         self,
         mock_ffx_check_connection: mock.Mock,
@@ -1400,7 +1400,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         "check_connection",
         autospec=True,
     )
-    @mock.patch.object(ffx.FFX, "check_connection", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
     def test_health_check_adb_connection_error(
         self,
         mock_ffx_check_connection: mock.Mock,
@@ -1737,7 +1737,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "check_connection",
         autospec=True,
     )
@@ -1986,7 +1986,7 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
         self.ffx_cfg = mock.create_autospec(
             ffx_config.FfxConfigData, instance=True
         )
-        self.mock_ffx = mock.create_autospec(ffx.FFX, instance=True)
+        self.mock_ffx = mock.create_autospec(ffx_impl.FfxImpl, instance=True)
         self.mock_screenshot = mock.create_autospec(
             screenshot_affordance.Screenshot, instance=True
         )

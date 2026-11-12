@@ -9,9 +9,10 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 import fidl_fuchsia_tracing as f_tracing
+from honeydew.affordances import affordance
 
 
-class Tracing(abc.ABC):
+class Tracing(affordance.Affordance):
     """Abstract base class for an async Tracing affordance (`dut.tracing`).
 
     Session Lifecycle State Machine:
@@ -32,6 +33,10 @@ class Tracing(abc.ABC):
           `terminate_and_download()` saves the `.fxt` trace file and resets to
           `uninitialized`.
     """
+
+    @abc.abstractmethod
+    async def reboot_handler(self) -> None:
+        """Resets active/initialized tracing state upon device reboot."""
 
     @abc.abstractmethod
     def initialize(

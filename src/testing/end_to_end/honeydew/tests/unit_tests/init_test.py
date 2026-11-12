@@ -12,7 +12,10 @@ from typing import Any
 from unittest import mock
 
 import honeydew
-from honeydew import device_classes, errors
+from honeydew import (
+    device_classes,
+    errors,
+)
 from honeydew.device_classes import (
     android_device,
     smart_display,
@@ -20,7 +23,7 @@ from honeydew.device_classes import (
 )
 from honeydew.fuchsia_device.fuchsia_device import FuchsiaDevice
 from honeydew.transports.ffx import config as ffx_config
-from honeydew.transports.ffx import ffx
+from honeydew.transports.ffx import ffx_impl
 from honeydew.transports.fuchsia_controller import errors as fc_errors
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fuchsia_controller_transport,
@@ -93,7 +96,7 @@ class InitTests(unittest.TestCase):
         return_value=FuchsiaDevice,
         autospec=True,
     )
-    @mock.patch.object(ffx.FFX, "check_connection", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
     @mock.patch.object(
         fuchsia_controller_transport.FuchsiaController,
         "check_connection",
@@ -141,7 +144,7 @@ class InitTests(unittest.TestCase):
         return_value=FuchsiaDevice,
         autospec=True,
     )
-    @mock.patch.object(ffx.FFX, "check_connection", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
     @mock.patch.object(
         fuchsia_controller_transport.FuchsiaController,
         "check_connection",
@@ -190,7 +193,7 @@ class InitTests(unittest.TestCase):
         return_value=FuchsiaDevice,
         autospec=True,
     )
-    @mock.patch.object(ffx.FFX, "check_connection", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
     @mock.patch.object(
         fuchsia_controller_transport.FuchsiaController,
         "check_connection",
@@ -413,8 +416,8 @@ class InitTests(unittest.TestCase):
         ],
         name_func=_custom_test_name_func,
     )
-    @mock.patch.object(ffx.FFX, "check_connection", autospec=True)
-    @mock.patch.object(ffx.FFX, "get_target_product", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "get_target_product", autospec=True)
     def test_get_device_class(
         self,
         parameterized_dict: dict[str, Any],

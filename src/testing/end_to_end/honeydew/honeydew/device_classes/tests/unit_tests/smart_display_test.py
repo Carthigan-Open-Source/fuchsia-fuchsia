@@ -9,7 +9,7 @@ from unittest import mock
 from honeydew.device_classes import smart_display
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.ffx import config as ffx_config
-from honeydew.transports.ffx import ffx
+from honeydew.transports.ffx import ffx_impl
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
 )
@@ -23,7 +23,7 @@ class SmartDisplayTests(unittest.TestCase):
         """Test case to make sure SmartDisplay is a FuchsiaDevice."""
         with (
             mock.patch.object(
-                ffx.FFX,
+                ffx_impl.FfxImpl,
                 "_check_running_monitor",
                 return_value=False,
                 autospec=True,
@@ -34,7 +34,7 @@ class SmartDisplayTests(unittest.TestCase):
                 autospec=True,
             ),
             mock.patch.object(
-                ffx.FFX,
+                ffx_impl.FfxImpl,
                 "check_connection",
                 autospec=True,
             ),

@@ -13,7 +13,7 @@ from honeydew import errors
 from honeydew.affordances_capable import FuchsiaDeviceAddressChange
 from honeydew.transports.ffx import config as ffx_config
 from honeydew.transports.ffx import errors as ffx_errors
-from honeydew.transports.ffx import ffx
+from honeydew.transports.ffx import ffx_impl
 from honeydew.transports.ffx.types import (
     MonitorTargetInfo,
 )
@@ -26,7 +26,7 @@ _FFX_MONITOR_CMDS: dict[str, list[str]] = {
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
-class FFXWithMonitor(ffx.FFX):
+class FFXWithMonitor(ffx_impl.FfxImpl):
     """Provides methods for Host-(Fuchsia)Target interactions via FFX with `ffx monitor`.
 
     # FFX monitor session management:

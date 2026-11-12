@@ -16,6 +16,7 @@ from honeydew.device_classes import (
 )
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.ffx import ffx as ffx_transport
+from honeydew.transports.ffx import ffx_impl
 from honeydew.transports.ffx.config import FfxConfigData
 from honeydew.typing import custom_types
 
@@ -171,7 +172,7 @@ def _get_device_class(
     Returns:
         Device class type.
     """
-    ffx_obj: ffx_transport.FFX = ffx_transport.FFX(
+    ffx_obj: ffx_transport.FFX = ffx_impl.FfxImpl(
         target_name=device_info.name,
         config_data=ffx_config_data,
         target_addr=device_info.address,

@@ -774,7 +774,7 @@ failure_mode_checks:
   add_tag: true
 # LINT.ThenChange(
 #     //src/developer/ffx/lib/target/src/lib.rs:timeout_reaching_target,
-#     //src/testing/end_to_end/honeydew/honeydew/transports/ffx/ffx.py:timeout_reaching_target,
+#     //src/testing/end_to_end/honeydew/honeydew/transports/ffx/ffx_impl.py:timeout_reaching_target,
 #     //tools/lib/ffxutil/constants/constants.go:timeout_reaching_target
 # )
 

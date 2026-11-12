@@ -130,7 +130,7 @@ const DOWN_REPOLL_DELAY_MS: u64 = 500;
 // LINT.IfChange(timeout_reaching_target)
 const TIMEOUT_REACHING_TARGET_MSG: &str = "Timeout attempting to reach target";
 // LINT.ThenChange(
-//     //src/testing/end_to_end/honeydew/honeydew/transports/ffx/ffx.py:timeout_reaching_target,
+//     //src/testing/end_to_end/honeydew/honeydew/transports/ffx/ffx_impl.py:timeout_reaching_target,
 //     //tools/lib/ffxutil/constants/constants.go:timeout_reaching_target,
 //     //tools/testing/tefmocheck/check-configs.yaml:timeout_reaching_target
 // )

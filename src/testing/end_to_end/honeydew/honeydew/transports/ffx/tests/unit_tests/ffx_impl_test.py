@@ -1,7 +1,7 @@
 # Copyright 2023 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Unit tests for ffx.py."""
+"""Unit tests for ffx_impl.py."""
 
 import ipaddress
 import json
@@ -15,7 +15,7 @@ from unittest import mock
 from honeydew import affordances_capable, errors
 from honeydew.transports.ffx import config as ffx_config
 from honeydew.transports.ffx import errors as ffx_errors
-from honeydew.transports.ffx import ffx
+from honeydew.transports.ffx import ffx_impl
 from honeydew.transports.ffx.types import (
     DeviceData,
     MachineFormat,
@@ -151,8 +151,8 @@ _INPUT_ARGS: dict[str, Any] = {
         ssh_public_keys=None,
         shared_data=_SHARED_DATA,
     ),
-    "run_cmd": ffx._FFX_CMDS["TARGET_SHOW"],
-    "run_machine_cmd": ffx._FFX_CMDS["TARGET_WAIT"],
+    "run_cmd": ffx_impl._FFX_CMDS["TARGET_SHOW"],
+    "run_machine_cmd": ffx_impl._FFX_CMDS["TARGET_WAIT"],
 }
 
 _MOCK_ADDRESS = json.dumps(
@@ -221,19 +221,19 @@ def _custom_test_name_func(
 
 
 class FfxTests(unittest.TestCase):
-    """Unit tests for ffx.FFX"""
+    """Unit tests for ffx_impl.FfxImpl"""
 
     def setUp(self) -> None:
         super().setUp()
 
         with (
             mock.patch.object(
-                ffx.FFX,
+                ffx_impl.FfxImpl,
                 "check_connection",
                 autospec=True,
             ) as mock_ffx_check_connection,
         ):
-            self.ffx_obj_wo_ip = ffx.FFX(
+            self.ffx_obj_wo_ip = ffx_impl.FfxImpl(
                 target_name=_INPUT_ARGS["target_query"],
                 config_data=_INPUT_ARGS["ffx_config_data"],
             )
@@ -246,12 +246,12 @@ class FfxTests(unittest.TestCase):
         )
         with (
             mock.patch.object(
-                ffx.FFX,
+                ffx_impl.FfxImpl,
                 "check_connection",
                 autospec=True,
             ) as mock_ffx_check_connection,
         ):
-            self.ffx_obj_with_ip = ffx.FFX(
+            self.ffx_obj_with_ip = ffx_impl.FfxImpl(
                 target_name=_INPUT_ARGS["target_query"],
                 config_data=_INPUT_ARGS["ffx_config_data"],
                 target_addr=_INPUT_ARGS["target_addr"],
@@ -261,16 +261,16 @@ class FfxTests(unittest.TestCase):
         self.device_address_change.register_for_on_device_address_change.assert_called_once()
 
     def test_ffx_init_with_target_addr(self) -> None:
-        """Test case for ffx.FFX() when called with target_addr."""
+        """Test case for ffx_impl.FfxImpl() when called with target_addr."""
         target_addr = custom_types.IpPort(
             ipaddress.ip_address("127.0.0.1"), None
         )
         with mock.patch.object(
-            ffx.FFX,
+            ffx_impl.FfxImpl,
             "check_connection",
             autospec=True,
         ):
-            ffx_obj = ffx.FFX(
+            ffx_obj = ffx_impl.FfxImpl(
                 target_name=_INPUT_ARGS["target_query"],
                 config_data=_INPUT_ARGS["ffx_config_data"],
                 target_addr=target_addr,
@@ -281,9 +281,9 @@ class FfxTests(unittest.TestCase):
     def test_ffx_init_with_target_addr_raises_when_no_device_address_change(
         self,
     ) -> None:
-        """Test case for ffx.FFX() when called with target_addr and no device_address_change."""
+        """Test case for ffx_impl.FfxImpl() when called with target_addr and no device_address_change."""
         with self.assertRaises(ValueError):
-            ffx.FFX(
+            ffx_impl.FfxImpl(
                 target_name=_INPUT_ARGS["target_query"],
                 config_data=_INPUT_ARGS["ffx_config_data"],
                 target_addr=custom_types.IpPort(
@@ -291,7 +291,7 @@ class FfxTests(unittest.TestCase):
                 ),
             )
 
-    @mock.patch.object(ffx.FFX, "check_connection", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
     def test_on_device_address_change(
         self, mock_check_connection: mock.Mock
     ) -> None:
@@ -302,7 +302,7 @@ class FfxTests(unittest.TestCase):
         mock_check_connection.assert_called_once_with(self.ffx_obj_with_ip)
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "get_target_info_from_target_show",
         return_value=_FFX_TARGET_SHOW_INFO,
         autospec=True,
@@ -316,7 +316,9 @@ class FfxTests(unittest.TestCase):
             self.ffx_obj_wo_ip
         )
 
-    @mock.patch.object(ffx.FFX, "wait_for_rcs_connection", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl, "wait_for_rcs_connection", autospec=True
+    )
     def test_check_connection(
         self, mock_wait_for_rcs_connection: mock.Mock
     ) -> None:
@@ -326,9 +328,11 @@ class FfxTests(unittest.TestCase):
         mock_wait_for_rcs_connection.assert_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "wait_for_rcs_connection",
-        side_effect=errors.DeviceNotConnectedError(ffx._DEVICE_NOT_CONNECTED),
+        side_effect=errors.DeviceNotConnectedError(
+            ffx_impl._DEVICE_NOT_CONNECTED
+        ),
         autospec=True,
     )
     def test_check_connection_raises(
@@ -341,7 +345,7 @@ class FfxTests(unittest.TestCase):
         mock_wait_for_rcs_connection.assert_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value=_MOCK_ARGS["ffx_target_show_output"],
         autospec=True,
@@ -358,7 +362,7 @@ class FfxTests(unittest.TestCase):
         mock_ffx_run.assert_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value=_MOCK_ARGS["ffx_target_list_output"],
         autospec=True,
@@ -377,7 +381,7 @@ class FfxTests(unittest.TestCase):
         mock_ffx_run.assert_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value="[]",
         autospec=True,
@@ -392,7 +396,7 @@ class FfxTests(unittest.TestCase):
         mock_ffx_run.assert_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value=_MOCK_ARGS["ffx_target_ssh_address_output"],
         autospec=True,
@@ -405,7 +409,7 @@ class FfxTests(unittest.TestCase):
         mock_ffx_run.assert_not_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value=_MOCK_ARGS["ffx_target_ssh_address_output"],
         autospec=True,
@@ -418,9 +422,9 @@ class FfxTests(unittest.TestCase):
         )
         mock_ffx_run.assert_called_once()
 
-    @mock.patch("honeydew.transports.ffx.ffx.time.sleep")
+    @mock.patch("honeydew.transports.ffx.ffx_impl.time.sleep")
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         side_effect=[
             _MOCK_USB_ADDRESS,
@@ -438,16 +442,16 @@ class FfxTests(unittest.TestCase):
         )
         self.assertEqual(mock_ffx_run.call_count, 2)
         mock_sleep.assert_called_once_with(
-            ffx._RESOLVE_TARGET_ADDRESS_POLL_INTERVAL_SECS
+            ffx_impl._RESOLVE_TARGET_ADDRESS_POLL_INTERVAL_SECS
         )
 
-    @mock.patch("honeydew.transports.ffx.ffx.time.sleep")
+    @mock.patch("honeydew.transports.ffx.ffx_impl.time.sleep")
     @mock.patch(
-        "honeydew.transports.ffx.ffx.time.monotonic",
+        "honeydew.transports.ffx.ffx_impl.time.monotonic",
         side_effect=[0.0, 10.0, 35.0],
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value=_MOCK_USB_ADDRESS,
         autospec=True,
@@ -464,13 +468,13 @@ class FfxTests(unittest.TestCase):
         self.assertEqual(mock_ffx_run.call_count, 2)
         mock_sleep.assert_called_once()
 
-    @mock.patch("honeydew.transports.ffx.ffx.time.sleep")
+    @mock.patch("honeydew.transports.ffx.ffx_impl.time.sleep")
     @mock.patch(
-        "honeydew.transports.ffx.ffx.time.monotonic",
+        "honeydew.transports.ffx.ffx_impl.time.monotonic",
         side_effect=[0.0, 35.0],
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value=_MOCK_ARGS["ffx_target_ssh_address_output"],
         autospec=True,
@@ -489,7 +493,7 @@ class FfxTests(unittest.TestCase):
         mock_sleep.assert_not_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value=_MOCK_ARGS["ffx_target_ssh_address_output"],
         autospec=True,
@@ -504,7 +508,7 @@ class FfxTests(unittest.TestCase):
         mock_ffx_run.assert_called_once()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value=_MOCK_USB_ADDRESS,
         autospec=True,
@@ -532,7 +536,7 @@ class FfxTests(unittest.TestCase):
             ("empty_list", []),
         ]
     )
-    @mock.patch.object(ffx.FFX, "run", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "run", autospec=True)
     def test_get_target_address_invalid_json_raises(
         self,
         _: str,
@@ -611,7 +615,7 @@ class FfxTests(unittest.TestCase):
         mock_ffx_run.assert_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "get_target_info_from_target_show",
         return_value=_MOCK_ARGS["ffx_target_show_object"],
         autospec=True,
@@ -628,7 +632,7 @@ class FfxTests(unittest.TestCase):
         mock_get_target_info_from_target_show.assert_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "get_target_info_from_target_show",
         return_value=_MOCK_ARGS["ffx_target_show_object"],
         autospec=True,
@@ -684,7 +688,7 @@ class FfxTests(unittest.TestCase):
                 "-c",
                 json.dumps(expected_config),
             ]
-            + ffx._FFX_CMDS["TARGET_SHOW"],
+            + ffx_impl._FFX_CMDS["TARGET_SHOW"],
             capture_output=True,
             log_output=True,
             timeout=None,
@@ -731,7 +735,7 @@ class FfxTests(unittest.TestCase):
                 "-c",
                 json.dumps(expected_config),
             ]
-            + ffx._FFX_CMDS["TARGET_WAIT"],
+            + ffx_impl._FFX_CMDS["TARGET_WAIT"],
             capture_output=True,
             log_output=True,
             timeout=None,
@@ -765,11 +769,11 @@ class FfxTests(unittest.TestCase):
             shared_data=_SHARED_DATA,
         )
         with mock.patch.object(
-            ffx.FFX,
+            ffx_impl.FfxImpl,
             "check_connection",
             autospec=True,
         ):
-            ffx_obj = ffx.FFX(
+            ffx_obj = ffx_impl.FfxImpl(
                 target_name=_INPUT_ARGS["target_query"],
                 config_data=config_data,
                 target_addr=_INPUT_ARGS["target_addr"],
@@ -811,7 +815,7 @@ class FfxTests(unittest.TestCase):
                 "-c",
                 json.dumps(expected_config),
             ]
-            + ffx._FFX_CMDS["TARGET_SHOW"],
+            + ffx_impl._FFX_CMDS["TARGET_SHOW"],
             capture_output=True,
             log_output=True,
             timeout=None,
@@ -823,7 +827,7 @@ class FfxTests(unittest.TestCase):
                 {
                     "label": "DeviceNotConnectedError",
                     "side_effect": errors.HostCmdError(
-                        ffx._DEVICE_NOT_CONNECTED,
+                        ffx_impl._DEVICE_NOT_CONNECTED,
                     ),
                     "expected_error": errors.DeviceNotConnectedError,
                 },
@@ -869,7 +873,7 @@ class FfxTests(unittest.TestCase):
         mock_host_shell_run.assert_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         autospec=True,
     )
@@ -899,7 +903,7 @@ class FfxTests(unittest.TestCase):
         )
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         autospec=True,
     )
@@ -966,7 +970,7 @@ class FfxTests(unittest.TestCase):
         )
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "get_target_info_from_target_show",
         return_value=_MOCK_ARGS["ffx_target_show_object"],
         autospec=True,
@@ -979,7 +983,7 @@ class FfxTests(unittest.TestCase):
 
         mock_ffx_get_target_info_from_target_show.assert_called()
 
-    @mock.patch.object(ffx.FFX, "run", return_value="", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "run", return_value="", autospec=True)
     def test_wait_for_rcs_connection(self, mock_ffx_run: mock.Mock) -> None:
         """Test case for ffx.wait_for_rcs_connection()"""
         self.ffx_obj_with_ip.wait_for_rcs_connection()
@@ -988,7 +992,7 @@ class FfxTests(unittest.TestCase):
         self.assertEqual(kwargs["cmd"], ["target", "wait", "--timeout", "0"])
         self.assertIsNone(kwargs["timeout"])
 
-    @mock.patch.object(ffx.FFX, "run", return_value="", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "run", return_value="", autospec=True)
     def test_wait_for_rcs_connection_with_timeout(
         self, mock_ffx_run: mock.Mock
     ) -> None:
@@ -1001,7 +1005,9 @@ class FfxTests(unittest.TestCase):
         self.assertEqual(kwargs["cmd"], ["target", "wait", "--timeout", "10"])
         self.assertGreater(kwargs["timeout"], 10)
 
-    @mock.patch.object(ffx.FFX, "wait_for_rcs_connection", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl, "wait_for_rcs_connection", autospec=True
+    )
     def test_check_connection_with_timeout(
         self, mock_wait_for_rcs_connection: mock.Mock
     ) -> None:
@@ -1013,9 +1019,11 @@ class FfxTests(unittest.TestCase):
         )
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
-        side_effect=errors.DeviceNotConnectedError(ffx._DEVICE_NOT_CONNECTED),
+        side_effect=errors.DeviceNotConnectedError(
+            ffx_impl._DEVICE_NOT_CONNECTED
+        ),
         autospec=True,
     )
     def test_wait_for_rcs_connection_with_timeout_raises(
@@ -1028,14 +1036,14 @@ class FfxTests(unittest.TestCase):
         mock_ffx_run.assert_called_once()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value=json.dumps(
             [dict(_FFX_TARGET_INFO, rcs_state="N")],
         ),
         autospec=True,
     )
-    @mock.patch.object(ffx, "time", autospec=True)
+    @mock.patch.object(ffx_impl, "time", autospec=True)
     def test_wait_for_rcs_connection_target_name_with_timeout_raises(
         self, mock_time: mock.Mock, mock_ffx_run: mock.Mock
     ) -> None:
@@ -1050,7 +1058,7 @@ class FfxTests(unittest.TestCase):
         mock_time.sleep.assert_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value=_MOCK_ARGS["ffx_target_list_output"],
         autospec=True,
@@ -1067,7 +1075,7 @@ class FfxTests(unittest.TestCase):
             log_status_on_failure=False,
         )
 
-    @mock.patch.object(ffx.FFX, "run", return_value="", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "run", return_value="", autospec=True)
     def test_wait_for_rcs_disconnection(self, mock_ffx_run: mock.Mock) -> None:
         """Test case for ffx.wait_for_rcs_disconnection()"""
         self.ffx_obj_with_ip.wait_for_rcs_disconnection()
@@ -1152,7 +1160,7 @@ class FfxTests(unittest.TestCase):
 
         mock_host_shell_run.assert_called_once()
 
-    @mock.patch.object(ffx.FFX, "get_target_status")
+    @mock.patch.object(ffx_impl.FfxImpl, "get_target_status")
     @mock.patch("honeydew.utils.host_shell.run")
     def test_run_with_log_status_disabled(
         self, mock_host_shell: mock.Mock, mock_triage: mock.Mock
@@ -1167,7 +1175,7 @@ class FfxTests(unittest.TestCase):
 
         mock_triage.assert_not_called()
 
-    @mock.patch.object(ffx.FFX, "get_target_status")
+    @mock.patch.object(ffx_impl.FfxImpl, "get_target_status")
     @mock.patch("honeydew.utils.host_shell.run")
     def test_run_with_log_status_enabled_default(
         self, mock_host_shell: mock.Mock, mock_triage: mock.Mock
@@ -1222,9 +1230,12 @@ class FfxTests(unittest.TestCase):
         mock_host_run.assert_called_once()
 
     @mock.patch.object(
-        ffx.FFX, "_check_running_monitor", return_value=True, autospec=True
+        ffx_impl.FfxImpl,
+        "_check_running_monitor",
+        return_value=True,
+        autospec=True,
     )
-    @mock.patch.object(ffx.FFX, "run")
+    @mock.patch.object(ffx_impl.FfxImpl, "run")
     def test_notify_intentional_disconnect(
         self, mock_run: mock.Mock, mock_check_monitor: mock.Mock
     ) -> None:
@@ -1240,13 +1251,16 @@ class FfxTests(unittest.TestCase):
             ],
             include_target=False,
             log_status_on_failure=False,
-            timeout=ffx._NOTIFY_INTENTIONAL_DISCONNECT_TIMEOUT_SECS,
+            timeout=ffx_impl._NOTIFY_INTENTIONAL_DISCONNECT_TIMEOUT_SECS,
         )
 
     @mock.patch.object(
-        ffx.FFX, "_check_running_monitor", return_value=False, autospec=True
+        ffx_impl.FfxImpl,
+        "_check_running_monitor",
+        return_value=False,
+        autospec=True,
     )
-    @mock.patch.object(ffx.FFX, "run")
+    @mock.patch.object(ffx_impl.FfxImpl, "run")
     def test_notify_intentional_disconnect_no_monitor(
         self, mock_run: mock.Mock, mock_check_monitor: mock.Mock
     ) -> None:
@@ -1256,10 +1270,13 @@ class FfxTests(unittest.TestCase):
         mock_run.assert_not_called()
 
     @mock.patch.object(
-        ffx.FFX, "_check_running_monitor", return_value=True, autospec=True
+        ffx_impl.FfxImpl,
+        "_check_running_monitor",
+        return_value=True,
+        autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         side_effect=ffx_errors.FfxCommandError("Arbitrary failure"),
     )
@@ -1273,10 +1290,13 @@ class FfxTests(unittest.TestCase):
         mock_run.assert_called_once()
 
     @mock.patch.object(
-        ffx.FFX, "_check_running_monitor", return_value=True, autospec=True
+        ffx_impl.FfxImpl,
+        "_check_running_monitor",
+        return_value=True,
+        autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX, "run", side_effect=signals.TestAbortAll("abort")
+        ffx_impl.FfxImpl, "run", side_effect=signals.TestAbortAll("abort")
     )
     def test_notify_intentional_disconnect_propagates_unexpected_exceptions(
         self, mock_run: mock.Mock, mock_check_monitor: mock.Mock
@@ -1288,7 +1308,7 @@ class FfxTests(unittest.TestCase):
         mock_run.assert_called_once()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "get_target_status",
         side_effect=signals.TestAbortAll("abort"),
     )
@@ -1306,7 +1326,7 @@ class FfxTests(unittest.TestCase):
         mock_triage.assert_called_once()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "get_target_status",
         side_effect=ffx_errors.FfxTargetStatusError("status failed"),
     )

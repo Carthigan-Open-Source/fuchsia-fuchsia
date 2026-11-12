@@ -136,7 +136,7 @@ class TracingUsingFfx(tracing.Tracing):
         start_timeout_milliseconds: int | None = None,
         buffering_mode: f_tracing.BufferingMode | None = None,
         defer_transfer: bool | None = None,
-        compression: bool | None = True,
+        compression: bool | None = None,
     ) -> None:
         """Initializes a trace session.
 

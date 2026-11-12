@@ -49,7 +49,10 @@ class PowerSwitchUsingSynaccessTests(unittest.TestCase):
             ],
             autospec=True,
         ) as mock_send_http_request:
-            self.assertEqual(self.pdu_obj.status(), {"1": False, "2": True})
+            self.assertEqual(
+                self.pdu_obj._status(),  # pylint: disable=protected-access
+                {"1": False, "2": True},
+            )
             self.pdu_obj.power_on(outlet=1)
             self.pdu_obj.power_off(outlet=2)
 

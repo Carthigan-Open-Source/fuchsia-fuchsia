@@ -57,7 +57,7 @@ from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.fastboot import fastboot
 from honeydew.transports.ffx import config as ffx_config
 from honeydew.transports.ffx import errors as ffx_errors
-from honeydew.transports.ffx import ffx, ffx_with_monitor
+from honeydew.transports.ffx import ffx_impl, ffx_with_monitor
 from honeydew.transports.fuchsia_controller import errors as fc_errors
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
@@ -269,7 +269,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
                 autospec=True,
             ) as mock_fc_create_context,
             mock.patch.object(
-                ffx.FFX,
+                ffx_impl.FfxImpl,
                 "check_connection",
                 autospec=True,
             ) as mock_ffx_check_connection,
@@ -349,7 +349,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         return_value=None,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "serial_number",
         new_callable=mock.PropertyMock,
         return_value="ffx-serial-1234",
@@ -388,7 +388,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.fd_fc_obj._device_info = device_info
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "serial_number",
         new_callable=mock.PropertyMock,
         side_effect=ffx_errors.FfxCommandError("FFX error"),
@@ -418,7 +418,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.fd_fc_obj._device_info = device_info
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "serial_number",
         new_callable=mock.PropertyMock,
         side_effect=signals.TestAbortAll("abort"),
@@ -450,7 +450,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         """Test case to make sure fuchsia_device supports ffx transport."""
         self.assertIsInstance(
             self.fd_fc_obj.ffx,
-            ffx.FFX,
+            ffx_impl.FfxImpl,
         )
         self.assertNotIsInstance(
             self.fd_fc_obj.ffx,
@@ -548,7 +548,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value="test.hardwarepowercontrol.Service",
         autospec=True,
@@ -562,7 +562,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         autospec=True,
     )
@@ -581,7 +581,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         autospec=True,
     )
@@ -602,7 +602,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.fd_fc_obj.virtual_audio  # pylint: disable=pointless-statement
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value='{"instances": [{"moniker": "core/starnix_runner/kernels:kernel"}]}',
         autospec=True,
@@ -620,7 +620,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_ffx_run.assert_called_once()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value='{"instances": [{"moniker": "core/starnix_runner/kernels:kernel"}]}',
         autospec=True,
@@ -744,7 +744,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.fd_fc_obj._config = original_config
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "check_connection",
         autospec=True,
     )
@@ -760,7 +760,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_ffx_check_connection.assert_called_once()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "check_connection",
         autospec=True,
     )
@@ -835,7 +835,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             )
             with (
                 mock.patch.object(
-                    ffx.FFX,
+                    ffx_impl.FfxImpl,
                     "check_connection",
                     autospec=True,
                 ),
@@ -873,7 +873,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.fd_fc_obj._config = original_config
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         autospec=True,
     )
@@ -922,7 +922,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         return_value=None,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value="".join(wlan_policy._REQUIRED_CAPABILITIES),
         autospec=True,
@@ -959,7 +959,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         autospec=True,
     )
@@ -993,7 +993,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
 
     # List all the tests related to static properties
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "get_target_board",
         return_value=_MOCK_ARGS["board"],
         autospec=True,
@@ -1034,7 +1034,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.fd_fc_obj.model(), "default-model")
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "get_target_product",
         return_value=_MOCK_ARGS["product"],
         autospec=True,
@@ -1167,7 +1167,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         "check_connection",
         autospec=True,
     )
-    @mock.patch.object(ffx.FFX, "check_connection", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
     def test_health_check_fc(
         self,
         mock_ffx_check_connection: mock.Mock,
@@ -1197,7 +1197,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "check_connection",
         side_effect=ffx_errors.FfxConnectionError("ffx connection error"),
         autospec=True,
@@ -1297,7 +1297,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "check_connection",
         autospec=True,
     )
@@ -1396,7 +1396,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         name_func=_custom_test_name_func,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         autospec=True,
     )
@@ -1451,7 +1451,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         name_func=_custom_test_name_func,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         autospec=True,
     )
@@ -1471,7 +1471,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_ffx_run.assert_called_once()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         autospec=True,
     )
@@ -1613,7 +1613,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             await self.fd_fc_obj.power_cycle()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "notify_intentional_disconnect",
         autospec=True,
     )
@@ -1659,7 +1659,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_on_device_boot.assert_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "notify_intentional_disconnect",
         autospec=True,
     )
@@ -1730,7 +1730,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         power_switch.power_off.assert_not_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "notify_intentional_disconnect",
         autospec=True,
     )
@@ -1784,7 +1784,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             await self.fd_fc_obj.suspend()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "notify_intentional_disconnect",
         autospec=True,
     )
@@ -1965,7 +1965,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_send_snapshot_command.assert_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "wait_for_rcs_disconnection",
         autospec=True,
     )
@@ -1978,7 +1978,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_ffx_wait_for_rcs_disconnection.assert_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "wait_for_rcs_disconnection",
         side_effect=ffx_errors.FfxCommandError("error"),
         autospec=True,
@@ -2066,7 +2066,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "wait_for_rcs_connection",
         autospec=True,
     )
@@ -2098,7 +2098,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "wait_for_rcs_connection",
         autospec=True,
     )
@@ -2131,7 +2131,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         return_value=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "wait_for_rcs_connection",
         side_effect=ffx_errors.FfxCommandError("error"),
         autospec=True,
@@ -2740,7 +2740,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_fc_connect_device_proxy.assert_called()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value='{"instances": [{"moniker": "core/starnix_runner/kernels:kernel"}]}',
         autospec=True,
@@ -2752,7 +2752,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_ffx.assert_called_once()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value='{"instances": []}',
         autospec=True,
@@ -2766,7 +2766,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_ffx.assert_called_once()
 
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         side_effect=ffx_errors.FfxCommandError("error"),
         autospec=True,
@@ -2788,7 +2788,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value=_MOCK_ARGS["ffx_target_ssh_address_output"],
         autospec=True,
@@ -2803,7 +2803,8 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             await self.fd_fc_obj.resolve_device_address()
         mock_ffx_run.assert_called_once_with(
             self.fd_fc_obj.ffx,
-            cmd=ffx._FFX_CMDS["TARGET_ADDRESS"] + [self.fd_fc_obj.device_name],
+            cmd=ffx_impl._FFX_CMDS["TARGET_ADDRESS"]
+            + [self.fd_fc_obj.device_name],
             include_target=False,
             log_status_on_failure=False,
         )
@@ -2816,7 +2817,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "check_connection",
         autospec=True,
     )
@@ -2831,7 +2832,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value=json.dumps(
             [
@@ -2864,11 +2865,13 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             address=custom_types.UsbAddress(target_id=3),
             serial_socket=_INPUT_ARGS["device_serial_socket"],
         )
+        assert isinstance(self.fd_fc_obj.ffx, ffx_impl.FfxImpl)
         self.fd_fc_obj.ffx._target_addr = custom_types.UsbAddress(target_id=3)
         await self.fd_fc_obj.resolve_device_address()
         mock_ffx_run.assert_called_once_with(
             self.fd_fc_obj.ffx,
-            cmd=ffx._FFX_CMDS["TARGET_ADDRESS"] + [self.fd_fc_obj.device_name],
+            cmd=ffx_impl._FFX_CMDS["TARGET_ADDRESS"]
+            + [self.fd_fc_obj.device_name],
             include_target=False,
             log_status_on_failure=False,
         )
@@ -2891,7 +2894,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         return_value="not a json",
         autospec=True,
@@ -2914,7 +2917,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
     )
     @mock.patch.object(
-        ffx.FFX,
+        ffx_impl.FfxImpl,
         "run",
         side_effect=signals.TestAbortAll("abort"),
         autospec=True,

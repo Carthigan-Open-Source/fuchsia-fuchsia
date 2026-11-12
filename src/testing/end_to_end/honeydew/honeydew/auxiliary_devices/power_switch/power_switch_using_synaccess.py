@@ -63,7 +63,7 @@ class PowerSwitchUsingSynaccess(power_switch.PowerSwitch):
         except Exception as err:
             raise PowerSwitchSynaccessError(err) from err
 
-    def status(self) -> dict[str, bool]:
+    def _status(self) -> dict[str, bool]:
         """Returns the status of the np02b outlets.
 
         Return:
