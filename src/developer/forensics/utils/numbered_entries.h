@@ -12,7 +12,8 @@
 namespace forensics {
 
 // Returns the numbers of the files in |dir| that are named after a non-negative integer, e.g. 12
-// for "12", sorted in ascending order.
+// for "12", sorted in ascending order. Names with leading zeros, like "012", are skipped, so
+// callers can rebuild a file's path from its number with std::to_string().
 //
 // Returns an empty vector if |dir| can't be read.
 std::vector<uint64_t> GetNumberedFiles(const std::string& dir);

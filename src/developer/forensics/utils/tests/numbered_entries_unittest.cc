@@ -53,6 +53,14 @@ TEST_F(NumberedEntriesTest, SkipsNonNumericNames) {
   EXPECT_THAT(GetNumberedFiles(Dir()), ElementsAre(1u));
 }
 
+TEST_F(NumberedEntriesTest, SkipsNamesWithLeadingZeros) {
+  WriteFile("1");
+  WriteFile("01");
+  WriteFile("00");
+
+  EXPECT_THAT(GetNumberedFiles(Dir()), ElementsAre(1u));
+}
+
 TEST_F(NumberedEntriesTest, SkipsDirectories) {
   WriteFile("1");
   CreateDirectory("2");

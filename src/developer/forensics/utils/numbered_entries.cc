@@ -16,10 +16,10 @@ namespace forensics {
 namespace {
 
 // Returns the non-negative integer that |name| is named after, e.g. 12 for "12", or std::nullopt
-// if |name| isn't a non-negative integer.
+// if |name| isn't a non-negative integer or has leading zeros, like "012".
 std::optional<uint64_t> ParseEntryNumber(const std::string& name) {
   uint64_t number = 0;
-  if (!fxl::StringToNumberWithError(name, &number)) {
+  if (!fxl::StringToNumberWithError(name, &number) || std::to_string(number) != name) {
     return std::nullopt;
   }
 
