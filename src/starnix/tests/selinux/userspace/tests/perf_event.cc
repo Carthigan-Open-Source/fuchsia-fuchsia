@@ -714,7 +714,7 @@ TEST(PerfEventTest, ParanoidMinusOneRequiresCpuPermission) {
   if (!test_helper::IsStarnix()) {
     GTEST_SKIP() << "Only Starnix requires `perf_event { cpu }` when the capability is waived";
   }
-  // Starnix samples job-wide regardless of the target (https://fxbug.dev/398914921), so when a
+  // Starnix samples job-wide regardless of the target (https://fxbug.dev/427246425), so when a
   // low `perf_event_paranoid` waives the capability requirement it requires `perf_event { cpu }`
   // instead, even for events that would otherwise not need it.
   auto paranoid = test_helper::ScopedPerfEventParanoid(-1);

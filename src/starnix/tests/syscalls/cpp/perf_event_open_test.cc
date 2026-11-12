@@ -567,7 +567,7 @@ perf_event_attr example_sampling_attr(uint64_t sample_type) {
   return attr;
 }
 
-// TODO(https://fxbug.dev/398914921): The Linux version of this test will fail because
+// TODO(https://fxbug.dev/377907132): The Linux version of this test will fail because
 // we are currently testing against semi-hardcoded values in the Starnix implementation.
 // Use better EXPECT statements when we grab real values.
 //
@@ -743,7 +743,7 @@ TEST(PerfEventOpenTest, MmapMetadataPageIsValid) {
   }
 }
 
-// TODO(https://fxbug.dev/398914921): The Linux version of this test will fail because
+// TODO(https://fxbug.dev/377907132): The Linux version of this test will fail because
 // we are currently testing against semi-hardcoded values in the Starnix implementation.
 // Use better EXPECT statements when we grab real values.
 TEST(PerfEventOpenTest, MmapFirstRecordPageIsValid) {
@@ -1287,7 +1287,7 @@ TEST_F(PerfEventParanoidTest, OneRequiresCapabilityForCpuWideEvents) {
       EXPECT_THAT(TrySoftwareEvent(/*all_tasks=*/true, exclude_kernel),
                   SyscallFailsWithErrno(EACCES))
           << "exclude_kernel=" << exclude_kernel;
-      // Starnix samples job-wide regardless of the target (https://fxbug.dev/398914921), so it
+      // Starnix samples job-wide regardless of the target (https://fxbug.dev/427246425), so it
       // also requires the capability for events on the calling task.
       if (test_helper::IsStarnix()) {
         EXPECT_THAT(TrySoftwareEvent(/*all_tasks=*/false, exclude_kernel),
@@ -1308,7 +1308,7 @@ TEST_F(PerfEventParanoidTest, TwoRequiresCapability) {
     EXPECT_THAT(TrySoftwareEvent(/*all_tasks=*/false, /*exclude_kernel=*/false),
                 SyscallFailsWithErrno(EACCES));
     if (test_helper::IsStarnix()) {
-      // Starnix samples job-wide regardless of the target (https://fxbug.dev/398914921), so it
+      // Starnix samples job-wide regardless of the target (https://fxbug.dev/427246425), so it
       // also requires the capability for events on the calling task.
       EXPECT_THAT(TrySoftwareEvent(/*all_tasks=*/false, /*exclude_kernel=*/true),
                   SyscallFailsWithErrno(EACCES));
