@@ -130,18 +130,21 @@ zx_status_t QueuePair::Submit(cpp20::span<uint8_t> submission_data,
     return ZX_ERR_INVALID_ARGS;
   }
 
-  // Allocate a new submission
-  size_t index = submission_.NextIndex();
-  TransactionData& txn_data = txns_[index];
-  if (txn_data.active) {
-    // TODO(https://fxbug.dev/42053036): Consider decoupling the submission queue from the tracking
-    // of outstanding transactions. We tie a transaction's state to its submission queue slot, even
-    // if the submission entry has already been consumed by the controller.
+  // Allocate a free transaction slot decoupled from the submission queue index so a single
+  // long-running command cannot block subsequent submissions when the submission ring wraps around.
+  std::optional<size_t> index;
+  for (size_t i = 0; i < txns_.size(); i++) {
+    size_t candidate = (submission_.NextIndex() + i) % txns_.size();
+    if (!txns_[candidate].active) {
+      index = candidate;
+      break;
+    }
+  }
+  if (!index.has_value()) {
     return ZX_ERR_SHOULD_WAIT;
   }
+  TransactionData& txn_data = txns_[*index];
   txn_data.ClearExceptPrp();
-  txn_data.io_cmd = io_cmd;
-  txn_data.data_vmo = data_vmo;
 
   // We only peek here so that if the transaction setup fails somewhere we can easily roll-back
   auto submission = static_cast<Submission*>(submission_.Peek());
@@ -150,7 +153,7 @@ zx_status_t QueuePair::Submit(cpp20::span<uint8_t> submission_data,
 
   // We do not support metadata.
   submission->metadata_pointer = 0;
-  submission->set_cid(static_cast<uint32_t>(index)).set_fused(0).set_data_transfer_mode(0);
+  submission->set_cid(static_cast<uint32_t>(*index)).set_fused(0).set_data_transfer_mode(0);
 
   if (data_vmo.has_value()) {
     // Page offset of first page of transfer
@@ -192,7 +195,7 @@ zx_status_t QueuePair::Submit(cpp20::span<uint8_t> submission_data,
       return status;
     }
 
-    fdf::trace("Submitting transaction #{} command {}: op={}, pages={}", index,
+    fdf::trace("Submitting transaction #{} command {}: op={}, pages={}", *index,
                static_cast<const void*>(io_cmd), options == ZX_BTI_PERM_WRITE ? "RD" : "WR",
                page_count);
 
@@ -207,6 +210,8 @@ zx_status_t QueuePair::Submit(cpp20::span<uint8_t> submission_data,
 
   // We used Peek() before, so advance the pointer, and mark the transaction as in-flight.
   submission_.Next();
+  txn_data.io_cmd = io_cmd;
+  txn_data.data_vmo = data_vmo;
   txn_data.active = true;
 
   // Ring the doorbell.

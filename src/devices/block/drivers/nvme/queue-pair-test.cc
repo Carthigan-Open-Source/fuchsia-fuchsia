@@ -267,6 +267,79 @@ TEST_F(QueuePairTest, TestCheckCompletionsInvalidCommandId) {
   EXPECT_EQ(io_cmd, nullptr);
 }
 
+TEST_F(QueuePairTest, TestSubmitRingWraparoundWithSlowTransaction) {
+  auto pair = QueuePair::Create(fake_bti_.borrow(), 0, 4, caps_, mmio_, /*prealloc_prp=*/false);
+  ASSERT_OK(pair.status_value());
+
+  doorbell_ring_ = [](bool, size_t, uint16_t) {};
+
+  IoCommand slow_cmd;
+  IoCommand fast_cmd1;
+  IoCommand fast_cmd2;
+  IoCommand fast_cmd3;
+  IoCommand wrapped_cmd;
+
+  Submission s(0x02);
+  // Submit slow_cmd at ring index 0 (CID 0) and fast_cmd1 at ring index 1 (CID 1).
+  ASSERT_OK(pair->Submit(s, std::nullopt, 0, 0, &slow_cmd));
+  ASSERT_OK(pair->Submit(s, std::nullopt, 0, 0, &fast_cmd1));
+
+  Completion* completions = static_cast<Completion*>(pair->completion().head());
+  memset(completions, 0, sizeof(*completions) * pair->completion().entry_count());
+
+  // Complete fast_cmd1 (CID 1) out-of-order while slow_cmd (CID 0) remains in flight.
+  // Controller reports sq_head = 2, freeing submission ring slots 0 and 1.
+  completions[0].set_command_id(1);
+  completions[0].set_phase(1);
+  completions[0].set_sq_head(2);
+
+  Completion* completion = nullptr;
+  IoCommand* completed_cmd = nullptr;
+  ASSERT_EQ(pair->CheckForNewCompletion(&completion, &completed_cmd), ZX_OK);
+  EXPECT_EQ(completed_cmd, &fast_cmd1);
+
+  // Submit fast_cmd2 (ring index 2) and fast_cmd3 (ring index 3), then complete both so sq_head
+  // advances to 0 and submission_.NextIndex() wraps around to 0 while txns_[0] is still active.
+  ASSERT_OK(pair->Submit(s, std::nullopt, 0, 0, &fast_cmd2));
+  ASSERT_OK(pair->Submit(s, std::nullopt, 0, 0, &fast_cmd3));
+
+  completions[1].set_command_id(2);
+  completions[1].set_phase(1);
+  completions[1].set_sq_head(3);
+  completions[2].set_command_id(3);
+  completions[2].set_phase(1);
+  completions[2].set_sq_head(0);
+
+  ASSERT_EQ(pair->CheckForNewCompletion(&completion, &completed_cmd), ZX_OK);
+  EXPECT_EQ(completed_cmd, &fast_cmd2);
+  ASSERT_EQ(pair->CheckForNewCompletion(&completion, &completed_cmd), ZX_OK);
+  EXPECT_EQ(completed_cmd, &fast_cmd3);
+  pair->RingCompletionDb();
+
+  // Ring index is now back at 0 while txns_[0] (slow_cmd) is still active.
+  // Submitting wrapped_cmd must allocate a free CID (CID 1) instead of returning
+  // ZX_ERR_SHOULD_WAIT.
+  ASSERT_EQ(pair->submission().NextIndex(), 0u);
+  ASSERT_TRUE(txn(pair.value().get(), 0).active);
+  ASSERT_OK(pair->Submit(s, std::nullopt, 0, 0, &wrapped_cmd));
+
+  Submission* submissions = static_cast<Submission*>(pair->submission().head());
+  EXPECT_EQ(submissions[0].cid(), 1u);
+
+  // Complete wrapped_cmd (CID 1) and slow_cmd (CID 0, phase toggled after wrap at index 4).
+  completions[3].set_command_id(1);
+  completions[3].set_phase(1);
+  completions[3].set_sq_head(1);
+  completions[0].set_command_id(0);
+  completions[0].set_phase(0);
+  completions[0].set_sq_head(1);
+
+  ASSERT_EQ(pair->CheckForNewCompletion(&completion, &completed_cmd), ZX_OK);
+  EXPECT_EQ(completed_cmd, &wrapped_cmd);
+  ASSERT_EQ(pair->CheckForNewCompletion(&completion, &completed_cmd), ZX_OK);
+  EXPECT_EQ(completed_cmd, &slow_cmd);
+}
+
 TEST_F(QueuePairTest, TestSubmitWithDataOnePage) {
   auto pair = QueuePair::Create(fake_bti_.borrow(), 0, 100, caps_, mmio_, /*prealloc_prp=*/false);
   ASSERT_OK(pair.status_value());

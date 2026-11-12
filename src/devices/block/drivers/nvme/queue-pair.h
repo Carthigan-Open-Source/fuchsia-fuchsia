@@ -115,8 +115,7 @@ class QueuePair {
   Queue completion_;
   // Submission queue.
   Queue submission_;
-  // This is an array of data associated with each transaction.
-  // Each transaction's ID is equal to its index in the queue, and this array works the same way.
+  // Array of data associated with each transaction, indexed by its command ID (CID).
   fbl::Vector<TransactionData> txns_;
   // Entries in the completion queue with phase equal to this are done.
   uint8_t completion_ready_phase_ = 1;

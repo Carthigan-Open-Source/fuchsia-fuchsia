@@ -302,6 +302,59 @@ TEST_F(NvmeTest, NamespaceWriteTest) {
   client.value().reset();
 }
 
+TEST_F(NvmeTest, InvalidIoRequestFreesCommandAndRepliesWithoutDeadlock) {
+  fake_nvme::FakeNamespace fake_ns;
+  TestNvme::controller_.AddNamespace(1, fake_ns);
+  TestNvme::controller_.AddIoCommand(
+      IoCommandOpcode::kRead,
+      [](Submission& submission, const TransactionData& data, Completion& completion) {
+        completion.set_status_code_type(StatusCodeType::kGeneric)
+            .set_status_code(GenericStatus::kSuccess);
+      });
+  driver_test().runtime().StartBackgroundDispatcher();
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  auto [volume_client, volume_server] = fidl::Endpoints<fuchsia_storage_block::Block>::Create();
+  driver_test().RunInDriverContext([&volume_server](TestNvme& driver) mutable {
+    Namespace* ns = driver.namespaces()[0].get();
+    ns->ServeRequests(std::move(volume_server));
+  });
+
+  zx::result<std::unique_ptr<block_client::RemoteBlockDevice>> client =
+      block_client::RemoteBlockDevice::Create(std::move(volume_client));
+  ASSERT_OK(client);
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+  ::storage::Vmoid vmoid;
+  ASSERT_OK(client.value()->BlockAttachVmo(vmo, &vmoid));
+
+  // Issue more than kMaxRequests (64) out-of-range reads to verify Namespace::OnRequests error
+  // paths neither deadlock on Namespace::lock_ nor leak IoCommand slots.
+  for (size_t i = 0; i < 70; ++i) {
+    BlockFifoRequest out_of_range = {
+        .command = {.opcode = BLOCK_OPCODE_READ, .flags = 0},
+        .vmoid = vmoid.get(),
+        .length = 1,
+        .vmo_offset = 0,
+        .dev_offset = 1024,
+    };
+    EXPECT_STATUS(client.value()->FifoTransaction(&out_of_range, 1), ZX_ERR_OUT_OF_RANGE);
+  }
+
+  BlockFifoRequest valid_read = {
+      .command = {.opcode = BLOCK_OPCODE_READ, .flags = 0},
+      .vmoid = vmoid.get(),
+      .length = 1,
+      .vmo_offset = 0,
+      .dev_offset = 0,
+  };
+  EXPECT_OK(client.value()->FifoTransaction(&valid_read, 1));
+  ASSERT_OK(client.value()->BlockDetachVmo(std::move(vmoid)));
+  client.value().reset();
+}
+
 // TODO(https://fxbug.dev/510806838): Re-enable this test once nvme properly handles submitted
 // requests during teardown.
 TEST_F(NvmeTeardownTest, DISABLED_TeardownWithActiveClient) {
