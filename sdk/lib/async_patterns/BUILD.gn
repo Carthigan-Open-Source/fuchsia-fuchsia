@@ -4,8 +4,5 @@
 
 group("tests") {
   testonly = true
-  deps = [
-    "cpp:tests",
-    "testing/cpp:tests",
-  ]
+  deps = [ "testing/cpp:tests" ]
 }

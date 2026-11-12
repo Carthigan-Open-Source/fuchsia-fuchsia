@@ -23,6 +23,7 @@ idk_cc_source_library(
     # Widely used in GN, so GN visibility stays open via raw_overwrite; Bazel
     # visibility is limited to actual Bazel dependents.
     visibility = [
+        "//sdk/lib/async_patterns/cpp/tests:__pkg__",
         "//src/lib/testing/loop_fixture:__pkg__",
         "//src/power/testing/system-integration/util:__pkg__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
