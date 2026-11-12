@@ -21,6 +21,7 @@ cml_shard(
     name = "meta/nested_component_manager.shard",
     shard = "meta/nested_component_manager.shard.cml",
     visibility = [
+        "//examples/components/runner/colocated/integration_tests:__pkg__",
         "//src/lib/fuchsia-component-test/tests:__pkg__",
         "//src/sys/component_manager/tests:__subpackages__",
     ],
@@ -76,6 +77,7 @@ expect_includes(
     name = "includes",
     includes = ["//sdk/lib/sys/component:realm_builder.shard"],
     visibility = [
+        "//examples/components/runner/colocated/integration_tests:__pkg__",
         "//sdk/lib/sys/component/cpp/testing:__pkg__",
         "//src/lib/fidl/rust/fidl-contrib:__pkg__",
         "//src/lib/fuchsia-component-test/tests:__pkg__",

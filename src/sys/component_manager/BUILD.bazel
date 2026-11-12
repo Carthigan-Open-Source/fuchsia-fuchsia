@@ -483,6 +483,7 @@ fx_component(
     testonly = True,
     compiled_manifest = ":component-manager-realm-builder-cmp-manifest",
     visibility = [
+        "//examples/components/runner/colocated/integration_tests:__pkg__",
         "//src/lib/fuchsia-component-test/tests:__pkg__",
         "//src/sys/component_manager:__subpackages__",
     ],

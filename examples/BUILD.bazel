@@ -15,6 +15,7 @@ test_suite(
         "//examples/components/dictionaries:dictionary-examples_test",
         "//examples/components/dynamic:tests_test",
         "//examples/components/runner/colocated:tests",
+        "//examples/components/runner/colocated/integration_tests:tests",
         "//examples/components/storage:unittest_package_test",
         "//examples/cpp/synchronization_checker:cpp-examples-synchronization-checker-test",
         "//examples/diagnostics/inspect/rust-ergonomic:ergonomic-inspect-tests",
