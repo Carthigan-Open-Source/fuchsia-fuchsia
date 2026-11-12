@@ -117,13 +117,10 @@ typedef struct zxio_fsverity_descriptor {
 // Storage for the |zxio_ops_t| implementation.
 // All |zxio_t| implementations must fit within this space.
 typedef struct zxio_private {
-  uint64_t reserved[30];
+  uint64_t reserved[8];
 } zxio_private_t;
 
 // The storage backing a |zxio_t|.
-//
-// NOTE: users of this type should take care that it is possible for some types
-// of ZXIO objects to be self referential and therefore not trivially movable.
 typedef struct zxio_storage {
   zxio_t io;
   zxio_private_t reserved;

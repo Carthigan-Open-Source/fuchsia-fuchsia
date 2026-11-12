@@ -525,7 +525,7 @@ pub type zxio_fsverity_descriptor_t = zxio_fsverity_descriptor;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct zxio_private {
-    pub reserved: [u64; 30usize],
+    pub reserved: [u64; 8usize],
 }
 pub type zxio_private_t = zxio_private;
 #[repr(C)]
@@ -559,12 +559,6 @@ pub struct zxio_verification_options {
 pub type zxio_verification_options_t = zxio_verification_options;
 pub type zxio_selinux_context_state_t = u8;
 #[repr(C)]
-#[derive(Debug, Default, Copy, Clone)]
-pub struct zxio_node_attr_zxio_fscrypt_policy_t {
-    pub key_identifier: [u8; 16usize],
-    pub flags: u8,
-}
-#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct zxio_node_attr {
     pub protocols: zxio_node_protocols_t,
@@ -593,7 +587,13 @@ pub struct zxio_node_attr {
     pub object_type: zxio_object_type_t,
     pub encryption_policy: zxio_node_attr_zxio_fscrypt_policy_t,
     pub has: zxio_node_attr_zxio_node_attr_has_t,
-    pub __bindgen_padding_2: [u8; 1usize],
+    pub __bindgen_padding_2: u8,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct zxio_node_attr_zxio_fscrypt_policy_t {
+    pub key_identifier: [u8; 16usize],
+    pub flags: u8,
 }
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
