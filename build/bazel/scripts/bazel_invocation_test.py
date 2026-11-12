@@ -33,16 +33,27 @@ class SocketEnvVarsTest(unittest.TestCase):
             },
         )
 
-    def test_both_sockets(self) -> None:
+    def test_bes_socket_only(self) -> None:
+        env = bi.socket_env_vars(bes_socket="/tmp/fake-bes.sock")
+        self.assertEqual(
+            env,
+            {
+                bi.ENV_BAZEL_BES_SOCKET: "/tmp/fake-bes.sock",
+            },
+        )
+
+    def test_all_sockets(self) -> None:
         env = bi.socket_env_vars(
             rbe_socket="/tmp/fake-rbe.sock",
             resultstore_socket="/tmp/fake-rs.sock",
+            bes_socket="/tmp/fake-bes.sock",
         )
         self.assertEqual(
             env,
             {
                 bi.ENV_BAZEL_RBE_SOCKET: "/tmp/fake-rbe.sock",
                 bi.ENV_BAZEL_RESULTSTORE_SOCKET: "/tmp/fake-rs.sock",
+                bi.ENV_BAZEL_BES_SOCKET: "/tmp/fake-bes.sock",
             },
         )
 
@@ -141,6 +152,35 @@ class GenerateBazelrcTest(unittest.TestCase):
             lines,
             [
                 f"build:{bi.CONFIG_RESULTSTORE_COMMON} --bes_proxy=unix:///tmp/fake-rs.sock"
+            ],
+        )
+
+    def test_service_proxies_bes(self) -> None:
+        lines = list(
+            bi.generate_service_proxies_bazelrc(
+                {bi.ENV_BAZEL_BES_SOCKET: "/tmp/fake-bes.sock"}
+            )
+        )
+        self.assertEqual(
+            lines,
+            [
+                f"build:{bi.CONFIG_RESULTSTORE_COMMON} --bes_proxy=unix:///tmp/fake-bes.sock"
+            ],
+        )
+
+    def test_service_proxies_bes_precedence_over_resultstore(self) -> None:
+        lines = list(
+            bi.generate_service_proxies_bazelrc(
+                {
+                    bi.ENV_BAZEL_BES_SOCKET: "/tmp/fake-bes.sock",
+                    bi.ENV_BAZEL_RESULTSTORE_SOCKET: "/tmp/fake-rs.sock",
+                }
+            )
+        )
+        self.assertEqual(
+            lines,
+            [
+                f"build:{bi.CONFIG_RESULTSTORE_COMMON} --bes_proxy=unix:///tmp/fake-bes.sock"
             ],
         )
 

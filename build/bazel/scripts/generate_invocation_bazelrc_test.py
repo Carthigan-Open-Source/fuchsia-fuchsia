@@ -306,6 +306,19 @@ class ServiceProxiesBazelrcTest(unittest.TestCase):
             "build:_resultstore --bes_proxy=unix:///tmp/fake-rs.sock", rc
         )
 
+    def test_bes_proxy_socket(self) -> None:
+        env = {
+            bazel_inv.ENV_BAZEL_RBE_SOCKET: "/tmp/fake-rbe.sock",
+            bazel_inv.ENV_BAZEL_BES_SOCKET: "/tmp/fake-bes.sock",
+        }
+        rc = list(gen._service_proxies_bazelrc(env))
+        self.assertIn(
+            "build:_remote_common --remote_proxy=unix:///tmp/fake-rbe.sock", rc
+        )
+        self.assertIn(
+            "build:_resultstore --bes_proxy=unix:///tmp/fake-bes.sock", rc
+        )
+
     def test_rbe_casfs_virtualize_enabled(self) -> None:
         rc = set(
             gen._service_proxies_bazelrc(

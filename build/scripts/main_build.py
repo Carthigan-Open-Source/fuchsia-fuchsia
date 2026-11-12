@@ -202,7 +202,8 @@ class FuchsiaBuildConfig(object):
       fint_context_path: path to Fint context parameters if Fint wrapping is triggered
       output_metadata_json: path to write the structured metadata JSON of build artifacts
       remote_proxy_socket: path to the local RBE proxy socket if passed via CLI
-      resultstore_proxy_socket: path to the local ResultStore/BES proxy socket if passed via CLI
+      resultstore_proxy_socket: path to the local ResultStore proxy socket for rsproxy (deprecated for Bazel)
+      bes_proxy_socket: path to the local Build Event Service (BES) proxy socket for Bazel
       resultstore_instance: the target ResultStore instance name
       cas_instance: the target CAS instance name
       rbe_instance: the target RBE instance name
@@ -222,6 +223,7 @@ class FuchsiaBuildConfig(object):
     output_metadata_json: pathlib.Path | None = None
     remote_proxy_socket: pathlib.Path | None = None
     resultstore_proxy_socket: pathlib.Path | None = None
+    bes_proxy_socket: pathlib.Path | None = None
     resultstore_instance: str | None = None
     cas_instance: str | None = None
     rbe_instance: str | None = None
@@ -270,6 +272,7 @@ class FuchsiaBuildConfig(object):
             max_concurrency=args.max_concurrency,
             remote_proxy_socket=args.remote_proxy_socket,
             resultstore_proxy_socket=args.resultstore_proxy_socket,
+            bes_proxy_socket=args.bes_proxy_socket,
             resultstore_instance=args.resultstore_instance,
             cas_instance=args.cas_instance,
             rbe_instance=args.rbe_instance,
@@ -916,11 +919,12 @@ class FuchsiaBuildContext(object):
             # Override for rsproxy, through build/resultstore/fuchsia-rsproxy-wrap.sh:
             env["RS_rs_service"] = f"unix://{socket_str}"
 
-        # Consumed by Bazel invocation generators to route Bazel remote/resultstore traffic:
+        # Consumed by Bazel invocation generators to route Bazel remote/BES traffic:
         env.update(
             bazel_inv.socket_env_vars(
                 rbe_socket=self.config.remote_proxy_socket,
                 resultstore_socket=self.config.resultstore_proxy_socket,
+                bes_socket=self.config.bes_proxy_socket,
             )
         )
 
@@ -2430,7 +2434,13 @@ def _main_arg_parser() -> argparse.ArgumentParser:
         "--resultstore-proxy-socket",
         type=pathlib.Path,
         default=None,
-        help="Path to the local ResultStore/BES proxy socket.",
+        help="Path to the local ResultStore proxy socket for rsproxy (deprecated for Bazel).",
+    )
+    parser.add_argument(
+        "--bes-proxy-socket",
+        type=pathlib.Path,
+        default=None,
+        help="Path to the local Build Event Service (BES) proxy socket for Bazel.",
     )
     parser.add_argument(
         "--resultstore-instance",
