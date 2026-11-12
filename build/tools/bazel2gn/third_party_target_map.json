@@ -1,4 +1,5 @@
 {
+    "//:glm": "//third_party/glm",
     "@cobalt//:buckets_config": "//third_party/cobalt/src/lib/client/cpp:buckets_config",
     "@cobalt//:cobalt_registry_proto": "//third_party/cobalt/src/registry:cobalt_registry_proto",
     "@com_google_googletest//:gtest": "//third_party/googletest:gtest",

@@ -100,8 +100,8 @@ motivation, and comment annotations.
 -   [`bazel_migration.gni`](./bazel_migration.gni): Umbrella `.gni` file
     imported below the sentinel in all generated `BUILD.gn` files.
 -   [`third_party_target_map.json`](./third_party_target_map.json): Embedded
-    JSON table mapping external Bazel repo labels (`@...`) to
-    `//third_party/...` GN labels.
+    JSON table mapping external Bazel repo labels (`@...`) and root-package
+    third-party labels (e.g., `//:glm`) to `//third_party/...` GN labels.
 -   [`cmd/main.go`](./cmd/main.go): CLI host binary (`--gn_bin`,
     `--buildifier_bin`, `--fuchsia_dir`, `--directory_list`, `--check_only`,
     `--workers`) that discovers or reads target directories, formats
@@ -213,9 +213,10 @@ When adding support for a Bazel rule or attribute, check all five touchpoints:
     @bazel2gn:raw_overwrite:` (`# @bazel2gn:path_overwrite:` is rejected).
 -   **Third-party label mapping
     ([`third_party_target_map.json`](./third_party_target_map.json))**: External
-    repo labels (`@...`) are resolved via `third_party_target_map.json`
-    (embedded into `bazel2gn_lib` via `//go:embed`). Keep keys sorted and remove
-    mappings when external repositories are retired.
+    repo labels (`@...`) and root-package third-party labels (e.g., `//:glm`)
+    are resolved via `third_party_target_map.json` (embedded into `bazel2gn_lib`
+    via `//go:embed`). Keep keys sorted and remove mappings when external
+    repositories are retired.
 -   **Self-hosting build files**: [`BUILD.bazel`](./BUILD.bazel) is the source
     of truth for building `bazel2gn`. [`BUILD.gn`](./BUILD.gn) wraps `:bazel2gn`
     via `bazel_host_tool("bazel2gn")` and intentionally does **not** use the

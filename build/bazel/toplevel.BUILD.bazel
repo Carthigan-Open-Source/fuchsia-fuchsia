@@ -319,7 +319,7 @@ filegroup(
     visibility = ["//src/developer/ffx/plugins/assembly:__pkg__"],
 )
 
-# GLM header-only math library used by //src/ui/a11y/lib/testing.
+# GLM header-only math library.
 # third_party/glm has no BUILD.bazel file, so this target is defined in the
 # root package.
 fx_cc_library(
@@ -330,5 +330,5 @@ fx_cc_library(
         "third_party/glm/glm/**/*.inl",
     ]),
     includes = ["third_party/glm"],
-    visibility = ["//src/ui/a11y/lib/testing:__pkg__"],
+    visibility = ["//:__subpackages__"],
 )
