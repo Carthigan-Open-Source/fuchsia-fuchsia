@@ -5,6 +5,9 @@
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
-    ["simple_trace.fxt"],
-    visibility = ["//src/performance/lib/fxt/rust:__pkg__"],
+    [
+        "example_benchmark.fxt",
+        "simple_trace.fxt",
+    ],
+    visibility = ["//src/performance/lib/fxt/rust:__subpackages__"],
 )
