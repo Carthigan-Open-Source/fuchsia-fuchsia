@@ -266,10 +266,7 @@ def compute_clang_features(
                 ],
                 flag_groups = [
                     flag_group(
-                        flags = [
-                            # This flag will get applied after the default
-                            # set of flags so we can think of this as an override
-                            "-O1",
+                        flags = ([] if use_default_build_flags else ["-O1"]) + [
                             # Rewrite relative source paths in coverage mappings so they
                             # start with ../../ (matching GN and rustc's --remap-path-prefix=.=../..).
                             "-fcoverage-prefix-map==../../",
@@ -328,10 +325,9 @@ def compute_clang_features(
     # )
 
     # LINT.IfChange(coverage_rust)
-    coverage_rust_feature = feature(
-        name = "coverage-rust",
-        enabled = "coverage-rust" in enabled_features,
-        flag_sets = [
+    coverage_rust_flag_sets = []
+    if not use_default_build_flags:
+        coverage_rust_flag_sets.append(
             flag_set(
                 actions = action_names.all_compile_actions + action_names.all_link_actions,
                 flag_groups = [
@@ -345,23 +341,27 @@ def compute_clang_features(
                     with_feature_set(not_features = ["asan", "hwasan", "ubsan", "sancov", "coverage"]),
                 ],
             ),
-        ] + (
-            [
-                flag_set(
-                    actions = action_names.all_link_actions,
-                    flag_groups = [
-                        flag_group(
-                            flags = [
-                                "-Wl,-dynamic-linker=coverage-rust/ld.so.1",
-                            ],
-                        ),
-                    ],
-                    with_features = [
-                        with_feature_set(not_features = ["asan", "hwasan", "ubsan", "sancov", "coverage"]),
-                    ],
-                ),
-            ] if is_fuchsia else []
-        ),
+        )
+    if is_fuchsia:
+        coverage_rust_flag_sets.append(
+            flag_set(
+                actions = action_names.all_link_actions,
+                flag_groups = [
+                    flag_group(
+                        flags = [
+                            "-Wl,-dynamic-linker=coverage-rust/ld.so.1",
+                        ],
+                    ),
+                ],
+                with_features = [
+                    with_feature_set(not_features = ["asan", "hwasan", "ubsan", "sancov", "coverage"]),
+                ],
+            ),
+        )
+    coverage_rust_feature = feature(
+        name = "coverage-rust",
+        enabled = "coverage-rust" in enabled_features,
+        flag_sets = coverage_rust_flag_sets,
     )
     # LINT.ThenChange(
     #   //build/config/BUILD.gn:optimize_coverage,
@@ -379,8 +379,7 @@ def compute_clang_features(
                     flag_group(
                         flags = [
                             "-fprofile-generate",
-                            "-O1",
-                        ],
+                        ] + ([] if use_default_build_flags else ["-O1"]),
                     ),
                 ],
             ),
@@ -429,10 +428,9 @@ def compute_clang_features(
     # )
 
     # LINT.IfChange(profile_rust)
-    profile_rust_feature = feature(
-        name = "profile-rust",
-        enabled = "profile-rust" in enabled_features,
-        flag_sets = [
+    profile_rust_flag_sets = []
+    if not use_default_build_flags:
+        profile_rust_flag_sets.append(
             flag_set(
                 actions = action_names.all_compile_actions + action_names.all_link_actions,
                 flag_groups = [
@@ -446,23 +444,27 @@ def compute_clang_features(
                     with_feature_set(not_features = ["asan", "hwasan", "ubsan", "sancov", "profile"]),
                 ],
             ),
-        ] + (
-            [
-                flag_set(
-                    actions = action_names.all_link_actions,
-                    flag_groups = [
-                        flag_group(
-                            flags = [
-                                "-Wl,-dynamic-linker=profile-rust/ld.so.1",
-                            ],
-                        ),
-                    ],
-                    with_features = [
-                        with_feature_set(not_features = ["asan", "hwasan", "ubsan", "sancov", "profile"]),
-                    ],
-                ),
-            ] if is_fuchsia else []
-        ),
+        )
+    if is_fuchsia:
+        profile_rust_flag_sets.append(
+            flag_set(
+                actions = action_names.all_link_actions,
+                flag_groups = [
+                    flag_group(
+                        flags = [
+                            "-Wl,-dynamic-linker=profile-rust/ld.so.1",
+                        ],
+                    ),
+                ],
+                with_features = [
+                    with_feature_set(not_features = ["asan", "hwasan", "ubsan", "sancov", "profile"]),
+                ],
+            ),
+        )
+    profile_rust_feature = feature(
+        name = "profile-rust",
+        enabled = "profile-rust" in enabled_features,
+        flag_sets = profile_rust_flag_sets,
     )
     # LINT.ThenChange(
     #   //build/config/BUILD.gn:optimize_profile,
@@ -597,6 +599,24 @@ def compute_clang_features(
         features.append(
             compute_cc_toolchain_feature_for_default_build_flags(
                 default_flags_set = default_flags_set,
+            ),
+        )
+
+    for marker in [
+        "cfi",
+        "coverage-cts",
+        "fuzzer",
+        "heapdump",
+        "instrumented",
+        "lto",
+        "profile-use",
+        "profile-use-rust",
+        "thinlto",
+    ]:
+        features.append(
+            feature(
+                name = marker,
+                enabled = marker in enabled_features,
             ),
         )
 
