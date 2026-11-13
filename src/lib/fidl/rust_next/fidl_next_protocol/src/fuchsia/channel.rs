@@ -297,14 +297,18 @@ impl NonBlockingTransport for Channel {
             )
         };
 
+        // SAFETY: `zx_channel_write` unconditionally consumes all handles in
+        // `handles` on both success and failure. `NullableHandle` is a
+        // transparent `zx_handle_t` wrapper with no heap allocation or drop
+        // side effects other than closing the handle, so setting `len` to `0`
+        // prevents `Buffer`'s `Drop` from double-closing consumed handles
+        // (`ZX_POL_BAD_HANDLE`).
+        unsafe {
+            future_state.buffer.handles.set_len(0);
+        }
+
         match result {
-            ZX_OK => {
-                // Handles were written to the channel, so we must not drop them.
-                unsafe {
-                    future_state.buffer.handles.set_len(0);
-                }
-                Ok(())
-            }
+            ZX_OK => Ok(()),
             ZX_ERR_PEER_CLOSED => Err(None),
             _ => Err(Some(Status::err_from_raw(result))),
         }
@@ -315,10 +319,13 @@ impl NonBlockingTransport for Channel {
 mod tests {
     use fidl_next_codec::{AsDecoder as _, DecoderExt as _, EncoderExt as _};
     use fuchsia_async as fasync;
-    use zx::{Channel, Instant, NullableHandle, Signals, WaitResult};
+    use zx::{Channel, EventPair, Instant, NullableHandle, Rights, Signals, Status, WaitResult};
 
     use crate::fuchsia::channel::Buffer;
     use crate::testing::*;
+    use crate::{
+        ClientDispatcher, Flexibility, NonBlockingTransport as _, ProtocolError, Transport as _,
+    };
 
     #[fasync::run_singlethreaded(test)]
     async fn close_on_drop() {
@@ -472,6 +479,108 @@ mod tests {
         assert_eq!(
             check_end.wait_one(Signals::CHANNEL_PEER_CLOSED, Instant::INFINITE_PAST),
             WaitResult::Ok(Signals::CHANNEL_PEER_CLOSED),
+        );
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn send_immediately_with_handles_on_peer_closed_does_not_double_close() {
+        let (client_end, server_end) = Channel::create();
+        drop(server_end);
+
+        let (shared, _exclusive) = client_end.split();
+        let (send_eventpair, peer_eventpair) = EventPair::create();
+
+        let mut buffer = Channel::acquire(&shared);
+        buffer
+            .encode_next(HandleAndBoolean { handle: send_eventpair.into_handle(), boolean: true })
+            .expect("encoding should succeed");
+
+        let mut future_state = Channel::begin_send(&shared, buffer);
+        assert_eq!(Channel::send_immediately(&mut future_state, &shared), Err(None));
+        assert!(future_state.buffer.handles.is_empty());
+        drop(future_state);
+
+        assert_eq!(
+            peer_eventpair.wait_one(Signals::EVENTPAIR_PEER_CLOSED, Instant::INFINITE_PAST),
+            WaitResult::Ok(Signals::EVENTPAIR_PEER_CLOSED),
+        );
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn send_immediately_with_handles_on_write_error_does_not_double_close() {
+        let (client_end, _server_end) = Channel::create();
+        let read_only_channel = client_end
+            .replace_handle(Rights::READ | Rights::WAIT)
+            .expect("replacing rights should succeed");
+
+        let (shared, _exclusive) = read_only_channel.split();
+        let (send_eventpair, peer_eventpair) = EventPair::create();
+
+        let mut buffer = Channel::acquire(&shared);
+        buffer
+            .encode_next(HandleAndBoolean { handle: send_eventpair.into_handle(), boolean: true })
+            .expect("encoding should succeed");
+
+        let mut future_state = Channel::begin_send(&shared, buffer);
+        assert_eq!(
+            Channel::send_immediately(&mut future_state, &shared),
+            Err(Some(Status::ACCESS_DENIED)),
+        );
+        assert!(future_state.buffer.handles.is_empty());
+        drop(future_state);
+
+        assert_eq!(
+            peer_eventpair.wait_one(Signals::EVENTPAIR_PEER_CLOSED, Instant::INFINITE_PAST),
+            WaitResult::Ok(Signals::EVENTPAIR_PEER_CLOSED),
+        );
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn client_send_two_way_with_handles_on_peer_closed_does_not_double_close() {
+        let (client_end, server_end) = Channel::create();
+        let client_dispatcher = ClientDispatcher::new(client_end);
+        let client = client_dispatcher.client();
+        drop(server_end);
+
+        let (send_eventpair, peer_eventpair) = EventPair::create();
+        let result = client
+            .send_two_way(
+                42,
+                Flexibility::Strict,
+                HandleAndBoolean { handle: send_eventpair.into_handle(), boolean: true },
+            )
+            .expect("encoding should succeed")
+            .send_immediately();
+        assert!(matches!(result, Err(ProtocolError::PeerClosed)));
+
+        assert_eq!(
+            peer_eventpair.wait_one(Signals::EVENTPAIR_PEER_CLOSED, Instant::INFINITE_PAST),
+            WaitResult::Ok(Signals::EVENTPAIR_PEER_CLOSED),
+        );
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn dropping_unsent_send_state_closes_handles() {
+        let (client_end, _server_end) = Channel::create();
+        let (shared, _exclusive) = client_end.split();
+        let (send_eventpair, peer_eventpair) = EventPair::create();
+
+        let mut buffer = Channel::acquire(&shared);
+        buffer
+            .encode_next(HandleAndBoolean { handle: send_eventpair.into_handle(), boolean: true })
+            .expect("encoding should succeed");
+        let future_state = Channel::begin_send(&shared, buffer);
+
+        assert_eq!(
+            peer_eventpair.wait_one(Signals::EVENTPAIR_PEER_CLOSED, Instant::INFINITE_PAST),
+            WaitResult::TimedOut(Signals::NONE),
+        );
+
+        drop(future_state);
+
+        assert_eq!(
+            peer_eventpair.wait_one(Signals::EVENTPAIR_PEER_CLOSED, Instant::INFINITE_PAST),
+            WaitResult::Ok(Signals::EVENTPAIR_PEER_CLOSED),
         );
     }
 }
