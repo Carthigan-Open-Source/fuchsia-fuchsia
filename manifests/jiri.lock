@@ -751,8 +751,8 @@
     },
     {
         "package": "fuchsia_internal/firmware/bluetooth/broadcom",
-        "version": "version:021",
-        "instance_id": "Z1VL0wuKlmcJnvblwQQ5cs_Ng3UvYvl98H0xs3CrHFAC"
+        "version": "version:022",
+        "instance_id": "iu3MklYEi7ShJ0fmpSypRvuH4vzQHF5q0ep5l6MQVpkC"
     },
     {
         "package": "fuchsia_internal/firmware/bluetooth/qualcomm_atheros",
