@@ -13,8 +13,8 @@ use ip_test_macro::ip_test;
 use net_declare::{net_ip_v4, net_ip_v6, net_mac};
 use net_types::ethernet::Mac;
 use net_types::ip::{
-    AddrSubnet, GenericOverIp, Ip, IpAddr, IpAddress, IpInvariant, IpVersion, Ipv4, Ipv4Addr, Ipv6,
-    Ipv6Addr, Mtu, Subnet,
+    AddrSubnet, GenericOverIp, Ip, IpAddr, IpAddress, IpInvariant, IpMtu as _, IpVersion, Ipv4,
+    Ipv4Addr, Ipv6, Ipv6Addr, Mtu, Subnet,
 };
 use net_types::{
     MulticastAddr, NonMappedAddr, SpecifiedAddr, UnicastAddr, Witness as _, ZonedAddr,
@@ -1775,7 +1775,7 @@ fn test_ip_update_pmtu<I: GetPmtuIpExt>(from_router: bool) {
 
     // Update PMTU from None.
 
-    let new_mtu1 = Mtu::new(u32::from(I::MINIMUM_LINK_MTU) + 100);
+    let new_mtu1 = Mtu::new(u32::from(I::MINIMUM_LINK_MTU.get()) + 100);
 
     // Create ICMP IP buf
     let packet_buf = create_packet_too_big_buf(
@@ -1806,7 +1806,7 @@ fn test_ip_update_pmtu<I: GetPmtuIpExt>(from_router: bool) {
 
     // Don't update PMTU when current PMTU is less than reported MTU.
 
-    let new_mtu2 = Mtu::new(u32::from(I::MINIMUM_LINK_MTU) + 200);
+    let new_mtu2 = Mtu::new(u32::from(I::MINIMUM_LINK_MTU.get()) + 200);
 
     // Create ICMP IP buf with MTU larger than current PMTU.
     let packet_buf = create_packet_too_big_buf(
@@ -1836,7 +1836,7 @@ fn test_ip_update_pmtu<I: GetPmtuIpExt>(from_router: bool) {
 
     // Update PMTU when current PMTU is greater than the reported MTU.
 
-    let new_mtu3 = Mtu::new(u32::from(I::MINIMUM_LINK_MTU) + 50);
+    let new_mtu3 = Mtu::new(u32::from(I::MINIMUM_LINK_MTU.get()) + 50);
 
     // Create ICMP IP buf with MTU smaller than current PMTU.
     let packet_buf = create_packet_too_big_buf(
@@ -1878,7 +1878,7 @@ fn test_ip_update_pmtu_too_low<I: GetPmtuIpExt>() {
 
     // Update PMTU from None but with an MTU too low.
 
-    let new_mtu1 = u32::from(I::MINIMUM_LINK_MTU) - 1;
+    let new_mtu1 = u32::from(I::MINIMUM_LINK_MTU.get()) - 1;
 
     // Create ICMP IP buf
     let packet_buf = create_packet_too_big_buf(
@@ -1912,7 +1912,7 @@ fn test_ip_update_pmtu_unparsable_original_packet<I: GetPmtuIpExt>() {
     let device: DeviceId<_> = device_ids[0].clone().into();
     let frame_dst = LocalFrameDestination::Individual { local: () };
 
-    let new_mtu = Mtu::new(u32::from(I::MINIMUM_LINK_MTU) + 100);
+    let new_mtu = Mtu::new(u32::from(I::MINIMUM_LINK_MTU.get()) + 100);
 
     // Create ICMP IP buf with an empty original packet.
     let packet_buf = create_packet_too_big_buf(
@@ -1966,7 +1966,7 @@ fn test_ip_update_pmtu_invalid_original_addrs<I: GetPmtuIpExt>(invalid: InvalidP
         InvalidPmtuPath::UnspecifiedDst => (fake_config.local_ip.get(), I::UNSPECIFIED_ADDRESS),
     };
 
-    let new_mtu = Mtu::new(u32::from(I::MINIMUM_LINK_MTU) + 100);
+    let new_mtu = Mtu::new(u32::from(I::MINIMUM_LINK_MTU.get()) + 100);
 
     // Create ICMP IP buf
     let packet_buf = create_packet_too_big_buf(
@@ -2005,7 +2005,7 @@ fn test_ip_update_pmtu_multicast_destination<I: GetPmtuIpExt>() {
     let frame_dst = LocalFrameDestination::Individual { local: () };
     let group = I::get_multicast_addr(1).get();
 
-    let new_mtu = Mtu::new(u32::from(I::MINIMUM_LINK_MTU) + 100);
+    let new_mtu = Mtu::new(u32::from(I::MINIMUM_LINK_MTU.get()) + 100);
 
     // Create ICMP IP buf
     let packet_buf = create_packet_too_big_buf(
@@ -2568,7 +2568,7 @@ fn test_drop_multicast_source<I: IpExt + TestIpExt>() {
             EthernetCreationProperties {
                 tx_offload_spec: Default::default(),
                 mac: I::TEST_ADDRS.local_mac,
-                max_frame_size: MaxEthernetFrameSize::from_mtu(I::MINIMUM_LINK_MTU).unwrap(),
+                max_frame_size: MaxEthernetFrameSize::from_mtu(I::MINIMUM_LINK_MTU.get()).unwrap(),
             },
             DEFAULT_INTERFACE_METRIC,
         )

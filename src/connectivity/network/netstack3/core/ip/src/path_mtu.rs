@@ -10,7 +10,7 @@ use core::time::Duration;
 
 use log::trace;
 use lru::LruCache;
-use net_types::ip::{GenericOverIp, Ip, IpAddress, IpVersionMarker, Mtu};
+use net_types::ip::{GenericOverIp, Ip, IpAddress, IpMtu as _, IpVersionMarker, Mtu};
 use netstack3_base::socket::SocketIpAddr;
 use netstack3_base::{
     CoreTimerContext, HandleableTimer, Instant, InstantBindingsTypes, IpDeviceAddr,
@@ -344,7 +344,7 @@ impl<I: Ip, BT: PmtuBindingsTypes> PmtuCache<I, BT> {
         // TODO(https://fxbug.dev/383355972): consider enforcing this invariant with a
         // type-safe MTU type that forces the caller to provide a valid MTU for the
         // given IP version.
-        if new_mtu < I::MINIMUM_LINK_MTU {
+        if new_mtu < I::MINIMUM_LINK_MTU.get() {
             return UpdateResult::NotUpdated(self.get_pmtu(src_ip, dst_ip));
         }
         let _previous =
@@ -585,7 +585,7 @@ mod tests {
         assert_eq!(get_pmtu(&mut core_ctx, local_ip, remote_ip), None);
         assert_eq!(get_last_updated(&mut core_ctx, local_ip, remote_ip), None);
 
-        let new_mtu1 = Mtu::new(u32::from(I::MINIMUM_LINK_MTU) + 50);
+        let new_mtu1 = Mtu::new(u32::from(I::MINIMUM_LINK_MTU.get()) + 50);
         let start_time = bindings_ctx.now();
         let duration = Duration::from_secs(1);
 
@@ -703,7 +703,7 @@ mod tests {
         assert_eq!(get_pmtu(&mut core_ctx, local_ip, remote_ip).unwrap(), new_mtu3);
         assert_eq!(get_last_updated(&mut core_ctx, local_ip, remote_ip).unwrap(), last_updated);
 
-        let low_mtu = Mtu::new(u32::from(I::MINIMUM_LINK_MTU) - 1);
+        let low_mtu = Mtu::new(u32::from(I::MINIMUM_LINK_MTU.get()) - 1);
 
         // Advance time to 9s.
         assert_empty(bindings_ctx.trigger_timers_for(duration, &mut core_ctx));
@@ -738,7 +738,7 @@ mod tests {
         // Make sure there are no timers.
         bindings_ctx.timers.assert_no_timers_installed();
 
-        let new_mtu1 = Mtu::new(u32::from(I::MINIMUM_LINK_MTU) + 50);
+        let new_mtu1 = Mtu::new(u32::from(I::MINIMUM_LINK_MTU.get()) + 50);
         let start_time = bindings_ctx.now();
         let duration = Duration::from_secs(1);
 
@@ -784,7 +784,7 @@ mod tests {
         // `new_mtu1` and last updated instant should be updated to the start of
         // the test + 1s.
         let other_ip = PmtuDstAddr::try_from(get_other_ip_address::<I>()).unwrap();
-        let new_mtu2 = Mtu::new(u32::from(I::MINIMUM_LINK_MTU) + 100);
+        let new_mtu2 = Mtu::new(u32::from(I::MINIMUM_LINK_MTU.get()) + 100);
         assert_eq!(
             PmtuHandler::update_pmtu_if_less(
                 &mut core_ctx,

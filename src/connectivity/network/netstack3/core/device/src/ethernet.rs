@@ -972,7 +972,7 @@ pub(crate) mod testutil {
 
     /// The mimum implied maximum Ethernet frame size for IPv6.
     pub const IPV6_MIN_IMPLIED_MAX_FRAME_SIZE: MaxEthernetFrameSize =
-        MaxEthernetFrameSize::from_mtu(Ipv6::MINIMUM_LINK_MTU).unwrap();
+        MaxEthernetFrameSize::from_mtu(Ipv6::MINIMUM_LINK_MTU.get()).unwrap();
 }
 
 #[cfg(test)]

@@ -2496,7 +2496,7 @@ fn send_icmpv6_error_message<BC, CC>(
     impl<'a> OptionDelegationMarker for Icmpv6ErrorOptions<'a> {}
     impl<'a> DelegatedSendOptions<Ipv6> for Icmpv6ErrorOptions<'a> {
         fn mtu(&self) -> Mtu {
-            Ipv6::MINIMUM_LINK_MTU
+            Ipv6::MINIMUM_LINK_MTU.get()
         }
     }
     impl<'a> DelegatedRouteResolutionOptions<Ipv6> for Icmpv6ErrorOptions<'a> {
