@@ -410,7 +410,6 @@ fuchsia_component_manifest("scenic_dso_manifest") {
 }
 
 fuchsia_component_manifest("scenic_test_manifest") {
-  testonly = true
   component_name = "scenic"
   manifest = "bin/meta/scenic.test.cml"
 }
@@ -456,7 +455,6 @@ fuchsia_package("scenic_pkg_dso") {
 # Stand-in for `:component` with transitional default configuration values for
 # hermetic integration tests.
 fuchsia_component("scenic_with_default_config") {
-  testonly = true
   forward_variables_from(_component, "*")
   cm_label = ":scenic_test_manifest"
   deps += [ "//src/ui/scenic/bin" ]

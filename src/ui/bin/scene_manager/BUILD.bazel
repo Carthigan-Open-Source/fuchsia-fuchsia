@@ -204,7 +204,6 @@ fx_component_manifest(
 # Excluded from :all via manual because it shares the meta/scene_manager.cm output path with :manifest.
 fx_component_manifest(
     name = "manifest_for_test",
-    testonly = True,
     component_name = "scene_manager",
     includes = [
         "meta/scene_manager-impl.shard.cml",
@@ -234,7 +233,6 @@ fx_component(
 # Excluded from :all via manual because :manifest_for_test shares meta/scene_manager.cm with :manifest.
 fx_component(
     name = "scene_manager_component_for_test",
-    testonly = True,
     compiled_manifest = ":manifest_for_test",
     tags = ["manual"],
     visibility = [

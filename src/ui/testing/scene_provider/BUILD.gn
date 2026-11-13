@@ -29,7 +29,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_fuchsia) {
   executable("bin") {
-    testonly = true
     sources = [ "main.cc" ]
     output_name = "scene_provider"
     deps = [
@@ -43,7 +42,6 @@ if (is_fuchsia) {
 }
 if (is_fuchsia) {
   source_set("lib") {
-    testonly = true
     sources = [ "scene_provider.cc" ]
     public = [ "scene_provider.h" ]
     public_deps = [
@@ -61,13 +59,11 @@ if (is_fuchsia) {
 }
 
 fuchsia_component_manifest("scene_provider_manifest") {
-  testonly = true
   component_name = "scene-provider"
   manifest = "meta/scene_provider.cml"
 }
 
 fuchsia_component("scene-provider") {
-  testonly = true
   cm_label = ":scene_provider_manifest"
   visibility = [
     ":*",

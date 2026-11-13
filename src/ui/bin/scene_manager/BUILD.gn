@@ -186,7 +186,6 @@ fuchsia_component_manifest("manifest_dso") {
 }
 
 fuchsia_component_manifest("manifest_for_test") {
-  testonly = true
   component_name = "scene_manager"
   manifest = "meta/scene_manager.test.cml"
 }
@@ -202,7 +201,6 @@ fuchsia_component("component_dso") {
 }
 
 fuchsia_component("scene_manager_component_for_test") {
-  testonly = true
   cm_label = ":manifest_for_test"
   visibility = [
     ":*",

@@ -5,7 +5,6 @@
 import("//build/components.gni")
 
 executable("bin") {
-  testonly = true
   output_name = "fake_a11y_manager"
 
   sources = [ "main.cc" ]
@@ -21,7 +20,6 @@ executable("bin") {
 }
 
 source_set("lib") {
-  testonly = true
   sources = [
     "fake_a11y_manager.cc",
     "fake_a11y_manager.h",
@@ -38,7 +36,6 @@ source_set("lib") {
 }
 
 fuchsia_component("fake-a11y-manager") {
-  testonly = true
   component_name = "fake-a11y-manager"
   manifest = "meta/fake_a11y_manager.cml"
   deps = [ ":bin" ]

@@ -6,7 +6,6 @@ import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 import("//build/components.gni")
 
 executable("bin") {
-  testonly = true
   output_name = "test-ui-stack"
 
   sources = [ "main.cc" ]
@@ -36,7 +35,6 @@ executable("bin") {
 }
 
 fuchsia_component("test-ui-stack-component") {
-  testonly = true
   component_name = "test-ui-stack"
 
   # TODO(b/345827642): Remove once Chromium is migrated
@@ -48,13 +46,11 @@ fuchsia_component("test-ui-stack-component") {
 
 # Required for structured config.
 fuchsia_component_manifest("test_ui_stack_manifest") {
-  testonly = true
   component_name = "test-ui-stack"
   manifest = "meta/test-ui-stack.cml"
 }
 
 fuchsia_structured_config_cpp_elf_lib("test_ui_stack_config_lib") {
-  testonly = true
   cm_label = ":test_ui_stack_manifest"
 }
 
@@ -64,30 +60,25 @@ fuchsia_structured_config_cpp_elf_lib("test_ui_stack_config_lib") {
 # encourage clients to use this package moniker when they intend to
 # override the configuration.
 fuchsia_package("test-ui-stack") {
-  testonly = true
   deps = [ ":test-ui-stack-component" ]
 }
 
 export_fuchsia_package_to_bazel("test-ui-stack.bazel_input") {
-  testonly = true
   package = ":test-ui-stack"
 }
 
 fuchsia_package("flatland-scene-manager-test-ui-stack") {
-  testonly = true
   deps = [ ":test-ui-stack-component" ]
 }
 
 export_fuchsia_package_to_bazel(
     "flatland-scene-manager-test-ui-stack.bazel_input") {
-  testonly = true
   package = ":flatland-scene-manager-test-ui-stack"
 }
 
 # *** End pre-packaged UI stack permutations ***
 
 group("test-ui-stack-flavors") {
-  testonly = true
   deps = [
     ":flatland-scene-manager-test-ui-stack",
     ":test-ui-stack",

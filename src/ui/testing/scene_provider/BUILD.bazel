@@ -18,7 +18,6 @@ package(default_applicable_licenses = ["//:license"])
 
 fx_cc_binary(
     name = "bin",
-    testonly = True,
     srcs = ["main.cc"],
     gn_output_name = "scene_provider",
     tags = ["manual"],
@@ -35,7 +34,6 @@ fx_cc_binary(
 
 fx_cc_library(
     name = "lib",
-    testonly = True,
     srcs = ["scene_provider.cc"],
     hdrs = ["scene_provider.h"],
     # Uses Fuchsia-only Zircon/FIDL headers and deps.
@@ -56,14 +54,12 @@ fx_cc_library(
 
 fx_packaged_binary(
     name = "bin_packaged",
-    testonly = True,
     binary = ":bin",
     binary_name = "scene_provider",
 )
 
 fx_component_manifest(
     name = "scene_provider_manifest",
-    testonly = True,
     component_name = "scene-provider",
     includes = [
         "//sdk/lib/inspect:client.shard",
@@ -74,7 +70,6 @@ fx_component_manifest(
 
 fx_component(
     name = "scene-provider",
-    testonly = True,
     compiled_manifest = ":scene_provider_manifest",
     visibility = ["//src/ui/testing/ui_test_realm:__pkg__"],
     deps = [":bin_packaged"],
