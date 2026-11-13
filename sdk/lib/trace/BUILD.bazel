@@ -47,6 +47,7 @@ cml_shard(
     visibility = [
         "//examples:__subpackages__",
         "//src/camera/bin/device_watcher:__pkg__",
+        "//src/connectivity:__subpackages__",
         "//src/devices/testing:__pkg__",
         "//src/fonts:__pkg__",
         "//src/lib/vulkan:__pkg__",

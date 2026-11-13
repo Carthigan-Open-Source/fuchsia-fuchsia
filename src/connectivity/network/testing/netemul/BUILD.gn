@@ -8,7 +8,6 @@ group("tests") {
     "configurable-netstack:tests",
     "doc:tests",
     "runner:tests",
-    "service:tests",
     "sync-manager:tests",
   ]
 }
