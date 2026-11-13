@@ -331,7 +331,7 @@
              path="third_party/mobly/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/mobly"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="626b088f6a7318d32b7d2026d99337ce82b1c7ea"/>
+             revision="32cf61cb4367ab6c376e9a92b6c7976d35e2ae61"/>
     <project name="third_party/github.com/google/snippet-uiautomator"
              path="third_party/snippet-uiautomator/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/snippet-uiautomator"
