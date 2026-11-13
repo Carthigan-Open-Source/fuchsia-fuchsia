@@ -49,5 +49,6 @@ cml_shard(
     visibility = [
         "//src/media/haptics:__pkg__",
         "//src/sys/runners/dso:__pkg__",
+        "//src/sys/runners/dso/tests:__pkg__",
     ],
 )
