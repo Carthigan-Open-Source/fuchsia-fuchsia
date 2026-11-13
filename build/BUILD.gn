@@ -647,7 +647,6 @@ group("deprecated_zx_wrapper_allowlist") {
     "//zircon/system/ulib/task-utils:*",
     "//zircon/system/ulib/test-exceptions:*",
     "//zircon/system/ulib/test-utils:*",
-    "//zircon/system/ulib/tftp:*",
     "//zircon/system/ulib/thread-safe-deleter:*",
     "//zircon/system/ulib/trace:*",
     "//zircon/system/ulib/trace-engine:*",
