@@ -237,6 +237,13 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
+            "path": "src/security/bin/kms/BUILD.bazel",
+            "targets": [
+                "bin"
+            ]
+        },
+        {
+            "bug": "https://fxbug.dev/584376026",
             "path": "src/security/lib/kms-stateless/BUILD.bazel",
             "targets": [
                 "kms-stateless"

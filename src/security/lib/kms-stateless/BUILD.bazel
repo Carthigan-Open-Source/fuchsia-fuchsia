@@ -14,8 +14,7 @@ fx_cc_library(
         "//sdk/lib/device-watcher/cpp",
         "//sdk/lib/fdio",
         "//src/security/lib/keysafe",
-        # GN depends on the shared_library("tee-client-api") wrapper; Bazel depends on the static library directly.
-        "//src/security/lib/tee/tee-client-api:tee-client-api-static",  # @bazel2gn:path_overwrite://src/security/lib/tee/tee-client-api
+        "//src/security/lib/tee/tee-client-api:tee-client-api-import",  # @bazel2gn:path_overwrite://src/security/lib/tee/tee-client-api
         "//src/storage/lib/ramdevice_client/cpp",
         "//zircon/system/ulib/zx",
     ],

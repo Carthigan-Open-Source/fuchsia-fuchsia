@@ -43,8 +43,7 @@ rustc_binary(
     binary_name = "kms",
     edition = "2024",
     link_deps = [
-        # GN depends on the shared_library("tee-client-api") wrapper; Bazel depends on the static library directly.
-        "//src/security/lib/tee/tee-client-api:tee-client-api-static",  # @bazel2gn:path_overwrite://src/security/lib/tee/tee-client-api
+        "//src/security/lib/tee/tee-client-api:tee-client-api-import",  # @bazel2gn:path_overwrite://src/security/lib/tee/tee-client-api
     ],
     deps = [
         "//sdk/fidl/fuchsia.kms:fuchsia.kms_rust",
