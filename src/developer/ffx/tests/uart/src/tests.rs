@@ -395,11 +395,16 @@ async fn test_t4_multiple_emulators_in_parallel() {
 async fn test_t4_reboot_target_during_connection() {
     let emu = TestEmulator::shared().await;
     emu.connect_target().await;
-
-    emu.restart().await;
     assert!(
-        emu.wait_for_target_echo(Duration::from_secs(60)).await,
-        "Target did not respond to echo after reboot within 60 seconds"
+        emu.wait_for_uart_ready(Duration::from_secs(30)).await,
+        "UART connection did not respond to echo before reboot within 30 seconds"
+    );
+
+    emu.reboot_target().await;
+    emu.wait_for_uart_down(Duration::from_secs(30)).await;
+    assert!(
+        emu.wait_for_uart_ready(Duration::from_secs(90)).await,
+        "UART connection did not reconnect and respond to echo after reboot within 90 seconds"
     );
     emu.disconnect_target().await;
 }
