@@ -16,16 +16,12 @@ license(
     license_text = "src/LICENSE",
 )
 
-# GN python_library specifies source_root.
 # TODO(https://fxbug.dev/570694755): Verify whether portpicker should use target_compatible_with (was not gated by if (is_host) in GN).
-# @bazel2gn:raw_attribute:source_root = "src/src"
 py_library(
     name = "portpicker",
     srcs = [
-        # GN python_library resolves sources relative to source_root ("src/src").
-        "src/src/portpicker.py",  # @bazel2gn:path_overwrite:portpicker.py
-        # GN python_library resolves sources relative to source_root ("src/src").
-        "src/src/portserver.py",  # @bazel2gn:path_overwrite:portserver.py
+        "src/src/portpicker.py",
+        "src/src/portserver.py",
     ],
     imports = ["src/src"],
     target_compatible_with = HOST_OS_CONSTRAINTS,

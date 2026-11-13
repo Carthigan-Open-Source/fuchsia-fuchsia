@@ -35,6 +35,7 @@ python_library("elf") {
     "elfinfo.py",
     "verify_manifest_elf_binaries.py",
   ]
+  imports = [ ".." ]
   visibility = [
     ":*",
     "//build/bazel/debug_symbols/tests:*",

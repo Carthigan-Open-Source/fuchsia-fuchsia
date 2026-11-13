@@ -34,6 +34,7 @@ python_library("serialization") {
     "__init__.py",
     "serialization.py",
   ]
+  imports = [ ".." ]
   visibility = [
     ":*",
     "//build:*",

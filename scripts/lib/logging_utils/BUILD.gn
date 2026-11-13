@@ -42,6 +42,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   python_library("logging_utils") {
     sources = [ "__init__.py" ]
+    imports = [ ".." ]
     visibility = [
       ":*",
       "//src/testing/end_to_end/mobly_base_tests/mobly_logger_extension:*",

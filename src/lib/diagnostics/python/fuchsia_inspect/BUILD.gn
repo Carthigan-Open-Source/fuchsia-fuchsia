@@ -35,6 +35,7 @@ if (is_host) {
       "__init__.py",
       "lib.py",
     ]
+    imports = [ ".." ]
     visibility = [
       ":*",
       "//scripts/lib/ffx_cmd:*",

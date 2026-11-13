@@ -60,6 +60,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 python_library("git_utils") {
   sources = [ "git_utils.py" ]
+  imports = [ "." ]
   visibility = [
     ":*",
     "//build/bazel/scripts:*",

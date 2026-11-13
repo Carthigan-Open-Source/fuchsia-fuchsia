@@ -57,6 +57,7 @@ if (is_host) {
       "__init__.py",
       "statusinfo.py",
     ]
+    imports = [ ".." ]
     visibility = [
       ":*",
       "//scripts/fxtest/python:*",

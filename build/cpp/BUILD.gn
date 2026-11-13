@@ -416,6 +416,7 @@ if (is_host) {
       "__init__.py",
       "verify_runtime_deps.py",
     ]
+    imports = [ ".." ]
     visibility = [
       ":*",
       "//build/sdk/generate_prebuild_idk/*",

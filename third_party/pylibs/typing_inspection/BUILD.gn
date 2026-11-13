@@ -32,20 +32,19 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   python_library("typing_inspection") {
     sources = [
-      "__init__.py",
-      "introspection.py",
-      "typing_objects.py",
+      "src/src/typing_inspection/__init__.py",
+      "src/src/typing_inspection/introspection.py",
+      "src/src/typing_inspection/typing_objects.py",
     ]
+    imports = [ "src/src" ]
     visibility = [
       ":*",
       "//third_party/pylibs/pydantic:*",
     ]
     enable_mypy = false
-    library_name = "typing_inspection"
-    source_root = "src/src/typing_inspection"
     sources += [
-      "py.typed",
-      "typing_objects.pyi",
+      "src/src/typing_inspection/py.typed",
+      "src/src/typing_inspection/typing_objects.pyi",
     ]
   }
 }

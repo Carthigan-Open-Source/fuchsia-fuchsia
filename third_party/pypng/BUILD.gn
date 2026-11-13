@@ -31,15 +31,12 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_host) {
   python_library("pypng") {
-    sources = [
-      "__init__.py",
-      "src/code/png.py",
-    ]
+    sources = [ "src/code/png.py" ]
+    imports = [ "src/code" ]
     visibility = [
       ":*",
       "//src/testing/end_to_end/honeydew/*",
     ]
     enable_mypy = false
-    library_name = "png"
   }
 }

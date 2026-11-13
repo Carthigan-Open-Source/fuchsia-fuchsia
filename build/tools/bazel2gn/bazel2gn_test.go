@@ -187,6 +187,9 @@ py_binary(
 	sources = [
 		"__init__.py",
 	]
+	imports = [
+		"..",
+	]
 	enable_mypy = false
 }
 python_binary("generate_version_history_bin") {
@@ -196,6 +199,42 @@ python_binary("generate_version_history_bin") {
 	main_source = "cmd.py"
 	deps = [
 		":generate_version_history",
+	]
+	enable_mypy = false
+}`,
+		},
+		{
+			name: "py_library with imports",
+			bazel: `py_library(
+	name = "current_dir",
+	srcs = ["current_dir.py"],
+	imports = ["."],
+)
+
+py_library(
+	name = "vendored",
+	srcs = [
+		"src/foo/__init__.py",
+		"src/foo/bar.py",
+	],
+	imports = ["src"],
+)`,
+			wantGN: `python_library("current_dir") {
+	sources = [
+		"current_dir.py",
+	]
+	imports = [
+		".",
+	]
+	enable_mypy = false
+}
+python_library("vendored") {
+	sources = [
+		"src/foo/__init__.py",
+		"src/foo/bar.py",
+	]
+	imports = [
+		"src",
 	]
 	enable_mypy = false
 }`,
@@ -2557,6 +2596,16 @@ func TestUnsupportedTestAttributes(t *testing.T) {
 	name = "foo_test",
 	srcs = ["src/lib.rs"],
 	test_data = [":testdata"],
+)`,
+		},
+		{
+			// GN python_binary() doesn't support `imports`.
+			name: "py_binary with imports",
+			bazel: `py_binary(
+	name = "bin",
+	srcs = ["main.py"],
+	imports = ["."],
+	main = "main.py",
 )`,
 		},
 		{

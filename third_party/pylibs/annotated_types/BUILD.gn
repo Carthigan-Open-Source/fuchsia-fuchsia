@@ -32,16 +32,15 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   python_library("annotated_types") {
     sources = [
-      "__init__.py",
-      "test_cases.py",
+      "src/annotated_types/__init__.py",
+      "src/annotated_types/test_cases.py",
     ]
+    imports = [ "src" ]
     visibility = [
       ":*",
       "//third_party/pylibs/pydantic:*",
     ]
     enable_mypy = false
-    library_name = "annotated_types"
-    source_root = "src/annotated_types"
-    sources += [ "py.typed" ]
+    sources += [ "src/annotated_types/py.typed" ]
   }
 }

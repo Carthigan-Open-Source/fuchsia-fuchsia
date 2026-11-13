@@ -19,18 +19,11 @@ license(
     license_text = "src/LICENSE",
 )
 
-# TODO(https://fxbug.dev/584376026): GN python_library() requires
-# enable_mypy = false, which has no Bazel py_library() attribute (pyrefly skips
-# third_party/ and imports handles `import typing_extensions`).
-# @bazel2gn:raw_attribute:enable_mypy = false
+# The upstream tests in src/src are not part of the library: with
+# `imports = ["src/src"]`, they would be importable as top-level modules.
 py_library(
     name = "typing_extensions",
-    srcs = [
-        "__init__.py",
-        "src/src/_typed_dict_test_helper.py",
-        "src/src/test_typing_extensions.py",
-        "src/src/typing_extensions.py",
-    ],
+    srcs = ["src/src/typing_extensions.py"],
     imports = ["src/src"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [

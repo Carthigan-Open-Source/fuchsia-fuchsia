@@ -32,9 +32,10 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   python_library("parameterized") {
     sources = [
-      "__init__.py",
-      "parameterized.py",
+      "src/parameterized/__init__.py",
+      "src/parameterized/parameterized.py",
     ]
+    imports = [ "src" ]
     visibility = [
       ":*",
       "//build/assembly/scripts:*",
@@ -47,6 +48,5 @@ if (is_host) {
       "//vendor/google/*",
     ]
     enable_mypy = false
-    source_root = "src/parameterized"
   }
 }

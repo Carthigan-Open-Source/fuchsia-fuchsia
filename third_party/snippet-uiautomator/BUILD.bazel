@@ -17,33 +17,19 @@ license(
 )
 
 # TODO(https://fxbug.dev/570694755): Verify whether snippet-uiautomator_testonly should use target_compatible_with (was not gated by if (is_host) in GN).
-# GN python_library requires explicit library_name and source_root attributes
-# that have no Bazel py_library counterpart.
-# @bazel2gn:raw_attribute:library_name = "snippet_uiautomator"
-# @bazel2gn:raw_attribute:source_root = "src/snippet_uiautomator"
 py_library(
     name = "snippet-uiautomator_testonly",
     srcs = [
-        # GN python_library sets source_root = "src/snippet_uiautomator" and uses relative paths.
-        "src/snippet_uiautomator/__init__.py",  # @bazel2gn:path_overwrite:__init__.py
-        # GN python_library sets source_root = "src/snippet_uiautomator" and uses relative paths.
-        "src/snippet_uiautomator/byselector.py",  # @bazel2gn:path_overwrite:byselector.py
-        # GN python_library sets source_root = "src/snippet_uiautomator" and uses relative paths.
-        "src/snippet_uiautomator/configurator.py",  # @bazel2gn:path_overwrite:configurator.py
-        # GN python_library sets source_root = "src/snippet_uiautomator" and uses relative paths.
-        "src/snippet_uiautomator/constants.py",  # @bazel2gn:path_overwrite:constants.py
-        # GN python_library sets source_root = "src/snippet_uiautomator" and uses relative paths.
-        "src/snippet_uiautomator/errors.py",  # @bazel2gn:path_overwrite:errors.py
-        # GN python_library sets source_root = "src/snippet_uiautomator" and uses relative paths.
-        "src/snippet_uiautomator/uiautomator.py",  # @bazel2gn:path_overwrite:uiautomator.py
-        # GN python_library sets source_root = "src/snippet_uiautomator" and uses relative paths.
-        "src/snippet_uiautomator/uidevice.py",  # @bazel2gn:path_overwrite:uidevice.py
-        # GN python_library sets source_root = "src/snippet_uiautomator" and uses relative paths.
-        "src/snippet_uiautomator/uiobject2.py",  # @bazel2gn:path_overwrite:uiobject2.py
-        # GN python_library sets source_root = "src/snippet_uiautomator" and uses relative paths.
-        "src/snippet_uiautomator/uiwatcher.py",  # @bazel2gn:path_overwrite:uiwatcher.py
-        # GN python_library sets source_root = "src/snippet_uiautomator" and uses relative paths.
-        "src/snippet_uiautomator/utils.py",  # @bazel2gn:path_overwrite:utils.py
+        "src/snippet_uiautomator/__init__.py",
+        "src/snippet_uiautomator/byselector.py",
+        "src/snippet_uiautomator/configurator.py",
+        "src/snippet_uiautomator/constants.py",
+        "src/snippet_uiautomator/errors.py",
+        "src/snippet_uiautomator/uiautomator.py",
+        "src/snippet_uiautomator/uidevice.py",
+        "src/snippet_uiautomator/uiobject2.py",
+        "src/snippet_uiautomator/uiwatcher.py",
+        "src/snippet_uiautomator/utils.py",
     ],
     imports = ["src"],
     target_compatible_with = HOST_OS_CONSTRAINTS,

@@ -31,24 +31,23 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   python_library("snippet-uiautomator_testonly") {
     sources = [
-      "__init__.py",
-      "byselector.py",
-      "configurator.py",
-      "constants.py",
-      "errors.py",
-      "uiautomator.py",
-      "uidevice.py",
-      "uiobject2.py",
-      "uiwatcher.py",
-      "utils.py",
+      "src/snippet_uiautomator/__init__.py",
+      "src/snippet_uiautomator/byselector.py",
+      "src/snippet_uiautomator/configurator.py",
+      "src/snippet_uiautomator/constants.py",
+      "src/snippet_uiautomator/errors.py",
+      "src/snippet_uiautomator/uiautomator.py",
+      "src/snippet_uiautomator/uidevice.py",
+      "src/snippet_uiautomator/uiobject2.py",
+      "src/snippet_uiautomator/uiwatcher.py",
+      "src/snippet_uiautomator/utils.py",
     ]
+    imports = [ "src" ]
     visibility = [
       ":*",
       "//src/testing/end_to_end/honeydew:*",
     ]
     enable_mypy = false
-    library_name = "snippet_uiautomator"
-    source_root = "src/snippet_uiautomator"
   }
 }
 if (is_host) {

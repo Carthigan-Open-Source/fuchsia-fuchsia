@@ -17,15 +17,11 @@ license(
 )
 
 # TODO(https://fxbug.dev/570694755): Verify whether parameterized should use target_compatible_with (was not gated by if (is_host) in GN).
-# GN python_library() uses source_root instead of py_library() attributes.
-# @bazel2gn:raw_attribute:source_root = "src/parameterized"
 py_library(
     name = "parameterized",
     srcs = [
-        # GN resolves sources relative to source_root, while Bazel uses paths from this package.
-        "src/parameterized/__init__.py",  # @bazel2gn:path_overwrite:__init__.py
-        # Same source_root-relative path mapping as above for bazel2gn.
-        "src/parameterized/parameterized.py",  # @bazel2gn:path_overwrite:parameterized.py
+        "src/parameterized/__init__.py",
+        "src/parameterized/parameterized.py",
     ],
     imports = ["src"],
     target_compatible_with = HOST_OS_CONSTRAINTS,

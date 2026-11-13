@@ -63,6 +63,7 @@ if (is_host) {
       "__init__.py",
       "agents.py",
     ]
+    imports = [ ".." ]
     visibility = [
       ":*",
       "//scripts/fxtest/python:*",
