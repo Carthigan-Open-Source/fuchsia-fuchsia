@@ -77,7 +77,7 @@ int main() {
   // snapshot exclusion config.
   const std::optional<SnapshotExclusionConfig> snapshot_exclusion_config =
       GetSnapshotExclusionConfig();
-  if (!snapshot_config) {
+  if (!snapshot_exclusion_config) {
     FX_LOGS(FATAL) << "Failed to get config for snapshot exclusion";
     return EXIT_FAILURE;
   }
