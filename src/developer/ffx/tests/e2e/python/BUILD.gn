@@ -84,7 +84,7 @@ if (is_host) {
 
     testonly = true
     library_name = "ffxtestcase"
-    source_root = "//src/developer/ffx/tests/e2e/python"
+    source_root = "ffxtestcase"
     sources = [ "__init__.py" ]
     library_deps = [
       "//src/testing/end_to_end/honeydew",
