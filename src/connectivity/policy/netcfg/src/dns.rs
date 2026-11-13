@@ -58,10 +58,23 @@ pub(super) async fn update_servers(
     }
 
     if dns_servers_before != consolidated_dns_servers {
-        dns_server_watch_responders.send(consolidated_dns_servers);
+        match source {
+            DnsServersUpdateSource::Delegated => {
+                // Delegated updates originate from RegisteredNetworks, which has already
+                // updated per-network DNS servers and notified PropertyWatchers.
+                dns_server_watch_responders.send(consolidated_dns_servers);
+            }
+            DnsServersUpdateSource::Default
+            | DnsServersUpdateSource::Dhcpv4 { .. }
+            | DnsServersUpdateSource::Dhcpv6 { .. }
+            | DnsServersUpdateSource::Ndp { .. } => {
+                dns_server_watch_responders.send(consolidated_dns_servers.clone());
+                networks_service
+                    .update(network::NetworkRegistryUpdate::dns(consolidated_dns_servers))
+                    .await;
+            }
+        }
     }
-
-    networks_service.update(network::NetworkRegistryUpdate::dns(dns_servers)).await;
 }
 
 /// Creates a stream of RDNSS DNS updates.

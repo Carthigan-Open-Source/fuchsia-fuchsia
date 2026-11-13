@@ -8,7 +8,6 @@ use crate::telemetry::{NetworkEventMetadata, TelemetryEvent, TelemetrySender};
 use anyhow::Context as _;
 use assert_matches::assert_matches;
 use async_utils::stream::{StreamItem, StreamWithEpitaph, Tagged, WithEpitaph as _, WithTag as _};
-use dns_server_watcher::DnsServers;
 use fidl::endpoints::{ControlHandle as _, RequestStream as _};
 use futures::StreamExt as _;
 use log::{debug, error, info, warn};
@@ -573,62 +572,29 @@ impl RegisteredNetworks {
         }
     }
 
+    /// Returns the DNS servers owned directly by `network_id` (excluding static fallback servers).
+    fn network_owned_dns_servers(
+        &self,
+        network_id: NetworkId,
+    ) -> impl Iterator<Item = &fnet_name::DnsServer_> {
+        let property_servers =
+            self.networks.get(&network_id).map(|p| p.dns_servers.as_slice()).unwrap_or_default();
+        let registry_servers = self.dns_servers.iter().filter(move |d| {
+            dns_server_network_scope(d.source.as_ref()) == DnsServerScope::Network(network_id)
+        });
+        property_servers.iter().chain(registry_servers)
+    }
+
     /// Returns the DNS servers scoped to `network_id`, followed by any static fallback
     /// DNS servers, deduplicated by address.
     fn dns_servers_for_network(&self, network_id: NetworkId) -> Vec<fnet_name::DnsServer_> {
-        let property_servers =
-            self.networks.get(&network_id).map(|p| p.dns_servers.as_slice()).unwrap_or_default();
-
-        // DNS servers for delegated networks are stored directly in property_servers
-        // on NetworkRegistry.Add/Update; reading them from self.dns_servers would return
-        // stale servers before NetCfg processes the update or miss them when a Fuchsia network
-        // is default. Only match Fuchsia dynamic sources (Dhcp, Ndp, Dhcpv6) here.
-        let registry_network_servers = self.dns_servers.iter().filter(move |d| match &d.source {
-            Some(
-                fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
-                    source_interface: Some(id),
-                    ..
-                })
-                | fnet_name::DnsServerSource::Ndp(fnet_name::NdpDnsServerSource {
-                    source_interface: Some(id),
-                    ..
-                })
-                | fnet_name::DnsServerSource::Dhcpv6(fnet_name::Dhcpv6DnsServerSource {
-                    source_interface: Some(id),
-                    ..
-                }),
-            ) => InterfaceId::try_from(*id).map(NetworkId::fuchsia) == Ok(network_id),
-            _ => false,
-        });
-
-        let fallback_static_servers = self.dns_servers.iter().filter(|d| match &d.source {
-            Some(
-                fnet_name::DnsServerSource::StaticSource(_)
-                | fnet_name::DnsServerSource::Delegated(fnet_name::DelegatedDnsServerSource {
-                    source_interface: None,
-                    ..
-                })
-                | fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
-                    source_interface: None,
-                    ..
-                })
-                | fnet_name::DnsServerSource::Ndp(fnet_name::NdpDnsServerSource {
-                    source_interface: None,
-                    ..
-                })
-                | fnet_name::DnsServerSource::Dhcpv6(fnet_name::Dhcpv6DnsServerSource {
-                    source_interface: None,
-                    ..
-                }),
-            )
-            | None => true,
-            _ => false,
-        });
+        let fallback_static_servers = self
+            .dns_servers
+            .iter()
+            .filter(|d| dns_server_network_scope(d.source.as_ref()) == DnsServerScope::Global);
 
         let mut addresses = HashSet::new();
-        property_servers
-            .iter()
-            .chain(registry_network_servers)
+        self.network_owned_dns_servers(network_id)
             .chain(fallback_static_servers)
             .filter(|d| addresses.insert(d.address))
             .cloned()
@@ -652,37 +618,6 @@ impl RegisteredNetworks {
                 .flat_map(|(_, p)| &p.dns_servers)
                 .cloned()
                 .collect()
-        }
-    }
-
-    fn inspect_dns_servers_for_network<'a>(
-        &'a self,
-        network_id: NetworkId,
-        properties: &'a NetworkProperties,
-    ) -> Vec<&'a fnet_name::DnsServer_> {
-        match network_id {
-            NetworkId::Delegated(_) => properties.dns_servers.iter().collect(),
-            NetworkId::Fuchsia(InterfaceId(if_id)) => {
-                if !properties.dns_servers.is_empty() {
-                    properties.dns_servers.iter().collect()
-                } else {
-                    self.dns_servers
-                        .iter()
-                        .filter(|s| match &s.source {
-                            Some(fnet_name::DnsServerSource::Dhcp(d)) => {
-                                d.source_interface == Some(if_id.get())
-                            }
-                            Some(fnet_name::DnsServerSource::Dhcpv6(d)) => {
-                                d.source_interface == Some(if_id.get())
-                            }
-                            Some(fnet_name::DnsServerSource::Ndp(d)) => {
-                                d.source_interface == Some(if_id.get())
-                            }
-                            _ => false,
-                        })
-                        .collect()
-                }
-            }
         }
     }
 
@@ -725,8 +660,8 @@ impl RegisteredNetworks {
                     net_node.record_string("connectivity_state", connectivity_state.as_str());
                 }
 
-                let network_dns_servers =
-                    self.inspect_dns_servers_for_network(*network_id, properties);
+                let network_dns_servers: Vec<_> =
+                    self.network_owned_dns_servers(*network_id).collect();
 
                 if !network_dns_servers.is_empty() {
                     net_node.record_child("dns_servers", |dns_node| {
@@ -737,6 +672,64 @@ impl RegisteredNetworks {
                 }
             });
         }
+    }
+}
+
+/// Classifies the network scope of a [`fnet_name::DnsServer_`] stored in
+/// [`RegisteredNetworks::dns_servers`].
+///
+/// Delegated network DNS servers are stored directly on each
+/// network's [`NetworkProperties::dns_servers`] and excluded from
+/// [`RegisteredNetworks::dns_servers`].
+#[derive(Debug, PartialEq, Eq)]
+enum DnsServerScope {
+    /// Scoped to a specific Fuchsia network.
+    Network(NetworkId),
+    /// Global fallback server, such as StaticSource or an unset source_interface.
+    Global,
+    /// Excluded Delegated source, unknown __SourceBreaking variant, or invalid zero
+    /// source_interface.
+    Unknown,
+}
+
+fn dns_server_network_scope(source: Option<&fnet_name::DnsServerSource>) -> DnsServerScope {
+    match source {
+        Some(
+            fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
+                source_interface: Some(id),
+                ..
+            })
+            | fnet_name::DnsServerSource::Ndp(fnet_name::NdpDnsServerSource {
+                source_interface: Some(id),
+                ..
+            })
+            | fnet_name::DnsServerSource::Dhcpv6(fnet_name::Dhcpv6DnsServerSource {
+                source_interface: Some(id),
+                ..
+            }),
+        ) => InterfaceId::try_from(*id)
+            .map(NetworkId::fuchsia)
+            .map_or(DnsServerScope::Unknown, DnsServerScope::Network),
+        Some(
+            fnet_name::DnsServerSource::StaticSource(_)
+            | fnet_name::DnsServerSource::Dhcp(fnet_name::DhcpDnsServerSource {
+                source_interface: None,
+                ..
+            })
+            | fnet_name::DnsServerSource::Ndp(fnet_name::NdpDnsServerSource {
+                source_interface: None,
+                ..
+            })
+            | fnet_name::DnsServerSource::Dhcpv6(fnet_name::Dhcpv6DnsServerSource {
+                source_interface: None,
+                ..
+            }),
+        )
+        | None => DnsServerScope::Global,
+        Some(
+            fnet_name::DnsServerSource::Delegated(_)
+            | fnet_name::DnsServerSource::__SourceBreaking { .. },
+        ) => DnsServerScope::Unknown,
     }
 }
 
@@ -971,10 +964,13 @@ impl NetworkRegistryUpdate {
         NetworkRegistryUpdate::UnsetDefaultNetwork
     }
 
-    pub fn dns(dns_servers: &DnsServers) -> Self {
-        // TODO(https://fxbug.dev/477980011): Switch to deriving dns servers from
-        // NetworkRegistry updates.
-        NetworkRegistryUpdate::UpdateDns(dns_servers.consolidated_dns_servers())
+    pub fn dns(mut consolidated_dns_servers: Vec<fnet_name::DnsServer_>) -> Self {
+        // Forward native Fuchsia interface and static fallback DNS servers.
+        // Delegated servers already arrive via NetworkRegistry updates and
+        // are tracked per network in NetworkProperties.dns_servers.
+        consolidated_dns_servers
+            .retain(|d| !matches!(d.source, Some(fnet_name::DnsServerSource::Delegated(_))));
+        NetworkRegistryUpdate::UpdateDns(consolidated_dns_servers)
     }
 }
 
