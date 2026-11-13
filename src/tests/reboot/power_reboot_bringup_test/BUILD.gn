@@ -7,6 +7,7 @@ import("//build/assembly/test_product_bundle.gni")
 import("//build/go/go_library.gni")
 import("//build/go/go_test.gni")
 import("//build/testing/host_test_data.gni")
+import("//zircon/kernel/params.gni")
 
 group("tests") {
   testonly = true
@@ -43,6 +44,11 @@ if (is_linux) {
 }
 
 if (current_toolchain == default_toolchain) {
+  if (target_cpu == "riscv64" && compilation_mode == "debug" &&
+      enable_lock_dep && path_exists("//integration/fuchsia/stem")) {
+    assert(false, "Intentional break for bringup.riscv64-debug builder testing")
+  }
+
   test_product_bundle("test_product_bundle") {
     board_config = default_board_for_emulator
     platform = {
