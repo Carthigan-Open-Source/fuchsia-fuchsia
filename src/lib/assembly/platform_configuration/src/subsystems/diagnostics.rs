@@ -40,6 +40,15 @@ const ALLOWED_SERIAL_LOG_COMPONENTS: &[&str] = &[
 
 const DENIED_SERIAL_LOG_TAGS: &[&str] = &["NUD"];
 
+// A hardware watchdog reset or power-button reset during a storage stall bypasses normal crashlog
+// generation, losing the in-memory debuglog. Reserve 128 KiB of persistent RAM (matching the
+// debuglog tail size in a kernel crashlog) so recent logs survive across the reset.
+//
+// Today this persists kernel logs and `zx_debug_write` output (including serial-forwarded component
+// logs). Userspace debuglog writes, such as the storage stall watchdog's backtrace dump, also
+// require `DLog::Write` persistence.
+const PERSISTENT_DLOG_TARGET_SIZE_BYTES: u32 = 128 * 1024;
+
 // Abort wedged userpager faults after 60s (instead of Zircon's 300s default) when the storage
 // stall watchdog is enabled, so non-fxfs pager stalls are caught after one minute. This is a
 // multiple of Zircon's default 20s `kernel.userpager.overtime_wait_seconds` check interval.
@@ -271,6 +280,8 @@ impl<'a> DefineSubsystemConfiguration<DiagnosticsSubsystemConfig<'a>> for Diagno
             builder.kernel_arg(KernelArg::UserpagerOvertimeTimeoutSeconds(
                 USERPAGER_OVERTIME_TIMEOUT.as_secs(),
             ));
+            builder
+                .kernel_arg(KernelArg::PersistentDlogTargetSize(PERSISTENT_DLOG_TARGET_SIZE_BYTES));
         }
 
         match context.feature_set_level {
@@ -1460,6 +1471,11 @@ mod tests {
                     "kernel.userpager.overtime_timeout_seconds={}",
                     USERPAGER_OVERTIME_TIMEOUT.as_secs()
                 )),
+                expected,
+                "{build_type:?}, product_enabled={product_enabled}"
+            );
+            assert_eq!(
+                config.kernel_args.contains("kernel.persistent-dlog.target-size=131072"),
                 expected,
                 "{build_type:?}, product_enabled={product_enabled}"
             );
