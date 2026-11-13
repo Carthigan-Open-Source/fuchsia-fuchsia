@@ -244,3 +244,77 @@ class ProfileTest(unittest.TestCase):
                 }
             },
         )
+
+    def test_fuchsia_os_populated_bytes_independent_clamping(self) -> None:
+        anon_bucket = {
+            "name": "[Addl]PopulatedAnonymousBytes",
+            "committed_size": 500_000_000,
+            "populated_size": 500_000_000,
+        }
+        component_profile = {
+            "ComponentDigest": {
+                "kernel": {
+                    "memory_statistics": {
+                        "total_bytes": 8588746752,
+                    },
+                },
+                "principals": [],
+                "digest": {
+                    "buckets": [
+                        anon_bucket,
+                        {
+                            "name": "StarnixContainer",
+                            "committed_size": 200_000_000,
+                            "populated_size": 200_000_000,
+                        },
+                        {
+                            "name": "EngTools",
+                            "committed_size": 50_000_000,
+                            "populated_size": 50_000_000,
+                        },
+                    ]
+                },
+            }
+        }
+
+        # When board_memory < total_bytes, reserved_memory_bytes clamps to 0
+        # without reducing fuchsia_anon_memory_bytes (500M - 200M - 50M = 250M).
+        results_underestimated_board = profile.process_component_profile(
+            principal_groups={},
+            buckets_metrics=None,
+            component_profile=component_profile,
+            board_memory=2 * 1024**3,
+        )
+        self.assertEqual(
+            results_underestimated_board,
+            [
+                metrics.TestCaseResult(
+                    label="Memory/System/FuchsiaOSPopulatedBytes",
+                    unit=metrics.Unit.bytes,
+                    values=[250_000_000],
+                    doc="Fuchsia OS Populated Memory",
+                ),
+            ],
+        )
+
+        # When starnix_bytes + eng_tools_bytes > addl_anon_bytes,
+        # fuchsia_anon_memory_bytes clamps to 0 without reducing
+        # reserved_memory_bytes (8 GiB - 8588746752 = 1187840).
+        anon_bucket["populated_size"] = 100_000_000
+        results_negative_anon = profile.process_component_profile(
+            principal_groups={},
+            buckets_metrics=None,
+            component_profile=component_profile,
+            board_memory=8 * 1024**3,
+        )
+        self.assertEqual(
+            results_negative_anon,
+            [
+                metrics.TestCaseResult(
+                    label="Memory/System/FuchsiaOSPopulatedBytes",
+                    unit=metrics.Unit.bytes,
+                    values=[1187840],
+                    doc="Fuchsia OS Populated Memory",
+                ),
+            ],
+        )

@@ -182,19 +182,24 @@ def process_component_profile(
             elif name == "EngTools":
                 eng_tools_bytes = bucket["populated_size"]
 
-        # Total Fuchsia OS populated memory is computed as follows:
-        # 2 GiB (total RAM) - total_bytes (all memory addressable by the kernel and user space):
-        #   this gives the memory that is held by the bootloaders, firmware, and other reservations
+        # Memory held by bootloaders, firmware, and other hardware reservations:
+        # board_memory (nominal total board RAM) - total_bytes (all memory
+        # addressable by the kernel and user space). Clamped to 0 in case
+        # board_memory is configured below actual addressable total_bytes.
+        reserved_memory_bytes = max(0, board_memory - total_bytes)
+
+        # Non-reclaimable populated memory used by Fuchsia OS:
         # + addl_anon_bytes: all the non-reclaimable memory on the system
         # - starnix_bytes: memory of processes running under Starnix (product memory)
         # - eng_tools_bytes: memory of engineering tooling (testing overhead)
-        fuchsia_os_memory_bytes = max(
+        # Clamped to 0 in case subtracted buckets exceed addl_anon_bytes.
+        fuchsia_anon_memory_bytes = max(
             0,
-            board_memory
-            - total_bytes
-            + addl_anon_bytes
-            - starnix_bytes
-            - eng_tools_bytes,
+            addl_anon_bytes - starnix_bytes - eng_tools_bytes,
+        )
+
+        fuchsia_os_memory_bytes = (
+            reserved_memory_bytes + fuchsia_anon_memory_bytes
         )
 
         results.append(
