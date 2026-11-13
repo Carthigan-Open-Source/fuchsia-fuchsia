@@ -45,7 +45,6 @@ group("tests") {
     "//sdk/lib/diagnostics:tests",
     "//sdk/lib/inspect:tests",
     "//sdk/lib/syslog:tests",
-    "//src/developer/ffx/plugins/inspect:tests($host_toolchain)",
     "//src/developer/ffx/plugins/log:tests($host_toolchain)",
     "//src/lib/diagnostics:tests",
   ]

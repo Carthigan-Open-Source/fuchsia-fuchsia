@@ -73,6 +73,7 @@ group("tests") {
     "//src/developer/ffx/plugins/coverage",
     "//src/developer/ffx/plugins/forward",
     "//src/developer/ffx/plugins/fuzz",
+    "//src/developer/ffx/plugins/inspect",
     "//src/developer/ffx/plugins/session",
     "//src/developer/ffx/plugins/test",
     "//src/developer/ffx/plugins/trace",

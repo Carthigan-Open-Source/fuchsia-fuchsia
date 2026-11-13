@@ -128,6 +128,7 @@ test_suite(
         "//src/developer/ffx/plugins/forward:ffx_forward_test",
         "//src/developer/ffx/plugins/fuzz:ffx_fuzz_args_test",
         "//src/developer/ffx/plugins/fuzz:ffx_fuzz_test",
+        "//src/developer/ffx/plugins/inspect:host_tests",
         "//src/developer/ffx/plugins/package/archive:lib_test",
         "//src/developer/ffx/plugins/package/archive/cat:ffx_package_archive_cat_test",
         "//src/developer/ffx/plugins/package/archive/list:ffx_package_archive_list_test",

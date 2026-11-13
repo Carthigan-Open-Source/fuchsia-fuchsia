@@ -10,6 +10,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "host_tests",
     tests = [
+        "//src/developer/ffx/plugins/inspect:host_tests",
         "//src/developer/ffx/tools/triage:ffx_triage_lib_test",
         "//src/diagnostics/lib/sampler-config:sampler-config_host_test",
         "//src/diagnostics/tools/inspect-hierarchy-analyzer:inspect_hierarchy_analyzer_bin_test",
