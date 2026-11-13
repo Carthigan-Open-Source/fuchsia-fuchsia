@@ -571,6 +571,18 @@ struct CommittedDeallocation {
     owner_object_id: u64,
 }
 
+/// Tracks the allocator-side lifecycle of an active or draining [`Preallocation`].
+#[derive(Debug)]
+struct PreallocationState {
+    range: Range<u64>,
+    owner_object_id: u64,
+    /// Number of uncommitted `Allocate` mutations carved from `range`.
+    in_flight_takes: usize,
+    /// Set once `Preallocation` has been dropped; the `temporary_allocations` entry is queued for
+    /// erasure once `in_flight_takes` also reaches 0.
+    dropped: bool,
+}
+
 struct Inner {
     info: AllocatorInfo,
 
@@ -606,6 +618,12 @@ struct Inner {
     /// to prevent reuse until after the deallocation has been successfully flushed.
     /// In this scenario we don't want to call 'free()' until the range is ready to use again.
     dropped_temporary_allocations: Vec<Range<u64>>,
+
+    /// Active and draining [`Preallocation`] entries, sorted by `range.start`.  A single entry
+    /// stays in `temporary_allocations` for the full `range` until both the `Preallocation` has
+    /// been dropped and every `Allocate` mutation carved from it has been applied or dropped, so
+    /// sub-range `Allocate` mutations check this list to avoid touching `temporary_allocations`.
+    preallocations: Vec<PreallocationState>,
 
     /// The per-owner counters for bytes at various stages of the data life-cycle. From initial
     /// reservation through until the bytes are unallocated and eventually uncommitted.
@@ -707,8 +725,8 @@ impl Inner {
         total
     }
 
-    // Returns the number of bytes which will be available after the current batch of trimming
-    // completes.
+    // Returns the number of bytes which are not tied up in allocations or the current batch of
+    // trimming (treating deallocated bytes pending a sync as available).
     fn bytes_available_not_being_trimmed(&self, device_size: u64) -> Result<u64, Error> {
         device_size
             .checked_sub(
@@ -722,6 +740,35 @@ impl Inner {
             Some(owner) => self.owner_bytes.entry(owner).or_default().reserved_bytes += amount,
             None => self.unattributed_reserved_bytes += amount,
         };
+    }
+
+    /// Returns the index in `self.preallocations` whose `range` encloses `sub_range`, or `None` if
+    /// `sub_range` does not belong to any active or draining [`Preallocation`].
+    fn find_preallocation(&self, sub_range: &Range<u64>) -> Option<usize> {
+        let idx = self.preallocations.partition_point(|p| p.range.end <= sub_range.start);
+        let entry = self.preallocations.get(idx)?;
+        if sub_range.start >= entry.range.start && sub_range.end <= entry.range.end {
+            Some(idx)
+        } else {
+            debug_assert!(
+                sub_range.end <= entry.range.start,
+                "allocation {sub_range:?} straddles preallocation {:?}",
+                entry.range
+            );
+            None
+        }
+    }
+
+    /// Records that one in-flight `Allocate` mutation carved from `self.preallocations[idx]` has
+    /// been applied or dropped, queueing `temporary_allocations` cleanup once the [`Preallocation`]
+    /// itself has also been dropped and no in-flight takes remain.
+    fn finish_preallocation_take(&mut self, idx: usize) {
+        let entry = &mut self.preallocations[idx];
+        entry.in_flight_takes -= 1;
+        if entry.dropped && entry.in_flight_takes == 0 {
+            let entry = self.preallocations.remove(idx);
+            self.dropped_temporary_allocations.push(entry.range);
+        }
     }
 
     fn remove_reservation(&mut self, owner_object_id: Option<u64>, amount: u64) {
@@ -790,6 +837,115 @@ impl<'a> Drop for TrimmableExtents<'a> {
     }
 }
 
+/// A single contiguous device range preallocated in memory via [`Allocator::preallocate`].
+///
+/// The range is tracked in `temporary_allocations` and covered by a byte reservation for
+/// `owner_object_id`, without writing anything to the journal.  Callers carve block-aligned chunks
+/// off the front with [`Preallocation::take`], which records normal `AllocatorMutation::Allocate`
+/// mutations on `transaction`.  Dropping `Preallocation` releases any unused tail back to the
+/// in-memory strategy and returns its reservation.
+///
+/// Callers must not deallocate any range taken from a `Preallocation` while the `Preallocation`
+/// (or any uncommitted transaction that took from it) is still alive.
+pub struct Preallocation {
+    allocator: Arc<Allocator>,
+    owner_object_id: u64,
+    range: Range<u64>,
+    cursor: u64,
+}
+
+impl std::fmt::Debug for Preallocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Preallocation")
+            .field("owner_object_id", &self.owner_object_id)
+            .field("range", &self.range)
+            .field("cursor", &self.cursor)
+            .finish()
+    }
+}
+
+impl Preallocation {
+    /// Returns the remaining bytes available to [`Self::take`].
+    pub fn remaining(&self) -> u64 {
+        self.range.end - self.cursor
+    }
+
+    /// Returns true if no bytes remain in this preallocation.
+    pub fn is_empty(&self) -> bool {
+        self.cursor >= self.range.end
+    }
+
+    /// Carves up to `len` block-aligned bytes off the front of the preallocation and adds an
+    /// `AllocatorMutation::Allocate` for them to `transaction`.  Returns `None` if `len == 0` or
+    /// the preallocation is empty.
+    ///
+    /// `transaction` must not carry an explicit allocator reservation (`ReservationOptions::Hold`
+    /// or `Borrowed`), since `Preallocation` already holds the byte reservation for
+    /// `owner_object_id`.
+    pub fn take(&mut self, transaction: &mut Transaction<'_>, len: u64) -> Option<Range<u64>> {
+        assert!(self.allocator.block_size.is_aligned(len));
+        if len == 0 || self.is_empty() {
+            return None;
+        }
+        assert!(
+            transaction.allocator_reservation(self.owner_object_id).is_none(),
+            "Preallocation::take cannot be used with a transaction carrying its own reservation"
+        );
+        let take_len = std::cmp::min(len, self.remaining());
+        let taken = self.cursor..self.cursor + take_len;
+        self.cursor = taken.end;
+        {
+            let mut inner = self.allocator.inner.lock();
+            let idx = inner
+                .find_preallocation(&taken)
+                .expect("Preallocation missing from allocator preallocations");
+            debug_assert_eq!(inner.preallocations[idx].owner_object_id, self.owner_object_id);
+            inner.preallocations[idx].in_flight_takes += 1;
+            inner.remove_reservation(Some(self.owner_object_id), take_len);
+            inner
+                .owner_bytes
+                .entry(self.owner_object_id)
+                .or_default()
+                .uncommitted_allocated_bytes += take_len;
+        }
+        let mutation = AllocatorMutation::Allocate {
+            device_range: taken.clone().into(),
+            owner_object_id: self.owner_object_id,
+        };
+        assert!(
+            transaction.add(self.allocator.object_id(), Mutation::Allocator(mutation)).is_none()
+        );
+        Some(taken)
+    }
+}
+
+impl Drop for Preallocation {
+    fn drop(&mut self) {
+        if self.range.start >= self.range.end {
+            return;
+        }
+        let unused = self.cursor..self.range.end;
+        let unused_len = unused.end - unused.start;
+        let mut inner = self.allocator.inner.lock();
+        if unused_len > 0 {
+            inner.strategy.free(unused).expect("drop preallocation");
+            inner.remove_reservation(Some(self.owner_object_id), unused_len);
+        }
+        let full = self.range.clone();
+        let idx = inner
+            .preallocations
+            .binary_search_by_key(&full.start, |p| p.range.start)
+            .expect("Preallocation missing from allocator preallocations");
+        if inner.preallocations[idx].in_flight_takes == 0 {
+            inner.preallocations.remove(idx);
+            // Defer removal from `temporary_allocations` until `allocation_mutex` is held.
+            inner.dropped_temporary_allocations.push(full);
+        } else {
+            inner.preallocations[idx].dropped = true;
+        }
+    }
+}
+
 impl Allocator {
     pub fn new(filesystem: Arc<FxFilesystem>, object_id: u64) -> Allocator {
         let block_size = filesystem.block_size();
@@ -813,6 +969,7 @@ impl Allocator {
                 info: AllocatorInfo::default(),
                 opened: false,
                 dropped_temporary_allocations: Vec::new(),
+                preallocations: Vec::new(),
                 owner_bytes: BTreeMap::new(),
                 unattributed_reserved_bytes: 0,
                 committed_deallocated: VecDeque::new(),
@@ -1344,6 +1501,67 @@ impl Allocator {
         }
     }
 
+    /// Reserves up to `len` block-aligned bytes for `owner_object_id` from remaining owner/device
+    /// capacity, returning `(reserved_len, reservation)`.
+    fn reserve_for_owner(
+        &self,
+        owner_object_id: u64,
+        len: u64,
+    ) -> (u64, ReservationImpl<&Self, Self>) {
+        let mut inner = self.inner.lock();
+        assert!(inner.opened);
+        // Do not exceed the limit for the owner or the device.
+        let device_used = inner.used_bytes();
+        let owner_bytes_left = inner.owner_id_bytes_left(owner_object_id);
+        // We must take care not to use up space that might be reserved.
+        let limit = std::cmp::min(owner_bytes_left, (Saturating(self.device_size) - device_used).0);
+        let reserved = self.block_size.align_down(std::cmp::min(len, limit));
+        inner.owner_bytes.entry(owner_object_id).or_default().reserved_bytes += reserved;
+        (reserved, ReservationImpl::<_, Self>::new(self, Some(owner_object_id), reserved))
+    }
+
+    /// Takes a single contiguous run of up to `len` bytes from `strategy`, rebuilding the in-memory
+    /// strategy from the LSM tree if a bucket overflowed.  `allocation_mutex` must be held by the
+    /// caller (`_guard`).
+    async fn allocate_from_strategy(
+        self: &Arc<Self>,
+        _guard: &futures::lock::MutexGuard<'_, ()>,
+        len: u64,
+    ) -> Result<Option<Range<u64>>, Error> {
+        loop {
+            {
+                let mut inner = self.inner.lock();
+
+                // While we know rebuild_strategy and take_for_trim are not running (we hold
+                // `_guard`), apply deferred `temporary_allocations` removals.
+                for device_range in inner.dropped_temporary_allocations.drain(..) {
+                    self.temporary_allocations
+                        .erase(&AllocatorKey { device_range: Extent(device_range) });
+                }
+
+                match inner.strategy.allocate(len) {
+                    Err(FxfsError::NotFound) => {
+                        // Overflow. Fall through and rebuild.
+                        inner.rebuild_strategy_trigger_histogram
+                            [std::cmp::min(63, (len / self.block_size) as usize)] += 1;
+                    }
+                    Err(FxfsError::NoSpace) => return Ok(None),
+                    Err(err) => {
+                        error!(err:%; "Likely filesystem corruption.");
+                        return Err(err.into());
+                    }
+                    Ok(range) => return Ok(Some(range)),
+                }
+            }
+            // We've run out of extents of the requested length in RAM but there exists more of this
+            // size on device. Rescan device and circle back.  We already hold `allocation_mutex`,
+            // so exclusive access is guaranteed.
+            if !self.rebuild_strategy().await? {
+                return Ok(None);
+            }
+        }
+    }
+
     /// Tries to allocate enough space for |object_range| in the specified object and returns the
     /// device range allocated.
     /// The allocated range may be short (e.g. due to fragmentation), in which case the caller can
@@ -1386,18 +1604,9 @@ impl Allocator {
                     || self.filesystem.upgrade().unwrap().options().image_builder_mode.is_some(),
                 "Allocations for non-system stores are not allowed in Borrowed transactions"
             );
-            let mut inner = self.inner.lock();
-            assert!(inner.opened);
-            // Do not exceed the limit for the owner or the device.
-            let device_used = inner.used_bytes();
-            let owner_bytes_left = inner.owner_id_bytes_left(owner_object_id);
-            // We must take care not to use up space that might be reserved.
-            let limit =
-                std::cmp::min(owner_bytes_left, (Saturating(self.device_size) - device_used).0);
-            len = self.block_size.align_down(std::cmp::min(len, limit));
-            let owner_entry = inner.owner_bytes.entry(owner_object_id).or_default();
-            owner_entry.reserved_bytes += len;
-            Right(ReservationImpl::<_, Self>::new(&**self, Some(owner_object_id), len))
+            let (reserved_len, r) = self.reserve_for_owner(owner_object_id, len);
+            len = reserved_len;
+            Right(r)
         };
 
         if len == 0 {
@@ -1457,7 +1666,7 @@ impl Allocator {
         }
 
         #[allow(clippy::never_loop)] // Loop used as a for {} else {}.
-        let _guard = 'sync: loop {
+        let guard = 'sync: loop {
             // Cap number of sync attempts before giving up on finding free space.
             for _ in 0..10 {
                 {
@@ -1515,39 +1724,9 @@ impl Allocator {
             listener.await;
         }
 
-        let result = loop {
-            {
-                let mut inner = self.inner.lock();
-
-                // While we know rebuild_strategy and take_for_trim are not running (we hold guard),
-                // apply temporary_allocation removals.
-                for device_range in inner.dropped_temporary_allocations.drain(..) {
-                    self.temporary_allocations
-                        .erase(&AllocatorKey { device_range: Extent(device_range) });
-                }
-
-                match inner.strategy.allocate(len) {
-                    Err(FxfsError::NotFound) => {
-                        // Overflow. Fall through and rebuild
-                        inner.rebuild_strategy_trigger_histogram
-                            [std::cmp::min(63, (len / self.block_size) as usize)] += 1;
-                    }
-                    Err(err) => {
-                        error!(err:%; "Likely filesystem corruption.");
-                        return Err(err.into());
-                    }
-                    Ok(x) => {
-                        break x;
-                    }
-                }
-            }
-            // We've run out of extents of the requested length in RAM but there
-            // exists more of this size on device. Rescan device and circle back.
-            // We already hold the allocation_mutex, so exclusive access is guaranteed.
-            if !self.rebuild_strategy().await? {
-                error!("Cannot find additional free space. Corruption?");
-                return Err(FxfsError::Inconsistent.into());
-            }
+        let Some(result) = self.allocate_from_strategy(&guard, len).await? else {
+            error!("Cannot find additional free space. Corruption?");
+            return Err(FxfsError::Inconsistent.into());
         };
 
         debug!(device_range:? = result; "allocate");
@@ -1583,6 +1762,84 @@ impl Allocator {
         assert!(transaction.add(self.object_id(), Mutation::Allocator(mutation)).is_none());
 
         Ok(result)
+    }
+
+    /// Preallocates a single contiguous extent of up to `len` bytes for `owner_object_id`.  The
+    /// preallocation exists only in memory and is not immediately recorded into the journal;
+    /// allocations from this preallocation only become durable once they are persisted in a
+    /// transaction.
+    ///
+    /// The returned [`Preallocation`] may be shorter than `len` (for example due to fragmentation,
+    /// `max_extent_size_bytes`, owner byte limits, or low free space), or empty if no space is
+    /// currently available; unlike [`Self::allocate`], lack of space returns an empty
+    /// `Preallocation` rather than `FxfsError::NoSpace` unless allocations are disallowed or the
+    /// allocator detects corruption.
+    #[trace]
+    pub async fn preallocate(
+        self: &Arc<Self>,
+        owner_object_id: u64,
+        mut len: u64,
+    ) -> Result<Preallocation, Error> {
+        ensure!(self.allocations_allowed.load(Ordering::SeqCst), FxfsError::Unavailable);
+        assert!(self.block_size.is_aligned(len));
+        len = std::cmp::min(len, self.max_extent_size_bytes);
+        debug_assert_ne!(owner_object_id, INVALID_OBJECT_ID);
+
+        let empty =
+            || Preallocation { allocator: self.clone(), owner_object_id, range: 0..0, cursor: 0 };
+
+        let (len, reservation) = self.reserve_for_owner(owner_object_id, len);
+        if len == 0 {
+            return Ok(empty());
+        }
+
+        // Avoid forcing a device sync or waiting on trim for a speculative preallocation:
+        // `strategy` and `temporary_allocations` already exclude uncommitted deallocations and
+        // extents being trimmed, so `allocate_from_strategy` only returns immediately usable
+        // space.
+        let guard = self.allocation_mutex.lock().await;
+        if self.needs_sync() {
+            return Ok(empty());
+        }
+
+        let Some(result) = self.allocate_from_strategy(&guard, len).await? else {
+            return Ok(empty());
+        };
+
+        let preallocated_len = result.length().unwrap();
+        {
+            let mut inner = self.inner.lock();
+            self.temporary_allocations.insert(AllocatorItem {
+                key: AllocatorKey { device_range: Extent(result.clone()) },
+                value: AllocatorValue::Abs { owner_object_id, count: 1 },
+            })?;
+            let idx = inner
+                .preallocations
+                .binary_search_by_key(&result.start, |p| p.range.start)
+                .expect_err("duplicate preallocation range start");
+            inner.preallocations.insert(
+                idx,
+                PreallocationState {
+                    range: result.clone(),
+                    owner_object_id,
+                    in_flight_takes: 0,
+                    dropped: false,
+                },
+            );
+        }
+
+        // Keep `preallocated_len` reserved for `owner_object_id` now that `Preallocation` creation
+        // cannot fail; `reservation`'s Drop returns any excess.
+        reservation.forget_some(preallocated_len);
+        std::mem::drop(reservation);
+
+        debug!(device_range:? = result; "preallocate");
+        Ok(Preallocation {
+            allocator: self.clone(),
+            owner_object_id,
+            cursor: result.start,
+            range: result,
+        })
     }
 
     /// Marks the given device range as allocated.  The main use case for this at this time is for
@@ -1718,6 +1975,10 @@ impl Allocator {
         // allocate() a second time, so if we do not clean up here, we may end up with the same
         // range in temporary_allocations twice (once for allocate, once for deallocate).
         let mut inner = self.inner.lock();
+        debug_assert!(
+            inner.find_preallocation(&dealloc_range).is_none(),
+            "deallocate {dealloc_range:?} overlaps an active Preallocation"
+        );
         for device_range in inner.dropped_temporary_allocations.drain(..) {
             self.temporary_allocations.erase(&AllocatorKey { device_range: Extent(device_range) });
         }
@@ -1941,11 +2202,17 @@ impl JournalingObject for Allocator {
                 entry.allocated_bytes += len;
                 if context.mode.is_live() {
                     entry.uncommitted_allocated_bytes -= len;
-                    // Note that we cannot drop entries from temporary_allocations without holding
-                    // the allocation_mutex as it may introduce races. We instead add the range to
-                    // a Vec that can be applied later when we hold the lock (See comment on
-                    // `dropped_temporary_allocations` above).
-                    inner.dropped_temporary_allocations.push(device_range.0);
+                    if let Some(idx) = inner.find_preallocation(&device_range.0) {
+                        // The full preallocated range remains in `temporary_allocations` until the
+                        // `Preallocation` is dropped and all of its takes have resolved.
+                        inner.finish_preallocation_take(idx);
+                    } else {
+                        // Note that we cannot drop entries from temporary_allocations without
+                        // holding the allocation_mutex as it may introduce races. We instead add
+                        // the range to a Vec that can be applied later when we hold the lock (See
+                        // comment on `dropped_temporary_allocations` above).
+                        inner.dropped_temporary_allocations.push(device_range.0);
+                    }
                     if let Some(reservation) = reservation {
                         reservation.commit(len);
                     }
@@ -2023,14 +2290,24 @@ impl JournalingObject for Allocator {
                     .entry(owner_object_id)
                     .or_default()
                     .uncommitted_allocated_bytes -= len;
-                if let Some(reservation) = reservation {
-                    let res_owner = reservation.owner_object_id();
-                    inner.add_reservation(res_owner, len);
-                    reservation.release_reservation(res_owner, len);
+                if let Some(idx) = inner.find_preallocation(&device_range.0) {
+                    // `Preallocation::Drop` frees only `[cursor, end)`, so dropping a taken
+                    // transaction must free `device_range` itself while leaving the single
+                    // `temporary_allocations` entry intact until the preallocation (and all its
+                    // takes) finish.
+                    debug_assert!(reservation.is_none());
+                    inner.strategy.free(device_range.0.clone()).expect("drop preallocation take");
+                    inner.finish_preallocation_take(idx);
+                } else {
+                    if let Some(reservation) = reservation {
+                        let res_owner = reservation.owner_object_id();
+                        inner.add_reservation(res_owner, len);
+                        reservation.release_reservation(res_owner, len);
+                    }
+                    inner.strategy.free(device_range.0.clone()).expect("drop mutaton");
+                    self.temporary_allocations
+                        .erase(&AllocatorKey { device_range: Extent(device_range.0) });
                 }
-                inner.strategy.free(device_range.0.clone()).expect("drop mutaton");
-                self.temporary_allocations
-                    .erase(&AllocatorKey { device_range: Extent(device_range.0) });
             }
             Mutation::Allocator(AllocatorMutation::Deallocate { device_range, .. }) => {
                 self.temporary_allocations
@@ -3488,5 +3765,214 @@ mod tests {
         }
 
         fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_preallocate_and_drop_releases_all_space() {
+        const STORE_OBJECT_ID: u64 = 99;
+        let (fs, allocator) = test_fs().await;
+        let bs = fs.block_size().get();
+        let used_before = allocator.get_used_bytes().0;
+
+        let held_range = {
+            let hold = allocator.preallocate(STORE_OBJECT_ID, 8 * bs).await.expect("hold failed");
+            assert_eq!(hold.remaining(), 8 * bs);
+            assert_eq!(allocator.get_used_bytes().0, used_before + 8 * bs);
+            assert_eq!(allocator.owner_allocation_info(STORE_OBJECT_ID).0, 8 * bs);
+
+            // A concurrent allocation must not overlap the held range.
+            let mut txn =
+                fs.root_store().new_transaction(lock_keys![], Options::default()).await.unwrap();
+            let other = allocator.allocate(&mut txn, STORE_OBJECT_ID, bs).await.unwrap();
+            assert!(other.end <= hold.range.start || other.start >= hold.range.end);
+            // Drop `txn` without committing so `used_before` stays unchanged.
+            hold.range.clone()
+        };
+
+        assert_eq!(allocator.get_used_bytes().0, used_before);
+        assert_eq!(allocator.owner_allocation_info(STORE_OBJECT_ID).0, 0);
+
+        // Once dropped, the exact held range can be allocated again.
+        let mut txn =
+            fs.root_store().new_transaction(lock_keys![], Options::default()).await.unwrap();
+        let reallocated = allocator.allocate(&mut txn, STORE_OBJECT_ID, 8 * bs).await.unwrap();
+        assert_eq!(reallocated, held_range);
+        std::mem::drop(txn);
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_preallocate_partial_take_and_drop_releases_tail() {
+        const STORE_OBJECT_ID: u64 = 99;
+        let (fs, allocator) = test_fs().await;
+        let bs = fs.block_size().get();
+        let allocated_before = allocator.get_allocated_bytes();
+
+        let mut hold = allocator.preallocate(STORE_OBJECT_ID, 8 * bs).await.expect("hold failed");
+        let full_range = hold.range.clone();
+        assert_eq!(full_range.end - full_range.start, 8 * bs);
+
+        // Take two contiguous chunks across two committed transactions, plus one aborted take.
+        let mut txn1 =
+            fs.root_store().new_transaction(lock_keys![], Options::default()).await.unwrap();
+        let r1 = hold.take(&mut txn1, 2 * bs).unwrap();
+        assert_eq!(r1, full_range.start..full_range.start + 2 * bs);
+        txn1.commit().await.expect("commit 1");
+
+        let mut txn2 =
+            fs.root_store().new_transaction(lock_keys![], Options::default()).await.unwrap();
+        let r2 = hold.take(&mut txn2, 3 * bs).unwrap();
+        assert_eq!(r2, full_range.start + 2 * bs..full_range.start + 5 * bs);
+        txn2.commit().await.expect("commit 2");
+
+        // Aborted take: its 1 block must be freed back when `txn3` drops.
+        let mut txn3 =
+            fs.root_store().new_transaction(lock_keys![], Options::default()).await.unwrap();
+        let r3 = hold.take(&mut txn3, bs).unwrap();
+        assert_eq!(r3, full_range.start + 5 * bs..full_range.start + 6 * bs);
+        std::mem::drop(txn3);
+
+        assert_eq!(hold.remaining(), 2 * bs);
+        std::mem::drop(hold);
+
+        // Per-owner tracking for `STORE_OBJECT_ID` reflects only the 5 committed blocks (not the
+        // 1 aborted block or 2 unused tail blocks).
+        assert_eq!(allocator.owner_allocation_info(STORE_OBJECT_ID).0, 5 * bs);
+        assert_eq!(allocator.get_allocated_bytes(), allocated_before + 5 * bs);
+
+        // Both the aborted 1-block gap and the 2-block unused tail (which coalesce into 3 blocks)
+        // are immediately reusable.
+        let mut txn4 =
+            fs.root_store().new_transaction(lock_keys![], Options::default()).await.unwrap();
+        let tail = allocator.allocate(&mut txn4, STORE_OBJECT_ID, 3 * bs).await.unwrap();
+        assert_eq!(tail, full_range.start + 5 * bs..full_range.end);
+        txn4.commit().await.expect("commit 4");
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_preallocate_survives_rebuild_strategy_trim_and_unclean_replay() {
+        let device = DeviceHolder::new(FakeDevice::new(4096, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume");
+        let store =
+            root_vol.new_volume("vol", NewChildStoreOptions::default()).await.expect("new_volume");
+        let store_id = store.store_object_id();
+        let allocator = fs.allocator();
+        let bs = fs.block_size().get();
+
+        let mut hold = allocator.preallocate(store_id, 6 * bs).await.expect("hold failed");
+        let held_range = hold.range.clone();
+
+        // Commit the first 2 blocks to an actual object so fsck is happy after replay.
+        let mut txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store_id, store.root_directory_object_id())],
+                Options::default(),
+            )
+            .await
+            .unwrap();
+        let obj = ObjectStore::create_object(&store, &mut txn, Default::default(), None)
+            .await
+            .expect("create_object");
+        store.add_to_graveyard(&mut txn, obj.object_id());
+        let taken = hold.take(&mut txn, 2 * bs).unwrap();
+        txn.add(
+            store_id,
+            crate::object_store::transaction::Mutation::merge_object(
+                crate::object_store::ObjectKey::extent(
+                    obj.object_id(),
+                    crate::object_store::AttributeId::DATA,
+                    0..2 * bs,
+                ),
+                crate::object_store::ObjectValue::Extent(
+                    crate::object_store::extent_record::ExtentValue::new_raw(
+                        taken.start,
+                        crate::object_store::VOLUME_DATA_KEY_ID,
+                    ),
+                ),
+            ),
+        );
+        txn.commit().await.expect("commit");
+
+        // Force a strategy rebuild and a trim scan while `hold` overlaps the committed 2 blocks.
+        {
+            let _guard = allocator.allocation_mutex.lock().await;
+            allocator.rebuild_strategy().await.expect("rebuild_strategy");
+        }
+        {
+            let trim = allocator
+                .take_for_trimming(0, fs.device().size() as usize, usize::MAX)
+                .await
+                .expect("take_for_trimming");
+            for ext in trim.extents() {
+                assert!(
+                    ext.end <= held_range.start || ext.start >= held_range.end,
+                    "trim extent {ext:?} overlapped held range {held_range:?}"
+                );
+            }
+        }
+
+        // Flush the journal, snapshot the device without dropping `hold` (simulating a crash mid-
+        // hold), and verify replay only accounts for the 2 committed blocks.
+        fs.sync(crate::filesystem::SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync");
+        let crashed_device = fs.device().snapshot().expect("snapshot");
+
+        std::mem::drop(hold);
+        fs.close().await.expect("close");
+
+        let fs2 = FxFilesystem::open(crashed_device).await.expect("reopen");
+        fsck(fs2.clone()).await.expect("fsck after crash");
+        assert_eq!(fs2.allocator().owner_allocation_info(store_id).0, 2 * bs);
+        fs2.close().await.expect("close 2");
+    }
+
+    #[fuchsia::test]
+    async fn test_preallocate_respects_owner_byte_limit() {
+        const STORE_OBJECT_ID: u64 = 99;
+        let (fs, allocator) = test_fs().await;
+        let bs = fs.block_size().get();
+
+        let mut txn =
+            fs.root_store().new_transaction(lock_keys![], Options::default()).await.unwrap();
+        allocator.set_bytes_limit(&mut txn, STORE_OBJECT_ID, 3 * bs).expect("set_bytes_limit");
+        txn.commit().await.unwrap();
+
+        let hold = allocator.preallocate(STORE_OBJECT_ID, 10 * bs).await.expect("hold");
+        assert_eq!(hold.remaining(), 3 * bs);
+
+        // With all 3 blocks held, a second hold returns empty rather than failing.
+        let hold2 = allocator.preallocate(STORE_OBJECT_ID, bs).await.expect("hold 2");
+        assert!(hold2.is_empty());
+
+        std::mem::drop(hold);
+        std::mem::drop(hold2);
+        fs.close().await.expect("close");
+    }
+
+    #[fuchsia::test]
+    async fn test_preallocate_does_not_block_on_trim() {
+        const STORE_OBJECT_ID: u64 = 99;
+        let (fs, allocator) = test_fs().await;
+        let bs = fs.block_size().get();
+        let max_extent_size = fs.device().size() as usize;
+
+        // Tie up all free extents on the device in an in-flight trim batch; `preallocate` must
+        // return an empty `Preallocation` immediately without waiting for `trimmable_extents` to be
+        // dropped.
+        let trimmable_extents =
+            allocator.take_for_trimming(0, max_extent_size, usize::MAX).await.expect("trim");
+        let hold = allocator.preallocate(STORE_OBJECT_ID, 4 * bs).await.expect("preallocate");
+        assert!(hold.is_empty());
+        std::mem::drop(hold);
+
+        std::mem::drop(trimmable_extents);
+        let hold = allocator.preallocate(STORE_OBJECT_ID, 4 * bs).await.expect("preallocate 2");
+        assert_eq!(hold.remaining(), 4 * bs);
+        std::mem::drop(hold);
+        fs.close().await.expect("close");
     }
 }
