@@ -376,8 +376,8 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
      `Test-Drop-Verified +1` sign-off on Gerrit.
 - **Test-parity footers**: Never drop tests or emit `Deleted-Tests:`; keep unmigratable tests above
   `## BAZEL2GN SENTINEL` (Case 2) or halt. Declare 1:1 renames with
-  `Renamed-Tests: //<old_pkg>:<old> -> //<new_pkg>:<new>` (one pair per line). Set `Build-Only: true`
-  only when zero test rules, `with_unit_tests`, `bazel_test_suite`, `test_suite`, or `:tests` edges change.
+  `Renamed-Tests: //<old_pkg>:<old> -> //<new_pkg>:<new>`. Set `Build-Only: true` only when no
+  runnable/packaged tests, `with_*unit_tests`, `*test_suite`, or `:tests` edges change.
 
 ## Scoping (`scoping_changelists.md`) & Third-Party Crates
 - Keep CLs `<= 5` dirs and `<= ~500` new lines. Co-migrate only direct child helper/test dirs,

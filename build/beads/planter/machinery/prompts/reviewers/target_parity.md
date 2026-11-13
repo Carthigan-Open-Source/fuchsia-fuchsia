@@ -303,9 +303,6 @@ emit findings to re-litigate rules owned by passing checks:
         `sdk_*()` library other than `sdk_source_set()` (`idk_cc_shared_library`,
         `idk_cc_static_library`, or `_zx` variants). For valid `# Needs reviewer attention` skips,
         keep `passed=true` and emit at most an `"info"` finding.
-   - Reject `Deleted-Tests:` on agent-authored commits and reject `Build-Only: true` whenever any
-     test rule, `with_unit_tests`, `bazel_test_suite`, `test_suite`, or `:tests` group edge is
-     touched.
 
 ## 5. Build-Only Scope & CL Scoping
 1. **No Source Code Modifications**: Reject (`passed=false`) edits to source files (`.rs`, `.cc`,

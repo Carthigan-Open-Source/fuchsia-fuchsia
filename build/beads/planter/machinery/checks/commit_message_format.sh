@@ -3352,6 +3352,11 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 return []
             import ast
 
+            # Exclude unpackaged `fx_cc_test_binary` (which expands to
+            # `fx_cc_binary(testonly = True)` and syncs to GN `cc_test_executable`,
+            # also omitted in `_gn_test_footprint`): it is not a runnable Bazel test
+            # rule unless wrapped by `fx_unittest_*`, `fx_test*`, `host_test`, or
+            # `test_suite` below.
             bz_test_rules = {
                 "fx_unittest_package",
                 "fx_unittest_component",
@@ -3365,7 +3370,6 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 "rust_test",
                 "cc_test",
                 "fx_cc_test",
-                "fx_cc_test_binary",
                 "go_test",
                 "py_test",
                 "host_test",
@@ -3520,7 +3524,15 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                         "illegal_build_only_footer",
                         ln0,
                         f"`{l0}` is forbidden on test-touching or source-modifying changes ({'; '.join(reasons)}).",
-                        "Remove `Build-Only: true` from the commit message so full CQ test builders execute; `Build-Only: true` is permitted ONLY on pure non-test library `BUILD.gn`/`BUILD.bazel` migrations that touch zero test rules or `:tests` group edges.",
+                        (
+                            "Remove `Build-Only: true` from the commit message so full CQ test "
+                            "builders execute; `Build-Only: true` is permitted only on pure "
+                            "`BUILD.gn`/`BUILD.bazel` library or unpackaged binary migrations "
+                            "(including unpackaged `fx_cc_test_binary` / `cc_test_executable` "
+                            "targets) that touch zero runnable/packaged test rules, "
+                            "`with_unit_tests`, `bazel_test_suite`, `test_suite`, or `:tests` "
+                            "group edges."
+                        ),
                         severity="error",
                     )
 
