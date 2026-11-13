@@ -120,6 +120,14 @@ Callers and implementations must preserve these invariants:
   Exception handlers in `DebuggedJob` and `DebuggedProcess` must lazily create
   `DebuggedProcess` and call `PopulateCurrentThreads` upon receiving an
   exception.
+- `DebuggedProcess::OnThreadStarting` must insert the new thread into `threads_`
+  before it suspends the thread, closes the exception, or sends a notification.
+  When `suspend_new_threads_` is false, hold `ZX_EXCP_THREAD_STARTING` until
+  `SendRunningThreadNotification` sends a `State::kRunning` record with
+  `StackAmount::kNone`. When `suspend_new_threads_` is true, call
+  `ClientSuspend(false)` before `exception.reset()`, then call
+  `WaitForSuspensionSignal` to wait for the suspended signal without accepting a
+  blocked exception state.
 
 ## Side Effects
 
