@@ -288,6 +288,122 @@ class QueriesTest(unittest.TestCase):
                     any(slice_event.args is proxy for proxy in filtered_proxies)
                 )
 
+    def test_get_counter_events_with_filtering(self) -> None:
+        # Empty pattern set returns no counter events.
+        empty_importer = trace_importing_fxt._FxtImporter(
+            self.session, patterns=set()
+        )
+        self.assertEqual(empty_importer.get_counter_events().events, [])
+
+        # Non-empty pattern set keeps matching counter tracks (`cpu_usage`) and
+        # excludes non-matching tracks.
+        matching_importer = trace_importing_fxt._FxtImporter(
+            self.session, patterns={"cpu_usage"}
+        )
+        matching_events = matching_importer.get_counter_events().events
+        self.assertGreater(len(matching_events), 0)
+        self.assertEqual(
+            [event.name for event in matching_events],
+            ["cpu_usage"] * len(matching_events),
+        )
+
+        non_matching_importer = trace_importing_fxt._FxtImporter(
+            self.session, patterns={"^Read$"}
+        )
+        self.assertEqual(non_matching_importer.get_counter_events().events, [])
+
+    def test_get_counter_events_streaming_grouping_and_track_cache(
+        self,
+    ) -> None:
+        fresh_importer = trace_importing_fxt._FxtImporter(self.session)
+        fresh_importer._args_map = {
+            10: types.MappingProxyType({"unit": "bytes", "zram_bytes": -1.0}),
+            11: types.MappingProxyType({"source": "kernel"}),
+        }
+        mock_rows = (
+            # ts=1000: two metrics on track_id=0 merge into one CounterEvent
+            # (including merging `extra_args` from both rows); track_id=1 stays
+            # separate; plain track without ':' uses "value".
+            trace_importing_fxt._CounterRow(
+                1000, 128.0, "kmem_stats_a:zram_bytes:0", 1, 2, 10, 100
+            ),
+            trace_importing_fxt._CounterRow(
+                1000, 256.0, "kmem_stats_a:free_bytes:0", 1, 2, 11, 101
+            ),
+            trace_importing_fxt._CounterRow(
+                1000, 512.0, "kmem_stats_a:zram_bytes:1", 1, 2, None, 102
+            ),
+            trace_importing_fxt._CounterRow(
+                1000, 0.75, "cpu_load", 0, 0, None, 103
+            ),
+            # ts=2000: repeated track names hit parsed_tracks cache and flush a
+            # separate timestamp window.
+            trace_importing_fxt._CounterRow(
+                2000, 64.0, "kmem_stats_a:zram_bytes:0", 1, 2, None, 104
+            ),
+            trace_importing_fxt._CounterRow(
+                2000, 0.5, "cpu_load", 0, 0, None, 105
+            ),
+        )
+        with mock.patch.object(
+            fresh_importer, "_query_as", return_value=iter(mock_rows)
+        ):
+            events = fresh_importer.get_counter_events().events
+
+        expected: list[trace_model.Event] = [
+            trace_model.CounterEvent(
+                0,
+                category="",
+                name="kmem_stats_a",
+                start=trace_time.TimePoint(1000),
+                pid=1,
+                tid=2,
+                args={
+                    "unit": "bytes",
+                    "source": "kernel",
+                    "zram_bytes": 128.0,
+                    "free_bytes": 256.0,
+                },
+            ),
+            trace_model.CounterEvent(
+                1,
+                category="",
+                name="kmem_stats_a",
+                start=trace_time.TimePoint(1000),
+                pid=1,
+                tid=2,
+                args={"zram_bytes": 512.0},
+            ),
+            trace_model.CounterEvent(
+                0,
+                category="",
+                name="cpu_load",
+                start=trace_time.TimePoint(1000),
+                pid=0,
+                tid=0,
+                args={"value": 0.75},
+            ),
+            trace_model.CounterEvent(
+                0,
+                category="",
+                name="kmem_stats_a",
+                start=trace_time.TimePoint(2000),
+                pid=1,
+                tid=2,
+                args={"zram_bytes": 64.0},
+            ),
+            trace_model.CounterEvent(
+                0,
+                category="",
+                name="cpu_load",
+                start=trace_time.TimePoint(2000),
+                pid=0,
+                tid=0,
+                args={"value": 0.5},
+            ),
+        ]
+        test_utils.assertEventListsEqual(self, events, expected)
+
     def test_get_counter_events_preserves_track_id(self) -> None:
         fresh_importer = trace_importing_fxt._FxtImporter(self.session)
         fresh_importer._args_map = {}

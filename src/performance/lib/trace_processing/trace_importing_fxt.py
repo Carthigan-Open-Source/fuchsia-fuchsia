@@ -8,7 +8,7 @@ This module handles the direct ingestion of Fuchsia Trace (FXT) files into the
 in-memory trace model using PerfettoTraceProcessor.
 """
 
-import dataclasses
+import functools
 import sys
 import types
 from collections import defaultdict
@@ -64,6 +64,31 @@ class _CounterRow(NamedTuple):
     tid: int
     arg_set_id: int | None
     id: int | None
+
+
+@functools.cache
+def _parse_counter_track(track_name: str) -> tuple[str, str, int | None]:
+    """Parse a Perfetto counter track name into event name, arg key, and track ID.
+
+    Fuchsia counter events ingested into Perfetto are named in counter_track
+    by joining category, counter metric name, and track ID with colons (':'),
+    e.g. "kmem_stats_a:zram_bytes:0".
+    """
+    track_id: int | None = None
+    if ":" in track_name:
+        parts = track_name.split(":")
+        event_name = sys.intern(parts[0])
+        arg_key = sys.intern(parts[1])
+        for part in parts[1:]:
+            try:
+                track_id = int(part)
+                break
+            except ValueError:
+                pass
+    else:
+        event_name = sys.intern(track_name)
+        arg_key = "value"
+    return (event_name, arg_key, track_id)
 
 
 class _FlowRow(NamedTuple):
@@ -444,25 +469,8 @@ class _FxtImporter:
         return self._Slices(slice_events, slice_id_to_event, slice_parent_map)
 
     def get_counter_events(self) -> _Counters:
-        @dataclasses.dataclass(frozen=True)
-        class _CounterKey:
-            ts_ns: int
-            pid: int
-            tid: int
-            event_name: str
-            track_id: int | None
-
-        @dataclasses.dataclass
-        class _CounterGroup:
-            name: str
-            ts_ns: int
-            pid: int
-            tid: int
-            track_id: int | None
-            args: dict[str, Any]
-
         if self.patterns is not None and len(self.patterns) > 0:
-            combined_pattern = "|".join(f"({p})" for p in self.patterns)
+            combined_pattern = "|".join(f"({p})" for p in sorted(self.patterns))
             where_sql = f" WHERE counter_track.name REGEXP '{combined_pattern}'"
         elif self.patterns is not None and len(self.patterns) == 0:
             where_sql = " WHERE 0"
@@ -488,74 +496,59 @@ class _FxtImporter:
         ORDER BY counter.ts ASC
         """
         arg_set_id_to_args = self._get_args_map()
-        counter_groups: dict[_CounterKey, _CounterGroup] = {}
+        counter_events: list[trace_model.Event] = []
+
+        # Rows are ordered by `counter.ts ASC`, so all counter samples sharing a
+        # timestamp arrive contiguously. Buffer groups only for `current_ts_ns`
+        # and flush finalized CounterEvents as soon as `ts` advances.
+        current_ts_ns: int | None = None
+        window_groups: dict[
+            tuple[int, int, str, int | None], dict[str, Any]
+        ] = {}
+
+        def flush_window(ts_ns: int) -> None:
+            start = trace_time.TimePoint(ts_ns)
+            for (pid, tid, name, track_id), args in window_groups.items():
+                counter_events.append(
+                    trace_model.CounterEvent(
+                        id=track_id if track_id is not None else 0,
+                        category="",
+                        name=name,
+                        start=start,
+                        pid=pid,
+                        tid=tid,
+                        args=args,
+                    )
+                )
+            window_groups.clear()
 
         for row in self._query_as(_CounterRow, sql):
             ts_ns = row.ts
+            if current_ts_ns is None:
+                current_ts_ns = ts_ns
+            elif ts_ns != current_ts_ns:
+                flush_window(current_ts_ns)
+                current_ts_ns = ts_ns
+
+            event_name, arg_key, track_id = _parse_counter_track(row.name)
             val = float(row.value)
-            track_name = row.name
-            event_name = track_name
-            pid = row.pid
-            tid = row.tid
-            arg_id = row.arg_set_id
-            track_id: int | None = None
-
-            args = (
-                dict(arg_set_id_to_args[arg_id])
-                if arg_id is not None and arg_id in arg_set_id_to_args
-                else {}
+            extra_args = (
+                arg_set_id_to_args.get(row.arg_set_id)
+                if row.arg_set_id is not None
+                else None
             )
 
-            # Fuchsia counter events ingested into Perfetto are named in counter_track
-            # by joining category, counter metric name, and track ID with colons (':').
-            # For example, a track name like "kmem_stats_a:zram_bytes:0" is created when a
-            # counter event (such as category "kmem_stats_a" and name "zram_bytes") is
-            # imported into Perfetto.
-            # Splitting on colons extracts the base event name (e.g. "kmem_stats_a"), assigns
-            # the counter value to the metric argument key (e.g. "zram_bytes"), and extracts
-            # any track ID suffix.
-            if ":" in track_name:
-                parts = track_name.split(":")
-                event_name = parts[0]
-                arg_key = parts[1] if len(parts) > 1 else "value"
-                args[arg_key] = val
-                for part in parts[1:]:
-                    try:
-                        parsed_track_id = int(part)
-                        if track_id is None:
-                            track_id = parsed_track_id
-                        break
-                    except ValueError:
-                        pass
-            else:
-                args["value"] = val
+            key = (row.pid, row.tid, event_name, track_id)
+            group_args = window_groups.get(key)
+            if group_args is None:
+                group_args = dict(extra_args) if extra_args else {}
+                window_groups[key] = group_args
+            elif extra_args:
+                group_args.update(extra_args)
+            group_args[arg_key] = val
 
-            key = _CounterKey(ts_ns, pid, tid, event_name, track_id)
-            if key not in counter_groups:
-                counter_groups[key] = _CounterGroup(
-                    name=event_name,
-                    ts_ns=ts_ns,
-                    pid=pid,
-                    tid=tid,
-                    track_id=track_id,
-                    args=args,
-                )
-            else:
-                counter_groups[key].args.update(args)
-
-        counter_events: list[trace_model.Event] = []
-        for group in counter_groups.values():
-            counter_events.append(
-                trace_model.CounterEvent(
-                    id=group.track_id if group.track_id is not None else 0,
-                    category="",
-                    name=group.name,
-                    start=trace_time.TimePoint(group.ts_ns),
-                    pid=group.pid,
-                    tid=group.tid,
-                    args=group.args,
-                )
-            )
+        if current_ts_ns is not None:
+            flush_window(current_ts_ns)
 
         return self._Counters(counter_events)
 
