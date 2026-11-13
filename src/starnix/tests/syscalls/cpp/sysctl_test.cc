@@ -8,6 +8,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <string.h>
+#include <sys/fsuid.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -243,6 +244,40 @@ TEST_F(SysctlTest, DisableIpv6Default) {
     ASSERT_LE(++trial, 100);
   }
   ASSERT_STREQ(disable_ipv6_str.c_str(), "1\n");
+}
+
+// Unlike other files, sysctl files are checked against the effective UID, not the filesystem UID.
+TEST_F(SysctlTest, ChecksOwnerAgainstEffectiveUid) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Need CAP_SYS_ADMIN to run this test";
+  }
+  // Owned by root, mode 0644.
+  constexpr char kPath[] = "/proc/sys/kernel/perf_event_paranoid";
+  constexpr uid_t kUid = 99;
+
+  test_helper::ForkHelper fork_helper;
+  // The filesystem UID owns the file, but the effective UID does not.
+  fork_helper.RunInForkedProcess([&]() {
+    ASSERT_THAT(setresuid(kUid, kUid, 0), SyscallSucceeds());
+    ASSERT_EQ(setfsuid(0), static_cast<int>(kUid));
+    ASSERT_EQ(setfsuid(-1), 0);
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_SYS_ADMIN));
+
+    EXPECT_THAT(open(kPath, O_WRONLY), SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+
+  // The effective UID owns the file, but the filesystem UID does not.
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_SYS_ADMIN));
+    ASSERT_EQ(setfsuid(kUid), 0);
+    ASSERT_EQ(setfsuid(-1), static_cast<int>(kUid));
+
+    fbl::unique_fd fd(open(kPath, O_WRONLY));
+    EXPECT_TRUE(fd.is_valid()) << strerror(errno);
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
 }
 
 TEST_F(SysctlTest, DropCaches) {

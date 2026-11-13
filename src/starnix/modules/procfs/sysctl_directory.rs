@@ -91,11 +91,13 @@ fn check_sysctl_access(
     node_mode: FileMode,
     admin_capability: Capabilities,
 ) -> Result<(), Errno> {
-    let (fsuid, is_in_group) = {
+    // Unlike other files, sysctl files are checked against the effective user and group IDs, not
+    // the filesystem IDs.
+    let (euid, is_in_group) = {
         let current_creds = current_task.current_creds();
-        (current_creds.fsuid, current_creds.is_in_group(node_gid))
+        (current_creds.euid, current_creds.is_in_group(node_gid))
     };
-    let granted = if fsuid == node_uid {
+    let granted = if euid == node_uid {
         node_mode.user_access()
     } else if is_in_group {
         node_mode.group_access()

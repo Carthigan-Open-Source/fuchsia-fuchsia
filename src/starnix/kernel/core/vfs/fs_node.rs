@@ -2072,13 +2072,14 @@ impl FsNode {
                 }
             }
 
-            let (euid, is_in_group) = {
+            let (fsuid, is_in_group) = {
                 let current_creds = current_task.current_creds();
-                (current_creds.euid, group.map(|gid| current_creds.is_in_fs_group(gid)))
+                (current_creds.fsuid, group.map(|gid| current_creds.is_in_fs_group(gid)))
             };
 
-            // The owner can change the group.
-            if info.uid == euid {
+            // The owner can change the group. Like the other file permission checks, ownership is
+            // determined by the filesystem user ID.
+            if info.uid == fsuid {
                 // To a group that it belongs.
                 if let Some(is_in_group) = is_in_group {
                     if !is_in_group {

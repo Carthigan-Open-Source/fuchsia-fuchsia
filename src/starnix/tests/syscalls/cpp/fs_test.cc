@@ -1457,6 +1457,40 @@ TEST_P(FsMountTest, OwnerChownChecksGroupAgainstFsGid) {
   SAFE_SYSCALL(unlink(user1_file.c_str()));
 }
 
+// Only the owner of a file, as determined by the filesystem UID, may change its group.
+TEST_P(FsMountTest, OwnerChownChecksOwnerAgainstFsUid) {
+  std::string user1_file = files::JoinPath(mount_path_, "user1_file");
+  close(SAFE_SYSCALL(creat(user1_file.c_str(), S_IRWXU)));
+  SAFE_SYSCALL(chown(user1_file.c_str(), kUser1Uid, kUser1Gid));
+
+  test_helper::ForkHelper helper;
+  // The effective UID owns the file, but the filesystem UID does not.
+  helper.RunInForkedProcess([user1_file] {
+    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(setresgid(kUser1Gid, kUser1Gid, kUser1Gid), SyscallSucceeds());
+    ASSERT_THAT(setresuid(kUser2Uid, kUser1Uid, kUser1Uid), SyscallSucceeds());
+    ASSERT_EQ(setfsuid(kUser2Uid), static_cast<int>(kUser1Uid));
+    test_helper::DropAllCapabilities();
+    ASSERT_EQ(setfsuid(-1), static_cast<int>(kUser2Uid));
+
+    EXPECT_THAT(chown(user1_file.c_str(), -1, kUser1Gid), SyscallFailsWithErrno(EPERM));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  // The filesystem UID owns the file, but the effective UID does not.
+  helper.RunInForkedProcess([user1_file] {
+    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(setresgid(kUser1Gid, kUser1Gid, kUser1Gid), SyscallSucceeds());
+    ASSERT_THAT(setresuid(kUser1Uid, kUser2Uid, kUser2Uid), SyscallSucceeds());
+    ASSERT_EQ(setfsuid(kUser1Uid), static_cast<int>(kUser2Uid));
+    test_helper::DropAllCapabilities();
+    ASSERT_EQ(setfsuid(-1), static_cast<int>(kUser1Uid));
+
+    EXPECT_THAT(chown(user1_file.c_str(), -1, kUser1Gid), SyscallSucceeds());
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 TEST_P(FsMountTest, ChownOnSUIDFileDropsSUIDBit) {
   std::string user1_file = files::JoinPath(mount_path_, "user1_file");
   close(SAFE_SYSCALL(creat(user1_file.c_str(), 0)));
