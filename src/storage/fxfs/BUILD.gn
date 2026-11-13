@@ -7,21 +7,13 @@ import("//build/components.gni")
 import("//build/components/fuchsia_unittest_component.gni")
 import("//build/fuzz.gni")
 import("//build/rust/config.gni")
-import("//build/rust/rustc_binary.gni")
 import("//build/rust/rustc_fuzzer.gni")
 import("//build/rust/rustc_library.gni")
-import("//build/rust/rustc_macro.gni")
 import("//build/testing/golden_files.gni")
 import("//build/toolchain/concurrent_jobs.gni")
 import("//src/storage/fs_test/suite.gni")
 import("//src/storage/testing/driver_test_realm.gni")
 import("//tools/cmc/build/expect_includes.gni")
-
-# Fxfs' internal libraries are only intended to be used by storage.
-FXFS_LIBS_VISIBILITY = [
-  "//src/storage/*",
-  "//vendor/google/storage/*",
-]
 
 # LINT.IfChange
 fxfs_deps = [
@@ -177,18 +169,6 @@ rustc_test("lib_test") {
   _concurrent_jobs = concurrent_jobs.rust_highmem
   configs += _concurrent_jobs.configs
   forward_variables_from(_concurrent_jobs.vars, "*")
-}
-
-# This target includes additional hooks that are useful when
-# migrating file formats, but that shouldn't otherwise generally be exposed.
-rustc_library("migration") {
-  edition = "2024"
-  name = "fxfs"
-  features = [ "migration" ]
-  visibility = FXFS_LIBS_VISIBILITY
-
-  deps = fxfs_deps
-  sources = fxfs_sources
 }
 
 # This target is used to expose testing utilities to benchmarks.
@@ -518,6 +498,141 @@ rustc_library("lib") {
     ":*",
     "//src/storage/fxfs/*",
     "//vendor/google/storage/*",
+  ]
+  deps = []
+  deps += [
+    "//sdk/rust/zx-status",
+    "//src/lib/diagnostics/inspect/rust",
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-sync",
+    "//src/storage/fxfs/crypto",
+    "//src/storage/fxfs/trace",
+    "//src/storage/fxfs/unicode",
+    "//src/storage/lib/blob_metadata",
+    "//src/storage/lib/fscrypt",
+    "//src/storage/lib/fsverity-merkle",
+    "//src/storage/lib/ptr_slice",
+    "//src/storage/lib/storage_device",
+    "//src/storage/lib/units",
+    "//src/storage/type-fprint:fprint",
+    "//src/sys/pkg/lib/fuchsia-merkle",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:assert_matches",
+    "//third_party/rust_crates:bincode",
+    "//third_party/rust_crates:bit-vec",
+    "//third_party/rust_crates:byteorder",
+    "//third_party/rust_crates:either",
+    "//third_party/rust_crates:event-listener",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:linked-hash-map",
+    "//third_party/rust_crates:log",
+    "//third_party/rust_crates:num-traits",
+    "//third_party/rust_crates:pin-project",
+    "//third_party/rust_crates:rand",
+    "//third_party/rust_crates:rapidhash",
+    "//third_party/rust_crates:rustc-hash",
+    "//third_party/rust_crates:scopeguard",
+    "//third_party/rust_crates:serde",
+    "//third_party/rust_crates:smallvec",
+    "//third_party/rust_crates:static_assertions",
+    "//third_party/rust_crates:thiserror",
+    "//third_party/rust_crates:uuid",
+    "//third_party/rust_crates:zerocopy",
+  ]
+  if (is_fuchsia) {
+    deps += [
+      "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+      "//sdk/rust/zx",
+      "//src/lib/debug/rust",
+    ]
+  } else {
+    deps += [ "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common" ]
+  }
+}
+
+rustc_library("migration") {
+  sources = [
+    "src/blob_metadata.rs",
+    "src/checksum.rs",
+    "src/debug_assert_not_too_long.rs",
+    "src/drop_event.rs",
+    "src/errors.rs",
+    "src/filesystem.rs",
+    "src/fsck.rs",
+    "src/fsck/errors.rs",
+    "src/fsck/store_scanner.rs",
+    "src/fsck/tests.rs",
+    "src/future_with_guard.rs",
+    "src/hooks.rs",
+    "src/lib.rs",
+    "src/log.rs",
+    "src/lsm_tree.rs",
+    "src/lsm_tree/bloom_filter.rs",
+    "src/lsm_tree/cache.rs",
+    "src/lsm_tree/merge.rs",
+    "src/lsm_tree/persistent_layer.rs",
+    "src/lsm_tree/skip_list_layer.rs",
+    "src/lsm_tree/testing.rs",
+    "src/lsm_tree/types.rs",
+    "src/metrics.rs",
+    "src/object_handle.rs",
+    "src/object_store.rs",
+    "src/object_store/allocator.rs",
+    "src/object_store/allocator/merge.rs",
+    "src/object_store/allocator/strategy.rs",
+    "src/object_store/caching_object_handle.rs",
+    "src/object_store/data_object_handle.rs",
+    "src/object_store/data_object_handle/allocated_ranges.rs",
+    "src/object_store/directory.rs",
+    "src/object_store/extent.rs",
+    "src/object_store/extent_mapping_iterator.rs",
+    "src/object_store/extent_record.rs",
+    "src/object_store/flush.rs",
+    "src/object_store/graveyard.rs",
+    "src/object_store/install.rs",
+    "src/object_store/journal.rs",
+    "src/object_store/journal/bootstrap_handle.rs",
+    "src/object_store/journal/checksum_list.rs",
+    "src/object_store/journal/reader.rs",
+    "src/object_store/journal/super_block.rs",
+    "src/object_store/journal/writer.rs",
+    "src/object_store/key_manager.rs",
+    "src/object_store/merge.rs",
+    "src/object_store/object_manager.rs",
+    "src/object_store/object_record.rs",
+    "src/object_store/object_record/legacy.rs",
+    "src/object_store/project_id.rs",
+    "src/object_store/store_object_handle.rs",
+    "src/object_store/transaction.rs",
+    "src/object_store/tree.rs",
+    "src/object_store/tree_cache.rs",
+    "src/object_store/volume.rs",
+    "src/range.rs",
+    "src/round.rs",
+    "src/serialized_types.rs",
+    "src/serialized_types/serialized_key.rs",
+    "src/serialized_types/test_traits.rs",
+    "src/serialized_types/tests.rs",
+    "src/serialized_types/traits.rs",
+    "src/serialized_types/types.rs",
+    "src/serialized_types/varint.rs",
+    "src/stable_hash.rs",
+    "src/testing.rs",
+    "src/testing/fake_object.rs",
+    "src/testing/writer.rs",
+    "src/virtual_device.rs",
+    "src/zerocopy_serialization.rs",
+  ]
+  features = [ "migration" ]
+  crate_name = "fxfs"
+  edition = "2024"
+  proc_macro_deps = [
+    ":fxfs_macros",
+    "//third_party/rust_crates:async-trait",
+  ]
+  visibility = [
+    ":*",
+    "//src/storage/f2fs_reader/migrate:*",
   ]
   deps = []
   deps += [
