@@ -314,6 +314,23 @@ CRATE_ANNOTATIONS = {
             ],
         ),
     ],
+    "pest_stack_guard": [
+        crate.annotation(
+            version = "1.0.0",
+            gen_build_script = False,
+            rustc_flags = crate.select(
+                common = [],
+                selects = {
+                    "@platforms//os:linux": [
+                        "--cfg=native_stack_guard",
+                    ],
+                    "@platforms//os:macos": [
+                        "--cfg=native_stack_guard",
+                    ],
+                },
+            ),
+        ),
+    ],
     "pin-init": [
         crate.annotation(
             version = "*",

@@ -180,8 +180,8 @@ paste = "1.0.15"
 pathdiff = { version = "0.2.3", features = ["camino"] }
 pem = "4.0.0"
 percent-encoding = "2.3.2"
-pest = "2.9.4"
-pest_derive = "2.9.4"
+pest = "2.9.5"
+pest_derive = "2.9.5"
 phf = { version = "0.14.0", default-features = false, features = ["macros"] }
 pin-init = { version = "0.3.0", default-features = false }
 pin-project = "1.1"
@@ -950,6 +950,15 @@ rustflags = []
 
 [gn.package.paste."1.0.15"]
 rustflags = []
+
+[gn.package.pest_stack_guard."1.0.0"]
+# Mirrors build.rs, which enables native_stack_guard on Linux and macOS host targets.
+
+[gn.package.pest_stack_guard."1.0.0".platform."cfg(target_os = \"linux\")"]
+rustflags = ["--cfg=native_stack_guard"]
+
+[gn.package.pest_stack_guard."1.0.0".platform."cfg(target_os = \"macos\")"]
+rustflags = ["--cfg=native_stack_guard"]
 
 [gn.package.pin-init."0.3.0"]
 license_files = ["LICENSE-APACHE", "LICENSE-MIT"]
