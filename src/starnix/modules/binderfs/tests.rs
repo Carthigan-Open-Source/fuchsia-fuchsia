@@ -7605,7 +7605,7 @@ pub mod tests {
             leader_task.write().set_exiting(ExitStatus::Exit(0));
             drop(leader_task);
 
-            assert!(!client.proc.key.get_task().expect("leader task").is_running());
+            assert!(client.proc.key.get_task().is_err());
             assert!(client.thread.get_task().is_none());
             assert!(aux_task.task.is_running());
             assert!(Arc::ptr_eq(&aux_thread.get_task().expect("get_task"), &aux_task.task));

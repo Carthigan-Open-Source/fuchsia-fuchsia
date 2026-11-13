@@ -413,9 +413,7 @@ fn get_dynamic_clock(current_task: &CurrentTask, which_clock: i32) -> Result<i64
     let target_pid = current_task.kernel().pids.get(pid).map_err(|_| errno!(EINVAL))?;
 
     if is_thread_clock(which_clock) {
-        // TODO(https://fxbug.dev/297440106): Like Linux, report the final CPU time of a thread
-        // that has exited but has not been reaped yet (e.g. an exited thread-group leader).
-        let task = target_pid.get_running_task().map_err(|_| errno!(EINVAL))?;
+        let task = target_pid.get_task().map_err(|_| errno!(EINVAL))?;
         // Like Linux, a thread CPU clock may only refer to a thread in the caller's thread group.
         if !Arc::ptr_eq(task.thread_group(), current_task.thread_group()) {
             return error!(EINVAL);

@@ -774,9 +774,7 @@ pub fn ptrace_dispatch(
     addr: UserAddress,
     data: UserAddress,
 ) -> Result<SyscallResult, Errno> {
-    // An exited tracee is no longer in a ptrace-stop, so like Linux, report that it does not
-    // exist rather than letting the requests below operate on it.
-    let tracee = pid.get_running_task()?;
+    let tracee = pid.get_task()?;
 
     if let Some(ptrace) = &tracee.read().ptrace {
         let is_tracer = ptrace
@@ -1060,15 +1058,6 @@ fn do_attach(
 
     let process_state = &mut task.thread_group().write();
     let mut state = task.write();
-
-    // Linux rejects attaching to an exited task (`task->exit_state`) with EPERM, including zombie
-    // processes and exited thread-group leaders whose other threads are still running. Check under
-    // the tracee's lock, which `TaskMutableState::set_exited()` also holds, so that a task that
-    // exits concurrently is either rejected here or observed as a tracee by its exit path.
-    if !task.is_running() {
-        return error!(EPERM);
-    }
-
     state.set_ptrace(Some(PtraceState::new(
         tracer_task,
         thread_group.weak_self.clone(),

@@ -322,9 +322,7 @@ pub fn sys_process_vm_readv(
         return Ok(0);
     }
 
-    // Like Linux, a task that has exited has no memory to access, which is reported as ESRCH
-    // before checking for access.
-    let remote_task = current_task.kernel().pids.get(tid)?.get_running_task()?;
+    let remote_task = current_task.get_task(tid)?;
 
     current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &remote_task)?;
     let remote_mm = remote_task.mm().ok();
@@ -375,9 +373,7 @@ pub fn sys_process_vm_writev(
         return Ok(0);
     }
 
-    // Like Linux, a task that has exited has no memory to access, which is reported as ESRCH
-    // before checking for access.
-    let remote_task = current_task.kernel().pids.get(tid)?.get_running_task()?;
+    let remote_task = current_task.get_task(tid)?;
 
     current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &remote_task)?;
     let remote_mm = remote_task.mm().ok();

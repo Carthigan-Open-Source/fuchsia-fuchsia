@@ -46,7 +46,7 @@ use starnix_core::fs::tmpfs::TmpFs;
 use starnix_core::security;
 use starnix_core::task::container_namespace::ContainerNamespace;
 use starnix_core::task::{
-    CurrentTask, ExitStatus, Kernel, OomWatermarksMb, Pid, RoleOverrides, SCHED_CAPACITY_SCALE,
+    CurrentTask, ExitStatus, Kernel, OomWatermarksMb, RoleOverrides, SCHED_CAPACITY_SCALE,
     SchedulerManager, parse_cmdline,
 };
 use starnix_core::vfs::{FileSystemOptions, LookupContext, Namespace, WhatToMount};
@@ -59,10 +59,10 @@ use starnix_modules::{
 };
 
 use starnix_task_command::TaskCommand;
-use starnix_uapi::errno;
 use starnix_uapi::errors::{ENOENT, SourceContext};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::resource_limits::Resource;
+use starnix_uapi::{errno, tid_t};
 use std::ffi::CString;
 
 use std::sync::Arc;
@@ -942,8 +942,9 @@ async fn create_container(
     )
     .with_source_context(|| format!("creating Kernel: {}", start_info.program.name))?;
     let init_pid = kernel.pids.lock().allocate_pid().source_context("allocating init pid")?;
+    let init_tid = init_pid.id;
     // Lots of software assumes that the pid for the init process is 1.
-    debug_assert_eq!(init_pid.id, 1);
+    debug_assert_eq!(init_tid, 1);
 
     let system_task = create_system_task(&kernel).source_context("create system task")?;
     // The system task gives pid 2. This value is less critical than giving
@@ -1040,7 +1041,7 @@ async fn create_container(
     log_info!("Creating init process.");
     node.record_int("init_started_at", zx::MonotonicInstant::get().into_nanos());
     let init_task =
-        create_init_process(&kernel, init_pid.clone(), initial_name, system_task.fs(), &rlimits)
+        create_init_process(&kernel, init_pid, initial_name, system_task.fs(), &rlimits)
             .with_source_context(|| format!("creating init task: {:?}", start_info.program.init))?;
 
     execute_task_with_prerun_result(
@@ -1056,7 +1057,7 @@ async fn create_container(
     )?;
 
     if !start_info.program.startup_file_path.is_empty() {
-        wait_for_init_file(&start_info.program.startup_file_path, &system_task, &init_pid).await?;
+        wait_for_init_file(&start_info.program.startup_file_path, &system_task, init_tid).await?;
     };
 
     let memory_attribution_manager = ContainerMemoryAttributionManager::new(
@@ -1230,7 +1231,7 @@ fn init_remote_block_devices(kernel: &Kernel) -> Result<(), Error> {
 async fn wait_for_init_file(
     startup_file_path: &str,
     current_task: &CurrentTask,
-    init_pid: &Pid,
+    init_tid: tid_t,
 ) -> Result<(), Error> {
     // TODO(https://fxbug.dev/42178400): Use inotify machinery to wait for the file.
     loop {
@@ -1247,7 +1248,7 @@ async fn wait_for_init_file(
                 Err(error) => return Some(Err(anyhow::Error::from(error))),
             };
 
-            if init_pid.get_running_task().is_err() {
+            if current_task.get_task(init_tid).is_err() {
                 return Some(Err(anyhow!(
                     "Init task terminated before startup_file_path was ready"
                 )));
@@ -1359,7 +1360,7 @@ mod test {
                 )
                 .expect("Failed to create file");
 
-            wait_for_init_file(path, current_task, &current_task.tid)
+            wait_for_init_file(path, current_task, current_task.get_tid())
                 .await
                 .expect("failed to wait for file");
         })
@@ -1373,11 +1374,11 @@ mod test {
             let init_task = current_task.clone_task_for_test(CLONE_FS as u64, Some(SIGCHLD));
             let path = "/path";
 
-            let test_init_pid = current_task.tid.clone();
+            let test_init_tid = current_task.get_tid();
 
             let wait_fut = async {
                 sender.send(()).await.expect("failed to send message");
-                wait_for_init_file(path, &init_task, &test_init_pid)
+                wait_for_init_file(path, &init_task, test_init_tid)
                     .await
                     .expect("failed to wait for file");
                 sender.send(()).await.expect("failed to send message");
@@ -1409,11 +1410,11 @@ mod test {
             let init_task = current_task.clone_task_for_test(CLONE_FS as u64, Some(SIGCHLD));
             const STARTUP_FILE_PATH: &str = "/path";
 
-            let test_init_pid = init_task.tid.clone();
+            let test_init_tid = init_task.get_tid();
 
             let wait_fut = async {
                 sender.send(()).await.expect("failed to send message");
-                wait_for_init_file(STARTUP_FILE_PATH, current_task, &test_init_pid)
+                wait_for_init_file(STARTUP_FILE_PATH, current_task, test_init_tid)
                     .await
                     .expect_err("Did not detect init exit");
                 sender.send(()).await.expect("failed to send message");

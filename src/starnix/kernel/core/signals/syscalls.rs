@@ -413,10 +413,6 @@ fn send_unchecked_signal(
     unchecked_signal: UncheckedSignal,
     si_code: i32,
 ) -> Result<(), Errno> {
-    if !target.is_running() {
-        return error!(ESRCH);
-    }
-
     current_task.can_signal(&target, unchecked_signal)?;
 
     // 0 is a sentinel value used to do permission checks.
@@ -451,10 +447,6 @@ fn send_unchecked_signal_info(
     unchecked_signal: UncheckedSignal,
     siginfo: UncheckedSignalInfo,
 ) -> Result<(), Errno> {
-    if !target.is_running() {
-        return error!(ESRCH);
-    }
-
     current_task.can_signal(&target, unchecked_signal)?;
 
     // 0 is a sentinel value used to do permission checks.
@@ -497,7 +489,7 @@ pub fn sys_kill(
                     // If there is no process with `pid`, check if there is a task with
                     // the `pid`.
                     None => {
-                        let task = pid_entry.get_running_task()?;
+                        let task = pid_entry.get_task()?;
                         task.thread_group().clone()
                     }
                 }
@@ -646,7 +638,7 @@ pub fn sys_rt_sigqueueinfo(
             Some(ProcessEntryRef::Process(process)) => process,
             Some(ProcessEntryRef::Zombie) => return Ok(()),
             None => {
-                let task = pid_entry.get_running_task()?;
+                let task = pid_entry.get_task()?;
                 task.thread_group().clone()
             }
         }
@@ -874,15 +866,13 @@ fn wait_on_pid(
             }
             let mut has_waitable_tracee = false;
             let mut has_any_tracee = false;
-            // Tracees that have exited but are not yet queued as zombie ptracees still count, so
-            // that the tracer waits for their zombie rather than failing with ECHILD.
             current_task.thread_group().get_ptracees_and(
                 selector,
                 &mut |task: &Task, task_state: &TaskMutableState| {
                     if let Some(ptrace) = &task_state.ptrace {
                         has_any_tracee = true;
                         ptrace.tracer_waiters().wait_async(&waiter);
-                        if task.is_running() && ptrace.is_waitable(task.load_stopped(), options) {
+                        if ptrace.is_waitable(task.load_stopped(), options) {
                             has_waitable_tracee = true;
                         }
                     }

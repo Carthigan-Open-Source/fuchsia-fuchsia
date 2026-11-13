@@ -21,7 +21,7 @@ use std::sync::{Arc, Weak};
 #[derive(Debug, RcuDroppable)]
 enum ProcessEntry {
     ThreadGroup(Weak<ThreadGroup>),
-    Zombie,
+    Zombie(Weak<Task>),
 }
 
 impl ProcessEntry {
@@ -44,26 +44,29 @@ pub struct PidEntry {
 }
 
 impl PidEntry {
-    /// Returns the task identified by this pid.
-    ///
-    /// The returned task may have exited: a thread-group leader remains resolvable until its
-    /// process is reaped. Use [`PidEntry::get_running_task()`] when only live tasks are valid.
     pub fn get_task(&self) -> Result<Arc<Task>, Errno> {
         self.task.upgrade().ok_or_else(|| errno!(ESRCH))
     }
 
-    /// Returns the task identified by this pid if it has not exited.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Err(ESRCH)`] if there is no task with this pid or if the task has exited.
-    pub fn get_running_task(&self) -> Result<Arc<Task>, Errno> {
-        self.task.upgrade().filter(|task| task.is_running()).ok_or_else(|| errno!(ESRCH))
-    }
-
-    /// Returns whether this pid identifies a task which has not exited.
-    fn has_running_task(&self) -> bool {
-        self.task.upgrade().is_some_and(|task| task.is_running())
+    /// Returns a representative [`Task`] for this process, including when the thread-group
+    /// leader has exited or the process is an unreaped zombie.
+    pub fn get_process_task(&self) -> Option<Arc<Task>> {
+        if let Ok(task) = self.get_task() {
+            return Some(task);
+        }
+        let process = self.process.read()?;
+        match &*process {
+            ProcessEntry::ThreadGroup(thread_group) => {
+                if let Some(task) = thread_group.upgrade().and_then(|tg| tg.read().first_task()) {
+                    return Some(task);
+                }
+                match &*self.process.read()? {
+                    ProcessEntry::Zombie(task) => task.upgrade(),
+                    ProcessEntry::ThreadGroup(_) => None,
+                }
+            }
+            ProcessEntry::Zombie(task) => task.upgrade(),
+        }
     }
 
     pub fn get_process(&self) -> Option<ProcessEntryRef> {
@@ -78,7 +81,7 @@ impl PidEntry {
                     None => ProcessEntryRef::Zombie,
                 })
             }
-            ProcessEntry::Zombie => Some(ProcessEntryRef::Zombie),
+            ProcessEntry::Zombie(_) => Some(ProcessEntryRef::Zombie),
         }
     }
 
@@ -394,12 +397,18 @@ impl TaskContainer {
         Self { tid: pid.clone(), pid, scope: TaskEntryScope::ThreadGroup }
     }
 
-    pub fn from_thread_group(task: &Task) -> Self {
-        Self { pid: task.pid.clone(), tid: task.tid.clone(), scope: TaskEntryScope::ThreadGroup }
+    pub fn from_thread_group(pid: Pid, tid: Pid) -> Self {
+        Self { pid, tid, scope: TaskEntryScope::ThreadGroup }
     }
 
     pub fn get_task(&self) -> Result<Arc<Task>, Errno> {
-        self.tid.get_task()
+        if let Ok(task) = self.tid.get_task() {
+            return Ok(task);
+        }
+        if self.scope == TaskEntryScope::ThreadGroup && self.tid == self.pid {
+            return self.pid.get_process_task().ok_or_else(|| errno!(ESRCH));
+        }
+        error!(ESRCH)
     }
 }
 
@@ -431,9 +440,6 @@ pub struct PidTable {
     last_pid: AtomicI32,
 
     /// The number of live tasks in this table.
-    ///
-    /// Incremented when a task is added to the table and decremented when the task exits, which
-    /// may be before its entry is removed from the table (e.g. for zombie thread-group leaders).
     num_tasks: AtomicUsize,
 
     /// The tasks in this table, organized by pid_t using an IDR radix tree.
@@ -532,15 +538,8 @@ impl<'a> PidTableGuard<'a> {
         }
     }
 
-    /// Records that a task added with [`PidTableGuard::add_task()`] has exited.
-    ///
-    /// Must be called exactly once per task, independently of when the task is removed from the
-    /// table with [`PidTableGuard::remove_task()`] or [`PidTableGuard::remove_zombie()`].
-    pub fn task_exited(&mut self) {
-        self.table.num_tasks.fetch_sub(1, Ordering::Relaxed);
-    }
-
     pub fn remove_task(&mut self, tid: &Pid) {
+        self.table.num_tasks.fetch_sub(1, Ordering::Relaxed);
         self.remove_item(tid, |entry| {
             let scope = RcuReadScope::new();
             assert!(entry.task.strong_count(&scope) > 0);
@@ -549,25 +548,19 @@ impl<'a> PidTableGuard<'a> {
     }
 
     /// Replace process with the specified `pid` with a zombie.
-    pub fn kill_process(&mut self, pid: &Pid) {
+    pub fn kill_process(&mut self, pid: &Pid, zombie_task: Weak<Task>) {
         let scope = RcuReadScope::new();
         debug_assert_eq!(self.idr.lookup(pid.id as u32, &scope).as_ref(), Some(pid));
         assert!(matches!(pid.process.read().as_deref(), Some(ProcessEntry::ThreadGroup(_))));
 
-        // The leader's task is retained in the table until the zombie is reaped by
-        // `remove_zombie()`.
-        assert!(pid.task.strong_count(&scope) > 0);
-
-        pid.process.update(Some(ProcessEntry::Zombie));
+        pid.process.update(Some(ProcessEntry::Zombie(zombie_task)));
     }
 
     pub fn remove_zombie(&mut self, pid: &Pid) {
         let scope = RcuReadScope::new();
 
         self.remove_item(pid, |entry| {
-            assert!(entry.task.strong_count(&scope) > 0);
-            entry.task.update(Weak::new());
-            assert!(matches!(entry.process.read().as_deref(), Some(ProcessEntry::Zombie)));
+            assert!(matches!(entry.process.read().as_deref(), Some(ProcessEntry::Zombie(_))));
             entry.process.update(None);
         });
 
@@ -653,14 +646,14 @@ impl PidTable {
     }
 
     /// Returns an iterator over the [`Pid`]s for all the currently running tasks.
-    ///
-    /// Exited tasks which are still in the table, such as zombie thread-group leaders, are
-    /// excluded.
     pub fn running_task_ids<'a>(
         &'a self,
         scope: &'a RcuReadScope,
     ) -> impl Iterator<Item = &'a Pid> {
-        self.idr.iter(scope).map(|(_, entry)| entry).filter(|entry| entry.has_running_task())
+        self.idr
+            .iter(scope)
+            .map(|(_, entry)| entry)
+            .filter(|entry| entry.task.strong_count(scope) > 0)
     }
 
     pub fn last_pid(&self) -> pid_t {
@@ -1431,7 +1424,7 @@ mod tests {
             assert_eq!(kernel.pids.num_tasks(), initial_tasks + 1);
             assert_eq!(kernel.pids.num_tasks(), kernel.pids.running_task_ids(&scope).count());
 
-            // Releasing the child process calls task_exited() and kill_process(), transitioning it
+            // Releasing the child process calls remove_task() and kill_process(), transitioning it
             // to a zombie and decrementing num_tasks(), while process_ids() still includes the
             // zombie.
             std::mem::drop(child);
