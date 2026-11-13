@@ -67,6 +67,9 @@ fn run_repl_loop<R: BufRead, W: Write>(
             let prompt = get_prompt(input_buffer.as_ref(), &mut state, &ctx);
             let path = state.path();
             ed.set_completion_handler(move |line| completion::tab_complete(line, &path));
+            if let Some(term) = state.get_var("TERM") {
+                ed.config.term_name = Some(term.to_str_lossy().into_owned());
+            }
             let mode = ed.config.resolve_operating_mode(|| true);
             let read_result = ed.readline_from(&mut reader, &mut writer, mode, prompt.as_bstr());
             let mut line = match read_result {
@@ -485,6 +488,26 @@ mod tests {
         // Prompt is rendered, but PromptOnly mode does not echo typed characters.
         assert!(out_str.contains("$ "));
         assert!(!out_str.contains("echo hello"));
+    }
+
+    #[test]
+    fn test_repl_uart_switches_to_dumb_on_term_assignment() {
+        let input = "TERM=dumb\nx=7\nexit $x\n";
+        let cursor = Cursor::new(input.as_bytes());
+        let mut output = Vec::new();
+        let mut editor = Editor::with_config(Config::default().with_term_name(Some("uart")));
+        let mut state = ShellState::new();
+        state.set_var("TERM", "uart");
+
+        let res = run_repl_loop(cursor, &mut output, state, Some(&mut editor));
+        assert_eq!(res, 7);
+
+        let out_str = String::from_utf8_lossy(&output);
+        // First line is read in UartEcho mode and echoed; subsequent lines run in
+        // PromptOnly mode after TERM=dumb and are not echoed.
+        assert!(out_str.contains("TERM=dumb"));
+        assert!(!out_str.contains("x=7"));
+        assert!(!out_str.contains("exit $x"));
     }
 
     #[test]
