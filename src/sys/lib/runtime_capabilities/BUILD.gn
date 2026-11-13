@@ -102,6 +102,7 @@ rustc_library("runtime_capabilities") {
     "//third_party/rust_crates:flyweights",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:itertools",
+    "//third_party/rust_crates:smallbox",
     "//third_party/rust_crates:thiserror",
   ]
   if (is_fuchsia) {
@@ -169,6 +170,7 @@ rustc_test("runtime_capabilities_test") {
     "//third_party/rust_crates:flyweights",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:itertools",
+    "//third_party/rust_crates:smallbox",
     "//third_party/rust_crates:thiserror",
   ]
   if (is_fuchsia) {

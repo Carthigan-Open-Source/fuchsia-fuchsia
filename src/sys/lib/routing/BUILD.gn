@@ -118,6 +118,7 @@ rustc_library("routing") {
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:itertools",
     "//third_party/rust_crates:log",
+    "//third_party/rust_crates:smallbox",
     "//third_party/rust_crates:thiserror",
     "//third_party/rust_crates:url",
   ]
@@ -195,6 +196,7 @@ rustc_test("routing_test") {
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:itertools",
     "//third_party/rust_crates:log",
+    "//third_party/rust_crates:smallbox",
     "//third_party/rust_crates:thiserror",
     "//third_party/rust_crates:url",
   ]

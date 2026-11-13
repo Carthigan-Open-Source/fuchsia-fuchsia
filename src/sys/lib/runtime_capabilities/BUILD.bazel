@@ -68,6 +68,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:flyweights",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:itertools",
+        "//third_party/rust_crates/vendor:smallbox",
         "//third_party/rust_crates/vendor:thiserror",
     ] + select({
         "@platforms//os:fuchsia": [
