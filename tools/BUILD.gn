@@ -115,7 +115,6 @@ group("tests_no_e2e") {
     "//tools/qemu:tests($host_toolchain)",
     "//tools/shush:tests($host_toolchain)",
     "//tools/symbolizer:tests",
-    "//tools/test_pilot:tests",
     "//tools/testgen:tests",
     "//tools/testing/runtests:tests($host_toolchain)",
     "//tools/testing/tap:tests($host_toolchain)",

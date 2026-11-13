@@ -22272,7 +22272,6 @@ rustc_library("syn-v1_0_109") {
   visibility += [ "//src/storage/type-fprint:*" ]
   visibility += [ "//src/sys/lib/cm_rust:*" ]
   visibility += [ "//src/sys/time/lib/inspect-writable/macro:*" ]
-  visibility += [ "//tools/lib/config_client:*" ]
   visibility += [ "//tools/lib/reference_doc/macro:*" ]
 
   applicable_licenses = [ ":syn-v1_0_109.license" ]
