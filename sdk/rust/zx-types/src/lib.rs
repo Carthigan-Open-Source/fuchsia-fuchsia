@@ -1616,6 +1616,7 @@ multiconst!(zx_excp_policy_code_t, [
     ZX_EXCP_POLICY_CODE_PORT_TOO_MANY_OBSERVERS = 19;
     ZX_EXCP_POLICY_CODE_HANDLE_LEAK             = 20;
     ZX_EXCP_POLICY_CODE_NEW_IOB                 = 21;
+    ZX_EXCP_POLICY_CODE_NEW_SAMPLER             = 22;
 ]);
 
 #[repr(C)]
