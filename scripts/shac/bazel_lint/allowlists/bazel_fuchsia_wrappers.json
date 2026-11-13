@@ -75,10 +75,6 @@
             ]
         },
         {
-            "path": "build/bazel/rules/idk/private/idk_cc_prebuilt_library.bzl",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "build/bazel/toolchains/clang/prebuilt_llvm.BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [

@@ -6,10 +6,11 @@
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
-load("@rules_cc//cc:defs.bzl", "cc_import", "cc_shared_library")
+load("@rules_cc//cc:defs.bzl", "cc_import")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load(
     "//build/bazel/rules/cc:shared_library.bzl",
     "generate_companion_files_for_shared_library",
@@ -133,6 +134,11 @@ def _idk_cc_prebuilt_library_impl(
         visibility,
         friend,  # buildifier: disable=unused-variable - For GN conversion only.
         public_configs,  # buildifier: disable=unused-variable - For GN conversion only.
+        # TODO(https://fxbug.dev/421888626): Determine whether `build_flags` and
+        # `disable_build_flags` should be passed to all `fx_cc_*` targets, and
+        # do the same for the other such attributes added to the `fx_cc_*` macros.
+        build_flags,
+        disable_build_flags,
         ldflags = [],  # buildifier: disable=unused-variable - For GN conversion only.
         inputs = [],  # buildifier: disable=unused-variable - For GN conversion only.
         version_script = "",
@@ -280,6 +286,8 @@ def _idk_cc_prebuilt_library_impl(
         deps = deps_for_bazel_library,
         implementation_deps = implementation_deps,
         includes = [include_base],
+        build_flags = build_flags,
+        disable_build_flags = disable_build_flags,
         testonly = testonly,
         visibility = fx_cc_library_visibility,
         **kwargs
@@ -294,20 +302,20 @@ def _idk_cc_prebuilt_library_impl(
 
         shared_lib_name = "lib%s.so" % output_name
 
-        user_link_flags = ["-Wl,-soname=%s" % shared_lib_name]
+        user_link_flags = []
         additional_linker_inputs = []
         if version_script:
             user_link_flags.append("-Wl,--version-script=$(location %s)" % version_script)
             additional_linker_inputs.append(version_script)
 
-        # TODO(https://fxbug.dev/421888626): Determine whether to use
-        # `fx_cc_shared_library()` here.
-        cc_shared_library(
+        fx_cc_shared_library(
             name = exported_target_name,
-            shared_lib_name = "lib%s.so" % output_name,
+            shared_lib_name = shared_lib_name,
             deps = [":%s" % fx_cc_library_name],
             user_link_flags = user_link_flags,
             additional_linker_inputs = additional_linker_inputs,
+            build_flags = build_flags,
+            disable_build_flags = disable_build_flags,
             testonly = testonly,
             # Only the IDK atom target should depend on this target.
             visibility = ["//build/bazel/bazel_idk/tests:__subpackages__"],
@@ -329,9 +337,15 @@ def _idk_cc_prebuilt_library_impl(
         # available to in-tree dependents of the `cc_import()`, as they are for
         # the `cc_library()`. The `deps` must be filtered to avoid leaking the
         # static libraries that are already linked into the shared library.
+        # TODO(https://fxbug.dev/579938526): Determine if there is a better way
+        # to handle this.
         filtered_public_deps_target_name = name + "_filtered_public_deps"
         _shared_library_filtered_public_deps(
             name = filtered_public_deps_target_name,
+            # TODO(https://fxbug.dev/584497272): Fix indirect dependencies on
+            # shared object files and remove `runtime_deps`. Currently, it is
+            # incorrectly exposing public headers from those deps to in-tree
+            # consumers of this library.
             deps = deps_for_bazel_library + runtime_deps,
             testonly = testonly,
             visibility = ["//visibility:private"],
