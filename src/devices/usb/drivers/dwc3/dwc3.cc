@@ -1524,6 +1524,10 @@ void Dwc3::StopController(StopControllerCompleter::Sync& completer) {
     zx::nanosleep(zx::deadline_after(zx::msec(50)));
   }
 
+  SetDeviceState((power_on_ && link_connected_) ? fpolicy::DeviceState::kPowered
+                                                : fpolicy::DeviceState::kNotAttached,
+                 0);
+
   completer.Reply(zx::ok());
 }
 
@@ -2109,6 +2113,9 @@ void Dwc3::SetDeviceState(fpolicy::DeviceState state) { SetDeviceState(state, as
 void Dwc3::SetDeviceState(fpolicy::DeviceState state, uint8_t address) {
   TRACE_DURATION("dwc3", "{}", __func__);
 
+  if (state != fpolicy::DeviceState::kSuspended) {
+    pre_suspend_state_ = state;
+  }
   device_state_ = state;
   assigned_address_ = address;
 

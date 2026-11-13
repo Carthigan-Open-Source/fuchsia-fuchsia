@@ -100,6 +100,7 @@ class Dwc3TestHelper {
     return drv.device_state_;
   }
   static void SetPowerOn(Dwc3& drv, bool power_on) { drv.power_on_ = power_on; }
+  static void SetLinkConnected(Dwc3& drv, bool connected) { drv.link_connected_ = connected; }
   static bool HasConnectionLease(const Dwc3& drv) { return drv.connection_lease_.is_valid(); }
   static fuchsia_hardware_usb_descriptor::UsbSpeed GetConnectionSpeed(const Dwc3& drv) {
     return drv.connection_speed_;

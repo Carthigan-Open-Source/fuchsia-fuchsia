@@ -169,13 +169,24 @@ void Dwc3::HandleEvent(uint32_t event) {
     }
     case DEVT_REMOTE_WAKEUP:
       fdf::debug("DEVT_REMOTE_WAKEUP");
+      if (device_state_ == fuchsia_hardware_usb_policy::DeviceState::kSuspended) {
+        SetDeviceState(pre_suspend_state_);
+      }
       break;
     case DEVT_HIBERNATE_REQUEST:
       fdf::debug("DEVT_HIBERNATE_REQUEST");
       break;
-    case DEVT_SUSPEND_ENTRY:
+    case DEVT_SUSPEND_ENTRY: {
       fdf::debug("DEVT_SUSPEND_ENTRY");
+      const uint32_t link_state = DEVT_LINK_STATE_CHANGE_STATE(info);
+      if (link_state == DSTS::USBLNKST_U3 &&
+          device_state_ != fuchsia_hardware_usb_policy::DeviceState::kNotAttached &&
+          device_state_ != fuchsia_hardware_usb_policy::DeviceState::kAttached &&
+          device_state_ != fuchsia_hardware_usb_policy::DeviceState::kSuspended) {
+        SetDeviceState(fuchsia_hardware_usb_policy::DeviceState::kSuspended);
+      }
       break;
+    }
     case DEVT_SOF:
       fdf::debug("DEVT_SOF");
       break;
@@ -349,6 +360,7 @@ void Dwc3::StartEvents() {
       .set_ERRTICERREVTEN(1)
       .set_L1SUSPEN(1)
       .set_U3L2L1SuspEn(1)
+      .set_WKUPEVTEN(1)
       .set_CONNECTDONEEVTEN(1)
       .set_USBRSTEVTEN(1)
       .set_DISSCONNEVTEN(1)

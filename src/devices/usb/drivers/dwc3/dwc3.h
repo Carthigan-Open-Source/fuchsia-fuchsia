@@ -669,6 +669,8 @@ class Dwc3 : public fdf::DriverBase2,
   fidl::ServerBindingGroup<fuchsia_hardware_usb_policy::Controller> policy_bindings_;
   fuchsia_hardware_usb_policy::DeviceState device_state_ =
       fuchsia_hardware_usb_policy::DeviceState::kNotAttached;
+  fuchsia_hardware_usb_policy::DeviceState pre_suspend_state_ =
+      fuchsia_hardware_usb_policy::DeviceState::kNotAttached;
   uint8_t assigned_address_ = 0;
   std::vector<WatchDeviceStateCompleter::Async> pending_completers_;
   bool has_new_device_state_ = true;

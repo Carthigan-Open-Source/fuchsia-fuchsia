@@ -631,7 +631,8 @@ void Dwc3::DoControlCall(fdescriptor::wire::UsbSetup setup, size_t length) {
 
         if (setup.bm_request_type == kStandardDeviceOut &&
             setup.b_request == fdescriptor::StandardRequest::kSetConfiguration) {
-          SetDeviceState(fpolicy::DeviceState::kConfigured);
+          SetDeviceState(setup.w_value == 0 ? fpolicy::DeviceState::kAddress
+                                            : fpolicy::DeviceState::kConfigured);
         }
       });
 }

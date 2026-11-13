@@ -2083,4 +2083,232 @@ TEST_F(UnmanagedTestFixture, StopEventsEndsOnlyStaleStartsWhilePoweredOn) {
   TearDownAndPowerOffDriver();
 }
 
+TEST_F(UnmanagedTestFixture, WatchDeviceStateSetConfigurationZeroTransitionsToAddress) {
+  FakeUsbDciInterface fake_dci;
+  SetUpAndPowerOnDriver();
+  auto binding = BindDciInterface(&fake_dci);
+
+  auto policy_client_end = dut_.Connect<fuchsia_hardware_usb_policy::Service::Controller>();
+  ASSERT_TRUE(policy_client_end.is_ok());
+  fidl::SyncClient<fuchsia_hardware_usb_policy::Controller> policy{std::move(*policy_client_end)};
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::EnableEp0(drv);
+    Dwc3TestHelper::SetEp0CurSpeed(drv, fdescriptor::wire::UsbSpeed::kSuper);
+    Dwc3TestHelper::SetControllerStarted(drv, true);
+    Dwc3TestHelper::Ep0QueueSetup(drv);
+    Dwc3TestHelper::SetEp0State(drv, Dwc3TestHelper::State::Setup);
+
+    auto set_addr = MakeSetupPacket(
+        kStandardDeviceOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kSetAddress), 7, 0, 0);
+    Dwc3TestHelper::SimulateSetupReceived(drv, set_addr);
+    Dwc3TestHelper::SimulateStatusPhase(drv, /*is_in=*/true);
+  });
+  dut_.runtime().RunUntilIdle();
+
+  {
+    auto watch = policy->WatchDeviceState();
+    ASSERT_TRUE(watch.is_ok());
+    EXPECT_EQ(watch->state(), fuchsia_hardware_usb_policy::DeviceState::kAddress);
+    EXPECT_EQ(watch->address(), 7u);
+  }
+
+  // SET_CONFIGURATION(1) -> kConfigured (address 7 preserved)
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto set_cfg1 = MakeSetupPacket(
+        kStandardDeviceOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration), 1,
+        0, 0);
+    Dwc3TestHelper::SimulateSetupReceived(drv, set_cfg1);
+  });
+
+  {
+    auto watch = policy->WatchDeviceState();
+    ASSERT_TRUE(watch.is_ok());
+    EXPECT_EQ(watch->state(), fuchsia_hardware_usb_policy::DeviceState::kConfigured);
+    EXPECT_EQ(watch->address(), 7u);
+  }
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { Dwc3TestHelper::SimulateStatusPhase(drv, /*is_in=*/true); });
+
+  // SET_CONFIGURATION(0) -> kAddress (address 7 preserved)
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto set_cfg0 = MakeSetupPacket(
+        kStandardDeviceOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration), 0,
+        0, 0);
+    Dwc3TestHelper::SimulateSetupReceived(drv, set_cfg0);
+  });
+
+  {
+    auto watch = policy->WatchDeviceState();
+    ASSERT_TRUE(watch.is_ok());
+    EXPECT_EQ(watch->state(), fuchsia_hardware_usb_policy::DeviceState::kAddress);
+    EXPECT_EQ(watch->address(), 7u);
+  }
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { Dwc3TestHelper::SimulateStatusPhase(drv, /*is_in=*/true); });
+
+  if (binding.has_value()) {
+    binding->Unbind();
+    dut_.runtime().RunUntilIdle();
+  }
+  TearDownAndPowerOffDriver();
+}
+
+TEST_F(UnmanagedTestFixture, WatchDeviceStateSuspendAndWakeupRestoresPriorState) {
+  SetUpAndPowerOnDriver();
+
+  auto policy_client_end = dut_.Connect<fuchsia_hardware_usb_policy::Service::Controller>();
+  ASSERT_TRUE(policy_client_end.is_ok());
+  fidl::SyncClient<fuchsia_hardware_usb_policy::Controller> policy{std::move(*policy_client_end)};
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::SetDeviceAddress(drv, 9);
+    Dwc3TestHelper::SetDeviceState(drv, fuchsia_hardware_usb_policy::DeviceState::kConfigured);
+  });
+
+  {
+    auto watch = policy->WatchDeviceState();
+    ASSERT_TRUE(watch.is_ok());
+    EXPECT_EQ(watch->state(), fuchsia_hardware_usb_policy::DeviceState::kConfigured);
+    EXPECT_EQ(watch->address(), 9u);
+  }
+
+  // USB2 L1 sleep (USBLNKST_SLEEP = 2) on DEVT_SUSPEND_ENTRY must NOT enter kSuspended.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const uint32_t l1_sleep_evt = (DSTS::USBLNKST_SLEEP << DEVT_INFO_START) |
+                                  (DEVT_SUSPEND_ENTRY << DEVT_TYPE_START) | DEVT_NON_EP;
+    Dwc3TestHelper::HandleEvent(drv, l1_sleep_evt);
+    EXPECT_EQ(Dwc3TestHelper::GetDeviceState(drv),
+              fuchsia_hardware_usb_policy::wire::DeviceState::kConfigured);
+  });
+
+  // DEVT_SUSPEND_ENTRY when in kNotAttached or kAttached must NOT enter kSuspended.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::SetDeviceState(drv, fuchsia_hardware_usb_policy::DeviceState::kNotAttached);
+    const uint32_t suspend_evt = (DSTS::USBLNKST_U3 << DEVT_INFO_START) |
+                                 (DEVT_SUSPEND_ENTRY << DEVT_TYPE_START) | DEVT_NON_EP;
+    Dwc3TestHelper::HandleEvent(drv, suspend_evt);
+    EXPECT_EQ(Dwc3TestHelper::GetDeviceState(drv),
+              fuchsia_hardware_usb_policy::wire::DeviceState::kNotAttached);
+
+    Dwc3TestHelper::SetDeviceState(drv, fuchsia_hardware_usb_policy::DeviceState::kAttached);
+    Dwc3TestHelper::HandleEvent(drv, suspend_evt);
+    EXPECT_EQ(Dwc3TestHelper::GetDeviceState(drv),
+              fuchsia_hardware_usb_policy::wire::DeviceState::kAttached);
+
+    Dwc3TestHelper::SetDeviceState(drv, fuchsia_hardware_usb_policy::DeviceState::kConfigured);
+  });
+
+  // DEVT_SUSPEND_ENTRY (U3 / L2 suspend) -> kSuspended; DEVT_REMOTE_WAKEUP -> restores kConfigured.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const uint32_t suspend_evt = (DSTS::USBLNKST_U3 << DEVT_INFO_START) |
+                                 (DEVT_SUSPEND_ENTRY << DEVT_TYPE_START) | DEVT_NON_EP;
+    Dwc3TestHelper::HandleEvent(drv, suspend_evt);
+  });
+
+  {
+    auto watch = policy->WatchDeviceState();
+    ASSERT_TRUE(watch.is_ok());
+    EXPECT_EQ(watch->state(), fuchsia_hardware_usb_policy::DeviceState::kSuspended);
+    EXPECT_EQ(watch->address(), 9u);
+  }
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const uint32_t wakeup_evt = (DEVT_REMOTE_WAKEUP << DEVT_TYPE_START) | DEVT_NON_EP;
+    Dwc3TestHelper::HandleEvent(drv, wakeup_evt);
+  });
+
+  {
+    auto watch = policy->WatchDeviceState();
+    ASSERT_TRUE(watch.is_ok());
+    EXPECT_EQ(watch->state(), fuchsia_hardware_usb_policy::DeviceState::kConfigured);
+    EXPECT_EQ(watch->address(), 9u);
+  }
+
+  // Suspending while in kAddress -> kSuspended, and DEVT_REMOTE_WAKEUP -> restores kAddress.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::SetDeviceState(drv, fuchsia_hardware_usb_policy::DeviceState::kAddress);
+    const uint32_t suspend_evt = (DSTS::USBLNKST_U3 << DEVT_INFO_START) |
+                                 (DEVT_SUSPEND_ENTRY << DEVT_TYPE_START) | DEVT_NON_EP;
+    Dwc3TestHelper::HandleEvent(drv, suspend_evt);
+  });
+
+  {
+    auto watch = policy->WatchDeviceState();
+    ASSERT_TRUE(watch.is_ok());
+    EXPECT_EQ(watch->state(), fuchsia_hardware_usb_policy::DeviceState::kSuspended);
+    EXPECT_EQ(watch->address(), 9u);
+  }
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const uint32_t wakeup_evt = (DEVT_REMOTE_WAKEUP << DEVT_TYPE_START) | DEVT_NON_EP;
+    Dwc3TestHelper::HandleEvent(drv, wakeup_evt);
+  });
+
+  {
+    auto watch = policy->WatchDeviceState();
+    ASSERT_TRUE(watch.is_ok());
+    EXPECT_EQ(watch->state(), fuchsia_hardware_usb_policy::DeviceState::kAddress);
+    EXPECT_EQ(watch->address(), 9u);
+  }
+
+  TearDownAndPowerOffDriver();
+}
+
+TEST_F(UnmanagedTestFixture, WatchDeviceStateStopControllerReportsPoweredOrNotAttached) {
+  SetUpAndPowerOnDriver();
+
+  auto policy_client_end = dut_.Connect<fuchsia_hardware_usb_policy::Service::Controller>();
+  ASSERT_TRUE(policy_client_end.is_ok());
+  fidl::SyncClient<fuchsia_hardware_usb_policy::Controller> policy{std::move(*policy_client_end)};
+
+  auto dci_service = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
+  ASSERT_TRUE(dci_service.is_ok());
+  fidl::WireSyncClient<fuchsia_hardware_usb_dci::UsbDci> dci{std::move(*dci_service)};
+
+  // When power_on_ && link_connected_, StopController transitions from kConfigured to kPowered.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::SetPowerOn(drv, true);
+    Dwc3TestHelper::SetLinkConnected(drv, true);
+    Dwc3TestHelper::SetControllerStarted(drv, true);
+    Dwc3TestHelper::SetDeviceAddress(drv, 5);
+    Dwc3TestHelper::SetDeviceState(drv, fuchsia_hardware_usb_policy::DeviceState::kConfigured);
+  });
+
+  {
+    auto res = dci->StopController();
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res.value().is_ok());
+  }
+
+  {
+    auto watch = policy->WatchDeviceState();
+    ASSERT_TRUE(watch.is_ok());
+    EXPECT_EQ(watch->state(), fuchsia_hardware_usb_policy::DeviceState::kPowered);
+    EXPECT_EQ(watch->address(), 0u);
+  }
+
+  // When link_connected_ is false, StopController transitions to kNotAttached.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::SetLinkConnected(drv, false);
+    Dwc3TestHelper::SetControllerStarted(drv, true);
+    Dwc3TestHelper::SetDeviceState(drv, fuchsia_hardware_usb_policy::DeviceState::kDefault);
+  });
+
+  {
+    auto res = dci->StopController();
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res.value().is_ok());
+  }
+
+  {
+    auto watch = policy->WatchDeviceState();
+    ASSERT_TRUE(watch.is_ok());
+    EXPECT_EQ(watch->state(), fuchsia_hardware_usb_policy::DeviceState::kNotAttached);
+    EXPECT_EQ(watch->address(), 0u);
+  }
+
+  TearDownAndPowerOffDriver();
+}
+
 }  // namespace dwc3
