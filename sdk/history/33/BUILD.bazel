@@ -4,21 +4,12 @@
 
 package(default_applicable_licenses = ["//:license"])
 
-# FIDL API summary Labels are referenced within a symbolic macro, so the files
-# must be exported to the FIDL rules package.
 exports_files(
     glob(["*.api_summary.json"]),
-    visibility = ["//build/bazel/rules/fidl:__subpackages__"],
+    visibility = ["//sdk/history:fidl_api_summary_verifiers"],
 )
 
-# IDK shared libraries are defined under //sdk/lib/, //zircon/system/ulib/trace-engine, and in macro tests.
 exports_files(
     glob(["*.ifs"]),
-    visibility = [
-        "//build/bazel/bazel_idk/tests:__subpackages__",
-        "//sdk/lib:__subpackages__",
-        "//src/devices/bin/driver_runtime:__pkg__",
-        "//src/performance/memory/heapdump/instrumentation:__pkg__",
-        "//zircon/system/ulib/trace-engine:__pkg__",
-    ],
+    visibility = ["//sdk/history:shared_library_ifs_file_verifiers"],
 )
