@@ -10,7 +10,6 @@ group("bluetooth") {
   deps = [
     ":tests",
     "core",
-    "examples",
     "hci",
     "lib",
     "profiles",
@@ -69,7 +68,6 @@ group("tests") {
   deps = [
     ":bazel_tests",
     "core:tests",
-    "examples:tests",
     "hci:tests",
     "lib:tests",
     "profiles:tests",
