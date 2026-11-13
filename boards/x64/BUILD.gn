@@ -13,19 +13,16 @@ assert(current_cpu == "x64",
        "The x64 board can only be defined in an x64 toolchain.")
 
 bazel_board_configuration("x64") {
-  testonly = true
   bazel_board_configuration_target = "//boards/x64"
   deps = [ ":x64.bazel_input" ]
 }
 
 bazel_board_configuration("reduced_perf_variation") {
-  testonly = true
   bazel_board_configuration_target = "//boards/x64:reduced_perf_variation"
   deps = [ ":reduced_perf_variation.bazel_input" ]
 }
 
 group("x64.bazel_input") {
-  testonly = true
   deps = [
     ":paver.bazel_inputs",
     ":x64_bibs.bazel_input",
@@ -34,7 +31,6 @@ group("x64.bazel_input") {
 }
 
 group("reduced_perf_variation.bazel_input") {
-  testonly = true
   deps = [
     ":paver.bazel_inputs",
     ":reduced_perf_variation_args.bazel_inputs",
