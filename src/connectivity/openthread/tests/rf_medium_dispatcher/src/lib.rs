@@ -27,11 +27,11 @@ const MAX_TRANSMISSIONS_PER_BATCH: usize = rfsim::MAX_TRANSMISSIONS_PER_BATCH as
 
 /// Node events queued per `NodeEventWatcher` between its `Watch` calls. Beyond this the watcher is
 /// closed with `ZX_ERR_NO_RESOURCES`, since a lost event would leave its view of the medium wrong.
-pub const MAX_NODE_EVENT_QUEUE: usize = 4 * MAX_NODE_EVENTS_PER_BATCH;
+const MAX_NODE_EVENT_QUEUE: usize = 4 * MAX_NODE_EVENTS_PER_BATCH;
 
 /// Transmissions queued per `TransmissionWatcher` between its `Watch` calls. Beyond this the
 /// oldest are dropped and counted in the next reply.
-pub const MAX_TRANSMISSION_QUEUE: usize = 16 * MAX_TRANSMISSIONS_PER_BATCH;
+const MAX_TRANSMISSION_QUEUE: usize = 16 * MAX_TRANSMISSIONS_PER_BATCH;
 
 /// The simulated medium. Should be created and used on a local executor.
 ///
