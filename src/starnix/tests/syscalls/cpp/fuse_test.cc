@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -2802,4 +2803,103 @@ TEST_F(FuseServerTest, ConcurrentLazyUnmountDuringLookupAndEscape) {
     ASSERT_EQ(umount2(mount_dir.c_str(), MNT_DETACH), 0) << strerror(errno);
     ASSERT_EQ(umount2(mount_dir.c_str(), MNT_DETACH), 0) << strerror(errno);
   }
+}
+
+TEST_F(FuseServerTest, EpollDevFuse) {
+  test_helper::ScopedTempDir temp_dir;
+  std::string mount_dir = temp_dir.path() + "/mnt";
+  ASSERT_EQ(mkdir(mount_dir.c_str(), 0700), 0) << strerror(errno);
+
+  fbl::unique_fd fuse_fd(open("/dev/fuse", O_RDWR | O_CLOEXEC));
+  if (!fuse_fd.is_valid() && (errno == ENOENT || errno == ENODEV)) {
+    GTEST_SKIP() << "/dev/fuse is not available";
+  }
+  ASSERT_TRUE(fuse_fd.is_valid()) << strerror(errno);
+
+  fbl::unique_fd epfd(epoll_create1(EPOLL_CLOEXEC));
+  ASSERT_TRUE(epfd.is_valid()) << strerror(errno);
+
+  struct stat stat_buffer = {};
+  ASSERT_EQ(stat(mount_dir.c_str(), &stat_buffer), 0) << strerror(errno);
+  std::string options = fxl::StringPrintf("fd=%i,rootmode=%o,user_id=%u,group_id=%u", fuse_fd.get(),
+                                          stat_buffer.st_mode & S_IFMT, getuid(), getgid());
+  ASSERT_EQ(mount("fuse", mount_dir.c_str(), "fuse", 0, options.c_str()), 0) << strerror(errno);
+  auto cleanup = fit::defer([&]() { umount2(mount_dir.c_str(), MNT_DETACH); });
+
+  struct epoll_event ev = {
+      .events = EPOLLIN,
+      .data = {.fd = fuse_fd.get()},
+  };
+  ASSERT_EQ(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, fuse_fd.get(), &ev), 0) << strerror(errno);
+
+  // Trigger a lookup on a background thread in case the kernel defers queueing FUSE_INIT until
+  // the first filesystem access.
+  std::thread trigger_thread([&]() {
+    struct stat st = {};
+    stat((mount_dir + "/probe").c_str(), &st);
+  });
+  auto join_trigger = fit::defer([&]() {
+    fuse_fd.reset();
+    if (trigger_thread.joinable()) {
+      trigger_thread.join();
+    }
+  });
+
+  struct epoll_event out_ev = {};
+  ASSERT_EQ(HANDLE_EINTR(epoll_wait(epfd.get(), &out_ev, 1, 5000)), 1) << strerror(errno);
+  EXPECT_NE(out_ev.events & EPOLLIN, 0u);
+  EXPECT_EQ(out_ev.data.fd, fuse_fd.get());
+
+  std::vector<uint8_t> req_buf(FUSE_MIN_READ_BUFFER * 2);
+  ssize_t read_len = read(fuse_fd.get(), req_buf.data(), req_buf.size());
+  ASSERT_GE(read_len, static_cast<ssize_t>(sizeof(fuse_in_header) + sizeof(fuse_init_in)))
+      << strerror(errno);
+
+  fuse_in_header in_header = {};
+  memcpy(&in_header, req_buf.data(), sizeof(in_header));
+  ASSERT_EQ(in_header.opcode, static_cast<uint32_t>(FUSE_INIT));
+
+  struct {
+    fuse_out_header header;
+    fuse_init_out init_out;
+  } init_reply = {
+      .header =
+          {
+              .len = sizeof(init_reply),
+              .error = 0,
+              .unique = in_header.unique,
+          },
+      .init_out =
+          {
+              .major = FUSE_KERNEL_VERSION,
+              .minor = FUSE_KERNEL_MINOR_VERSION,
+          },
+  };
+  ASSERT_EQ(write(fuse_fd.get(), &init_reply, sizeof(init_reply)),
+            static_cast<ssize_t>(sizeof(init_reply)))
+      << strerror(errno);
+
+  // Wait for the subsequent request from the probe thread via epoll_wait and reject it with ENOENT.
+  out_ev = {};
+  ASSERT_EQ(HANDLE_EINTR(epoll_wait(epfd.get(), &out_ev, 1, 5000)), 1) << strerror(errno);
+  EXPECT_NE(out_ev.events & EPOLLIN, 0u);
+
+  read_len = read(fuse_fd.get(), req_buf.data(), req_buf.size());
+  ASSERT_GE(read_len, static_cast<ssize_t>(sizeof(fuse_in_header))) << strerror(errno);
+  memcpy(&in_header, req_buf.data(), sizeof(in_header));
+
+  fuse_out_header err_reply = {
+      .len = sizeof(fuse_out_header),
+      .error = -ENOENT,
+      .unique = in_header.unique,
+  };
+  ASSERT_EQ(write(fuse_fd.get(), &err_reply, sizeof(err_reply)),
+            static_cast<ssize_t>(sizeof(err_reply)))
+      << strerror(errno);
+
+  trigger_thread.join();
+
+  ev.events = EPOLLIN | EPOLLOUT;
+  ASSERT_EQ(epoll_ctl(epfd.get(), EPOLL_CTL_MOD, fuse_fd.get(), &ev), 0) << strerror(errno);
+  ASSERT_EQ(epoll_ctl(epfd.get(), EPOLL_CTL_DEL, fuse_fd.get(), nullptr), 0) << strerror(errno);
 }
