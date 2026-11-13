@@ -6,21 +6,16 @@
 
 #include <assert.h>
 #include <errno.h>
-#include <fidl/fuchsia.boot/cpp/wire.h>
 #include <fidl/fuchsia.hardware.power.statecontrol/cpp/wire.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/netboot/netboot.h>
 #include <stdio.h>
 #include <string.h>
-#include <threads.h>
-#include <zircon/processargs.h>
 #include <zircon/syscalls.h>
 
 #include "src/bringup/bin/netsvc/inet6.h"
 #include "src/bringup/bin/netsvc/netcp.h"
 #include "src/bringup/bin/netsvc/netsvc.h"
-
-bool xfer_active = false;
 
 namespace {
 
@@ -37,10 +32,6 @@ namespace statecontrol = fuchsia_hardware_power_statecontrol;
 }  // namespace
 
 void netboot_advertise(const char* nodename) {
-  // Don't advertise if a transfer is active.
-  if (xfer_active)
-    return;
-
   struct {
     netboot_message_header_t hdr;
     char data[MAX_ADVERTISE_DATA_LEN];

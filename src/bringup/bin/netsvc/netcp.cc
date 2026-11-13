@@ -22,7 +22,6 @@ constexpr char TMP_SUFFIX[] = ".netsvc.tmp";
 
 struct netcp_state {
   int fd;
-  off_t offset;
   // false: Filename is the open file and final destination
   // true : Filename is final destination; open file has a magic tmp suffix
   bool needs_rename;
@@ -31,7 +30,6 @@ struct netcp_state {
 
 netcp_state netcp = {
     .fd = -1,
-    .offset = 0,
     .needs_rename = false,
     .filename = {0},
 };
@@ -122,27 +120,12 @@ again:  // label here to catch filename=/path/to/new/directory/
     goto err;
   } else {
     strlcpy(netcp.filename, filename, sizeof(netcp.filename));
-    netcp.offset = 0;
   }
 
   return 0;
 err:
   netcp.filename[0] = '\0';
   return -errno;
-}
-
-ssize_t netcp_offset_read(void* data_out, off_t offset, size_t max_len) {
-  if (netcp.fd < 0) {
-    printf("netsvc: read, but no open file\n");
-    return -EBADF;
-  }
-  if (offset != netcp.offset) {
-    if (lseek(netcp.fd, offset, SEEK_SET) != offset) {
-      return -errno;
-    }
-    netcp.offset = offset;
-  }
-  return netcp_read(data_out, max_len);
 }
 
 ssize_t netcp_read(void* data_out, size_t data_sz) {
@@ -158,22 +141,7 @@ ssize_t netcp_read(void* data_out, size_t data_sz) {
     netcp.fd = -1;
     return result;
   }
-  netcp.offset += n;
   return n;
-}
-
-ssize_t netcp_offset_write(const char* data, off_t offset, size_t length) {
-  if (netcp.fd < 0) {
-    printf("netsvc: write, but no open file\n");
-    return -EBADF;
-  }
-  if (offset != netcp.offset) {
-    if (lseek(netcp.fd, offset, SEEK_SET) != offset) {
-      return -errno;
-    }
-    netcp.offset = offset;
-  }
-  return netcp_write(data, length);
 }
 
 ssize_t netcp_write(const char* data, size_t len) {
@@ -189,7 +157,6 @@ ssize_t netcp_write(const char* data, size_t len) {
     netcp.fd = -1;
     return result;
   }
-  netcp.offset += len;
   return len;
 }
 
@@ -212,26 +179,4 @@ int netcp_close() {
     netcp.fd = -1;
   }
   return result;
-}
-
-// Clean up if we abort before finishing a write. Close out and unlink it, rather than
-// leaving an incomplete file.
-void netcp_abort_write() {
-  if (netcp.fd < 0) {
-    return;
-  }
-  close(netcp.fd);
-  netcp.fd = -1;
-  char tmp[PATH_MAX];
-  const char* filename;
-  if (netcp.needs_rename) {
-    strlcpy(tmp, netcp.filename, sizeof(tmp));
-    strlcat(tmp, TMP_SUFFIX, sizeof(tmp));
-    filename = tmp;
-  } else {
-    filename = netcp.filename;
-  }
-  if (unlink(filename) != 0) {
-    printf("netsvc: failed to unlink aborted file %s\n", filename);
-  }
 }
