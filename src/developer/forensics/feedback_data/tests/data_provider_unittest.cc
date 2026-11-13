@@ -5,7 +5,7 @@
 #include "src/developer/forensics/feedback_data/data_provider.h"
 
 #include <fidl/fuchsia.feedback/cpp/fidl.h>
-#include <fuchsia/feedback/cpp/fidl.h>
+#include <fidl/fuchsia.io/cpp/fidl.h>
 #include <lib/async/cpp/task.h>
 #include <lib/fpromise/result.h>
 #include <lib/inspect/cpp/vmo/types.h>
@@ -235,19 +235,19 @@ TEST_F(DataProviderTest, GetSnapshotViaChannel) {
     // Archive sent through channel, so no archive here in snapshot.
     ASSERT_FALSE(snapshot.archive().has_value());
 
-    fuchsia::io::FilePtr archive;
-    archive.Bind(std::move(client_end));
-    ASSERT_TRUE(archive.is_bound());
+    fidl::Client<fuchsia_io::File> archive(fidl::ClientEnd<fuchsia_io::File>(std::move(client_end)),
+                                           dispatcher());
+    ASSERT_TRUE(archive.is_valid());
 
     // Get archive attributes.
     uint64_t archive_size{};
-    archive->GetAttributes(fuchsia::io::NodeAttributesQuery::CONTENT_SIZE,
-                           [&archive_size](fuchsia::io::Node_GetAttributes_Result result) {
-                             ASSERT_TRUE(result.is_response());
-                             if (result.response().immutable_attributes.has_content_size()) {
-                               archive_size = result.response().immutable_attributes.content_size();
-                             }
-                           });
+    archive->GetAttributes({fuchsia_io::NodeAttributesQuery::kContentSize})
+        .Then([&archive_size](fidl::Result<fuchsia_io::File::GetAttributes>& result) {
+          ASSERT_TRUE(result.is_ok());
+          if (result->immutable_attributes().content_size().has_value()) {
+            archive_size = *result->immutable_attributes().content_size();
+          }
+        });
 
     RunLoopUntilIdle();
     ASSERT_TRUE(archive_size > 0);
@@ -255,10 +255,13 @@ TEST_F(DataProviderTest, GetSnapshotViaChannel) {
     uint64_t read_count = 0;
     uint64_t increment = 0;
     do {
-      archive->Read(fuchsia::io::MAX_BUF, [&increment](fuchsia::io::Readable_Read_Result result) {
-        EXPECT_TRUE(result.is_response()) << zx_status_get_string(result.err());
-        increment = result.response().data.size();
-      });
+      // Reset so a failed read ends the loop instead of reusing the previous size.
+      increment = 0;
+      archive->Read({fuchsia_io::kMaxBuf})
+          .Then([&increment](fidl::Result<fuchsia_io::File::Read>& result) {
+            ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+            increment = result->data().size();
+          });
       RunLoopUntilIdle();
       read_count += increment;
     } while (increment);
