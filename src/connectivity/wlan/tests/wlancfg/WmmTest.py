@@ -521,9 +521,18 @@ class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         """
 
         try:
-            from bokeh.models import Label, Span
-            from bokeh.palettes import Category10
-            from bokeh.plotting import (
+            # bokeh is an optional dependency that is not vendored in-tree, so
+            # mypy cannot resolve it; without it, the ImportError below skips
+            # graph creation. `unused-ignore` is needed while //pyproject.toml
+            # still sets the global ignore_missing_imports.
+            from bokeh.models import (  # type: ignore[import-not-found, unused-ignore]
+                Label,
+                Span,
+            )
+            from bokeh.palettes import (  # type: ignore[import-not-found, unused-ignore]
+                Category10,
+            )
+            from bokeh.plotting import (  # type: ignore[import-not-found, unused-ignore]
                 ColumnDataSource,
                 figure,
                 output_file,
