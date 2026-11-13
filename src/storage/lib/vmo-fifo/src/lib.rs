@@ -6,13 +6,17 @@ mod payload_allocator;
 use payload_allocator::{NO_ALLOCATION, PayloadAllocator};
 
 mod signal;
+use event_listener::{Event, EventListener};
+use fuchsia_async::OnSignals;
 use fuchsia_sync::Mutex;
+use scopeguard::ScopeGuard;
 pub use signal::SIG_SHUTDOWN;
 use signal::{
     EventSignal, SIG_DATA_AVAILABLE_0, SIG_DATA_AVAILABLE_1, SIG_SPACE_AVAILABLE_0,
     SIG_SPACE_AVAILABLE_1,
 };
 use std::fmt::{Debug, Formatter};
+use std::future::Future;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -92,6 +96,15 @@ impl State {
     fn clear_waiter_and_increment(self) -> State {
         State(((self.0 & Self::INDEX_MASK) + 1) & Self::INDEX_MASK)
     }
+
+    fn has_popped(self, slot: u64) -> bool {
+        let next_slot = slot.wrapping_add(1) & Self::INDEX_MASK;
+        // Checks `self.index() >= next_slot` across 63-bit (`Self::INDEX_MASK`) wrap-around: if
+        // `self.index()` is at or ahead of `next_slot`, the 63-bit difference is in `[0, 2^62)`;
+        // if `self.index()` is still behind, subtracting `next_slot` underflows into
+        // `[2^62, 2^63)`.
+        (self.index().wrapping_sub(next_slot) & Self::INDEX_MASK) < (1u64 << 62)
+    }
 }
 
 // The header structure at the beginning of the VMO in `SharedQueue`.
@@ -104,7 +117,7 @@ struct QueueHeader {
     // Bit 63: Set if the reader is asleep and waiting for data.
     write_head: u64,
     // Bits 0-62: The index where the reader will read the next item.
-    // Bit 63: Set if the writer is asleep and waiting for space.
+    // Bit 63: Set if the writer is asleep waiting for `read_head` to advance.
     read_head: u64,
 }
 
@@ -190,10 +203,6 @@ where
         self.mapping.vmo()
     }
 
-    fn capacity(&self) -> u32 {
-        self.capacity
-    }
-
     fn addr(&self) -> usize {
         self.mapping.addr()
     }
@@ -253,6 +262,10 @@ where
 }
 
 impl<T> SharedQueue<T> {
+    fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
     fn read_head_atomic(&self) -> &AtomicU64 {
         // SAFETY: `self.header` points to a valid memory-mapped VMO region of at least HEADER_SIZE.
         unsafe {
@@ -265,8 +278,9 @@ impl<T> SharedQueue<T> {
         State(self.read_head_atomic().load(ordering))
     }
 
-    // Sets `HAS_WAITER` on `read_head` if it still equals `curr_read_head`, returning `true` if
-    // the waiter bit was armed or `false` if the consumer advanced `read_head` concurrently.
+    // Attempts to set `HAS_WAITER` on `read_head` if it still equals `curr_read_head`, returning
+    // `true` if set or `false` if `read_head` changed concurrently or `compare_exchange_weak`
+    // failed spuriously.
     fn try_set_waiter(&self, curr_read_head: State) -> bool {
         let next_read_head = curr_read_head.with_waiter();
         self.read_head_atomic()
@@ -315,8 +329,6 @@ struct SenderState {
     allocator: PayloadAllocator,
     // Used by the consumer to wait for and by the producer to signal that the queue is non-empty.
     data_available: EventSignal,
-    // Used by the producer to wait for and by the consumer to signal that space is available.
-    space_available: EventSignal,
 }
 
 impl SenderState {
@@ -327,7 +339,6 @@ impl SenderState {
         Ok(Self {
             allocator: PayloadAllocator::new(payload_size, capacity, alignment),
             data_available: EventSignal::new(SIG_DATA_AVAILABLE_0, SIG_DATA_AVAILABLE_1),
-            space_available: EventSignal::new(SIG_SPACE_AVAILABLE_0, SIG_SPACE_AVAILABLE_1),
         })
     }
 
@@ -349,7 +360,7 @@ impl SenderState {
         queue: &SharedQueue<T>,
         msg: T,
         payload_offset: Option<u32>,
-    ) -> Result<Result<u64, State>, zx::Status> {
+    ) -> Result<u64, State> {
         let mut curr_write_head = queue.load_write_head(Ordering::Relaxed);
         // `Ordering::Acquire`: guarantees the consumer finished reading the previous item in this
         // slot before we overwrite it.
@@ -357,7 +368,7 @@ impl SenderState {
         self.allocator.reclaim_consumed_slots(curr_read_head.index());
 
         if queue.is_full_at(curr_write_head.index(), curr_read_head.index()) {
-            return Ok(Err(curr_read_head));
+            return Err(curr_read_head);
         }
 
         let write_idx = curr_write_head.index();
@@ -385,9 +396,11 @@ impl SenderState {
                 Ok(prev_write_head) => {
                     if State(prev_write_head).has_waiter() {
                         let vmo = queue.mapping.vmo();
-                        self.data_available.signal(vmo)?;
+                        // Ignore signal errors after `write_head` has already published `write_idx`
+                        // and `commit_to_slot` has taken ownership of `payload_offset`.
+                        let _ = self.data_available.signal(vmo);
                     }
-                    return Ok(Ok(write_idx));
+                    return Ok(write_idx);
                 }
                 Err(actual) => curr_write_head = State(actual),
             }
@@ -412,7 +425,7 @@ impl SenderState {
                 // A prefix of this buddy block was already pushed to `last_slot` and has not yet
                 // been retired by the consumer; attach `base_offset` to `last_slot` so the buddy
                 // block is freed once `read_head` advances past `last_slot`. Note that
-                // `Receiver::retire_slot` advances `read_head` monotonically across contiguous
+                // `Receiver::retire_slots` advances `read_head` monotonically across contiguous
                 // completed slots, so `read_head` cannot pass `last_slot` until `last_slot` and all
                 // earlier prefix slots from this reservation have completed.
                 self.allocator.commit_to_slot(last_slot, base_offset);
@@ -429,6 +442,7 @@ const PORT_KEY_WAKE: u64 = 2;
 
 struct SyncSenderState {
     inner: SenderState,
+    space_available: EventSignal,
     wait_async_armed: bool,
     shutting_down: bool,
     sleeping_writers: usize,
@@ -475,6 +489,7 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> SyncSender<T> {
         let port = zx::Port::create();
         let state = SyncSenderState {
             inner: inner_state,
+            space_available: EventSignal::new(SIG_SPACE_AVAILABLE_0, SIG_SPACE_AVAILABLE_1),
             wait_async_armed: false,
             shutting_down: false,
             sleeping_writers: 0,
@@ -609,13 +624,8 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> SyncSender<T> {
         let mut state = self.state.lock();
         loop {
             match state.inner.try_push_with_payload(&self.inner, msg, payload_offset) {
-                Ok(Ok(slot)) => return Ok(slot),
-                Err(_) => {
-                    // `data_available.signal` failed only if the VMO handle is invalid; the item is
-                    // already published in `write_head`.
-                    return Ok(self.inner.write_index().wrapping_sub(1) & State::INDEX_MASK);
-                }
-                Ok(Err(curr_read_head)) => {
+                Ok(slot) => return Ok(slot),
+                Err(curr_read_head) => {
                     state = self.wait_for_space_locked(state, curr_read_head)?;
                 }
             }
@@ -640,7 +650,7 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> SyncSender<T> {
             }
 
             let vmo = self.inner.mapping.vmo();
-            let mask = state.inner.space_available.current_mask(SIG_SHUTDOWN);
+            let mask = state.space_available.current_mask(SIG_SHUTDOWN);
             vmo.wait_async(&self.port, PORT_KEY_SIGNAL, mask, zx::WaitAsyncOpts::empty())?;
             state.wait_async_armed = true;
         }
@@ -659,9 +669,8 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> SyncSender<T> {
             state.wait_async_armed = false;
             if let zx::PacketContents::SignalOne(signals) = packet.contents() {
                 let observed = signals.observed();
-                if observed.contains(state.inner.space_available.current_mask(zx::Signals::empty()))
-                {
-                    state.inner.space_available.advance();
+                if observed.contains(state.space_available.current_mask(zx::Signals::empty())) {
+                    state.space_available.advance();
                 }
                 if observed.contains(SIG_SHUTDOWN) {
                     state.shutting_down = true;
@@ -718,9 +727,125 @@ impl<T> Drop for SyncSender<T> {
     }
 }
 
+struct AsyncSignalState {
+    // Toggled by the consumer when `read_head` advances while `HAS_WAITER` is set, waking senders
+    // waiting for space or for a slot to be popped.
+    space_available: EventSignal,
+    // `true` while a leader future is actively awaiting `OnSignals` on the VMO.
+    has_leader: bool,
+    // `true` after `HAS_WAITER` has been set on `read_head` until the corresponding
+    // `space_available` VMO signal is consumed and `space_available` advances. Remains `true` if a
+    // leader future is dropped before `OnSignals` completes so the next leader consumes that
+    // pending signal instead of setting `HAS_WAITER` again and desynchronising signal bits.
+    unconsumed_waiter: bool,
+    shutting_down: bool,
+}
+
+struct AsyncSenderShared<T> {
+    queue: SharedQueue<T>,
+    event: Event,
+    signal_state: Mutex<AsyncSignalState>,
+}
+
+impl<T> AsyncSenderShared<T> {
+    // Waits until `slot` has been popped by the receiver, returning `Err(zx::Status::CANCELED)` if
+    // the queue shuts down first.
+    //
+    // Because `read_head` has a single `HAS_WAITER` bit and `space_available` toggles a single
+    // signal pair, at most one task (the leader) sets `HAS_WAITER` and awaits `OnSignals` on the
+    // VMO at a time; concurrent waiters subscribe to `self.event` as followers.
+    async fn wait_until_popped(&self, slot: u64) -> Result<(), zx::Status> {
+        enum Action {
+            Follow(EventListener),
+            Lead(zx::Signals),
+        }
+
+        loop {
+            // `Ordering::Acquire`: synchronises with `Ordering::Release` in
+            // `Receiver::retire_slots`, guaranteeing all receiver work guarded by `slot`
+            // (including any `SlotGuard`) happens-before `wait_until_popped` returns.
+            if self.queue.load_read_head(Ordering::Acquire).has_popped(slot) {
+                return Ok(());
+            }
+
+            let action = {
+                let mut state = self.signal_state.lock();
+                // Re-check under `signal_state` in case `slot` was popped after the fast-path load
+                // above (including concurrently with shutdown or while `unconsumed_waiter` is set
+                // for a later slot).
+                let curr_read_head = self.queue.load_read_head(Ordering::Acquire);
+                if curr_read_head.has_popped(slot) {
+                    return Ok(());
+                }
+                if state.shutting_down {
+                    return Err(zx::Status::CANCELED);
+                }
+                if state.has_leader {
+                    // Another task is already the leader; register on `self.event` under the lock
+                    // so we cannot miss its notification.
+                    Action::Follow(self.event.listen())
+                } else {
+                    // Become the leader, setting `HAS_WAITER` unless an earlier cancelled leader
+                    // already set it (`unconsumed_waiter`).
+                    if !state.unconsumed_waiter {
+                        if !self.queue.try_set_waiter(curr_read_head) {
+                            continue;
+                        }
+                        state.unconsumed_waiter = true;
+                    }
+                    state.has_leader = true;
+                    Action::Lead(state.space_available.current_mask(SIG_SHUTDOWN))
+                }
+            };
+
+            let mask = match action {
+                Action::Follow(listener) => {
+                    listener.await;
+                    continue;
+                }
+                Action::Lead(mask) => mask,
+            };
+
+            // If the leader future is dropped before `OnSignals` resolves, clear `has_leader` and
+            // wake followers so another waiter can become leader and consume the pending signal.
+            let guard = scopeguard::guard(self, |this| {
+                this.signal_state.lock().has_leader = false;
+                this.event.notify(usize::MAX);
+            });
+
+            let observed = OnSignals::new(self.queue.mapping.vmo(), mask).await;
+            ScopeGuard::into_inner(guard);
+
+            let err = {
+                let mut state = self.signal_state.lock();
+                state.has_leader = false;
+                match observed {
+                    Ok(signals) => {
+                        let expected_space =
+                            state.space_available.current_mask(zx::Signals::empty());
+                        if signals.contains(expected_space) {
+                            state.space_available.advance();
+                            state.unconsumed_waiter = false;
+                        }
+                        if signals.contains(SIG_SHUTDOWN) {
+                            state.shutting_down = true;
+                        }
+                        None
+                    }
+                    Err(status) => Some(status),
+                }
+            };
+            self.event.notify(usize::MAX);
+            if let Some(status) = err {
+                return Err(status);
+            }
+        }
+    }
+}
+
 /// The asynchronous sender endpoint for a VMO-backed FIFO queue.
 pub struct AsyncSender<T> {
-    inner: SharedQueue<T>,
+    shared: Arc<AsyncSenderShared<T>>,
     state: SenderState,
 }
 
@@ -732,23 +857,33 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> AsyncSender<T> {
     ///                 allocations.
     /// * `queue_capacity` - The maximum number of queue slots.
     pub fn new(vmo: zx::Vmo, alignment: usize, queue_capacity: u32) -> Result<Self, zx::Status> {
-        let inner = SharedQueue::new(vmo, queue_capacity)?;
-        let payload_size = inner.vmo_size().saturating_sub(inner.payload_region_offset());
-        let state = SenderState::new(payload_size, inner.capacity() as usize, alignment)?;
-        Ok(Self { inner, state })
+        let queue = SharedQueue::new(vmo, queue_capacity)?;
+        let payload_size = queue.vmo_size().saturating_sub(queue.payload_region_offset());
+        let state = SenderState::new(payload_size, queue.capacity() as usize, alignment)?;
+        let shared = Arc::new(AsyncSenderShared {
+            queue,
+            event: Event::new(),
+            signal_state: Mutex::new(AsyncSignalState {
+                space_available: EventSignal::new(SIG_SPACE_AVAILABLE_0, SIG_SPACE_AVAILABLE_1),
+                has_leader: false,
+                unconsumed_waiter: false,
+                shutting_down: false,
+            }),
+        });
+        Ok(Self { shared, state })
     }
 
     /// Returns the maximum number of items the queue can hold.
     pub fn capacity(&self) -> u32 {
-        self.inner.capacity()
+        self.shared.queue.capacity()
     }
 
     pub fn is_full(&self) -> bool {
-        self.inner.is_full()
+        self.shared.queue.is_full()
     }
 
     pub fn vmo(&self) -> &zx::Vmo {
-        self.inner.vmo()
+        self.shared.queue.vmo()
     }
 
     /// Pushes a standalone message onto the queue, yielding to the executor if the queue is full.
@@ -762,16 +897,31 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> AsyncSender<T> {
         payload_offset: Option<u32>,
     ) -> Result<u64, zx::Status> {
         loop {
-            match self.state.try_push_with_payload(&self.inner, msg, payload_offset)? {
+            match self.state.try_push_with_payload(&self.shared.queue, msg, payload_offset) {
                 Ok(slot) => return Ok(slot),
                 Err(curr_read_head) => {
-                    if self.inner.try_set_waiter(curr_read_head) {
-                        let vmo = self.inner.mapping.vmo();
-                        self.state.space_available.wait_async(vmo, SIG_SHUTDOWN).await?;
-                    }
+                    self.shared.wait_until_popped(curr_read_head.index()).await?;
                 }
             }
         }
+    }
+
+    /// Returns a `'static` future that resolves once `slot` has been popped by the receiver,
+    /// without borrowing `self` across `.await` points.
+    ///
+    /// # Errors
+    ///
+    /// Resolves to `Err(zx::Status::CANCELED)` if the sender or receiver shuts down before `slot`
+    /// is popped (if `slot` was already popped prior to shutdown, resolves to `Ok(())`).
+    pub fn wait_until_popped(
+        &self,
+        slot: u64,
+    ) -> impl Future<Output = Result<(), zx::Status>> + Send + 'static
+    where
+        T: Send + Sync + 'static,
+    {
+        let shared = Arc::clone(&self.shared);
+        async move { shared.wait_until_popped(slot).await }
     }
 
     /// Reserves a payload buffer in the VMO. Yields to the executor if there is insufficient
@@ -785,26 +935,33 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> AsyncSender<T> {
             return Err(zx::Status::NO_MEMORY);
         }
         let offset = loop {
-            match self.state.try_allocate(&self.inner, size, 0) {
+            match self.state.try_allocate(&self.shared.queue, size, 0) {
                 (Some(offset), _) => break offset,
                 (None, curr_read_head) => {
-                    if self.inner.try_set_waiter(curr_read_head) {
-                        let vmo = self.inner.mapping.vmo();
-                        self.state.space_available.wait_async(vmo, SIG_SHUTDOWN).await?;
-                    }
+                    self.shared.wait_until_popped(curr_read_head.index()).await?;
                 }
             }
         };
 
         // SAFETY: `offset` was allocated by `try_allocate` for `size` bytes.
-        let slice = unsafe { self.inner.payload_slice_mut(offset, size) };
+        let slice = unsafe { self.shared.queue.payload_slice_mut(offset, size) };
         Ok(AsyncPayloadBuffer { sender: self, offset, slice })
+    }
+}
+
+impl<T> AsyncSender<T> {
+    /// Signals shutdown on the underlying VMO and wakes any tasks waiting on this sender.
+    pub fn shutdown(&self) -> Result<(), zx::Status> {
+        self.shared.signal_state.lock().shutting_down = true;
+        let res = self.shared.queue.shutdown();
+        self.shared.event.notify(usize::MAX);
+        res
     }
 }
 
 impl<T> Drop for AsyncSender<T> {
     fn drop(&mut self) {
-        let _ = self.inner.shutdown();
+        let _ = self.shutdown();
     }
 }
 
@@ -829,15 +986,13 @@ impl<'a, T: FromBytes + IntoBytes + KnownLayout + Copy> AsyncPayloadBuffer<'a, T
     }
 
     /// Pushes the given message to the FIFO and commits this payload allocation, linking the
-    /// payload to the queue slot. Yields if the queue is full.
-    pub async fn commit(mut self, msg: T) -> Result<(), zx::Status> {
-        let offset = std::mem::replace(&mut self.offset, NO_ALLOCATION);
-        let payload_offset = (offset != NO_ALLOCATION).then_some(offset);
-        if let Err(e) = self.sender.push_with_payload(msg, payload_offset).await {
-            self.sender.state.allocator.free(offset);
-            return Err(e);
-        }
-        Ok(())
+    /// payload to the queue slot and returning the committed slot index. Yields if the queue is
+    /// full.
+    pub async fn commit(mut self, msg: T) -> Result<u64, zx::Status> {
+        let payload_offset = (self.offset != NO_ALLOCATION).then_some(self.offset);
+        let slot = self.sender.push_with_payload(msg, payload_offset).await?;
+        self.offset = NO_ALLOCATION;
+        Ok(slot)
     }
 }
 
@@ -953,7 +1108,7 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy, S: Deref<Target = SyncSender
             "commit_prefix length must be a multiple of alignment"
         );
         // Because a buddy block cannot be freed in fragments, we attach `self.base_offset` only to
-        // the final committed slot of this reservation. `Receiver::retire_slot` advances
+        // the final committed slot of this reservation. `Receiver::retire_slots` advances
         // `read_head` monotonically across contiguous completed slots, guaranteeing all earlier
         // prefix slots have also been retired by the time `read_head` advances past the final slot.
         let payload_offset = (is_final && self.owns_allocation).then_some(self.base_offset);
@@ -1013,7 +1168,8 @@ struct ReceiverState {
     shutting_down: bool,
     // Number of worker threads currently blocked in `port.wait`.
     sleeping_workers: usize,
-    // Number of claimed messages that have not yet been popped/retired.
+    // Number of claimed messages currently held by worker threads (not yet popped or detached into
+    // a `SlotGuard`).
     active_workers: usize,
     // Number of unconsumed `PORT_KEY_WAKE` user packets currently queued on `port`.
     pending_wakes: usize,
@@ -1086,8 +1242,8 @@ impl<'a, T: FromBytes + IntoBytes + KnownLayout + Copy> Message<'a, T> {
     ///
     /// Panics if `vmo_offset + len` exceeds the bounds of the VMO.
     pub fn payload_mut_slice(&mut self, vmo_offset: u32, len: u32) -> MutPtrByteSlice<'_> {
-        // SAFETY: Each `Message` represents an exclusive claim over its payload range until
-        // `pop()` retires the slot.
+        // SAFETY: Each `Message` represents an exclusive claim over its payload range until its
+        // slot is retired (via `pop()`, `into_slot_guard()`, or `Drop`).
         unsafe { self.receiver.payload_mut_slice_unchecked(vmo_offset, len) }
     }
 
@@ -1095,8 +1251,8 @@ impl<'a, T: FromBytes + IntoBytes + KnownLayout + Copy> Message<'a, T> {
     /// contiguous with this message's slot range and `f` returns `Some`.
     ///
     /// When this returns `Some`, `self` owns the newly claimed slot in addition to its previously
-    /// claimed slot(s), `Deref` yields the new message, and calling [`Self::pop`] (or dropping
-    /// `self`) retires all merged slots together.
+    /// claimed slot(s), `Deref` yields the new message, and retiring `self` (via [`Self::pop`],
+    /// [`Self::into_slot_guard`], or `Drop`) retires all merged slots together.
     ///
     /// Note: Must not be called from inside the `on_claim` closure of [`Receiver::claim_with`],
     /// which already holds the receiver's state lock.
@@ -1115,6 +1271,26 @@ impl<'a, T: FromBytes + IntoBytes + KnownLayout + Copy> Message<'a, T> {
         self.pop_internal()
     }
 
+    /// Transfers ownership of this claimed message's slot retirement to an owned [`SlotGuard`].
+    ///
+    /// Consumes `self` so payload slices borrowed from `self` cannot outlive the returned guard.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` was obtained via [`Receiver::peek`] rather than [`Receiver::claim`] or
+    /// [`Receiver::claim_with`], or if `receiver` is not the [`Receiver`] from which `self` was
+    /// claimed.
+    pub fn into_slot_guard(mut self, receiver: Arc<Receiver<T>>) -> SlotGuard<T> {
+        assert!(self.claimed && !self.popped, "Message must be claimed and not yet popped");
+        assert!(
+            std::ptr::eq(self.receiver, receiver.as_ref()),
+            "Message converted with mismatched Receiver"
+        );
+        self.popped = true;
+        receiver.detach_active_worker();
+        SlotGuard { receiver, slot_index: self.slot_index, slot_count: self.slot_count }
+    }
+
     // Marks this message as popped and retires `self.slot_index..self.slot_index + self.slot_count`
     // in the receiver.
     fn pop_internal(&mut self) -> Result<(), zx::Status> {
@@ -1122,7 +1298,13 @@ impl<'a, T: FromBytes + IntoBytes + KnownLayout + Copy> Message<'a, T> {
             return Ok(());
         }
         self.popped = true;
-        self.receiver.retire_slot(self.slot_index, self.slot_count, self.claimed)
+        let mut state = self.receiver.state.lock();
+        if self.claimed {
+            state.active_workers -= 1;
+        } else if state.claim_index == self.slot_index {
+            state.claim_index = (state.claim_index + self.slot_count as u64) & State::INDEX_MASK;
+        }
+        self.receiver.retire_slots(&mut state, self.slot_index, self.slot_count)
     }
 }
 
@@ -1131,6 +1313,29 @@ impl<'a, T: FromBytes + IntoBytes + KnownLayout + Copy> Drop for Message<'a, T> 
         if self.claimed && !self.popped {
             let _ = self.pop_internal();
         }
+    }
+}
+
+/// An owned `'static` guard for one or more claimed FIFO slots that retires them when dropped.
+pub struct SlotGuard<T> {
+    receiver: Arc<Receiver<T>>,
+    slot_index: u64,
+    slot_count: u32,
+}
+
+impl<T> Debug for SlotGuard<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotGuard")
+            .field("slot_index", &self.slot_index)
+            .field("slot_count", &self.slot_count)
+            .finish()
+    }
+}
+
+impl<T> Drop for SlotGuard<T> {
+    fn drop(&mut self) {
+        let mut state = self.receiver.state.lock();
+        let _ = self.receiver.retire_slots(&mut state, self.slot_index, self.slot_count);
     }
 }
 
@@ -1198,6 +1403,19 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
     /// message wakes a sleeping worker.
     pub fn will_maybe_reenter(&self) {
         let mut state = self.state.lock();
+        self.maybe_arm_or_wake_for_reentry(&mut state);
+    }
+
+    // Decrements `active_workers` when a claimed `Message` is converted into an owned `SlotGuard`
+    // so the worker thread can re-enter `claim()` (or other sleeping workers can arm `wait_async`)
+    // while the `SlotGuard` remains alive asynchronously.
+    fn detach_active_worker(&self) {
+        let mut state = self.state.lock();
+        state.active_workers -= 1;
+        self.maybe_arm_or_wake_for_reentry(&mut state);
+    }
+
+    fn maybe_arm_or_wake_for_reentry(&self, state: &mut ReceiverState) {
         if state.active_workers == 0
             && state.sleeping_workers > 0
             && !state.wait_async_armed
@@ -1206,10 +1424,10 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
             let mut curr_write_head = self.inner.load_write_head(Ordering::Acquire);
             loop {
                 if state.claim_index != curr_write_head.index() {
-                    self.wake_one_sleeping_worker(&mut state);
+                    self.wake_one_sleeping_worker(state);
                     break;
                 }
-                if self.try_arm_wait_async(&mut state, &mut curr_write_head).unwrap_or(true) {
+                if self.try_arm_wait_async(state, &mut curr_write_head).unwrap_or(true) {
                     break;
                 }
             }
@@ -1245,7 +1463,7 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
     // Attempts to set `HAS_WAITER` on `write_head` (expected to equal `*curr_write_head`) and arm
     // `wait_async` on the VMO if not already armed. Returns `Ok(true)` if `wait_async` is armed,
     // or `Ok(false)` (updating `*curr_write_head` to the observed value) if `write_head` changed
-    // concurrently.
+    // concurrently or `compare_exchange_weak` failed spuriously.
     fn try_arm_wait_async(
         &self,
         state: &mut ReceiverState,
@@ -1327,7 +1545,7 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
 
             // The queue is empty. Only arm `HAS_WAITER` and `wait_async` when no other worker is
             // currently active; an active worker will return to `next_internal` (or call
-            // `will_maybe_reenter`) once it finishes its message.
+            // `will_maybe_reenter` / `into_slot_guard`) once it finishes or detaches its message.
             if state.active_workers == 0
                 && !self.try_arm_wait_async(&mut state, &mut curr_write_head)?
             {
@@ -1414,65 +1632,6 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
         Some(res)
     }
 
-    // Records `slot_index..slot_index + slot_count` as completed and advances the shared
-    // `read_head` across all contiguous completed slots from `committed_read_index`.
-    fn retire_slot(
-        &self,
-        slot_index: u64,
-        slot_count: u32,
-        claimed: bool,
-    ) -> Result<(), zx::Status> {
-        let mut state = self.state.lock();
-        if claimed {
-            state.active_workers -= 1;
-        } else if state.claim_index == slot_index {
-            state.claim_index = (state.claim_index + slot_count as u64) & State::INDEX_MASK;
-        }
-        let mask = (self.inner.capacity() - 1) as u64;
-        for i in 0..slot_count as u64 {
-            state.completed_slots[(slot_index.wrapping_add(i) & mask) as usize] = true;
-        }
-        let mut advanced = false;
-        loop {
-            let committed_slot = (state.committed_read_index & mask) as usize;
-            if !state.completed_slots[committed_slot] {
-                break;
-            }
-            state.completed_slots[committed_slot] = false;
-            state.committed_read_index = (state.committed_read_index + 1) & State::INDEX_MASK;
-            advanced = true;
-        }
-
-        if advanced {
-            let target_read_index = state.committed_read_index;
-            let mut curr_read_head = self.inner.load_read_head(Ordering::Relaxed);
-            loop {
-                let next_read_head = State(target_read_index);
-                match self.inner.read_head_atomic().compare_exchange_weak(
-                    curr_read_head.0,
-                    next_read_head.0,
-                    // `Ordering::Release`: ensure the reader has finished reading the old data from
-                    // the VMO before the writer sees this new index and overwrites the slot.
-                    Ordering::Release,
-                    // `Ordering::Relaxed`: swap failed (most likely due to WAITER flag being
-                    // modified).
-                    Ordering::Relaxed,
-                ) {
-                    Ok(prev_read_head) => {
-                        // Wake the writer if they fell asleep waiting for a free slot.
-                        if State(prev_read_head).has_waiter() {
-                            let vmo = self.inner.mapping.vmo();
-                            state.space_available.signal(vmo)?;
-                        }
-                        break;
-                    }
-                    Err(actual) => curr_read_head = State(actual),
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Returns a raw slice pointer to the specified payload region, or `None` if the range is out
     /// of bounds. `vmo_offset` is relative to the start of the payload region.
     ///
@@ -1543,6 +1702,61 @@ impl<T> Receiver<T> {
     pub fn shutdown(&self) -> Result<(), zx::Status> {
         self.inner.shutdown()
     }
+
+    // Records `slot_index..slot_index + slot_count` as completed and advances the shared
+    // `read_head` across all contiguous completed slots from `committed_read_index`.
+    fn retire_slots(
+        &self,
+        state: &mut ReceiverState,
+        slot_index: u64,
+        slot_count: u32,
+    ) -> Result<(), zx::Status> {
+        let mask = (self.inner.capacity() - 1) as u64;
+        for i in 0..slot_count as u64 {
+            state.completed_slots[(slot_index.wrapping_add(i) & mask) as usize] = true;
+        }
+        let mut advanced = false;
+        loop {
+            let committed_slot = (state.committed_read_index & mask) as usize;
+            if !state.completed_slots[committed_slot] {
+                break;
+            }
+            state.completed_slots[committed_slot] = false;
+            state.committed_read_index = (state.committed_read_index + 1) & State::INDEX_MASK;
+            advanced = true;
+        }
+
+        if advanced {
+            let target_read_index = state.committed_read_index;
+            let mut curr_read_head = self.inner.load_read_head(Ordering::Relaxed);
+            loop {
+                let next_read_head = State(target_read_index);
+                match self.inner.read_head_atomic().compare_exchange_weak(
+                    curr_read_head.0,
+                    next_read_head.0,
+                    // `Ordering::Release`: ensures receiver reads of the slot and payload, as well
+                    // as any work guarded by `Message` / `SlotGuard`, happen-before the sender
+                    // observes the updated `read_head`.
+                    Ordering::Release,
+                    // `Ordering::Relaxed`: swap failed (most likely due to `HAS_WAITER` being set
+                    // concurrently).
+                    Ordering::Relaxed,
+                ) {
+                    Ok(prev_read_head) => {
+                        // Wake the sender if it is waiting for `read_head` to advance (either for
+                        // free space or in `wait_until_popped`).
+                        if State(prev_read_head).has_waiter() {
+                            let vmo = self.inner.mapping.vmo();
+                            state.space_available.signal(vmo)?;
+                        }
+                        break;
+                    }
+                    Err(actual) => curr_read_head = State(actual),
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<T> Drop for Receiver<T> {
@@ -1554,6 +1768,10 @@ impl<T> Drop for Receiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fuchsia_async::{DurationExt, LocalExecutor, Timer};
+    use futures::channel::oneshot;
+    use std::pin::pin;
+    use std::sync::Barrier;
     use std::thread;
     use std::time::Duration;
 
@@ -2713,5 +2931,380 @@ mod tests {
             assert_eq!(m.val, expected);
             m.pop().expect("pop remaining");
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_until_popped() {
+        let page_size = zx::system_get_page_size() as u64;
+        let vmo = zx::Vmo::create(page_size * 2).expect("failed to create VMO");
+        let vmo_dup =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
+
+        let mut sender =
+            AsyncSender::<TestMessage>::new(vmo, 8, 4).expect("failed to create AsyncSender");
+        let mut receiver =
+            Receiver::<TestMessage>::new(vmo_dup, 4).expect("failed to create Receiver");
+
+        // Fast path: slot already popped before `wait_until_popped` is called.
+        let slot1 = sender.push(TestMessage { val: 10 }).await.expect("push failed");
+        receiver.peek().expect("peek failed").pop().expect("pop failed");
+        sender.wait_until_popped(slot1).await.expect("wait_until_popped failed");
+
+        // `wait_until_popped` returns a `'static` future without borrowing `sender`, allowing
+        // concurrent `reserve_payload` and `push` calls while `wait_fut` is pending.
+        let slot2 = sender.push(TestMessage { val: 20 }).await.expect("push slot2 failed");
+        let mut wait_fut2 = pin!(sender.wait_until_popped(slot2));
+        assert!(futures::poll!(&mut wait_fut2).is_pending());
+
+        let mut payload = sender.reserve_payload(8).await.expect("reserve_payload failed");
+        payload.data().copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let slot3 = payload.commit(TestMessage { val: 30 }).await.expect("commit slot3 failed");
+        let mut wait_fut3 = pin!(sender.wait_until_popped(slot3));
+        assert!(futures::poll!(&mut wait_fut3).is_pending());
+
+        let msg2 = receiver.peek().expect("peek msg2 failed");
+        assert!(futures::poll!(&mut wait_fut2).is_pending());
+        msg2.pop().expect("pop msg2 failed");
+        wait_fut2.await.expect("wait_until_popped slot2 failed");
+        assert!(futures::poll!(&mut wait_fut3).is_pending());
+
+        receiver.peek().expect("peek msg3 failed").pop().expect("pop msg3 failed");
+        wait_fut3.await.expect("wait_until_popped slot3 failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_async_sender_cancellation_preserves_signal_sync() {
+        let page_size = zx::system_get_page_size() as u64;
+        let vmo = zx::Vmo::create(page_size * 2).expect("failed to create VMO");
+        let vmo_dup =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
+
+        let mut sender =
+            AsyncSender::<TestMessage>::new(vmo, 8, 2).expect("failed to create AsyncSender");
+        let mut receiver =
+            Receiver::<TestMessage>::new(vmo_dup, 2).expect("failed to create Receiver");
+
+        // Case 1: Drop a leader future (after it sets `HAS_WAITER`) BEFORE the receiver pops and
+        // signals, while a follower future is also waiting; the follower must take over as leader
+        // without losing signal synchronisation.
+        let slot0 = sender.push(TestMessage { val: 1 }).await.expect("push 1 failed");
+        let slot1 = sender.push(TestMessage { val: 2 }).await.expect("push 2 failed");
+        let mut wait0 = Box::pin(sender.wait_until_popped(slot0));
+        let mut wait1 = Box::pin(sender.wait_until_popped(slot1));
+        assert!(futures::poll!(&mut wait0).is_pending());
+        assert!(futures::poll!(&mut wait1).is_pending());
+        drop(wait0);
+        // Follower wakes from leader drop, becomes the new leader, and stays pending until popped.
+        assert!(futures::poll!(&mut wait1).is_pending());
+
+        receiver.peek().expect("peek 1 failed").pop().expect("pop 1 failed");
+        assert!(futures::poll!(&mut wait1).is_pending());
+        receiver.peek().expect("peek 2 failed").pop().expect("pop 2 failed");
+        wait1.await.expect("wait1 failed");
+
+        // Case 2: Drop a leader future AFTER the receiver has already popped and toggled its
+        // `space_available` signal bit, before the leader future is polled again. Subsequent
+        // waits across multiple toggle cycles must consume that signal rather than desynchronising.
+        let slot2 = sender.push(TestMessage { val: 3 }).await.expect("push 3 failed");
+        let mut cancelled_wait = Box::pin(sender.wait_until_popped(slot2));
+        assert!(futures::poll!(&mut cancelled_wait).is_pending());
+        receiver.peek().expect("peek 3 failed").pop().expect("pop 3 failed");
+        drop(cancelled_wait);
+
+        for round in 0..4 {
+            let s_a = sender.push(TestMessage { val: round * 2 }).await.expect("push a failed");
+            let s_b = sender.push(TestMessage { val: round * 2 + 1 }).await.expect("push b failed");
+            let wait_a = sender.wait_until_popped(s_a);
+            let wait_b = sender.wait_until_popped(s_b);
+            // Queue is full (capacity 2); `push` must block cleanly and wake when a slot pops.
+            let mut push_c = Box::pin(sender.push(TestMessage { val: 99 }));
+            assert!(futures::poll!(&mut push_c).is_pending());
+
+            receiver.peek().expect("peek a failed").pop().expect("pop a failed");
+            wait_a.await.expect("wait s_a failed");
+            let s_c = push_c.await.expect("push c failed");
+
+            receiver.peek().expect("peek b failed").pop().expect("pop b failed");
+            receiver.peek().expect("peek c failed").pop().expect("pop c failed");
+            wait_b.await.expect("wait s_b failed");
+            sender.wait_until_popped(s_c).await.expect("wait s_c failed");
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_async_sender_shutdown_wakes_wait_until_popped() {
+        let page_size = zx::system_get_page_size() as u64;
+        let vmo = zx::Vmo::create(page_size * 2).expect("failed to create VMO");
+        let vmo_dup =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
+
+        let mut sender =
+            AsyncSender::<TestMessage>::new(vmo, 8, 4).expect("failed to create AsyncSender");
+        let mut receiver =
+            Receiver::<TestMessage>::new(vmo_dup, 4).expect("failed to create Receiver");
+
+        let slot0 = sender.push(TestMessage { val: 1 }).await.expect("push slot0 failed");
+        let slot1 = sender.push(TestMessage { val: 2 }).await.expect("push slot1 failed");
+        receiver.peek().expect("peek slot0 failed").pop().expect("pop slot0 failed");
+
+        let mut wait_unpopped1 = pin!(sender.wait_until_popped(slot1));
+        let mut wait_unpopped2 = pin!(sender.wait_until_popped(slot1));
+        assert!(futures::poll!(&mut wait_unpopped1).is_pending());
+        assert!(futures::poll!(&mut wait_unpopped2).is_pending());
+
+        sender.shutdown().expect("shutdown failed");
+        assert_eq!(wait_unpopped1.await, Err(zx::Status::CANCELED));
+        assert_eq!(wait_unpopped2.await, Err(zx::Status::CANCELED));
+        // An already-popped slot still reports `Ok(())` after shutdown.
+        sender.wait_until_popped(slot0).await.expect("already-popped slot should succeed");
+
+        // Simultaneous pop + receiver shutdown while a `wait_until_popped` future is already
+        // pending (`OnSignals` observes both `SIG_SPACE_AVAILABLE_*` and `SIG_SHUTDOWN`): the
+        // popped slot must still resolve to `Ok(())`.
+        let vmo2 = zx::Vmo::create(page_size * 2).expect("failed to create VMO");
+        let vmo2_dup =
+            vmo2.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
+        let mut sender2 =
+            AsyncSender::<TestMessage>::new(vmo2, 8, 4).expect("failed to create AsyncSender");
+        let mut receiver2 =
+            Receiver::<TestMessage>::new(vmo2_dup, 4).expect("failed to create Receiver");
+        let slot_sim = sender2.push(TestMessage { val: 9 }).await.expect("push slot_sim failed");
+        let mut wait_sim = pin!(sender2.wait_until_popped(slot_sim));
+        assert!(futures::poll!(&mut wait_sim).is_pending());
+        receiver2.peek().expect("peek slot_sim failed").pop().expect("pop slot_sim failed");
+        drop(receiver2);
+        wait_sim.await.expect("slot popped prior to shutdown should succeed");
+    }
+
+    #[fuchsia::test]
+    async fn test_async_payload_commit_cancelled_frees_allocation() {
+        let page_size = zx::system_get_page_size() as u64;
+        // 1 page header/slots + 1 page payload, queue_capacity = 2.
+        let vmo = zx::Vmo::create(page_size * 2).expect("failed to create VMO");
+        let vmo_dup =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
+
+        let mut sender =
+            AsyncSender::<TestMessage>::new(vmo, 8, 2).expect("failed to create AsyncSender");
+        let mut receiver =
+            Receiver::<TestMessage>::new(vmo_dup, 2).expect("failed to create Receiver");
+
+        // Fill both FIFO message slots without using payload space.
+        sender.push(TestMessage { val: 1 }).await.expect("push 1 failed");
+        sender.push(TestMessage { val: 2 }).await.expect("push 2 failed");
+
+        // Reserve the entire payload page, then poll `commit` once (which suspends because the
+        // slot ring is full) and drop the cancelled `commit` future.
+        {
+            let mut payload =
+                sender.reserve_payload(page_size as usize).await.expect("reserve_payload failed");
+            payload.data().fill(0xAB);
+            let mut commit_fut = pin!(payload.commit(TestMessage { val: 3 }));
+            assert!(futures::poll!(&mut commit_fut).is_pending());
+        }
+
+        // Free one slot and verify the entire payload page was reclaimed when `commit_fut` dropped.
+        receiver.peek().expect("peek 1 failed").pop().expect("pop 1 failed");
+        let payload2 = sender
+            .reserve_payload(page_size as usize)
+            .await
+            .expect("re-reserve full payload page failed");
+        let slot = payload2.commit(TestMessage { val: 4 }).await.expect("commit payload2 failed");
+        receiver.peek().expect("peek 2 failed").pop().expect("pop 2 failed");
+        let msg = receiver.peek().expect("peek 4 failed");
+        assert_eq!(msg.val, 4);
+        msg.pop().expect("pop 4 failed");
+        sender.wait_until_popped(slot).await.expect("wait_until_popped failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_slot_guard_out_of_order_drop() {
+        let page_size = zx::system_get_page_size() as u64;
+        let vmo = zx::Vmo::create(page_size * 2).expect("failed to create VMO");
+        let vmo_dup =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
+
+        let mut sender =
+            AsyncSender::<TestMessage>::new(vmo, 8, 8).expect("failed to create AsyncSender");
+        let receiver =
+            Arc::new(Receiver::<TestMessage>::new(vmo_dup, 8).expect("failed to create Receiver"));
+
+        let slot0 = sender.push(TestMessage { val: 10 }).await.expect("push slot0 failed");
+        let slot1 = sender.push(TestMessage { val: 20 }).await.expect("push slot1 failed");
+        let slot2 = sender.push(TestMessage { val: 30 }).await.expect("push slot2 failed");
+
+        let msg0 = receiver.claim().expect("claim slot0 failed");
+        assert_eq!(msg0.val, 10);
+        let guard0 = msg0.into_slot_guard(Arc::clone(&receiver));
+
+        let mut msg1 = receiver.claim().expect("claim slot1 failed");
+        assert_eq!(msg1.val, 20);
+        assert_eq!(msg1.try_claim_next(|m| Some(m.val)), Some(30));
+        let guard1 = msg1.into_slot_guard(Arc::clone(&receiver));
+
+        let mut wait0 = pin!(sender.wait_until_popped(slot0));
+        let mut wait1 = pin!(sender.wait_until_popped(slot1));
+        let mut wait2 = pin!(sender.wait_until_popped(slot2));
+        assert!(futures::poll!(&mut wait0).is_pending());
+        assert!(futures::poll!(&mut wait1).is_pending());
+        assert!(futures::poll!(&mut wait2).is_pending());
+
+        // Dropping coalesced `guard1` out of order must not advance `read_head` past `slot0`,
+        // `slot1`, or `slot2` until `guard0` is also dropped.
+        drop(guard1);
+        assert!(futures::poll!(&mut wait0).is_pending());
+        assert!(futures::poll!(&mut wait1).is_pending());
+        assert!(futures::poll!(&mut wait2).is_pending());
+
+        drop(guard0);
+        wait0.await.expect("wait0 failed");
+        wait1.await.expect("wait1 failed");
+        wait2.await.expect("wait2 failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_until_popped_rechecks_popped_slot_with_unconsumed_waiter() {
+        let page_size = zx::system_get_page_size() as u64;
+        let vmo = zx::Vmo::create(page_size * 2).expect("failed to create VMO");
+        let vmo_dup =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
+
+        let mut sender =
+            AsyncSender::<TestMessage>::new(vmo, 8, 4).expect("failed to create AsyncSender");
+        let mut receiver =
+            Receiver::<TestMessage>::new(vmo_dup, 4).expect("failed to create Receiver");
+
+        let slot0 = sender.push(TestMessage { val: 1 }).await.expect("push slot0 failed");
+        let slot1 = sender.push(TestMessage { val: 2 }).await.expect("push slot1 failed");
+
+        // Hold `signal_state` while a worker thread starts `wait_until_popped(slot0)` so the worker
+        // passes the fast-path `load_read_head` check before `slot0` is popped.
+        let wait0 = sender.wait_until_popped(slot0);
+        let barrier = Arc::new(Barrier::new(2));
+        let worker_barrier = Arc::clone(&barrier);
+        let worker = thread::spawn(move || {
+            let mut executor = LocalExecutor::default();
+            worker_barrier.wait();
+            executor.run_singlethreaded(wait0)
+        });
+        {
+            let mut state_guard = sender.shared.signal_state.lock();
+            barrier.wait();
+            thread::sleep(Duration::from_millis(1));
+
+            // Pop `slot0` (`read_head` advances `0 -> 1` without `HAS_WAITER`, so no VMO signal is
+            // asserted) and simulate an earlier cancelled leader having set `HAS_WAITER` on
+            // `slot1`.
+            receiver.peek().expect("peek slot0 failed").pop().expect("pop slot0 failed");
+            assert!(sender.shared.queue.try_set_waiter(State(1)));
+            state_guard.unconsumed_waiter = true;
+        }
+
+        // `wait0` must resolve to `Ok(())` without blocking for `slot1` to pop, while leaving
+        // `unconsumed_waiter` intact for `slot1`.
+        worker.join().expect("worker panicked").expect("wait0 failed");
+
+        let mut wait1 = pin!(sender.wait_until_popped(slot1));
+        assert!(futures::poll!(&mut wait1).is_pending());
+        receiver.peek().expect("peek slot1 failed").pop().expect("pop slot1 failed");
+        wait1.await.expect("wait1 failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_slot_guard_allows_subsequent_blocking_claim() {
+        let page_size = zx::system_get_page_size() as u64;
+        let vmo = zx::Vmo::create(page_size * 2).expect("failed to create VMO");
+        let vmo_dup =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
+
+        let mut sender =
+            AsyncSender::<TestMessage>::new(vmo, 8, 4).expect("failed to create AsyncSender");
+        let receiver =
+            Arc::new(Receiver::<TestMessage>::new(vmo_dup, 4).expect("failed to create Receiver"));
+
+        let slot0 = sender.push(TestMessage { val: 10 }).await.expect("push slot0 failed");
+
+        let receiver_clone = Arc::clone(&receiver);
+        let (tx_ready, rx_ready) = oneshot::channel();
+        let (tx_second, rx_second) = oneshot::channel();
+        let worker = thread::spawn(move || {
+            let msg0 = receiver_clone.claim().expect("claim slot0 failed");
+            assert_eq!(msg0.val, 10);
+            // Convert `msg0` into a `SlotGuard` and keep it alive while blocking in `claim()` for
+            // the next message on an empty queue.
+            let guard0 = msg0.into_slot_guard(Arc::clone(&receiver_clone));
+            tx_ready.send(guard0).expect("send guard0 failed");
+
+            let msg1 = receiver_clone.claim().expect("claim slot1 failed");
+            tx_second.send(msg1.val).expect("send msg1.val failed");
+        });
+
+        let guard0 = rx_ready.await.expect("failed to receive guard0");
+        // Wait deterministically until the worker thread has entered `claim()`, set `HAS_WAITER`,
+        // and parked on `port.wait` while `guard0` is still alive.
+        while receiver.state.lock().sleeping_workers == 0 {
+            Timer::new(zx::MonotonicDuration::from_millis(1).after_now()).await;
+        }
+        assert!(receiver.inner.load_write_head(Ordering::Acquire).has_waiter());
+
+        let slot1 = sender.push(TestMessage { val: 20 }).await.expect("push slot1 failed");
+        assert_eq!(rx_second.await.expect("failed to receive msg1.val"), 20);
+        worker.join().expect("worker panicked");
+
+        let mut wait0 = pin!(sender.wait_until_popped(slot0));
+        assert!(futures::poll!(&mut wait0).is_pending());
+        drop(guard0);
+        wait0.await.expect("wait0 failed");
+        sender.wait_until_popped(slot1).await.expect("wait1 failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_until_popped_and_slot_guard_index_wrap_around() {
+        let page_size = zx::system_get_page_size() as u64;
+        let vmo = zx::Vmo::create(page_size * 2).expect("failed to create VMO");
+
+        let start_idx = State::INDEX_MASK - 1;
+        vmo.write(&start_idx.to_ne_bytes(), 0).expect("write write_head failed");
+        vmo.write(&start_idx.to_ne_bytes(), 8).expect("write read_head failed");
+
+        let vmo_dup =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
+        let mut sender =
+            AsyncSender::<TestMessage>::new(vmo, 8, 4).expect("failed to create AsyncSender");
+        let receiver = Arc::new(
+            Receiver::<TestMessage>::new_from_populated_vmo(vmo_dup, 4)
+                .expect("failed to create Receiver"),
+        );
+
+        let s0 = sender.push(TestMessage { val: 1 }).await.expect("push s0 failed");
+        let s1 = sender.push(TestMessage { val: 2 }).await.expect("push s1 failed");
+        let s2 = sender.push(TestMessage { val: 3 }).await.expect("push s2 failed");
+        assert_eq!(s0, State::INDEX_MASK - 1);
+        assert_eq!(s1, State::INDEX_MASK);
+        assert_eq!(s2, 0);
+
+        let mut w0 = pin!(sender.wait_until_popped(s0));
+        let mut w1 = pin!(sender.wait_until_popped(s1));
+        let mut w2 = pin!(sender.wait_until_popped(s2));
+        assert!(futures::poll!(&mut w0).is_pending());
+        assert!(futures::poll!(&mut w1).is_pending());
+        assert!(futures::poll!(&mut w2).is_pending());
+
+        let g0 = receiver.claim().expect("claim s0 failed").into_slot_guard(Arc::clone(&receiver));
+        let g1 = receiver.claim().expect("claim s1 failed").into_slot_guard(Arc::clone(&receiver));
+        let g2 = receiver.claim().expect("claim s2 failed").into_slot_guard(Arc::clone(&receiver));
+
+        drop(g1);
+        assert!(futures::poll!(&mut w0).is_pending());
+        assert!(futures::poll!(&mut w1).is_pending());
+
+        drop(g0);
+        w0.await.expect("w0 failed");
+        w1.await.expect("w1 failed");
+        assert!(futures::poll!(&mut w2).is_pending());
+
+        drop(g2);
+        w2.await.expect("w2 failed");
+        assert_eq!(receiver.index(), 1);
     }
 }
