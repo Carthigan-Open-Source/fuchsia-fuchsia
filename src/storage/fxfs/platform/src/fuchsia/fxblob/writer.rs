@@ -41,6 +41,14 @@ static RING_BUFFER_SIZE: LazyLock<u64> = LazyLock::new(|| 64 * storage_units::pa
 
 const PAYLOAD_BUFFER_FLUSH_THRESHOLD: usize = 131_072; /* 128 KiB */
 
+/// Estimated LZ4-to-ZSTD payload ratio (numerator / denominator) plus a small fixed margin when
+/// preallocating device space for ZSTD -> LZ4 recompression.  Chosen toward the lower end so an
+/// occasional outlier simply falls back to regular per-flush allocation for the tail rather than
+/// over-holding free space.
+const LZ4_FROM_ZSTD_NUMERATOR: u64 = 3;
+const LZ4_FROM_ZSTD_DENOMINATOR: u64 = 2;
+const LZ4_FROM_ZSTD_MARGIN_BYTES: u64 = 16 * 1024;
+
 /// Maximum amount of *compressed* data we'll record when we fail to decompress a chunk.
 /// We use base64 encoding, so the actual storage of the data will be large (~50 KiB).
 const MAX_CHUNK_DATA_ON_ERROR: usize = 32_768; /* 32 KiB */
@@ -650,12 +658,22 @@ impl DeliveryBlobWriter {
         let consumed = self.buffer.len() - chunk_data.len();
         let chunk_data_len = (archive_length - consumed) as u64;
         let decompressed_size = decoded_archive.decompressed_size() as u64;
-        let exact_output_size = match self.storage_format {
+        let estimated_output_size = match self.storage_format {
             BlobStorageFormat::DeliveryBlob => Some(chunk_data_len),
             BlobStorageFormat::Uncompressed => Some(decompressed_size),
+            BlobStorageFormat::Lz4
+                if decoded_archive.compression_algorithm() == CompressionAlgorithm::Zstd =>
+            {
+                let scaled = chunk_data_len
+                    .saturating_mul(LZ4_FROM_ZSTD_NUMERATOR)
+                    .div_ceil(LZ4_FROM_ZSTD_DENOMINATOR)
+                    .saturating_add(LZ4_FROM_ZSTD_MARGIN_BYTES);
+                Some(std::cmp::min(decompressed_size, scaled))
+            }
             BlobStorageFormat::Zstd | BlobStorageFormat::Lz4 => None,
         };
-        if let Some(size) = exact_output_size.filter(|&s| s > PAYLOAD_BUFFER_FLUSH_THRESHOLD as u64)
+        if let Some(size) =
+            estimated_output_size.filter(|&s| s > PAYLOAD_BUFFER_FLUSH_THRESHOLD as u64)
         {
             self.prealloc_remaining = size;
         }
@@ -2776,6 +2794,99 @@ mod tests {
         let handle = fixture.get_blob_handle(&format!("{hash}")).await;
         let ranges = data_device_ranges(&handle).await;
         assert!(ranges.len() >= 2, "expected multiple extents after fallback, got {ranges:?}");
+        std::mem::drop(handle);
+
+        assert_eq!(fixture.read_blob(hash).await, data);
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_recompress_zstd_to_lz4_over_estimate_releases_tail() {
+        let fixture = new_blob_fixture().await;
+        // Each 256-byte block has 160 fresh random bytes followed by 96 zero bytes: both ZSTD and
+        // LZ4 compress the zero runs while emitting literals for the random bytes (~330 KiB each),
+        // so `min(512 KiB, 1.5 * zstd + 16 KiB)` (~503 KiB) over-estimates the ~330 KiB LZ4 output
+        // and must release the unused ~173 KiB tail on completion.
+        let mut data = vec![0u8; 512 * 1024];
+        rand::fill(&mut data[..]);
+        for chunk in data.chunks_exact_mut(256) {
+            chunk[160..].fill(0);
+        }
+        let hash = fuchsia_merkle::root_from_slice(&data);
+        let delivery = Type1Blob::generate(&data, CompressionMode::Always);
+
+        {
+            let blob_dir =
+                fixture.volume().root().clone().into_any().downcast::<BlobDirectory>().unwrap();
+            let mut writer =
+                DeliveryBlobWriter::new(&blob_dir, hash, BlobStorageFormat::Lz4).await.unwrap();
+            let vmo = writer.get_vmo(delivery.len() as u64).unwrap();
+            let vmo_size = vmo.get_size().unwrap();
+            for r in generate_list_of_writes(delivery.len() as u64) {
+                vmo.write(&delivery[r.start as usize..r.end as usize], r.start % vmo_size).unwrap();
+                writer.bytes_ready(r.end - r.start).await.unwrap();
+            }
+        }
+
+        let handle = fixture.get_blob_handle(&format!("{hash}")).await;
+        let stored_size = fxfs::object_handle::ReadObjectHandle::get_size(&handle);
+        assert!(
+            stored_size > 2 * PAYLOAD_BUFFER_FLUSH_THRESHOLD as u64,
+            "expected multiple flushes, got stored_size={stored_size}"
+        );
+        let estimate_lower_bound =
+            (delivery.len() as u64 * LZ4_FROM_ZSTD_NUMERATOR) / LZ4_FROM_ZSTD_DENOMINATOR;
+        assert!(
+            stored_size < estimate_lower_bound,
+            "expected over-estimated preallocation: stored_size={stored_size}, \
+            estimate_lower_bound={estimate_lower_bound}"
+        );
+        let ranges = data_device_ranges(&handle).await;
+        assert_eq!(ranges.len(), 1, "expected contiguous LZ4 output, got {ranges:?}");
+        let bs = fixture.fs().block_size();
+        assert_eq!(ranges[0].end - ranges[0].start, bs.align_up(stored_size).unwrap());
+        std::mem::drop(handle);
+
+        assert_eq!(fixture.read_blob(hash).await, data);
+        // `close()` runs fsck, verifying that no over-held bytes leaked in allocator accounting.
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_recompress_zstd_to_lz4_under_estimate_falls_back_to_extra_extent() {
+        let fixture = new_blob_fixture().await;
+        // Random bytes drawn from 16 values have no long repeats for LZ4 to match, but ZSTD's
+        // entropy coding halves them, so LZ4 output is ~1.75x the ZSTD payload and exceeds the
+        // preallocation estimate.
+        let mut data = vec![0u8; 1024 * 1024];
+        rand::fill(&mut data[..]);
+        for byte in &mut data {
+            *byte &= 0x0f;
+        }
+        let hash = fuchsia_merkle::root_from_slice(&data);
+        let delivery = Type1Blob::generate(&data, CompressionMode::Always);
+
+        {
+            let blob_dir =
+                fixture.volume().root().clone().into_any().downcast::<BlobDirectory>().unwrap();
+            let mut writer =
+                DeliveryBlobWriter::new(&blob_dir, hash, BlobStorageFormat::Lz4).await.unwrap();
+            let vmo = writer.get_vmo(delivery.len() as u64).unwrap();
+            let vmo_size = vmo.get_size().unwrap();
+            for r in generate_list_of_writes(delivery.len() as u64) {
+                vmo.write(&delivery[r.start as usize..r.end as usize], r.start % vmo_size).unwrap();
+                writer.bytes_ready(r.end - r.start).await.unwrap();
+            }
+        }
+
+        // Check the data really was under-estimated; the estimate can't exceed this bound because
+        // the ZSTD payload is smaller than the delivery blob.
+        let handle = fixture.get_blob_handle(&format!("{hash}")).await;
+        let estimate_bound = (delivery.len() as u64 * LZ4_FROM_ZSTD_NUMERATOR)
+            .div_ceil(LZ4_FROM_ZSTD_DENOMINATOR)
+            + LZ4_FROM_ZSTD_MARGIN_BYTES;
+        let stored_size = fxfs::object_handle::ReadObjectHandle::get_size(&handle);
+        assert!(stored_size > estimate_bound, "{stored_size} <= {estimate_bound}");
         std::mem::drop(handle);
 
         assert_eq!(fixture.read_blob(hash).await, data);
