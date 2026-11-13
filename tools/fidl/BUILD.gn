@@ -55,6 +55,6 @@ group("tests") {
     "fidlgen_syzkaller:tests",
     "gidl:tests",
     "lib:tests",
-    "measure-tape:tests",
+    "measure-tape/rust-tests",
   ]
 }

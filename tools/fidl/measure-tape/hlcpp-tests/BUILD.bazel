@@ -8,6 +8,12 @@ load("//tools/fidl/measure-tape:measure_tape.bzl", "measure_tape")
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "tests",
+    tests = [":hlcpp-tests-package"],
+    visibility = ["//tools:__pkg__"],
+)
+
 fx_cc_test_binary(
     name = "hlcpp-tests",
     srcs = ["hlcpp_test.cc"],

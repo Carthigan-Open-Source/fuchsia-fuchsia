@@ -2,4 +2,33 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":integration-tests"],
+    visibility = ["//tools:__pkg__"],
+)
+
+fx_unittest_component(
+    name = "hlcpp-tests-comp",
+    binary = "//tools/fidl/measure-tape/hlcpp-tests:hlcpp-tests",
+)
+
+fx_package(
+    name = "integration-tests.package",
+    package_name = "integration-tests",
+    test_components = [":hlcpp-tests-comp"],
+)
+
+fx_test(
+    name = "integration-tests",
+    package = ":integration-tests.package",
+)

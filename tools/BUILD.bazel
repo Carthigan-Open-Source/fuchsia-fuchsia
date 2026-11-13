@@ -149,5 +149,7 @@ test_suite(
     tests = [
         "//tools/fidl/example-tester/example/rust:fidl_example_tester_rust_tests",
         "//tools/fidl/fidlgen_rust_next/examples/calculator:rust_next_calculator_unittests",
+        "//tools/fidl/measure-tape:tests",
+        "//tools/fidl/measure-tape/hlcpp-tests:tests",
     ],
 )
