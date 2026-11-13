@@ -11,24 +11,6 @@
 
 namespace dwc3 {
 
-// Orders prior normal/DMA memory loads (such as copying events out of the event ring buffer)
-// before subsequent memory or device MMIO accesses (such as writing GEVNTCOUNT to release those
-// ring slots back to the controller DMA engine).
-inline void HwReadMemoryBarrier() {
-#if defined(__aarch64__)
-  // `dmb ld` orders prior explicit loads before subsequent loads and stores (including Device
-  // MMIO stores) across the full-system domain without stalling the pipeline like `dsb ld`.
-  __asm__ volatile("dmb ld" ::: "memory");
-#elif defined(__riscv)
-  // Include `o` and `w` in the successor set so prior loads are ordered before MMIO writes.
-  __asm__ volatile("fence ir, iorw" ::: "memory");
-#elif defined(__x86_64__)
-  __asm__ volatile("lfence" ::: "memory");
-#else
-#error "Unsupported architecture for HwReadMemoryBarrier"
-#endif
-}
-
 template <bool manage_lifetime, typename gtest_base>
 class TestFixture;
 class Dwc3TestHelper;

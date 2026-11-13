@@ -4,6 +4,7 @@
 
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
+#include <lib/memory_barriers/memory_barriers.h>
 #include <lib/trace/event.h>
 
 #include <vector>
@@ -275,7 +276,7 @@ void Dwc3::HandleIrq(async_dispatcher_t* dispatcher, async::IrqBase* irq, zx_sta
     event_fifo_.Advance(event_count);
     // Order the event_fifo_.Read() DMA buffer loads before the GEVNTCOUNT MMIO write below that
     // releases these ring slots back to the DWC3 DMA engine.
-    HwReadMemoryBarrier();
+    ReadDataMemoryBarrier();
 
     // Acknowledge the consumed bytes in GEVNTCOUNT with EVNT_HANDLER_BUSY=0 immediately after
     // copying them out of the ring so the controller can reuse those ring slots during event
@@ -406,7 +407,7 @@ void Dwc3::StopEvents() {
       event_fifo_.Advance(event_count);
       // Order the event_fifo_.Read() DMA buffer loads before the GEVNTCOUNT MMIO write below that
       // releases these ring slots back to the DWC3 DMA engine.
-      HwReadMemoryBarrier();
+      ReadDataMemoryBarrier();
     }
     GEVNTCOUNT::Get(0).FromValue(0).set_EVNT_HANDLER_BUSY(0).set_EVNTCOUNT(ack_bytes).WriteTo(mmio);
   }
