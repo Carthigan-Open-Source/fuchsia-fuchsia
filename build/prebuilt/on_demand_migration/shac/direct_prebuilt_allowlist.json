@@ -273,7 +273,6 @@
     "tools/devshell/format-code": 1,
     "tools/devshell/go": 2,
     "tools/devshell/lib/bazel_utils.sh": 1,
-    "tools/devshell/lib/credentials.sh": 1,
     "tools/devshell/lib/fx-cmd-locator.sh": 6,
     "tools/devshell/lib/fx-mkzedboot.sh": 1,
     "tools/devshell/lib/host_symbolizer.sh": 1,

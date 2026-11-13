@@ -806,6 +806,33 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                 str(expected_creds),
             )
 
+    def test_auth_env_loas_omits_default_adc(self) -> None:
+        """Verifies auth_env omits GOOGLE_APPLICATION_CREDENTIALS when resolve_credentials_file returns None."""
+        self.mock_resolve_creds.return_value = None
+        context = self.create_context(resultstore="all")
+        context.env = {
+            "USER": "corp-user",
+            "GOOGLE_APPLICATION_CREDENTIALS": "/stale/adc.json",
+        }
+        with (
+            mock.patch.object(
+                main_build.FuchsiaBuildContext,
+                "needs_auth",
+                new_callable=mock.PropertyMock,
+                return_value=True,
+            ),
+            mock.patch.object(
+                main_build.FuchsiaBuildContext,
+                "_detected_auth_type",
+                new_callable=mock.PropertyMock,
+                return_value="loas",
+            ),
+        ):
+            env = context.auth_env
+            self.assertEqual(env["FX_BUILD_RS_AUTH_TYPE"], "loas")
+            self.assertEqual(env["USER"], "corp-user")
+            self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", env)
+
     @mock.patch.object(
         pathlib.Path, "home", return_value=pathlib.Path("/mock/home")
     )

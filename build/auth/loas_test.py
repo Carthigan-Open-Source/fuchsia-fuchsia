@@ -40,7 +40,7 @@ class CheckLoasRestrictionsTest(unittest.TestCase):
     ) -> None:
         mock_shutil.which.return_value = "/usr/bin/tool"
         mock_subprocess.run.side_effect = [
-            subprocess.CompletedProcess((), 1),
+            subprocess.CompletedProcess((), 1, stdout=""),
             subprocess.CompletedProcess((), 1),
         ]
         stderr = io.StringIO()
@@ -50,6 +50,51 @@ class CheckLoasRestrictionsTest(unittest.TestCase):
             )
         self.assertEqual(restriction, loas.RestrictionType.RESTRICTED)
         self.assertEqual(stderr.getvalue(), "")
+
+    @mock.patch.object(loas, "shutil", autospec=True)
+    @mock.patch.object(loas, "_is_executable", autospec=True)
+    @mock.patch.object(loas, "subprocess", autospec=True)
+    def test_gcertstatus_loas2_classification(
+        self,
+        mock_subprocess: mock.Mock,
+        mock_exec: mock.Mock,
+        mock_shutil: mock.Mock,
+    ) -> None:
+        mock_shutil.which.return_value = "/usr/bin/tool"
+        cases = (
+            (
+                'role: "alice"\n[AcctRestrictions]:  {}\n',
+                loas.RestrictionType.UNRESTRICTED,
+            ),
+            (
+                "[AcctRestrictions]: {\n  destination_permissions: {\n    type: CORP\n  }\n}\n",
+                loas.RestrictionType.UNRESTRICTED,
+            ),
+            (
+                "[AcctRestrictions] {\n  destination_permissions {\n    type: CORP\n  }\n}\n",
+                loas.RestrictionType.UNRESTRICTED,
+            ),
+            (
+                "[AcctRestrictions]: {\n  restricted_role: true\n  destination_permissions: {\n    type: CORP\n  }\n}\n",
+                loas.RestrictionType.RESTRICTED,
+            ),
+            (
+                "[AcctRestrictions]: {\n  restricted_role: true\n}\n",
+                loas.RestrictionType.RESTRICTED,
+            ),
+        )
+        for loas2_out, expected in cases:
+            with self.subTest(loas2_out=loas2_out):
+                mock_subprocess.run.return_value = subprocess.CompletedProcess(
+                    (), 0, stdout=loas2_out
+                )
+                self.assertEqual(
+                    loas.check_loas_restrictions(
+                        env={"USER": "alice"}, platform="linux"
+                    ),
+                    expected,
+                )
+        mock_exec.assert_not_called()
 
     @mock.patch.object(loas, "shutil", autospec=True)
     @mock.patch.object(
@@ -64,7 +109,9 @@ class CheckLoasRestrictionsTest(unittest.TestCase):
     ) -> None:
         mock_shutil.which.return_value = "/usr/bin/tool"
         mock_subprocess.CalledProcessError = subprocess.CalledProcessError
-        mock_subprocess.run.return_value = subprocess.CompletedProcess((), 0)
+        mock_subprocess.run.return_value = subprocess.CompletedProcess(
+            (), 0, stdout=""
+        )
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
             restriction = loas.check_loas_restrictions(
@@ -84,7 +131,9 @@ class CheckLoasRestrictionsTest(unittest.TestCase):
     ) -> None:
         mock_shutil.which.return_value = "/usr/bin/tool"
         mock_subprocess.CalledProcessError = subprocess.CalledProcessError
-        mock_subprocess.run.return_value = subprocess.CompletedProcess((), 0)
+        mock_subprocess.run.return_value = subprocess.CompletedProcess(
+            (), 0, stdout=""
+        )
         cases = (
             (
                 "header: 1\n[AcctRestrictions] {\n}\nfooter: 2\n",

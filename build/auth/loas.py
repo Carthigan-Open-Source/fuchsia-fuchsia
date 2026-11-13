@@ -22,6 +22,10 @@ _BASENAME = pathlib.Path(__file__).name
 # TODO(fangism): Add extension support to build/rbe/textpb.py for more robust
 # parsing than regex.
 _EMPTY_ACCT_RESTRICTIONS_RE = re.compile(r"\[AcctRestrictions\]:?\s*\{\s*\}")
+_CORP_DEST_PERM_RE = re.compile(
+    r"\[AcctRestrictions\]:?\s*\{\s*"
+    r"destination_permissions:?\s*\{\s*type:\s*CORP\s*\}\s*\}"
+)
 
 
 class LoasError(Exception):
@@ -155,6 +159,30 @@ def ensure_loas(
         raise LoasError("Failed to authenticate with gcert.")
 
 
+def _classify_loas2(output: str) -> RestrictionType:
+    """Classifies LOAS2 restrictions from gcertstatus (or credential_printer) output text."""
+    if (
+        _EMPTY_ACCT_RESTRICTIONS_RE.search(output) is not None
+        or _CORP_DEST_PERM_RE.search(output) is not None
+    ):
+        return RestrictionType.UNRESTRICTED
+    return RestrictionType.RESTRICTED
+
+
+def _run_gcertstatus_loas2(
+    gcertstatus_bin: str,
+    env: Mapping[str, str],
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        (gcertstatus_bin, "-format=loas2", "-check_ssh=false"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
 def check_loas_restrictions(
     env: Mapping[str, str] | None = None,
     cred_printer: pathlib.Path = _CREDENTIAL_PRINTER,
@@ -173,12 +201,19 @@ def check_loas_restrictions(
     if gcertstatus_bin is None:
         raise LoasError("gcertstatus not found.")
 
-    # Renew certificate if needed (interactive).
-    if not _has_valid_loas_cert(gcertstatus_bin, active_env):
+    # Check status and query LOAS2 metadata in a single call; renew if expired.
+    status = _run_gcertstatus_loas2(gcertstatus_bin, active_env)
+    if status.returncode != 0:
         if not _run_gcert(gcert_bin, active_env):
             if verbose:
                 _msg("Failed to renew LOAS2 certificate.")
             return RestrictionType.RESTRICTED
+        status = _run_gcertstatus_loas2(gcertstatus_bin, active_env)
+
+    if status.returncode == 0 and status.stdout.strip():
+        if verbose:
+            _msg("Inspected LOAS2 restrictions via gcertstatus -format=loas2.")
+        return _classify_loas2(status.stdout)
 
     if not _is_executable(cred_printer):
         if verbose:
@@ -205,6 +240,4 @@ def check_loas_restrictions(
     if output is None:
         return RestrictionType.RESTRICTED
 
-    if _EMPTY_ACCT_RESTRICTIONS_RE.search(output) is not None:
-        return RestrictionType.UNRESTRICTED
-    return RestrictionType.RESTRICTED
+    return _classify_loas2(output)

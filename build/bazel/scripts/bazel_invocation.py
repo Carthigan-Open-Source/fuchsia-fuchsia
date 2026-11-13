@@ -104,14 +104,6 @@ def resultstore_bazel_config(
     return CONFIG_RESULTSTORE_INFRA
 
 
-def _needs_gcertauth(
-    rbe_auth_type: str,
-    resultstore_auth_type: str,
-) -> bool:
-    """Returns True if Bazel should use the LOAS gcertauth credential helper."""
-    return rbe_auth_type == "loas" or resultstore_auth_type == "loas"
-
-
 def build_config_option(config: str, option: str) -> str:
     """Formats a bazelrc command that maps an option into a config definition."""
     return f"build:{config} {option}"
@@ -147,7 +139,11 @@ def generate_auth_bazelrc(
         resultstore_auth_type: ResultStore auth mode ("loas", "oauth",
           "machine", or "none").
     """
-    if _needs_gcertauth(rbe_auth_type, resultstore_auth_type):
+    if rbe_auth_type == "loas":
         yield build_config_option(
             CONFIG_REMOTE_COMMON, f"--config={CONFIG_GCERTAUTH}"
+        )
+    if resultstore_auth_type == "loas":
+        yield build_config_option(
+            CONFIG_RESULTSTORE_COMMON, f"--config={CONFIG_GCERTAUTH}"
         )

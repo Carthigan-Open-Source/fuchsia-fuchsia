@@ -137,6 +137,13 @@ class AuthPredicatesTest(unittest.TestCase):
         self.assertFalse(auth_env.is_user_auth(auth_env.MACHINE))
         self.assertFalse(auth_env.is_user_auth(auth_env.NONE))
 
+    def test_uses_adc(self) -> None:
+        self.assertTrue(auth_env._uses_adc(auth_env.OAUTH))
+        self.assertTrue(auth_env._uses_adc("oauth"))
+        self.assertFalse(auth_env._uses_adc(auth_env.LOAS))
+        self.assertFalse(auth_env._uses_adc(auth_env.MACHINE))
+        self.assertFalse(auth_env._uses_adc(auth_env.NONE))
+
 
 class SelectQuotaProjectTest(unittest.TestCase):
     def test_rbe_takes_precedence_over_resultstore(self) -> None:
@@ -150,18 +157,28 @@ class SelectQuotaProjectTest(unittest.TestCase):
             "rbe-proj",
         )
 
-    def test_resultstore_selected_when_rbe_not_user_auth(self) -> None:
-        self.assertEqual(
+    def test_resultstore_selected_when_rbe_uses_loas_or_none(self) -> None:
+        for rbe_auth in (auth_env.LOAS, auth_env.NONE):
+            with self.subTest(rbe_auth=rbe_auth):
+                self.assertEqual(
+                    auth_env._select_quota_project(
+                        rbe_auth,
+                        auth_env.OAUTH,
+                        rbe_quota_project="rbe-proj",
+                        rs_quota_project="rs-proj",
+                    ),
+                    "rs-proj",
+                )
+
+    def test_non_adc_auth_returns_none(self) -> None:
+        self.assertIsNone(
             auth_env._select_quota_project(
-                auth_env.NONE,
-                auth_env.OAUTH,
+                auth_env.LOAS,
+                auth_env.LOAS,
                 rbe_quota_project="rbe-proj",
                 rs_quota_project="rs-proj",
-            ),
-            "rs-proj",
+            )
         )
-
-    def test_non_user_auth_returns_none(self) -> None:
         self.assertIsNone(
             auth_env._select_quota_project(
                 auth_env.MACHINE,
@@ -272,6 +289,45 @@ class ResolveCredentialsFileTest(unittest.TestCase):
         mock_isolate.assert_called_once_with(
             out_dir=Path("/tmp/out"),
             quota_project="rbe-proj",
+            source_credentials_path=None,
+        )
+
+    def test_loas_returns_none_even_with_stale_adc(self) -> None:
+        self.assertIsNone(
+            auth_env.resolve_credentials_file(
+                auth_env.LOAS,
+                auth_env.LOAS,
+                out_dir=Path("/tmp/out"),
+                rbe_quota_project="rbe-proj",
+                env={
+                    auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS: "/tmp/stale_adc.json"
+                },
+            )
+        )
+
+    @mock.patch.object(
+        gcloud_creds,
+        "isolate_credentials_safe",
+        autospec=True,
+        return_value=Path("/tmp/out/rs_adc.json"),
+    )
+    def test_loas_rbe_with_oauth_resultstore_isolates_rs_quota_project(
+        self, mock_rs_isolate: mock.Mock
+    ) -> None:
+        self.assertEqual(
+            auth_env.resolve_credentials_file(
+                auth_env.LOAS,
+                auth_env.OAUTH,
+                out_dir=Path("/tmp/out"),
+                rbe_quota_project="rbe-proj",
+                rs_quota_project="rs-proj",
+                env={},
+            ),
+            Path("/tmp/out/rs_adc.json"),
+        )
+        mock_rs_isolate.assert_called_once_with(
+            out_dir=Path("/tmp/out"),
+            quota_project="rs-proj",
             source_credentials_path=None,
         )
 

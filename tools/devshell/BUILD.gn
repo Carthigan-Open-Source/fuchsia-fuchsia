@@ -260,7 +260,6 @@ host_script_test_data("fx_bash_tests") {
         "//tools/devshell/lib/get_fuchsia_subdir_git_revision.sh",
         "//tools/devshell/lib/build_api_client.sh",
         "//tools/devshell/lib/disktools.sh",
-        "//tools/devshell/lib/credentials.sh",
         "//tools/devshell/lib/fvm.sh",
         "//tools/devshell/lib/fx-cmd-locator.sh",
         "//tools/devshell/lib/fx-flash.sh",

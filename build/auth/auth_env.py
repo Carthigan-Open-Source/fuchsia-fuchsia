@@ -93,6 +93,11 @@ def is_user_auth(auth_type: str | AuthType) -> bool:
     return auth_type in (AuthType.LOAS, AuthType.OAUTH)
 
 
+def _uses_adc(auth_type: str | AuthType) -> bool:
+    """Returns True if auth_type uses gcloud Application Default Credentials."""
+    return auth_type == AuthType.OAUTH
+
+
 def credentials_file(env: Mapping[str, str]) -> Path | None:
     """Returns the path to GOOGLE_APPLICATION_CREDENTIALS if set."""
     path = env.get(ENV_GOOGLE_APPLICATION_CREDENTIALS)
@@ -107,14 +112,11 @@ def _select_quota_project(
 ) -> str | None:
     """Selects the active quota project for credential isolation.
 
-    RBE takes precedence over ResultStore if both use user-based auth.
+    RBE takes precedence over ResultStore if both use ADC-based auth.
     """
-    # TODO(lijiaming): Narrow from is_user_auth to AuthType.OAUTH in the
-    # follow-up CL once build/bazel/scripts/bazel_invocation.py attaches
-    # --config=gcertauth to CONFIG_RESULTSTORE_COMMON (_resultstore).
-    if is_user_auth(rbe_auth):
+    if _uses_adc(rbe_auth):
         return rbe_quota_project
-    if is_user_auth(rs_auth):
+    if _uses_adc(rs_auth):
         return rs_quota_project
     return None
 
@@ -131,12 +133,7 @@ def resolve_credentials_file(
     """Isolates or resolves the GOOGLE_APPLICATION_CREDENTIALS path if needed."""
     active_env = os.environ if env is None else env
     explicit_creds = credentials_file(active_env)
-    # TODO(lijiaming): Intentionally uses is_user_auth (including LOAS) to
-    # preserve pre-existing main_build.py behavior while
-    # build/bazel/scripts/bazel_invocation.py does not yet attach
-    # --config=gcertauth to CONFIG_RESULTSTORE_COMMON (_resultstore); narrow
-    # to AuthType.OAUTH in the follow-up CL alongside bazel_invocation.py.
-    if is_user_auth(rbe_auth) or is_user_auth(rs_auth):
+    if _uses_adc(rbe_auth) or _uses_adc(rs_auth):
         quota_project = _select_quota_project(
             rbe_auth, rs_auth, rbe_quota_project, rs_quota_project
         )
@@ -157,7 +154,9 @@ def resolve_credentials_file(
         except (RuntimeError, OSError):
             pass
         return None
-    return explicit_creds
+    if AuthType.MACHINE in (rbe_auth, rs_auth):
+        return explicit_creds
+    return None
 
 
 def ensure_credentials(

@@ -88,6 +88,7 @@ readonly -a reproxy_wrap_cmd=( "${subshell_trace[@]}" "$reproxy_wrap" )
 reclient_auth_test_cmd=(
   env
   --unset=FX_BUILD_RBE_STATS
+  --unset=FX_BUILD_INTERNAL_RBE_CASFS_VIRTUALIZE
   FX_REMOTE_BUILD_METRICS=0
   # Let the wrapper use a default --logdir and --tmpdir.
   "${reproxy_wrap_cmd[@]}" --
@@ -122,15 +123,26 @@ function get_rbe_quota_project() {
   env PYTHONPATH="$FUCHSIA_DIR" "$python" -S "$FUCHSIA_DIR/build/rbe/rbe_profile.py" quota-project
 }
 
-function gcloud_auth() {
-  run_auth_ensure --auth-type=oauth --force -- "$@"
+function ensure_auth_env() {
+  local -r target_auth_type="$1"
+  shift
+  local quota_project
+  quota_project="$(get_rbe_quota_project)" || return 1
+  run_auth_ensure --auth-type="$target_auth_type" --out-dir="$FUCHSIA_DIR/out" --quota-project="$quota_project" -- "$@" || return 1
+  local creds_file
+  creds_file="$(env PYTHONPATH="$FUCHSIA_DIR" "$python" -S "$FUCHSIA_DIR/build/auth/auth_env.py" resolve-creds --auth-type="$target_auth_type" --out-dir="$FUCHSIA_DIR/out" --quota-project="$quota_project")" || return 1
+  if [[ -n "$creds_file" ]]; then
+    export GOOGLE_APPLICATION_CREDENTIALS="$creds_file"
+  else
+    unset GOOGLE_APPLICATION_CREDENTIALS
+  fi
 }
 
 function reclient_auth_test() {
   cat <<EOF
 Testing a small remote-enabled reclient remote action end-to-end.
 If the first attempt fails, follow the authentication prompts.
-It will retry until success.
+It will retry twice before reporting failure.
 EOF
   # Coerce the working directory to match the exec-root ($FUCHSIA_DIR), so the
   # remote environment does not try to run in a nonexistent subdir.
@@ -138,17 +150,22 @@ EOF
   # outputs, but this test command (echo) has neither inputs nor outputs.
   # b/376105913 is an example of failing to execute remotely for this reason.
   cd "$FUCHSIA_DIR"
-  until "$python" -S "$FUCHSIA_DIR/build/rbe/rbe_profile.py" run -- "${reclient_auth_test_cmd[@]}"
-  do
-    # gcert only works in environments that get unrestricted LOAS credentials
-    # whereas gcloud auth will always work.
-    # https://fuchsia.dev/internal/intree/concepts/remote-builds#authentication
-    ensure_auth "$@" || {
-      echo "Failed to authenticate for reclient."
-      return 1
-    }
+  local tries
+  for tries in 1 2 3; do
+    printf "\n=== Attempt %d/3 =====================\n" "$tries"
+    if "$python" -S "$FUCHSIA_DIR/build/rbe/rbe_profile.py" run -- "${reclient_auth_test_cmd[@]}"; then
+      style::echo --green "re-client+RBE authentication successful"
+      return 0
+    fi
+    if [[ "$tries" -lt 3 ]]; then
+      ensure_auth "$@" || {
+        echo "Failed to authenticate for reclient."
+        return 1
+      }
+    fi
   done
-  style::echo --green "re-client+RBE authentication successful"
+  fx-error "Failed to use reclient RBE after 3 attempts! Please contact fuchsia-build-team@ !"
+  return 1
 }
 
 readonly BAZEL_TEST_DIR="$FUCHSIA_DIR/out/_bazel_rbe_test"
@@ -182,36 +199,18 @@ function get_loas_cert_type_for_bazel() {
   echo "$loas_cert_type"
 }
 
-# Sets up isolated gcloud Application Default Credentials (ADC).
-# It invokes 'fx-setup-isolated-adc' to safely isolate and rewrite the developer's
-# local user default credentials under the output directory with the quota project
-# overridden to 'rbe-fuchsia-prod'.
-# This isolates workstation billing/quota to prevent developer personal projects
-# from being accidentally charged during build orchestration.
-function setup_isolated_adc() {
-  local -r local_adc="$(fx-setup-isolated-adc)"
-  if [[ -n "$local_adc" ]]; then
-    export GOOGLE_APPLICATION_CREDENTIALS="$local_adc"
-  fi
-}
-function ensure_adc_file_exists() {
-  # If this file doesn't already exist, generate it one time using gcloud auth.
-  local -r adc_file="$HOME/.config/gcloud/application_default_credentials.json"
-  [[ -f "$adc_file" ]] || gcloud_auth
-  setup_isolated_adc
-}
-
 function test_bazel_rbe() {
   local -r no_rs="$1"
   shift
 
-  ensure_adc_file_exists
+  local auth_type
+  auth_type="$(get_auth_type)" || return 1
+  ensure_auth_env "$auth_type" "$@" || return 1
   setup_bazel_workspace
-  # Test authentication to RBE and BES (both share the same gcloud auth).
+  # Test authentication to RBE and BES.
   # Shutdown any bazel server each time to prevent it from caching
   # stale credentials, and force it to refresh.
   # Limit the number of upload retries to make this operation fail-fast.
-  local -r auth_type="$(get_auth_type)"
   local -a auth_config_args=()
   if [[ "$auth_type" == "loas" ]]
   then auth_config_args+=( --config=gcertauth )
@@ -328,8 +327,10 @@ function auth_subcommand() {
   then
     # Start with a re-auth to get a fresh token.
     # This is a good idea if you don't know when your current token expires.
-    gcloud_auth "${gcloud_auth_args[@]}" || {
-      echo "Failed to authenticate with gcloud."
+    local force_auth_type
+    force_auth_type="$(get_auth_type)" || return 1
+    run_auth_ensure --auth-type="$force_auth_type" --force -- "${gcloud_auth_args[@]}" || {
+      echo "Failed to authenticate."
       return 1
     }
   fi
