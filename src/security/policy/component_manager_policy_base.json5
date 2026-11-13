@@ -14,6 +14,15 @@
             {
                 source_moniker: "<component_manager>",
                 source: "component",
+                source_name: "fuchsia.boot.Arguments",
+                capability: "protocol",
+                target_monikers: [
+                    "/bootstrap/kernel-args-forwarder",
+                ],
+            },
+            {
+                source_moniker: "<component_manager>",
+                source: "component",
                 source_name: "fuchsia.kernel.CpuResource",
                 capability: "protocol",
                 target_monikers: [
