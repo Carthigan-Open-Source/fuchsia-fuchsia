@@ -158,11 +158,11 @@ group("async-lock-3.4.2") {
 }
 
 group("async-ringbuf") {
-  public_deps = [ ":async-ringbuf-v0_3_10" ]
+  public_deps = [ ":async-ringbuf-v0_4_0" ]
 }
 
-group("async-ringbuf-0.3.10") {
-  public_deps = [ ":async-ringbuf-v0_3_10" ]
+group("async-ringbuf-0.4.0") {
+  public_deps = [ ":async-ringbuf-v0_4_0" ]
 }
 
 group("async-stream") {
@@ -4075,19 +4075,19 @@ rustc_library("async-notify-v0_3_4") {
   applicable_licenses = [ ":async-notify-v0_3_4.license" ]
 }
 
-license("async-ringbuf-v0_3_10.license") {
+license("async-ringbuf-v0_4_0.license") {
   public_package_name = "async_ringbuf"
   license_files = [
-    "//third_party/rust_crates/vendor/async-ringbuf-0.3.10/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/async-ringbuf-0.3.10/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/async-ringbuf-0.4.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/async-ringbuf-0.4.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("async-ringbuf-v0_3_10") {
+rustc_library("async-ringbuf-v0_4_0") {
   crate_name = "async_ringbuf"
   source_root =
-      "//third_party/rust_crates/vendor/async-ringbuf-0.3.10/src/lib.rs"
-  output_name = "async_ringbuf-5ece2ea8ee6b608"
+      "//third_party/rust_crates/vendor/async-ringbuf-0.4.0/src/lib.rs"
+  output_name = "async_ringbuf-eb5e4b38e381d770"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -4099,14 +4099,14 @@ rustc_library("async-ringbuf-v0_3_10") {
 
   deps = []
   deps += [ ":futures-util-v0_3_34" ]
-  deps += [ ":ringbuf-v0_5_3" ]
+  deps += [ ":ringbuf-v0_6_0" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=5ece2ea8ee6b608",
-    "-Cextra-filename=-5ece2ea8ee6b608",
+    "-Cmetadata=eb5e4b38e381d770",
+    "-Cextra-filename=-eb5e4b38e381d770",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
@@ -4114,7 +4114,7 @@ rustc_library("async-ringbuf-v0_3_10") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":async-ringbuf-v0_3_10.license" ]
+  applicable_licenses = [ ":async-ringbuf-v0_4_0.license" ]
 }
 
 license("async-stream-v0_3_6.license") {
@@ -18685,18 +18685,18 @@ rustc_library("ring-v0_17_14") {
   applicable_licenses = [ ":ring-v0_17_14.license" ]
 }
 
-license("ringbuf-v0_5_3.license") {
+license("ringbuf-v0_6_0.license") {
   public_package_name = "ringbuf"
   license_files = [
-    "//third_party/rust_crates/vendor/ringbuf-0.5.3/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/ringbuf-0.5.3/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/ringbuf-0.6.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/ringbuf-0.6.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("ringbuf-v0_5_3") {
+rustc_library("ringbuf-v0_6_0") {
   crate_name = "ringbuf"
-  source_root = "//third_party/rust_crates/vendor/ringbuf-0.5.3/src/lib.rs"
-  output_name = "ringbuf-3e20f321eef28d57"
+  source_root = "//third_party/rust_crates/vendor/ringbuf-0.6.0/src/lib.rs"
+  output_name = "ringbuf-424f99754a2824ff"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -18715,15 +18715,15 @@ rustc_library("ringbuf-v0_5_3") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=3e20f321eef28d57",
-    "-Cextra-filename=-3e20f321eef28d57",
+    "-Cmetadata=424f99754a2824ff",
+    "-Cextra-filename=-424f99754a2824ff",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":ringbuf-v0_5_3.license" ]
+  applicable_licenses = [ ":ringbuf-v0_6_0.license" ]
 }
 
 license("rkyv-v0_8_18.license") {
