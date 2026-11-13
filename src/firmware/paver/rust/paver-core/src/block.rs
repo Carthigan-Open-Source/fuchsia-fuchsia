@@ -2,13 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Helpers for opening named block partitions from a capability directory.
+//! Helpers for opening named block partitions from a capability directory and mapping logical paver
+//! partition names onto physical block partitions.
 
-use crate::partition::BlockPartitionClient;
+use crate::partition::{BlockPartitionClient, BoardPartitions, PartitionClient};
+use async_trait::async_trait;
 use block_client::RemoteBlockClient;
 use fidl::endpoints::DiscoverableProtocolMarker as _;
 use fidl_fuchsia_storage_block as fblock;
 use fidl_next_fuchsia_io as fio;
+use futures::stream::{FuturesUnordered, StreamExt as _};
 use std::num::NonZero;
 
 /// Maximum time to wait when probing a named partition entry in a block directory.
@@ -18,6 +21,127 @@ use std::num::NonZero;
 /// partition on storage satisfies that rule, the channel stays unserved indefinitely, so probes
 /// need a finite timeout to return `zx::Status::NOT_FOUND`.
 const STAGED_ENTRY_PROBE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
+
+/// Maps logical paver partition names (such as `"zircon_a"`, `"vbmeta_a"`, or `"bootloader_a"`)
+/// to a [`PartitionClient`] by opening one or more underlying physical block partitions via
+/// `physical_part_opener`.
+#[allow(async_fn_in_trait)]
+pub trait NamedPhysicalPartitionMapper {
+    /// Opens a [`PartitionClient`] for `partition_name` by resolving its backing physical
+    /// partition(s) through `physical_part_opener`.
+    ///
+    /// Returns `Box<dyn PartitionClient>` because a single board mapper may return plain `P` for
+    /// standard partitions and composite wrappers (such as
+    /// [`FixedOffsetPartitionClient`](crate::partition::FixedOffsetPartitionClient) or
+    /// [`MultiPartitionClient`](crate::partition::MultiPartitionClient)) for firmware partitions.
+    ///
+    /// # Errors
+    ///
+    /// - Returns `Err(zx::Status::NOT_SUPPORTED)` if `partition_name` is not recognized by this
+    ///   board.
+    /// - Returns `Err(zx::Status::NOT_FOUND)` if `partition_name` is supported by this board, but
+    ///   a required backing physical partition (or every fallback candidate) cannot be found on
+    ///   storage.
+    /// - Propagates any other error returned by `physical_part_opener`.
+    async fn open_partition<P: PartitionClient + 'static>(
+        &self,
+        partition_name: &str,
+        physical_part_opener: impl AsyncFn(&str) -> Result<P, zx::Status>,
+    ) -> Result<Box<dyn PartitionClient>, zx::Status>;
+}
+
+/// Concurrently opens candidate physical partition names in `candidates` via
+/// `physical_part_opener`, returning the first opened `P` and cancelling any remaining in-flight
+/// probes.
+///
+/// Candidates must represent mutually-exclusive physical partition names for the same logical
+/// partition (for example, modern `"zircon_a"` vs. legacy `"zircon-a"` during a partition-table
+/// migration). Probing candidates concurrently ensures that an unserved `fshost` `StagedPublisher`
+/// entry for one spelling does not stall opening a live sibling alias by
+/// [`STAGED_ENTRY_PROBE_TIMEOUT`], and that completely absent multi-candidate lookups time out in
+/// a single [`STAGED_ENTRY_PROBE_TIMEOUT`] window.
+///
+/// # Errors
+///
+/// - Returns `Err(zx::Status::NOT_SUPPORTED)` if `candidates` is empty.
+/// - Returns `Err(zx::Status::NOT_FOUND)` if every candidate fails with `zx::Status::NOT_FOUND`.
+/// - Propagates any non-`NOT_FOUND` error immediately, cancelling remaining candidate probes.
+pub async fn open_any_matching_partition<P: PartitionClient>(
+    candidates: &[&str],
+    physical_part_opener: impl AsyncFn(&str) -> Result<P, zx::Status>,
+) -> Result<P, zx::Status> {
+    match candidates {
+        [] => Err(zx::Status::NOT_SUPPORTED),
+        [single] => physical_part_opener(single).await,
+        candidates => {
+            let mut probes: FuturesUnordered<_> =
+                candidates.iter().map(|&candidate| physical_part_opener(candidate)).collect();
+            while let Some(res) = probes.next().await {
+                match res {
+                    Ok(client) => return Ok(client),
+                    Err(zx::Status::NOT_FOUND) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(zx::Status::NOT_FOUND)
+        }
+    }
+}
+
+/// [`BoardPartitions`] adapter for boards whose block partitions are resolved by name via
+/// [`NamedPhysicalPartitionMapper`] and [`open_partition_in_block_dir`].
+#[derive(Debug)]
+pub struct NamedBlockBoardPartitions<M> {
+    mapper: M,
+    bounce_buffer_bytes: NonZero<usize>,
+    transfer_vmo_pool_bytes: NonZero<usize>,
+}
+
+impl<M> NamedBlockBoardPartitions<M> {
+    /// Creates a [`NamedBlockBoardPartitions`] wrapping `mapper` and configuring opened
+    /// [`BlockPartitionClient`] instances with `bounce_buffer_bytes` and `transfer_vmo_pool_bytes`
+    /// (see [`BlockPartitionClient::new`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(zx::Status::INVALID_ARGS)` if `transfer_vmo_pool_bytes < bounce_buffer_bytes`.
+    pub fn new(
+        mapper: M,
+        bounce_buffer_bytes: NonZero<usize>,
+        transfer_vmo_pool_bytes: NonZero<usize>,
+    ) -> Result<Self, zx::Status> {
+        if transfer_vmo_pool_bytes < bounce_buffer_bytes {
+            return Err(zx::Status::INVALID_ARGS);
+        }
+        Ok(Self { mapper, bounce_buffer_bytes, transfer_vmo_pool_bytes })
+    }
+}
+
+#[async_trait(?Send)]
+impl<M> BoardPartitions for NamedBlockBoardPartitions<M>
+where
+    M: NamedPhysicalPartitionMapper,
+{
+    async fn open_partition(
+        &self,
+        partition_name: &str,
+        block_dir: &fidl_next::ClientEnd<fio::Directory>,
+    ) -> Result<Box<dyn PartitionClient>, zx::Status> {
+        let bounce_buffer_bytes = self.bounce_buffer_bytes;
+        let transfer_vmo_pool_bytes = self.transfer_vmo_pool_bytes;
+        self.mapper
+            .open_partition(partition_name, async |name: &str| {
+                open_partition_in_block_dir(
+                    block_dir,
+                    name,
+                    bounce_buffer_bytes,
+                    transfer_vmo_pool_bytes,
+                )
+                .await
+            })
+            .await
+    }
+}
 
 /// Returns `true` if `name` is a valid single relative directory entry segment.
 fn is_valid_partition_segment(name: &str) -> bool {
@@ -116,10 +240,10 @@ pub async fn open_partition_in_block_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::partition::PartitionClient;
+    use crate::partition::tests::FakePartitionClient;
     use fuchsia_async as fasync;
     use fuchsia_component::server::ServiceFs;
-    use futures::StreamExt as _;
+    use std::cell::{Cell, RefCell};
     use std::task::Poll;
 
     const TEST_BOUNCE_BYTES: NonZero<usize> = NonZero::new(64 * 1024).unwrap();
@@ -424,6 +548,282 @@ mod tests {
         assert!(matches!(
             exec.run_until_stalled(&mut open_fut),
             Poll::Ready(Err(zx::Status::NOT_FOUND))
+        ));
+    }
+
+    #[fuchsia::test]
+    async fn test_open_any_matching_partition_empty_candidates() {
+        let empty_res = open_any_matching_partition(&[], async |_name| {
+            Ok::<_, zx::Status>(FakePartitionClient::new(512, 512, 0x00))
+        })
+        .await;
+        assert!(matches!(empty_res, Err(zx::Status::NOT_SUPPORTED)));
+    }
+
+    #[fuchsia::test]
+    async fn test_open_any_matching_partition_returns_ready_candidate_and_cancels_pending() {
+        struct DropTracker<'a>(&'a Cell<bool>);
+        impl Drop for DropTracker<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let pending_started = Cell::new(false);
+        let pending_dropped = Cell::new(false);
+        let client = open_any_matching_partition(&["zircon_a", "zircon-a"], async |name| {
+            if name == "zircon_a" {
+                pending_started.set(true);
+                let _guard = DropTracker(&pending_dropped);
+                futures::future::pending::<Result<FakePartitionClient, zx::Status>>().await
+            } else {
+                Ok(FakePartitionClient::new(1024, 512, 0xaa))
+            }
+        })
+        .await
+        .expect("open ready sibling candidate while primary is pending");
+
+        assert!(pending_started.get(), "primary candidate should have been polled");
+        assert!(pending_dropped.get(), "pending probe must be cancelled as soon as sibling opens");
+        assert_eq!(client.partition_size(), Ok(1024));
+    }
+
+    #[fuchsia::test]
+    async fn test_open_any_matching_partition_skips_not_found_candidates() {
+        let tried = RefCell::new(Vec::new());
+        let client = open_any_matching_partition(&["zircon_a", "zircon-a"], async |name| {
+            tried.borrow_mut().push(name.to_string());
+            if name == "zircon-a" {
+                Ok(FakePartitionClient::new(1024, 512, 0xaa))
+            } else {
+                Err(zx::Status::NOT_FOUND)
+            }
+        })
+        .await
+        .expect("open fallback candidate");
+
+        let mut tried = tried.into_inner();
+        tried.sort();
+        assert_eq!(tried, vec!["zircon-a", "zircon_a"]);
+        assert_eq!(client.partition_size(), Ok(1024));
+    }
+
+    #[fuchsia::test]
+    async fn test_open_any_matching_partition_all_not_found() {
+        let tried = RefCell::new(Vec::new());
+        let missing_res = open_any_matching_partition(&["zircon_a", "zircon-a"], async |name| {
+            tried.borrow_mut().push(name.to_string());
+            Err::<FakePartitionClient, _>(zx::Status::NOT_FOUND)
+        })
+        .await;
+
+        assert!(matches!(missing_res, Err(zx::Status::NOT_FOUND)));
+        let mut tried = tried.into_inner();
+        tried.sort();
+        assert_eq!(tried, vec!["zircon-a", "zircon_a"]);
+    }
+
+    #[fuchsia::test]
+    async fn test_open_any_matching_partition_propagates_io_error_immediately() {
+        struct DropTracker<'a>(&'a Cell<bool>);
+        impl Drop for DropTracker<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let pending_dropped = Cell::new(false);
+        let err_res = open_any_matching_partition(&["zircon_a", "zircon-a"], async |name| {
+            if name == "zircon_a" {
+                let _guard = DropTracker(&pending_dropped);
+                futures::future::pending::<Result<FakePartitionClient, zx::Status>>().await
+            } else {
+                Err(zx::Status::IO_REFUSED)
+            }
+        })
+        .await;
+
+        assert!(matches!(err_res, Err(zx::Status::IO_REFUSED)));
+        assert!(pending_dropped.get(), "pending probe must be cancelled on non-NOT_FOUND error");
+    }
+
+    /// Verifies [`NamedBlockBoardPartitions`] buffer-size validation, logical-to-candidate mapping
+    /// (including [`FixedOffsetPartitionClient`](crate::partition::FixedOffsetPartitionClient)
+    /// wrappers), error propagation, immediate resolution of a live candidate (`"zircon-a"`)
+    /// without waiting [`STAGED_ENTRY_PROBE_TIMEOUT`] on an unserved sibling `StagedPublisher`
+    /// (`"zircon_a"`), and parallel timeout when all staged candidates are unserved.
+    #[fuchsia::test]
+    fn test_named_block_board_partitions_mapping_and_staged_fallback() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+
+        enum MapperMock {
+            StalledZirconA(fblock::BlockRequestStream),
+            LegacyNamedZirconA(fblock::BlockRequestStream),
+            BrokenVbmetaA(fblock::BlockRequestStream),
+            StalledMissingA(fblock::BlockRequestStream),
+            StalledMissingB(fblock::BlockRequestStream),
+        }
+
+        let mut fs = ServiceFs::new_local();
+        fs.dir("zircon_a").add_fidl_service(MapperMock::StalledZirconA);
+        fs.dir("zircon-a").add_fidl_service(MapperMock::LegacyNamedZirconA);
+        fs.dir("vbmeta_a").add_fidl_service(MapperMock::BrokenVbmetaA);
+        fs.dir("stalled_a").add_fidl_service(MapperMock::StalledMissingA);
+        fs.dir("stalled_b").add_fidl_service(MapperMock::StalledMissingB);
+
+        let (block_dir_client, block_dir_server) =
+            fidl_next::fuchsia::create_channel::<fio::Directory>();
+        fs.serve_connection(fidl::endpoints::ServerEnd::new(block_dir_server.into_untyped()))
+            .expect("serve mock block_dir");
+
+        let stalled_zircon_a_stream: std::rc::Rc<RefCell<Option<fblock::BlockRequestStream>>> =
+            std::rc::Rc::new(RefCell::new(None));
+        let stalled_zircon_a_capture = stalled_zircon_a_stream.clone();
+
+        let scope = fasync::Scope::new_with_name("test_mapper_adapter");
+        let worker_scope = scope.to_handle();
+        scope.spawn_local(async move {
+            let mut stalled_streams = Vec::new();
+            while let Some(service) = fs.next().await {
+                match service {
+                    MapperMock::StalledZirconA(stream) => {
+                        *stalled_zircon_a_capture.borrow_mut() = Some(stream);
+                    }
+                    MapperMock::LegacyNamedZirconA(stream) => {
+                        spawn_mock_block(
+                            &worker_scope,
+                            stream,
+                            Some("zircon-a"),
+                            MockBlockBehavior::Ready { block_count: 16, block_size: 512 },
+                        );
+                    }
+                    MapperMock::BrokenVbmetaA(stream) => {
+                        spawn_mock_block(
+                            &worker_scope,
+                            stream,
+                            Some("vbmeta_a"),
+                            MockBlockBehavior::FailGetInfo(zx::Status::IO_REFUSED),
+                        );
+                    }
+                    MapperMock::StalledMissingA(stream) | MapperMock::StalledMissingB(stream) => {
+                        stalled_streams.push(stream);
+                    }
+                }
+            }
+        });
+
+        #[derive(Debug, Default)]
+        struct TestMapper;
+        impl NamedPhysicalPartitionMapper for TestMapper {
+            async fn open_partition<P: PartitionClient + 'static>(
+                &self,
+                partition_name: &str,
+                physical_part_opener: impl AsyncFn(&str) -> Result<P, zx::Status>,
+            ) -> Result<Box<dyn PartitionClient>, zx::Status> {
+                let client = match partition_name {
+                    "zircon_a" => {
+                        open_any_matching_partition(&["zircon_a", "zircon-a"], physical_part_opener)
+                            .await?
+                    }
+                    "bootloader" => {
+                        return Ok(Box::new(
+                            physical_part_opener("zircon-a").await?.with_offset(512),
+                        ));
+                    }
+                    "vbmeta_a" => physical_part_opener("vbmeta_a").await?,
+                    "stalled_missing" => {
+                        open_any_matching_partition(
+                            &["stalled_a", "stalled_b"],
+                            physical_part_opener,
+                        )
+                        .await?
+                    }
+                    "missing_logical" => physical_part_opener("nonexistent_part").await?,
+                    _ => return Err(zx::Status::NOT_SUPPORTED),
+                };
+                Ok(Box::new(client))
+            }
+        }
+
+        assert_eq!(
+            NamedBlockBoardPartitions::new(
+                TestMapper,
+                TEST_BOUNCE_BYTES,
+                NonZero::new(4096).unwrap(),
+            )
+            .unwrap_err(),
+            zx::Status::INVALID_ARGS
+        );
+
+        let board =
+            NamedBlockBoardPartitions::new(TestMapper, TEST_BOUNCE_BYTES, TEST_BOUNCE_BYTES)
+                .expect("create NamedBlockBoardPartitions");
+
+        // 1. Live `"zircon-a"` resolves immediately without advancing fake time past
+        //    `STAGED_ENTRY_PROBE_TIMEOUT` on stalled `"zircon_a"`, and cancels `"zircon_a"`'s
+        //    in-flight `GetInfo` channel.
+        let start = exec.now();
+        let mut open_fut = std::pin::pin!(board.open_partition("zircon_a", &block_dir_client));
+        let Poll::Ready(Ok(client)) = exec.run_until_stalled(&mut open_fut) else {
+            panic!("expected immediate resolution of live zircon-a without 5s staged timeout");
+        };
+        assert_eq!(exec.now(), start);
+        assert_eq!(client.partition_size(), Ok(16 * 512));
+        drop(client);
+
+        let mut stalled_stream = stalled_zircon_a_stream
+            .borrow_mut()
+            .take()
+            .expect("stalled zircon_a stream connected during concurrent probe");
+        // Drain the queued `GetInfo` request, then confirm the client channel was closed on cancel.
+        assert!(matches!(exec.run_until_stalled(&mut stalled_stream.next()), Poll::Ready(Some(_))));
+        assert!(matches!(exec.run_until_stalled(&mut stalled_stream.next()), Poll::Ready(None)));
+
+        // 2. Heterogeneous composite return (`FixedOffsetPartitionClient` via `with_offset(512)`).
+        let mut bl_fut = std::pin::pin!(board.open_partition("bootloader", &block_dir_client));
+        let Poll::Ready(Ok(bl_client)) = exec.run_until_stalled(&mut bl_fut) else {
+            panic!("expected immediate open of offset bootloader partition");
+        };
+        assert_eq!(bl_client.partition_size(), Ok(16 * 512 - 512));
+        drop(bl_client);
+
+        // 3. Explicit driver error (`IO_REFUSED`) propagates immediately.
+        let mut io_err_fut = std::pin::pin!(board.open_partition("vbmeta_a", &block_dir_client));
+        assert!(matches!(
+            exec.run_until_stalled(&mut io_err_fut),
+            Poll::Ready(Err(zx::Status::IO_REFUSED))
+        ));
+
+        // 4. Two unserved staged candidates time out concurrently in a single
+        //    `STAGED_ENTRY_PROBE_TIMEOUT` window rather than `2 * STAGED_ENTRY_PROBE_TIMEOUT`.
+        let mut stalled_missing_fut =
+            std::pin::pin!(board.open_partition("stalled_missing", &block_dir_client));
+        assert!(matches!(exec.run_until_stalled(&mut stalled_missing_fut), Poll::Pending));
+        exec.set_fake_time(
+            start + STAGED_ENTRY_PROBE_TIMEOUT - zx::MonotonicDuration::from_millis(1),
+        );
+        exec.wake_expired_timers();
+        assert!(matches!(exec.run_until_stalled(&mut stalled_missing_fut), Poll::Pending));
+        exec.set_fake_time(start + STAGED_ENTRY_PROBE_TIMEOUT);
+        exec.wake_expired_timers();
+        assert!(matches!(
+            exec.run_until_stalled(&mut stalled_missing_fut),
+            Poll::Ready(Err(zx::Status::NOT_FOUND))
+        ));
+
+        // 5. Unstaged missing and unsupported partition names fail immediately.
+        let mut missing_fut =
+            std::pin::pin!(board.open_partition("missing_logical", &block_dir_client));
+        assert!(matches!(
+            exec.run_until_stalled(&mut missing_fut),
+            Poll::Ready(Err(zx::Status::NOT_FOUND))
+        ));
+
+        let mut unsupported_fut =
+            std::pin::pin!(board.open_partition("unsupported_part", &block_dir_client));
+        assert!(matches!(
+            exec.run_until_stalled(&mut unsupported_fut),
+            Poll::Ready(Err(zx::Status::NOT_SUPPORTED))
         ));
     }
 }
