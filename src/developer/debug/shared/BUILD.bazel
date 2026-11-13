@@ -48,6 +48,7 @@ cc_library(
         ":shared",
         "@com_google_googletest//:gtest",
     ],
+    alwayslink = True,
 )
 
 cc_library(
