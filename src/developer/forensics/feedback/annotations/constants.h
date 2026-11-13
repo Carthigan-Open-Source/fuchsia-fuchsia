@@ -5,7 +5,7 @@
 #ifndef SRC_DEVELOPER_FORENSICS_FEEDBACK_ANNOTATIONS_CONSTANTS_H_
 #define SRC_DEVELOPER_FORENSICS_FEEDBACK_ANNOTATIONS_CONSTANTS_H_
 
-#include <fuchsia/feedback/cpp/fidl.h>
+#include <fidl/fuchsia.feedback/cpp/fidl.h>
 
 #include <set>
 #include <string>
@@ -86,7 +86,7 @@ constexpr uint32_t kMaxNumDebugAnnotations = 128u;
 
 static_assert(kMaxNumPlatformAnnotations + kMaxNumNonPlatformAnnotations +
                       kMaxNumDebugAnnotations ==
-                  fuchsia::feedback::MAX_NUM_ANNOTATIONS2_PROVIDED,
+                  fuchsia_feedback::kMaxNumAnnotations2Provided,
               "Annotations must be allocated to the platform, non-platform components, and "
               "Feedback itself (for debugging)");
 

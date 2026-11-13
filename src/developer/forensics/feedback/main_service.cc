@@ -6,7 +6,6 @@
 
 #include <fidl/fuchsia.hardware.power.statecontrol/cpp/fidl.h>
 #include <fidl/fuchsia.process.lifecycle/cpp/fidl.h>
-#include <fuchsia/feedback/cpp/fidl.h>
 #include <lib/fidl/cpp/interface_request.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
