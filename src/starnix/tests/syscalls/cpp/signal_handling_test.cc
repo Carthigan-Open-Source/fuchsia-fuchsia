@@ -133,10 +133,9 @@ TEST(SignalHandling, UseSigaltstackSucceeds) {
   constexpr size_t kStackSize = 0x20000;
   void *altstack = setup_sigaltstack(kStackSize);
 
-  struct sigaction sa = {};
-  sa.sa_handler = [](int) { stack_ptr = reinterpret_cast<uintptr_t>(__builtin_frame_address(0)); };
-  sa.sa_flags = SA_ONSTACK;
-  ASSERT_EQ(0, sigaction(SIGUSR1, &sa, nullptr));
+  test_helper::ScopedSigAction scoped_sigusr1(
+      SIGUSR1, [](int) { stack_ptr = reinterpret_cast<uintptr_t>(__builtin_frame_address(0)); },
+      SA_ONSTACK);
   stack_ptr = 0;
   ASSERT_NE(-1, raise(SIGUSR1));
   // Check that the sigaltstack is used.

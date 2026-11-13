@@ -248,16 +248,11 @@ TEST(PipeTest, OpenFifoRo_NotBlocking) {
   ASSERT_TRUE(fifo.is_valid());
 }
 
-void on_alarm(int) {}
-
 TEST(PipeTest, OpenFifoBlock) {
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([] {
     std::string path = CreateNewFifo();
-    struct sigaction act;
-    act.sa_handler = on_alarm;
-    act.sa_flags = 0;
-    sigaction(SIGALRM, &act, nullptr);
+    test_helper::ScopedSigAction scoped_alarm(SIGALRM, [](int) {});
     alarm(1);
     int fd = open(path.c_str(), O_RDONLY);
     ASSERT_EQ(fd, -1);
@@ -628,9 +623,8 @@ TEST(PipeTest, SpliceValidationAndRlimitFsize) {
     test_helper::ForkHelper helper;
     helper.RunInForkedProcess([] {
       static volatile sig_atomic_t sigxfsz_count = 0;
-      struct sigaction sa = {};
-      sa.sa_handler = [](int) { sigxfsz_count = sigxfsz_count + 1; };
-      SAFE_SYSCALL(sigaction(SIGXFSZ, &sa, nullptr));
+      test_helper::ScopedSigAction scoped_sigxfsz(SIGXFSZ,
+                                                  [](int) { sigxfsz_count = sigxfsz_count + 1; });
 
       test_helper::ScopedTempFD temp_file;
       ASSERT_TRUE(temp_file.is_valid());
@@ -875,7 +869,7 @@ TEST(PipeTest, SpliceNonblockSocketEndpoint) {
 TEST(PipeTest, SpliceFromSocketReaderClosesMidFlight) {
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([] {
-    signal(SIGPIPE, SIG_IGN);
+    test_helper::ScopedSigAction ignore_sigpipe(SIGPIPE, SIG_IGN);
 
     int sock_fds[2];
     SAFE_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, sock_fds));
@@ -907,7 +901,7 @@ TEST(PipeTest, SpliceFromSocketReaderClosesMidFlight) {
 TEST(PipeTest, TeeAndSplicePipeToPipeEdgeCases) {
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([] {
-    signal(SIGPIPE, SIG_IGN);
+    test_helper::ScopedSigAction ignore_sigpipe(SIGPIPE, SIG_IGN);
 
     test_helper::ScopedPipe pipe_a;
     test_helper::ScopedPipe pipe_b(O_NONBLOCK);

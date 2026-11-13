@@ -462,4 +462,33 @@ TEST(TestHelperTest, ScopedSysctlRestoresValueAndPreservesErrno) {
       "No such file or directory");
 }
 
+void DummySignalHandler(int) {}
+void DummySigInfoHandler(int, siginfo_t*, void*) {}
+
+TEST(TestHelperTest, ScopedSigActionRestoresPreviousHandler) {
+  struct sigaction original = {};
+  ASSERT_THAT(sigaction(SIGUSR1, nullptr, &original), SyscallSucceeds());
+  {
+    test_helper::ScopedSigAction scoped(SIGUSR1, DummySignalHandler, SA_RESTART);
+    struct sigaction active = {};
+    ASSERT_THAT(sigaction(SIGUSR1, nullptr, &active), SyscallSucceeds());
+    EXPECT_EQ(active.sa_handler, &DummySignalHandler);
+    EXPECT_EQ(active.sa_flags & SA_RESTART, SA_RESTART);
+
+    {
+      test_helper::ScopedSigAction nested(SIGUSR1, DummySigInfoHandler, SA_RESTART);
+      ASSERT_THAT(sigaction(SIGUSR1, nullptr, &active), SyscallSucceeds());
+      EXPECT_EQ(active.sa_sigaction, &DummySigInfoHandler);
+      EXPECT_EQ(active.sa_flags & (SA_SIGINFO | SA_RESTART), SA_SIGINFO | SA_RESTART);
+    }
+
+    ASSERT_THAT(sigaction(SIGUSR1, nullptr, &active), SyscallSucceeds());
+    EXPECT_EQ(active.sa_handler, &DummySignalHandler);
+    EXPECT_EQ(active.sa_flags & (SA_SIGINFO | SA_RESTART), SA_RESTART);
+  }
+  struct sigaction restored = {};
+  ASSERT_THAT(sigaction(SIGUSR1, nullptr, &restored), SyscallSucceeds());
+  EXPECT_EQ(restored.sa_handler, original.sa_handler);
+}
+
 }  // namespace

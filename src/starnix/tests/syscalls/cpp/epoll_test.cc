@@ -68,24 +68,12 @@ void LotsaSignals_DoPong(int main_tid, int* socks) {
   }
 }
 
-class ScopedSignalHandler {
- public:
-  ScopedSignalHandler(int signum, sighandler_t handler) : signum_(signum) {
-    prev_handler_ = signal(signum, handler);
-  }
-  ~ScopedSignalHandler() { signal(signum_, prev_handler_); }
-
- private:
-  int signum_;
-  sighandler_t prev_handler_;
-};
-
 }  // namespace
 
 // Ping-pongs a bunch of messages between two threads while spamming the main thread with signals.
 // This tests that epoll doesn't issue any spurious wakes.
 TEST(EpollTest, LotsaSignals) {
-  ScopedSignalHandler handler(SIGUSR1, &NoOpSigHandler);
+  test_helper::ScopedSigAction handler(SIGUSR1, &NoOpSigHandler);
 
   int pair1[2];
   int result = socketpair(AF_UNIX, SOCK_STREAM, 0, pair1);

@@ -1281,12 +1281,6 @@ TEST(PtraceTest, PtraceEventStopWithSignalExit) {
       << " WTERMSIG(status) == " << WTERMSIG(status);
 }
 
-namespace {
-void GrandchildWithSigsuspendSigaction(int, siginfo_t *, void *) {
-  // NOP
-}
-}  // namespace
-
 // Test that traced child correctly resumes when signal needs to be delivered
 // because of a temporary mask.
 TEST(PtraceTest, GrandchildWithSigsuspend) {
@@ -1303,13 +1297,7 @@ TEST(PtraceTest, GrandchildWithSigsuspend) {
     ASSERT_EQ(0, sigemptyset(&child_mask));
     ASSERT_EQ(0, sigaddset(&child_mask, SIGCHLD));
 
-    sigset_t empty_mask;
-    ASSERT_EQ(0, sigemptyset(&empty_mask));
-    struct sigaction sa = {};
-    struct sigaction oldact = {};
-    sa.sa_sigaction = GrandchildWithSigsuspendSigaction;
-    sa.sa_mask = empty_mask;
-    ASSERT_EQ(0, sigaction(SIGCHLD, &sa, &oldact));
+    test_helper::ScopedSigAction scoped_sigchld(SIGCHLD, [](int) {});
     pid_t my_pid = getpid();
     ASSERT_EQ(0, sigprocmask(SIG_BLOCK, &child_mask, &old_mask));
     pid_t gc_pid = fork();
@@ -1727,30 +1715,22 @@ class SoftwareBreakpointTest : public ::testing::Test {
   // records the signal code and status. The old signal handler is saved and restored by
   // `RestoreSignalAction`.
   void CreatePipeAndSetSignalAction(int signum) {
-    ASSERT_TRUE(old_signum_and_sa_ == std::nullopt) << "Signal action already set";
+    ASSERT_FALSE(scoped_sigaction_.has_value()) << "Signal action already set";
 
     SAFE_SYSCALL(pipe2(pipefds_, O_CLOEXEC));
     pipe_write_fd_ = pipefds_[1];
 
-    struct sigaction new_sa, old_sa;
-    new_sa.sa_sigaction = [](int, siginfo_t *info, void *) {
-      ASSERT_THAT(write(pipe_write_fd_, ".", 1), SyscallSucceedsWithValue(1));
-      signal_code_ = info->si_code;
-      signal_status_ = info->si_status;
-    };
-    new_sa.sa_flags = SA_SIGINFO | SA_RESTART;
-
-    SAFE_SYSCALL(sigaction(signum, &new_sa, &old_sa));
-    old_signum_and_sa_ = std::make_pair(signum, old_sa);
+    scoped_sigaction_.emplace(
+        signum,
+        [](int, siginfo_t *info, void *) {
+          ASSERT_THAT(write(pipe_write_fd_, ".", 1), SyscallSucceedsWithValue(1));
+          signal_code_ = info->si_code;
+          signal_status_ = info->si_status;
+        },
+        SA_RESTART);
   }
 
-  void RestoreSignalAction() {
-    if (old_signum_and_sa_) {
-      auto [signum, sa] = old_signum_and_sa_.value();
-      SAFE_SYSCALL(sigaction(signum, &sa, nullptr));
-      old_signum_and_sa_.reset();
-    }
-  }
+  void RestoreSignalAction() { scoped_sigaction_.reset(); }
 
   void ClosePipe() {
     if (pipefds_[0] != -1) {
@@ -1781,7 +1761,7 @@ class SoftwareBreakpointTest : public ::testing::Test {
   pid_t child_pid_;
 
   std::optional<sigset_t> old_sigmask_;
-  std::optional<std::pair<int, struct sigaction>> old_signum_and_sa_;
+  std::optional<test_helper::ScopedSigAction> scoped_sigaction_;
   int pipefds_[2] = {-1, -1};
 };
 

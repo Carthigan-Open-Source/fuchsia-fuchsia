@@ -1094,11 +1094,7 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
 
   // Interrupting a blocking BINDER_FREEZE with a signal fails with EINTR and rolls back the
   // freeze state.
-  struct sigaction sa = {};
-  struct sigaction old_sa = {};
-  sa.sa_handler = +[](int) {};
-  ASSERT_THAT(sigaction(SIGUSR1, &sa, &old_sa), SyscallSucceeds());
-  auto restore_sigaction = fit::defer([&] { sigaction(SIGUSR1, &old_sa, nullptr); });
+  test_helper::ScopedSigAction scoped_sigusr1(SIGUSR1, +[](int) {});
 
   std::atomic<bool> freeze_returned{false};
   pthread_t main_thread = pthread_self();

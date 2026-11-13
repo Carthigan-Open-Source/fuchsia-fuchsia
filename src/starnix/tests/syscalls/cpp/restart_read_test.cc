@@ -51,13 +51,10 @@ TEST(RestartRead, ReadFromPipeRestarts) {
   child_wrote_data = false;
   parent_read_started = false;
 
-  test_helper::ForkHelper helper;
   // Install the signal handler that will interrupt the read syscall. The `SA_RESTART` flag tells
   // the kernel to restart any interrupted syscalls that support being restarted.
-  struct sigaction sa = {};
-  sa.sa_sigaction = sig_handler;
-  sa.sa_flags = SA_SIGINFO | SA_RESTART;
-  ASSERT_EQ(sigaction(SIGUSR1, &sa, nullptr), 0);
+  test_helper::ScopedSigAction parent_sigusr1(SIGUSR1, sig_handler, SA_RESTART);
+  test_helper::ForkHelper helper;
 
   // Create the pipe that will be used to communicate with the child process.
   int pipefd[2];
@@ -70,10 +67,7 @@ TEST(RestartRead, ReadFromPipeRestarts) {
 
     // Install a signal handler that will write the expected payload to the parent when signaled by
     // the parent.
-    struct sigaction sa = {};
-    sa.sa_sigaction = sig_handler_child;
-    sa.sa_flags = SA_SIGINFO | SA_RESTART;
-    ASSERT_EQ(sigaction(SIGUSR2, &sa, nullptr), 0);
+    test_helper::ScopedSigAction child_sigusr2(SIGUSR2, sig_handler_child, SA_RESTART);
 
     // Send a series of signals to the parent process, which should continue to interrupt the
     // parent's read syscall until the payload is written.

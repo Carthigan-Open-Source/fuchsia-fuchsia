@@ -134,9 +134,8 @@ TEST_P(ParameterizedUnixSocketTest, PeerWriteAfterReadShutdown) {
   ASSERT_EQ(0, socketpair(AF_UNIX, GetSocketType(), 0, fds));
   ASSERT_EQ(0, shutdown(fds[1], SHUT_RD));
 
-  auto old_handler = signal(SIGPIPE, SIG_IGN);
+  test_helper::ScopedSigAction ignore_sigpipe(SIGPIPE, SIG_IGN);
   ASSERT_THAT(write(fds[0], "0", 1), SyscallFailsWithErrno(EPIPE));
-  signal(SIGPIPE, old_handler);
 
   close(fds[0]);
   close(fds[1]);
@@ -148,9 +147,8 @@ TEST(UnixSocket, PeerWriteAfterCloseStream) {
   ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
   close(fds[1]);
 
-  auto old_handler = signal(SIGPIPE, SIG_IGN);
+  test_helper::ScopedSigAction ignore_sigpipe(SIGPIPE, SIG_IGN);
   ASSERT_THAT(write(fds[0], "0", 1), SyscallFailsWithErrno(EPIPE));
-  signal(SIGPIPE, old_handler);
 
   close(fds[0]);
 }
@@ -161,9 +159,8 @@ TEST(UnixSocket, PeerWriteAfterCloseDgram) {
   ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_DGRAM, 0, fds));
   close(fds[1]);
 
-  auto old_handler = signal(SIGPIPE, SIG_IGN);
+  test_helper::ScopedSigAction ignore_sigpipe(SIGPIPE, SIG_IGN);
   ASSERT_THAT(write(fds[0], "0", 1), SyscallFailsWithErrno(ECONNREFUSED));
-  signal(SIGPIPE, old_handler);
 
   close(fds[0]);
 }
@@ -174,13 +171,12 @@ TEST(UnixSocket, PeerWriteAfterCloseDgramTwice) {
   ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_DGRAM, 0, fds));
   close(fds[1]);
 
-  auto old_handler = signal(SIGPIPE, SIG_IGN);
+  test_helper::ScopedSigAction ignore_sigpipe(SIGPIPE, SIG_IGN);
   ASSERT_THAT(write(fds[0], "0", 1), SyscallFailsWithErrno(ECONNREFUSED));
 
   // Second write should return ENOTCONN because the socket was disconnected
   // by the first failed write.
   ASSERT_THAT(write(fds[0], "0", 1), SyscallFailsWithErrno(ENOTCONN));
-  signal(SIGPIPE, old_handler);
 
   close(fds[0]);
 }
@@ -192,10 +188,9 @@ TEST(UnixSocket, PeerWriteAfterShutdownAndCloseDgram) {
   ASSERT_EQ(0, shutdown(fds[1], SHUT_RD));
   close(fds[1]);
 
-  auto old_handler = signal(SIGPIPE, SIG_IGN);
+  test_helper::ScopedSigAction ignore_sigpipe(SIGPIPE, SIG_IGN);
   ASSERT_THAT(write(fds[0], "0", 1), SyscallFailsWithErrno(ECONNREFUSED));
   ASSERT_THAT(write(fds[0], "0", 1), SyscallFailsWithErrno(ENOTCONN));
-  signal(SIGPIPE, old_handler);
 
   close(fds[0]);
 }

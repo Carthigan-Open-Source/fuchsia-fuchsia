@@ -6,6 +6,7 @@
 
 #include <lib/fit/function.h>
 #include <lib/fit/result.h>
+#include <signal.h>
 #include <stdint.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
@@ -259,6 +260,22 @@ class ScopedSysctl {
   bool restore_ = false;
 };
 
+// Installs a signal action for `signum` and restores the previous action on destruction.
+class ScopedSigAction {
+ public:
+  ScopedSigAction(int signum, const struct sigaction &act);
+  ScopedSigAction(int signum, sighandler_t handler, int flags = 0);
+  ScopedSigAction(int signum, void (*sigaction_handler)(int, siginfo_t *, void *), int flags = 0);
+  ~ScopedSigAction();
+
+  ScopedSigAction(const ScopedSigAction &) = delete;
+  ScopedSigAction &operator=(const ScopedSigAction &) = delete;
+
+ private:
+  int signum_ = 0;
+  struct sigaction oldact_ = {};
+  bool active_ = false;
+};
 #define HANDLE_EINTR(x)                                     \
   ({                                                        \
     decltype(x) eintr_wrapper_result;                       \

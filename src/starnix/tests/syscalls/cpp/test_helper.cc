@@ -504,6 +504,39 @@ ScopedSysctl ScopedSysctl::PerfEventParanoid(int value) {
   return ScopedSysctl(kPerfEventParanoidPath, std::to_string(value));
 }
 
+ScopedSigAction::ScopedSigAction(int signum, const struct sigaction &act) : signum_(signum) {
+  int res = sigaction(signum_, &act, &oldact_);
+  EXPECT_THAT(res, SyscallSucceeds());
+  if (res == 0) {
+    active_ = true;
+  }
+}
+
+ScopedSigAction::ScopedSigAction(int signum, sighandler_t handler, int flags)
+    : ScopedSigAction(signum, [handler, flags] {
+        struct sigaction act = {};
+        act.sa_handler = handler;
+        act.sa_flags = flags;
+        sigemptyset(&act.sa_mask);
+        return act;
+      }()) {}
+
+ScopedSigAction::ScopedSigAction(int signum, void (*sigaction_handler)(int, siginfo_t *, void *),
+                                 int flags)
+    : ScopedSigAction(signum, [sigaction_handler, flags] {
+        struct sigaction act = {};
+        act.sa_sigaction = sigaction_handler;
+        act.sa_flags = flags | SA_SIGINFO;
+        sigemptyset(&act.sa_mask);
+        return act;
+      }()) {}
+
+ScopedSigAction::~ScopedSigAction() {
+  if (active_) {
+    EXPECT_THAT(sigaction(signum_, &oldact_, nullptr), SyscallSucceeds());
+  }
+}
+
 void waitForChildSucceeds(unsigned int waitFlag, int cloneFlags, int (*childRunFunction)(void *),
                           int (*parentRunFunction)(void *)) {
   CloneHelper cloneHelper;
@@ -893,16 +926,13 @@ static volatile void *expected_fault_address;
 testing::AssertionResult TestThatAccessSegfaults(void *test_address, AccessType type) {
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([test_address, type] {
-    struct sigaction action;
-    action.sa_sigaction = [](int signo, siginfo_t *info, void *ucontext) {
+    ScopedSigAction scoped_sigsegv(SIGSEGV, [](int signo, siginfo_t *info, void *ucontext) {
       if (signo == SIGSEGV && info->si_addr == expected_fault_address) {
         _exit(EXIT_SUCCESS);
       } else {
         _exit(EXIT_FAILURE);
       }
-    };
-    action.sa_flags = SA_SIGINFO;
-    SAFE_SYSCALL(sigaction(SIGSEGV, &action, nullptr));
+    });
     expected_fault_address = test_address;
     if (type == AccessType::Read) {
       *static_cast<volatile std::byte *>(test_address);
