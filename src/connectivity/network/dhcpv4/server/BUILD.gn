@@ -70,20 +70,9 @@ fuchsia_component("component") {
   ]
 }
 
-fuchsia_structured_config_values("default_config_values") {
-  cm_label = ":manifest"
-  values = {
-    persistent = false
-  }
-  visibility = [ ":*" ]
-}
-
 fuchsia_package("package") {
   package_name = "dhcpv4-server"
-  deps = [
-    ":component",
-    ":default_config_values",
-  ]
+  deps = [ ":component" ]
 }
 
 group("tests") {
