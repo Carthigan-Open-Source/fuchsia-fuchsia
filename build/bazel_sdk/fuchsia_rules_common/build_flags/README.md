@@ -718,3 +718,11 @@ Initially, the default `build_flags()` will likely be written manually,
 with `LINT` checks to ensure consistency with the GN definitions, however
 tooling will be introduced later to make this process much easier (exact
 details not discussed in the current document).
+
+## Feature Flags
+
+- **`feature_flag()`** (`@fuchsia_rules_common//build_flags:feature_flag.bzl`):
+  Declares a cycle-free build setting reflecting whether a toolchain feature
+  is enabled via `--features=<name>`, `transitive_features`, or `enabled_features`.
+  Because it does not depend on `cc_toolchain`, it can be safely referenced
+  by default build flags without circular dependencies.

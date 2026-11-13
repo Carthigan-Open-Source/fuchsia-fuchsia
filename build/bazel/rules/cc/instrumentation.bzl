@@ -14,17 +14,26 @@ visibility("private")
 _INSTRUMENTATION_FEATURES = [
     "asan",
     "coverage",
+    "coverage-cts",
     "coverage-rust",
+    "fuzzer",
+    "heapdump",
     "hwasan",
+    "instrumented",
     "lsan",
     "msan",
     "profile",
     "profile-rust",
+    "profile-use",
+    "profile-use-rust",
     "sancov",
     "tsan",
     "ubsan",
 ]
-# LINT.ThenChange(//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:sanitizer_features)
+# LINT.ThenChange(
+#     //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:sanitizer_features,
+#     //src/starnix/containers/linux_resource.bzl:instrumentation_features,
+# )
 
 CC_INSTRUMENTATION_ATTRS = {
     "disable_instrumentation": attr.bool(

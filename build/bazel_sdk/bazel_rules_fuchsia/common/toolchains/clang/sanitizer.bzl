@@ -16,10 +16,6 @@ load(
     "with_feature_set",
 )
 load(
-    "//common:toolchains/clang/cc_features.bzl",
-    "action_names",
-)
-load(
     "//common:toolchains/clang/feature_flag.bzl",
     "feature_flag",
 )
@@ -324,32 +320,13 @@ def get_sanitizer_features(
             ),
         ])
 
-    if is_fuchsia and use_default_build_flags:
-        # In-tree (when use_default_build_flags is True), UBSan's vptr check
-        # requires RTTI (matching _ubsan_remove_common_configs removing
-        # //build/config:no_rtti in //build/config/BUILDCONFIG.gn).
-        #
-        # Out-of-tree (when use_default_build_flags is False), prebuilt C++
-        # libraries in @fuchsia_sdk are compiled with -fno-rtti, so enabling
-        # -frtti in ubsan could cause undefined typeinfo symbol errors at link
-        # time when deriving from polymorphic SDK classes.
-        ubsan_flag_sets.append(
-            flag_set(
-                actions = action_names.all_cpp_compile_actions + ALL_CC_LINK_ACTION_NAMES,
-                flag_groups = [flag_group(flags = ["-frtti"])],
-            ),
-        )
-
     ubsan_feature = feature(
         name = "ubsan",
         enabled = "ubsan" in enabled_features,
         flag_sets = ubsan_flag_sets,
         implies = ["clang_sanitizer"],
     )
-    # LINT.ThenChange(
-    #   //build/config/BUILDCONFIG.gn:ubsan,
-    #   //build/config/sanitizers/BUILD.gn:ubsan,
-    # )
+    # LINT.ThenChange(//build/config/sanitizers/BUILD.gn:ubsan)
 
     # LINT.IfChange(sancov)
     sancov_feature = feature(

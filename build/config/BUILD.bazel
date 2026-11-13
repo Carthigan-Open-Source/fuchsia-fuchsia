@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("@bazel_skylib//lib:selects.bzl", "selects")
-load("@fuchsia_build_info//:args.bzl", "clang_ml_inliner")
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
 load(
@@ -191,7 +190,7 @@ compiler_build_flags(
     name = "icf",
     # This changes C/C++ semantics and might be incompatible with third-party
     # code that relies on function pointers comparison.
-    # TODO(https://fxbug,dev/572722205): Consider --icf=safe.
+    # TODO(https://fxbug.dev/572722205): Consider --icf=safe.
     # Assume GN condition 'is_pecoff == false && linker == "lld"' is always true in Bazel.
     linker_flags = ["--icf=all"],
     visibility = ["//visibility:public"],
@@ -570,13 +569,9 @@ build_flags(
 
 build_flags(
     name = "optimize_size",
-    cflags = ["-Os"] + (
-        [
-            # `release` uses AOT model embedded inside the compiler.
-            "-mllvm",
-            "-enable-ml-inliner=release",
-        ] if clang_ml_inliner else []
-    ),
+    # NOTE: -mllvm -enable-ml-inliner=release is injected by ml_inliner_feature in
+    # toolchain_utils.bzl so per-target features = ["-ml_inliner"] opt-outs work.
+    cflags = ["-Os"],
     ldflags = ["-Os"],
     rustflags = ["-Copt-level=s"],
 
@@ -619,8 +614,8 @@ build_flags(
 selects.config_setting_group(
     name = "toolchain_is_instrumented_or_lto",
     match_any = [
-        "//build/bazel/config/toolchain_tags/instrumented:true",
-        "//build/bazel/config/toolchain_tags/lto:true",
+        "//build/bazel/config/variant_features/instrumented:true",
+        "//build/bazel/config/variant_features/lto:true",
     ],
 )
 

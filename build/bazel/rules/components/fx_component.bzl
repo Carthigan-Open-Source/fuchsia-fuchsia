@@ -154,9 +154,16 @@ def _compile_fx_manifest(ctx, output_name = None, include_sources_info = True):
     # profile variants, matching `cm()` in //tools/cmc/build/cml.gni.
     # LINT.IfChange(debugdata_merge)
     debugdata_shard = None
-    if ctx.attr._is_profile[BuildSettingInfo].value:
+    if (
+        ctx.attr._profile_tag[BuildSettingInfo].value or
+        ctx.attr._profile_rust_tag[BuildSettingInfo].value
+    ):
         debugdata_shard = ctx.file._profile_shard
-    elif ctx.attr._is_coverage[BuildSettingInfo].value:
+    elif (
+        ctx.attr._coverage_tag[BuildSettingInfo].value or
+        ctx.attr._coverage_cts_tag[BuildSettingInfo].value or
+        ctx.attr._coverage_rust_tag[BuildSettingInfo].value
+    ):
         debugdata_shard = ctx.file._coverage_shard
 
     include_paths = [".", "sdk/lib"]
@@ -242,19 +249,33 @@ Each feature has an allowlist of targets that may use it in
         executable = True,
         cfg = "exec",
     ),
-    "_is_coverage": attr.label(
-        default = "//build/bazel/config/variables:is_coverage",
-    ),
-    "_is_profile": attr.label(
-        default = "//build/bazel/config/variables:is_profile",
+    "_profile_shard": attr.label(
+        default = "//build/config/profile:instrumentation_data.cml",
+        allow_single_file = [".cml"],
     ),
     "_coverage_shard": attr.label(
         default = "//sdk/lib/sys/testing:coverage.shard.cml",
         allow_single_file = [".cml"],
     ),
-    "_profile_shard": attr.label(
-        default = "//build/config/profile:instrumentation_data.cml",
-        allow_single_file = [".cml"],
+    "_profile_tag": attr.label(
+        default = "//build/bazel/config/variant_features:profile",
+        providers = [BuildSettingInfo],
+    ),
+    "_profile_rust_tag": attr.label(
+        default = "//build/bazel/config/variant_features:profile-rust",
+        providers = [BuildSettingInfo],
+    ),
+    "_coverage_tag": attr.label(
+        default = "//build/bazel/config/variant_features:coverage",
+        providers = [BuildSettingInfo],
+    ),
+    "_coverage_cts_tag": attr.label(
+        default = "//build/bazel/config/variant_features:coverage-cts",
+        providers = [BuildSettingInfo],
+    ),
+    "_coverage_rust_tag": attr.label(
+        default = "//build/bazel/config/variant_features:coverage-rust",
+        providers = [BuildSettingInfo],
     ),
 }
 
