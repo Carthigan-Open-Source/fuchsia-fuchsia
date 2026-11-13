@@ -31,6 +31,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -63,6 +64,16 @@ class RealmRoot final {
   // |on_teardown_complete| will be invoked when Component Manager has completed
   // the realm teardown.
   void Teardown(ScopedChild::TeardownCallback on_teardown_complete) ZX_AVAILABLE_SINCE(10);
+
+  // Natural bindings overload of |Teardown|.
+  template <typename Callback,
+            typename = std::enable_if_t<std::conjunction_v<
+                std::negation<
+                    std::is_invocable_r<void, Callback, fit::result<fuchsia::component::Error>>>,
+                std::is_invocable_r<void, Callback, fit::result<fuchsia_component::Error>>>>>
+  void Teardown(Callback&& on_teardown_complete) ZX_AVAILABLE_SINCE(NEXT) {
+    root_.Teardown(dispatcher_, std::forward<Callback>(on_teardown_complete));
+  }
 
   // Returns reference to underlying |ScopedChild| object. Note that this object
   // will be destroyed if |Teardown| is invoked. In that scenario, using this
@@ -139,6 +150,11 @@ class Realm final {
                               fuchsia::component::decl::Component& decl,
                               const ChildOptions& options = kDefaultChildOptions);
 
+  // Natural bindings overload of |AddChildRealmFromDecl|.
+  Realm AddChildRealmFromDecl(const std::string& child_name, fuchsia_component_decl::Component decl,
+                              const ChildOptions& options = kDefaultChildOptions)
+      ZX_AVAILABLE_SINCE(NEXT);
+
   // Route a capability from one child to another.
   Realm& AddRoute(Route route);
 
@@ -160,11 +176,18 @@ class Realm final {
   // Adds Configuration Capabilities to the root realm.
   Realm& AddConfiguration(std::vector<ConfigCapability> configurations);
 
-  // Adds a capability to the root realm.
+  // Adds a capability to the realm.
   Realm& AddCapability(fuchsia::component::decl::Capability capability);
+  Realm& AddCapability(fuchsia_component_decl::Capability capability) ZX_AVAILABLE_SINCE(NEXT);
+
+  // Adds a dictionary capability with |name| to the realm.
+  Realm& AddDictionary(std::string_view name) ZX_AVAILABLE_SINCE(NEXT);
 
   Realm& AddCollection(fuchsia::component::decl::Collection collection);
+  Realm& AddCollection(fuchsia_component_decl::Collection collection) ZX_AVAILABLE_SINCE(NEXT);
+
   Realm& AddEnvironment(fuchsia::component::decl::Environment environment);
+  Realm& AddEnvironment(fuchsia_component_decl::Environment environment) ZX_AVAILABLE_SINCE(NEXT);
 
   // Fetches the Component decl of the given child. This operation is only
   // supported for:
@@ -195,9 +218,12 @@ class Realm final {
   // * An automatically generated realm (such as the root)
   void ReplaceComponentDecl(const std::string& child_name,
                             fuchsia::component::decl::Component decl);
+  void ReplaceComponentDecl(const std::string& child_name, fuchsia_component_decl::Component decl)
+      ZX_AVAILABLE_SINCE(NEXT);
 
   // Updates the Component decl of this Realm.
   void ReplaceRealmDecl(fuchsia::component::decl::Component decl);
+  void ReplaceRealmDecl(fuchsia_component_decl::Component decl) ZX_AVAILABLE_SINCE(NEXT);
 
   friend class RealmBuilder;
 
@@ -210,6 +236,16 @@ class Realm final {
 
   Realm& AddLocalChildImpl(const std::string& child_name, LocalComponentKind local_impl,
                            const ChildOptions& options = kDefaultChildOptions);
+  Realm AddChildRealmFromDeclImpl(const std::string& child_name,
+                                  fuchsia_component_decl::Component decl,
+                                  const ChildOptions& options);
+  Realm& AddCapabilityImpl(fuchsia_component_decl::Capability capability);
+  Realm& AddDictionaryImpl(std::string_view name);
+  Realm& AddCollectionImpl(fuchsia_component_decl::Collection collection);
+  Realm& AddEnvironmentImpl(fuchsia_component_decl::Environment environment);
+  void ReplaceComponentDeclImpl(const std::string& child_name,
+                                fuchsia_component_decl::Component decl);
+  void ReplaceRealmDeclImpl(fuchsia_component_decl::Component decl);
 
   fidl::SyncClient<fuchsia_component_test::Realm> realm_proxy_;
   std::shared_ptr<internal::LocalComponentRunner::Builder> runner_builder_;
@@ -223,6 +259,7 @@ class RealmBuilder final {
   // |svc| must outlive the RealmBuilder object and created Realm object.
   // If it's nullptr, then the current process' "/svc" namespace entry is used.
   static RealmBuilder Create(std::shared_ptr<sys::ServiceDirectory> svc = nullptr);
+  static RealmBuilder Create(fidl::ClientEnd<fuchsia_io::Directory> svc) ZX_AVAILABLE_SINCE(NEXT);
 
   // Same as above but the Realm will contain the contents of the manifest
   // located in the test package at the path indicated by the fragment-only URL
@@ -230,6 +267,9 @@ class RealmBuilder final {
   // https://fuchsia.dev/fuchsia-src/reference/components/url#relative-fragment-only).
   static RealmBuilder CreateFromRelativeUrl(std::string_view fragment_only_url,
                                             std::shared_ptr<sys::ServiceDirectory> svc = nullptr);
+  static RealmBuilder CreateFromRelativeUrl(std::string_view fragment_only_url,
+                                            fidl::ClientEnd<fuchsia_io::Directory> svc)
+      ZX_AVAILABLE_SINCE(NEXT);
 
   RealmBuilder(RealmBuilder&&) = default;
   RealmBuilder& operator=(RealmBuilder&&) = default;
@@ -260,6 +300,9 @@ class RealmBuilder final {
   Realm AddChildRealmFromDecl(const std::string& child_name,
                               fuchsia::component::decl::Component& decl,
                               const ChildOptions& options = kDefaultChildOptions);
+  Realm AddChildRealmFromDecl(const std::string& child_name, fuchsia_component_decl::Component decl,
+                              const ChildOptions& options = kDefaultChildOptions)
+      ZX_AVAILABLE_SINCE(NEXT);
 
   // Route a capability for the root realm being constructed.
   // See |Realm.AddRoute| for more details.
@@ -281,6 +324,19 @@ class RealmBuilder final {
 
   // Adds a capability to the root realm.
   RealmBuilder& AddCapability(fuchsia::component::decl::Capability capability);
+  RealmBuilder& AddCapability(fuchsia_component_decl::Capability capability)
+      ZX_AVAILABLE_SINCE(NEXT);
+
+  // Adds a dictionary capability with |name| to the root realm.
+  RealmBuilder& AddDictionary(std::string_view name) ZX_AVAILABLE_SINCE(NEXT);
+
+  // Adds a collection to the root realm.
+  RealmBuilder& AddCollection(fuchsia_component_decl::Collection collection)
+      ZX_AVAILABLE_SINCE(NEXT);
+
+  // Adds an environment to the root realm.
+  RealmBuilder& AddEnvironment(fuchsia_component_decl::Environment environment)
+      ZX_AVAILABLE_SINCE(NEXT);
 
   // Replaces the value of a given configuration field for the root realm.
   RealmBuilder& SetConfigValue(const std::string& name, const std::string& key, ConfigValue value);
@@ -296,9 +352,12 @@ class RealmBuilder final {
   // See |Realm.GetRealmDecl| for more details.
   void ReplaceComponentDecl(const std::string& child_name,
                             fuchsia::component::decl::Component decl);
+  void ReplaceComponentDecl(const std::string& child_name, fuchsia_component_decl::Component decl)
+      ZX_AVAILABLE_SINCE(NEXT);
 
   // Updates the Component decl of this root realm.
   void ReplaceRealmDecl(fuchsia::component::decl::Component decl);
+  void ReplaceRealmDecl(fuchsia_component_decl::Component decl) ZX_AVAILABLE_SINCE(NEXT);
 
   // Set the name of the collection that the realm will be added to.
   // By default this is set to |kDefaultCollection|.

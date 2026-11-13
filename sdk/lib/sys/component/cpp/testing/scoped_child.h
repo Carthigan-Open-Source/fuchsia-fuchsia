@@ -28,6 +28,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 namespace component_testing {
 
@@ -62,6 +64,22 @@ class ScopedChild final {
   static ScopedChild New(std::string collection, std::string url,
                          std::shared_ptr<sys::ServiceDirectory> svc = nullptr);
 
+  // Create a dynamic child component using the fuchsia.component.Realm API.
+  static ScopedChild New(fidl::ClientEnd<fuchsia_component::Realm> realm, std::string collection,
+                         std::string name, std::string url) ZX_AVAILABLE_SINCE(NEXT);
+
+  // Same as above with a randomly generated `name`.
+  static ScopedChild New(fidl::ClientEnd<fuchsia_component::Realm> realm, std::string collection,
+                         std::string url) ZX_AVAILABLE_SINCE(NEXT);
+
+  // Create a dynamic child component using the fuchsia.component.Realm API via `svc`.
+  static ScopedChild New(std::string collection, std::string name, std::string url,
+                         fidl::ClientEnd<fuchsia_io::Directory> svc) ZX_AVAILABLE_SINCE(NEXT);
+
+  // Same as above with a randomly generated `name`.
+  static ScopedChild New(std::string collection, std::string url,
+                         fidl::ClientEnd<fuchsia_io::Directory> svc) ZX_AVAILABLE_SINCE(NEXT);
+
   ~ScopedChild();
 
   ScopedChild(ScopedChild&&) = default;
@@ -71,10 +89,22 @@ class ScopedChild final {
   ScopedChild& operator=(const ScopedChild&) = delete;
 
   using TeardownCallback = fit::function<void(fit::result<fuchsia::component::Error>)>;
+  using NaturalTeardownCallback = fit::function<void(fit::result<fuchsia_component::Error>)>;
+
   // Calls fuchsia.component/Realm.DestroyChild asynchronously on |dispatcher|.
   // |callback| will be invoked when Component Manager has completed
   // the realm teardown.
   void Teardown(async_dispatcher_t* dispatcher, TeardownCallback callback);
+
+  // Natural bindings overload of |Teardown|.
+  template <typename Callback,
+            typename = std::enable_if_t<std::conjunction_v<
+                std::negation<
+                    std::is_invocable_r<void, Callback, fit::result<fuchsia::component::Error>>>,
+                std::is_invocable_r<void, Callback, fit::result<fuchsia_component::Error>>>>>
+  void Teardown(async_dispatcher_t* dispatcher, Callback&& callback) ZX_AVAILABLE_SINCE(NEXT) {
+    TeardownNatural(dispatcher, NaturalTeardownCallback(std::forward<Callback>(callback)));
+  }
 
   // Connect to an interface in the exposed directory of the child component.
   //
@@ -119,6 +149,12 @@ class ScopedChild final {
     return Connect(Interface::Name_, request.TakeChannel());
   }
 
+  // ServerEnd variant of |Connect| for natural/wire protocols.
+  template <typename Protocol, typename = std::enable_if_t<fidl::IsProtocolV<Protocol>>>
+  zx_status_t Connect(fidl::ServerEnd<Protocol> server_end) const ZX_AVAILABLE_SINCE(NEXT) {
+    return Connect(std::string(fidl::DiscoverableProtocolName<Protocol>), server_end.TakeChannel());
+  }
+
   // Connect to an interface in the exposed directory using the supplied
   // channel.
   zx_status_t Connect(const std::string& interface_name, zx::channel request) const;
@@ -161,6 +197,19 @@ class ScopedChild final {
     ZX_ASSERT_MSG(status.ok(), "Cloning exposed directory failed: %s", status.status_string());
   }
 
+  // Clone the exposed directory into a natural/wire ServerEnd.
+  void CloneExposedDir(fidl::ServerEnd<fuchsia_io::Directory> directory_request) const
+      ZX_AVAILABLE_SINCE(NEXT) {
+    fidl::OneWayStatus status =
+        fidl::WireCall(
+            fidl::UnownedClientEnd<fuchsia_io::Directory>(exposed_dir_.unowned_channel()))
+            ->Clone(fidl::ServerEnd<fuchsia_unknown::Cloneable>(directory_request.TakeChannel()));
+    ZX_ASSERT_MSG(status.ok(), "Cloning exposed directory failed: %s", status.status_string());
+  }
+
+  // Returns an unowned client end to the underlying exposed directory.
+  fidl::UnownedClientEnd<fuchsia_io::Directory> exposed_dir() const ZX_AVAILABLE_SINCE(NEXT);
+
   // Returns reference to underlying exposed directory handle.
   const fuchsia::io::DirectorySyncPtr& exposed() const ZX_AVAILABLE_SINCE(11);
 
@@ -170,8 +219,14 @@ class ScopedChild final {
  private:
   friend class RealmBuilder;
 
+  static ScopedChild NewFromRealm(fidl::ClientEnd<fuchsia_component::Realm> realm,
+                                  std::string collection, std::optional<std::string> name,
+                                  std::string url);
+
   static ScopedChild NewFromClientEnd(std::string collection, std::optional<std::string> name,
                                       std::string url, fidl::ClientEnd<fuchsia_io::Directory> svc);
+
+  void TeardownNatural(async_dispatcher_t* dispatcher, NaturalTeardownCallback callback);
 
   ScopedChild(fidl::ClientEnd<fuchsia_io::Directory> svc,
               fuchsia_component_decl::ChildRef child_ref,

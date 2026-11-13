@@ -14,17 +14,20 @@
 #include <fuchsia/io/cpp/fidl.h>
 #include <fuchsia/mem/cpp/fidl.h>
 #include <lib/async/dispatcher.h>
+#include <lib/component/incoming/cpp/protocol.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/fdio/namespace.h>
 #include <lib/fit/function.h>
 #include <lib/sys/cpp/outgoing_directory.h>
 #include <lib/sys/cpp/service_directory.h>
+#include <lib/zx/result.h>
 #include <zircon/availability.h>
 
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -247,6 +250,24 @@ class LocalCppComponent : public LocalComponentImplBase {
   //
   // This method is not valid until |OnStart()| is invoked.
   component::OutgoingDirectory* outgoing();
+
+  // Opens a handle to "/svc" in the namespace object returned by `ns()`.
+  //
+  // This method is not valid until |OnStart()| is invoked.
+  zx::result<fidl::ClientEnd<fuchsia_io::Directory>> svc() ZX_AVAILABLE_SINCE(NEXT);
+
+  // Connects to `Protocol` in the component's "/svc" namespace directory.
+  //
+  // This method is not valid until |OnStart()| is invoked.
+  template <typename Protocol, typename = std::enable_if_t<fidl::IsProtocolV<Protocol>>>
+  zx::result<fidl::ClientEnd<Protocol>> Connect(
+      std::string_view name = fidl::DiscoverableProtocolName<Protocol>) ZX_AVAILABLE_SINCE(NEXT) {
+    zx::result<fidl::ClientEnd<fuchsia_io::Directory>> svc_dir = svc();
+    if (svc_dir.is_error()) {
+      return svc_dir.take_error();
+    }
+    return component::ConnectAt<Protocol>(*svc_dir, name);
+  }
 
  private:
   zx_status_t SetOutgoingDirectory(zx::channel outgoing_dir,

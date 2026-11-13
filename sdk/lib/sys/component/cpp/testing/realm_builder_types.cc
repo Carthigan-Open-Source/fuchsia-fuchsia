@@ -106,6 +106,20 @@ component::OutgoingDirectory* LocalCppComponent::outgoing() {
   return outgoing_dir_.get();
 }
 
+zx::result<fidl::ClientEnd<fuchsia_io::Directory>> LocalCppComponent::svc() {
+  ZX_ASSERT_MSG(initialized_,
+                "LocalCppComponent::svc() cannot be called until RealmBuilder calls Initialize()");
+
+  auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+  zx_status_t status = fdio_ns_open3(namespace_, kSvcDirectoryPath, kSvcDirectoryFlags,
+                                     server.TakeChannel().release());
+  if (status != ZX_OK) {
+    return zx::error(status);
+  }
+
+  return zx::ok(std::move(client));
+}
+
 void LocalComponentImplBase::Exit(zx_status_t return_code) {
   ZX_ASSERT_MSG(
       initialized_,

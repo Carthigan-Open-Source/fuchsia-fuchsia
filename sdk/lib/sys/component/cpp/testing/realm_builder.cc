@@ -105,11 +105,23 @@ Realm Realm::AddChildRealm(const std::string& child_name, const ChildOptions& op
 Realm Realm::AddChildRealmFromDecl(const std::string& child_name,
                                    fuchsia::component::decl::Component& decl,
                                    const ChildOptions& options) {
+  return AddChildRealmFromDeclImpl(child_name, fidl::HLCPPToNatural(std::move(decl)), options);
+}
+
+Realm Realm::AddChildRealmFromDecl(const std::string& child_name,
+                                   fuchsia_component_decl::Component decl,
+                                   const ChildOptions& options) {
+  return AddChildRealmFromDeclImpl(child_name, std::move(decl), options);
+}
+
+Realm Realm::AddChildRealmFromDeclImpl(const std::string& child_name,
+                                       fuchsia_component_decl::Component decl,
+                                       const ChildOptions& options) {
   auto [client_end, server_end] = fidl::Endpoints<fuchsia_component_test::Realm>::Create();
   ZX_COMPONENT_ASSERT_RESULT_OK("Realm/AddChildRealmFromDecl",
                                 realm_proxy_->AddChildRealmFromDecl({{
                                     .name = child_name,
-                                    .decl = fidl::HLCPPToNatural(std::move(decl)),
+                                    .decl = std::move(decl),
                                     .options = internal::ConvertToFidl(options),
                                     .child_realm = std::move(server_end),
                                 }}));
@@ -194,40 +206,86 @@ Realm& Realm::AddConfiguration(std::vector<ConfigCapability> configurations) {
 }
 
 Realm& Realm::AddCapability(fuchsia::component::decl::Capability capability) {
+  return AddCapabilityImpl(fidl::HLCPPToNatural(std::move(capability)));
+}
+
+Realm& Realm::AddCapability(fuchsia_component_decl::Capability capability) {
+  return AddCapabilityImpl(std::move(capability));
+}
+
+Realm& Realm::AddCapabilityImpl(fuchsia_component_decl::Capability capability) {
   ZX_COMPONENT_ASSERT_RESULT_OK(
-      "Realm/AddCapability",
-      realm_proxy_->AddCapability({{.capability = fidl::HLCPPToNatural(std::move(capability))}}));
+      "Realm/AddCapability", realm_proxy_->AddCapability({{.capability = std::move(capability)}}));
   return *this;
 }
 
+Realm& Realm::AddDictionary(std::string_view name) { return AddDictionaryImpl(name); }
+
+Realm& Realm::AddDictionaryImpl(std::string_view name) {
+  fuchsia_component_decl::Dictionary dictionary{{.name = std::string(name)}};
+  return AddCapabilityImpl(
+      fuchsia_component_decl::Capability::WithDictionary(std::move(dictionary)));
+}
+
 Realm& Realm::AddCollection(fuchsia::component::decl::Collection collection) {
+  return AddCollectionImpl(fidl::HLCPPToNatural(std::move(collection)));
+}
+
+Realm& Realm::AddCollection(fuchsia_component_decl::Collection collection) {
+  return AddCollectionImpl(std::move(collection));
+}
+
+Realm& Realm::AddCollectionImpl(fuchsia_component_decl::Collection collection) {
   ZX_COMPONENT_ASSERT_RESULT_OK(
-      "Realm/AddCollection",
-      realm_proxy_->AddCollection({{.collection = fidl::HLCPPToNatural(std::move(collection))}}));
+      "Realm/AddCollection", realm_proxy_->AddCollection({{.collection = std::move(collection)}}));
   return *this;
 }
 
 Realm& Realm::AddEnvironment(fuchsia::component::decl::Environment environment) {
-  ZX_COMPONENT_ASSERT_RESULT_OK("Realm/AddEnvironment",
-                                realm_proxy_->AddEnvironment({{
-                                    .environment = fidl::HLCPPToNatural(std::move(environment)),
-                                }}));
+  return AddEnvironmentImpl(fidl::HLCPPToNatural(std::move(environment)));
+}
+
+Realm& Realm::AddEnvironment(fuchsia_component_decl::Environment environment) {
+  return AddEnvironmentImpl(std::move(environment));
+}
+
+Realm& Realm::AddEnvironmentImpl(fuchsia_component_decl::Environment environment) {
+  ZX_COMPONENT_ASSERT_RESULT_OK(
+      "Realm/AddEnvironment",
+      realm_proxy_->AddEnvironment({{.environment = std::move(environment)}}));
   return *this;
 }
 
 void Realm::ReplaceComponentDecl(const std::string& child_name,
                                  fuchsia::component::decl::Component decl) {
-  ZX_COMPONENT_ASSERT_RESULT_OK("Realm/ReplaceComponentDecl",
-                                realm_proxy_->ReplaceComponentDecl({{
-                                    .name = child_name,
-                                    .component_decl = fidl::HLCPPToNatural(std::move(decl)),
-                                }}));
+  ReplaceComponentDeclImpl(child_name, fidl::HLCPPToNatural(std::move(decl)));
+}
+
+void Realm::ReplaceComponentDecl(const std::string& child_name,
+                                 fuchsia_component_decl::Component decl) {
+  ReplaceComponentDeclImpl(child_name, std::move(decl));
+}
+
+void Realm::ReplaceComponentDeclImpl(const std::string& child_name,
+                                     fuchsia_component_decl::Component decl) {
+  ZX_COMPONENT_ASSERT_RESULT_OK("Realm/ReplaceComponentDecl", realm_proxy_->ReplaceComponentDecl({{
+                                                                  .name = child_name,
+                                                                  .component_decl = std::move(decl),
+                                                              }}));
 }
 
 void Realm::ReplaceRealmDecl(fuchsia::component::decl::Component decl) {
+  ReplaceRealmDeclImpl(fidl::HLCPPToNatural(std::move(decl)));
+}
+
+void Realm::ReplaceRealmDecl(fuchsia_component_decl::Component decl) {
+  ReplaceRealmDeclImpl(std::move(decl));
+}
+
+void Realm::ReplaceRealmDeclImpl(fuchsia_component_decl::Component decl) {
   ZX_COMPONENT_ASSERT_RESULT_OK(
       "Realm/ReplaceRealmDecl",
-      realm_proxy_->ReplaceRealmDecl({{.component_decl = fidl::HLCPPToNatural(std::move(decl))}}));
+      realm_proxy_->ReplaceRealmDecl({{.component_decl = std::move(decl)}}));
 }
 
 fuchsia::component::decl::Component Realm::GetComponentDecl(const std::string& child_name) {
@@ -269,9 +327,18 @@ RealmBuilder RealmBuilder::Create(std::shared_ptr<sys::ServiceDirectory> svc) {
   return CreateImpl(std::nullopt, ToNaturalSvc(std::move(svc)));
 }
 
+RealmBuilder RealmBuilder::Create(fidl::ClientEnd<fuchsia_io::Directory> svc) {
+  return CreateImpl(std::nullopt, std::move(svc));
+}
+
 RealmBuilder RealmBuilder::CreateFromRelativeUrl(std::string_view fragment_only_url,
                                                  std::shared_ptr<sys::ServiceDirectory> svc) {
   return CreateImpl(fragment_only_url, ToNaturalSvc(std::move(svc)));
+}
+
+RealmBuilder RealmBuilder::CreateFromRelativeUrl(std::string_view fragment_only_url,
+                                                 fidl::ClientEnd<fuchsia_io::Directory> svc) {
+  return CreateImpl(fragment_only_url, std::move(svc));
 }
 
 RealmBuilder RealmBuilder::CreateImpl(std::optional<std::string_view> fragment_only_url,
@@ -343,6 +410,13 @@ Realm RealmBuilder::AddChildRealmFromDecl(const std::string& child_name,
   return root_.AddChildRealmFromDecl(child_name, decl, options);
 }
 
+Realm RealmBuilder::AddChildRealmFromDecl(const std::string& child_name,
+                                          fuchsia_component_decl::Component decl,
+                                          const ChildOptions& options) {
+  ZX_ASSERT_MSG(!child_name.empty(), "child_name can't be empty");
+  return root_.AddChildRealmFromDeclImpl(child_name, std::move(decl), options);
+}
+
 RealmBuilder& RealmBuilder::AddRoute(Route route) {
   ZX_ASSERT_MSG(!route.capabilities.empty(), "route.capabilities can't be empty");
   ZX_ASSERT_MSG(!route.targets.empty(), "route.targets can't be empty");
@@ -377,6 +451,26 @@ RealmBuilder& RealmBuilder::AddCapability(fuchsia::component::decl::Capability c
   return *this;
 }
 
+RealmBuilder& RealmBuilder::AddCapability(fuchsia_component_decl::Capability capability) {
+  root_.AddCapabilityImpl(std::move(capability));
+  return *this;
+}
+
+RealmBuilder& RealmBuilder::AddDictionary(std::string_view name) {
+  root_.AddDictionaryImpl(name);
+  return *this;
+}
+
+RealmBuilder& RealmBuilder::AddCollection(fuchsia_component_decl::Collection collection) {
+  root_.AddCollectionImpl(std::move(collection));
+  return *this;
+}
+
+RealmBuilder& RealmBuilder::AddEnvironment(fuchsia_component_decl::Environment environment) {
+  root_.AddEnvironmentImpl(std::move(environment));
+  return *this;
+}
+
 RealmBuilder& RealmBuilder::SetConfigValue(const std::string& name, const std::string& key,
                                            ConfigValue value) {
   root_.SetConfigValue(name, key, std::move(value));
@@ -388,8 +482,17 @@ void RealmBuilder::ReplaceComponentDecl(const std::string& child_name,
   root_.ReplaceComponentDecl(child_name, std::move(decl));
 }
 
+void RealmBuilder::ReplaceComponentDecl(const std::string& child_name,
+                                        fuchsia_component_decl::Component decl) {
+  root_.ReplaceComponentDeclImpl(child_name, std::move(decl));
+}
+
 void RealmBuilder::ReplaceRealmDecl(fuchsia::component::decl::Component decl) {
   root_.ReplaceRealmDecl(std::move(decl));
+}
+
+void RealmBuilder::ReplaceRealmDecl(fuchsia_component_decl::Component decl) {
+  root_.ReplaceRealmDeclImpl(std::move(decl));
 }
 
 fuchsia::component::decl::Component RealmBuilder::GetComponentDecl(const std::string& child_name) {
