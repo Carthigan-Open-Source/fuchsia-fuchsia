@@ -2290,6 +2290,7 @@ class InjectNinjaArgsTest(MainBuildTestBase):
             self.assertIn("--action_metrics_output", injected)
             self.assertIn("--chrome_trace", injected)
             self.assertNotIn("--jobserver", injected)
+            self.assertNotIn("--jobserver-pool", injected)
             idx = injected.index("--chrome_trace")
             self.assertEqual(
                 injected[idx + 1],
@@ -2305,7 +2306,8 @@ class InjectNinjaArgsTest(MainBuildTestBase):
             with self.mock_invocation_context():
                 invocation = main_build.BuildInvocation(context)
                 injected = invocation._inject_ninja_args(["ninja", "target"])
-                self.assertIn("--jobserver", injected)
+                self.assertIn("--jobserver-pool", injected)
+                self.assertNotIn("--jobserver", injected)
                 self.assertEqual(injected[-1], "target")
                 self.mock_read_json.assert_called_once_with(context.args_json)
 
@@ -2318,12 +2320,13 @@ class InjectNinjaArgsTest(MainBuildTestBase):
                 injected = invocation._inject_ninja_args(
                     ["ninja", "--jobserver", "target"]
                 )
+                self.assertNotIn("--jobserver-pool", injected)
                 self.assertEqual(injected.count("--jobserver"), 1)
                 injected_pool = invocation._inject_ninja_args(
                     ["ninja", "--jobserver-pool", "target"]
                 )
                 self.assertNotIn("--jobserver", injected_pool)
-                self.assertIn("--jobserver-pool", injected_pool)
+                self.assertEqual(injected_pool.count("--jobserver-pool"), 1)
 
 
 class NewBuildCommandExecutionTest(MainBuildTestBase):

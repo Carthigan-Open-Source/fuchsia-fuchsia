@@ -1740,7 +1740,7 @@ class BuildInvocation(object):
             and "--jobserver" not in remaining_args
             and "--jobserver-pool" not in remaining_args
         ):
-            injected.append("--jobserver")
+            injected.append("--jobserver-pool")
         return injected + list(remaining_args)
 
 

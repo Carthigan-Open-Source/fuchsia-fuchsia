@@ -69,7 +69,7 @@ shared by participating clients (e.g. compiler, linkers, or even build tools).
 The Fuchsia-specific Ninja binary can act both as a client or a server for the
 protocol.
 
-You can enable server mode through the `--jobserver` command-line flag, or
+You can enable server mode through the `--jobserver-pool` command-line flag, or
 setting `NINJA_JOBSERVER=1` in the environment, when starting Ninja.
 
 When Ninja starts, client mode is enabled automatically by looking at the

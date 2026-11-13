@@ -472,12 +472,12 @@ TEST_fx-build-no-summarize-failures() {
 
 TEST_fx-build-with-gn-label-and-enable_jobserver() {
     setup_build_test
-    # Verify that enable_jobserver=true in args.gn sets the Ninja --jobserver flag.
+    # Verify that enable_jobserver=true in args.gn sets the Ninja --jobserver-pool flag.
     echo "{ \"enable_jobserver\": true }" > "${TEST_BUILD_DIR}/args.json"
     setup_build_api_results "//src:foo" "obj/src/foo"
     export FX_BUILD_DRY_RUN=1
     BT_EXPECT "${fx}" build //src:foo ">" stdout.txt
-    BT_EXPECT grep -q -e "--jobserver" stdout.txt
+    BT_EXPECT grep -q -e "--jobserver-pool" stdout.txt
     BT_EXPECT grep -q "obj/src/foo" stdout.txt
 }
 
