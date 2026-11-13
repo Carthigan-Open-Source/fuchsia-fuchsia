@@ -13,6 +13,7 @@
   `jiri fetch-packages -local-manifest-project=fuchsia`
   -->
   <imports>
+    <localimport file="bazel_oot"/>
     <localimport file="cts"/>
     <localimport file="firmware"/>
     <localimport file="starnix"/>

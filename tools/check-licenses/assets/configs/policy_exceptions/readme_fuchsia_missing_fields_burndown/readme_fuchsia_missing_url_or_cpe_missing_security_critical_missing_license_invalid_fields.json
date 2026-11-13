@@ -19,6 +19,7 @@
                     "prebuilt/third_party/android/aemu/release/linux-x64",
                     "prebuilt/third_party/android/gbl/mainline",
                     "prebuilt/third_party/bazel/linux-x64/install_base/embedded_tools/third_party/py/six",
+                    "prebuilt/third_party/bazel_oot/linux-x64/install_base/embedded_tools/third_party/py/six",
                     "prebuilt/third_party/binutils-gdb/linux-x64",
                     "prebuilt/third_party/clang/linux-x64",
                     "prebuilt/third_party/cmake/linux-x64",
@@ -141,6 +142,7 @@
                     "tools/check-licenses/assets/readmes/prebuilt/third_party/android/aemu/release/linux-x64",
                     "tools/check-licenses/assets/readmes/prebuilt/third_party/android/gbl/mainline",
                     "tools/check-licenses/assets/readmes/prebuilt/third_party/bazel/linux-x64/install_base/embedded_tools/third_party/py/six",
+                    "tools/check-licenses/assets/readmes/prebuilt/third_party/bazel_oot/linux-x64/install_base/embedded_tools/third_party/py/six",
                     "tools/check-licenses/assets/readmes/prebuilt/third_party/binutils-gdb/linux-x64",
                     "tools/check-licenses/assets/readmes/prebuilt/third_party/clang/linux-x64",
                     "tools/check-licenses/assets/readmes/prebuilt/third_party/cmake/linux-x64",
@@ -256,9 +258,11 @@
                 "description": "Found unknown/invalid fields | Missing required field 'License' | Missing required field 'Security Critical' | Missing required fields. Must specify either ('URL' AND 'Revision') OR ('CPEPrefix' AND 'Version') | Out-of-tree asset README will take priority. | Warning, project has multiple READMEs",
                 "paths": [
                     "prebuilt/third_party/bazel/linux-x64",
+                    "prebuilt/third_party/bazel_oot/linux-x64",
                     "third_party/cobalt/third_party/boringssl",
                     "third_party/rapidjson",
                     "tools/check-licenses/assets/readmes/prebuilt/third_party/bazel/linux-x64",
+                    "tools/check-licenses/assets/readmes/prebuilt/third_party/bazel_oot/linux-x64",
                     "tools/check-licenses/assets/readmes/third_party/cobalt/third_party/boringssl",
                     "tools/check-licenses/assets/readmes/third_party/rapidjson"
                 ]
