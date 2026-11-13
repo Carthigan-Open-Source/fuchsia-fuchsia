@@ -56,6 +56,7 @@ test_suite(
         "//src/connectivity/bluetooth/testing/test-call-manager:tests",
         "//src/connectivity/bluetooth/testing/test-harness-tests:tests",
         "//src/connectivity/bluetooth/testing/test-rfcomm-client:tests",
+        "//src/connectivity/bluetooth/tools/bt-avdtp-tool:tests",
         "//src/connectivity/bluetooth/tools/bt-avrcp-controller:tests",
         "//src/connectivity/bluetooth/tools/bt-bredr-profile:tests",
         "//src/connectivity/bluetooth/tools/bt-cli:tests",
