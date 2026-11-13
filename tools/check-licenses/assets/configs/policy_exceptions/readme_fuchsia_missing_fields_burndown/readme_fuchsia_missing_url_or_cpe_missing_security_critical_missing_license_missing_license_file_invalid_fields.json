@@ -5,8 +5,6 @@
                 "bug": "b/514317894",
                 "description": "Found unknown/invalid fields | License File does not exist | Missing required field 'License' | Missing required field 'Security Critical' | Missing required fields. Must specify either ('URL' AND 'Revision') OR ('CPEPrefix' AND 'Version')",
                 "paths": [
-                    "build/secondary/third_party/alacritty",
-                    "build/secondary/third_party/ogg",
                     "prebuilt/third_party/bazel/linux-x64/install_base/embedded_tools/third_party/zlib",
                     "prebuilt/third_party/bazel_oot/linux-x64/install_base/embedded_tools/third_party/zlib",
                     "prebuilt/third_party/chrome_latest/arch/x64",
