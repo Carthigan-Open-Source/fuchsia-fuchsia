@@ -25,6 +25,7 @@ use fxfs::blob_metadata::{
 };
 use fxfs::errors::FxfsError;
 use fxfs::object_handle::ObjectHandle;
+use fxfs::object_store::allocator::Preallocation;
 use fxfs::object_store::directory::{ReplacedChild, replace_child_with_object};
 use fxfs::object_store::transaction::{LockKey, lock_keys};
 use fxfs::object_store::{
@@ -143,6 +144,12 @@ pub struct DeliveryBlobWriter {
     write_buffer: Vec<u8>,
     /// How many bytes from `write_buffer` have been written to disk so far.
     payload_persisted: u64,
+    /// Remaining bytes we know (or estimate) will still be written to storage, set once headers
+    /// are decoded.  Blobs at or below `PAYLOAD_BUFFER_FLUSH_THRESHOLD` leave this at 0 because
+    /// they already flush as a single extent.
+    prealloc_remaining: u64,
+    /// In-memory preallocated device run carved from the allocator for sequential flushes.
+    preallocation: Option<Preallocation>,
 }
 
 impl DeliveryBlobWriter {
@@ -187,6 +194,8 @@ impl DeliveryBlobWriter {
             recompressor: None,
             write_buffer: Vec::new(),
             payload_persisted: 0,
+            prealloc_remaining: 0,
+            preallocation: None,
         })
     }
 }
@@ -194,6 +203,7 @@ impl DeliveryBlobWriter {
 impl Drop for DeliveryBlobWriter {
     /// Tombstone the object if we didn't finish writing the blob or the hash didn't match.
     fn drop(&mut self) {
+        self.preallocation = None;
         if let Stage::Writing(handle) = &self.stage {
             let store = handle.store();
             store
@@ -228,6 +238,10 @@ impl DeliveryBlobWriter {
             block_size.align_down(self.write_buffer.len() as u64) as usize
         };
         if len == 0 {
+            if is_final {
+                self.preallocation = None;
+                self.prealloc_remaining = 0;
+            }
             return Ok(());
         }
         let aligned_len = block_size.align_up(len as u64).ok_or(FxfsError::OutOfRange)? as usize;
@@ -240,12 +254,33 @@ impl DeliveryBlobWriter {
         let offset = self.payload_persisted;
         let range = offset..offset + aligned_len as u64;
 
+        if !is_final && self.preallocation.as_ref().is_none_or(Preallocation::is_empty) {
+            if let Some(prealloc_len) = block_size
+                .align_up(self.prealloc_remaining)
+                .filter(|&prealloc_len| prealloc_len > aligned_len as u64)
+            {
+                let store = handle.store();
+                if let Ok(prealloc) = store
+                    .filesystem()
+                    .ensure_local()
+                    .allocator()
+                    .preallocate(store.store_object_id(), prealloc_len)
+                    .await
+                {
+                    if !prealloc.is_empty() {
+                        self.preallocation = Some(prealloc);
+                    }
+                }
+            }
+        }
+
         let mut transaction =
             handle.new_transaction().await.context("Failed to create transaction.")?;
         handle
-            .multi_write(
+            .multi_write_with_preallocation(
                 &mut transaction,
                 handle.attribute_id(),
+                self.preallocation.as_mut(),
                 std::slice::from_ref(&range),
                 transfer_buf.as_mut(),
             )
@@ -254,6 +289,11 @@ impl DeliveryBlobWriter {
         handle.txn_update_size(&mut transaction, new_persisted, None).await?;
         transaction.commit().await.context("Failed to commit transaction.")?;
 
+        self.prealloc_remaining = self.prealloc_remaining.saturating_sub(aligned_len as u64);
+        if is_final {
+            self.preallocation = None;
+            self.prealloc_remaining = 0;
+        }
         self.write_buffer.drain(..len);
         self.payload_persisted = new_persisted;
         Ok(())
@@ -608,6 +648,17 @@ impl DeliveryBlobWriter {
             )?);
         }
         let consumed = self.buffer.len() - chunk_data.len();
+        let chunk_data_len = (archive_length - consumed) as u64;
+        let decompressed_size = decoded_archive.decompressed_size() as u64;
+        let exact_output_size = match self.storage_format {
+            BlobStorageFormat::DeliveryBlob => Some(chunk_data_len),
+            BlobStorageFormat::Uncompressed => Some(decompressed_size),
+            BlobStorageFormat::Zstd | BlobStorageFormat::Lz4 => None,
+        };
+        if let Some(size) = exact_output_size.filter(|&s| s > PAYLOAD_BUFFER_FLUSH_THRESHOLD as u64)
+        {
+            self.prealloc_remaining = size;
+        }
         self.buffer.drain(..consumed);
         let hash = self.hash;
         self.decompressor = Some(
@@ -632,8 +683,15 @@ impl DeliveryBlobWriter {
         if self.header.is_none() && !self.decode_delivery_blob_header()? {
             return Ok(false);
         }
-        if self.header().is_compressed && !self.decode_archive_header()? {
-            return Ok(false);
+        if self.header().is_compressed {
+            if !self.decode_archive_header()? {
+                return Ok(false);
+            }
+        } else {
+            let payload_len = self.header().payload_length as u64;
+            if payload_len > PAYLOAD_BUFFER_FLUSH_THRESHOLD as u64 {
+                self.prealloc_remaining = payload_len;
+            }
         }
         if self.is_passthrough() {
             debug_assert!(self.write_buffer.is_empty());
@@ -2565,5 +2623,162 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Returns the coalesced physical device ranges backing `handle`'s data attribute.
+    async fn data_device_ranges(handle: &DataObjectHandle<FxVolume>) -> Vec<Range<u64>> {
+        use futures::StreamExt as _;
+        let layer_set = handle.store().tree().layer_set();
+        let mut merger = layer_set.merger();
+        let stream =
+            handle.extent_stream(&mut merger, fxfs::object_store::AttributeId::DATA).await.unwrap();
+        let mut stream = std::pin::pin!(stream);
+        let mut raw: Vec<Range<u64>> = Vec::new();
+        while let Some(ext) = stream.next().await {
+            let ext = ext.unwrap();
+            let dev = ext.device_range().clone();
+            if let Some(last) = raw.last_mut()
+                && last.end == dev.start
+            {
+                last.end = dev.end;
+            } else {
+                raw.push(dev);
+            }
+        }
+        raw
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_interleaved_uncompressed_blobs_are_contiguous_on_device() {
+        let fixture = new_blob_fixture().await;
+        let mut data_a = vec![0xaa; 640 * 1024];
+        let mut data_b = vec![0xbb; 640 * 1024];
+        rand::fill(&mut data_a[..64]);
+        rand::fill(&mut data_b[..64]);
+        let hash_a = fuchsia_merkle::root_from_slice(&data_a);
+        let hash_b = fuchsia_merkle::root_from_slice(&data_b);
+        let delivery_a = Type1Blob::generate(&data_a, CompressionMode::Never);
+        let delivery_b = Type1Blob::generate(&data_b, CompressionMode::Never);
+
+        {
+            let blob_dir =
+                fixture.volume().root().clone().into_any().downcast::<BlobDirectory>().unwrap();
+            let mut writer_a =
+                DeliveryBlobWriter::new(&blob_dir, hash_a, BlobStorageFormat::DeliveryBlob)
+                    .await
+                    .unwrap();
+            let mut writer_b =
+                DeliveryBlobWriter::new(&blob_dir, hash_b, BlobStorageFormat::DeliveryBlob)
+                    .await
+                    .unwrap();
+            let vmo_a = writer_a.get_vmo(delivery_a.len() as u64).unwrap();
+            let vmo_b = writer_b.get_vmo(delivery_b.len() as u64).unwrap();
+            let vmo_size = vmo_a.get_size().unwrap();
+            let writes_a = generate_list_of_writes(delivery_a.len() as u64);
+            let writes_b = generate_list_of_writes(delivery_b.len() as u64);
+            assert!(writes_a.len() >= 5);
+            for i in 0..std::cmp::max(writes_a.len(), writes_b.len()) {
+                if let Some(r) = writes_a.get(i) {
+                    vmo_a
+                        .write(&delivery_a[r.start as usize..r.end as usize], r.start % vmo_size)
+                        .unwrap();
+                    writer_a.bytes_ready(r.end - r.start).await.unwrap();
+                }
+                if let Some(r) = writes_b.get(i) {
+                    vmo_b
+                        .write(&delivery_b[r.start as usize..r.end as usize], r.start % vmo_size)
+                        .unwrap();
+                    writer_b.bytes_ready(r.end - r.start).await.unwrap();
+                }
+            }
+        }
+
+        let handle_a = fixture.get_blob_handle(&format!("{hash_a}")).await;
+        let handle_b = fixture.get_blob_handle(&format!("{hash_b}")).await;
+        assert_eq!(data_device_ranges(&handle_a).await.len(), 1);
+        assert_eq!(data_device_ranges(&handle_b).await.len(), 1);
+        std::mem::drop(handle_a);
+        std::mem::drop(handle_b);
+
+        assert_eq!(fixture.read_blob(hash_a).await, data_a);
+        assert_eq!(fixture.read_blob(hash_b).await, data_b);
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_prealloc_falls_back_cleanly_under_tight_byte_limit() {
+        let fixture = new_blob_fixture().await;
+        let data = vec![0x5a; 300 * 1024];
+        let hash = fuchsia_merkle::root_from_slice(&data);
+        let delivery = Type1Blob::generate(&data, CompressionMode::Never);
+
+        let store = fixture.volume().volume().store();
+        let bs = fixture.fs().block_size().get();
+        let used = fixture.fs().allocator().owner_allocation_info(store.store_object_id()).0;
+        let mut txn = fixture
+            .fs()
+            .root_store()
+            .new_transaction(fxfs::object_store::transaction::lock_keys![], Default::default())
+            .await
+            .unwrap();
+        fixture
+            .fs()
+            .allocator()
+            .set_bytes_limit(&mut txn, store.store_object_id(), used + 340 * 1024 + 8 * bs)
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        // Temporarily hold 200 KiB of the store's byte limit (and physical range `[start, +200K)`)
+        // across the first 128 KiB flush so `writer`'s initial 300 KiB preallocation is clamped to
+        // ~172 KiB, then release the temporary hold so subsequent flushes tear out of the clamped
+        // preallocation and fall back into the lower freed range (producing multiple extents).
+        let mut temp_prealloc = Some(
+            fixture
+                .fs()
+                .allocator()
+                .preallocate(store.store_object_id(), 200 * 1024)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(temp_prealloc.as_ref().unwrap().remaining(), 200 * 1024);
+
+        {
+            let blob_dir =
+                fixture.volume().root().clone().into_any().downcast::<BlobDirectory>().unwrap();
+            let mut writer =
+                DeliveryBlobWriter::new(&blob_dir, hash, BlobStorageFormat::DeliveryBlob)
+                    .await
+                    .unwrap();
+            let vmo = writer.get_vmo(delivery.len() as u64).unwrap();
+            let vmo_size = vmo.get_size().unwrap();
+            let mut offset = 0u64;
+            // Write in 140 KiB chunks so the first chunk still exceeds the 128 KiB payload buffer
+            // flush threshold after stripping the 12-byte Type1 delivery blob header.
+            for chunk in delivery.chunks(140 * 1024) {
+                let vmo_offset = offset % vmo_size;
+                let first_len = std::cmp::min(chunk.len(), (vmo_size - vmo_offset) as usize);
+                vmo.write(&chunk[..first_len], vmo_offset).unwrap();
+                if first_len < chunk.len() {
+                    vmo.write(&chunk[first_len..], 0).unwrap();
+                }
+                offset += chunk.len() as u64;
+                writer.bytes_ready(chunk.len() as u64).await.unwrap();
+                if writer.payload_persisted > 0 && temp_prealloc.is_some() {
+                    let remaining = writer.preallocation.as_ref().unwrap().remaining();
+                    assert!(
+                        remaining < (300 - 128) * 1024,
+                        "expected clamped preallocation, got {remaining} remaining"
+                    );
+                    temp_prealloc = None;
+                }
+            }
+        }
+        let handle = fixture.get_blob_handle(&format!("{hash}")).await;
+        let ranges = data_device_ranges(&handle).await;
+        assert!(ranges.len() >= 2, "expected multiple extents after fallback, got {ranges:?}");
+        std::mem::drop(handle);
+
+        assert_eq!(fixture.read_blob(hash).await, data);
+        fixture.close().await;
     }
 }
