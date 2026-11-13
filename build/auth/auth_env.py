@@ -280,7 +280,11 @@ def resolve_build_auth_type(
     return resolved
 
 
-def _cmd_ensure(parsed: argparse.Namespace, extra_args: Sequence[str]) -> int:
+def _cmd_ensure(
+    parsed: argparse.Namespace,
+    extra_args: Sequence[str],
+    env: Mapping[str, str],
+) -> int:
     try:
         ensure_credentials(
             parsed.auth_type,
@@ -288,6 +292,7 @@ def _cmd_ensure(parsed: argparse.Namespace, extra_args: Sequence[str]) -> int:
             out_dir=parsed.out_dir,
             quota_project=parsed.quota_project,
             gcloud_args=extra_args,
+            env=env,
         )
     except (RuntimeError, ValueError) as err:
         print(str(err), file=sys.stderr)
@@ -296,13 +301,16 @@ def _cmd_ensure(parsed: argparse.Namespace, extra_args: Sequence[str]) -> int:
 
 
 def _cmd_resolve_creds(
-    parsed: argparse.Namespace, _extra_args: Sequence[str]
+    parsed: argparse.Namespace,
+    _extra_args: Sequence[str],
+    env: Mapping[str, str],
 ) -> int:
     resolved_creds = resolve_credentials_file(
         parsed.auth_type,
         AuthType.NONE,
         out_dir=parsed.out_dir.resolve(),
         rbe_quota_project=parsed.quota_project,
+        env=env,
     )
     if resolved_creds is not None:
         print(resolved_creds)
@@ -362,7 +370,7 @@ def _main_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str]) -> int:
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     if "--" in argv:
         sep = argv.index("--")
         cli_args, extra_args = argv[:sep], argv[sep + 1 :]
@@ -371,8 +379,8 @@ def main(argv: Sequence[str]) -> int:
 
     parser = _main_arg_parser()
     parsed = parser.parse_args(cli_args)
-    return parsed.func(parsed, extra_args)
+    return parsed.func(parsed, extra_args, env)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv[1:], os.environ))

@@ -361,7 +361,8 @@ class AuthEnvCliTest(unittest.TestCase):
                     "--force",
                     "--",
                     "--no-browser",
-                ]
+                ],
+                {},
             )
         self.assertEqual(exit_code, 0)
         self.assertEqual(stdout.getvalue(), "")
@@ -371,6 +372,7 @@ class AuthEnvCliTest(unittest.TestCase):
             out_dir=None,
             quota_project="rbe-proj",
             gcloud_args=["--no-browser"],
+            env={},
         )
 
     @mock.patch.object(
@@ -388,7 +390,8 @@ class AuthEnvCliTest(unittest.TestCase):
                     "--auth-type=oauth",
                     "--out-dir=/tmp/out",
                     "--quota-project=rbe-proj",
-                )
+                ),
+                {},
             )
         self.assertEqual(exit_code, 0)
         self.assertEqual(stdout.getvalue().strip(), "/tmp/out/adc.json")
@@ -397,6 +400,7 @@ class AuthEnvCliTest(unittest.TestCase):
             auth_env.AuthType.NONE,
             out_dir=Path("/tmp/out").resolve(),
             rbe_quota_project="rbe-proj",
+            env={},
         )
 
     def test_invalid_auth_type_choice_exits(self) -> None:
@@ -405,7 +409,7 @@ class AuthEnvCliTest(unittest.TestCase):
             contextlib.redirect_stderr(stderr),
             self.assertRaises(SystemExit),
         ):
-            auth_env.main(("ensure", "--auth-type=auto"))
+            auth_env.main(("ensure", "--auth-type=auto"), {})
 
 
 class CredentialsFileTest(unittest.TestCase):
