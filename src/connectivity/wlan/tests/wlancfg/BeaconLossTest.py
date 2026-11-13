@@ -143,7 +143,7 @@ class BeaconLossTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 f"Iteration {i + 1}/{self.num_of_iterations}: Testing beacon loss on interface {self.in_use_interface}"
             )
             # Trigger beacon loss via attenuators or by turning off AP radio
-            if self.attenuators:
+            if self.openwrt_ap:
                 for attenuator in self.attenuators:
                     max_atten = attenuator.get_max_atten()
                     self.log.info(
@@ -161,7 +161,7 @@ class BeaconLossTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             self.log.info(f"DUT successfully disconnected from {self.ssid}")
 
             # Restore signal or turn on AP radio
-            if self.attenuators:
+            if self.openwrt_ap:
                 self.log.info(
                     f"Restoring attenuators to {fuchsia_wlan_base_test.DEFAULT_ATTENUATION} dB"
                 )
