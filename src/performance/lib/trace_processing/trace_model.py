@@ -30,31 +30,6 @@
 # SchedulingRecord.__subclasses__() recursively and asserts that no instance
 # has a __dict__.
 
-# Dual-form Event subclass constructors (@typing.overload)
-#
-# Each Event subclass (InstantEvent, CounterEvent, DurationEvent, AsyncEvent,
-# and FlowEvent) temporarily accepts two mutually exclusive constructor forms
-# while callers across repositories migrate away from allocating a throwaway
-# `base = Event(...)` wrapper:
-#
-#   1. Legacy form: pass `base: Event` positionally and omit keyword Event
-#      fields (e.g. `CounterEvent(id, base)`).
-#   2. Direct form: omit `base` and pass `category`, `name`, `start`, `pid`,
-#      and `tid` (plus optional `args`) by keyword (e.g.
-#      `CounterEvent(id, category=..., name=..., start=..., pid=..., tid=...)`),
-#      initializing Event slots directly without allocating a second Event.
-#
-# Python has no runtime method overloading: only the final undecorated
-# `__init__` exists at runtime, where `_init_event_from_base_or_fields()`
-# enforces that callers use one form or the other (raising TypeError
-# otherwise). The `@typing.overload` stubs (`...`) above each `__init__` never
-# execute. They tell static type checkers (`mypy`) to ignore the permissive
-# runtime signature and check every call site strictly against one of the two
-# overloaded forms.
-#
-# TODO(https://fxbug.dev/364925797): Delete the legacy `base` overload and
-# `_init_event_from_base_or_fields()` once external callers are migrated.
-
 import copy
 import enum
 import sys
@@ -155,53 +130,6 @@ class Event:
         return None
 
 
-def _init_event_from_base_or_fields(
-    event: Event,
-    base: Event | None,
-    category: str | None,
-    name: str | None,
-    start: trace_time.TimePoint | None,
-    pid: int | None,
-    tid: int | None,
-    args: Mapping[str, Any] | None,
-) -> None:
-    """Initializes `Event` base slots from either `base` or keyword fields."""
-    if base is not None:
-        if (
-            category is not None
-            or name is not None
-            or start is not None
-            or pid is not None
-            or tid is not None
-            or args is not None
-        ):
-            raise TypeError(
-                "Cannot specify both 'base' and individual Event fields"
-            )
-        Event.__init__(
-            event,
-            base.category,
-            base.name,
-            base.start,
-            base.pid,
-            base.tid,
-            base.args,
-        )
-    else:
-        if (
-            category is None
-            or name is None
-            or start is None
-            or pid is None
-            or tid is None
-        ):
-            raise TypeError(
-                "Must specify either 'base' or all of "
-                "'category', 'name', 'start', 'pid', and 'tid'"
-            )
-        Event.__init__(event, category, name, start, pid, tid, args)
-
-
 def _extract_dict_base_fields(
     event_dict: Mapping[str, Any],
 ) -> tuple[str, str, trace_time.TimePoint, int, int, Mapping[str, Any] | None]:
@@ -228,12 +156,6 @@ class InstantEvent(Event):
         "t": InstantEventScope.THREAD,
     }
 
-    # See "Dual-form Event subclass constructors" at the top of this file.
-    @typing.overload
-    def __init__(self, scope: InstantEventScope, base: Event) -> None:
-        ...
-
-    @typing.overload
     def __init__(
         self,
         scope: InstantEventScope,
@@ -245,23 +167,7 @@ class InstantEvent(Event):
         tid: int,
         args: Mapping[str, Any] | None = None,
     ) -> None:
-        ...
-
-    def __init__(
-        self,
-        scope: InstantEventScope,
-        base: Event | None = None,
-        *,
-        category: str | None = None,
-        name: str | None = None,
-        start: trace_time.TimePoint | None = None,
-        pid: int | None = None,
-        tid: int | None = None,
-        args: Mapping[str, Any] | None = None,
-    ) -> None:
-        _init_event_from_base_or_fields(
-            self, base, category, name, start, pid, tid, args
-        )
+        super().__init__(category, name, start, pid, tid, args)
         self.scope: InstantEventScope = scope
 
     @classmethod
@@ -307,12 +213,6 @@ class CounterEvent(Event):
     # See "Memory layout of the model classes" at the top of this file.
     __slots__ = ("id",)
 
-    # See "Dual-form Event subclass constructors" at the top of this file.
-    @typing.overload
-    def __init__(self, id: int | None, base: Event) -> None:
-        ...
-
-    @typing.overload
     def __init__(
         self,
         id: int | None,
@@ -324,23 +224,7 @@ class CounterEvent(Event):
         tid: int,
         args: Mapping[str, Any] | None = None,
     ) -> None:
-        ...
-
-    def __init__(
-        self,
-        id: int | None,
-        base: Event | None = None,
-        *,
-        category: str | None = None,
-        name: str | None = None,
-        start: trace_time.TimePoint | None = None,
-        pid: int | None = None,
-        tid: int | None = None,
-        args: Mapping[str, Any] | None = None,
-    ) -> None:
-        _init_event_from_base_or_fields(
-            self, base, category, name, start, pid, tid, args
-        )
+        super().__init__(category, name, start, pid, tid, args)
         self.id: int | None = id
 
     @classmethod
@@ -389,19 +273,6 @@ class DurationEvent(Event):
     _child_durations: tuple[Self, ...]
     _child_flows: tuple[FlowEvent, ...]
 
-    # See "Dual-form Event subclass constructors" at the top of this file.
-    @typing.overload
-    def __init__(
-        self,
-        duration: trace_time.TimeDelta | None,
-        parent: Self | None,
-        child_durations: Sequence[Self],
-        child_flows: Sequence[FlowEvent],
-        base: Event,
-    ) -> None:
-        ...
-
-    @typing.overload
     def __init__(
         self,
         duration: trace_time.TimeDelta | None,
@@ -416,26 +287,7 @@ class DurationEvent(Event):
         tid: int,
         args: Mapping[str, Any] | None = None,
     ) -> None:
-        ...
-
-    def __init__(
-        self,
-        duration: trace_time.TimeDelta | None,
-        parent: Self | None = None,
-        child_durations: Sequence[Self] = (),
-        child_flows: Sequence[FlowEvent] = (),
-        base: Event | None = None,
-        *,
-        category: str | None = None,
-        name: str | None = None,
-        start: trace_time.TimePoint | None = None,
-        pid: int | None = None,
-        tid: int | None = None,
-        args: Mapping[str, Any] | None = None,
-    ) -> None:
-        _init_event_from_base_or_fields(
-            self, base, category, name, start, pid, tid, args
-        )
+        super().__init__(category, name, start, pid, tid, args)
         self.duration = duration
         self.parent = parent
         self._child_durations = tuple(child_durations)
@@ -504,14 +356,6 @@ class AsyncEvent(Event):
     # See "Memory layout of the model classes" at the top of this file.
     __slots__ = ("id", "duration")
 
-    # See "Dual-form Event subclass constructors" at the top of this file.
-    @typing.overload
-    def __init__(
-        self, id: int, duration: trace_time.TimeDelta | None, base: Event
-    ) -> None:
-        ...
-
-    @typing.overload
     def __init__(
         self,
         id: int,
@@ -524,24 +368,7 @@ class AsyncEvent(Event):
         tid: int,
         args: Mapping[str, Any] | None = None,
     ) -> None:
-        ...
-
-    def __init__(
-        self,
-        id: int,
-        duration: trace_time.TimeDelta | None,
-        base: Event | None = None,
-        *,
-        category: str | None = None,
-        name: str | None = None,
-        start: trace_time.TimePoint | None = None,
-        pid: int | None = None,
-        tid: int | None = None,
-        args: Mapping[str, Any] | None = None,
-    ) -> None:
-        _init_event_from_base_or_fields(
-            self, base, category, name, start, pid, tid, args
-        )
+        super().__init__(category, name, start, pid, tid, args)
         self.id: int = id
         self.duration: trace_time.TimeDelta | None = duration
 
@@ -596,20 +423,6 @@ class FlowEvent(Event):
         "f": FlowEventPhase.END,
     }
 
-    # See "Dual-form Event subclass constructors" at the top of this file.
-    @typing.overload
-    def __init__(
-        self,
-        id: str,
-        phase: FlowEventPhase,
-        enclosing_duration: DurationEvent | None,
-        previous_flow: Self | None,
-        next_flow: Self | None,
-        base: Event,
-    ) -> None:
-        ...
-
-    @typing.overload
     def __init__(
         self,
         id: str,
@@ -625,27 +438,7 @@ class FlowEvent(Event):
         tid: int,
         args: Mapping[str, Any] | None = None,
     ) -> None:
-        ...
-
-    def __init__(
-        self,
-        id: str,
-        phase: FlowEventPhase,
-        enclosing_duration: DurationEvent | None = None,
-        previous_flow: Self | None = None,
-        next_flow: Self | None = None,
-        base: Event | None = None,
-        *,
-        category: str | None = None,
-        name: str | None = None,
-        start: trace_time.TimePoint | None = None,
-        pid: int | None = None,
-        tid: int | None = None,
-        args: Mapping[str, Any] | None = None,
-    ) -> None:
-        _init_event_from_base_or_fields(
-            self, base, category, name, start, pid, tid, args
-        )
+        super().__init__(category, name, start, pid, tid, args)
         self.id: str = id
         self.phase: FlowEventPhase = phase
         self.enclosing_duration: DurationEvent | None = enclosing_duration

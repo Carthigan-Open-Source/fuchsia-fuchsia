@@ -238,32 +238,6 @@ class TraceModelTest(unittest.TestCase):
         self.assertEqual(e2.args, {"a": 1, "b": 2})
         self.assert_args_not_modifiable(e1)
 
-    def test_event_subclass_construction_uses_base_args(self) -> None:
-        t0 = trace_time.TimePoint(0)
-        d0 = trace_time.TimeDelta(0)
-        for base_args in (None, {"k": "v"}):
-            base = trace_model.Event("cat", "name", t0, 1, 2, base_args)
-            subclass_events: list[trace_model.Event] = [
-                trace_model.InstantEvent(
-                    trace_model.InstantEventScope.GLOBAL, base
-                ),
-                trace_model.CounterEvent(1, base),
-                trace_model.DurationEvent(d0, None, [], [], base),
-                trace_model.AsyncEvent(1, d0, base),
-                trace_model.FlowEvent(
-                    "f1",
-                    trace_model.FlowEventPhase.START,
-                    None,
-                    None,
-                    None,
-                    base,
-                ),
-            ]
-            for event in subclass_events:
-                with self.subTest(cls=type(event).__name__, args=base_args):
-                    self.assertEqual(event.args, base_args or {})
-                    self.assertIs(event.args, base.args)
-
     def test_event_subclass_keyword_init_invariants(self) -> None:
         # Verify the non-trivial memory/aliasing invariants on direct keyword
         # construction: category/name interning, zero-copy reuse of pre-wrapped
