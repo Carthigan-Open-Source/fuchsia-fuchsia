@@ -143,7 +143,7 @@ def common_build_fuchsia_package_impl(
     meta_package = ctx.actions.declare_file(pkg_dir + "meta/package")
     meta_far = ctx.actions.declare_file(pkg_dir + "meta.far")
     output_package_manifest = ctx.actions.declare_file(pkg_dir + "package_manifest.json")
-    far_file = ctx.actions.declare_file(archive_name)
+    far_file = ctx.actions.declare_file(pkg_dir + archive_name)
 
     # All of the resources that will go into the package
     package_resources = [

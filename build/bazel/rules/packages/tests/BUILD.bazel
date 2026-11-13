@@ -651,6 +651,8 @@ filegroup(
         ":example_rust_dylib_unittest_package",
         ":example_rust_shared_lib_dep_unittest_package",
         ":example_rust_unittest_package",
+        ":example_shared_name_package_a",
+        ":example_shared_name_package_b",
         ":example_test",
         ":example_test_package_with_subpackage",
         ":example_test_with_subpackage",
@@ -681,6 +683,8 @@ filegroup(
         ":verify_example_rust_runner_shard",
         ":verify_example_rust_shared_lib_dep_unittest_package_unstripped_binaries",
         ":verify_example_rust_unittest_package_unstripped_binaries",
+        ":verify_example_shared_name_package_a",
+        ":verify_example_shared_name_package_b",
         ":verify_example_test_default_realm",
         ":verify_example_test_unstripped_binaries",
         ":verify_example_test_with_subpackage_files",
@@ -1623,6 +1627,44 @@ verify_names_in_fx_package(
     expected_far_name = "custom_archive_name.far",
     expected_package_name = "custom_package_name",
     package = ":example_custom_names_package",
+)
+
+# Tests that two `fx_package()` targets in the same directory can share
+# `package_name` without colliding on `.far` archive outputs.
+fx_package(
+    name = "example_shared_name_package_a",
+    package_name = "example_shared_package_name",
+    testonly = True,
+    components = [":example_default_name_component"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+fx_package(
+    name = "example_shared_name_package_b",
+    package_name = "example_shared_package_name",
+    testonly = True,
+    components = [":example_helper_component"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+verify_names_in_fx_package(
+    name = "verify_example_shared_name_package_a",
+    testonly = True,
+    expected_component_names = ["example_helper"],
+    expected_far_name = "example_shared_package_name.far",
+    expected_far_short_path = "build/bazel/rules/packages/tests/example_shared_name_package_a_pkg/example_shared_package_name.far",
+    expected_package_name = "example_shared_package_name",
+    package = ":example_shared_name_package_a",
+)
+
+verify_names_in_fx_package(
+    name = "verify_example_shared_name_package_b",
+    testonly = True,
+    expected_component_names = ["example_helper"],
+    expected_far_name = "example_shared_package_name.far",
+    expected_far_short_path = "build/bazel/rules/packages/tests/example_shared_name_package_b_pkg/example_shared_package_name.far",
+    expected_package_name = "example_shared_package_name",
+    package = ":example_shared_name_package_b",
 )
 
 # Tests `fx_bootfs_files_package()` with resources only (including rebasing

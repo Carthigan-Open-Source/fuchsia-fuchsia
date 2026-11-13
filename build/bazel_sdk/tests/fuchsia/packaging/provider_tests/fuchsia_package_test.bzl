@@ -92,6 +92,32 @@ def _test_package_and_archive_name():
         archive_name = "some_other_archive.far",
     )
 
+    fuchsia_package(
+        name = "shared_name_pkg_a",
+        package_name = "shared_package_name",
+        tags = ["manual"],
+    )
+
+    fuchsia_package(
+        name = "shared_name_pkg_b",
+        package_name = "shared_package_name",
+        tags = ["manual"],
+    )
+
+    name_test(
+        name = "name_test_shared_name_pkg_a",
+        target_under_test = ":shared_name_pkg_a",
+        package_name = "shared_package_name",
+        archive_name = "shared_package_name.far",
+    )
+
+    name_test(
+        name = "name_test_shared_name_pkg_b",
+        target_under_test = ":shared_name_pkg_b",
+        package_name = "shared_package_name",
+        archive_name = "shared_package_name.far",
+    )
+
 def _mock_component(name, is_driver):
     make_fake_component_manifest(
         name = name + "_manifest",
@@ -479,6 +505,8 @@ def fuchsia_package_test_suite(name, **kwargs):
         tests = [
             ":name_test_names_provided",
             ":name_test_empty_package",
+            ":name_test_shared_name_pkg_a",
+            ":name_test_shared_name_pkg_b",
             ":dependencies_test_single_component",
             ":dependencies_test_single_driver",
             ":dependencies_test_composite",

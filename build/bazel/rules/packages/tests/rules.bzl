@@ -39,10 +39,20 @@ def _verify_names_in_fx_package_impl(ctx):
                 pkg_info.far_file.basename,
             ),
         )
+    if ctx.attr.expected_far_short_path and pkg_info.far_file.short_path != ctx.attr.expected_far_short_path:
+        fail(
+            "Expected far_file short_path '{}', got '{}'.".format(
+                ctx.attr.expected_far_short_path,
+                pkg_info.far_file.short_path,
+            ),
+        )
     return []
 
 verify_names_in_fx_package = rule(
-    doc = "Verifies `FuchsiaPackageInfo` name fields (`package_name`, packaged component names, and `far_file` basename) of an `fx_package()` target.",
+    doc = (
+        "Verifies `FuchsiaPackageInfo` name fields (`package_name`, packaged " +
+        "component names, and `far_file` path/basename) of an `fx_package()` target."
+    ),
     implementation = _verify_names_in_fx_package_impl,
     attrs = {
         "package": attr.label(
@@ -52,6 +62,7 @@ verify_names_in_fx_package = rule(
         "expected_package_name": attr.string(mandatory = True),
         "expected_component_names": attr.string_list(mandatory = True),
         "expected_far_name": attr.string(),
+        "expected_far_short_path": attr.string(),
     },
 )
 
