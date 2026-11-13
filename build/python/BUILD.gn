@@ -58,7 +58,6 @@ group("host_tests") {
     ":bazel_tests",
     ":type_checked_scripts",
     "tests/bin",
-    "tests/imports:tests",
     "tests/lib",
   ]
 }
@@ -75,7 +74,6 @@ python_binary("python_hermetic_concatenate") {
 python_binary("package_python_wheel") {
   enable_mypy = true
   main_source = "package_python_wheel.py"
-  sources = [ "package_python_binary.py" ]
   deps = [ "//build/python/modules/depfile" ]
 }
 

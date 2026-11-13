@@ -36,7 +36,6 @@ if (is_host) {
       "__init__.py",
       "action_timer.py",
     ]
-    imports = [ ".." ]
     visibility = [
       ":*",
       "//src/tests/end_to_end/*",

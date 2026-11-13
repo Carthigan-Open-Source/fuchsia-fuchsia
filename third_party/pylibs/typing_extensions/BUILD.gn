@@ -31,8 +31,12 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_host) {
   python_library("typing_extensions") {
-    sources = [ "src/src/typing_extensions.py" ]
-    imports = [ "src/src" ]
+    sources = [
+      "__init__.py",
+      "src/src/_typed_dict_test_helper.py",
+      "src/src/test_typing_extensions.py",
+      "src/src/typing_extensions.py",
+    ]
     visibility = [
       ":*",
       "//prebuilt/third_party/pydantic-core:*",

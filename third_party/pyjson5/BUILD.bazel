@@ -17,16 +17,25 @@ license(
 )
 
 # TODO(https://fxbug.dev/570694755): Verify whether pyjson5 should use target_compatible_with (was not gated by if (is_host) in GN).
+# @bazel2gn:raw_attribute:library_name = "json5"
+# @bazel2gn:raw_attribute:source_root = "src/json5"
 py_library(
     name = "pyjson5",
     srcs = [
-        "src/json5/__init__.py",
-        "src/json5/__main__.py",
-        "src/json5/host.py",
-        "src/json5/lib.py",
-        "src/json5/parser.py",
-        "src/json5/tool.py",
-        "src/json5/version.py",
+        # GN python_library() resolves sources relative to source_root = "src/json5".
+        "src/json5/__init__.py",  # @bazel2gn:path_overwrite:__init__.py
+        # GN python_library() resolves sources relative to source_root = "src/json5".
+        "src/json5/__main__.py",  # @bazel2gn:path_overwrite:__main__.py
+        # GN python_library() resolves sources relative to source_root = "src/json5".
+        "src/json5/host.py",  # @bazel2gn:path_overwrite:host.py
+        # GN python_library() resolves sources relative to source_root = "src/json5".
+        "src/json5/lib.py",  # @bazel2gn:path_overwrite:lib.py
+        # GN python_library() resolves sources relative to source_root = "src/json5".
+        "src/json5/parser.py",  # @bazel2gn:path_overwrite:parser.py
+        # GN python_library() resolves sources relative to source_root = "src/json5".
+        "src/json5/tool.py",  # @bazel2gn:path_overwrite:tool.py
+        # GN python_library() resolves sources relative to source_root = "src/json5".
+        "src/json5/version.py",  # @bazel2gn:path_overwrite:version.py
     ],
     imports = ["src"],
     target_compatible_with = HOST_OS_CONSTRAINTS,

@@ -35,7 +35,6 @@ python_library("common") {
     "__init__.py",
     "utils/ies.py",
   ]
-  imports = [ ".." ]
   visibility = [
     ":*",
     "//src/connectivity/wlan/tests/core:*",

@@ -241,6 +241,11 @@ var attrsToOmitByRules = map[string]map[string]bool{
 		// fail, so we will be alerted when importpaths are wrong in Bazel.
 		"importpath": true,
 	},
+	"py_library": {
+		// `imports` attribute is a Bazel-only concept. Our GN python_library.gni template
+		// handles import paths differently than Bazel.
+		"imports": true,
+	},
 	"genrule": {
 		// bazel2gn ignores the `tools` attribute of genrule, and tries to parse it out of the `cmd`
 		// attribute. It is the caller's responsibility to ensure that the `cmd` attribute contains
@@ -301,9 +306,6 @@ var unsupportedAttrsByRules = map[string]map[string]bool{
 		"transitive_features":      true,
 		"win_def_file":             true,
 	},
-	// GN `python_binary()` stages its own sources at the top level of the
-	// archive and doesn't support `imports` (unlike `python_library()`).
-	"py_binary":       {"imports": true},
 	"host_go_test":    {"data": true, "test_data": true},
 	"host_rustc_test": {"test_data": true, "test_label": true},
 }

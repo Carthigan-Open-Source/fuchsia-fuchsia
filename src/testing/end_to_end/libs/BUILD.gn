@@ -62,7 +62,6 @@ if (is_host) {
       "types.py",
       "validation.py",
     ]
-    imports = [ ".." ]
     visibility = [
       ":*",
       "//src/connectivity/policy/tests/e2e/*",

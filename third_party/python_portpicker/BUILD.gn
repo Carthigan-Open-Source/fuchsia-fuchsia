@@ -32,10 +32,9 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   python_library("portpicker") {
     sources = [
-      "src/src/portpicker.py",
-      "src/src/portserver.py",
+      "portpicker.py",
+      "portserver.py",
     ]
-    imports = [ "src/src" ]
     visibility = [
       ":*",
       "//scripts/debug/zxdb_cli/daemon:*",
@@ -45,5 +44,6 @@ if (is_host) {
       "//third_party/mobly:*",
     ]
     enable_mypy = false
+    source_root = "src/src"
   }
 }

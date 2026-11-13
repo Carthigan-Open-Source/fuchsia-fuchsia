@@ -16,13 +16,17 @@ license(
     license_text = "src/LICENSE",
 )
 
-# GN python_library() lists py.typed in sources rather than data.
-# @bazel2gn:raw_attribute:sources += [ "src/annotated_types/py.typed" ]
+# TODO(https://fxbug.dev/584376026): bazel2gn does not translate py_library to library_name, source_root, or non-.py data in sources.
+# @bazel2gn:raw_attribute:library_name = "annotated_types"
+# @bazel2gn:raw_attribute:source_root = "src/annotated_types"
+# @bazel2gn:raw_attribute:sources += [ "py.typed" ]
 py_library(
     name = "annotated_types",
     srcs = [
-        "src/annotated_types/__init__.py",
-        "src/annotated_types/test_cases.py",
+        # TODO(https://fxbug.dev/584376026): bazel2gn does not strip source_root from srcs.
+        "src/annotated_types/__init__.py",  # @bazel2gn:path_overwrite:__init__.py
+        # TODO(https://fxbug.dev/584376026): bazel2gn does not strip source_root from srcs.
+        "src/annotated_types/test_cases.py",  # @bazel2gn:path_overwrite:test_cases.py
     ],
     # GN python_library() lists py.typed in sources rather than data.
     # @bazel2gn:skip

@@ -36,7 +36,6 @@ if (is_host) {
       "__init__.py",
       "run_test_component.py",
     ]
-    imports = [ ".." ]
     visibility = [ "//*" ]
     enable_mypy = false
   }

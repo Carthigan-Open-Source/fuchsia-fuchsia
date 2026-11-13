@@ -58,7 +58,6 @@ if (is_host) {
       "__init__.py",
       "termout.py",
     ]
-    imports = [ ".." ]
     visibility = [
       ":*",
       "//scripts/fxtest/python:*",

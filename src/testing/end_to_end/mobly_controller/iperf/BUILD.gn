@@ -37,7 +37,6 @@ if (is_host) {
       "iperf_client.py",
       "iperf_server.py",
     ]
-    imports = [ ".." ]
     visibility = [
       ":*",
       "//src/connectivity/wlan/tests/*",

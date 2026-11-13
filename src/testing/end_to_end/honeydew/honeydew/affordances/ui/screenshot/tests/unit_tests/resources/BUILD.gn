@@ -37,7 +37,6 @@ if (is_host) {
       "one_by_one_green.bgra",
       "one_by_one_green.png",
     ]
-    imports = [ ".." ]
     visibility = [
       ":*",
       "//src/testing/end_to_end/honeydew/honeydew/affordances/ui/screenshot/tests/unit_tests:*",

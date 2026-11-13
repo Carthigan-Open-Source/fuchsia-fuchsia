@@ -34,7 +34,6 @@ python_library("fast_copy_mock") {
     "__init__.py",
     "fast_copy_mock.py",
   ]
-  imports = [ ".." ]
   visibility = [
     ":*",
     "//build/python:*",

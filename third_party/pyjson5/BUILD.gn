@@ -32,20 +32,21 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   python_library("pyjson5") {
     sources = [
-      "src/json5/__init__.py",
-      "src/json5/__main__.py",
-      "src/json5/host.py",
-      "src/json5/lib.py",
-      "src/json5/parser.py",
-      "src/json5/tool.py",
-      "src/json5/version.py",
+      "__init__.py",
+      "__main__.py",
+      "host.py",
+      "lib.py",
+      "parser.py",
+      "tool.py",
+      "version.py",
     ]
-    imports = [ "src" ]
     visibility = [
       ":*",
       "//src/starnix/build:*",
       "//vendor/google/*",
     ]
     enable_mypy = false
+    library_name = "json5"
+    source_root = "src/json5"
   }
 }

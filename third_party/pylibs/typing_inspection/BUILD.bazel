@@ -16,15 +16,22 @@ license(
     license_text = "src/LICENSE",
 )
 
-# GN python_library() lists type-hint files (py.typed, .pyi) in sources rather
-# than data.
-# @bazel2gn:raw_attribute:sources += [ "src/src/typing_inspection/py.typed", "src/src/typing_inspection/typing_objects.pyi" ]
+# GN python_library parameters (enable_mypy, library_name, source_root) and non-.py
+# type-hint files (py.typed, .pyi) have no direct bazel2gn py_library mapping.
+# @bazel2gn:raw_attribute:enable_mypy = false
+# @bazel2gn:raw_attribute:library_name = "typing_inspection"
+# @bazel2gn:raw_attribute:source_root = "src/src/typing_inspection"
+# @bazel2gn:raw_attribute:sources += [ "py.typed", "typing_objects.pyi" ]
 py_library(
     name = "typing_inspection",
+    # Paths in GN are relative to source_root ("src/src/typing_inspection").
     srcs = [
-        "src/src/typing_inspection/__init__.py",
-        "src/src/typing_inspection/introspection.py",
-        "src/src/typing_inspection/typing_objects.py",
+        # Path in GN is relative to source_root ("src/src/typing_inspection").
+        "src/src/typing_inspection/__init__.py",  # @bazel2gn:path_overwrite:__init__.py
+        # Path in GN is relative to source_root ("src/src/typing_inspection").
+        "src/src/typing_inspection/introspection.py",  # @bazel2gn:path_overwrite:introspection.py
+        # Path in GN is relative to source_root ("src/src/typing_inspection").
+        "src/src/typing_inspection/typing_objects.py",  # @bazel2gn:path_overwrite:typing_objects.py
     ],
     # Non-.py files (py.typed, .pyi) are passed via data in Bazel and added to GN sources via raw_attribute.
     # @bazel2gn:skip

@@ -35,7 +35,6 @@ if (is_host) {
       "__init__.py",
       "dataclasses_json_lite.py",
     ]
-    imports = [ ".." ]
     visibility = [
       ":*",
       "//scripts/ffx_complete:*",

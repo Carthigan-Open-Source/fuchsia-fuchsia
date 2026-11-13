@@ -16,52 +16,56 @@ license(
     license_text = "src/LICENSE.txt",
 )
 
+# Bazel py_library lacks GN's enable_mypy and source_root parameters.
+# @bazel2gn:raw_attribute:enable_mypy = false
+# @bazel2gn:raw_attribute:source_root = "src/coverage"
 py_library(
     name = "coverage",
     srcs = [
-        "src/coverage/__init__.py",
-        "src/coverage/annotate.py",
-        "src/coverage/bytecode.py",
-        "src/coverage/cmdline.py",
-        "src/coverage/collector.py",
-        "src/coverage/config.py",
-        "src/coverage/context.py",
-        "src/coverage/control.py",
-        "src/coverage/core.py",
-        "src/coverage/data.py",
-        "src/coverage/debug.py",
-        "src/coverage/disposition.py",
-        "src/coverage/env.py",
-        "src/coverage/exceptions.py",
-        "src/coverage/execfile.py",
-        "src/coverage/files.py",
-        "src/coverage/html.py",
-        "src/coverage/inorout.py",
-        "src/coverage/jsonreport.py",
-        "src/coverage/lcovreport.py",
-        "src/coverage/misc.py",
-        "src/coverage/multiproc.py",
-        "src/coverage/numbits.py",
-        "src/coverage/parser.py",
-        "src/coverage/patch.py",
-        "src/coverage/phystokens.py",
-        "src/coverage/plugin.py",
-        "src/coverage/plugin_support.py",
-        "src/coverage/pth_file.py",
-        "src/coverage/python.py",
-        "src/coverage/pytracer.py",
-        "src/coverage/regions.py",
-        "src/coverage/report.py",
-        "src/coverage/report_core.py",
-        "src/coverage/results.py",
-        "src/coverage/sqldata.py",
-        "src/coverage/sqlitedb.py",
-        "src/coverage/sysmon.py",
-        "src/coverage/templite.py",
-        "src/coverage/tomlconfig.py",
-        "src/coverage/types.py",
-        "src/coverage/version.py",
-        "src/coverage/xmlreport.py",
+        # GN resolves sources relative to source_root, while Bazel uses paths from this package.
+        "src/coverage/__init__.py",  # @bazel2gn:path_overwrite:__init__.py
+        "src/coverage/annotate.py",  # @bazel2gn:path_overwrite:annotate.py
+        "src/coverage/bytecode.py",  # @bazel2gn:path_overwrite:bytecode.py
+        "src/coverage/cmdline.py",  # @bazel2gn:path_overwrite:cmdline.py
+        "src/coverage/collector.py",  # @bazel2gn:path_overwrite:collector.py
+        "src/coverage/config.py",  # @bazel2gn:path_overwrite:config.py
+        "src/coverage/context.py",  # @bazel2gn:path_overwrite:context.py
+        "src/coverage/control.py",  # @bazel2gn:path_overwrite:control.py
+        "src/coverage/core.py",  # @bazel2gn:path_overwrite:core.py
+        "src/coverage/data.py",  # @bazel2gn:path_overwrite:data.py
+        "src/coverage/debug.py",  # @bazel2gn:path_overwrite:debug.py
+        "src/coverage/disposition.py",  # @bazel2gn:path_overwrite:disposition.py
+        "src/coverage/env.py",  # @bazel2gn:path_overwrite:env.py
+        "src/coverage/exceptions.py",  # @bazel2gn:path_overwrite:exceptions.py
+        "src/coverage/execfile.py",  # @bazel2gn:path_overwrite:execfile.py
+        "src/coverage/files.py",  # @bazel2gn:path_overwrite:files.py
+        "src/coverage/html.py",  # @bazel2gn:path_overwrite:html.py
+        "src/coverage/inorout.py",  # @bazel2gn:path_overwrite:inorout.py
+        "src/coverage/jsonreport.py",  # @bazel2gn:path_overwrite:jsonreport.py
+        "src/coverage/lcovreport.py",  # @bazel2gn:path_overwrite:lcovreport.py
+        "src/coverage/misc.py",  # @bazel2gn:path_overwrite:misc.py
+        "src/coverage/multiproc.py",  # @bazel2gn:path_overwrite:multiproc.py
+        "src/coverage/numbits.py",  # @bazel2gn:path_overwrite:numbits.py
+        "src/coverage/parser.py",  # @bazel2gn:path_overwrite:parser.py
+        "src/coverage/patch.py",  # @bazel2gn:path_overwrite:patch.py
+        "src/coverage/phystokens.py",  # @bazel2gn:path_overwrite:phystokens.py
+        "src/coverage/plugin.py",  # @bazel2gn:path_overwrite:plugin.py
+        "src/coverage/plugin_support.py",  # @bazel2gn:path_overwrite:plugin_support.py
+        "src/coverage/pth_file.py",  # @bazel2gn:path_overwrite:pth_file.py
+        "src/coverage/python.py",  # @bazel2gn:path_overwrite:python.py
+        "src/coverage/pytracer.py",  # @bazel2gn:path_overwrite:pytracer.py
+        "src/coverage/regions.py",  # @bazel2gn:path_overwrite:regions.py
+        "src/coverage/report.py",  # @bazel2gn:path_overwrite:report.py
+        "src/coverage/report_core.py",  # @bazel2gn:path_overwrite:report_core.py
+        "src/coverage/results.py",  # @bazel2gn:path_overwrite:results.py
+        "src/coverage/sqldata.py",  # @bazel2gn:path_overwrite:sqldata.py
+        "src/coverage/sqlitedb.py",  # @bazel2gn:path_overwrite:sqlitedb.py
+        "src/coverage/sysmon.py",  # @bazel2gn:path_overwrite:sysmon.py
+        "src/coverage/templite.py",  # @bazel2gn:path_overwrite:templite.py
+        "src/coverage/tomlconfig.py",  # @bazel2gn:path_overwrite:tomlconfig.py
+        "src/coverage/types.py",  # @bazel2gn:path_overwrite:types.py
+        "src/coverage/version.py",  # @bazel2gn:path_overwrite:version.py
+        "src/coverage/xmlreport.py",  # @bazel2gn:path_overwrite:xmlreport.py
     ],
     imports = ["src"],
     # Bazel only registers a host Python toolchain; GN python_library is not gated on is_host.

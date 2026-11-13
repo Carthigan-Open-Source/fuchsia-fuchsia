@@ -189,6 +189,14 @@ go_test(
     srcs = ["test.go"],  # @bazel2gn:raw_overwrite:non_go_deps = [ ":host_tool" ]
 )
 """,
+        "third_party/pyjson5/BUILD.bazel": """
+py_library(
+    name = "pyjson5",
+    srcs = [
+        "src/json5/host.py",  # @bazel2gn:path_overwrite:host.py
+    ],
+)
+""",
     })
     asserts.eq(res.findings, ())
 

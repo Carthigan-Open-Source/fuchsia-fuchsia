@@ -80,7 +80,7 @@ def _is_fx_packaged_binary_overwrite(root: Path, d: str, line: str) -> bool:
 
 # Check whether a path_overwrite directive matches a known unresolved pattern
 # tracked under children of https://fxbug.dev/584376026.
-def _is_known_unresolved_path_overwrite(line: str) -> bool:
+def _is_known_unresolved_path_overwrite(d: str, line: str) -> bool:
     m_dir = re.search(r"#\s*@bazel2gn:path_overwrite:([^\s#]+)", line)
     if not m_dir:
         return False
@@ -142,6 +142,15 @@ def _is_known_unresolved_path_overwrite(line: str) -> bool:
     # mapping is resolved.
     if bz_lbl.startswith("@fuchsia_perfetto_protos//:") and gn_val.startswith(
         "//third_party/perfetto/"
+    ):
+        return True
+
+    # TODO(https://fxbug.dev/584478776): Remove once third-party Python library source path
+    # flattening is resolved.
+    if (
+        d.startswith("third_party/")
+        and bz_lbl.endswith(".py")
+        and gn_val == os.path.basename(bz_lbl)
     ):
         return True
 
@@ -286,7 +295,7 @@ class BazelMigrationBazel2gnOverwritesCheck(BazelCheck):
                     _is_fx_packaged_binary_overwrite(
                         fc.root, pkg_dir, line_text
                     )
-                    or _is_known_unresolved_path_overwrite(line_text)
+                    or _is_known_unresolved_path_overwrite(pkg_dir, line_text)
                 )
             ):
                 continue

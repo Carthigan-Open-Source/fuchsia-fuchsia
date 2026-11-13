@@ -41,8 +41,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_host) {
   python_library("jellyfish") {
-    sources = [ "jellyfish/python/jellyfish/_jellyfish.py" ]
-    imports = [ "jellyfish/python" ]
+    sources = [ "_jellyfish.py" ]
     visibility = [
       ":*",
       "//scripts/fxtest/python:*",
@@ -50,6 +49,7 @@ if (is_host) {
       "//third_party/jellyfish/tests:*",
     ]
     enable_mypy = false
+    source_root = "jellyfish/python/jellyfish"
     stubs_root = "stubs"
     stubs = [
       "__init__.pyi",

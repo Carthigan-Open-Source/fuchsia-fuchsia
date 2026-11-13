@@ -32,24 +32,24 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   python_library("tenacity") {
     sources = [
-      "src/tenacity/__init__.py",
-      "src/tenacity/_utils.py",
-      "src/tenacity/after.py",
-      "src/tenacity/asyncio/__init__.py",
-      "src/tenacity/asyncio/retry.py",
-      "src/tenacity/before.py",
-      "src/tenacity/before_sleep.py",
-      "src/tenacity/nap.py",
-      "src/tenacity/retry.py",
-      "src/tenacity/stop.py",
-      "src/tenacity/tornadoweb.py",
-      "src/tenacity/wait.py",
+      "__init__.py",
+      "_utils.py",
+      "after.py",
+      "asyncio/__init__.py",
+      "asyncio/retry.py",
+      "before.py",
+      "before_sleep.py",
+      "nap.py",
+      "retry.py",
+      "stop.py",
+      "tornadoweb.py",
+      "wait.py",
     ]
-    imports = [ "src" ]
     visibility = [
       ":*",
       "//src/testing/end_to_end/mobly_controller/legacy_access_point:*",
     ]
     enable_mypy = false
+    source_root = "src/tenacity"
   }
 }
