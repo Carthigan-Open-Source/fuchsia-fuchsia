@@ -39,8 +39,7 @@ from mobly import asserts, expects, records, signals, test_runner
 from usb_lib import sysfs_usb
 from usb_lib.sysfs_usb import find_host_device
 from usb_lib.usb_cli_diag import (
-    USB_CLI_END_TOKENS,
-    find_diag_problems,
+    find_dut_diag_problems,
     get_endpoint_bytes,
     get_endpoint_types,
     parse_dwc3_endpoints,
@@ -367,17 +366,8 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
 
         Also logs the DWC3 endpoint types.
         """
-        output = self._usb_cli_diag(over_ssh)
-        problems = find_diag_problems(output)
-        if problems:
-            # Inspect reads the TRBs one by one while the hardware completes
-            # them, so a single read can be torn. Only trust a repeat.
-            time.sleep(1)
-            output = self._usb_cli_diag(over_ssh)
-            problems = find_diag_problems(output)
+        problems, output = find_dut_diag_problems(self.dut, over_ssh=over_ssh)
         self._log_endpoint_types(label, output)
-        if problems:
-            _LOGGER.warning("usb-cli diag output: %s", output)
         return problems
 
     def _log_endpoint_types(self, label: str, output: str) -> None:
@@ -418,33 +408,6 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
                 for name, carried in exposed.items()
             )
             or "none",
-        )
-
-    def _usb_cli_diag(self, over_ssh: bool) -> str:
-        """Runs `usb-cli diag` over SSH if `over_ssh`, else over serial.
-
-        Falls back to serial if SSH fails.
-        """
-        if over_ssh:
-            try:
-                # SSH is faster, and kernel logs don't get mixed in.
-                return self.dut.ffx.run(
-                    ["target", "ssh", "usb-cli diag"],
-                    timeout=_COMMAND_TIMEOUT_SEC,
-                    log_output=False,
-                    machine=MachineFormat.RAW,
-                    disable_controlmaster=True,
-                )
-            except honeydew_errors.HoneydewError as e:
-                # E.g. a CDC endpoint is stuck. Serial doesn't use USB.
-                _LOGGER.warning(
-                    "usb-cli diag over SSH failed, so using serial: %s", e
-                )
-        return self.dut.serial.send_and_recv(
-            cmd="usb-cli diag",
-            stop_tokens=USB_CLI_END_TOKENS,
-            timeout_sec=_COMMAND_TIMEOUT_SEC,
-            log_output=False,
         )
 
 

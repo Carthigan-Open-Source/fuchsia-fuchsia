@@ -84,7 +84,10 @@ if (is_host) {
 
   python_host_test("usb_cli_diag_test") {
     main_source = "usb_cli_diag_test.py"
-    libraries = [ ":usb_lib" ]
+    libraries = [
+      ":usb_lib",
+      "//src/testing/end_to_end/honeydew",
+    ]
     main_callable = "unittest.main"
     extra_args = [ "-v" ]
   }

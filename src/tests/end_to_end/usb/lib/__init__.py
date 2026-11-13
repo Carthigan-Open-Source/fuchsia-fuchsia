@@ -39,12 +39,15 @@ from .sysfs_usb import (
     wait_for_usb_device,
 )
 from .usb_cli_diag import (
+    DIAG_TIMEOUT_SEC,
     USB_CLI_END_TOKENS,
     find_diag_problems,
+    find_dut_diag_problems,
     find_stuck_endpoints,
     get_endpoint_bytes,
     get_endpoint_types,
     parse_dwc3_endpoints,
+    run_usb_cli_diag,
 )
 from .usb_config import (
     FUNCTION_INTERFACES,
@@ -65,6 +68,7 @@ from .usb_reset import UsbResetCapable, reset_usb_link
 __all__ = [
     "DEFAULT_BUS_ID_LOOKUP_ATTEMPTS",
     "DEFAULT_BUS_ID_LOOKUP_TIMEOUT_SEC",
+    "DIAG_TIMEOUT_SEC",
     "DispatcherSnapshot",
     "DmcVirtualUsbPowerHub",
     "DmcVirtualUsbResetPowerHub",
@@ -86,6 +90,7 @@ __all__ = [
     "build_config_matrix",
     "collect_dwc3_irq_metrics",
     "find_diag_problems",
+    "find_dut_diag_problems",
     "find_host_device",
     "find_stuck_endpoints",
     "find_usb_device_node",
@@ -102,6 +107,7 @@ __all__ = [
     "reboot_to_fastboot_mode",
     "recover_to_fuchsia_mode",
     "reset_usb_link",
+    "run_usb_cli_diag",
     "set_usb_config",
     "take_irq_storm_snapshot",
     "wait_for_usb_device",
