@@ -230,6 +230,8 @@ def _idk_cc_prebuilt_library_impl(
     # want to dynamically link against libc++.so because we let clients bring
     # their own toolchain, which might have a different C++ Standard Library or
     # a different C++ ABI entirely.
+    # TODO(https://fxbug.dev/421888626): Do we need to assert that `build_flags`
+    # and `disable_build_flags` do not have conflicting flags?
     if libcxx_linkage == "none":
         # Adding this linker flag keeps us honest about not committing to a
         # specific C++ ABI. If this flag is causing your library to not
@@ -238,13 +240,9 @@ def _idk_cc_prebuilt_library_impl(
         # precompiled. If you do require precompilation, you probably need to
         # find a way not to depend on dynamically linking C++ symbols because C++
         # does not have a sufficiently stable ABI for the purposes of our SDK.
-        # TODO(https://fxbug.dev/421888626): Apply the equivalent of GN's
-        # `//build/config/fuchsia:no_cpp_standard_library`.
-        pass
+        libcxx_build_flags = ["//build/config/fuchsia:no_cpp_standard_library"]
     elif libcxx_linkage == "static":
-        # TODO(https://fxbug.dev/421888626): Apply the equivalent of GN's
-        # `//build/config/fuchsia:static_cpp_standard_library`.
-        pass
+        libcxx_build_flags = ["//build/config/fuchsia:static_cpp_standard_library"]
     else:
         fail("`libcxx_linkage` ('%s') must be 'none' or 'static'." % libcxx_linkage)
 
@@ -314,7 +312,7 @@ def _idk_cc_prebuilt_library_impl(
             deps = [":%s" % fx_cc_library_name],
             user_link_flags = user_link_flags,
             additional_linker_inputs = additional_linker_inputs,
-            build_flags = build_flags,
+            build_flags = libcxx_build_flags + (build_flags or []),
             disable_build_flags = disable_build_flags,
             testonly = testonly,
             # Only the IDK atom target should depend on this target.
@@ -799,6 +797,8 @@ def _idk_cc_shared_library_zx_impl(
 
     idk_cc_shared_library(
         name = name,
+        # Always use `"static"` linkage as GN's `zx_library()` did.
+        libcxx_linkage = "static",
         **kwargs
     )
 
@@ -850,6 +850,8 @@ GN equivalent: `deps`.""",
         ),
         # zx libraries always use "include" (the default) as the include base. Do not inherit.
         "include_base": None,
+        # zx libraries always use "static" C++ standard library linkage. Do not inherit.
+        "libcxx_linkage": None,
     },
 )
 
@@ -862,6 +864,14 @@ def _idk_cc_static_library_zx_impl(
 
     idk_cc_static_library(
         name = name,
+        # Always use `"static"` linkage as GN's `zx_library()` did.
+        # TODO(https://fxbug.dev/421888626): Is this really necessary? GN's
+        # `zx_library()` and `sdk_static_library()` have set it and supported
+        # it, respectively, but is there any impact? Currently, the
+        # `_idk_cc_prebuilt_library()` implementation only passes it to
+        # `fx_cc_shared_library()`.a if not, remove this attribute from static
+        # library macros and the corresponding GN template.
+        libcxx_linkage = "static",
         **kwargs
     )
 
@@ -913,5 +923,7 @@ GN equivalent: `deps`.""",
         ),
         # zx libraries always use "include" (the default) as the include base. Do not inherit.
         "include_base": None,
+        # zx libraries always use "static" C++ standard library linkage. Do not inherit.
+        "libcxx_linkage": None,
     },
 )
