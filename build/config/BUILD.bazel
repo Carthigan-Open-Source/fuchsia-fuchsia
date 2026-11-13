@@ -679,3 +679,27 @@ compiler_build_flags(
     visibility = ["//visibility:public"],
 )
 # LINT.ThenChange(BUILD.gn:no-stack-protector)
+
+# LINT.IfChange(sdk_extra_warnings)
+# Code that goes into the SDK or otherwise contributes to the SDK surface area
+# in source form will be compiled in many different environments. As such, we
+# should compile it with stricter warnings in fuchsia.git.
+build_flags(
+    name = "sdk_extra_warnings",
+    cflags_cc = [
+        "-Wnon-virtual-dtor",
+        "-Wshadow",
+        "-Wctad-maybe-unsupported",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Same as `sdk_extra_warnings`, but intended to be added to the configuration of
+# test targets that exercise SDK headers, to verify that the public headers of
+# SDK libraries build under a stricter set of warnings.
+build_flags(
+    name = "test_exercising_sdk_headers",
+    subflags = [":sdk_extra_warnings"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:sdk_extra_warnings)

@@ -910,6 +910,7 @@ config("default_warnings") {
 
 # LINT.ThenChange(//build/bazel_sdk/fuchsia_rules_common/build_flags/default_flag_values.bzl:default_warnings)
 
+# LINT.IfChange(sdk_extra_warnings)
 # Code that goes into the SDK or otherwise contributes to the SDK surface area
 # in source form will be compiled in many different environments. As such, we
 # should compile it with stricter warnings in fuchsia.git.
@@ -927,6 +928,8 @@ config("sdk_extra_warnings") {
 config("test_exercising_sdk_headers") {
   configs = [ ":sdk_extra_warnings" ]
 }
+
+# LINT.ThenChange(BUILD.bazel:sdk_extra_warnings)
 
 config("Wmissing-declarations") {
   if (is_gcc) {
