@@ -13,6 +13,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/testing/unit_test_fixture.h"
 #include "src/developer/forensics/utils/utc_clock_ready_watcher.h"
 #include "src/lib/files/file.h"
@@ -23,6 +24,11 @@ namespace forensics {
 namespace {
 
 constexpr timekeeper::time_utc kTime((zx::hour(7) + zx::min(14) + zx::sec(52)).get());
+
+const UtcTimeProvider::UtcBootDifferencePaths kUtcBootDifferencePaths = {
+    .current_boot = feedback_data::kCurrentUtcBootDifferencePath,
+    .previous_boot = feedback_data::kPreviousUtcBootDifferencePath,
+};
 
 class UtcTimeProviderTest : public UnitTestFixture {
  public:
@@ -70,13 +76,10 @@ TEST_F(UtcTimeProviderTest, Check_CurrentUtcBootDifference) {
 }
 
 TEST_F(UtcTimeProviderTest, Check_ReadsPreviousBootUtcBootDifference) {
-  ASSERT_TRUE(files::WriteFile("/cache/current_utc_monotonic_difference.txt", "1234"));
+  ASSERT_TRUE(files::WriteFile(feedback_data::kPreviousUtcBootDifferencePath, "1234"));
 
-  // |is_first_instance| is true because the previous UTC-boot difference should be read.
-  utc_provider_ = std::make_unique<UtcTimeProvider>(
-      utc_clock_ready_watcher_.get(), &clock_,
-      PreviousBootFile::FromCache(/*is_first_instance=*/true,
-                                  "current_utc_monotonic_difference.txt"));
+  utc_provider_ = std::make_unique<UtcTimeProvider>(utc_clock_ready_watcher_.get(), &clock_,
+                                                    kUtcBootDifferencePaths);
 
   const std::optional<zx::duration> previous_utc_boot_difference =
       utc_provider_->PreviousBootUtcBootDifference();
@@ -92,18 +95,15 @@ TEST_F(UtcTimeProviderTest, Check_WritesPreviousBootUtcBootDifference) {
   SignalLoggingQualityClock();
   RunLoopUntilIdle();
 
-  // |is_first_instance| is true because the previous UTC-boot difference should be read.
-  utc_provider_ = std::make_unique<UtcTimeProvider>(
-      utc_clock_ready_watcher_.get(), &clock_,
-      PreviousBootFile::FromCache(/*is_first_instance=*/true,
-                                  "current_utc_monotonic_difference.txt"));
+  utc_provider_ = std::make_unique<UtcTimeProvider>(utc_clock_ready_watcher_.get(), &clock_,
+                                                    kUtcBootDifferencePaths);
   RunLoopUntilIdle();
 
   const std::optional<zx::duration> utc_boot_difference = utc_provider_->CurrentUtcBootDifference();
   ASSERT_TRUE(utc_boot_difference.has_value());
 
   std::string content;
-  ASSERT_TRUE(files::ReadFileToString("/cache/current_utc_monotonic_difference.txt", &content));
+  ASSERT_TRUE(files::ReadFileToString(feedback_data::kCurrentUtcBootDifferencePath, &content));
 
   EXPECT_EQ(content, std::to_string(utc_boot_difference.value().get()));
 

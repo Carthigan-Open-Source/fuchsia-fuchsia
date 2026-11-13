@@ -63,7 +63,6 @@ class MainServiceTest : public UnitTestFixture {
                           FeedbackData::Options{
                               .snapshot_config{},
                               .snapshot_exclusion_config{},
-                              .is_first_instance = kIsFirstInstance,
                               .limit_inspect_data = false,
                               .delete_previous_boot_logs_time = std::nullopt,
                           },
@@ -315,7 +314,6 @@ TEST_F(MainServiceShutdownTest, WritesGracefulShutdownInfo) {
           FeedbackData::Options{
               .snapshot_config = {},
               .snapshot_exclusion_config = {},
-              .is_first_instance = kIsFirstInstance,
               .limit_inspect_data = false,
               .delete_previous_boot_logs_time = std::nullopt,
           },

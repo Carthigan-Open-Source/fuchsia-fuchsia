@@ -90,9 +90,9 @@ class DataProviderTest : public UnitTestFixture {
     attachment_manager_ = std::make_unique<feedback::AttachmentManager>(
         dispatcher(), &clock_, attachment_allowlist, attachment_providers);
     data_provider_ = std::make_unique<DataProvider>(
-        dispatcher(), services(), &clock_, &redactor_, /*is_first_instance=*/true,
-        default_snapshot_annotations, attachment_allowlist, cobalt_.get(),
-        annotation_manager_.get(), attachment_manager_.get(), inspect_data_budget_.get());
+        dispatcher(), services(), &clock_, &redactor_, default_snapshot_annotations,
+        attachment_allowlist, cobalt_.get(), annotation_manager_.get(), attachment_manager_.get(),
+        inspect_data_budget_.get());
   }
 
   Snapshot GetSnapshot(std::optional<zx::channel> channel = std::nullopt,

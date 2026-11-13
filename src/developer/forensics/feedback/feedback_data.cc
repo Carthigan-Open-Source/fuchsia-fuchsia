@@ -35,7 +35,7 @@ FeedbackData::FeedbackData(async_dispatcher_t* dispatcher,
                             options.delete_previous_boot_logs_time, clock, redactor,
                             &inspect_data_budget_, options.snapshot_config.attachment_allowlist,
                             cobalt_, std::move(options.root_job)),
-      data_provider_(dispatcher_, services_, clock_, redactor, options.is_first_instance,
+      data_provider_(dispatcher_, services_, clock_, redactor,
                      options.snapshot_config.default_annotations,
                      options.snapshot_config.attachment_allowlist, cobalt_, annotation_manager,
                      attachment_providers_.GetAttachmentManager(), &inspect_data_budget_) {}

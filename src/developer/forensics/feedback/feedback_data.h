@@ -32,7 +32,6 @@ class FeedbackData : public fidl::AsyncEventHandler<fuchsia_process_lifecycle::L
   struct Options {
     SnapshotConfig snapshot_config;
     SnapshotExclusionConfig snapshot_exclusion_config;
-    bool is_first_instance;
     bool limit_inspect_data;
     std::optional<zx::duration> delete_previous_boot_logs_time;
     zx::job root_job;

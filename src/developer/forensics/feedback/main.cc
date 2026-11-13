@@ -23,6 +23,7 @@
 #include "src/developer/forensics/feedback/namespace_init.h"
 #include "src/developer/forensics/feedback/reboot_log/reboot_log.h"
 #include "src/developer/forensics/feedback/redactor_factory.h"
+#include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/utils/cobalt/logger.h"
 #include "src/developer/forensics/utils/component/component.h"
 #include "src/developer/forensics/utils/storage_size.h"
@@ -94,6 +95,8 @@ int main() {
     MoveFile(/*from=*/kLegacyCurrentGracefulRebootReasonFile,
              /*to=*/kLegacyPreviousGracefulRebootReasonFile);
     MoveFile(/*from=*/kCurrentGracefulShutdownInfoFile, /*to=*/kPreviousGracefulShutdownInfoFile);
+    MoveFile(/*from=*/feedback_data::kCurrentUtcBootDifferencePath,
+             /*to=*/feedback_data::kPreviousUtcBootDifferencePath);
     files::DeletePath(kLegacyDiskBackedLogsMetadataPath, /*recursive=*/false);
     files::DeletePath(kLegacySystemTimePath, /*recursive=*/false);
     MoveAndRecordBootId(uuid::Generate());
@@ -178,7 +181,6 @@ int main() {
           FeedbackData::Options{
               .snapshot_config = *snapshot_config,
               .snapshot_exclusion_config = *snapshot_exclusion_config,
-              .is_first_instance = component.IsFirstInstance(),
               .limit_inspect_data = feedback_config->build_type_config.enable_limit_inspect_data,
               .delete_previous_boot_logs_time = delete_previous_boot_logs_time,
               .root_job = GetRootJobForInspect(),

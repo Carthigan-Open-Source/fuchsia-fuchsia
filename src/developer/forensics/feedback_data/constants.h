@@ -45,7 +45,8 @@ constexpr char kSnapshotUuidFilename[] = "snapshot_uuid.txt";
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 // TODO(https://fxbug.dev/360946313): change to current_utc_boot_difference.txt.
-constexpr char kUtcBootDifferenceFile[] = "current_utc_monotonic_difference.txt";
+constexpr char kCurrentUtcBootDifferencePath[] = "/cache/current_utc_monotonic_difference.txt";
+constexpr char kPreviousUtcBootDifferencePath[] = "/tmp/current_utc_monotonic_difference.txt";
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Logs from current boot.

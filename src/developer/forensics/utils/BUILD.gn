@@ -171,7 +171,6 @@ source_set("utc_time_provider") {
   ]
 
   public_deps = [
-    ":previous_boot_file",
     ":utc_clock_ready_watcher",
     "//src/lib/timekeeper:system",
     "//zircon/system/ulib/zx",
