@@ -60,6 +60,7 @@ test_suite(
         "//src/connectivity/bluetooth/tools/bt-avrcp-controller:tests",
         "//src/connectivity/bluetooth/tools/bt-bredr-profile:tests",
         "//src/connectivity/bluetooth/tools/bt-cli:tests",
+        "//src/connectivity/bluetooth/tools/bt-fct-hci:tests",
         "//src/connectivity/bluetooth/tools/bt-hfp-hf-tool:tests",
         "//src/connectivity/bluetooth/tools/bt-le-broadcast-assistant:tests",
         "//src/connectivity/bluetooth/tools/bt-le-peripheral:tests",
