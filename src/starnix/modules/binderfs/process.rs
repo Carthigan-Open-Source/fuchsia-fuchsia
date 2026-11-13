@@ -26,6 +26,7 @@ use starnix_sync::{
     BinderAvailableThreadsLock, BinderFreezeLevel, BinderProcessSharedMemoryLevel,
     BinderProcessStateLevel, BinderThreadPoolLevel, LockDepGuard, LockDepMutex,
 };
+use starnix_types::PAGE_SIZE;
 use starnix_types::ownership::{
     DropGuard, OwnedRef, Releasable, ReleaseGuard, Share, TempRef, WeakRef, release_after,
 };
@@ -1244,14 +1245,36 @@ impl BinderProcess {
     }
 
     /// Map the external vmo into the driver address space, recording the userspace address.
-    pub fn map_external_vmo(&self, vmo: fidl::Vmo, mapped_address: u64) -> Result<(), Errno> {
+    ///
+    /// `mapped_size` is the number of bytes of the VMO, from its start, that the remote process
+    /// mapped at `mapped_address`. Buffers are only allocated in that part of the VMO. If it is
+    /// `None`, the remote process is trusted to have mapped the whole VMO.
+    pub fn map_external_vmo(
+        &self,
+        vmo: fidl::Vmo,
+        mapped_address: u64,
+        mapped_size: Option<u64>,
+    ) -> Result<(), Errno> {
         let mut shared_memory = self.shared_memory.lock();
         // Do not support mapping shared memory more than once.
         if shared_memory.is_some() {
             return error!(EINVAL);
         }
         let memory = MemoryObject::from(vmo);
-        let size = memory.get_size();
+        let vmo_size = memory.get_size();
+        let size = match mapped_size {
+            None => vmo_size,
+            Some(mapped_size) => {
+                // The remote process maps whole pages, within the VMO.
+                if mapped_size == 0 || mapped_size % *PAGE_SIZE != 0 || mapped_size > vmo_size {
+                    log_warn!(
+                        "Invalid binder mapping size {mapped_size} for a VMO of size {vmo_size}"
+                    );
+                    return error!(EINVAL);
+                }
+                mapped_size
+            }
+        };
         *shared_memory = Some(SharedMemory::map(&memory, mapped_address.into(), size as usize)?);
         Ok(())
     }

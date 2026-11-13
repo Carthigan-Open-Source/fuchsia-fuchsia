@@ -151,6 +151,23 @@ pub mod tests {
             }
         }
 
+        /// Returns a fixture for the current task without shared memory, as for a remote process
+        /// that has not mapped its VMO yet.
+        fn new_current_without_shared_memory(
+            current_task: &CurrentTask,
+            device: &BinderDevice,
+        ) -> Self {
+            let (proc, thread) =
+                device.create_process_and_thread(current_task.pid.clone(), &current_task.task);
+            Self {
+                device: Arc::downgrade(device),
+                proc,
+                thread,
+                kernel: current_task.kernel().clone(),
+                task: None,
+            }
+        }
+
         fn lock_shared_memory(&self) -> starnix_sync::MappedLockDepGuard<'_, SharedMemory> {
             starnix_sync::LockDepGuard::map(self.proc.shared_memory.lock(), |value| {
                 value.as_mut().unwrap()
@@ -982,6 +999,72 @@ pub mod tests {
         let full_alloc =
             shared_memory.allocate_buffers(1024, 0, 0, 0).expect("full buffer allocate");
         assert_eq!(full_alloc.data_buffer.offset, 0);
+    }
+
+    #[fuchsia::test]
+    async fn external_vmo_buffers_stay_within_mapped_size() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let remote =
+                BinderProcessFixture::new_current_without_shared_memory(current_task, &device);
+            let page_size = *PAGE_SIZE as usize;
+            let vmo_size = 8 * page_size;
+            let mapped_size = 2 * page_size;
+            let mapped_address = 0x10000;
+            let vmo = zx::Vmo::create(vmo_size as u64).expect("Vmo::create");
+            remote
+                .proc
+                .map_external_vmo(vmo, mapped_address, Some(mapped_size as u64))
+                .expect("map_external_vmo");
+
+            let mut shared_memory = remote.lock_shared_memory();
+            assert_eq!(shared_memory.length, mapped_size);
+            // A buffer larger than the mapping does not fit, although the VMO is larger.
+            assert_matches!(shared_memory.allocate_buffers(mapped_size + 8, 0, 0, 0), Err(_));
+            // Buffers fill the mapping, and no more fit.
+            let buffer_size = page_size / 2;
+            let mut addresses = vec![];
+            for _ in 0..mapped_size / buffer_size {
+                let buffer = shared_memory
+                    .allocate_buffers(buffer_size, 0, 0, 0)
+                    .expect("allocate_buffers")
+                    .data_buffer;
+                assert!(buffer.offset + buffer_size <= mapped_size);
+                addresses.push((buffer.memory.user_address + buffer.offset).expect("address"));
+            }
+            assert_matches!(shared_memory.allocate_buffers(8, 0, 0, 0), Err(_));
+            let mapped_end = mapped_address as usize + mapped_size;
+            for address in addresses {
+                assert!(address.ptr() >= mapped_address as usize && address.ptr() < mapped_end);
+            }
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn external_vmo_rejects_invalid_mapped_size() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let remote =
+                BinderProcessFixture::new_current_without_shared_memory(current_task, &device);
+            let page_size = *PAGE_SIZE;
+            let vmo_size = 4 * page_size;
+            let vmo = zx::Vmo::create(vmo_size).expect("Vmo::create");
+            for mapped_size in [0, page_size + 1, vmo_size + page_size] {
+                let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate_handle");
+                assert_eq!(
+                    remote.proc.map_external_vmo(dup, 0x10000, Some(mapped_size)),
+                    Err(errno!(EINVAL)),
+                    "mapped_size: {mapped_size}"
+                );
+            }
+            assert!(remote.proc.shared_memory.lock().is_none());
+
+            // Without a size, as with `MapVmo`, the whole VMO is used.
+            remote.proc.map_external_vmo(vmo, 0x10000, None).expect("map_external_vmo");
+            assert_eq!(remote.lock_shared_memory().length, vmo_size as usize);
+        })
+        .await;
     }
 
     #[fuchsia::test]

@@ -333,10 +333,11 @@ impl RemoteBinderConnection {
         current_task: &CurrentTask,
         vmo: fidl::Vmo,
         mapped_address: u64,
+        mapped_size: Option<u64>,
     ) -> Result<(), Errno> {
         let binder_process = self.binder_connection.proc()?;
         release_after!(binder_process, current_task.kernel(), {
-            binder_process.map_external_vmo(vmo, mapped_address)
+            binder_process.map_external_vmo(vmo, mapped_address, mapped_size)
         })
     }
 
