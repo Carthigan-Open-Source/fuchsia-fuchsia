@@ -10,10 +10,15 @@ DEFAULT_WARNINGS_DEFINES = [
     "_LIBCPP_DISABLE_UNUSED_STRUCT_WARNINGS",
 ]
 
-DEFAULT_WARNINGS_CFLAGS = [
+# Shared warning flags preceding -Wno-sign-conversion.
+# Note: -Wconversion MUST precede -Wno-sign-conversion because -Wconversion is
+# a diagnostic group in Clang that enables -Wsign-conversion.
+_BASE_WARNINGS_CFLAGS_PREFIX = [
     "-Wall",
     "-Wextra",
-    "-Wextra-semi",
+]
+
+_BASE_WARNINGS_CFLAGS_SUFFIX = [
     "-Wnewline-eof",
     # TODO(b/315062126) Some in-tree builds are failing because we
     # are shadowing variables.
@@ -24,22 +29,43 @@ DEFAULT_WARNINGS_CFLAGS = [
     "-Wno-unused-parameter",
     "-Wnonportable-system-include-path",
 
+    # TODO(https://fxbug.dev/42142861): Disable "-Wmissing-field-initializers"
+    # which warns when designated initializers are used on some (but not all)
+    # fields in C++, but not C.
+    "-Wno-missing-field-initializers",
+
     # This is still needed for -Wmaybe-uninitialized which is added as a pragma in source code.
     # Clang hasn't implemented this yet.
     "-Wno-unknown-warning-option",
-    "-Wno-missing-field-initializers",
-
-    # TODO(https://fxbug.dev/477786942): Fix violations and enable the following checks.
-    # "-Wconversion",
-    # "-Wimplicit-fallthrough",
-
-    # TODO(https://fxbug.dev/534361287): Clean up unused templates in first-party code.
-    # This is currently applied globally to unblock the toolchain update.
-    # Eventually, this should be removed from default_warnings and only applied
-    # to third_party targets.
-    "-Wno-unused-template",
 ]
-# LINT.ThenChange(//build/config/BUILD.gn:default_warnings)
+
+# Used by OOT cc_features.bzl until OOT migrates to build_flags().
+# TODO(https://fxbug.dev/477786942): Fix violations in OOT and enable
+# -Wconversion and -Wimplicit-fallthrough (must precede -Wno-sign-conversion!).
+DEFAULT_WARNINGS_CFLAGS = (
+    _BASE_WARNINGS_CFLAGS_PREFIX +
+    ["-Wextra-semi"] +
+    _BASE_WARNINGS_CFLAGS_SUFFIX + [
+        # TODO(https://fxbug.dev/534361287): Clean up unused templates in first-party code.
+        # This is currently applied globally to unblock the toolchain update.
+        # Eventually, this should be removed from default_warnings and only applied
+        # to third_party targets. (In-tree adds this via subflags = [":Wno-unused-template"].)
+        "-Wno-unused-template",
+    ]
+)
+
+# Used by in-tree //build/config:default_warnings to match //build/config:default_warnings in GN.
+IN_TREE_DEFAULT_WARNINGS_CFLAGS = (
+    _BASE_WARNINGS_CFLAGS_PREFIX + [
+        "-Wconversion",
+        "-Wextra-semi",
+        "-Wimplicit-fallthrough",
+    ] + _BASE_WARNINGS_CFLAGS_SUFFIX
+)
+# LINT.ThenChange(
+#     //build/config/BUILD.bazel:default_warnings,
+#     //build/config/BUILD.gn:default_warnings,
+# )
 
 # LINT.IfChange(thread_safety_annotations)
 THREAD_SAFETY_DEFINES = [

@@ -11,6 +11,8 @@ from build.beads.scripts import normalize_clang_args, path_normalizer
 
 class MockPathNormalizer(path_normalizer.PathNormalizer):
     def normalize_path(self, path: str) -> str:
+        if path == "../..":
+            return "{SOURCE_ROOT}"
         if path.startswith("../../"):
             return f"{path[6:]}"
         return path
@@ -58,7 +60,7 @@ class NormalizeClangArgsTest(unittest.TestCase):
         normalized = normalize_clang_args.normalize_clang_cmd(
             cmd, normalizer, action_type=normalize_clang_args.ACTION_CPP_COMPILE
         )
-        self.assertIn("clang++", normalized)
+        self.assertIn("clang", normalized)
         self.assertIn("-std=c++20", normalized)
         self.assertIn("-Wall", normalized)
         self.assertIn("-Wextra", normalized)
@@ -72,6 +74,8 @@ class NormalizeClangArgsTest(unittest.TestCase):
             "../../prebuilt/third_party/clang/linux-x64/bin/clang "
             "-D__ASSEMBLER__ "
             "-I../../src/arch/x64 "
+            "-O2 -Wall -fstack-clash-protection "
+            "-Wa,--mrelax-relocations=yes "
             "-c ../../src/arch/x64/entry.S "
             "-o obj/src/arch/x64/entry.o"
         )
@@ -81,7 +85,13 @@ class NormalizeClangArgsTest(unittest.TestCase):
         self.assertIn("clang", normalized)
         self.assertIn("-D__ASSEMBLER__", normalized)
         self.assertIn("-Isrc/arch/x64", normalized)
+        self.assertIn("-Wa,--mrelax-relocations=yes", normalized)
         self.assertIn("src/arch/x64/entry.S", normalized)
+
+        # C/C++-only flags should be omitted for assembly actions
+        self.assertNotIn("-O2", normalized)
+        self.assertNotIn("-Wall", normalized)
+        self.assertNotIn("-fstack-clash-protection", normalized)
 
     def test_normalize_cpp_link_flags(self) -> None:
         normalizer = MockPathNormalizer()
@@ -90,6 +100,8 @@ class NormalizeClangArgsTest(unittest.TestCase):
             "--driver-mode=g++ "
             "-Wl,--Map=out/bin/my_bin.map "
             "-Wl,--color-diagnostics "
+            "-Wl,-z,rel "
+            "-Wl,--start-group "
             "-L../../prebuilt/lib "
             "-Wl,-L../../other/lib "
             "-lfoo -lbar "
@@ -99,17 +111,19 @@ class NormalizeClangArgsTest(unittest.TestCase):
         normalized = normalize_clang_args.normalize_clang_cmd(
             cmd, normalizer, action_type=normalize_clang_args.ACTION_CPP_LINK
         )
-        self.assertIn("clang++", normalized)
+        self.assertIn("clang", normalized)
         self.assertIn("-Lprebuilt/lib", normalized)
         self.assertIn("-Lother/lib", normalized)
-        self.assertIn("-lfoo", normalized)
-        self.assertIn("-lbar", normalized)
+        self.assertIn("-Wl,-zrel", normalized)
 
-        # Object files and map files should be omitted
+        # Object files, library inputs, and map files should be omitted
         self.assertNotIn("obj/src/foo.o", normalized)
         self.assertNotIn("obj/src/bar.pic.o", normalized)
         self.assertNotIn("--driver-mode=g++", normalized)
         self.assertNotIn("-Wl,--color-diagnostics", normalized)
+        self.assertNotIn("-lfoo", normalized)
+        self.assertNotIn("-lbar", normalized)
+        self.assertNotIn("-Wl,--start-group", normalized)
 
     def test_normalize_prefix_map_flags_with_gn_normalizer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -147,9 +161,112 @@ class NormalizeClangArgsTest(unittest.TestCase):
                 action_type=normalize_clang_args.ACTION_CPP_COMPILE,
                 normalizer=gn_norm,
             )
-            self.assertIn(
-                "-ffile-compilation-dir={BUILD_DIR}", normalized_comp_dir
-            )
+            self.assertIn("-ffile-compilation-dir=.", normalized_comp_dir)
+
+    def test_normalize_wl_two_arg_linker_flags(self) -> None:
+        normalizer = MockPathNormalizer()
+
+        norm_soname_comma = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wl,-soname,libfoo.so -o out/libfoo.so",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        norm_soname_eq = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wl,--soname=libfoo.so -o out/libfoo.so",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        norm_soname_single_eq = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wl,-soname=libfoo.so -o out/libfoo.so",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        norm_soname_split = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wl,-soname -Wl,libfoo.so -o out/libfoo.so",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        self.assertEqual(norm_soname_comma, norm_soname_eq)
+        self.assertEqual(norm_soname_comma, norm_soname_single_eq)
+        self.assertEqual(norm_soname_comma, norm_soname_split)
+        self.assertIn("-Wl,-soname=libfoo.so", norm_soname_comma)
+
+        norm_rpath_comma = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wl,-rpath,/pkg/lib -Wl,-rpath,$ORIGIN/lib "
+            "-Wl,-rpath,../../prebuilt/lib -o out/my_bin",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        norm_rpath_eq = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wl,--rpath=/pkg/lib -Wl,-rpath=$ORIGIN/lib "
+            "-Wl,--rpath=../../prebuilt/lib -o out/my_bin",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        self.assertEqual(norm_rpath_comma, norm_rpath_eq)
+        self.assertIn("-Wl,-rpath=/pkg/lib", norm_rpath_comma)
+        self.assertIn("-Wl,-rpath=$ORIGIN/lib", norm_rpath_comma)
+        self.assertIn("-Wl,-rpath=prebuilt/lib", norm_rpath_comma)
+
+        norm_mllvm_comma = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wl,-mllvm,--stack-size-section -o out/my_bin",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        norm_mllvm_eq = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wl,--mllvm=--stack-size-section -o out/my_bin",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        self.assertEqual(norm_mllvm_comma, norm_mllvm_eq)
+        self.assertIn("-Wl,--mllvm=--stack-size-section", norm_mllvm_comma)
+
+        norm_ignored = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wl,-Map,out/bin/my_bin.map "
+            "-Wl,-dependency-file,out/bin/my_bin.d -o out/my_bin",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        self.assertEqual(norm_ignored, ["clang"])
+
+        norm_script_comma = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wl,-T,../../src/link.ld "
+            "-Wl,--version-script,../../src/syms.ld -o out/my_bin",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        norm_script_eq = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wl,--script=../../src/link.ld "
+            "-Wl,--version-script=../../src/syms.ld -o out/my_bin",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        norm_script_compact = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wl,-T../../src/link.ld "
+            "-Wl,--version-script=../../src/syms.ld -o out/my_bin",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        self.assertEqual(norm_script_comma, norm_script_eq)
+        self.assertEqual(norm_script_comma, norm_script_compact)
+        self.assertIn("-Wl,-Tsrc/link.ld", norm_script_comma)
+        self.assertIn("-Wl,--version-script=src/syms.ld", norm_script_comma)
+
+    def test_normalize_root_include_dirs(self) -> None:
+        normalizer = MockPathNormalizer()
+        cmd = (
+            "clang -I../.. -I../../gen -I../../src/my_lib "
+            "-iquote../.. -iquote../../src/my_quote "
+            "-c foo.c -o foo.o"
+        )
+        normalized = normalize_clang_args.normalize_clang_cmd(
+            cmd, normalizer, action_type=normalize_clang_args.ACTION_C_COMPILE
+        )
+        self.assertNotIn("-I{SOURCE_ROOT}", normalized)
+        self.assertNotIn("-Igen", normalized)
+        self.assertNotIn("-iquote{SOURCE_ROOT}", normalized)
+        self.assertIn("-Isrc/my_lib", normalized)
+        self.assertIn("-iquotesrc/my_quote", normalized)
 
 
 if __name__ == "__main__":

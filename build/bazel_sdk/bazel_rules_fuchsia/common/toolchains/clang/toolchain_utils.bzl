@@ -73,6 +73,7 @@ def compute_clang_features(
     default_compile_flags_feature = get_default_compile_flags_feature(
         clang_info,
         target_os,
+        target_cpu = target_cpu,
         sysroot = sysroot,
         use_default_build_flags = use_default_build_flags,
     )

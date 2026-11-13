@@ -2,7 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@fuchsia_build_info//:args.bzl", "scudo_default_options")
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load(
+    "@fuchsia_build_info//:args.bzl",
+    "build_id_format",
+    "experimental_elf_page_size",
+    "scudo_default_options",
+    "use_ccache",
+)
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
 load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
@@ -32,6 +39,112 @@ build_flags(
     visibility = ["//visibility:public"],
 )
 # LINT.ThenChange(BUILD.gn:large_rust_stack)
+
+# LINT.IfChange(ccache)
+build_flags(
+    name = "ccache",
+    cflags = [
+        "-Wno-error",
+        "-Qunused-arguments",
+        "-Wno-parentheses-equality",
+        "-Wno-self-assign",
+        "-Wno-tautological-compare",
+        "-Wno-unused-command-line-argument",
+    ],
+    # NOTE: asmflags is not supported. Bazel passes cflags to assembly actions.
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:ccache)
+
+# LINT.IfChange(compiler_sysroot)
+# In Bazel, sysroot is provided by the cc_toolchain sysroot attribute and
+# rust_toolchain sysroot, not via explicit response files.
+build_flags(
+    name = "compiler_sysroot",
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:compiler_sysroot)
+
+# LINT.IfChange(compiler_target)
+# In Bazel, compiler target is passed by the cc_toolchain target_triple and
+# rust_toolchain target_triple.
+build_flags(
+    name = "compiler_target",
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:compiler_target)
+
+# LINT.IfChange(compiler_fuchsia_api_level)
+# NOTE: This assumes is_gcc == false && is_fuchsia == true in Bazel.
+# In Bazel, API level is configured by the cc_toolchain fuchsia_api_level
+# feature and Fuchsia SDK transitions.
+build_flags(
+    name = "compiler_fuchsia_api_level",
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:compiler_fuchsia_api_level)
+
+# LINT.IfChange(max-page-size)
+# NOTE: This assumes is_gcc == false in Bazel.
+compiler_build_flags(
+    name = "max-page-size",
+    linker_flags = ["-zmax-page-size={}".format(experimental_elf_page_size)] if int(experimental_elf_page_size) != 4096 else [],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:max-page-size)
+
+# LINT.IfChange(compiler)
+# NOTE: This assumes is_pecoff == false in Bazel.
+#
+# In Bazel, @rules_rust emits cc_toolchain link flags (which set
+# `-Wl,-dynamic-linker=<variant>/ld.so.1` when a variant with a custom
+# libprefix is active) before rust_common_infos. Because ld.lld uses last-wins
+# semantics for `-dynamic-linker`, only emit the default `-dynamic-linker=ld.so.1`
+# when no custom-libprefix variant feature is active.
+selects.config_setting_group(
+    name = "variant_overrides_dynamic_linker",
+    match_any = [
+        "//build/bazel/config/variant_features/asan:true",
+        "//build/bazel/config/variant_features/coverage:true",
+        "//build/bazel/config/variant_features/coverage-cts:true",
+        "//build/bazel/config/variant_features/coverage-rust:true",
+        "//build/bazel/config/variant_features/heapdump:true",
+        "//build/bazel/config/variant_features/hwasan:true",
+        "//build/bazel/config/variant_features/profile:true",
+        "//build/bazel/config/variant_features/profile-rust:true",
+        "//build/bazel/config/variant_features/profile-use:true",
+        "//build/bazel/config/variant_features/profile-use-rust:true",
+        "//build/bazel/config/variant_features/tsan:true",
+        "//build/bazel/config/variant_features/ubsan:true",
+    ],
+)
+
+compiler_build_flags(
+    name = "compiler",
+    linker_flags = ["--build-id={}".format(build_id_format)] if build_id_format else [],
+    rust_linker_flags = select({
+        ":variant_overrides_dynamic_linker": [
+            "--pack-dyn-relocs=relr",
+            "-zrel",
+        ],
+        "//conditions:default": [
+            "--pack-dyn-relocs=relr",
+            "-dynamic-linker=ld.so.1",
+            "-zrel",
+        ],
+    }),
+    subflags = [
+        ":compiler_sysroot",
+        ":compiler_target",
+        ":compiler_fuchsia_api_level",
+        ":max-page-size",
+        "//build/config:cpu_baseline",
+    ] + ([":ccache"] if use_ccache else []) + (
+        ["//build/config/rust:one_codegen_unit"] if is_release else ["//build/config/rust:codegen_units_16"]
+    ),
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:compiler)
 
 # NOTE: In Bazel, -fPIC vs -fPIE is controlled by the C++ toolchain's `pic`
 # feature rather than response files so that a single fx_cc_library() target

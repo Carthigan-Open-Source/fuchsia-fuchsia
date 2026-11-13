@@ -83,6 +83,8 @@ cc_library(
         "include/soc/aml-t931/t931-hw.h",
         "include/soc/aml-t931/t931-pwm.h",
     ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
     includes = [
         "include",
     ],

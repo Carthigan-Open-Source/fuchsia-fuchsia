@@ -1398,9 +1398,9 @@ class CompareGnAndBazelCommandsForTest(unittest.TestCase):
         self.assertEqual(res.error, "")
         self.assertEqual(res.gn_cmd_str, gn_cmd)
         self.assertEqual(res.bazel_cmd_str, bazel_cmd)
-        self.assertIn("clang++", res.normalized_gn_args)
+        self.assertIn("clang", res.normalized_gn_args)
         self.assertIn("{SOURCE_ROOT}/src/app/foo.cc", res.normalized_gn_args)
-        self.assertIn("clang++", res.normalized_bazel_args)
+        self.assertIn("clang", res.normalized_bazel_args)
         self.assertIn("{SOURCE_ROOT}/src/app/foo.cc", res.normalized_bazel_args)
 
     def test_compare_clang_other_tool_candidates(self) -> None:
@@ -1638,7 +1638,7 @@ class CompareGnAndBazelCommandsForTest(unittest.TestCase):
 
         self.assertEqual(results[2].error, "")
         self.assertEqual(results[2].query, q_cpp)
-        self.assertIn("clang++", results[2].normalized_gn_args)
+        self.assertIn("clang", results[2].normalized_gn_args)
 
     def test_read_response_files_forwarded(self) -> None:
         query = CompareCommandsQuery(

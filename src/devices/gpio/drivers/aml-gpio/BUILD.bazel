@@ -42,6 +42,8 @@ fx_cc_library(
         "aml-gpio.h",
     ],
     build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    # TODO(https://fxbug.dev/477786942): Fix -Wconversion warnings and remove.
+    copts = ["-Wno-conversion"],
     defines = [
         "_ALL_SOURCE",
     ],

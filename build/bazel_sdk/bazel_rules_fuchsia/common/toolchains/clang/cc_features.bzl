@@ -312,6 +312,7 @@ _flag_configs = struct(
 def get_default_compile_flags_feature(
         clang_info,
         target_os,
+        target_cpu = "",
         sysroot = "",
         use_default_build_flags = False):
     """Compute the special "default_compile_flags" feature().
@@ -322,6 +323,7 @@ def get_default_compile_flags_feature(
     Args:
        clang_info: A ClangInfo provider value.
        target_os: Target OS, following Fuchsia conventions.
+       target_cpu: Target CPU, following Fuchsia conventions.
        sysroot: Optional path to sysroot to use.
        use_default_build_flags: True when building in-tree with
            @fuchsia_rules_common//build_flags:use_default_build_flags
@@ -355,27 +357,25 @@ def get_default_compile_flags_feature(
         combine_cflags_with_ldflags = False,
     )
 
-    # Flags not yet in @fuchsia_build_info//default_build_flags (to be moved to
-    # oot_only_* as their corresponding build_flags() targets are added in
-    # //build/config/**/BUILD.bazel):
     in_tree_remaining_cflags = [
         default_system_flags,
-        _flag_configs.color_diagnostics,
-        _flag_configs.no_frame_pointers,
-        _flag_configs.default_warnings,
-        _flag_configs.ffp_contract_off,
     ]
 
     # Already in @fuchsia_build_info//default_build_flags (auto_var_init,
-    # default_debuginfo, default_linker_gc, libcpp_remove_transitive_includes,
+    # color_diagnostics, default_debuginfo, default_linker_gc, default_warnings,
+    # ffp_contract_off, libcpp_remove_transitive_includes, no_frame_pointers,
     # relative_paths, symbol_visibility_hidden, thread_safety_annotations).
     # NOTE: //build/config/fuchsia:zircon_asserts (ZX_ASSERT_LEVEL) is not
     # supported OOT.
     oot_only_cflags = [] if use_default_build_flags else [
         _flag_configs.auto_var_init,
+        _flag_configs.color_diagnostics,
         _flag_configs.debuginfo,
+        _flag_configs.default_warnings,
+        _flag_configs.ffp_contract_off,
         _flag_configs.libcpp_remove_transitive_includes,
         _flag_configs.linker_gc,
+        _flag_configs.no_frame_pointers,
         _flag_configs.relpath_debug_info,
         _flag_configs.symbol_visibility_hidden,
         _flag_configs.thread_safety_annotations,
@@ -410,17 +410,17 @@ def get_default_compile_flags_feature(
     in_tree_remaining_ldflags = [
         default_system_flags,
         _flag_configs.driver_mode,
-        _flag_configs.color_diagnostics,
-        _flag_configs.no_frame_pointers,
     ]
 
-    # Already in @fuchsia_build_info//default_build_flags (default_debuginfo,
-    # default_linker_gc, no_exceptions, icf, relative_paths,
-    # shared_library_config):
+    # Already in @fuchsia_build_info//default_build_flags (color_diagnostics,
+    # default_debuginfo, default_linker_gc, no_exceptions, no_frame_pointers,
+    # icf, relative_paths, shared_library_config):
     oot_only_ldflags = [] if use_default_build_flags else [
+        _flag_configs.color_diagnostics,
         _flag_configs.debuginfo,
         _flag_configs.linker_gc,
         _flag_configs.no_exceptions,
+        _flag_configs.no_frame_pointers,
         _flag_configs.no_rtti,
         _flag_configs.icf,
         _flag_configs.relpath_debug_info,
@@ -433,7 +433,7 @@ def get_default_compile_flags_feature(
             flag_set(
                 actions = _all_compile_actions,
                 flag_groups = _iter_cflags(
-                    in_tree_remaining_cflags + oot_only_cflags + (
+                    in_tree_remaining_cflags + oot_only_cflags + ([] if use_default_build_flags else (
                         [
                             # TODO(b/430020292): Re-enable werror for
                             # strict-prototypes on host when we have a better
@@ -445,7 +445,7 @@ def get_default_compile_flags_feature(
                                 ],
                             ),
                         ] if is_host else [_flag_configs.werror]
-                    ),
+                    )),
                 ),
             ),
             # These are conlyflags that will be added to all builds
@@ -462,6 +462,21 @@ def get_default_compile_flags_feature(
                     in_tree_remaining_ccflags + oot_only_ccflags,
                 ),
             ),
+            # LINT.IfChange(clang_defaults)
+            flag_set(
+                actions = [
+                    ACTION_NAMES.assemble,
+                    ACTION_NAMES.preprocess_assemble,
+                ],
+                flag_groups = [
+                    flag_group(flags = ["-Wa,--mrelax-relocations=yes"]),
+                ] if (target_cpu == "x64" and target_os in ("fuchsia", "linux")) else [],
+            ),
+            # LINT.ThenChange(
+            #     //build/config/BUILD.bazel:clang_defaults,
+            #     //build/config/BUILD.gn:clang_defaults,
+            # )
+        ] + ([] if use_default_build_flags else [
             # These are cflags that will be added to dbg builds
             flag_set(
                 actions = _all_compile_actions,
@@ -481,6 +496,7 @@ def get_default_compile_flags_feature(
                 ]),
                 with_features = _apply_if("opt"),
             ),
+        ]) + [
 
             # Begin link Actions:
             # Note: The link actions must be added to the 'default_compile_flags' feature.
@@ -566,6 +582,7 @@ def get_default_compile_flags_feature(
                     ),
                 ],
             ),
+        ] + ([] if use_default_build_flags else [
             # These are ldflags that will be added to dbg builds
             flag_set(
                 actions = _all_link_actions,
@@ -584,7 +601,7 @@ def get_default_compile_flags_feature(
                 ]),
                 with_features = _apply_if("opt"),
             ),
-        ],
+        ]),
         enabled = True,
         implies = [
             # LINT.IfChange(target_system_name)

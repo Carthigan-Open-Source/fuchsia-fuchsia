@@ -102,6 +102,8 @@ fuchsia_cc_test(
         # TODO(b/337316750): Investigate how to remove these copts.
         "-mllvm",
         "--hwasan-globals=0",
+        # TODO(https://fxbug.dev/477786942): Fix -Wconversion warnings and remove.
+        "-Wno-conversion",
     ],
     deps = [
         ":common",
