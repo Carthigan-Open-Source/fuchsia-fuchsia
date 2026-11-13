@@ -3020,4 +3020,59 @@ TEST(SocketTest, ExtremeSndbufAndRcvbufValuesDoNotOverflow) {
   check_socket(fbl::unique_fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)));
 }
 
+TEST(SocketTest, SockoptNegativeOptlen) {
+  for (int domain : {AF_INET, AF_UNIX}) {
+    SCOPED_TRACE(domain);
+    fbl::unique_fd fd(socket(domain, SOCK_STREAM, 0));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    const socklen_t negative_optlens[] = {
+        static_cast<socklen_t>(-1),
+        static_cast<socklen_t>(std::numeric_limits<int32_t>::min()),
+    };
+    for (socklen_t bad_len : negative_optlens) {
+      int val = 1;
+      EXPECT_THAT(setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &val, bad_len),
+                  SyscallFailsWithErrno(EINVAL));
+
+      socklen_t len = bad_len;
+      EXPECT_THAT(getsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &val, &len),
+                  SyscallFailsWithErrno(EINVAL));
+    }
+  }
+}
+
+TEST(SocketTest, SockoptHugeOptlen) {
+  // Passing `INT32_MAX` (~2 GiB) for `optlen` must not trigger unbounded kernel allocations
+  // (https://fxbug.dev/375491719, https://fxbug.dev/375504915).
+  constexpr socklen_t kMaxPositiveOptlen =
+      static_cast<socklen_t>(std::numeric_limits<int32_t>::max());
+
+  for (int domain : {AF_INET, AF_UNIX}) {
+    SCOPED_TRACE(domain);
+    fbl::unique_fd fd(socket(domain, SOCK_STREAM, 0));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    EXPECT_THAT(setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, nullptr, kMaxPositiveOptlen),
+                SyscallFailsWithErrno(EFAULT));
+
+    socklen_t null_len = kMaxPositiveOptlen;
+    EXPECT_THAT(getsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, nullptr, &null_len),
+                SyscallFailsWithErrno(EFAULT));
+
+    std::vector<uint8_t> page_buf(getpagesize(), 0);
+    constexpr int kExpected = 1;
+    std::memcpy(page_buf.data(), &kExpected, sizeof(kExpected));
+    EXPECT_THAT(setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, page_buf.data(), kMaxPositiveOptlen),
+                SyscallSucceeds());
+
+    int actual = -1;
+    socklen_t actual_len = kMaxPositiveOptlen;
+    ASSERT_THAT(getsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &actual, &actual_len),
+                SyscallSucceeds());
+    EXPECT_EQ(actual_len, sizeof(actual));
+    EXPECT_EQ(actual, kExpected);
+  }
+}
+
 }  // namespace

@@ -4,7 +4,7 @@
 
 use crate::bpf::attachments::{SockAddrOp, SockAddrProgramResult, SockOp, SockProgramResult};
 use crate::fs::fuchsia::zxio::{zxio_query_events, zxio_wait_async};
-use crate::mm::MemoryAccessorExt;
+use crate::mm::{MemoryAccessorExt, PAGE_SIZE};
 use crate::security;
 use crate::task::syscalls::SockFProgPtr;
 use crate::task::{CurrentTask, EventHandler, Kernel, Task, WaitCanceler, Waiter};
@@ -772,7 +772,8 @@ impl SocketOps for ZxioBackedSocket {
             _ => {}
         }
 
-        let optval = optval.to_vec(current_task)?;
+        // Cap the read to a single page; all options handled by zxio fit within a few dozen bytes.
+        let optval = optval.read_bytes(current_task, *PAGE_SIZE as usize)?;
 
         let access_token = match (level, optname) {
             (SOL_SOCKET, SO_REUSEPORT) => Some(self.token_resolver.get_sharing_domain_token()),

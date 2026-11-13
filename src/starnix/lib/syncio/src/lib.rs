@@ -1513,9 +1513,16 @@ impl Zxio {
         optname: u32,
         optlen: socklen_t,
     ) -> Result<Result<Vec<u8>, ZxioErrorCode>, zx::Status> {
-        let mut optval = vec![0u8; optlen as usize];
+        // All socket options retrieved via zxio fit well within `MAX_ZXIO_SOCKOPT_LEN` bytes
+        // (the largest is `tcp_info` at 232 bytes); cap the buffer allocation to avoid
+        // unbounded allocations when callers pass large `optlen` values.
+        const MAX_ZXIO_SOCKOPT_LEN: usize = 1024;
+        let mut optval = vec![0u8; std::cmp::min(optlen as usize, MAX_ZXIO_SOCKOPT_LEN)];
         let result = self.getsockopt_slice(level, optname, &mut optval[..])?;
-        Ok(result.map(|optlen| optval[..optlen as usize].to_vec()))
+        Ok(result.map(|optlen| {
+            optval.truncate(optlen as usize);
+            optval
+        }))
     }
 
     pub fn setsockopt(
