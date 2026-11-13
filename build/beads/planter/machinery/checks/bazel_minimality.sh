@@ -3212,16 +3212,6 @@ def load_cross_compiled_host_tool_pkgs() -> set[str]:
                         pkgs.add(f"src/developer/ffx/tools/{stem}")
         except OSError:
             pass
-        ffx_cfg_gni = os.path.join(workdir, "src/developer/ffx/config.gni")
-        try:
-            with open(ffx_cfg_gni, encoding="utf-8") as f:
-                cfg_txt = re.sub(r"#[^\n]*", "", f.read())
-            m_dual = re.search(r"\bdual_mode_plugins\s*=\s*\[([^\]]*)\]", cfg_txt)
-            if m_dual:
-                for d_pkg in re.findall(r'"//([^":\s]+)', m_dual.group(1)):
-                    pkgs.add(d_pkg.strip("/"))
-        except OSError:
-            pass
     return pkgs
 
 
@@ -3302,7 +3292,6 @@ def check_cross_compiled_host_tool_deps():
         for reg_rel, allow_rel_leaf in (
             ("bundles/infra/test/BUILD.gn", False),
             ("src/developer/ffx/tools/BUILD.gn", p_dir.startswith("src/developer/ffx/tools/")),
-            ("src/developer/ffx/config.gni", False),
             ("sdk/BUILD.gn", False),
             ("sdk/atom_lists.bzl", False),
         ):
