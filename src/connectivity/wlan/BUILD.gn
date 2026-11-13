@@ -49,7 +49,7 @@ group("tests") {
     "drivers/wlan-virtio-hwsim:tests",
     "drivers/wlanif:tests",
     "drivers/wlansoftmac:tests",
-    "drivers/wlansoftmac/rust_driver:wlansoftmac-rust-tests",
+    "drivers/wlansoftmac/rust_driver:tests",
     "lib/bitfield/wlan-bitfield-tests",
     "lib/common/cpp:mcs_rate_lookup_tests",
     "lib/common/cpp:wlan_cpp_bitfield_tests",

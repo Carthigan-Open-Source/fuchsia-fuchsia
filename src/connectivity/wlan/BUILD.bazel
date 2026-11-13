@@ -10,6 +10,7 @@ test_suite(
     tests = [
         "//src/connectivity/wlan/drivers/testing/lib/sim-env/test:wlan-sim-env-test",
         "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap/test:wlan-sim-fake-ap-test",
+        "//src/connectivity/wlan/drivers/wlansoftmac/rust_driver:tests",
         "//src/connectivity/wlan/lib/bitfield/wlan-bitfield-tests",
         "//src/connectivity/wlan/lib/common/cpp:mcs_rate_lookup_tests",
         "//src/connectivity/wlan/lib/common/cpp:wlan_cpp_bitfield_tests",
