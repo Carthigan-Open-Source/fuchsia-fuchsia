@@ -178,12 +178,12 @@ class SubbuildExecutionTest(unittest.TestCase):
 
     def test_missing_gn_prebuilt_fails(self) -> None:
         self.gn_bin.unlink()
-        exit_code = subbuild.main(self.base_args)
+        exit_code = subbuild.main(self.base_args, {})
         self.assertEqual(exit_code, 1)
 
     def test_missing_ninja_prebuilt_fails(self) -> None:
         self.ninja_bin.unlink()
-        exit_code = subbuild.main(self.base_args)
+        exit_code = subbuild.main(self.base_args, {})
         self.assertEqual(exit_code, 1)
 
     @mock.patch.object(
@@ -197,7 +197,7 @@ class SubbuildExecutionTest(unittest.TestCase):
     def test_clean_invokes_ninja_directly_without_quiet(
         self, mock_checked: mock.Mock, mock_run: mock.Mock
     ) -> None:
-        exit_code = subbuild.main([*self.base_args, "--clean"])
+        exit_code = subbuild.main([*self.base_args, "--clean"], {})
 
         self.assertEqual(exit_code, 0)
         # Verify run_command was called with ninja_bin directly and without --quiet.
@@ -219,11 +219,12 @@ class SubbuildExecutionTest(unittest.TestCase):
     def test_build_invokes_wrapper_pair_unconditionally(
         self, mock_checked: mock.Mock, mock_run: mock.Mock
     ) -> None:
-        exit_code = subbuild.main(self.base_args)
+        exit_code = subbuild.main(self.base_args, {})
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(mock_checked.call_count, 2)
         full_cmd = mock_checked.call_args_list[1][0][0]
+        child_env = mock_checked.call_args_list[1].kwargs["env"]
 
         # Verify fuchsia-rsproxy-wrap.sh wraps rsninja.sh directly.
         self.assertEqual(full_cmd[0], str(self.fuchsia_rsproxy_wrap))
@@ -232,6 +233,10 @@ class SubbuildExecutionTest(unittest.TestCase):
         # Ensure ninja_bin is not treated as a build target after rsninja.sh.
         self.assertNotEqual(full_cmd[3], str(self.ninja_bin))
         self.assertIn("sdk:fuchsia_collection", full_cmd)
+        self.assertEqual(
+            child_env,
+            {"NINJA_STATUS": "IDK_SUBBUILD_api_33_x64 [%f/%t][%p/%w](%r) "},
+        )
 
 
 if __name__ == "__main__":

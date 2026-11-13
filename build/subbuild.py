@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 logger = logging.getLogger("subbuild.py")
@@ -172,7 +172,7 @@ def _label_to_ninja_target(target_label: str) -> str:
     return f"{target_dir}:{target_name}"
 
 
-def main(argv: Sequence[str]) -> int:
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--target-label",
@@ -409,7 +409,7 @@ def main(argv: Sequence[str]) -> int:
         # Adjust the NINJA_STATUS environment variable before launching Ninja
         # in order to add a prefix distinguishing its build actions from
         # the top-level ones.
-        ninja_status = os.environ.get("NINJA_STATUS", "[%f/%t][%p/%w](%r) ")
+        ninja_status = env.get("NINJA_STATUS", "[%f/%t][%p/%w](%r) ")
 
         status_prefix = f"IDK_SUBBUILD_api_{api_level}_{target_cpu} "
         ninja_status = status_prefix + ninja_status
@@ -436,7 +436,7 @@ def main(argv: Sequence[str]) -> int:
             # Check that the jobserver pool is setup by scanning the MAKEFLAGS
             # environment variable. If it does not contain --jobserver-auth
             # something is wrong, and the argument will be ignored.
-            makeflags = os.environ.get("MAKEFLAGS", "")
+            makeflags = env.get("MAKEFLAGS", "")
             if "--jobserver-auth" not in makeflags:
                 print(
                     f"WARNING: --use-jobserver used, but no jobserver pool in MAKEFLAGS [{makeflags}]",
@@ -493,7 +493,7 @@ def main(argv: Sequence[str]) -> int:
         if not _run_checked_command(
             full_cmd,
             capture_output=not args.verbose,
-            env=os.environ | ninja_env,
+            env=dict(env) | ninja_env,
         ):
             return 1
 
@@ -510,4 +510,4 @@ def main(argv: Sequence[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv[1:], os.environ))
