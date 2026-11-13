@@ -7,7 +7,9 @@
 import contextlib
 import json
 import pathlib
+import sys
 import tempfile
+import types
 import unittest
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -211,6 +213,80 @@ class QueriesTest(unittest.TestCase):
         self.assertGreater(len(counters.events), 0)
         self.assertIsInstance(counters.events[0], trace_model.CounterEvent)
         self.assertEqual(counters.events[0].name, "cpu_usage")
+
+    def test_get_args_map_scoping_and_prewrapped_proxies(self) -> None:
+        all_args = self.importer._get_args_map()
+        self.assertGreater(len(all_args), 0)
+        for arg_proxy in all_args.values():
+            self.assertIsInstance(arg_proxy, types.MappingProxyType)
+            for key in arg_proxy:
+                self.assertIs(key, sys.intern(key))
+
+        # Empty pattern set with no categories short-circuits without querying SQL.
+        empty_importer = trace_importing_fxt._FxtImporter(
+            self.session, patterns=set()
+        )
+        with mock.patch.object(
+            empty_importer, "_query_as", wraps=empty_importer._query_as
+        ) as mock_empty_query:
+            self.assertEqual(empty_importer._get_args_map(), {})
+        mock_empty_query.assert_not_called()
+
+        # Filtered importer restricts args SQL via `arg_set_id IN (...)` (keeping
+        # `global_instant`'s arg set while excluding `process_instant`,
+        # `thread_instant`, and flow/track arg sets) and preserves slice/counter
+        # `.args` identically to unfiltered import.
+        filtered_importer = trace_importing_fxt._FxtImporter(
+            self.session, patterns={"^global_instant$", "^Read$", "cpu_usage"}
+        )
+        with mock.patch.object(
+            filtered_importer, "_query_as", wraps=filtered_importer._query_as
+        ) as mock_filtered_query:
+            filtered_args = filtered_importer._get_args_map()
+        mock_filtered_query.assert_called_once()
+        _, executed_sql = mock_filtered_query.call_args[0]
+        self.assertIn("AND arg_set_id IN (", executed_sql)
+        self.assertGreater(len(filtered_args), 0)
+        self.assertLess(len(filtered_args), len(all_args))
+        for arg_set_id, proxy in filtered_args.items():
+            self.assertEqual(proxy, all_args[arg_set_id])
+
+        unfiltered_events_by_key = {
+            (type(e), e.category, e.name, e.start, e.pid, e.tid): e
+            for e in (
+                *self.importer.get_slices().events,
+                *self.importer.get_counter_events().events,
+            )
+        }
+        filtered_slices = filtered_importer.get_slices().events
+        filtered_counters = filtered_importer.get_counter_events().events
+        self.assertGreater(len(filtered_slices), 0)
+        self.assertGreater(len(filtered_counters), 0)
+        self.assertTrue(any(bool(e.args) for e in filtered_slices))
+        self.assertTrue(any(bool(e.args) for e in filtered_counters))
+
+        filtered_proxies = tuple(filtered_args.values())
+        for event in (*filtered_slices, *filtered_counters):
+            event_key = (
+                type(event),
+                event.category,
+                event.name,
+                event.start,
+                event.pid,
+                event.tid,
+            )
+            self.assertIn(event_key, unfiltered_events_by_key)
+            self.assertEqual(
+                event.args, unfiltered_events_by_key[event_key].args
+            )
+        # Slices reuse pre-wrapped MappingProxyType instances from the args map.
+        # Counter events construct distinct mutable arg dicts to hold their
+        # counter metric values, so they do not share these views.
+        for slice_event in filtered_slices:
+            if slice_event.args:
+                self.assertTrue(
+                    any(slice_event.args is proxy for proxy in filtered_proxies)
+                )
 
     def test_get_counter_events_preserves_track_id(self) -> None:
         fresh_importer = trace_importing_fxt._FxtImporter(self.session)

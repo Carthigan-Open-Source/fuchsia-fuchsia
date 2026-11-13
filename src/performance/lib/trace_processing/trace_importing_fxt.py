@@ -9,8 +9,10 @@ in-memory trace model using PerfettoTraceProcessor.
 """
 
 import dataclasses
+import sys
+import types
 from collections import defaultdict
-from collections.abc import Iterator, Set
+from collections.abc import Iterator, Mapping, Set
 from typing import Any, NamedTuple, TypeVar
 
 from tp_shell import PerfettoTraceProcessor
@@ -193,7 +195,9 @@ class _FxtImporter:
         self.session = session
         self.patterns = patterns
         self.categories = categories
-        self._args_map: dict[int, dict[str, Any]] | None = None
+        self._args_map: (
+            Mapping[int, types.MappingProxyType[str, Any]] | None
+        ) = None
 
     def _query_as(self, row_type: type[_T], sql: str) -> Iterator[_T]:
         """Executes a SQL query and yields rows as instances of row_type.
@@ -240,14 +244,44 @@ class _FxtImporter:
         tid_to_pid = {k: v for k, v in raw_tid_to_pid.items() if k != v}
         return self._Threads(tid_to_name, tid_to_pid)
 
-    def _get_args_map(self) -> dict[int, dict[str, Any]]:
+    def _get_args_map(self) -> Mapping[int, types.MappingProxyType[str, Any]]:
         if self._args_map is not None:
             return self._args_map
+
+        arg_id_filter_sql = ""
+        if self.patterns is not None or self.categories:
+            arg_id_subqueries: list[str] = []
+            slice_filter = self._slice_filter_sql("s")
+            if slice_filter is not None:
+                arg_id_subqueries.append(
+                    "SELECT s.arg_set_id FROM slice s "
+                    f"WHERE s.arg_set_id IS NOT NULL AND ({slice_filter})"
+                )
+            if self.patterns is None:
+                arg_id_subqueries.append(
+                    "SELECT c.arg_set_id FROM counter c "
+                    "WHERE c.arg_set_id IS NOT NULL"
+                )
+            elif self.patterns:
+                combined_pattern = "|".join(
+                    f"({p})" for p in sorted(self.patterns)
+                )
+                arg_id_subqueries.append(
+                    "SELECT c.arg_set_id FROM counter c "
+                    "JOIN counter_track ct ON c.track_id = ct.id "
+                    "WHERE c.arg_set_id IS NOT NULL "
+                    f"AND ct.name REGEXP '{combined_pattern}'"
+                )
+            if not arg_id_subqueries:
+                self._args_map = {}
+                return self._args_map
+            union_sql = " UNION ".join(arg_id_subqueries)
+            arg_id_filter_sql = f"\n          AND arg_set_id IN ({union_sql})"
 
         # Filter out serialized binary payloads emitted by Chromium navigation
         # (e.g. debug.params.page_state.data) which contain non-UTF-8 bytes that
         # cause UnicodeDecodeError during protobuf deserialization (b/573890571).
-        sql = """
+        sql = f"""
         SELECT
           arg_set_id,
           key,
@@ -255,9 +289,9 @@ class _FxtImporter:
           real_value,
           string_value
         FROM args
-        WHERE key NOT LIKE 'debug.params.%.data'
+        WHERE key NOT LIKE 'debug.params.%.data'{arg_id_filter_sql}
         """
-        arg_set_id_to_args: dict[int, dict[str, Any]] = defaultdict(dict)
+        raw_arg_sets: dict[int, dict[str, Any]] = defaultdict(dict)
         for row in self._query_as(_ArgRow, sql):
             if row.arg_set_id is not None:
                 val: Any
@@ -267,9 +301,15 @@ class _FxtImporter:
                     val = row.real_value
                 else:
                     val = row.string_value or ""
-                arg_set_id_to_args[row.arg_set_id][row.key] = val
-        self._args_map = arg_set_id_to_args
-        return arg_set_id_to_args
+                raw_arg_sets[row.arg_set_id][sys.intern(row.key)] = val
+        # Pre-wrap each arg set in MappingProxyType once so events sharing an
+        # arg_set_id reuse the same read-only wrapper without per-event
+        # allocations.
+        self._args_map = {
+            arg_set_id: types.MappingProxyType(arg_dict)
+            for arg_set_id, arg_dict in raw_arg_sets.items()
+        }
+        return self._args_map
 
     def _slice_filter_sql(self, table_alias: str) -> str | None:
         """Returns a SQL predicate selecting the slices this importer keeps.
@@ -357,9 +397,7 @@ class _FxtImporter:
             dur_ns = row.dur
             arg_id = row.arg_set_id
             args = (
-                arg_set_id_to_args[arg_id]
-                if arg_id is not None and arg_id in arg_set_id_to_args
-                else None
+                arg_set_id_to_args.get(arg_id) if arg_id is not None else None
             )
             is_async = bool(row.is_async)
             start = trace_time.TimePoint(row.ts)
