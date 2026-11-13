@@ -53,12 +53,12 @@ fn check_lossy_signal(socket: &Option<zx::Socket>, builder: &mut ProfileBuilder)
     }
 }
 
-async fn maybe_emit_partial_profile<'a>(
-    builder: &'a mut ProfileBuilder,
-    tx: &'a ProfileSender,
-    mut time_of_last_profile: Instant,
+fn maybe_emit_partial_profile(
+    builder: &mut ProfileBuilder,
+    tx: &ProfileSender,
+    time_of_last_profile: Instant,
     shared_socket: &Option<zx::Socket>,
-) -> Result<Option<(&'a mut ProfileBuilder, &'a ProfileSender, Instant)>, Error> {
+) -> Result<Option<Instant>, Error> {
     let now = Instant::now();
     if (now - time_of_last_profile >= MAX_DURATION_BETWEEN_PARTIAL_PROFILES)
         || (builder.get_approximate_reclaimable_stack_traces_count()
@@ -71,15 +71,15 @@ async fn maybe_emit_partial_profile<'a>(
             && e.is_full()
         {
             log::warn!(
-                "{}: Failed to send partial profile, channel is full",
+                "{}: Failed to send partial profile, channel is full; disconnecting client",
                 builder.process_name()
             );
             return Ok(None);
         };
         res?;
-        time_of_last_profile = now;
+        return Ok(Some(now));
     }
-    Ok(Some((builder, tx, time_of_last_profile)))
+    Ok(Some(time_of_last_profile))
 }
 
 enum ClientEvent {
@@ -140,13 +140,16 @@ impl From<SamplerRequest> for ClientEvent {
 }
 
 /// Build a profile from a stream of profiling requests and socket datagrams.
+///
+/// Returns `Ok(None)` if profiling is aborted because the crash reporter
+/// channel is full when submitting a partial profile, dropping the FIDL stream
+/// and shared socket so the client can disconnect.
 async fn process_sampler_requests(
     stream: SamplerRequestStream,
     tx: &ProfileSender,
-) -> Result<ProfileReport, Error> {
+) -> Result<Option<ProfileReport>, Error> {
     let mut profile_builder = ProfileBuilder::default();
     let mut time_of_last_profile = Instant::now();
-    let mut is_enabled = true;
     let mut shared_socket: Option<zx::Socket> = None;
 
     let mut event_streams: SelectAll<
@@ -167,9 +170,6 @@ async fn process_sampler_requests(
         if matches!(event, ClientEvent::PeerClosed) {
             log::info!("Socket connection closed by peer");
             break;
-        }
-        if !is_enabled {
-            continue;
         }
 
         match event {
@@ -250,23 +250,21 @@ async fn process_sampler_requests(
             ClientEvent::Ignored => continue,
         }
 
-        if let Some((_, _, new_time)) = maybe_emit_partial_profile(
+        let Some(new_time) = maybe_emit_partial_profile(
             &mut profile_builder,
             tx,
             time_of_last_profile,
             &shared_socket,
-        )
-        .await?
-        {
-            time_of_last_profile = new_time;
-        } else {
-            is_enabled = false;
-        }
+        )?
+        else {
+            return Ok(None);
+        };
+        time_of_last_profile = new_time;
     }
 
     check_lossy_signal(&shared_socket, &mut profile_builder);
 
-    profile_builder.build()
+    Ok(Some(profile_builder.build()?))
 }
 
 /// Serves the `Sampler` protocol for a given process. Once a client
@@ -278,7 +276,9 @@ async fn process_sampler_requests(
 /// channel. Failure to handle profile reports in a timely manner will
 /// cause this component to shut down.
 async fn run_sampler_service(stream: SamplerRequestStream, tx: ProfileSender) -> Result<(), Error> {
-    let profile = process_sampler_requests(stream, &tx).await?;
+    let Some(profile) = process_sampler_requests(stream, &tx).await? else {
+        return Ok(());
+    };
     let process_name = profile.process_name().to_string();
     log::debug!("Profiling for {} done, queuing final report", process_name);
     {
@@ -320,10 +320,10 @@ pub fn setup_sampler_service(tx: ProfileSender) -> Result<Task<Result<(), Error>
 #[cfg(test)]
 mod test {
     use super::*;
-    use fidl::endpoints::create_proxy_and_stream;
+    use fidl::endpoints::{Proxy, create_proxy_and_stream};
     use fidl_fuchsia_memory_sampler::{ExecutableSegment, ModuleMap, SamplerMarker, StackTrace};
     use flate2::read::GzDecoder;
-    use futures::{StreamExt, join};
+    use futures::StreamExt;
     use itertools::{assert_equal, sorted};
     use prost::Message;
     use std::io::Read;
@@ -409,7 +409,9 @@ mod test {
         })?;
         drop(client);
 
-        if let ProfileReport::Final { process_name, size, profile, .. } = profile_future.await? {
+        if let Some(ProfileReport::Final { process_name, size, profile, .. }) =
+            profile_future.await?
+        {
             assert_eq!("test process", process_name);
             let profile = deserialize_profile(profile, size);
             assert_eq!(3, profile.mapping.len());
@@ -447,10 +449,10 @@ mod test {
             10,
             None,
         );
-        let profile_future = maybe_emit_partial_profile(&mut builder, &tx, Instant::now(), &None);
+        let new_time = maybe_emit_partial_profile(&mut builder, &tx, Instant::now(), &None)?;
+        assert!(new_time.is_some());
         let _ = request_stream; // Silence unused variable warning
-        let (_, report) = join!(profile_future, rx.next());
-        let report = report.unwrap();
+        let report = rx.next().await.unwrap();
         match report {
             ProfileReport::Partial { process_name, profile, size, .. } => {
                 assert_eq!(process_name, TEST_NAME.to_string());
@@ -474,15 +476,15 @@ mod test {
 
         let stack_trace = StackTrace { stack_frames: Some(vec![1000, 1500]), ..Default::default() };
         builder.allocate(1, stack_trace.stack_frames.unwrap(), 10, None);
-        let profile_future = maybe_emit_partial_profile(
+        let new_time = maybe_emit_partial_profile(
             &mut builder,
             &tx,
             Instant::now() - MAX_DURATION_BETWEEN_PARTIAL_PROFILES,
             &None,
-        );
+        )?;
+        assert!(new_time.is_some());
         let _ = request_stream; // Silence unused variable warning
-        let (_, report) = join!(profile_future, rx.next());
-        let report = report.unwrap();
+        let report = rx.next().await.unwrap();
         match report {
             ProfileReport::Partial { process_name, profile, size, .. } => {
                 assert_eq!(process_name, TEST_NAME.to_string());
@@ -540,7 +542,9 @@ mod test {
         })?;
         drop(client);
 
-        if let ProfileReport::Final { process_name, profile, size, .. } = profile_future.await? {
+        if let Some(ProfileReport::Final { process_name, profile, size, .. }) =
+            profile_future.await?
+        {
             assert_eq!("test process", process_name);
             let profile = deserialize_profile(profile, size);
             assert_eq!(3, profile.mapping.len());
@@ -600,7 +604,9 @@ mod test {
         })?;
         drop(client);
 
-        if let ProfileReport::Final { process_name, profile, size, .. } = profile_future.await? {
+        if let Some(ProfileReport::Final { process_name, profile, size, .. }) =
+            profile_future.await?
+        {
             assert_eq!("other test process", process_name);
             let profile = deserialize_profile(profile, size);
             assert_eq!(6, profile.mapping.len());
@@ -629,7 +635,9 @@ mod test {
         })?;
         drop(client);
 
-        if let ProfileReport::Final { process_name, profile, size, .. } = profile_future.await? {
+        if let Some(ProfileReport::Final { process_name, profile, size, .. }) =
+            profile_future.await?
+        {
             assert_eq!(String::default(), process_name);
             let profile = deserialize_profile(profile, size);
             let locations = profile.location.into_iter().map(|Location { address, .. }| address);
@@ -655,7 +663,9 @@ mod test {
         })?;
         drop(client);
 
-        if let ProfileReport::Final { process_name, profile, size, .. } = profile_future.await? {
+        if let Some(ProfileReport::Final { process_name, profile, size, .. }) =
+            profile_future.await?
+        {
             assert_eq!(String::default(), process_name);
             let profile = deserialize_profile(profile, size);
             assert_eq!(Vec::<Mapping>::new(), profile.mapping);
@@ -714,7 +724,9 @@ mod test {
         drop(client_sock);
         drop(client);
 
-        if let ProfileReport::Final { process_name, profile, size, .. } = profile_future.await? {
+        if let Some(ProfileReport::Final { process_name, profile, size, .. }) =
+            profile_future.await?
+        {
             assert_eq!("socket test process", process_name);
             let profile = deserialize_profile(profile, size);
             let locations = profile.location.into_iter().map(|Location { address, .. }| address);
@@ -759,7 +771,9 @@ mod test {
         drop(client_sock);
         drop(client);
 
-        if let ProfileReport::Final { process_name, profile, size, .. } = profile_future.await? {
+        if let Some(ProfileReport::Final { process_name, profile, size, .. }) =
+            profile_future.await?
+        {
             assert_eq!("socket lossy process [TAINTED: BUFFER OVERFLOW]", process_name);
             let profile = deserialize_profile(profile, size);
             assert_eq!(1, profile.comment.len());
@@ -806,7 +820,9 @@ mod test {
         // Closing the socket peer (even while the FIDL channel remains open) terminates the stream.
         drop(client_sock);
 
-        if let ProfileReport::Final { process_name, profile, size, .. } = profile_future.await? {
+        if let Some(ProfileReport::Final { process_name, profile, size, .. }) =
+            profile_future.await?
+        {
             assert_eq!("empty datagram test", process_name);
             let profile = deserialize_profile(profile, size);
             let locations = profile.location.into_iter().map(|Location { address, .. }| address);
@@ -851,6 +867,97 @@ mod test {
         for (i, report) in queued_profiles.into_iter().enumerate() {
             assert_eq!(format!("churn_proc_{i}"), report.process_name());
         }
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_run_sampler_service_disconnects_client_when_partial_profile_channel_full()
+    -> Result<(), Error> {
+        let (tx, mut rx) = ProfileSender::channel(1);
+        // Fill the single channel slot so partial profile submission fails with `is_full()`.
+        tx.try_send(ProfileReport::Final {
+            provider_id: 999,
+            process_name: "occupying_proc".to_string(),
+            size: 1,
+            profile: Vmo::create(1)?,
+        })?;
+
+        let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
+        let (client_sock, server_sock) = zx::Socket::create_datagram();
+        client.set_shared_socket(server_sock)?;
+        client.set_process_info(&SamplerSetProcessInfoRequest {
+            process_name: Some("churn_proc".to_string()),
+            module_map: Some(vec![]),
+            ..Default::default()
+        })?;
+
+        let service_task = Task::local(run_sampler_service(request_stream, tx.clone()));
+        drop(tx);
+
+        // Send unique alloc/dealloc pairs until `RECLAIMABLE_STACK_TRACES_PROFILE_THRESHOLD`
+        // triggers a partial profile while the channel is full. Yield periodically so
+        // `service_task` drains the datagram socket instead of saturating its kernel buffer.
+        let mut peer_closed = false;
+        for i in 0..RECLAIMABLE_STACK_TRACES_PROFILE_THRESHOLD as u64 {
+            let stack_trace = StackTrace {
+                stack_frames: Some(vec![i + 1, i + 2, i + 3, i + 4]),
+                ..Default::default()
+            };
+            let alloc = fidl_fuchsia_memory_sampler::SamplerDatagram::RecordAllocation(
+                RecordAllocationEvent {
+                    address: Some(i),
+                    size: Some(64),
+                    stack_trace: Some(stack_trace.clone()),
+                    ..Default::default()
+                },
+            );
+            let dealloc = fidl_fuchsia_memory_sampler::SamplerDatagram::RecordDeallocation(
+                RecordDeallocationEvent {
+                    address: Some(i),
+                    stack_trace: Some(stack_trace),
+                    ..Default::default()
+                },
+            );
+            let alloc_bytes = fidl::persist(&alloc)?;
+            let dealloc_bytes = fidl::persist(&dealloc)?;
+
+            for bytes in [&alloc_bytes, &dealloc_bytes] {
+                loop {
+                    match client_sock.write(bytes) {
+                        Ok(_) => break,
+                        Err(zx::Status::SHOULD_WAIT) => fuchsia_async::yield_now().await,
+                        Err(zx::Status::PEER_CLOSED) => {
+                            peer_closed = true;
+                            break;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                if peer_closed {
+                    break;
+                }
+            }
+            if peer_closed {
+                break;
+            }
+            if i % 64 == 63 {
+                fuchsia_async::yield_now().await;
+            }
+        }
+
+        // The service task must terminate without waiting for the client to close its handles.
+        service_task.await?;
+
+        // Both the datagram socket and the FIDL channel must now observe `PEER_CLOSED`.
+        assert_eq!(Err(zx::Status::PEER_CLOSED), client_sock.write(b"after_disconnect"));
+        assert!(client.is_closed());
+
+        // Only the pre-filled report is in `rx`; neither the failed partial profile nor a
+        // truncated final profile was queued.
+        let queued = rx.next().await.expect("Expected pre-filled report");
+        assert_eq!("occupying_proc", queued.process_name());
+        assert!(rx.next().await.is_none());
 
         Ok(())
     }
