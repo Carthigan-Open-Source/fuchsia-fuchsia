@@ -361,6 +361,44 @@ TEST(ReaderTest, IgnoresNonNumericFiles) {
   EXPECT_EQ(result->message_count, 1u);
 }
 
+TEST(ReaderTest, ApproximateLastTimestampReturnsLatestTimestampInNewestFile) {
+  files::ScopedTempDir temp_dir;
+
+  // The newest file's messages are out of order and an older file has a later timestamp, which
+  // is ignored.
+  EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 0u),
+                               "[00005.000][07559][07687][] INFO: line 0\n"));
+  EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 1u),
+                               "[00003.000][07559][07687][] INFO: line 1\n"
+                               "[00002.000][07559][07687][] INFO: line 2\n"));
+
+  IdentityDecoder decoder;
+  EXPECT_EQ(ApproximateLastTimestamp(temp_dir.path(), &decoder),
+            zx::time_boot(zx::sec(3).to_nsecs()));
+}
+
+TEST(ReaderTest, ApproximateLastTimestampSkipsNewestFileWithoutTimestamp) {
+  files::ScopedTempDir temp_dir;
+
+  EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 0u),
+                               "[00002.000][07559][07687][] INFO: line 0\n"));
+  EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 1u), "!!! NO TIMESTAMP !!!\n"));
+  EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 2u), ""));
+
+  IdentityDecoder decoder;
+  EXPECT_EQ(ApproximateLastTimestamp(temp_dir.path(), &decoder),
+            zx::time_boot(zx::sec(2).to_nsecs()));
+}
+
+TEST(ReaderTest, ApproximateLastTimestampWithoutLogFiles) {
+  files::ScopedTempDir temp_dir;
+
+  IdentityDecoder decoder;
+  EXPECT_EQ(ApproximateLastTimestamp(temp_dir.path(), &decoder), std::nullopt);
+  EXPECT_EQ(ApproximateLastTimestamp(files::JoinPath(temp_dir.path(), "missing"), &decoder),
+            std::nullopt);
+}
+
 }  // namespace
 }  // namespace system_log_recorder
 }  // namespace feedback_data

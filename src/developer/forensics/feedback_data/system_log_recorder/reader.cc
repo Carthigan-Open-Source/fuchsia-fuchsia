@@ -288,6 +288,31 @@ fit::result<ReaderError, ConcatenateResult> Concatenate(const std::string& logs_
   });
 }
 
+std::optional<zx::time_boot> ApproximateLastTimestamp(const std::string& logs_dir,
+                                                      Decoder* decoder) {
+  // Check the files from newest to oldest because the newest file may not have a timestamp yet,
+  // e.g., right after the writer started a new file.
+  const std::vector<uint64_t> file_nums = GetNumberedFiles(logs_dir);
+  for (auto it = file_nums.rbegin(); it != file_nums.rend(); ++it) {
+    std::string encoded_log;
+    if (!files::ReadFileToString(files::JoinPath(logs_dir, std::to_string(*it)), &encoded_log)) {
+      continue;
+    }
+
+    const std::string log = decoder->Decode(encoded_log);
+    std::optional<zx::time_boot> last_timestamp;
+    for (std::string_view line = log; !line.empty(); line = ToNextLine(line)) {
+      last_timestamp = std::max(last_timestamp, ParseLogHeader(line));
+    }
+
+    if (last_timestamp.has_value()) {
+      return last_timestamp;
+    }
+  }
+
+  return std::nullopt;
+}
+
 }  // namespace system_log_recorder
 }  // namespace feedback_data
 }  // namespace forensics
