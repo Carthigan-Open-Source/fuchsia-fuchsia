@@ -31,7 +31,6 @@ source_set("reporter") {
   ]
 
   public_deps = [
-    "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_hlcpp",
     "//sdk/lib/fit-promise",
     "//sdk/lib/sys/cpp",
     "//src/developer/forensics/crash_reports:crash_reporter_internal",
