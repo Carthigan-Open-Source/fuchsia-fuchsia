@@ -194,7 +194,9 @@ When adding support for a Bazel rule or attribute, check all five touchpoints:
     `fx_cc_shared_library` maps to `shared_library`, and
     `fxCcSharedLibraryOutputNameToGN` sets `output_name`, `output_extension`,
     and `output_prefix_override` so the GN file name matches Bazel's
-    `shared_lib_name` (default `lib<name>.so`).
+    `shared_lib_name` (default `lib<name>.so`). Its `deps` stay GN `deps`
+    (linked in, headers not forwarded); the GN-only `gn_public_deps` and
+    `gn_public_configs` map to GN `public_deps` and `public_configs`.
 -   **Same-package visibility (`":*"`)**: Bazel grants implicit same-package
     visibility, whereas GN does not. `ensureSamePackageVisibility` injects
     `":*"` into restricted GN visibility lists unless `"*"`, `"//*"`, `":*"`, or

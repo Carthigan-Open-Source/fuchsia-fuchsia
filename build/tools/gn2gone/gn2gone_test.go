@@ -1266,6 +1266,13 @@ rustc_library(
     srcs = ["lib.rs"],
     output_name = "y_rlib_gn",
 )
+
+fx_cc_shared_library(
+    name = "y_so",
+    gn_public_configs = [":cfg"],
+    gn_public_deps = [":y_headers"],
+    deps = [":y_lib"],
+)
 `,
 		"lib/BUILD.gn": `group("tests") {
   testonly = true
@@ -1370,6 +1377,11 @@ rustc_staticlib(
 rustc_library(
     name = "y_rlib",
     srcs = ["lib.rs"],
+)
+
+fx_cc_shared_library(
+    name = "y_so",
+    deps = [":y_lib"],
 )
 `
 	if diff := cmp.Diff(wantBazel, string(gotBazel)); diff != "" {

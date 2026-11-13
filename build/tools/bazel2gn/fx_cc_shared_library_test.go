@@ -42,7 +42,11 @@ func TestFxCcSharedLibraryConversion(t *testing.T) {
 	disable_build_flags = ["//build/config:symbol_visibility_hidden"],
 	disable_instrumentation = True,
 	dynamic_deps = [":bar"],
-	public_configs = [":pub_config"],
+	gn_public_configs = [":pub_config"],
+	gn_public_deps = [
+		":foo_headers",
+		"//src/lib/fxl",  # @bazel2gn:path_overwrite://src/lib/fxl:fxl_gn
+	],
 	testonly = True,
 	user_link_flags = ["-Wl,-z,defs"],
 	deps = [":foo_lib"],
@@ -57,6 +61,10 @@ func TestFxCcSharedLibraryConversion(t *testing.T) {
 	exclude_toolchain_tags = [ "instrumented" ]
 	public_configs = [
 		":pub_config",
+	]
+	public_deps = [
+		":foo_headers",
+		"//src/lib/fxl:fxl_gn",
 	]
 	testonly = true
 	ldflags = [

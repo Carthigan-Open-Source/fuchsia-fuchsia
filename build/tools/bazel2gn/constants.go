@@ -395,11 +395,19 @@ var fxCcLibAttrMap = mustMergeMaps(ccLibAttrMap, buildFlagsAttrMap)
 // `deps` on `shared_library()` targets also do. Since both map to GN `deps`,
 // `reorderAppendedDeps()` emits `dynamic_deps` with `+=`.
 //
+// `gn_public_deps` and `gn_public_configs` only exist on
+// `fx_cc_shared_library()` to set GN `public_deps` and `public_configs`;
+// Bazel ignores them. A Bazel `cc_shared_library()` only provides
+// `CcSharedLibraryInfo`, so its dependents never get headers from it, while
+// GN `shared_library()` dependents get the headers of its `public_deps`.
+//
 // `shared_lib_name` is converted to `output_name` by
 // `fxCcSharedLibraryOutputNameToGN()`.
 var fxCcSharedLibAttrMap = mustMergeMaps(buildFlagsAttrMap, map[string]string{
-	"dynamic_deps":    "deps",
-	"user_link_flags": "ldflags",
+	"dynamic_deps":      "deps",
+	"gn_public_configs": "public_configs",
+	"gn_public_deps":    "public_deps",
+	"user_link_flags":   "ldflags",
 })
 
 // rustCommonAttrMap maps from attribute names common in Bazel Rust rules to GN parameter names.

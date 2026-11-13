@@ -363,7 +363,7 @@ func isGNOnlyBazelAttr(kind, attr string) bool {
 	case "fx_cc_library", "fx_cc_shared_library_zx", "fx_cc_source_library_zx", "fx_cc_static_library_zx":
 		return attr == "configs" || attr == "public_configs"
 	case "fx_cc_shared_library":
-		return attr == "public_configs"
+		return attr == "gn_public_configs" || attr == "gn_public_deps"
 	case "fidl_library":
 		return attr == "additional_cpp_configs" || attr == "non_fidl_deps"
 	case "rustc_library", "rustc_dylib":

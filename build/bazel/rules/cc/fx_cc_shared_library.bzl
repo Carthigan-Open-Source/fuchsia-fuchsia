@@ -58,7 +58,8 @@ def get_shared_library_name_and_soname(name, shared_lib_name = None):
 def _fx_cc_shared_library_impl(
         name,
         shared_lib_name,
-        public_configs,  # buildifier: disable=unused-variable - For GN conversion only.
+        gn_public_configs,  # buildifier: disable=unused-variable - For GN conversion only.
+        gn_public_deps,  # buildifier: disable=unused-variable - For GN conversion only.
         build_flags,
         disable_build_flags,
         disable_instrumentation,
@@ -141,8 +142,23 @@ fx_cc_shared_library = macro(
             default = "",
             configurable = False,
         ),
-        "public_configs": attr.string_list(
-            doc = "Unused in Bazel, for GN conversion only.",
+        "gn_public_configs": attr.string_list(
+            doc = """Unused in Bazel, for GN conversion only.
+
+            Converted to GN `public_configs` of the `shared_library()`.
+            """,
+            default = [],
+        ),
+        "gn_public_deps": attr.string_list(
+            doc = """Unused in Bazel, for GN conversion only.
+
+            Converted to GN `public_deps` of the `shared_library()`, for
+            example to forward a headers target to GN dependents, which
+            include the library's headers through their dependency on the GN
+            `shared_library()`. Bazel dependents of a `cc_shared_library()`
+            can't get headers from it, and must depend on the headers
+            themselves.
+            """,
             default = [],
         ),
     } | CC_INSTRUMENTATION_ATTRS | BUILD_FLAGS_CC_MACRO_ATTRS | TRANSITIVE_FEATURES_ATTRS,
