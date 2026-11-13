@@ -21,6 +21,12 @@
             "enabled": true
         },
         {
+            "name": "empty_gn_targets",
+            "description": "Flags GN groups (including forwarding groups in ancestor BUILD.gn files) and BUILD.gn files that the change leaves empty, so migrations delete them and their references instead of leaving stubs; groups with a `# Intentionally empty: <reason>` comment are exempt (empty_gn_group, empty_gn_build_file).",
+            "script_file": "empty_gn_targets.sh",
+            "enabled": true
+        },
+        {
             "name": "gn_dep_parity",
             "description": "Checks GN dep labels, link deps, public_deps configs, and unreferenced added Rust crate deps (dep_label_removed, dep_label_substituted, dep_link_settings_dropped, unexpected_rust_dep_added).",
             "script_file": "gn_dep_parity.sh",
