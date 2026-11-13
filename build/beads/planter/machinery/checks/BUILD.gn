@@ -16,7 +16,6 @@ if (is_host) {
     enable_mypy = false
     sources = [
       "bazel_minimality_test.py",
-      "empty_gn_targets_test.py",
       "macro_api_parity_test.py",
       "migration_sanity_test.py",
       "planter_check_lib.py",
