@@ -22,7 +22,6 @@ rustc_binary("bin") {
     "//sdk/rust/zx",
     "//src/lib/diagnostics/testing/fake-archive-accessor",
     "//src/lib/fidl/rust/fidl",
-    "//src/lib/fidl_server",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
