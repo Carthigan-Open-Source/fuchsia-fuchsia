@@ -149,10 +149,13 @@ func TestRunChecks(t *testing.T) {
 		wantFailureMode *runtests.FailureModeSummary
 	}{
 		{
-			name:            "no_matching_checks",
-			checks:          []FailureModeCheck{falseCheck},
-			want:            nil,
-			wantFailureMode: nil,
+			name:   "no_matching_checks",
+			checks: []FailureModeCheck{falseCheck},
+			want:   nil,
+			wantFailureMode: &runtests.FailureModeSummary{
+				Result:   runtests.FailureModePass,
+				Failures: []runtests.CheckFailure{},
+			},
 		},
 		{
 			name: "mixed_checks",
@@ -993,12 +996,16 @@ func TestRunChecks_Exoneration(t *testing.T) {
 		t.Fatalf("RunChecks() failed: %v", err)
 	}
 
-	// No synthetic tests or failure_mode should be returned for exoneration.
+	// No synthetic tests should be returned for exoneration, and failure_mode should indicate pass.
 	if len(got) != 0 {
 		t.Fatalf("RunChecks() returned %d tests, want 0", len(got))
 	}
-	if gotFailureMode != nil {
-		t.Fatalf("RunChecks() returned failureMode %+v, want nil", gotFailureMode)
+	wantFailureMode := &runtests.FailureModeSummary{
+		Result:   runtests.FailureModePass,
+		Failures: []runtests.CheckFailure{},
+	}
+	if diff := cmp.Diff(wantFailureMode, gotFailureMode); diff != "" {
+		t.Fatalf("RunChecks() returned unexpected failureMode (-want +got):\n%s", diff)
 	}
 
 	// The actual test status should be updated to TestExonerated.

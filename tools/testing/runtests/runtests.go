@@ -76,10 +76,11 @@ const (
 )
 
 // FailureModeResult indicates whether a tefmocheck failure mode was fatal to
-// the shard or only observed as a flake.
+// the shard, observed as a flake, or passed without any detected failure modes.
 type FailureModeResult string
 
 const (
+	FailureModePass  FailureModeResult = "PASS"
 	FailureModeFail  FailureModeResult = "FAIL"
 	FailureModeFlaky FailureModeResult = "FLAKY"
 )

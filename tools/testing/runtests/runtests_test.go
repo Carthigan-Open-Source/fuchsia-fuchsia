@@ -196,6 +196,33 @@ func TestFailureModeSummarySerialization(t *testing.T) {
 	if diff := cmp.Diff(infraSummary, roundTrip); diff != "" {
 		t.Errorf("round-trip TestSummary mismatch (-want +got):\n%s", diff)
 	}
+
+	// FailureModePass serialization.
+	passSummary := TestSummary{
+		Tests: []TestDetails{},
+		FailureMode: &FailureModeSummary{
+			Result:   FailureModePass,
+			Failures: []CheckFailure{},
+		},
+	}
+	passBytes, err := json.Marshal(passSummary)
+	if err != nil {
+		t.Fatalf("json.Marshal(passSummary) failed: %v", err)
+	}
+	var gotPass map[string]any
+	if err := json.Unmarshal(passBytes, &gotPass); err != nil {
+		t.Fatalf("json.Unmarshal(passBytes) failed: %v", err)
+	}
+	wantPass := map[string]any{
+		"tests": []any{},
+		"failure_mode": map[string]any{
+			"result":   string(FailureModePass),
+			"failures": []any{},
+		},
+	}
+	if diff := cmp.Diff(wantPass, gotPass); diff != "" {
+		t.Errorf("json.Marshal(passSummary) mismatch (-want +got):\n%s", diff)
+	}
 }
 
 func jsonContainsField(jsonStr, field string) bool {

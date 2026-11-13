@@ -65,8 +65,8 @@ func appendFailureReason(primary *runtests.FailureReason, extra *runtests.Failur
 }
 
 // RunChecks runs the given checks on the given TestingOutputs and returns both
-// legacy synthetic TestDetails entries and a structured FailureModeSummary (or
-// nil when no non-exoneration check matched).
+// legacy synthetic TestDetails entries and a structured FailureModeSummary
+// (with Result=FailureModePass when no non-exoneration check matched).
 // A failed test means the Check() returned true. All matching checks are
 // incorporated into FailureReason.Errors on matching failing tests and test
 // cases, but after the first non-flake failed check, no further synthetic test
@@ -282,7 +282,10 @@ func RunChecks(checks []FailureModeCheck, to *TestingOutputs, outputsDir string)
 		reachedFailure = true
 	}
 	if len(checkFailures) == 0 {
-		return checkTests, nil, nil
+		return checkTests, &runtests.FailureModeSummary{
+			Result:   runtests.FailureModePass,
+			Failures: []runtests.CheckFailure{},
+		}, nil
 	}
 	failureMode := &runtests.FailureModeSummary{
 		Failures: checkFailures,
