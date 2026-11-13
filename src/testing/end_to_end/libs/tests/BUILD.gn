@@ -31,6 +31,14 @@ python_host_test("job_test") {
   ]
 }
 
+python_host_test("ssh_connection_test") {
+  main_source = "ssh_connection_test.py"
+  libraries = [
+    "//src/testing/end_to_end/libs:libs",
+    "//third_party/mobly",
+  ]
+}
+
 # LINT.ThenChange(BUILD.bazel:e2e_libs_tests)
 
 group("tests") {
@@ -39,5 +47,6 @@ group("tests") {
     ":exception_utils_test",
     ":ip_utils_test",
     ":job_test",
+    ":ssh_connection_test",
   ]
 }

@@ -13,6 +13,7 @@ import time
 from types import TracebackType
 from typing import IO, Self
 
+from libs.net import wait_for_port
 from libs.proc import job
 from libs.proc.runner import (
     CalledProcessError,
@@ -78,7 +79,7 @@ class SshConnection(Runner):
     def __del__(self) -> None:
         self.close()
 
-    def setup_main_ssh(self, timeout_sec: int = 5) -> None:
+    def setup_main_ssh(self, timeout_sec: float = 5) -> None:
         """Sets up the main ssh connection.
 
         Sets up the initial main ssh connection if it has not already been
@@ -131,10 +132,13 @@ class SshConnection(Runner):
                 end_time = time.time() + timeout_sec
 
                 while time.time() < end_time:
-                    if os.path.exists(self.socket_path):
+                    if (
+                        os.path.exists(self.socket_path)
+                        or self._main_ssh_proc.poll() is not None
+                    ):
                         break
                     time.sleep(0.2)
-                else:
+                if not os.path.exists(self.socket_path):
                     self._cleanup_main_ssh()
                     raise CalledProcessTransportError(
                         "main ssh connection timed out."
@@ -177,8 +181,15 @@ class SshConnection(Runner):
         if attempts < 1:
             raise TypeError("attempts must be a positive, non-zero integer")
 
+        deadline = (
+            time.time() + timeout_sec if timeout_sec is not None else None
+        )
+        setup_timeout: float = self._settings.connect_timeout
+        if deadline is not None:
+            setup_timeout = min(setup_timeout, max(0.0, deadline - time.time()))
+
         try:
-            self.setup_main_ssh(self._settings.connect_timeout)
+            self.setup_main_ssh(setup_timeout)
         except CalledProcessTransportError:
             self.log.warning(
                 "Failed to create main ssh connection, using "
@@ -201,11 +212,18 @@ class SshConnection(Runner):
         dns_retry_count = 2
         while True:
             try:
+                run_timeout = timeout_sec
+                if deadline is not None:
+                    run_timeout = deadline - time.time()
+                    if run_timeout <= 0:
+                        raise subprocess.TimeoutExpired(
+                            terminal_command, timeout_sec or 0.0
+                        )
                 result = job.run(
                     terminal_command,
                     stdin=stdin,
                     log_output=log_output,
-                    timeout_sec=timeout_sec,
+                    timeout_sec=run_timeout,
                 )
 
                 return subprocess.CompletedProcess(
@@ -333,6 +351,90 @@ class SshConnection(Runner):
         return subprocess.Popen(
             terminal_command, stdout=stdout, stdin=stdin, stderr=stderr
         )
+
+    def wait_until_reachable(self, timeout_sec: int | None = None) -> None:
+        """Wait for the device to become reachable via SSH.
+
+        Args:
+            timeout_sec: Seconds to wait until raising TimeoutError.
+        """
+        if timeout_sec is None:
+            timeout_sec = self._settings.connect_timeout
+        timeout = time.monotonic() + timeout_sec
+        while True:
+            try:
+                remaining_sec = max(1, int(timeout - time.monotonic()))
+                wait_for_port(
+                    self._settings.hostname,
+                    self._settings.port,
+                    timeout_sec=min(5, remaining_sec),
+                )
+                break
+            except TimeoutError as e:
+                if time.monotonic() >= timeout:
+                    raise TimeoutError(
+                        f"Waited over {timeout_sec}s for the service to start "
+                        f"accepting connections at "
+                        f"{self._settings.hostname}:{self._settings.port}"
+                    ) from e
+
+        while True:
+            try:
+                self.close()
+                remaining = max(1.0, timeout - time.monotonic())
+                self.run(
+                    ["echo"],
+                    stdin=None,
+                    timeout_sec=min(10.0, remaining),
+                    log_output=True,
+                    attempts=1,
+                )
+                return
+            except (
+                CalledProcessTransportError,
+                CalledProcessError,
+                subprocess.TimeoutExpired,
+            ) as e:
+                if time.monotonic() < timeout:
+                    time.sleep(1.0)
+                    continue
+                raise TimeoutError(
+                    f"Waited over {timeout_sec}s for SSH to become reachable "
+                    f"at {self._settings.hostname}:{self._settings.port}"
+                ) from e
+
+    def wait_until_unreachable(
+        self,
+        interval_sec: int = 1,
+        timeout_sec: int | None = None,
+    ) -> None:
+        """Wait for the device to become unreachable via SSH.
+
+        Args:
+            interval_sec: Seconds to wait between unreachability attempts.
+            timeout_sec: Seconds to wait until raising TimeoutError.
+        """
+        self.close()
+        if timeout_sec is None:
+            timeout_sec = self._settings.connect_timeout
+        timeout = time.monotonic() + timeout_sec
+
+        while True:
+            try:
+                wait_for_port(
+                    self._settings.hostname,
+                    self._settings.port,
+                    timeout_sec=interval_sec,
+                )
+            except TimeoutError:
+                return
+
+            if time.monotonic() >= timeout:
+                raise TimeoutError(
+                    f"Connection to {self._settings.hostname} is still reachable "
+                    f"after {timeout_sec}s"
+                )
+            time.sleep(0.2)
 
     def close(self) -> None:
         """Clean up open connections to remote host."""

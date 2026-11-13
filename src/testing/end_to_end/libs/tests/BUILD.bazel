@@ -14,6 +14,7 @@ test_suite(
         ":exception_utils_test",
         ":ip_utils_test",
         ":job_test",
+        ":ssh_connection_test",
     ],
     visibility = ["//src/testing:__pkg__"],
 )
@@ -41,6 +42,17 @@ host_py_test(
     name = "job_test",
     testonly = True,
     srcs = ["job_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//src/testing/end_to_end/libs",
+        "//third_party/mobly",
+    ],
+)
+
+host_py_test(
+    name = "ssh_connection_test",
+    testonly = True,
+    srcs = ["ssh_connection_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         "//src/testing/end_to_end/libs",

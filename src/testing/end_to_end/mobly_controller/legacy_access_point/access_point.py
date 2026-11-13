@@ -45,7 +45,6 @@ from libs.commands.tcpdump import LinuxTcpdumpCommand
 from libs.ip_utils import AddrType as AddrType
 from libs.proc.runner import CalledProcessError
 from libs.ssh import connection, settings
-from libs.ssh.provider import SSHConfig, SSHProvider
 from libs.types import ControllerConfig, Json
 from libs.validation import MapValidator
 from mobly import logger
@@ -163,19 +162,7 @@ class AccessPoint:
         )
 
         self.ssh = connection.SshConnection(self.ssh_settings)
-
-        # TODO(https://fxbug.dev/567167756): Merge self.ssh (SshConnection) and
-        # self.ssh_provider (SSHProvider) into a single SSH library.
-        self.ssh_provider = SSHProvider(
-            SSHConfig(
-                self.ssh_settings.username,
-                self.ssh_settings.hostname,
-                self.ssh_settings.identity_file,
-                port=self.ssh_settings.port,
-                ssh_binary=self.ssh_settings.executable,
-                connect_timeout=90,
-            )
-        )
+        self.ssh.wait_until_reachable(timeout_sec=90)
 
         # Singleton utilities for running various commands.
         self._ip_cmd = command.require(ip.LinuxIpCommand(self.ssh))
@@ -205,11 +192,11 @@ class AccessPoint:
         self._initial_ap()
 
         # Allow use of tcpdump
-        self.tcpdump = LinuxTcpdumpCommand(self.ssh_provider)
+        self.tcpdump = LinuxTcpdumpCommand(self.ssh)
 
         # Access points are not given internet access, so their system time needs to be
         # manually set to be accurate.
-        LinuxDateCommand(self.ssh_provider).sync()
+        LinuxDateCommand(self.ssh).sync()
 
     def _initial_ap(self) -> None:
         """Initial AP interfaces.
@@ -771,7 +758,7 @@ class AccessPoint:
         self._power_switch.power_off(self._power_switch_outlet)
         try:
             self.log.info("Verifying AccessPoint is unreachable.")
-            self.ssh_provider.wait_until_unreachable()
+            self.ssh.wait_until_unreachable()
             self.log.info("AccessPoint is unreachable as expected.")
 
             self._aps.clear()
@@ -780,7 +767,7 @@ class AccessPoint:
             self._power_switch.power_on(self._power_switch_outlet)
 
         self.log.info("Waiting for AccessPoint to become available via SSH.")
-        self.ssh_provider.wait_until_reachable()
+        self.ssh.wait_until_reachable(timeout_sec=90)
         self.log.info("AccessPoint responded to SSH.")
 
         # Allow 5 seconds for OS to finish getting set up
