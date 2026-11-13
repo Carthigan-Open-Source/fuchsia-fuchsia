@@ -50,17 +50,6 @@ func cmdWithTimeout(t *testing.T, ctx context.Context, shouldWork bool, name str
 	}
 }
 
-func attemptNetcp(t *testing.T, ctx context.Context, shouldWork bool) {
-	cmdWithTimeout(
-		t,
-		ctx,
-		shouldWork,
-		toolPath(t, "netcp"),
-		defaultNodename+":/boot/kernel/vdso/stable",
-		"/tmp/vdso",
-	)
-}
-
 func randomTokenAsString(t *testing.T) string {
 	b := [32]byte{}
 	if _, err := rand.Read(b[:]); err != nil {
@@ -176,7 +165,6 @@ func TestNetsvcAllFeatures(t *testing.T) {
 	// features should work.
 	attemptLoglistener(t, ctx, true)
 	attemptNetaddr(t, ctx, true)
-	attemptNetcp(t, ctx, true)
 	attemptNetls(t, ctx, true)
 	attemptNetruncmd(t, ctx, i, true)
 }
@@ -191,7 +179,6 @@ func TestNetsvcAllFeaturesWithNodename(t *testing.T) {
 	// features should work.
 	attemptLoglistener(t, ctx, true)
 	attemptNetaddr(t, ctx, true)
-	attemptNetcp(t, ctx, true)
 	attemptNetls(t, ctx, true)
 	attemptNetruncmd(t, ctx, i, true)
 }
@@ -206,7 +193,6 @@ func TestNetsvcLimited(t *testing.T) {
 	// most operations should fail.
 	attemptLoglistener(t, ctx, false)
 	attemptNetaddr(t, ctx, true)
-	attemptNetcp(t, ctx, false)
 	attemptNetls(t, ctx, true)
 	attemptNetruncmd(t, ctx, i, false)
 }

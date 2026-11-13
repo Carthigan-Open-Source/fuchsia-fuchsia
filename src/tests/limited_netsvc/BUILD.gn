@@ -27,7 +27,6 @@ if (is_linux) {
 
   net_tools = [
     "netaddr",
-    "netcp",
     "netls",
     "netruncmd",
   ]

@@ -26,16 +26,6 @@ cc_binary_host_tool(
 )
 
 cc_binary_host_tool(
-    name = "netcp",
-    srcs = ["netcp.c"],
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [
-        ":common",
-        "//zircon/system/ulib/tftp",
-    ],
-)
-
-cc_binary_host_tool(
     name = "netls",
     srcs = ["netls.c"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
