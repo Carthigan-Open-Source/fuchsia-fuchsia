@@ -106,7 +106,6 @@ if (is_fuchsia) {
     ]
     testonly = true
     emit_tool_path = false
-    deps += [ "//third_party/googletest:gmock" ]
   }
 }
 

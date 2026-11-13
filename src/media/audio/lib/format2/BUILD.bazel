@@ -79,8 +79,7 @@ fx_cc_test_binary(
     deps = [
         ":format2",
         "//src/lib/fxl/test:gtest_main",
-        # Bazel's gtest target bundles gmock, whereas GN defines gmock separately.
-        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gmock
+        "@com_google_googletest//:gtest",
     ],
 )
 

@@ -161,8 +161,7 @@ fx_cc_test_binary(
         "//src/lib/fxl/test:gtest_main",
         "//src/media/audio/lib/format2",
         "//zircon/system/ulib/trace",
-        # Bazel's gtest target bundles gmock, whereas GN defines gmock separately.
-        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gmock
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -184,8 +183,7 @@ fx_cc_test_binary(
         "//sdk/lib/syslog/cpp",
         "//src/lib/fxl/test:gtest_main",
         "//src/media/audio/lib/format2",
-        # Bazel's gtest target bundles gmock, whereas GN defines gmock separately.
-        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gmock
+        "@com_google_googletest//:gtest",
     ],
 )
 

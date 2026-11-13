@@ -75,7 +75,6 @@ cc_test_executable("digest") {
   ]
   testonly = true
   emit_tool_path = false
-  deps += [ "//third_party/googletest:gmock" ]
 }
 
 renamed_binary("digest_packaged") {

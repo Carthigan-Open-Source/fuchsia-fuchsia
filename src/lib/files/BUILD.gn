@@ -115,7 +115,6 @@ cc_test_executable("files_unittests") {
   }
   testonly = true
   emit_tool_path = false
-  deps += [ "//third_party/googletest:gmock" ]
 }
 
 fuchsia_component_manifest("files-tests-manifest") {

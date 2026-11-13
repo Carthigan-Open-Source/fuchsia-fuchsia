@@ -68,7 +68,6 @@ cc_library(
     alwayslink = True,
 )
 
-# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]
 fx_cc_test_binary(
     name = "files_unittests",
     srcs = [

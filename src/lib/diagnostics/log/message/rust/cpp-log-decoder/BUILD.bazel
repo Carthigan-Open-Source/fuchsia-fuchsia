@@ -100,9 +100,6 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# Bazel's @com_google_googletest//:gtest bundles gmock, whereas GN defines
-# //third_party/googletest:gmock separately; TODO(https://fxbug.dev/570694755).
-# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]
 fx_cc_test_binary(
     name = "cpp-log-decoder-unittest",
     srcs = ["test.cc"],

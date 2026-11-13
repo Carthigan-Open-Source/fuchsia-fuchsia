@@ -64,8 +64,6 @@ fx_component(
     deps = [":provider_packaged"],
 )
 
-# In Bazel, @com_google_googletest//:gtest bundles both gtest and gmock.
-# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]
 fx_cc_test_binary(
     name = "early-boot-collector-stub",
     srcs = ["collector-test.cc"],

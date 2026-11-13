@@ -56,7 +56,6 @@ cc_test_executable("storage_buffer") {
   ]
   testonly = true
   emit_tool_path = false
-  deps += [ "//third_party/googletest:gmock" ]
 }
 
 renamed_binary("storage_buffer_packaged") {

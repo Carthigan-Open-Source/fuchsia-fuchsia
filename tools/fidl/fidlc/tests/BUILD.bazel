@@ -582,7 +582,7 @@ fx_cc_test_binary(
         "//src/lib/fxl/test:gtest_main",
         "//third_party/boringssl",
         "//tools/fidl/fidlc:lib",
-        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gmock
+        "@com_google_googletest//:gtest",
     ],
 )
 

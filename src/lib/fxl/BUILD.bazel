@@ -209,8 +209,6 @@ alias(
     ],
 )
 
-# @com_google_googletest//:gtest bundles GoogleMock in Bazel, whereas GN has a separate :gmock target.
-# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]
 fx_cc_test_binary(
     name = "fxl_unittests",
     srcs = [

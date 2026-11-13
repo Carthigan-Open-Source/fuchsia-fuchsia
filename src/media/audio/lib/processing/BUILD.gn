@@ -145,7 +145,7 @@ cc_test_executable("unittest-bin") {
     "//sdk/lib/syslog/cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/media/audio/lib/format2",
-    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
     "//zircon/system/ulib/trace",
   ]
   testonly = true
@@ -167,7 +167,7 @@ cc_test_executable("death-unittest-bin") {
     "//sdk/lib/syslog/cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/media/audio/lib/format2",
-    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
   ]
   testonly = true
   emit_tool_path = false

@@ -43,13 +43,6 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# TODO(https://fxbug.dev/570694755): bazel2gn maps @com_google_googletest//:gtest to //third_party/googletest:gtest, while GN requires //third_party/googletest:gmock.
-# @bazel2gn:skip
-alias(
-    name = "gmock",
-    actual = "@com_google_googletest//:gtest",
-)
-
 fx_cc_test_binary(
     name = "unittest-bin",
     srcs = [
@@ -63,11 +56,10 @@ fx_cc_test_binary(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":analysis",
-        # Bazel's gtest target bundles gmock, whereas GN defines gmock separately.
-        ":gmock",  # @bazel2gn:path_overwrite://third_party/googletest:gmock
         "//src/lib/fxl/test:gtest_main",
         "//src/zircon/lib/zircon",
         "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
     ],
 )
 

@@ -87,7 +87,7 @@ cc_test_executable("unittest-bin") {
     ":format",
     "//src/lib/fxl/test:gtest_main",
     "//src/zircon/lib/zircon",
-    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
   ]
   testonly = true
   emit_tool_path = false

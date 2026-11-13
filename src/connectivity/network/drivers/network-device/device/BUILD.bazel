@@ -183,9 +183,7 @@ fx_cc_test_binary(
         "//src/lib/testing/predicates",
         "//zircon/system/ulib/sync",
         "//zircon/system/ulib/sync:sync-cpp",
-        # @com_google_googletest//:gtest bundles GoogleMock in Bazel, whereas GN
-        # uses //third_party/googletest:gmock.
-        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gmock
+        "@com_google_googletest//:gtest",
     ],
 )
 

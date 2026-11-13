@@ -89,5 +89,4 @@ cc_test_executable("early-boot-collector-stub") {
   ]
   testonly = true
   emit_tool_path = false
-  deps += [ "//third_party/googletest:gmock" ]
 }

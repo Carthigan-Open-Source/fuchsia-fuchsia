@@ -61,9 +61,6 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# Bazel's @com_google_googletest//:gtest bundles gmock, whereas GN splits it
-# into a separate //third_party/googletest:gmock target.
-# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]
 fx_cc_test_binary(
     name = "unittests",
     srcs = [

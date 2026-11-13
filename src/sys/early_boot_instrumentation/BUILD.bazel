@@ -101,9 +101,6 @@ fx_package(
     components = [":early-boot-instrumentation"],
 )
 
-# @com_google_googletest//:gtest bundles gmock in Bazel, whereas GN lists
-# //third_party/googletest:gmock separately.
-# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]
 fx_cc_test_binary(
     name = "coverage-source-test",
     srcs = ["coverage_source_test.cc"],
@@ -127,9 +124,6 @@ fx_unittest_component(
     binary = ":coverage-source-test",
 )
 
-# @com_google_googletest//:gtest bundles gmock in Bazel, whereas GN lists
-# //third_party/googletest:gmock separately.
-# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]
 fx_cc_test_binary(
     name = "early-boot-instrumentation-integration-test",
     srcs = ["early_boot_instrumentation_test.cc"],

@@ -112,7 +112,6 @@ cc_test_executable("cpp-log-decoder-unittest") {
   ]
   testonly = true
   emit_tool_path = false
-  deps += [ "//third_party/googletest:gmock" ]
 }
 
 fuchsia_unittest_package("cpp-log-decoder-tests") {

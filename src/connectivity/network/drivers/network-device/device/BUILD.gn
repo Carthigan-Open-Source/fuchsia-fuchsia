@@ -220,7 +220,7 @@ cc_test_executable("test_bin") {
     "//src/lib/fsl",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
-    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/sync:sync-cpp",
   ]

@@ -23,9 +23,6 @@ test_suite(
     visibility = ["//src/lib:__pkg__"],
 )
 
-# @com_google_googletest//:gtest bundles GoogleMock in Bazel, whereas GN lists
-# //third_party/googletest:gmock separately.
-# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]
 fx_cc_test_binary(
     name = "digest",
     srcs = [

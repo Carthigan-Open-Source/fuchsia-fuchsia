@@ -47,7 +47,7 @@ cc_test_executable("loop_fixture_unittests") {
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/fxl/test:test_settings",
     "//src/lib/testing/predicates",
-    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
     "//zircon/system/ulib/sync:sync-cpp",
   ]
   testonly = true

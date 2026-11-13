@@ -69,7 +69,7 @@ if (is_fuchsia) {
       ":analysis",
       "//src/lib/fxl/test:gtest_main",
       "//src/zircon/lib/zircon",
-      "//third_party/googletest:gmock",
+      "//third_party/googletest:gtest",
       "//zircon/system/ulib/fbl",
     ]
     testonly = true
