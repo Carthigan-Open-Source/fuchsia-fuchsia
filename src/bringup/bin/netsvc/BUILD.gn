@@ -51,12 +51,7 @@ executable("netsvc") {
 
 source_set("args") {
   sources = [ "args.cc" ]
-  deps = [
-    ":netsvc_config",
-    "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-    "//sdk/lib/component/incoming/cpp",
-  ]
+  deps = [ ":netsvc_config" ]
 }
 
 source_set("netsvc_common") {
