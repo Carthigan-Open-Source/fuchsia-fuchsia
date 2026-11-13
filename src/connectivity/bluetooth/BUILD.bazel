@@ -63,6 +63,7 @@ test_suite(
         "//src/connectivity/bluetooth/tools/bt-fct-hci:tests",
         "//src/connectivity/bluetooth/tools/bt-hfp-hf-tool:tests",
         "//src/connectivity/bluetooth/tools/bt-le-broadcast-assistant:tests",
+        "//src/connectivity/bluetooth/tools/bt-le-central:tests",
         "//src/connectivity/bluetooth/tools/bt-le-peripheral:tests",
         "//src/connectivity/bluetooth/tools/bt-map-mce-tool:tests",
         "//src/connectivity/bluetooth/tools/bt-snoop:bt-snoop-unittests",
