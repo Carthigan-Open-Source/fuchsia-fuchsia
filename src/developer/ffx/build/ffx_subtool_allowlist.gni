@@ -113,6 +113,10 @@ ffx_subtool_fidl_allowlist = [
   "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal",
   "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme",
 
+  # Used by Honeydew for Thread/LoWPAN testing
+  "//sdk/fidl/fuchsia.factory.lowpan:fuchsia.factory.lowpan",
+  "//sdk/fidl/fuchsia.lowpan.experimental:fuchsia.lowpan.experimental",
+
   # Used by Honeydew for input injection testing
   "//src/testing/sl4f/fidl:fuchsia.test.audio",
 ]
