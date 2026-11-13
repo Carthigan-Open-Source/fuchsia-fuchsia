@@ -603,7 +603,7 @@ class TopBuildWrapTest(unittest.TestCase):
             "ninja",
             "target",
         ]
-        top_build_wrap.main(argv)
+        top_build_wrap.main(argv, {})
         mock_execvpe.assert_called_once_with(
             "ninja", ["ninja", "target"], mock.ANY
         )

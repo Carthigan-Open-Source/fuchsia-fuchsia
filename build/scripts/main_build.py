@@ -1846,7 +1846,7 @@ class BuildCommandExecution(object):
         """
         try:
             if self.is_build:
-                quiet = os.getenv("FX_BUILD_QUIET") == "1"
+                quiet = self.invocation.context.env.get("FX_BUILD_QUIET") == "1"
                 with BuildLock(
                     self.invocation.context.build_dir, print_message=quiet
                 ):
@@ -2429,12 +2429,12 @@ def _main_arg_parser() -> argparse.ArgumentParser:
 _MAIN_ARG_PARSER = _main_arg_parser()
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str], env: Mapping[str, str]) -> int:
     args, unknown = _MAIN_ARG_PARSER.parse_known_args(argv)
 
-    environ = dict(os.environ)
-    _check_rbe_env_vars(environ)
-    context = FuchsiaBuildContext.from_args(args, environ)
+    env_dict = dict(env)
+    _check_rbe_env_vars(env_dict)
+    context = FuchsiaBuildContext.from_args(args, env_dict)
 
     invocation = None
     try:
@@ -2470,4 +2470,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv[1:], os.environ))

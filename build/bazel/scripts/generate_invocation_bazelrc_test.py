@@ -454,7 +454,8 @@ class MainEnvWrapperTest(unittest.TestCase):
                     "--",
                     "echo",
                     "hello",
-                ]
+                ],
+                {},
             )
             self.assertTrue(rc_path.is_file())
             content = rc_path.read_text()
@@ -478,7 +479,7 @@ class MainEnvWrapperTest(unittest.TestCase):
             log_dir.mkdir()
             out_buf = io.StringIO()
             with contextlib.redirect_stdout(out_buf):
-                gen.main([f"--log-dir={log_dir}"])
+                gen.main([f"--log-dir={log_dir}"], {})
             stdout_content = out_buf.getvalue()
             saved_copy = log_dir / "invocation.bazelrc"
             self.assertTrue(saved_copy.is_file())
@@ -489,7 +490,7 @@ class MainEnvWrapperTest(unittest.TestCase):
     def test_main_wrap_without_output_bazelrc_errors(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
-                gen.main(["--", "echo", "hello"])
+                gen.main(["--", "echo", "hello"], {})
 
     @mock.patch.object(os, "execvpe")
     def test_main_empty_log_dir_ignored(
@@ -497,7 +498,7 @@ class MainEnvWrapperTest(unittest.TestCase):
     ) -> None:
         out_buf = io.StringIO()
         with contextlib.redirect_stdout(out_buf):
-            gen.main(["--log-dir="])
+            gen.main(["--log-dir="], {})
         self.assertIn("build --invocation_id=", out_buf.getvalue())
 
     @mock.patch.object(os, "execvpe")
@@ -512,7 +513,7 @@ class MainEnvWrapperTest(unittest.TestCase):
             contextlib.redirect_stderr(err_buf),
             contextlib.redirect_stdout(out_buf),
         ):
-            gen.main(["--log-dir=/fake/read_only_dir"])
+            gen.main(["--log-dir=/fake/read_only_dir"], {})
         self.assertIn("WARNING: Failed to save debug copy", err_buf.getvalue())
         self.assertIn("Read-only file system", err_buf.getvalue())
         self.assertIn("build --invocation_id=", out_buf.getvalue())
@@ -521,13 +522,12 @@ class MainEnvWrapperTest(unittest.TestCase):
         out_buf = io.StringIO()
         err_buf = io.StringIO()
         with (
-            mock.patch.dict(
-                os.environ, {bazel_inv.ENV_BAZEL_DISK_CACHE: "relative/path"}
-            ),
             contextlib.redirect_stdout(out_buf),
             contextlib.redirect_stderr(err_buf),
         ):
-            exit_code = gen.main([])
+            exit_code = gen.main(
+                [], {bazel_inv.ENV_BAZEL_DISK_CACHE: "relative/path"}
+            )
             self.assertEqual(exit_code, 0)
         self.assertIn("ignored (not absolute)", err_buf.getvalue())
         self.assertNotIn("--disk_cache", out_buf.getvalue())

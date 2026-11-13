@@ -205,7 +205,7 @@ def _parse_args(
     return parsed_args, extra_bm_options, wrapped_command
 
 
-def main(argv: Sequence[str]) -> int:
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     args, bm_options, command = _parse_args(argv)
     final_cmd = _compose_buildminder_command(
         command=command,
@@ -220,7 +220,7 @@ def main(argv: Sequence[str]) -> int:
             file=sys.stderr,
         )
     child_env = buildminder_env(
-        base_env=os.environ,
+        base_env=env,
         fuchsia_dir=args.fuchsia_dir,
         python_dir=Path(sys.executable).parent,
     )
@@ -229,4 +229,4 @@ def main(argv: Sequence[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv[1:], os.environ))

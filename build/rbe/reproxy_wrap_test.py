@@ -388,7 +388,7 @@ class MainTest(unittest.TestCase):
     def test_missing_command_returns_error(self) -> None:
         stderr_buf = io.StringIO()
         with contextlib.redirect_stderr(stderr_buf):
-            ret = reproxy_wrap.main(["--logdir", "/tmp/logs"])
+            ret = reproxy_wrap.main(["--logdir", "/tmp/logs"], {})
         self.assertEqual(ret, 2)
         self.assertIn(
             "error: A command must be specified after '--'",

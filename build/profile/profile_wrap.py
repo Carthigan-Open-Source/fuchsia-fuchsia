@@ -104,13 +104,11 @@ def _parse_args(
 def _run_profiled_command(
     command: Sequence[str],
     system_log: Path,
+    env: Mapping[str, str],
     interval: float = 1.0,
-    env: Mapping[str, str] | None = None,
     verbose: bool = False,
 ) -> int:
     """Runs a command while collecting background system metrics."""
-    active_env = os.environ if env is None else env
-
     system_log.unlink(missing_ok=True)
     system_log.parent.mkdir(parents=True, exist_ok=True)
 
@@ -129,7 +127,7 @@ def _run_profiled_command(
             "--pid",
             str(os.getpid()),
             "--metadata",
-            f"FX_BUILD_UUID:{active_env.get('FX_BUILD_UUID', '')}",
+            f"FX_BUILD_UUID:{env.get('FX_BUILD_UUID', '')}",
         ]
 
         if verbose:
@@ -144,7 +142,7 @@ def _run_profiled_command(
     try:
         return signal_utils.run_command(
             command,
-            env=dict(active_env),
+            env=dict(env),
             separate_pgrp=True,
             verbose=verbose,
         )
@@ -162,9 +160,8 @@ def _run_profiled_command(
                 profiler_proc.wait()
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args_to_parse = sys.argv[1:] if argv is None else list(argv)
-    args, wrapped_command = _parse_args(args_to_parse)
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
+    args, wrapped_command = _parse_args(list(argv))
 
     if not wrapped_command:
         sys.stderr.write(
@@ -175,10 +172,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     return _run_profiled_command(
         command=wrapped_command,
         system_log=args.system_log,
+        env=env,
         interval=args.interval,
         verbose=args.verbose,
     )
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:], os.environ))

@@ -262,6 +262,7 @@ class GenerateRsproxyPrefixTest(unittest.TestCase):
         prefix = list(
             rsproxy_wrap.generate_rsproxy_prefix(
                 fuchsia_dir=self.fuchsia_dir,
+                env={},
                 log_dir=self.log_dir,
                 auth_type=auth_env.NONE,
                 host_tag="test-platform",
@@ -278,6 +279,7 @@ class GenerateRsproxyPrefixTest(unittest.TestCase):
         prefix = list(
             rsproxy_wrap.generate_rsproxy_prefix(
                 fuchsia_dir=self.fuchsia_dir,
+                env={},
                 auth_type=auth_env.LOAS,
                 host_tag="test-platform",
             )
@@ -293,8 +295,8 @@ class GenerateRsproxyPrefixTest(unittest.TestCase):
         prefix = list(
             rsproxy_wrap.generate_rsproxy_prefix(
                 fuchsia_dir=self.fuchsia_dir,
-                auth_type=auth_env.NONE,
                 env=env,
+                auth_type=auth_env.NONE,
                 host_tag="test-platform",
             )
         )
@@ -308,6 +310,7 @@ class GenerateRsproxyPrefixTest(unittest.TestCase):
         prefix = list(
             rsproxy_wrap.generate_rsproxy_prefix(
                 fuchsia_dir=self.fuchsia_dir,
+                env={},
                 auth_type=auth_env.NONE,
                 pre_build_uploads=["/tmp/pre.txt"],
                 post_build_uploads=["/tmp/post.txt"],
@@ -373,7 +376,7 @@ class ParseArgsTest(unittest.TestCase):
 class MainTest(unittest.TestCase):
     def test_missing_command_returns_error(self) -> None:
         with mock.patch("sys.stderr.write"):
-            ret = rsproxy_wrap.main(["--log-dir", "/tmp/logs"])
+            ret = rsproxy_wrap.main(["--log-dir", "/tmp/logs"], {})
             self.assertEqual(ret, 2)
 
 

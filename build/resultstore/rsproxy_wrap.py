@@ -123,18 +123,17 @@ def _resolve_auth_type(
 
 def generate_rsproxy_prefix(
     fuchsia_dir: Path,
+    env: Mapping[str, str],
     log_dir: Path | None = None,
     auth_type: str = auth_env.AUTO,
     use_machine_credentials: bool = False,
     override_proxy_options: Sequence[str] = (),
     pre_build_uploads: Sequence[Path | str] = (),
     post_build_uploads: Sequence[Path | str] = (),
-    env: Mapping[str, str] | None = None,
     host_tag: str | None = None,
     verbose: bool = False,
 ) -> Iterable[str]:
     """Yields command tokens for the rsproxy wrapper prefix up to and including '--'."""
-    active_env = os.environ if env is None else env
     tag = host_tag or _get_host_tag()
     bin_dir = _rsclient_bin_dir(fuchsia_dir, tag)
     proxy_wrap = bin_dir / _RSPROXY_WRAP_SH
@@ -143,7 +142,7 @@ def generate_rsproxy_prefix(
     resolved_auth = _resolve_auth_type(
         auth_type=auth_type,
         use_machine_credentials=use_machine_credentials,
-        env=active_env,
+        env=env,
         fuchsia_dir=fuchsia_dir,
     )
 
@@ -169,12 +168,12 @@ def generate_rsproxy_prefix(
         rsproxy_options.append(f"--cfg={_DEFAULT_CFG}")
 
     # When service endpoints point to unix sockets, TLS assumes "localhost", which certs reject.
-    rs_service = active_env.get(_ENV_RS_SERVICE, "")
+    rs_service = env.get(_ENV_RS_SERVICE, "")
     if rs_service.startswith("unix://"):
         rsproxy_options.append(
             "--rs_tls_server_name=resultstore.googleapis.com"
         )
-    cas_service = active_env.get(_ENV_CAS_SERVICE, "")
+    cas_service = env.get(_ENV_CAS_SERVICE, "")
     if cas_service.startswith("unix://"):
         rsproxy_options.append(
             "--cas_tls_server_name=remotebuildexecution.googleapis.com"
@@ -345,9 +344,8 @@ def _parse_args(
     return parsed_args, extra_proxy_opts, wrapped_command
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args_to_parse = sys.argv[1:] if argv is None else list(argv)
-    args, extra_proxy_opts, wrapped_command = _parse_args(args_to_parse)
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
+    args, extra_proxy_opts, wrapped_command = _parse_args(list(argv))
 
     if not wrapped_command:
         sys.stderr.write(
@@ -358,7 +356,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     wrapped = _compose_rsproxy_command(
         command=wrapped_command,
         fuchsia_dir=args.fuchsia_dir,
-        env=os.environ,
+        env=env,
         log_dir=args.log_dir,
         auth_type=args.auth_type,
         use_machine_credentials=args.use_machine_credentials,
@@ -375,4 +373,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:], os.environ))

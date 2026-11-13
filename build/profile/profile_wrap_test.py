@@ -109,6 +109,7 @@ class RunProfiledCommandTest(unittest.TestCase):
             ret = profile_wrap._run_profiled_command(
                 command=["echo", "hello"],
                 system_log=system_log,
+                env={},
             )
             self.assertEqual(ret, 0)
             mock_run_command.assert_called_once()
@@ -118,7 +119,7 @@ class RunProfiledCommandTest(unittest.TestCase):
 class MainTest(unittest.TestCase):
     def test_missing_command_returns_error(self) -> None:
         with mock.patch("sys.stderr.write"):
-            ret = profile_wrap.main(["--system-log", "/tmp/log.json"])
+            ret = profile_wrap.main(["--system-log", "/tmp/log.json"], {})
             self.assertEqual(ret, 2)
 
 

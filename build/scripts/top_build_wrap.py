@@ -608,7 +608,7 @@ def parse_args(argv: Sequence[str]) -> tuple[Config | None, list[str]]:
     return config, wrapped_command
 
 
-def main(argv: Sequence[str]) -> int:
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     try:
         config, command = parse_args(argv)
     except (ValueError, argparse.ArgumentError) as e:
@@ -618,7 +618,7 @@ def main(argv: Sequence[str]) -> int:
     if config is None:
         return 0
 
-    context = WrapContext(config, environ=os.environ)
+    context = WrapContext(config, environ=env)
     full_cmd = context.command_prefix() + command
     exec_env = context.execution_env()
 
@@ -634,4 +634,4 @@ def main(argv: Sequence[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv[1:], os.environ))

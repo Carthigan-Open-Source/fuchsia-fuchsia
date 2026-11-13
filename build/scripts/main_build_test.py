@@ -1787,7 +1787,6 @@ class EnvSubcommandTest(MainBuildTestBase):
 class BuildCommandExecutionTest(MainBuildTestBase):
     @mock.patch.object(main_build, "BuildLock")
     @mock.patch.object(subprocess, "Popen")
-    @mock.patch.dict(os.environ, {"FX_BUILD_QUIET": "0"})
     def test_run(self, mock_popen: mock.Mock, mock_lock: mock.Mock) -> None:
         # We still need context and invocation for the execution object
         # Create them manually to avoid TestBase dependency
@@ -1846,7 +1845,6 @@ class BuildCommandExecutionTest(MainBuildTestBase):
                 )
 
     @mock.patch.object(main_build, "BuildLock")
-    @mock.patch.dict(os.environ, {"FX_BUILD_QUIET": "0"})
     def test_run_dry_run(self, mock_lock: mock.Mock) -> None:
         config = main_build.FuchsiaBuildConfig(
             rbe=False,
@@ -2710,7 +2708,7 @@ class MainFunctionTest(MainBuildTestBase):
             with mock.patch.object(main_build.FuchsiaBuildContext, "from_args"):
                 with mock.patch.object(builtins, "print") as mock_print:
                     rc = main_build.main(
-                        ["--build-dir", "out/default", "ninja"]
+                        ["--build-dir", "out/default", "ninja"], {}
                     )
                     self.assertEqual(rc, 1)
                     mock_print.assert_called_with(
@@ -2730,7 +2728,7 @@ class MainFunctionTest(MainBuildTestBase):
             ) as mock_from_args:
                 with mock.patch.object(builtins, "print") as mock_print:
                     rc = main_build.main(
-                        ["--build-dir", "out/default", "ninja"]
+                        ["--build-dir", "out/default", "ninja"], {}
                     )
                     self.assertEqual(rc, 130)
                     mock_print.assert_called_with(
@@ -2753,7 +2751,7 @@ class MainFunctionTest(MainBuildTestBase):
             ) as mock_from_args:
                 with mock.patch.object(builtins, "print") as mock_print:
                     rc = main_build.main(
-                        ["--build-dir", "out/default", "ninja"]
+                        ["--build-dir", "out/default", "ninja"], {}
                     )
                     self.assertEqual(rc, 137)
                     mock_print.assert_called_with(

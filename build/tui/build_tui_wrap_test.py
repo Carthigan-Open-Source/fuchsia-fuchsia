@@ -198,7 +198,7 @@ class MainTest(unittest.TestCase):
             "echo",
             "hello",
         ]
-        ret = build_tui_wrap.main(argv)
+        ret = build_tui_wrap.main(argv, {})
         self.assertEqual(ret, 0)
         self.assertTrue(mock_execvpe.called)
         cmd_arg, _, env_arg = mock_execvpe.call_args[0]

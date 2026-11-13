@@ -423,9 +423,8 @@ def _parse_args(
     return parsed_args, extra_bootstrap_opts, wrapped_command
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args_to_parse = sys.argv[1:] if argv is None else list(argv)
-    args, extra_bootstrap_opts, wrapped_command = _parse_args(args_to_parse)
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
+    args, extra_bootstrap_opts, wrapped_command = _parse_args(list(argv))
 
     if not wrapped_command:
         sys.stderr.write(
@@ -433,7 +432,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
-    env = os.environ
     fuchsia_dir = _DEFAULT_FUCHSIA_DIR
     bindir = args.bindir or _reclient_bindir(fuchsia_dir)
     bootstrap_bin = bindir / "bootstrap"
@@ -575,4 +573,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:], os.environ))
