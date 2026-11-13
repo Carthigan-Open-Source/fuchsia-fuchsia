@@ -231,8 +231,8 @@ pub enum DeliveryCommand {
         key: u64,
         /// The logical byte offset of this data chunk in the target VMO.
         target_offset: u64,
-        /// The length of the data chunk in bytes. Must be a multiple of the blob's
-        /// `read_alignment` (or page-aligned for the final chunk of the blob).
+        /// The length of the data chunk in bytes. Must be a multiple of the verifier's read size
+        /// (or page-aligned for the final chunk of the blob).
         length: u32,
         /// The offset in this delivery queue where this data chunk resides.
         offset: u32,
@@ -245,11 +245,10 @@ pub enum DeliveryCommand {
         offset: u32,
         /// The length of the Merkle leaf data in bytes.
         length: u32,
-        /// The byte alignment (a multiple of the 8 KiB Merkle leaf size) used to configure
-        /// `ReadSizedMerkleVerifier` for this blob.
-        // This is needed per blob because compressed blobs adjust their verification alignment to
-        // their compression chunk size, and the verifier requires incoming `DeliveryCommand::Data`
-        // chunks to align to multiples of this value (except for the final chunk at EOF).
+        /// The initial file's delivery read alignment in bytes (a multiple of the 8 KiB Merkle
+        /// leaf size). The verifier chooses a `ReadSizedMerkleVerifier` read size compatible with
+        /// both this alignment and any chunk size used if the blob is later overwritten in a
+        /// different compression format.
         read_alignment: u32,
     },
     /// Informs the verifier that a parent blob chunk has been read and decompressed into the

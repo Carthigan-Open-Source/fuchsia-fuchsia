@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 
 use crate::reader::{
-    BlockService, MAX_READ_BUFFER_SIZE, read_aligned_range, read_aligned_range_with_precommit,
+    BlockService, GuardedBlockService, MAX_READ_BUFFER_SIZE, read_aligned_range,
+    read_aligned_range_with_precommit,
 };
 use crate::{
     BLOCK_SIZE, ENCRYPTION_KEY_SIZE, Extents, MappingCommand, NullPageRequest, PageRequest,
@@ -20,10 +21,10 @@ use std::borrow::Borrow;
 use std::cmp::min;
 use std::collections::hash_map::{Entry, HashMap};
 use std::ops::{ControlFlow, Range};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use storage_profile::{FileMessage, Message as _};
 use storage_units::{BlockSize, page_size};
-use vmo_fifo::Message;
+use vmo_fifo::{Message, Receiver, SlotGuard};
 use zx::sys::zx_page_request_command_t::ZX_PAGER_VMO_READ;
 
 /// Target readahead size (128 KiB), matching Fxfs.
@@ -126,11 +127,23 @@ pub struct File {
     extents: Extents,
     uncompressed_size: u64,
     transform: Transform,
+    // Holds the first FIFO `SlotGuard` that retired or began replacing this `File` so its slot
+    // stays unpopped until all in-flight block reads on this `File` complete. Because a `Files`
+    // session is driven by a single FIFO `Receiver` whose `read_head` advances only across
+    // contiguous completed slots, keeping the first retiring slot unpopped also prevents any later
+    // superseding `Mappings` or `CloseBlob` slot from retiring early.
+    retired_slot_guard: OnceLock<Arc<SlotGuard<RawMappingCommand>>>,
 }
 
 impl File {
     pub fn new(extents: Extents, uncompressed_size: u64, transform: Transform) -> Self {
-        Self { extents, uncompressed_size, transform }
+        Self { extents, uncompressed_size, transform, retired_slot_guard: OnceLock::new() }
+    }
+
+    fn attach_slot_guard(&self, slot_guard: Option<Arc<SlotGuard<RawMappingCommand>>>) {
+        if let Some(guard) = slot_guard {
+            let _ = self.retired_slot_guard.set(guard);
+        }
     }
 
     /// Returns the extents mapping logical offsets to device offsets.
@@ -346,6 +359,12 @@ impl File {
             }
             Transform::Encrypted(cipher) => ReadMode::Decrypt(cipher),
         };
+        // Wrap `service` so every submitted `read_blocks` sub-request holds `Arc<File>` (and any
+        // attached `SlotGuard`) until its physical read callback finishes, even if
+        // `SplittableBuffer` or `ReadContext` aborts early on a sibling extent or chunk error.
+        let guarded_service = GuardedBlockService::new(service, self.clone());
+        let service = &guarded_service;
+
         match mode {
             ReadMode::Raw(raw_offset) => {
                 let uncompressed_size = self.uncompressed_size;
@@ -632,26 +651,19 @@ impl File {
 }
 
 struct LoadingSlot<R> {
-    generation: u64,
     requests: Vec<R>,
     waiters: Vec<oneshot::Sender<Arc<File>>>,
 }
 
 impl<R> Default for LoadingSlot<R> {
     fn default() -> Self {
-        Self { generation: 0, requests: Vec::new(), waiters: Vec::new() }
+        Self { requests: Vec::new(), waiters: Vec::new() }
     }
 }
 
-enum FileEntry<R> {
+enum FileState<R> {
     Loading(LoadingSlot<R>),
     Loaded(Arc<File>),
-}
-
-impl<R> Default for FileEntry<R> {
-    fn default() -> Self {
-        Self::Loading(LoadingSlot::default())
-    }
 }
 
 /// A pre-allocated reservation for registering a blob's Merkle tree leaf hashes with the
@@ -835,6 +847,13 @@ impl ProfileRecording {
     }
 }
 
+struct FileEntry<R> {
+    // Sequence number of the latest `Mappings` command for this key (`0` if created by a page
+    // request before the first `Mappings` command arrived).
+    generation: u64,
+    state: FileState<R>,
+}
+
 struct FilesState<R> {
     map: HashMap<u64, FileEntry<R>>,
     next_generation: u64,
@@ -845,9 +864,10 @@ pub struct Files<S: ?Sized, D: DeliveryHandler> {
     service: Arc<S>,
     delivery_handler: Arc<D>,
     port: zx::Port,
-    // When `Some(parent_file)`, this registry belongs to a child mapper session whose files map
-    // logical offsets into `parent_file`.
-    parent: Option<Arc<File>>,
+    // When `Some((parent_files, parent_key))`, this registry belongs to a child mapper session
+    // whose files map logical offsets into the parent file registered under `parent_key` in
+    // `parent_files`.
+    parent: Option<(Arc<Files<S, D>>, u64)>,
     state: Mutex<FilesState<D::Request>>,
     // Page requests queued while a file's metadata was still loading, paired with
     // `(key, file, req)` to be dispatched on `PagerThread` once metadata loading completes.
@@ -863,12 +883,12 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
     }
 
     /// Creates a new file registry sharing an existing `Arc<D>` delivery handler, optionally
-    /// mapped as a child session over `parent_file`.
+    /// mapped as a child session over `(parent_files, parent_key)`.
     pub fn new_with_shared_handler(
         service: Arc<S>,
         delivery_handler: Arc<D>,
         port: zx::Port,
-        parent: Option<Arc<File>>,
+        parent: Option<(Arc<Files<S, D>>, u64)>,
     ) -> Self {
         Self {
             service,
@@ -944,12 +964,20 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
     // Dispatches a `D::Request` to either `file.read_child_range` (for child sessions) or
     // `file.read_range_with_recording` (for root sessions).
     fn dispatch_page_request(&self, key: u64, file: &Arc<File>, req: D::Request) {
-        if let Some(parent_file) = &self.parent {
+        if let Some((parent_files, parent_key)) = &self.parent {
+            let Some(parent_file) = parent_files.get_file(*parent_key) else {
+                log::warn!(
+                    key,
+                    parent_key = *parent_key;
+                    "Parent file is no longer mapped for child page request"
+                );
+                return;
+            };
             let _ = file.read_child_range(
                 key,
                 req.range(),
                 req.trace_flow_id(),
-                parent_file,
+                &parent_file,
                 self.service.as_ref(),
                 &self.delivery_handler,
             );
@@ -1041,13 +1069,13 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
             self.delivery_handler.get_page_request(key, range).with_trace_flow_id(trace_flow_id);
         let mut state = self.state.lock();
         match state.map.entry(key) {
-            Entry::Occupied(mut entry) => match entry.get_mut() {
-                FileEntry::Loaded(file) => {
+            Entry::Occupied(mut entry) => match &mut entry.get_mut().state {
+                FileState::Loaded(file) => {
                     let file = Arc::clone(file);
                     drop(state);
                     self.dispatch_page_request(key, &file, req);
                 }
-                FileEntry::Loading(slot) => {
+                FileState::Loading(slot) => {
                     slot.requests.push(req);
                 }
             },
@@ -1059,67 +1087,86 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
                 // Potential weakness: Unknown keys are unbounded. If an invalid or bogus page
                 // request arrives for a key that is never mapped, this entry will remain in
                 // memory until the session is dropped.
-                entry.insert(FileEntry::Loading(LoadingSlot {
+                entry.insert(FileEntry {
                     generation: 0,
-                    requests: vec![req],
-                    waiters: Vec::new(),
-                }));
+                    state: FileState::Loading(LoadingSlot {
+                        requests: vec![req],
+                        waiters: Vec::new(),
+                    }),
+                });
             }
         }
     }
 
-    /// Marks `key` as currently loading metadata, preserving any page requests that arrived
-    /// prior to the mapping command.
     #[cfg(test)]
     pub fn begin_loading(&self, key: u64) {
-        let _ = self.begin_loading_with_generation(key);
+        let _ = self.begin_loading_with_slot_guard(key, None);
     }
 
-    fn begin_loading_with_generation(&self, key: u64) -> u64 {
-        let (generation, prev_loaded) = {
-            let mut state = self.state.lock();
-            let generation = state.next_generation;
-            state.next_generation += 1;
-            let prev_loaded = match state.map.entry(key) {
-                Entry::Occupied(mut entry) => match entry.get_mut() {
-                    FileEntry::Loading(slot) => {
-                        slot.generation = generation;
-                        None
-                    }
-                    FileEntry::Loaded(_) => Some(entry.insert(FileEntry::Loading(LoadingSlot {
-                        generation,
-                        requests: Vec::new(),
-                        waiters: Vec::new(),
-                    }))),
-                },
-                Entry::Vacant(entry) => {
-                    entry.insert(FileEntry::Loading(LoadingSlot {
-                        generation,
-                        requests: Vec::new(),
-                        waiters: Vec::new(),
-                    }));
-                    None
+    // Marks `key` as currently loading metadata (or advances its generation if already present so
+    // an existing `Loaded` entry remains readable while replacement metadata loads), preserving
+    // any page requests that arrived prior to the mapping command.
+    fn begin_loading_with_slot_guard(
+        &self,
+        key: u64,
+        slot_guard: Option<&Arc<SlotGuard<RawMappingCommand>>>,
+    ) -> u64 {
+        let mut state = self.state.lock();
+        let generation = state.next_generation;
+        state.next_generation += 1;
+        match state.map.entry(key) {
+            Entry::Occupied(mut entry) => {
+                let entry = entry.get_mut();
+                entry.generation = generation;
+                if let FileState::Loaded(old_file) = &entry.state {
+                    // Attach a clone of `slot_guard` immediately so that even if this overwrite's
+                    // metadata read is later superseded (by `CloseBlob` or another overwrite) and
+                    // completes before `old_file`'s in-flight block reads finish, this FIFO slot
+                    // will not retire until `old_file` is also dropped.
+                    old_file.attach_slot_guard(slot_guard.cloned());
                 }
-            };
-            (generation, prev_loaded)
-        };
-        drop(prev_loaded);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(FileEntry {
+                    generation,
+                    state: FileState::Loading(LoadingSlot::default()),
+                });
+            }
+        }
         generation
     }
 
     /// Inserts a file into the registry under `key` and dispatches any page requests that
     /// arrived while metadata was loading.
-    fn insert(&self, key: u64, file: Arc<File>) {
-        let (reqs, waiters, prev_loaded) = {
+    #[cfg(test)]
+    pub(crate) fn insert(&self, key: u64, file: Arc<File>) {
+        self.insert_with_slot_guard(key, file, None);
+    }
+
+    fn insert_with_slot_guard(
+        &self,
+        key: u64,
+        file: Arc<File>,
+        slot_guard: Option<Arc<SlotGuard<RawMappingCommand>>>,
+    ) {
+        let (reqs, waiters, old_file) = {
             let mut state = self.state.lock();
-            let prev = state.map.insert(key, FileEntry::Loaded(file.clone()));
-            match prev {
-                Some(FileEntry::Loading(slot)) => (slot.requests, slot.waiters, None),
-                Some(FileEntry::Loaded(old)) => (Vec::new(), Vec::new(), Some(old)),
+            let generation = state.next_generation;
+            state.next_generation += 1;
+            let prev = state
+                .map
+                .insert(key, FileEntry { generation, state: FileState::Loaded(file.clone()) });
+            match prev.map(|entry| entry.state) {
+                Some(FileState::Loading(slot)) => (slot.requests, slot.waiters, None),
+                Some(FileState::Loaded(old_file)) => (Vec::new(), Vec::new(), Some(old_file)),
                 None => (Vec::new(), Vec::new(), None),
             }
         };
-        drop(prev_loaded);
+        if let Some(old_file) = old_file {
+            old_file.attach_slot_guard(slot_guard);
+        } else {
+            drop(slot_guard);
+        }
         self.finish_insert(key, file, reqs, waiters);
     }
 
@@ -1131,46 +1178,55 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         registration: Option<D::BlobRegistration>,
         merkle_leaves: &[[u8; 32]],
     ) {
-        if !matches!(
-            self.state.lock().map.get(&key),
-            Some(FileEntry::Loading(slot)) if slot.generation == generation
-        ) {
+        // Child files do not have their own Merkle trees, and overwritten root blobs (`Loaded`)
+        // keep their existing verifier initialised on initial open. Check `generation` and whether
+        // initial registration is needed before committing `registration` outside the lock.
+        let Some(needs_registration) = ({
+            let state = self.state.lock();
+            match state.map.get(&key) {
+                Some(entry) if entry.generation == generation => {
+                    Some(matches!(entry.state, FileState::Loading(_)) && !self.has_parent())
+                }
+                _ => None,
+            }
+        }) else {
             return;
-        }
-        if let Some(registration) = registration
+        };
+        if needs_registration
+            && let Some(registration) = registration
             && let Err(error) =
                 registration.commit(merkle_leaves, file.verification_alignment() as usize)
         {
-            log::error!(error:?; "Failed to register blob {key}");
+            log::error!(error:?, key; "Failed to register blob");
             self.abort_loading(key, generation);
             return;
         }
-        let (reqs, waiters) = {
+        let (reqs, waiters, old_file) = {
             let mut state = self.state.lock();
-            if !matches!(
-                state.map.get(&key),
-                Some(FileEntry::Loading(slot)) if slot.generation == generation
-            ) {
+            let Some(entry) = state.map.get_mut(&key) else {
+                return;
+            };
+            if entry.generation != generation {
                 return;
             }
-            match state.map.insert(key, FileEntry::Loaded(file.clone())) {
-                Some(FileEntry::Loading(slot)) => (slot.requests, slot.waiters),
-                _ => unreachable!(),
+            match std::mem::replace(&mut entry.state, FileState::Loaded(file.clone())) {
+                FileState::Loading(slot) => (slot.requests, slot.waiters, None),
+                // `begin_loading_with_slot_guard` already attached `slot_guard` to `old_file`.
+                FileState::Loaded(old_file) => (Vec::new(), Vec::new(), Some(old_file)),
             }
         };
+        drop(old_file);
         self.finish_insert(key, file, reqs, waiters);
     }
 
     fn abort_loading(&self, key: u64, generation: u64) {
         let removed = {
             let mut state = self.state.lock();
-            if matches!(
-                state.map.get(&key),
-                Some(FileEntry::Loading(slot)) if slot.generation == generation
-            ) {
-                state.map.remove(&key)
-            } else {
-                None
+            match state.map.entry(key) {
+                Entry::Occupied(entry) if entry.get().generation == generation => {
+                    Some(entry.remove())
+                }
+                _ => None,
             }
         };
         if let Some(removed) = removed {
@@ -1193,12 +1249,13 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         }
 
         if !reqs.is_empty() {
-            // `insert` is called inside a block I/O completion callback. Calling
-            // `file.read_range` here would deadlock a single-threaded block completion worker
-            // when a read requires multiple buffer allocations from a full pool: allocating the
-            // next chunk blocks the completion thread waiting for earlier chunks to complete
-            // and free their buffers, which that same thread is responsible for completing.
-            // Instead, hand `reqs` to `PagerThread` so the callback can return immediately.
+            // `insert` / `commit_loading` can be called inside a block I/O completion
+            // callback. Calling `file.read_range` here would deadlock a single-threaded block
+            // completion worker when a read requires multiple buffer allocations from a full pool:
+            // allocating the next chunk blocks the completion thread waiting for earlier chunks to
+            // complete and free their buffers, which that same thread is responsible for
+            // completing. Instead, hand `reqs` to `PagerThread` so the callback can return
+            // immediately.
             self.deferred_page_requests
                 .lock()
                 .extend(reqs.into_iter().map(|req| (key, file.clone(), req)));
@@ -1214,8 +1271,8 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
     /// Returns the loaded [`File`] registered under `key`, if present.
     pub fn get_file(&self, key: u64) -> Option<Arc<File>> {
         let state = self.state.lock();
-        match state.map.get(&key) {
-            Some(FileEntry::Loaded(file)) => Some(file.clone()),
+        match state.map.get(&key).map(|entry| &entry.state) {
+            Some(FileState::Loaded(file)) => Some(file.clone()),
             _ => None,
         }
     }
@@ -1226,9 +1283,9 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         let receiver = {
             let mut state = self.state.lock();
             match state.map.entry(key) {
-                Entry::Occupied(mut entry) => match entry.get_mut() {
-                    FileEntry::Loaded(file) => return Ok(file.clone()),
-                    FileEntry::Loading(slot) => {
+                Entry::Occupied(mut entry) => match &mut entry.get_mut().state {
+                    FileState::Loaded(file) => return Ok(file.clone()),
+                    FileState::Loading(slot) => {
                         let (sender, receiver) = oneshot::channel();
                         slot.waiters.push(sender);
                         receiver
@@ -1236,11 +1293,13 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
                 },
                 Entry::Vacant(entry) => {
                     let (sender, receiver) = oneshot::channel();
-                    entry.insert(FileEntry::Loading(LoadingSlot {
+                    entry.insert(FileEntry {
                         generation: 0,
-                        requests: Vec::new(),
-                        waiters: vec![sender],
-                    }));
+                        state: FileState::Loading(LoadingSlot {
+                            requests: Vec::new(),
+                            waiters: vec![sender],
+                        }),
+                    });
                     receiver
                 }
             }
@@ -1251,8 +1310,21 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
 
     /// Removes the file registered under `key`.
     pub fn remove(&self, key: u64) {
+        self.remove_with_slot_guard(key, None);
+    }
+
+    fn remove_with_slot_guard(
+        &self,
+        key: u64,
+        slot_guard: Option<Arc<SlotGuard<RawMappingCommand>>>,
+    ) {
         let removed = self.state.lock().map.remove(&key);
-        drop(removed);
+        if let Some(FileEntry { state: FileState::Loaded(old_file), .. }) = removed {
+            old_file.attach_slot_guard(slot_guard);
+        } else {
+            drop(removed);
+            drop(slot_guard);
+        }
         if self.parent.is_none() {
             self.delivery_handler.unregister_file(key);
         }
@@ -1261,7 +1333,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
     /// Returns `true` if `key` is currently in the loading state.
     #[cfg(test)]
     pub fn is_loading(&self, key: u64) -> bool {
-        matches!(self.state.lock().map.get(&key), Some(FileEntry::Loading(_)))
+        matches!(self.state.lock().map.get(&key).map(|e| &e.state), Some(FileState::Loading(_)))
     }
 
     /// Returns `true` if `key` is currently in the loading state with at least one queued page
@@ -1269,15 +1341,14 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
     #[cfg(test)]
     pub fn has_queued_page_requests(&self, key: u64) -> bool {
         matches!(
-            self.state.lock().map.get(&key),
-            Some(FileEntry::Loading(slot)) if !slot.requests.is_empty()
+            self.state.lock().map.get(&key).map(|e| &e.state),
+            Some(FileState::Loading(slot)) if !slot.requests.is_empty()
         )
     }
 
     /// Returns `true` if `key` is currently in the loaded state.
-    #[cfg(test)]
-    pub fn is_loaded(&self, key: u64) -> bool {
-        matches!(self.state.lock().map.get(&key), Some(FileEntry::Loaded(_)))
+    pub(crate) fn is_loaded(&self, key: u64) -> bool {
+        matches!(self.state.lock().map.get(&key).map(|e| &e.state), Some(FileState::Loaded(_)))
     }
 }
 
@@ -1398,33 +1469,43 @@ pub fn read_blob_metadata(
     });
 }
 
-/// RAII guard that manages the lifecycle of a file transitioning from loading metadata to loaded.
+/// RAII guard that manages the lifecycle of a file while its metadata is being fetched
+/// asynchronously from storage.
 ///
-/// When metadata is being fetched asynchronously from storage, the file entry in [`Files`]
-/// remains in the [`FileEntry::Loading`] state, accumulating incoming page requests in its queue.
+/// For an initial open, the file entry in [`Files`] starts in [`FileState::Loading`], accumulating
+/// incoming page requests in its queue. For an overwrite of an already-loaded file, the existing
+/// [`FileState::Loaded`] entry stays in place until the new metadata finishes loading.
 ///
-/// - On success: [`LoadingFileGuard::commit`] consumes the guard, stores the fully initialized
-///   [`File`], and dispatches all queued page requests to [`PagerThread`] to be fulfilled.
-/// - On failure or cancellation: If dropped before `commit` is called (e.g. due to storage I/O
-///   error, corrupted metadata, or session teardown), the `Drop` implementation cleans up the
-///   entry by removing `key` from [`Files`]. Dropping the loading slot drops all queued
-///   [`PageRequest`] objects, which fails the pending page requests in the kernel pager.
+/// - On success: [`LoadingFileGuard::commit`] consumes the guard, registers the blob's Merkle
+///   leaves on initial load, replaces any prior entry with the newly initialised [`File`]
+///   (dropping its own [`SlotGuard`] reference while any replaced [`File`] retains the clone
+///   attached in `begin_loading_with_slot_guard` until its in-flight reads finish), and dispatches
+///   any queued page requests to [`PagerThread`].
+/// - On failure or cancellation: If dropped without committing while `key` is still at
+///   `generation`, `Drop` removes `key` from [`Files`], both when `key` is in
+///   [`FileState::Loading`] (dropping any queued [`PageRequest`] objects) and when `key` holds
+///   [`FileState::Loaded`] during a failed overwrite (since retiring the overwrite's [`SlotGuard`]
+///   allows Fxfs to free the old file's extents).
 struct LoadingFileGuard<S: BlockService + ?Sized + 'static, D: DeliveryHandler> {
     files: Arc<Files<S, D>>,
     key: u64,
     generation: u64,
     committed: bool,
+    slot_guard: Arc<SlotGuard<RawMappingCommand>>,
 }
 
 impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> LoadingFileGuard<S, D> {
-    fn new(files: Arc<Files<S, D>>, key: u64) -> Self {
-        let generation = files.begin_loading_with_generation(key);
-        Self { files, key, generation, committed: false }
+    fn new(
+        files: Arc<Files<S, D>>,
+        key: u64,
+        slot_guard: Arc<SlotGuard<RawMappingCommand>>,
+    ) -> Self {
+        let generation = files.begin_loading_with_slot_guard(key, Some(&slot_guard));
+        Self { files, key, generation, committed: false, slot_guard }
     }
 
-    /// Commits the loaded file and its optional blob registration to the registry if this loading
-    /// generation is still current, transferring ownership and dispatching any queued page
-    /// requests to [`PagerThread`] to be fulfilled.
+    /// Commits `registration` (on initial load of a root blob) and stores the loaded file in the
+    /// registry if `self.generation` is still current.
     fn commit(
         mut self,
         file: Arc<File>,
@@ -1444,14 +1525,17 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Drop for LoadingFil
     }
 }
 
-/// Processes a raw mapping command (`RawMappingCommand`), decoding extent descriptors,
-/// reading blob metadata from storage, registering Merkle leaves via `files`, and
-/// inserting/removing the file from `files`.
+/// Processes a claimed raw mapping command (`RawMappingCommand`), decoding extent descriptors,
+/// reading blob metadata from storage, registering Merkle leaves via `files`, inserting/removing
+/// the file from `files`, and holding the command's [`SlotGuard`] until any asynchronous metadata
+/// read completes and any replaced or removed [`File`] (including all in-flight block reads on it)
+/// has been dropped.
 pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHandler>(
-    msg: &Message<'_, RawMappingCommand>,
+    msg: Message<'_, RawMappingCommand>,
+    receiver: &Arc<Receiver<RawMappingCommand>>,
     files: &Arc<Files<S, D>>,
 ) -> Result<(), Error> {
-    let cmd = **msg;
+    let cmd = *msg;
     match MappingCommand::try_from(cmd)? {
         MappingCommand::Mappings {
             key,
@@ -1496,9 +1580,10 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
                 let key_bytes = payload_bytes.subslice(extent_bytes_len..total_bytes_len);
                 let cipher_key = UnwrappedKey::new(key_bytes.to_vec());
                 let cipher = Arc::new(FxfsCipher::new(&cipher_key)) as Arc<dyn Cipher>;
+                let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
                 let file =
                     Arc::new(File::new(data_extents, stored_size, Transform::Encrypted(cipher)));
-                files.insert(key, file);
+                files.insert_with_slot_guard(key, file, Some(slot_guard));
                 return Ok(());
             }
 
@@ -1513,37 +1598,39 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
 
             if max_leaf_bytes == 0 {
                 let file = Arc::new(File::new(data_extents, stored_size, Transform::None));
-                if !files.has_parent() {
+                if !files.has_parent() && !files.is_loaded(key) {
                     files
                         .prepare_register_blob(key, 0)?
                         .commit(&[], file.verification_alignment() as usize)?;
                 }
-                files.insert(key, file);
+                let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
+                files.insert_with_slot_guard(key, file, Some(slot_guard));
                 return Ok(());
             }
 
-            // Child files do not have their own Merkle trees; their backing parent blob is
-            // verified instead. For root files, preallocate the delivery VMO space required to
-            // register the blob's Merkle leaves before transitioning `files` into the loading
-            // state or issuing the metadata block read. This keeps all blocking reservations off
-            // the block-completion thread, ensures resources are acquired in the same order
-            // (`delivery_vmo` -> `BufferAllocator`) as on `PagerThread`, and avoids mutating
-            // `files` if preallocation fails.
+            // Child files do not have their own Merkle trees, and overwritten root blobs (`Loaded`)
+            // keep their existing verifier initialised on initial open. For initial root-blob
+            // opens, preallocate the delivery VMO space required to register the blob's Merkle
+            // leaves before mutating `files` or issuing the metadata block read so blocking
+            // reservations stay off the block-completion thread, resources are acquired in
+            // `delivery_vmo` -> `BufferAllocator` order, and `files` is left unchanged if
+            // preallocation fails.
             //
             // We use `metadata_extents.logical_len()` as a conservative upper bound for
             // `max_leaf_bytes`: the on-disk metadata stores the uncompressed Merkle leaves plus
-            // headers and (when compressed) seek offsets. We do not currently have the precise
-            // uncompressed blob size upfront when compressed; we could change the mapping protocol
-            // to include it if needed in the future.
-            let registration = if !files.has_parent() {
+            // headers and (when compressed) seek offsets.
+            let registration = if !files.has_parent() && !files.is_loaded(key) {
                 Some(files.prepare_register_blob(key, max_leaf_bytes)?)
             } else {
                 None
             };
-            let guard = LoadingFileGuard::new(files.clone(), key);
+            let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
+            let guard = LoadingFileGuard::new(files.clone(), key, slot_guard);
 
             let service = files.service().clone();
-            read_blob_metadata(service.as_ref(), &metadata_extents, stored_size, move |metadata| {
+            let guarded_service =
+                GuardedBlockService::new(service.as_ref(), Arc::clone(&guard.slot_guard));
+            read_blob_metadata(&guarded_service, &metadata_extents, stored_size, move |metadata| {
                 let file = Arc::new(File::new(
                     data_extents,
                     metadata.uncompressed_size,
@@ -1554,7 +1641,8 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
             Ok(())
         }
         MappingCommand::CloseBlob { key } => {
-            files.remove(key);
+            let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
+            files.remove_with_slot_guard(key, Some(slot_guard));
             Ok(())
         }
     }
@@ -1574,7 +1662,10 @@ mod tests {
     use delivery_blob::compression::{ChunkedArchive, ChunkedArchiveOptions, CompressionAlgorithm};
     use fuchsia_async as fasync;
     use fxfs_crypto::{Cipher, FxfsCipher, UnwrappedKey};
+    use std::collections::VecDeque;
+    use std::pin::pin;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
     use storage_ptr_slice::MutPtrByteSlice;
 
@@ -2051,23 +2142,40 @@ mod tests {
     struct DelayedBlockService {
         device_data: Vec<u8>,
         pending: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+        fail_offsets: Mutex<Vec<u64>>,
         allocator: Option<Arc<BufferAllocator>>,
     }
 
     impl DelayedBlockService {
         fn new(device_data: Vec<u8>) -> Arc<Self> {
-            Arc::new(Self { device_data, pending: Mutex::new(Vec::new()), allocator: None })
+            Arc::new(Self {
+                device_data,
+                pending: Mutex::new(Vec::new()),
+                fail_offsets: Mutex::new(Vec::new()),
+                allocator: None,
+            })
         }
 
         fn new_with_pool_capacity(device_data: Vec<u8>, pool_capacity: usize) -> Arc<Self> {
             Arc::new(Self {
                 device_data,
                 pending: Mutex::new(Vec::new()),
+                fail_offsets: Mutex::new(Vec::new()),
                 allocator: Some(Arc::new(BufferAllocator::new(
                     BLOCK_SIZE as usize,
                     BufferSource::new(pool_capacity),
                 ))),
             })
+        }
+
+        fn fail_at_offset(&self, offset: u64) {
+            self.fail_offsets.lock().push(offset);
+        }
+
+        fn wait_for_pending(&self, min_count: usize) {
+            while self.pending.lock().len() < min_count {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
 
         fn wait_and_trigger_sync(&self) {
@@ -2103,6 +2211,21 @@ mod tests {
             mut dest_buffer: OwnedBuffer,
             on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>,
         ) -> Result<(), Error> {
+            let should_fail = {
+                let mut fail_offsets = self.fail_offsets.lock();
+                if let Some(pos) = fail_offsets.iter().position(|&off| off == device_offset) {
+                    fail_offsets.swap_remove(pos);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_fail {
+                self.pending.lock().push(Box::new(move || {
+                    on_complete(Err(anyhow!("injected block read failure")));
+                }));
+                return Ok(());
+            }
             let start = device_offset as usize;
             let end = (start + dest_buffer.len()).min(self.device_data.len());
             dest_buffer
@@ -2248,10 +2371,11 @@ mod tests {
             extent_count: 1,
         };
         payload_buf.commit(cmd).unwrap();
-        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
+        let receiver =
+            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
-        let msg = receiver.peek().unwrap();
-        process_mapping_command(&msg, &files).unwrap();
+        let msg = receiver.claim().unwrap();
+        process_mapping_command(msg, &receiver, &files).unwrap();
 
         // File is initially in Loading state.
         assert!(files.is_loading(99));
@@ -2346,11 +2470,12 @@ mod tests {
             extent_count: 1,
         };
         payload_buf.commit(cmd).unwrap();
-        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
+        let receiver =
+            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
         // Process the mapping command.
-        let msg = receiver.peek().unwrap();
-        process_mapping_command(&msg, &files).unwrap();
+        let msg = receiver.claim().unwrap();
+        process_mapping_command(msg, &receiver, &files).unwrap();
 
         // While the block read for metadata is pending completion, the file is in the "loading"
         // state and leaves are not yet registered.
@@ -2469,10 +2594,11 @@ mod tests {
             extent_count: 1,
         };
         payload_buf.commit(cmd).unwrap();
-        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
+        let receiver =
+            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
-        let msg = receiver.peek().unwrap();
-        process_mapping_command(&msg, &files).unwrap();
+        let msg = receiver.claim().unwrap();
+        process_mapping_command(msg, &receiver, &files).unwrap();
 
         assert!(files.is_loading(99));
 
@@ -2552,13 +2678,15 @@ mod tests {
             extent_count: 1,
         };
         payload_buf.commit(cmd).unwrap();
-        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
+        let receiver =
+            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
         std::thread::scope(|s| {
-            let msg = receiver.peek().unwrap();
+            let msg = receiver.claim().unwrap();
+            let receiver_for_process = receiver.clone();
             let files_for_process = files.clone();
             s.spawn(move || {
-                process_mapping_command(&msg, &files_for_process).unwrap();
+                process_mapping_command(msg, &receiver_for_process, &files_for_process).unwrap();
             });
 
             // Wait until metadata block read has been submitted to service
@@ -2658,7 +2786,8 @@ mod tests {
             extent_count: 1,
         };
         payload_buf.commit(cmd).unwrap();
-        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
+        let receiver =
+            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
         // Trigger page fault from a background thread BEFORE the mapping command is processed.
         std::thread::spawn(move || {
@@ -2672,10 +2801,11 @@ mod tests {
         }
 
         std::thread::scope(|s| {
-            let msg = receiver.peek().unwrap();
+            let msg = receiver.claim().unwrap();
+            let receiver_for_process = receiver.clone();
             let files_for_process = files.clone();
             s.spawn(move || {
-                process_mapping_command(&msg, &files_for_process).unwrap();
+                process_mapping_command(msg, &receiver_for_process, &files_for_process).unwrap();
             });
 
             // Trigger metadata read completion.
@@ -2728,10 +2858,10 @@ mod tests {
         };
         payload_buf.commit(cmd).unwrap();
 
-        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
-        let msg = receiver.peek().unwrap();
-        process_mapping_command(&msg, &files).unwrap();
-        msg.pop().unwrap();
+        let receiver =
+            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
+        let msg = receiver.claim().unwrap();
+        process_mapping_command(msg, &receiver, &files).unwrap();
 
         assert!(files.is_loaded(123));
 
@@ -2748,9 +2878,8 @@ mod tests {
             })
             .unwrap();
 
-        let msg = receiver.peek().unwrap();
-        process_mapping_command(&msg, &files).unwrap();
-        msg.pop().unwrap();
+        let msg = receiver.claim().unwrap();
+        process_mapping_command(msg, &receiver, &files).unwrap();
 
         assert!(!files.is_loaded(123));
     }
@@ -3024,10 +3153,11 @@ mod tests {
             extent_count: 1,
         };
         payload_buf.commit(cmd).unwrap();
-        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
+        let receiver =
+            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
-        let msg = receiver.peek().unwrap();
-        process_mapping_command(&msg, &files).unwrap();
+        let msg = receiver.claim().unwrap();
+        process_mapping_command(msg, &receiver, &files).unwrap();
 
         let file = files.get_file(100).expect("File should be loaded immediately");
         let (page_request, rx) =
@@ -3111,14 +3241,14 @@ mod tests {
         };
         sender.reserve_payload(0).unwrap().commit(invalid_cmd).unwrap();
 
-        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
+        let receiver =
+            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
-        let msg = receiver.peek().unwrap();
-        process_mapping_command(&msg, &files).unwrap();
-        msg.pop().unwrap();
+        let msg = receiver.claim().unwrap();
+        process_mapping_command(msg, &receiver, &files).unwrap();
 
-        let invalid_msg = receiver.peek().unwrap();
-        assert!(process_mapping_command(&invalid_msg, &files).is_err());
+        let invalid_msg = receiver.claim().unwrap();
+        assert!(process_mapping_command(invalid_msg, &receiver, &files).is_err());
 
         let file = files.get_file(101).expect("File should be loaded immediately");
         assert!(matches!(file.transform(), Transform::Encrypted(_)));
@@ -3793,11 +3923,18 @@ mod tests {
             recorded: recorded.clone(),
             on_record: on_record.clone(),
         });
+        let parent_files = Arc::new(Files::new_with_shared_handler(
+            service.clone(),
+            handler.clone(),
+            zx::Port::create(),
+            None,
+        ));
+        parent_files.insert(1, parent_file);
         let child_files = Arc::new(Files::new_with_shared_handler(
             service,
             handler,
             zx::Port::create(),
-            Some(parent_file),
+            Some((parent_files, 1)),
         ));
         let _pager_thread = child_files.spawn_pager_thread("child-pager");
 
@@ -4185,9 +4322,10 @@ mod tests {
                 extent_count: 1,
             })
             .unwrap();
-        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
-        let msg = receiver.peek().unwrap();
-        process_mapping_command(&msg, &files).unwrap();
+        let receiver =
+            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
+        let msg = receiver.claim().unwrap();
+        process_mapping_command(msg, &receiver, &files).unwrap();
 
         assert_eq!(
             &*steps.lock(),
@@ -4225,10 +4363,8 @@ mod tests {
                 extent_count: 1,
             })
             .unwrap();
-        msg.pop().unwrap();
-        let msg_78 = receiver.peek().unwrap();
-        process_mapping_command(&msg_78, &files).unwrap();
-        msg_78.pop().unwrap();
+        let msg_78 = receiver.claim().unwrap();
+        process_mapping_command(msg_78, &receiver, &files).unwrap();
         assert!(files.is_loaded(78));
         assert_eq!(
             &*steps.lock(),
@@ -4393,12 +4529,13 @@ mod tests {
             16,
         )
         .unwrap();
-        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
+        let receiver =
+            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
         let send_and_process =
             |key: u64,
              sender: &mut vmo_fifo::SyncSender<crate::RawMappingCommand>,
-             receiver: &mut vmo_fifo::Receiver<crate::RawMappingCommand>| {
+             receiver: &Arc<vmo_fifo::Receiver<crate::RawMappingCommand>>| {
                 let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
                 let offset = payload_buf.offset();
                 payload_buf.data().copy_from_slice(&payload_bytes);
@@ -4413,15 +4550,14 @@ mod tests {
                         extent_count: 1,
                     })
                     .unwrap();
-                let msg = receiver.peek().unwrap();
-                process_mapping_command(&msg, &files).unwrap();
-                msg.pop().unwrap();
+                let msg = receiver.claim().unwrap();
+                process_mapping_command(msg, receiver, &files).unwrap();
             };
 
         // 1. Metadata I/O error: `prepare_register_blob` reserves the single slot, and when the
         // block read fails, the captured `BlobRegistration` is dropped and frees the slot.
         *service.mode.lock() = 0;
-        send_and_process(80, &mut sender, &mut receiver);
+        send_and_process(80, &mut sender, &receiver);
         assert!(slot_in_use.load(Ordering::SeqCst));
         for cb in std::mem::take(&mut *service.pending.lock()) {
             cb();
@@ -4434,7 +4570,7 @@ mod tests {
         // 2. Corrupt bincode deserialization error: `prepare_register_blob` reuses the freed slot,
         // and when deserialization fails, `BlobRegistration` is dropped and frees the slot again.
         *service.mode.lock() = 1;
-        send_and_process(81, &mut sender, &mut receiver);
+        send_and_process(81, &mut sender, &receiver);
         assert!(slot_in_use.load(Ordering::SeqCst));
         for cb in std::mem::take(&mut *service.pending.lock()) {
             cb();
@@ -4446,7 +4582,7 @@ mod tests {
 
         // 3. Valid metadata read succeeds using the freed slot and commits registration.
         *service.mode.lock() = 2;
-        send_and_process(82, &mut sender, &mut receiver);
+        send_and_process(82, &mut sender, &receiver);
         for cb in std::mem::take(&mut *service.pending.lock()) {
             cb();
         }
@@ -4535,7 +4671,8 @@ mod tests {
             16,
         )
         .unwrap();
-        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
+        let receiver =
+            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
         for key in [10u64, 20u64] {
             let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
@@ -4552,10 +4689,13 @@ mod tests {
                     extent_count: 1,
                 })
                 .unwrap();
-            let msg = receiver.peek().unwrap();
-            process_mapping_command(&msg, &files).unwrap();
-            msg.pop().unwrap();
-            assert!(files.is_loading(key));
+            let msg = receiver.claim().unwrap();
+            process_mapping_command(msg, &receiver, &files).unwrap();
+            if key == 10 {
+                assert!(files.is_loading(key));
+            } else {
+                assert!(files.is_loaded(key));
+            }
 
             // Close the blob before its metadata read completes.
             sender
@@ -4569,9 +4709,8 @@ mod tests {
                     extent_count: 0,
                 })
                 .unwrap();
-            let close_msg = receiver.peek().unwrap();
-            process_mapping_command(&close_msg, &files).unwrap();
-            close_msg.pop().unwrap();
+            let close_msg = receiver.claim().unwrap();
+            process_mapping_command(close_msg, &receiver, &files).unwrap();
             assert!(!files.is_loading(key));
             assert!(!files.is_loaded(key));
         }
@@ -4711,13 +4850,14 @@ mod tests {
             16,
         )
         .unwrap();
-        let mut receiver = vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap();
+        let receiver =
+            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
         let send_mapping = |key: u64,
                             meta_block: u64,
                             stored_size: u64,
                             sender: &mut vmo_fifo::SyncSender<crate::RawMappingCommand>,
-                            receiver: &mut vmo_fifo::Receiver<crate::RawMappingCommand>|
+                            receiver: &Arc<vmo_fifo::Receiver<crate::RawMappingCommand>>|
          -> Result<(), Error> {
             let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
             let meta_extents =
@@ -4743,20 +4883,18 @@ mod tests {
                     extent_count: 1,
                 })
                 .unwrap();
-            let msg = receiver.peek().unwrap();
-            let res = process_mapping_command(&msg, &files);
-            msg.pop().unwrap();
-            res
+            let msg = receiver.claim().unwrap();
+            process_mapping_command(msg, receiver, &files)
         };
 
         // 1. Re-mapping `Mappings #1 -> Mappings #2` on key 100 without `CloseBlob`, where `#1`
         // completes before `#2`: `#1` must be ignored and queued page requests + `wait_for_file`
         // waiters must remain attached until `#2` completes.
-        send_mapping(100, 1, BLOCK_SIZE, &mut sender, &mut receiver).unwrap();
+        send_mapping(100, 1, BLOCK_SIZE, &mut sender, &receiver).unwrap();
         files.handle_page_request(100, 0..BLOCK_SIZE);
         let mut waiter_100 = std::pin::pin!(files.wait_for_file(100));
         assert!(futures::poll!(&mut waiter_100).is_pending());
-        send_mapping(100, 2, 2 * BLOCK_SIZE, &mut sender, &mut receiver).unwrap();
+        send_mapping(100, 2, 2 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
         assert_eq!(service.pending.lock().len(), 2);
 
         // Complete `#1` first; it must not commit or resolve the waiter.
@@ -4779,8 +4917,8 @@ mod tests {
         // 2. Re-mapping `Mappings #1 -> Mappings #2` on key 101 without `CloseBlob`, where `#1`
         // fails while `#2` is in flight, and also where `#2` completes before `#1`:
         committed.lock().clear();
-        send_mapping(101, 1, BLOCK_SIZE, &mut sender, &mut receiver).unwrap();
-        send_mapping(101, 2, 2 * BLOCK_SIZE, &mut sender, &mut receiver).unwrap();
+        send_mapping(101, 1, BLOCK_SIZE, &mut sender, &receiver).unwrap();
+        send_mapping(101, 2, 2 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
         // Fail `#1` while `#2` is still loading; `#2` must remain loading and not be unregistered.
         service.complete_at(0, false);
         assert!(files.is_loading(101));
@@ -4792,8 +4930,8 @@ mod tests {
 
         // Now test `#2` completing BEFORE `#1` on key 102:
         committed.lock().clear();
-        send_mapping(102, 1, BLOCK_SIZE, &mut sender, &mut receiver).unwrap();
-        send_mapping(102, 2, 2 * BLOCK_SIZE, &mut sender, &mut receiver).unwrap();
+        send_mapping(102, 1, BLOCK_SIZE, &mut sender, &receiver).unwrap();
+        send_mapping(102, 2, 2 * BLOCK_SIZE, &mut sender, &receiver).unwrap();
         // Complete `#2` (index 1) first, then complete `#1` (index 0): `#1` must not overwrite `#2`.
         service.complete_at(1, true);
         assert_eq!(files.get_file(102).unwrap().uncompressed_size(), 2 * BLOCK_SIZE);
@@ -4801,17 +4939,22 @@ mod tests {
         assert_eq!(files.get_file(102).unwrap().uncompressed_size(), 2 * BLOCK_SIZE);
         assert_eq!(&*committed.lock(), &[(102, vec![[0xBBu8; 32]])]);
 
-        // 3. `prepare_register_blob` failing on key 102 must not clobber the already-loaded entry.
+        // 3. `prepare_register_blob` failing on an unmapped/loading key must leave `files`
+        // unchanged, while overwriting already-loaded key 102 skips `prepare_register_blob`.
         *files.delivery_handler().fail_prepare.lock() = true;
-        assert!(send_mapping(102, 1, BLOCK_SIZE, &mut sender, &mut receiver).is_err());
+        assert!(send_mapping(104, 1, BLOCK_SIZE, &mut sender, &receiver).is_err());
+        assert!(!files.is_loading(104));
+        assert!(!files.is_loaded(104));
+        send_mapping(102, 1, BLOCK_SIZE, &mut sender, &receiver).unwrap();
+        service.complete_at(0, true);
         *files.delivery_handler().fail_prepare.lock() = false;
         assert!(files.is_loaded(102));
-        assert_eq!(files.get_file(102).unwrap().uncompressed_size(), 2 * BLOCK_SIZE);
+        assert_eq!(files.get_file(102).unwrap().uncompressed_size(), BLOCK_SIZE);
 
         // 4. `registration.commit` failing in `commit_loading` on key 103 must remove `key` from
         // `files`, cancel `wait_for_file`, and call `unregister_file(103)`.
         *files.delivery_handler().fail_commit.lock() = true;
-        send_mapping(103, 1, BLOCK_SIZE, &mut sender, &mut receiver).unwrap();
+        send_mapping(103, 1, BLOCK_SIZE, &mut sender, &receiver).unwrap();
         let mut waiter_103 = std::pin::pin!(files.wait_for_file(103));
         assert!(futures::poll!(&mut waiter_103).is_pending());
         service.complete_at(0, true);
@@ -4820,5 +4963,758 @@ mod tests {
         assert!(!files.is_loaded(103));
         assert_eq!(&*unregistered.lock(), &[103]);
         assert!(waiter_103.await.is_err());
+    }
+
+    struct TrackingRegistration {
+        registered_alignments: Arc<Mutex<Vec<usize>>>,
+        fail_commit: bool,
+    }
+
+    impl BlobRegistration for TrackingRegistration {
+        fn commit(self, _merkle_leaves: &[[u8; 32]], read_alignment: usize) -> Result<(), Error> {
+            if self.fail_commit {
+                bail!("Simulated registration commit failure");
+            }
+            self.registered_alignments.lock().push(read_alignment);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct TrackingDeliveryHandler {
+        registered_alignments: Arc<Mutex<Vec<usize>>>,
+        prepared_registrations: AtomicUsize,
+        fail_next_registration_commit: AtomicBool,
+        unregister_count: AtomicUsize,
+        page_requests: Mutex<VecDeque<TestVecBuffer>>,
+        child_page_requests: Mutex<VecDeque<TestVecBuffer>>,
+    }
+
+    impl DeliveryHandler for TrackingDeliveryHandler {
+        type Request = TestVecBuffer;
+        type BlobRegistration = TrackingRegistration;
+
+        fn get_page_request(self: &Arc<Self>, _key: u64, range: Range<u64>) -> Self::Request {
+            self.page_requests
+                .lock()
+                .pop_front()
+                .unwrap_or_else(|| TestVecBuffer::new_with_range(range).0)
+        }
+
+        fn get_child_page_request(
+            self: &Arc<Self>,
+            _child_key: u64,
+            _child_target_offset: u64,
+            parent_byte_range: Range<u64>,
+        ) -> Self::Request {
+            self.child_page_requests
+                .lock()
+                .pop_front()
+                .unwrap_or_else(|| TestVecBuffer::new_with_range(parent_byte_range).0)
+        }
+
+        fn prepare_register_blob(
+            &self,
+            _key: u64,
+            _max_leaf_bytes: usize,
+        ) -> Result<Self::BlobRegistration, Error> {
+            self.prepared_registrations.fetch_add(1, Ordering::SeqCst);
+            Ok(TrackingRegistration {
+                registered_alignments: Arc::clone(&self.registered_alignments),
+                fail_commit: self.fail_next_registration_commit.swap(false, Ordering::SeqCst),
+            })
+        }
+
+        fn unregister_file(&self, _key: u64) {
+            self.unregister_count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct TestMappingFifo {
+        sender: vmo_fifo::AsyncSender<crate::RawMappingCommand>,
+        receiver: Arc<vmo_fifo::Receiver<crate::RawMappingCommand>>,
+    }
+
+    impl TestMappingFifo {
+        fn new() -> Self {
+            let vmo = zx::Vmo::create(65536).expect("create VMO failed");
+            let sender = vmo_fifo::AsyncSender::<crate::RawMappingCommand>::new(
+                vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate VMO failed"),
+                1024,
+                16,
+            )
+            .expect("create AsyncSender failed");
+            let receiver = Arc::new(
+                vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16)
+                    .expect("create Receiver failed"),
+            );
+            Self { sender, receiver }
+        }
+
+        async fn push_extents_mapping(
+            &mut self,
+            key: u64,
+            data_extents: &Extents,
+            meta_extents: &Extents,
+            stored_size: u64,
+        ) -> u64 {
+            let mut payload_bytes = Vec::new();
+            let mut extent_count = 0u32;
+            for w in Extents::encode_extents(data_extents) {
+                payload_bytes.extend_from_slice(&w.to_le_bytes());
+                extent_count += 1;
+            }
+            let mut metadata_count = 0u32;
+            for w in Extents::encode_extents(meta_extents) {
+                payload_bytes.extend_from_slice(&w.to_le_bytes());
+                metadata_count += 1;
+            }
+            let mut payload_buf = self
+                .sender
+                .reserve_payload(payload_bytes.len())
+                .await
+                .expect("reserve_payload failed");
+            payload_buf.data().copy_from_slice(&payload_bytes);
+            let cmd = crate::RawMappingCommand {
+                opcode: crate::MAPPINGS_COMMAND,
+                offset: payload_buf.offset(),
+                key,
+                stored_size,
+                device_offset: 0,
+                metadata_count,
+                extent_count,
+            };
+            payload_buf.commit(cmd).await.expect("commit failed")
+        }
+
+        async fn push_mapping(
+            &mut self,
+            key: u64,
+            data_block: u64,
+            meta_block: u64,
+            stored_size: u64,
+        ) -> u64 {
+            let data_extents =
+                Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(data_block * BLOCK_SIZE))], 0)
+                    .expect("data extents");
+            let meta_extents =
+                Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(meta_block * BLOCK_SIZE))], 0)
+                    .expect("meta extents");
+            self.push_extents_mapping(key, &data_extents, &meta_extents, stored_size).await
+        }
+
+        async fn push_close(&mut self, key: u64) -> u64 {
+            self.sender
+                .push(crate::MappingCommand::CloseBlob { key }.into())
+                .await
+                .expect("push CloseBlob failed")
+        }
+
+        fn process_next<S, D>(&self, files: &Arc<Files<S, D>>)
+        where
+            S: BlockService + ?Sized + 'static,
+            D: DeliveryHandler,
+        {
+            let msg = self.receiver.claim().expect("claim failed");
+            process_mapping_command(msg, &self.receiver, files)
+                .expect("process_mapping_command failed");
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_overwrite_keeps_old_file_and_retires_slot_after_in_flight_read() {
+        let blob_key = 55;
+        let old_data = vec![0xAAu8; BLOCK_SIZE as usize];
+        let new_data = vec![0xBBu8; BLOCK_SIZE as usize];
+
+        let metadata =
+            BlobMetadata { merkle_leaves: vec![[7u8; 32]], format: BlobFormat::Uncompressed };
+        let encoded_metadata = serialize_metadata(&metadata);
+
+        // Layout on mock device:
+        // Block 0: old data (0xAA), Block 1: old metadata
+        // Block 2: new data (0xBB), Block 3: new metadata
+        let mut device_data = vec![0u8; (4 * BLOCK_SIZE) as usize];
+        device_data[..BLOCK_SIZE as usize].copy_from_slice(&old_data);
+        device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+        device_data[(2 * BLOCK_SIZE) as usize..(3 * BLOCK_SIZE) as usize]
+            .copy_from_slice(&new_data);
+        device_data[(3 * BLOCK_SIZE) as usize..(3 * BLOCK_SIZE) as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+
+        let service = DelayedBlockService::new(device_data);
+        let (req1, rx1) = TestVecBuffer::new_with_range(0..BLOCK_SIZE);
+        let (req2, rx2) = TestVecBuffer::new_with_range(0..BLOCK_SIZE);
+        let (req3, rx3) = TestVecBuffer::new_with_range(0..BLOCK_SIZE);
+
+        let handler = TrackingDeliveryHandler {
+            page_requests: Mutex::new(VecDeque::from([req1, req2, req3])),
+            ..Default::default()
+        };
+        let files = Arc::new(Files::new(service.clone(), handler, zx::Port::create()));
+        let _pager_thread = files.spawn_pager_thread("pager");
+        let mut fifo = TestMappingFifo::new();
+
+        // Load the initial mapping (blocks 0 and 1).
+        let slot0 = fifo.push_mapping(blob_key, 0, 1, BLOCK_SIZE).await;
+        let mut wait_slot0 = pin!(fifo.sender.wait_until_popped(slot0));
+        fifo.process_next(&files);
+        assert!(futures::poll!(&mut wait_slot0).is_pending());
+        service.wait_and_trigger_sync();
+        wait_slot0.await.expect("initial mapping slot should pop once loaded");
+        assert_eq!(
+            *files.delivery_handler.registered_alignments.lock(),
+            vec![DEFAULT_VERIFICATION_ALIGNMENT as usize]
+        );
+
+        // Start an in-flight block read on `old_file` without completing it yet.
+        files.handle_page_request(blob_key, 0..BLOCK_SIZE);
+        assert_eq!(service.pending.lock().len(), 1);
+
+        // Push and process the overwrite mapping (blocks 2 and 3) synchronously: `old_file` must
+        // remain `Loaded` while the overwrite's metadata read is in flight, and `slot1` must stay
+        // unpopped.
+        let slot1 = fifo.push_mapping(blob_key, 2, 3, BLOCK_SIZE).await;
+        let mut wait_slot1 = pin!(fifo.sender.wait_until_popped(slot1));
+        fifo.process_next(&files);
+        assert!(files.is_loaded(blob_key));
+        assert!(futures::poll!(&mut wait_slot1).is_pending());
+        assert_eq!(service.pending.lock().len(), 2);
+
+        // A page request arriving while the overwrite's metadata read is in flight is served
+        // immediately by `old_file` without blocking in a loading queue.
+        files.handle_page_request(blob_key, 0..BLOCK_SIZE);
+        assert_eq!(service.pending.lock().len(), 3);
+
+        // Complete the overwrite's metadata read (index 1 in `service.pending`) while leaving both
+        // data reads on `old_file` (indices 0 and 2) in flight.
+        {
+            let cb = service.pending.lock().remove(1);
+            cb();
+        }
+        // `new_file` is now installed, `prepare_register_blob` / `commit` were not called a second
+        // time, and `slot1` is still unpopped because `old_file` has two in-flight data reads.
+        assert_eq!(files.delivery_handler.prepared_registrations.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *files.delivery_handler.registered_alignments.lock(),
+            vec![DEFAULT_VERIFICATION_ALIGNMENT as usize]
+        );
+        assert_eq!(files.delivery_handler.unregister_count.load(Ordering::SeqCst), 0);
+        assert!(futures::poll!(&mut wait_slot1).is_pending());
+
+        // Complete the two in-flight data reads on `old_file`; once both finish, `old_file` drops
+        // and retires `slot1`.
+        service.wait_and_trigger_sync();
+        assert_eq!(rx1.output(), old_data);
+        assert_eq!(rx2.output(), old_data);
+        wait_slot1.await.expect("overwrite slot should pop once in-flight reads on old_file end");
+
+        // Subsequent page requests read from `new_file`.
+        files.handle_page_request(blob_key, 0..BLOCK_SIZE);
+        service.wait_and_trigger_sync();
+        assert_eq!(rx3.wait_for_commits(1), vec![(0, BLOCK_SIZE as usize)]);
+        assert_eq!(rx3.output(), new_data);
+    }
+
+    #[fuchsia::test]
+    async fn test_overwrite_during_in_flight_metadata_read_carries_over_requests() {
+        let blob_key = 77;
+        let old_data = vec![0x11u8; BLOCK_SIZE as usize];
+        let new_data = vec![0x22u8; BLOCK_SIZE as usize];
+
+        let metadata =
+            BlobMetadata { merkle_leaves: vec![[0x33u8; 32]], format: BlobFormat::Uncompressed };
+        let encoded_metadata = serialize_metadata(&metadata);
+
+        // Block 0: old data (0x11), Block 1: old metadata
+        // Block 2: new data (0x22), Block 3: new metadata
+        let mut device_data = vec![0u8; (4 * BLOCK_SIZE) as usize];
+        device_data[..BLOCK_SIZE as usize].copy_from_slice(&old_data);
+        device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+        device_data[(2 * BLOCK_SIZE) as usize..(3 * BLOCK_SIZE) as usize]
+            .copy_from_slice(&new_data);
+        device_data[(3 * BLOCK_SIZE) as usize..(3 * BLOCK_SIZE) as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+
+        let service = DelayedBlockService::new(device_data);
+        let (req1, rx1) = TestVecBuffer::new_with_range(0..BLOCK_SIZE);
+        let (req2, rx2) = TestVecBuffer::new_with_range(0..BLOCK_SIZE);
+
+        let handler = TrackingDeliveryHandler {
+            page_requests: Mutex::new(VecDeque::from([req1, req2])),
+            ..Default::default()
+        };
+        let files = Arc::new(Files::new(service.clone(), handler, zx::Port::create()));
+        let _pager_thread = files.spawn_pager_thread("pager");
+        let mut fifo = TestMappingFifo::new();
+
+        // Start the initial mapping (blocks 0 and 1) and queue a page request while its metadata
+        // read is still in flight.
+        let slot0 = fifo.push_mapping(blob_key, 0, 1, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        files.handle_page_request(blob_key, 0..BLOCK_SIZE);
+
+        // Push and process the overwrite mapping (blocks 2 and 3) while the first metadata read is
+        // still in flight, then queue a second page request.
+        let slot1 = fifo.push_mapping(blob_key, 2, 3, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        files.handle_page_request(blob_key, 0..BLOCK_SIZE);
+        assert_eq!(service.pending.lock().len(), 2);
+
+        // Complete the first metadata read; because its generation was superseded, it must skip
+        // `register_blob` and `commit` and retire `slot0`.
+        {
+            let cb = service.pending.lock().remove(0);
+            cb();
+        }
+        fifo.sender.wait_until_popped(slot0).await.expect("slot0 should pop");
+        assert!(files.delivery_handler.registered_alignments.lock().is_empty());
+
+        // Complete the second metadata read (`register_blob` is now committed once for the
+        // replacement file while `prepare_register_blob` ran twice across both `Loading` opens),
+        // then wait for `PagerThread` to submit both data reads and complete them.
+        service.wait_and_trigger_sync();
+        fifo.sender.wait_until_popped(slot1).await.expect("slot1 should pop");
+        assert_eq!(files.delivery_handler.prepared_registrations.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *files.delivery_handler.registered_alignments.lock(),
+            vec![DEFAULT_VERIFICATION_ALIGNMENT as usize]
+        );
+        service.wait_for_pending(2);
+        service.wait_and_trigger_sync();
+
+        assert_eq!(rx1.wait_for_commits(1), vec![(0, BLOCK_SIZE as usize)]);
+        assert_eq!(rx1.output(), new_data);
+        assert_eq!(rx2.wait_for_commits(1), vec![(0, BLOCK_SIZE as usize)]);
+        assert_eq!(rx2.output(), new_data);
+    }
+
+    #[fuchsia::test]
+    async fn test_close_blob_cancels_in_flight_metadata_read_and_waits_for_in_flight_reads() {
+        let blob_key = 78;
+        let data = vec![0xCCu8; BLOCK_SIZE as usize];
+        let metadata =
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
+        let encoded_metadata = serialize_metadata(&metadata);
+        let mut device_data = vec![0u8; (2 * BLOCK_SIZE) as usize];
+        device_data[..BLOCK_SIZE as usize].copy_from_slice(&data);
+        device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+
+        let service = DelayedBlockService::new(device_data);
+        let (req1, rx1) = TestVecBuffer::new_with_range(0..BLOCK_SIZE);
+        let handler = TrackingDeliveryHandler {
+            page_requests: Mutex::new(VecDeque::from([req1])),
+            ..Default::default()
+        };
+        let files = Arc::new(Files::new(service.clone(), handler, zx::Port::create()));
+        let mut fifo = TestMappingFifo::new();
+
+        // 1. Start an initial mapping; its metadata read is now pending on disk.
+        let _ = fifo.push_mapping(blob_key, 0, 1, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        assert!(files.is_loading(blob_key));
+
+        // Process `CloseBlob` while the metadata read is in flight. Because the initial `Mappings`
+        // command's `SlotGuard` is held by `LoadingFileGuard` until the in-flight metadata read
+        // finishes, `close_slot1` remains unpopped until the metadata read completes.
+        let close_slot1 = fifo.push_close(blob_key).await;
+        let mut wait_close1 = pin!(fifo.sender.wait_until_popped(close_slot1));
+        fifo.process_next(&files);
+        assert!(!files.is_loading(blob_key));
+        assert!(futures::poll!(&mut wait_close1).is_pending());
+
+        // Complete the metadata read; `commit` must not re-insert the closed file, and both slots
+        // now retire.
+        service.wait_and_trigger_sync();
+        assert!(!files.is_loading(blob_key));
+        assert!(!files.is_loaded(blob_key));
+        wait_close1
+            .await
+            .expect("close_slot1 should pop once the in-flight metadata read completes");
+
+        // 2. Load the blob, start an in-flight data read, and verify `CloseBlob`'s slot stays
+        // unpopped until the in-flight data read finishes.
+        let _ = fifo.push_mapping(blob_key, 0, 1, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        service.wait_and_trigger_sync();
+        assert!(files.is_loaded(blob_key));
+
+        files.handle_page_request(blob_key, 0..BLOCK_SIZE);
+        assert_eq!(service.pending.lock().len(), 1);
+
+        let close_slot2 = fifo.push_close(blob_key).await;
+        let mut wait_close2 = pin!(fifo.sender.wait_until_popped(close_slot2));
+        fifo.process_next(&files);
+        assert!(!files.is_loaded(blob_key));
+        assert!(futures::poll!(&mut wait_close2).is_pending());
+
+        service.wait_and_trigger_sync();
+        assert_eq!(rx1.output(), data);
+        wait_close2.await.expect("close_slot2 should pop once in-flight read completes");
+    }
+
+    #[fuchsia::test]
+    async fn test_superseded_or_failed_overwrite_holds_slot_until_old_file_read_completes() {
+        let blob_key = 79;
+        let old_data = vec![0xAAu8; BLOCK_SIZE as usize];
+        let new_data = vec![0xBBu8; BLOCK_SIZE as usize];
+        let metadata =
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
+        let encoded_metadata = serialize_metadata(&metadata);
+
+        // Block 0: old data, Block 1: valid metadata, Block 2: new data, Block 3: valid metadata,
+        // Block 4: corrupt metadata (0xFF bytes).
+        let mut device_data = vec![0u8; (5 * BLOCK_SIZE) as usize];
+        device_data[..BLOCK_SIZE as usize].copy_from_slice(&old_data);
+        device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+        device_data[(2 * BLOCK_SIZE) as usize..(3 * BLOCK_SIZE) as usize]
+            .copy_from_slice(&new_data);
+        device_data[(3 * BLOCK_SIZE) as usize..(3 * BLOCK_SIZE) as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+        device_data[(4 * BLOCK_SIZE) as usize..].fill(0xFF);
+
+        let service = DelayedBlockService::new(device_data);
+        let (req1, rx1) = TestVecBuffer::new_with_range(0..BLOCK_SIZE);
+        let (req2, rx2) = TestVecBuffer::new_with_range(0..BLOCK_SIZE);
+        let handler = TrackingDeliveryHandler {
+            page_requests: Mutex::new(VecDeque::from([req1, req2])),
+            ..Default::default()
+        };
+        let files = Arc::new(Files::new(service.clone(), handler, zx::Port::create()));
+        let mut fifo = TestMappingFifo::new();
+
+        // Case 1: Overwrite superseded by `CloseBlob` while `old_file` still has an in-flight read.
+        let _ = fifo.push_mapping(blob_key, 0, 1, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        service.wait_and_trigger_sync();
+        assert!(files.is_loaded(blob_key));
+
+        // Start an in-flight data read on `old_file` (pending index 0).
+        files.handle_page_request(blob_key, 0..BLOCK_SIZE);
+        assert_eq!(service.pending.lock().len(), 1);
+
+        // Push Overwrite 1 (pending index 1 = metadata read for Overwrite 1), then supersede it
+        // with `CloseBlob`.
+        let overwrite_slot1 = fifo.push_mapping(blob_key, 2, 3, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        assert_eq!(service.pending.lock().len(), 2);
+
+        let close_slot = fifo.push_close(blob_key).await;
+        fifo.process_next(&files);
+        assert!(!files.is_loaded(blob_key));
+
+        // Complete Overwrite 1's superseded metadata read BEFORE `old_file`'s data read finishes.
+        // `overwrite_slot1` must remain unpopped until `old_file`'s data read completes!
+        {
+            let metadata_cb = service.pending.lock().remove(1);
+            metadata_cb();
+        }
+        let mut wait_overwrite1 = pin!(fifo.sender.wait_until_popped(overwrite_slot1));
+        let mut wait_close = pin!(fifo.sender.wait_until_popped(close_slot));
+        assert!(futures::poll!(&mut wait_overwrite1).is_pending());
+        assert!(futures::poll!(&mut wait_close).is_pending());
+
+        // Now complete `old_file`'s in-flight data read; both slots retire.
+        service.wait_and_trigger_sync();
+        assert_eq!(rx1.output(), old_data);
+        wait_overwrite1.await.expect("overwrite_slot1 should pop after old_file read finishes");
+        wait_close.await.expect("close_slot should pop after old_file read finishes");
+
+        // Case 2: Overwrite metadata read fails (corrupt Block 4) while `old_file` has an in-flight
+        // data read. `old_file` must be removed from `files` and `overwrite_slot2` must stay
+        // unpopped until `old_file`'s in-flight data read completes.
+        let _ = fifo.push_mapping(blob_key, 0, 1, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        service.wait_and_trigger_sync();
+        assert!(files.is_loaded(blob_key));
+
+        files.handle_page_request(blob_key, 0..BLOCK_SIZE);
+        assert_eq!(service.pending.lock().len(), 1);
+
+        let overwrite_slot2 = fifo.push_mapping(blob_key, 2, 4, BLOCK_SIZE).await;
+        fifo.process_next(&files);
+        assert_eq!(service.pending.lock().len(), 2);
+
+        // Complete the corrupt metadata read first.
+        {
+            let bad_metadata_cb = service.pending.lock().remove(1);
+            bad_metadata_cb();
+        }
+        assert!(!files.is_loaded(blob_key));
+        let mut wait_overwrite2 = pin!(fifo.sender.wait_until_popped(overwrite_slot2));
+        assert!(futures::poll!(&mut wait_overwrite2).is_pending());
+
+        // Complete `old_file`'s data read; `overwrite_slot2` now pops cleanly.
+        service.wait_and_trigger_sync();
+        assert_eq!(rx2.output(), old_data);
+        wait_overwrite2.await.expect("overwrite_slot2 should pop after old_file read finishes");
+    }
+
+    #[fuchsia::test]
+    async fn test_child_files_resolves_overwritten_parent_and_holds_parent_slot() {
+        let parent_key = 90;
+        let child_key = 1;
+        let old_data = vec![0xAAu8; BLOCK_SIZE as usize];
+        let new_data = vec![0xBBu8; BLOCK_SIZE as usize];
+        let metadata =
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
+        let encoded_metadata = serialize_metadata(&metadata);
+
+        // Block 0: old parent data, Block 1: metadata, Block 2: new parent data, Block 3: metadata.
+        let mut device_data = vec![0u8; (4 * BLOCK_SIZE) as usize];
+        device_data[..BLOCK_SIZE as usize].copy_from_slice(&old_data);
+        device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+        device_data[(2 * BLOCK_SIZE) as usize..(3 * BLOCK_SIZE) as usize]
+            .copy_from_slice(&new_data);
+        device_data[(3 * BLOCK_SIZE) as usize..(3 * BLOCK_SIZE) as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+
+        let service = DelayedBlockService::new(device_data);
+        let (req1, rx1) = TestVecBuffer::new_with_range(0..BLOCK_SIZE);
+        let (req2, rx2) = TestVecBuffer::new_with_range(0..BLOCK_SIZE);
+        let shared_handler = Arc::new(TrackingDeliveryHandler {
+            child_page_requests: Mutex::new(VecDeque::from([req1, req2])),
+            ..Default::default()
+        });
+        let parent_files = Arc::new(Files::new_with_shared_handler(
+            service.clone(),
+            shared_handler.clone(),
+            zx::Port::create(),
+            None,
+        ));
+        let child_files = Arc::new(Files::new_with_shared_handler(
+            service.clone(),
+            shared_handler,
+            zx::Port::create(),
+            Some((parent_files.clone(), parent_key)),
+        ));
+        let mut parent_fifo = TestMappingFifo::new();
+
+        // Map `parent_key` in `parent_files` and `child_key` (mapping logical 0..BLOCK_SIZE ->
+        // parent offset 0) in `child_files`.
+        let _ = parent_fifo.push_mapping(parent_key, 0, 1, BLOCK_SIZE).await;
+        parent_fifo.process_next(&parent_files);
+        service.wait_and_trigger_sync();
+        assert!(parent_files.is_loaded(parent_key));
+
+        let child_extents =
+            Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).expect("child extents");
+        child_files
+            .insert(child_key, Arc::new(File::new(child_extents, BLOCK_SIZE, Transform::None)));
+
+        // Start a child page request so an asynchronous block read is in flight on `old_parent`.
+        child_files.handle_page_request(child_key, 0..BLOCK_SIZE);
+        assert_eq!(service.pending.lock().len(), 1);
+
+        // Overwrite `parent_key` in `parent_files` and complete the overwrite's metadata read while
+        // the child read on `old_parent` is still in flight.
+        let overwrite_slot = parent_fifo.push_mapping(parent_key, 2, 3, BLOCK_SIZE).await;
+        let mut wait_overwrite = pin!(parent_fifo.sender.wait_until_popped(overwrite_slot));
+        parent_fifo.process_next(&parent_files);
+        assert_eq!(service.pending.lock().len(), 2);
+        {
+            let metadata_cb = service.pending.lock().remove(1);
+            metadata_cb();
+        }
+        assert!(
+            futures::poll!(&mut wait_overwrite).is_pending(),
+            "parent overwrite slot must wait for in-flight child read on old parent File"
+        );
+
+        // Complete the child read on `old_parent`; `overwrite_slot` now pops.
+        service.wait_and_trigger_sync();
+        assert_eq!(rx1.output(), old_data);
+        wait_overwrite.await.expect("overwrite_slot should pop once child read completes");
+
+        // Subsequent child page requests dynamically resolve the overwritten parent `File`.
+        child_files.handle_page_request(child_key, 0..BLOCK_SIZE);
+        service.wait_and_trigger_sync();
+        assert_eq!(rx2.output(), new_data);
+    }
+
+    #[fuchsia::test]
+    async fn test_multi_extent_partial_error_holds_slot_until_all_in_flight_reads_finish() {
+        let blob_key = 95;
+        let metadata =
+            BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
+        let encoded_metadata = serialize_metadata(&metadata);
+
+        // Layout on mock device (6 blocks):
+        // Block 0: data extent 0, Block 2: data extent 1 (non-contiguous so `SplittableBuffer`
+        // splits a 2-block read into two `read_blocks` calls), Block 1: valid 1-block metadata,
+        // Block 3 + Block 5: 2-extent metadata for Case 3.
+        let mut device_data = vec![0xDDu8; (6 * BLOCK_SIZE) as usize];
+        device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+        device_data[(3 * BLOCK_SIZE) as usize..(3 * BLOCK_SIZE) as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+
+        let service = DelayedBlockService::new(device_data);
+        let (req1, _rx1) = TestVecBuffer::new_with_range(0..2 * BLOCK_SIZE);
+        let handler = TrackingDeliveryHandler {
+            page_requests: Mutex::new(VecDeque::from([req1])),
+            ..Default::default()
+        };
+        let files = Arc::new(Files::new(service.clone(), handler, zx::Port::create()));
+        let mut fifo = TestMappingFifo::new();
+
+        let two_block_data_extents = Extents::try_new(
+            [
+                Extent::new(0..BLOCK_SIZE, Some(0)),
+                Extent::new(BLOCK_SIZE..2 * BLOCK_SIZE, Some(2 * BLOCK_SIZE)),
+            ],
+            0,
+        )
+        .expect("data extents failed");
+        let one_block_meta_extents =
+            Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(BLOCK_SIZE))], 0)
+                .expect("meta extents failed");
+
+        // 1. Multi-extent data read where extent 0 fails while extent 1 is still in flight:
+        // `SplittableBuffer` / `ReadContext` drop the outer completion callback immediately on
+        // extent 0's error, yet `CloseBlob`'s slot must stay unpopped until extent 1 finishes.
+        let _ = fifo
+            .push_extents_mapping(
+                blob_key,
+                &two_block_data_extents,
+                &one_block_meta_extents,
+                2 * BLOCK_SIZE,
+            )
+            .await;
+        fifo.process_next(&files);
+        service.wait_and_trigger_sync();
+        assert!(files.is_loaded(blob_key));
+
+        service.fail_at_offset(0);
+        files.handle_page_request(blob_key, 0..2 * BLOCK_SIZE);
+        assert_eq!(service.pending.lock().len(), 2);
+
+        let close_slot1 = fifo.push_close(blob_key).await;
+        let mut wait_close1 = pin!(fifo.sender.wait_until_popped(close_slot1));
+        fifo.process_next(&files);
+
+        // Complete extent 0 (which fails and drops the outer read callback), leaving extent 1 in
+        // flight.
+        {
+            let fail_cb = service.pending.lock().remove(0);
+            fail_cb();
+        }
+        assert!(
+            futures::poll!(&mut wait_close1).is_pending(),
+            "CloseBlob slot must wait for remaining in-flight extent after sibling extent error"
+        );
+
+        service.wait_and_trigger_sync();
+        wait_close1.await.expect("close_slot1 failed to pop after remaining extent finished");
+
+        // 2. Multi-extent `ChildBlockService::read_blocks` where extent 0 fails while extent 1 is
+        // still in flight on the parent file.
+        let _ = fifo
+            .push_extents_mapping(
+                blob_key,
+                &two_block_data_extents,
+                &one_block_meta_extents,
+                2 * BLOCK_SIZE,
+            )
+            .await;
+        fifo.process_next(&files);
+        service.wait_and_trigger_sync();
+
+        let child_service = crate::ChildBlockService::new(service.clone(), files.clone(), blob_key);
+        service.fail_at_offset(0);
+        let child_buf = child_service.allocate_buffer((2 * BLOCK_SIZE) as usize);
+        child_service
+            .read_blocks(0, child_buf, Box::new(|res| assert!(res.is_err())))
+            .expect("child read_blocks failed");
+        assert_eq!(service.pending.lock().len(), 2);
+
+        let close_slot2 = fifo.push_close(blob_key).await;
+        let mut wait_close2 = pin!(fifo.sender.wait_until_popped(close_slot2));
+        fifo.process_next(&files);
+
+        {
+            let fail_cb = service.pending.lock().remove(0);
+            fail_cb();
+        }
+        assert!(
+            futures::poll!(&mut wait_close2).is_pending(),
+            "parent CloseBlob slot must wait for remaining ChildBlockService extent"
+        );
+
+        service.wait_and_trigger_sync();
+        wait_close2.await.expect("close_slot2 failed to pop after remaining child extent finished");
+
+        // 3. Multi-extent metadata read where extent 0 fails while extent 1 is still in flight.
+        let two_block_meta_extents = Extents::try_new(
+            [
+                Extent::new(0..BLOCK_SIZE, Some(3 * BLOCK_SIZE)),
+                Extent::new(BLOCK_SIZE..2 * BLOCK_SIZE, Some(5 * BLOCK_SIZE)),
+            ],
+            0,
+        )
+        .expect("two-block meta extents failed");
+        service.fail_at_offset(3 * BLOCK_SIZE);
+        let meta_slot = fifo
+            .push_extents_mapping(
+                blob_key,
+                &two_block_data_extents,
+                &two_block_meta_extents,
+                2 * BLOCK_SIZE,
+            )
+            .await;
+        let mut wait_meta = pin!(fifo.sender.wait_until_popped(meta_slot));
+        fifo.process_next(&files);
+        assert_eq!(service.pending.lock().len(), 2);
+
+        {
+            let fail_cb = service.pending.lock().remove(0);
+            fail_cb();
+        }
+        assert!(!files.is_loading(blob_key));
+        assert!(
+            futures::poll!(&mut wait_meta).is_pending(),
+            "Mappings slot must wait for remaining metadata extent after sibling extent error"
+        );
+
+        service.wait_and_trigger_sync();
+        wait_meta.await.expect("meta_slot failed to pop after remaining metadata extent finished");
+    }
+
+    #[fuchsia::test]
+    async fn test_failed_registration_commit_removes_loading_entry_and_retires_slot() {
+        let blob_key = 96;
+        let metadata =
+            BlobMetadata { merkle_leaves: vec![[5u8; 32]], format: BlobFormat::Uncompressed };
+        let encoded_metadata = serialize_metadata(&metadata);
+        let mut device_data = vec![0u8; (2 * BLOCK_SIZE) as usize];
+        device_data[BLOCK_SIZE as usize..BLOCK_SIZE as usize + encoded_metadata.len()]
+            .copy_from_slice(&encoded_metadata);
+
+        let service = DelayedBlockService::new(device_data);
+        let handler = TrackingDeliveryHandler {
+            fail_next_registration_commit: AtomicBool::new(true),
+            ..Default::default()
+        };
+        let files = Arc::new(Files::new(service.clone(), handler, zx::Port::create()));
+        let mut fifo = TestMappingFifo::new();
+
+        let slot = fifo.push_mapping(blob_key, 0, 1, BLOCK_SIZE).await;
+        let mut wait_slot = pin!(fifo.sender.wait_until_popped(slot));
+        fifo.process_next(&files);
+        assert!(files.is_loading(blob_key));
+        assert!(futures::poll!(&mut wait_slot).is_pending());
+
+        service.wait_and_trigger_sync();
+        wait_slot.await.expect("slot failed to pop after registration commit failure");
+        assert!(!files.is_loading(blob_key));
+        assert!(!files.is_loaded(blob_key));
+        assert_eq!(files.delivery_handler.prepared_registrations.load(Ordering::SeqCst), 1);
+        assert!(files.delivery_handler.registered_alignments.lock().is_empty());
+        assert_eq!(files.delivery_handler.unregister_count.load(Ordering::SeqCst), 1);
     }
 }

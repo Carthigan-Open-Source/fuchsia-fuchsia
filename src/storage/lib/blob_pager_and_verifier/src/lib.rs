@@ -795,8 +795,24 @@ impl Cache {
         // server. In that case, synthesise the single leaf from the blob's Merkle root hash.
         let hashes = if hashes.is_empty() { Box::new([Hash::from(*root_hash)]) } else { hashes };
 
+        // An open blob may be overwritten in a different compression format while cached. Pick a
+        // verifier `read_size` compatible with every format so the verifier never needs to be
+        // replaced (keeping verification lock-free and compatible with in-flight chunks from the
+        // old blob): up to `1023 * 32 KiB` (Archive V2's 1,023-chunk limit at 32 KiB), all
+        // multi-chunk formats use multiples of 32 KiB (and single-chunk blobs read from offset 0
+        // to EOF); above that, V2 grows chunk sizes in `BLOCK_SIZE` (8 KiB) steps, so use
+        // `BLOCK_SIZE` at the cost of storing more hashes for rare >32 MiB blobs.
+        const VERIFIER_READ_SIZE: usize = 32 * 1024;
+        let verifier_read_size = if hashes.len() <= 1023 * (VERIFIER_READ_SIZE / BLOCK_SIZE)
+            && read_alignment.is_multiple_of(VERIFIER_READ_SIZE)
+        {
+            VERIFIER_READ_SIZE
+        } else {
+            BLOCK_SIZE
+        };
+
         match MerkleVerifier::new(Hash::from(*root_hash), hashes) {
-            Ok(verifier) => ReadSizedMerkleVerifier::new(verifier, read_alignment)
+            Ok(verifier) => ReadSizedMerkleVerifier::new(verifier, verifier_read_size)
                 .map_err(|e| anyhow!("Failed to create ReadSizedMerkleVerifier: {e:?}")),
             Err(e) => {
                 bail!("Failed to verify merkle leaves for key {vmo_key}: {e:?}");
@@ -4088,5 +4104,160 @@ mod tests {
         assert!(cache.deliver_pages(make_unverified(&mut sender, TEST_VMO_KEY)).is_ok());
 
         env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_register_blob_supports_different_read_alignments_on_overwrite() {
+        let env = TestEnv::new(TEST_BLOB_SIZE).await;
+
+        let paged_vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+
+        let mut sender = SyncSender::<RawDeliveryCommand>::new(
+            env.delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate_handle failed"),
+            zx::system_get_page_size() as usize,
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("SyncSender::new failed");
+
+        // Register once with a 96 KiB read alignment (a multiple of 32 KiB) and verify that both a
+        // 96 KiB chunk and a subsequent 128 KiB chunk at offset 128 KiB (not 96 KiB-aligned, as
+        // after an overwrite with 32 KiB chunks) can be verified without re-registering.
+        let initial_alignment = 96 * 1024;
+        let mut payload =
+            sender.reserve_payload(env.valid_leaves.len()).expect("reserve_payload failed");
+        payload.data().copy_from_slice(&env.valid_leaves);
+        let reg_offset = payload.offset();
+        payload
+            .commit(
+                DeliveryCommand::RegisterBlob {
+                    key: TEST_VMO_KEY,
+                    offset: reg_offset,
+                    length: env.valid_leaves.len() as u32,
+                    read_alignment: initial_alignment as u32,
+                }
+                .into(),
+            )
+            .expect("commit failed");
+
+        let chunk1 = &env.blob_data[..initial_alignment];
+        let mut data_payload1 =
+            sender.reserve_payload(chunk1.len()).expect("reserve_payload failed");
+        data_payload1.data().copy_from_slice(chunk1);
+        let offset1 = data_payload1.offset();
+        data_payload1
+            .commit(
+                DeliveryCommand::Data {
+                    key: TEST_VMO_KEY,
+                    target_offset: 0,
+                    length: chunk1.len() as u32,
+                    offset: offset1,
+                }
+                .into(),
+            )
+            .expect("commit failed");
+
+        let mut read_buf1 = vec![0u8; initial_alignment];
+        paged_vmo.read(&mut read_buf1, 0).expect("read initial_alignment chunk failed");
+        assert_eq!(read_buf1, chunk1);
+
+        let updated_alignment = TARGET_READ_AHEAD_SIZE;
+        let chunk2 = &env.blob_data[updated_alignment..updated_alignment * 2];
+        let mut data_payload2 =
+            sender.reserve_payload(chunk2.len()).expect("reserve_payload failed");
+        data_payload2.data().copy_from_slice(chunk2);
+        let offset2 = data_payload2.offset();
+        data_payload2
+            .commit(
+                DeliveryCommand::Data {
+                    key: TEST_VMO_KEY,
+                    target_offset: updated_alignment as u64,
+                    length: chunk2.len() as u32,
+                    offset: offset2,
+                }
+                .into(),
+            )
+            .expect("commit failed");
+
+        let mut read_buf2 = vec![0u8; updated_alignment];
+        paged_vmo
+            .read(&mut read_buf2, updated_alignment as u64)
+            .expect("read updated_alignment chunk failed");
+        assert_eq!(read_buf2, chunk2);
+
+        drop(paged_vmo);
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    fn test_create_merkle_verifier_read_size_fallbacks() {
+        // 1. Non-32-KiB-multiple `read_alignment` (e.g. a 16 KiB single-chunk V2 archive) falls
+        // back to `BLOCK_SIZE` (`8 KiB`), allowing 8 KiB-aligned verification at offset 8 KiB.
+        let small_data = vec![0x5Au8; 16 * 1024];
+        let (small_root, small_leaves) =
+            fuchsia_merkle::MerkleRootBuilder::new(Vec::new()).complete(&small_data);
+        let small_verifier = Cache::create_merkle_verifier(
+            &small_root.into(),
+            TEST_VMO_KEY,
+            small_leaves.into_boxed_slice(),
+            16 * 1024,
+        )
+        .expect("create_merkle_verifier for 16 KiB alignment failed");
+        small_verifier
+            .verify_aligned(BLOCK_SIZE, PtrByteSlice::from(&small_data[BLOCK_SIZE..]), BLOCK_SIZE)
+            .expect("8 KiB-aligned slice at offset 8 KiB should verify with BLOCK_SIZE fallback");
+
+        // 2. Exactly `1023 * 32 KiB` (`4092` blocks) with 32 KiB alignment uses a 32 KiB verifier
+        // `read_size` (so offset 8 KiB is rejected, while offset 32 KiB succeeds).
+        let boundary_len = 1023 * 32 * 1024;
+        let boundary_data = vec![0xA5u8; boundary_len];
+        let (boundary_root, boundary_leaves) =
+            fuchsia_merkle::MerkleRootBuilder::new(Vec::new()).complete(&boundary_data);
+        assert_eq!(boundary_leaves.len(), 1023 * 4);
+        let boundary_verifier = Cache::create_merkle_verifier(
+            &boundary_root.into(),
+            TEST_VMO_KEY,
+            boundary_leaves.into_boxed_slice(),
+            32 * 1024,
+        )
+        .expect("create_merkle_verifier at 1023 * 32 KiB boundary failed");
+        boundary_verifier
+            .verify_aligned(
+                BLOCK_SIZE,
+                PtrByteSlice::from(&boundary_data[BLOCK_SIZE..2 * BLOCK_SIZE]),
+                BLOCK_SIZE,
+            )
+            .expect_err("32 KiB verifier read_size verified 8 KiB-aligned read at offset 8 KiB");
+        boundary_verifier
+            .verify_aligned(
+                32 * 1024,
+                PtrByteSlice::from(&boundary_data[32 * 1024..64 * 1024]),
+                32 * 1024,
+            )
+            .expect("32 KiB-aligned slice should verify at boundary");
+
+        // 3. Above `1023 * 32 KiB` (`4093` blocks) falls back to `BLOCK_SIZE` (`8 KiB`) so V2
+        // chunk sizes stepped by `BLOCK_SIZE` (e.g. 40 KiB) remain aligned.
+        let large_len = boundary_len + BLOCK_SIZE;
+        let large_data = vec![0x3Cu8; large_len];
+        let (large_root, large_leaves) =
+            fuchsia_merkle::MerkleRootBuilder::new(Vec::new()).complete(&large_data);
+        assert_eq!(large_leaves.len(), 1023 * 4 + 1);
+        let large_verifier = Cache::create_merkle_verifier(
+            &large_root.into(),
+            TEST_VMO_KEY,
+            large_leaves.into_boxed_slice(),
+            40 * 1024,
+        )
+        .expect("create_merkle_verifier above 1023 * 32 KiB failed");
+        large_verifier
+            .verify_aligned(
+                40 * 1024,
+                PtrByteSlice::from(&large_data[40 * 1024..80 * 1024]),
+                40 * 1024,
+            )
+            .expect("40 KiB V2 chunk at offset 40 KiB should verify with BLOCK_SIZE fallback");
     }
 }

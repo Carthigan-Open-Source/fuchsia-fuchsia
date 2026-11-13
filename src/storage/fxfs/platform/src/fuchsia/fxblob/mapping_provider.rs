@@ -658,9 +658,10 @@ mod tests {
             .expect("open_session failed")
             .expect("vmo returned an error");
 
-        let mut receiver =
+        let receiver = Arc::new(
             vmo_fifo::Receiver::<RawMappingCommand>::new(mapping_vmo, PENDING_COMMANDS_CAPACITY)
-                .expect("Failed to create receiver");
+                .expect("Failed to create receiver"),
+        );
 
         let device = fixture.fs().device().clone();
         let service: Arc<dyn mapping::reader::BlockService> =
@@ -703,7 +704,7 @@ mod tests {
 
         assert_eq!(blob_size as usize, uncompressed_data.len());
 
-        let msg = receiver.peek().expect("Failed to peek message");
+        let msg = receiver.claim().expect("Failed to claim message");
         if let Ok(MappingCommand::Mappings { extent_count, metadata_count, .. }) =
             MappingCommand::try_from(*msg)
         {
@@ -717,8 +718,8 @@ mod tests {
                 );
             }
         }
-        mapping::process_mapping_command(&msg, &files).expect("process_mapping_command failed");
-        msg.pop().expect("pop failed");
+        mapping::process_mapping_command(msg, &receiver, &files)
+            .expect("process_mapping_command failed");
 
         let paged_vmo = pager.create_vmo(zx::VmoOptions::empty(), &port, key, blob_size).unwrap();
         vmo_provider
@@ -738,9 +739,9 @@ mod tests {
         assert_eq!(&read_bytes[..], &uncompressed_data[..]);
 
         session_proxy.close(key).await.expect("close failed").expect("close error");
-        let msg = receiver.peek().expect("Failed to peek close message");
-        mapping::process_mapping_command(&msg, &files).expect("process_mapping_command failed");
-        msg.pop().expect("pop failed");
+        let msg = receiver.claim().expect("Failed to claim close message");
+        mapping::process_mapping_command(msg, &receiver, &files)
+            .expect("process_mapping_command failed");
     }
 
     /// Size of the blobs `fragment_free_space` uses to consume contiguous free space.  This is

@@ -1021,8 +1021,8 @@ mod tests {
             32,
         )
         .unwrap();
-        let mut mapping_receiver =
-            vmo_fifo::Receiver::<RawMappingCommand>::new(mapping_vmo, 32).unwrap();
+        let mapping_receiver =
+            Arc::new(vmo_fifo::Receiver::<RawMappingCommand>::new(mapping_vmo, 32).unwrap());
 
         let data_extents =
             Extents::try_new([Extent::new(0..TARGET_READ_AHEAD_SIZE, Some(0))], 0).unwrap();
@@ -1053,9 +1053,8 @@ mod tests {
                 extent_count: 1,
             })
             .unwrap();
-            let msg = mapping_receiver.peek().unwrap();
-            process_mapping_command(&msg, &files).unwrap();
-            msg.pop().unwrap();
+            let msg = mapping_receiver.claim().unwrap();
+            process_mapping_command(msg, &mapping_receiver, &files).unwrap();
             // Pop key 1's initial empty RegisterBlob from the delivery queue.
             let reg1 = delivery_receiver.peek().unwrap();
             assert_eq!(reg1.opcode, mapping::DELIVERY_REGISTER_BLOB_COMMAND);
@@ -1123,9 +1122,8 @@ mod tests {
                 extent_count: 1,
             })
             .unwrap();
-            let msg = mapping_receiver.peek().unwrap();
-            process_mapping_command(&msg, &files).unwrap();
-            msg.pop().unwrap();
+            let msg = mapping_receiver.claim().unwrap();
+            process_mapping_command(msg, &mapping_receiver, &files).unwrap();
         }
 
         // Wait for all 6 x 128 KiB page-ins and all 12 metadata registrations to complete through

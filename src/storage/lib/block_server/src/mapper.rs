@@ -358,13 +358,12 @@ impl MapperVmoThread {
         let files_for_vmo = files.clone();
         let thread = std::thread::spawn(move || {
             match Receiver::<RawMappingCommand>::new(mapping_vmo_dup, PENDING_COMMANDS_CAPACITY) {
-                Ok(mut receiver) => {
-                    while let Ok(msg) = receiver.peek() {
-                        if let Err(error) = process_mapping_command(&msg, &files_for_vmo) {
+                Ok(receiver) => {
+                    let receiver = Arc::new(receiver);
+                    while let Ok(msg) = receiver.claim() {
+                        if let Err(error) = process_mapping_command(msg, &receiver, &files_for_vmo)
+                        {
                             log::error!(error:?; "Failed to process mapping command");
-                        }
-                        if let Err(error) = msg.pop() {
-                            log::error!(error:?; "Failed to pop mapping command from FIFO");
                         }
                     }
                 }
@@ -481,14 +480,11 @@ async fn run_mapper_session_loop<M: MapperHandler + ?Sized, D: DeliveryHandler>(
                 delivery_queue,
                 responder,
             } => {
-                let parent_file = match files.wait_for_file(parent_key).await {
-                    Ok(file) => file,
-                    Err(error) => {
-                        log::warn!(error:?; "Failed to load parent file for key {parent_key}");
-                        responder.send(Err(zx::Status::NOT_FOUND.into_raw()))?;
-                        continue;
-                    }
-                };
+                if let Err(error) = files.wait_for_file(parent_key).await {
+                    log::warn!(error:?; "Failed to load parent file for key {parent_key}");
+                    responder.send(Err(zx::Status::NOT_FOUND.into_raw()))?;
+                    continue;
+                }
                 if port.is_some() && delivery_queue.is_none() && direct_pager.is_none() {
                     // When `port` is provided without a new `delivery_queue` on a verifier-backed
                     // parent session, the child session shares the parent's `Verifier` and
@@ -499,7 +495,7 @@ async fn run_mapper_session_loop<M: MapperHandler + ?Sized, D: DeliveryHandler>(
                         service.clone(),
                         files.delivery_handler().clone(),
                         child_port,
-                        Some(parent_file),
+                        Some((files.clone(), parent_key)),
                     ));
                     let pager_thread = child_files.spawn_pager_thread("child-pager");
                     scope.spawn(async move {
@@ -513,7 +509,8 @@ async fn run_mapper_session_loop<M: MapperHandler + ?Sized, D: DeliveryHandler>(
                     responder.send(Ok(()))?;
                     continue;
                 }
-                let child_service = Arc::new(ChildBlockService::new(service.clone(), parent_file));
+                let child_service =
+                    Arc::new(ChildBlockService::new(service.clone(), files.clone(), parent_key));
                 match serve_mapper_session(
                     handler.clone(),
                     child_service,
