@@ -71,6 +71,12 @@ core_tests_for_fyi_iperf_attenuator = [
   "//src/connectivity/wlan/tests/core:rvr_test_5g_rx",
 ]
 
+core_tests_for_fyi_performance = [
+  "//src/connectivity/wlan/tests/core:firmware_power_modes_test",
+  "//src/connectivity/wlan/tests/core:scan_test",
+  "//src/connectivity/wlan/tests/core:throughput_odpm_test",
+]
+
 # Tests longer than ~20 minutes consume significant resources and significantly
 # lengthen the cadence of the test runs. Split these tests out so we can run
 # them at reduced frequency.
