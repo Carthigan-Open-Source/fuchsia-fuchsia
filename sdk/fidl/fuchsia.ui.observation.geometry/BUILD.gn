@@ -42,16 +42,3 @@ fidl("fuchsia.ui.observation.geometry") {
     "//zircon/vdso/zx",
   ]
 }
-
-measure_tape("measure_tape_for_geometry") {
-  fidls = [
-    ":fuchsia.ui.observation.geometry",
-    "//sdk/fidl/fuchsia.math",
-  ]
-  target_binding = "hlcpp"
-  target_types = [
-    "fuchsia.ui.observation.geometry/ViewDescriptor",
-    "fuchsia.ui.observation.geometry/ViewTreeSnapshot",
-    "fuchsia.ui.observation.geometry/WatchResponse",
-  ]
-}

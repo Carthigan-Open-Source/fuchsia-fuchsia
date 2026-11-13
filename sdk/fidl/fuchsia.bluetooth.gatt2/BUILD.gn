@@ -46,9 +46,3 @@ fidl("fuchsia.bluetooth.gatt2") {
     "//zircon/vdso/zx",
   ]
 }
-
-measure_tape("hlcpp_measure_tape_for_read_by_type_result") {
-  fidls = [ ":fuchsia.bluetooth.gatt2" ]
-  target_binding = "hlcpp"
-  target_types = [ "fuchsia.bluetooth.gatt2/ReadByTypeResult" ]
-}

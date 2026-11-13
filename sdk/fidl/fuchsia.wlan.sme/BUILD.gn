@@ -29,7 +29,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 fidl("fuchsia.wlan.sme") {
   sources = [ "sme.fidl" ]
-  enable_hlcpp = true
   excluded_checks = [ "vector-bounds-not-specified" ]
   visibility = [ "*" ]
   public_deps = [

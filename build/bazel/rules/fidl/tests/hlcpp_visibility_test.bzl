@@ -79,7 +79,7 @@ def _hlcpp_visibility_test_impl(ctx):
     # 7. exact __pkg__ match and child package under allowlisted __subpackages__
     sub_result = get_hlcpp_visibility(
         [
-            Label("//src/ui/scenic/bin:__pkg__"),
+            Label("//src/virtualization/bin/guest_manager:__pkg__"),
             Label("//sdk/fidl/fuchsia.intl:__pkg__"),
         ],
         testonly = False,
@@ -88,7 +88,7 @@ def _hlcpp_visibility_test_impl(ctx):
         env,
         [
             Label("//build/bazel/rules/fidl:__subpackages__"),
-            Label("//src/ui/scenic/bin:__pkg__"),
+            Label("//src/virtualization/bin/guest_manager:__pkg__"),
             Label("//sdk/fidl/fuchsia.intl:__pkg__"),
         ],
         sub_result,
@@ -96,20 +96,20 @@ def _hlcpp_visibility_test_impl(ctx):
     )
 
     # 8. broad subtree __subpackages__ expands to allowlist entries within that subtree
-    scenic_result = get_hlcpp_visibility([Label("//src/ui/scenic:__subpackages__")], testonly = False)
+    vmm_result = get_hlcpp_visibility([Label("//src/virtualization:__subpackages__")], testonly = False)
     asserts.true(
         env,
-        Label("//src/ui/scenic/bin:__pkg__") in scenic_result,
+        Label("//src/virtualization/bin/guest_manager:__pkg__") in vmm_result,
         "broad subtree should include child __pkg__ allowlist entries",
     )
     asserts.true(
         env,
-        Label("//src/ui/scenic/lib/flatland:__subpackages__") in scenic_result,
+        Label("//src/virtualization/tests:__subpackages__") in vmm_result,
         "broad subtree should include child __subpackages__ allowlist entries",
     )
     asserts.true(
         env,
-        Label("//sdk/fidl:__subpackages__") not in scenic_result,
+        Label("//sdk/fidl:__subpackages__") not in vmm_result,
         "broad subtree should not include entries outside the subtree",
     )
 

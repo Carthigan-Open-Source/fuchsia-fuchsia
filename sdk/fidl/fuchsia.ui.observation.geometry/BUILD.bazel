@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
-load("//tools/fidl/measure-tape:measure_tape.bzl", "measure_tape")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -21,19 +20,5 @@ fidl_library(
     deps = [
         "//sdk/fidl/fuchsia.math",
         "//zircon/vdso/zx",
-    ],
-)
-
-measure_tape(
-    name = "measure_tape_for_geometry",
-    fidls = [
-        ":fuchsia.ui.observation.geometry",
-        "//sdk/fidl/fuchsia.math",
-    ],
-    target_binding = "hlcpp",
-    target_types = [
-        "fuchsia.ui.observation.geometry/ViewDescriptor",
-        "fuchsia.ui.observation.geometry/ViewTreeSnapshot",
-        "fuchsia.ui.observation.geometry/WatchResponse",
     ],
 )

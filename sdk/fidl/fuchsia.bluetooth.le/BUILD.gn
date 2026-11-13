@@ -54,12 +54,3 @@ fidl("fuchsia.bluetooth.le") {
     "//zircon/vdso/zx",
   ]
 }
-
-measure_tape("hlcpp_measure_tape_for_peer") {
-  fidls = [
-    ":fuchsia.bluetooth.le",
-    "//sdk/fidl/fuchsia.bluetooth",
-  ]
-  target_binding = "hlcpp"
-  target_types = [ "fuchsia.bluetooth.le/Peer" ]
-}

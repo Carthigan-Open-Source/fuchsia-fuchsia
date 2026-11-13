@@ -32,7 +32,6 @@ fidl("fuchsia.wlan.mlme") {
     "wlan_mlme.fidl",
     "wlan_mlme_ext.fidl",
   ]
-  enable_hlcpp = true
   excluded_checks = [
     "event-names-must-start-with-on",
     "invalid-case-for-constant",

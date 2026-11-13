@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
-load("//tools/fidl/measure-tape:measure_tape.bzl", "measure_tape")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -34,14 +33,4 @@ fidl_library(
         "//sdk/fidl/fuchsia.bluetooth.gatt2",
         "//zircon/vdso/zx",
     ],
-)
-
-measure_tape(
-    name = "hlcpp_measure_tape_for_peer",
-    fidls = [
-        ":fuchsia.bluetooth.le",
-        "//sdk/fidl/fuchsia.bluetooth",
-    ],
-    target_binding = "hlcpp",
-    target_types = ["fuchsia.bluetooth.le/Peer"],
 )
