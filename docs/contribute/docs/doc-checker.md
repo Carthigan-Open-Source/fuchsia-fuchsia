@@ -82,10 +82,20 @@ converted to `fuchsia` relative paths.
 
 ### Missing `alt` text for images
 
-Images must have meaningful `alt` text.
+Images must have `alt` text. `doc-checker` reports Markdown images that have
+neither `alt` text nor a title. Code review checks whether `alt` text describes
+the image. See [Alt text][alt-text].
+
+#### Incorrect
 
 ```markdown
-![Diagram of the state transitions](/docs/state-machine.png "State machine")
+![](/docs/state-machine.png)
+```
+
+#### Correct
+
+```markdown
+![A component moves from Stopped to Starting to Running](/docs/state-machine.png "State machine")
 ```
 
 ### Direct links to hidden files
@@ -296,3 +306,5 @@ enabled by adding the `--check-external-links` flag.
 The `hl` parameter indicates the user's host language. This parameter should
  not be included in the URL since it disables the automatic redirection to
  translated pages if they exist.
+
+[alt-text]: /docs/contribute/docs/adding-diagrams.md#alt-text

@@ -37,11 +37,11 @@ const GERRIT_HOST: &str = "fuchsia.googlesource.com";
 
 pub(crate) const PUBLISHED_DOCS_HOST: &str = "fuchsia.dev";
 
-/// List of words that cannot be used as single word ALT text for images.
-/// This is a pretty small list (n < 5), but if it grows large, it might be
-/// better to manages as an external file vs. inline.
+/// Image alt text values that doc-checker rejects. The checked value is the
+/// image title followed by the alt text, so an image with a non-blank title is
+/// never rejected. Whether alt text is descriptive is left to the
+/// fuchsia-doc-style review agent (docs/skills/edit-fuchsia-doc).
 const DISALLOWED_ALT_IMAGE_TEXT: [&str; 1] = [""];
-// TODO(https://fxbug.dev/42064332): disallow "drawing, "image" for alt text";
 
 /// List of active repos under fuchsia.googlesource.com which can be linked to.
 const VALID_PROJECTS: [&str; 23] = [
