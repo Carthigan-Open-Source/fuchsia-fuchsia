@@ -2,25 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//sdk/ctf/build/ctf.gni")
-
-# Kept in GN because CTF packages (`ctf_fuchsia_package` / `_archive`) have no
-# Bazel equivalent and //src/diagnostics/archivist/tests/integration packages
-# it.
-fuchsia_component("archivist_integration_test_cases_component") {
-  testonly = true
-  component_name = "test_cases"
-  deps = [ ":bin" ]
-  manifest = "meta/test_cases.cml"
-}
-
-ctf_fuchsia_package("pkg") {
-  testonly = true
-  package_name = "archivist_integration_test_cases"
-  deps = [ ":archivist_integration_test_cases_component" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -129,4 +110,22 @@ if (is_fuchsia) {
       ]
     }
   }
+}
+
+fuchsia_component_manifest("archivist_integration_test_cases_manifest") {
+  testonly = true
+  component_name = "test_cases"
+  manifest = "meta/test_cases.cml"
+}
+
+fuchsia_component("archivist_integration_test_cases_component") {
+  testonly = true
+  cm_label = ":archivist_integration_test_cases_manifest"
+  deps = [ ":bin" ]
+}
+
+ctf_fuchsia_package("pkg") {
+  testonly = true
+  package_name = "archivist_integration_test_cases"
+  deps = [ ":archivist_integration_test_cases_component" ]
 }

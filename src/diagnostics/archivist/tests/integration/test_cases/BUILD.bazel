@@ -3,7 +3,14 @@
 # found in the LICENSE file.
 
 load("@fuchsia_build_info//:args.bzl", "current_build_target_api_level")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -82,4 +89,36 @@ rustc_test(
         "//src/lib/diagnostics/log/message/rust",
         "//third_party/rust_crates/vendor:bumpalo",
     ] if current_build_target_api_level == "PLATFORM" or current_build_target_api_level == "HEAD" else []),
+)
+
+fx_packaged_binary(
+    name = "bin_packaged_bin",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "archivist_integration_test_cases",
+)
+
+fx_component_manifest(
+    name = "archivist_integration_test_cases_manifest",
+    testonly = True,
+    component_name = "test_cases",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+        "//src/testing/realm_client:meta/realm_client.shard.cml",
+    ],
+    manifest = "meta/test_cases.cml",
+)
+
+fx_component(
+    name = "archivist_integration_test_cases_component",
+    testonly = True,
+    compiled_manifest = ":archivist_integration_test_cases_manifest",
+    deps = [":bin_packaged_bin"],
+)
+
+ctf_fx_package(
+    name = "pkg",
+    package_name = "archivist_integration_test_cases",
+    components = [":archivist_integration_test_cases_component"],
 )
