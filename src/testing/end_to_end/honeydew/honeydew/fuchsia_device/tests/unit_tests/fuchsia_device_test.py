@@ -1163,6 +1163,11 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         self.fd_fc_obj._on_device_close_fns = []
 
     @mock.patch.object(
+        common,
+        "time_limit",
+        autospec=True,
+    )
+    @mock.patch.object(
         fc_transport.FuchsiaController,
         "check_connection",
         autospec=True,
@@ -1172,10 +1177,15 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         self,
         mock_ffx_check_connection: mock.Mock,
         mock_fc_check_connection: mock.Mock,
+        mock_time_limit: mock.Mock,
     ) -> None:
         """Testcase for FuchsiaDevice.health_check() when transport is set to
         Fuchsia-Controller"""
         self.fd_fc_obj.health_check()
+        mock_time_limit.assert_called_once_with(
+            timeout=fuchsia_device._HEALTH_CHECK_TIMEOUT_SECS,
+            exception_message=f"Timeout occurred during the health check of '{self.fd_fc_obj.device_name}'",
+        )
         mock_ffx_check_connection.assert_called_once_with(
             self.fd_fc_obj.ffx,
             timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,

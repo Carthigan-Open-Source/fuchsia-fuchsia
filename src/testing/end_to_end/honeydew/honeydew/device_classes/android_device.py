@@ -417,6 +417,16 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             )
         return adb_serial
 
+    def _adb_attempts(self) -> int:
+        """Returns the configured maximum number of ADB command attempts."""
+        if self._config:
+            return int(
+                self._config.get("transports", {})
+                .get("adb", {})
+                .get("attempts", adb_transport._DEFAULT_RUN_ATTEMPTS)
+            )
+        return adb_transport._DEFAULT_RUN_ATTEMPTS
+
     @properties.Transport
     def adb(self) -> adb_transport.Adb:
         """Returns the ADB transport object configured to use su_root methods.
@@ -437,7 +447,7 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         vendor_keys_path = None
         enabled = True
         output_dir: Path | str | None = None
-        attempts = adb_transport._DEFAULT_RUN_ATTEMPTS
+        attempts = self._adb_attempts()
         adb_config: dict[str, Any] = {}
 
         if self._config:
@@ -446,9 +456,6 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             vendor_keys_path = adb_config.get("vendor_keys_path")
             enabled = adb_config.get("enabled", True)
             output_dir = adb_config.get("output_dir")
-            attempts = adb_config.get(
-                "attempts", adb_transport._DEFAULT_RUN_ATTEMPTS
-            )
 
         if not output_dir and self._ffx_config_data.logs_dir:
             ffx_logs_path = Path(self._ffx_config_data.logs_dir)
@@ -602,7 +609,9 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 f"{self.device_name} to complete boot (ADB connection)."
             )
         try:
-            adb.check_connection(timeout=remaining_timeout)
+            adb.check_connection(
+                timeout=remaining_timeout / self._adb_attempts()
+            )
         except adb_errors.AdbError as err:
             raise errors.FuchsiaDeviceError(
                 f"Failed waiting for ADB connection on {self.device_name} "

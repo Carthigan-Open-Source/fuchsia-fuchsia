@@ -1587,7 +1587,10 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_super_wait_for_online.assert_called_once_with(self.ad_obj)
         mock_adb_check_connection.assert_called_once_with(
             self.ad_obj.adb,
-            timeout=android_device._DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS,
+            timeout=(
+                android_device._DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS
+                / adb_transport._DEFAULT_RUN_ATTEMPTS
+            ),
         )
         mock_is_boot_completed.assert_called_once_with(self.ad_obj)
         mock_is_user_unlocked.assert_called_once_with(self.ad_obj)
@@ -2420,7 +2423,10 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
         await self.device.wait_for_online()
 
         self.mock_adb.check_connection.assert_called_once_with(
-            timeout=android_device._DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS
+            timeout=(
+                android_device._DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS
+                / adb_transport._DEFAULT_RUN_ATTEMPTS
+            )
         )
         self.mock_adb.getprop.assert_has_calls(
             [
@@ -2602,7 +2608,9 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(errors.FuchsiaDeviceError):
             await self.device.wait_for_online(timeout=5.0)
 
-        self.mock_adb.check_connection.assert_called_once_with(timeout=4.0)
+        self.mock_adb.check_connection.assert_called_once_with(
+            timeout=4.0 / adb_transport._DEFAULT_RUN_ATTEMPTS
+        )
         self.mock_adb.getprop.assert_not_called()
 
     def test_disable_background_dexopt_success(self) -> None:

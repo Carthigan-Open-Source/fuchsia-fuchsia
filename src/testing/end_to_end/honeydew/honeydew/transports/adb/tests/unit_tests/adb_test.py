@@ -813,20 +813,34 @@ class AdbTests(unittest.TestCase):
         finally:
             self._check_connection_patcher.start()
 
+    @mock.patch.object(adb.Adb, "_recover_adb_server", autospec=True)
     @mock.patch.object(
         host_shell,
         "run",
         side_effect=errors.HoneydewTimeoutError("timed out"),
         autospec=True,
     )
-    def test_run_timeout(self, mock_host_shell_run: mock.Mock) -> None:
-        """Test run timeout path divides timeout by attempts."""
+    def test_run_timeout(
+        self,
+        mock_host_shell_run: mock.Mock,
+        mock_recover_adb_server: mock.Mock,
+    ) -> None:
+        """Test run timeout path passes timeout to each attempt."""
+        mock_server = mock.Mock()
+        mock_server.host.return_value = "127.0.0.1"
+        mock_server.port.return_value = 12345
+        self.adb_obj._adb_server = mock_server
+
         with self.assertRaises(adb_errors.AdbTimeoutError):
             self.adb_obj.run(["shell", "long_running"], timeout=30.0)
 
-        mock_host_shell_run.assert_called_once_with(
+        expected_call = mock.call(
             cmd=[
                 "/custom/adb",
+                "-H",
+                "127.0.0.1",
+                "-P",
+                "12345",
                 "-s",
                 _SERIAL_NUMBER,
                 "shell",
@@ -834,8 +848,16 @@ class AdbTests(unittest.TestCase):
             ],
             capture_output=True,
             capture_error_in_output=True,
-            timeout=10.0,
+            timeout=30.0,
             env=mock.ANY,
+        )
+        self.assertEqual(
+            mock_host_shell_run.call_args_list,
+            [expected_call] * adb._DEFAULT_RUN_ATTEMPTS,
+        )
+        self.assertEqual(
+            mock_recover_adb_server.call_count,
+            adb._DEFAULT_RUN_ATTEMPTS - 1,
         )
 
     @mock.patch.object(
@@ -1343,25 +1365,25 @@ class AdbTests(unittest.TestCase):
                 mock.call(
                     self.adb_obj,
                     ["root"],
-                    timeout=10.0,
+                    timeout=10.0 / adb._DEFAULT_RUN_ATTEMPTS,
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
                 ),
                 mock.call(
                     self.adb_obj,
                     ["wait-for-device"],
-                    timeout=6.0,
+                    timeout=6.0 / adb._DEFAULT_RUN_ATTEMPTS,
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
                 ),
                 mock.call(
                     self.adb_obj,
                     ["unroot"],
-                    timeout=10.0,
+                    timeout=10.0 / adb._DEFAULT_RUN_ATTEMPTS,
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
                 ),
                 mock.call(
                     self.adb_obj,
                     ["wait-for-device"],
-                    timeout=5.0,
+                    timeout=5.0 / adb._DEFAULT_RUN_ATTEMPTS,
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
                 ),
             ]
@@ -1419,13 +1441,13 @@ class AdbTests(unittest.TestCase):
                 mock.call(
                     self.adb_obj,
                     ["root"],
-                    timeout=10.0,
+                    timeout=10.0 / adb._DEFAULT_RUN_ATTEMPTS,
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
                 ),
                 mock.call(
                     self.adb_obj,
                     ["wait-for-device"],
-                    timeout=7.0,
+                    timeout=7.0 / adb._DEFAULT_RUN_ATTEMPTS,
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
                 ),
             ]
@@ -1444,7 +1466,7 @@ class AdbTests(unittest.TestCase):
         mock_run.assert_called_once_with(
             self.adb_obj,
             ["root"],
-            timeout=10.0,
+            timeout=10.0 / adb._DEFAULT_RUN_ATTEMPTS,
             attempts=adb._DEFAULT_RUN_ATTEMPTS,
         )
         self.assertFalse(self.adb_obj.is_root)
@@ -1462,13 +1484,13 @@ class AdbTests(unittest.TestCase):
                 mock.call(
                     self.adb_obj,
                     ["unroot"],
-                    timeout=10.0,
+                    timeout=10.0 / adb._DEFAULT_RUN_ATTEMPTS,
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
                 ),
                 mock.call(
                     self.adb_obj,
                     ["wait-for-device"],
-                    timeout=6.0,
+                    timeout=6.0 / adb._DEFAULT_RUN_ATTEMPTS,
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
                 ),
             ]
@@ -1489,7 +1511,7 @@ class AdbTests(unittest.TestCase):
         mock_run.assert_called_once_with(
             self.adb_obj,
             ["unroot"],
-            timeout=10.0,
+            timeout=10.0 / adb._DEFAULT_RUN_ATTEMPTS,
             attempts=adb._DEFAULT_RUN_ATTEMPTS,
         )
         self.assertTrue(self.adb_obj.is_root)

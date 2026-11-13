@@ -126,7 +126,9 @@ _USB_CLI_STOP_TOKENS: tuple[str, ...] = (
     "not found",
 )
 _USB_CLI_HEALTH_TIMEOUT_SECS: float = 5.0
-_CHECK_CONNECTIONS_TIMEOUT_SECS: int = 300
+_CHECK_CONNECTIONS_TIMEOUT_SECS: int = 30
+# 30s (ffx) + 30s (fc) + 3 * 30s (adb retries) + 10s buffer.
+_HEALTH_CHECK_TIMEOUT_SECS: int = 160
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -788,13 +790,8 @@ class FuchsiaDevice(
         self._health_check_leg_statuses = []
         self._current_health_check_leg = None
         try:
-            # TODO(b/421476805): Reduce the timeout back to 60 seconds once
-            # we're able to supply a configuration value for this. The timeout
-            # of 180 is picked to give a sufficiently large amount of time for
-            # devices in infrastructure that currently experience stalls during
-            # boot but eventually settle.
             with common.time_limit(
-                timeout=600,
+                timeout=_HEALTH_CHECK_TIMEOUT_SECS,
                 exception_message=f"Timeout occurred during the health check of '{self._device_info.name}'",
             ):
                 _LOGGER.info(

@@ -30,8 +30,8 @@ from honeydew.utils import common, host_shell
 
 _ADB_PATH_ENV_VAR = "HONEYDEW_ADB_OVERRIDE"
 
-# Default timeout for check_connection().
-_DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS: float = 300.0
+# Default per-attempt timeout for check_connection().
+_DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS: float = 30.0
 
 _DEFAULT_TCP_CONNECT_TIMEOUT_SECS: float = 10.0
 _TCP_CONNECT_POLL_INTERVAL_SECS: float = 1.0
@@ -883,7 +883,8 @@ class Adb(transport.Transport):
         """Checks the ADB connection from host to Fuchsia device.
 
         Args:
-            timeout: Maximum amount of time in seconds to wait for connection.
+            timeout: Maximum amount of time in seconds to wait for each
+                connection attempt.
             attempts: Maximum number of attempts to run the `wait-for-device`
                 command. Defaults to the instance's configured default attempts.
 
@@ -936,8 +937,8 @@ class Adb(transport.Transport):
 
         Args:
             cmd: ADB command as a list of strings (excluding 'adb' and '-s <serial>' if include_serial=True).
-            timeout: Maximum amount of time in seconds to wait for the command to finish across all
-                attempts. Defaults to None (no time limit), which is recommended to avoid flakiness
+            timeout: Maximum amount of time in seconds to wait for each command attempt to finish.
+                Defaults to None (no time limit), which is recommended to avoid flakiness
                 on slow or overloaded test environments. Only pass a timeout when explicitly
                 required or for commands expected to fail fast.
             include_serial: Whether to include '-s <serial_number>' in the command.
@@ -954,14 +955,11 @@ class Adb(transport.Transport):
             adb_errors.AdbCommandError: If the command fails.
         """
         attempts = self._attempts if attempts is None else attempts
-        timeout_per_attempt: float | None = None
         if timeout is not None:
-            timeout_per_attempt = timeout / attempts
             _LOGGER.info(
-                "Timeout of %ss (%ss per attempt) is set for ADB command '%s'. "
+                "Timeout of %ss per attempt is set for ADB command '%s'. "
                 "Note that timeouts can cause flakiness on overloaded test environments.",
                 timeout,
-                timeout_per_attempt,
                 " ".join(cmd),
             )
 
@@ -984,7 +982,7 @@ class Adb(transport.Transport):
                         cmd=adb_cmd,
                         capture_output=True,
                         capture_error_in_output=True,
-                        timeout=timeout_per_attempt,
+                        timeout=timeout,
                         env=env,
                     )
                     or ""
@@ -1105,7 +1103,11 @@ class Adb(transport.Transport):
         attempts = self._attempts if attempts is None else attempts
         _LOGGER.info("Enabling root-privileges on %s.", self._device_name)
         start_time: float = time.time()
-        self.run(["root"], timeout=timeout, attempts=attempts)
+        self.run(
+            ["root"],
+            timeout=timeout / attempts if timeout is not None else None,
+            attempts=attempts,
+        )
         remaining_timeout: float | None = self._get_remaining_timeout(
             start_time=start_time, timeout=timeout, operation="root"
         )
@@ -1118,7 +1120,13 @@ class Adb(transport.Transport):
                 start_time=start_time, timeout=timeout, operation="root"
             )
         self.run(
-            ["wait-for-device"], timeout=remaining_timeout, attempts=attempts
+            ["wait-for-device"],
+            timeout=(
+                remaining_timeout / attempts
+                if remaining_timeout is not None
+                else None
+            ),
+            attempts=attempts,
         )
         self._is_root = True
         # `adb root` terminates the running adbd process and spawns a new adbd
@@ -1145,7 +1153,11 @@ class Adb(transport.Transport):
         attempts = self._attempts if attempts is None else attempts
         _LOGGER.info("Disabling root-privileges on %s.", self._device_name)
         start_time: float = time.time()
-        self.run(["unroot"], timeout=timeout, attempts=attempts)
+        self.run(
+            ["unroot"],
+            timeout=timeout / attempts if timeout is not None else None,
+            attempts=attempts,
+        )
         remaining_timeout: float | None = self._get_remaining_timeout(
             start_time=start_time, timeout=timeout, operation="unroot"
         )
@@ -1158,7 +1170,13 @@ class Adb(transport.Transport):
                 start_time=start_time, timeout=timeout, operation="unroot"
             )
         self.run(
-            ["wait-for-device"], timeout=remaining_timeout, attempts=attempts
+            ["wait-for-device"],
+            timeout=(
+                remaining_timeout / attempts
+                if remaining_timeout is not None
+                else None
+            ),
+            attempts=attempts,
         )
         self._is_root = False
         self._rooted_by_context = False
