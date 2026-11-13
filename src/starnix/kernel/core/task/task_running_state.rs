@@ -6,7 +6,7 @@ use crate::mm::MemoryManager;
 use crate::task::{AbstractUnixSocketNamespace, AbstractVsockSocketNamespace, CurrentTask};
 use crate::vfs::{FdTable, FsContext, FsNodeHandle, SharedFdTable, SharedFsContext};
 use fuchsia_rcu::RcuArc;
-use starnix_sync::{LockDepMutex, TaskFilesLock};
+use starnix_sync::{LockDepMutex, ProcPidDirectoryCacheLock, TaskFilesLock};
 use starnix_uapi::errno;
 use starnix_uapi::errors::Errno;
 use std::ops::Deref;
@@ -49,7 +49,7 @@ pub struct TaskRunningState {
 
     /// The pid directory, so it doesn't have to be generated and thrown away on every access.
     /// See https://fxbug.dev/291962828 for details.
-    pub proc_pid_directory_cache: OnceLock<FsNodeHandle>,
+    pub proc_pid_directory_cache: LockDepMutex<Option<FsNodeHandle>, ProcPidDirectoryCacheLock>,
 }
 
 impl TaskRunningState {

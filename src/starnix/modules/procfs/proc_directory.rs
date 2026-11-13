@@ -244,11 +244,16 @@ impl FsNodeOps for ProcDirectoryNode {
                 }
                 let dir = match task.running_state() {
                     Ok(running_state) if task.tid == pid_entry => {
-                        let cached = running_state.proc_pid_directory_cache.get_or_init(|| {
-                            pid_directory(current_task, &fs, &task, pid_entry.clone())
-                        });
+                        let cached = {
+                            let mut cache = running_state.proc_pid_directory_cache.lock();
+                            cache
+                                .get_or_insert_with(|| {
+                                    pid_directory(current_task, &fs, &task, pid_entry.clone())
+                                })
+                                .clone()
+                        };
                         if cached.try_fs().is_some_and(|cached_fs| Arc::ptr_eq(&cached_fs, &fs)) {
-                            cached.clone()
+                            cached
                         } else {
                             pid_directory(current_task, &fs, &task, pid_entry)
                         }

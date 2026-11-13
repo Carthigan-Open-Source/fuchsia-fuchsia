@@ -1030,7 +1030,7 @@ impl CurrentTaskCredentialsWriteGuard {
         // ownership checks read the node's owner directly without refreshing it first, such as
         // the O_NOATIME check on open(). Updating the cached node here keeps those checks
         // correct for /proc/self after a task changes its own credentials.
-        let maybe_node = current_task.running_state().proc_pid_directory_cache.get();
+        let maybe_node = current_task.running_state().proc_pid_directory_cache.lock().clone();
         if let Some(node) = maybe_node {
             // SAFETY: The /proc/pid directory held by `proc_pid_directory_cache` represents the
             // current task. Its owner and group are supposed to track the current task's euid and

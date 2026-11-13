@@ -3172,4 +3172,24 @@ mod tests {
         })
         .await;
     }
+
+    #[::fuchsia::test]
+    async fn test_proc_pid_directory_cache_cleared_on_exit() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let task = create_task(current_task.kernel(), "test-task");
+            let _entry = lookup_no_follow(&task, "/proc/self/stat").expect("lookup stat");
+            let running_state = Arc::clone(task.running_state());
+            assert!(running_state.proc_pid_directory_cache.lock().is_some());
+            drop(task);
+            assert!(running_state.proc_pid_directory_cache.lock().is_none());
+            // Dropping `TaskRunningState` on a non-task thread after the task has exited must not
+            // panic in the delayed releaser.
+            std::thread::spawn(move || {
+                drop(running_state);
+            })
+            .join()
+            .expect("join thread");
+        })
+        .await;
+    }
 }
