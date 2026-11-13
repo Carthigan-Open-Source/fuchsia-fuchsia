@@ -1143,6 +1143,28 @@ impl<S: HandleOwner> DataObjectHandle<S> {
         self.handle.multi_write(transaction, attribute_id, None, ranges, buf).await
     }
 
+    /// Like [`Self::multi_write`], but first consumes space from `preallocation` (if
+    /// present and non-empty) before falling back to regular allocation.
+    pub async fn multi_write_with_preallocation<'a>(
+        &'a self,
+        transaction: &mut Transaction<'a>,
+        attribute_id: AttributeId,
+        preallocation: Option<&mut crate::object_store::allocator::Preallocation>,
+        ranges: &[Range<u64>],
+        buf: MutableBufferRef<'_>,
+    ) -> Result<(), Error> {
+        self.handle
+            .multi_write_with_preallocation(
+                transaction,
+                attribute_id,
+                None,
+                preallocation,
+                ranges,
+                buf,
+            )
+            .await
+    }
+
     // `buf` is mutable as an optimization, since the write may require encryption, we can
     // encrypt the buffer in-place rather than copying to another buffer if the write is
     // already aligned.

@@ -9,6 +9,7 @@ use crate::lsm_tree::Query;
 use crate::lsm_tree::merge::{Merger, MergerIterator};
 use crate::lsm_tree::types::{ItemRef, LayerIterator};
 use crate::object_handle::ObjectHandle;
+use crate::object_store::allocator::Preallocation;
 use crate::object_store::data_object_handle::WRITE_ATTR_BATCH_SIZE;
 use crate::object_store::extent_record::{
     ExtentMode, ExtentValue, JOURNAL_CHECKSUM_BYTES_PER_BLOCK, MAX_JOURNAL_BYTES_PER_RANGE,
@@ -1375,7 +1376,16 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
         ranges: &[Range<u64>],
         buf: MutableBufferRef<'_>,
     ) -> Result<(), Error> {
-        self.multi_write_internal(transaction, attribute_id, key_id, encrypt, ranges, buf).await?;
+        self.multi_write_internal(
+            transaction,
+            attribute_id,
+            key_id,
+            encrypt,
+            /* preallocation: */ None,
+            ranges,
+            buf,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1390,6 +1400,7 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
         attribute_id: AttributeId,
         key_id: Option<u64>,
         encrypt: bool,
+        mut preallocation: Option<&mut Preallocation>,
         ranges: &[Range<u64>],
         mut buf: MutableBufferRef<'_>,
     ) -> Result<(u64, u64), Error> {
@@ -1452,10 +1463,16 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
         let mut current_range = logical_ranges.next().unwrap().clone();
 
         while !buf.is_empty() {
-            let mut device_range = allocator
-                .allocate(transaction, store_id, buf.len() as u64)
-                .await
-                .context("allocation failed")?;
+            let mut device_range = if let Some(range) =
+                preallocation.as_mut().and_then(|h| h.take(transaction, buf.len() as u64))
+            {
+                range
+            } else {
+                allocator
+                    .allocate(transaction, store_id, buf.len() as u64)
+                    .await
+                    .context("allocation failed")?
+            };
             if trace {
                 info!(
                     store_id,
@@ -1598,16 +1615,36 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
         ranges: &[Range<u64>],
         buf: MutableBufferRef<'_>,
     ) -> Result<(), Error> {
+        self.multi_write_with_preallocation(transaction, attribute_id, key_id, None, ranges, buf)
+            .await
+    }
+
+    /// Like [`Self::multi_write`], but first consumes space from `preallocation` (if present and
+    /// non-empty) before falling back to [`Allocator::allocate`].  Callers must only write to new
+    /// (previously unallocated) logical `ranges` while `preallocation` is alive so that nothing
+    /// taken from the hold can be deallocated before the hold is dropped.
+    pub async fn multi_write_with_preallocation(
+        &self,
+        transaction: &mut Transaction<'_>,
+        attribute_id: AttributeId,
+        key_id: Option<u64>,
+        preallocation: Option<&mut Preallocation>,
+        ranges: &[Range<u64>],
+        buf: MutableBufferRef<'_>,
+    ) -> Result<(), Error> {
+        let has_preallocation = preallocation.is_some();
         let (allocated, deallocated) = self
             .multi_write_internal(
                 transaction,
                 attribute_id,
                 key_id,
                 /* encrypt: */ true,
+                preallocation,
                 ranges,
                 buf,
             )
             .await?;
+        debug_assert!(!has_preallocation || deallocated == 0);
         if allocated == 0 && deallocated == 0 {
             return Ok(());
         }
@@ -1965,6 +2002,7 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
                 attribute_id,
                 Some(key_id),
                 encrypt,
+                /* preallocation: */ None,
                 &[start_offset..start_offset + rounded_len],
                 buffer.as_mut(),
             )
@@ -3465,6 +3503,84 @@ mod tests {
             .multi_write(&mut transaction, AttributeId::DATA, &[0..write_len as u64], buf.as_mut())
             .await
             .expect("multi_write");
+    }
+
+    #[fuchsia::test]
+    async fn test_multi_write_with_preallocation_is_contiguous_and_falls_back() {
+        use crate::lsm_tree::types::LayerIterator as _;
+
+        let (fs, object) = test_filesystem_and_empty_object().await;
+        let store_id = object.store().store_object_id();
+        let bs = fs.block_size().get();
+
+        // Preallocate 5 blocks, then perform three 2-block writes (total 6 blocks): the first two
+        // writes come out of the preallocation and the third write tears across the boundary (its
+        // first block consumes the last preallocated block contiguously and its second block falls
+        // back to regular allocation).
+        let mut hold = fs.allocator().preallocate(store_id, 5 * bs).await.expect("hold failed");
+        assert_eq!(hold.remaining(), 5 * bs);
+
+        for i in 0..3u64 {
+            let mut buf = object.allocate_buffer((2 * bs) as usize).await;
+            buf.fill((i as u8) + 1);
+            let mut txn = object.new_transaction().await.expect("new_txn");
+            let range = (2 * i * bs)..(2 * (i + 1) * bs);
+            object
+                .multi_write_with_preallocation(
+                    &mut txn,
+                    AttributeId::DATA,
+                    Some(&mut hold),
+                    std::slice::from_ref(&range),
+                    buf.as_mut(),
+                )
+                .await
+                .expect("multi_write_with_preallocation");
+            object.txn_update_size(&mut txn, range.end, None).await.expect("update_size");
+            txn.commit().await.expect("commit");
+        }
+        assert!(hold.is_empty());
+        std::mem::drop(hold);
+
+        let layer_set = object.store().tree().layer_set();
+        let mut merger = layer_set.merger();
+        let mut iter = merger
+            .query(crate::lsm_tree::Query::FullRange(&ObjectKey::attribute(
+                object.object_id(),
+                AttributeId::DATA,
+                AttributeKey::Extent(crate::object_store::Extent::search_key_from_offset(0)),
+            )))
+            .await
+            .expect("query");
+        let mut extents = Vec::new();
+        while let Some(item) = iter.get() {
+            if item.key.object_id != object.object_id() {
+                break;
+            }
+            if let (
+                ObjectKeyData::Attribute(AttributeId::DATA, AttributeKey::Extent(ext)),
+                ObjectValue::Extent(ExtentValue::Some { device_offset, .. }),
+            ) = (&item.key.data, item.value)
+            {
+                extents.push((ext.0.clone(), *device_offset));
+            }
+            iter.advance().await.expect("advance");
+        }
+        assert_eq!(extents.len(), 4, "unexpected extents: {extents:?}");
+        assert_eq!(extents[0].0, 0..2 * bs);
+        assert_eq!(extents[1], (2 * bs..4 * bs, extents[0].1 + 2 * bs));
+        assert_eq!(extents[2], (4 * bs..5 * bs, extents[0].1 + 4 * bs));
+        assert_eq!(extents[3].0, 5 * bs..6 * bs);
+
+        let mut read_buf = object.allocate_buffer((6 * bs) as usize).await;
+        assert_eq!(object.read_aligned(0, read_buf.as_mut()).await.unwrap(), (6 * bs) as usize);
+        let read_vec = read_buf.as_ptr_slice().to_vec();
+        for i in 0..3usize {
+            let slice = &read_vec[i * (2 * bs as usize)..(i + 1) * (2 * bs as usize)];
+            assert!(slice.iter().all(|&b| b == (i as u8) + 1));
+        }
+
+        crate::fsck::fsck(fs.clone()).await.expect("fsck");
+        fs.close().await.expect("close");
     }
 
     #[test_case(false; "barriers disabled")]
