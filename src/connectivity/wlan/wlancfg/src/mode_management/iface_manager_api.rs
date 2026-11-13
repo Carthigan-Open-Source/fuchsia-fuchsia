@@ -1269,7 +1269,7 @@ mod tests {
                 ssid: Ssid::try_from("foo").unwrap(),
                 security_type: types::SecurityType::None,
             },
-            credential: vec![],
+            credential: types::Credential::None,
             radio_config: RadioConfig::new(
                 fidl_fuchsia_wlan_ieee80211::WlanPhyType::Ht,
                 Bandwidth::Cbw20,
@@ -1990,7 +1990,8 @@ mod tests {
         let sme = SmeForApStateMachine::new(proxy, iface_id, defect_sender);
 
         // Start the AP and run the future until it stalls.
-        let config = fidl_sme::ApConfig::from(create_ap_config());
+        let config =
+            fidl_sme::ApConfig::try_from(create_ap_config()).expect("failed to convert AP config");
         let fut = sme.start(&config);
         let mut fut = pin!(fut);
         assert_matches!(exec.run_until_stalled(&mut fut), Poll::Pending);
@@ -2023,7 +2024,8 @@ mod tests {
         let sme = SmeForApStateMachine::new(proxy, iface_id, defect_sender);
 
         // Start the AP and observe an immediate failure.
-        let config = fidl_sme::ApConfig::from(create_ap_config());
+        let config =
+            fidl_sme::ApConfig::try_from(create_ap_config()).expect("failed to convert AP config");
         let fut = sme.start(&config);
         let mut fut = pin!(fut);
         assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Err(_)));
@@ -2041,7 +2043,8 @@ mod tests {
         let sme = SmeForApStateMachine::new(proxy, iface_id, defect_sender);
 
         // Start the AP and run the future until it stalls.
-        let config = fidl_sme::ApConfig::from(create_ap_config());
+        let config =
+            fidl_sme::ApConfig::try_from(create_ap_config()).expect("failed to convert AP config");
         let fut = sme.start(&config);
         let mut fut = pin!(fut);
         assert_matches!(exec.run_until_stalled(&mut fut), Poll::Pending);

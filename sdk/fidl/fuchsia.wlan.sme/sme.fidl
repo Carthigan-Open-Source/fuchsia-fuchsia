@@ -371,7 +371,7 @@ closed protocol ClientSme {
 
 type ApConfig = struct {
     ssid ieee80211.Ssid;
-    password vector<uint8>:64;
+    authentication fuchsia.wlan.internal.Authentication;
     radio_cfg RadioConfig;
 };
 
