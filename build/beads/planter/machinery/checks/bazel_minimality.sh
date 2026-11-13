@@ -2353,6 +2353,9 @@ def is_allowed_scope(path: str) -> bool:
     norm = path.strip("/")
     if norm.startswith("zircon/vdso/"):
         return False
+    # Allow //docs/ includecode repoints that follow a BUILD.gn region moved to BUILD.bazel.
+    if pcl.is_includecode_repoint_edit(workdir, change_base, norm):
+        return True
     if norm.startswith("build/"):
         if norm.startswith("build/beads/"):
             return True

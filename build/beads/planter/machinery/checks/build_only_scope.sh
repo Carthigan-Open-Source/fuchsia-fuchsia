@@ -29,6 +29,10 @@ set -euo pipefail
 #   - an existing `<pkg>/README.md` in a migrated package directory when every modified
 #     (`+`/`-`) line only updates a target label reference (`//<pkg>...`) to match the
 #     migrated BUILD.gn / BUILD.bazel targets; other README.md or OWNERS edits are not allowed.
+#   - an existing `docs/**/*.md` file when every changed line is an `{% includecode %}`
+#     directive whose `gerrit_path` only moves from a `BUILD.gn` region no longer present to
+#     the same directory's `BUILD.bazel` carrying that `region_tag`
+#     (`pcl.is_includecode_repoint_edit`); any other docs edit is still an error.
 #   - an existing source file in a migrated package when modified solely to add
 #     `LINT.IfChange` / `LINT.ThenChange` comments paired with `BUILD.bazel` / `BUILD.gn`,
 #     and/or (in `.rs` files) to resolve a `_CLIPPY_WARN_PRODUCTION` lint (such as
@@ -1076,6 +1080,7 @@ for path in sorted(changed):
         is_build_file(path)
         or is_new_test_manifest(path)
         or is_package_readme_label_update(path)
+        or pcl.is_includecode_repoint_edit(workdir, change_base, path)
     ):
         continue
     gn_bridge_test_note = check_allowed_gn_bridge_cutover_test_edit(path)

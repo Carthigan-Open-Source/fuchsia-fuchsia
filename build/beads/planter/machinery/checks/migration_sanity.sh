@@ -11933,8 +11933,12 @@ def _check_removed_includecode_regions():
             )
         rem = (
             "`doc-checker` fails CQ when a `//docs/` `{% includecode %}` target file "
-            "or region tag disappears, and `build_only_scope` forbids editing `//docs/` "
-            "in a migration CL. If the enclosed GN block legitimately stays hand-written "
+            "or region tag disappears. If the enclosed block moved into "
+            f"'{bz_rel}', carry identical `# [START <tag>]` / `# [END <tag>]` comments "
+            f"there and, in this same CL, change only the `gerrit_path` of each listed "
+            f"directive from '{gn_rel}' to '{bz_rel}' (keep every other attribute and line "
+            "byte-identical; any other `//docs/` edit still fails `build_only_scope`). "
+            "If the enclosed GN block legitimately stays hand-written "
             "above `## BAZEL2GN SENTINEL`, restore its `# [START <tag>]` and `# [END <tag>]` "
             f"comments in '{gn_rel}'. Otherwise revert '{pkg or '.'}' "
             f"(`git checkout HEAD -- {gn_rel}` and remove any newly created '{bz_rel}') "

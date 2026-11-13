@@ -1441,6 +1441,111 @@ def blank_comments(text):
     return strip_comments(text, blank=True)
 
 
+# Allow //docs/ `{% includecode %}` repoints that follow a BUILD.gn region tag into
+# BUILD.bazel. migration_sanity's includecode_region_tag_removed blocks removing a
+# doc-referenced `# [START x]` / `# [END x]` region from BUILD.gn, so a migration that moves
+# the region into the same directory's BUILD.bazel must repoint the directive in the same
+# CL; build_only_scope and bazel_minimality accept exactly that docs edit and nothing else.
+# Example: examples/components/routing echo packages (cl/1973114).
+_INCLUDECODE_LINE_RE = re.compile(r"\{%\s*includecode\b.*%\}")
+_INCLUDECODE_GERRIT_PATH_RE = re.compile(r'\bgerrit_path\s*=\s*"([^"]+)"')
+_INCLUDECODE_REGION_TAG_RE = re.compile(r'\bregion_tag\s*=\s*"([^"]+)"')
+_BUILD_REGION_MARKER_RE = re.compile(
+    r"^\s*#\s*\[(START|END)\s+([^\]\s]+)\s*\]", re.M
+)
+
+
+def _complete_region_tags(text):
+    """Returns region tags that have both `# [START t]` and `# [END t]` in `text`."""
+    starts, ends = set(), set()
+    for m in _BUILD_REGION_MARKER_RE.finditer(text or ""):
+        (starts if m.group(1) == "START" else ends).add(m.group(2))
+    return starts & ends
+
+
+def _read_worktree_text(workdir, rel):
+    try:
+        with open(
+            os.path.join(workdir, rel), encoding="utf-8", errors="replace"
+        ) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _is_valid_includecode_repoint(workdir, change_base, old_line, new_line):
+    """Checks one removed/added directive pair is a BUILD.gn -> BUILD.bazel region repoint."""
+    old_gp = _INCLUDECODE_GERRIT_PATH_RE.search(old_line)
+    new_gp = _INCLUDECODE_GERRIT_PATH_RE.search(new_line)
+    tag_m = _INCLUDECODE_REGION_TAG_RE.search(old_line)
+    if not (old_gp and new_gp and tag_m):
+        return False
+    gn_rel = old_gp.group(1).strip("/")
+    if os.path.basename(gn_rel) != "BUILD.gn":
+        return False
+    bazel_rel = os.path.join(os.path.dirname(gn_rel), "BUILD.bazel")
+    # The only allowed textual change is the gerrit_path value itself.
+    expected = old_line.replace(
+        old_gp.group(0), f'gerrit_path="{bazel_rel}"', 1
+    )
+    if new_gp.group(1).strip("/") != bazel_rel or new_line != expected:
+        return False
+    tag = tag_m.group(1).strip()
+    # The BUILD.gn region must be gone: removed in this CL, or already dangling at the
+    # change base because an earlier migration moved it into BUILD.bazel.
+    cur_gn = _read_worktree_text(workdir, gn_rel)
+    if cur_gn is not None and tag in _complete_region_tags(cur_gn):
+        return False
+    return tag in _complete_region_tags(_read_worktree_text(workdir, bazel_rel))
+
+
+def is_includecode_repoint_edit(workdir, change_base, path):
+    """True if every changed line of an existing docs/**/*.md file is an allowed repoint."""
+    norm = path.strip("/")
+    if not (norm.startswith("docs/") and norm.endswith(".md")):
+        return False
+    if (
+        subprocess.call(
+            ["git", "-C", workdir, "cat-file", "-e", f"{change_base}:{norm}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        != 0
+    ):
+        return False  # Newly added docs files are never allowed.
+    diff = _git_out(
+        workdir, ["diff", "-U0", "--no-renames", change_base, "--", norm]
+    )
+    removed, added = [], []
+    for line in diff.splitlines():
+        if line.startswith(("+++", "---")):
+            continue
+        if line.startswith("-"):
+            removed.append(line[1:])
+        elif line.startswith("+"):
+            added.append(line[1:])
+    if not removed or len(removed) != len(added):
+        return False
+    if not all(_INCLUDECODE_LINE_RE.search(l) for l in removed + added):
+        return False
+    remaining = list(added)
+    for old_line in removed:
+        match = next(
+            (
+                n
+                for n in remaining
+                if _is_valid_includecode_repoint(
+                    workdir, change_base, old_line, n
+                )
+            ),
+            None,
+        )
+        if match is None:
+            return False
+        remaining.remove(match)
+    return True
+
+
 def has_sentinel(gn_text):
     """Returns True if `gn_text` contains a BAZEL2GN or LOCAL_BAZEL_BUILD sentinel line."""
     return bool(gn_text and SENTINEL_RE.search(gn_text))
