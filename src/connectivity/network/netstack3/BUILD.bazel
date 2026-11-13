@@ -62,10 +62,12 @@ test_suite(
 # LINT.IfChange(netstack3_configs)
 build_flags(
     name = "netstack3_configs",
-    rustflags = select({
+    # TODO(https://fxbug.dev/556328773): Remove -Znext-solver=coherence once
+    # the ~80x wfcheck regression under -Znext-solver=globally is fixed.
+    rustflags = ["-Znext-solver=coherence"] + (select({
         "@platforms//os:fuchsia": ["-Copt-level=3"],
         "//conditions:default": [],
-    }) if is_release else [],
+    }) if is_release else []),
     visibility = [
         "//src/connectivity/lib/packet-formats/benchmarks:__pkg__",
         "//src/connectivity/network:__subpackages__",

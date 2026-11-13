@@ -241,6 +241,10 @@ config("compiler_profile") {
 
 # LINT.IfChange(netstack3_configs)
 config("netstack3_configs") {
+  # TODO(https://fxbug.dev/556328773): Remove -Znext-solver=coherence once the
+  # ~80x wfcheck regression under -Znext-solver=globally is fixed.
+  rustflags = [ "-Znext-solver=coherence" ]
+
   if (is_release && !is_host) {
     configs = [
       # Always optimize speed, even if it increases size.
