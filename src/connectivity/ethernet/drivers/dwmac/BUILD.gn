@@ -43,6 +43,7 @@ fuchsia_cc_driver("dwmac-driver") {
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/mmio/cpp",
     "//sdk/lib/driver/platform-device/cpp",
+    "//sdk/lib/memory_barriers",
     "//src/devices/lib/driver",
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk",
