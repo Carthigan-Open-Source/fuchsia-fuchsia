@@ -255,32 +255,25 @@ impl NetworksClient {
 
 #[derive(Debug, PartialEq, Clone)]
 struct NetworkProperties {
-    delegated: Option<DelegatedNetworkProperties>,
+    source_properties: NetworkSourceProperties,
     dns_servers: Vec<fnet_name::DnsServer_>,
     // TODO(https://fxbug.dev/487288886): Remove the optional connectivity_state field for shared
     // Fuchsia/Starnix networks once all Fuchsia-provisioned networks pass connectivity_state.
     connectivity_state: Option<fnp_properties::ConnectivityState>,
     name: String,
     network_type: fnp_properties::NetworkType,
-    metric: Option<u32>,
-}
-
-impl Default for NetworkProperties {
-    fn default() -> Self {
-        Self {
-            delegated: None,
-            dns_servers: Vec::new(),
-            connectivity_state: None,
-            name: String::new(),
-            network_type: fnp_properties::NetworkType::Unknown,
-            metric: None,
-        }
-    }
 }
 
 impl NetworkProperties {
+    fn delegated(&self) -> Option<&DelegatedNetworkProperties> {
+        match &self.source_properties {
+            NetworkSourceProperties::Fuchsia(_) => None,
+            NetworkSourceProperties::Delegated(delegated) => Some(delegated),
+        }
+    }
+
     fn get_marks(&self) -> Option<&fnet::Marks> {
-        self.delegated.as_ref().map(|d| &d.marks)
+        self.delegated().map(|d| &d.marks)
     }
 }
 
@@ -290,19 +283,24 @@ impl std::fmt::Display for NetworkProperties {
             name,
             network_type,
             connectivity_state,
-            delegated,
+            source_properties,
             dns_servers,
-            metric: _,
         } = self;
 
         write!(f, "name={name}, type={}", network_type.as_str())?;
         if let Some(connectivity_state) = connectivity_state {
             write!(f, ", state={}", connectivity_state.as_str())?;
         }
-        if let Some(DelegatedNetworkProperties { marks, starnix_handle: _ }) = delegated {
+        if let NetworkSourceProperties::Delegated(DelegatedNetworkProperties {
+            marks,
+            starnix_handle: _,
+        }) = source_properties
+        {
             write!(f, ", mark={:?}", marks.mark_1)?;
         }
-        if delegated.is_some() || !dns_servers.is_empty() {
+        if matches!(source_properties, NetworkSourceProperties::Delegated(_))
+            || !dns_servers.is_empty()
+        {
             write!(f, ", dns=[")?;
             let mut servers = dns_servers.iter().filter_map(|s| {
                 s.address.map(|a| fidl_fuchsia_net_ext::SocketAddress::from(a).0.ip().to_string())
@@ -363,9 +361,21 @@ impl RegisteredNetworks {
         let first_fuchsia = self
             .networks
             .iter()
-            .filter(|(id, _props)| id.is_fuchsia())
-            .min_by_key(|(id, props)| (props.metric.unwrap_or(u32::MAX), **id))
-            .map(|(id, _props)| *id);
+            .filter_map(|(&id, props)| match (id, &props.source_properties) {
+                (NetworkId::Fuchsia(_), NetworkSourceProperties::Fuchsia(f)) => {
+                    Some((f.metric, id))
+                }
+                (NetworkId::Delegated(_), NetworkSourceProperties::Delegated(_)) => None,
+                (NetworkId::Fuchsia(_), NetworkSourceProperties::Delegated(_))
+                | (NetworkId::Delegated(_), NetworkSourceProperties::Fuchsia(_)) => {
+                    unreachable!(
+                        "network {id:?} has mismatched source properties: {:?}",
+                        props.source_properties
+                    )
+                }
+            })
+            .min()
+            .map(|(_metric, id)| id);
         if let Some(fd) = first_fuchsia {
             return Some(fd);
         }
@@ -493,26 +503,24 @@ impl RegisteredNetworks {
     ) -> UpdateApplied {
         let NetworkPropertiesChange {
             added,
-            delegated,
+            source_properties,
             dns_servers: changed_dns_servers,
             connectivity_state,
             name,
             network_type,
-            metric,
         } = event;
         let entry = self.networks.entry(network_id);
-        let result = match (added, &entry, network_id, &delegated) {
+        let result = match (added, &entry, network_id, &source_properties) {
             (true, Entry::Occupied(_), _, _) => Err("add already added network"),
             (false, Entry::Vacant(_), _, _) => Err("update a non-added network"),
-            (_, _, NetworkId::Fuchsia(_), Some(_)) => {
+            (_, _, NetworkId::Fuchsia(_), NetworkSourceProperties::Delegated(_)) => {
                 Err("have a fuchsia network with delegated properties")
             }
-            (_, _, NetworkId::Delegated(_), None) => {
-                Err("have a delegated network without delegated properties")
+            (_, _, NetworkId::Delegated(_), NetworkSourceProperties::Fuchsia(_)) => {
+                Err("have a delegated network with fuchsia properties")
             }
-            (_, _, NetworkId::Fuchsia(_), None) | (_, _, NetworkId::Delegated(_), Some(_)) => {
-                Ok(())
-            }
+            (_, _, NetworkId::Fuchsia(_), NetworkSourceProperties::Fuchsia(_))
+            | (_, _, NetworkId::Delegated(_), NetworkSourceProperties::Delegated(_)) => Ok(()),
         };
         if let Err(e) = result {
             error!("Cannot {e}. Update ignored.");
@@ -520,32 +528,24 @@ impl RegisteredNetworks {
         }
 
         let dns_servers = changed_dns_servers.unwrap_or_default();
+        let new_marks = match &source_properties {
+            NetworkSourceProperties::Fuchsia(_) => None,
+            NetworkSourceProperties::Delegated(d) => Some(&d.marks),
+        };
         let (changed_marks, changed_dns) = match &entry {
-            Entry::Occupied(e) => (
-                e.get().get_marks() != delegated.as_ref().map(|d| &d.marks),
-                e.get().dns_servers != dns_servers,
-            ),
+            Entry::Occupied(e) => {
+                (e.get().get_marks() != new_marks, e.get().dns_servers != dns_servers)
+            }
             // When adding a new network, set both `changed_marks` and `changed_dns` to
             // true so responders receive an explicit initial state.
             Entry::Vacant(_) => (true, true),
         };
-        let metric = match &entry {
-            Entry::Occupied(e) => {
-                if added {
-                    metric
-                } else {
-                    metric.or_else(|| e.get().metric)
-                }
-            }
-            Entry::Vacant(_) => metric,
-        };
         let properties = NetworkProperties {
-            delegated,
+            source_properties,
             dns_servers,
             connectivity_state,
             name: name.clone(),
             network_type,
-            metric,
         };
         match &entry {
             Entry::Occupied(e) => {
@@ -867,6 +867,13 @@ impl PropertyUpdates for fnp_properties::PropertyUpdate {
     }
 }
 
+/// Properties specific to Fuchsia-managed networks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FuchsiaNetworkProperties {
+    /// Route metric Netstack uses for this network's default routes.
+    pub metric: u32,
+}
+
 /// Delegated network specific properties.
 ///
 /// Neither `marks` nor `starnix_handle` is expected to change for an existing
@@ -884,14 +891,21 @@ pub struct DelegatedNetworkProperties {
     pub starnix_handle: u64,
 }
 
+/// Source-specific properties for a network in the registry.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NetworkSourceProperties {
+    Fuchsia(FuchsiaNetworkProperties),
+    Delegated(DelegatedNetworkProperties),
+}
+
 /// An event representing the properties that changed for a network.
 #[derive(Clone, Debug)]
 pub struct NetworkPropertiesChange {
     /// When true, this is a new network being added. Otherwise, this is an
     /// update to an existing network.
     pub added: bool,
-    /// Properties specific to delegated networks (`None` for Fuchsia networks).
-    pub delegated: Option<DelegatedNetworkProperties>,
+    /// Properties specific to the network's source.
+    pub source_properties: NetworkSourceProperties,
     /// If present, contains the new DNS servers for this network.
     pub dns_servers: Option<Vec<fnet_name::DnsServer_>>,
     /// The new connectivity state of the network.
@@ -900,23 +914,6 @@ pub struct NetworkPropertiesChange {
     pub name: String,
     /// The transport type of the network.
     pub network_type: fnp_properties::NetworkType,
-    /// Route metric Netstack uses for this Fuchsia network's default routes.
-    /// `None` for delegated networks.
-    pub metric: Option<u32>,
-}
-
-impl Default for NetworkPropertiesChange {
-    fn default() -> Self {
-        Self {
-            added: false,
-            delegated: None,
-            dns_servers: None,
-            connectivity_state: None,
-            name: String::new(),
-            network_type: fnp_properties::NetworkType::Unknown,
-            metric: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1682,8 +1679,7 @@ impl NetpolNetworksService {
                         match self.network_registry.networks.iter().find_map(
                             |(&network_id, props)| {
                                 props
-                                    .delegated
-                                    .as_ref()
+                                    .delegated()
                                     .is_some_and(|d| d.starnix_handle == starnix_handle)
                                     .then_some(network_id)
                             },
@@ -1927,12 +1923,13 @@ impl NetpolNetworksService {
                                 valid.network_id,
                                 NetworkUpdate::Properties(NetworkPropertiesChange {
                                     added: true,
-                                    delegated: Some(valid.delegated),
+                                    source_properties: NetworkSourceProperties::Delegated(
+                                        valid.delegated,
+                                    ),
                                     dns_servers: Some(valid.dns_servers),
                                     connectivity_state: Some(valid.connectivity),
                                     name: valid.name,
                                     network_type: valid.network_type,
-                                    metric: None,
                                 }),
                             ))
                             .await;
@@ -1960,12 +1957,13 @@ impl NetpolNetworksService {
                                 valid.network_id,
                                 NetworkUpdate::Properties(NetworkPropertiesChange {
                                     added: false,
-                                    delegated: Some(valid.delegated),
+                                    source_properties: NetworkSourceProperties::Delegated(
+                                        valid.delegated,
+                                    ),
                                     dns_servers: Some(valid.dns_servers),
                                     connectivity_state: Some(valid.connectivity),
                                     name: valid.name,
                                     network_type: valid.network_type,
-                                    metric: None,
                                 }),
                             ))
                             .await;
@@ -2459,12 +2457,29 @@ mod tests {
     }
 
     impl TestNetwork {
+        fn source_properties(&self, marks: Option<fnet::Marks>) -> NetworkSourceProperties {
+            match self.id {
+                NetworkId::Fuchsia(_) => {
+                    assert_eq!(marks, None);
+                    NetworkSourceProperties::Fuchsia(FuchsiaNetworkProperties { metric: 0 })
+                }
+                NetworkId::Delegated(_) => {
+                    NetworkSourceProperties::Delegated(DelegatedNetworkProperties {
+                        marks: marks.unwrap_or_default(),
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+
         fn added(&self, added: bool) -> NetworkPropertiesChange {
             NetworkPropertiesChange {
                 added,
+                source_properties: self.source_properties(None),
+                dns_servers: None,
+                connectivity_state: None,
                 name: self.name.to_string(),
                 network_type: self.network_type,
-                ..Default::default()
             }
         }
 
@@ -2477,13 +2492,11 @@ mod tests {
         ) -> NetworkPropertiesChange {
             NetworkPropertiesChange {
                 added,
-                delegated: marks
-                    .map(|marks| DelegatedNetworkProperties { marks, ..Default::default() }),
+                source_properties: self.source_properties(marks),
                 dns_servers,
                 connectivity_state,
                 name: self.name.to_string(),
                 network_type: self.network_type,
-                metric: None,
             }
         }
 
@@ -2540,39 +2553,40 @@ mod tests {
 
     fn delegated_properties() -> NetworkProperties {
         NetworkProperties {
-            delegated: Some(DelegatedNetworkProperties {
+            source_properties: NetworkSourceProperties::Delegated(DelegatedNetworkProperties {
                 marks: test_marks(),
                 ..Default::default()
             }),
+            dns_servers: Vec::new(),
+            connectivity_state: None,
             name: NAME_1.to_string(),
             network_type: fnp_properties::NetworkType::Ethernet,
-            ..Default::default()
         }
     }
 
     fn fuchsia_properties_with_metric(metric: u32) -> NetworkProperties {
         NetworkProperties {
+            source_properties: NetworkSourceProperties::Fuchsia(FuchsiaNetworkProperties {
+                metric,
+            }),
+            dns_servers: Vec::new(),
+            connectivity_state: None,
             name: NAME_1.to_string(),
             network_type: fnp_properties::NetworkType::Ethernet,
-            metric: Some(metric),
-            ..Default::default()
-        }
-    }
-
-    fn added_properties(name: &str) -> NetworkPropertiesChange {
-        NetworkPropertiesChange {
-            added: true,
-            delegated: None,
-            dns_servers: None,
-            connectivity_state: None,
-            name: name.to_string(),
-            network_type: fnp_properties::NetworkType::Ethernet,
-            metric: None,
         }
     }
 
     fn added_properties_with_metric(name: &str, metric: u32) -> NetworkPropertiesChange {
-        NetworkPropertiesChange { metric: Some(metric), ..added_properties(name) }
+        NetworkPropertiesChange {
+            added: true,
+            source_properties: NetworkSourceProperties::Fuchsia(FuchsiaNetworkProperties {
+                metric,
+            }),
+            dns_servers: None,
+            connectivity_state: None,
+            name: name.to_string(),
+            network_type: fnp_properties::NetworkType::Ethernet,
+        }
     }
 
     impl NetpolNetworksService {
@@ -2623,14 +2637,11 @@ mod tests {
         assert_eq!(
             networks.networks.get(&net.id).expect("network should be present"),
             &NetworkProperties {
-                delegated: initial_marks
-                    .clone()
-                    .map(|marks| DelegatedNetworkProperties { marks, ..Default::default() }),
+                source_properties: net.source_properties(initial_marks.clone()),
                 dns_servers: dns1,
                 connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
                 name: net.name.to_string(),
                 network_type: net.network_type,
-                metric: None,
             }
         );
 
@@ -2649,14 +2660,11 @@ mod tests {
         assert_eq!(
             networks.networks.get(&net.id).expect("network should be present"),
             &NetworkProperties {
-                delegated: initial_marks
-                    .clone()
-                    .map(|marks| DelegatedNetworkProperties { marks, ..Default::default() }),
+                source_properties: net.source_properties(initial_marks.clone()),
                 dns_servers: dns2.clone(),
                 connectivity_state: Some(fnp_properties::ConnectivityState::NoConnectivity),
                 name: net.name.to_string(),
                 network_type: net.network_type,
-                metric: None,
             }
         );
 
@@ -2679,13 +2687,11 @@ mod tests {
         assert_eq!(
             networks.networks.get(&net.id).expect("network should be present"),
             &NetworkProperties {
-                delegated: updated_marks
-                    .map(|marks| DelegatedNetworkProperties { marks, ..Default::default() }),
+                source_properties: net.source_properties(updated_marks),
                 dns_servers: dns2,
                 connectivity_state: Some(fnp_properties::ConnectivityState::NoConnectivity),
                 name: net.name.to_string(),
                 network_type: net.network_type,
-                metric: None,
             }
         );
     }
@@ -2693,16 +2699,20 @@ mod tests {
     #[test]
     fn test_handle_changed_network_validation() {
         let mut networks = RegisteredNetworks::default();
-        let delegated =
-            Some(DelegatedNetworkProperties { marks: test_marks(), ..Default::default() });
+        let delegated = NetworkSourceProperties::Delegated(DelegatedNetworkProperties {
+            marks: test_marks(),
+            ..Default::default()
+        });
         let net = DELEGATED_NET_1;
 
         // Update a non-added network
-        let event = NetworkPropertiesChange { delegated: delegated.clone(), ..net.added(false) };
+        let event =
+            NetworkPropertiesChange { source_properties: delegated.clone(), ..net.added(false) };
         assert_eq!(networks.handle_changed_network(net.id, event), UpdateApplied::None);
 
         // Add the network
-        let event = NetworkPropertiesChange { delegated: delegated.clone(), ..net.added(true) };
+        let event =
+            NetworkPropertiesChange { source_properties: delegated.clone(), ..net.added(true) };
 
         assert_eq!(
             networks.handle_changed_network(net.id, event),
@@ -2710,17 +2720,24 @@ mod tests {
         );
 
         // Add already added network
-        let event = NetworkPropertiesChange { delegated: delegated.clone(), ..net.added(true) };
+        let event =
+            NetworkPropertiesChange { source_properties: delegated.clone(), ..net.added(true) };
         assert_eq!(networks.handle_changed_network(net.id, event), UpdateApplied::None);
 
         // Fuchsia network with delegated properties
         let fuchsia_net = FUCHSIA_NET_1;
-        let event = NetworkPropertiesChange { delegated, ..fuchsia_net.added(true) };
+        let event =
+            NetworkPropertiesChange { source_properties: delegated, ..fuchsia_net.added(true) };
         assert_eq!(networks.handle_changed_network(fuchsia_net.id, event), UpdateApplied::None);
 
-        // Delegated network without delegated properties
-        let event = net.added(true);
-        assert_eq!(networks.handle_changed_network(net.id, event), UpdateApplied::None);
+        // Delegated network with fuchsia properties
+        let event = NetworkPropertiesChange {
+            source_properties: NetworkSourceProperties::Fuchsia(FuchsiaNetworkProperties {
+                metric: 0,
+            }),
+            ..net.added(true)
+        };
+        assert_eq!(networks.handle_changed_network(DELEGATED_ID_2, event), UpdateApplied::None);
     }
 
     // Unit tests the election algorithm directly by manipulating internal state.
@@ -2816,10 +2833,26 @@ mod tests {
     fn test_remove_fuchsia_network_fallback() {
         let mut networks = RegisteredNetworks::default();
         let marks = test_marks();
-        let fuchsia_added_1 =
-            NetworkPropertiesChange { added: true, metric: Some(90), ..Default::default() };
-        let fuchsia_added_2 =
-            NetworkPropertiesChange { added: true, metric: Some(100), ..Default::default() };
+        let fuchsia_added_1 = NetworkPropertiesChange {
+            added: true,
+            source_properties: NetworkSourceProperties::Fuchsia(FuchsiaNetworkProperties {
+                metric: 90,
+            }),
+            dns_servers: None,
+            connectivity_state: None,
+            name: String::new(),
+            network_type: fnp_properties::NetworkType::Unknown,
+        };
+        let fuchsia_added_2 = NetworkPropertiesChange {
+            added: true,
+            source_properties: NetworkSourceProperties::Fuchsia(FuchsiaNetworkProperties {
+                metric: 100,
+            }),
+            dns_servers: None,
+            connectivity_state: None,
+            name: String::new(),
+            network_type: fnp_properties::NetworkType::Unknown,
+        };
 
         // Add a Fuchsia network. This should become the default network.
         let result = networks.apply(NetworkRegistryUpdate::ChangeNetwork(
@@ -2850,8 +2883,14 @@ mod tests {
             DELEGATED_ID_1,
             NetworkUpdate::Properties(NetworkPropertiesChange {
                 added: true,
-                delegated: Some(DelegatedNetworkProperties { marks, ..Default::default() }),
-                ..Default::default()
+                source_properties: NetworkSourceProperties::Delegated(DelegatedNetworkProperties {
+                    marks,
+                    ..Default::default()
+                }),
+                dns_servers: None,
+                connectivity_state: None,
+                name: String::new(),
+                network_type: fnp_properties::NetworkType::Unknown,
             }),
         ));
         assert_matches!(
@@ -2911,14 +2950,8 @@ mod tests {
         let mut networks = RegisteredNetworks::default();
 
         // Add both networks. FUCHSIA_ID_1 has a lower metric than FUCHSIA_ID_2.
-        let _ = networks.networks.insert(
-            FUCHSIA_ID_1,
-            NetworkProperties { metric: Some(90), ..NetworkProperties::default() },
-        );
-        let _ = networks.networks.insert(
-            FUCHSIA_ID_2,
-            NetworkProperties { metric: Some(100), ..NetworkProperties::default() },
-        );
+        let _ = networks.networks.insert(FUCHSIA_ID_1, fuchsia_properties_with_metric(90));
+        let _ = networks.networks.insert(FUCHSIA_ID_2, fuchsia_properties_with_metric(100));
 
         // On election, FUCHSIA_ID_1 (the lower metric) is elected as default.
         assert_eq!(
@@ -2950,8 +2983,13 @@ mod tests {
             FUCHSIA_ID_1,
             NetworkUpdate::Properties(NetworkPropertiesChange {
                 added: true,
-                metric: Some(100),
-                ..Default::default()
+                source_properties: NetworkSourceProperties::Fuchsia(FuchsiaNetworkProperties {
+                    metric: 100,
+                }),
+                dns_servers: None,
+                connectivity_state: None,
+                name: String::new(),
+                network_type: fnp_properties::NetworkType::Unknown,
             }),
         ));
         assert_eq!(result.default_changed, Some(DefaultChangedEvent { previous_default: None }));
@@ -2962,8 +3000,13 @@ mod tests {
             FUCHSIA_ID_2,
             NetworkUpdate::Properties(NetworkPropertiesChange {
                 added: true,
-                metric: Some(90),
-                ..Default::default()
+                source_properties: NetworkSourceProperties::Fuchsia(FuchsiaNetworkProperties {
+                    metric: 90,
+                }),
+                dns_servers: None,
+                connectivity_state: None,
+                name: String::new(),
+                network_type: fnp_properties::NetworkType::Unknown,
             }),
         ));
         assert_eq!(
@@ -2992,8 +3035,13 @@ mod tests {
             FUCHSIA_ID_2,
             NetworkUpdate::Properties(NetworkPropertiesChange {
                 added: true,
-                metric: Some(100),
-                ..Default::default()
+                source_properties: NetworkSourceProperties::Fuchsia(FuchsiaNetworkProperties {
+                    metric: 100,
+                }),
+                dns_servers: None,
+                connectivity_state: None,
+                name: String::new(),
+                network_type: fnp_properties::NetworkType::Unknown,
             }),
         ));
         assert_eq!(result.default_changed, Some(DefaultChangedEvent { previous_default: None }));
@@ -3004,8 +3052,13 @@ mod tests {
             FUCHSIA_ID_1,
             NetworkUpdate::Properties(NetworkPropertiesChange {
                 added: true,
-                metric: Some(100),
-                ..Default::default()
+                source_properties: NetworkSourceProperties::Fuchsia(FuchsiaNetworkProperties {
+                    metric: 100,
+                }),
+                dns_servers: None,
+                connectivity_state: None,
+                name: String::new(),
+                network_type: fnp_properties::NetworkType::Unknown,
             }),
         ));
         assert_eq!(
@@ -3992,10 +4045,13 @@ mod tests {
                 FUCHSIA_ID_2,
                 NetworkUpdate::Properties(NetworkPropertiesChange {
                     added: true,
+                    source_properties: NetworkSourceProperties::Fuchsia(FuchsiaNetworkProperties {
+                        metric: 100,
+                    }),
+                    dns_servers: None,
                     name: "wlan0".to_string(),
                     network_type: fnp_properties::NetworkType::Wifi,
                     connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
-                    ..Default::default()
                 }),
             ))
             .await;
@@ -4008,14 +4064,13 @@ mod tests {
                 DELEGATED_ID_100,
                 NetworkUpdate::Properties(NetworkPropertiesChange {
                     added: true,
-                    delegated: Some(DelegatedNetworkProperties {
-                        marks: marks.clone(),
-                        ..Default::default()
-                    }),
+                    source_properties: NetworkSourceProperties::Delegated(
+                        DelegatedNetworkProperties { marks: marks.clone(), ..Default::default() },
+                    ),
+                    dns_servers: None,
                     name: "eth0".to_string(),
                     network_type: fnp_properties::NetworkType::Ethernet,
                     connectivity_state: Some(fnp_properties::ConnectivityState::LocalConnectivity),
-                    ..Default::default()
                 }),
             ))
             .await;
@@ -4058,11 +4113,13 @@ mod tests {
                 DELEGATED_ID_100,
                 NetworkUpdate::Properties(NetworkPropertiesChange {
                     added: false,
-                    delegated: Some(DelegatedNetworkProperties { marks, ..Default::default() }),
+                    source_properties: NetworkSourceProperties::Delegated(
+                        DelegatedNetworkProperties { marks, ..Default::default() },
+                    ),
+                    dns_servers: None,
                     name: "eth0_updated".to_string(),
                     network_type: fnp_properties::NetworkType::Ethernet,
                     connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
-                    ..Default::default()
                 }),
             ))
             .await;
@@ -4370,7 +4427,13 @@ mod tests {
                 FUCHSIA_ID_1,
                 NetworkUpdate::Properties(NetworkPropertiesChange {
                     added: true,
-                    ..Default::default()
+                    source_properties: NetworkSourceProperties::Fuchsia(FuchsiaNetworkProperties {
+                        metric: 100,
+                    }),
+                    dns_servers: None,
+                    connectivity_state: None,
+                    name: String::new(),
+                    network_type: fnp_properties::NetworkType::Unknown,
                 }),
             ))
             .await;
@@ -4545,10 +4608,13 @@ mod tests {
                 FUCHSIA_ID_2,
                 NetworkUpdate::Properties(NetworkPropertiesChange {
                     added: true,
+                    source_properties: NetworkSourceProperties::Fuchsia(FuchsiaNetworkProperties {
+                        metric: 100,
+                    }),
+                    dns_servers: None,
                     name: "wlan0".to_string(),
                     network_type: fnp_properties::NetworkType::Wifi,
                     connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
-                    ..Default::default()
                 }),
             ))
             .await;
@@ -4568,12 +4634,13 @@ mod tests {
                 DELEGATED_ID_100,
                 NetworkUpdate::Properties(NetworkPropertiesChange {
                     added: true,
-                    delegated: Some(DelegatedNetworkProperties { marks, ..Default::default() }),
+                    source_properties: NetworkSourceProperties::Delegated(
+                        DelegatedNetworkProperties { marks, ..Default::default() },
+                    ),
                     dns_servers: Some(vec![delegated_dns]),
                     name: "wlan0".to_string(),
                     network_type: fnp_properties::NetworkType::Wifi,
                     connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
-                    metric: None,
                 }),
             ))
             .await;
@@ -4676,11 +4743,13 @@ mod tests {
                 DELEGATED_ID_1,
                 NetworkUpdate::Properties(NetworkPropertiesChange {
                     added,
-                    delegated: Some(DelegatedNetworkProperties {
-                        marks: test_marks(),
-                        starnix_handle,
-                    }),
-                    ..Default::default()
+                    source_properties: NetworkSourceProperties::Delegated(
+                        DelegatedNetworkProperties { marks: test_marks(), starnix_handle },
+                    ),
+                    dns_servers: None,
+                    connectivity_state: None,
+                    name: String::new(),
+                    network_type: fnp_properties::NetworkType::Unknown,
                 }),
             )
         };

@@ -594,12 +594,13 @@ impl InterfaceState {
                     network::NetworkId::fuchsia(properties.id),
                     network::NetworkUpdate::Properties(network::NetworkPropertiesChange {
                         added: true,
-                        delegated: None,
+                        source_properties: network::NetworkSourceProperties::Fuchsia(
+                            network::FuchsiaNetworkProperties { metric: *metric },
+                        ),
                         dns_servers: None,
                         connectivity_state: None,
                         name: properties.name.clone(),
                         network_type: (*device_class).into(),
-                        metric: Some(*metric),
                     }),
                 ))
                 .await;
@@ -2142,12 +2143,16 @@ impl<'a> NetCfg<'a> {
                                             network::NetworkUpdate::Properties(
                                                 network::NetworkPropertiesChange {
                                                     added: true,
-                                                    delegated: None,
+                                                    source_properties:
+                                                        network::NetworkSourceProperties::Fuchsia(
+                                                            network::FuchsiaNetworkProperties {
+                                                                metric: *metric,
+                                                            },
+                                                        ),
                                                     dns_servers: None,
                                                     connectivity_state: None,
                                                     name: name.clone(),
                                                     network_type: (*device_class).into(),
-                                                    metric: Some(*metric),
                                                 },
                                             ),
                                         ))
