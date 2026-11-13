@@ -44,6 +44,7 @@ copy("copy_schema_sources") {
 rustc_library("usbfs_trace_schema") {
   testonly = true
   edition = "2024"
+  with_unit_tests = "host"
   source_root = "$target_gen_dir/schema.rs"
   sources = [
     "$target_gen_dir/scenarios.rs",
@@ -74,7 +75,6 @@ if (is_linux) {
       ":usbfs_trace_schema",
       "//src/starnix/lib/linux_uapi",
       "//third_party/rust_crates:libc",
-      "//third_party/rust_crates:serde",
       "//third_party/rust_crates:serde_json",
       "//third_party/rust_crates:zerocopy",
     ]
@@ -103,5 +103,6 @@ group("tests") {
   deps = [
     ":usbfs_trace_recorder($target_linux_toolchain)",
     ":usbfs_trace_schema",
+    ":usbfs_trace_schema_test($host_toolchain)",
   ]
 }
