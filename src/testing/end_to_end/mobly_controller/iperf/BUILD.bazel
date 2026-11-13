@@ -7,6 +7,7 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Synced to BUILD.gn via bazel2gn for remaining GN consumers.
 py_library(
     name = "iperf",
     testonly = True,
