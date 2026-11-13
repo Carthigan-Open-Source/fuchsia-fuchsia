@@ -4,8 +4,8 @@
 
 //! Inspect properties and lazy counter recording for `ufs_rust`.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use fdf_component::Incoming;
 use fidl::endpoints::ClientEnd;
@@ -13,7 +13,6 @@ use fidl_fuchsia_hardware_ufs as fufs;
 use fidl_fuchsia_inspect as finspect;
 use fuchsia_async as fasync;
 use fuchsia_inspect::{self as inspect, Inspector, Property};
-use fuchsia_sync::Mutex;
 use inspect_runtime::PublishOptions;
 use log::error;
 use mmio::Mmio;
@@ -182,9 +181,12 @@ impl<M: Mmio> TransferRequestProcessor<M> {
 }
 
 /// Device feature flags the driver last wrote or a `fuchsia.hardware.ufs` client last mutated,
-/// cached so power transitions can consult them without an admin query. Shared between
-/// `DeviceManager` and `UfsServer`; [`Self::inspect`] serializes flag mutations against
-/// [`Self::attach_inspect`] so the cached booleans and Inspect properties never diverge.
+/// cached for power transitions and Inspect, plus `bBootLunEn` so `UfsServer` can update its
+/// Inspect property without locking `DeviceManager`.
+///
+/// Shared between `DeviceManager` and `UfsServer`. `DeviceManager` writes during single-threaded
+/// bring-up, before `UfsServer` serves requests, and `UfsServer` serializes its own writes.
+/// [`Self::attach_inspect`] runs once during bring-up before concurrent mutations begin.
 #[derive(Debug)]
 pub struct DeviceFlags {
     background_ops_enabled: AtomicBool,
@@ -192,7 +194,8 @@ pub struct DeviceFlags {
     wb_flush_enabled: AtomicBool,
     wb_flush_hibernate_enabled: AtomicBool,
     wb_dedicated_lun: AtomicU8,
-    inspect: Mutex<Option<DeviceFlagsInspect>>,
+    boot_lun_en: AtomicU32,
+    inspect: OnceLock<DeviceFlagsInspect>,
 }
 
 impl Default for DeviceFlags {
@@ -207,6 +210,7 @@ struct DeviceFlagsInspect {
     is_write_booster_enabled: inspect::BoolProperty,
     writebooster_buffer_flush_enabled: inspect::BoolProperty,
     writebooster_buffer_flush_during_hibernate: inspect::BoolProperty,
+    b_boot_lun_en: inspect::UintProperty,
 }
 
 impl DeviceFlags {
@@ -217,35 +221,49 @@ impl DeviceFlags {
             wb_flush_enabled: AtomicBool::new(false),
             wb_flush_hibernate_enabled: AtomicBool::new(false),
             wb_dedicated_lun: AtomicU8::new(NO_DEDICATED_WB_LUN),
-            inspect: Mutex::new(None),
+            boot_lun_en: AtomicU32::new(0),
+            inspect: OnceLock::new(),
         }
     }
 
-    /// Creates (or replaces) the flag properties under `controller/background_operations` and
-    /// `controller/writebooster`, seeded from the current cached flag states.
-    fn attach_inspect(&self, background_op: &inspect::Node, writebooster: &inspect::Node) {
-        let mut inspect = self.inspect.lock();
-        // ORDERING: Synchronized with `set` under `self.inspect`; atomics allow lock-free reads.
-        let bg = self.background_ops_enabled.load(Ordering::Relaxed);
-        let wb = self.wb_enabled.load(Ordering::Relaxed);
-        let wb_flush = self.wb_flush_enabled.load(Ordering::Relaxed);
-        let wb_hib = self.wb_flush_hibernate_enabled.load(Ordering::Relaxed);
-        *inspect = Some(DeviceFlagsInspect {
+    /// Creates the flag properties under `controller/background_operations` and
+    /// `controller/writebooster`, and `bBootLunEn` under `controller/attributes`, seeded from the
+    /// current cached states.
+    fn attach_inspect(
+        &self,
+        background_op: &inspect::Node,
+        writebooster: &inspect::Node,
+        attributes: &inspect::Node,
+    ) {
+        assert!(self.inspect.get().is_none(), "DeviceFlags::attach_inspect called twice");
+        let bg = self.background_ops_enabled.load(Ordering::Acquire);
+        let wb = self.wb_enabled.load(Ordering::Acquire);
+        let wb_flush = self.wb_flush_enabled.load(Ordering::Acquire);
+        let wb_hib = self.wb_flush_hibernate_enabled.load(Ordering::Acquire);
+        let boot_lun_en = self.boot_lun_en.load(Ordering::Acquire);
+        let _ = self.inspect.set(DeviceFlagsInspect {
             is_background_op_enabled: background_op.create_bool("is_background_op_enabled", bg),
             is_write_booster_enabled: writebooster.create_bool("is_write_booster_enabled", wb),
             writebooster_buffer_flush_enabled: writebooster
                 .create_bool("writebooster_buffer_flush_enabled", wb_flush),
             writebooster_buffer_flush_during_hibernate: writebooster
                 .create_bool("writebooster_buffer_flush_during_hibernate", wb_hib),
+            b_boot_lun_en: attributes.create_uint("bBootLunEn", u64::from(boot_lun_en)),
         });
+    }
+
+    /// Records that the `bBootLunEn` attribute now reads `value`.
+    pub fn set_boot_lun_en(&self, value: u32) {
+        self.boot_lun_en.store(value, Ordering::Release);
+        if let Some(i) = self.inspect.get() {
+            i.b_boot_lun_en.set(u64::from(value));
+        }
     }
 
     /// Records the active `LuDedicated` WriteBooster buffer LUN (`None` for shared or disabled),
     /// scoping client WriteBooster flag updates in [`Self::set_from_query`] to that LUN.
     pub fn set_wb_dedicated_lun(&self, lun: Option<u8>) {
-        // ORDERING: Synchronized by `DeviceManager::configure_features` before serving queries, or
-        // standalone configuration state read on client flag updates.
-        self.wb_dedicated_lun.store(lun.unwrap_or(NO_DEDICATED_WB_LUN), Ordering::Relaxed);
+        self.wb_dedicated_lun.store(lun.unwrap_or(NO_DEDICATED_WB_LUN), Ordering::Release);
     }
 
     /// Records a client flag mutation at query `index`, ignoring per-LU WriteBooster flag updates
@@ -257,8 +275,7 @@ impl DeviceFlags {
                 | fufs::FlagType::WriteBoosterBufferFlushEn
                 | fufs::FlagType::WriteBoosterBufferFlushHibernate
         ) {
-            // ORDERING: Reads the dedicated WriteBooster LUN index configured by `DeviceManager`.
-            let dedicated_lun = self.wb_dedicated_lun.load(Ordering::Relaxed);
+            let dedicated_lun = self.wb_dedicated_lun.load(Ordering::Acquire);
             if dedicated_lun != NO_DEDICATED_WB_LUN && index != dedicated_lun {
                 return;
             }
@@ -268,29 +285,29 @@ impl DeviceFlags {
 
     /// Records that `flag` now reads `enabled`. Flags the driver never consults are ignored.
     pub fn set(&self, flag: fufs::FlagType, enabled: bool) {
-        let inspect = self.inspect.lock();
+        let inspect = self.inspect.get();
         match flag {
             fufs::FlagType::BackgroundOpsEn => {
-                self.background_ops_enabled.store(enabled, Ordering::Relaxed);
-                if let Some(i) = inspect.as_ref() {
+                self.background_ops_enabled.store(enabled, Ordering::Release);
+                if let Some(i) = inspect {
                     i.is_background_op_enabled.set(enabled);
                 }
             }
             fufs::FlagType::WriteBoosterEn => {
-                self.wb_enabled.store(enabled, Ordering::Relaxed);
-                if let Some(i) = inspect.as_ref() {
+                self.wb_enabled.store(enabled, Ordering::Release);
+                if let Some(i) = inspect {
                     i.is_write_booster_enabled.set(enabled);
                 }
             }
             fufs::FlagType::WriteBoosterBufferFlushEn => {
-                self.wb_flush_enabled.store(enabled, Ordering::Relaxed);
-                if let Some(i) = inspect.as_ref() {
+                self.wb_flush_enabled.store(enabled, Ordering::Release);
+                if let Some(i) = inspect {
                     i.writebooster_buffer_flush_enabled.set(enabled);
                 }
             }
             fufs::FlagType::WriteBoosterBufferFlushHibernate => {
-                self.wb_flush_hibernate_enabled.store(enabled, Ordering::Relaxed);
-                if let Some(i) = inspect.as_ref() {
+                self.wb_flush_hibernate_enabled.store(enabled, Ordering::Release);
+                if let Some(i) = inspect {
                     i.writebooster_buffer_flush_during_hibernate.set(enabled);
                 }
             }
@@ -300,20 +317,17 @@ impl DeviceFlags {
 
     #[cfg(test)]
     pub fn background_ops_enabled(&self) -> bool {
-        // ORDERING: Standalone cached feature flag read by unit tests.
-        self.background_ops_enabled.load(Ordering::Relaxed)
+        self.background_ops_enabled.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
     pub fn wb_enabled(&self) -> bool {
-        // ORDERING: Standalone cached feature flag read by unit tests.
-        self.wb_enabled.load(Ordering::Relaxed)
+        self.wb_enabled.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
     pub fn wb_flush_enabled(&self) -> bool {
-        // ORDERING: Standalone cached feature flag read by unit tests.
-        self.wb_flush_enabled.load(Ordering::Relaxed)
+        self.wb_flush_enabled.load(Ordering::Acquire)
     }
 }
 
@@ -330,7 +344,6 @@ pub struct DeviceInspect {
     pub reference_clock: inspect::StringProperty,
     pub power_condition: inspect::UintProperty,
     pub link_state: inspect::UintProperty,
-    pub b_boot_lun_en: inspect::UintProperty,
     pub b_current_power_mode: inspect::UintProperty,
     pub b_active_icc_level: inspect::UintProperty,
     pub remote_version: inspect::UintProperty,
@@ -361,7 +374,7 @@ impl DeviceInspect {
         let unipro_node = controller_node.create_child("unipro");
         let background_op_node = controller_node.create_child("background_operations");
         let writebooster_node = controller_node.create_child("writebooster");
-        flags.attach_inspect(&background_op_node, &writebooster_node);
+        flags.attach_inspect(&background_op_node, &writebooster_node, &attributes_node);
         Self {
             _max_transfer_bytes: controller_node
                 .create_uint("max_transfer_bytes", MAX_TRANSFER_BYTES),
@@ -369,7 +382,6 @@ impl DeviceInspect {
             reference_clock: controller_node.create_string("reference_clock", ""),
             power_condition: controller_node.create_uint("PowerCondition", POWER_CONDITION_ACTIVE),
             link_state: controller_node.create_uint("LinkState", LINK_STATE_ACTIVE),
-            b_boot_lun_en: attributes_node.create_uint("bBootLunEn", 0),
             b_current_power_mode: attributes_node
                 .create_uint("bCurrentPowerMode", UfsPowerMode::Active as u64),
             b_active_icc_level: attributes_node
@@ -456,18 +468,18 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_device_flags_sync_before_and_across_reattach() {
+    async fn test_device_flags_sync_before_and_after_attach() {
         let flags = DeviceFlags::new();
         flags.set(fufs::FlagType::BackgroundOpsEn, true);
         flags.set(fufs::FlagType::WriteBoosterEn, true);
         flags.set(fufs::FlagType::WriteBoosterBufferFlushEn, true);
         flags.set(fufs::FlagType::WriteBoosterBufferFlushHibernate, true);
 
-        let inspector1 = inspect::Inspector::default();
-        let ufs1 = inspector1.root().create_child("ufs");
-        let _dev1 = DeviceInspect::new(&ufs1, &flags);
-        inspector1.root().record(ufs1);
-        assert_data_tree!(inspector1, root: contains {
+        let inspector = inspect::Inspector::default();
+        let ufs = inspector.root().create_child("ufs");
+        let _dev = DeviceInspect::new(&ufs, &flags);
+        inspector.root().record(ufs);
+        assert_data_tree!(inspector, root: contains {
             ufs: contains {
                 controller: contains {
                     background_operations: {
@@ -482,14 +494,8 @@ mod tests {
             },
         });
 
-        // Re-attaching to a second Inspector replaces the bound properties and preserves cached
-        // state, and subsequent mutations update the newly attached Inspector.
-        let inspector2 = inspect::Inspector::default();
-        let ufs2 = inspector2.root().create_child("ufs");
-        let _dev2 = DeviceInspect::new(&ufs2, &flags);
-        inspector2.root().record(ufs2);
         flags.set(fufs::FlagType::WriteBoosterBufferFlushHibernate, false);
-        assert_data_tree!(inspector2, root: contains {
+        assert_data_tree!(inspector, root: contains {
             ufs: contains {
                 controller: contains {
                     background_operations: {

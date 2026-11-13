@@ -189,7 +189,7 @@ pub fn clear_interrupt_status<M: Mmio>(mmio: &mut M, select: impl FnOnce(&mut In
     clear.write(mmio);
 }
 
-/// Maps `HCS.UPMCRS` after a power mode or hibernate change to a result.
+/// Checks that the host controller reports a locally initiated power-mode change (`PowerLocal`).
 pub fn check_power_mode_status<M: Mmio>(
     mmio: &M,
     opcode: UicCommandOpcode,

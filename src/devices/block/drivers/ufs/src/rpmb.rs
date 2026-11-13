@@ -363,8 +363,9 @@ mod tests {
                 OCS_SUCCESS,
             );
 
-            // 2. UfsRpmbServer::new reads the RPMB Unit Descriptor via Query Request on ADMIN_SLOT;
-            //    answer with a non-zero response to exercise the DEFAULT_RPMB_SIZE_UNITS fallback.
+            // 2. UfsRpmbServer::new reads the RPMB Unit Descriptor via Query Request on the admin
+            //    slot; answer with a non-zero response to exercise the DEFAULT_RPMB_SIZE_UNITS
+            //    fallback.
             let slot = wait_for_any_doorbell(&utp);
             let mut query_resp: QueryUpiu = utp.request(slot);
             query_resp.header.trans_type = UpiuTransactionCode::QueryResponse as u8;

@@ -132,6 +132,13 @@ impl FakeUfs {
     }
 }
 
+/// Serializes read-modify-write updates of `IS` and `UTRLDBR`, which both the driver (through
+/// [`FakeMmio`]) and the fake hardware (through [`FakeUtp`] and [`complete_uic_command`]) change.
+/// Real hardware applies these updates atomically. Without the lock, a store from one side can
+/// drop a bit that the other side set between its load and store. One process-wide lock is
+/// enough because each critical section is a single load and store.
+static SHARED_REGISTER_LOCK: Mutex<()> = Mutex::new(());
+
 /// Driver-side MMIO backed by a plain VMO that emulates the register semantics the driver relies
 /// on: `IS` is write-1-to-clear, `UTRLDBR` is write-1-to-set, `UTRLCLR` clears `0` bits in
 /// `UTRLDBR`, and `UECPA..UECDME` clear on read. Other registers are plain memory; the fake
@@ -225,6 +232,7 @@ impl Mmio for FakeMmio {
     }
 
     fn try_store32(&mut self, offset: usize, value: u32) -> Result<(), MmioError> {
+        let _guard = SHARED_REGISTER_LOCK.lock();
         let value = match offset {
             HostControllerEnableReg::OFFSET if self.hce_stuck && (value & 1) == 0 => {
                 return Ok(());
@@ -272,7 +280,8 @@ pub fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
 
 /// Controller-side view of a transfer request processor: registers, UTRL and UCDs.
 pub struct FakeUtp {
-    /// Raw register mapping (no W1C/W1S emulation).
+    /// Raw register mapping (no W1C/W1S emulation). Read-modify-write updates of `IS` or
+    /// `UTRLDBR` must hold `SHARED_REGISTER_LOCK`.
     pub regs: MmioRegion<VmoMemory>,
     /// Mapped UTP Transfer Request List (`UTRL`) DMA buffer.
     utrl: MmioRegion<VmoMemory>,
@@ -343,6 +352,7 @@ impl FakeUtp {
 
     /// Clears `slot`'s doorbell bit, as the controller does on completion. Raises no interrupt.
     pub fn clear_doorbell(&mut self, slot: u8) {
+        let _guard = SHARED_REGISTER_LOCK.lock();
         let doorbell = self.doorbell() & !(1 << slot);
         self.regs.store32(UtrListDoorBellReg::OFFSET, doorbell);
     }
@@ -379,9 +389,12 @@ impl FakeUtp {
     /// Sets `IS.UTRCS` and delivers the interrupt to the processor, as the controller and IRQ
     /// thread do once a doorbell bit has been cleared.
     pub fn raise_completion_interrupt(&mut self) {
-        let mut is = InterruptStatusReg::read(&self.regs);
-        is.set_utp_transfer_request_completion_status(true);
-        is.write(&mut self.regs);
+        {
+            let _guard = SHARED_REGISTER_LOCK.lock();
+            let mut is = InterruptStatusReg::read(&self.regs);
+            is.set_utp_transfer_request_completion_status(true);
+            is.write(&mut self.regs);
+        }
         (self.on_interrupt)();
     }
 
@@ -421,6 +434,7 @@ pub fn complete_uic_command(
     arg2.write(regs);
     UicCommandArgument3Reg::from_raw(value).write(regs);
     UicCommandReg::from_raw(0).write(regs);
+    let _guard = SHARED_REGISTER_LOCK.lock();
     let mut is = InterruptStatusReg::read(regs);
     is.set_uic_command_completion_status(true);
     extra_status(&mut is);

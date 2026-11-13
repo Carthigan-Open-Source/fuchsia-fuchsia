@@ -25,12 +25,12 @@
 //! freed pages, and returning `ZX_ERR_TIMED_OUT` on a transient link delay forces Fxfs to
 //! terminate its journal. Instead, overdue slots log controller and UIC error registers on each
 //! [`COMMAND_TIMEOUT`] window while DMA stays pinned until hardware completes or `HCE` is
-//! disabled. Administrative slot `31` (used synchronously for internal control commands during
-//! init, discovery, and power transitions) returns `ZX_ERR_TIMED_OUT` after `COMMAND_TIMEOUT`
-//! while keeping the slot quarantined in [`SlotState::Timeout`] with its DMA buffer pinned until
+//! disabled. The admin slot (used synchronously for internal control commands during init,
+//! discovery, and power transitions) returns `ZX_ERR_TIMED_OUT` after `COMMAND_TIMEOUT` while
+//! keeping the slot quarantined in [`SlotState::Timeout`] with its DMA buffer pinned until
 //! `UTRLDBR[31]` clears or `HCE == 0`.
 //!
-//! Lock order: `request_list` -> `controller`.
+//! Lock order: see the top of `lib.rs`.
 
 pub use crate::inspect::{BlockIoOp, BlockIoStats};
 
@@ -386,10 +386,11 @@ pub struct TransferRequestProcessor<M: Mmio> {
     /// BTI used to pin client data buffers.
     bti: zx::Bti,
     controller: Arc<UfsController<M>>,
+    /// Transfer slots and their DMA descriptors.
     request_list: Mutex<RequestList>,
     /// System page size cached at creation time.
     page_size: u64,
-    /// Serializes Query/NOP requests on the admin slot.
+    /// Serializes Query/NOP requests on the admin slot across `DeviceManager` and `UfsServer`.
     admin_lock: AsyncMutex<()>,
     /// Signalled (with `request_list` held) when an I/O slot is released or the processor is
     /// stopped, waking threads blocked in [`Self::reserve_io_slot_locked`].
@@ -402,7 +403,7 @@ pub struct TransferRequestProcessor<M: Mmio> {
     /// Overdue data-slot diagnostic log count recorded in unit tests.
     #[cfg(test)]
     data_timeout_logs: AtomicU64,
-    /// Data-slot diagnostic reporting interval and administrative slot timeout in nanoseconds.
+    /// Data-slot diagnostic reporting interval and admin slot timeout in nanoseconds.
     command_timeout_ns: AtomicI64,
     /// Wakes [`Self::run_io_timeout_task`] when a request is scheduled with an earlier deadline or
     /// when the processor is stopped.
@@ -446,7 +447,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         })
     }
 
-    /// Sets the data-slot diagnostic reporting interval and administrative command timeout (`> 0`).
+    /// Sets the data-slot diagnostic reporting interval and admin slot timeout (`> 0`).
     pub fn set_timeout(&self, timeout: zx::MonotonicDuration) {
         assert!(timeout.into_nanos() > 0, "command timeout must be positive");
         // ORDERING: Standalone timeout duration configuration read when computing deadlines.
@@ -454,7 +455,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         self.timeout_waker.wake();
     }
 
-    /// Returns the configured data-slot diagnostic reporting interval and administrative timeout.
+    /// Returns the configured data-slot diagnostic reporting interval and admin slot timeout.
     pub fn command_timeout(&self) -> zx::MonotonicDuration {
         // ORDERING: Standalone timeout duration configuration written by `set_timeout`.
         zx::MonotonicDuration::from_nanos(self.command_timeout_ns.load(Ordering::Relaxed))
@@ -647,8 +648,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         .await
     }
 
-    /// Serializes on `admin_lock` and awaits `ADMIN_SLOT == Free` via `slot_wakers` in case an
-    /// earlier cancelled admin future is still finishing on hardware.
+    /// Serializes on `admin_lock` and waits until the admin slot is `Free` via `slot_wakers` in
+    /// case an earlier cancelled admin future is still finishing on hardware.
     async fn reserve_admin_slot(&self) -> Result<AdminSlotGuard<'_, M>, UfsError> {
         let slot = ADMIN_SLOT;
         let lock = self.admin_lock.lock().await;
@@ -1074,15 +1075,9 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         })
     }
 
-    /// Inspects `Scheduled` slots past their deadline:
-    /// - Data slots (`0..30`) stay pinned and `Scheduled` (unpinning a live PRDT risks DMA into
-    ///   freed pages, and returning `ZX_ERR_TIMED_OUT` on a transient link delay forces Fxfs to
-    ///   terminate its journal). Each overdue pass logs the controller and read-to-clear UIC error
-    ///   register snapshot and re-arms the slot's deadline by `command_timeout`.
-    /// - Admin slot `31` (used synchronously for internal control commands during init, discovery,
-    ///   and power transitions) completes its waiter with `ZX_ERR_TIMED_OUT` so lifecycle/power
-    ///   hooks do not block forever, while keeping `ADMIN_SLOT` quarantined in `SlotState::Timeout`
-    ///   with its DMA buffer pinned until `UTRLDBR[31]` clears or `HCE = 0` stops DMA.
+    /// Logs controller and UIC error registers and re-arms the deadline for overdue data slots
+    /// (`0..30`), and fails an overdue admin slot with [`UfsError::Timeout`] while keeping its DMA
+    /// buffer quarantined in [`SlotState::Timeout`]; see the module docs for why.
     pub async fn handle_expired_slots(&self) {
         let _ = self.process_slots(ALL_SLOTS_MASK);
         // Executor time matches `run_io_timeout_task`'s timers (and the fake clock in tests).
@@ -1142,7 +1137,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             }
         }
         // SAFETY: `admin_deferred` carries no `pmt` or `read_back` (`None, None`), so no DMA buffer
-        // is unpinned or cache-invalidated while hardware still owns `ADMIN_SLOT`.
+        // is unpinned or cache-invalidated while hardware still owns the admin slot.
         unsafe { admin_deferred.complete_after_dma() };
     }
 
@@ -3107,8 +3102,8 @@ mod tests {
             HostControllerEnableReg::from_raw(1).write(m);
         });
 
-        // Expiring `ADMIN_SLOT` while `UTRLDBR[31]` is set never writes `UTRLCLR`, returns
-        // `Err(UfsError::Timeout)` to the caller, and keeps `ADMIN_SLOT` in `SlotState::Timeout`
+        // Expiring the admin slot while `UTRLDBR[31]` is set never writes `UTRLCLR`, returns
+        // `Err(UfsError::Timeout)` to the caller, and keeps the admin slot in `SlotState::Timeout`
         // so subsequent admin reservations fail fast until `UTRLDBR[31]` clears or `HCE == 0`.
         let mut nop1 = Box::pin(processor.send_nop_out());
         assert!(poll!(nop1.as_mut()).is_pending());
@@ -3129,7 +3124,7 @@ mod tests {
             Err(UfsError::Timeout)
         );
 
-        // Once hardware clears `UTRLDBR[31]`, the next admin command reclaims `ADMIN_SLOT`.
+        // Once hardware clears `UTRLDBR[31]`, the next admin command reclaims the admin slot.
         utp.clear_doorbell(ADMIN_SLOT);
         let hardware = thread::spawn(move || {
             assert!(utp.wait_for_doorbell(ADMIN_SLOT));

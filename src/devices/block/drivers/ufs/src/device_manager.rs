@@ -31,6 +31,7 @@ use crate::constants::{
     POWER_CONDITION_ACTIVE, POWER_MODE_CHANGE_TIMEOUT, QEMU_UFS_DEVICE_ID, REDHAT_VENDOR_ID,
     SEGMENT_SIZE_UNIT, TERMINATION_ON, WRITE_BOOSTER_LIFETIME_EXCEEDED,
 };
+use crate::controller::UfsController;
 use crate::descriptors::{
     Descriptor, DeviceDescriptor, GeometryDescriptor, UnitDescriptor, WriteBoosterBufferType,
 };
@@ -90,6 +91,19 @@ fn lun_scan_count(max_number_lu: u8) -> Option<u8> {
         MAX_NUMBER_LU_32 => Some(LUN_SCAN_COUNT_32),
         _ => None,
     }
+}
+
+/// Host and device lane counts and maximum high-speed gears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinkCaps {
+    /// Host available TX data lanes (`PA_AvailTxDataLanes`).
+    tx_lanes: u32,
+    /// Host available RX data lanes (`PA_AvailRxDataLanes`).
+    rx_lanes: u32,
+    /// Host maximum supported RX high-speed gear (`PA_MaxRxHSGear`).
+    rx_gear: u32,
+    /// Device maximum supported RX high-speed gear (`DME_PEER_GET(PA_MaxRxHSGear)`).
+    peer_rx_gear: u32,
 }
 
 /// UFS device state: quirks and cached Device and Geometry Descriptors.
@@ -234,7 +248,7 @@ impl DeviceManager {
         let req = QueryUpiu::read_attribute(attr, index);
         let val = self.send_checked_query(processor, &req).await?.value();
         if attr == Attribute::BootLunEn {
-            self.inspect.b_boot_lun_en.set(u64::from(val));
+            self.flags.set_boot_lun_en(val);
         }
         Ok(val)
     }
@@ -373,9 +387,9 @@ impl DeviceManager {
         Ok(())
     }
 
-    /// Logs the UniPro version, `PA_TActivate` and `PA_Granularity` of both link ends for
-    /// diagnostics. The only side effect is on Intel hosts, where the device's `PA_TActivate` is
-    /// first set to the host's value plus [`INTEL_PEER_T_ACTIVATE_INCREMENT`] granularity units.
+    /// Records the UniPro version, `PA_TActivate` and `PA_Granularity` of both link ends in
+    /// Inspect. The only side effect is on Intel hosts, where the device's `PA_TActivate` is first
+    /// set to the host's value plus [`INTEL_PEER_T_ACTIVATE_INCREMENT`] granularity units.
     pub async fn init_unipro_attributes<M: Mmio>(
         &self,
         processor: &TransferRequestProcessor<M>,
@@ -397,62 +411,28 @@ impl DeviceManager {
         self.inspect.device_t_activate.set(u64::from(device_t_activate));
         self.inspect.host_granularity.set(u64::from(host_granularity));
         self.inspect.device_granularity.set(u64::from(device_granularity));
-        info!(
-            local_version,
-            remote_version,
-            host_t_activate,
-            device_t_activate,
-            host_granularity,
-            device_granularity;
-            "UniPro attributes initialized"
-        );
         Ok(())
     }
 
-    /// Switches the link to HS `Fast_Mode` on all available lanes (`PA_TXGEAR = PA_RXGEAR =
-    /// min(local PA_MaxRxHSGear, peer PA_MaxRxHSGear)`).
-    pub async fn init_uic_power_mode<M: Mmio>(
-        &self,
-        processor: &TransferRequestProcessor<M>,
-        phy: Option<&fufs_phy::UfsPhyProxy>,
-    ) -> Result<(), UfsError> {
-        let controller = processor.controller();
-        let _auto_hibernate_hold =
-            controller.hold_auto_hibernate(POWER_MODE_CHANGE_TIMEOUT).await?;
-        if let Some(phy) = phy {
-            match phy.pre_power_mode_change().await {
-                Ok(Ok(())) => {}
-                Ok(Err(status)) => {
-                    error!(
-                        status:% = zx::Status::err_from_raw(status);
-                        "PHY PrePowerModeChange failed"
-                    );
-                    return Err(UfsError::IoError);
-                }
-                Err(e) => {
-                    error!(err:? = e; "PHY PrePowerModeChange FIDL error");
-                    return Err(UfsError::IoError);
-                }
-            }
-        }
-
+    /// Queries available TX/RX lane counts and maximum RX high-speed gears from host and device.
+    async fn query_link_caps<M: Mmio>(controller: &UfsController<M>) -> Result<LinkCaps, UfsError> {
         let tx_lanes = controller.dme_get(PA_AVAILTXDATALANES, 0).await?;
         let rx_lanes = controller.dme_get(PA_AVAILRXDATALANES, 0).await?;
-        let local_max_rx_gear = controller.dme_get(PA_MAXRXHSGEAR, 0).await?;
-        let peer_max_rx_gear = controller.dme_peer_get(PA_MAXRXHSGEAR, 0).await?;
-        let hs_gear = local_max_rx_gear.min(peer_max_rx_gear);
-        info!(
-            tx_lanes,
-            rx_lanes,
-            hs_gear,
-            local_max_rx_gear,
-            peer_max_rx_gear;
-            "UIC power mode parameters"
-        );
+        let rx_gear = controller.dme_get(PA_MAXRXHSGEAR, 0).await?;
+        let peer_rx_gear = controller.dme_peer_get(PA_MAXRXHSGEAR, 0).await?;
+        Ok(LinkCaps { tx_lanes, rx_lanes, rx_gear, peer_rx_gear })
+    }
 
+    /// Programs active lane counts, high-speed gear, termination, Series B, and data-link timeout
+    /// attributes before switching to high-speed mode (enabling initial adaptation at Gear 4+).
+    async fn set_power_mode_attributes<M: Mmio>(
+        controller: &UfsController<M>,
+        caps: LinkCaps,
+        hs_gear: u32,
+    ) -> Result<(), UfsError> {
         let mut settings = vec![
-            (PA_ACTIVETXDATALANES, tx_lanes),
-            (PA_ACTIVERXDATALANES, rx_lanes),
+            (PA_ACTIVETXDATALANES, caps.tx_lanes),
+            (PA_ACTIVERXDATALANES, caps.rx_lanes),
             (PA_TXGEAR, hs_gear),
             (PA_RXGEAR, hs_gear),
         ];
@@ -476,16 +456,59 @@ impl DeviceManager {
         for (attribute, value) in settings {
             controller.dme_set(attribute, 0, value).await?;
         }
+        Ok(())
+    }
+
+    /// Switches the link to high-speed mode on all available lanes at the highest shared gear.
+    ///
+    /// 1. Hold auto-hibernate off so the link cannot sleep between back-to-back DME commands.
+    /// 2. Run `PrePowerModeChange` on the PHY, if attached, so it prepares for high-speed
+    ///    signaling.
+    /// 3. Query host and device lane/gear capabilities and program the target attributes.
+    /// 4. Commit `Fast_Mode` (`PA_PWRMode`), retrying up to [`LINK_STARTUP_ATTEMPTS`] times.
+    pub async fn init_uic_power_mode<M: Mmio>(
+        &self,
+        processor: &TransferRequestProcessor<M>,
+        phy: Option<&fufs_phy::UfsPhyProxy>,
+    ) -> Result<(), UfsError> {
+        let controller = processor.controller();
+        let _auto_hibernate_hold =
+            controller.hold_auto_hibernate(POWER_MODE_CHANGE_TIMEOUT).await?;
+        if let Some(phy) = phy {
+            match phy.pre_power_mode_change().await {
+                Ok(Ok(())) => {}
+                Ok(Err(status)) => {
+                    warn!(
+                        status:% = zx::Status::err_from_raw(status);
+                        "PHY rejected pre-gear-switch preparation"
+                    );
+                    return Err(UfsError::IoError);
+                }
+                Err(e) => {
+                    warn!(err:% = e; "Failed to reach PHY before gear switch");
+                    return Err(UfsError::IoError);
+                }
+            }
+        }
+
+        let caps = Self::query_link_caps(controller).await?;
+        let hs_gear = caps.rx_gear.min(caps.peer_rx_gear);
+        Self::set_power_mode_attributes(controller, caps, hs_gear).await?;
 
         for attempt in 1..=LINK_STARTUP_ATTEMPTS {
             match controller.change_power_mode(FAST_PWR_MODE, POWER_MODE_CHANGE_TIMEOUT).await {
                 Ok(()) => break,
                 Err(e) if attempt < LINK_STARTUP_ATTEMPTS => {
-                    warn!(attempt, err:? = e; "UIC power mode change attempt failed");
+                    warn!(
+                        attempt,
+                        gear = hs_gear,
+                        err:% = e;
+                        "High-speed gear switch attempt failed; retrying"
+                    );
                     fasync::Timer::new(zx::MonotonicInstant::after(LINK_STARTUP_RETRY_DELAY)).await;
                 }
                 Err(e) => {
-                    error!(err:? = e; "UIC power mode change failed");
+                    warn!(gear = hs_gear, err:% = e; "High-speed gear switch failed");
                     return Err(e);
                 }
             }
@@ -496,16 +519,23 @@ impl DeviceManager {
             fasync::Timer::new(zx::MonotonicInstant::after(INTEL_POST_POWER_MODE_DELAY)).await;
             controller.dme_peer_get(PA_GRANULARITY, 0).await?;
         }
-        self.inspect.pa_active_tx_data_lanes.set(u64::from(tx_lanes));
-        self.inspect.pa_active_rx_data_lanes.set(u64::from(rx_lanes));
-        self.inspect.pa_max_rx_hs_gear.set(u64::from(local_max_rx_gear));
+        self.inspect.pa_active_tx_data_lanes.set(u64::from(caps.tx_lanes));
+        self.inspect.pa_active_rx_data_lanes.set(u64::from(caps.rx_lanes));
+        self.inspect.pa_max_rx_hs_gear.set(u64::from(caps.rx_gear));
         self.inspect.pa_tx_gear.set(u64::from(hs_gear));
         self.inspect.pa_rx_gear.set(u64::from(hs_gear));
         self.inspect.tx_termination.set(true);
         self.inspect.rx_termination.set(true);
         self.inspect.pa_hs_series.set(u64::from(HS_SERIES_B));
         self.inspect.power_mode.set(u64::from(FAST_PWR_MODE));
-        info!(hs_gear; "UIC HS Fast_Mode enabled");
+        info!(
+            gear = hs_gear,
+            tx_lanes = caps.tx_lanes,
+            rx_lanes = caps.rx_lanes,
+            host_max_gear = caps.rx_gear,
+            peer_max_gear = caps.peer_rx_gear;
+            "Link switched to high-speed mode"
+        );
         Ok(())
     }
 

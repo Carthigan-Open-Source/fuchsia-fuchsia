@@ -199,8 +199,8 @@ fuchsia_driver_component("ufs-rust-pdev") {
   info = "meta/ufs-info.json"
 }
 
-# Shared by both `ufs-rust-pdev` and `ufs-rust-pci` (whose config blocks must
-# stay identical).
+# Both `ufs-rust-pdev` and `ufs-rust-pci` include `meta/ufs-rust.shard.cml`,
+# so they share this structured config library.
 fuchsia_structured_config_rust_lib("ufs_rust_config") {
   cm_label = ":ufs-rust-pdev-manifest"
 }

@@ -308,6 +308,13 @@ pub enum PowerModeStatus {
     PowerFatalError = 5,
 }
 
+impl PowerModeStatus {
+    /// Returns whether the power mode change completed without error.
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::PowerOk | Self::PowerLocal | Self::PowerRemote)
+    }
+}
+
 impl HostControllerStatusReg {
     /// Decodes the `utp_error_code` field into a typed [`UtpErrorCode`].
     pub fn error_code(&self) -> Option<UtpErrorCode> {

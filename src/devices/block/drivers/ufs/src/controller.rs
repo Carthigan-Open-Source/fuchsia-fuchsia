@@ -38,10 +38,10 @@ struct ControllerState<M: Mmio> {
     mmio: M,
     /// Set while a UIC command owns the UIC registers.
     uic_busy: bool,
-    /// Number of active [`AutoHibernateHoldGuard`]s holding Auto-Hibernate disabled across
+    /// Number of active [`AutoHibernateHoldGuard`]s holding auto-hibernate disabled across
     /// multi-DME sequences.
     ah8_hold_count: u32,
-    /// Configured `AHIT` register value (`0` when Auto-Hibernate is disabled). Cleared on hardware
+    /// Configured `AHIT` register value (`0` when auto-hibernate is disabled). Cleared on hardware
     /// while `uic_busy` is true or `ah8_hold_count > 0`.
     ah8_timer_raw: u32,
     /// Set once `configure_auto_hibernate` has logged the initial `AHIT` timer at `INFO` level so
@@ -83,14 +83,14 @@ impl<M: Mmio> ControllerState<M> {
         enable.write(&mut self.mmio);
     }
 
-    /// Disables Auto-Hibernate on hardware (`AHIT = 0`, `IE.UHESE = 0`, `IE.UHXSE = 0`,
+    /// Disables auto-hibernate on hardware (`AHIT = 0`, `IE.UHESE = 0`, `IE.UHXSE = 0`,
     /// <https://fxbug.dev/572020288>).
     fn disable_ah8(&mut self) {
         self.set_ah8_interrupts_enabled(false);
         AutoHibernateIdleTimerReg::from_raw(0).write(&mut self.mmio);
     }
 
-    /// Restores Auto-Hibernate on hardware (`AHIT` and `IE.UHESE`/`IE.UHXSE`) if configured and
+    /// Restores auto-hibernate on hardware (`AHIT` and `IE.UHESE`/`IE.UHXSE`) if configured and
     /// no UIC command or hold guard is active.
     fn restore_ah8(&mut self) {
         if self.is_ah8_enabled() {
@@ -179,6 +179,7 @@ impl<M: Mmio> ControllerState<M> {
 
 /// UfsController encapsulates low-level MMIO interactions with the UFS controller.
 pub struct UfsController<M: Mmio> {
+    /// Host controller registers, UIC busy state, auto-hibernate hold count, and interrupt state.
     state: Mutex<ControllerState<M>>,
     hibernate_error_count: AtomicU64,
     uic_error_count: AtomicU64,
@@ -282,7 +283,7 @@ impl<M: Mmio> UfsController<M> {
         });
     }
 
-    /// Returns the cumulative count of autonomous Auto-Hibernate enter/exit errors observed.
+    /// Returns the cumulative count of autonomous auto-hibernate enter/exit errors observed.
     pub fn hibernate_error_count(&self) -> u64 {
         // ORDERING: Standalone monotonic telemetry counter read by Inspect and tests.
         self.hibernate_error_count.load(Ordering::Relaxed)
@@ -332,7 +333,7 @@ impl<M: Mmio> UfsController<M> {
     }
 
     /// Reads and clears the active interrupt status bits it handles, logging error sources and
-    /// counting Auto-Hibernate, UIC, link-lost, and fatal controller/device errors.
+    /// counting auto-hibernate, UIC, link-lost, and fatal controller/device errors.
     pub fn fetch_and_clear_interrupts(&self) -> InterruptStatusReg {
         use InterruptStatusReg as Is;
         let mut state = self.state.lock();
@@ -364,20 +365,13 @@ impl<M: Mmio> UfsController<M> {
         }
         if !uic_busy && (status.uic_hibernate_enter_status() || status.uic_hibernate_exit_status())
         {
-            // Per UFSHCI 3.0/4.0 section 7.4.3, with autonomous AH8 enabled (`ah8_configured`)
-            // the controller raises `IS.UHES`/`IS.UHXS` only when an autonomous enter/exit
-            // fails; otherwise the transition failed if `HCS.UPMCRS` is not a valid hibernate
-            // status.
+            // Per UFSHCI 3.0/4.0 section 7.4.3, with autonomous auto-hibernate enabled
+            // (`ah8_configured`) the controller raises `IS.UHES`/`IS.UHXS` only when an autonomous
+            // enter/exit fails; otherwise the transition failed if `HCS.UPMCRS` is not a valid
+            // hibernate status.
             let hcs = HostControllerStatusReg::read(&state.mmio);
             hibernate_upmcrs = hcs.uic_power_mode_change_request_status();
-            let pm_ok = matches!(
-                hcs.power_mode_status(),
-                Some(
-                    PowerModeStatus::PowerOk
-                        | PowerModeStatus::PowerLocal
-                        | PowerModeStatus::PowerRemote
-                )
-            );
+            let pm_ok = hcs.power_mode_status().is_some_and(PowerModeStatus::is_success);
             let hibernate_events: [(fn(&Is) -> bool, fn(&mut Is, bool), &str); 2] = [
                 (Is::uic_hibernate_enter_status, Is::set_uic_hibernate_enter_status, "enter"),
                 (Is::uic_hibernate_exit_status, Is::set_uic_hibernate_exit_status, "exit"),
@@ -489,7 +483,7 @@ impl<M: Mmio> UfsController<M> {
         status
     }
 
-    /// Configures Auto-Hibernate (AH8) with an idle timer of about `timer_us` microseconds if
+    /// Configures auto-hibernate with an idle timer of about `timer_us` microseconds if
     /// supported. `timer_us == 0` disables auto-hibernate and clears `IE.UHESE`/`IE.UHXSE` before
     /// zeroing `AHIT` so software hibernate polling cannot race with the interrupt handler.
     pub fn configure_auto_hibernate(&self, timer_us: u32) {
@@ -523,13 +517,13 @@ impl<M: Mmio> UfsController<M> {
         }
     }
 
-    /// Returns whether autonomous Auto-Hibernate is currently active in hardware (`AHIT != 0` and
+    /// Returns whether autonomous auto-hibernate is currently active in hardware (`AHIT != 0` and
     /// not held off by an active UIC command or [`AutoHibernateHoldGuard`]).
     pub fn is_auto_hibernate_active(&self) -> bool {
         self.state.lock().is_ah8_enabled()
     }
 
-    /// Holds autonomous Auto-Hibernate (`AHIT = 0`, `IE.UHESE = 0`, `IE.UHXSE = 0`) disabled for
+    /// Holds autonomous auto-hibernate (`AHIT = 0`, `IE.UHESE = 0`, `IE.UHXSE = 0`) disabled for
     /// the lifetime of the returned [`AutoHibernateHoldGuard`] and waits for `HCS.UCRDY == 1`.
     /// Used around multi-command UIC sequences such as gear changes so `AHIT` is not restored
     /// between back-to-back `DME_GET`/`DME_SET` commands.
@@ -637,7 +631,7 @@ impl<M: Mmio> UfsController<M> {
         self.wait_for_hce(false).await
     }
 
-    /// Waits until `HCS.UCRDY` is 1 so any in-flight autonomous Auto-Hibernate transition has
+    /// Waits until `HCS.UCRDY` is 1 so any in-flight autonomous auto-hibernate transition has
     /// settled.
     pub async fn wait_uic_command_ready(
         &self,
@@ -650,7 +644,7 @@ impl<M: Mmio> UfsController<M> {
         .await
     }
 
-    /// Claims the UIC registers with Auto-Hibernate held disabled (`AHIT = 0`, `UHESE = 0`,
+    /// Claims the UIC registers with auto-hibernate held disabled (`AHIT = 0`, `UHESE = 0`,
     /// `UHXSE = 0`), waits for `HCS.UCRDY`, runs `before_issue`, and issues `command`.
     async fn issue_uic_with_guard(
         &self,
@@ -834,7 +828,7 @@ impl<M: Mmio> UfsController<M> {
     }
 }
 
-/// Scope guard that inhibits Auto-Hibernate (`AHIT`, <https://fxbug.dev/572020288>). Used to
+/// Scope guard that inhibits auto-hibernate (`AHIT`, <https://fxbug.dev/572020288>). Used to
 /// prevent hibernate during multi-command UIC sequences such as gear changes.
 #[must_use = "dropping the guard immediately re-enables Auto-Hibernate"]
 pub struct AutoHibernateHoldGuard<'a, M: Mmio> {
@@ -976,7 +970,7 @@ mod tests {
         assert!(ie.uic_hibernate_exit_status_enable());
 
         // While a DME command is in flight, AHIT is cleared to 0 and UHESE/UHXSE are disabled so
-        // autonomous AH8 cannot race with the UIC command.
+        // autonomous auto-hibernate cannot race with the UIC command.
         let hardware = thread::spawn(move || {
             assert!(wait_until(|| uic_opcode(&regs) == UicCommandOpcode::DmeGet as u32));
             assert_eq!(AutoHibernateIdleTimerReg::read(&regs).0, 0);
@@ -998,7 +992,7 @@ mod tests {
         assert!(ie.uic_hibernate_enter_status_enable());
         assert!(ie.uic_hibernate_exit_status_enable());
 
-        // Disabling AH8 clears UHESE/UHXSE and AHIT.
+        // Disabling auto-hibernate clears UHESE/UHXSE and AHIT.
         controller.configure_auto_hibernate(0);
         assert_eq!(controller.with_mmio(|mmio| AutoHibernateIdleTimerReg::read(mmio).0), 0);
         let ie = controller.with_mmio(|mmio| InterruptEnableReg::read(mmio));
@@ -1102,7 +1096,8 @@ mod tests {
             leftover: u32,
         }
         let cases = [
-            // Simulate an AH8 exit failure interrupt (IS.UHXS + UPMCRS = PWR_FATAL_ERROR).
+            // Simulate an auto-hibernate exit failure interrupt (IS.UHXS + UPMCRS =
+            // PWR_FATAL_ERROR).
             Case {
                 name: "AH8 exit failure",
                 uecpa: 0,

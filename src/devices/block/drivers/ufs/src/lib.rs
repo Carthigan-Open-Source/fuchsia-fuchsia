@@ -1,6 +1,16 @@
 // Copyright 2026 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
+
+// Lock order. Take locks in this order, and never take an earlier lock while holding a later one.
+//   1. `UfsServer::write_lock` (async): one client flag or attribute write and its cache update.
+//   2. `admin_lock` (async): one command at a time on the admin slot.
+//   3. `request_list` (sync): transfer slots and their DMA descriptors.
+//   4. `controller.state` (sync): host controller registers.
+// The RPMB `staging_vmo` lock (async) comes before `request_list` and is never held with 1 or 2.
+// The interrupt worker lock is always taken alone.
+// Sync locks are also taken on the I/O and interrupt threads, so never hold one across `.await`.
+#![deny(clippy::await_holding_lock)]
 #![cfg_attr(test, recursion_limit = "256")]
 
 //! Universal Flash Storage (UFS) host controller driver entry point and node topology.
@@ -60,7 +70,6 @@ use fuchsia_component::server::{ServiceFs, ServiceObj};
 use fuchsia_inspect::Inspector;
 use fuchsia_sync::Mutex;
 use futures::future::{FusedFuture, join_all};
-use futures::lock::Mutex as AsyncMutex;
 use futures::{FutureExt, StreamExt, TryStreamExt, select};
 use log::{error, info, warn};
 use mmio::Mmio;
@@ -115,6 +124,7 @@ struct RegisteredLun {
 
 /// Everything [`UfsDriver::bring_up_device`] creates once the device is initialized.
 struct BoundDevice {
+    device_manager: DeviceManager,
     inspector: Inspector,
     parent_node: Node,
     logical_units: Vec<LogicalUnit>,
@@ -133,12 +143,9 @@ enum Bus {
 
 /// Core UFS DFv2 driver state and owned node resources.
 ///
-/// Teardown order matters. [`Driver::stop`] closes new submissions, terminates the block sessions,
-/// drains remaining in-flight transfers, and quiesces the controller (`HCE = 0`, no more DMA)
-/// before stopping the IRQ thread, cancelling the async scope (stopping the I/O stall watchdog and
-/// FIDL/devfs servers), and releasing the parent bus, in that order. The field order below then
-/// governs the drop order: IRQ workers before the async scope, and both before the nodes and the
-/// processor that own the DMA buffers.
+/// [`Driver::stop`] tears down active work before `Self` is dropped. Field order governs drop
+/// order: `interrupt_workers` drops before `scope` so the interrupt thread is joined first, and
+/// both drop before the child nodes and `processor` that own the DMA buffers.
 pub struct UfsDriver {
     /// Dedicated OS thread(s) servicing hardware interrupts. Stopped after `quiesce()` in `stop()`.
     interrupt_workers: InterruptWorkers,
@@ -149,6 +156,8 @@ pub struct UfsDriver {
     _parent_node: Node,
     _logical_units: Vec<LogicalUnit>,
     _rpmb_node: Option<RpmbNode>,
+    /// Device state and its Inspect properties, kept alive after bring-up.
+    _device_manager: DeviceManager,
     bus: Bus,
     /// Quiesced in `stop()`.
     processor: Arc<TransferRequestProcessor<DriverMmio>>,
@@ -282,8 +291,10 @@ async fn apply_worker_scheduler_role(context: &DriverContext) {
     }
 }
 
-/// Serves the PHY driver's `Ufshci` callback stream: the `DME_SET`/`DME_GET` requests it issues
-/// against the host controller while `UfsPhy.Init` or `PrePowerModeChange` is in progress.
+/// Serves DME get/set requests from the PHY driver.
+///
+/// The PHY configures itself through the host controller, so it calls back into this driver
+/// while its own `Init` or `PrePowerModeChange` call is still in progress.
 async fn handle_ufshci_stream<M: Mmio + Send + Sync + 'static>(
     mut stream: fufs_phy::UfshciRequestStream,
     controller: Arc<UfsController<M>>,
@@ -474,9 +485,14 @@ impl UfsDriver {
         }
     }
 
-    /// Resets and enables the UFSHCI controller, initializes any attached M-PHY, and brings up the
-    /// UniPro link (see [`UfsController::link_startup`] for the retry policy). Disables `HCE` if
-    /// PHY initialization or link startup fails.
+    /// Enables the host controller and brings up the link.
+    ///
+    /// 1. Reset and enable the host controller. PHY setup uses DME commands, which need an
+    ///    enabled controller.
+    /// 2. Initialize the PHY.
+    /// 3. Start the link (see [`UfsController::link_startup`] for the retry policy).
+    ///
+    /// Disables the controller again if step 2 or 3 fails.
     async fn init_controller_and_link(
         mmio: DriverMmio,
         phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
@@ -491,11 +507,11 @@ impl UfsDriver {
         Ok(controller)
     }
 
-    /// Runs `UfsPhy.Init` (serving its `Ufshci` callbacks on `scope`) if a PHY is present.
+    /// Initializes the attached PHY, if any, and spawns its DME callback server on `scope`.
     ///
-    /// The `Ufshci` server outlives `Init`: the PHY keeps the channel for `PrePowerModeChange` and
-    /// only closes it on the next `Init` or on `PowerDown`, which ends the task. All remaining
-    /// tasks are cancelled by [`Driver::stop`].
+    /// The callback server outlives `Init`: the PHY keeps the channel for `PrePowerModeChange`
+    /// and closes it only on the next `Init` or on `PowerDown`, which ends the task. All
+    /// remaining tasks are cancelled by [`Driver::stop`].
     pub async fn init_phy<M: Mmio + Send + Sync + 'static>(
         controller: &Arc<UfsController<M>>,
         phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
@@ -517,8 +533,7 @@ impl UfsDriver {
         Ok(())
     }
 
-    /// Runs `UfsPhy.Init` (serving its `Ufshci` callbacks on `scope`) if a PHY is present, then
-    /// `DME_LINKSTARTUP`.
+    /// Initializes the attached PHY, if any, and starts the link.
     async fn init_phy_and_link(
         controller: &Arc<UfsController<DriverMmio>>,
         phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
@@ -852,6 +867,7 @@ impl UfsDriver {
             _parent_node: bound.parent_node,
             _logical_units: bound.logical_units,
             _rpmb_node: bound.rpmb_node,
+            _device_manager: bound.device_manager,
             bus,
             processor,
             block_servers: bound.block_servers,
@@ -940,8 +956,8 @@ impl UfsDriver {
 
         let (rpmb_server, rpmb_node) =
             Self::init_rpmb(&parent_node, &mut service_fs, &device_manager, processor).await;
-        let device_manager = Arc::new(AsyncMutex::new(device_manager));
-        let ufs_server = Arc::new(UfsServer::new(Arc::clone(processor), device_manager));
+        let ufs_server =
+            Arc::new(UfsServer::new(Arc::clone(processor), Arc::clone(device_manager.flags())));
         Self::serve_outgoing_services(
             context,
             scope,
@@ -951,7 +967,14 @@ impl UfsDriver {
             Arc::clone(&block_servers),
             connector_servers,
         )?;
-        Ok(BoundDevice { inspector, parent_node, logical_units, rpmb_node, block_servers })
+        Ok(BoundDevice {
+            device_manager,
+            inspector,
+            parent_node,
+            logical_units,
+            rpmb_node,
+            block_servers,
+        })
     }
 }
 
@@ -974,11 +997,15 @@ impl Driver for UfsDriver {
     }
 
     async fn stop(&self) {
-        // Close new submissions, terminate all block sessions (stopping FIFO loops immediately and
-        // waiting up to `drain_deadline` for their active requests to complete while the IRQ thread
-        // is running), drain any remaining in-flight transfers, and quiesce the controller
-        // (`HCE = 0`, stopping DMA and failing any wedged slots so `terminate` is guaranteed to
-        // unblock) before tearing down the IRQ thread, async scope, and parent bus.
+        // Shut down in order:
+        // 1. Close new submissions so callers fail fast while active slots finish.
+        // 2. Terminate block sessions up to `drain_deadline` so FIFO loops stop reading requests.
+        // 3. Drain remaining in-flight transfers while interrupts are still running.
+        // 4. Quiesce the controller (`HCE = 0`) so DMA stops and stuck slots fail, unblocking any
+        //    session still terminating.
+        // 5. Stop the interrupt thread now that no more completions can arrive.
+        // 6. Cancel the async scope to stop the timeout task and FIDL/devfs servers.
+        // 7. Release the parent bus (interconnect vote or PCI bus mastering).
         self.processor.close_submissions();
         let drain_deadline = zx::MonotonicInstant::after(COMMAND_TIMEOUT);
         let mut terminate_sessions = pin!(
@@ -1003,6 +1030,7 @@ impl Driver for UfsDriver {
         if let Err(e) = self.processor.quiesce().await {
             error!(err:? = e; "Failed to quiesce UFS controller");
         }
+        // Join any session whose active slot was wedged until `quiesce()` failed it.
         if !terminate_sessions.is_terminated() {
             terminate_sessions.await;
         }
@@ -1018,6 +1046,7 @@ driver_register!(UfsDriver);
 /// without hopping through the driver's async executor.
 #[derive(Default)]
 struct InterruptWorkers {
+    /// Interrupt handles and worker thread join handles.
     inner: Mutex<InterruptWorkersInner>,
     /// Set by [`InterruptWorkers::take_and_destroy`] to signal worker threads to exit cleanly.
     stop_requested: Arc<AtomicBool>,
