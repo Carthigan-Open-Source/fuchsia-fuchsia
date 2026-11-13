@@ -75,6 +75,50 @@ class CheckLoasRestrictionsTest(unittest.TestCase):
                 loas.RestrictionType.UNRESTRICTED,
             ),
             (
+                "[AcctRestrictions]: {\n"
+                "  destination_restriction: {\n"
+                "    destination_permissions: {\n"
+                "      type: CORP\n"
+                "    }\n"
+                "    destination_permissions: {\n"
+                "      type: PROD\n"
+                "    }\n"
+                "  }\n"
+                "}\n",
+                loas.RestrictionType.UNRESTRICTED,
+            ),
+            (
+                "[AcctRestrictions] {\n"
+                "  destination_restriction {\n"
+                "    destination_permissions {\n"
+                "      type: PROD\n"
+                "    }\n"
+                "  }\n"
+                "}\n",
+                loas.RestrictionType.UNRESTRICTED,
+            ),
+            (
+                "[AcctRestrictions]: {\n"
+                "  destination_restriction: {\n"
+                "    destination_permissions: {\n"
+                "      type: CORP\n"
+                "    }\n"
+                "  }\n"
+                "}\n",
+                loas.RestrictionType.RESTRICTED,
+            ),
+            (
+                "[AcctRestrictions]: {\n"
+                "  destination_restriction: {\n"
+                "    destination_permissions: {\n"
+                "      type: PROD\n"
+                "    }\n"
+                "  }\n"
+                "  restricted_role: true\n"
+                "}\n",
+                loas.RestrictionType.RESTRICTED,
+            ),
+            (
                 "[AcctRestrictions]: {\n  restricted_role: true\n  destination_permissions: {\n    type: CORP\n  }\n}\n",
                 loas.RestrictionType.RESTRICTED,
             ),

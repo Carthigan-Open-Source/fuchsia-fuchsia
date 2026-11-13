@@ -26,6 +26,12 @@ _CORP_DEST_PERM_RE = re.compile(
     r"\[AcctRestrictions\]:?\s*\{\s*"
     r"destination_permissions:?\s*\{\s*type:\s*CORP\s*\}\s*\}"
 )
+_DEST_RESTRICTION_PROD_RE = re.compile(
+    r"\[AcctRestrictions\]:?\s*\{\s*"
+    r"destination_restriction:?\s*\{[\s\S]*?"
+    r"destination_permissions:?\s*\{\s*type:\s*PROD\b"
+)
+_RESTRICTED_ROLE_RE = re.compile(r"\brestricted_role:\s*true\b")
 
 
 class LoasError(Exception):
@@ -161,9 +167,12 @@ def ensure_loas(
 
 def _classify_loas2(output: str) -> RestrictionType:
     """Classifies LOAS2 restrictions from gcertstatus (or credential_printer) output text."""
+    if _RESTRICTED_ROLE_RE.search(output) is not None:
+        return RestrictionType.RESTRICTED
     if (
         _EMPTY_ACCT_RESTRICTIONS_RE.search(output) is not None
         or _CORP_DEST_PERM_RE.search(output) is not None
+        or _DEST_RESTRICTION_PROD_RE.search(output) is not None
     ):
         return RestrictionType.UNRESTRICTED
     return RestrictionType.RESTRICTED
