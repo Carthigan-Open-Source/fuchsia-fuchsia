@@ -28,7 +28,7 @@ test_suite(
         "//src/ui/bin/virtual_keyboard_manager/tests",
         "//src/ui/input/lib/injector/tests",
         "//src/ui/lib/debug_telemetry:tests",
-        "//src/ui/lib/diagnostic_overlay:tests",
+        # TODO(https://fxbug.dev/584843931): //src/ui/lib/diagnostic_overlay:tests runs from BUILD.gn until //src/lib/vulkan has a Ninja edge for Bazel builds.
         "//src/ui/lib/focus_chain_provider:tests",
         "//src/ui/lib/input_pipeline:tests",
         "//src/ui/lib/scene_management:tests",

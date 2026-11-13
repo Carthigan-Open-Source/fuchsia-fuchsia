@@ -364,7 +364,7 @@ pub fn spawn_media_buttons_listener_with_registry(
     registry: DeviceListenerRegistryProxy,
     sender: UnboundedSender<OverlayEvent>,
 ) -> fasync::Task<()> {
-    fasync::Task::local(async move {
+    fasync::Task::spawn(async move {
         let (listener_client, mut listener_stream) = create_request_stream();
         match registry.register_listener(listener_client).await {
             Ok(()) => info!("Registered diagnostic_overlay media buttons listener."),
