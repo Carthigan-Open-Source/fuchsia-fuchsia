@@ -310,9 +310,9 @@ constexpr void AppendGnuHashWords(std::vector<Addr>& out, std::span<const uint32
       out.push_back(w);
     }
   } else {
-    ASSERT_EQ(words.size() % 2u, 0u);
     for (size_t i = 0; i < words.size(); i += 2) {
-      out.push_back(WordPair<Addr>(words[i], words[i + 1]));
+      uint32_t second = i + 1 < words.size() ? words[i + 1] : 0;
+      out.push_back(WordPair<Addr>(words[i], second));
     }
   }
 }
@@ -432,6 +432,91 @@ TYPED_TEST(ElfldltlSymbolTests, GnuHashCollisionsAndEmptyBuckets) {
   elfldltl::GnuHash<Elf> empty_gnu_hash(empty_table);
   EXPECT_EQ(empty_gnu_hash.symtab_size(), 3u);
   EXPECT_TRUE(std::ranges::empty(empty_gnu_hash.AllBuckets()));
+}
+
+TYPED_TEST(ElfldltlSymbolTests, GnuHashOddWordCounts) {
+  using Elf = TestFixture::Elf;
+  using Addr = Elf::Addr;
+  using size_type = Elf::size_type;
+
+  constexpr uint32_t kHash = 0x12345678;
+
+  // Odd nbucket (1) with empty chain (1 uint32_t zero-padded to Addr).
+  {
+    std::vector<Addr> table;
+    const uint32_t header[] = {1, 2, 1, 5};
+    AppendGnuHashWords(table, header);
+    table.push_back(Addr{0});
+    const uint32_t body[] = {0};
+    AppendGnuHashWords(table, body);
+
+    ASSERT_TRUE(elfldltl::GnuHash<Elf>::Valid(table));
+    elfldltl::GnuHash<Elf> gnu_hash(table);
+    EXPECT_EQ(gnu_hash.symtab_size(), 2u);
+    EXPECT_TRUE(std::ranges::empty(gnu_hash.AllBuckets()));
+    EXPECT_TRUE(std::ranges::empty(gnu_hash.Bucket(kHash)));
+  }
+
+  // Odd nbucket (1) with 2 chain entries (3 uint32_t words total).
+  {
+    std::vector<Addr> table;
+    const uint32_t header[] = {1, 1, 1, 5};
+    AppendGnuHashWords(table, header);
+    table.push_back(~size_type{});
+    const uint32_t body[] = {
+        1,            // bucket 0 -> symndx 1..2
+        kHash & ~1u,  // symndx 1
+        kHash | 1u,   // symndx 2 (end of bucket 0)
+    };
+    AppendGnuHashWords(table, body);
+
+    ASSERT_TRUE(elfldltl::GnuHash<Elf>::Valid(table));
+    elfldltl::GnuHash<Elf> gnu_hash(table);
+    EXPECT_EQ(gnu_hash.symtab_size(), 3u);
+
+    std::vector<uint32_t> indices;
+    for (auto bucket : gnu_hash.AllBuckets()) {
+      for (uint32_t symndx : bucket) {
+        indices.push_back(symndx);
+      }
+    }
+    EXPECT_THAT(indices, ::testing::ElementsAre(1u, 2u));
+
+    std::vector<uint32_t> bucket_indices;
+    for (uint32_t symndx : gnu_hash.Bucket(kHash)) {
+      bucket_indices.push_back(symndx);
+    }
+    EXPECT_THAT(bucket_indices, ::testing::ElementsAre(1u, 2u));
+  }
+
+  // Even nbucket (2) with 3 chain entries (5 uint32_t words total, no trailing
+  // RODATA).
+  {
+    std::vector<Addr> table;
+    const uint32_t header[] = {2, 1, 1, 5};
+    AppendGnuHashWords(table, header);
+    table.push_back(~size_type{});
+    const uint32_t body[] = {
+        1,            // bucket 0 -> symndx 1..2
+        3,            // bucket 1 -> symndx 3
+        kHash & ~1u,  // symndx 1
+        kHash | 1u,   // symndx 2 (end of bucket 0)
+        kHash | 1u,   // symndx 3 (end of bucket 1)
+    };
+    AppendGnuHashWords(table, body);
+
+    ASSERT_TRUE(elfldltl::GnuHash<Elf>::Valid(table));
+    elfldltl::GnuHash<Elf> gnu_hash(table);
+    EXPECT_EQ(gnu_hash.symtab_size(), 4u);
+
+    std::vector<uint32_t> indices;
+    for (auto bucket : gnu_hash.AllBuckets()) {
+      for (uint32_t symndx : bucket) {
+        indices.push_back(symndx);
+      }
+    }
+    EXPECT_THAT(indices, ::testing::ElementsAre(1u, 2u, 3u));
+  }
 }
 
 }  // namespace
