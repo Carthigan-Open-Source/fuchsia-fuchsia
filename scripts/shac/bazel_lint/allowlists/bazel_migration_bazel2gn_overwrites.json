@@ -354,6 +354,13 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
+            "path": "src/testing/end_to_end/mobly_driver/BUILD.bazel",
+            "targets": [
+                "mobly_driver"
+            ]
+        },
+        {
+            "bug": "https://fxbug.dev/584376026",
             "path": "src/ui/scenic/lib/flatland/testing/BUILD.bazel",
             "targets": [
                 "build_display_realm"

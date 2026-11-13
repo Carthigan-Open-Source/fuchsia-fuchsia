@@ -1,0 +1,66 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+
+package(default_applicable_licenses = ["//:license"])
+
+# GN python_library specifies source_root; Bazel uses package-relative srcs and imports = ["."].
+# TODO(https://fxbug.dev/584376026): bazel2gn does not translate py_library source_root or strip it from srcs.
+# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
+# Keep mypy in GN: Pyrefly is disabled for this library, and GN-only consumers
+# that run mypy (e.g. tests/unit_tests/driver:base_test) need type information
+# from it.
+# @bazel2gn:raw_attribute:source_root = "//src/testing/end_to_end/mobly_driver/mobly_driver"
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "mobly_driver",
+    srcs = [
+        # TODO(https://fxbug.dev/584376026): bazel2gn does not strip source_root from srcs.
+        "mobly_driver/__init__.py",  # @bazel2gn:path_overwrite:__init__.py
+        # TODO(https://fxbug.dev/584376026): bazel2gn does not strip source_root from srcs.
+        "mobly_driver/api/__init__.py",  # @bazel2gn:path_overwrite:api/__init__.py
+        # TODO(https://fxbug.dev/584376026): bazel2gn does not strip source_root from srcs.
+        "mobly_driver/api/api_ffx.py",  # @bazel2gn:path_overwrite:api/api_ffx.py
+        # TODO(https://fxbug.dev/584376026): bazel2gn does not strip source_root from srcs.
+        "mobly_driver/api/api_infra.py",  # @bazel2gn:path_overwrite:api/api_infra.py
+        # TODO(https://fxbug.dev/584376026): bazel2gn does not strip source_root from srcs.
+        "mobly_driver/api/api_mobly.py",  # @bazel2gn:path_overwrite:api/api_mobly.py
+        # TODO(https://fxbug.dev/584376026): bazel2gn does not strip source_root from srcs.
+        "mobly_driver/driver/__init__.py",  # @bazel2gn:path_overwrite:driver/__init__.py
+        # TODO(https://fxbug.dev/584376026): bazel2gn does not strip source_root from srcs.
+        "mobly_driver/driver/base.py",  # @bazel2gn:path_overwrite:driver/base.py
+        # TODO(https://fxbug.dev/584376026): bazel2gn does not strip source_root from srcs.
+        "mobly_driver/driver/common.py",  # @bazel2gn:path_overwrite:driver/common.py
+        # TODO(https://fxbug.dev/584376026): bazel2gn does not strip source_root from srcs.
+        "mobly_driver/driver/infra.py",  # @bazel2gn:path_overwrite:driver/infra.py
+        # TODO(https://fxbug.dev/584376026): bazel2gn does not strip source_root from srcs.
+        "mobly_driver/driver/local.py",  # @bazel2gn:path_overwrite:driver/local.py
+        # TODO(https://fxbug.dev/584376026): bazel2gn does not strip source_root from srcs.
+        "mobly_driver/driver_factory.py",  # @bazel2gn:path_overwrite:driver_factory.py
+    ],
+    imports = ["."],
+    tags = ["no-pyrefly"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/testing/end_to_end/mobly_driver/tests/unit_tests:__subpackages__"],
+    deps = [
+        "//scripts/lib/logging_utils",
+        "//src/testing/end_to_end/libs",
+        "//third_party/mobly:mobly_no_testonly",
+    ],
+)
+
+# Mobly Driver Python binary definition.
+# GN host_test_data("mobly_driver_test_data_target") expects output_name = "mobly_driver.pyz".
+# @bazel2gn:raw_attribute:output_name = "mobly_driver.pyz"
+py_binary(
+    name = "mobly_driver_binary_target",
+    testonly = True,
+    srcs = ["main.py"],
+    main = "main.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":mobly_driver"],
+)
