@@ -411,6 +411,12 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments, pkgPath 
 		}
 		return linuxResourceToGN(expr)
 	}
+	if bazelRule == "icu_fuchsia_package" {
+		if len(rawAttrs) > 0 {
+			return nil, fmt.Errorf("raw_attribute annotation is not supported on %s", bazelRule)
+		}
+		return icuFuchsiaPackageToGN(expr)
+	}
 
 	attrsToOmit := attrsToOmitByRules[bazelRule]
 	unsupportedAttrs := unsupportedAttrsByRules[bazelRule]
@@ -465,7 +471,7 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments, pkgPath 
 		// require a string literal so that `fx_packaged_binary` and
 		// `linux_resource` lookups (see `indexGNBinaries`) see the same name as
 		// GN, and reject a conflicting raw `output_name` annotation.
-		if (bazelRule == "fx_cc_binary" || bazelRule == "fx_cc_test_binary") && ident.Name == "gn_output_name" {
+		if (bazelRule == "fx_cc_binary" || bazelRule == "fx_cc_test_binary" || bazelRule == "icu_executable") && ident.Name == "gn_output_name" {
 			if _, err := stringLiteralValue(binaryExpr.Y); err != nil {
 				return nil, fmt.Errorf("gn_output_name of %s must be a string literal: %v", bazelRule, err)
 			}
@@ -948,7 +954,7 @@ func attrAssignmentToGN(expr *syntax.BinaryExpr, bazelRule string, compiledActio
 	switch attrName {
 	case "visibility":
 		transformers = append(transformers, bazelVisibilityToGN)
-	case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "source_deps":
+	case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "source_deps", "icu_deps", "icu_public_deps", "subpackages", "public_configs":
 		transformers = append(transformers, bazelDepToGN)
 	case "files":
 		if bazelRule == "resource_group" || bazelRule == "fuchsia_package_resource_group" {
@@ -983,7 +989,7 @@ func attrAssignmentToGN(expr *syntax.BinaryExpr, bazelRule string, compiledActio
 			transformers = append(transformers, bazelFilePathsToGN)
 		}
 	case "manifest":
-		if isFxManifestRule(bazelRule) {
+		if isFxManifestRule(bazelRule) || bazelRule == "icu_fuchsia_component" {
 			transformers = append(transformers, bazelManifestToGN(bazelRule))
 		}
 	case "depfile":
@@ -1026,8 +1032,8 @@ func attrAssignmentToGN(expr *syntax.BinaryExpr, bazelRule string, compiledActio
 			transformers = append(transformers, bazelFilePathsToGN)
 		}
 	case "source":
-		// `bind_library()` takes a file label in Bazel and a file path in GN.
-		if bazelRule == "bind_library" {
+		// `bind_library()` and `intl_strings()` take a file label in Bazel and a file path in GN.
+		if bazelRule == "bind_library" || bazelRule == "intl_strings" {
 			transformers = append(transformers, bazelFilePathsToGN)
 		}
 	case "amendments_path", "template_path":

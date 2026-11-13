@@ -333,6 +333,32 @@ another un-skipped target).
     `fx_cc_binary()`, and `fx_cc_test_binary()`), `data` maps to GN
     `data_deps`.
 
+#### ICU and internationalization rules
+
+ICU flavor-aware rules (`icu_source_set()`, `icu_executable()`,
+`icu_fuchsia_component()`, `icu_fuchsia_package()`, `icu_group()`, and
+`third_party_icu_headers()` from `//build/bazel/rules/icu:*`) and
+`intl_strings()` (from `//build/bazel/rules/intl:intl_strings.bzl`) sync to
+their GN counterparts in `//build/icu/*.gni` and `//build/intl/intl_strings.gni`:
+
+*   `icu_source_set()` uses the same attribute mappings as `fx_cc_library()`
+    (`srcs` to `sources`, `hdrs` to `public`, `deps` to `public_deps`,
+    `implementation_deps` to `deps`), and passes `icu_deps` and
+    `icu_public_deps` through with dependency label translation.
+*   `icu_executable()` uses the same attribute mappings as `fx_cc_binary()`,
+    and passes `output_name`, `icu_deps`, and `icu_public_deps` through.
+*   `icu_fuchsia_component()` and `icu_group()` pass `icu_deps` and
+    `icu_public_deps` through with dependency label translation
+    (`icu_fuchsia_component()` also translates `manifest` / `compiled_manifest`
+    and omits `includes`).
+*   `icu_fuchsia_package()` merges `components` and `resources` into `deps`,
+    `icu_components` and `icu_resources` into `icu_deps`, and translates
+    `validate_elf_binaries` into `disable_elf_binaries_checks`.
+*   `third_party_icu_headers()` passes `headers` and `icu_assembly` through.
+*   `intl_strings()` converts `source` to a GN file path and passes
+    `source_locale`, `output_locales`, `library`, and `same_dir_locales`
+    through.
+
 #### Starnix Linux binaries
 
 Starnix Linux binaries and shared objects packaged into Fuchsia components use

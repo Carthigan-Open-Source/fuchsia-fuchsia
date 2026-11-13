@@ -668,6 +668,191 @@ measure_tape("rust_measure_tape_for_foo") {
 	]
 }`,
 		},
+		{
+			name: "ICU and intl_strings targets",
+			bazel: `load("//build/bazel/rules/icu:icu_executable.bzl", "icu_executable")
+load("//build/bazel/rules/icu:icu_fuchsia_component.bzl", "icu_fuchsia_component")
+load("//build/bazel/rules/icu:icu_fuchsia_package.bzl", "icu_fuchsia_package")
+load("//build/bazel/rules/icu:icu_group.bzl", "icu_group")
+load("//build/bazel/rules/icu:icu_source_set.bzl", "icu_source_set")
+load("//build/bazel/rules/icu:third_party_icu_headers.bzl", "third_party_icu_headers")
+load("//build/bazel/rules/intl:intl_strings.bzl", "intl_strings")
+
+third_party_icu_headers(
+	name = "icu_headers",
+	headers = [
+		"third_party/icu/source/common/unicode/ucnv.h",
+		"third_party/icu/source/i18n/unicode/msgfmt.h",
+	],
+	icu_assembly = True,
+)
+
+intl_strings(
+	name = "l10n",
+	library = "fuchsia.intl.l10n",
+	output_locales = [
+		"en",
+		"fr",
+	],
+	same_dir_locales = False,
+	source = ":strings.xml",
+	source_locale = "en",
+)
+
+icu_source_set(
+	name = "lib",
+	srcs = [
+		"run.cc",
+		"run.h",
+	],
+	hdrs = ["public.h"],
+	alwayslink = True,
+	includes = ["include"],
+	copts = ["-Wno-conversion"],
+	icu_deps = [":icu_headers"],
+	icu_public_deps = ["//src/lib/intl/lookup/cpp:lib"],
+	implementation_deps = ["//sdk/lib/syslog/cpp"],
+	deps = [
+		":fuchsia.intl.l10n_hlcpp",
+		"@com_google_googletest//:gtest_prod",
+	],
+)
+
+icu_executable(
+	name = "bin",
+	srcs = ["main.cc"],
+	output_name = "my_icu_bin",
+	icu_deps = [":lib"],
+	icu_public_deps = ["//src/intl/intl_services:lib"],
+	deps = ["//sdk/lib/syslog/cpp"],
+)
+
+icu_fuchsia_component(
+	name = "component",
+	component_name = "my-icu-component",
+	includes = ["//sdk/lib/syslog:client.shard"],
+	manifest = ":meta/my_icu_component.cml",
+	icu_deps = [
+		":bin",
+		"//src/lib/icu:icudtl",
+	],
+	deps = [":l10n_l10n_assets"],
+)
+
+icu_fuchsia_package(
+	name = "pkg",
+	package_name = "my-icu-pkg",
+	components = [":extra_component"],
+	icu_components = [":component"],
+	icu_resources = [":extra_icu_res"],
+	resources = [":config_values"],
+	subpackages = ["//src/lib/icu/tzdata:icu_tzdata_package"],
+	validate_elf_binaries = False,
+	validate_structured_config = True,
+)
+
+icu_group(
+	name = "all",
+	icu_deps = [":pkg"],
+	icu_public_deps = [":lib"],
+	public_deps = [":l10n"],
+)`,
+			wantGN: `third_party_icu_headers("icu_headers") {
+	headers = [
+		"third_party/icu/source/common/unicode/ucnv.h",
+		"third_party/icu/source/i18n/unicode/msgfmt.h",
+	]
+	icu_assembly = true
+}
+intl_strings("l10n") {
+	library = "fuchsia.intl.l10n"
+	output_locales = [
+		"en",
+		"fr",
+	]
+	same_dir_locales = false
+	source = "strings.xml"
+	source_locale = "en"
+}
+icu_source_set("lib") {
+	sources = [
+		"run.cc",
+		"run.h",
+	]
+	public = [
+		"public.h",
+	]
+	configs += [
+		"//build/config:Wno-conversion",
+	]
+	icu_deps = [
+		":icu_headers",
+	]
+	icu_public_deps = [
+		"//src/lib/intl/lookup/cpp:lib",
+	]
+	deps = [
+		"//sdk/lib/syslog/cpp",
+	]
+	public_deps = [
+		":fuchsia.intl.l10n_hlcpp",
+		"//third_party/googletest:gtest_prod",
+	]
+}
+icu_executable("bin") {
+	sources = [
+		"main.cc",
+	]
+	output_name = "my_icu_bin"
+	icu_deps = [
+		":lib",
+	]
+	icu_public_deps = [
+		"//src/intl/intl_services:lib",
+	]
+	deps = [
+		"//sdk/lib/syslog/cpp",
+	]
+}
+icu_fuchsia_component("component") {
+	component_name = "my-icu-component"
+	manifest = "meta/my_icu_component.cml"
+	icu_deps = [
+		":bin",
+		"//src/lib/icu:icudtl",
+	]
+	deps = [
+		":l10n_l10n_assets",
+	]
+}
+icu_fuchsia_package("pkg") {
+	package_name = "my-icu-pkg"
+	icu_deps = [
+		":component",
+		":extra_icu_res",
+	]
+	deps = [
+		":extra_component",
+		":config_values",
+	]
+	subpackages = [
+		"//src/lib/icu/tzdata:icu_tzdata_package",
+	]
+	disable_elf_binaries_checks = true
+	validate_structured_config = true
+}
+icu_group("all") {
+	icu_deps = [
+		":pkg",
+	]
+	icu_public_deps = [
+		":lib",
+	]
+	public_deps = [
+		":l10n",
+	]
+}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := toSyntaxFile(t, tc.bazel)

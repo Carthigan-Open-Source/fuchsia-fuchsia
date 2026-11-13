@@ -142,6 +142,15 @@ var bazelRuleToGNTemplate = map[string]string{
 	"ffx_plugin":          "ffx_plugin",
 	"go_binary_host_tool": "go_binary",
 
+	// ICU and internationalization
+	"icu_executable":          "icu_executable",
+	"icu_fuchsia_component":   "icu_fuchsia_component",
+	"icu_fuchsia_package":     "icu_fuchsia_package",
+	"icu_group":               "icu_group",
+	"icu_source_set":          "icu_source_set",
+	"intl_strings":            "intl_strings",
+	"third_party_icu_headers": "third_party_icu_headers",
+
 	// IDK
 	"idk_cc_shared_library":      "sdk_shared_library",
 	"idk_cc_shared_library_zx":   "zx_library", // With `sdk="shared"` and `sdk_publishable = "partner"`.
@@ -258,6 +267,7 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// `"//build/config:default_include_dirs"` in GN.
 	"cc_library":               {"includes": true},
 	"fx_cc_library":            {"includes": true},
+	"icu_source_set":           {"includes": true, "alwayslink": true},
 	"idk_cc_source_library":    {"includes": true},
 	"idk_cc_shared_library":    {"version_script": true},
 	"idk_cc_shared_library_zx": {"version_script": true},
@@ -282,6 +292,7 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	"fx_component_manifest_with_expectations": {"includes": true},
 	"fx_compiled_manifest":                    {"includes": true},
 	"fx_expectations":                         {"includes": true},
+	"icu_fuchsia_component":                   {"includes": true},
 	// `ccLinkStubFromIfsFileOutputName()` requires `system_provided = True`,
 	// which GN `ifs_shared_library()` implies, and converts `stub_name` to GN
 	// `output_name`.
@@ -601,6 +612,8 @@ var attrMapsByRules = map[string]map[string]string{
 	// expects as `public_deps`.
 	"fx_cc_library_headers": ccLibAttrMap,
 	"fx_cc_test_binary":     fxCcBinaryAttrMap,
+	"icu_executable":        fxCcBinaryAttrMap,
+	"icu_source_set":        fxCcLibAttrMap,
 
 	// C++ Zircon
 	// These macros wrap `fx_cc_library()` and support `build_flags`.
@@ -644,6 +657,7 @@ var attrMapsByRules = map[string]map[string]string{
 	// Components
 	"fuchsia_structured_config_rust_lib":        structuredConfigRustLibAttrMap,
 	"fx_component":                              fxComponentAttrMap,
+	"icu_fuchsia_component":                     fxComponentAttrMap,
 	internalFxTestComponentRule:                 fxComponentAttrMap,
 	internalFxTestComponentWithExpectationsRule: fxComponentAttrMap,
 
