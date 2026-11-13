@@ -43,6 +43,7 @@
 #include <linux/uinput.h>
 
 #include "src/lib/files/file.h"
+#include "src/lib/files/file_descriptor.h"
 #include "src/lib/fxl/strings/split_string.h"
 #include "src/lib/fxl/strings/string_number_conversions.h"
 #include "src/lib/fxl/strings/string_printf.h"
@@ -421,22 +422,86 @@ ScopedTempSymlink::~ScopedTempSymlink() {
   }
 }
 
-ScopedPerfEventParanoid::ScopedPerfEventParanoid(int value) {
-  if (!files::ReadFileToString(kPerfEventParanoidPath, &previous_value_)) {
-    ADD_FAILURE() << kPerfEventParanoidPath << ": " << strerror(errno);
+namespace {
+
+fit::result<int, std::string> ReadSysctl(const std::string &path) {
+  fbl::unique_fd fd(HANDLE_EINTR(open(path.c_str(), O_RDONLY)));
+  if (!fd.is_valid()) {
+    return fit::error(errno);
+  }
+  std::string content;
+  if (!files::ReadFileDescriptorToString(fd.get(), &content)) {
+    return fit::error(errno);
+  }
+  return fit::ok(std::move(content));
+}
+
+fit::result<int> WriteSysctl(const std::string &path, std::string_view value) {
+  fbl::unique_fd fd(HANDLE_EINTR(open(path.c_str(), O_WRONLY | O_TRUNC)));
+  if (!fd.is_valid() || !fxl::WriteFileDescriptor(fd.get(), value.data(), value.size())) {
+    return fit::error(errno);
+  }
+  return fit::ok();
+}
+
+}  // namespace
+
+ScopedSysctl::ScopedSysctl(std::string path) : path_(std::move(path)) {
+  auto prev = ReadSysctl(path_);
+  if (prev.is_error()) {
+    int err = prev.error_value();
+    ADD_FAILURE() << path_ << ": " << strerror(err);
+    errno = err;
     return;
   }
-  if (!files::WriteFile(kPerfEventParanoidPath, std::to_string(value))) {
-    ADD_FAILURE() << kPerfEventParanoidPath << ": " << strerror(errno);
-    return;
-  }
+  previous_value_ = std::move(prev.value());
   restore_ = true;
 }
 
-ScopedPerfEventParanoid::~ScopedPerfEventParanoid() {
-  if (restore_) {
-    EXPECT_TRUE(files::WriteFile(kPerfEventParanoidPath, previous_value_)) << strerror(errno);
+ScopedSysctl::ScopedSysctl(std::string path, std::string_view value)
+    : ScopedSysctl(std::move(path)) {
+  if (!restore_) {
+    return;
   }
+  if (auto res = WriteSysctl(path_, value); res.is_error()) {
+    int err = res.error_value();
+    ADD_FAILURE() << path_ << ": " << strerror(err);
+    errno = err;
+    restore_ = false;
+  }
+}
+
+ScopedSysctl::ScopedSysctl(ScopedSysctl &&other) noexcept
+    : path_(std::move(other.path_)),
+      previous_value_(std::move(other.previous_value_)),
+      restore_(other.restore_) {
+  other.restore_ = false;
+}
+
+ScopedSysctl &ScopedSysctl::operator=(ScopedSysctl &&other) noexcept {
+  if (this != &other) {
+    Restore();
+    path_ = std::move(other.path_);
+    previous_value_ = std::move(other.previous_value_);
+    restore_ = other.restore_;
+    other.restore_ = false;
+  }
+  return *this;
+}
+
+ScopedSysctl::~ScopedSysctl() { Restore(); }
+
+void ScopedSysctl::Restore() {
+  if (restore_) {
+    if (auto res = WriteSysctl(path_, previous_value_); res.is_error()) {
+      ADD_FAILURE() << path_ << ": " << strerror(res.error_value());
+    }
+    restore_ = false;
+  }
+}
+
+ScopedSysctl ScopedSysctl::PerfEventParanoid(int value) {
+  return ScopedSysctl(kPerfEventParanoidPath, std::to_string(value));
 }
 
 void waitForChildSucceeds(unsigned int waitFlag, int cloneFlags, int (*childRunFunction)(void *),

@@ -353,9 +353,8 @@ class SyslogAccessTest : public ::testing::TestWithParam<std::tuple<bool, bool, 
         GetParam();
 
     EXPECT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS), SyscallSucceeds());
-    ASSERT_TRUE(
-        files::ReadFileToString("/proc/sys/kernel/dmesg_restrict", &previous_dmesg_restrict_));
-    ASSERT_TRUE(files::WriteFile("/proc/sys/kernel/dmesg_restrict", dmesg_restrict_ ? "1" : "0"));
+    dmesg_restrict_sysctl_.emplace("/proc/sys/kernel/dmesg_restrict", dmesg_restrict_ ? "1" : "0");
+    ASSERT_TRUE(dmesg_restrict_sysctl_->is_valid());
     if (!is_root_) {
       EXPECT_THAT(seteuid(1), SyscallSucceeds());
     }
@@ -388,7 +387,7 @@ class SyslogAccessTest : public ::testing::TestWithParam<std::tuple<bool, bool, 
     test_helper::SetCapabilityEffective(CAP_SYS_ADMIN);
     test_helper::SetCapabilityEffective(CAP_DAC_OVERRIDE);
     test_helper::SetCapabilityEffective(CAP_DAC_READ_SEARCH);
-    EXPECT_TRUE(files::WriteFile("/proc/sys/kernel/dmesg_restrict", previous_dmesg_restrict_));
+    dmesg_restrict_sysctl_.reset();
     EXPECT_THAT(prctl(PR_SET_SECUREBITS, 0), SyscallSucceeds());
   }
 
@@ -401,7 +400,7 @@ class SyslogAccessTest : public ::testing::TestWithParam<std::tuple<bool, bool, 
 
  private:
   bool skipped_ = false;
-  std::string previous_dmesg_restrict_;
+  std::optional<test_helper::ScopedSysctl> dmesg_restrict_sysctl_;
 };
 
 TEST_P(SyslogAccessTest, ProcKmsgRead) {

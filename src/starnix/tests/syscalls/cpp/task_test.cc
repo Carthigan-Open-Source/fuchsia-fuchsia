@@ -1752,12 +1752,6 @@ class DumpableTest : public ::testing::Test {
         << dumpable_str;
   }
 
-  void TearDown() override {
-    if (dumpable_default_ != -1) {
-      EXPECT_TRUE(files::WriteFile(kSuidDumpablePath, std::to_string(dumpable_default_)));
-    }
-  }
-
   int dumpable_default_ = -1;
 };
 
@@ -1832,7 +1826,8 @@ TEST_F(DumpableTest, SuidDumpableRejectsInvalidValues) {
 }
 
 TEST_F(DumpableTest, DumpableResetsToSuidDumpableUser) {
-  ASSERT_TRUE(files::WriteFile(kSuidDumpablePath, "1")) << strerror(errno);
+  test_helper::ScopedSysctl suid_dumpable(kSuidDumpablePath, "1");
+  ASSERT_TRUE(suid_dumpable.is_valid());
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
@@ -1844,7 +1839,8 @@ TEST_F(DumpableTest, DumpableResetsToSuidDumpableUser) {
 }
 
 TEST_F(DumpableTest, DumpableResetsToSuidDumpableDisable) {
-  ASSERT_TRUE(files::WriteFile(kSuidDumpablePath, "0")) << strerror(errno);
+  test_helper::ScopedSysctl suid_dumpable(kSuidDumpablePath, "0");
+  ASSERT_TRUE(suid_dumpable.is_valid());
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {

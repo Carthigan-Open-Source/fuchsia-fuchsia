@@ -231,18 +231,32 @@ class ScopedTempSymlink {
 
 inline constexpr char kPerfEventParanoidPath[] = "/proc/sys/kernel/perf_event_paranoid";
 
-// Sets `perf_event_paranoid` to `value` while in scope, then restores the previous value.
-class ScopedPerfEventParanoid {
+// Saves the current contents of `path` (optionally writing `value` to `path`) and restores the
+// previous contents when destroyed.
+class ScopedSysctl {
  public:
-  explicit ScopedPerfEventParanoid(int value);
-  ~ScopedPerfEventParanoid();
+  // Sets `/proc/sys/kernel/perf_event_paranoid` to `value` while in scope, then restores the
+  // previous value.
+  static ScopedSysctl PerfEventParanoid(int value);
 
-  ScopedPerfEventParanoid(const ScopedPerfEventParanoid &) = delete;
-  ScopedPerfEventParanoid &operator=(const ScopedPerfEventParanoid &) = delete;
+  explicit ScopedSysctl(std::string path);
+  ScopedSysctl(std::string path, std::string_view value);
+  ~ScopedSysctl();
+
+  ScopedSysctl(const ScopedSysctl &) = delete;
+  ScopedSysctl &operator=(const ScopedSysctl &) = delete;
+  ScopedSysctl(ScopedSysctl &&other) noexcept;
+  ScopedSysctl &operator=(ScopedSysctl &&other) noexcept;
+
+  bool is_valid() const { return restore_; }
+  explicit operator bool() const { return is_valid(); }
 
  private:
-  bool restore_ = false;
+  void Restore();
+
+  std::string path_;
   std::string previous_value_;
+  bool restore_ = false;
 };
 
 #define HANDLE_EINTR(x)                                     \

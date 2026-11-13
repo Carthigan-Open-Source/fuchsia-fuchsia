@@ -682,7 +682,7 @@ template <typename T>
 }
 
 TEST(PerfEventTest, ParanoidMinusOneAllowsOpenWithoutCapabilities) {
-  auto paranoid = test_helper::ScopedPerfEventParanoid(-1);
+  auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(-1);
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(
@@ -699,7 +699,7 @@ TEST(PerfEventTest, ParanoidMinusOneAllowsOpenWithoutCapabilities) {
 }
 
 TEST(PerfEventTest, ParanoidMinusOneStillRequiresOpenPermission) {
-  auto paranoid = test_helper::ScopedPerfEventParanoid(-1);
+  auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(-1);
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessWithoutCapabilitiesAs("test_u:test_r:test_perf_event_no_open_t:s0", [&] {
@@ -717,7 +717,7 @@ TEST(PerfEventTest, ParanoidMinusOneRequiresCpuPermission) {
   // Starnix samples job-wide regardless of the target (https://fxbug.dev/427246425), so when a
   // low `perf_event_paranoid` waives the capability requirement it requires `perf_event { cpu }`
   // instead, even for events that would otherwise not need it.
-  auto paranoid = test_helper::ScopedPerfEventParanoid(-1);
+  auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(-1);
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessWithoutCapabilitiesAs("test_u:test_r:test_perf_event_no_cpu_t:s0", [&] {
@@ -729,7 +729,7 @@ TEST(PerfEventTest, ParanoidMinusOneRequiresCpuPermission) {
 }
 
 TEST(PerfEventTest, ParanoidTwoRequiresCapability) {
-  auto paranoid = test_helper::ScopedPerfEventParanoid(2);
+  auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(2);
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(
@@ -749,7 +749,7 @@ TEST(PerfEventTest, ParanoidTwoRequiresCapability) {
 TEST(PerfEventTest, ParanoidTwoTracepointOnSelfRequiresNoCpuPermission) {
   // A tracepoint on the calling task that excludes the kernel needs no capability. The capability
   // was not waived by `perf_event_paranoid`, so `perf_event { cpu }` is not required either.
-  auto paranoid = test_helper::ScopedPerfEventParanoid(2);
+  auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(2);
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessWithoutCapabilitiesAs("test_u:test_r:test_perf_event_no_cpu_t:s0", [&] {
@@ -761,7 +761,7 @@ TEST(PerfEventTest, ParanoidTwoTracepointOnSelfRequiresNoCpuPermission) {
 
 TEST(PerfEventTest, OpenEventsNoPermissionsChecksOpenBeforeCapabilities) {
   // `perf_event { open }` is checked before the capabilities, so only its denial is audited.
-  auto paranoid = test_helper::ScopedPerfEventParanoid(2);
+  auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(2);
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_permissions_t:s0", [&] {

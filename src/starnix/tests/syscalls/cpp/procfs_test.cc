@@ -2888,11 +2888,10 @@ TEST(ProcKallsymsTest, KptrRestrictControlsKernelSymbolAddresses) {
   }
 
   constexpr const char* kKptrRestrictPath = "/proc/sys/kernel/kptr_restrict";
-  std::string saved_kptr_restrict;
-  ASSERT_TRUE(files::ReadFileToString(kKptrRestrictPath, &saved_kptr_restrict));
-  auto restore_kptr_restrict =
-      fit::defer([&] { files::WriteFile(kKptrRestrictPath, saved_kptr_restrict); });
-  test_helper::ScopedPerfEventParanoid scoped_perf_paranoid(1);
+  test_helper::ScopedSysctl scoped_kptr_restrict(kKptrRestrictPath);
+  ASSERT_TRUE(scoped_kptr_restrict.is_valid());
+  auto scoped_perf_paranoid = test_helper::ScopedSysctl::PerfEventParanoid(1);
+  ASSERT_TRUE(scoped_perf_paranoid.is_valid());
 
   // Reject out-of-range, signed-positive, whitespace-only, non-UTF8, or malformed values with
   // EINVAL.

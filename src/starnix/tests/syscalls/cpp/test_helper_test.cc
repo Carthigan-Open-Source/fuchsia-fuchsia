@@ -21,6 +21,7 @@
 #include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
+#include "src/lib/files/file.h"
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 
@@ -397,6 +398,68 @@ TEST(TestHelperTest, GetTaskState) {
   EXPECT_EQ(test_helper::GetTaskState("456 (name (with) parens) R 1 456 456"), "R");
   EXPECT_EQ(test_helper::GetTaskState("789 (Z) T 1 789 789"), "T");
   EXPECT_EQ(test_helper::GetTaskState("invalid stat"), std::nullopt);
+}
+
+TEST(TestHelperTest, ScopedSysctlRestoresValueAndPreservesErrno) {
+  test_helper::ScopedTempFD temp_file;
+  ASSERT_TRUE(temp_file.is_valid());
+  ASSERT_TRUE(files::WriteFile(temp_file.name(), "initial"));
+
+  {
+    test_helper::ScopedSysctl sysctl(temp_file.name(), "updated");
+    ASSERT_TRUE(sysctl.is_valid());
+    std::string content;
+    ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &content));
+    EXPECT_EQ(content, "updated");
+  }
+
+  std::string restored;
+  ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
+  EXPECT_EQ(restored, "initial");
+
+  {
+    test_helper::ScopedSysctl save_only(temp_file.name());
+    ASSERT_TRUE(save_only.is_valid());
+    ASSERT_TRUE(files::WriteFile(temp_file.name(), "modified_later"));
+  }
+
+  ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
+  EXPECT_EQ(restored, "initial");
+
+  test_helper::ScopedTempFD second_file;
+  ASSERT_TRUE(second_file.is_valid());
+  ASSERT_TRUE(files::WriteFile(second_file.name(), "second_initial"));
+  {
+    test_helper::ScopedSysctl first(temp_file.name(), "first_updated");
+    ASSERT_TRUE(first.is_valid());
+    test_helper::ScopedSysctl moved(std::move(first));
+    EXPECT_FALSE(first.is_valid());
+    EXPECT_TRUE(moved.is_valid());
+    ASSERT_TRUE(files::WriteFile(temp_file.name(), "clobbered_before_restore"));
+
+    test_helper::ScopedSysctl second(second_file.name(), "second_updated");
+    ASSERT_TRUE(second.is_valid());
+    moved = std::move(second);
+    EXPECT_FALSE(second.is_valid());
+    EXPECT_TRUE(moved.is_valid());
+
+    // Move-assigning over `moved` must have restored `temp_file` to "initial".
+    ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
+    EXPECT_EQ(restored, "initial");
+    ASSERT_TRUE(files::WriteFile(temp_file.name(), "stays_after_moved_from_destroyed"));
+  }
+
+  ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
+  EXPECT_EQ(restored, "stays_after_moved_from_destroyed");
+  ASSERT_TRUE(files::ReadFileToString(second_file.name(), &restored));
+  EXPECT_EQ(restored, "second_initial");
+
+  EXPECT_NONFATAL_FAILURE(
+      {
+        test_helper::ScopedSysctl missing("/proc/sys/nonexistent_test_helper_sysctl", "1");
+        EXPECT_EQ(errno, ENOENT);
+      },
+      "No such file or directory");
 }
 
 }  // namespace

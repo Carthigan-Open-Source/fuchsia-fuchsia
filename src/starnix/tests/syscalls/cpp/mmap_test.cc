@@ -3176,13 +3176,10 @@ TEST(MmapTest, MmapMinAddr) {
     GTEST_SKIP() << "Need CAP_SYS_ADMIN to run MmapTest.MmapMinAddr";
   }
 
-  const char kMmapMinAddr[] = "/proc/sys/vm/mmap_min_addr";
-  std::string original_value;
-  EXPECT_TRUE(files::ReadFileToString(kMmapMinAddr, &original_value));
-
-  // Restore the original value after the test.
-  auto cleanup = fit::defer(
-      [original_value, kMmapMinAddr]() { files::WriteFile(kMmapMinAddr, original_value); });
+  constexpr char kMmapMinAddr[] = "/proc/sys/vm/mmap_min_addr";
+  // Write 10MB to mmap_min_addr and restore the original value after the test.
+  test_helper::ScopedSysctl mmap_min_addr(kMmapMinAddr, "10485760\n");
+  ASSERT_TRUE(mmap_min_addr.is_valid());
 
   // Tries to mmap at `target_addr` as an unprivileged process.
   // Returns 0 on success, and the error number on failure.
@@ -3208,9 +3205,6 @@ TEST(MmapTest, MmapMinAddr) {
   };
 
   constexpr size_t k5Mb = 5242880;
-
-  // Write 10MB to mmap_min_addr.
-  EXPECT_TRUE(files::WriteFile(kMmapMinAddr, "10485760\n"));
 
   // mmap at 5MB should fail because 5MB < 10MB.
   EXPECT_EQ(try_mmap_unprivileged(k5Mb), EPERM);

@@ -1862,25 +1862,11 @@ class BpfMapCapabilityTest
     }
   }
 
-  void TearDown() override {
-    if (restore_unpriv_bpf_disabled) {
-      SetUnprivilegedBpfDisabled(restore_unpriv_bpf_disabled.value());
-    }
-  }
-
   void GetUnprivilegedBpfDisabled(int* out_result) {
     std::ifstream file("/proc/sys/kernel/unprivileged_bpf_disabled");
     ASSERT_TRUE(file.is_open());
     ASSERT_TRUE(file >> *out_result);
   }
-
-  void SetUnprivilegedBpfDisabled(int value) {
-    std::ofstream file("/proc/sys/kernel/unprivileged_bpf_disabled");
-    ASSERT_TRUE(file.is_open());
-    ASSERT_TRUE(file << value);
-  }
-
-  std::optional<int> restore_unpriv_bpf_disabled;
 };
 
 TEST_P(BpfMapCapabilityTest, MapCreation) {
@@ -1908,9 +1894,11 @@ TEST_P(BpfMapCapabilityTest, MapCreation) {
     GTEST_SKIP() << "/proc/sys/kernel/unprivileged_bpf_disabled is set to 1";
   }
 
+  std::optional<test_helper::ScopedSysctl> unpriv_bpf_disabled_sysctl;
   if (update_unpriv_bpf_disabled) {
-    ASSERT_NO_FATAL_FAILURE(SetUnprivilegedBpfDisabled(unpriv_bpf_disabled ? 2 : 0));
-    restore_unpriv_bpf_disabled = current_unpriv_bpf_disabled;
+    unpriv_bpf_disabled_sysctl.emplace("/proc/sys/kernel/unprivileged_bpf_disabled",
+                                       unpriv_bpf_disabled ? "2" : "0");
+    ASSERT_TRUE(unpriv_bpf_disabled_sysctl->is_valid());
   }
 
   // Determine expected success.
@@ -2035,25 +2023,11 @@ class BpfProgramCapabilityTest
     }
   }
 
-  void TearDown() override {
-    if (restore_unpriv_bpf_disabled) {
-      SetUnprivilegedBpfDisabled(restore_unpriv_bpf_disabled.value());
-    }
-  }
-
   void GetUnprivilegedBpfDisabled(int* out_result) {
     std::ifstream file("/proc/sys/kernel/unprivileged_bpf_disabled");
     ASSERT_TRUE(file.is_open());
     ASSERT_TRUE(file >> *out_result);
   }
-
-  void SetUnprivilegedBpfDisabled(int value) {
-    std::ofstream file("/proc/sys/kernel/unprivileged_bpf_disabled");
-    ASSERT_TRUE(file.is_open());
-    ASSERT_TRUE(file << value);
-  }
-
-  std::optional<int> restore_unpriv_bpf_disabled;
 };
 
 TEST_P(BpfProgramCapabilityTest, ProgramLoad) {
@@ -2068,9 +2042,11 @@ TEST_P(BpfProgramCapabilityTest, ProgramLoad) {
     GTEST_SKIP() << "/proc/sys/kernel/unprivileged_bpf_disabled is set to 1";
   }
 
+  std::optional<test_helper::ScopedSysctl> unpriv_bpf_disabled_sysctl;
   if (update_unpriv_bpf_disabled) {
-    ASSERT_NO_FATAL_FAILURE(SetUnprivilegedBpfDisabled(unpriv_bpf_disabled ? 2 : 0));
-    restore_unpriv_bpf_disabled = current_unpriv_bpf_disabled;
+    unpriv_bpf_disabled_sysctl.emplace("/proc/sys/kernel/unprivileged_bpf_disabled",
+                                       unpriv_bpf_disabled ? "2" : "0");
+    ASSERT_TRUE(unpriv_bpf_disabled_sysctl->is_valid());
   }
 
   bool allow_unpriv = !unpriv_bpf_disabled && (prog_type == BPF_PROG_TYPE_SOCKET_FILTER ||
