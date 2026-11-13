@@ -57,7 +57,11 @@ load(
     "expect_package_validation_failure",
     "package_validations_test",
 )
-load(":rules.bzl", "verify_names_in_fx_package")
+load(
+    ":rules.bzl",
+    "verify_fx_test_subpackage_files",
+    "verify_names_in_fx_package",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -343,11 +347,23 @@ fx_component(
 )
 
 fx_package(
+    name = "example_leaf_subpackage",
+    package_name = "fx-leaf-subpackage-example",
+    testonly = True,
+    components = [
+        ":example_subpackage_component",
+    ],
+)
+
+fx_package(
     name = "example_subpackage",
     package_name = "fx-subpackage-example",
     testonly = True,
     components = [
-        ":example_subpackage_component",
+        ":example_helper_component",
+    ],
+    subpackages = [
+        ":example_leaf_subpackage",
     ],
 )
 
@@ -374,6 +390,17 @@ verify_fx_test_unstripped_binaries(
         "example_second_test_bin",
         "example_test_bin",
         "libfdio.so",
+    ],
+    test = ":example_test_with_subpackage",
+)
+
+verify_fx_test_subpackage_files(
+    name = "verify_example_test_with_subpackage_files",
+    testonly = True,
+    package = ":example_test_package_with_subpackage",
+    subpackages = [
+        ":example_subpackage",
+        ":example_leaf_subpackage",
     ],
     test = ":example_test_with_subpackage",
 )
@@ -625,6 +652,7 @@ filegroup(
         ":example_rust_shared_lib_dep_unittest_package",
         ":example_rust_unittest_package",
         ":example_test",
+        ":example_test_package_with_subpackage",
         ":example_test_with_subpackage",
         ":example_test_with_test_type",
         ":example_unenforced_omitted_package",
@@ -655,6 +683,7 @@ filegroup(
         ":verify_example_rust_unittest_package_unstripped_binaries",
         ":verify_example_test_default_realm",
         ":verify_example_test_unstripped_binaries",
+        ":verify_example_test_with_subpackage_files",
         ":verify_example_test_with_subpackage_unstripped_binaries",
         ":verify_example_test_with_test_type",
         ":verify_example_unittest_package_default_name_realms",

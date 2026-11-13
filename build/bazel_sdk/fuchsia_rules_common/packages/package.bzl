@@ -226,6 +226,7 @@ def common_build_fuchsia_package_impl(
 
     subpackages_args = []
     subpackages_inputs = []
+    subpackage_files = []
     subpackages = ctx.attr.subpackages
     if subpackages:
         subpackages_json = ctx.actions.declare_file(pkg_dir + "/subpackages.json")
@@ -237,11 +238,12 @@ def common_build_fuchsia_package_impl(
         )
 
         subpackages_args = ["--subpackages-build-manifest-path", subpackages_json.path]
-        subpackages_inputs = [subpackages_json] + [
+        subpackage_files = [
             file
             for subpackage in subpackages
             for file in subpackage[FuchsiaPackageInfo].files
         ]
+        subpackages_inputs = [subpackages_json] + subpackage_files
 
     # Validate binary paths in cmls.
     component_manifest_files = [c.component_info.manifest for c in packaged_components]
@@ -305,7 +307,7 @@ def common_build_fuchsia_package_impl(
     artifact_inputs = [r.src for r in package_resources] + [
         output_package_manifest,
         meta_far,
-    ] + subpackages_inputs
+    ] + subpackage_files
 
     # Create the far file.
     archive_args = []
@@ -337,12 +339,9 @@ def common_build_fuchsia_package_impl(
         **LOCAL_ONLY_ACTION_KWARGS
     )
 
-    output_files = [
-        far_file,
-        output_package_manifest,
-        manifest,
-        meta_far,
-    ] + build_inputs
+    package_files = depset(
+        [output_package_manifest, meta_far] + build_inputs + subpackage_files,
+    )
 
     # Sanity check that we are not trying to put 2 different resources at the same mountpoint
     resource_dest_to_srcs = {}
@@ -361,7 +360,7 @@ def common_build_fuchsia_package_impl(
         fuchsia_cpu = fuchsia_cpu_from_ctx(ctx),
         far_file = far_file,
         package_manifest = output_package_manifest,
-        files = [output_package_manifest, meta_far] + build_inputs,
+        files = package_files.to_list(),
         package_name = ctx.attr.package_name,
         meta_far = meta_far,
         package_resources = package_resources,
@@ -376,7 +375,10 @@ def common_build_fuchsia_package_impl(
         output_groups["_validation"] = depset(create_validations(package_info))
 
     return [
-        DefaultInfo(files = depset(output_files), executable = stub_executable(ctx)),
+        DefaultInfo(
+            files = depset([far_file], transitive = [package_files]),
+            executable = stub_executable(ctx),
+        ),
         package_info,
         fuchsia_debug_symbol_info,
         OutputGroupInfo(**output_groups),

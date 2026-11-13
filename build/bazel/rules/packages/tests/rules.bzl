@@ -54,3 +54,70 @@ verify_names_in_fx_package = rule(
         "expected_far_name": attr.string(),
     },
 )
+
+def _verify_fx_test_subpackage_files_impl(ctx):
+    pkg_info = ctx.attr.package[FuchsiaPackageInfo]
+    pkg_files = {f: True for f in pkg_info.files}
+    if len(pkg_files) != len(pkg_info.files):
+        fail(
+            "Expected no duplicate entries in FuchsiaPackageInfo.files of {} ({} unique vs {} total).".format(
+                ctx.attr.package.label,
+                len(pkg_files),
+                len(pkg_info.files),
+            ),
+        )
+
+    pkg_default_files = {f: True for f in ctx.attr.package[DefaultInfo].files.to_list()}
+    test_default_files = {f: True for f in ctx.attr.test[DefaultInfo].files.to_list()}
+
+    for subpkg in ctx.attr.subpackages:
+        subpkg_info = subpkg[FuchsiaPackageInfo]
+        expected_files = (
+            [subpkg_info.package_manifest, subpkg_info.meta_far] +
+            [r.src for r in subpkg_info.package_resources] +
+            subpkg_info.files
+        )
+        for f in expected_files:
+            if f not in pkg_files:
+                fail(
+                    "Expected subpackage file '{}' from {} in FuchsiaPackageInfo.files of {}.".format(
+                        f.short_path,
+                        subpkg.label,
+                        ctx.attr.package.label,
+                    ),
+                )
+            if f not in pkg_default_files:
+                fail(
+                    "Expected subpackage file '{}' from {} in DefaultInfo.files of {}.".format(
+                        f.short_path,
+                        subpkg.label,
+                        ctx.attr.package.label,
+                    ),
+                )
+            if f not in test_default_files:
+                fail(
+                    "Expected subpackage file '{}' from {} in DefaultInfo.files of {}.".format(
+                        f.short_path,
+                        subpkg.label,
+                        ctx.attr.test.label,
+                    ),
+                )
+    return []
+
+verify_fx_test_subpackage_files = rule(
+    doc = "Verifies that direct and transitive subpackage manifests and blobs are propagated to `FuchsiaPackageInfo.files` and `DefaultInfo.files` of an `fx_package()` and its `fx_test()`.",
+    implementation = _verify_fx_test_subpackage_files_impl,
+    attrs = {
+        "package": attr.label(
+            providers = [FuchsiaPackageInfo],
+            mandatory = True,
+        ),
+        "subpackages": attr.label_list(
+            providers = [FuchsiaPackageInfo],
+            mandatory = True,
+        ),
+        "test": attr.label(
+            mandatory = True,
+        ),
+    },
+)

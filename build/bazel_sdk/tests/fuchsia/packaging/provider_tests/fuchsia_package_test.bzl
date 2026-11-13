@@ -153,6 +153,51 @@ dependencies_test = analysistest.make(
     },
 )
 
+def _subpackage_files_test_impl(ctx):
+    env = analysistest.begin(ctx)
+
+    target_under_test = analysistest.target_under_test(env)
+    package_info = target_under_test[FuchsiaPackageInfo]
+    package_files = {f: True for f in package_info.files}
+    default_files = {f: True for f in target_under_test[DefaultInfo].files.to_list()}
+
+    asserts.equals(
+        env,
+        len(package_files),
+        len(package_info.files),
+    )
+
+    for subpackage in ctx.attr.expected_subpackages:
+        subpackage_info = subpackage[FuchsiaPackageInfo]
+        expected_files = (
+            [subpackage_info.package_manifest, subpackage_info.meta_far] +
+            [r.src for r in subpackage_info.package_resources] +
+            subpackage_info.files
+        )
+        for f in expected_files:
+            asserts.true(
+                env,
+                f in package_files,
+                "Expected subpackage file {} in FuchsiaPackageInfo.files".format(f.short_path),
+            )
+            asserts.true(
+                env,
+                f in default_files,
+                "Expected subpackage file {} in DefaultInfo.files".format(f.short_path),
+            )
+
+    return analysistest.end(env)
+
+subpackage_files_test = analysistest.make(
+    _subpackage_files_test_impl,
+    attrs = {
+        "expected_subpackages": attr.label_list(
+            providers = [FuchsiaPackageInfo],
+            mandatory = True,
+        ),
+    },
+)
+
 def _test_package_deps():
     for i in range(1, 3):
         _mock_component(
@@ -221,6 +266,40 @@ def _test_package_deps():
         expected_drivers = [
             "meta/driver_1.cm",
             "meta/driver_2.cm",
+        ],
+    )
+
+    fuchsia_package(
+        name = "subpackage_with_nested_subpackage_1",
+        tags = ["manual"],
+        components = [":component_2"],
+        subpackages = [":single_driver"],
+    )
+
+    fuchsia_package(
+        name = "subpackage_with_nested_subpackage_2",
+        tags = ["manual"],
+        components = [":driver_2"],
+        subpackages = [":single_driver"],
+    )
+
+    fuchsia_package(
+        name = "package_with_transitive_subpackages",
+        tags = ["manual"],
+        components = [":component_1"],
+        subpackages = [
+            ":subpackage_with_nested_subpackage_1",
+            ":subpackage_with_nested_subpackage_2",
+        ],
+    )
+
+    subpackage_files_test(
+        name = "subpackage_files_test_transitive",
+        target_under_test = ":package_with_transitive_subpackages",
+        expected_subpackages = [
+            ":subpackage_with_nested_subpackage_1",
+            ":subpackage_with_nested_subpackage_2",
+            ":single_driver",
         ],
     )
 
@@ -403,6 +482,7 @@ def fuchsia_package_test_suite(name, **kwargs):
             ":dependencies_test_single_component",
             ":dependencies_test_single_driver",
             ":dependencies_test_composite",
+            ":subpackage_files_test_transitive",
             ":next_api_level",
             ":failure_test_retired_api_level",
             ":failure_test_unknown_numerical_api_level",
