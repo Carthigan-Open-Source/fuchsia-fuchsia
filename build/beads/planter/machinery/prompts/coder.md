@@ -170,9 +170,9 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 ### 3. Dependency Labels & Edge Kinds
 - **Preserve labels & edge kinds**: Restore differing GN labels with `# @bazel2gn:path_overwrite:<gn_label>`
   (use one `# @bazel2gn:skip` `filegroup` per non-code GN-only dep or missing FIDL binding).
-  `@com_google_googletest` has no `:gmock`/`:gmock_main` target (`:gtest`/`:gtest_main` bundle
-  GoogleMock): map GN `:gmock` via `"@com_google_googletest//:gtest", # @bazel2gn:path_overwrite://third_party/googletest:gmock`,
-  or when GN lists both `:gtest` and `:gmock`, add `# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]`.
+  `@com_google_googletest` has no `:gmock` target because its `:gtest` bundles GoogleMock, and GN
+  `//third_party/googletest:gtest` includes GoogleMock too. Map GN `:gmock` (alone or alongside
+  `:gtest`) to a single plain `"@com_google_googletest//:gtest"` with no `# @bazel2gn:` annotation.
   When a GN dep is a pre-sentinel umbrella `group()` whose members are migrated (bundling a library,
   `expect_includes`, and/or helper `fx_component`), split it across `deps`
   (`# @bazel2gn:path_overwrite:<gn_group>`), `aspect_hints`, and `fx_package(components = [...])`.

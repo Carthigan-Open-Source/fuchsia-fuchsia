@@ -215,12 +215,11 @@ emit findings to re-litigate rules owned by passing checks:
      `toolchain_environment`) or a split GN third-party target bundled into an external Bazel
      target as missing from `BUILD.bazel` `deps` when preserved below `## BAZEL2GN SENTINEL` via
      `# @bazel2gn:raw_attribute:` or `# @bazel2gn:path_overwrite:` (or when `BUILD.gn` is deleted).
-     In particular, `@com_google_googletest` defines no `:gmock` or `:gmock_main` target in Bazel
-     (`:gtest` and `:gtest_main` compile and export GoogleMock directly, despite legacy `:gmock`
-     entries in `third_party_target_map.json`), so mapping `//third_party/googletest:gmock` to
-     `@com_google_googletest//:gtest` (with `# @bazel2gn:path_overwrite:` alone, or
-     `# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]` alongside `:gtest`)
-     is valid and must not be flagged as `dep_alignment`.
+   - Do **NOT** flag `dep_alignment` when GN `//third_party/googletest:gmock` becomes a plain
+     `@com_google_googletest//:gtest` with no `# @bazel2gn:` annotation, so the generated GN
+     depends on `:gtest` instead of `:gmock`. Bazel's `:gtest` bundles GoogleMock, GN `:gtest`
+     includes GoogleMock, and GN `:gmock` only forwards to `:gtest`, despite the legacy `:gmock`
+     entries in `third_party_target_map.json`.
    - Do **NOT** flag `dep_alignment` when a C/C++ target adds a split FIDL C++ sub-target
      dependency (`<fidl>_cpp_testing` for `test_base.h` / `wire_test_base.h`,
      `<fidl>_cpp_hlcpp_conversion` for `hlcpp_conversion.h`, or `<fidl>_cpp_driver_headers`)
