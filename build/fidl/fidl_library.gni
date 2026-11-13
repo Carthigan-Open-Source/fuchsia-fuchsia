@@ -427,13 +427,11 @@ template("fidl_library") {
         filter_include(
             [ get_label_info(":${target_name}", "label_no_toolchain") ],
             [
-              "//sdk/lib/fidl/cpp/tests/*",
               "//sdk/testing/fidl:*",
               "//sdk/testing/fidl/protocols_tests:*",
               "//sdk/testing/fidl/types_tests:*",
               "//src/devices/tools/fidlgen_banjo/tests/fidl:*",
               "//src/lib/fidl/c/walker_tests:*",
-              "//src/lib/fidl/llcpp/tests/*",
               "//src/lib/fidl/rust/external_tests:*",
               "//src/tests/benchmarks/fidl/benchmark_suite:*",
               "//src/tests/fidl/*",

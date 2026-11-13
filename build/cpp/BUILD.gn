@@ -197,10 +197,6 @@ config("fidl-wire-deprecated-mutable-tables") {
 
     #------------------
     #------------------
-    "//src/lib/fidl/llcpp/tests/conformance:*",
-
-    #------------------
-    #------------------
     "//src/storage/lib/vfs/cpp",
 
     #------------------

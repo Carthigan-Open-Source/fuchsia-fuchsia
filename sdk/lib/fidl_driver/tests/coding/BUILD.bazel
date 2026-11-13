@@ -32,7 +32,6 @@ fidl_library(
 fx_cc_test_binary(
     name = "fidl_driver_cpp_natural_coding_tests_bin",
     srcs = ["coding_test.cc"],
-    gn_output_name = "fidl_driver_cpp_natural_coding_tests",
     deps = [
         ":test.driver.coding_cpp",
         "//sdk/lib/stdcompat",

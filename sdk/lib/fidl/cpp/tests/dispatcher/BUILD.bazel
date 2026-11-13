@@ -10,7 +10,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_test_binary(
     name = "fidl_cpp_dispatcher_tests_bin",
     srcs = ["client_test.cc"],
-    gn_output_name = "fidl_cpp_dispatcher_tests",
     deps = [
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-loop",
@@ -33,7 +32,6 @@ fx_unittest_package(
 fx_cc_test_binary(
     name = "fidl_cpp_messaging_public_api_tests_bin",
     srcs = ["request_response_wrapper_test.cc"],
-    gn_output_name = "fidl_cpp_messaging_public_api_tests",
     deps = [
         "//sdk/lib/fidl/cpp",
         "//sdk/testing/fidl/types_tests:test.types_cpp",

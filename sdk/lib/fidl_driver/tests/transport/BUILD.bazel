@@ -56,7 +56,6 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# @bazel2gn:transformer=deps
 _TRANSPORT_TEST_DEPS = [
     ":fidl_driver_transport_testing_lib",
     ":test.transport_cpp",
@@ -288,7 +287,7 @@ fx_cc_test_binary(
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
         "//zircon/system/ulib/sync:sync-cpp",
-        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest
+        "@com_google_googletest//:gtest",
     ],
 )
 

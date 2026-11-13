@@ -44,7 +44,6 @@ fidl_library(
 fx_cc_test_binary(
     name = "fidl_llcpp_dispatcher_handle_ownership_tests_bin",
     srcs = ["dispatcher_handle_ownership_test.cc"],
-    gn_output_name = "fidl_llcpp_dispatcher_handle_ownership_tests",
     deps = [
         ":llcpptest.dispatcher.handle.ownership.test_cpp_testing",
         "//sdk/lib/async:async-cpp",
@@ -64,7 +63,6 @@ fx_unittest_package(
 fx_cc_test_binary(
     name = "fidl_llcpp_unknown_interactions_tests_bin",
     srcs = ["unknown_interactions_tests.cc"],
-    gn_output_name = "fidl_llcpp_unknown_interactions_tests",
     deps = [
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-loop",
@@ -89,7 +87,6 @@ fx_cc_test_binary(
         "server_gen_api_test.cc",
         "sync_event_handler_test.cc",
     ],
-    gn_output_name = "fidl_llcpp_gen_api_tests",
     deps = [
         ":fidl.test.coding.fuchsia_cpp_testing",
         "//sdk/lib/async:async-cpp",
@@ -133,7 +130,6 @@ fx_cc_test_binary(
     srcs = ["flexible_test.cc"],
     # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
     copts = ["-Wno-conversion"],
-    gn_output_name = "fidl_llcpp_flexible_tests",
     deps = [
         ":llcpptest.flexible.test_cpp_testing",
         "//sdk/lib/async:async-cpp",
@@ -142,7 +138,7 @@ fx_cc_test_binary(
         "//sdk/lib/async-loop:async-loop-default",
         "//src/lib/fidl/llcpp/tests:types_test_utils",
         "//src/lib/fxl/test:gtest_main",
-        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -162,7 +158,6 @@ fidl_library(
 fx_cc_test_binary(
     name = "fidl_llcpp_handle_rights_tests_bin",
     srcs = ["handle_rights_test.cc"],
-    gn_output_name = "fidl_llcpp_handle_rights_tests",
     deps = [
         ":llcpptest.handlerights.test_cpp",
         "//sdk/lib/async:async-cpp",
@@ -171,7 +166,7 @@ fx_cc_test_binary(
         "//sdk/lib/async-loop:async-loop-default",
         "//src/lib/fidl/llcpp/tests:types_test_utils",
         "//src/lib/fxl/test:gtest_main",
-        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -196,7 +191,6 @@ fx_cc_test_binary(
         "protocol_test.cc",
         "sync_client_error_tests.cc",
     ],
-    gn_output_name = "fidl_llcpp_protocol_tests",
     deps = [
         ":llcpptest.protocol.test_cpp",
         "//sdk/lib/async:async-cpp",
@@ -226,7 +220,6 @@ fidl_library(
 fx_cc_test_binary(
     name = "fidl_llcpp_handle_raii_tests_bin",
     srcs = ["handle_raii_test.cc"],
-    gn_output_name = "fidl_llcpp_handle_raii_tests",
     deps = [
         ":llcpptest.handleraii.test_cpp",
         "//sdk/lib/async:async-cpp",
@@ -235,7 +228,7 @@ fx_cc_test_binary(
         "//sdk/lib/async-loop:async-loop-default",
         "//src/lib/fidl/llcpp/tests:types_test_utils",
         "//src/lib/fxl/test:gtest_main",
-        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -254,7 +247,6 @@ fidl_library(
 fx_cc_test_binary(
     name = "fidl_llcpp_v2_integration_tests_bin",
     srcs = ["v2_integration_test.cc"],
-    gn_output_name = "fidl_llcpp_v2_integration_tests",
     deps = [
         ":llcpptest.v2integration.test_cpp",
         "//sdk/lib/async:async-cpp",
@@ -262,7 +254,7 @@ fx_cc_test_binary(
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//src/lib/fxl/test:gtest_main",
-        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -275,7 +267,6 @@ fx_unittest_package(
 fx_cc_test_binary(
     name = "fidl_llcpp_header_coding_tests_bin",
     srcs = ["header_coding_test.cc"],
-    gn_output_name = "fidl_llcpp_header_coding_tests",
     deps = [
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-loop",
@@ -299,7 +290,6 @@ fx_unittest_package(
 fx_cc_test_binary(
     name = "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests_bin",
     srcs = ["zircon_channel_client_over_driver_dispatcher_test.cc"],
-    gn_output_name = "fidl_llcpp_zircon_channel_client_over_driver_dispatcher_tests",
     deps = [
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
@@ -310,8 +300,8 @@ fx_cc_test_binary(
         "//zircon/system/ulib/sync:sync-cpp",
         # TODO(https://fxbug.dev/447151364): Remove once idk_cc_shared_library
         # propagates runtime_deps for //src/devices/bin/driver_runtime.
-        "//zircon/system/ulib/trace",  # @bazel2gn:skip
-        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest
+        "//zircon/system/ulib/trace",
+        "@com_google_googletest//:gtest",
     ],
 )
 

@@ -37,8 +37,6 @@ measure_tape(
     ],
 )
 
-# //tools/fidl/measure-tape:integration-tests packages the GN cc_test_executable.
-# @bazel2gn:skip
 fx_unittest_package(
     name = "hlcpp-tests-package",
     unit_tests = [":hlcpp-tests"],

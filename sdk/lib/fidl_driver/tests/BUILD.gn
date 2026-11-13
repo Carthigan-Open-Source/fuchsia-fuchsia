@@ -10,10 +10,5 @@ bazel_test_suite("bazel_tests") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":bazel_tests",
-    "coding",
-    "conversion",
-    "transport",
-  ]
+  deps = [ ":bazel_tests" ]
 }

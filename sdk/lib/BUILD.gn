@@ -24,7 +24,6 @@ group("tests") {
     "driver_test_realm:tests",
     "fdio:tests",
     "fdio-caller:tests",
-    "fidl/cpp/tests",
     "fidl_driver/tests",
     "file-lock:tests",
     "fit:tests",

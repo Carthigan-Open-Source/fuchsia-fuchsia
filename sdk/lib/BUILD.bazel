@@ -10,6 +10,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//sdk/lib/fidl/cpp/tests/conformance:fidl_cpp_conformance_tests_bin",
         "//sdk/lib/fidl/cpp/tests/conversion:fidl_cpp_conversion_tests_host_test",
     ],
 )
@@ -41,6 +42,7 @@ test_suite(
         "//sdk/lib/driver/resource/rust:tests",
         "//sdk/lib/fdio/tests/getaddrinfo:getaddrinfo_tests",
         "//sdk/lib/fidl/cpp/tests/coding:fidl_cpp_natural_coding_tests",
+        "//sdk/lib/fidl/cpp/tests/conformance:fidl_cpp_conformance_tests",
         "//sdk/lib/fidl/cpp/tests/conversion:fidl_cpp_conversion_tests",
         "//sdk/lib/fidl/cpp/tests/dispatcher:fidl_cpp_dispatcher_tests",
         "//sdk/lib/fidl/cpp/tests/dispatcher:fidl_cpp_messaging_public_api_tests",

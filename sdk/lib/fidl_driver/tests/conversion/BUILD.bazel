@@ -19,7 +19,6 @@ test_suite(
 fx_cc_test_binary(
     name = "fidl_driver_cpp_natural_conversion_tests_bin",
     srcs = ["conversion_test.cc"],
-    gn_output_name = "fidl_driver_cpp_natural_conversion_tests",
     deps = [
         "//sdk/lib/fidl_driver/tests/coding:test.driver.coding_cpp",
         "//src/devices/bin/driver_runtime:driver_runtime_impl",

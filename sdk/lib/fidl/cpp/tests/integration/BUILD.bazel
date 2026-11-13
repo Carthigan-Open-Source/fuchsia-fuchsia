@@ -32,7 +32,6 @@ fidl_library(
 fx_cc_test_binary(
     name = "fidl_cpp_binding_group_tests_bin",
     srcs = ["binding_group_test.cc"],
-    gn_output_name = "fidl_cpp_binding_group_tests",
     deps = [
         ":fidl.cpp.wire.bindinggroup.test_cpp",
         "//sdk/lib/async:async-cpp",
@@ -52,7 +51,6 @@ fx_unittest_package(
 fx_cc_test_binary(
     name = "fidl_cpp_wire_interop_tests_bin",
     srcs = ["wire_interop_tests.cc"],
-    gn_output_name = "fidl_cpp_wire_interop_tests",
     deps = [
         ":fidl.cpp.wire.interop.test_cpp",
         "//sdk/lib/async-loop",
@@ -76,7 +74,6 @@ fx_cc_test_binary(
         "server_gen_api_test.cc",
     ],
     aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
-    gn_output_name = "fidl_cpp_gen_api_tests",
     deps = [
         ":fidl.cpp.constraint.protocol.test_cpp",
         "//sdk/lib/async:async-cpp",
@@ -99,7 +96,6 @@ fx_unittest_package(
 fx_cc_test_binary(
     name = "fidl_cpp_unknown_interactions_tests_bin",
     srcs = ["unknown_interactions_tests.cc"],
-    gn_output_name = "fidl_cpp_unknown_interactions_tests",
     deps = [
         "//sdk/lib/async-loop",
         "//sdk/lib/async-loop:async-loop-cpp",

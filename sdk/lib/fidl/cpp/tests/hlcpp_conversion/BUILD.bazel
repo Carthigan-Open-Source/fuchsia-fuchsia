@@ -19,7 +19,6 @@ fx_cc_test_binary(
         "table_conversion_test.cc",
         "union_conversion_test.cc",
     ],
-    gn_output_name = "fidl_hlcpp_conversion_tests",
     # test-parity-allow-manual: packaged in :fidl_hlcpp_conversion_tests
     tags = ["manual"],
     deps = [
@@ -31,7 +30,7 @@ fx_cc_test_binary(
         "//sdk/testing/fidl/types_tests:test.types_cpp_hlcpp_conversion",
         "//src/lib/fxl/test:gtest_main",
         "//zircon/system/ulib/zx",
-        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest
+        "@com_google_googletest//:gtest",
     ],
 )
 

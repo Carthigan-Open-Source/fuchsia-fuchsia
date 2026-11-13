@@ -14,8 +14,6 @@ load("//tools/fidl/measure-tape:measure_tape.bzl", "measure_tape")
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange
-
 # Types to enable for Rust measure tape tests.
 # Ideally this wouldn't be needed and all tests would be enabled
 # (or a denylist would be used), but given the significant number of
@@ -363,5 +361,3 @@ fx_unittest_package(
     unit_tests = [":fidl_rust_measure_tape_tests_bin"],
     visibility = ["//tools/fidl/measure-tape:__pkg__"],
 )
-
-# LINT.ThenChange(BUILD.gn)
