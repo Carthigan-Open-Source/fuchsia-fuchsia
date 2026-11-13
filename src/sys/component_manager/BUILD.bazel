@@ -564,6 +564,7 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/sys/component_manager/stress_tests:component-manager-stress-tests",
+        "//src/sys/component_manager/stress_tests_alt:tests",
         "//src/sys/component_manager/tests/abi_compatibility:abi_compatibility_tests",
         "//src/sys/component_manager/tests/binder:binder_integration_test",
         "//src/sys/component_manager/tests/builtin_dispatcher_component:builtin_dispatcher_component_test",
