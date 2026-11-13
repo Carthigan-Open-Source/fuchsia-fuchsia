@@ -5256,13 +5256,87 @@ for rel_path, full_path in bazel_files:
                         f"HOST_OS_CONSTRAINTS` on '{t_name}' in '{rel_path}', then "
                         f"re-run `fx bazel2gn -d {pkg_dir}` if dual-building.")
 
-    # Check that device-only rustc_test sets target_compatible_with = ["@platforms//os:fuchsia"]
-    # (tags = ["manual"] is no substitute; migration_sanity unnecessary_manual_tag allows it on
-    # a rustc_test only when a Fuchsia test package wraps it or the package is Bazel-only) so
-    # host wildcard builds/tests skip incompatible targets cleanly and bazel2gn emits
-    # `if (is_fuchsia)`.
+    # Extract GN target names guarded solely by `if (is_fuchsia)` or `assert(is_fuchsia)`.
+    def _find_gn_is_fuchsia_targets(gn_src):
+        """Return target names restricted to Fuchsia by `if` or `assert` guards in GN."""
+        if not gn_src:
+            return set()
+        cleaned = "\n".join(
+            ln for ln in gn_src.splitlines() if not ln.lstrip().startswith("#")
+        )
+        fuchsia_cond_pat = (
+            r"(?:is_fuchsia|!\s*is_host|current_toolchain\s*==\s*fuchsia_toolchain"
+            r"|current_toolchain\s*!=\s*host_toolchain)"
+        )
+        assert_re = re.compile(
+            r"^\s*assert\s*\(\s*" + fuchsia_cond_pat + r"\b(?:\s*\)|\s*,)"
+        )
+        target_re = re.compile(r'\b[A-Za-z_]\w*\(\s*"([^"]+)"\s*\)\s*\{')
+        target_counts = {}
+        for m_all in target_re.finditer(cleaned):
+            nm = m_all.group(1)
+            target_counts[nm] = target_counts.get(nm, 0) + 1
+        depth = 0
+        for ln in cleaned.splitlines():
+            if depth == 0 and assert_re.match(ln):
+                return set(target_counts)
+            depth += ln.count("{") - ln.count("}")
+            if depth < 0:
+                depth = 0
+        names = set()
+        if_re = re.compile(r"\bif\s*\(\s*" + fuchsia_cond_pat + r"\s*\)\s*\{")
+        for m_f in if_re.finditer(cleaned):
+            b_depth, idx = 1, m_f.end()
+            while idx < len(cleaned) and b_depth > 0:
+                if cleaned[idx] == "{":
+                    b_depth += 1
+                elif cleaned[idx] == "}":
+                    b_depth -= 1
+                idx += 1
+            blk = cleaned[m_f.end() : max(m_f.end(), idx - 1)]
+            for m_t in target_re.finditer(blk):
+                if target_counts.get(m_t.group(1), 0) == 1:
+                    names.add(m_t.group(1))
+        for m_t in target_re.finditer(cleaned):
+            b_depth, idx = 1, m_t.end()
+            while idx < len(cleaned) and b_depth > 0:
+                if cleaned[idx] == "{":
+                    b_depth += 1
+                elif cleaned[idx] == "}":
+                    b_depth -= 1
+                idx += 1
+            blk = cleaned[m_t.end() : max(m_t.end(), idx - 1)]
+            t_depth = 0
+            for ln in blk.splitlines():
+                if t_depth == 0 and assert_re.match(ln):
+                    if target_counts.get(m_t.group(1), 0) == 1:
+                        names.add(m_t.group(1))
+                    break
+                t_depth += ln.count("{") - ln.count("}")
+                if t_depth < 0:
+                    t_depth = 0
+        return names
+
+    # Check that Fuchsia-guarded binaries and device-only rustc_test targets set
+    # target_compatible_with = ["@platforms//os:fuchsia"] (do not require it on binaries
+    # that were unguarded in BUILD.gn, since Bazel propagates platform incompatibility
+    # transitively from Fuchsia-only deps and explicit constraints make bazel2gn wrap the
+    # generated GN binary in an unrequested `if (is_fuchsia)` block).
     def check_fuchsia_only_rust_bin_and_test_attrs(tree_node, gn_text):
-        """Verify Fuchsia-only binary and rustc_test targets set required constraints."""
+        """Verify Fuchsia-guarded binary and device rustc_test targets set constraints."""
+        prev_gn = gn_text
+        if "## BAZEL2GN SENTINEL" in prev_gn or not prev_gn:
+            _gn_rel = f"{pkg_dir}/BUILD.gn" if pkg_dir else "BUILD.gn"
+            for fallback_ref in ("HEAD~1", "origin/main"):
+                cand_gn = "\n".join(
+                    git_lines(["show", f"{fallback_ref}:{_gn_rel}"])
+                )
+                if cand_gn and "## BAZEL2GN SENTINEL" not in cand_gn:
+                    prev_gn = cand_gn
+                    break
+                if cand_gn and not prev_gn:
+                    prev_gn = cand_gn
+        fuchsia_guarded_names = _find_gn_is_fuchsia_targets(prev_gn)
         fuchsia_only_deps = {
             "//sdk/lib/component/incoming/cpp",
             "//sdk/lib/fdio",
@@ -5381,7 +5455,8 @@ for rel_path, full_path in bazel_files:
             target_only_used = sorted(eff_deps & fuchsia_only_deps)
             if r_id in ("fx_cc_binary", "cc_binary", "rustc_binary", "rust_binary"):
                 if (
-                    t_name in packaged_bins
+                    t_name in fuchsia_guarded_names
+                    and t_name in packaged_bins
                     and target_only_used
                     and not bool(tcw_vals & {"HOST_OS_CONSTRAINTS", "HOST_CONSTRAINTS"})
                     and "@platforms//os:fuchsia" not in tcw_vals
@@ -5389,14 +5464,15 @@ for rel_path, full_path in bazel_files:
                 ):
                     dep_str = ", ".join(f"`{d}`" for d in target_only_used)
                     msg = (
-                        f"Target '{t_name}' ({r_id}) in '{rel_path}' is a Fuchsia "
-                        f"device binary depending on Fuchsia-only libraries ({dep_str}) "
-                        "without `target_compatible_with = [\"@platforms//os:fuchsia\"]` "
-                        "or `tags = [\"manual\"]`."
+                        f"Target '{t_name}' ({r_id}) in '{rel_path}' was guarded by "
+                        f"`if (is_fuchsia)` or `assert(is_fuchsia)` in BUILD.gn and "
+                        f"depends on Fuchsia-only libraries ({dep_str}) without "
+                        '`target_compatible_with = ["@platforms//os:fuchsia"]`.'
                     )
                     rem = (
-                        "Add `target_compatible_with = [\"@platforms//os:fuchsia\"]` "
-                        f"to `{r_id}(name = \"{t_name}\")` in '{rel_path}' and re-run "
+                        'Add `target_compatible_with = ["@platforms//os:fuchsia"]` '
+                        f'to `{r_id}(name = "{t_name}")` in \'{rel_path}\' (do not add '
+                        '`tags = ["manual"]`) and re-run '
                         f"`fx bazel2gn -d {pkg_dir}` if `{pkg_dir}/BUILD.gn` has a "
                         "`## BAZEL2GN SENTINEL`."
                     )
