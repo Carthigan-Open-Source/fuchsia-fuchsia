@@ -75,6 +75,7 @@ STABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//zircon/system/ulib/mmio-ptr:mmio-ptr_idk",
     "//zircon/system/ulib/sync:sync-cpp_idk",
     "//zircon/system/ulib/trace-engine:trace-engine-headersonly_idk",
+    "//zircon/system/ulib/trace-reader:trace-reader_idk",
     "//zircon/system/ulib/zx:zx_idk",
 ]
 
