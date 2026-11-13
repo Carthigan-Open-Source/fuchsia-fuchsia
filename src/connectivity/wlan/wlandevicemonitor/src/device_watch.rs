@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use anyhow::{Context as _, format_err};
-use futures::channel::oneshot;
 use futures::stream::{BoxStream, StreamExt as _, TryStreamExt as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -24,26 +23,18 @@ impl std::fmt::Debug for NewPhyDevice {
     }
 }
 
-pub async fn watch_phy_devices(
-    existing_phys_discovered: oneshot::Sender<()>,
-) -> Result<BoxStream<'static, Result<NewPhyDevice, anyhow::Error>>, anyhow::Error> {
+pub async fn watch_phy_devices()
+-> Result<BoxStream<'static, Result<NewPhyDevice, anyhow::Error>>, anyhow::Error> {
     let service =
         fuchsia_component::client::Service::open(fidl_fuchsia_wlan_phy::ServiceMarker).ok();
-    watch_phy_devices_impl(service, existing_phys_discovered).await
+    watch_phy_devices_impl(service).await
 }
 
 async fn watch_phy_devices_impl(
     service: Option<fuchsia_component::client::Service<fidl_fuchsia_wlan_phy::ServiceMarker>>,
-    existing_phys_discovered: oneshot::Sender<()>,
 ) -> Result<BoxStream<'static, Result<NewPhyDevice, anyhow::Error>>, anyhow::Error> {
     let service_stream = match service {
-        Some(svc) => svc
-            .watch()
-            .await
-            .context("watch service")
-            // Signal once `Service::watch()` hits `IDLE` (all pre-existing PHY instances at
-            // startup have been yielded and initialized) so `main` can start serving requests.
-            .map(|stream| stream.with_idle_signal(existing_phys_discovered)),
+        Some(svc) => svc.watch().await.context("watch service"),
         None => Err(anyhow::anyhow!("service not available")),
     };
 
@@ -92,6 +83,7 @@ async fn watch_phy_devices_impl(
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
+    use futures::poll;
     use futures::task::Poll;
     use std::pin::pin;
     use std::sync::Arc;
@@ -115,14 +107,12 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_watch_service_not_available() {
-        let (sender, _receiver) = oneshot::channel();
-        let res = watch_phy_devices_impl(None, sender).await;
+        let res = watch_phy_devices_impl(None).await;
         assert!(res.is_err());
     }
 
-    #[test]
-    fn test_watch_service_available() {
-        let mut exec = fuchsia_async::TestExecutor::new();
+    #[fuchsia::test]
+    async fn test_watch_service_available() {
         let fake_svc_dir = pseudo_directory! {
             "fuchsia.wlan.phy.Service" => pseudo_directory! {
                 "default" => pseudo_directory! {
@@ -140,48 +130,14 @@ mod tests {
         )
         .expect("open_from_dir failed");
 
-        let (sender, mut receiver) = oneshot::channel();
-        let phy_watcher = exec
-            .run_singlethreaded(watch_phy_devices_impl(Some(service), sender))
-            .expect("failed to start watcher");
+        let phy_watcher =
+            watch_phy_devices_impl(Some(service)).await.expect("failed to start watcher");
         let mut phy_watcher = pin!(phy_watcher);
 
-        assert_matches!(exec.run_until_stalled(&mut receiver), Poll::Pending);
-
-        let new_phy = match exec.run_until_stalled(&mut phy_watcher.next()) {
-            Poll::Ready(Some(res)) => res.expect("watcher returned error"),
-            other => panic!("expected PHY device, got {other:?}"),
-        };
+        let new_phy =
+            phy_watcher.next().await.expect("stream ended").expect("watcher returned error");
         assert_eq!(new_phy.id, 0);
-        assert_matches!(exec.run_until_stalled(&mut receiver), Poll::Pending);
 
-        assert_matches!(exec.run_until_stalled(&mut phy_watcher.next()), Poll::Pending);
-        assert_matches!(exec.run_until_stalled(&mut receiver), Poll::Ready(Ok(())));
-    }
-
-    #[test]
-    fn test_watch_empty_service_signals_existing_phys_discovered() {
-        let mut exec = fuchsia_async::TestExecutor::new();
-        let fake_svc_dir = pseudo_directory! {
-            "fuchsia.wlan.phy.Service" => pseudo_directory! {}
-        };
-        let dir_proxy = vfs::directory::serve_read_only(
-            fake_svc_dir,
-            vfs::execution_scope::ExecutionScope::new(),
-        );
-        let service = fuchsia_component::client::Service::open_from_dir(
-            dir_proxy,
-            fidl_fuchsia_wlan_phy::ServiceMarker,
-        )
-        .expect("open_from_dir failed");
-
-        let (sender, mut receiver) = oneshot::channel();
-        let phy_watcher = exec
-            .run_singlethreaded(watch_phy_devices_impl(Some(service), sender))
-            .expect("failed to start watcher");
-        let mut phy_watcher = pin!(phy_watcher);
-
-        assert_matches!(exec.run_until_stalled(&mut phy_watcher.next()), Poll::Pending);
-        assert_matches!(exec.run_until_stalled(&mut receiver), Poll::Ready(Ok(())));
+        assert_matches!(poll!(phy_watcher.next()), Poll::Pending);
     }
 }

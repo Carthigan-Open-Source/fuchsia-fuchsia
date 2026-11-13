@@ -7,12 +7,11 @@ use fidl_fuchsia_wlan_internal as fidl_internal;
 use fidl_fuchsia_wlan_phy as fidl_wlan_phy;
 use fidl_fuchsia_wlan_sme as fidl_wlan_sme;
 use fuchsia_inspect_contrib::inspect_log;
-use futures::channel::{mpsc, oneshot};
+use futures::channel::mpsc;
 use futures::select;
 use futures::stream::{FuturesUnordered, StreamExt};
 use log::{error, info, warn};
 use std::convert::Infallible;
-use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
 
@@ -153,9 +152,8 @@ pub async fn serve_phys(
     phys: Arc<PhyMap>,
     inspect_tree: Arc<inspect::WlanMonitorTree>,
     phy_event_sink: mpsc::Sender<(u16, PhyEvent)>,
-    existing_phys_discovered: oneshot::Sender<()>,
 ) -> Result<Infallible, Error> {
-    let new_phys = device_watch::watch_phy_devices(existing_phys_discovered).await?.fuse();
+    let new_phys = device_watch::watch_phy_devices().await?.fuse();
     let mut new_phys = pin!(new_phys);
     let mut active_phys = FuturesUnordered::new();
     loop {
@@ -183,12 +181,12 @@ pub async fn serve_phys(
 /// The `WatchableMap` produces events when elements are added to or removed from it.  These events
 /// are consumed by another future that manages the `DeviceWatcher` protocol and notifies API
 /// clients of PHY addition or removal.
-fn serve_phy(
+async fn serve_phy(
     phys: &PhyMap,
     new_phy: device_watch::NewPhyDevice,
     inspect_tree: Arc<inspect::WlanMonitorTree>,
     mut phy_event_sink: mpsc::Sender<(u16, PhyEvent)>,
-) -> impl Future<Output = ()> + '_ {
+) {
     let msg = format!("new phy #{}", new_phy.id);
     info!("{}", msg);
     inspect_log!(inspect_tree.device_events.lock(), msg: msg);
@@ -196,46 +194,43 @@ fn serve_phy(
 
     let mut event_stream = new_phy.event_stream;
 
-    // Insert the newly discovered device into the `WatchableMap` immediately, before the
-    // returned event-loop future is polled, so callers observe the PHY in `phys` as soon as
-    // `serve_phy` is invoked. Inserting into the map also produces an event for the
-    // `DeviceWatcher` service to notify API consumers.
+    // Insert the newly discovered device into the `WatchableMap`.  This will trigger the watchable
+    // map to produce an event so that the `DeviceWatcher` service can produce an update for API
+    // consumers.
     phys.insert(
         id,
         PhyDevice { proxy: new_phy.proxy, power_dependency_token: new_phy.power_dependency_token },
     );
 
-    async move {
-        let mut phy_stream_result = Ok(());
-        while let Some(event) = event_stream.next().await {
-            match event {
-                Ok(event) => {
-                    info!("phy event: {:?}", event);
-                    if let Err(e) = phy_event_sink.try_send((id, event)) {
-                        error!("failed to send phy event: {}", e);
-                    }
-                }
-                Err(e) => {
-                    error!("error in phy event stream: {}", e);
-                    phy_stream_result = Err(e);
-                    break;
+    let mut phy_stream_result = Ok(());
+    while let Some(event) = event_stream.next().await {
+        match event {
+            Ok(event) => {
+                info!("phy event: {:?}", event);
+                if let Err(e) = phy_event_sink.try_send((id, event)) {
+                    error!("failed to send phy event: {}", e);
                 }
             }
+            Err(e) => {
+                error!("error in phy event stream: {}", e);
+                phy_stream_result = Err(e);
+                break;
+            }
         }
-
-        // The event stream's end indicates that the PHY has been removed from the system.
-        // Remove the PHY from the `WatchableMap`.  This will result in the `WatchableMap`
-        // producing a removal event which will trigger the `DeviceWatcher` service to send a
-        // notification to API consumers.
-        phys.remove(&id);
-        if let Err(e) = phy_stream_result {
-            let msg = format!("error reading from FIDL channel of phy #{id}: {e}");
-            error!("{}", msg);
-            inspect_log!(inspect_tree.device_events.lock(), msg: msg);
-        }
-        info!("phy removed: #{}", id);
-        inspect_log!(inspect_tree.device_events.lock(), msg: format!("phy removed: #{}", id));
     }
+
+    // The event stream's end indicates that the PHY has been removed from the system.
+    // Remove the PHY from the `WatchableMap`.  This will result in the `WatchableMap`
+    // producing a removal event which will trigger the `DeviceWatcher` service to send a
+    // notification to API consumers.
+    phys.remove(&id);
+    if let Err(e) = phy_stream_result {
+        let msg = format!("error reading from FIDL channel of phy #{id}: {e}");
+        error!("{}", msg);
+        inspect_log!(inspect_tree.device_events.lock(), msg: msg);
+    }
+    info!("phy removed: #{}", id);
+    inspect_log!(inspect_tree.device_events.lock(), msg: format!("phy removed: #{}", id));
 }
 
 #[derive(Clone, Copy)]
@@ -279,12 +274,11 @@ mod tests {
     fn test_serve_phys_exits_when_watching_devices_fails() {
         let mut exec = fasync::TestExecutor::new();
         let (sender, _) = mpsc::channel(5);
-        let (existing_phys_sender, _) = oneshot::channel();
         let (phys, _phy_events) = PhyMap::new();
         let phys = Arc::new(phys);
         let inspector = Inspector::new(InspectorConfig::default().size(inspect::VMO_SIZE_BYTES));
         let inspect_tree = Arc::new(inspect::WlanMonitorTree::new(inspector));
-        let fut = serve_phys(phys.clone(), inspect_tree, sender, existing_phys_sender);
+        let fut = serve_phys(phys.clone(), inspect_tree, sender);
         let mut fut = pin!(fut);
 
         assert_matches!(exec.run_singlethreaded(&mut fut), Err(_));

@@ -6,6 +6,7 @@
         {
             name: "wlandevicemonitor",
             url: "fuchsia-pkg://fuchsia.com/wlandevicemonitor#meta/wlandevicemonitor.cm",
+            startup: "eager",
             on_terminate: "reboot",
         },
     ],
