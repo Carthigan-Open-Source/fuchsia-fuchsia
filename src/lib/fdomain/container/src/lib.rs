@@ -688,7 +688,7 @@ impl HandleState {
                 }
             }
         } else {
-            max_bytes
+            std::cmp::min(max_bytes, ASYNC_READ_BUFSIZE)
         };
         self.handle.read_socket(max_bytes).transpose().map(|x| {
             FDomainEvent::SocketData(
