@@ -100,18 +100,6 @@ source_set("numbered_entries") {
   ]
 }
 
-source_set("previous_boot_file") {
-  sources = [
-    "previous_boot_file.cc",
-    "previous_boot_file.h",
-  ]
-
-  deps = [
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/files",
-  ]
-}
-
 source_set("promise_timeout") {
   sources = [ "promise_timeout.h" ]
 
