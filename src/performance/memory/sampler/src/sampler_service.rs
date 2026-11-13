@@ -6,7 +6,7 @@
 //! service. It defines functions to process a stream of profiling
 //! requests and produce a complete profile, as well as utilities to
 //! persist it.
-use crate::crash_reporter::ProfileReport;
+use crate::crash_reporter::{ProfileReport, ProfileSender};
 use crate::profile_builder::ProfileBuilder;
 
 use anyhow::Error;
@@ -16,7 +16,6 @@ use fidl_fuchsia_memory_sampler::{
 };
 use fuchsia_async::Task;
 use fuchsia_component::server::ServiceFs;
-use futures::channel::mpsc;
 use futures::prelude::*;
 use futures::stream::SelectAll;
 use std::time::{Duration, Instant};
@@ -56,10 +55,10 @@ fn check_lossy_signal(socket: &Option<zx::Socket>, builder: &mut ProfileBuilder)
 
 async fn maybe_emit_partial_profile<'a>(
     builder: &'a mut ProfileBuilder,
-    tx: &'a mut mpsc::Sender<ProfileReport>,
+    tx: &'a ProfileSender,
     mut time_of_last_profile: Instant,
     shared_socket: &Option<zx::Socket>,
-) -> Result<Option<(&'a mut ProfileBuilder, &'a mut mpsc::Sender<ProfileReport>, Instant)>, Error> {
+) -> Result<Option<(&'a mut ProfileBuilder, &'a ProfileSender, Instant)>, Error> {
     let now = Instant::now();
     if (now - time_of_last_profile >= MAX_DURATION_BETWEEN_PARTIAL_PROFILES)
         || (builder.get_approximate_reclaimable_stack_traces_count()
@@ -143,7 +142,7 @@ impl From<SamplerRequest> for ClientEvent {
 /// Build a profile from a stream of profiling requests and socket datagrams.
 async fn process_sampler_requests(
     stream: SamplerRequestStream,
-    tx: &mut mpsc::Sender<ProfileReport>,
+    tx: &ProfileSender,
 ) -> Result<ProfileReport, Error> {
     let mut profile_builder = ProfileBuilder::default();
     let mut time_of_last_profile = Instant::now();
@@ -278,11 +277,8 @@ async fn process_sampler_requests(
 /// Note: this function does not retry pushing profiles through the
 /// channel. Failure to handle profile reports in a timely manner will
 /// cause this component to shut down.
-async fn run_sampler_service(
-    stream: SamplerRequestStream,
-    mut tx: mpsc::Sender<ProfileReport>,
-) -> Result<(), Error> {
-    let profile = process_sampler_requests(stream, &mut tx).await?;
+async fn run_sampler_service(stream: SamplerRequestStream, tx: ProfileSender) -> Result<(), Error> {
+    let profile = process_sampler_requests(stream, &tx).await?;
     let process_name = profile.process_name().to_string();
     log::debug!("Profiling for {} done, queuing final report", process_name);
     {
@@ -304,9 +300,7 @@ enum IncomingServiceRequest {
 /// protocol.
 ///
 /// Note: any error will cause the sampler service to shutdown.
-pub fn setup_sampler_service(
-    tx: mpsc::Sender<ProfileReport>,
-) -> Result<Task<Result<(), Error>>, Error> {
+pub fn setup_sampler_service(tx: ProfileSender) -> Result<Task<Result<(), Error>>, Error> {
     let mut service_fs = ServiceFs::new();
     service_fs.dir("svc").add_fidl_service(IncomingServiceRequest::Sampler);
     service_fs.take_and_serve_directory_handle()?;
@@ -335,12 +329,12 @@ mod test {
     use std::io::Read;
     use zx::{Peered, Vmo};
 
-    use crate::crash_reporter::ProfileReport;
+    use crate::crash_reporter::{MAX_CONCURRENT_PROFILES, ProfileReport, ProfileSender};
     use crate::pprof::pproto::{Location, Mapping, Profile};
     use crate::sampler_service::{
         MAX_DURATION_BETWEEN_PARTIAL_PROFILES, ProfileBuilder,
         RECLAIMABLE_STACK_TRACES_PROFILE_THRESHOLD, maybe_emit_partial_profile,
-        process_sampler_requests,
+        process_sampler_requests, run_sampler_service,
     };
 
     fn deserialize_profile(profile: Vmo, size: u64) -> Profile {
@@ -353,8 +347,8 @@ mod test {
     #[fuchsia::test]
     async fn test_process_sampler_requests_full_profile() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
-        let (mut tx, _rx) = mpsc::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &mut tx);
+        let (tx, _rx) = ProfileSender::channel(1);
+        let profile_future = process_sampler_requests(request_stream, &tx);
 
         let module_map = vec![
             ModuleMap {
@@ -431,7 +425,7 @@ mod test {
     #[fuchsia::test]
     async fn test_process_sampler_request_partial_profile_on_size() -> Result<(), Error> {
         let (_client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
-        let (mut tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = ProfileSender::channel(1);
         const TEST_NAME: &str = "test process";
         let mut builder = ProfileBuilder::default();
 
@@ -453,8 +447,7 @@ mod test {
             10,
             None,
         );
-        let profile_future =
-            maybe_emit_partial_profile(&mut builder, &mut tx, Instant::now(), &None);
+        let profile_future = maybe_emit_partial_profile(&mut builder, &tx, Instant::now(), &None);
         let _ = request_stream; // Silence unused variable warning
         let (_, report) = join!(profile_future, rx.next());
         let report = report.unwrap();
@@ -474,7 +467,7 @@ mod test {
     #[fuchsia::test]
     async fn test_process_sampler_request_partial_profile_on_time() -> Result<(), Error> {
         let (_client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
-        let (mut tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = ProfileSender::channel(1);
         const TEST_NAME: &str = "test process";
         let mut builder = ProfileBuilder::default();
         builder.set_process_info(Some(TEST_NAME.to_string()), vec![].into_iter());
@@ -483,7 +476,7 @@ mod test {
         builder.allocate(1, stack_trace.stack_frames.unwrap(), 10, None);
         let profile_future = maybe_emit_partial_profile(
             &mut builder,
-            &mut tx,
+            &tx,
             Instant::now() - MAX_DURATION_BETWEEN_PARTIAL_PROFILES,
             &None,
         );
@@ -506,8 +499,8 @@ mod test {
     #[fuchsia::test]
     async fn test_process_sampler_requests_set_process_info() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
-        let (mut tx, _rx) = mpsc::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &mut tx);
+        let (tx, _rx) = ProfileSender::channel(1);
+        let profile_future = process_sampler_requests(request_stream, &tx);
 
         let module_map = vec![
             ModuleMap {
@@ -561,8 +554,8 @@ mod test {
     #[fuchsia::test]
     async fn test_process_sampler_requests_multiple_set_process_info() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
-        let (mut tx, _rx) = mpsc::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &mut tx);
+        let (tx, _rx) = ProfileSender::channel(1);
+        let profile_future = process_sampler_requests(request_stream, &tx);
 
         let module_map = vec![
             ModuleMap {
@@ -622,8 +615,8 @@ mod test {
     #[fuchsia::test]
     async fn test_process_sampler_requests_allocate() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
-        let (mut tx, _rx) = mpsc::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &mut tx);
+        let (tx, _rx) = ProfileSender::channel(1);
+        let profile_future = process_sampler_requests(request_stream, &tx);
 
         let allocation_stack_trace =
             StackTrace { stack_frames: Some(vec![1000, 1500]), ..Default::default() };
@@ -650,8 +643,8 @@ mod test {
     #[fuchsia::test]
     async fn test_process_sampler_requests_deallocate() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
-        let (mut tx, _rx) = mpsc::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &mut tx);
+        let (tx, _rx) = ProfileSender::channel(1);
+        let profile_future = process_sampler_requests(request_stream, &tx);
 
         let stack_trace = StackTrace { stack_frames: Some(vec![3000, 3001]), ..Default::default() };
 
@@ -677,8 +670,8 @@ mod test {
     #[fuchsia::test]
     async fn test_process_sampler_requests_shared_socket() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
-        let (mut tx, _rx) = mpsc::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &mut tx);
+        let (tx, _rx) = ProfileSender::channel(1);
+        let profile_future = process_sampler_requests(request_stream, &tx);
 
         let (client_sock, server_sock) = zx::Socket::create_datagram();
         client.set_shared_socket(server_sock)?;
@@ -748,8 +741,8 @@ mod test {
     #[fuchsia::test]
     async fn test_process_sampler_requests_shared_socket_lossy() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
-        let (mut tx, _rx) = mpsc::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &mut tx);
+        let (tx, _rx) = ProfileSender::channel(1);
+        let profile_future = process_sampler_requests(request_stream, &tx);
 
         let (client_sock, server_sock) = zx::Socket::create_datagram();
         client.set_shared_socket(server_sock)?;
@@ -784,8 +777,8 @@ mod test {
         assert!(matches!(ClientEvent::from(&[][..]), ClientEvent::Ignored));
 
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
-        let (mut tx, _rx) = mpsc::channel(1);
-        let mut profile_future = Box::pin(process_sampler_requests(request_stream, &mut tx));
+        let (tx, _rx) = ProfileSender::channel(1);
+        let mut profile_future = Box::pin(process_sampler_requests(request_stream, &tx));
 
         let (client_sock, server_sock) = zx::Socket::create_datagram();
         client.set_shared_socket(server_sock)?;
@@ -821,6 +814,43 @@ mod test {
         } else {
             panic!("Expected complete report, got partial report instead.");
         };
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_run_sampler_service_bounds_queued_profiles_under_connection_churn()
+    -> Result<(), Error> {
+        let (tx, rx) = ProfileSender::channel(MAX_CONCURRENT_PROFILES);
+        let churn_connections = MAX_CONCURRENT_PROFILES * 3;
+
+        for i in 0..churn_connections {
+            let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
+            client.set_process_info(&SamplerSetProcessInfoRequest {
+                process_name: Some(format!("churn_proc_{i}")),
+                module_map: Some(vec![]),
+                ..Default::default()
+            })?;
+            client.record_allocation(&RecordAllocationEvent {
+                address: Some(0x100),
+                stack_trace: Some(StackTrace {
+                    stack_frames: Some(vec![1000, 1500]),
+                    ..Default::default()
+                }),
+                size: Some(128),
+                ..Default::default()
+            })?;
+            drop(client);
+
+            run_sampler_service(request_stream, tx.clone()).await?;
+        }
+        drop(tx);
+
+        let queued_profiles: Vec<ProfileReport> = rx.collect().await;
+        assert_eq!(MAX_CONCURRENT_PROFILES, queued_profiles.len());
+        for (i, report) in queued_profiles.into_iter().enumerate() {
+            assert_eq!(format!("churn_proc_{i}"), report.process_name());
+        }
 
         Ok(())
     }

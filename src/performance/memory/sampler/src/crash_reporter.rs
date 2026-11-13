@@ -5,8 +5,10 @@
 //! This module provides an asynchronous service that can be used to
 //! regularly file crash reports via the `CrashReporter` FIDL API.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::rc::Rc;
 
 use anyhow::{Context, Error, format_err};
 use fidl_fuchsia_feedback::{
@@ -32,13 +34,9 @@ const PROFILE_ATTACHMENT_EXTENSION: &str = ".pb.gz";
 /// The attachment key used for the `.tar` archive bundling excess profiles
 /// when a report would otherwise exceed `MAX_NUM_ATTACHMENTS_PER_CRASH_REPORT`.
 const COMBINED_TAR_ATTACHMENT_KEY: &str = "combined_profiles.tar";
-/// The number of profiles held in the channel queue awaiting draining into
-/// `PendingReport`.
-///
-/// Note: `futures::mpsc::channel` grants every sender a slot in
-/// addition to this shared buffer, so the effective bound is this
-/// value plus the number of connected processes.
-const MAX_CONCURRENT_PROFILES: usize = MAX_NUM_ATTACHMENTS_PER_CRASH_REPORT as usize;
+/// The maximum number of profiles held in the channel queue awaiting draining
+/// into `PendingReport`.
+pub(crate) const MAX_CONCURRENT_PROFILES: usize = MAX_NUM_ATTACHMENTS_PER_CRASH_REPORT as usize;
 /// Upper bound on the total VMO footprint of profiles held in memory
 /// for the next crash report (2 MiB).
 ///
@@ -83,6 +81,40 @@ impl ProfileReport {
     pub fn vmo_footprint(&self) -> u64 {
         let page_size = zx::system_get_page_size() as u64;
         self.size().max(1).next_multiple_of(page_size)
+    }
+}
+
+/// A cloneable handle for queuing [`ProfileReport`]s to the crash reporter.
+///
+/// `futures::channel::mpsc::Sender::clone` grants every cloned sender an
+/// additional guaranteed message slot (`maybe_parked: false`), which would
+/// allow unbounded queue growth when short-lived connections clone the sender,
+/// enqueue a report, and drop their clone. `ProfileSender` shares a single
+/// underlying [`mpsc::Sender`] across all clones so the channel capacity
+/// remains strictly bounded.
+#[derive(Clone, Debug)]
+pub struct ProfileSender {
+    tx: Rc<RefCell<mpsc::Sender<ProfileReport>>>,
+}
+
+impl ProfileSender {
+    /// Creates a bounded channel whose total capacity is `buffer` messages
+    /// across all clones of the returned [`ProfileSender`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `buffer == 0`.
+    pub(crate) fn channel(buffer: usize) -> (Self, mpsc::Receiver<ProfileReport>) {
+        assert!(buffer > 0, "ProfileSender channel buffer must be at least 1");
+        // `futures::channel::mpsc::channel` allocates one slot for the single
+        // underlying `Sender` in addition to the shared buffer size, so
+        // `buffer - 1` yields a total channel capacity of `buffer`.
+        let (tx, rx) = mpsc::channel(buffer - 1);
+        (Self { tx: Rc::new(RefCell::new(tx)) }, rx)
+    }
+
+    pub fn try_send(&self, report: ProfileReport) -> Result<(), mpsc::TrySendError<ProfileReport>> {
+        self.tx.borrow_mut().try_send(report)
     }
 }
 
@@ -140,7 +172,10 @@ impl PendingReport {
     }
 
     fn drain_ready(&mut self, rx: &mut Pin<&mut Peekable<mpsc::Receiver<ProfileReport>>>) {
-        while let Some(Some(candidate)) = rx.as_mut().peek().now_or_never() {
+        while !self.is_budget_exhausted() {
+            let Some(Some(candidate)) = rx.as_mut().peek().now_or_never() else {
+                break;
+            };
             if !self.can_accept(candidate) {
                 break;
             }
@@ -338,8 +373,8 @@ pub async fn register_crash_product() -> Result<(), Error> {
 /// when it is full will cause an error.
 pub fn setup_crash_reporter_task(
     crash_reporter: CrashReporterProxy,
-) -> (mpsc::Sender<ProfileReport>, Task<Result<(), Error>>) {
-    let (tx, rx) = mpsc::channel::<ProfileReport>(MAX_CONCURRENT_PROFILES);
+) -> (ProfileSender, Task<Result<(), Error>>) {
+    let (tx, rx) = ProfileSender::channel(MAX_CONCURRENT_PROFILES);
     let crash_reporter_task = Task::spawn(async move {
         let mut rx = std::pin::pin!(rx.peekable());
         let mut pending = PendingReport::default();
@@ -370,11 +405,12 @@ pub fn setup_crash_reporter_task(
             loop {
                 // Monitor the queue for upcoming profiles until the end of the cooldown period.
                 pending.drain_ready(&mut rx);
-                let blocked_by_head = rx
-                    .as_mut()
-                    .peek()
-                    .now_or_never()
-                    .is_some_and(|opt| opt.is_some_and(|p| !pending.can_accept(p)));
+                let blocked_by_head = !pending.is_budget_exhausted()
+                    && rx
+                        .as_mut()
+                        .peek()
+                        .now_or_never()
+                        .is_some_and(|opt| opt.is_some_and(|p| !pending.can_accept(p)));
                 if pending.is_budget_exhausted() || blocked_by_head {
                     cooldown.as_mut().await;
                     break;
@@ -637,7 +673,7 @@ mod test {
         let mut executor = fuchsia_async::TestExecutor::new_with_fake_time();
         // Setup the crash reporter task.
         let (client, mut request_stream) = create_proxy_and_stream::<CrashReporterMarker>();
-        let (mut sender, mut task) = setup_crash_reporter_task(client);
+        let (sender, mut task) = setup_crash_reporter_task(client);
 
         let size = 42;
         let profile1 = ProfileReport::Final {
@@ -746,7 +782,7 @@ mod test {
     fn test_report_can_be_filled_to_capacity() {
         let mut executor = fuchsia_async::TestExecutor::new_with_fake_time();
         let (client, mut request_stream) = create_proxy_and_stream::<CrashReporterMarker>();
-        let (mut sender, mut task) = setup_crash_reporter_task(client);
+        let (sender, mut task) = setup_crash_reporter_task(client);
 
         // Note: driven by the number of attachments a report can
         // carry, rather than by the depth of the queue, so that this
@@ -780,7 +816,7 @@ mod test {
     fn test_partial_profiles_coalesce_within_window() {
         let mut executor = fuchsia_async::TestExecutor::new_with_fake_time();
         let (client, mut request_stream) = create_proxy_and_stream::<CrashReporterMarker>();
-        let (mut sender, mut task) = setup_crash_reporter_task(client);
+        let (sender, mut task) = setup_crash_reporter_task(client);
 
         let mut builder = ProfileBuilder::default();
         builder.set_process_info(Some("coalesced_proc".to_string()), std::iter::empty());
@@ -826,7 +862,7 @@ mod test {
     fn test_partial_and_final_profiles_coalesce_into_final() {
         let mut executor = fuchsia_async::TestExecutor::new_with_fake_time();
         let (client, mut request_stream) = create_proxy_and_stream::<CrashReporterMarker>();
-        let (mut sender, mut task) = setup_crash_reporter_task(client);
+        let (sender, mut task) = setup_crash_reporter_task(client);
 
         let mut builder = ProfileBuilder::default();
         builder.set_process_info(Some("exiting_proc".to_string()), std::iter::empty());
@@ -862,7 +898,7 @@ mod test {
     fn test_respawned_process_does_not_coalesce_across_providers() {
         let mut executor = fuchsia_async::TestExecutor::new_with_fake_time();
         let (client, mut request_stream) = create_proxy_and_stream::<CrashReporterMarker>();
-        let (mut sender, mut task) = setup_crash_reporter_task(client);
+        let (sender, mut task) = setup_crash_reporter_task(client);
 
         // First instance of "respawning_proc" emits a partial profile and then dies (final).
         let mut instance_1 = ProfileBuilder::default();
@@ -1002,7 +1038,7 @@ mod test {
     fn test_excess_processes_bundled_into_tar_attachment() {
         let mut executor = fuchsia_async::TestExecutor::new_with_fake_time();
         let (client, mut request_stream) = create_proxy_and_stream::<CrashReporterMarker>();
-        let (mut sender, mut task) = setup_crash_reporter_task(client);
+        let (sender, mut task) = setup_crash_reporter_task(client);
 
         // File an initial report to start the 1-hour cooldown window.
         let mut initial_builder = ProfileBuilder::default();
@@ -1167,5 +1203,95 @@ mod test {
         ])
         .expect_err("Expected error when no entries have valid tar paths");
         assert_eq!(256, fallback.unwrap().value.size);
+    }
+
+    #[test]
+    fn test_cloned_senders_respect_channel_bound_during_cooldown() {
+        let mut executor = fuchsia_async::TestExecutor::new_with_fake_time();
+        let (client, mut request_stream) = create_proxy_and_stream::<CrashReporterMarker>();
+        let (sender, mut task) = setup_crash_reporter_task(client);
+
+        // File an initial report to start the 1-hour cooldown window.
+        sender
+            .try_send(ProfileReport::Final {
+                provider_id: 1,
+                process_name: "initial_proc".to_string(),
+                size: 42,
+                profile: create_vmo_with_some_data(42),
+            })
+            .unwrap();
+        assert!(executor.run_until_stalled(&mut task).is_pending());
+        match executor.run_until_stalled(&mut request_stream.next()) {
+            Poll::Ready(Some(Ok(request))) => {
+                handle_crash_reporter_request(request);
+            }
+            _ => panic!("Expected initial report to be filed immediately."),
+        }
+
+        // Exhaust `PendingReport`'s byte budget so `crash_reporter_task` stops
+        // draining `rx` for the remainder of the 1-hour cooldown.
+        sender
+            .try_send(ProfileReport::Final {
+                provider_id: 2,
+                process_name: "budget_filling_proc".to_string(),
+                size: MAX_PENDING_REPORT_BYTES,
+                profile: Vmo::create(64).unwrap(),
+            })
+            .unwrap();
+        assert!(executor.run_until_stalled(&mut task).is_pending());
+
+        // Simulate a crash-looping process repeatedly connecting, cloning the
+        // sender, sending a final profile, and dropping its cloned sender during
+        // the cooldown. Only `MAX_CONCURRENT_PROFILES` profiles may be queued.
+        let churn_attempts = MAX_CONCURRENT_PROFILES * 4;
+        for i in 0..churn_attempts {
+            let conn_sender = sender.clone();
+            let res = conn_sender.try_send(ProfileReport::Final {
+                provider_id: (i + 3) as u64,
+                process_name: "crash_looping_proc".to_string(),
+                size: 64,
+                profile: create_vmo_with_some_data(64),
+            });
+            drop(conn_sender);
+            assert!(executor.run_until_stalled(&mut task).is_pending());
+
+            if i < MAX_CONCURRENT_PROFILES {
+                res.expect("Channel should accept profiles up to MAX_CONCURRENT_PROFILES");
+            } else {
+                let err = res.expect_err("Cloned sender must not bypass MAX_CONCURRENT_PROFILES");
+                assert!(err.is_full(), "Expected channel full error, got: {err:?}");
+            }
+        }
+
+        // Advance 1 hour: the budget-filling report in `PendingReport` is filed,
+        // and the `MAX_CONCURRENT_PROFILES` queued profiles are drained into the
+        // next `PendingReport`.
+        executor.set_fake_time(executor.now() + zx::MonotonicDuration::from_hours(1));
+        assert!(executor.wake_expired_timers());
+        assert!(executor.run_until_stalled(&mut task).is_pending());
+        let first_cooldown_report = match executor.run_until_stalled(&mut request_stream.next()) {
+            Poll::Ready(Some(Ok(request))) => handle_crash_reporter_request(request),
+            _ => panic!("Expected budget-filling report after first cooldown."),
+        };
+        assert_eq!(1, first_cooldown_report.attachments.unwrap().len());
+        assert!(executor.run_until_stalled(&mut task).is_pending());
+
+        // Advance another hour: only the `MAX_CONCURRENT_PROFILES` bounded
+        // profiles are filed; the remaining excess churned profiles were dropped.
+        executor.set_fake_time(executor.now() + zx::MonotonicDuration::from_hours(1));
+        assert!(executor.wake_expired_timers());
+        assert!(executor.run_until_stalled(&mut task).is_pending());
+        let second_cooldown_report = match executor.run_until_stalled(&mut request_stream.next()) {
+            Poll::Ready(Some(Ok(request))) => handle_crash_reporter_request(request),
+            _ => panic!("Expected bounded backlog report after second cooldown."),
+        };
+        assert_eq!(MAX_CONCURRENT_PROFILES, second_cooldown_report.attachments.unwrap().len());
+        assert!(executor.run_until_stalled(&mut task).is_pending());
+
+        // Advance a third hour: no further profiles remain queued.
+        executor.set_fake_time(executor.now() + zx::MonotonicDuration::from_hours(1));
+        assert!(executor.wake_expired_timers());
+        assert!(executor.run_until_stalled(&mut task).is_pending());
+        assert!(executor.run_until_stalled(&mut request_stream.next()).is_pending());
     }
 }
