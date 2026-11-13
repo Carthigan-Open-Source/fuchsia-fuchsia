@@ -26,7 +26,6 @@ fuchsia_structured_config_rust_lib(
     cm_label = ":manifest",
 )
 
-# @bazel2gn:raw_attribute:output_dir = target_out_dir + "/rust"
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],

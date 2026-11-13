@@ -41,6 +41,9 @@ filegroup(
             if "fidlgen_hlcpp" not in info["host_build_denylist"]
         ],
     }),
-    visibility = ["//tools/fidl:__subpackages__"],
+    visibility = [
+        "//build/bazel/rules/tests:__pkg__",
+        "//tools/fidl:__subpackages__",
+    ],
 )
 # LINT.ThenChange(BUILD.gn:goldens)

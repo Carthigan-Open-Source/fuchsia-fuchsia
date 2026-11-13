@@ -12,8 +12,5 @@ fuchsia_component_manifest("client_manifest") {
 
 group("tests") {
   testonly = true
-  deps = [
-    "//tools/fidl/example-tester/example/cpp_wire:tests",
-    "//tools/fidl/example-tester/example/rust:tests",
-  ]
+  deps = [ "//tools/fidl/example-tester/example/cpp_wire:tests" ]
 }

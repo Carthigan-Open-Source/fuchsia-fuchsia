@@ -78,6 +78,9 @@ verify_golden_files(
         for info in _FIDL_TESTDATA_INFO_FILTERED
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools/fidl:__subpackages__"],
+    visibility = [
+        "//build/bazel/rules/tests:__pkg__",
+        "//tools/fidl:__subpackages__",
+    ],
 )
 # LINT.ThenChange(BUILD.gn:goldens)

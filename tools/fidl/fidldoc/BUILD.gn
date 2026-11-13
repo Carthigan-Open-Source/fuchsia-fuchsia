@@ -5,8 +5,6 @@
 import("//build/bazel/bazel_host_tool.gni")
 import("//build/compiled_action.gni")
 import("//build/host.gni")
-import("//build/rust/rustc_binary.gni")
-import("//build/rust/rustc_test.gni")
 import("//build/testing/golden_files.gni")
 import("//tools/fidl/fidlc/testdata/info.gni")
 
