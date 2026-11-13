@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_shared_library.gni")
 import("//build/config/fuchsia/target_api_level.gni")
 import("//build/cpp/verify_pragma_once.gni")
 import("//build/cpp/verify_public_headers.gni")
@@ -357,86 +358,165 @@ template("sdk_prebuilt_library_impl") {
     assert("Unrecognized `prebuilt_library_type` '${prebuilt_library_type}'.")
   }
 
-  target(underlying_target_type, main_target_name) {
-    forward_variables_from(invoker,
-                           "*",
-                           [
-                             "api",
-                             "category",
-                             "sdk_area",
-                             "include_base",
-                             "no_headers",
-                             "sdk_headers_for_internal_use",
-                             "runtime_deps",
-                             "sdk_name",
-                           ])
+  # When `bazel_target` is set, the shared library is built by Bazel in the
+  # Bazel builder toolchain, and by GN in all other toolchains, as well as in
+  # sub-builds. See //build/bazel/bazel_shared_library.gni.
+  _use_bazel_library = false
+  if (defined(invoker.bazel_target)) {
+    assert(prebuilt_library_type == "shared",
+           "`bazel_target` is only supported for shared libraries.")
+    _use_bazel_library = bazel_shared_library_copies_enabled
+    not_needed(invoker, [ "bazel_target" ])
+  }
+  _bazel_copy_outputs_target = "${main_target_name}.bazel_shared_library"
+  not_needed([ "_bazel_copy_outputs_target" ])
 
-    if (defined(visibility)) {
-      visibility += [
-        ":${sdk_target_name}",
-
-        # All targets in the allowlist must be visible to the target that
-        # depends on that list.
-        all_allowlist_entries_group,
+  if (_use_bazel_library && current_toolchain == default_toolchain) {
+    bazel_shared_library_copy_outputs(_bazel_copy_outputs_target) {
+      forward_variables_from(invoker,
+                             [
+                               "bazel_target",
+                               "testonly",
+                             ])
+      output_name = output_name
+      visibility = [
+        ":${main_target_name}",
+        ":${main_target_name}.build_id",
       ]
-    } else {
-      not_needed([ "all_allowlist_entries_group" ])
     }
+  }
 
-    if (!defined(libcxx_linkage)) {
-      libcxx_linkage = "none"
-    }
-    assert(libcxx_linkage == "none" || libcxx_linkage == "static")
+  if (_use_bazel_library && use_bazel_shared_libraries_in_current_toolchain) {
+    bazel_shared_library_import(main_target_name) {
+      forward_variables_from(invoker,
+                             [
+                               "data_deps",
+                               "public",
+                               "public_configs",
+                               "public_deps",
+                               "testonly",
+                               "visibility",
+                             ])
+      copy_outputs_target = ":${_bazel_copy_outputs_target}"
+      output_name = output_name
 
-    # Prebuilt shared libraries are eligible for inclusion in the SDK. We do not
-    # want to dynamically link against libc++.so because we let clients bring
-    # their own toolchain, which might have a different C++ Standard Library or
-    # a different C++ ABI entirely.
-    if (!defined(configs)) {
-      configs = []
-    }
-    if (libcxx_linkage == "static") {
-      configs += [ "//build/config/fuchsia:static_cpp_standard_library" ]
-    } else {
-      # Adding this linker flag keeps us honest about not committing to a
-      # specific C++ ABI. If this flag is causing your library to not
-      # compile, consider whether your library really ought to be in the SDK.
-      # If so, consider including your library in the SDK as source rather than
-      # precompiled. If you do require precompilation, you probably need to
-      # find a way not to depend on dynamically linking C++ symbols because C++
-      # does not have a sufficiently stable ABI for the purposes of our SDK.
-      configs += [ "//build/config/fuchsia:no_cpp_standard_library" ]
-    }
+      if (defined(visibility)) {
+        visibility += [
+          ":${sdk_target_name}",
 
-    if (prebuilt_library_type == "shared") {
-      assert(!defined(metadata))
-      metadata = {
-        if (is_fuchsia) {
-          # Used by //build/cpp/verify_runtime_deps.py.
-          sdk_runtime_deps = [
-            {
-              sdk_id = sdk_id
-              label = get_label_info(":${target_name}", "label_with_toolchain")
-            },
-          ]
+          # All targets in the allowlist must be visible to the target that
+          # depends on that list.
+          all_allowlist_entries_group,
+        ]
+        if (generate_plasa_artifacts) {
+          visibility += [ ":${main_target_name}_cc_stub" ]
         }
+      }
+
+      # Keep this in sync with the metadata for the GN-built library below.
+      metadata = {
+        # Used by //build/cpp/verify_runtime_deps.py.
+        sdk_runtime_deps = [
+          {
+            sdk_id = sdk_id
+            label = get_label_info(":${target_name}", "label_with_toolchain")
+          },
+        ]
       }
     }
 
-    # Ensure that targets using this template are included in the allowlist.
-    # The allowlist target's `visibility` list ensures that the target using
-    # this template is in the allowlist.
-    if (!is_internal) {
-      assert(
-          invoker.category == "partner",
-          "Create a separate allowlist when adding support for other categories.")
-      deps += [ allowlist ]
-    } else {
-      not_needed([ "allowlist" ])
-    }
+    # The remaining parameters only apply to building the library with GN.
+    not_needed(invoker, "*")
+    not_needed([
+                 "allowlist",
+                 "all_allowlist_entries_group",
+                 "underlying_target_type",
+               ])
+  } else {
+    target(underlying_target_type, main_target_name) {
+      forward_variables_from(invoker,
+                             "*",
+                             [
+                               "api",
+                               "bazel_target",
+                               "category",
+                               "sdk_area",
+                               "include_base",
+                               "no_headers",
+                               "sdk_headers_for_internal_use",
+                               "runtime_deps",
+                               "sdk_name",
+                             ])
 
-    if (defined(visibility) && generate_plasa_artifacts) {
-      visibility += [ ":${main_target_name}_cc_stub" ]
+      if (defined(visibility)) {
+        visibility += [
+          ":${sdk_target_name}",
+
+          # All targets in the allowlist must be visible to the target that
+          # depends on that list.
+          all_allowlist_entries_group,
+        ]
+      } else {
+        not_needed([ "all_allowlist_entries_group" ])
+      }
+
+      if (!defined(libcxx_linkage)) {
+        libcxx_linkage = "none"
+      }
+      assert(libcxx_linkage == "none" || libcxx_linkage == "static")
+
+      # Prebuilt shared libraries are eligible for inclusion in the SDK. We do
+      # not want to dynamically link against libc++.so because we let clients
+      # bring their own toolchain, which might have a different C++ Standard
+      # Library or a different C++ ABI entirely.
+      if (!defined(configs)) {
+        configs = []
+      }
+      if (libcxx_linkage == "static") {
+        configs += [ "//build/config/fuchsia:static_cpp_standard_library" ]
+      } else {
+        # Adding this linker flag keeps us honest about not committing to a
+        # specific C++ ABI. If this flag is causing your library to not compile,
+        # consider whether your library really ought to be in the SDK. If so,
+        # consider including your library in the SDK as source rather than
+        # precompiled. If you do require precompilation, you probably need to
+        # find a way not to depend on dynamically linking C++ symbols because
+        # C++ does not have a sufficiently stable ABI for the purposes of our
+        # SDK.
+        configs += [ "//build/config/fuchsia:no_cpp_standard_library" ]
+      }
+
+      if (prebuilt_library_type == "shared") {
+        assert(!defined(metadata))
+        metadata = {
+          if (is_fuchsia) {
+            # Used by //build/cpp/verify_runtime_deps.py.
+            sdk_runtime_deps = [
+              {
+                sdk_id = sdk_id
+                label =
+                    get_label_info(":${target_name}", "label_with_toolchain")
+              },
+            ]
+          }
+        }
+      }
+
+      # Ensure that targets using this template are included in the allowlist.
+      # The allowlist target's `visibility` list ensures that the target using
+      # this template is in the allowlist.
+      if (!is_internal) {
+        assert(
+            invoker.category == "partner",
+            "Create a separate allowlist when adding support for other categories.")
+        deps += [ allowlist ]
+      } else {
+        not_needed([ "allowlist" ])
+      }
+
+      if (defined(visibility) && generate_plasa_artifacts) {
+        visibility += [ ":${main_target_name}_cc_stub" ]
+      }
     }
   }
 

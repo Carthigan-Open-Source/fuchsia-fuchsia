@@ -15,6 +15,7 @@ load(
     "//build/bazel/rules/cc:shared_library.bzl",
     "generate_companion_files_for_shared_library",
     "get_library_info_for_static_library",
+    "shared_library_gn_outputs",
     "verify_public_symbols",
 )
 load("//build/bazel/rules/cc:zx_library_utils.bzl", "apply_common_zx_library_modifications")
@@ -368,6 +369,14 @@ def _idk_cc_prebuilt_library_impl(
             testonly = testonly,
             # Required for tests using `create_test_atom_info()`.
             visibility = ["//build/bazel/bazel_idk/tests:__subpackages__"],
+        )
+
+        # The files used by the GN `bazel_shared_library` support to import this
+        # library into the GN graph. See //build/bazel/bazel_shared_library.gni.
+        shared_library_gn_outputs(
+            name = name + "_gn_outputs",
+            prebuilt_library = ":%s" % underlying_library_info_target_name,
+            testonly = testonly,
         )
     elif prebuilt_library_type == "static":
         # Create the exportable static library. This generates the `.a` file

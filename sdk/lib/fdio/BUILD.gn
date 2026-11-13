@@ -147,6 +147,7 @@ if (is_fuchsia) {
         [ "-Wl,--version-script=" + rebase_path("fdio.ld", root_build_dir) ]
     visibility = [ "//*" ]
     sdk = "shared"
+    bazel_target = ":fdio_gn_outputs"
   }
 }
 

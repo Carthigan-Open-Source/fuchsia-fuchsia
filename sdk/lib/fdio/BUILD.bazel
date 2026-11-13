@@ -24,6 +24,9 @@ cc_library(
     alwayslink = True,
 )
 
+# In GN, the Bazel-built library replaces the GN-built one in the toolchain that
+# matches Bazel's build configuration. See //build/bazel/bazel_shared_library.gni.
+# @bazel2gn:raw_attribute:bazel_target = ":fdio_gn_outputs"
 idk_cc_shared_library_zx(
     name = "fdio",
     srcs = [

@@ -500,13 +500,19 @@ template("libc_test") {
     }
 
     deps += [ "$libc:libc_test.deps" ]
-    assert_no_deps += [ "$libc:libc_non_test.deps" ]
     if (defined(invoker.gtest) && invoker.gtest) {
       deps += [ "$libc:gtest" ]
       assert_no_deps += [ "//zircon/system/ulib/zxtest/*" ]
     } else {
+      # Unit test binaries must not link production non-test libc objects.
+      # This is only enforced for zxtest unit tests; gtest-based tests are
+      # standalone test executables that link against the platform runtime
+      # (e.g. libfdio.so), which depends on the sysroot libc.so.
+      assert_no_deps += [
+        "$libc:libc_non_test.deps",
+        "//third_party/googletest/*",
+      ]
       deps += [ "$libc:zxtest" ]
-      assert_no_deps += [ "//third_party/googletest/*" ]
     }
   }
 }

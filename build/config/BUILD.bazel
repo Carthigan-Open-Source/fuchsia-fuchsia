@@ -13,6 +13,7 @@ load(
     "enable_frame_pointers",
     "experimental_cxx_version",
     "rustc_version_string",
+    "source_root_from_build_dir",
     "stack_clash_protection",
     "time_trace",
     "use_ccache",
@@ -36,6 +37,10 @@ load(":dwarf_version.bzl", "dwarf_version_build_flags")
 
 package(default_applicable_licenses = ["//:license"])
 
+# The source root relative to the Ninja build directory, with a trailing
+# separator (e.g. "../../").
+_source_root_prefix = source_root_from_build_dir.removesuffix("/") + "/"
+
 # LINT.IfChange(relative_paths)
 # NOTE: This assumes is_gcc=false && is_pecoff=false in Bazel.
 compiler_build_flags(
@@ -58,7 +63,26 @@ compiler_build_flags(
         # `relative_path` in the debugging information, so this should actually be
         # superfluous for purposes of the debugging information.
         "-no-canonical-prefixes",
-    ],
+    ] + select({
+        # Bazel runs the compiler in its execroot, whose layout mirrors the
+        # source tree, while GN runs it in the Ninja build directory. Make the
+        # paths embedded in Fuchsia binaries (debug info, __FILE__, coverage
+        # mappings) relative to the Ninja build directory, as in GN, so that
+        # symbolizers and debuggers, which resolve them against the Ninja build
+        # directory (see `build_dir` in .symbol-index.json), find the sources,
+        # and so that Bazel-built and GN-built binaries are consistent.
+        #
+        # With multiple prefix maps, the last matching one wins. The result is:
+        #   "sdk/lib/foo.cc"  -> "../../sdk/lib/foo.cc"  (empty prefix)
+        #   "."               -> "."                      (compilation dir)
+        #   "./sdk/lib"       -> "../../sdk/lib"          (include directories)
+        "@platforms//os:fuchsia": [
+            "-ffile-prefix-map=={}".format(_source_root_prefix),
+            "-ffile-prefix-map=.=.",
+            "-ffile-prefix-map=./={}".format(_source_root_prefix),
+        ],
+        "//conditions:default": [],
+    }),
     # `-Zremap-cwd-prefix` ensures that absolute paths do not leak into
     # outputs for universal reproducibility while keeping the command line
     # free of absolute paths for remote caching benefit.
