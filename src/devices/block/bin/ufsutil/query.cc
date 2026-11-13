@@ -9,8 +9,14 @@
 #include <lib/fidl/cpp/wire/vector_view.h>
 
 #include <cstdlib>
+#include <cstring>
+#include <format>
+#include <ostream>
 #include <span>
+#include <string>
+#include <string_view>
 #include <type_traits>
+#include <vector>
 
 #include <safemath/safe_conversions.h>
 
@@ -19,13 +25,13 @@
 namespace fufs = fuchsia_hardware_ufs::wire;
 namespace {
 struct DescriptorField {
-  std::string name;
+  std::string_view name;
   uint32_t offset;
   uint8_t size;
 };
 
 // UFS version 3.1, 14.1.4.2 Device Descriptor
-const struct DescriptorField device_desc[] = {
+constexpr DescriptorField device_desc[] = {
     {.name = "bLength", .offset = 0x0, .size = 1},
     {.name = "bDescriptorIDN", .offset = 0x1, .size = 1},
     {.name = "bDevice", .offset = 0x2, .size = 1},
@@ -75,7 +81,7 @@ const struct DescriptorField device_desc[] = {
 
 // UFS version 3.1, 14.1.4.3 Configuration Descriptor
 // Configuration Descr. Header and Device Descr.Conf.Parameters (INDEX=00h)
-const struct DescriptorField device_desc_config_params[] = {
+constexpr DescriptorField device_desc_config_params[] = {
     {.name = "bLength", .offset = 0x00, .size = 1},
     {.name = "bDescriptorIDN", .offset = 0x01, .size = 1},
     {.name = "bConfDescContinue", .offset = 0x02, .size = 1},
@@ -98,7 +104,7 @@ const struct DescriptorField device_desc_config_params[] = {
 };
 
 // Configuration Descr. Header with INDEX = 01h/02h/03h
-const struct DescriptorField config_desc_header[] = {
+constexpr DescriptorField config_desc_header[] = {
     {.name = "bLength", .offset = 0x00, .size = 1},
     {.name = "bDescriptorIDN", .offset = 0x01, .size = 1},
     {.name = "bConfDescContinue", .offset = 0x02, .size = 1},
@@ -106,7 +112,7 @@ const struct DescriptorField config_desc_header[] = {
 };
 
 // Unit Descriptor configurable parameters
-const struct DescriptorField unit_desc_config_params[] = {
+constexpr DescriptorField unit_desc_config_params[] = {
     {.name = "bLUEnable", .offset = 0x00, .size = 1},
     {.name = "bBootLunID", .offset = 0x01, .size = 1},
     {.name = "bLUWriteProtect", .offset = 0x02, .size = 1},
@@ -125,7 +131,7 @@ const struct DescriptorField unit_desc_config_params[] = {
 };
 
 // UFS version 3.1, 14.1.4.4 Geometry Descriptor
-const struct DescriptorField geometry_desc[] = {
+constexpr DescriptorField geometry_desc[] = {
     {.name = "bLength", .offset = 0x00, .size = 1},
     {.name = "bDescriptorIDN", .offset = 0x01, .size = 1},
     {.name = "bMediaTechnology", .offset = 0x02, .size = 1},
@@ -174,7 +180,7 @@ const struct DescriptorField geometry_desc[] = {
 };
 
 // UFS version 3.1, 14.1.4.5 Unit Descriptor
-const struct DescriptorField unit_desc[] = {
+constexpr DescriptorField unit_desc[] = {
     {.name = "bLength", .offset = 0x00, .size = 1},
     {.name = "bDescriptorIDN", .offset = 0x01, .size = 1},
     {.name = "bUnitIndex", .offset = 0x02, .size = 1},
@@ -200,7 +206,7 @@ const struct DescriptorField unit_desc[] = {
 };
 
 // UFS version 3.1, 14.1.4.6 RPMB Unit Descriptor
-const struct DescriptorField rpmb_unit_desc[] = {
+constexpr DescriptorField rpmb_unit_desc[] = {
     {.name = "bLength", .offset = 0x00, .size = 1},
     {.name = "bDescriptorIDN", .offset = 0x01, .size = 1},
     {.name = "bUnitIndex", .offset = 0x02, .size = 1},
@@ -223,7 +229,7 @@ const struct DescriptorField rpmb_unit_desc[] = {
 };
 
 // UFS version 3.1, 14.1.4.7 Power Parameters Descriptor
-const struct DescriptorField power_parameters_desc[] = {
+constexpr DescriptorField power_parameters_desc[] = {
     {.name = "bLength", .offset = 0x00, .size = 1},
     {.name = "bDescriptorIDN", .offset = 0x01, .size = 1},
     {.name = "wActiveICCLevelsVCC", .offset = 0x02, .size = 32},
@@ -232,7 +238,7 @@ const struct DescriptorField power_parameters_desc[] = {
 };
 
 // UFS version 3.1, 14.1.4.8 Interconnect Descriptor
-const struct DescriptorField interconnect_desc[] = {
+constexpr DescriptorField interconnect_desc[] = {
     {.name = "bLength", .offset = 0x00, .size = 1},
     {.name = "bDescriptorIDN", .offset = 0x01, .size = 1},
     {.name = "bcdUniproVersion", .offset = 0x02, .size = 2},
@@ -240,7 +246,7 @@ const struct DescriptorField interconnect_desc[] = {
 };
 
 // UFS version 3.1, 14.1.4.9 ~ 13 String Descriptor
-const struct DescriptorField string_desc[] = {
+constexpr DescriptorField string_desc[] = {
     {.name = "bLength", .offset = 0x00, .size = 1},
     {.name = "bDescriptorIDN", .offset = 0x01, .size = 1},
     {.name = "UC", .offset = 0x02, .size = 126},
@@ -250,7 +256,7 @@ const struct DescriptorField string_desc[] = {
 constexpr uint32_t kStringValueMaxlen = 126;
 
 // UFS version 3.1, 14.1.4.14 Device Health Descriptor
-const struct DescriptorField device_health_desc[] = {
+constexpr DescriptorField device_health_desc[] = {
     {.name = "bLength", .offset = 0x00, .size = 1},
     {.name = "bDescriptorIDN", .offset = 0x01, .size = 1},
     {.name = "bPreEOLInfo", .offset = 0x02, .size = 1},
@@ -274,11 +280,11 @@ enum AccessProperties {
 };
 
 struct FlagField {
-  std::string name;
+  std::string_view name;
   uint32_t access_property;
 };
 
-const struct FlagField kFlags[] = {
+constexpr FlagField kFlags[] = {
     {.name = "Reserved", .access_property = INVALID},
     {.name = "fDeviceInit", .access_property = (READ | SET_ONLY)},
     {.name = "fPermanentWPEn", .access_property = (READ | WRITE_ONCE)},
@@ -300,12 +306,12 @@ const struct FlagField kFlags[] = {
 };
 
 struct AttributeField {
-  std::string name;
+  std::string_view name;
   uint32_t access_property;
   uint32_t size;
 };
 
-const struct AttributeField kAttrs[] = {
+constexpr AttributeField kAttrs[] = {
     {.name = "bBootLunEn", .access_property = (READ | PERSISTENT), .size = 1},
     {.name = "Reserved", .access_property = INVALID, .size = 0},
     {.name = "bCurrentPowerMode", .access_property = READ_ONLY, .size = 1},
@@ -356,127 +362,133 @@ const struct AttributeField kAttrs[] = {
     {.name = "bRefreshMethod", .access_property = (READ | PERSISTENT), .size = 1},
 };
 
-void PrintDescriptorField(cpp20::span<uint8_t> data_buffer,
+void PrintDescriptorField(std::ostream& out, cpp20::span<const uint8_t> data_buffer,
                           cpp20::span<const DescriptorField> fields) {
-  printf("%-55s   %-8s  %-8s\n", "[Name]", "[Offset]", "[Value]");
+  out << std::format("{:<55}   {:<8}  {:<8}\n", "[Name]", "[Offset]", "[Value]");
   for (const auto& field : fields) {
-    printf("%-55s  |  0x%02X  |  ", field.name.c_str(), field.offset);
+    out << std::format("{:<55}  |  0x{:02X}  |  ", field.name, field.offset);
     switch (field.size) {
       case 1:  // Byte
-        printf("0x%02X \n", data_buffer[field.offset]);
+        out << std::format("0x{:02X}\n", data_buffer[field.offset]);
         break;
       case 2: {  // Word
         uint16_t value;
         std::memcpy(&value, &data_buffer[field.offset], sizeof(value));
         value = be16toh(value);
-        printf("0x%04X \n", value);
+        out << std::format("0x{:04X}\n", value);
         break;
       }
       case 4: {  // Dword
         uint32_t value;
         std::memcpy(&value, &data_buffer[field.offset], sizeof(value));
         value = be32toh(value);
-        printf("0x%08X \n", value);
+        out << std::format("0x{:08X}\n", value);
         break;
       }
       case 8: {  // Qword
         uint64_t value;
         std::memcpy(&value, &data_buffer[field.offset], sizeof(value));
         value = be64toh(value);
-        printf("0x%016lX \n", value);
+        out << std::format("0x{:016X}\n", value);
         break;
       }
       default: {
-        std::span<uint8_t> sub_buffer = data_buffer.subspan(field.offset, field.size);
-        printf("0x");
+        cpp20::span<const uint8_t> sub_buffer = data_buffer.subspan(field.offset, field.size);
+        out << "0x";
         for (uint8_t byte : sub_buffer) {
-          printf("%02X", byte);
+          out << std::format("{:02X}", byte);
         }
-        printf(" \n");
+        out << "\n";
         break;
       }
     }
   }
 }
 
-void PrintConfigDescriptor(cpp20::span<uint8_t> data_buffer, uint8_t index, uint8_t base_offset,
-                           uint8_t length) {
+void PrintConfigDescriptor(std::ostream& out, cpp20::span<const uint8_t> data_buffer, uint8_t index,
+                           uint8_t base_offset, uint8_t length) {
   const DescriptorField* fields = index == 0 ? device_desc_config_params : config_desc_header;
   size_t fields_size =
       index == 0 ? std::size(device_desc_config_params) : std::size(config_desc_header);
 
   // Print Configuration Descriptor header fields
-  PrintDescriptorField(data_buffer, {fields, fields_size});
+  PrintDescriptorField(out, data_buffer, {fields, fields_size});
 
   // Print the Unit Descriptors managed by this Configuration Descriptor.
   // Index specifies the LU range: 00h (LU 0-7), 01h (LU 8-15), 02h (LU 16-23), 03h (LU 24-31).
   for (int i = 0; i < 8; ++i) {
-    cpp20::span<uint8_t> sub_buffer = data_buffer.subspan(base_offset, length);
-    PrintDescriptorField(sub_buffer, {unit_desc_config_params, std::size(unit_desc_config_params)});
+    cpp20::span<const uint8_t> sub_buffer = data_buffer.subspan(base_offset, length);
+    PrintDescriptorField(out, sub_buffer,
+                         {unit_desc_config_params, std::size(unit_desc_config_params)});
     base_offset += length;
   }
 }
 
-void PrintPowerDescriptor(cpp20::span<uint8_t> data_buffer) {
+void PrintPowerDescriptor(std::ostream& out, cpp20::span<const uint8_t> data_buffer) {
   constexpr size_t vcc_base_offset = 2;
-  PrintDescriptorField(data_buffer.subspan(0, vcc_base_offset),
+  PrintDescriptorField(out, data_buffer.subspan(0, vcc_base_offset),
                        {power_parameters_desc, vcc_base_offset});
 
   for (size_t i = vcc_base_offset; i < std::size(power_parameters_desc); ++i) {
     const DescriptorField& field = power_parameters_desc[i];
     for (uint32_t off = field.offset, index = 0; off < field.offset + field.size;
          off += 2, index++) {
-      std::string namestr = field.name + "[" + std::to_string(index) + "]";
-      printf("%-55s  |  0x%02X  |  ", namestr.c_str(), off);
-      uint16_t value = be16toh(*(reinterpret_cast<const uint16_t*>(&data_buffer[off])));
-      printf("0x%04X (%u)\n", value, value);
+      std::string namestr = std::format("{}[{}]", field.name, index);
+      uint16_t value;
+      std::memcpy(&value, &data_buffer[off], sizeof(value));
+      value = be16toh(value);
+      out << std::format("{:<55}  |  0x{:02X}  |  0x{:04X} ({})\n", namestr, off, value, value);
     }
   }
 }
 
-void PrintStringDescriptor(cpp20::span<uint8_t> data_buffer) {
+void PrintStringDescriptor(std::ostream& out, cpp20::span<const uint8_t> data_buffer) {
   constexpr size_t str_base_offset = 2;
-  PrintDescriptorField(data_buffer.subspan(0, str_base_offset), {string_desc, str_base_offset});
+  PrintDescriptorField(out, data_buffer.subspan(0, str_base_offset),
+                       {string_desc, str_base_offset});
 
   size_t desc_size = data_buffer[0];
-  if (desc_size < str_base_offset)
+  if (desc_size < str_base_offset) {
     return;
+  }
   size_t str_size = desc_size - str_base_offset;
   const DescriptorField& field = string_desc[str_base_offset];
 
   // Print Unicode characters individually
   for (uint32_t off = field.offset, index = 0; off < str_size; off += 2, index++) {
-    std::string namestr = field.name + "[" + std::to_string(index) + "]";
-    printf("%-55s  |  0x%04X  |  ", namestr.c_str(), off);
-    uint16_t char_value = be16toh(*(reinterpret_cast<const uint16_t*>(&data_buffer[off])));
-    printf("0x%04X \n", char_value);
+    std::string namestr = std::format("{}[{}]", field.name, index);
+    uint16_t char_value;
+    std::memcpy(&char_value, &data_buffer[off], sizeof(char_value));
+    char_value = be16toh(char_value);
+    out << std::format("{:<55}  |  0x{:04X}  |  0x{:04X}\n", namestr, off, char_value);
   }
 }
 
-void PrintDescriptor(fufs::DescriptorType type, cpp20::span<uint8_t> data_buffer, uint8_t index) {
+void PrintDescriptor(std::ostream& out, fufs::DescriptorType type,
+                     cpp20::span<const uint8_t> data_buffer, uint8_t index) {
   switch (type) {
     case fufs::DescriptorType::kDevice:
-      PrintDescriptorField(data_buffer, {device_desc, std::size(device_desc)});
+      PrintDescriptorField(out, data_buffer, {device_desc, std::size(device_desc)});
       break;
     case fufs::DescriptorType::kUnit: {
       const DescriptorField* fields = index == 0xc4 ? rpmb_unit_desc : unit_desc;
       size_t fields_size = index == 0xc4 ? std::size(rpmb_unit_desc) : std::size(unit_desc);
-      PrintDescriptorField(data_buffer, {fields, fields_size});
+      PrintDescriptorField(out, data_buffer, {fields, fields_size});
     } break;
     case fufs::DescriptorType::kInterconnect:
-      PrintDescriptorField(data_buffer, {interconnect_desc, std::size(interconnect_desc)});
+      PrintDescriptorField(out, data_buffer, {interconnect_desc, std::size(interconnect_desc)});
       break;
     case fufs::DescriptorType::kString:
-      PrintStringDescriptor(data_buffer);
+      PrintStringDescriptor(out, data_buffer);
       break;
     case fufs::DescriptorType::kGeometry:
-      PrintDescriptorField(data_buffer, {geometry_desc, std::size(geometry_desc)});
+      PrintDescriptorField(out, data_buffer, {geometry_desc, std::size(geometry_desc)});
       break;
     case fufs::DescriptorType::kPower:
-      PrintPowerDescriptor(data_buffer);
+      PrintPowerDescriptor(out, data_buffer);
       break;
     case fufs::DescriptorType::kDeviceHealth:
-      PrintDescriptorField(data_buffer, {device_health_desc, std::size(device_health_desc)});
+      PrintDescriptorField(out, data_buffer, {device_health_desc, std::size(device_health_desc)});
       break;
     default:
       break;
@@ -484,21 +496,23 @@ void PrintDescriptor(fufs::DescriptorType type, cpp20::span<uint8_t> data_buffer
 }
 
 inline bool CheckRequiredOption(const std::unordered_map<uint32_t, OptionValue>& options, char opt,
-                                const char* long_opt) {
+                                const char* long_opt, std::ostream& err) {
   if (!options.contains(opt)) {
-    fprintf(stderr, "error: missing required option -%c/--%s\n", opt, long_opt);
+    err << std::format("error: missing required option -{:c}/--{}\n", opt, long_opt);
     return false;
   }
   return true;
 }
 
 template <typename T>
-int ExecuteOperation(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
-                     const std::unordered_map<uint32_t, OptionValue>& options,
-                     int (*handler)(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>&, T,
-                                    const std::unordered_map<uint32_t, OptionValue>&)) {
-  if (!CheckRequiredOption(options, 't', "type")) {
-    return EXIT_FAILURE;
+zx::result<> ExecuteOperation(
+    const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
+    const std::unordered_map<uint32_t, OptionValue>& options, std::ostream& out, std::ostream& err,
+    zx::result<> (*handler)(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>&, T,
+                            const std::unordered_map<uint32_t, OptionValue>&, std::ostream&,
+                            std::ostream&)) {
+  if (!CheckRequiredOption(options, 't', "type", err)) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
   fidl::Arena arena;
@@ -511,7 +525,7 @@ int ExecuteOperation(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& clie
       if (safemath::IsValueInRangeForNumericType<uint8_t>(value)) {
         setter(static_cast<uint8_t>(value));
       } else {
-        fprintf(stderr, "error: invalid argument: '-%c'\n", opt);
+        err << std::format("error: invalid argument: '-{:c}'\n", opt);
         return false;
       }
     }
@@ -519,72 +533,93 @@ int ExecuteOperation(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& clie
   };
 
   if (!set_option_if_valid('i', [&](uint8_t v) { id.index(v); })) {
-    return EXIT_FAILURE;
+    return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
   if (!set_option_if_valid('s', [&](uint8_t v) { id.selector(v); })) {
-    return EXIT_FAILURE;
+    return zx::error(ZX_ERR_INVALID_ARGS);
   }
   uint8_t type_value = 0;
   if (!set_option_if_valid('t', [&](uint8_t v) { type_value = v; })) {
-    return EXIT_FAILURE;
+    return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
   if constexpr (std::is_same_v<T, fufs::Descriptor>) {
     fufs::DescriptorType desc_type(type_value);
     if (desc_type.IsUnknown()) {
-      fprintf(stderr, "error: invalid type idn.\n");
-      return EXIT_FAILURE;
+      err << "error: invalid type idn.\n";
+      return zx::error(ZX_ERR_NOT_SUPPORTED);
     }
     auto desc = fufs::Descriptor::Builder(arena).type(desc_type).identifier(id.Build()).Build();
-    return handler(client, desc, options);
+    return handler(client, desc, options, out, err);
   } else if constexpr (std::is_same_v<T, fufs::Flag>) {
     fufs::FlagType flag_type(type_value);
     if (flag_type.IsUnknown()) {
-      fprintf(stderr, "error: invalid type idn.\n");
-      return EXIT_FAILURE;
+      err << "error: invalid type idn.\n";
+      return zx::error(ZX_ERR_NOT_SUPPORTED);
     }
     auto flag = fufs::Flag::Builder(arena).type(flag_type).identifier(id.Build()).Build();
-    return handler(client, flag, options);
+    return handler(client, flag, options, out, err);
   } else if constexpr (std::is_same_v<T, fufs::Attribute>) {
     fufs::AttributeType attr_type(type_value);
     if (attr_type.IsUnknown()) {
-      fprintf(stderr, "error: invalid type idn.\n");
-      return EXIT_FAILURE;
+      err << "error: invalid type idn.\n";
+      return zx::error(ZX_ERR_NOT_SUPPORTED);
     }
     auto attr = fufs::Attribute::Builder(arena).type(attr_type).identifier(id.Build()).Build();
-    return handler(client, attr, options);
+    return handler(client, attr, options, out, err);
   }
 
-  return EXIT_FAILURE;
+  return zx::error(ZX_ERR_NOT_SUPPORTED);
+}
+
+zx_status_t QueryErrorToStatus(fufs::QueryErrorCode error) {
+  switch (error) {
+    case fufs::QueryErrorCode::kParameterNotReadable:
+    case fufs::QueryErrorCode::kParameterNotWriteable:
+    case fufs::QueryErrorCode::kParameterAlreadyWritten:
+      return ZX_ERR_ACCESS_DENIED;
+    case fufs::QueryErrorCode::kInvalidLength:
+    case fufs::QueryErrorCode::kInvalidValue:
+    case fufs::QueryErrorCode::kInvalidSelector:
+    case fufs::QueryErrorCode::kInvalidIndex:
+    case fufs::QueryErrorCode::kInvalidIdn:
+      return ZX_ERR_INVALID_ARGS;
+    case fufs::QueryErrorCode::kInvalidOpcode:
+      return ZX_ERR_NOT_SUPPORTED;
+    default:
+      return ZX_ERR_IO;
+  }
 }
 
 template <typename T>
-int HandleFidlResult(const fidl::WireResult<T>& result, const char* error_message) {
+zx::result<> HandleFidlResult(const fidl::WireResult<T>& result, const char* error_message,
+                              std::ostream& err) {
   if (!result.ok()) {
-    fprintf(stderr, "%s (FIDL result error : %s) \n", error_message, result.status_string());
-    return EXIT_FAILURE;
+    err << std::format("{} (FIDL result error : {})\n", error_message, result.status_string());
+    return zx::error(result.status());
   }
 
   const fit::result response = result.value();
   if (response.is_error()) {
-    fprintf(stderr, "error: query error code : %d\n",
-            static_cast<uint32_t>(response.error_value()));
-    return EXIT_FAILURE;
+    err << std::format("error: query error code : {}\n",
+                       static_cast<uint32_t>(response.error_value()));
+    return zx::error(QueryErrorToStatus(response.error_value()));
   }
 
-  return EXIT_SUCCESS;
+  return zx::ok();
 }
 
-int HandleConfigDescriptor(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
-                           fufs::Descriptor desc) {
+zx::result<> HandleConfigDescriptor(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
+                                    fufs::Descriptor desc, std::ostream& out, std::ostream& err) {
   fidl::Arena arena;
 
   // Read device descriptor
   auto device_desc = fufs::Descriptor::Builder(arena).type(fufs::DescriptorType::kDevice).Build();
   const fidl::WireResult result = client->ReadDescriptor(device_desc);
-  if (HandleFidlResult(result, "error: failed to read descriptor.") != EXIT_SUCCESS) {
-    return EXIT_FAILURE;
+  if (zx::result<> status = HandleFidlResult(result, "error: failed to read descriptor.", err);
+      status.is_error()) {
+    return status;
   }
 
   // Define the offsets for bUD0BaseOffset and bUDConfigPLength in the device descriptor
@@ -600,20 +635,22 @@ int HandleConfigDescriptor(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>
   // Read config descriptor
   {
     const fidl::WireResult result = client->ReadDescriptor(desc);
-    if (HandleFidlResult(result, "error: failed to read descriptor.") != EXIT_SUCCESS) {
-      return EXIT_FAILURE;
+    if (zx::result<> status = HandleFidlResult(result, "error: failed to read descriptor.", err);
+        status.is_error()) {
+      return status;
     }
   }
 
-  PrintConfigDescriptor(response->data.get(), desc.identifier().index(), base_offset, length);
+  PrintConfigDescriptor(out, response->data.get(), desc.identifier().index(), base_offset, length);
 
-  return EXIT_SUCCESS;
+  return zx::ok();
 }
 
-bool CreateStringDescriptor(const std::string& value, std::vector<uint8_t>& write_desc) {
+bool CreateStringDescriptor(const std::string& value, std::vector<uint8_t>& write_desc,
+                            std::ostream& err) {
   size_t value_len = value.length();
   if (value_len > kStringValueMaxlen) {
-    fprintf(stderr, "error : value is too long.");
+    err << "error : value is too long.\n";
     return false;
   }
 
@@ -636,195 +673,214 @@ bool CreateStringDescriptor(const std::string& value, std::vector<uint8_t>& writ
 
 }  // namespace
 
-int HandleReadDescriptor(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
-                         const std::unordered_map<uint32_t, OptionValue>& options) {
+zx::result<> HandleReadDescriptor(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
+                                  const std::unordered_map<uint32_t, OptionValue>& options,
+                                  std::ostream& out, std::ostream& err) {
   return ExecuteOperation<fufs::Descriptor>(
-      client, options, [](auto& client, auto desc, auto& options) {
+      client, options, out, err,
+      [](auto& client, auto desc, auto& options, auto& out, auto& err) -> zx::result<> {
         if (desc.type() == fufs::DescriptorType::kConfiguration) {
-          return HandleConfigDescriptor(client, desc);
+          return HandleConfigDescriptor(client, desc, out, err);
         }
 
         const fidl::WireResult result = client->ReadDescriptor(desc);
-        if (HandleFidlResult(result, "error: failed to read descriptor.") != EXIT_SUCCESS) {
-          return EXIT_FAILURE;
+        if (zx::result<> status =
+                HandleFidlResult(result, "error: failed to read descriptor.", err);
+            status.is_error()) {
+          return status;
         }
 
         std::vector<uint8_t> buffer(result.value()->data.begin(), result.value()->data.end());
-        PrintDescriptor(desc.type(), buffer, desc.identifier().index());
+        PrintDescriptor(out, desc.type(), buffer, desc.identifier().index());
 
-        return EXIT_SUCCESS;
+        return zx::ok();
       });
 }
 
-int HandleWriteDescriptor(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
-                          const std::unordered_map<uint32_t, OptionValue>& options) {
+zx::result<> HandleWriteDescriptor(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
+                                   const std::unordered_map<uint32_t, OptionValue>& options,
+                                   std::ostream& out, std::ostream& err) {
   return ExecuteOperation<fufs::Descriptor>(
-      client, options, [](auto& client, auto desc, auto& options) {
+      client, options, out, err,
+      [](auto& client, auto desc, auto& options, auto& out, auto& err) -> zx::result<> {
         if (desc.type() != fufs::DescriptorType::kConfiguration &&
             desc.type() != fufs::DescriptorType::kString) {
-          fprintf(stderr, "The descriptor is not writable.\n");
-          return EXIT_FAILURE;
+          err << "The descriptor is not writable.\n";
+          return zx::error(ZX_ERR_ACCESS_DENIED);
         }
 
         std::vector<uint8_t> write_desc(fufs::kMaxDescriptorSize);
         if (desc.type() == fufs::DescriptorType::kString) {
-          if (!CheckRequiredOption(options, 'v', "value")) {
-            return EXIT_FAILURE;
+          if (!CheckRequiredOption(options, 'v', "value", err)) {
+            return zx::error(ZX_ERR_INVALID_ARGS);
           }
 
           std::string value = std::get<std::string>(options.at('v'));
-          if (!CreateStringDescriptor(value, write_desc)) {
-            return EXIT_FAILURE;
+          if (!CreateStringDescriptor(value, write_desc, err)) {
+            return zx::error(ZX_ERR_INVALID_ARGS);
           }
         } else if (desc.type() == fufs::DescriptorType::kConfiguration) {
-          if (!CheckRequiredOption(options, 'f', "file")) {
-            return EXIT_FAILURE;
+          if (!CheckRequiredOption(options, 'f', "file", err)) {
+            return zx::error(ZX_ERR_INVALID_ARGS);
           }
 
           std::string file_path = std::get<std::string>(options.at('f'));
-          if (!(files::ReadFileToVector(file_path, &write_desc))) {
-            fprintf(stderr, "error : Cannnot read file : %s\n", file_path.c_str());
-            return EXIT_FAILURE;
-          };
+          if (!files::ReadFileToVector(file_path, &write_desc)) {
+            err << std::format("error : Cannnot read file : {}\n", file_path);
+            return zx::error(ZX_ERR_IO);
+          }
         }
 
         const fidl::WireResult result =
             client->WriteDescriptor(desc, fidl::VectorView<uint8_t>::FromExternal(write_desc));
 
-        if (HandleFidlResult(result, "error: failed to read descriptor.") != EXIT_SUCCESS) {
-          return EXIT_FAILURE;
-        }
-
-        return EXIT_SUCCESS;
+        return HandleFidlResult(result, "error: failed to write descriptor.", err);
       });
 }
 
-int HandleReadFlag(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
-                   const std::unordered_map<uint32_t, OptionValue>& options) {
-  return ExecuteOperation<fufs::Flag>(client, options, [](auto& client, auto flag, auto& options) {
-    uint8_t type_id = static_cast<uint8_t>(flag.type());
-    if (kFlags[type_id].access_property & WRITE_ONLY) {
-      fprintf(stderr, "The flag is write only.\n");
-      return EXIT_FAILURE;
-    }
+zx::result<> HandleReadFlag(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
+                            const std::unordered_map<uint32_t, OptionValue>& options,
+                            std::ostream& out, std::ostream& err) {
+  return ExecuteOperation<fufs::Flag>(
+      client, options, out, err,
+      [](auto& client, auto flag, auto& options, auto& out, auto& err) -> zx::result<> {
+        uint8_t type_id = static_cast<uint8_t>(flag.type());
+        if (kFlags[type_id].access_property & WRITE_ONLY) {
+          err << "The flag is write only.\n";
+          return zx::error(ZX_ERR_ACCESS_DENIED);
+        }
 
-    const fidl::WireResult result = client->ReadFlag(flag);
-    if (HandleFidlResult(result, "error: failed to read flag.") != EXIT_SUCCESS) {
-      return EXIT_FAILURE;
-    }
+        const fidl::WireResult result = client->ReadFlag(flag);
+        if (zx::result<> status = HandleFidlResult(result, "error: failed to read flag.", err);
+            status.is_error()) {
+          return status;
+        }
 
-    const fit::result response = result.value();
-    printf("%s : %d\n", kFlags[type_id].name.c_str(), response->value);
+        const fit::result response = result.value();
+        out << std::format("{} : {:d}\n", kFlags[type_id].name, response->value);
 
-    return EXIT_SUCCESS;
-  });
+        return zx::ok();
+      });
 }
 
-int HandleSetFlag(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
-                  const std::unordered_map<uint32_t, OptionValue>& options) {
-  return ExecuteOperation<fufs::Flag>(client, options, [](auto& client, auto flag, auto& options) {
-    uint8_t type_id = static_cast<uint8_t>(flag.type());
-    if (kFlags[type_id].access_property & READ_ONLY) {
-      fprintf(stderr, "The flag is read only.\n");
-      return EXIT_FAILURE;
-    }
+zx::result<> HandleSetFlag(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
+                           const std::unordered_map<uint32_t, OptionValue>& options,
+                           std::ostream& out, std::ostream& err) {
+  return ExecuteOperation<fufs::Flag>(
+      client, options, out, err,
+      [](auto& client, auto flag, auto& options, auto& out, auto& err) -> zx::result<> {
+        uint8_t type_id = static_cast<uint8_t>(flag.type());
+        if (kFlags[type_id].access_property & READ_ONLY) {
+          err << "The flag is read only.\n";
+          return zx::error(ZX_ERR_ACCESS_DENIED);
+        }
 
-    const fidl::WireResult result = client->SetFlag(flag);
-    if (HandleFidlResult(result, "error: failed to set flag.") != EXIT_SUCCESS) {
-      return EXIT_FAILURE;
-    }
+        const fidl::WireResult result = client->SetFlag(flag);
+        if (zx::result<> status = HandleFidlResult(result, "error: failed to set flag.", err);
+            status.is_error()) {
+          return status;
+        }
 
-    const fit::result response = result.value();
-    printf("%s : %d\n", kFlags[type_id].name.c_str(), response->value);
+        const fit::result response = result.value();
+        out << std::format("{} : {:d}\n", kFlags[type_id].name, response->value);
 
-    return EXIT_SUCCESS;
-  });
+        return zx::ok();
+      });
 }
 
-int HandleClearFlag(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
-                    const std::unordered_map<uint32_t, OptionValue>& options) {
-  return ExecuteOperation<fufs::Flag>(client, options, [](auto& client, auto flag, auto& options) {
-    uint8_t type_id = static_cast<uint8_t>(flag.type());
-    if (kFlags[type_id].access_property & READ_ONLY) {
-      fprintf(stderr, "The flag is read only.\n");
-      return EXIT_FAILURE;
-    }
+zx::result<> HandleClearFlag(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
+                             const std::unordered_map<uint32_t, OptionValue>& options,
+                             std::ostream& out, std::ostream& err) {
+  return ExecuteOperation<fufs::Flag>(
+      client, options, out, err,
+      [](auto& client, auto flag, auto& options, auto& out, auto& err) -> zx::result<> {
+        uint8_t type_id = static_cast<uint8_t>(flag.type());
+        if (kFlags[type_id].access_property & READ_ONLY) {
+          err << "The flag is read only.\n";
+          return zx::error(ZX_ERR_ACCESS_DENIED);
+        }
 
-    const fidl::WireResult result = client->ClearFlag(flag);
-    if (HandleFidlResult(result, "error: failed to clear flag.") != EXIT_SUCCESS) {
-      return EXIT_FAILURE;
-    }
+        const fidl::WireResult result = client->ClearFlag(flag);
+        if (zx::result<> status = HandleFidlResult(result, "error: failed to clear flag.", err);
+            status.is_error()) {
+          return status;
+        }
 
-    const fit::result response = result.value();
-    printf("%s : %d\n", kFlags[type_id].name.c_str(), response->value);
+        const fit::result response = result.value();
+        out << std::format("{} : {:d}\n", kFlags[type_id].name, response->value);
 
-    return EXIT_SUCCESS;
-  });
+        return zx::ok();
+      });
 }
 
-int HandleToggleFlag(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
-                     const std::unordered_map<uint32_t, OptionValue>& options) {
-  return ExecuteOperation<fufs::Flag>(client, options, [](auto& client, auto flag, auto& options) {
-    uint8_t type_id = static_cast<uint8_t>(flag.type());
-    if (kFlags[type_id].access_property & READ_ONLY) {
-      fprintf(stderr, "The flag is read only.\n");
-      return EXIT_FAILURE;
-    }
+zx::result<> HandleToggleFlag(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
+                              const std::unordered_map<uint32_t, OptionValue>& options,
+                              std::ostream& out, std::ostream& err) {
+  return ExecuteOperation<fufs::Flag>(
+      client, options, out, err,
+      [](auto& client, auto flag, auto& options, auto& out, auto& err) -> zx::result<> {
+        uint8_t type_id = static_cast<uint8_t>(flag.type());
+        if (kFlags[type_id].access_property & READ_ONLY) {
+          err << "The flag is read only.\n";
+          return zx::error(ZX_ERR_ACCESS_DENIED);
+        }
 
-    const fidl::WireResult result = client->ToggleFlag(flag);
-    if (HandleFidlResult(result, "error: failed to toogle flag.") != EXIT_SUCCESS) {
-      return EXIT_FAILURE;
-    }
+        const fidl::WireResult result = client->ToggleFlag(flag);
+        if (zx::result<> status = HandleFidlResult(result, "error: failed to toggle flag.", err);
+            status.is_error()) {
+          return status;
+        }
 
-    const fit::result response = result.value();
-    printf("%s : %d\n", kFlags[type_id].name.c_str(), response->value);
+        const fit::result response = result.value();
+        out << std::format("{} : {:d}\n", kFlags[type_id].name, response->value);
 
-    return EXIT_SUCCESS;
-  });
+        return zx::ok();
+      });
 }
 
-int HandleReadAttribute(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
-                        const std::unordered_map<uint32_t, OptionValue>& options) {
+zx::result<> HandleReadAttribute(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
+                                 const std::unordered_map<uint32_t, OptionValue>& options,
+                                 std::ostream& out, std::ostream& err) {
   return ExecuteOperation<fufs::Attribute>(
-      client, options, [](auto& client, auto attr, auto& options) {
+      client, options, out, err,
+      [](auto& client, auto attr, auto& options, auto& out, auto& err) -> zx::result<> {
         uint8_t type_id = static_cast<uint8_t>(attr.type());
         if (kAttrs[type_id].access_property & WRITE_ONLY) {
-          fprintf(stderr, "The attribute is write only.\n");
-          return EXIT_FAILURE;
+          err << "The attribute is write only.\n";
+          return zx::error(ZX_ERR_ACCESS_DENIED);
         }
 
         const fidl::WireResult result = client->ReadAttribute(attr);
-        if (HandleFidlResult(result, "error: failed to read attribute.") != EXIT_SUCCESS) {
-          return EXIT_FAILURE;
+        if (zx::result<> status = HandleFidlResult(result, "error: failed to read attribute.", err);
+            status.is_error()) {
+          return status;
         }
         const fit::result response = result.value();
-        printf("value : 0x%04x\n", response->value);
+        out << std::format("value : 0x{:04x}\n", response->value);
 
-        return EXIT_SUCCESS;
+        return zx::ok();
       });
 }
 
-int HandleWriteAttribute(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
-                         const std::unordered_map<uint32_t, OptionValue>& options) {
+zx::result<> HandleWriteAttribute(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
+                                  const std::unordered_map<uint32_t, OptionValue>& options,
+                                  std::ostream& out, std::ostream& err) {
   return ExecuteOperation<fufs::Attribute>(
-      client, options, [](auto& client, auto attr, auto& options) {
+      client, options, out, err,
+      [](auto& client, auto attr, auto& options, auto& out, auto& err) -> zx::result<> {
         uint8_t type_id = static_cast<uint8_t>(attr.type());
         if (kAttrs[type_id].access_property & READ_ONLY) {
-          fprintf(stderr, "The attribute is read only.\n");
-          return EXIT_FAILURE;
+          err << "The attribute is read only.\n";
+          return zx::error(ZX_ERR_ACCESS_DENIED);
         }
 
         if (!options.contains('v')) {
-          fprintf(stderr, "error: The value is missing for the write attribute.\n");
-          return EXIT_FAILURE;
+          err << "error: The value is missing for the write attribute.\n";
+          return zx::error(ZX_ERR_INVALID_ARGS);
         }
 
         uint32_t attr_value = std::get<uint32_t>(options.at('v'));
         const fidl::WireResult result = client->WriteAttribute(attr, attr_value);
-        if (HandleFidlResult(result, "error: failed to wrtie attribute.") != EXIT_SUCCESS) {
-          return EXIT_FAILURE;
-        }
-
-        return EXIT_SUCCESS;
+        return HandleFidlResult(result, "error: failed to write attribute.", err);
       });
 }

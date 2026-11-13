@@ -9,18 +9,57 @@
 #include <lib/async-loop/default.h>
 
 #include <algorithm>
-#include <cstdlib>
+#include <cstdint>
+#include <initializer_list>
+#include <map>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include <zxtest/zxtest.h>
 
 namespace ufsutil {
+namespace {
+
+// Returns the trimmed `[Value]` column from the first descriptor line matching `name`.
+std::optional<std::string> FieldValue(std::string_view output, std::string_view name) {
+  size_t pos = 0;
+  while (pos < output.size()) {
+    size_t end = output.find('\n', pos);
+    if (end == std::string_view::npos) {
+      end = output.size();
+    }
+    std::string_view line = output.substr(pos, end - pos);
+    if (line.starts_with(name) && line.size() > name.size() && line[name.size()] == ' ') {
+      size_t bar = line.rfind('|');
+      if (bar == std::string_view::npos) {
+        return std::nullopt;
+      }
+      std::string_view value = line.substr(bar + 1);
+      size_t first = value.find_first_not_of(' ');
+      if (first == std::string_view::npos) {
+        return std::string();
+      }
+      size_t last = value.find_last_not_of(' ');
+      return std::string(value.substr(first, last - first + 1));
+    }
+    pos = end + 1;
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+using UfsClient = fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>;
 
 class UfsUtilTest : public zxtest::Test,
                     public fidl::testing::WireTestBase<fuchsia_hardware_ufs::Ufs> {
  public:
   UfsUtilTest() : loop_(&kAsyncLoopConfigAttachToCurrentThread) {
     ufsutil::Initialize();
-    data_.resize(fuchsia_hardware_ufs::wire::kMaxDescriptorSize);
+    data_.resize(fuchsia_hardware_ufs::wire::kMaxDescriptorSize, 0);
     data_[0] = static_cast<uint8_t>(fuchsia_hardware_ufs::wire::kMaxDescriptorSize);
 
     auto endpoints = fidl::Endpoints<fuchsia_hardware_ufs::Ufs>::Create();
@@ -29,8 +68,15 @@ class UfsUtilTest : public zxtest::Test,
     loop_.StartThread("ufs-util-test-loop");
   }
 
+  ~UfsUtilTest() override { loop_.Shutdown(); }
+
   void ReadDescriptor(fuchsia_hardware_ufs::wire::UfsReadDescriptorRequest* request,
                       ReadDescriptorCompleter::Sync& completer) override {
+    auto it = descriptors_.find(static_cast<uint8_t>(request->descriptor.type()));
+    if (it != descriptors_.end()) {
+      completer.ReplySuccess(fidl::VectorView<uint8_t>::FromExternal(it->second));
+      return;
+    }
     completer.ReplySuccess(fidl::VectorView<uint8_t>::FromExternal(data_));
   }
 
@@ -39,220 +85,332 @@ class UfsUtilTest : public zxtest::Test,
     std::ranges::copy(request->data, data_.begin());
     completer.ReplySuccess();
   }
+
   void ReadFlag(fuchsia_hardware_ufs::wire::UfsReadFlagRequest* request,
                 ReadFlagCompleter::Sync& completer) override {
-    completer.ReplySuccess(0);
+    if (query_error_.has_value()) {
+      completer.ReplyError(*query_error_);
+      return;
+    }
+    completer.ReplySuccess(flag_value_);
   }
+
   void SetFlag(fuchsia_hardware_ufs::wire::UfsSetFlagRequest* request,
                SetFlagCompleter::Sync& completer) override {
-    completer.ReplySuccess(0);
+    flag_value_ = 1;
+    completer.ReplySuccess(flag_value_);
   }
 
   void ClearFlag(::fuchsia_hardware_ufs::wire::UfsClearFlagRequest* request,
                  ClearFlagCompleter::Sync& completer) override {
-    completer.ReplySuccess(0);
+    flag_value_ = 0;
+    completer.ReplySuccess(flag_value_);
   }
 
   void ToggleFlag(::fuchsia_hardware_ufs::wire::UfsToggleFlagRequest* request,
                   ToggleFlagCompleter::Sync& completer) override {
-    completer.ReplySuccess(0);
+    flag_value_ ^= 1u;
+    completer.ReplySuccess(flag_value_);
   }
 
   void ReadAttribute(::fuchsia_hardware_ufs::wire::UfsReadAttributeRequest* request,
                      ReadAttributeCompleter::Sync& completer) override {
-    completer.ReplySuccess(0);
+    completer.ReplySuccess(attr_value_);
   }
 
   void WriteAttribute(::fuchsia_hardware_ufs::wire::UfsWriteAttributeRequest* request,
                       WriteAttributeCompleter::Sync& completer) override {
+    attr_value_ = request->value;
     completer.ReplySuccess();
   }
+
   void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override { FAIL(); }
 
+  // Configures per-type descriptor bytes returned by `ReadDescriptor`. Types not configured here
+  // fall back to `data_`.
+  void SetDescriptor(fuchsia_hardware_ufs::wire::DescriptorType type, std::vector<uint8_t> data) {
+    descriptors_[static_cast<uint8_t>(type)] = std::move(data);
+  }
+
+  // Invokes `RunUfsUtils` with `args` and returns the captured standard output on success or the
+  // error status on failure.
+  zx::result<std::string> RunCommand(std::initializer_list<const char*> args) {
+    std::ostringstream out;
+    std::ostringstream err;
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const char* arg : args) {
+      argv.push_back(const_cast<char*>(arg));
+    }
+    argv.push_back(nullptr);
+    if (!client_.is_valid()) {
+      auto endpoints = fidl::Endpoints<fuchsia_hardware_ufs::Ufs>::Create();
+      client_ = std::move(endpoints.client);
+      fidl::BindServer(loop_.dispatcher(), std::move(endpoints.server), this);
+    }
+    if (zx::result<> status = RunUfsUtils(UfsClient(std::move(client_)),
+                                          static_cast<int>(args.size()), argv.data(), out, err);
+        status.is_error()) {
+      return status.take_error();
+    }
+    return zx::ok(out.str());
+  }
+
   fidl::ClientEnd<fuchsia_hardware_ufs::Ufs> client_;
-  async::Loop loop_;
   std::vector<uint8_t> data_;
+  std::map<uint8_t, std::vector<uint8_t>> descriptors_;
+  std::optional<fuchsia_hardware_ufs::wire::QueryErrorCode> query_error_;
+  uint8_t flag_value_ = 0;
+  uint32_t attr_value_ = 0;
+  async::Loop loop_;
 };
 
-using UfsClient = fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>;
+TEST_F(UfsUtilTest, MissingCommand) {
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>"}), ZX_ERR_INVALID_ARGS);
+}
+
 TEST_F(UfsUtilTest, UnknownCommand) {
-  const char* argv[] = {"ufsutil", "<device>", "unknown"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "unknown"}), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(UfsUtilTest, CommandHelp) {
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--help"});
+  ASSERT_OK(output);
+  EXPECT_NE(std::string::npos, output->find("Usage: ufsutil <device> read-desc"));
 }
 
 TEST_F(UfsUtilTest, ReadDescriptor) {
-  const char* argv[] = {"ufsutil", "<device>", "read-desc", "--type", "0"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  std::vector<uint8_t> device_desc(fuchsia_hardware_ufs::wire::kMaxDescriptorSize, 0);
+  device_desc[0x00] = 0x59;  // bLength
+  device_desc[0x01] = 0x00;  // bDescriptorIDN
+  device_desc[0x10] = 0x03;  // wSpecVersion = 0x0310
+  device_desc[0x11] = 0x10;
+  SetDescriptor(fuchsia_hardware_ufs::wire::DescriptorType::kDevice, std::move(device_desc));
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "0"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0x59"), FieldValue(*output, "bLength"));
+  EXPECT_EQ(std::optional<std::string>("0x0310"), FieldValue(*output, "wSpecVersion"));
 }
 
 TEST_F(UfsUtilTest, ReadConfigDescriptor) {
-  const char* argv[] = {"ufsutil", "<device>", "read-desc", "--type", "1"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  data_[0x00] = 0xe6;  // bLength
+  data_[0x1a] = 0x16;  // bUD0BaseOffset
+  data_[0x1b] = 0x1a;  // bUDConfigPLength
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "1"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0xE6"), FieldValue(*output, "bLength"));
 }
 
 TEST_F(UfsUtilTest, ReadUnitDescriptor) {
-  const char* argv[] = {"ufsutil", "<device>", "read-desc", "--type", "2", "--index", "0"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  data_[0x00] = 0x2d;  // bLength
+  data_[0x01] = 0x02;  // bDescriptorIDN
+  data_[0x03] = 0x01;  // bLUEnable
+  data_[0x0a] = 0x0c;  // bLogicalBlockSize (4 KiB)
+
+  zx::result<std::string> output =
+      RunCommand({"ufsutil", "<device>", "read-desc", "--type", "2", "--index", "0"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0x2D"), FieldValue(*output, "bLength"));
+  EXPECT_EQ(std::optional<std::string>("0x01"), FieldValue(*output, "bLUEnable"));
+  EXPECT_EQ(std::optional<std::string>("0x0C"), FieldValue(*output, "bLogicalBlockSize"));
 }
 
 TEST_F(UfsUtilTest, ReadInterconnectDescriptor) {
-  const char* argv[] = {"ufsutil", "<device>", "read-desc", "--type", "4", "-s", "0"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  data_[0x00] = 0x06;  // bLength
+  data_[0x01] = 0x04;  // bDescriptorIDN
+  data_[0x02] = 0x01;  // bcdUniproVersion = 0x0180
+  data_[0x03] = 0x80;
+
+  zx::result<std::string> output =
+      RunCommand({"ufsutil", "<device>", "read-desc", "--type", "4", "-s", "0"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0x0180"), FieldValue(*output, "bcdUniproVersion"));
 }
 
 TEST_F(UfsUtilTest, ReadGeometryDescriptor) {
-  const char* argv[] = {"ufsutil", "<device>", "read-desc", "--type", "7"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  data_[0x00] = 0x57;  // bLength
+  data_[0x01] = 0x07;  // bDescriptorIDN
+  data_[0x0c] = 0x01;  // bMaxNumberLU (32 LUs)
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "7"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0x57"), FieldValue(*output, "bLength"));
+  EXPECT_EQ(std::optional<std::string>("0x01"), FieldValue(*output, "bMaxNumberLU"));
 }
 
 TEST_F(UfsUtilTest, ReadPowerDescriptor) {
-  const char* argv[] = {"ufsutil", "<device>", "read-desc", "--type", "8"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  data_[0x00] = 0x62;  // bLength
+  data_[0x01] = 0x08;  // bDescriptorIDN
+  data_[0x02] = 0x01;  // wActiveICCLevelsVCC[0] = 0x012C (300)
+  data_[0x03] = 0x2c;
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "8"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0x012C (300)"),
+            FieldValue(*output, "wActiveICCLevelsVCC[0]"));
 }
 
 TEST_F(UfsUtilTest, ReadStringDescriptor) {
-  const char* argv[] = {"ufsutil", "<device>", "read-desc", "--type", "5"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  data_[0x00] = 0x08;  // bLength
+  data_[0x01] = 0x05;  // bDescriptorIDN
+  data_[0x02] = 0x00;
+  data_[0x03] = 0x41;  // 'A'
+  data_[0x04] = 0x00;
+  data_[0x05] = 0x42;  // 'B'
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "5"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0x08"), FieldValue(*output, "bLength"));
+  EXPECT_EQ(std::optional<std::string>("0x0041"), FieldValue(*output, "UC[0]"));
 }
 
 TEST_F(UfsUtilTest, ReadDeviceHealthDescriptor) {
-  const char* argv[] = {"ufsutil", "<device>", "read-desc", "--type", "9"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  data_[0x00] = 0x2d;  // bLength
+  data_[0x01] = 0x09;  // bDescriptorIDN
+  data_[0x02] = 0x01;  // bPreEOLInfo (Normal)
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "9"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0x01"), FieldValue(*output, "bPreEOLInfo"));
 }
 
 TEST_F(UfsUtilTest, ReadDescriptorUnsupportedType) {
-  const char* argv[] = {"ufsutil", "<device>", "read-desc", "--type", "3"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "read-desc", "--type", "3"}),
+                ZX_ERR_NOT_SUPPORTED);
 }
 
 TEST_F(UfsUtilTest, ReadDescriptorInvalidArgument) {
-  const char* argv[] = {"ufsutil", "<device>", "read-desc", "-t", "abc"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "read-desc", "-t", "abc"}), ZX_ERR_INVALID_ARGS);
 }
 
 TEST_F(UfsUtilTest, ReadDescriptorMissingRequiredArgs) {
-  const char* argv[] = {"ufsutil", "<device>", "read-desc"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "read-desc"}), ZX_ERR_INVALID_ARGS);
 }
 
 TEST_F(UfsUtilTest, WriteDescriptor) {
-  const char* argv[] = {"ufsutil", "<device>", "write-desc", "-t", "5", "-v", "string"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  zx::result<std::string> output =
+      RunCommand({"ufsutil", "<device>", "write-desc", "-t", "5", "-v", "AB"});
+  ASSERT_OK(output);
+  EXPECT_TRUE(output->empty());
+  EXPECT_EQ(0x06, data_[0]);
+  EXPECT_EQ(static_cast<uint8_t>(fuchsia_hardware_ufs::wire::DescriptorType::kString), data_[1]);
+  EXPECT_EQ(0x00, data_[2]);
+  EXPECT_EQ('A', data_[3]);
+  EXPECT_EQ(0x00, data_[4]);
+  EXPECT_EQ('B', data_[5]);
 }
 
 TEST_F(UfsUtilTest, WriteDescriptorMissingOption) {
-  const char* argv[] = {"ufsutil", "<device>", "write-desc", "-t", "5"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "write-desc", "-t", "5"}), ZX_ERR_INVALID_ARGS);
 }
 
 TEST_F(UfsUtilTest, WriteDescriptorUnsupportedType) {
-  const char* argv[] = {"ufsutil", "<device>", "write-desc", "--type", "3"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "write-desc", "--type", "3"}),
+                ZX_ERR_NOT_SUPPORTED);
 }
 
 TEST_F(UfsUtilTest, WriteDescriptorMissingRequiredArgs) {
-  const char* argv[] = {"ufsutil", "<device>", "write-desc", "-t"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "write-desc", "-t"}), ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "write-desc", "--type"}), ZX_ERR_INVALID_ARGS);
 }
 
 TEST_F(UfsUtilTest, WriteDescriptorNotWritable) {
-  const char* argv[] = {"ufsutil", "<device>", "write-desc", "-t", "0"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "write-desc", "-t", "0"}), ZX_ERR_ACCESS_DENIED);
 }
 
 TEST_F(UfsUtilTest, SetFlag) {
-  const char* argv[] = {"ufsutil", "<device>", "set-flag", "-t", "1"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "set-flag", "-t", "1"});
+  ASSERT_OK(output);
+  EXPECT_EQ("fDeviceInit : 1\n", *output);
 }
 
 TEST_F(UfsUtilTest, SetFlagReadOnly) {
-  const char* argv[] = {"ufsutil", "<device>", "set-flag", "-t", "9"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "set-flag", "-t", "9"}), ZX_ERR_ACCESS_DENIED);
 }
 
 TEST_F(UfsUtilTest, SetFlagUnsupportedType) {
-  const char* argv[] = {"ufsutil", "<device>", "set-flag", "-t", "99"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "set-flag", "-t", "99"}), ZX_ERR_NOT_SUPPORTED);
 }
 
 TEST_F(UfsUtilTest, ReadFlag) {
-  const char* argv[] = {"ufsutil", "<device>", "read-flag", "-t", "1"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  flag_value_ = 1;
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-flag", "-t", "1"});
+  ASSERT_OK(output);
+  EXPECT_EQ("fDeviceInit : 1\n", *output);
 }
 
 TEST_F(UfsUtilTest, ReadFlagWriteOnly) {
-  const char* argv[] = {"ufsutil", "<device>", "read-flag", "-t", "6"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "read-flag", "-t", "6"}), ZX_ERR_ACCESS_DENIED);
 }
 
 TEST_F(UfsUtilTest, ToggleFlag) {
-  const char* argv[] = {"ufsutil", "<device>", "toggle-flag", "-t", "1"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  flag_value_ = 0;
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "toggle-flag", "-t", "1"});
+  ASSERT_OK(output);
+  EXPECT_EQ("fDeviceInit : 1\n", *output);
 }
 
 TEST_F(UfsUtilTest, ClearFlag) {
-  const char* argv[] = {"ufsutil", "<device>", "clear-flag", "-t", "1"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  flag_value_ = 1;
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "clear-flag", "-t", "1"});
+  ASSERT_OK(output);
+  EXPECT_EQ("fDeviceInit : 0\n", *output);
 }
 
 TEST_F(UfsUtilTest, ReadAttribute) {
-  const char* argv[] = {"ufsutil", "<device>", "read-attr", "-t", "3"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  attr_value_ = 0x0102;
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-attr", "-t", "3"});
+  ASSERT_OK(output);
+  EXPECT_EQ("value : 0x0102\n", *output);
 }
 
 TEST_F(UfsUtilTest, ReadAttributeWriteOnly) {
-  const char* argv[] = {"ufsutil", "<device>", "read-attr", "-t", "0xf"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "read-attr", "-t", "0xf"}),
+                ZX_ERR_ACCESS_DENIED);
 }
 
 TEST_F(UfsUtilTest, ReadAttributeUnsupportedType) {
-  const char* argv[] = {"ufsutil", "<device>", "read-attr", "-t", "99"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "read-attr", "-t", "99"}), ZX_ERR_NOT_SUPPORTED);
 }
 
 TEST_F(UfsUtilTest, WriteAttribute) {
-  const char* argv[] = {"ufsutil", "<device>", "write-attr", "-t", "0", "-v", "0x01"};
-  EXPECT_EQ(EXIT_SUCCESS,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  zx::result<std::string> output =
+      RunCommand({"ufsutil", "<device>", "write-attr", "-t", "0", "-v", "0x01"});
+  ASSERT_OK(output);
+  EXPECT_TRUE(output->empty());
+  EXPECT_EQ(0x01u, attr_value_);
 }
 
 TEST_F(UfsUtilTest, WriteAttributeReadOnly) {
-  const char* argv[] = {"ufsutil", "<device>", "write-attr", "-t", "5", "-v", "0x01"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "write-attr", "-t", "5", "-v", "0x01"}),
+                ZX_ERR_ACCESS_DENIED);
 }
 
 TEST_F(UfsUtilTest, WriteAttributeMissingValue) {
-  const char* argv[] = {"ufsutil", "<device>", "write-attr", "-t", "5"};
-  EXPECT_EQ(EXIT_FAILURE,
-            RunUfsUtils(UfsClient(std::move(client_)), std::size(argv), const_cast<char**>(argv)));
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "write-attr", "-t", "0"}), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(UfsUtilTest, QueryErrors) {
+  using fuchsia_hardware_ufs::wire::QueryErrorCode;
+
+  query_error_ = QueryErrorCode::kParameterNotReadable;
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "read-flag", "-t", "1"}), ZX_ERR_ACCESS_DENIED);
+
+  query_error_ = QueryErrorCode::kInvalidIndex;
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "read-flag", "-t", "1"}), ZX_ERR_INVALID_ARGS);
+
+  query_error_ = QueryErrorCode::kInvalidOpcode;
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "read-flag", "-t", "1"}), ZX_ERR_NOT_SUPPORTED);
+
+  query_error_ = QueryErrorCode::kGeneralFailure;
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "read-flag", "-t", "1"}), ZX_ERR_IO);
+
+  auto endpoints = fidl::Endpoints<fuchsia_hardware_ufs::Ufs>::Create();
+  client_ = std::move(endpoints.client);
+  endpoints.server.reset();
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "read-flag", "-t", "1"}), ZX_ERR_PEER_CLOSED);
 }
 
 }  // namespace ufsutil

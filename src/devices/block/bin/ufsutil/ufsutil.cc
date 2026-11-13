@@ -9,6 +9,14 @@
 #include <zircon/errors.h>
 
 #include <cstdlib>
+#include <format>
+#include <functional>
+#include <map>
+#include <optional>
+#include <ostream>
+#include <string>
+#include <unordered_map>
+#include <utility>
 
 #include "query.h"
 
@@ -35,8 +43,9 @@ constexpr char kWriteDescUsageMessage[] = QUERY_REQUEST_COMMAND_USAGE_MESSAGE(
 constexpr char kWriteAttributeUsageMessage[] =
     QUERY_REQUEST_COMMAND_USAGE_MESSAGE("write-attr", "  [--value=<NUM>, -v <NUM>]\n");
 
-using CommandHandler = std::function<int(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>&,
-                                         const std::unordered_map<uint32_t, OptionValue>&)>;
+using CommandHandler = std::function<zx::result<>(
+    const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>&,
+    const std::unordered_map<uint32_t, OptionValue>&, std::ostream&, std::ostream&)>;
 
 const char* kQueryRequestShortOptions = "ht:i:s:";
 const struct option kQueryRequestOptions[] = {
@@ -89,7 +98,7 @@ struct CommandDefinition {
 };
 
 struct ParsedCommand {
-  std::string_view name;
+  std::string name;
   std::unordered_map<uint32_t, OptionValue> options;
   CommandHandler handler;
 };
@@ -112,52 +121,63 @@ std::optional<uint32_t> ParseStrToUint32(const char* str) {
   return static_cast<uint32_t>(ret);
 }
 
-std::unique_ptr<ParsedCommand> ParseCommand(int argc, char** argv) {
+zx::result<std::optional<ParsedCommand>> ParseCommand(int argc, char** argv, std::ostream& out,
+                                                      std::ostream& err) {
+  if (argc < 3) {
+    PrintUsage(out);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+
   std::string cmd_name = argv[2];
   auto cmd = commandRegistry.find(cmd_name);
   if (cmd == commandRegistry.end()) {
-    fprintf(stderr, "error: Invalid command '%s'\n", cmd_name.c_str());
-    PrintUsage();
-    return nullptr;
+    err << std::format("error: Invalid command '{}'\n", cmd_name);
+    PrintUsage(out);
+    return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
-  std::unique_ptr<ParsedCommand> result = std::make_unique<ParsedCommand>();
-  result->name = cmd_name;
-  result->handler = cmd->second.handler;
+  ParsedCommand result{
+      .name = cmd_name,
+      .options = {},
+      .handler = cmd->second.handler,
+  };
 
+  opterr = 0;
   optind = 3;
   int opt;
   while ((opt = getopt_long(argc, argv, cmd->second.short_opts, cmd->second.long_opts, nullptr)) !=
          -1) {
     switch (opt) {
       case '?':
+        err << std::format("error: invalid or incomplete option for '{}'\n", cmd_name);
+        out << cmd->second.description << "\n" << cmd->second.helpMessage;
+        return zx::error(ZX_ERR_INVALID_ARGS);
       case 'h':
-        printf("%s\n", cmd->second.description);
-        printf("%s", cmd->second.helpMessage);
-        return nullptr;
+        out << cmd->second.description << "\n" << cmd->second.helpMessage;
+        return zx::ok(std::nullopt);
       case 'f':
-        result->options[opt] = optarg;
+        result.options[opt] = optarg;
         break;
       case 't':
       case 'i':
       case 's': {
         auto val = ParseStrToUint32(optarg);
         if (!val) {
-          fprintf(stderr, "error: invalid argument for -%c\n", opt);
-          return nullptr;
+          err << std::format("error: invalid argument for -{:c}\n", static_cast<char>(opt));
+          return zx::error(ZX_ERR_INVALID_ARGS);
         }
-        result->options[opt] = *val;
+        result.options[opt] = *val;
       } break;
       case 'v': {
         if (cmd->second.command_type == UfsCommand::WRITE_DESC) {
-          result->options[opt] = optarg;
+          result.options[opt] = optarg;
         } else if (cmd->second.command_type == UfsCommand::WRITE_ATTR) {
           auto val = ParseStrToUint32(optarg);
           if (!val) {
-            fprintf(stderr, "error: invalid argument for -%c\n", opt);
-            return nullptr;
+            err << std::format("error: invalid argument for -{:c}\n", static_cast<char>(opt));
+            return zx::error(ZX_ERR_INVALID_ARGS);
           }
-          result->options[opt] = *val;
+          result.options[opt] = *val;
         }
       } break;
       default:
@@ -165,12 +185,12 @@ std::unique_ptr<ParsedCommand> ParseCommand(int argc, char** argv) {
     }
   }
 
-  return result;
+  return zx::ok(std::move(result));
 }
 
-int ExecuteCommand(fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
-                   const ParsedCommand& cmd) {
-  return cmd.handler(client, cmd.options);
+zx::result<> ExecuteCommand(fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
+                            const ParsedCommand& cmd, std::ostream& out, std::ostream& err) {
+  return cmd.handler(client, cmd.options, out, err);
 }
 
 }  // namespace
@@ -234,27 +254,30 @@ void Initialize() {
                    .helpMessage = kWriteAttributeUsageMessage});
 }
 
-void PrintUsage() {
-  printf(
-      "Usage: ufsutil <device> <command> [options]\n"
-      "   <device>       Path to the UFS device service endpoint, e.g., "
-      "/svc/fuchsia.hardware.ufs.Service/<instance_id>/device\n\n");
-
-  printf("Available commands:\n");
+void PrintUsage(std::ostream& out) {
+  out << "Usage: ufsutil <device> <command> [options]\n"
+         "   <device>       Path to the UFS device service endpoint, e.g., "
+         "/svc/fuchsia.hardware.ufs.Service/<instance_id>/device\n\n"
+         "Available commands:\n";
   for (const auto& cmd : commandRegistry) {
-    printf("  %-40s  %s", cmd.first.c_str(), cmd.second.description);
+    out << std::format("  {:<40}  {}", cmd.first, cmd.second.description);
   }
-  printf("\nType 'ufsutil <device> <command> -h' for help on a specific command.\n");
-  printf("\nSupported Specifiation: JEDEC UFS 3.1 (JESD220E)\n");
+  out << "\nType 'ufsutil <device> <command> -h' for help on a specific command.\n"
+         "\nSupported Specifiation: JEDEC UFS 3.1 (JESD220E)\n";
 }
 
-int RunUfsUtils(fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs> client, int argc, char** argv) {
-  std::unique_ptr<ParsedCommand> cmd = ParseCommand(argc, argv);
-  if (!cmd) {
-    return EXIT_FAILURE;
+zx::result<> RunUfsUtils(fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs> client, int argc,
+                         char** argv, std::ostream& out, std::ostream& err) {
+  zx::result<std::optional<ParsedCommand>> cmd = ParseCommand(argc, argv, out, err);
+  if (cmd.is_error()) {
+    return cmd.take_error();
+  }
+  const std::optional<ParsedCommand>& parsed = cmd.value();
+  if (!parsed.has_value()) {
+    return zx::ok();
   }
 
-  return ExecuteCommand(client, *cmd);
+  return ExecuteCommand(client, *parsed, out, err);
 }
 
 zx::result<fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>> OpenDevice(const char* dev) {
