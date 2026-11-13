@@ -1,5 +1,0 @@
-[book]
-authors = ["Test Author"]
-language = "en"
-src = "../content/src"
-title = "Local Book Mixed"

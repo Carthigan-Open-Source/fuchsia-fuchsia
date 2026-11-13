@@ -73,10 +73,10 @@ impl TemplateEngine {
                 )),
             ),
             (
-                "defs_bzl_shim.j2",
+                "vendor_module.j2",
                 include_str!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/src/rendering/templates/defs_bzl_shim.j2"
+                    "/src/rendering/templates/vendor_module.j2"
                 )),
             ),
         ])
@@ -154,9 +154,7 @@ impl TemplateEngine {
         Ok(header)
     }
 
-    /// Render `crates.bzl` — the survivor file holding every macro, data
-    /// dict, and the `crate_repositories()` function.
-    pub(crate) fn render_crates_bzl(
+    pub(crate) fn render_module_bzl(
         &self,
         data: &Context,
         platforms: &Platforms,
@@ -172,17 +170,17 @@ impl TemplateEngine {
             .context("Failed to render crates module")
     }
 
-    /// Render the deprecated `defs.bzl` re-export shim. Kept so consumers
-    /// that still `load("@<repo>//:defs.bzl", ...)` keep working while
-    /// `crates.bzl` is the source of truth.
-    pub(crate) fn render_defs_bzl_shim(&self) -> Result<String> {
+    pub(crate) fn render_vendor_module_file(&self, data: &Context) -> Result<String> {
+        let mut context = self.new_tera_ctx();
+        context.insert("context", data);
+
         self.engine
-            .render("defs_bzl_shim.j2", &self.context)
-            .context("Failed to render defs.bzl shim")
+            .render("vendor_module.j2", &context)
+            .context("Failed to render vendor module")
     }
 }
 
-/// A convenience wrapper for parsing parameters to tera functions
+/// A convienience wrapper for parsing parameters to tera functions
 macro_rules! parse_tera_param {
     ($param:literal, $param_type:ty, $args:ident) => {
         match $args.get($param) {
@@ -190,7 +188,7 @@ macro_rules! parse_tera_param {
                 Ok(v) => v,
                 Err(_) => {
                     return Err(tera::Error::msg(format!(
-                        "The `{}` parameter could not be parsed as a String.",
+                        "The `{}` paramater could not be parsed as a String.",
                         $param
                     )))
                 }

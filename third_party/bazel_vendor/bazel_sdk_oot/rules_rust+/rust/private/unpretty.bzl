@@ -33,6 +33,7 @@ UNPRETTY_MODES = [
     "hir,identified",
     "hir,typed",
     "hir",
+    "identified",
     "mir-cfg",
     "mir",
     "normal",
@@ -140,10 +141,9 @@ def _rust_unpretty_aspect_impl(target, ctx):
     cc_toolchain, feature_configuration = find_cc_toolchain(ctx)
 
     dep_info, build_info, _ = collect_deps(
-        deps = crate_info.deps.to_list(),
-        proc_macro_deps = crate_info.proc_macro_deps.to_list(),
+        deps = crate_info.deps,
+        proc_macro_deps = crate_info.proc_macro_deps,
         aliases = crate_info.aliases,
-        extra_named_deps = crate_info.extra_named_deps,
     )
     lint_files = []
 
@@ -191,7 +191,6 @@ def _rust_unpretty_aspect_impl(target, ctx):
             file = ctx.file,
             toolchain = toolchain,
             tool_path = toolchain.rustc.path,
-            tool_file = toolchain.rustc,
             cc_toolchain = cc_toolchain,
             feature_configuration = feature_configuration,
             crate_info = crate_info,
@@ -221,7 +220,6 @@ def _rust_unpretty_aspect_impl(target, ctx):
             arguments = args.all,
             mnemonic = mnemonic,
             toolchain = "@rules_rust//rust:toolchain_type",
-            execution_requirements = {"supports-path-mapping": ""} if args.supports_path_mapping else None,
         )
 
     output_groups.update({"rust_unpretty": depset(outputs)})
@@ -246,7 +244,7 @@ rust_unpretty_aspect = aspect(
     } | RUSTC_ATTRS,
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+        "@bazel_tools//tools/cpp:toolchain_type",
     ],
     required_providers = [
         [rust_common.crate_info],
@@ -354,7 +352,7 @@ rust_unpretty(
         ":hello_lib",
         ":greeting_test",
     ],
-    mode = "expanded",
+    mode = "expand",
 )
 ```
 """,

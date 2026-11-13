@@ -15,44 +15,30 @@
 """Rust rule implementations"""
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
-load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
-load(":common.bzl", "COMMON_PROVIDERS", "rust_common")
+load("//rust/private:common.bzl", "COMMON_PROVIDERS", "rust_common")
 load(
-    ":providers.bzl",
+    "//rust/private:providers.bzl",
+    "AllocatorLibrariesImplInfo",
+    "AllocatorLibrariesInfo",
     "BuildInfo",
-    "CrateGroupInfo",
-    "CrateInfo",
     "LintsInfo",
-    "UnstableRustFeaturesInfo",
 )
+load("//rust/private:rustc.bzl", "rustc_compile_action")
 load(
-    ":rust_allocator_libraries.bzl",
-    "RUSTC_ALLOCATOR_LIBRARIES_ATTRS",
-)
-load(
-    ":rustc.bzl",
-    "UnstableSelfProfileInfo",
-    "collect_extra_rustc_flags",
-    "is_no_std",
-    "rustc_compile_action",
-)
-load(
-    ":utils.bzl",
+    "//rust/private:utils.bzl",
     "can_build_metadata",
-    "can_use_metadata_for_pipelining",
     "compute_crate_name",
     "crate_root_src",
     "dedent",
-    "deduplicate",
     "determine_lib_name",
     "determine_output_hash",
     "expand_dict_value_locations",
     "find_toolchain",
     "generate_output_diagnostics",
     "get_edition",
+    "get_import_macro_deps",
     "transform_deps",
-    "transform_link_deps",
     "transform_sources",
 )
 
@@ -67,75 +53,37 @@ def _assert_no_deprecated_attributes(_ctx):
     pass
 
 def _assert_correct_dep_mapping(ctx):
-    """Ensures dependencies are correctly mapped between 'deps', 'proc_macro_deps', and 'link_deps'.
-
-    This function validates that procedural macros and native libraries are listed in
-    their appropriate attributes to maintain the rules_rust dependency model.
+    """Forces a failure if proc_macro_deps and deps are mixed inappropriately
 
     Args:
         ctx (ctx): The current rule's context object
     """
     for dep in ctx.attr.deps:
-        # Identify if this is a Rust-related target using any known Rust provider.
-        is_rust_target = (
-            rust_common.crate_info in dep or
-            rust_common.crate_group_info in dep or
-            rust_common.test_crate_info in dep or
-            rust_common.dep_info in dep or
-            BuildInfo in dep
-        )
-
-        if is_rust_target:
-            if rust_common.crate_info in dep and dep[rust_common.crate_info].type == "proc-macro":
+        if rust_common.crate_info in dep:
+            if dep[rust_common.crate_info].type == "proc-macro":
                 fail(
                     "{} listed {} in its deps, but it is a proc-macro. It should instead be in the bazel property proc_macro_deps.".format(
                         ctx.label,
                         dep.label,
                     ),
                 )
-
-            continue
-
-        # If it's not a known Rust target but provides CcInfo, it's a native library
-        # that should ideally be in 'link_deps'.
-        if CcInfo in dep:
-            # buildifier: disable=print
-            print(
-                ("\nWARNING: Target {dep} in 'deps' of {target} is a C++ library. " +
-                 "Only Rust targets are allowed in 'deps'. " +
-                 "Please use 'link_deps' for manual FFI linkage. " +
-                 "Support for C++ libraries in 'deps' is deprecated and will be removed in a future release.").format(
-                    dep = dep.label,
-                    target = ctx.label,
+    for dep in ctx.attr.proc_macro_deps:
+        type = dep[rust_common.crate_info].type
+        if type != "proc-macro":
+            fail(
+                "{} listed {} in its proc_macro_deps, but it is not proc-macro, it is a {}. It should probably instead be listed in deps.".format(
+                    ctx.label,
+                    dep.label,
+                    type,
                 ),
             )
-
-    for dep in ctx.attr.proc_macro_deps:
-        if CrateInfo in dep:
-            types = [dep[CrateInfo].type]
-        else:
-            types = [
-                dep_variant_info.crate_info.type
-                for dep_variant_info in dep[CrateGroupInfo].dep_variant_infos.to_list()
-                if dep_variant_info.crate_info
-            ]
-
-        for type in types:
-            if type != "proc-macro":
-                fail(
-                    "{} listed {} in its proc_macro_deps, but it is not proc-macro, it is a {}. It should probably instead be listed in deps.".format(
-                        ctx.label,
-                        dep.label,
-                        type,
-                    ),
-                )
 
 def _rust_library_impl(ctx):
     """The implementation of the `rust_library` rule.
 
     This rule provides CcInfo, so it can be used everywhere Bazel
     expects rules_cc, but care must be taken to have the correct
-    dependencies on an allocator and std implementation as needed.
+    dependencies on an allocator and std implemetation as needed.
 
     Args:
         ctx (ctx): The rule's context object
@@ -159,29 +107,8 @@ def _rust_static_library_impl(ctx):
     """
     return _rust_library_common(ctx, "staticlib")
 
-def _rust_dylib_library_impl(ctx):
-    """The implementation of the `rust_dylib_library` rule.
-
-    This rule provides CcInfo, so it can be used everywhere Bazel expects
-    rules_cc.
-
-    **Note**: When dynamic libraries are listed as dependencies for other Rust
-    binaries they can induce errors from multiply defined symbols, causing
-    linker errors in rustc. Some libraries in the dependency graph may need to
-    be converted to dynamic libraries, and/or have the standard library
-    dynamically linked (`link_std_dylib`) to avoid this. These rules do not
-    attempt to resolve these linking issues automatically.
-
-    Args:
-        ctx (ctx): The rule's context object
-
-    Returns:
-        list: A list of providers.
-    """
-    return _rust_library_common(ctx, "dylib")
-
-def _rust_cdylib_library_impl(ctx):
-    """The implementation of the `rust_cdylib_library` rule.
+def _rust_shared_library_impl(ctx):
+    """The implementation of the `rust_shared_library` rule.
 
     This rule provides CcInfo, so it can be used everywhere Bazel
     expects rules_cc.
@@ -209,27 +136,6 @@ def _rust_proc_macro_impl(ctx):
     """
     return _rust_library_common(ctx, "proc-macro")
 
-def _validate_root_path(ctx):
-    """Validates that root_path is used iff there is no explicit crate_root and srcs is a single-element directory artifact."""
-    if getattr(ctx.attr, "crate", None):
-        if getattr(ctx.attr, "root_path", ""):
-            fail("rust_test.crate and rust_test.root_path are mutually exclusive.")
-        return
-
-    explicit_crate_root = getattr(ctx.file, "crate_root", None) != None
-    if explicit_crate_root and ctx.file.crate_root.is_directory:
-        fail("`crate_root` must be a file, not a directory. If you want to use a directory artifact as source, use `srcs` and `root_path` instead.")
-
-    srcs = ctx.files.srcs
-    is_single_dir = len(srcs) == 1 and srcs[0].is_directory
-    should_use_root_path = (not explicit_crate_root) and is_single_dir
-    has_root_path = bool(getattr(ctx.attr, "root_path", ""))
-
-    if should_use_root_path and not has_root_path:
-        fail("`root_path` must be specified when `srcs` is a single directory artifact and `crate_root` is not set.")
-    elif not should_use_root_path and has_root_path:
-        fail("`root_path` can only be used when `crate_root` is not set and `srcs` is a single directory artifact.")
-
 def _rust_library_common(ctx, crate_type):
     """The common implementation of the library-like rules.
 
@@ -240,7 +146,6 @@ def _rust_library_common(ctx, crate_type):
     Returns:
         list: A list of providers. See `rustc_compile_action`
     """
-    _validate_root_path(ctx)
     _assert_no_deprecated_attributes(ctx)
     _assert_correct_dep_mapping(ctx)
 
@@ -272,27 +177,15 @@ def _rust_library_common(ctx, crate_type):
     rust_lib = ctx.actions.declare_file(rust_lib_name)
     rust_metadata = None
     rustc_rmeta_output = None
-    metadata_supports_pipelining = False
-    if can_build_metadata(
-        toolchain,
-        ctx,
-        crate_type,
-        disable_pipelining = getattr(ctx.attr, "disable_pipelining", False),
-    ):
+    if can_build_metadata(toolchain, ctx, crate_type) and not ctx.attr.disable_pipelining:
         rust_metadata = ctx.actions.declare_file(
             paths.replace_extension(rust_lib_name, ".rmeta"),
             sibling = rust_lib,
         )
         rustc_rmeta_output = generate_output_diagnostics(ctx, rust_metadata)
-        metadata_supports_pipelining = (
-            can_use_metadata_for_pipelining(toolchain, crate_type) and
-            not ctx.attr.disable_pipelining
-        )
 
     deps = transform_deps(ctx.attr.deps)
-    if hasattr(ctx.attr, "link_deps"):
-        deps += transform_link_deps(ctx.attr.link_deps)
-    proc_macro_deps = transform_deps(ctx.attr.proc_macro_deps)
+    proc_macro_deps = transform_deps(ctx.attr.proc_macro_deps + get_import_macro_deps(ctx))
 
     return rustc_compile_action(
         ctx = ctx,
@@ -303,15 +196,13 @@ def _rust_library_common(ctx, crate_type):
             name = crate_name,
             type = crate_type,
             root = crate_root,
-            root_path = getattr(ctx.attr, "root_path", ""),
-            srcs = srcs,
-            deps = deps,
-            proc_macro_deps = proc_macro_deps,
+            srcs = depset(srcs),
+            deps = depset(deps),
+            proc_macro_deps = depset(proc_macro_deps),
             aliases = ctx.attr.aliases,
             output = rust_lib,
             rustc_output = generate_output_diagnostics(ctx, rust_lib),
             metadata = rust_metadata,
-            metadata_supports_pipelining = metadata_supports_pipelining,
             rustc_rmeta_output = rustc_rmeta_output,
             edition = get_edition(ctx.attr, toolchain, ctx.label),
             rustc_env = ctx.attr.rustc_env,
@@ -321,7 +212,6 @@ def _rust_library_common(ctx, crate_type):
             compile_data = depset(compile_data),
             compile_data_targets = depset(ctx.attr.compile_data),
             owner = ctx.label,
-            cfgs = _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test = False),
         ),
     )
 
@@ -334,7 +224,6 @@ def _rust_binary_impl(ctx):
     Returns:
         list: A list of providers. See `rustc_compile_action`
     """
-    _validate_root_path(ctx)
     toolchain = find_toolchain(ctx)
     crate_name = compute_crate_name(ctx.workspace_name, ctx.label, toolchain, ctx.attr.crate_name)
     _assert_correct_dep_mapping(ctx)
@@ -346,23 +235,12 @@ def _rust_binary_impl(ctx):
     output = ctx.actions.declare_file(output_filename + toolchain.binary_ext)
 
     deps = transform_deps(ctx.attr.deps)
-    if hasattr(ctx.attr, "link_deps"):
-        deps += transform_link_deps(ctx.attr.link_deps)
-    proc_macro_deps = transform_deps(ctx.attr.proc_macro_deps)
+    proc_macro_deps = transform_deps(ctx.attr.proc_macro_deps + get_import_macro_deps(ctx))
 
     crate_root = getattr(ctx.file, "crate_root", None)
     if not crate_root:
         crate_root = crate_root_src(ctx.attr.name, ctx.attr.crate_name, ctx.files.srcs, ctx.attr.crate_type)
     srcs, compile_data, crate_root = transform_sources(ctx, ctx.files.srcs, ctx.files.compile_data, crate_root)
-
-    rust_metadata = None
-    rustc_rmeta_output = None
-    if can_build_metadata(toolchain, ctx, ctx.attr.crate_type):
-        rust_metadata = ctx.actions.declare_file(
-            paths.replace_extension("lib" + crate_name, ".rmeta"),
-            sibling = output,
-        )
-        rustc_rmeta_output = generate_output_diagnostics(ctx, rust_metadata)
 
     providers = rustc_compile_action(
         ctx = ctx,
@@ -372,15 +250,12 @@ def _rust_binary_impl(ctx):
             name = crate_name,
             type = ctx.attr.crate_type,
             root = crate_root,
-            root_path = getattr(ctx.attr, "root_path", ""),
-            srcs = srcs,
-            deps = deps,
-            proc_macro_deps = proc_macro_deps,
+            srcs = depset(srcs),
+            deps = depset(deps),
+            proc_macro_deps = depset(proc_macro_deps),
             aliases = ctx.attr.aliases,
             output = output,
             rustc_output = generate_output_diagnostics(ctx, output),
-            metadata = rust_metadata,
-            rustc_rmeta_output = rustc_rmeta_output,
             edition = get_edition(ctx.attr, toolchain, ctx.label),
             rustc_env = ctx.attr.rustc_env,
             rustc_env_files = ctx.files.rustc_env_files,
@@ -389,7 +264,6 @@ def _rust_binary_impl(ctx):
             compile_data = depset(compile_data),
             compile_data_targets = depset(ctx.attr.compile_data),
             owner = ctx.label,
-            cfgs = _collect_cfgs(ctx, toolchain, crate_root, ctx.attr.crate_type, crate_is_test = False),
         ),
     )
 
@@ -429,7 +303,6 @@ def _rust_test_impl(ctx):
     Returns:
         list: The list of providers. See `rustc_compile_action`
     """
-    _validate_root_path(ctx)
     _assert_no_deprecated_attributes(ctx)
     _assert_correct_dep_mapping(ctx)
 
@@ -437,17 +310,10 @@ def _rust_test_impl(ctx):
 
     crate_type = "bin"
     deps = transform_deps(ctx.attr.deps)
-    if hasattr(ctx.attr, "link_deps"):
-        deps += transform_link_deps(ctx.attr.link_deps)
-    proc_macro_deps = transform_deps(ctx.attr.proc_macro_deps)
+    proc_macro_deps = transform_deps(ctx.attr.proc_macro_deps + get_import_macro_deps(ctx))
 
     if ctx.attr.crate and ctx.attr.srcs:
         fail("rust_test.crate and rust_test.srcs are mutually exclusive. Update {} to use only one of these attributes".format(
-            ctx.label,
-        ))
-
-    if ctx.attr.crate and ctx.attr.crate_root:
-        fail("rust_test.crate and rust_test.crate_root are mutually exclusive. Update {} to use only one of these attributes".format(
             ctx.label,
         ))
 
@@ -455,25 +321,26 @@ def _rust_test_impl(ctx):
         # Target is building the crate in `test` config
         crate = ctx.attr.crate[rust_common.crate_info] if rust_common.crate_info in ctx.attr.crate else ctx.attr.crate[rust_common.test_crate_info].crate
 
-        crate_name = crate.name
-        output_hash = determine_output_hash(crate.root, ctx.label)
-        output = ctx.actions.declare_file(
-            ctx.label.name + toolchain.binary_ext,
-        )
-
-        rust_metadata = None
-        rustc_rmeta_output = None
-        if can_build_metadata(toolchain, ctx, crate_type):
-            rust_metadata = ctx.actions.declare_file(
-                paths.replace_extension("lib" + crate_name, ".rmeta"),
-                sibling = output,
+        if toolchain._incompatible_change_rust_test_compilation_output_directory:
+            crate_name = compute_crate_name(ctx.workspace_name, ctx.label, toolchain, ctx.attr.crate_name)
+            output = ctx.actions.declare_file(
+                ctx.label.name + toolchain.binary_ext,
             )
-            rustc_rmeta_output = generate_output_diagnostics(ctx, rust_metadata)
+        else:
+            crate_name = crate.name
+            output_hash = determine_output_hash(crate.root, ctx.label)
+            output = ctx.actions.declare_file(
+                "test-%s/%s%s" % (
+                    output_hash,
+                    ctx.label.name,
+                    toolchain.binary_ext,
+                ),
+            )
 
         # Need to consider all src files together when transforming
         srcs = depset(ctx.files.srcs, transitive = [crate.srcs]).to_list()
         compile_data = depset(ctx.files.compile_data, transitive = [crate.compile_data]).to_list()
-        srcs, compile_data, _ = transform_sources(ctx, srcs, compile_data, crate_root = None)
+        srcs, compile_data, crate_root = transform_sources(ctx, srcs, compile_data, getattr(ctx.file, "crate_root", None))
 
         if crate.compile_data_targets:
             compile_data_targets = depset(ctx.attr.compile_data, transitive = [crate.compile_data_targets])
@@ -483,13 +350,13 @@ def _rust_test_impl(ctx):
 
         # crate.rustc_env is already expanded upstream in rust_library rule implementation
         rustc_env = dict(crate.rustc_env)
-        if ctx.attr.rustc_env:
-            rustc_env.update(expand_dict_value_locations(
-                ctx,
-                ctx.attr.rustc_env,
-                deduplicate(getattr(ctx.attr, "data", []) + compile_data_targets.to_list()),
-                {},
-            ))
+        data_paths = depset(direct = getattr(ctx.attr, "data", [])).to_list()
+        rustc_env.update(expand_dict_value_locations(
+            ctx,
+            ctx.attr.rustc_env,
+            data_paths,
+            {},
+        ))
         aliases = dict(crate.aliases)
         aliases.update(ctx.attr.aliases)
 
@@ -498,15 +365,12 @@ def _rust_test_impl(ctx):
             name = crate_name,
             type = crate_type,
             root = crate.root,
-            root_path = crate.root_path,
-            srcs = srcs,
-            deps = depset(deps, transitive = [crate.deps]).to_list(),
-            proc_macro_deps = depset(proc_macro_deps, transitive = [crate.proc_macro_deps]).to_list(),
+            srcs = depset(srcs),
+            deps = depset(deps, transitive = [crate.deps]),
+            proc_macro_deps = depset(proc_macro_deps, transitive = [crate.proc_macro_deps]),
             aliases = aliases,
             output = output,
             rustc_output = generate_output_diagnostics(ctx, output),
-            metadata = rust_metadata,
-            rustc_rmeta_output = rustc_rmeta_output,
             edition = crate.edition,
             rustc_env = rustc_env,
             rustc_env_files = rustc_env_files,
@@ -515,11 +379,8 @@ def _rust_test_impl(ctx):
             compile_data_targets = compile_data_targets,
             wrapped_crate_type = crate.type,
             owner = ctx.label,
-            cfgs = _collect_cfgs(ctx, toolchain, crate.root, crate_type, crate_is_test = True),
         )
     else:
-        crate_name = compute_crate_name(ctx.workspace_name, ctx.label, toolchain, ctx.attr.crate_name)
-
         crate_root = getattr(ctx.file, "crate_root", None)
 
         if not crate_root:
@@ -527,44 +388,39 @@ def _rust_test_impl(ctx):
             crate_root = crate_root_src(ctx.attr.name, ctx.attr.crate_name, ctx.files.srcs, crate_root_type)
         srcs, compile_data, crate_root = transform_sources(ctx, ctx.files.srcs, ctx.files.compile_data, crate_root)
 
-        output_hash = determine_output_hash(crate_root, ctx.label)
-        output = ctx.actions.declare_file(
-            ctx.label.name + toolchain.binary_ext,
-        )
-
-        rust_metadata = None
-        rustc_rmeta_output = None
-        if can_build_metadata(toolchain, ctx, crate_type):
-            rust_metadata = ctx.actions.declare_file(
-                paths.replace_extension("lib" + crate_name, ".rmeta"),
-                sibling = output,
-            )
-            rustc_rmeta_output = generate_output_diagnostics(ctx, rust_metadata)
-
-        if ctx.attr.rustc_env:
-            rustc_env = expand_dict_value_locations(
-                ctx,
-                ctx.attr.rustc_env,
-                deduplicate(getattr(ctx.attr, "data", []) + getattr(ctx.attr, "compile_data", [])),
-                {},
+        if toolchain._incompatible_change_rust_test_compilation_output_directory:
+            output = ctx.actions.declare_file(
+                ctx.label.name + toolchain.binary_ext,
             )
         else:
-            rustc_env = {}
+            output_hash = determine_output_hash(crate_root, ctx.label)
+            output = ctx.actions.declare_file(
+                "test-%s/%s%s" % (
+                    output_hash,
+                    ctx.label.name,
+                    toolchain.binary_ext,
+                ),
+            )
+
+        data_paths = depset(direct = getattr(ctx.attr, "data", [])).to_list()
+        rustc_env = expand_dict_value_locations(
+            ctx,
+            ctx.attr.rustc_env,
+            data_paths,
+            {},
+        )
 
         # Target is a standalone crate. Build the test binary as its own crate.
         crate_info_dict = dict(
-            name = crate_name,
+            name = compute_crate_name(ctx.workspace_name, ctx.label, toolchain, ctx.attr.crate_name),
             type = crate_type,
             root = crate_root,
-            root_path = getattr(ctx.attr, "root_path", ""),
-            srcs = srcs,
-            deps = deps,
-            proc_macro_deps = proc_macro_deps,
+            srcs = depset(srcs),
+            deps = depset(deps),
+            proc_macro_deps = depset(proc_macro_deps),
             aliases = ctx.attr.aliases,
             output = output,
             rustc_output = generate_output_diagnostics(ctx, output),
-            metadata = rust_metadata,
-            rustc_rmeta_output = rustc_rmeta_output,
             edition = get_edition(ctx.attr, toolchain, ctx.label),
             rustc_env = rustc_env,
             rustc_env_files = ctx.files.rustc_env_files,
@@ -572,7 +428,6 @@ def _rust_test_impl(ctx):
             compile_data = depset(compile_data),
             compile_data_targets = depset(ctx.attr.compile_data),
             owner = ctx.label,
-            cfgs = _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test = True),
         )
 
     providers = rustc_compile_action(
@@ -580,7 +435,6 @@ def _rust_test_impl(ctx):
         attr = ctx.attr,
         toolchain = toolchain,
         crate_info_dict = crate_info_dict,
-        output_hash = output_hash,
         rust_flags = get_rust_test_flags(ctx.attr),
         skip_expanding_rustc_env = True,
     )
@@ -592,7 +446,7 @@ def _rust_test_impl(ctx):
         data,
         {},
     )
-    if toolchain.coverage_supported and ctx.configuration.coverage_enabled:
+    if toolchain.llvm_cov and ctx.configuration.coverage_enabled:
         if not toolchain.llvm_profdata:
             fail("toolchain.llvm_profdata is required if toolchain.llvm_cov is set.")
 
@@ -610,13 +464,6 @@ def _rust_test_impl(ctx):
 
         env["RUST_LLVM_COV"] = llvm_cov_path
         env["RUST_LLVM_PROFDATA"] = llvm_profdata_path
-
-        # Bazel's collect_coverage.sh checks both GENERATE_LLVM_LCOV and
-        # CC_CODE_COVERAGE_SCRIPT before invoking the coverage collector.
-        # These are not automatically wired for Starlark test rules so we
-        # must set them explicitly.
-        env["GENERATE_LLVM_LCOV"] = "1"
-        env["CC_CODE_COVERAGE_SCRIPT"] = ctx.executable._collect_cc_coverage.path
     components = "{}/{}".format(ctx.label.workspace_root, ctx.label.package).split("/")
     env["CARGO_MANIFEST_DIR"] = "/".join([c for c in components if c])
     providers.append(RunEnvironmentInfo(
@@ -687,14 +534,8 @@ def _stamp_attribute(default_value):
 
 # Internal attributes core to Rustc actions.
 RUSTC_ATTRS = {
-    "_always_enable_metadata_output_groups": attr.label(
-        default = Label("//rust/settings:always_enable_metadata_output_groups"),
-    ),
     "_error_format": attr.label(
         default = Label("//rust/settings:error_format"),
-    ),
-    "_extra_exec_rustc_env": attr.label(
-        default = Label("//rust/settings:extra_exec_rustc_env"),
     ),
     "_extra_exec_rustc_flag": attr.label(
         default = Label("//rust/settings:extra_exec_rustc_flag"),
@@ -702,17 +543,20 @@ RUSTC_ATTRS = {
     "_extra_exec_rustc_flags": attr.label(
         default = Label("//rust/settings:extra_exec_rustc_flags"),
     ),
-    "_extra_rustc_env": attr.label(
-        default = Label("//rust/settings:extra_rustc_env"),
-    ),
     "_extra_rustc_flag": attr.label(
         default = Label("//rust/settings:extra_rustc_flag"),
     ),
     "_extra_rustc_flags": attr.label(
         default = Label("//rust/settings:extra_rustc_flags"),
     ),
+    "_is_proc_macro_dep": attr.label(
+        default = Label("//rust/private:is_proc_macro_dep"),
+    ),
+    "_is_proc_macro_dep_enabled": attr.label(
+        default = Label("//rust/private:is_proc_macro_dep_enabled"),
+    ),
     "_per_crate_rustc_flag": attr.label(
-        default = Label("//rust/settings:per_crate_rustc_flag"),
+        default = Label("//rust/settings:experimental_per_crate_rustc_flag"),
     ),
     "_process_wrapper": attr.label(
         doc = "A process wrapper for running rustc on all platforms.",
@@ -726,7 +570,20 @@ RUSTC_ATTRS = {
     ),
 }
 
-_COMMON_ATTRS = {
+# Attributes for rust-based allocator library support.
+# Can't add it directly to RUSTC_ATTRS above, as those are used as
+# aspect parameters and only support simple types ('bool', 'int' or 'string').
+_rustc_allocator_libraries_attrs = {
+    # This is really internal. Not prefixed with `_` since we need to adapt this
+    # in bootstrapping situations, e.g., when building the process wrapper
+    # or allocator libraries themselves.
+    "allocator_libraries": attr.label(
+        default = "//ffi/rs:default_allocator_libraries",
+        providers = [AllocatorLibrariesInfo],
+    ),
+}
+
+_common_attrs = {
     "aliases": attr.label_keyed_string_dict(
         doc = dedent("""\
             Remap crates to a new name or moniker for linkage to this target
@@ -777,9 +634,6 @@ _COMMON_ATTRS = {
 
             If `crate_root` is not set, then this rule will look for a `lib.rs` file (or `main.rs` for rust_binary)
             or the single file in `srcs` if `srcs` contains only one file.
-
-            If the `srcs` contains only one file and that file is a directory,
-            use `root_path` to specify the path to the crate root .rs file under that directory.
         """),
         allow_single_file = [".rs"],
     ),
@@ -795,21 +649,14 @@ _COMMON_ATTRS = {
     ),
     "deps": attr.label_list(
         doc = dedent("""\
-            List of other Rust libraries to be linked to this library target.
+            List of other libraries to be linked to this library target.
 
-            These must be targets that provide `CrateInfo`, such as `rust_library`.
+            These can be either other `rust_library` targets or `cc_library` targets if
+            linking a native library.
         """),
     ),
     "edition": attr.string(
         doc = "The rust edition to use for this crate. Defaults to the edition specified in the rust_toolchain.",
-    ),
-    "link_deps": attr.label_list(
-        doc = dedent("""\
-            List of other native libraries to be linked to this library target.
-
-            These are typically `cc_library` targets.
-        """),
-        providers = [[CcInfo], [rust_common.crate_info]],
     ),
     "lint_config": attr.label(
         doc = "Set of lints to apply when building this crate.",
@@ -824,20 +671,7 @@ _COMMON_ATTRS = {
             List of `rust_proc_macro` targets used to help build this library target.
         """),
         cfg = "exec",
-        providers = [[CrateInfo], [CrateGroupInfo]],
-    ),
-    "require_explicit_unstable_features": attr.int(
-        doc = (
-            "Whether to require all unstable features to be explicitly opted in to using " +
-            "`-Zallow-features=...`. Possible values: [-1, 0, 1]. -1 means delegate to the " +
-            "toolchain.require_explicit_unstable_features boolean build setting; 0 means False; " +
-            "1 means True."
-        ),
-        values = [-1, 0, 1],
-        default = -1,
-    ),
-    "root_path": attr.string(
-        doc = """If the crate root (single member of the `srcs` list) is a directory, this is the path to the crate root `.rs` file under that directory.""",
+        providers = [rust_common.crate_info],
     ),
     "rustc_env": attr.string_dict(
         doc = dedent("""\
@@ -900,37 +734,17 @@ _COMMON_ATTRS = {
     "stamp": _stamp_attribute(
         default_value = 0,
     ),
-    "unstable_rust_features_config": attr.label(
-        doc = "Controls which unstable features are allowed to be used by this target. Setting this to anything other than None requires a nightly toolchain.",
-        providers = [UnstableRustFeaturesInfo],
-        default = None,
-    ),
     "version": attr.string(
         doc = "A version to inject in the cargo environment variable.",
         default = "0.0.0",
     ),
-    "zself_profile_events": attr.label(
-        doc = "Passes -Zself-profile and -Zself-profile-events flag to rustc, requires a nightly toolchain.",
-        providers = [UnstableSelfProfileInfo],
-        default = None,
+    "_stamp_flag": attr.label(
+        doc = "A setting used to determine whether or not the `--stamp` flag is enabled",
+        default = Label("//rust/private:stamp"),
     ),
-    "_collect_cfgs": attr.label(
-        doc = "Enable collection of cfg flags with results stored in CrateInfo.cfgs.",
-        default = Label("//rust/settings:collect_cfgs"),
-    ),
-} | RUSTC_ATTRS | RUSTC_ALLOCATOR_LIBRARIES_ATTRS
+} | RUSTC_ATTRS | _rustc_allocator_libraries_attrs
 
-_PLATFORM_ATTRS = {
-    "platform": attr.label(
-        doc = "Optional platform to transition the static library to.",
-        default = None,
-    ),
-    "_allowlist_function_transition": attr.label(
-        default = Label("@bazel_tools//tools/allowlists/function_transition_allowlist"),
-    ),
-}
-
-_COVERAGE_ATTRS = {
+_coverage_attrs = {
     "_collect_cc_coverage": attr.label(
         default = Label("//util/collect_coverage"),
         executable = True,
@@ -952,7 +766,7 @@ _COVERAGE_ATTRS = {
     ),
 }
 
-_EXPERIMENTAL_USE_CC_COMMON_LINK_ATTRS = {
+_experimental_use_cc_common_link_attrs = {
     "experimental_use_cc_common_link": attr.int(
         doc = (
             "Whether to use cc_common.link to link rust binaries. " +
@@ -966,13 +780,12 @@ _EXPERIMENTAL_USE_CC_COMMON_LINK_ATTRS = {
         default = -1,
     ),
     "malloc": attr.label(
-        default = Label("//rust/private/cc:malloc"),
+        default = Label("@bazel_tools//tools/cpp:malloc"),
         doc = """Override the default dependency on `malloc`.
 
-By default, Rust binaries linked with [`cc_common.link`](https://bazel.build/rules/lib/toplevel/cc_common#link)
-are linked against `@rules_rust//rust/private/cc:malloc`, which is an empty library
-and the resulting binary will use libc's `malloc`. This label must refer to a
-`cc_library` rule.
+By default, Rust binaries linked with cc_common.link are linked against
+`@bazel_tools//tools/cpp:malloc"`, which is an empty library and the resulting binary will use
+libc's `malloc`. This label must refer to a `cc_library` rule.
 """,
         mandatory = False,
         providers = [[CcInfo]],
@@ -987,7 +800,7 @@ and the resulting binary will use libc's `malloc`. This label must refer to a
     ),
 }
 
-_RUST_TEST_ATTRS = {
+_rust_test_attrs = {
     "crate": attr.label(
         mandatory = False,
         doc = dedent("""\
@@ -1008,15 +821,6 @@ _RUST_TEST_ATTRS = {
     "env_inherit": attr.string_list(
         doc = "Specifies additional environment variables to inherit from the external environment when the test is executed by bazel test.",
     ),
-    "link_std_dylib": attr.bool(
-        mandatory = False,
-        default = False,
-        doc = dedent("""\
-            Flag to dynamically link the standard library as a Rust dylib .so object when building this test.
-
-            Default is false. This is often required when testing a target that depends on a Rust ABI dylib.
-        """),
-    ),
     "use_libtest_harness": attr.bool(
         mandatory = False,
         default = True,
@@ -1026,12 +830,13 @@ _RUST_TEST_ATTRS = {
             E.g. `bazel test //src:rust_test --test_arg=foo::test::test_fn`.
         """),
     ),
-} | _COVERAGE_ATTRS | _EXPERIMENTAL_USE_CC_COMMON_LINK_ATTRS
+    "_use_grep_includes": attr.bool(default = True),
+} | _coverage_attrs | _experimental_use_cc_common_link_attrs
 
 rust_library = rule(
     implementation = _rust_library_impl,
     provides = COMMON_PROVIDERS,
-    attrs = _COMMON_ATTRS | {
+    attrs = _common_attrs | {
         "disable_pipelining": attr.bool(
             default = False,
             doc = dedent("""\
@@ -1044,7 +849,7 @@ rust_library = rule(
     fragments = ["cpp"],
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+        "@bazel_tools//tools/cpp:toolchain_type",
     ],
     doc = dedent("""\
         Builds a Rust library crate.
@@ -1112,76 +917,9 @@ rust_library = rule(
         """),
 )
 
-rust_dylib_library = rule(
-    implementation = _rust_dylib_library_impl,
-    provides = COMMON_PROVIDERS,
-    attrs = _COMMON_ATTRS | {
-        "disable_pipelining": attr.bool(
-            default = False,
-            doc = dedent("""\
-                Disables pipelining for this rule if it is globally enabled.
-                This will cause this rule to not produce a `.rmeta` file and all the dependent
-                crates will instead use the `.rlib` file.
-            """),
-        ),
-        "link_std_dylib": attr.bool(
-            mandatory = False,
-            default = True,
-            doc = dedent("""\
-                Flag to dynamically link the standard library as a Rust dylib .so object when building this library.
-
-                Default is true. This is typically required for Rust ABI dylibs so that the stdlib is shared
-                with the binary that loads them, avoiding duplicate symbols.
-            """),
-        ),
-    },
-    fragments = ["cpp"],
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
-    doc = dedent("""\
-        Builds a shared library using the unstable Rust ABI.
-
-        This library can be depended on by other Rust targets via --extern,
-        making it suitable for splitting a Rust project into separately compiled
-        dynamic libraries. Note that the Rust ABI is not stable across compiler
-        versions.
-
-        This rule provides CcInfo, so it can be used everywhere Bazel expects `rules_cc`.
-
-        **Note**: When dynamic libraries are listed as dependencies for other Rust
-        binaries they can induce errors from multiply defined symbols, causing
-        linker errors in rustc. Some libraries in the dependency graph may need to
-        be converted to dynamic libraries, and/or have the standard library
-        dynamically linked (`link_std_dylib`) to avoid this. These rules do not
-        attempt to resolve these linking issues automatically.
-        """),
-)
-
-def _resolve_platform(settings, attr):
-    """Resolve the platform label for a transition, adding @ prefix if needed.
-
-    With --noincompatible_unambiguous_label_stringification, str(label) for
-    main-repo labels omits the leading @, producing "//foo:bar" instead of
-    "@//foo:bar". The platform setting requires the canonical form with @.
-    See https://github.com/bazelbuild/bazel/issues/15916.
-
-    Note that this function will no longer be needed if
-    `--noincompatible_unambiguous_label_stringification` is dropped but
-    it's currently required internally by Google.
-    See https://github.com/bazelbuild/bazel/issues/16196
-    """
-    if not attr.platform:
-        return settings["//command_line_option:platforms"]
-    platform = str(attr.platform)
-    if not platform.startswith("@"):
-        platform = "@" + platform
-    return platform
-
 def _rust_static_library_transition_impl(settings, attr):
     return {
-        "//command_line_option:platforms": _resolve_platform(settings, attr),
+        "//command_line_option:platforms": str(attr.platform) if attr.platform else settings["//command_line_option:platforms"],
     }
 
 _rust_static_library_transition = transition(
@@ -1196,12 +934,20 @@ _rust_static_library_transition = transition(
 
 rust_static_library = rule(
     implementation = _rust_static_library_impl,
-    attrs = _COMMON_ATTRS | _PLATFORM_ATTRS,
+    attrs = _common_attrs | {
+        "platform": attr.label(
+            doc = "Optional platform to transition the static library to.",
+            default = None,
+        ),
+        "_allowlist_function_transition": attr.label(
+            default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
+        ),
+    },
     fragments = ["cpp"],
     cfg = _rust_static_library_transition,
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+        "@bazel_tools//tools/cpp:toolchain_type",
     ],
     provides = [
         CcInfo,
@@ -1222,7 +968,7 @@ rust_static_library = rule(
 
 def _rust_shared_library_transition_impl(settings, attr):
     return {
-        "//command_line_option:platforms": _resolve_platform(settings, attr),
+        "//command_line_option:platforms": str(attr.platform) if attr.platform else settings["//command_line_option:platforms"],
     }
 
 _rust_shared_library_transition = transition(
@@ -1235,21 +981,30 @@ _rust_shared_library_transition = transition(
     ],
 )
 
-rust_cdylib_library = rule(
-    implementation = _rust_cdylib_library_impl,
-    attrs = _COMMON_ATTRS | _PLATFORM_ATTRS | _EXPERIMENTAL_USE_CC_COMMON_LINK_ATTRS,
+rust_shared_library = rule(
+    implementation = _rust_shared_library_impl,
+    attrs = _common_attrs | _experimental_use_cc_common_link_attrs | {
+        "platform": attr.label(
+            doc = "Optional platform to transition the shared library to.",
+            default = None,
+        ),
+        "_allowlist_function_transition": attr.label(
+            default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
+        ),
+        "_use_grep_includes": attr.bool(default = True),
+    },
     fragments = ["cpp"],
     cfg = _rust_shared_library_transition,
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+        "@bazel_tools//tools/cpp:toolchain_type",
     ],
     provides = [
         CcInfo,
         rust_common.test_crate_info,
     ],
     doc = dedent("""\
-        Builds a C ABI Rust shared library.
+        Builds a Rust shared library.
 
         This shared library will contain all transitively reachable crates and native objects.
         It is meant to be used when producing an artifact that is then consumed by some other build system
@@ -1261,21 +1016,51 @@ rust_cdylib_library = rule(
         """),
 )
 
+def _proc_macro_dep_transition_impl(settings, _attr):
+    if settings["//rust/private:is_proc_macro_dep_enabled"]:
+        return {"//rust/private:is_proc_macro_dep": True}
+    else:
+        return []
+
+_proc_macro_dep_transition = transition(
+    inputs = ["//rust/private:is_proc_macro_dep_enabled"],
+    outputs = ["//rust/private:is_proc_macro_dep"],
+    implementation = _proc_macro_dep_transition_impl,
+)
+
 rust_proc_macro = rule(
     implementation = _rust_proc_macro_impl,
     provides = COMMON_PROVIDERS,
-    attrs = {name: value for name, value in _COMMON_ATTRS.items() if name != "link_deps"},
+    # Start by copying the common attributes, then override the `deps` attribute
+    # to apply `_proc_macro_dep_transition`. To add this transition we additionally
+    # need to declare `_allowlist_function_transition`, see
+    # https://docs.bazel.build/versions/main/skylark/config.html#user-defined-transitions.
+    attrs = dict(
+        _common_attrs.items(),
+        _allowlist_function_transition = attr.label(
+            default = Label("//tools/allowlists/function_transition_allowlist"),
+        ),
+        deps = attr.label_list(
+            doc = dedent("""\
+                List of other libraries to be linked to this library target.
+
+                These can be either other `rust_library` targets or `cc_library` targets if
+                linking a native library.
+            """),
+            cfg = _proc_macro_dep_transition,
+        ),
+    ),
     fragments = ["cpp"],
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+        "@bazel_tools//tools/cpp:toolchain_type",
     ],
     doc = dedent("""\
         Builds a Rust proc-macro crate.
     """),
 )
 
-_RUST_BINARY_ATTRS = {
+_rust_binary_attrs = {
     "binary_name": attr.string(
         doc = dedent("""\
             Override the resulting binary file name. By default, the binary file will be named using the `name` attribute on this rule,
@@ -1303,27 +1088,27 @@ _RUST_BINARY_ATTRS = {
             more complicated debugger attachment.
         """),
     ),
-    "link_std_dylib": attr.bool(
-        mandatory = False,
-        default = False,
-        doc = dedent("""\
-            Flag to dynamically link the standard library as a Rust dylib .so object when building this binary.
-            
-            Default is false. This is often required when building a binary that depends on a Rust ABI dylib.
-        """),
-    ),
     "linker_script": attr.label(
         doc = dedent("""\
             Link script to forward into linker via rustc options.
         """),
         allow_single_file = True,
     ),
+    "out_binary": attr.bool(
+        doc = (
+            "Force a target, regardless of it's `crate_type`, to always mark the " +
+            "file as executable. This attribute is only used to support wasm targets but is " +
+            "expected to be removed following a resolution to https://github.com/bazelbuild/rules_rust/issues/771."
+        ),
+        default = False,
+    ),
     "stamp": _stamp_attribute(default_value = -1),
-} | _EXPERIMENTAL_USE_CC_COMMON_LINK_ATTRS
+    "_use_grep_includes": attr.bool(default = True),
+} | _experimental_use_cc_common_link_attrs
 
 def _rust_binary_transition_impl(settings, attr):
     return {
-        "//command_line_option:platforms": _resolve_platform(settings, attr),
+        "//command_line_option:platforms": str(attr.platform) if attr.platform else settings["//command_line_option:platforms"],
     }
 
 _rust_binary_transition = transition(
@@ -1339,13 +1124,21 @@ _rust_binary_transition = transition(
 rust_binary = rule(
     implementation = _rust_binary_impl,
     provides = COMMON_PROVIDERS,
-    attrs = _COMMON_ATTRS | _RUST_BINARY_ATTRS | _PLATFORM_ATTRS,
+    attrs = _common_attrs | _rust_binary_attrs | {
+        "platform": attr.label(
+            doc = "Optional platform to transition the binary to.",
+            default = None,
+        ),
+        "_allowlist_function_transition": attr.label(
+            default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
+        ),
+    },
     executable = True,
     fragments = ["cpp"],
     cfg = _rust_binary_transition,
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+        "@bazel_tools//tools/cpp:toolchain_type",
     ],
     doc = dedent("""\
         Builds a Rust binary crate.
@@ -1467,110 +1260,44 @@ def _common_attrs_for_binary_without_process_wrapper(attrs):
 
     return new_attr
 
-_RustBuiltWithoutProcessWrapperInfo = provider(
-    doc = "A provider identifying the target having been built using a `*_without_process_wrapper` rule variant.",
-    fields = {},
-)
-
-def _rust_binary_without_process_wrapper_impl(ctx):
-    providers = _rust_binary_impl(ctx)
-    return providers + [_RustBuiltWithoutProcessWrapperInfo()]
-
 # Provides an internal rust_{binary,library} to use that we can use to build the process
 # wrapper, this breaks the dependency of rust_* on the process wrapper by
 # setting it to None, which the functions in rustc detect and build accordingly.
 rust_binary_without_process_wrapper = rule(
-    implementation = _rust_binary_without_process_wrapper_impl,
-    doc = "A variant of `rust_binary` that uses a minimal process wrapper for `Rustc` actions.",
-    provides = COMMON_PROVIDERS + [_RustBuiltWithoutProcessWrapperInfo],
-    attrs = _common_attrs_for_binary_without_process_wrapper(_COMMON_ATTRS | _RUST_BINARY_ATTRS),
+    implementation = _rust_binary_impl,
+    provides = COMMON_PROVIDERS,
+    attrs = _common_attrs_for_binary_without_process_wrapper(_common_attrs | _rust_binary_attrs | {
+        "platform": attr.label(
+            doc = "Optional platform to transition the binary to.",
+            default = None,
+        ),
+        "_allowlist_function_transition": attr.label(
+            default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
+        ),
+    }),
     executable = True,
     fragments = ["cpp"],
+    cfg = _rust_binary_transition,
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+        "@bazel_tools//tools/cpp:toolchain_type",
     ],
 )
-
-def _rust_library_without_process_wrapper_impl(ctx):
-    providers = _rust_library_impl(ctx)
-    return providers + [_RustBuiltWithoutProcessWrapperInfo()]
 
 rust_library_without_process_wrapper = rule(
-    implementation = _rust_library_without_process_wrapper_impl,
-    doc = "A variant of `rust_library` that uses a minimal process wrapper for `Rustc` actions.",
-    provides = COMMON_PROVIDERS + [_RustBuiltWithoutProcessWrapperInfo],
-    attrs = dict(_common_attrs_for_binary_without_process_wrapper(_COMMON_ATTRS).items()),
-    fragments = ["cpp"],
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
-)
-
-def _rust_static_library_without_process_wrapper_impl(ctx):
-    providers = _rust_static_library_impl(ctx)
-    return providers + [_RustBuiltWithoutProcessWrapperInfo()]
-
-rust_static_library_without_process_wrapper = rule(
-    implementation = _rust_static_library_without_process_wrapper_impl,
-    doc = "A variant of `rust_static_library` that uses a minimal process wrapper for `Rustc` actions.",
-    attrs = dict(_common_attrs_for_binary_without_process_wrapper(_COMMON_ATTRS).items()),
-    fragments = ["cpp"],
-    toolchains = [
-        str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
-    provides = [
-        CcInfo,
-        rust_common.test_crate_info,
-        _RustBuiltWithoutProcessWrapperInfo,
-    ],
-)
-
-def _test_attrs_for_binary_without_process_wrapper(attrs):
-    new_attrs = {}
-    new_attrs.update(attrs)
-
-    # Require that `crate` has the correct internal provider.
-    new_attrs["crate"] = attr.label(
-        mandatory = False,
-        providers = [_RustBuiltWithoutProcessWrapperInfo],
-        doc = dedent("""\
-            Target inline tests declared in the given crate
-
-            These tests are typically those that would be held out under
-            `#[cfg(test)]` declarations.
-        """),
-    )
-
-    return new_attrs
-
-def _rust_test_without_process_wrapper_test_impl(ctx):
-    if ctx.attr.srcs:
-        fail("`rust_test_without_process_wrapper_test.srcs` is not allowed. Remove it from {}".format(
-            ctx.label,
-        ))
-    providers = _rust_test_impl(ctx)
-    return providers
-
-rust_test_without_process_wrapper_test = rule(
-    implementation = _rust_test_without_process_wrapper_test_impl,
-    doc = "Unlike other `*_without_process_wrapper` rules, this rule does use the process wrapper but requires it's dependencies were not built with one.",
+    implementation = _rust_library_impl,
     provides = COMMON_PROVIDERS,
-    attrs = _test_attrs_for_binary_without_process_wrapper(_COMMON_ATTRS | _RUST_TEST_ATTRS),
-    executable = True,
+    attrs = dict(_common_attrs_for_binary_without_process_wrapper(_common_attrs).items()),
     fragments = ["cpp"],
-    test = True,
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+        "@bazel_tools//tools/cpp:toolchain_type",
     ],
 )
 
 def _rust_test_transition_impl(settings, attr):
     return {
-        "//command_line_option:platforms": _resolve_platform(settings, attr),
+        "//command_line_option:platforms": str(attr.platform) if attr.platform else settings["//command_line_option:platforms"],
     }
 
 _rust_test_transition = transition(
@@ -1586,14 +1313,22 @@ _rust_test_transition = transition(
 rust_test = rule(
     implementation = _rust_test_impl,
     provides = COMMON_PROVIDERS,
-    attrs = _COMMON_ATTRS | _RUST_TEST_ATTRS | _PLATFORM_ATTRS,
+    attrs = _common_attrs | _rust_test_attrs | {
+        "platform": attr.label(
+            doc = "Optional platform to transition the test to.",
+            default = None,
+        ),
+        "_allowlist_function_transition": attr.label(
+            default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
+        ),
+    },
     executable = True,
     fragments = ["cpp"],
     cfg = _rust_test_transition,
     test = True,
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+        "@bazel_tools//tools/cpp:toolchain_type",
     ],
     doc = dedent("""\
         Builds a Rust test crate.
@@ -1772,7 +1507,7 @@ def rust_test_suite(name, srcs, shared_srcs = [], **kwargs):
         name (str): The name of the `test_suite`.
         srcs (list): All test sources, typically `glob(["tests/**/*.rs"])`.
         shared_srcs (list): Optional argument for sources shared among tests, typically helper functions.
-        **kwargs (dict): Additional keyword arguments for the underlying [rust_test](#rust_test) targets. The
+        **kwargs (dict): Additional keyword arguments for the underyling [rust_test](#rust_test) targets. The
             `tags` argument is also passed to the generated `test_suite` target.
     """
     tests = []
@@ -1857,6 +1592,47 @@ rust_library_group = rule(
     """),
 )
 
+def _rust_allocator_libraries_impl(ctx):
+    toolchain = find_toolchain(ctx)
+    allocator_library = ctx.attr.allocator_library[AllocatorLibrariesImplInfo] if ctx.attr.allocator_library else None
+    global_allocator_library = ctx.attr.global_allocator_library[AllocatorLibrariesImplInfo] if ctx.attr.global_allocator_library else None
+
+    make_ccinfo = lambda info, std: toolchain.make_libstd_and_allocator_ccinfo(
+        ctx.label,
+        ctx.actions,
+        struct(allocator_libraries_impl_info = info),
+        std,
+    )
+
+    providers = [AllocatorLibrariesInfo(
+        allocator_library = allocator_library,
+        global_allocator_library = global_allocator_library,
+        libstd_and_allocator_ccinfo = make_ccinfo(allocator_library, "std"),
+        libstd_and_global_allocator_ccinfo = make_ccinfo(global_allocator_library, "std"),
+        nostd_and_global_allocator_ccinfo = make_ccinfo(global_allocator_library, "no_std_with_alloc"),
+    )]
+
+    return providers
+
+rust_allocator_libraries = rule(
+    implementation = _rust_allocator_libraries_impl,
+    provides = [AllocatorLibrariesInfo],
+    attrs = {
+        "allocator_library": attr.label(
+            doc = "An optional library to provide when a default rust allocator is used.",
+            providers = [AllocatorLibrariesImplInfo],
+        ),
+        "global_allocator_library": attr.label(
+            doc = "An optional library to provide when a default rust allocator is used.",
+            providers = [AllocatorLibrariesImplInfo],
+        ),
+    },
+    toolchains = [
+        str(Label("//rust:toolchain_type")),
+        "@bazel_tools//tools/cpp:toolchain_type",
+    ],
+)
+
 def _replace_illlegal_chars(name):
     """Replaces illegal characters in a name with underscores.
 
@@ -1874,34 +1650,3 @@ def _replace_illlegal_chars(name):
     for illegal_char in ["-", "/", "."]:
         name = name.replace(illegal_char, "_")
     return name
-
-def _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test):
-    """Collect all cfg flags for a crate but only when @rules_rust//rust/settings:collect_cfgs is set.
-
-    Cfgs are gathered from the target's own attributes (e.g., rustc_flags, crate_features, etc.), as
-    well as from the toolchain (e.g., toolchain.extra_rustc_flags).
-
-    Args:
-        ctx (ctx): The current rule's context object.
-        toolchain (rust_toolchain): The current Rust toolchain.
-        crate_root (File): The root file of the crate.
-        crate_type (str): The crate type.
-        crate_is_test (bool): Whether the crate is a test target or not.
-
-    Returns:
-        List[str]: All cfg flags for the target (or empty list if build setting is unset).
-    """
-
-    if not (hasattr(ctx.attr, "_collect_cfgs") and ctx.attr._collect_cfgs[BuildSettingInfo].value):
-        return []
-
-    cfgs = {'feature="{}"'.format(feature): True for feature in getattr(ctx.attr, "crate_features", [])}
-
-    if is_no_std(ctx, toolchain, crate_is_test):
-        cfgs['feature="no_std"'] = True
-
-    rustc_flags = getattr(ctx.attr, "rustc_flags", []) + collect_extra_rustc_flags(ctx, toolchain, crate_root, crate_type)
-    cfgs |= {flag.removeprefix("--cfg="): True for flag in rustc_flags if flag.startswith("--cfg=")}
-    cfgs |= {value: True for (flag, value) in zip(rustc_flags[:-1], rustc_flags[1:]) if flag == "--cfg"}
-
-    return list(cfgs)

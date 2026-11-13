@@ -2,46 +2,46 @@
 
 module(
     name = "rules_rust",
-    version = "0.74.0",
+    version = "0.63.0",
 )
 
 ###############################################################################
 ## Core
 ###############################################################################
 
-bazel_dep(name = "bazel_features", version = "1.50.0")
-bazel_dep(name = "bazel_skylib", version = "1.8.2")
-bazel_dep(name = "platforms", version = "1.1.0")
-bazel_dep(name = "rules_cc", version = "0.2.4")
+bazel_dep(name = "bazel_features", version = "1.21.0")
+bazel_dep(name = "bazel_skylib", version = "1.7.1")
+bazel_dep(name = "platforms", version = "0.0.11")
+bazel_dep(name = "rules_cc", version = "0.1.1")
 bazel_dep(name = "rules_license", version = "1.0.0")
-bazel_dep(name = "rules_shell", version = "0.6.1")
-bazel_dep(name = "apple_support", version = "1.24.1")
+bazel_dep(name = "rules_shell", version = "0.3.0")
+bazel_dep(name = "apple_support", version = "1.17.1", repo_name = "build_bazel_apple_support")
 
 internal_deps = use_extension("//rust/private:internal_extensions.bzl", "i")
 use_repo(
     internal_deps,
     "rrra",
-    "rrra__anyhow-1.0.102",
-    "rrra__camino-1.2.2",
-    "rrra__clap-4.6.0",
-    "rrra__env_logger-0.11.10",
-    "rrra__itertools-0.14.0",
-    "rrra__jsonc-parser-0.26.2",
-    "rrra__log-0.4.29",
-    "rrra__serde-1.0.228",
-    "rrra__serde_json-1.0.149",
+    "rrra__anyhow-1.0.71",
+    "rrra__camino-1.1.9",
+    "rrra__clap-4.3.11",
+    "rrra__env_logger-0.10.0",
+    "rrra__itertools-0.11.0",
+    "rrra__log-0.4.19",
+    "rrra__serde-1.0.171",
+    "rrra__serde_json-1.0.102",
     "rules_rust_tinyjson",
 )
 
 cargo_internal_deps = use_extension("//cargo/private:internal_extensions.bzl", "i")
 use_repo(
     cargo_internal_deps,
-    "rrc",
-    "rrc__cargo-util-schemas-0.3.1",
-    "rrc__cargo_toml-0.22.3",
-    "rrc__pathdiff-0.1.0",
-    "rrc__semver-1.0.25",
-    "rrc__toml-0.8.20",
+    "rrcti",
+    "rrcti__cargo_toml-0.20.5",
+    "rules_rust_ctve",
+    "rules_rust_ctve__cargo-util-schemas-0.3.1",
+    "rules_rust_ctve__pathdiff-0.1.0",
+    "rules_rust_ctve__semver-1.0.25",
+    "rules_rust_ctve__toml-0.8.20",
 )
 
 rust = use_extension("//rust:extensions.bzl", "rust")
@@ -67,27 +67,14 @@ use_repo(
     "buildkite_config",
     "generated_inputs_in_external_repo",
     "libc",
-    "rrtd",
-    "rrtd__anyhow-1.0.100",
-    "rrtd__blake3-1.8.2",
-    "rrtd__clap-4.5.50",
-    "rrtd__serde-1.0.228",
-    "rrtd__serde_json-1.0.145",
-    "rrtd__tempfile-3.23.0",
-    "rrtd__tokio-1.48.0",
-    "rrtd__tracing-0.1.41",
-    "rrtd__tracing-subscriber-0.3.20",
-    "rrtd__walkdir-2.5.0",
     "rtra",
-    "rtra__serde-1.0.229",
-    "rtra__serde_json-1.0.151",
-    "rtvsc",
-    "rtvsc__serde-1.0.229",
-    "rtvsc__serde_json-1.0.151",
+    "rtra__serde-1.0.219",
+    "rtra__serde_json-1.0.141",
+    "rules_rust_test_load_arbitrary_tool",
     "rules_rust_toolchain_test_target_json",
 )
 
-bazel_dep(name = "rules_python", version = "1.5.1", dev_dependency = True)
+bazel_dep(name = "rules_python", version = "0.40.0", dev_dependency = True)
 bazel_dep(name = "rules_testing", version = "0.7.0", dev_dependency = True)
 bazel_dep(name = "bazel_ci_rules", version = "1.0.0", dev_dependency = True)
 
@@ -109,10 +96,10 @@ use_repo(
     "cui",
     "cui__anyhow-1.0.98",
     "cui__camino-1.1.9",
-    "cui__cargo-lock-11.1.0",
+    "cui__cargo-lock-10.1.0",
     "cui__cargo-platform-0.1.9",
     "cui__cargo_metadata-0.19.2",
-    "cui__cargo_toml-0.22.3",
+    "cui__cargo_toml-0.22.1",
     "cui__cfg-expr-0.18.0",
     "cui__clap-4.5.37",
     "cui__crates-index-3.7.0",
@@ -126,7 +113,7 @@ use_repo(
     "cui__pathdiff-0.2.3",
     "cui__regex-1.11.1",
     "cui__semver-1.0.26",
-    "cui__serde-1.0.229",
+    "cui__serde-1.0.219",
     "cui__serde_json-1.0.140",
     "cui__serde_starlark-0.1.17",
     "cui__sha2-0.10.8",
@@ -134,7 +121,7 @@ use_repo(
     "cui__tempfile-3.19.1",
     "cui__tera-1.20.0",
     "cui__textwrap-0.16.2",
-    "cui__toml-0.9.5",
+    "cui__toml-0.8.21",
     "cui__tracing-0.1.41",
     "cui__tracing-subscriber-0.3.19",
     "cui__url-2.5.4",

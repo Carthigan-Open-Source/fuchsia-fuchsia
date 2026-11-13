@@ -38,7 +38,7 @@ def _rust_lto_flag_impl(ctx):
     return RustLtoInfo(mode = value)
 
 rust_lto_flag = rule(
-    doc = "A build setting which specifies the link time optimization mode used when building Rust code. Allowed values are: {}".format(_LTO_MODES),
+    doc = "A build setting which specifies the link time optimization mode used when building Rust code. Allowed values are: ".format(_LTO_MODES),
     implementation = _rust_lto_flag_impl,
     build_setting = config.string(flag = True),
 )
@@ -105,16 +105,16 @@ def construct_lto_arguments(ctx, toolchain, crate_info):
 
     # proc-macros do not benefit from LTO, and cannot be dynamically linked with LTO.
     if mode in ["thin", "fat", "off"] and not is_exec_configuration(ctx) and crate_info.type != "proc-macro":
-        args.append("-Clto=%s" % mode)
+        args.append("lto={}".format(mode))
 
     if format == "object_and_bitcode":
         # Embedding LLVM bitcode in object files is `rustc's` default.
-        pass
+        args.extend([])
     elif format == "only_object":
-        args.append("-Cembed-bitcode=no")
+        args.extend(["embed-bitcode=no"])
     elif format == "only_bitcode":
-        args.append("-Clinker-plugin-lto")
+        args.extend(["linker-plugin-lto"])
     else:
-        fail("unrecognized LTO object format %s" % format)
+        fail("unrecognized LTO object format {}".format(format))
 
-    return args
+    return ["-C{}".format(arg) for arg in args]

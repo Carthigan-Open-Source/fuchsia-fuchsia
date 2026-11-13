@@ -81,9 +81,6 @@ def _firefox_local_repository_impl(repository_ctx):
     )
 
     repository_ctx.file("BUILD.bazel", _FIREFOX_BUILD_CONTENT_WINDOWS if is_windows else _FIREFOX_BUILD_CONTENT_UNIX)
-    if hasattr(repository_ctx, "repo_metadata"):
-        return repository_ctx.repo_metadata(reproducible = True)
-    return None
 
 firefox_local_repository = repository_rule(
     doc = """\
@@ -126,6 +123,7 @@ def firefox_deps():
         maybe(
             webdriver_repository,
             name = name,
+            original_name = name,
             urls = ["https://github.com/mozilla/geckodriver/releases/download/v{version}/geckodriver-v{version}-{platform}.{archive}".format(
                 version = geckodriver_version,
                 platform = platform,
@@ -147,32 +145,21 @@ def firefox_deps():
     for platform, integrity in {
         "linux-aarch64": "sha256-vveh8MLGr9pl8cHtvj4T/dk1wzaxYkMMfTUTkidAgAo=",
         "linux-x86_64": "sha256-UiL1HKrPzK8PDPeVEX8K03Qi/p1BPvGPLBceFiK5RVo=",
-        "mac": "sha256-B4VZozSRt8XvXc3mL+PIEoNarpi2On4ys79+M8sz/Mg=",
     }.items():
         archive = "tar.xz"
-        firefox_name = "firefox"
-        dash = "-"
-        strip_prefix = "firefox"
         tool = "firefox"
-        if "mac" in platform:
-            archive = "dmg"
-            firefox_name = "Firefox"
-            dash = "%20"
-            strip_prefix = ""
-            tool = "Firefox.app/Contents/MacOS/firefox"
         name = "firefox_{}".format(platform.replace("-", "_"))
         direct_deps.append(struct(repo = name))
         maybe(
             webdriver_repository,
             name = name,
-            urls = ["https://ftp.mozilla.org/pub/firefox/releases/{version}/{platform}/en-US/{name}{dash}{version}.{archive}".format(
-                name = firefox_name,
-                dash = dash,
+            original_name = name,
+            urls = ["https://ftp.mozilla.org/pub/firefox/releases/{version}/{platform}/en-US/firefox-{version}.{archive}".format(
                 version = firefox_version,
                 platform = platform,
                 archive = archive,
             )],
-            strip_prefix = strip_prefix,
+            strip_prefix = "firefox",
             integrity = integrity,
             tool = tool,
         )

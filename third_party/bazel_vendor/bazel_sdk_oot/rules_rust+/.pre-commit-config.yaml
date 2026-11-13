@@ -4,35 +4,34 @@ repos:
     hooks:
       - id: check-hooks-apply
       - id: check-useless-excludes
-  - repo: https://github.com/Warchant/pre-commit-buildifier
-    rev: 0.1.5
-    hooks:
-      - id: buildifier
-        args: [--version, "v8.5.1"]
-      - id: buildifier-lint
-        args: [--version, "v8.5.1", --warnings=all]
   - repo: https://github.com/crate-ci/typos
-    rev: v1.44.0
+    rev: v1.33.1
     hooks:
       - id: typos
         exclude: |
           (?x)^(
-            crate_universe/test_data
+            crate_universe|
+            examples|
+            extensions|
+            ffi|
+            nix|
+            rust|
+            test|
+            tools|
+            util
           )
-        exclude_types:
-          - diff
   - repo: https://github.com/psf/black
-    rev: 26.3.1
+    rev: 24.10.0
     hooks:
       - id: black
   - repo: https://github.com/PyCQA/isort
-    rev: 8.0.1
+    rev: 5.13.2
     hooks:
       - id: isort
         args: [--profile, black]
   - repo: https://github.com/pre-commit/mirrors-clang-format
     # See supported types: https://github.com/pre-commit/mirrors-clang-format/blob/v14.0.6/.pre-commit-hooks.yaml#L6
-    rev: v22.1.1
+    rev: v14.0.6
     hooks:
       - id: clang-format
         exclude_types:

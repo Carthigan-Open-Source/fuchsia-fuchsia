@@ -1,9 +1,9 @@
 //! A helper tool for generating urls and sha256 checksums of cargo-bazel binaries and writing them to a module.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::{env, fs};
 
 use clap::Parser;
@@ -38,7 +38,7 @@ fn calculate_sha256(file_path: &Path) -> String {
     let mut hasher = Sha256::new();
 
     loop {
-        let consumed = {
+        let consummed = {
             let buffer = reader.fill_buf().unwrap();
             if buffer.is_empty() {
                 break;
@@ -46,7 +46,7 @@ fn calculate_sha256(file_path: &Path) -> String {
             hasher.update(buffer);
             buffer.len()
         };
-        reader.consume(consumed);
+        reader.consume(consummed);
     }
 
     let digest = hasher.finalize();
@@ -151,34 +151,25 @@ fn render_module(artifacts: &[Artifact]) -> String {
         )
 }
 
-fn run_buildifier(buildifier_path: &Path, content: &str, path: &Path) -> String {
-    let mut child = Command::new(buildifier_path)
-        .args(["-lint=fix", "-mode=fix", "-warnings=all"])
-        .arg(format!("--path={}", path.display()))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+fn write_module(content: &str) -> PathBuf {
+    let dest = PathBuf::from(
+        env::var("BUILD_WORKSPACE_DIRECTORY").expect("This binary is required to run under Bazel"),
+    )
+    .join(env!("MODULE_ROOT_PATH"));
+
+    fs::write(&dest, content).unwrap();
+
+    dest
+}
+
+fn run_buildifier(buildifier_path: &Path, module: &Path) {
+    Command::new(buildifier_path)
+        .arg("-lint=fix")
+        .arg("-mode=fix")
+        .arg("-warnings=all")
+        .arg(module)
+        .output()
         .unwrap();
-
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(content.as_bytes())
-        .unwrap();
-
-    let output = child.wait_with_output().unwrap();
-
-    if !output.status.success() {
-        panic!(
-            "buildifier failed on {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    String::from_utf8(output.stdout).unwrap()
 }
 
 fn main() {
@@ -188,16 +179,9 @@ fn main() {
 
     let content = render_module(&artifacts);
 
-    let dest = PathBuf::from(
-        env::var("BUILD_WORKSPACE_DIRECTORY").expect("This binary is required to run under Bazel"),
-    )
-    .join(env!("MODULE_ROOT_PATH"));
+    let path = write_module(&content);
 
-    let content = if let Some(ref buildifier_path) = opt.buildifier {
-        run_buildifier(buildifier_path, &content, &dest)
-    } else {
-        content
-    };
-
-    fs::write(&dest, content).unwrap();
+    if let Some(buildifier_path) = opt.buildifier {
+        run_buildifier(&buildifier_path, &path);
+    }
 }

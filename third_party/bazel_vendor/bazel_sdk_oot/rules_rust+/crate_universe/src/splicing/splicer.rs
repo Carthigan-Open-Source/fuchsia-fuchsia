@@ -1,6 +1,6 @@
 //! Utility for creating valid Cargo workspaces
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -10,7 +10,9 @@ use cargo_toml::Manifest;
 use tracing::debug;
 
 use crate::config::CrateId;
+use crate::metadata::discover_workspaces;
 use crate::splicing::{SplicedManifest, SplicingManifest};
+use crate::utils::starlark::Label;
 use crate::utils::symlink::{remove_symlink, symlink};
 
 use super::{read_manifest, DirectPackageManifest, WorkspaceMetadata};
@@ -41,28 +43,50 @@ pub(crate) enum SplicerKind<'a> {
 /// A list of files or directories to ignore when when symlinking
 const IGNORE_LIST: &[&str] = &[".git", "bazel-*", ".svn"];
 
-fn parent_workspace(cargo_toml_path: &Utf8PathBuf) -> Option<Utf8PathBuf> {
-    for dir in cargo_toml_path.ancestors() {
-        let maybe_cargo_toml_path = dir.join("Cargo.toml");
-        let maybe_manifest = Manifest::from_path(&maybe_cargo_toml_path).ok();
-        if let Some(manifest) = maybe_manifest {
-            if manifest.workspace.is_some() {
-                return Some(maybe_cargo_toml_path);
-            }
-        }
-    }
-    None
-}
-
 impl<'a> SplicerKind<'a> {
     pub(crate) fn new(
         manifests: &'a BTreeMap<Utf8PathBuf, Manifest>,
         splicing_manifest: &'a SplicingManifest,
     ) -> Result<Self> {
-        let workspace_roots: HashSet<Utf8PathBuf> =
-            manifests.keys().filter_map(parent_workspace).collect();
+        let workspaces = discover_workspaces(manifests.keys().cloned().collect(), manifests)?;
+        let workspace_roots = workspaces.workspaces();
         if workspace_roots.len() > 1 {
             bail!("When splicing manifests, manifests are not allowed to from from different workspaces. Saw manifests which belong to the following workspaces: {}", workspace_roots.iter().map(|wr| wr.to_string()).collect::<Vec<_>>().join(", "));
+        }
+
+        let all_workspace_and_member_paths = workspaces.all_workspaces_and_members();
+        let mut missing_labels = Vec::new();
+        let mut missing_paths = Vec::new();
+        for manifest_path in &all_workspace_and_member_paths {
+            if !manifests.contains_key(manifest_path) {
+                if let Ok(label) = Label::from_absolute_path(manifest_path.as_path().as_std_path())
+                {
+                    missing_labels.push(label.to_string());
+                } else {
+                    missing_paths.push(manifest_path.to_string());
+                }
+            }
+        }
+        if !missing_labels.is_empty() || !missing_paths.is_empty() {
+            bail!(
+                "Some manifests are not being tracked.{}{}",
+                if !missing_labels.is_empty() {
+                    format!(
+                        "\nPlease add the following labels to the `manifests` key:\n {}.",
+                        missing_labels.join("\n ")
+                    )
+                } else {
+                    String::new()
+                },
+                if !missing_paths.is_empty() {
+                    format!(
+                        " Please add labels for the following paths to the `manifests` key:\n {}.",
+                        missing_paths.join("\n ")
+                    )
+                } else {
+                    String::new()
+                },
+            )
         }
 
         if let Some((path, manifest)) = workspace_roots
@@ -70,18 +94,6 @@ impl<'a> SplicerKind<'a> {
             .next()
             .and_then(|path| manifests.get_key_value(path))
         {
-            if manifests.len() > 1 {
-                let workspace_name = manifest
-                    .package
-                    .as_ref()
-                    .map(|p| p.name.as_str())
-                    .unwrap_or_else(|| {
-                        path.parent()
-                            .and_then(|p| p.file_name())
-                            .unwrap_or_else(|| path.file_name().unwrap_or("unknown"))
-                    });
-                eprintln!("INFO: Only the workspace's Cargo.toml is required in the `manifests` attribute of workspace `{workspace_name}`; the rest can be removed");
-            }
             Ok(Self::Workspace {
                 path,
                 manifest,
@@ -104,43 +116,22 @@ impl<'a> SplicerKind<'a> {
 
     /// Performs splicing based on the current variant.
     #[tracing::instrument(skip_all)]
-    pub(crate) fn splice(
-        &self,
-        workspace_dir: &Utf8Path,
-        nonhermetic_root_bazel_workspace_dir: &Utf8Path,
-    ) -> Result<SplicedManifest> {
+    pub(crate) fn splice(&self, workspace_dir: &Utf8Path) -> Result<SplicedManifest> {
         match self {
             SplicerKind::Workspace {
                 path,
                 manifest,
                 splicing_manifest,
-            } => Self::splice_workspace(
-                workspace_dir,
-                path,
-                manifest,
-                splicing_manifest,
-                nonhermetic_root_bazel_workspace_dir,
-            ),
+            } => Self::splice_workspace(workspace_dir, path, manifest, splicing_manifest),
             SplicerKind::Package {
                 path,
                 manifest,
                 splicing_manifest,
-            } => Self::splice_package(
-                workspace_dir,
-                path,
-                manifest,
-                splicing_manifest,
-                nonhermetic_root_bazel_workspace_dir,
-            ),
+            } => Self::splice_package(workspace_dir, path, manifest, splicing_manifest),
             SplicerKind::MultiPackage {
                 manifests,
                 splicing_manifest,
-            } => Self::splice_multi_package(
-                workspace_dir,
-                manifests,
-                splicing_manifest,
-                nonhermetic_root_bazel_workspace_dir,
-            ),
+            } => Self::splice_multi_package(workspace_dir, manifests, splicing_manifest),
         }
     }
 
@@ -151,7 +142,6 @@ impl<'a> SplicerKind<'a> {
         path: &&Utf8PathBuf,
         manifest: &&Manifest,
         splicing_manifest: &&SplicingManifest,
-        nonhermetic_root_bazel_workspace_dir: &Utf8Path,
     ) -> Result<SplicedManifest> {
         let mut manifest = (*manifest).clone();
         let manifest_dir = path
@@ -170,11 +160,7 @@ impl<'a> SplicerKind<'a> {
 
         // Add any additional dependencies to the root package
         if !splicing_manifest.direct_packages.is_empty() {
-            Self::inject_direct_packages(
-                &mut manifest,
-                &splicing_manifest.direct_packages,
-                nonhermetic_root_bazel_workspace_dir,
-            )?;
+            Self::inject_direct_packages(&mut manifest, &splicing_manifest.direct_packages)?;
         }
 
         let root_manifest_path = workspace_dir.join("Cargo.toml");
@@ -197,7 +183,6 @@ impl<'a> SplicerKind<'a> {
         path: &&Utf8PathBuf,
         manifest: &&Manifest,
         splicing_manifest: &&SplicingManifest,
-        nonhermetic_root_bazel_workspace_dir: &Utf8Path,
     ) -> Result<SplicedManifest> {
         let manifest_dir = path
             .parent()
@@ -222,11 +207,7 @@ impl<'a> SplicerKind<'a> {
 
         // Add any additional dependencies to the root package
         if !splicing_manifest.direct_packages.is_empty() {
-            Self::inject_direct_packages(
-                &mut manifest,
-                &splicing_manifest.direct_packages,
-                nonhermetic_root_bazel_workspace_dir,
-            )?;
+            Self::inject_direct_packages(&mut manifest, &splicing_manifest.direct_packages)?;
         }
 
         let root_manifest_path = workspace_dir.join("Cargo.toml");
@@ -248,7 +229,6 @@ impl<'a> SplicerKind<'a> {
         workspace_dir: &Utf8Path,
         manifests: &&BTreeMap<Utf8PathBuf, Manifest>,
         splicing_manifest: &&SplicingManifest,
-        nonhermetic_root_bazel_workspace_dir: &Utf8Path,
     ) -> Result<SplicedManifest> {
         let mut manifest = default_cargo_workspace_manifest(&splicing_manifest.resolver_version);
 
@@ -259,7 +239,7 @@ impl<'a> SplicerKind<'a> {
             Self::inject_workspace_members(&mut manifest, manifests, workspace_dir.as_std_path())?;
 
         // Collect all patches from the manifests provided
-        for sub_manifest in manifests.values() {
+        for (_, sub_manifest) in manifests.iter() {
             Self::inject_patches(&mut manifest, &sub_manifest.patch).with_context(|| {
                 format!(
                     "Duplicate `[patch]` entries detected in {:#?}",
@@ -277,11 +257,7 @@ impl<'a> SplicerKind<'a> {
 
         // Add any additional dependencies to the root package
         if !splicing_manifest.direct_packages.is_empty() {
-            Self::inject_direct_packages(
-                &mut manifest,
-                &splicing_manifest.direct_packages,
-                nonhermetic_root_bazel_workspace_dir,
-            )?;
+            Self::inject_direct_packages(&mut manifest, &splicing_manifest.direct_packages)?;
         }
 
         // Write the root manifest
@@ -425,7 +401,6 @@ impl<'a> SplicerKind<'a> {
     fn inject_direct_packages(
         manifest: &mut Manifest,
         direct_packages_manifest: &DirectPackageManifest,
-        nonhermetic_root_bazel_workspace_dir: &Utf8Path,
     ) -> Result<()> {
         // Ensure there's a root package to satisfy Cargo requirements
         if manifest.package.is_none() {
@@ -451,13 +426,9 @@ impl<'a> SplicerKind<'a> {
 
         // Add the dependencies
         for (name, details) in direct_packages_manifest.iter() {
-            let mut details = details.clone();
-            details.path = details
-                .path
-                .map(|path| nonhermetic_root_bazel_workspace_dir.join(path).to_string());
             manifest.dependencies.insert(
                 name.clone(),
-                cargo_toml::Dependency::Detailed(Box::new(details)),
+                cargo_toml::Dependency::Detailed(Box::new(details.clone())),
             );
         }
 
@@ -526,16 +497,8 @@ impl Splicer {
     }
 
     /// Build a new workspace root
-    pub(crate) fn splice_workspace(
-        &self,
-        nonhermetic_root_bazel_workspace_dir: &Utf8Path,
-    ) -> Result<SplicedManifest> {
-        SplicerKind::new(&self.manifests, &self.splicing_manifest)?
-            .splice(&self.workspace_dir, nonhermetic_root_bazel_workspace_dir)
-    }
-
-    pub(crate) fn prepare(&self) -> Result<SplicerKind<'_>> {
-        SplicerKind::new(&self.manifests, &self.splicing_manifest)
+    pub(crate) fn splice_workspace(&self) -> Result<SplicedManifest> {
+        SplicerKind::new(&self.manifests, &self.splicing_manifest)?.splice(&self.workspace_dir)
     }
 }
 const DEFAULT_SPLICING_PACKAGE_NAME: &str = "direct-cargo-bazel-deps";
@@ -543,7 +506,7 @@ const DEFAULT_SPLICING_PACKAGE_VERSION: &str = "0.0.1";
 
 pub(crate) fn default_cargo_package_manifest() -> cargo_toml::Manifest {
     // A manifest is generated with a fake workspace member so the [cargo_toml::Manifest::Workspace]
-    // member is deserialized and is not `None`.
+    // member is deseralized and is not `None`.
     cargo_toml::Manifest::from_str(
         &toml::toml! {
             [package]
@@ -573,7 +536,7 @@ pub(crate) fn default_cargo_workspace_manifest(
     resolver_version: &cargo_toml::Resolver,
 ) -> cargo_toml::Manifest {
     // A manifest is generated with a fake workspace member so the [cargo_toml::Manifest::Workspace]
-    // member is deserialized and is not `None`.
+    // member is deseralized and is not `None`.
     let mut manifest = cargo_toml::Manifest::from_str(&textwrap::dedent(&format!(
         r#"
             [workspace]
@@ -618,67 +581,6 @@ pub(crate) fn write_manifest(path: &Path, manifest: &cargo_toml::Manifest) -> Re
     fs::write(path, content).context(format!("Failed to write manifest to {}", path.display()))
 }
 
-/// Returns whether `basename` is ignored by `pattern`, per the same glob-lite
-/// syntax as `IGNORE_LIST` (an exact match, or a `prefix*` match).
-fn ignore_pattern_matches(pattern: &str, basename: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(prefix) => basename.starts_with(prefix),
-        None => pattern == basename,
-    }
-}
-
-/// Parses `.bazelignore` contents into a list of ignored top-level names.
-/// Blank lines, comments (`#`), and a trailing path separator are ignored.
-fn parse_bazelignore(content: &str) -> Vec<String> {
-    content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| line.trim_end_matches('/').to_string())
-        .collect()
-}
-
-/// Parses `ignore_directories(...)` call(s) out of a `REPO.bazel` file's contents,
-/// returning the string arguments passed to it. This is a light-weight scan rather
-/// than a full Starlark parse, but is sufficient for the simple literal argument
-/// lists `ignore_directories` is documented to take.
-fn parse_repo_bazel_ignore_directories(content: &str) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut rest = content;
-    while let Some(call_start) = rest.find("ignore_directories") {
-        rest = &rest[call_start + "ignore_directories".len()..];
-        let Some(open) = rest.find('(') else { break };
-        let Some(close) = rest[open..].find(')') else {
-            break;
-        };
-        let args = &rest[open + 1..open + close];
-        for arg in args.split(',') {
-            let arg = arg.trim().trim_matches(|c| c == '"' || c == '\'');
-            if !arg.is_empty() {
-                result.push(arg.trim_end_matches('/').to_string());
-            }
-        }
-        rest = &rest[open + close..];
-    }
-    result
-}
-
-/// Collects the additional entries `source` itself asks Bazel to ignore, via a
-/// `.bazelignore` file and/or `REPO.bazel`'s `ignore_directories()`, if present.
-fn bazel_ignored_entries(source: &Path) -> Vec<String> {
-    let mut entries = Vec::new();
-
-    if let Ok(content) = fs::read_to_string(source.join(".bazelignore")) {
-        entries.extend(parse_bazelignore(&content));
-    }
-
-    if let Ok(content) = fs::read_to_string(source.join("REPO.bazel")) {
-        entries.extend(parse_repo_bazel_ignore_directories(&content));
-    }
-
-    entries
-}
-
 /// Symlinks the root contents of a source directory into a destination directory
 pub(crate) fn symlink_roots(
     source: &Path,
@@ -697,25 +599,24 @@ pub(crate) fn symlink_roots(
 
     fs::create_dir_all(dest)?;
 
-    // In addition to the static `ignore_list`, honor whatever `source` itself
-    // tells Bazel to ignore via `.bazelignore`/`REPO.bazel`.
-    let bazel_ignored = bazel_ignored_entries(source);
-
     // Link each directory entry from the source dir to the dest
     for entry in (source.read_dir()?).flatten() {
         let basename = entry.file_name();
 
         // Ignore certain directories that may lead to confusion
         if let Some(base_str) = basename.to_str() {
-            let statically_ignored = ignore_list
-                .unwrap_or_default()
-                .iter()
-                .any(|item| ignore_pattern_matches(item, base_str));
-            let bazel_ignored = bazel_ignored
-                .iter()
-                .any(|item| ignore_pattern_matches(item, base_str));
-            if statically_ignored || bazel_ignored {
-                continue;
+            if let Some(list) = ignore_list {
+                for item in list.iter() {
+                    // Handle optional glob patterns here. This allows us to ignore `bazel-*` patterns.
+                    if item.ends_with('*') && base_str.starts_with(item.trim_end_matches('*')) {
+                        continue;
+                    }
+
+                    // Finally, simply compare the string
+                    if *item == base_str {
+                        continue;
+                    }
+                }
             }
         }
 
@@ -741,7 +642,6 @@ mod test {
     use cargo_metadata::PackageId;
 
     use crate::splicing::Cargo;
-    use crate::utils::starlark::Label;
 
     /// Clone and compare two items after calling `.sort()` on them.
     macro_rules! assert_sort_eq {
@@ -1069,7 +969,7 @@ mod test {
         let workspace_manifest =
             Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
                 .unwrap()
-                .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"))
+                .splice_workspace()
                 .unwrap();
 
         // Locate cargo
@@ -1112,7 +1012,7 @@ mod test {
         let workspace_manifest =
             Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
                 .unwrap()
-                .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"))
+                .splice_workspace()
                 .unwrap();
 
         // Locate cargo
@@ -1144,6 +1044,65 @@ mod test {
 
         // Ensure lockfile was successfully spliced
         cargo_lock::Lockfile::load(workspace_root.as_ref().join("Cargo.lock")).unwrap();
+    }
+
+    #[test]
+    fn splice_workspace_report_missing_members() {
+        let (mut splicing_manifest, _cache_dir) = mock_splicing_manifest_with_workspace();
+
+        // Remove everything but the root manifest
+        splicing_manifest
+            .manifests
+            .retain(|_, label| *label == Label::from_str("//root_pkg:Cargo.toml").unwrap());
+        assert_eq!(splicing_manifest.manifests.len(), 1);
+
+        // Splice the workspace
+        let workspace_root = tempfile::tempdir().unwrap();
+        let workspace_manifest = Splicer::new(
+            Utf8PathBuf::try_from(workspace_root.as_ref().to_path_buf()).unwrap(),
+            splicing_manifest,
+        )
+        .unwrap()
+        .splice_workspace();
+
+        assert!(workspace_manifest.is_err());
+
+        // Ensure both the missing manifests are mentioned in the error string
+        let err_str = format!("{:?}", &workspace_manifest);
+        assert!(
+            err_str.contains("Some manifests are not being tracked")
+                && err_str.contains("//root_pkg/sub_pkg_a:Cargo.toml")
+                && err_str.contains("//root_pkg/sub_pkg_b:Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn splice_workspace_report_missing_root() {
+        let (mut splicing_manifest, _cache_dir) = mock_splicing_manifest_with_workspace();
+
+        // Remove everything but the root manifest
+        splicing_manifest
+            .manifests
+            .retain(|_, label| *label != Label::from_str("//root_pkg:Cargo.toml").unwrap());
+        assert_eq!(splicing_manifest.manifests.len(), 2);
+
+        // Splice the workspace
+        let workspace_root = tempfile::tempdir().unwrap();
+        let workspace_manifest = Splicer::new(
+            Utf8PathBuf::try_from(workspace_root.as_ref().to_path_buf()).unwrap(),
+            splicing_manifest,
+        )
+        .unwrap()
+        .splice_workspace();
+
+        assert!(workspace_manifest.is_err());
+
+        // Ensure both the missing manifests are mentioned in the error string
+        let err_str = format!("{:?}", &workspace_manifest);
+        assert!(
+            err_str.contains("Some manifests are not being tracked")
+                && err_str.contains("//root_pkg:Cargo.toml")
+        );
     }
 
     #[test]
@@ -1202,12 +1161,12 @@ mod test {
         let workspace_manifest =
             Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
                 .unwrap()
-                .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"));
+                .splice_workspace();
 
         assert!(workspace_manifest.is_err());
 
         // Ensure both the external workspace member
-        let err_str = format!("{:?}", workspace_manifest);
+        let err_str = format!("{:?}", &workspace_manifest);
         assert!(
             err_str
                 .contains("When splicing manifests, manifests are not allowed to from from different workspaces. Saw manifests which belong to the following workspaces:")
@@ -1239,7 +1198,7 @@ mod test {
         let workspace_manifest =
             Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
                 .unwrap()
-                .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"))
+                .splice_workspace()
                 .unwrap();
 
         let metadata = generate_metadata(workspace_manifest.as_path_buf());
@@ -1264,7 +1223,7 @@ mod test {
         let workspace_manifest =
             Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
                 .unwrap()
-                .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"))
+                .splice_workspace()
                 .unwrap();
 
         // Locate cargo
@@ -1301,7 +1260,7 @@ mod test {
         let workspace_manifest =
             Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
                 .unwrap()
-                .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"))
+                .splice_workspace()
                 .unwrap();
 
         // Check the default resolver version
@@ -1351,7 +1310,7 @@ mod test {
         let workspace_manifest =
             Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
                 .unwrap()
-                .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"))
+                .splice_workspace()
                 .unwrap();
 
         // Check the specified resolver version
@@ -1411,7 +1370,7 @@ mod test {
         let workspace_manifest =
             Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
                 .unwrap()
-                .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"))
+                .splice_workspace()
                 .unwrap();
 
         // Check the default resolver version
@@ -1420,71 +1379,8 @@ mod test {
         )
         .unwrap();
 
-        // Due to the addition of direct deps for splicing, this package should have been added to the root manifest.
+        // Due to the addition of direct deps for splicing, this package should have been added to the root manfiest.
         assert!(cargo_manifest.package.unwrap().name == DEFAULT_SPLICING_PACKAGE_NAME);
-    }
-
-    #[test]
-    fn splice_multi_package_with_direct_path_deps() {
-        if should_skip_network_test() {
-            return;
-        }
-
-        let (mut splicing_manifest, _cache_dir) = mock_splicing_manifest_with_multi_package();
-
-        // Add a "direct dependency" entry
-        splicing_manifest.direct_packages.insert(
-            "syn".to_owned(),
-            cargo_toml::DependencyDetail {
-                path: Some("local/vendor/copy/of/syn".to_string()),
-                ..cargo_toml::DependencyDetail::default()
-            },
-        );
-        splicing_manifest.direct_packages.insert(
-            "quote".to_owned(),
-            cargo_toml::DependencyDetail {
-                path: Some("/absolute/vendor/copy/of/quote".to_string()),
-                ..cargo_toml::DependencyDetail::default()
-            },
-        );
-
-        // Splice the workspace
-        let workspace_root = tempfile::tempdir().unwrap();
-        let workspace_manifest =
-            Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
-                .unwrap()
-                .splice_workspace(Utf8Path::new("/doesnotexist/repo/root"))
-                .unwrap();
-
-        // Check the default resolver version
-        let cargo_manifest = cargo_toml::Manifest::from_str(
-            &fs::read_to_string(workspace_manifest.as_path_buf()).unwrap(),
-        )
-        .unwrap();
-
-        // Due to the addition of direct deps for splicing, this package should have been added to the root manifest.
-        assert!(
-            cargo_manifest
-                .dependencies
-                .get("syn")
-                .unwrap()
-                .detail()
-                .unwrap()
-                .path
-                .as_deref()
-                == Some("/doesnotexist/repo/root/local/vendor/copy/of/syn")
-        );
-        assert!(
-            cargo_manifest
-                .dependencies
-                .get("quote")
-                .unwrap()
-                .detail()
-                .unwrap()
-                .path
-                .as_deref()
-                == Some("/absolute/vendor/copy/of/quote")
-        );
     }
 
     #[test]
@@ -1516,7 +1412,7 @@ mod test {
         let workspace_manifest =
             Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
                 .unwrap()
-                .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"))
+                .splice_workspace()
                 .unwrap();
 
         // Ensure the patches match the expected value
@@ -1579,7 +1475,7 @@ mod test {
         let workspace_manifest =
             Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
                 .unwrap()
-                .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"))
+                .splice_workspace()
                 .unwrap();
 
         // Ensure the patches match the expected value
@@ -1630,7 +1526,7 @@ mod test {
         let workspace_manifest =
             Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
                 .unwrap()
-                .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"))
+                .splice_workspace()
                 .unwrap();
 
         // Ensure the patches match the expected value
@@ -1645,8 +1541,8 @@ mod test {
     fn splice_multi_package_with_conflicting_patch() {
         let (splicing_manifest, cache_dir) = mock_splicing_manifest_with_multi_package();
 
-        // Using the patch semver to make the patch info unique.
-        for (pkg, patch) in [("pkg_a", 3), ("pkg_b", 4)] {
+        let mut patch = 3;
+        for pkg in ["pkg_a", "pkg_b"] {
             // Generate a patch entry
             let new_patch = cargo_toml::PatchSet::from([(
                 "registry".to_owned(),
@@ -1655,6 +1551,9 @@ mod test {
                     cargo_toml::Dependency::Simple(format!("1.2.{patch}")),
                 )]),
             )]);
+
+            // Increment the patch semver to make the patch info unique.
+            patch += 1;
 
             // Insert the patch entry to the manifests
             let manifest_path = cache_dir.as_ref().join(pkg).join("Cargo.toml");
@@ -1669,7 +1568,7 @@ mod test {
         let workspace_root = tempfile::tempdir().unwrap();
         let result = Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
             .unwrap()
-            .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"));
+            .splice_workspace();
 
         // Confirm conflicting patches have been detected
         assert!(result.is_err());
@@ -1691,7 +1590,7 @@ mod test {
         let workspace_root = tempfile::tempdir().unwrap();
         Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
             .unwrap()
-            .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"))
+            .splice_workspace()
             .unwrap();
 
         let cargo_config = workspace_root.as_ref().join(".cargo").join("config.toml");
@@ -1724,7 +1623,7 @@ mod test {
         let workspace_root = tempfile::tempdir().unwrap();
         Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
             .unwrap()
-            .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"))
+            .splice_workspace()
             .unwrap();
 
         let cargo_config = workspace_root.as_ref().join(".cargo").join("config.toml");
@@ -1751,7 +1650,7 @@ mod test {
         let workspace_root = tempdir_utf8pathbuf(&temp_dir).join("workspace_root");
         let splicing_result = Splicer::new(workspace_root.clone(), splicing_manifest)
             .unwrap()
-            .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"));
+            .splice_workspace();
 
         // Ensure cargo config files in parent directories lead to errors
         assert!(splicing_result.is_err());
@@ -1759,140 +1658,6 @@ mod test {
         assert!(err_str.starts_with("A Cargo config file was found in a parent directory"));
         assert!(err_str.contains(&format!("Workspace = {}", workspace_root)));
         assert!(err_str.contains(&format!("Cargo config = {}", external_config)));
-    }
-
-    #[test]
-    fn symlink_roots_respects_ignore_list() {
-        let source_dir = tempfile::tempdir().unwrap();
-        let dest_dir = tempfile::tempdir().unwrap();
-
-        // Entries that `IGNORE_LIST` should cause `symlink_roots` to skip.
-        fs::create_dir_all(source_dir.as_ref().join(".git")).unwrap();
-        fs::write(
-            source_dir.as_ref().join(".git").join("HEAD"),
-            "ref: refs/heads/main",
-        )
-        .unwrap();
-        fs::create_dir_all(source_dir.as_ref().join("bazel-out")).unwrap();
-        fs::create_dir_all(source_dir.as_ref().join(".svn")).unwrap();
-
-        // Entries that should still be linked.
-        fs::create_dir_all(source_dir.as_ref().join("src")).unwrap();
-        fs::write(source_dir.as_ref().join("Cargo.toml"), "[package]").unwrap();
-
-        symlink_roots(source_dir.as_ref(), dest_dir.as_ref(), Some(IGNORE_LIST)).unwrap();
-
-        assert!(
-            !dest_dir.as_ref().join(".git").exists(),
-            "`.git` is in `IGNORE_LIST` and should not have been symlinked"
-        );
-        assert!(
-            !dest_dir.as_ref().join("bazel-out").exists(),
-            "`bazel-out` matches the `bazel-*` glob in `IGNORE_LIST` and should not have been symlinked"
-        );
-        assert!(
-            !dest_dir.as_ref().join(".svn").exists(),
-            "`.svn` is in `IGNORE_LIST` and should not have been symlinked"
-        );
-        assert!(dest_dir.as_ref().join("src").exists());
-        assert!(dest_dir.as_ref().join("Cargo.toml").exists());
-    }
-
-    #[test]
-    fn symlink_roots_honors_bazelignore_file() {
-        let source_dir = tempfile::tempdir().unwrap();
-        let dest_dir = tempfile::tempdir().unwrap();
-
-        // A `.bazelignore` file, colocated with the directory being spliced, listing
-        // directories that Bazel itself ignores. Comments, blank lines, and trailing
-        // slashes should all be tolerated.
-        fs::write(
-            source_dir.as_ref().join(".bazelignore"),
-            textwrap::dedent(
-                r#"
-                # a comment
-                generated
-
-                vendor/
-                "#,
-            ),
-        )
-        .unwrap();
-
-        fs::create_dir_all(source_dir.as_ref().join("generated")).unwrap();
-        fs::create_dir_all(source_dir.as_ref().join("vendor")).unwrap();
-        fs::create_dir_all(source_dir.as_ref().join("src")).unwrap();
-
-        symlink_roots(source_dir.as_ref(), dest_dir.as_ref(), Some(IGNORE_LIST)).unwrap();
-
-        assert!(
-            !dest_dir.as_ref().join("generated").exists(),
-            "`generated` is listed in `.bazelignore` and should not have been symlinked"
-        );
-        assert!(
-            !dest_dir.as_ref().join("vendor").exists(),
-            "`vendor/` is listed in `.bazelignore` and should not have been symlinked"
-        );
-        assert!(dest_dir.as_ref().join("src").exists());
-        // The `.bazelignore` file itself is a normal file and should still be linked.
-        assert!(dest_dir.as_ref().join(".bazelignore").exists());
-    }
-
-    #[test]
-    fn symlink_roots_honors_repo_bazel_ignore_directories() {
-        let source_dir = tempfile::tempdir().unwrap();
-        let dest_dir = tempfile::tempdir().unwrap();
-
-        // A `REPO.bazel` file declaring ignored directories via `ignore_directories()`.
-        fs::write(
-            source_dir.as_ref().join("REPO.bazel"),
-            r#"ignore_directories("generated", "vendor")"#,
-        )
-        .unwrap();
-
-        fs::create_dir_all(source_dir.as_ref().join("generated")).unwrap();
-        fs::create_dir_all(source_dir.as_ref().join("vendor")).unwrap();
-        fs::create_dir_all(source_dir.as_ref().join("src")).unwrap();
-
-        symlink_roots(source_dir.as_ref(), dest_dir.as_ref(), Some(IGNORE_LIST)).unwrap();
-
-        assert!(
-            !dest_dir.as_ref().join("generated").exists(),
-            "`generated` is passed to `ignore_directories()` in `REPO.bazel` and should not have been symlinked"
-        );
-        assert!(
-            !dest_dir.as_ref().join("vendor").exists(),
-            "`vendor` is passed to `ignore_directories()` in `REPO.bazel` and should not have been symlinked"
-        );
-        assert!(dest_dir.as_ref().join("src").exists());
-    }
-
-    #[test]
-    fn splice_workspace_honors_bazelignore() {
-        let (splicing_manifest, cache_dir) = mock_splicing_manifest_with_workspace_in_root();
-
-        // An untracked directory that lives alongside the workspace's `Cargo.toml` but is
-        // excluded from Bazel via `.bazelignore`. If the splicer doesn't honor the ignore
-        // file, this directory (and its unparsable manifest) would get symlinked into the
-        // spliced workspace right along with the real workspace members.
-        let ignored_dir = cache_dir.as_ref().join("ignored_pkg");
-        fs::create_dir_all(&ignored_dir).unwrap();
-        fs::write(ignored_dir.join("Cargo.toml"), "this is not valid toml {{{").unwrap();
-        fs::write(cache_dir.as_ref().join(".bazelignore"), "ignored_pkg\n").unwrap();
-
-        // Splice the workspace
-        let workspace_root = tempfile::tempdir().unwrap();
-        Splicer::new(tempdir_utf8pathbuf(&workspace_root), splicing_manifest)
-            .unwrap()
-            .splice_workspace(Utf8Path::new("/doesnotexist/unused/repo/root"))
-            .unwrap();
-
-        assert!(
-            !workspace_root.as_ref().join("ignored_pkg").exists(),
-            "`ignored_pkg` is listed in `.bazelignore` and should not have been symlinked into the spliced workspace"
-        );
-        assert!(workspace_root.as_ref().join("sub_pkg_a").exists());
-        assert!(workspace_root.as_ref().join("sub_pkg_b").exists());
     }
 
     fn syn_dependency_detail() -> cargo_toml::DependencyDetail {

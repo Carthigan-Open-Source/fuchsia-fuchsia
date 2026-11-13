@@ -58,7 +58,6 @@ pub(crate) fn options() -> Result<Options, OptionError> {
     let mut stable_status_file_raw = None;
     let mut volatile_status_file_raw = None;
     let mut env_file_raw = None;
-    let mut out_dir_raw = None;
     let mut arg_file_raw = None;
     let mut touch_file = None;
     let mut copy_output_raw = None;
@@ -68,7 +67,6 @@ pub(crate) fn options() -> Result<Options, OptionError> {
     let mut rustc_quit_on_rmeta_raw = None;
     let mut rustc_output_format_raw = None;
     let mut flags = Flags::new();
-    let mut require_explicit_unstable_features = None;
     flags.define_repeated_flag("--subst", "", &mut subst_mapping_raw);
     flags.define_flag("--stable-status-file", "", &mut stable_status_file_raw);
     flags.define_flag("--volatile-status-file", "", &mut volatile_status_file_raw);
@@ -76,16 +74,6 @@ pub(crate) fn options() -> Result<Options, OptionError> {
         "--env-file",
         "File(s) containing environment variables to pass to the child process.",
         &mut env_file_raw,
-    );
-    flags.define_flag(
-        "--out-dir",
-        "Path to the build script's output directory, exposed to the child \
-         process as the `OUT_DIR` environment variable (with the action's \
-         working directory prepended). Sourced from a `File`-typed `Args` \
-         entry on the rules_rust side so the value is rewritten by Bazel \
-         path mapping (`--experimental_output_paths=strip`) when the \
-         action advertises `supports-path-mapping`.",
-        &mut out_dir_raw,
     );
     flags.define_repeated_flag(
         "--arg-file",
@@ -126,12 +114,6 @@ pub(crate) fn options() -> Result<Options, OptionError> {
         Default: `rendered`",
         &mut rustc_output_format_raw,
     );
-    flags.define_flag(
-        "--require-explicit-unstable-features",
-        "If set, an empty -Zallow-features= will be added to the rustc command line whenever no \
-         other -Zallow-features= is present in the rustc flags.",
-        &mut require_explicit_unstable_features,
-    );
 
     let mut child_args = match flags
         .parse(env::args().collect())
@@ -148,35 +130,7 @@ pub(crate) fn options() -> Result<Options, OptionError> {
         .to_str()
         .ok_or_else(|| OptionError::Generic("current directory not utf-8".to_owned()))?
         .to_owned();
-    let output_base = {
-        let external = std::path::Path::new(&current_dir).join("external");
-        match std::fs::canonicalize(external) {
-            Ok(canonical) => canonical
-                .parent()
-                .and_then(|p| p.to_str())
-                .unwrap_or(&current_dir)
-                .to_owned(),
-            Err(_) => match std::fs::canonicalize(&current_dir) {
-                Ok(canonical) => canonical
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .and_then(|p| p.to_str())
-                    .unwrap_or(&current_dir)
-                    .to_owned(),
-                Err(_) => current_dir.clone(),
-            },
-        }
-    };
-
-    let exec_root = {
-        let workspace_name = std::path::Path::new(&current_dir)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("_main");
-        format!("{}/execroot/{}", output_base, workspace_name)
-    };
-
-    let mut subst_mappings = subst_mapping_raw
+    let subst_mappings = subst_mapping_raw
         .unwrap_or_default()
         .into_iter()
         .map(|arg| {
@@ -185,10 +139,6 @@ pub(crate) fn options() -> Result<Options, OptionError> {
             })?;
             let v = if val == "${pwd}" {
                 current_dir.as_str()
-            } else if val == "${output_base}" {
-                output_base.as_str()
-            } else if val == "${exec_root}" {
-                exec_root.as_str()
             } else {
                 val
             }
@@ -196,40 +146,11 @@ pub(crate) fn options() -> Result<Options, OptionError> {
             Ok((key.to_owned(), v))
         })
         .collect::<Result<Vec<(String, String)>, OptionError>>()?;
-    if let Some(out_dir) = out_dir_raw.as_deref() {
-        // Expose `--out-dir` as an `${out_dir}` substitution token so
-        // that env values templated by `cargo_build_script_runner` (which
-        // rewrites `$OUT_DIR/...` references in build-script-emitted
-        // env vars to `${pwd}/${out_dir}/...`) resolve to the same path
-        // we use for `OUT_DIR` itself. Sourcing this from `--out-dir`
-        // (a `File`-typed `Args` entry on the rules_rust side) means the
-        // value is rewritten by Bazel path mapping to the
-        // `bazel-out/cfg/bin/...` prefix when the consuming action
-        // advertises `supports-path-mapping`, keeping the env value in
-        // sync with where the file is actually materialized.
-        subst_mappings.push(("out_dir".to_owned(), out_dir.to_owned()));
-    }
     let stable_stamp_mappings =
         stable_status_file_raw.map_or_else(Vec::new, |s| read_stamp_status_to_array(s).unwrap());
     let volatile_stamp_mappings =
         volatile_status_file_raw.map_or_else(Vec::new, |s| read_stamp_status_to_array(s).unwrap());
-    let mut environment_file_block = env_from_files(env_file_raw.unwrap_or_default())?;
-    if let Some(out_dir) = out_dir_raw.as_deref() {
-        // `OUT_DIR` is materialized here (rather than in the action's `env`
-        // dict on the rules_rust side) so that the value can flow through
-        // a `File`-typed `Args` entry. Bazel only rewrites `Args`-derived
-        // argv strings under path mapping, so routing the path through
-        // an explicit `--out-dir` arg keeps it correctly mapped to the
-        // `bazel-out/cfg/bin/...` prefix when the action opts into
-        // `supports-path-mapping`.
-        //
-        // Inserting into `environment_file_block` (which subsequently
-        // overrides the inherited process env) makes this take precedence
-        // over any stale `OUT_DIR` Bazel may have set on the action and
-        // lets the existing `${pwd}` substitution in `environment_block`
-        // handle the working-directory prefix.
-        environment_file_block.insert("OUT_DIR".to_owned(), format!("${{pwd}}/{out_dir}"));
-    }
+    let environment_file_block = env_from_files(env_file_raw.unwrap_or_default())?;
     let mut file_arguments = args_from_file(arg_file_raw.unwrap_or_default())?;
     // Process --copy-output
     let copy_output = copy_output_raw
@@ -270,19 +191,9 @@ pub(crate) fn options() -> Result<Options, OptionError> {
         &volatile_stamp_mappings,
         &subst_mappings,
     );
-
-    let require_explicit_unstable_features =
-        require_explicit_unstable_features.is_some_and(|s| s == "true");
-
     // Append all the arguments fetched from files to those provided via command line.
     child_args.append(&mut file_arguments);
-    let child_args = prepare_args(
-        child_args,
-        &subst_mappings,
-        require_explicit_unstable_features,
-        None,
-        None,
-    )?;
+    let child_args = prepare_args(child_args, &subst_mappings)?;
     // Split the executable path from the rest of the arguments.
     let (exec_path, args) = child_args.split_first().ok_or_else(|| {
         OptionError::Generic(
@@ -310,7 +221,7 @@ fn args_from_file(paths: Vec<String>) -> Result<Vec<String>, OptionError> {
         let mut lines = read_file_to_array(path).map_err(|err| {
             OptionError::Generic(format!(
                 "{} while processing args from file paths: {:?}",
-                err, paths
+                err, &paths
             ))
         })?;
         args.append(&mut lines);
@@ -332,10 +243,6 @@ fn env_from_files(paths: Vec<String>) -> Result<HashMap<String, String>, OptionE
     Ok(env_vars)
 }
 
-fn is_allow_features_flag(arg: &str) -> bool {
-    arg.starts_with("-Zallow-features=") || arg.starts_with("allow-features=")
-}
-
 fn prepare_arg(mut arg: String, subst_mappings: &[(String, String)]) -> String {
     for (f, replace_with) in subst_mappings {
         let from = format!("${{{f}}}");
@@ -344,100 +251,58 @@ fn prepare_arg(mut arg: String, subst_mappings: &[(String, String)]) -> String {
     arg
 }
 
-/// Apply substitutions to the given param file. Returns true iff any allow-features flags were found.
+/// Apply substitutions to the given param file. Returns the new filename.
 fn prepare_param_file(
     filename: &str,
     subst_mappings: &[(String, String)],
-    read_file: &mut impl FnMut(&str) -> Result<Vec<String>, OptionError>,
-    write_to_file: &mut impl FnMut(&str) -> Result<(), OptionError>,
-) -> Result<bool, OptionError> {
+) -> Result<String, OptionError> {
+    let expanded_file = format!("{filename}.expanded");
+    let format_err = |err: io::Error| {
+        OptionError::Generic(format!(
+            "{} writing path: {:?}, current directory: {:?}",
+            err,
+            expanded_file,
+            std::env::current_dir()
+        ))
+    };
+    let mut out = io::BufWriter::new(File::create(&expanded_file).map_err(format_err)?);
     fn process_file(
         filename: &str,
+        out: &mut io::BufWriter<File>,
         subst_mappings: &[(String, String)],
-        read_file: &mut impl FnMut(&str) -> Result<Vec<String>, OptionError>,
-        write_to_file: &mut impl FnMut(&str) -> Result<(), OptionError>,
-    ) -> Result<bool, OptionError> {
-        let mut has_allow_features_flag = false;
-        for arg in read_file(filename)? {
+        format_err: &impl Fn(io::Error) -> OptionError,
+    ) -> Result<(), OptionError> {
+        for arg in read_file_to_array(filename).map_err(OptionError::Generic)? {
             let arg = prepare_arg(arg, subst_mappings);
-            has_allow_features_flag |= is_allow_features_flag(&arg);
             if let Some(arg_file) = arg.strip_prefix('@') {
-                has_allow_features_flag |=
-                    process_file(arg_file, subst_mappings, read_file, write_to_file)?;
+                process_file(arg_file, out, subst_mappings, format_err)?;
             } else {
-                write_to_file(&arg)?;
+                writeln!(out, "{arg}").map_err(format_err)?;
             }
         }
-        Ok(has_allow_features_flag)
+        Ok(())
     }
-    let has_allow_features_flag = process_file(filename, subst_mappings, read_file, write_to_file)?;
-    Ok(has_allow_features_flag)
+    process_file(filename, &mut out, subst_mappings, &format_err)?;
+    Ok(expanded_file)
 }
 
 /// Apply substitutions to the provided arguments, recursing into param files.
-#[allow(clippy::type_complexity)]
 fn prepare_args(
     args: Vec<String>,
     subst_mappings: &[(String, String)],
-    require_explicit_unstable_features: bool,
-    read_file: Option<&mut dyn FnMut(&str) -> Result<Vec<String>, OptionError>>,
-    mut write_file: Option<&mut dyn FnMut(&str, &str) -> Result<(), OptionError>>,
 ) -> Result<Vec<String>, OptionError> {
-    let mut allowed_features = false;
-    let mut processed_args = Vec::<String>::new();
-
-    let mut read_file_wrapper = |s: &str| read_file_to_array(s).map_err(OptionError::Generic);
-    let mut read_file = read_file.unwrap_or(&mut read_file_wrapper);
-
-    for arg in args.into_iter() {
-        let arg = prepare_arg(arg, subst_mappings);
-        if let Some(param_file) = arg.strip_prefix('@') {
-            let expanded_file = format!("{param_file}.expanded");
-            let format_err = |err: io::Error| {
-                OptionError::Generic(format!(
-                    "{} writing path: {:?}, current directory: {:?}",
-                    err,
-                    expanded_file,
-                    std::env::current_dir()
-                ))
-            };
-
-            enum Writer<'f, F: FnMut(&str, &str) -> Result<(), OptionError>> {
-                Function(&'f mut F),
-                BufWriter(io::BufWriter<File>),
+    args.into_iter()
+        .map(|arg| {
+            let arg = prepare_arg(arg, subst_mappings);
+            if let Some(param_file) = arg.strip_prefix('@') {
+                // Note that substitutions may also apply to the param file path!
+                prepare_param_file(param_file, subst_mappings)
+                    .map(|filename| format!("@{filename}"))
+            } else {
+                Ok(arg)
             }
-            let mut out = match write_file {
-                Some(ref mut f) => Writer::Function(f),
-                None => Writer::BufWriter(io::BufWriter::new(
-                    File::create(&expanded_file).map_err(format_err)?,
-                )),
-            };
-            let mut write_to_file = |s: &str| -> Result<(), OptionError> {
-                match out {
-                    Writer::Function(ref mut f) => f(&expanded_file, s),
-                    Writer::BufWriter(ref mut bw) => writeln!(bw, "{s}").map_err(format_err),
-                }
-            };
-
-            // Note that substitutions may also apply to the param file path!
-            let (file, allowed) = prepare_param_file(
-                param_file,
-                subst_mappings,
-                &mut read_file,
-                &mut write_to_file,
-            )
-            .map(|af| (format!("@{expanded_file}"), af))?;
-            allowed_features |= allowed;
-            processed_args.push(file);
-        } else {
-            allowed_features |= is_allow_features_flag(&arg);
-            processed_args.push(arg);
-        }
-    }
-    if !allowed_features && require_explicit_unstable_features {
-        processed_args.push("-Zallow-features=".to_string());
-    }
-    Ok(processed_args)
+        })
+        .collect()
 }
 
 fn environment_block(
@@ -468,86 +333,4 @@ fn environment_block(
         }
     }
     environment_variables
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn test_enforce_allow_features_flag_user_didnt_say() {
-        let args = vec!["rustc".to_string()];
-        let subst_mappings: Vec<(String, String)> = vec![];
-        let args = prepare_args(args, &subst_mappings, true, None, None).unwrap();
-        assert_eq!(
-            args,
-            vec!["rustc".to_string(), "-Zallow-features=".to_string(),]
-        );
-    }
-
-    #[test]
-    fn test_enforce_allow_features_flag_user_requested_something() {
-        let args = vec![
-            "rustc".to_string(),
-            "-Zallow-features=whitespace_instead_of_curly_braces".to_string(),
-        ];
-        let subst_mappings: Vec<(String, String)> = vec![];
-        let args = prepare_args(args, &subst_mappings, true, None, None).unwrap();
-        assert_eq!(
-            args,
-            vec![
-                "rustc".to_string(),
-                "-Zallow-features=whitespace_instead_of_curly_braces".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn test_enforce_allow_features_flag_user_requested_something_in_param_file() {
-        let mut written_files = HashMap::<String, String>::new();
-        let mut read_files = HashMap::<String, Vec<String>>::new();
-        read_files.insert(
-            "rustc_params".to_string(),
-            vec!["-Zallow-features=whitespace_instead_of_curly_braces".to_string()],
-        );
-
-        let mut read_file = |filename: &str| -> Result<Vec<String>, OptionError> {
-            read_files
-                .get(filename)
-                .cloned()
-                .ok_or_else(|| OptionError::Generic(format!("file not found: {}", filename)))
-        };
-        let mut write_file = |filename: &str, content: &str| -> Result<(), OptionError> {
-            if let Some(v) = written_files.get_mut(filename) {
-                v.push_str(content);
-            } else {
-                written_files.insert(filename.to_owned(), content.to_owned());
-            }
-            Ok(())
-        };
-
-        let args = vec!["rustc".to_string(), "@rustc_params".to_string()];
-        let subst_mappings: Vec<(String, String)> = vec![];
-
-        let args = prepare_args(
-            args,
-            &subst_mappings,
-            true,
-            Some(&mut read_file),
-            Some(&mut write_file),
-        );
-
-        assert_eq!(
-            args.unwrap(),
-            vec!["rustc".to_string(), "@rustc_params.expanded".to_string(),]
-        );
-
-        assert_eq!(
-            written_files,
-            HashMap::<String, String>::from([(
-                "rustc_params.expanded".to_string(),
-                "-Zallow-features=whitespace_instead_of_curly_braces".to_string()
-            )])
-        );
-    }
 }

@@ -9,7 +9,6 @@ get_host_triple = _get_host_triple
 CARGO_BAZEL_ISOLATED = "CARGO_BAZEL_ISOLATED"
 CARGO_BAZEL_REPIN = "CARGO_BAZEL_REPIN"
 CARGO_BAZEL_DEBUG = "CARGO_BAZEL_DEBUG"
-CARGO_BAZEL_TIMEOUT = "CARGO_BAZEL_TIMEOUT"
 REPIN = "REPIN"
 
 CARGO_BAZEL_REPIN_ONLY = "CARGO_BAZEL_REPIN_ONLY"
@@ -30,7 +29,7 @@ STDERR ------------------------------------------------------------------------
 """
 
 def execute(repository_ctx, args, env = {}, allow_fail = False, quiet = True):
-    """A helper macro for executing some arguments and displaying nicely formatted errors
+    """A heler macro for executing some arguments and displaying nicely formatted errors
 
     Args:
         repository_ctx (repository_ctx): The rule's context object.
@@ -46,15 +45,10 @@ def execute(repository_ctx, args, env = {}, allow_fail = False, quiet = True):
     if repository_ctx.os.environ.get(CARGO_BAZEL_DEBUG, None):
         quiet = False
 
-    exec_kwargs = dict(environment = env, quiet = quiet)
-
-    timeout = repository_ctx.os.environ.get(CARGO_BAZEL_TIMEOUT, None)
-    if timeout:
-        exec_kwargs.update(timeout = int(timeout))
-
     result = repository_ctx.execute(
         args,
-        **exec_kwargs
+        environment = env,
+        quiet = quiet,
     )
 
     if result.return_code and not allow_fail:
@@ -159,7 +153,7 @@ def _cargo_home_path(repository_ctx):
     return repository_ctx.path(".cargo_home")
 
 def cargo_environ(repository_ctx, isolated = True):
-    """Define Cargo environment variables for use with `cargo-bazel`
+    """Define Cargo environment varables for use with `cargo-bazel`
 
     Args:
         repository_ctx (repository_ctx): The rules context object
@@ -211,38 +205,3 @@ def parse_alias_rule(value):
         bzl = str(bzl),
         rule = rule,
     )
-
-# buildifier: disable=canonical-repository
-def sanitize_label_injections(label_injections):
-    """Reduce `{Label(canonical): apparent_label}` to `{canonical_repo: apparent_repo}`.
-
-    The `cargo-bazel` generator applies these as substring replacements over
-    every string in an annotation, so the mapping must be keyed at the repo
-    prefix only (e.g. `@@openssl+` -> `@openssl`). Appending a target would
-    cause double-`//` mangling on references like `@openssl//:install`.
-
-    Target portions on either side are dropped on ingestion; the Rust pass
-    handles whatever target the user references in their annotation strings.
-
-    Args:
-        label_injections (dict[Label, str]): A mapping of labels (canonical) to string labels (apparent).
-
-    Returns:
-        dict[str, str]: A mapping of canonical repo prefix to apparent repo prefix.
-    """
-    updated = {}
-    for canonical, apparent in label_injections.items():
-        canon_repo, _, _ = str(canonical).partition("//")
-        apparent_repo, _, _ = apparent.partition("//")
-        if not canon_repo or not apparent_repo:
-            continue
-        existing = updated.get(canon_repo)
-        if existing != None and existing != apparent_repo:
-            fail("Conflicting label_injections for canonical repo {}: {} vs {}".format(
-                canon_repo,
-                existing,
-                apparent_repo,
-            ))
-        updated[canon_repo] = apparent_repo
-
-    return updated

@@ -1,4 +1,4 @@
-"""# rust_test.bzl"""
+"""rust_test"""
 
 load(
     "//rust/private:rust.bzl",

@@ -4,7 +4,6 @@ load(
     ":common_utils.bzl",
     "CARGO_BAZEL_DEBUG",
     "CARGO_BAZEL_ISOLATED",
-    "CARGO_BAZEL_TIMEOUT",
     "REPIN_ALLOWLIST_ENV_VAR",
     "REPIN_ENV_VARS",
     "parse_alias_rule",
@@ -22,7 +21,6 @@ CRATES_REPOSITORY_ENVIRON = GENERATOR_ENV_VARS + REPIN_ENV_VARS + [
     REPIN_ALLOWLIST_ENV_VAR,
     CARGO_BAZEL_ISOLATED,
     CARGO_BAZEL_DEBUG,
-    CARGO_BAZEL_TIMEOUT,
 ]
 
 def get_generator(repository_ctx, host_triple):
@@ -92,7 +90,7 @@ def get_generator(repository_ctx, host_triple):
 def render_config(
         build_file_template = "//:BUILD.{name}-{version}.bazel",
         crate_label_template = "@{repository}__{name}-{version}//:{target}",
-        crate_alias_template = "@{repository}//{name}-{version}",
+        crate_alias_template = "//:{name}-{version}",
         crate_repository_template = "{repository}__{name}-{version}",
         crates_module_template = "//:{file}",
         default_alias_rule = "alias",
@@ -102,8 +100,7 @@ def render_config(
         platforms_template = "@rules_rust//rust/platform:{triple}",
         regen_command = None,
         vendor_mode = None,
-        generate_rules_license_metadata = False,
-        incompatible_no_root_alias_targets = False):
+        generate_rules_license_metadata = False):
     """Various settings used to configure rendered outputs
 
     The template parameters each support a select number of format keys. A description of each key
@@ -126,7 +123,7 @@ def render_config(
         crate_repository_template (str, optional): The base template to use for Crate label repository names. The
             available format keys are [`{repository}`, `{name}`, `{version}`].
         crate_alias_template (str, optional): The template to use when referring to generated aliases within the external
-            repository. The available format keys are [`{repository}`, `{name}`, `{version}`, `{target}`].
+            repository. The available format keys are [`{repository}`, `{name}`, `{version}`].
         crates_module_template (str, optional): The pattern to use for the `defs.bzl` and `BUILD.bazel`
             file names used for the crates module. The available format keys are [`{file}`].
         default_alias_rule (str, option): Alias rule to use when generating aliases for all crates.  Acceptable values
@@ -145,12 +142,7 @@ def render_config(
             keys are [`{triple}`].
         regen_command (str, optional): An optional command to demonstrate how generated files should be regenerated.
         vendor_mode (str, optional): An optional configuration for rendirng content to be rendered into repositories.
-        generate_rules_license_metadata (bool, optional): Whether to generate rules license metadata
-        incompatible_no_root_alias_targets (bool, optional): Incompatibility flag. Suppresses the top-level
-            `alias()` rules in the hub repository's root `BUILD.bazel` (e.g. `@crate_index//:clap`). Per-alias
-            subpackages (e.g. `@crate_index//clap`) are always emitted, so flipping this flag on lets users
-            keep consuming aliases through the subpackage path while the root version disappears. Planned to
-            flip to default-on in a future release.
+        generate_rules_license_metadata (bool, optional): Whether to generate rules license metedata
 
     Returns:
         string: A json encoded struct to match the Rust `config::RenderConfig` struct
@@ -166,7 +158,6 @@ def render_config(
         generate_cargo_toml_env_vars = generate_cargo_toml_env_vars,
         generate_rules_license_metadata = generate_rules_license_metadata,
         generate_target_compatible_with = generate_target_compatible_with,
-        incompatible_no_root_alias_targets = incompatible_no_root_alias_targets,
         platforms_template = platforms_template,
         regen_command = regen_command,
         vendor_mode = vendor_mode,
@@ -347,15 +338,13 @@ def generate_config(repository_ctx):
     return config_path
 
 def get_lockfiles(repository_ctx):
-    """Resolve the Cargo and Bazel lockfile paths from the repository rule's attributes.
+    """_summary_
 
     Args:
         repository_ctx (repository_ctx): The rule's context object.
 
     Returns:
-        struct: A struct with the following fields:
-            - `cargo` (path): The path to the Cargo lockfile.
-            - `bazel` (path | None): The path to the Bazel lockfile, or `None` if none was configured.
+        struct: _description_
     """
     return struct(
         cargo = repository_ctx.path(repository_ctx.attr.cargo_lockfile),
@@ -371,7 +360,7 @@ def determine_repin(
         config,
         splicing_manifest,
         repin_instructions = None):
-    """Use the `cargo-bazel` binary to determine whether or not dependencies need to be re-pinned
+    """Use the `cargo-bazel` binary to determine whether or not dpeendencies need to be re-pinned
 
     Args:
         repository_ctx (repository_ctx): The rule's context object.
@@ -449,9 +438,7 @@ def execute_generator(
         nonhermetic_root_bazel_workspace_dir,
         paths_to_track_file,
         warnings_output_file,
-        hub_packages_output_file,
         skip_cargo_lockfile_overwrite,
-        strip_internal_dependencies_from_cargo_lockfile,
         metadata = None,
         generator_label = None):
     """Execute the `cargo-bazel` binary to produce `BUILD` and `.bzl` files.
@@ -466,17 +453,9 @@ def execute_generator(
         nonhermetic_root_bazel_workspace_dir (path): The path to the current workspace root
         paths_to_track_file (path): Path to file where generator should write which files should trigger re-generating as a JSON list.
         warnings_output_file (path): Path to file where generator should write warnings to print.
-        hub_packages_output_file (path): Path to file where the generator should write the names of hub alias
-            subpackages it produced. Always populated; the bzlmod extension reads it to learn which
-            `<name>/BUILD.bazel` files to slurp into the hub repository.
         skip_cargo_lockfile_overwrite (bool): Whether to skip writing the cargo lockfile back after resolving.
             You may want to set this if your dependency versions are maintained externally through a non-trivial set-up.
             But you probably don't want to set this.
-        strip_internal_dependencies_from_cargo_lockfile (bool): Whether to strip internal dependencies from the cargo lockfile.
-            You may want to use this if you want to maintain a cargo lockfile for bazel only.
-            Bazel only requires external dependencies to be present in the lockfile.
-            By removing internal dependencies, the lockfile changes less frequently which reduces merge conflicts
-            in other lockfiles where the cargo lockfile's sha is stored.
         generator_label (Label): The label of the `generator` parameter.
         metadata (path, optional): The path to a Cargo metadata json file. If this is set, it indicates to
             the generator that repinning is required. This file must be adjacent to a `Cargo.toml` and
@@ -501,8 +480,6 @@ def execute_generator(
         paths_to_track_file,
         "--warnings-output-path",
         warnings_output_file,
-        "--hub-packages-output-path",
-        hub_packages_output_file,
     ]
 
     if generator_label:
@@ -518,10 +495,9 @@ def execute_generator(
         ])
 
     if skip_cargo_lockfile_overwrite:
-        args.append("--skip-cargo-lockfile-overwrite")
-
-    if strip_internal_dependencies_from_cargo_lockfile:
-        args.append("--strip-internal-dependencies-from-cargo-lockfile")
+        args.extend([
+            "--skip-cargo-lockfile-overwrite",
+        ])
 
     # Some components are not required unless re-pinning is enabled
     if metadata:

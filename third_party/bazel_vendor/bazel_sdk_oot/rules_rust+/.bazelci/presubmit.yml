@@ -2,19 +2,34 @@
 minimum_bazel_version: &minimum_bazel_version "7.4.1"
 minimum_bazel_shell_commands: &minimum_bazel_shell_commands
   - echo "build --build_runfile_links" >> user.bazelrc
+no_bzlmod_bazel_version: &no_bzlmod_bazel_version "7.4.1"
+no_bzlmod_shell_commands: &no_bzlmod_shell_commands
+  - echo "common --noenable_bzlmod --enable_workspace" >> user.bazelrc
+  - echo "build --build_runfile_links" >> user.bazelrc
+  - echo "7.4.1" > .bazelversion
+no_bzlmod_rbe_shell_commands: &no_bzlmod_rbe_shell_commands
+  - sed -i 's/^# load("@bazel_ci_rules/load("@bazel_ci_rules/' WORKSPACE.bazel
+  - sed -i 's/^# rbe_preconfig/rbe_preconfig/' WORKSPACE.bazel
+  - echo "common --noenable_bzlmod --enable_workspace" >> user.bazelrc
+  - echo "build --build_runfile_links" >> user.bazelrc
+  - echo "7.4.1" > .bazelversion
 aspects_flags: &aspects_flags
   - "--config=rustfmt"
   - "--config=clippy"
 min_rust_version_shell_commands: &min_rust_version_shell_commands
-  - sed -i 's|^rust_register_toolchains(|rust_register_toolchains(versions = ["1.85.0"],\n|' WORKSPACE.bazel
-  - sed -i 's|^rust\.toolchain(|rust.toolchain(versions = ["1.85.0"],\n|' MODULE.bazel
+  - sed -i 's|^rust_register_toolchains(|rust_register_toolchains(versions = ["1.74.0"],\n|' WORKSPACE.bazel
+  - sed -i 's|^rust\.toolchain(|rust.toolchain(versions = ["1.74.0"],\n|' MODULE.bazel
 nightly_flags: &nightly_flags
   - "--//rust/toolchain/channel=nightly"
-  - "--//rust/settings:experimental_compile_rustdoc_tests=True"
 nightly_aspects_flags: &nightly_aspects_flags
   - "--//rust/toolchain/channel=nightly"
   - "--config=rustfmt"
   - "--config=clippy"
+bzlmod_flags: &bzlmod_flags
+  - "--lockfile_mode=error"
+bzlmod_plus_repo_names_flags: &bzlmod_plus_repo_names_flags
+  # `--lockfile_mode=error` is omitted because the repo names leak into the lock file.
+  - "--incompatible_use_plus_in_repo_names"
 single_rust_channel_targets: &single_rust_channel_targets
   - "--"
   - "//..."
@@ -47,7 +62,7 @@ default_rbe_targets: &default_rbe_targets
   - "//..."
   # These require the upstream tools wrapper to include a stdlib, which doesn't currently work on RBE.
   # We should fix this. See https://github.com/bazelbuild/rules_rust/issues/3252
-  - "-//cargo/private/cargo_toml_variable_extractor/testdata/..."
+  - "-//cargo/cargo_toml_variable_extractor/testdata/..."
 default_macos_targets: &default_macos_targets
   - "--"
   - "//..."
@@ -58,6 +73,14 @@ default_windows_targets: &default_windows_targets
   - "//..."
   # Panic backtraces appear not to work well on Windows.
   - "-//test/unit/remap_path_prefix:integration_test"
+crate_universe_vendor_example_targets: &crate_universe_vendor_example_targets
+  - "//vendor_external:crates_vendor"
+  - "//vendor_local_manifests:crates_vendor"
+  - "//vendor_local_pkgs:crates_vendor"
+  - "//vendor_local_patching:crates_vendor"
+  - "//vendor_remote_manifests:crates_vendor"
+  - "//vendor_remote_pkgs:crates_vendor"
+  - "@rules_rust//tools/rust_analyzer:gen_rust_project"
 coverage_validation_post_shell_commands: &coverage_validation_post_shell_commands
   - |
     grep -q '^SF:.*\.rs$' bazel-out/_coverage/_coverage_report.dat \
@@ -65,42 +88,15 @@ coverage_validation_post_shell_commands: &coverage_validation_post_shell_command
       ; 1>&2 cat bazel-out/_coverage/_coverage_report.dat \
       ; exit 1 \
       ; }
-  - |
-    grep -q '^LF:[1-9]' bazel-out/_coverage/_coverage_report.dat \
-    || { 1>&2 echo "Coverage report has no line data" \
-      ; 1>&2 head -50 bazel-out/_coverage/_coverage_report.dat \
-      ; exit 1 \
-      ; }
-  # Regression check: mixed in-tree/generated-source crates must produce
-  # real coverage, not just the zero-LF baseline record.
-  - |
-    awk '/^SF:test\/generated_inputs\/lib\.rs$/,/^end_of_record$/' \
-        bazel-out/_coverage/_coverage_report.dat \
-      | grep -qE '^LF:[1-9]' \
-    || { 1>&2 echo "No coverage for mixed-source crate (test/generated_inputs/lib.rs)" \
-      ; 1>&2 echo "Coverage was silently dropped for crates with generated sources." \
-      ; 1>&2 awk '/^SF:test\/generated_inputs\/lib\.rs$/,/^end_of_record$/' \
-          bazel-out/_coverage/_coverage_report.dat \
-      ; exit 1 \
-      ; }
 split_coverage_postprocessing_shell_commands: &split_coverage_postprocessing_shell_commands
   - echo "coverage --experimental_fetch_all_coverage_outputs" >> user.bazelrc
   - echo "coverage --experimental_split_coverage_postprocessing" >> user.bazelrc
   - echo "build --//rust/settings:experimental_use_coverage_metadata_files" >> user.bazelrc
-coverage_flags: &coverage_flags
-  - "--instrumentation_filter=^//"
-  - "--instrument_test_targets"
-rbe_coverage_flags: &rbe_coverage_flags
-  # https://github.com/bazelbuild/bazel/issues/20578
-  - "--strategy=CoverageReport=local"
-  - "--instrumentation_filter=^//"
-  - "--instrument_test_targets"
 tasks:
   ubuntu2204:
     build_targets: *default_linux_targets
     test_targets: *default_linux_targets
     coverage_targets: *default_linux_targets
-    coverage_flags: *coverage_flags
     post_shell_commands: *coverage_validation_post_shell_commands
     run_targets:
       - //test:query_test_binary
@@ -110,17 +106,47 @@ tasks:
       - sed -i 's/^# rbe_preconfig/rbe_preconfig/' WORKSPACE.bazel
     build_targets: *default_rbe_targets
     test_targets: *default_rbe_targets
-    coverage_targets: *default_rbe_targets
-    coverage_flags: *rbe_coverage_flags
-    post_shell_commands: *coverage_validation_post_shell_commands
   macos:
     platform: macos_arm64
     build_targets: *default_macos_targets
     test_targets: *default_macos_targets
     coverage_targets: *default_macos_targets
-    coverage_flags: *coverage_flags
     post_shell_commands: *coverage_validation_post_shell_commands
   windows:
+    build_targets: *default_windows_targets
+    test_targets: *default_windows_targets
+  ubuntu2204_no_bzlmod:
+    name: No Bzlmod
+    platform: ubuntu2204
+    bazel: *no_bzlmod_bazel_version
+    shell_commands: *no_bzlmod_shell_commands
+    build_targets: *default_linux_targets
+    test_targets: *default_linux_targets
+    coverage_targets: *default_linux_targets
+    post_shell_commands: *coverage_validation_post_shell_commands
+    run_targets:
+      - //test:query_test_binary
+  rbe_ubuntu2204_no_bzlmod:
+    name: No Bzlmod
+    platform: rbe_ubuntu2204
+    bazel: *no_bzlmod_bazel_version
+    shell_commands: *no_bzlmod_rbe_shell_commands
+    build_targets: *default_rbe_targets
+    test_targets: *default_rbe_targets
+  macos_no_bzlmod:
+    name: No Bzlmod
+    platform: macos_arm64
+    bazel: *no_bzlmod_bazel_version
+    shell_commands: *no_bzlmod_shell_commands
+    build_targets: *default_macos_targets
+    test_targets: *default_macos_targets
+    coverage_targets: *default_macos_targets
+    post_shell_commands: *coverage_validation_post_shell_commands
+  windows_no_bzlmod:
+    name: No Bzlmod
+    platform: windows
+    bazel: *no_bzlmod_bazel_version
+    shell_commands: *no_bzlmod_shell_commands
     build_targets: *default_windows_targets
     test_targets: *default_windows_targets
   windows_with_runfiles:
@@ -136,14 +162,12 @@ tasks:
     platform: ubuntu2204
     shell_commands: *split_coverage_postprocessing_shell_commands
     coverage_targets: *default_linux_targets
-    coverage_flags: *coverage_flags
     post_shell_commands: *coverage_validation_post_shell_commands
   macos_split_coverage_postprocessing:
     name: Split Coverage Postprocessing
     platform: macos_arm64
     shell_commands: *split_coverage_postprocessing_shell_commands
     coverage_targets: *default_macos_targets
-    coverage_flags: *coverage_flags
     post_shell_commands: *coverage_validation_post_shell_commands
   ubuntu2204_opt:
     name: Opt Mode
@@ -179,7 +203,6 @@ tasks:
     build_targets: *default_linux_targets
     test_targets: *default_linux_targets
     coverage_targets: *default_linux_targets
-    coverage_flags: *coverage_flags
     post_shell_commands: *coverage_validation_post_shell_commands
   rbe_ubuntu2204_with_aspects:
     name: With Aspects
@@ -190,9 +213,6 @@ tasks:
     build_flags: *aspects_flags
     build_targets: *default_rbe_targets
     test_targets: *default_rbe_targets
-    coverage_targets: *default_rbe_targets
-    coverage_flags: *rbe_coverage_flags
-    post_shell_commands: *coverage_validation_post_shell_commands
   rbe_ubuntu2204_rolling_with_aspects:
     name: RBE Rolling Bazel Version With Aspects
     platform: rbe_ubuntu2204
@@ -201,9 +221,6 @@ tasks:
       - sed -i 's/^# rbe_preconfig/rbe_preconfig/' WORKSPACE.bazel
     build_targets: *default_rbe_targets
     test_targets: *default_rbe_targets
-    coverage_targets: *default_rbe_targets
-    coverage_flags: *rbe_coverage_flags
-    post_shell_commands: *coverage_validation_post_shell_commands
     build_flags: *aspects_flags
     soft_fail: yes
     bazel: "rolling"
@@ -214,7 +231,6 @@ tasks:
     build_targets: *default_macos_targets
     test_targets: *default_macos_targets
     coverage_targets: *default_macos_targets
-    coverage_flags: *coverage_flags
     post_shell_commands: *coverage_validation_post_shell_commands
   macos_rolling_with_aspects:
     name: "Macos Rolling Bazel Version With Aspects"
@@ -223,7 +239,6 @@ tasks:
     build_targets: *default_macos_targets
     test_targets: *default_macos_targets
     coverage_targets: *default_macos_targets
-    coverage_flags: *coverage_flags
     post_shell_commands: *coverage_validation_post_shell_commands
     soft_fail: yes
     bazel: "rolling"
@@ -266,6 +281,19 @@ tasks:
     test_targets: *default_linux_targets
     build_flags:
       - "--config=unpretty"
+  ubuntu2204_bzlmod_only:
+    name: With bzlmod
+    platform: ubuntu2204
+    # See https://bazel.build/external/migration#migration-process
+    # When WORKSPACE.bzlmod is provided, the workspace file is ignored.
+    shell_commands:
+      - "touch WORKSPACE.bzlmod"
+    build_flags:
+      - "--enable_bzlmod"
+    build_targets:
+      - "//crate_universe:cargo_bazel_bin"
+      - "//rust/runfiles"
+      - "//util/import"
   ubuntu2204_clang:
     name: With Clang
     platform: ubuntu2204
@@ -383,7 +411,6 @@ tasks:
     build_targets: *default_linux_targets
     test_targets: *default_linux_targets
     coverage_targets: *default_linux_targets
-    coverage_flags: *coverage_flags
     post_shell_commands: *coverage_validation_post_shell_commands
   linux_docs:
     name: Docs
@@ -403,391 +430,79 @@ tasks:
     platform: ubuntu2204
     run_targets:
       - "//test/rustfmt:rustfmt_failure_tester"
-  ide_integration_tests_linux:
-    name: IDE VSCode Tests
+  rust_analyzer_tests:
+    name: Rust-Analyzer Tests
     platform: ubuntu2204
     run_targets:
-      - "//tools/vscode:gen_launch_json"
-      - "//test/vscode:vscode_test"
       - "//tools/rust_analyzer:gen_rust_project"
-      - "//tools/rust_analyzer:discover_bazel_rust_project"
       - "//test/rust_analyzer:rust_analyzer_test"
-      - "//test/rust_analyzer:partial_failure_test"
-      - "//test/rust_analyzer:flycheck_clippy_test"
-  ide_integration_tests_macos:
-    name: IDE VSCode Tests
-    platform: macos_arm64
-    run_targets:
-      - "//tools/vscode:gen_launch_json"
-      - "//test/vscode:vscode_test"
-      - "//tools/rust_analyzer:gen_rust_project"
-      - "//tools/rust_analyzer:discover_bazel_rust_project"
-      - "//test/rust_analyzer:rust_analyzer_test"
-      - "//test/rust_analyzer:partial_failure_test"
-      - "//test/rust_analyzer:flycheck_clippy_test"
-  ide_integration_tests_windows:
-    name: IDE VSCode Tests
-    platform: windows
-    run_targets:
-      - "//tools/vscode:gen_launch_json"
-      - "//tools/rust_analyzer:gen_rust_project"
-      - "//tools/rust_analyzer:discover_bazel_rust_project"
-      # TODO: Enable rust-analyzer tests on windows.
-      # - "//test/rust_analyzer:rust_analyzer_test"
-
-  path_mapping_ubuntu2204:
-    name: Path Mapping Linux
+  crate_universe_examples_ubuntu2204:
+    name: Crate Universe Examples
     platform: ubuntu2204
-    build_flags:
-      - --config=clippy
-      - --config=rustfmt
-      - --experimental_output_paths=strip
-    test_flags:
-      - --config=clippy
-      - --config=rustfmt
-      - --experimental_output_paths=strip
-    build_targets: *default_linux_targets
-    test_targets: *default_linux_targets
-    coverage_targets: *default_linux_targets
-    coverage_flags: *coverage_flags
-    post_shell_commands: *coverage_validation_post_shell_commands
-  path_mapping_rbe_ubuntu2204:
-    name: Path Mapping RBE
+    working_directory: examples/crate_universe
+    run_targets: *crate_universe_vendor_example_targets
+    build_targets:
+      - "//..."
+    test_targets:
+      - "//..."
+    build_flags: *aspects_flags
+  crate_universe_rbe_ubuntu2204:
+    name: Crate Universe Examples
     platform: rbe_ubuntu2204
+    working_directory: examples/crate_universe
     shell_commands:
       - sed -i 's/^# load("@bazel_ci_rules/load("@bazel_ci_rules/' WORKSPACE.bazel
       - sed -i 's/^# rbe_preconfig/rbe_preconfig/' WORKSPACE.bazel
-    build_flags:
-      - --config=clippy
-      - --config=rustfmt
-      - --experimental_output_paths=strip
-    test_flags:
-      - --config=clippy
-      - --config=rustfmt
-      - --experimental_output_paths=strip
-    build_targets: *default_rbe_targets
-    test_targets: *default_rbe_targets
-    coverage_targets: *default_rbe_targets
-    coverage_flags: *rbe_coverage_flags
-    post_shell_commands: *coverage_validation_post_shell_commands
-  path_mapping_macos:
-    name: Path Mapping MacOS
+    run_targets: *crate_universe_vendor_example_targets
+    build_targets:
+      - "--"
+      - "//..."
+      # TODO: Fix boringssl on RBE
+      - "-//complicated_dependencies/..."
+    test_targets:
+      - "--"
+      - "//..."
+      # TODO: Fix boringssl on RBE
+      - "-//complicated_dependencies/..."
+    build_flags: *aspects_flags
+  crate_universe_examples_macos:
+    name: Crate Universe Examples
     platform: macos_arm64
-    build_flags:
-      - --config=clippy
-      - --config=rustfmt
-      - --experimental_output_paths=strip
-    test_flags:
-      - --config=clippy
-      - --config=rustfmt
-      - --experimental_output_paths=strip
-    build_targets: *default_macos_targets
-    test_targets: *default_macos_targets
-    coverage_targets: *default_macos_targets
-    coverage_flags: *coverage_flags
-    post_shell_commands: *coverage_validation_post_shell_commands
-  # TODO: path_mapping requires sandboxing
-  # https://github.com/bazelbuild/bazel/issues/7480
-  #
-  # path_mapping_windows:
-  #   name: Path Mapping Windows
-  #   platform: windows
-  #   build_flags:
-  #     - --config=clippy
-  #     - --config=rustfmt
-  #     - --experimental_output_paths=strip
-  #   test_flags:
-  #     - --config=clippy
-  #     - --config=rustfmt
-  #     - --experimental_output_paths=strip
-  #   build_targets: *default_windows_targets
-  #   test_targets: *default_windows_targets
-
-  ###########################################################################
-  # C R A T E   U N I V E R S E   I N T E G R A T I O N   T E S T S
-  ###########################################################################
-  # TODO: Add linux_arm64 tasks when BazelCI workers are available.
-
-  # --- alias_rule ---
-  cu_integ_alias_rule_ubuntu2204:
-    name: Crate Universe - alias_rule
+    working_directory: examples/crate_universe
+    run_targets: *crate_universe_vendor_example_targets
+    build_targets:
+      - "//..."
+    test_targets:
+      - "//..."
+    build_flags: *aspects_flags
+  crate_universe_local_path_external:
+    name: Crate Universe Local Path External
     platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/alias_rule
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_alias_rule_macos:
-    name: Crate Universe - alias_rule
-    platform: macos_arm64
-    working_directory: crate_universe/tests/integration/alias_rule
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- cargo_aliases ---
-  cu_integ_cargo_aliases_ubuntu2204:
-    name: Crate Universe - cargo_aliases
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/cargo_aliases
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_cargo_aliases_macos:
-    name: Crate Universe - cargo_aliases
-    platform: macos_arm64
-    working_directory: crate_universe/tests/integration/cargo_aliases
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- cargo_bindeps (linux only, requires nightly) ---
-  cu_integ_cargo_bindeps_ubuntu2204:
-    name: Crate Universe - cargo_bindeps
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/cargo_bindeps
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- cargo_local ---
-  cu_integ_cargo_local_ubuntu2204:
-    name: Crate Universe - cargo_local
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/cargo_local
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_cargo_local_macos:
-    name: Crate Universe - cargo_local
-    platform: macos_arm64
-    working_directory: crate_universe/tests/integration/cargo_local
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- cargo_remote ---
-  cu_integ_cargo_remote_ubuntu2204:
-    name: Crate Universe - cargo_remote
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/cargo_remote
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_cargo_remote_macos:
-    name: Crate Universe - cargo_remote
-    platform: macos_arm64
-    working_directory: crate_universe/tests/integration/cargo_remote
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- cargo_workspace ---
-  cu_integ_cargo_workspace_ubuntu2204:
-    name: Crate Universe - cargo_workspace
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/cargo_workspace
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_cargo_workspace_macos:
-    name: Crate Universe - cargo_workspace
-    platform: macos_arm64
-    working_directory: crate_universe/tests/integration/cargo_workspace
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_cargo_workspace_windows:
-    name: Crate Universe - cargo_workspace
-    platform: windows
-    working_directory: crate_universe/tests/integration/cargo_workspace
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- cargo_conditional_deps ---
-  cu_integ_cargo_conditional_deps_ubuntu2204:
-    name: Crate Universe - cargo_conditional_deps
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/cargo_conditional_deps
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_cargo_conditional_deps_macos:
-    name: Crate Universe - cargo_conditional_deps
-    platform: macos_arm64
-    working_directory: crate_universe/tests/integration/cargo_conditional_deps
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- complicated_dependencies (linux + macos only, boringssl issues on Windows/RBE) ---
-  cu_integ_complicated_dependencies_ubuntu2204:
-    name: Crate Universe - complicated_dependencies
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/complicated_dependencies
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_complicated_dependencies_macos:
-    name: Crate Universe - complicated_dependencies
-    platform: macos_arm64
-    working_directory: crate_universe/tests/integration/complicated_dependencies
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- multi_package (linux + macos only, curl-sys Windows issues) ---
-  cu_integ_multi_package_ubuntu2204:
-    name: Crate Universe - multi_package
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/multi_package
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_multi_package_macos:
-    name: Crate Universe - multi_package
-    platform: macos_arm64
-    working_directory: crate_universe/tests/integration/multi_package
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- no_cargo_manifests ---
-  cu_integ_no_cargo_manifests_ubuntu2204:
-    name: Crate Universe - no_cargo_manifests
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/no_cargo_manifests
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_no_cargo_manifests_macos:
-    name: Crate Universe - no_cargo_manifests
-    platform: macos_arm64
-    working_directory: crate_universe/tests/integration/no_cargo_manifests
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- override_target ---
-  cu_integ_override_target_ubuntu2204:
-    name: Crate Universe - override_target
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/override_target
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_override_target_macos:
-    name: Crate Universe - override_target
-    platform: macos_arm64
-    working_directory: crate_universe/tests/integration/override_target
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- remove_internal_deps ---
-  cu_integ_remove_internal_deps_ubuntu2204:
-    name: Crate Universe - remove_internal_deps
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/remove_internal_deps
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_remove_internal_deps_macos:
-    name: Crate Universe - remove_internal_deps
-    platform: macos_arm64
-    working_directory: crate_universe/tests/integration/remove_internal_deps
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- external_annotations (linux + macos only, C++ codegen platform issues) ---
-  cu_integ_ext_annotations_ubuntu2204:
-    name: Crate Universe - external_annotations
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/ext_annotations
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_ext_annotations_macos:
-    name: Crate Universe - external_annotations
-    platform: macos_arm64
-    working_directory: crate_universe/tests/integration/ext_annotations
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- vendor (consolidated) ---
-  cu_integ_vendor_ubuntu2204:
-    name: Crate Universe - vendor
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/vendor
-    run_targets:
-      - "//3rdparty:crates_vendor"
-      - "//local_manifests:crates_vendor"
-      - "//local_pkgs:crates_vendor"
-      - "//remote_manifests:crates_vendor"
-      - "//remote_pkgs:crates_vendor"
-      - "//local_patching:crates_vendor"
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  cu_integ_vendor_macos:
-    name: Crate Universe - vendor
-    platform: macos_arm64
-    working_directory: crate_universe/tests/integration/vendor
-    run_targets:
-      - "//3rdparty:crates_vendor"
-      - "//local_manifests:crates_vendor"
-      - "//local_pkgs:crates_vendor"
-      - "//remote_manifests:crates_vendor"
-      - "//remote_pkgs:crates_vendor"
-      - "//local_patching:crates_vendor"
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-
-  # --- local_path (linux only, vendor script tests) ---
-  cu_integ_local_path_external:
-    name: Crate Universe - local_path (external)
-    platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/local_path
+    working_directory: examples/crate_universe_local_path
     run_targets:
       - "//:vendor_edit_test_out_of_tree"
-  cu_integ_local_path_in_tree:
-    name: Crate Universe - local_path (in tree)
+  crate_universe_local_path_in_tree:
+    name: Crate Universe Local Path In Tree
     platform: ubuntu2204
-    working_directory: crate_universe/tests/integration/local_path
+    working_directory: examples/crate_universe_local_path
     run_targets:
       - "//:vendor_edit_test_in_tree"
-
+  crate_universe_local_path_external_no_bzlmod:
+    name: Crate Universe Local Path External (No Bzlmod)
+    platform: ubuntu2204
+    bazel: *no_bzlmod_bazel_version
+    shell_commands: *no_bzlmod_shell_commands
+    working_directory: examples/crate_universe_local_path
+    run_targets:
+      - "//:vendor_edit_test_out_of_tree"
+  crate_universe_local_path_in_tree_no_bzlmod:
+    name: Crate Universe Local Path In Tree (No Bzlmod)
+    platform: ubuntu2204
+    bazel: *no_bzlmod_bazel_version
+    shell_commands: *no_bzlmod_shell_commands
+    working_directory: examples/crate_universe_local_path
+    run_targets:
+      - "//:vendor_edit_test_in_tree"
   example_bindgen_toolchain:
     name: Example custom bindgen toolchain registration
     platform: ubuntu2204
@@ -796,6 +511,17 @@ tasks:
       - "//..."
     test_targets:
       - "//..."
+# See https://github.com/bazelbuild/rules_rust/issues/2186 about re-enabling these.
+#  crate_universe_examples_windows:
+#    name: Crate Universe Examples
+#    platform: windows
+#    working_directory: examples/crate_universe
+#    run_targets: *crate_universe_vendor_example_targets
+#    build_flags: *aspects_flags
+#    build_targets:
+#      - "//..."
+#    test_targets:
+#      - "//..."
   cc_common_link_ubuntu2204:
     name: Build via cc_common.link
     platform: ubuntu2204
@@ -812,6 +538,18 @@ tasks:
       - "//..."
     test_targets:
       - "//..."
+  cc_common_link_and_mangling_ubuntu2204:
+    name: Build via cc_common.link with rustc mangling alloc symbols
+    platform: ubuntu2204
+    working_directory: test/integration/cc_common_link
+    build_targets:
+      - "//..."
+    test_targets:
+      - "//..."
+    build_flags:
+      - "--config=mangled_alloc_symbols"
+    test_flags:
+      - "--config=mangled_alloc_symbols"
   cc_common_link_with_global_alloc_ubuntu2204:
     name: Build via cc_common.link using a global allocator
     platform: ubuntu2204
@@ -828,6 +566,18 @@ tasks:
       - "//..."
     test_targets:
       - "//..."
+  cc_common_link_with_global_alloc_and_mangling_ubuntu2204:
+    name: Build via cc_common.link using a global allocator with rustc mangling alloc symbols
+    platform: ubuntu2204
+    working_directory: test/integration/cc_common_link_with_global_alloc
+    build_targets:
+      - "//..."
+    test_targets:
+      - "//..."
+    build_flags:
+      - "--config=mangled_alloc_symbols"
+    test_flags:
+      - "--config=mangled_alloc_symbols"
   cc_common_link_no_std_ubuntu2204:
     name: Build with no_std + alloc using cc_common.link infrastructure for linking
     platform: ubuntu2204
@@ -840,6 +590,18 @@ tasks:
       - "--config=no_std_alloc_using_cc_common_link"
     test_flags:
       - "--config=no_std_alloc_using_cc_common_link"
+  cc_common_link_no_std_and_mangling_ubuntu2204:
+    name: Build with no_std + alloc using cc_common.link infrastructure for linking with rust toolchain mangling alloc symbols
+    platform: ubuntu2204
+    working_directory: test/integration/no_std
+    build_targets:
+      - "//..."
+    test_targets:
+      - "//..."
+    build_flags:
+      - "--config=no_std_alloc_using_cc_common_link_and_mangled_alloc_symbols"
+    test_flags:
+      - "--config=no_std_alloc_using_cc_common_link_and_mangled_alloc_symbols"
   no_std_ubuntu2204:
     name: Build with no_std + alloc
     platform: ubuntu2204
@@ -852,14 +614,8 @@ tasks:
       - "--config=no_std_alloc"
     test_flags:
       - "--config=no_std_alloc"
-  unstable_rust_features_ubuntu2204:
-    name: Build with unstable_rust_features
-    platform: ubuntu2204
-    working_directory: test/integration/unstable_rust_features
-    build_targets:
-      - "//..."
-  repo_mapping_runfiles:
-    name: repo mapping test
+  bzlmod_repo_mapping_runfiles:
+    name: bzlmod repo mapping test
     platform: ubuntu2204
     working_directory: test/integration/bzlmod_repo_mapping/module_a
     test_targets:
@@ -871,6 +627,36 @@ tasks:
     build_targets:
       - "@rust_toolchains//:all"
       - "//..."
+  android_examples_ubuntu2204:
+    name: Android Examples
+    platform: ubuntu2204
+    working_directory: examples/android
+    build_flags:
+      - "--incompatible_enable_android_toolchain_resolution"
+      - "--android_platforms=//:arm64-v8a"
+    build_targets:
+      - "//:android_app"
+    environment:
+      # This ndk version matches with rules_android_ndk repo's CI
+      # https://github.com/bazelbuild/rules_android_ndk/blob/877c68ef34c9f3353028bf490d269230c1990483/.bazelci/presubmit.yml#L37
+      # The ndk is installed by this script
+      # https://github.com/bazelbuild/continuous-integration/blob/ba56013373821feadd9f2eaa6b81eb19528795f0/macos/mac-android.sh
+      ANDROID_NDK_HOME: /opt/android-ndk-r25b
+  android_examples_macos:
+    name: Android Examples
+    platform: macos_arm64
+    working_directory: examples/android
+    build_flags:
+      - "--incompatible_enable_android_toolchain_resolution"
+      - "--android_platforms=//:arm64-v8a"
+    build_targets:
+      - "//:android_app"
+    environment:
+      # This ndk version matches with rules_android_ndk repo's CI
+      # https://github.com/bazelbuild/rules_android_ndk/blob/877c68ef34c9f3353028bf490d269230c1990483/.bazelci/presubmit.yml#L42
+      # The ndk is installed by this script
+      # https://github.com/bazelbuild/continuous-integration/blob/ba56013373821feadd9f2eaa6b81eb19528795f0/macos/mac-android.sh
+      ANDROID_NDK_HOME: /Users/buildkite/android-ndk-r25b
   ios_examples:
     name: iOS Examples
     platform: macos_arm64
@@ -886,77 +672,33 @@ tasks:
       - "--apple_platform_type=ios"
     test_targets:
       - "//..."
-  example_all_crate_deps:
-    name: Cargo dependencies
-    platform: ubuntu2204
-    working_directory: examples/all_crate_deps
-    build_targets:
-      - "//..."
-  example_all_deps_vendor:
-    name: Vendored dependencies
-    platform: ubuntu2204
-    working_directory: examples/all_deps_vendor
-    run_targets:
-      - "//basic/3rdparty:crates_vendor"
-    build_targets:
-      - "//..."
-  example_compile_opt:
-    name: Compiler optimization
-    platform: ubuntu2204
-    working_directory: examples/compile_opt
-    build_targets:
-      - "//..."
-  # TODO: This test requires musl or for rustc to provide necessary gnu libraries for
-  # linking gnu libraries.
-  # https://github.com/bazelbuild/rules_rust/issues/390
-  # cross_compile_linux:
-  #   name: Cross compile example on Linux without cc_toolchain
+  # TODO: https://github.com/bazelbuild/rules_rust/issues/2075
+  # zig_cross_compiling:
+  #   name: Zig cross compiling test
   #   platform: ubuntu2204
-  #   working_directory: examples/cross_compile
-  #   shell_commands:
-  #     - sed -i 's/_FORCE_DISABLE_CC_TOOLCHAIN = False/_FORCE_DISABLE_CC_TOOLCHAIN = True/' ../../rust/private/utils.bzl
-  #   test_flags:
-  #     - "--keep_going"
-  #   test_targets:
+  #   working_directory: examples/zig_cross_compiling
+  #   build_targets:
   #     - "//..."
-  cross_compile_macos:
-    name: Cross compile example on MacOS without cc_toolchain
+  musl_cross_compiling_macos_to_linux:
+    name: Musl cross compiling test from macOS to Linux
     platform: macos_arm64
-    working_directory: examples/cross_compile
-    shell_commands:
-      - sed -i '' 's/_FORCE_DISABLE_CC_TOOLCHAIN = False/_FORCE_DISABLE_CC_TOOLCHAIN = True/' ../../rust/private/utils.bzl
-    test_flags:
-      - "--keep_going"
-    test_targets:
-      - "//..."
-  cross_compile_windows:
-    name: Cross compile example on Windows without cc_toolchain
-    platform: windows
-    working_directory: examples/cross_compile
-    batch_commands:
-      - powershell -Command "(Get-Content rust/private/utils.bzl) -replace '_FORCE_DISABLE_CC_TOOLCHAIN = False', '_FORCE_DISABLE_CC_TOOLCHAIN = True' | Set-Content ../../rust/private/utils.bzl"
-    test_flags:
-      - "--keep_going"
-    test_targets:
-      - "//..."
-  cross_compile_musl_macos_to_linux:
-    name: Cross compile example Musl from macOS to Linux
-    platform: macos_arm64
-    working_directory: examples/cross_compile_musl
-    test_targets:
-      - "//..."
-  cross_compile_musl_linux_to_linux:
-    name: Cross compile example Musl from Linux to Linux
-    platform: ubuntu2204
-    working_directory: examples/cross_compile_musl
+    working_directory: examples/musl_cross_compiling
     build_targets:
       - "//..."
     test_targets:
       - "//..."
-  cross_compile_nix:
-    name: Cross compile example with Nix
+  musl_cross_compiling_linux_to_linux:
+    name: Musl cross compiling test from Linux to Linux
     platform: ubuntu2204
-    working_directory: examples/cross_compile_nix
+    working_directory: examples/musl_cross_compiling
+    build_targets:
+      - "//..."
+    test_targets:
+      - "//..."
+  nix_cross_compiling:
+    name: Nix cross compiling test
+    platform: ubuntu2204
+    working_directory: examples/nix_cross_compiling
     setup:
       - curl -L https://nixos.org/nix/install | bash
       - sudo cp ~/.nix-profile/bin/nix* /usr/local/bin/
@@ -966,29 +708,42 @@ tasks:
       - "//:nix_cross_compiling"
     test_targets:
       - "//..."
-  cross_compile_llvm_linux:
-    name: Cross compile example with LLVM on Linux
+  bzlmod_all_crate_deps:
+    name: Cargo dependencies with bzlmod
     platform: ubuntu2204
-    working_directory: examples/cross_compile_llvm
+    working_directory: examples/all_crate_deps
+    build_targets:
+      - "//..."
+  bzlmod_all_deps_vendor:
+    name: Vendored dependencies with bzlmod
+    platform: ubuntu2204
+    working_directory: examples/all_deps_vendor
+    run_targets:
+      - "//basic/3rdparty:crates_vendor"
+    build_targets:
+      - "//..."
+  bzlmod_compile_opt:
+    name: Compiler optimization with bzlmod
+    platform: ubuntu2204
+    working_directory: examples/compile_opt
+    build_targets:
+      - "//..."
+  bzlmod_cross_compile:
+    name: Cross compilation with bzlmod
+    platform: ubuntu2204
+    working_directory: examples/cross_compile
     build_targets:
       - "//:all"
     test_targets:
       - "//..."
-  cross_compile_llvm_macos:
-    name: Cross compile example with LLVM on MacOS
+  macos_bzlmod_cross_compile:
+    name: Cross compilation with bzlmod on macOS
     platform: macos_arm64
-    working_directory: examples/cross_compile_llvm
+    working_directory: examples/cross_compile
     build_targets:
       - "//:all"
     test_targets:
       - "//..."
-  # TODO: https://github.com/bazelbuild/rules_rust/issues/2075
-  # cross_compile_zig:
-  #   name: Cross compile example with Zig
-  #   platform: ubuntu2204
-  #   working_directory: examples/cross_compile_zig
-  #   build_targets:
-  #     - "//..."
   example_ffi_linux:
     platform: ubuntu2204
     working_directory: examples/ffi
@@ -1022,30 +777,18 @@ tasks:
       - "//..."
     test_targets:
       - "//..."
-  example_runfiles:
-    name: Runfiles example
-    platform: ubuntu2204
-    working_directory: examples/runfiles
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-    run_targets:
-      - "//pkg_a:pkg_a_binary"
-      - "//pkg_b:pkg_b_binary"
-  example_hello_world_linux:
-    name: Hello World example
+  ubuntu2204_bzlmod_bcr:
+    name: bzlmod BCR presubmit
     platform: ubuntu2204
     working_directory: examples/hello_world
-    test_flags:
-      - "--lockfile_mode=error"
+    test_flags: *bzlmod_flags
     run_targets:
       - "//third-party-in-workspace:vendor"
       - "@rules_rust//tools/rust_analyzer:gen_rust_project"
     test_targets:
       - "//..."
-  example_hello_world_linux_minimum_bazel:
-    name: Hello World example minimal bazel
+  ubuntu2204_bzlmod_minimum_bazel_bcr:
+    name: bzlmod BCR presubmit minimal bazel
     bazel: *minimum_bazel_version
     platform: ubuntu2204
     working_directory: examples/hello_world
@@ -1056,23 +799,21 @@ tasks:
       - "@rules_rust//tools/rust_analyzer:gen_rust_project"
     test_targets:
       - "//..."
-  example_hello_world_macos:
-    name: Hello World example
+  macos_bzlmod_bcr:
+    name: bzlmod BCR presubmit
     platform: macos_arm64
     working_directory: examples/hello_world
-    test_flags:
-      - "--lockfile_mode=error"
+    test_flags: *bzlmod_flags
     run_targets:
       - "//third-party-in-workspace:vendor"
       - "@rules_rust//tools/rust_analyzer:gen_rust_project"
     test_targets:
       - "//..."
-  example_hello_world_windows:
-    name: Hello World example
+  windows_bzlmod_bcr:
+    name: bzlmod BCR presubmit
     platform: windows
     working_directory: examples/hello_world
-    test_flags:
-      - "--lockfile_mode=error"
+    test_flags: *bzlmod_flags
     run_targets:
       - "//third-party-in-workspace:vendor"
     build_targets:
@@ -1111,24 +852,70 @@ tasks:
       - "//..."
     test_targets:
       - "//..."
-  example_no_cargo:
-    name: Cargo-less example
+  ubuntu2204_bzlmod_plus_repo_names_bcr:
+    name: bzlmod BCR presubmit w/ incompatible flags
+    # A newer version than is specified in the .bazel_version file is needed for
+    # --incompatible_use_plus_in_repo_names'
+    bazel: *minimum_bazel_version
+    platform: ubuntu2204
+    working_directory: examples/hello_world
+    test_flags: *bzlmod_plus_repo_names_flags
+    run_targets:
+      - "//third-party-in-workspace:vendor"
+      - "@rules_rust//tools/rust_analyzer:gen_rust_project"
+    test_targets:
+      - "//..."
+  macos_bzlmod_plus_repo_names_bcr:
+    name: bzlmod BCR presubmit w/ incompatible flags
+    # A newer version than is specified in the .bazel_version file is needed for
+    # --incompatible_use_plus_in_repo_names'
+    bazel: *minimum_bazel_version
+    platform: macos_arm64
+    working_directory: examples/hello_world
+    test_flags: *bzlmod_plus_repo_names_flags
+    run_targets:
+      - "//third-party-in-workspace:vendor"
+      - "@rules_rust//tools/rust_analyzer:gen_rust_project"
+    test_targets:
+      - "//..."
+  windows_bzlmod_plus_repo_names_bcr:
+    name: bzlmod BCR presubmit w/ incompatible flags
+    # A newer version than is specified in the .bazel_version file is needed for
+    # --incompatible_use_plus_in_repo_names'
+    bazel: *minimum_bazel_version
+    platform: windows
+    working_directory: examples/hello_world
+    test_flags: *bzlmod_plus_repo_names_flags
+    run_targets:
+      - "//third-party-in-workspace:vendor"
+    build_targets:
+      - "@rules_rust//tools/rust_analyzer:gen_rust_project"
+    test_targets:
+      - "//..."
+  bzlmod_no_cargo:
+    name: Cargo-less bzlmod
     platform: ubuntu2204
     working_directory: examples/hello_world_no_cargo
     build_targets:
       - "//..."
-  example_override_targets:
-    name: Override Targets
+  bzlmod_override_targets:
+    name: Override Targets bzlmod
     platform: ubuntu2204
     working_directory: examples/override_target
     build_targets:
       - "//..."
     test_targets:
       - "//..."
-  example_proto:
-    name: Proto and Prost
+  bzlmod_proto:
+    name: Proto and Prost with bzlmod
     platform: ubuntu2204
     working_directory: examples/proto
+    build_targets:
+      - "//..."
+  bzlmod_protoc:
+    name: Proto and Prost with prebuilt protoc with bzlmod
+    platform: ubuntu2204
+    working_directory: examples/proto_with_toolchain
     build_targets:
       - "//..."
   compile_one_dependency:
@@ -1170,15 +957,6 @@ tasks:
     build_targets:
       - "//..."
     test_targets:
-      - "//..."
-  extensions_bindgen_ios:
-    platform: macos_arm64
-    name: Extensions Bindgen iOS
-    working_directory: extensions/bindgen
-    build_flags:
-      - "--cpu=ios_arm64"
-      - "--apple_platform_type=ios"
-    build_targets:
       - "//..."
   # # TODO: https://github.com/bazelbuild/rules_rust/issues/2009
   # # The bindgen rules are currently broken on windows
@@ -1280,55 +1058,43 @@ tasks:
       - "//..."
     test_targets:
       - "//..."
-  extensions_pyo3_linux:
+  extensions_protobuf_linux:
     platform: ubuntu2204
-    name: Extensions PyO3
-    working_directory: extensions/pyo3
+    name: Extensions Protobuf
+    working_directory: extensions/protobuf
     build_flags: *aspects_flags
     test_flags: *aspects_flags
     build_targets:
       - "//..."
     test_targets:
       - "//..."
-  extensions_pyo3_linux_rbe:
+  extensions_protobuf_linux_rbe:
     platform: rbe_ubuntu2204
-    name: Extensions PyO3
-    working_directory: extensions/pyo3
+    name: Extensions Protobuf
+    working_directory: extensions/protobuf
     shell_commands:
       - sed -i 's/^# load("@bazel_ci_rules/load("@bazel_ci_rules/' WORKSPACE.bazel
       - sed -i 's/^# rbe_preconfig/rbe_preconfig/' WORKSPACE.bazel
-    build_flags:
-      - "--config=rustfmt"
-      - "--config=clippy"
-      - "--config=no_mypy"
-      - "--config=no_black"
-      - "--config=no_pylint"
-      - "--config=no_isort"
-    test_flags:
-      - "--config=rustfmt"
-      - "--config=clippy"
-      - "--config=no_mypy"
-      - "--config=no_black"
-      - "--config=no_pylint"
-      - "--config=no_isort"
-    build_targets:
-      - "//..."
-    test_targets:
-      - "//..."
-  extensions_pyo3_macos:
-    platform: macos_arm64
-    name: Extensions PyO3
-    working_directory: extensions/pyo3
     build_flags: *aspects_flags
     test_flags: *aspects_flags
     build_targets:
       - "//..."
     test_targets:
       - "//..."
-  extensions_pyo3_windows:
+  extensions_protobuf_macos:
+    platform: macos_arm64
+    name: Extensions Protobuf
+    working_directory: extensions/protobuf
+    build_flags: *aspects_flags
+    test_flags: *aspects_flags
+    build_targets:
+      - "//..."
+    test_targets:
+      - "//..."
+  extensions_protobuf_windows:
     platform: windows
-    name: Extensions PyO3
-    working_directory: extensions/pyo3
+    name: Extensions Protobuf
+    working_directory: extensions/protobuf
     build_flags: *aspects_flags
     test_flags: *aspects_flags
     build_targets:

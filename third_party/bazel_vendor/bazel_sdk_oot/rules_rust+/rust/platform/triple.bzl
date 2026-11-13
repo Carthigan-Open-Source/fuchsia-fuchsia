@@ -21,7 +21,7 @@ def triple(triple):
             - abi (str, optional): The abi to use or None if abi does not apply.
             - str (str): Original string representation of the triple
     """
-    if triple in ("wasm32-wasi", "wasm32-wasip1", "wasm32-wasip2"):
+    if triple in ("wasm32-wasi", "wasm32-wasip1"):
         trip = triple
         if trip == "wasm32-wasi":
             trip = "wasm32-wasip1"
@@ -31,22 +31,6 @@ def triple(triple):
             system = trip.split("-")[1],
             abi = None,
             str = trip,
-        )
-    elif triple == "wasm32v1-none":
-        return struct(
-            arch = "wasm32",
-            vendor = "v1",
-            system = "none",
-            abi = None,
-            str = triple,
-        )
-    elif triple == "avr-none":
-        return struct(
-            arch = "avr",
-            vendor = None,
-            system = "none",
-            abi = None,
-            str = triple,
         )
     elif triple in ("aarch64-fuchsia", "x86_64-fuchsia"):
         return struct(
@@ -108,7 +92,7 @@ def get_host_triple(repository_ctx, abi = {}):
     Example:
 
     ```python
-    load("@rules_rust//rust/private:repository_utils.bzl", "load_arbitrary_tool")
+    load("@rules_rust//rust:repositories.bzl", "load_arbitrary_tool")
     load("@rules_rust//rust/platform:triple.bzl", "get_host_triple")
 
     def _impl(repository_ctx):
@@ -137,7 +121,7 @@ def get_host_triple(repository_ctx, abi = {}):
     # Detect the host's cpu architecture
 
     supported_architectures = {
-        "linux": ["aarch64", "x86_64", "s390x", "powerpc64le", "riscv64"],
+        "linux": ["aarch64", "x86_64", "s390x", "powerpc64le"],
         "macos": ["aarch64", "x86_64"],
         "windows": ["aarch64", "x86_64"],
     }
@@ -148,9 +132,6 @@ def get_host_triple(repository_ctx, abi = {}):
 
     if arch == "ppc64le":
         arch = "powerpc64le"
-
-    if arch == "riscv64":
-        arch = "riscv64gc"
 
     if "linux" in repository_ctx.os.name:
         _validate_cpu_architecture(arch, supported_architectures["linux"])

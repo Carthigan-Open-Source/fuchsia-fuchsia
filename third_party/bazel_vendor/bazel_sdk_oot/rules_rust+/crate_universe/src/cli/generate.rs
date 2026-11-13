@@ -97,59 +97,34 @@ pub struct GenerateOptions {
     #[clap(long)]
     pub warnings_output_path: PathBuf,
 
-    /// Path to write a JSON list of hub alias subpackage names. The bzlmod
-    /// extension reads this file to learn which `<name>/BUILD.bazel` files
-    /// to slurp into the hub repository (the per-alias subpackages always
-    /// render; `module_ctx` cannot enumerate directories, so this sidecar
-    /// is how the extension learns the set).
-    #[clap(long)]
-    pub hub_packages_output_path: PathBuf,
-
     /// Whether to skip writing the cargo lockfile back after resolving.
     /// You may want to set this if your dependency versions are maintained externally through a non-trivial set-up.
     /// But you probably don't want to set this.
     #[clap(long)]
     pub skip_cargo_lockfile_overwrite: bool,
-
-    /// Whether to strip internal dependencies from the cargo lockfile.
-    /// You may want to use this if you want to maintain a cargo lockfile for bazel only.
-    /// Bazel only requires external dependencies to be present in the lockfile.
-    /// By removing internal dependencies, the lockfile changes less frequently which reduces merge conflicts
-    /// in other lockfiles where the cargo lockfile's sha is stored.
-    #[clap(long)]
-    pub strip_internal_dependencies_from_cargo_lockfile: bool,
 }
 
 pub fn generate(opt: GenerateOptions) -> Result<()> {
-    // Load the config. `config.label_injection_mapping` is the per-session
-    // apparent -> canonical map reflecting the root module's current
-    // `single_version_override` / `multiple_version_override` choices. It is
-    // applied to the Context just before rendering and is sanitized out of
-    // the digest hash in `Digest::new`, so consumer-side overrides don't
-    // force a producer-side repin (the producer's lockfile may live in a
-    // read-only bzlmod cache).
+    // Load the config
     let config = Config::try_from_path(&opt.config)?;
 
     // Go straight to rendering if there is no need to repin
     if !opt.repin {
         if let Some(lockfile) = &opt.lockfile {
-            // Lockfile stores apparent labels; rewrite to canonical here.
-            let context = Context::try_from_path(lockfile)?
-                .apply_label_injection_mapping(&config.label_injection_mapping)?;
+            let context = Context::try_from_path(lockfile)?;
 
             // Render build files
-            let renderer = Renderer::new(
+            let outputs = Renderer::new(
                 Arc::new(config.rendering),
                 Arc::new(config.supported_platform_triples),
-            );
-            render_and_write_outputs(
-                &renderer,
-                &context,
-                opt.generator.clone(),
-                &opt.repository_dir,
-                &opt.hub_packages_output_path,
-                opt.dry_run,
-            )?;
+            )
+            .render(&context, opt.generator)?;
+
+            // make file paths compatible with bazel labels
+            let normalized_outputs = normalize_cargo_file_paths(outputs, &opt.repository_dir);
+
+            // Write the outputs to disk
+            write_outputs(normalized_outputs, opt.dry_run)?;
 
             let splicing_manifest = SplicingManifest::try_from_path(&opt.splicing_manifest)?;
 
@@ -162,7 +137,6 @@ pub fn generate(opt: GenerateOptions) -> Result<()> {
                     .values()
                     .filter_map(|crate_context| crate_context.repository.as_ref()),
                 context.unused_patches.iter(),
-                &opt.nonhermetic_root_bazel_workspace_dir,
             )?;
 
             return Ok(());
@@ -219,33 +193,23 @@ pub fn generate(opt: GenerateOptions) -> Result<()> {
         splicing_manifest.manifests.keys().cloned(),
         annotations.lockfile.crates.values(),
         cargo_lockfile.patch.unused.iter(),
-        &opt.nonhermetic_root_bazel_workspace_dir,
     )?;
 
-    // Generate renderable contexts for each package. The Context here holds
-    // the user's APPARENT labels (e.g. `@openssl//:install`) because the
-    // label_injection mapping was detached at config load.
+    // Generate renderable contexts for each package
     let context = Context::new(annotations, config.rendering.are_sources_present())?;
 
-    // Render build files. Apply the apparent -> canonical mapping just for
-    // rendering — the lockfile written below uses the original apparent
-    // Context, so consumer-side overrides stay sound without producer-side
-    // repin.
-    let render_context = context
-        .clone()
-        .apply_label_injection_mapping(&config.label_injection_mapping)?;
-    let renderer = Renderer::new(
+    // Render build files
+    let outputs = Renderer::new(
         Arc::new(config.rendering.clone()),
         Arc::new(config.supported_platform_triples.clone()),
-    );
-    render_and_write_outputs(
-        &renderer,
-        &render_context,
-        opt.generator.clone(),
-        &opt.repository_dir,
-        &opt.hub_packages_output_path,
-        opt.dry_run,
-    )?;
+    )
+    .render(&context, opt.generator)?;
+
+    // make file paths compatible with bazel labels
+    let normalized_outputs = normalize_cargo_file_paths(outputs, &opt.repository_dir);
+
+    // Write the outputs to disk
+    write_outputs(normalized_outputs, opt.dry_run)?;
 
     // Ensure Bazel lockfiles are written to disk so future generations can be short-circuited.
     if let Some(lockfile) = opt.lockfile {
@@ -256,29 +220,10 @@ pub fn generate(opt: GenerateOptions) -> Result<()> {
     }
 
     if !opt.skip_cargo_lockfile_overwrite {
-        let cargo_lockfile_to_write = if opt.strip_internal_dependencies_from_cargo_lockfile {
-            remove_internal_dependencies_from_cargo_lockfile(cargo_lockfile)
-        } else {
-            cargo_lockfile
-        };
-        update_cargo_lockfile(&opt.cargo_lockfile, cargo_lockfile_to_write)?;
+        update_cargo_lockfile(&opt.cargo_lockfile, cargo_lockfile)?;
     }
 
     Ok(())
-}
-
-fn remove_internal_dependencies_from_cargo_lockfile(cargo_lockfile: Lockfile) -> Lockfile {
-    let filtered_packages: Vec<_> = cargo_lockfile
-        .packages
-        .into_iter()
-        // Filter packages to only keep external dependencies (those with a source)
-        .filter(|pkg| pkg.source.is_some())
-        .collect();
-
-    Lockfile {
-        packages: filtered_packages,
-        ..cargo_lockfile
-    }
 }
 
 fn update_cargo_lockfile(path: &Path, cargo_lockfile: Lockfile) -> Result<()> {
@@ -296,30 +241,6 @@ fn update_cargo_lockfile(path: &Path, cargo_lockfile: Lockfile) -> Result<()> {
     Ok(())
 }
 
-fn render_and_write_outputs(
-    renderer: &Renderer,
-    context: &Context,
-    generator: Option<Label>,
-    repository_dir: &Path,
-    hub_packages_output_path: &Path,
-    dry_run: bool,
-) -> Result<()> {
-    let rendered = renderer.render_hub(context, generator)?;
-    let normalized_outputs = normalize_cargo_file_paths(rendered.files, repository_dir);
-    write_outputs(normalized_outputs, dry_run)?;
-    write_hub_packages(hub_packages_output_path, &rendered.hub_packages)?;
-    Ok(())
-}
-
-fn write_hub_packages(output_file: &Path, hub_packages: &[String]) -> Result<()> {
-    std::fs::write(
-        output_file,
-        serde_json::to_string(hub_packages).context("Failed to serialize hub alias subpackages")?,
-    )
-    .context("Failed to write hub alias subpackages file")?;
-    Ok(())
-}
-
 fn write_paths_to_track<
     'a,
     SourceAnnotations: Iterator<Item = &'a SourceAnnotation>,
@@ -331,7 +252,6 @@ fn write_paths_to_track<
     manifests: Paths,
     source_annotations: SourceAnnotations,
     unused_patches: UnusedPatches,
-    nonhermetic_root_bazel_workspace_dir: &Utf8PathBuf,
 ) -> Result<()> {
     let source_annotation_manifests: BTreeSet<_> = source_annotations
         .filter_map(|v| {
@@ -346,8 +266,6 @@ fn write_paths_to_track<
         .iter()
         .cloned()
         .chain(manifests)
-        // Paths outside the bazel workspace cannot be `.watch`-ed.
-        .filter(|p| p.starts_with(nonhermetic_root_bazel_workspace_dir))
         .collect();
     std::fs::write(
         output_file,
@@ -369,35 +287,4 @@ fn write_paths_to_track<
     )
     .context("Failed to write warnings file")?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test;
-
-    #[test]
-    fn test_remove_internal_dependencies_from_cargo_lockfile_workspace_build_scripts_deps_should_remove_internal_dependencies(
-    ) {
-        let original_lockfile = test::lockfile::workspace_build_scripts_deps();
-
-        let filtered_lockfile =
-            remove_internal_dependencies_from_cargo_lockfile(original_lockfile.clone());
-
-        assert!(filtered_lockfile.packages.len() < original_lockfile.packages.len());
-
-        assert!(original_lockfile
-            .packages
-            .iter()
-            .any(|pkg| pkg.name.as_str() == "child"));
-        assert!(!filtered_lockfile
-            .packages
-            .iter()
-            .any(|pkg| pkg.name.as_str() == "child"));
-
-        assert!(filtered_lockfile
-            .packages
-            .iter()
-            .any(|pkg| pkg.name.as_str() == "anyhow"));
-    }
 }

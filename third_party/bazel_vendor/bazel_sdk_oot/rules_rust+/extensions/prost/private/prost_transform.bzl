@@ -57,7 +57,7 @@ proto_library(
         "a.proto",
     ],
     data = [
-        ":a_transform",
+        ":transform",
     ],
 )
 

@@ -1,4 +1,4 @@
-"""# rust_proc_macro.bzl"""
+"""rust_proc_macro"""
 
 load(
     "//rust/private:rust.bzl",

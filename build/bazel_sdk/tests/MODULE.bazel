@@ -152,59 +152,10 @@ empty_host_cpp_toolchain_repository(
 
 register_toolchains("@host_no_cpp//:empty_cpp_toolchain")
 
-# Single-version overrides to align transitive dependencies of local_path_override
-# modules (such as protobuf and googletest).
-single_version_override(
-    module_name = "rules_cc",
-    version = "0.2.25",
-)
-
-single_version_override(
-    module_name = "rules_python",
-    version = "2.0.3",
-)
-
-single_version_override(
-    module_name = "bazel_skylib",
-    version = "1.9.0",
-)
-
-single_version_override(
-    module_name = "apple_support",
-    version = "1.24.1",
-)
-
-single_version_override(
-    module_name = "rules_proto",
-    version = "7.0.2",
-)
-
-single_version_override(
-    module_name = "bazel_features",
-    version = "1.36.0",
-)
-
-single_version_override(
-    module_name = "jsoncpp",
-    version = "1.9.5",
-)
-
-single_version_override(
-    module_name = "rules_java",
-    version = "8.14.0",
-)
-
-single_version_override(
-    module_name = "rules_jvm_external",
-    version = "6.3",
-)
-
+# Keep rules_kotlin at 1.9.6: protobuf depends on rules_kotlin 2.2.2, which
+# adds a bazel_dep on rules_android 0.6.4 whose MODULE.bazel unconditionally
+# registers @androidsdk toolchains.
 single_version_override(
     module_name = "rules_kotlin",
     version = "1.9.6",
-)
-
-single_version_override(
-    module_name = "rules_rust",
-    version = "0.74.0",
 )

@@ -17,27 +17,19 @@
 CrateInfo = provider(
     doc = "A provider containing general Crate information.",
     fields = {
-        "aliases": "Dict[Target, String]: Renamed and aliased crates",
-        "cfgs": (
-            "List[str]: The set of enabled cfgs for this crate. Note that this field is populated only " +
-            "when @rules_rust//rust/settings:collect_cfgs is set."
-        ),
+        "aliases": "Dict[Label, String]: Renamed and aliased crates",
         "compile_data": "depset[File]: Compile data required by this crate.",
         "compile_data_targets": "depset[Label]: Compile data targets required by this crate.",
-        "data": "depset[File]: Runtime data associated with the target. Not passed to `Rustc` actions, except for `proc-macro` targets where `Rustc` is the runtime.",
-        "deps": "depset[DepVariantInfo]: This crate's direct (rust or cc) dependencies' providers.",
+        "data": "depset[File]: Compile data required by crates that use the current crate as a proc-macro.",
+        "deps": "depset[DepVariantInfo]: This crate's (rust or cc) dependencies' providers.",
         "edition": "str: The edition of this crate.",
-        "extra_named_deps": "depset[AliasableDepInfo]: Extra named dependencies.",
         "is_test": "bool: If the crate is being compiled in a test context",
         "metadata": "File: The output from rustc from producing the output file. It is optional.",
-        "metadata_supports_pipelining": "bool: If the metadata in 'metadata' (if present) is " +
-                                        "usable for pipelined compilation.",
         "name": "str: The name of this crate.",
         "output": "File: The output File that will be produced, depends on crate type.",
         "owner": "Label: The label of the target that produced this CrateInfo",
         "proc_macro_deps": "depset[DepVariantInfo]: This crate's rust proc_macro dependencies' providers.",
         "root": "File: The source File entrypoint to this crate, eg. lib.rs",
-        "root_path": "str: If root is a directory, path to the source entrypoint under it.",
         "rustc_env": "Dict[String, String]: Additional `\"key\": \"value\"` environment variables to set for rustc.",
         "rustc_env_files": "[File]: Files containing additional environment variables to set for rustc.",
         "rustc_output": "File: The output from rustc from producing the output file. It is optional.",
@@ -82,7 +74,7 @@ BuildInfo = provider(
     doc = "A provider containing `rustc` build settings for a given Crate.",
     fields = {
         "compile_data": "Depset[File]: Compile data provided by the build script that was not copied into `out_dir`.",
-        "dep_env": "Optional[File]: extra build script environment variables to be set to direct dependencies.",
+        "dep_env": "Optinal[File]: extra build script environment varibles to be set to direct dependencies.",
         "flags": "Optional[File]: file containing additional flags to pass to rustc",
         "link_search_paths": "Optional[File]: file containing search paths to pass to rustc and linker",
         "linker_flags": "Optional[File]: file containing flags to pass to the linker invoked by rustc or cc_common.link",
@@ -103,17 +95,6 @@ DepVariantInfo = provider(
         "crate_group_info": "CrateGroupInfo: The CrateGroupInfo of a Rust crate group dependency",
         "crate_info": "CrateInfo: The CrateInfo of a Rust dependency",
         "dep_info": "DepInfo: The DepInfo of a Rust dependency",
-    },
-)
-
-AlwaysEnableMetadataOutputGroupsInfo = provider(
-    doc = (
-        "Enable the 'metadata' and 'rustc_rmeta_output' groups for all targets, " +
-        "even if not a library or if pipelining is disabled"
-    ),
-    fields = {
-        "always_enable_metadata_output_groups": ("bool: Whether or not to always enable " +
-                                                 "metadata-related output groups"),
     },
 )
 
@@ -138,7 +119,6 @@ StdLibInfo = provider(
         "between_core_and_std_files": "List[File]: `.a` files related to all modules except `adler`, `alloc`, `compiler_builtins`, `core`, and `std`.",
         "core_files": "List[File]: `.a` files related to the `core` and `adler` modules",
         "dot_a_files": "Depset[File]: Generated `.a` files",
-        "has_profiler_builtins": "bool: Whether the sysroot contains the profiler_builtins rlib, required for -Cinstrument-coverage.",
         "memchr_files": "Depset[File]: `.a` files associated with the `memchr` module.",
         "panic_files": "Depset[File]: `.a` files associated with `panic_unwind` and `panic_abort`.",
         "self_contained_files": "List[File]: All `.o` files from the `self-contained` directory.",
@@ -153,11 +133,6 @@ StdLibInfo = provider(
 CaptureClippyOutputInfo = provider(
     doc = "Value of the `capture_clippy_output` build setting",
     fields = {"capture_output": "Value of the `capture_clippy_output` build setting"},
-)
-
-ClippyOutputDiagnosticsInfo = provider(
-    doc = "Value of the `clippy_output_diagnostics` build setting",
-    fields = {"output_diagnostics": "Value of the `clippy_output_diagnostics` build setting"},
 )
 
 ClippyInfo = provider(
@@ -221,8 +196,6 @@ AllocatorLibrariesInfo = provider(
         "global_allocator_library": "Optional[CcInfo]: used when a global rust allocator is used",
         "libstd_and_allocator_ccinfo": "Optional[CcInfo]: used when the default rust allocator is used",
         "libstd_and_global_allocator_ccinfo": "Optional[CcInfo]: used when a global rust allocator is used",
-        "libstd_dylib_and_allocator_ccinfo": "Optional[CcInfo]: used when the default rust allocator is used with a dylib stdlib",
-        "libstd_dylib_and_global_allocator_ccinfo": "Optional[CcInfo]: used when a global rust allocator is used with a dylib stdlib",
         "nostd_and_global_allocator_ccinfo": "Optional[CcInfo]: used when nostd with a global rust allocator is used",
     },
 )
@@ -232,9 +205,4 @@ AllocatorLibrariesImplInfo = provider(
     fields = {
         "static_archive": "Optional[File]: the allocator library archive (typically .a file).",
     },
-)
-
-UnstableRustFeaturesInfo = provider(
-    doc = "UnstableRustFeaturesInfo contains a function mapping build targets to unstable features approved for use. Only works on nightly toolchains. May return the special value \"__all__\" to allow all unstable features for the target.",
-    fields = {"unstable_rust_features_config": "Callable[[Label], List[string]] Returns a list of unstable features approved for use for the given build target."},
 )

@@ -18,16 +18,8 @@ load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@rules_cc//cc:find_cc_toolchain.bzl", find_rules_cc_toolchain = "find_cc_toolchain")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
-load(
-    ":providers.bzl",
-    "AlwaysEnableMetadataOutputGroupsInfo",
-    "BuildInfo",
-    "CrateGroupInfo",
-    "CrateInfo",
-    "DepInfo",
-    "DepVariantInfo",
-    "RustcOutputDiagnosticsInfo",
-)
+load(":compat.bzl", "abs")
+load(":providers.bzl", "BuildInfo", "CrateGroupInfo", "CrateInfo", "DepInfo", "DepVariantInfo", "RustcOutputDiagnosticsInfo")
 
 UNSUPPORTED_FEATURES = [
     "thin_lto",
@@ -41,23 +33,6 @@ UNSUPPORTED_FEATURES = [
     "rules_rust_unsupported_feature",
 ]
 
-def parse_env_strings(entries):
-    """Parses a list of environment variable entries in the form 'KEY=value'.
-
-    Args:
-        entries(list): A list of strings, each of the form 'KEY=value'.
-
-    Returns:
-        A dict mapping environment variable names to their values.
-    """
-    env_vars = {}
-    for entry in entries:
-        if "=" not in entry:
-            fail("Invalid format for env var: '{}'. Expected 'KEY=value'".format(entry))
-        key, val = entry.split("=", 1)
-        env_vars[key] = val
-    return env_vars
-
 def find_toolchain(ctx):
     """Finds the first rust toolchain that is configured.
 
@@ -69,25 +44,17 @@ def find_toolchain(ctx):
     """
     return ctx.toolchains[Label("//rust:toolchain_type")]
 
-# A global kill switch to test without a cc toolchain present.
-_FORCE_DISABLE_CC_TOOLCHAIN = False
-
 def find_cc_toolchain(ctx, extra_unsupported_features = tuple()):
     """Extracts a CcToolchain from the current target's context
 
     Args:
         ctx (ctx): The current target's rule context object
-        extra_unsupported_features (sequence of str): Extra features to disable
+        extra_unsupported_features (sequence of str): Extra featrures to disable
 
     Returns:
         tuple: A tuple of (CcToolchain, FeatureConfiguration)
     """
-    if _FORCE_DISABLE_CC_TOOLCHAIN:
-        return None, None
-
-    cc_toolchain = find_rules_cc_toolchain(ctx, mandatory = False)
-    if not cc_toolchain:
-        return None, None
+    cc_toolchain = find_rules_cc_toolchain(ctx)
 
     feature_configuration = cc_common.configure_features(
         ctx = ctx,
@@ -257,72 +224,44 @@ def get_preferred_artifact(library_to_link, use_pic):
 # We do this to work around a potential crash, see
 # https://github.com/bazelbuild/bazel/issues/16664
 def dedup_expand_location(ctx, input, targets = []):
-    return ctx.expand_location(input, deduplicate(targets))
+    return ctx.expand_location(input, _deduplicate(targets))
 
-def deduplicate(xs):
+def _deduplicate(xs):
     return {x: True for x in xs}.keys()
 
 def concat(xss):
     return [x for xs in xss for x in xs]
 
-def _expand_location_for_build_script_runner(ctx, v, data, known_variables):
+def _expand_location_for_build_script_runner(ctx, env, data, known_variables):
     """A trivial helper for `expand_dict_value_locations` and `expand_list_element_locations`
 
     Args:
         ctx (ctx): The rule's context object
-        v (str): The value possibly containing location macros to expand.
+        env (str): The value possibly containing location macros to expand.
         data (sequence of Targets): See one of the parent functions.
         known_variables (dict): Make variables (probably from toolchains) to substitute in when doing make variable expansion.
 
     Returns:
         string: The location-macro expanded version of the string.
     """
-
-    # Fast-path - both location expansions and make vars have a `$` so we can short-circuit everything.
-    if "$" not in v:
-        return v
-
     for directive in ("$(execpath ", "$(location "):
-        if directive in v:
+        if directive in env:
             # build script runner will expand pwd to execroot for us
-            v = v.replace(directive, "$${pwd}/" + directive)
-
-    for directive in ("$(execpaths ", "$(locations "):
-        if directive in v:
-            # Plural forms expand to multiple space-separated paths, so we must
-            # expand each macro individually and prefix every resulting path.
-            # Split on the opening directive; each subsequent part begins with
-            # "label)rest", letting us reconstruct and expand one macro at a time.
-            parts = v.split(directive)
-            result = parts[0]
-            for part in parts[1:]:
-                end = part.find(")")
-                if end == -1:
-                    result += directive + part
-                    continue
-                macro = directive + part[:end] + ")"
-                expanded = ctx.expand_location(macro, data)
-                prefixed = " ".join(["$${pwd}/" + p for p in expanded.split(" ")])
-                result += prefixed + part[end + 1:]
-            v = result
-
+            env = env.replace(directive, "$${pwd}/" + directive)
     return ctx.expand_make_variables(
-        v,
-        ctx.expand_location(v, data),
+        env,
+        dedup_expand_location(ctx, env, data),
         known_variables,
     )
 
 def expand_dict_value_locations(ctx, env, data, known_variables):
     """Performs location-macro expansion on string values.
 
-    $(execpath ...), $(execpaths ...), $(location ...) and $(locations ...) are
-    prefixed with ${pwd}, which process_wrapper and build_script_runner will
-    expand at run time to the absolute path.
-    This is necessary because include_str!() is relative to the currently
-    compiled file, and build scripts run relative to the manifest dir, so we
-    can not use execroot-relative paths.
-    Plural forms (execpaths/locations) expand to multiple space-separated paths;
-    each path receives its own ${pwd}/ prefix.
+    $(execroot ...) and $(location ...) are prefixed with ${pwd},
+    which process_wrapper and build_script_runner will expand at run time
+    to the absolute path. This is necessary because include_str!() is relative
+    to the currently compiled file, and build scripts run relative to the
+    manifest dir, so we can not use execroot-relative paths.
 
     $(rootpath ...) is unmodified, and is useful for passing in paths via
     rustc_env that are encoded in the binary with env!(), but utilized at
@@ -345,7 +284,7 @@ def expand_dict_value_locations(ctx, env, data, known_variables):
     Returns:
         dict: A dict of environment variables with expanded location macros
     """
-    return {k: _expand_location_for_build_script_runner(ctx, v, data, known_variables) for (k, v) in env.items()}
+    return dict([(k, _expand_location_for_build_script_runner(ctx, v, data, known_variables)) for (k, v) in env.items()])
 
 def expand_list_element_locations(ctx, args, data, known_variables):
     """Performs location-macro expansion on a list of string values.
@@ -553,22 +492,23 @@ def transform_deps(deps):
         crate_group_info = dep[CrateGroupInfo] if CrateGroupInfo in dep else None,
     ) for dep in deps]
 
-def transform_link_deps(link_deps):
-    """Transforms a [Target] into [DepVariantInfo] for native symbol linkage.
+def get_import_macro_deps(ctx):
+    """Returns a list of targets to be added to proc_macro_deps.
 
     Args:
-        link_deps (list of Targets): Dependencies coming from ctx.attr.link_deps
+        ctx (struct): the ctx of the current target.
 
     Returns:
-        list of DepVariantInfos with only CcInfo populated.
+        list of Targets. Either empty (if the fake import macro implementation
+        is being used), or a singleton list with the real implementation.
     """
-    return [DepVariantInfo(
-        crate_info = None,
-        dep_info = None,
-        build_info = None,
-        cc_info = dep[CcInfo] if CcInfo in dep else None,
-        crate_group_info = None,
-    ) for dep in link_deps]
+    if not hasattr(ctx.attr, "_import_macro_dep"):
+        return []
+
+    if ctx.attr._import_macro_dep.label.name == "fake_import_macro_impl":
+        return []
+
+    return [ctx.attr._import_macro_dep]
 
 def should_encode_label_in_crate_name(workspace_name, label, third_party_dir):
     """Determines if the crate's name should include the Bazel label, encoded.
@@ -739,50 +679,24 @@ def _replace_all(string, substitutions):
 
     return string
 
-def can_build_metadata(toolchain, ctx, crate_type, *, disable_pipelining = False):
-    """Can we build metadata for the target built using this context?
+def can_build_metadata(toolchain, ctx, crate_type):
+    """Can we build metadata for this rust_library?
 
     Args:
         toolchain (toolchain): The rust toolchain
         ctx (ctx): The rule's context object
-        crate_type (String): The rule's crate type
-        disable_pipelining: Does the rule have pipelining explicitly disabled?
+        crate_type (String): one of lib|rlib|dylib|staticlib|cdylib|proc-macro
 
     Returns:
         bool: whether we can build metadata for this rule.
     """
 
-    # Building metadata requires that:
-    # 1) process_wrapper is enabled (this is disabled when compiling process_wrapper itself)
-    # 2) either:
-    #   * always_enable_metadata_output_groups is set
-    #   * this target can use metadata for pipelined compilation
-    return bool(ctx.attr._process_wrapper) and (
-        ctx.attr._always_enable_metadata_output_groups[AlwaysEnableMetadataOutputGroupsInfo].always_enable_metadata_output_groups or
-        (not disable_pipelining and
-         can_use_metadata_for_pipelining(toolchain, crate_type))
-    )
-
-def can_use_metadata_for_pipelining(toolchain, crate_type):
-    """Can we use metadata from this rust_library for pipelined compilation?
-
-    This does not include whether or not metadata itself can be generated, which
-    is covered instead by can_build_metadata.
-
-    Args:
-        toolchain (toolchain): The rust toolchain
-        crate_type (String): one of lib|rlib|dylib|staticlib|cdylib|proc-macro
-
-    Returns:
-        bool: whether we can use the metadata for pipelined compilation.
-    """
-
     # In order to enable pipelined compilation we require that:
     # 1) The _pipelined_compilation flag is enabled,
-    # 2) the crate_type is rlib or lib.
-    # This is *in addition* to the checks in can_build_metadata (i.e. that
-    # process_wrapper is enabled).
+    # 2) process_wrapper is enabled (this is disabled when compiling process_wrapper itself),
+    # 3) the crate_type is rlib or lib.
     return toolchain._pipelined_compilation and \
+           ctx.attr._process_wrapper and \
            crate_type in ("rlib", "lib")
 
 def crate_root_src(name, crate_name, srcs, crate_type):
@@ -859,15 +773,11 @@ def determine_lib_name(name, crate_type, toolchain, lib_hash = None):
              "this crate as a rust_binary instead.")
 
     if not extension:
-        fail(("Unknown crate_type: `{}`. If this is a cargo-supported crate type, " +
+        fail(("Unknown crate_type: {}. If this is a cargo-supported crate type, " +
               "please file an issue!").format(crate_type))
 
     prefix = "lib"
-    if (toolchain.target_triple and
-        toolchain.target_os == "windows" and
-        crate_type not in ("lib", "rlib") and
-        (crate_type != "staticlib" or
-         toolchain.target_abi not in ("gnu", "gnullvm"))):
+    if toolchain.target_triple and toolchain.target_os == "windows" and crate_type not in ("lib", "rlib"):
         prefix = ""
     if toolchain.target_arch in ("wasm32", "wasm64") and crate_type == "cdylib":
         prefix = ""
@@ -1005,32 +915,3 @@ def is_std_dylib(file):
         # for windows
         basename.startswith("std-") and basename.endswith(".dll")
     )
-
-def matches_prefix_filter(label, crate_root_path, pattern):
-    """Determines if a target matches a prefix filter pattern.
-
-    Matching works by comparing against the target's label or its execution path.
-
-    Args:
-        label (Label): The target's label.
-        crate_root_path (str): The target's execution path (e.g. crate root path).
-        pattern (str): The prefix pattern to match against.
-
-    Returns:
-        bool: True if the target matches the pattern, False otherwise.
-    """
-    if not pattern:
-        return True
-
-    label_string = str(label)
-    if label_string.startswith("@//"):
-        target_label = label_string[1:]
-    elif label_string.startswith(
-        # buildifier: disable=canonical-repository
-        "@@//",
-    ):
-        target_label = label_string[2:]
-    else:
-        target_label = label_string
-
-    return target_label.startswith(pattern) or crate_root_path.startswith(pattern)

@@ -7,7 +7,6 @@ bzl_library(
         "transitions.bzl",
         "wasm_bindgen.bzl",
         "wasm_bindgen_test.bzl",
-        "wasm_bindgen_test_wrapper.bzl",
     ],
     visibility = ["//:__pkg__"],
     deps = [
@@ -16,15 +15,8 @@ bzl_library(
 )
 
 rust_binary(
-    name = "wasm_bindgen_wrapper",
-    srcs = ["wasm_bindgen_wrapper.rs"],
-    edition = "2021",
-    visibility = ["//visibility:public"],
-)
-
-rust_binary(
-    name = "wasm_bindgen_test_runner",
-    srcs = ["wasm_bindgen_test_runner.rs"],
+    name = "wasm_bindgen_test_wrapper",
+    srcs = ["wasm_bindgen_test_wrapper.rs"],
     edition = "2021",
     visibility = ["//visibility:public"],
     deps = [

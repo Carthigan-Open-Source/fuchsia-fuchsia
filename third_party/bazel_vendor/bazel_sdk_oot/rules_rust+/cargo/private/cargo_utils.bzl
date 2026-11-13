@@ -76,13 +76,8 @@ def _resolve_repository_template(
         if repo.startswith("@"):
             repo = repo[1:]
             prefix = "@"
-        elif repo.startswith(
-            # buildifier: disable=canonical-repository
-            "@@",
-        ):
+        elif repo.startswith("@@"):
             repo = repo[2:]
-
-            # buildifier: disable=canonical-repository
             prefix = "@@"
 
         suffix = ""

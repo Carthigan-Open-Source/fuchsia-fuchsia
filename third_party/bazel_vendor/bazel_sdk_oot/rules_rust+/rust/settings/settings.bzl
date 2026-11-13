@@ -14,23 +14,18 @@ load(
     _capture_clippy_output = "capture_clippy_output",
     _clippy_flag = "clippy_flag",
     _clippy_flags = "clippy_flags",
-    _clippy_output_diagnostics = "clippy_output_diagnostics",
 )
 load("//rust/private:lto.bzl", "rust_lto_flag")
 load(
     "//rust/private:rustc.bzl",
-    _always_enable_metadata_output_groups = "always_enable_metadata_output_groups",
     _error_format = "error_format",
-    _extra_exec_rustc_env = "extra_exec_rustc_env",
     _extra_exec_rustc_flag = "extra_exec_rustc_flag",
     _extra_exec_rustc_flags = "extra_exec_rustc_flags",
-    _extra_rustc_env = "extra_rustc_env",
     _extra_rustc_flag = "extra_rustc_flag",
     _extra_rustc_flags = "extra_rustc_flags",
     _no_std = "no_std",
     _per_crate_rustc_flag = "per_crate_rustc_flag",
     _rustc_output_diagnostics = "rustc_output_diagnostics",
-    _zself_profile_events = "zself_profile_events",
 )
 load("//rust/private:unpretty.bzl", "UNPRETTY_MODES", "rust_unpretty_flag")
 load(":incompatible.bzl", "incompatible_flag")
@@ -49,6 +44,7 @@ def unpretty():
     - `hir,identified`
     - `hir,typed`
     - `hir`
+    - `identified`
     - `mir-cfg`
     - `mir`
     - `normal`
@@ -78,19 +74,6 @@ def rename_first_party_crates():
         build_setting_default = False,
     )
 
-def require_explicit_unstable_features():
-    """A flag controlling whether unstable features should be disallowed by default
-
-    If true, an empty `-Zallow-features=` will be added to the rustc command line whenever no other
-    `-Zallow-features=` is present in the rustc flags. The effect is to disallow all unstable
-    features by default, with the possibility to explicitly re-enable them selectively using
-    `-Zallow-features=...`.
-    """
-    bool_flag(
-        name = "require_explicit_unstable_features",
-        build_setting_default = False,
-    )
-
 def third_party_dir():
     """A flag specifying the location of vendored third-party rust crates within this \
     repository that must not be renamed when `rename_first_party_crates` is enabled.
@@ -102,6 +85,15 @@ def third_party_dir():
         build_setting_default = str(Label("//third_party/rust")),
     )
 
+def use_real_import_macro():
+    """A flag to control whether rust_library and rust_binary targets should \
+    implicitly depend on the *real* import macro, or on a no-op target.
+    """
+    bool_flag(
+        name = "use_real_import_macro",
+        build_setting_default = False,
+    )
+
 def pipelined_compilation():
     """When set, this flag causes rustc to emit `*.rmeta` files and use them for `rlib -> rlib` dependencies.
 
@@ -110,11 +102,9 @@ def pipelined_compilation():
     """
     bool_flag(
         name = "pipelined_compilation",
-        scope = "universal",
         build_setting_default = False,
     )
 
-# buildifier: disable=unnamed-macro
 def experimental_use_cc_common_link():
     """A flag to control whether to link rust_binary and rust_test targets using \
     cc_common.link instead of rustc.
@@ -124,30 +114,6 @@ def experimental_use_cc_common_link():
         build_setting_default = False,
     )
 
-    native.config_setting(
-        name = "experimental_use_cc_common_link_on",
-        flag_values = {
-            ":experimental_use_cc_common_link": "true",
-        },
-    )
-
-    native.config_setting(
-        name = "experimental_use_cc_common_link_off",
-        flag_values = {
-            ":experimental_use_cc_common_link": "false",
-        },
-    )
-
-# buildifier: disable=unnamed-macro
-def default_allocator_library():
-    """A flag that determines the default allocator library for `rust_toolchain` targets."""
-
-    native.label_flag(
-        name = "default_allocator_library",
-        build_setting_default = Label("//ffi/cc/allocator_library"),
-    )
-
-# buildifier: disable=unnamed-macro
 def experimental_use_global_allocator():
     """A flag to indicate that a global allocator is in use when using `--@rules_rust//rust/settings:experimental_use_cc_common_link`
 
@@ -159,22 +125,7 @@ def experimental_use_global_allocator():
         build_setting_default = False,
     )
 
-    native.config_setting(
-        name = "experimental_use_global_allocator_on",
-        flag_values = {
-            ":experimental_use_global_allocator": "true",
-        },
-    )
-
-    native.config_setting(
-        name = "experimental_use_global_allocator_off",
-        flag_values = {
-            ":experimental_use_global_allocator": "false",
-        },
-    )
-
-def experimental_use_allocator_libraries_with_mangled_symbols(
-        name = "experimental_use_allocator_libraries_with_mangled_symbols"):
+def experimental_use_allocator_libraries_with_mangled_symbols(name):
     """A flag used to select allocator libraries implemented in rust that are compatible with the rustc allocator symbol mangling.
 
     The symbol mangling mechanism relies on unstable language features and requires a nightly rustc from 2025-04-05 or later.
@@ -194,9 +145,10 @@ def experimental_use_allocator_libraries_with_mangled_symbols(
 
     Recent versions of rustc started mangling these allocator symbols (https://github.com/rust-lang/rust/pull/127173).
     The mangling uses a scheme that is specific to the exact version of the compiler.
-    This makes the cc allocator library definitions ineffective. When rustc builds a
-    staticlib it provides the mapping definitions. We rely on this and build an empty
-    staticlib as a basis for the allocator definitions.
+    This makes the cc allocator library definitions ineffective. To work around
+    this, we provide rust versions of the symbol definitions annotated with
+    an unstable language attribute that instructs rustc to mangle them consistently.
+    Because of that, this is only compatible with nightly versions of the compiler.
 
     Since the new symbol definitions are written in rust, we cannot just attach
     them as attributes on the `rust_toolchain` as the old cc versions, as that
@@ -213,6 +165,8 @@ def experimental_use_allocator_libraries_with_mangled_symbols(
     the result of building the rust allocator libraries via a provider, which
     can be consumed by the rust build actions. We attach an instance of this
     as a common attribute to the rust rule set.
+
+    TODO: how this interacts with stdlibs
     """
     bool_flag(
         name = name,
@@ -222,14 +176,14 @@ def experimental_use_allocator_libraries_with_mangled_symbols(
     native.config_setting(
         name = "%s_on" % name,
         flag_values = {
-            ":{}".format(name): "true",
+            ":experimental_use_allocator_libraries_with_mangled_symbols": "true",
         },
     )
 
     native.config_setting(
         name = "%s_off" % name,
         flag_values = {
-            ":{}".format(name): "false",
+            ":experimental_use_allocator_libraries_with_mangled_symbols": "false",
         },
     )
 
@@ -242,27 +196,22 @@ def experimental_use_coverage_metadata_files():
         build_setting_default = True,
     )
 
-def experimental_compile_rustdoc_tests():
-    """A flag to control whether `rust_doc_test` compiles doc tests during the build phase.
-
-    When enabled and the toolchain channel is "nightly", `rust_doc_test` will compile \
-    doc test binaries using `rustdoc --test --no-run` during `bazel build` and only \
-    execute them during `bazel test`. This requires a nightly Rust toolchain because \
-    `--no-run` depends on `-Zunstable-options`.
-
-    When enabled with a non-nightly toolchain, the existing behavior is silently used.
-    """
-    bool_flag(
-        name = "experimental_compile_rustdoc_tests",
-        build_setting_default = False,
-    )
-
 def toolchain_generated_sysroot():
     """A flag to set rustc --sysroot flag to the sysroot generated by rust_toolchain."""
     bool_flag(
         name = "toolchain_generated_sysroot",
         build_setting_default = True,
         visibility = ["//visibility:public"],
+    )
+
+# buildifier: disable=unnamed-macro
+def incompatible_change_rust_test_compilation_output_directory():
+    """A flag to put rust_test compilation outputs in the same directory as the rust_library compilation outputs.
+    """
+    incompatible_flag(
+        name = "incompatible_change_rust_test_compilation_output_directory",
+        build_setting_default = False,
+        issue = "https://github.com/bazelbuild/rules_rust/issues/2827",
     )
 
 def experimental_link_std_dylib():
@@ -279,23 +228,6 @@ def experimental_use_sh_toolchain_for_bootstrap_process_wrapper():
     bool_flag(
         name = "experimental_use_sh_toolchain_for_bootstrap_process_wrapper",
         build_setting_default = False,
-    )
-
-def toolchain_linker_preference():
-    """A flag to control which linker is preferred for linking Rust binaries.
-
-    Accepts three values:
-    - "rust": Use `rust_toolchain.linker` always (e.g., `rust-lld`). This uses rustc to invoke
-      the linker directly.
-    - "cc": Use the linker provided by the configured `cc_toolchain`. This uses rustc to invoke
-      the C++ toolchain's linker (e.g., `clang`, `gcc`, `link.exe`).
-    - "none": Default to `cc` being the preference and falling back to `rust` if no `cc_toolchain`
-      is available.
-    """
-    string_flag(
-        name = "toolchain_linker_preference",
-        build_setting_default = "none",
-        values = ["rust", "cc", "none"],
     )
 
 # buildifier: disable=unnamed-macro
@@ -385,20 +317,8 @@ def incompatible_change_clippy_error_format():
     """
     incompatible_flag(
         name = "incompatible_change_clippy_error_format",
-        build_setting_default = True,
-        issue = "https://github.com/bazelbuild/rules_rust/issues/3494",
-    )
-
-# buildifier: disable=unnamed-macro
-def always_enable_metadata_output_groups():
-    """A flag to enable the `always_enable_metadata_output_groups` setting.
-
-    If this flag is true, all rules will support the `metadata` and
-    `rustc_rmeta_output` output groups."""
-    _always_enable_metadata_output_groups(
-        name = "always_enable_metadata_output_groups",
         build_setting_default = False,
-        visibility = ["//visibility:public"],
+        issue = "https://github.com/bazelbuild/rules_rust/issues/3494",
     )
 
 # buildifier: disable=unnamed-macro
@@ -412,20 +332,6 @@ def rustc_output_diagnostics():
     )
 
 # buildifier: disable=unnamed-macro
-def clippy_output_diagnostics():
-    """A flag to enable the `clippy_output_diagnostics` setting.
-
-    If this flag is true, rules_rust will save clippy json output (suitable for consumption
-    by rust-analyzer) in a file, available from the `clippy_output` output group. This is the
-    clippy equivalent of `rustc_output_diagnostics`.
-    """
-    _clippy_output_diagnostics(
-        name = "clippy_output_diagnostics",
-        build_setting_default = False,
-        visibility = ["//visibility:public"],
-    )
-
-# buildifier: disable=unnamed-macro
 def clippy_flags():
     """This setting may be used to pass extra options to clippy from the command line.
 
@@ -433,18 +339,6 @@ def clippy_flags():
     """
     _clippy_flags(
         name = "clippy_flags",
-        build_setting_default = [],
-    )
-
-# buildifier: disable=unnamed-macro
-def extra_rustc_env():
-    """This setting may be used to pass extra environment variables to rustc from the command line in non-exec configuration.
-
-    It applies across all targets whereas environment variables set in a specific rule apply only to that target.
-    This can be useful for setting build-wide env flags such as `RUSTC_BOOTSTRAP=1`.
-    """
-    _extra_rustc_env(
-        name = "extra_rustc_env",
         build_setting_default = [],
     )
 
@@ -483,18 +377,6 @@ def extra_rustc_flag():
     )
 
 # buildifier: disable=unnamed-macro
-def extra_exec_rustc_env():
-    """This setting may be used to pass extra environment variables to rustc from the command line in exec configuration.
-
-    It applies to tools built and run during the build process, such as proc-macros and build scripts.
-    This can be useful for enabling features that are needed during tool compilation.
-    """
-    _extra_exec_rustc_env(
-        name = "extra_exec_rustc_env",
-        build_setting_default = [],
-    )
-
-# buildifier: disable=unnamed-macro
 def extra_exec_rustc_flags():
     """This setting may be used to pass extra options to rustc from the command line in exec configuration.
 
@@ -503,7 +385,6 @@ def extra_exec_rustc_flags():
     """
     _extra_exec_rustc_flags(
         name = "extra_exec_rustc_flags",
-        scope = "universal",
         build_setting_default = [],
     )
 
@@ -515,13 +396,12 @@ def extra_exec_rustc_flag():
     """
     _extra_exec_rustc_flag(
         name = "extra_exec_rustc_flag",
-        scope = "universal",
         build_setting_default = [],
     )
 
 # buildifier: disable=unnamed-macro
-def per_crate_rustc_flag():
-    """Add additional rustc_flag to matching crates from the command line with `--@rules_rust//rust/settings:per_crate_rustc_flag`.
+def experimental_per_crate_rustc_flag():
+    """Add additional rustc_flag to matching crates from the command line with `--@rules_rust//rust/settings:experimental_per_crate_rustc_flag`.
 
     The expected flag format is prefix_filter@flag, where any crate with a label or execution path starting
     with the prefix filter will be built with the given flag. The label matching uses the canonical form of
@@ -530,7 +410,7 @@ def per_crate_rustc_flag():
     configuration (proc-macros, cargo_build_script, etc). Multiple uses are accumulated.
     """
     _per_crate_rustc_flag(
-        name = "per_crate_rustc_flag",
+        name = "experimental_per_crate_rustc_flag",
         build_setting_default = [],
     )
 
@@ -544,15 +424,6 @@ def incompatible_do_not_include_data_in_compile_data():
         issue = "https://github.com/bazelbuild/rules_rust/issues/2977",
     )
 
-# buildifier: disable=unnamed-macro
-def incompatible_do_not_include_transitive_data_in_compile_inputs():
-    """A flag to control whether transitive data dependencies are included in compile inputs."""
-    incompatible_flag(
-        name = "incompatible_do_not_include_transitive_data_in_compile_inputs",
-        build_setting_default = True,
-        issue = "https://github.com/bazelbuild/rules_rust/issues/3915",
-    )
-
 def codegen_units():
     """The default value for `--codegen-units` which also affects resource allocation for rustc actions.
 
@@ -564,30 +435,4 @@ def codegen_units():
     int_flag(
         name = "codegen_units",
         build_setting_default = -1,
-    )
-
-# buildifier: disable=unnamed-macro
-def collect_cfgs():
-    """Enable collection of cfg flags with results stored in CrateInfo.cfgs.
-    """
-    bool_flag(
-        name = "collect_cfgs",
-        scope = "universal",
-        build_setting_default = False,
-    )
-
-def zself_profile_events(name = "zself_profile_events"):
-    """Passes -Zself-profile and -Zself-profile-events flags to rustc, requires a nightly toolchain.
-    """
-    _zself_profile_events(
-        name = name,
-        build_setting_default = [],
-    )
-
-def skip_fission_for_rust():
-    """A flag to skip split debug info (Fission) for Rust objects when using a non-nightly toolchain.
-    """
-    bool_flag(
-        name = "skip_fission_for_rust",
-        build_setting_default = False,
     )

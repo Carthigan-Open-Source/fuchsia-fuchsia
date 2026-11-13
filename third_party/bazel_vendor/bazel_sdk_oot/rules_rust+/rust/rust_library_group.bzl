@@ -1,4 +1,4 @@
-"""# rust_library_group.bzl"""
+"""rust_library_group"""
 
 load(
     "//rust/private:rust.bzl",
