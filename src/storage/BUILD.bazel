@@ -15,6 +15,7 @@ test_suite(
         "//src/storage/benchmarks:storage-benchmarks-framework-tests",
         "//src/storage/conformance:tests",
         "//src/storage/crypt/zxcrypt:tests",
+        "//src/storage/erofs/component:tests",
         "//src/storage/erofs/serializer:tests",
         "//src/storage/ext4/lib/parser:tests",
         "//src/storage/ext4/server:tests",
