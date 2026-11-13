@@ -489,6 +489,11 @@ void DriverRunner::handle_unknown_method(
 
 void DriverRunner::BindNodesForCompositeNodeSpec() { TryBindAllAvailable(); }
 
+void DriverRunner::BindNodesForCompositeNodeSpec(
+    cpp20::span<const fuchsia_driver_framework::ParentSpec2> parent_specs) {
+  bind_manager_.TryBindForParentSpecs(parent_specs);
+}
+
 void DriverRunner::AddSpec(AddSpecRequestView request, AddSpecCompleter::Sync& completer) {
   if (!request->has_name() || !request->has_parents2()) {
     completer.Reply(fit::error(fdf::CompositeNodeSpecError::kMissingArgs));

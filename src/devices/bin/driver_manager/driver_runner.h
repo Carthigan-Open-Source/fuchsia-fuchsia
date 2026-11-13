@@ -137,6 +137,8 @@ class DriverRunner : public fidl::WireServer<fuchsia_driver_framework::Composite
 
   // CompositeManagerBridge interface
   void BindNodesForCompositeNodeSpec() override;
+  void BindNodesForCompositeNodeSpec(
+      cpp20::span<const fuchsia_driver_framework::ParentSpec2> parent_specs) override;
   void AddSpecToDriverIndex(fuchsia_driver_framework::wire::CompositeNodeSpec group,
                             AddToIndexCallback callback) override;
 
