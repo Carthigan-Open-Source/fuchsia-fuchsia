@@ -5,9 +5,9 @@
 #ifndef SRC_DEVICES_BLOCK_DRIVERS_UFS_TRANSFER_REQUEST_PROCESSOR_H_
 #define SRC_DEVICES_BLOCK_DRIVERS_UFS_TRANSFER_REQUEST_PROCESSOR_H_
 
-#include <lib/ddk/hw/arch_ops.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/function.h>
+#include <lib/memory_barriers/memory_barriers.h>
 #include <lib/trace/event.h>
 
 #include <span>
@@ -188,13 +188,13 @@ class TransferRequestProcessor : public RequestProcessor {
 
   void SetDoorBellRegister(uint8_t slot_num) override {
     // Ensure host memory descriptors are visible before the MMIO doorbell write.
-    hw_wmb();
+    WriteDataMemoryBarrier();
     UtrListDoorBellReg::Get().FromValue(1u << slot_num).WriteTo(&register_);
   }
   uint32_t ReadDoorBellRegister() override {
     const uint32_t doorbell = UtrListDoorBellReg::Get().ReadFrom(&register_).door_bell();
     // Ensure the MMIO status read completes before reading subsequent host memory descriptors.
-    hw_rmb();
+    ReadDataMemoryBarrier();
     return doorbell;
   }
 

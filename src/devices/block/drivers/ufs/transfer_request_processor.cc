@@ -4,9 +4,9 @@
 
 #include "transfer_request_processor.h"
 
-#include <lib/ddk/hw/arch_ops.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
+#include <lib/memory_barriers/memory_barriers.h>
 #include <lib/trace/event.h>
 
 #include <algorithm>
@@ -112,7 +112,7 @@ zx::result<> TransferRequestProcessor::Init() {
   }
 
   // Start Utp Transfer Request list.
-  hw_wmb();
+  WriteDataMemoryBarrier();
   UtrListRunStopReg::Get().FromValue(0).set_value(true).WriteTo(&register_);
 
   return zx::ok();
@@ -542,12 +542,12 @@ bool TransferRequestProcessor::ProcessSlotCompletion(
   if (!(doorbell & (1u << slot_num))) {
     // Hardware cleared doorbell; ensure descriptor DMA writes are visible before checking status.
     // Tight spin-wait for DMA write-posting interconnect buffer settling (typically < 100ns).
-    // hw_rmb() is a hardware load barrier (std::atomic_thread_fence only orders accesses within
-    // the C++ memory model, not against the controller's DMA writes).
+    // ReadDataMemoryBarrier() is a hardware load barrier (std::atomic_thread_fence only orders
+    // accesses within the C++ memory model, not against the controller's DMA writes).
     for (uint32_t retry = 0; retry < kOverallCompletionRetries &&
                              descriptor->overall_command_status() == OverallCommandStatus::kInvalid;
          ++retry) {
-      hw_rmb();
+      ReadDataMemoryBarrier();
     }
     if (descriptor->overall_command_status() == OverallCommandStatus::kInvalid) {
       if (zx_clock_get_monotonic() >= request_slot.deadline) {
@@ -558,7 +558,7 @@ bool TransferRequestProcessor::ProcessSlotCompletion(
       }
       return false;
     }
-    hw_rmb();
+    ReadDataMemoryBarrier();
     RequestCompletion(slot_num, request_slot, ZX_OK, cb, status);
     return true;
   }
