@@ -207,7 +207,20 @@ pub trait TargetResolver {
                         _ => (), // No manual target with this name
                     },
                     handles_res = handles_fut => match handles_res {
-                        Ok(r) => discovered = Some(r),
+                        Ok(r) => {
+                            if r.is_empty() {
+                                match manual_target_fut.await {
+                                    Err(e) => {
+                                        log::debug!(
+                                            "Failed to resolve target {s} as manual target: {e:?}"
+                                        );
+                                    }
+                                    Ok(Some(res)) => return Ok(vec![res]),
+                                    Ok(None) => (),
+                                }
+                            }
+                            discovered = Some(r);
+                        }
                         Err(e) => {
                             log::warn!("Target discovery failed: {e:?}");
                             return Err(FfxTargetError::OpenTargetError {
@@ -1977,5 +1990,42 @@ mod test {
         let results: Vec<TargetHandle> =
             short_circuit_stream_by_sources(inner_stream, query, sources).collect().await;
         assert_eq!(results, vec![usb_handle1]);
+    }
+
+    #[fuchsia::test]
+    async fn test_discover_matching_targets_waits_for_manual_target_when_discovery_empty() {
+        struct DelayedManualTargetResolver {
+            manual_addr: SocketAddr,
+        }
+
+        impl TargetResolver for DelayedManualTargetResolver {
+            async fn discovered_targets(
+                &self,
+                _query: TargetInfoQuery,
+            ) -> Result<Vec<TargetHandle>> {
+                Ok(vec![])
+            }
+
+            async fn try_resolve_manual_target(
+                &self,
+                name: &str,
+                _ctx: &EnvironmentContext,
+            ) -> Result<Option<Resolution>> {
+                fuchsia_async::Timer::new(Duration::from_millis(10)).await;
+                if name == "manual-node" {
+                    Ok(Some(Resolution::from_addr(self.manual_addr)))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let test_env = ffx_config::test_env().build().unwrap();
+        let sa: SocketAddr = "10.128.16.178:22".parse().unwrap();
+        let resolver = DelayedManualTargetResolver { manual_addr: sa };
+        let query = TargetInfoQuery::NodenameOrId("manual-node".to_string());
+        let res =
+            resolver.resolve_single_target(&query, false, &test_env.context, None).await.unwrap();
+        assert_eq!(res.addr().unwrap(), sa);
     }
 }
