@@ -23,14 +23,6 @@ protobuf_wheel = fuchsia_root / "prebuilt" / "third_party" / "protobuf-py3"
 if protobuf_wheel.exists() and str(protobuf_wheel) not in sys.path:
     sys.path.insert(0, str(protobuf_wheel))
 
-# Bypass strict protobuf gencode/runtime version check to align prebuilts at build-time (see b/537501139)
-try:
-    import google.protobuf.runtime_version as rv
-
-    rv.ValidateProtobufRuntimeVersion = lambda *args, **kwargs: None
-except ImportError:
-    pass
-
 import contextlib
 import io
 import json

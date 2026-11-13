@@ -821,8 +821,8 @@
     },
     {
         "package": "infra/python/wheels/protobuf-py3",
-        "version": "version:6.33.0",
-        "instance_id": "cutiHuc7faTiBiWvoTtbsp9AHAaErwYjxnmf4Gm90OAC"
+        "version": "version:7.35.1",
+        "instance_id": "Ni3231lbGtpbKJY224H0VbnC8qXdC9hvBcesyZ4Tsv8C"
     },
     {
         "package": "infra/python/wheels/pydantic_core/linux-amd64_cp314_cp314",
