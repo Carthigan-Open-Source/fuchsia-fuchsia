@@ -167,6 +167,19 @@ where
         Ok(self.interface.as_mut().expect("interface interface not available"))
     }
 
+    fn invalidate_on_transport_error<R>(
+        &mut self,
+        res: Result<R, FastbootError>,
+    ) -> Result<R, FastbootError> {
+        if let Err(ref err) = res
+            && is_proxy_transport_error(err)
+        {
+            log::warn!("Invalidating cached fastboot interface after transport error: {err}");
+            self.interface = None;
+        }
+        res
+    }
+
     async fn flash_uploaded(
         &mut self,
         partition_name: &str,
@@ -190,11 +203,12 @@ where
                 }),
             },
             Err(ref e) => {
+                self.interface = None;
                 let e: &fastboot::FastbootError = e;
                 if let fastboot::FastbootError::Read(fastboot::ReadError::Timeout) = e {
                     let message = format!(
                         "Time out while waiting on a response from the device. \n\
-                            The current timeout is {}.  Try increacing the timeout",
+                            The current timeout is {}.  Try increasing the timeout",
                         timeout
                     );
                     Err(FastbootError::FlashError(FlashError::TimeoutError(message)))
@@ -205,6 +219,35 @@ where
                 }
             }
         }
+    }
+}
+
+fn is_fastboot_transport_error(err: &fastboot::FastbootError) -> bool {
+    match err {
+        fastboot::FastbootError::Io(_) => true,
+        fastboot::FastbootError::Read(
+            fastboot::ReadError::Io(_)
+            | fastboot::ReadError::Timeout
+            | fastboot::ReadError::Parse(fastboot::reply::ParseReplyError::ReplyTooShort {
+                reply_len: 0,
+            }),
+        ) => true,
+        fastboot::FastbootError::Upload(CouldNotWriteToInterface(_) | CouldNotVerifyUpload(_)) => {
+            true
+        }
+        fastboot::FastbootError::Download(
+            fastboot::DownloadError::CouldNotReadToInterface(_)
+            | fastboot::DownloadError::CouldNotVerifyDownload(_),
+        ) => true,
+        _ => false,
+    }
+}
+
+fn is_proxy_transport_error(err: &FastbootError) -> bool {
+    match err {
+        FastbootError::Fastboot(e) => is_fastboot_transport_error(e),
+        FastbootError::FlashError(FlashError::TimeoutError(_)) => true,
+        _ => false,
     }
 }
 
@@ -223,25 +266,15 @@ async fn handle_command<T: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn log_err(
-    err: fastboot::UploadError,
+async fn report_upload_err_if_any(
+    err: &FastbootError,
     progress_listener: &ProgressListener<'_>,
-) -> Result<(), fastboot::FastbootError> {
-    log::error!("{}", err);
-    progress_listener.on_error(&err).await.map_err(|e| fastboot::FastbootError::from(e))?;
-    return Err(err.into());
-}
-
-async fn wait_for_ack<T: AsyncRead + AsyncWrite + Unpin>(
-    interface: &mut T,
-    progress_listener: &ProgressListener<'_>,
-    timeout: Duration,
-) -> Result<(), fastboot::FastbootError> {
-    match read_and_log_info_with_timeout(interface, timeout).await {
-        Ok(Reply::Okay(_)) => Ok(()),
-        Ok(reply) => log_err(UnexpectedReply { reply }, progress_listener).await,
-        Err(err) => log_err(CouldNotVerifyUpload(err.into()), progress_listener).await,
+) -> Result<(), FastbootError> {
+    if let FastbootError::Fastboot(fastboot::FastbootError::Upload(upload_err)) = err {
+        log::error!("{upload_err}");
+        progress_listener.on_error(upload_err).await.map_err(fastboot::FastbootError::from)?;
     }
+    Ok(())
 }
 
 async fn upload_data<T: AsyncRead + AsyncWrite + Unpin>(
@@ -249,32 +282,46 @@ async fn upload_data<T: AsyncRead + AsyncWrite + Unpin>(
     data: &[u8],
     interface: &mut T,
     progress_listener: &ProgressListener<'_>,
+    reported_bytes: &mut u64,
     timeout: Duration,
-) -> Result<(), fastboot::FastbootError> {
+) -> Result<(), FastbootError> {
     let expected = data.len().try_into().unwrap();
     let reply =
         send_with_timeout(ctx.clone(), Command::Download(expected), interface, timeout).await?;
     let Reply::Data(received) = reply else {
-        return log_err(UnexpectedReply { reply }, progress_listener).await;
+        return Err(fastboot::FastbootError::from(UnexpectedReply { reply }).into());
     };
     if received != expected {
-        return log_err(WrongSizeResponse { received, expected }, progress_listener).await;
+        return Err(fastboot::FastbootError::from(WrongSizeResponse { received, expected }).into());
     }
 
     log::trace!("fastboot: starting upload of {} bytes", data.len());
+    let mut attempt_written = 0u64;
     // Don't just write_all all the data so that we get incremental progress updates.
     for chunk in data.chunks(BUFFER_SIZE) {
         log::trace!("fastboot: uploading {} bytes", chunk.len());
         if let Err(e) = interface.write_all(chunk).await {
-            return log_err(CouldNotWriteToInterface(e), progress_listener).await;
+            return Err(fastboot::FastbootError::from(CouldNotWriteToInterface(e)).into());
         }
 
-        progress_listener.on_progress(u64::try_from(chunk.len()).unwrap()).await?;
+        attempt_written += u64::try_from(chunk.len()).unwrap();
+        if attempt_written > *reported_bytes {
+            progress_listener
+                .on_progress(attempt_written - *reported_bytes)
+                .await
+                .map_err(fastboot::FastbootError::from)?;
+            *reported_bytes = attempt_written;
+        }
     }
 
-    wait_for_ack(interface, progress_listener, timeout).await?;
-    log::trace!("fastboot: uploaded {} bytes", expected);
-    Ok(())
+    match read_and_log_info_with_timeout(interface, timeout).await {
+        Ok(Reply::Okay(_)) => {
+            log::trace!("fastboot: uploaded {} bytes", expected);
+            Ok(())
+        }
+        Ok(reply) => Err(fastboot::FastbootError::from(UnexpectedReply { reply }).into()),
+        Err(err) => Err(fastboot::FastbootError::from(CouldNotVerifyUpload(err)).into()),
+    }
 }
 
 impl<T, F> Fastboot for FastbootProxy<T, F>
@@ -285,7 +332,7 @@ where
     fn get_var<'a>(&'a mut self, name: &'a str) -> BoxFuture<'a, Result<String, FastbootError>> {
         Box::pin(async move {
             let command = Command::GetVar(ClientVariable::Oem(name.to_string()));
-            match send(self.ctx.clone(), command.clone(), self.interface().await?).await {
+            let res = match send(self.ctx.clone(), command.clone(), self.interface().await?).await {
                 Ok(r) => match r {
                     Reply::Okay(v) => {
                         log::trace!("Got var {}. Content: '{:?}", name, v);
@@ -300,7 +347,8 @@ where
                     }),
                 },
                 Err(e) => Err(e.into()),
-            }
+            };
+            self.invalidate_on_transport_error(res)
         })
     }
 
@@ -311,14 +359,15 @@ where
         Box::pin(async move {
             let variable_listener = VariableListener::new(listener);
             let command = Command::GetVar(ClientVariable::All);
-            match send_with_listener(
+            let res = send_with_listener(
                 self.ctx.clone(),
                 command.clone(),
                 self.interface().await?,
                 &variable_listener,
             )
-            .await?
-            {
+            .await
+            .map_err(FastbootError::from);
+            match self.invalidate_on_transport_error(res)? {
                 Reply::Okay(_) => Ok(()),
                 Reply::Fail(s) => Err(FastbootError::GetAllVarsFailed(s)),
                 r @ _ => Err(FastbootError::UnexpectedReply {
@@ -341,7 +390,7 @@ where
             let size = file_to_flash.metadata().map_err(FlashError::from)?.len();
             let size = u32::try_from(size).map_err(|e| FlashError::InvalidFileSize(e))?;
             let progress_listener = ProgressListener::new(&listener);
-            let upload_reply = upload_with_read_timeout(
+            let upload_res = upload_with_read_timeout(
                 self.ctx.clone(),
                 size,
                 file_to_flash,
@@ -349,7 +398,9 @@ where
                 &progress_listener,
                 timeout,
             )
-            .await?;
+            .await
+            .map_err(FastbootError::from);
+            let upload_reply = self.invalidate_on_transport_error(upload_res)?;
             match upload_reply {
                 Reply::Okay(s) => log::debug!("Received response from download command: {}", s),
                 Reply::Fail(s) => {
@@ -379,7 +430,7 @@ where
     ) -> BoxFuture<'a, Result<(), FastbootError>> {
         Box::pin(async move {
             let progress_listener = ProgressListener::new(&listener);
-            let upload_reply = upload_from_reader(
+            let upload_res = upload_from_reader(
                 self.ctx.clone(),
                 size,
                 reader,
@@ -387,7 +438,9 @@ where
                 &progress_listener,
                 timeout,
             )
-            .await?;
+            .await
+            .map_err(FastbootError::from);
+            let upload_reply = self.invalidate_on_transport_error(upload_res)?;
             match upload_reply {
                 Reply::Okay(s) => log::debug!("Received response from download command: {}", s),
                 Reply::Fail(s) => {
@@ -413,7 +466,10 @@ where
     ) -> BoxFuture<'a, Result<(), FastbootError>> {
         Box::pin(async move {
             let command = Command::Erase(partition_name.to_string());
-            let reply = send(self.ctx.clone(), command.clone(), self.interface().await?).await?;
+            let res = send(self.ctx.clone(), command.clone(), self.interface().await?)
+                .await
+                .map_err(FastbootError::from);
+            let reply = self.invalidate_on_transport_error(res)?;
             match reply {
                 Reply::Okay(_) => {
                     log::debug!("Successfully erased parition: {}", partition_name);
@@ -558,7 +614,10 @@ where
 
     fn get_staged<'a>(&'a mut self, path: &'a str) -> BoxFuture<'a, Result<(), FastbootError>> {
         Box::pin(async move {
-            match download(self.ctx.clone(), &path.to_string(), self.interface().await?).await? {
+            let res = download(self.ctx.clone(), &path.to_string(), self.interface().await?)
+                .await
+                .map_err(FastbootError::from);
+            match self.invalidate_on_transport_error(res)? {
                 Reply::Okay(_) => {
                     log::debug!("Successfully downloaded to \"{}\"", path);
                     Ok(())
@@ -585,15 +644,16 @@ where
             let size = file_to_stage.metadata().map_err(StageError::from)?.len();
             let size = u32::try_from(size).map_err(|e| StageError::InvalidFileSize(e))?;
             log::debug!("uploading file size: {}", size);
-            match upload(
+            let res = upload(
                 self.ctx.clone(),
                 size,
                 file_to_stage,
                 self.interface().await?,
                 &progress_listener,
             )
-            .await?
-            {
+            .await
+            .map_err(FastbootError::from);
+            match self.invalidate_on_transport_error(res)? {
                 Reply::Okay(s) => {
                     log::debug!("Received response from download command: {}", s);
                     Ok(())
@@ -646,7 +706,10 @@ where
     fn oem<'a>(&'a mut self, command: &'a str) -> BoxFuture<'a, Result<(), FastbootError>> {
         Box::pin(async move {
             let command = Command::Oem(command.to_string());
-            match send(self.ctx.clone(), command.clone(), self.interface().await?).await? {
+            let res = send(self.ctx.clone(), command.clone(), self.interface().await?)
+                .await
+                .map_err(FastbootError::from);
+            match self.invalidate_on_transport_error(res)? {
                 Reply::Okay(_) => {
                     log::debug!("Successfully sent oem command \"{}\"", command);
                     Ok(())
@@ -676,7 +739,6 @@ where
             let progress_listener = ProgressListener::new(listener);
             let StreamCommand { offset_bytes, op } = stream_command;
             let ctx = self.ctx.clone();
-            let interface = self.interface().await?;
 
             let length_bytes = match op {
                 StreamOp::Fill { val, length_bytes } => {
@@ -687,19 +749,70 @@ where
                         length_bytes,
                         val,
                     };
-                    handle_command(&ctx, &finishing_cmd, interface, timeout).await?;
+                    for attempt in 0..2 {
+                        let interface = self.interface().await?;
+                        match handle_command(&ctx, &finishing_cmd, interface, timeout).await {
+                            Ok(()) => break,
+                            Err(err) if attempt == 0 && is_proxy_transport_error(&err) => {
+                                log::warn!(
+                                    "Transient transport error during stream-fill ({err}); \
+                                     reconnecting and retrying once"
+                                );
+                                self.reconnect().await?;
+                            }
+                            Err(err) => return self.invalidate_on_transport_error(Err(err)),
+                        }
+                    }
                     progress_listener
                         .on_progress(length_bytes)
                         .await
-                        .map_err(|e| fastboot::FastbootError::from(e))?;
+                        .map_err(fastboot::FastbootError::from)?;
                     length_bytes
                 }
                 StreamOp::Flash { data, crc32 } => {
                     let _lock = ctx.lock_transfer().await;
-                    upload_data(&ctx, &data, interface, &progress_listener, timeout).await?;
                     let finishing_cmd =
                         Command::StreamFlash { partition: name.to_owned(), offset_bytes, crc32 };
-                    handle_command(&ctx, &finishing_cmd, interface, timeout).await?;
+                    let mut reported_bytes = 0u64;
+                    for attempt in 0..2 {
+                        let interface = self.interface().await?;
+                        let attempt_res = async {
+                            upload_data(
+                                &ctx,
+                                &data,
+                                interface,
+                                &progress_listener,
+                                &mut reported_bytes,
+                                timeout,
+                            )
+                            .await?;
+                            handle_command(&ctx, &finishing_cmd, interface, timeout).await
+                        }
+                        .await;
+                        match attempt_res {
+                            Ok(()) => break,
+                            Err(err) if attempt == 0 && is_proxy_transport_error(&err) => {
+                                log::warn!(
+                                    "Transient transport error during stream-flash ({err}); \
+                                     reconnecting and retrying once"
+                                );
+                                if let Err(reconn_err) = self.reconnect().await {
+                                    report_upload_err_if_any(&err, &progress_listener).await?;
+                                    return Err(reconn_err.into());
+                                }
+                            }
+                            Err(err) => {
+                                if is_proxy_transport_error(&err) {
+                                    log::warn!(
+                                        "Invalidating cached fastboot interface after transport error: {err}"
+                                    );
+                                    self.interface = None;
+                                }
+                                report_upload_err_if_any(&err, &progress_listener).await?;
+                                return Err(err);
+                            }
+                        }
+                    }
                     u64::try_from(data.len()).unwrap()
                 }
             };
@@ -1463,6 +1576,119 @@ mod test {
 
         drop(guard);
         stream_fut.await?;
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct QueueTransportFactory {
+        transports: std::collections::VecDeque<TestTransport>,
+        rediscover_count: usize,
+        open_count: usize,
+    }
+
+    impl QueueTransportFactory {
+        fn new(transports: impl IntoIterator<Item = TestTransport>) -> Self {
+            Self {
+                transports: transports.into_iter().collect(),
+                rediscover_count: 0,
+                open_count: 0,
+            }
+        }
+    }
+
+    impl InterfaceFactoryBase<TestTransport> for QueueTransportFactory {
+        async fn open(&mut self) -> Result<TestTransport, InterfaceFactoryError> {
+            self.open_count += 1;
+            Ok(self.transports.pop_front().unwrap_or_else(TestTransport::new))
+        }
+
+        async fn close(&self) {}
+
+        async fn rediscover(&mut self) -> Result<(), InterfaceFactoryError> {
+            self.rediscover_count += 1;
+            Ok(())
+        }
+    }
+
+    impl InterfaceFactory<TestTransport> for QueueTransportFactory {}
+
+    #[fuchsia::test]
+    async fn test_stream_reconnects_and_retries_once_on_transport_error() -> Result<()> {
+        // First transport accepts `Download` and payload bytes (reporting progress), then drops
+        // EOF while waiting for the download ACK.
+        let mut broken = TestTransport::new();
+        broken.push(Reply::Data(8));
+
+        // Second transport completes the retried `StreamFlash` and a subsequent `StreamFill`
+        // that also recovers after one EOF.
+        let mut recovered_flash = TestTransport::new();
+        recovered_flash.extend([
+            Reply::Data(8),
+            Reply::Okay("".to_string()),
+            Reply::Okay("".to_string()),
+            // Next command (`StreamFill`) hits EOF on this connection...
+        ]);
+        let mut recovered_fill = TestTransport::new();
+        recovered_fill.push(Reply::Okay("".to_string()));
+
+        let mut fastboot_client = FastbootProxy {
+            interface: Some(broken),
+            interface_factory: QueueTransportFactory::new([recovered_flash, recovered_fill]),
+            ctx: FastbootContext::new(),
+        };
+
+        let (progress_tx, mut progress_rx) = mpsc::channel(8);
+        let flash_cmd = StreamCommand {
+            offset_bytes: 0,
+            op: StreamOp::Flash {
+                data: bytes::Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]),
+                crc32: 0x9999,
+            },
+        };
+        fastboot_client.stream("fvm", flash_cmd, &progress_tx, Duration::seconds(1)).await?;
+
+        let fill_cmd =
+            StreamCommand { offset_bytes: 8, op: StreamOp::Fill { val: 0, length_bytes: 4096 } };
+        fastboot_client.stream("fvm", fill_cmd, &progress_tx, Duration::seconds(1)).await?;
+        drop(progress_tx);
+
+        let mut events = vec![];
+        while let Some(ev) = progress_rx.recv().await {
+            events.push(ev);
+        }
+        assert_eq!(
+            events,
+            vec![
+                UploadProgress::OnProgress { bytes_written: 8 },
+                UploadProgress::OnProgress { bytes_written: 4096 },
+            ],
+            "retried stream command must not duplicate progress or emit spurious OnError"
+        );
+        assert_eq!(fastboot_client.interface_factory.rediscover_count, 2);
+        assert_eq!(fastboot_client.interface_factory.open_count, 2);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_transport_error_invalidates_cached_interface() -> Result<()> {
+        // Empty transport yields EOF (`ReplyTooShort { reply_len: 0 }`).
+        let broken = TestTransport::new();
+        let mut fresh = TestTransport::new();
+        fresh.push(Reply::Okay("0.4".to_string()));
+
+        let mut fastboot_client = FastbootProxy {
+            interface: Some(broken),
+            interface_factory: QueueTransportFactory::new([fresh]),
+            ctx: FastbootContext::new(),
+        };
+
+        assert!(fastboot_client.get_var("version").await.is_err());
+        assert!(
+            fastboot_client.interface.is_none(),
+            "transport EOF must invalidate cached interface"
+        );
+        assert_eq!(fastboot_client.get_var("version").await?, "0.4");
+        assert_eq!(fastboot_client.interface_factory.open_count, 1);
         Ok(())
     }
 }

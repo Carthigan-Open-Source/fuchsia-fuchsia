@@ -17,9 +17,11 @@ type Result<T> = std::result::Result<T, FfxFastbootError>;
 use assembly_partitions_config::UploadMethod;
 use chrono::{Duration, Utc};
 use ffx_config::EnvironmentContext;
-use ffx_fastboot_interface::fastboot_interface::{FastbootInterface, RebootEvent, UploadProgress};
-use ffx_fastboot_interface::stream::{SparseStreamIterator, StreamCommand, generate_command_list};
-use ffx_fastboot_interface::util::{U32_SIZE, convert_log_err};
+use ffx_fastboot_interface::fastboot_interface::{
+    FastbootError, FastbootInterface, RebootEvent, UploadProgress,
+};
+use ffx_fastboot_interface::stream::{RawStreamIterator, SparseStreamIterator, StreamCommand};
+use ffx_fastboot_interface::util::U32_SIZE;
 use ffx_flash_manifest::{ManifestParams, OemFile, SSH_OEM_COMMAND};
 use futures::prelude::*;
 use futures::try_join;
@@ -28,13 +30,12 @@ use sdk::SdkVersion;
 use sparse::reader::SparseReader;
 use sparse::{build_sparse_writers_streaming, resparse_sparse_img_writers};
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::num::{NonZeroU64, ParseIntError};
 use std::path::PathBuf;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::spawn_blocking;
-use zerocopy::IntoBytes;
 
 pub const MISSING_CREDENTIALS: &str = "The flash manifest is missing the credential files to unlock this device.\n\
      Please unlock the target and try again.";
@@ -245,12 +246,9 @@ async fn flash_basic_impl<T: FastbootInterface>(
         .len();
 
     // Calculate the flashing timeout
-    let min_timeout = min_timeout_secs;
-    let timeout_rate = flash_timeout_rate_mb_per_second;
+    let timeout =
+        FlashTimeouts::new(min_timeout_secs, flash_timeout_rate_mb_per_second).for_bytes(file_size);
     let megabytes = (file_size as f64) / 1_000_000.0;
-    let mut timeout = (megabytes / timeout_rate) as u64;
-    timeout = std::cmp::max(timeout, min_timeout);
-    let timeout = Duration::seconds(timeout as i64);
     log::debug!("Estimated timeout: {}s for {}MB", timeout, megabytes);
 
     // Get as a u32 because of fastboot protocol requirements.
@@ -382,13 +380,44 @@ fn streaming_err_helper(message: String) -> FfxFastbootError {
     FfxFastbootError::StreamingFlash { message }
 }
 
+/// Pre-flight error while preparing a streaming flash iterator.
+#[derive(Debug)]
+enum StreamInitError {
+    /// Target or image parameters cannot use the streaming protocol; single-partition flash may
+    /// safely fall back to `flash_basic_impl` because nothing has been sent yet.
+    Ineligible(String),
+    /// Actionable failure (missing file, corrupt sparse image, image larger than partition) that
+    /// must be propagated directly rather than retried via classical flash.
+    Fatal(Box<FfxFastbootError>),
+}
+
+const _: () = assert!(std::mem::size_of::<StreamInitError>() <= 32);
+
+impl StreamInitError {
+    fn fatal(err: impl Into<FfxFastbootError>) -> Self {
+        Self::Fatal(Box::new(err.into()))
+    }
+}
+
+impl From<StreamInitError> for FfxFastbootError {
+    fn from(err: StreamInitError) -> Self {
+        match err {
+            StreamInitError::Ineligible(msg) => streaming_err_helper(msg),
+            StreamInitError::Fatal(e) => *e,
+        }
+    }
+}
+
+/// Commands that stream a partition image. Reading the image may fail.
+type StreamCommands = Box<dyn Iterator<Item = std::io::Result<StreamCommand>> + Send>;
+
 fn create_streaming_iter(
     filepath: &str,
     max_download_bytes: u64,
     segment_size_bytes: u64,
     partition_start_byte: u64,
     partition_size_bytes: u64,
-) -> Result<(Box<dyn Iterator<Item = StreamCommand> + Send>, u64)> {
+) -> std::result::Result<(StreamCommands, u64), StreamInitError> {
     log::info!(
         "Fastboot streaming download segment limit: {} bytes ({:.2} MiB)",
         max_download_bytes,
@@ -396,68 +425,88 @@ fn create_streaming_iter(
     );
 
     if max_download_bytes > u64::from(u32::MAX) || max_download_bytes % U32_SIZE != 0 {
-        return Err(streaming_err_helper(format!("Bad max download size: {max_download_bytes}")));
+        return Err(StreamInitError::Ineligible(format!(
+            "Bad max download size: {max_download_bytes}"
+        )));
     }
 
     if segment_size_bytes == 0 || segment_size_bytes % U32_SIZE != 0 {
-        return Err(streaming_err_helper(format!(
+        return Err(StreamInitError::Ineligible(format!(
             "Bad streaming segment size: {segment_size_bytes}"
         )));
     }
 
     if segment_size_bytes > max_download_bytes {
-        return Err(streaming_err_helper(format!(
+        return Err(StreamInitError::Ineligible(format!(
             "Max download < segment size: {max_download_bytes} < {segment_size_bytes}"
         )));
     }
 
+    // Splits large data into whole segments, so that each command starts on a segment boundary,
+    // e.g. a block of the device's storage, if the partition does.
+    let max_download_bytes = max_download_bytes - max_download_bytes % segment_size_bytes;
+
     if partition_start_byte % U32_SIZE != 0 {
-        return Err(streaming_err_helper(format!("Bad partition start: {partition_start_byte}")));
+        return Err(StreamInitError::Ineligible(format!(
+            "Bad partition start: {partition_start_byte}"
+        )));
     }
 
-    let mut file_handle = File::open(&filepath)
-        .map_err(|e| FfxFastbootError::FileOpen { path: PathBuf::from(&filepath), source: e })?;
-    let (commands, expanded_file_size): (Box<dyn Iterator<Item = StreamCommand> + Send>, u64) =
-        if let Ok(sparse_reader) = SparseReader::new(file_handle.try_clone()?) {
-            let iter = SparseStreamIterator::new(max_download_bytes, sparse_reader);
-            let expanded_size = iter.get_expanded_size();
+    let file_handle = File::open(&filepath).map_err(|e| {
+        StreamInitError::fatal(FfxFastbootError::FileOpen {
+            path: PathBuf::from(&filepath),
+            source: e,
+        })
+    })?;
+    let expected = file_handle
+        .metadata()
+        .map_err(|e| {
+            StreamInitError::fatal(FfxFastbootError::FileMetadata {
+                path: PathBuf::from(&filepath),
+                source: e,
+            })
+        })?
+        .len();
 
-            (Box::new(iter), expanded_size)
-        } else {
-            let expected = file_handle
-                .metadata()
-                .map_err(|e| FfxFastbootError::FileMetadata {
-                    path: PathBuf::from(&filepath),
-                    source: e,
-                })?
-                .len();
+    let mut reader = BufReader::new(file_handle);
+    let is_sparse = match SparseReader::is_sparse_file(&mut reader) {
+        Ok(is_sparse) => is_sparse,
+        Err(_) => {
+            reader.seek(SeekFrom::Start(0)).map_err(StreamInitError::fatal)?;
+            false
+        }
+    };
 
-            if expected % U32_SIZE != 0 {
-                log::debug!("Un-streamable file size: {expected}");
-                return Err(streaming_err_helper(format!(
-                    "File size is not a multiple of {U32_SIZE}: {expected}"
-                )));
-            }
-            // The file contents is a Vec<u32> because 'fill' value checks compare u32 values,
-            // and it's easier to start with a stricter alignment and loosen it when required.
-            let mut file_contents = vec![0u32; convert_log_err(expected / U32_SIZE)?];
-            file_handle.read_exact(file_contents.as_mut_slice().as_mut_bytes())?;
+    let (commands, expanded_file_size): (StreamCommands, u64) = if is_sparse {
+        let sparse_reader = SparseReader::new(reader).map_err(StreamInitError::fatal)?;
+        let iter = SparseStreamIterator::new(max_download_bytes, sparse_reader);
+        let expanded_size = iter.get_expanded_size();
 
-            let commands = generate_command_list(
-                file_contents.into_boxed_slice(),
-                max_download_bytes,
-                segment_size_bytes,
-                partition_start_byte,
-            );
+        (Box::new(iter), expanded_size)
+    } else {
+        if expected % U32_SIZE != 0 {
+            log::debug!("Un-streamable file size: {expected}");
+            return Err(StreamInitError::Ineligible(format!(
+                "File size is not a multiple of {U32_SIZE}: {expected}"
+            )));
+        }
+        let iter = RawStreamIterator::new(
+            reader,
+            expected,
+            max_download_bytes,
+            segment_size_bytes,
+            partition_start_byte,
+        )
+        .map_err(StreamInitError::fatal)?;
 
-            (Box::new(commands.into_iter()), expected)
-        };
+        (Box::new(iter), expected)
+    };
 
     // Must complete check host side because device never knows the full image size.
     if partition_size_bytes < expanded_file_size {
-        return Err(streaming_err_helper(format!(
+        return Err(StreamInitError::fatal(streaming_err_helper(format!(
             "Tried to stream a {expanded_file_size} byte image to a {partition_size_bytes} byte partition"
-        )));
+        ))));
     }
 
     Ok((commands, expanded_file_size))
@@ -465,8 +514,9 @@ fn create_streaming_iter(
 
 struct StreamerTask<'a> {
     partition_name: &'a str,
-    init_rx: Option<oneshot::Receiver<Result<u64>>>,
-    cmd_rx: Receiver<StreamCommand>,
+    init_rx: Option<oneshot::Receiver<std::result::Result<u64, StreamInitError>>>,
+    expanded_file_size: Option<u64>,
+    cmd_rx: Receiver<std::io::Result<StreamCommand>>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -480,11 +530,12 @@ impl<'a> StreamerTask<'a> {
         partition_size_bytes: u64,
     ) -> Self {
         let (init_tx, init_rx) = oneshot::channel();
-        // Handwavy constant: good enough for some concurrency,
-        // not so much as to bloat memory.
-        let (cmd_tx, cmd_rx) = mpsc::channel(3);
+        // Capacity 1 keeps one pre-hashed command ready while the active command uploads over the
+        // wire; reserving the slot before advancing `commands` bounds host RAM to at most two
+        // `max_download_bytes` buffers instead of five.
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
         let handle = spawn_blocking(move || {
-            let (commands, expanded_file_size) = match create_streaming_iter(
+            let (mut commands, expanded_file_size) = match create_streaming_iter(
                 &filepath,
                 max_download_bytes,
                 segment_size_bytes,
@@ -500,19 +551,42 @@ impl<'a> StreamerTask<'a> {
 
             if init_tx.send(Ok(expanded_file_size)).is_err() {
                 return;
-            };
-            let _ = commands.into_iter().try_for_each(|cmd| cmd_tx.blocking_send(cmd));
+            }
+            while let Ok(permit) = futures::executor::block_on(cmd_tx.reserve()) {
+                let Some(cmd) = commands.next() else {
+                    break;
+                };
+                let failed = cmd.is_err();
+                permit.send(cmd);
+                if failed {
+                    break;
+                }
+            }
         });
 
-        Self { partition_name, init_rx: Some(init_rx), cmd_rx, handle }
+        Self { partition_name, init_rx: Some(init_rx), expanded_file_size: None, cmd_rx, handle }
     }
 
-    async fn wait_initialized(&mut self) -> Result<u64> {
-        self.init_rx
+    async fn wait_initialized(&mut self) -> std::result::Result<u64, StreamInitError> {
+        if let Some(size) = self.expanded_file_size {
+            return Ok(size);
+        }
+        let size = self
+            .init_rx
             .take()
-            .ok_or_else(|| streaming_err_helper("StreamerTask already initialized".to_string()))?
+            .ok_or_else(|| {
+                StreamInitError::fatal(streaming_err_helper(
+                    "StreamerTask already initialized".to_string(),
+                ))
+            })?
             .await
-            .map_err(|e| streaming_err_helper(format!("Streamer init task failed: {e}")))?
+            .map_err(|e| {
+                StreamInitError::fatal(streaming_err_helper(format!(
+                    "Streamer init task failed: {e}"
+                )))
+            })??;
+        self.expanded_file_size = Some(size);
+        Ok(size)
     }
 }
 
@@ -520,7 +594,7 @@ async fn stream_partition_task<'a, T: FastbootInterface>(
     messenger: &Sender<Event>,
     mut streamer_task: StreamerTask<'a>,
     fastboot_interface: &mut T,
-    timeout: Duration,
+    timeouts: FlashTimeouts,
 ) -> Result<()> {
     let expanded_file_size = streamer_task.wait_initialized().await?;
     let StreamerTask { partition_name, cmd_rx, handle, .. } = streamer_task;
@@ -538,13 +612,18 @@ async fn stream_partition_task<'a, T: FastbootInterface>(
     };
 
     let mut stream_task = async |prog_client: Sender<UploadProgress>,
-                                 mut cmd_server: Receiver<StreamCommand>|
+                                 mut cmd_server: Receiver<std::io::Result<StreamCommand>>|
            -> Result<()> {
         prog_client
             .send(UploadProgress::OnStarted { size: expanded_file_size })
             .await
             .map_err(|e| FfxFastbootError::StreamingFlash { message: e.to_string() })?;
         while let Some(command) = cmd_server.recv().await {
+            let command = command.map_err(|e| {
+                std::io::Error::new(e.kind(), format!("reading the {partition_name} image: {e}"))
+            })?;
+            // Large commands, e.g. long fills, take a while to write.
+            let timeout = timeouts.for_bytes(command.length_bytes());
             fastboot_interface.stream(partition_name, command, &prog_client, timeout).await?;
         }
         prog_client
@@ -581,41 +660,52 @@ async fn stream_partition_task<'a, T: FastbootInterface>(
     Ok(())
 }
 
-async fn streaming_flash_impl<T: FastbootInterface>(
-    messenger: &Sender<Event>,
-    name: &str,
-    filepath: &str,
-    fastboot_interface: &mut T,
-    segment_size_bytes: u64,
-    partition_start_byte: u64,
-    partition_size_bytes: u64,
-    timeout: Duration,
-    override_max_download_size: Option<NonZeroU64>,
-) -> Result<()> {
-    let max_download_bytes: u64 = match override_max_download_size {
-        Some(omds) => omds.into(),
-        None => NonZeroU64::new(
-            get_hex_int::<u32>(MAX_DOWNLOAD_SIZE_VAR, fastboot_interface).await?.into(),
-        )
-        .ok_or_else(|| streaming_err_helper(format!("Max download size of 0")))?
-        .into(),
-    };
+/// Timeouts of flash operations: at least `min_secs`, and longer for large writes, which are
+/// expected to proceed at `rate_mb_per_second` or faster.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FlashTimeouts {
+    min_secs: u64,
+    rate_mb_per_second: f64,
+}
 
-    // Offload both Streamer::create (disk read + command list generation) and command iteration
-    // (disk I/O + CRC32 hashing) to a blocking thread so neither stalls the async runtime.
-    let streamer_task = StreamerTask::spawn(
-        name,
-        filepath.to_owned(),
-        max_download_bytes,
-        segment_size_bytes,
-        partition_start_byte,
-        partition_size_bytes,
-    );
-    stream_partition_task(messenger, streamer_task, fastboot_interface, timeout).await
+impl FlashTimeouts {
+    /// Upper bound of the timeouts, which keeps them representable.
+    const MAX_SECS: u64 = 24 * 60 * 60;
+
+    fn new(min_secs: u64, rate_mb_per_second: f64) -> Self {
+        Self { min_secs, rate_mb_per_second }
+    }
+
+    /// Returns the timeout of an operation that writes `bytes` bytes.
+    fn for_bytes(&self, bytes: u64) -> Duration {
+        let megabytes = bytes as f64 / 1_000_000.0;
+        // Float to integer casts saturate, and map NaN to 0.
+        let secs = match self.rate_mb_per_second > 0.0 {
+            true => (megabytes / self.rate_mb_per_second) as u64,
+            false => 0,
+        };
+        let secs = secs.max(self.min_secs).min(Self::MAX_SECS);
+        // `secs` is at most `MAX_SECS`, so it fits in an i64.
+        Duration::seconds(secs as i64)
+    }
 }
 
 fn parameterized_var(base: &str, parameter: &str) -> String {
     format!("{}:{}", base, parameter)
+}
+
+async fn probe_streaming_var<T: FromHexStr>(
+    variable: &str,
+    interface: &mut impl FastbootInterface,
+) -> Result<Option<T>> {
+    match get_hex_int::<T>(variable, interface).await {
+        Ok(val) => Ok(Some(val)),
+        Err(
+            FfxFastbootError::Interface(FastbootError::GetVariableError { .. })
+            | FfxFastbootError::IntegerParse(_),
+        ) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 pub async fn flash_partition_impl<T: FastbootInterface>(
@@ -628,34 +718,47 @@ pub async fn flash_partition_impl<T: FastbootInterface>(
     override_max_download_size: Option<NonZeroU64>,
     streaming_flash: bool,
 ) -> Result<()> {
-    let mut try_flash_stream = async || {
-        if let Ok(segment_size) = get_hex_int::<u32>(STREAM_SEGMENT_SIZE, fb_intf).await
-            && let Ok(partition_start) =
-                get_hex_int::<u64>(parameterized_var(PARTITION_START, name).as_str(), fb_intf).await
-            && let Ok(partition_size) =
-                get_hex_int::<u64>(parameterized_var(PARTITION_SIZE, name).as_str(), fb_intf).await
-        {
-            streaming_flash_impl(
-                &messenger,
+    if streaming_flash
+        && let Some(segment_size) = probe_streaming_var::<u32>(STREAM_SEGMENT_SIZE, fb_intf).await?
+        && let Some(partition_start) =
+            probe_streaming_var::<u64>(parameterized_var(PARTITION_START, name).as_str(), fb_intf)
+                .await?
+        && let Some(partition_size) =
+            probe_streaming_var::<u64>(parameterized_var(PARTITION_SIZE, name).as_str(), fb_intf)
+                .await?
+    {
+        let max_download_bytes: u64 = match override_max_download_size {
+            Some(omds) => omds.into(),
+            None => get_hex_int::<u32>(MAX_DOWNLOAD_SIZE_VAR, fb_intf).await?.into(),
+        };
+        if let Some(max_download_bytes) = NonZeroU64::new(max_download_bytes) {
+            let mut streamer_task = StreamerTask::spawn(
                 name,
-                file_to_upload,
-                fb_intf,
+                file_to_upload.to_owned(),
+                max_download_bytes.into(),
                 segment_size.into(),
                 partition_start,
                 partition_size,
-                Duration::seconds(min_timeout_secs.try_into().unwrap()),
-                override_max_download_size,
-            )
-            .await
-            .inspect_err(|e| log::error!("Streaming flash error: {e}"))
-            .map(|_| true)
-        } else {
-            Ok(false)
+            );
+            match streamer_task.wait_initialized().await {
+                Ok(_) => {
+                    let timeouts =
+                        FlashTimeouts::new(min_timeout_secs, flash_timeout_rate_mb_per_second);
+                    return stream_partition_task(&messenger, streamer_task, fb_intf, timeouts)
+                        .await;
+                }
+                Err(StreamInitError::Ineligible(reason)) => {
+                    let _ = streamer_task.handle.await;
+                    log::info!(
+                        "Partition {name} ineligible for streaming flash ({reason}); falling back to standard flash"
+                    );
+                }
+                Err(StreamInitError::Fatal(err)) => {
+                    let _ = streamer_task.handle.await;
+                    return Err(*err);
+                }
+            }
         }
-    };
-
-    if streaming_flash && let Ok(true) = try_flash_stream().await {
-        return Ok(());
     }
 
     flash_basic_impl(
@@ -880,6 +983,7 @@ pub async fn flash_partitions<F: FileResolver + Sync, P: Partition, T: FastbootI
             fastboot_interface,
             segment_size,
             min_timeout_secs,
+            flash_timeout_rate_mb_per_second,
         )
         .await
     } else {
@@ -934,6 +1038,7 @@ pub async fn flash_partitions_stream<F: FileResolver + Sync, P: Partition, T: Fa
     fastboot_interface: &mut T,
     stream_segment_size: u64,
     min_timeout_secs: u64,
+    flash_timeout_rate_mb_per_second: f64,
 ) -> Result<()> {
     let resolved_partitions =
         resolve_partitions(partitions, file_resolver, fastboot_interface).await?;
@@ -946,9 +1051,9 @@ pub async fn flash_partitions_stream<F: FileResolver + Sync, P: Partition, T: Fa
     )
     .ok_or_else(|| streaming_err_helper(format!("Max download size of 0")))?
     .into();
-    let timeout = Duration::seconds(min_timeout_secs.try_into().unwrap());
+    let timeouts = FlashTimeouts::new(min_timeout_secs, flash_timeout_rate_mb_per_second);
 
-    let mut streamers = Vec::new();
+    let mut partition_ranges = Vec::new();
     for (name, file_to_upload) in resolved_partitions {
         let partition_size = get_hex_int::<u64>(
             parameterized_var(PARTITION_SIZE, name).as_str(),
@@ -960,26 +1065,28 @@ pub async fn flash_partitions_stream<F: FileResolver + Sync, P: Partition, T: Fa
             fastboot_interface,
         )
         .await?;
-
-        // TODO(b/563034381): This is mildly problematic right now because raw image
-        // stream iterators read the entire file into memory and then chunk it out.
-        // Constructing raw stream iterators incrementally is part of a followup,
-        // which will bound the size of a raw image stream iterator to the
-        // max of the sizes of all its flash segments.
-        let streamer_task = StreamerTask::spawn(
-            name,
-            file_to_upload,
-            max_download_bytes,
-            stream_segment_size,
-            partition_start,
-            partition_size,
-        );
-
-        streamers.push(streamer_task);
+        partition_ranges.push((name, file_to_upload, partition_start, partition_size));
     }
 
-    for streamer_task in streamers {
-        stream_partition_task(messenger, streamer_task, fastboot_interface, timeout).await?;
+    let mut streamers = partition_ranges.into_iter().map(
+        |(name, file_to_upload, partition_start, partition_size)| {
+            StreamerTask::spawn(
+                name,
+                file_to_upload,
+                max_download_bytes,
+                stream_segment_size,
+                partition_start,
+                partition_size,
+            )
+        },
+    );
+
+    // Prepares the commands of the next partition while the current one streams, but no further
+    // ahead, which bounds memory use.
+    let mut next_streamer = streamers.next();
+    while let Some(streamer_task) = next_streamer {
+        next_streamer = streamers.next();
+        stream_partition_task(messenger, streamer_task, fastboot_interface, timeouts).await?;
     }
 
     Ok(())
@@ -1243,6 +1350,37 @@ mod test {
     }
 
     impl InterfaceFactory<TestTransport> for TestTransportFactory {}
+
+    async fn streaming_flash_impl<T: FastbootInterface>(
+        messenger: &Sender<Event>,
+        name: &str,
+        filepath: &str,
+        fastboot_interface: &mut T,
+        segment_size_bytes: u64,
+        partition_start_byte: u64,
+        partition_size_bytes: u64,
+        timeouts: FlashTimeouts,
+        override_max_download_size: Option<NonZeroU64>,
+    ) -> Result<()> {
+        let max_download_bytes: u64 = match override_max_download_size {
+            Some(omds) => omds.into(),
+            None => NonZeroU64::new(
+                get_hex_int::<u32>(MAX_DOWNLOAD_SIZE_VAR, fastboot_interface).await?.into(),
+            )
+            .ok_or_else(|| streaming_err_helper(format!("Max download size of 0")))?
+            .into(),
+        };
+
+        let streamer_task = StreamerTask::spawn(
+            name,
+            filepath.to_owned(),
+            max_download_bytes,
+            segment_size_bytes,
+            partition_start_byte,
+            partition_size_bytes,
+        );
+        stream_partition_task(messenger, streamer_task, fastboot_interface, timeouts).await
+    }
 
     async fn flash_partition<F: FileResolver + Sync, T: FastbootInterface>(
         messenger: Sender<Event>,
@@ -1528,7 +1666,6 @@ mod test {
     }
 
     #[fuchsia::test]
-    #[ignore]
     async fn test_stream_flash() -> Result<()> {
         const SEGMENT_SIZE_BYTES: usize = 0x4000;
 
@@ -1618,7 +1755,6 @@ mod test {
     }
 
     #[fuchsia::test]
-    #[ignore]
     async fn test_stream_flash_sparse_image() -> Result<()> {
         let raw = (0u8..=255).cycle().take(4096);
         let data = multi_chain!(raw.clone(), raw.clone(), raw.clone(), raw.clone())
@@ -1743,7 +1879,7 @@ mod test {
             0x1000,
             0x2000,
             0x1000000,
-            Duration::seconds(360),
+            FlashTimeouts::new(360, 1000.0),
             None,
         )
         .await;
@@ -1833,6 +1969,7 @@ mod test {
             &mut fastboot_client,
             4096,
             360,
+            1000.0,
         )
         .await?;
         drop(var_client);
@@ -1881,6 +2018,23 @@ mod test {
     }
 
     #[fuchsia::test]
+    fn test_flash_timeouts() {
+        let timeouts = FlashTimeouts::new(60, 2.0);
+        assert_eq!(timeouts.for_bytes(0), Duration::seconds(60));
+        assert_eq!(timeouts.for_bytes(64 << 20), Duration::seconds(60));
+        // 1 GB at 2 MB/s.
+        assert_eq!(timeouts.for_bytes(1_000_000_000), Duration::seconds(500));
+        // Without a valid rate, the minimum applies.
+        assert_eq!(FlashTimeouts::new(60, 0.0).for_bytes(1 << 40), Duration::seconds(60));
+        assert_eq!(FlashTimeouts::new(60, f64::NAN).for_bytes(1 << 40), Duration::seconds(60));
+        // Timeouts are capped.
+        assert_eq!(
+            FlashTimeouts::new(60, 1e-9).for_bytes(u64::MAX),
+            Duration::seconds(24 * 60 * 60)
+        );
+    }
+
+    #[fuchsia::test]
     async fn test_stream_flash_respects_override_max_download_size() -> Result<()> {
         let buf = (0u8..=255).cycle().take(0x4000).collect::<Vec<_>>();
         let (mut file, tmp_path) = NamedTempFile::new().unwrap().into_parts();
@@ -1920,7 +2074,7 @@ mod test {
             0x1000,
             0x2000,
             0x1000000,
-            Duration::seconds(360),
+            FlashTimeouts::new(360, 1000.0),
             NonZeroU64::new(0x2000),
         )
         .await?;
@@ -1950,6 +2104,7 @@ mod test {
             &mut mock,
             4096,
             360,
+            1000.0,
         )
         .await?;
 
@@ -2110,6 +2265,149 @@ mod test {
             flash_partitions(&messenger, &mut resolver, &partitions, &mut mock, 360, 1000.0, true)
                 .await;
         assert!(res.is_err());
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_flash_single_partition_mid_stream_failure_does_not_fallback() -> Result<()> {
+        let buf = (0u8..=255).cycle().take(0x2000).collect::<Vec<_>>();
+        let (mut file, tmp_path) = NamedTempFile::new().unwrap().into_parts();
+        file.write_all(&buf).unwrap();
+        file.flush().unwrap();
+
+        let mut test_transport = TestTransport::new();
+        test_transport.extend([
+            Reply::Okay("0x1000".to_owned()),           // Stream segment size
+            Reply::Okay("0x2000".to_owned()),           // Partition zircon_a start
+            Reply::Okay("0x1000000".to_owned()),        // Partition zircon_a size
+            Reply::Okay("0x2000".to_owned()),           // Max download size
+            Reply::Data(0x2000),                        // Download request
+            Reply::Okay("".to_owned()),                 // Download ack
+            Reply::Fail("disk write error".to_owned()), // StreamFlash fails mid-stream
+        ]);
+        let mut fastboot_client =
+            FastbootProxy::new("stream".to_string(), test_transport, TestTransportFactory {});
+
+        let (messenger, mut rx) = mpsc::channel(20);
+        let res = flash_partition_impl(
+            messenger,
+            "zircon_a",
+            tmp_path.to_str().unwrap(),
+            &mut fastboot_client,
+            360,
+            1000.0,
+            None,
+            true,
+        )
+        .await;
+
+        assert!(res.is_err(), "mid-stream failure must propagate instead of falling back");
+        while let Some(ev) = rx.recv().await {
+            assert!(
+                !matches!(ev, Event::FlashPartition { .. }),
+                "unexpected fallback to flash_basic_impl: {ev:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_flash_single_partition_oversized_image_does_not_fallback() -> Result<()> {
+        let buf = vec![0xabu8; 0x4000];
+        let (mut file, tmp_path) = NamedTempFile::new().unwrap().into_parts();
+        file.write_all(&buf).unwrap();
+        file.flush().unwrap();
+
+        let (state, mut mock) = setup();
+        state.lock().unwrap().set_multiple_vars([
+            (STREAM_SEGMENT_SIZE, "0x1000"),
+            (MAX_DOWNLOAD_SIZE_VAR, "0x4000"),
+            ("partition-start:zircon_a", "0x2000"),
+            ("partition-size:zircon_a", "0x2000"), // Smaller than 0x4000 image
+        ]);
+
+        let (messenger, _rx) = mpsc::channel(20);
+        let res = flash_partition_impl(
+            messenger,
+            "zircon_a",
+            tmp_path.to_str().unwrap(),
+            &mut mock,
+            360,
+            1000.0,
+            None,
+            true,
+        )
+        .await;
+
+        assert!(matches!(res, Err(FfxFastbootError::StreamingFlash { .. })));
+        // MAX_DOWNLOAD_SIZE_VAR was queried once for streaming, NOT a second time for basic flash.
+        assert_eq!(state.lock().unwrap().get_var_call_count(MAX_DOWNLOAD_SIZE_VAR), (true, 1));
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_flash_single_partition_unaligned_raw_file_falls_back_to_basic() -> Result<()> {
+        // 10 bytes is not a multiple of U32_SIZE (4), so streaming is ineligible pre-flight.
+        let (mut file, tmp_path) = NamedTempFile::new().unwrap().into_parts();
+        file.write_all(&[1u8; 10]).unwrap();
+        file.flush().unwrap();
+
+        let (state, mut mock) = setup();
+        state.lock().unwrap().set_multiple_vars([
+            (STREAM_SEGMENT_SIZE, "0x1000"),
+            (MAX_DOWNLOAD_SIZE_VAR, "0x4000"),
+            ("partition-start:zircon_a", "0x2000"),
+            ("partition-size:zircon_a", "0x10000"),
+        ]);
+
+        let (messenger, mut rx) = mpsc::channel(20);
+        flash_partition_impl(
+            messenger,
+            "zircon_a",
+            tmp_path.to_str().unwrap(),
+            &mut mock,
+            360,
+            1000.0,
+            None,
+            true,
+        )
+        .await?;
+
+        let mut ready_count = 0;
+        let mut basic_flashed = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                Event::Upload(UploadProgress::OnReady { .. }) => ready_count += 1,
+                Event::FlashPartition { partition_name } if partition_name == "zircon_a" => {
+                    basic_flashed = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(basic_flashed, "ineligible unaligned raw file should fall back to basic flash");
+        assert_eq!(ready_count, 1, "OnReady should only be emitted once by basic flash");
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_create_streaming_iter_rejects_corrupt_sparse_image() -> Result<()> {
+        let raw = vec![0x55u8; 4096].into_boxed_slice();
+        let builder = SparseImageBuilder::new().add_source(DataSource::Buffer(raw));
+        let mut sparse_bytes = vec![0u8; builder.built_size().try_into().unwrap()];
+        builder.build(&mut std::io::Cursor::new(&mut sparse_bytes[..])).unwrap();
+        // Keep the valid 28-byte sparse header, but truncate inside the 12-byte chunk header so
+        // `SparseReader::new` fails while total file length (32 bytes) is still a multiple of 4.
+        sparse_bytes.truncate(32);
+
+        let (mut file, tmp_path) = NamedTempFile::new().unwrap().into_parts();
+        file.write_all(&sparse_bytes).unwrap();
+        file.flush().unwrap();
+
+        let res = create_streaming_iter(tmp_path.to_str().unwrap(), 0x4000, 0x1000, 0, 0x10000);
+        assert!(
+            matches!(res, Err(StreamInitError::Fatal(err)) if matches!(*err, FfxFastbootError::Sparse(_))),
+            "corrupt sparse image must fail with SparseError rather than raw fallback"
+        );
         Ok(())
     }
 }
