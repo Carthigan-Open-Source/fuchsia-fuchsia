@@ -1737,7 +1737,7 @@ impl GetPmtuIpExt for Ipv4 {
     ) -> Option<Mtu> {
         let local_ip = PmtuSrcAddr::new(local_ip).unwrap();
         let remote_ip = PmtuDstAddr::new(remote_ip).unwrap();
-        state.ipv4().inner.pmtu_cache().lock().get_pmtu(local_ip, remote_ip)
+        state.ipv4().inner.pmtu_cache().lock().get_pmtu(local_ip, remote_ip).map(|mtu| mtu.get())
     }
 }
 
@@ -1749,7 +1749,7 @@ impl GetPmtuIpExt for Ipv6 {
     ) -> Option<Mtu> {
         let local_ip = PmtuSrcAddr::new(local_ip).unwrap();
         let remote_ip = PmtuDstAddr::new(remote_ip).unwrap();
-        state.ipv6().inner.pmtu_cache().lock().get_pmtu(local_ip, remote_ip)
+        state.ipv6().inner.pmtu_cache().lock().get_pmtu(local_ip, remote_ip).map(|mtu| mtu.get())
     }
 }
 

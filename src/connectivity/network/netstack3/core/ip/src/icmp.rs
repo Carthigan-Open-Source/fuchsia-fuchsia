@@ -8,13 +8,13 @@ pub mod counters;
 
 use alloc::boxed::Box;
 use core::fmt::Debug;
-use core::num::{NonZeroU8, NonZeroU16};
+use core::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 
 use lock_order::lock::{OrderedLockAccess, OrderedLockRef};
 use log::{debug, error, trace};
 use net_types::ip::{
-    GenericOverIp, Ip, IpMarked, Ipv4, Ipv4Addr, Ipv4SourceAddr, Ipv6, Ipv6Addr, Ipv6SourceAddr,
-    Mtu, SubnetError,
+    GenericOverIp, Ip, IpMarked, Ipv4, Ipv4Addr, Ipv4SourceAddr, Ipv6, Ipv6Addr, Ipv6Mtu,
+    Ipv6SourceAddr, Mtu, SubnetError,
 };
 use net_types::{
     LinkLocalAddress, LinkLocalUnicastAddr, MulticastAddr, MulticastAddress, SpecifiedAddr,
@@ -66,7 +66,7 @@ use crate::internal::device::{
 };
 use crate::internal::icmp::counters::{IcmpCountersIpExt, IcmpRxCounters, IcmpTxCounters};
 use crate::internal::local_delivery::{IpHeaderInfo, LocalDeliveryPacketInfo, ReceiveIpPacketMeta};
-use crate::internal::path_mtu::{PmtuDstAddr, PmtuHandler, PmtuSrcAddr};
+use crate::internal::path_mtu::{self, PmtuDstAddr, PmtuHandler, PmtuSrcAddr};
 use crate::internal::socket::{
     DelegatedRouteResolutionOptions, DelegatedSendOptions, IpSocketArgs, IpSocketHandler,
     OptionDelegationMarker, RouteResolutionOptions, SendOptions,
@@ -1152,57 +1152,17 @@ impl<
                                 original_packet.src_ip(),
                                 original_packet.dst_ip(),
                             )?;
-                            if let Some(next_hop_mtu) = dest_unreachable.message().next_hop_mtu() {
-                                // `update_pmtu_if_less` will only update the
-                                // PMTU if the Dest Unreachable message's MTU
-                                // field had a value that was at least the IPv4
-                                // minimum MTU (which is required by IPv4 RFC
-                                // 791).
-                                core_ctx.update_pmtu_if_less(
+                            match path_mtu::pmtu_from_icmpv4_fragmentation_required(
+                                dest_unreachable.message(),
+                                original_packet.total_len(),
+                            ) {
+                                Some(new_mtu) => Some(core_ctx.update_pmtu_if_less(
                                     bindings_ctx,
                                     src_ip,
                                     dst_ip,
-                                    Mtu::new(u32::from(next_hop_mtu.get())),
-                                )
-                            } else {
-                                // If the Next-Hop MTU from an incoming ICMP
-                                // message is `0`, then we assume the source
-                                // node of the ICMP message does not implement
-                                // RFC 1191 and therefore does not actually use
-                                // the Next-Hop MTU field and still considers it
-                                // as an unused field.
-                                //
-                                // In this case, the only information we have is
-                                // the size of the original IP packet that was
-                                // too big (the original packet header should be
-                                // included in the ICMP response). Here we will
-                                // simply reduce our PMTU estimate to a value
-                                // less than the total length of the original
-                                // packet. See RFC 1191 Section 5.
-                                //
-                                // `update_pmtu_next_lower` may return an error,
-                                // but it will only happen if no valid lower
-                                // value exists from the original packet's
-                                // length. It is safe to silently ignore the
-                                // error when we have no valid lower PMTU value
-                                // as the node from `src_ip` would not be IP RFC
-                                // compliant and we expect this to be very rare
-                                // (for IPv4, the lowest MTU value for a link
-                                // can be 68 bytes).
-                                let total_len = original_packet.total_len();
-
-                                trace!(
-                                    "<IcmpIpTransportContext as IpTransportContext<Ipv4>>::\
-                                    receive_ip_packet: Next-Hop MTU is 0 so using the next best \
-                                    PMTU value from {total_len}"
-                                );
-
-                                core_ctx.update_pmtu_next_lower(
-                                    bindings_ctx,
-                                    src_ip,
-                                    dst_ip,
-                                    Mtu::new(u32::from(total_len)),
-                                )
+                                    new_mtu,
+                                )),
+                                None => core_ctx.get_pmtu(src_ip, dst_ip),
                             }
                         }
                         Err(_) => {
@@ -1217,13 +1177,13 @@ impl<
                             None
                         }
                     });
-                    mtu.and_then(|mtu| {
-                        let mtu = u16::try_from(mtu.get()).unwrap_or(u16::MAX);
-                        let mtu = NonZeroU16::new(mtu)?;
-                        Some(Icmpv4ErrorCode::DestUnreachable(
+                    mtu.map(|mtu| {
+                        let mtu =
+                            NonZeroU16::try_from(NonZeroU32::from(mtu)).unwrap_or(NonZeroU16::MAX);
+                        Icmpv4ErrorCode::DestUnreachable(
                             dest_unreachable.code(),
                             IcmpDestUnreachable::new_for_frag_req(mtu),
-                        ))
+                        )
                     })
                 } else {
                     Some(Icmpv4ErrorCode::DestUnreachable(
@@ -2101,11 +2061,6 @@ impl<
                 // destination of the original packet. Ignore the source
                 // of the ICMP packet, which may well be an intermediate
                 // router.
-                //
-                // `update_pmtu_if_less` will only update the PMTU if the
-                // Packet Too Big message's MTU field had a value that was
-                // at least the IPv6 minimum MTU (which is required by IPv6
-                // RFC 8200).
                 let mtu = packet_too_big.with_original_packet(|res| match res {
                     Ok(original_packet) => {
                         let (src_ip, dst_ip) = pmtu_path_from_original_packet::<Ipv6, _>(
@@ -2114,12 +2069,19 @@ impl<
                             original_packet.src_ip(),
                             original_packet.dst_ip(),
                         )?;
-                        core_ctx.update_pmtu_if_less(
-                            bindings_ctx,
-                            src_ip,
-                            dst_ip,
-                            Mtu::new(packet_too_big.message().mtu()),
-                        )
+                        // MTUs smaller than the IPv6 minimum link MTU (which
+                        // is required by RFC 8200) are not applied to the
+                        // cache. Still deliver the error with the current
+                        // PMTU for the path, if any.
+                        match Ipv6Mtu::new(Mtu::new(packet_too_big.message().mtu())) {
+                            Some(new_mtu) => Some(core_ctx.update_pmtu_if_less(
+                                bindings_ctx,
+                                src_ip,
+                                dst_ip,
+                                new_mtu,
+                            )),
+                            None => core_ctx.get_pmtu(src_ip, dst_ip),
+                        }
                     }
                     Err(_) => {
                         debug!("Ignoring Packet Too Big with an unparseable original IPv6 packet");
@@ -2132,7 +2094,7 @@ impl<
                         bindings_ctx,
                         device,
                         &packet_too_big,
-                        Icmpv6ErrorCode::PacketTooBig(mtu),
+                        Icmpv6ErrorCode::PacketTooBig(mtu.get()),
                     );
                 }
             }
