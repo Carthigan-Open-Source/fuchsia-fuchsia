@@ -13,6 +13,7 @@ group("tests") {
 if (is_host) {
   python_library("zxdb_dap") {
     library_name = "zxdb_dap"
+    source_root = "zxdb_dap"
     sources = [
       "__init__.py",
       "models.py",

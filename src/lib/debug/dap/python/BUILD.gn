@@ -16,6 +16,7 @@ group("tests") {
 if (is_host) {
   python_library("lib") {
     library_name = "pydap"
+    source_root = "pydap"
     sources = [
       "__init__.py",
       "client.py",
