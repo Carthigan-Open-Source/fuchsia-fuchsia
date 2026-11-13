@@ -7,17 +7,36 @@
 
 #include <lib/async/cpp/task.h>
 #include <lib/async/dispatcher.h>
+#include <lib/fit/function.h>
 
 #include <cstdint>
+#include <memory>
 
 #include <openthread/platform/radio.h>
 
 namespace ot_rcp {
 
+// The simulated medium as the radio sees it: where its frames go.
+class RadioMedium {
+ public:
+  // Invoked exactly once, when the medium has taken the frame. Never runs before `Transmit`
+  // returns.
+  using DoneFn = fit::callback<void()>;
+
+  virtual ~RadioMedium() = default;
+
+  // `psdu` holds `length` bytes including the Frame Check Sequence; `tx_power_dbm` is the radio's
+  // configured transmit power. The radio transmits one frame at a time: it does not call this again
+  // before `done` has run.
+  virtual void Transmit(uint8_t channel, const uint8_t* psdu, uint8_t length, int8_t tx_power_dbm,
+                        DoneFn done) = 0;
+};
+
 // Stub IEEE 802.15.4 radio for ot-rcp-fuchsia.
 //
-// The radio keeps a Disabled/Sleep/Receive/Transmit state machine. Transmitted frames are dropped,
-// nothing is ever received, and no hardware capabilities are reported.
+// The radio keeps a Disabled/Sleep/Receive/Transmit state machine. Transmitted frames are handed
+// to the RadioMedium, and TxDone is reported once the medium says the frame is out. Nothing is ever
+// received, and no hardware capabilities are reported.
 //
 // One instance is owned by the Platform (see platform.h) and is reached through
 // `Platform::Get().radio()`; the otPlatRadio* entry points in ot_radio_platform.cc forward to it.
@@ -44,7 +63,9 @@ class Radio {
     int8_t receive_sensitivity = -100;  // dBm
   };
 
-  explicit Radio(async_dispatcher_t* dispatcher);
+  // `medium` carries what the radio transmits and must outlive the radio. It is borrowed, since
+  // the radio is re-created on every reset, while the node stays attached to the medium.
+  Radio(async_dispatcher_t* dispatcher, RadioMedium& medium);
 
   Radio(const Radio&) = delete;
   Radio& operator=(const Radio&) = delete;
@@ -57,7 +78,9 @@ class Radio {
   otRadioState GetState() const { return config_.state; }
   bool IsEnabled() const { return config_.state != OT_RADIO_STATE_DISABLED; }
   otError Enable();
-  otError Disable();  // Drops an in-flight transmission without reporting completion.
+  // Drops an in-flight transmission without reporting completion, whether it is still waiting for
+  // the transmit task or for the medium.
+  otError Disable();
   otError Sleep();
   otError Receive(uint8_t channel);
 
@@ -85,16 +108,25 @@ class Radio {
   void set_environment(const Environment& environment) { environment_ = environment; }
 
  private:
+  // Identifies one transmission. `tx_token_` is replaced for every transmission and dropped when
+  // one is aborted or the radio is destroyed, so a medium's late `done` for it is ignored.
+  struct TxToken {};
+
   void AbortTransmit();
   void CompleteTransmit();
+  // Reports TxDone for the in-flight transmission. `token` must be the live `tx_token_`; callers
+  // holding only a weak reference lock it first, and skip the call if it expired.
+  void OnMediumDone(const std::shared_ptr<TxToken>& token);
 
   async_dispatcher_t* const dispatcher_;
+  RadioMedium& medium_;
   Config config_;
   Environment environment_;
   otRadioFrame tx_frame_ = {};
   uint8_t tx_psdu_[OT_RADIO_FRAME_MAX_SIZE] = {};
   // Instance to report completion to; non-null only while a transmission is in flight.
   otInstance* tx_instance_ = nullptr;
+  std::shared_ptr<TxToken> tx_token_;
   async::TaskClosure tx_task_;
 };
 

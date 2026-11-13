@@ -8,11 +8,13 @@
 // otPlatRadioTxDone) are faked.
 
 #include <lib/async-testing/test_loop.h>
+#include <lib/async/cpp/task.h>
 #include <lib/fit/function.h>
 
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <openthread/platform/radio.h>
@@ -93,11 +95,29 @@ otInstance* FakeInstance() {
   return reinterpret_cast<otInstance*>(&storage);
 }
 
+// A fake RadioMedium for tests that do not care about the medium.
+//
+// Like the real medium (RfsimClient), whose `done` runs from a FIDL reply, this fake never calls
+// `done` before `Transmit` returns: it posts `done` to the dispatcher, so the medium replies on the
+// next loop iteration and the test never has to drive it by hand.
+class AutoReplyMedium : public RadioMedium {
+ public:
+  explicit AutoReplyMedium(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
+
+  void Transmit(uint8_t channel, const uint8_t* psdu, uint8_t length, int8_t tx_power_dbm,
+                DoneFn done) override {
+    ASSERT_EQ(async::PostTask(dispatcher_, [done = std::move(done)]() mutable { done(); }), ZX_OK);
+  }
+
+ private:
+  async_dispatcher_t* const dispatcher_;
+};
+
 class RadioTest : public ::testing::Test {
  protected:
   void SetUp() override {
     SubMac() = FakeSubMac();
-    platform_.emplace(loop_.dispatcher(), kNodeId);
+    platform_.emplace(loop_.dispatcher(), kNodeId, auto_reply_medium_);
   }
 
   void TearDown() override { platform_.reset(); }
@@ -121,7 +141,9 @@ class RadioTest : public ::testing::Test {
   }
 
   async::TestLoop loop_;
-  // Declared after `loop_` so that it is destroyed first, even if TearDown() does not run.
+  AutoReplyMedium auto_reply_medium_{loop_.dispatcher()};
+  // Declared after `loop_` and `auto_reply_medium_` so that it is destroyed first, even if
+  // TearDown() does not run.
   std::optional<Platform> platform_;
 };
 
@@ -260,6 +282,138 @@ TEST_F(RadioTest, TransmitFromWithinTxDoneIsAccepted) {
   EXPECT_EQ(SubMac().tx_started_calls, 2);
   EXPECT_EQ(SubMac().tx_done_calls, 2);
   EXPECT_EQ(otPlatRadioGetState(FakeInstance()), OT_RADIO_STATE_RECEIVE);
+}
+
+// Interaction with the RadioMedium
+
+// A fake RadioMedium that lets the test decide when the medium replies.
+//
+// `Transmit` does not call `done`: it keeps ("holds") it until the test calls `Release()`, which
+// stands in for the medium's reply arriving. In between, the radio is where it would be while a
+// real medium is still busy with the frame: handed over, but not acknowledged yet. A test can act
+// in that window (disable the radio, destroy it, ...) and then check what the late reply does.
+//
+// It also counts the frames it is handed, and fails the test if the radio hands over a second
+// frame before the first one's `done` has run: the radio must transmit one frame at a time.
+//
+// What is handed over (channel, PSDU, power) is checked end to end by
+// spinel_device_server_unittest.cc; the tests here cover the timing, which cannot be controlled
+// from outside.
+class HoldingMedium : public RadioMedium {
+ public:
+  void Transmit(uint8_t channel, const uint8_t* psdu, uint8_t length, int8_t tx_power_dbm,
+                DoneFn done) override {
+    transmissions_++;
+    EXPECT_FALSE(pending_done_) << "radio transmitted again before the previous done";
+    pending_done_ = std::move(done);
+  }
+
+  // How many frames the radio has handed over.
+  int transmissions() const { return transmissions_; }
+  // Whether a frame's `done` is held, i.e. the medium has not replied yet.
+  bool holding() const { return static_cast<bool>(pending_done_); }
+
+  // Runs the held `done`, as the medium's reply would.
+  void Release() {
+    ASSERT_TRUE(pending_done_) << "nothing to release";
+    DoneFn done = std::move(pending_done_);
+    done();
+  }
+
+ private:
+  int transmissions_ = 0;
+  DoneFn pending_done_;
+};
+
+class RadioMediumTest : public RadioTest {
+ protected:
+  void SetUp() override {
+    SubMac() = FakeSubMac();
+    platform_.emplace(loop_.dispatcher(), kNodeId, medium_);
+  }
+
+  // Outlives `platform_`, which TearDown() resets.
+  HoldingMedium medium_;
+};
+
+// TxDone is the medium's reply: it does not come before the medium has run `done`, and the radio
+// stays in Transmit (refusing another frame) until then.
+TEST_F(RadioMediumTest, TxDoneWaitsForMedium) {
+  ASSERT_NO_FATAL_FAILURE(EnableAndReceive());
+  otRadioFrame* frame = PrepareFrame(/*ack_request=*/false);
+  ASSERT_EQ(otPlatRadioTransmit(FakeInstance(), frame), OT_ERROR_NONE);
+  loop_.RunUntilIdle();
+
+  EXPECT_EQ(medium_.transmissions(), 1);
+  EXPECT_TRUE(medium_.holding());
+  EXPECT_EQ(SubMac().tx_started_calls, 1);
+  EXPECT_EQ(SubMac().tx_done_calls, 0);
+  EXPECT_EQ(otPlatRadioGetState(FakeInstance()), OT_RADIO_STATE_TRANSMIT);
+  EXPECT_EQ(otPlatRadioTransmit(FakeInstance(), frame), OT_ERROR_INVALID_STATE);
+
+  ASSERT_NO_FATAL_FAILURE(medium_.Release());
+  EXPECT_EQ(SubMac().tx_done_calls, 1);
+  EXPECT_EQ(SubMac().last_done_frame, frame);
+  EXPECT_EQ(otPlatRadioGetState(FakeInstance()), OT_RADIO_STATE_RECEIVE);
+
+  // And the next frame goes out.
+  ASSERT_EQ(otPlatRadioTransmit(FakeInstance(), frame), OT_ERROR_NONE);
+  loop_.RunUntilIdle();
+  EXPECT_EQ(medium_.transmissions(), 2);
+  ASSERT_NO_FATAL_FAILURE(medium_.Release());
+  EXPECT_EQ(SubMac().tx_done_calls, 2);
+}
+
+// Disable() during a transmission drops it, whether the transmit task has not run yet or the
+// medium already holds the frame: the medium does not see the frame in the first case, the late
+// `done` reports no TxDone in the second, and neither disturbs the transmission after it.
+TEST_F(RadioMediumTest, DisableDuringTransmitDropsTheFrameAndItsCompletion) {
+  ASSERT_NO_FATAL_FAILURE(EnableAndReceive());
+  otRadioFrame* frame = PrepareFrame(/*ack_request=*/false);
+
+  // Disabled before the transmit task runs: the frame never reaches the medium.
+  ASSERT_EQ(otPlatRadioTransmit(FakeInstance(), frame), OT_ERROR_NONE);
+  ASSERT_EQ(otPlatRadioDisable(FakeInstance()), OT_ERROR_NONE);
+  loop_.RunUntilIdle();
+  EXPECT_EQ(medium_.transmissions(), 0);
+  EXPECT_EQ(SubMac().tx_done_calls, 0);
+
+  // Disabled while the medium holds the frame: its late `done` reports nothing.
+  ASSERT_NO_FATAL_FAILURE(EnableAndReceive());
+  ASSERT_EQ(otPlatRadioTransmit(FakeInstance(), frame), OT_ERROR_NONE);
+  loop_.RunUntilIdle();
+  EXPECT_EQ(medium_.transmissions(), 1);
+  ASSERT_TRUE(medium_.holding());
+  ASSERT_EQ(otPlatRadioDisable(FakeInstance()), OT_ERROR_NONE);
+  EXPECT_EQ(otPlatRadioGetState(FakeInstance()), OT_RADIO_STATE_DISABLED);
+  ASSERT_NO_FATAL_FAILURE(medium_.Release());  // The medium replies to the abandoned frame.
+  EXPECT_EQ(SubMac().tx_done_calls, 0);
+  EXPECT_EQ(otPlatRadioGetState(FakeInstance()), OT_RADIO_STATE_DISABLED);
+
+  // A new transmission has its own completion. The abandoned one had a TxStarted and, correctly,
+  // no TxDone; reset the fake so its started/done pairing check applies to the new one only.
+  SubMac() = FakeSubMac();
+  ASSERT_NO_FATAL_FAILURE(EnableAndReceive());
+  ASSERT_EQ(otPlatRadioTransmit(FakeInstance(), frame), OT_ERROR_NONE);
+  loop_.RunUntilIdle();
+  EXPECT_EQ(medium_.transmissions(), 2);
+  ASSERT_NO_FATAL_FAILURE(medium_.Release());
+  EXPECT_EQ(SubMac().tx_done_calls, 1);
+  EXPECT_EQ(otPlatRadioGetState(FakeInstance()), OT_RADIO_STATE_RECEIVE);
+}
+
+// The medium's `done` arriving after the radio is gone (the platform is re-created on every reset)
+// must be harmless.
+TEST_F(RadioMediumTest, MediumDoneAfterRadioDestroyedIsIgnored) {
+  ASSERT_NO_FATAL_FAILURE(EnableAndReceive());
+  otRadioFrame* frame = PrepareFrame(/*ack_request=*/false);
+  ASSERT_EQ(otPlatRadioTransmit(FakeInstance(), frame), OT_ERROR_NONE);
+  loop_.RunUntilIdle();
+  ASSERT_TRUE(medium_.holding());
+
+  platform_.reset();
+  ASSERT_NO_FATAL_FAILURE(medium_.Release());
+  EXPECT_EQ(SubMac().tx_done_calls, 0);
 }
 
 }  // namespace

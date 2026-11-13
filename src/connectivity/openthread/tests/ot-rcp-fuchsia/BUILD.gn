@@ -71,7 +71,7 @@ source_set("platform") {
 }
 
 # Everything except main(): the OpenThread RADIO core + NCP, NcpAdapter,
-# RcpInstance and SpinelDeviceServer.
+# RcpInstance, SpinelDeviceServer and the rfsim RfsimClient.
 source_set("rcp-lib") {
   testonly = true
   visibility = [ ":*" ]
@@ -79,6 +79,8 @@ source_set("rcp-lib") {
     "rcp/ncp_fidl.cc",
     "rcp/ncp_fidl.h",
     "rcp/rcp_instance.cc",
+    "rcp/rfsim_client.cc",
+    "rcp/rfsim_client.h",
     "rcp/spinel_device_server.cc",
   ]
   public_deps = [
@@ -87,10 +89,14 @@ source_set("rcp-lib") {
     "//sdk/fidl/fuchsia.lowpan.spinel:fuchsia.lowpan.spinel_cpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/fit",
+    "//src/connectivity/openthread/tests/rf_medium_dispatcher/fidl/test.lowpan.rfsim:test.lowpan.rfsim_cpp",
     "//third_party/openthread:libopenthread-rcp",
     "//zircon/system/ulib/zx",
   ]
-  deps = [ "//sdk/lib/syslog/cpp" ]
+  deps = [
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/syslog/cpp",
+  ]
 }
 
 executable("bin") {
@@ -144,6 +150,7 @@ test("platform_unittests") {
   ]
   deps = [
     ":platform",
+    "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-testing",
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gtest",
@@ -155,9 +162,10 @@ fuchsia_unittest_package("ot-rcp-fuchsia-platform-unittests") {
   deps = [ ":platform_unittests" ]
 }
 
-# Links the whole RCP (SpinelDeviceServer, RcpInstance, the OpenThread core and
-# the platform) and serves it on the test's own loop, driven over FIDL by
-# MockSpinelHost. Does not cover the component manifest, the
+# Links the whole RCP (SpinelDeviceServer, RcpInstance, RfsimClient, the
+# OpenThread core and the platform) and serves it on the test's own loop,
+# driven over FIDL by MockSpinelHost, with an in-test fake medium on the same
+# loop. Does not cover the component manifest, the
 # fuchsia.lowpan.spinel.Service route, the node id config capability or main.cc.
 test("spinel_device_server_unittests") {
   output_name = "ot_rcp_fuchsia_spinel_device_server_unittests"
@@ -170,6 +178,7 @@ test("spinel_device_server_unittests") {
     "//src/connectivity/openthread/tests/ot-rcp-fuchsia/tests/mock-spinel-host",
     "//src/connectivity/openthread/tests/ot-rcp-fuchsia/tests/mock-spinel-host:mac-frame",
     "//src/connectivity/openthread/tests/ot-rcp-fuchsia/tests/mock-spinel-host:mock-spinel-host-fixture",
+    "//src/connectivity/openthread/tests/rf_medium_dispatcher/fidl/test.lowpan.rfsim:test.lowpan.rfsim_cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//third_party/googletest:gtest",

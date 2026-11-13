@@ -6,9 +6,12 @@
 
 #include <endian.h>
 #include <lib/syslog/cpp/macros.h>
+#include <zircon/assert.h>
 #include <zircon/status.h>
 
 #include <cstring>
+#include <memory>
+#include <utility>
 
 #include <openthread/platform/radio.h>
 
@@ -22,7 +25,8 @@ constexpr uint8_t kFcfAckRequest = 1 << 5;
 
 }  // namespace
 
-Radio::Radio(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {
+Radio::Radio(async_dispatcher_t* dispatcher, RadioMedium& medium)
+    : dispatcher_(dispatcher), medium_(medium) {
   tx_frame_.mPsdu = tx_psdu_;
   tx_task_.set_handler([this] { CompleteTransmit(); });
 }
@@ -125,6 +129,9 @@ otError Radio::SetCcaEnergyDetectThreshold(int8_t threshold) {
 void Radio::AbortTransmit() {
   tx_task_.Cancel();
   tx_instance_ = nullptr;
+  // Expire the token so the medium's pending `done` callback for this transmission, if any, is
+  // ignored.
+  tx_token_.reset();
 }
 
 void Radio::CompleteTransmit() {
@@ -136,8 +143,34 @@ void Radio::CompleteTransmit() {
 
   otPlatRadioTxStarted(instance, frame);
 
-  FX_LOGS(DEBUG) << "null radio: dropping " << frame->mLength << " byte frame on channel "
-                 << static_cast<int>(frame->mChannel) << " for now.";
+  tx_token_ = std::make_shared<TxToken>();
+  ZX_ASSERT_MSG(frame->mLength <= OT_RADIO_FRAME_MAX_SIZE, "frame length %u exceeds %d",
+                frame->mLength, OT_RADIO_FRAME_MAX_SIZE);
+  // The medium calls `done` on a later loop iteration, and the completion is reported from
+  // OnMediumDone.
+  medium_.Transmit(frame->mChannel, frame->mPsdu, static_cast<uint8_t>(frame->mLength),
+                   config_.tx_power, [this, token = std::weak_ptr<TxToken>(tx_token_)] {
+                     // `tx_token_` holds the only strong reference to the token, and everything
+                     // runs on one dispatcher. An expired token means the transmission was aborted
+                     // or the radio destroyed, so `this` must not be touched.
+                     if (std::shared_ptr<TxToken> alive = token.lock()) {
+                       OnMediumDone(alive);
+                     }
+                   });
+}
+
+void Radio::OnMediumDone(const std::shared_ptr<TxToken>& token) {
+  // A token is replaced only after the previous one was released by completion or abort, so a
+  // live token is always the current one.
+  ZX_ASSERT(token != nullptr);
+  ZX_ASSERT(token == tx_token_);
+  tx_token_.reset();
+
+  otInstance* instance = tx_instance_;
+  otRadioFrame* frame = &tx_frame_;
+  ZX_ASSERT(instance != nullptr);
+  ZX_ASSERT_MSG(config_.state == OT_RADIO_STATE_TRANSMIT, "radio state %d",
+                static_cast<int>(config_.state));
   const bool ack_requested = frame->mLength > 0 && (frame->mPsdu[0] & kFcfAckRequest) != 0;
   // Move to Receive before reporting completion: OpenThread may start another transmission from
   // within `otPlatRadioTxDone()`.
