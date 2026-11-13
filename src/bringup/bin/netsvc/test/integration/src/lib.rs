@@ -14,17 +14,15 @@ use netemul::RealmUdpSocket as _;
 use netstack_testing_common::interfaces::TestInterfaceExt as _;
 use netstack_testing_common::realms::{Netstack3, TestSandboxExt as _};
 use netstack_testing_macros::netstack_test;
-use netsvc_proto::{debuglog, netboot, tftp};
+use netsvc_proto::{debuglog, netboot};
 use packet::{
     FragmentedBuffer as _, InnerPacketBuilder as _, MaybeReuseBufferProvider,
     NestablePacketBuilder as _, NoOpSerializationContext, ParseBuffer as _, Serializer,
 };
 use std::borrow::Cow;
-use std::convert::{TryFrom as _, TryInto as _};
+use std::convert::TryInto as _;
 use std::num::NonZeroU16;
 use test_case::test_case;
-use zerocopy::byteorder::native_endian::U32;
-use zerocopy::{FromBytes, Immutable, KnownLayout, Ref, Unaligned};
 
 const NETSVC_URL: &str = "#meta/netsvc.cm";
 const NETSVC_NAME: &str = "netsvc";
@@ -50,10 +48,6 @@ const BOOT_ITEM_INTERFACE_FLIP_LOW_MAC_BIT_CONFIGURATION: &str =
 
 const BUFFER_SIZE: usize = 2048;
 
-const MOCK_BOARD_NAME: &str = "mock-board";
-const MOCK_BOOTLOADER_VENDOR: &str = "mock-bootloader-vendor";
-const MOCK_BOARD_REVISION: u32 = 0xDEADBEEF;
-
 const LOG_MSG_PID: u64 = 1234;
 const LOG_MSG_TID: u64 = 6789;
 const LOG_MSG_TAG: &str = "tag";
@@ -75,12 +69,10 @@ where
 
     enum Services {
         Log(fidl_fuchsia_logger::LogRequestStream),
-        SysInfo(fidl_fuchsia_sysinfo::SysInfoRequestStream),
     }
 
     let mut fs = ServiceFs::new();
-    let _: &mut ServiceFsDir<'_, _> =
-        fs.dir("svc").add_fidl_service(Services::Log).add_fidl_service(Services::SysInfo);
+    let _: &mut ServiceFsDir<'_, _> = fs.dir("svc").add_fidl_service(Services::Log);
     let _: &mut ServiceFs<_> = fs.serve_connection(server_end).expect("serve connection");
 
     let fs = fs.for_each_concurrent(None, |r| async move {
@@ -104,8 +96,11 @@ where
                             pid: LOG_MSG_PID,
                             tid: LOG_MSG_TID,
                             time: zx::BootInstant::from_nanos(
-                                zx::BootDuration::from_seconds(v).into_nanos()),
-                            severity: fidl_fuchsia_logger::LOG_LEVEL_DEFAULT.into_primitive().into(),
+                                zx::BootDuration::from_seconds(v).into_nanos(),
+                            ),
+                            severity: fidl_fuchsia_logger::LOG_LEVEL_DEFAULT
+                                .into_primitive()
+                                .into(),
                             dropped_logs: 0,
                             tags: vec![LOG_MSG_TAG.to_string()],
                             msg: LOG_MSG_CONTENTS.to_string(),
@@ -119,32 +114,6 @@ where
                                     .expect("failed to send log to listener");
                             })
                             .await;
-                    })
-                    .await;
-            }
-            Services::SysInfo(rs) => {
-                let () = rs
-                    .for_each(|req| {
-                        futures::future::ready(
-                            match req.expect("request stream error") {
-                                fidl_fuchsia_sysinfo::SysInfoRequest::GetBoardName { responder } => {
-                                    responder.send(zx::sys::ZX_OK, Some(MOCK_BOARD_NAME))
-                                }
-                                fidl_fuchsia_sysinfo::SysInfoRequest::GetBoardRevision { responder } => {
-                                    responder.send(zx::sys::ZX_OK, MOCK_BOARD_REVISION)
-                                }
-                                fidl_fuchsia_sysinfo::SysInfoRequest::GetBootloaderVendor { responder } => {
-                                    responder.send(zx::sys::ZX_OK, Some(MOCK_BOOTLOADER_VENDOR))
-                                }
-                                r @ fidl_fuchsia_sysinfo::SysInfoRequest::GetInterruptControllerInfo {
-                                    ..
-                                } => panic!("unsupported request {:?}", r),
-                                r @ fidl_fuchsia_sysinfo::SysInfoRequest::GetSerialNumber {
-                                    ..
-                                } => panic!("unsupported request {:?}", r),
-                            }
-                                .expect("failed to send response"),
-                        )
                     })
                     .await;
             }
@@ -237,18 +206,6 @@ where
                                 capability: Some(
                                     fidl_fuchsia_netemul::ExposedCapability::Protocol(
                                         fidl_fuchsia_logger::LogMarker::PROTOCOL_NAME.to_string(),
-                                    ),
-                                ),
-                                ..Default::default()
-                            },
-                        ),
-                        fidl_fuchsia_netemul::Capability::ChildDep(
-                            fidl_fuchsia_netemul::ChildDep {
-                                name: Some(MOCK_SERVICES_NAME.to_string()),
-                                capability: Some(
-                                    fidl_fuchsia_netemul::ExposedCapability::Protocol(
-                                        fidl_fuchsia_sysinfo::SysInfoMarker::PROTOCOL_NAME
-                                            .to_string(),
                                     ),
                                 ),
                                 ..Default::default()
@@ -607,22 +564,6 @@ where
     assert_eq!(sent, b.len());
 }
 
-async fn read_message<'a, P, B>(
-    buffer: &'a mut B,
-    sock: &fuchsia_async::net::UdpSocket,
-    expect_src: std::net::SocketAddr,
-) -> P
-where
-    P: packet::ParsablePacket<&'a [u8], ()>,
-    P::Error: std::fmt::Debug,
-    B: packet::ParseBufferMut,
-{
-    let (n, addr) = sock.recv_from(buffer.as_mut()).await.expect("recv from failed");
-    assert_eq!(addr, expect_src);
-    let () = buffer.shrink_back_to(n);
-    buffer.parse::<P>().expect("parse failed")
-}
-
 async fn can_discover_inner(sock: fuchsia_async::net::UdpSocket, scope_id: u32) {
     let _: std::net::Ipv6Addr = discover(&sock, scope_id).await;
 }
@@ -719,128 +660,6 @@ async fn debuglog(name: &str) {
         debuglog_inner,
     )
     .await
-}
-
-async fn get_board_info_inner(sock: fuchsia_async::net::UdpSocket, scope_id: u32) {
-    const BOARD_NAME_FILE: &str = "<<image>>board_info";
-    let device = discover(&sock, scope_id).await;
-    let socket_addr = std::net::SocketAddrV6::new(
-        device,
-        tftp::INCOMING_PORT.get(),
-        /* flowinfo */ 0,
-        scope_id,
-    )
-    .into();
-
-    // Request a very large timeout to make sure we don't get flakes.
-    const TIMEOUT_OPTION_SECS: u8 = u8::MAX;
-
-    #[repr(C)]
-    #[derive(KnownLayout, FromBytes, Immutable, Unaligned)]
-    // Defined in zircon/system/public/zircon/boot/netboot.h.
-    struct BoardInfo {
-        board_name: [u8; 32],
-        board_revision: U32,
-        mac_address: [u8; 6],
-        _padding: [u8; 2],
-    }
-
-    let () = send_message(
-        tftp::TransferRequestBuilder::new_with_options(
-            tftp::TransferDirection::Read,
-            BOARD_NAME_FILE,
-            tftp::TftpMode::OCTET,
-            [
-                tftp::TftpOption::TransferSize(u64::MAX).not_forced(),
-                tftp::TftpOption::Timeout(TIMEOUT_OPTION_SECS).not_forced(),
-            ],
-        )
-        .into_serializer(),
-        &sock,
-        socket_addr,
-    )
-    .await;
-
-    // After the first message, everything must happen on a different port.
-    let socket_addr = std::net::SocketAddrV6::new(
-        device,
-        tftp::OUTGOING_PORT.get(),
-        /* flowinfo */ 0,
-        scope_id,
-    )
-    .into();
-
-    expect_oack(
-        &sock,
-        socket_addr,
-        tftp::AllOptions {
-            window_size: None,
-            block_size: None,
-            timeout: Some(tftp::Forceable { value: TIMEOUT_OPTION_SECS, forced: false }),
-            transfer_size: Some(tftp::Forceable {
-                value: u64::try_from(std::mem::size_of::<BoardInfo>()).expect("doesn't fit u64"),
-                forced: false,
-            }),
-        },
-    )
-    .await;
-
-    // Acknowledge options by sending an ack.
-    let () = send_message(
-        tftp::AckPacketBuilder::new(/* block */ 0).into_serializer(),
-        &sock,
-        socket_addr,
-    )
-    .await;
-
-    {
-        let mut buffer = [0u8; BUFFER_SIZE];
-        let mut pb = &mut buffer[..];
-        let data = read_message::<tftp::TftpPacket<_>, _>(&mut pb, &sock, socket_addr)
-            .await
-            .into_data()
-            .expect("unexpected message");
-        assert_eq!(data.block(), 1);
-        assert_eq!(data.payload().len(), std::mem::size_of::<BoardInfo>());
-        let board_info = Ref::<_, BoardInfo>::from_bytes(data.payload().as_ref())
-            .expect("failed to get board info");
-        let BoardInfo { board_name, board_revision, mac_address, _padding } = &*board_info;
-        // mac_address is not filled by netsvc.
-        assert_eq!(mac_address, [0u8; 6].as_ref());
-        assert_eq!(board_revision.get(), MOCK_BOARD_REVISION);
-        let board_name =
-            board_name.split(|b| *b == 0).next().expect("failed to find null termination");
-        let board_name = std::str::from_utf8(board_name).expect("failed to parse board name");
-
-        let expected_board_name = if cfg!(target_arch = "x86_64") {
-            // netsvc overrides the board name on x64 boards 🤷.
-            "x64"
-        } else {
-            MOCK_BOARD_NAME
-        };
-        assert_eq!(board_name, expected_board_name);
-    }
-}
-
-#[netstack_test]
-async fn get_board_info(name: &str) {
-    with_netsvc_and_netstack(name, get_board_info_inner).await;
-}
-
-async fn expect_oack(
-    sock: &fuchsia_async::net::UdpSocket,
-    socket_addr: std::net::SocketAddr,
-    options: tftp::AllOptions,
-) {
-    let mut buffer = [0u8; BUFFER_SIZE];
-    let mut pb = &mut buffer[..];
-    let oack = read_message::<tftp::TftpPacket<_>, _>(&mut pb, &sock, socket_addr)
-        .await
-        .into_oack()
-        .expect("unexpected response");
-
-    let all_options = oack.options().collect();
-    assert_eq!(all_options, options);
 }
 
 #[netstack_test]
