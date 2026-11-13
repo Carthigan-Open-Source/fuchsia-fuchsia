@@ -169,24 +169,17 @@ def process_component_profile(
             "total_bytes"
         ]
 
-        addl_anon_bytes = 0
-        starnix_bytes = 0
-        erofs_bytes = 0
-        ext4_bytes = 0
-        eng_tools_bytes = 0
-
-        for bucket in component_digest["digest"]["buckets"]:
-            name = bucket["name"]
-            if name == "[Addl]PopulatedAnonymousBytes":
-                addl_anon_bytes = bucket["populated_size"]
-            elif name == "StarnixContainer":
-                starnix_bytes = bucket["populated_size"]
-            elif name == "Erofs":
-                erofs_bytes = bucket["populated_size"]
-            elif name == "Ext4":
-                ext4_bytes = bucket["populated_size"]
-            elif name == "EngTools":
-                eng_tools_bytes = bucket["populated_size"]
+        populated_by_bucket = {
+            bucket["name"]: bucket["populated_size"]
+            for bucket in component_digest["digest"]["buckets"]
+        }
+        addl_anon_bytes = populated_by_bucket.get(
+            "[Addl]PopulatedAnonymousBytes", 0
+        )
+        starnix_bytes = populated_by_bucket.get("StarnixContainer", 0)
+        erofs_bytes = populated_by_bucket.get("Erofs", 0)
+        ext4_bytes = populated_by_bucket.get("Ext4", 0)
+        eng_tools_bytes = populated_by_bucket.get("EngTools", 0)
 
         # Memory held by bootloaders, firmware, and other hardware reservations:
         # board_memory (nominal total board RAM) - total_bytes (all memory
