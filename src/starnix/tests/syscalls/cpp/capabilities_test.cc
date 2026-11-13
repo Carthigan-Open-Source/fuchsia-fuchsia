@@ -797,7 +797,8 @@ TEST(CapsTest, CannotSetEffectiveCapsIfNotPermitted) {
   for (const auto &test_case : test_cases) {
     helper.RunInForkedProcess([test_case]() {
       SetUpCapabilities(test_case);
-      EXPECT_NONFATAL_FAILURE(test_helper::SetCapabilityEffective(CAP_AUDIT_READ), "SYS_capset");
+      EXPECT_NONFATAL_FAILURE(test_helper::SetCapabilityEffective(CAP_AUDIT_READ),
+                              "Operation not permitted");
       EXPECT_FALSE(test_helper::HasCapabilityEffective(CAP_AUDIT_READ));
     });
     EXPECT_TRUE(helper.WaitForChildren());

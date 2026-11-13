@@ -12,6 +12,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -139,14 +140,27 @@ class CloneHelper {
   static int doNothing(void *);
 
  private:
-  uint8_t *_childStack;
-  uint8_t *_childStackBegin;
+  struct ClonedAction {
+    std::function<void()> action;
+    bool flush_stdio = true;
+  };
+  static int LambdaWrapper(void *action_ptr);
+
+  uint8_t *_childStack = nullptr;
+  uint8_t *_childStackBegin = nullptr;
   static constexpr size_t _childStackSize = 0x5000;
+  std::vector<std::unique_ptr<ClonedAction>> actions_;
 };
 
 // Helper class to modify signal masks of processes
 class SignalMaskHelper {
  public:
+  SignalMaskHelper();
+  ~SignalMaskHelper();
+
+  SignalMaskHelper(const SignalMaskHelper &) = delete;
+  SignalMaskHelper &operator=(const SignalMaskHelper &) = delete;
+
   // Blocks the specified signal and saves the original signal mask
   // to _sigmaskCopy.
   void blockSignal(int signal);
@@ -161,8 +175,8 @@ class SignalMaskHelper {
   void restoreSigmask();
 
  private:
-  sigset_t _sigset;
   sigset_t _sigmaskCopy;
+  bool sigmask_saved_ = false;
 };
 
 class ScopedTempFD {
@@ -409,6 +423,7 @@ class ScopedMMap {
     return fit::ok(ScopedMMap(mapping, length));
   }
 
+  ScopedMMap() = default;
   ScopedMMap(const ScopedMMap &) = delete;
   ScopedMMap &operator=(const ScopedMMap &) = delete;
 
@@ -419,10 +434,13 @@ class ScopedMMap {
   ~ScopedMMap() { Unmap(); }
 
   ScopedMMap &operator=(ScopedMMap &&other) noexcept {
-    Unmap();
-    mapping_ = other.mapping_;
-    length_ = other.length_;
-    other.mapping_ = MAP_FAILED;
+    if (this != &other) {
+      Unmap();
+      mapping_ = other.mapping_;
+      length_ = other.length_;
+      other.mapping_ = MAP_FAILED;
+      other.length_ = 0;
+    }
     return *this;
   }
 
@@ -430,6 +448,7 @@ class ScopedMMap {
     if (is_valid()) {
       munmap(mapping_, length_);
       mapping_ = MAP_FAILED;
+      length_ = 0;
     }
   }
 
@@ -442,8 +461,8 @@ class ScopedMMap {
  private:
   explicit ScopedMMap(void *mapping, size_t length) : mapping_(mapping), length_(length) {}
 
-  void *mapping_;
-  size_t length_;
+  void *mapping_ = MAP_FAILED;
+  size_t length_ = 0;
 };
 
 // An RAII class that handles a mount. The container will ensure the
@@ -521,9 +540,6 @@ std::string RandomHexString(size_t length);
 // Returns true if running with sysadmin capabilities.
 bool HasSysAdmin();
 
-// Returns true if running with the given capability.
-bool HasCapability(uint32_t cap);
-
 // Returns true if running on Starnix.  This is likely only necessary when there are known bugs.
 bool IsStarnix();
 
@@ -556,8 +572,9 @@ testing::AssertionResult WaitUntilZombie(pid_t target);
 // Extracts the task state (R, S, T, Z, etc.) from the contents of /proc/<pid>/task/<tid>/stat.
 std::optional<std::string_view> GetTaskState(std::string_view stat);
 
-// Loop until the target task's process state in /proc/<pid>/task/<tid>/stat satisfies the given
-// predicate function. The string passed to the predicate is the task state (R, S, T, Z, etc.).
+// Loop until the target task's process state in /proc/<pid>/stat (when pid == tid) or
+// /proc/<pid>/task/<tid>/stat satisfies the given predicate function. The string passed to the
+// predicate is the task state (R, S, T, Z, etc.).
 testing::AssertionResult WaitForTaskState(pid_t pid, pid_t tid,
                                           fit::function<bool(std::string_view)> predicate);
 

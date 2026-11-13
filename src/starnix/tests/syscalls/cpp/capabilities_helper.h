@@ -60,9 +60,6 @@ void SetCapabilityInheritable(int cap);
 // Sets a capability in the thread's ambient set.
 void SetCapabilityAmbient(int cap);
 
-// Sets a capability in the thread's bounding set.
-void SetCapabilityBounding(int cap);
-
 }  // namespace test_helper
 
 #endif  // SRC_STARNIX_TESTS_SYSCALLS_CPP_CAPABILITIES_HELPER_H_

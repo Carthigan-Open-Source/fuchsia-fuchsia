@@ -51,17 +51,6 @@
 
 namespace test_helper {
 
-namespace {
-
-int lambda_wrapper(void *func_ptr) {
-  auto func = static_cast<std::function<void()> *>(func_ptr);
-  (*func)();
-  _exit(testing::Test::HasFailure());
-  return 0;
-}
-
-}  // namespace
-
 ForkResult ForkHelper::GenerateForkResult(pid_t pid, int wstatus, int expected_exit_status,
                                           int death_signum) {
   // If we had a normal death signal wired up, only fail if the exit status wasn't expected.
@@ -237,7 +226,13 @@ std::vector<ForkResult> ForkHelper::WaitForChildrenWithResults() {
 pid_t ForkHelper::RunInForkedProcess(fit::function<void()> action) {
   // Flush parent buffers before forking to prevent the child from double-flushing them.
   fflush(nullptr);
-  pid_t pid = SAFE_SYSCALL(fork());
+  pid_t pid = fork();
+  if (pid < 0) {
+    int err = errno;
+    ADD_FAILURE() << "fork() failed: " << strerror(err) << " (" << err << ")";
+    errno = err;
+    return -1;
+  }
   if (pid != 0) {
     child_pids_.push_back(pid);
     return pid;
@@ -250,29 +245,75 @@ pid_t ForkHelper::RunInForkedProcess(fit::function<void()> action) {
   _exit(testing::Test::HasFailure());
 }
 
+int CloneHelper::LambdaWrapper(void *action_ptr) {
+  auto *cloned = static_cast<ClonedAction *>(action_ptr);
+  cloned->action();
+  if (cloned->flush_stdio) {
+    fflush(nullptr);
+  }
+  return testing::Test::HasFailure();
+}
+
 CloneHelper::CloneHelper() {
   // Stack setup
   this->_childStack =
       static_cast<uint8_t *>(mmap(nullptr, CloneHelper::_childStackSize, PROT_WRITE | PROT_READ,
                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   if (this->_childStack == MAP_FAILED) {
-    std::cerr << "CloneHelper mmap failed, errno was set to '" << strerror(errno) << "' (" << errno
-              << ").\n";
-    assert(false);
+    int err = errno;
+    ADD_FAILURE() << "CloneHelper mmap failed: " << strerror(err) << " (" << err << ")";
+    errno = err;
+    this->_childStackBegin = nullptr;
+    return;
   }
   this->_childStackBegin = this->_childStack + CloneHelper::_childStackSize;
 }
 
-CloneHelper::~CloneHelper() { munmap(this->_childStack, CloneHelper::_childStackSize); }
+CloneHelper::~CloneHelper() {
+  if (this->_childStack != MAP_FAILED) {
+    munmap(this->_childStack, CloneHelper::_childStackSize);
+  }
+}
 
 int CloneHelper::runInClonedChild(unsigned int cloneFlags, int (*childFunction)(void *)) {
-  int childPid = clone(childFunction, this->_childStackBegin, cloneFlags, nullptr);
-  assert(childPid != -1);
-  return childPid;
+  if (this->_childStackBegin == nullptr) {
+    ADD_FAILURE() << "CloneHelper stack allocation failed";
+    errno = ENOMEM;
+    return -1;
+  }
+  if (!(cloneFlags & CLONE_VM)) {
+    fflush(nullptr);
+  }
+  int pid = clone(childFunction, this->_childStackBegin, cloneFlags, nullptr);
+  int err = errno;
+  EXPECT_THAT(pid, SyscallSucceeds());
+  if (pid < 0) {
+    errno = err;
+  }
+  return pid;
 }
 
 int CloneHelper::runInClonedChild(unsigned int cloneFlags, std::function<void()> action) {
-  return SAFE_SYSCALL(clone(lambda_wrapper, this->_childStackBegin, cloneFlags, &action));
+  if (this->_childStackBegin == nullptr) {
+    ADD_FAILURE() << "CloneHelper stack allocation failed";
+    errno = ENOMEM;
+    return -1;
+  }
+  const bool flush_stdio = !(cloneFlags & CLONE_VM);
+  if (flush_stdio) {
+    fflush(nullptr);
+  }
+  actions_.push_back(std::make_unique<ClonedAction>(ClonedAction{
+      .action = std::move(action),
+      .flush_stdio = flush_stdio,
+  }));
+  int pid = clone(LambdaWrapper, this->_childStackBegin, cloneFlags, actions_.back().get());
+  int err = errno;
+  EXPECT_THAT(pid, SyscallSucceeds());
+  if (pid < 0) {
+    errno = err;
+  }
+  return pid;
 }
 
 int CloneHelper::sleep_1sec(void *) {
@@ -285,34 +326,56 @@ int CloneHelper::sleep_1sec(void *) {
 
 int CloneHelper::doNothing(void *) { return 0; }
 
+SignalMaskHelper::SignalMaskHelper() { sigemptyset(&this->_sigmaskCopy); }
+
+SignalMaskHelper::~SignalMaskHelper() { restoreSigmask(); }
+
 void SignalMaskHelper::blockSignal(int signal) {
-  sigemptyset(&this->_sigset);
-  sigaddset(&this->_sigset, signal);
-  sigprocmask(SIG_BLOCK, &this->_sigset, &this->_sigmaskCopy);
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, signal);
+  if (int res = sigprocmask(SIG_BLOCK, &set, sigmask_saved_ ? nullptr : &this->_sigmaskCopy);
+      res == 0) {
+    sigmask_saved_ = true;
+  } else {
+    int err = errno;
+    ADD_FAILURE() << "sigprocmask(SIG_BLOCK) failed: " << strerror(err) << " (" << err << ")";
+    errno = err;
+  }
 }
 
 void SignalMaskHelper::waitForSignal(int signal) {
+  sigset_t wait_set;
+  sigemptyset(&wait_set);
+  sigaddset(&wait_set, signal);
   int sig;
-  int result = static_cast<int>(TEMP_FAILURE_RETRY(sigwait(&this->_sigset, &sig)));
+  int result = static_cast<int>(TEMP_FAILURE_RETRY(sigwait(&wait_set, &sig)));
   ASSERT_EQ(result, 0);
   ASSERT_EQ(sig, signal);
 }
 
 int SignalMaskHelper::timedWaitForSignal(int signal, time_t msec, siginfo_t *siginfo) {
+  sigset_t wait_set;
+  sigemptyset(&wait_set);
+  sigaddset(&wait_set, signal);
   siginfo_t local_siginfo;
   struct timespec ts = {
       .tv_sec = msec / 1000,
       .tv_nsec = (msec % 1000) * 1000000,
   };
   siginfo_t *target_info = siginfo ? siginfo : &local_siginfo;
-  return static_cast<int>(TEMP_FAILURE_RETRY(sigtimedwait(&this->_sigset, target_info, &ts)));
+  return static_cast<int>(TEMP_FAILURE_RETRY(sigtimedwait(&wait_set, target_info, &ts)));
 }
 
-void SignalMaskHelper::restoreSigmask() { sigprocmask(SIG_SETMASK, &this->_sigmaskCopy, nullptr); }
+void SignalMaskHelper::restoreSigmask() {
+  if (sigmask_saved_) {
+    SAFE_SYSCALL(sigprocmask(SIG_SETMASK, &this->_sigmaskCopy, nullptr));
+    sigmask_saved_ = false;
+  }
+}
 
-ScopedTempFD::ScopedTempFD() : name_("/tmp/proc_test_file_XXXXXX") {
-  char *mut_name = const_cast<char *>(name_.c_str());
-  fd_ = fbl::unique_fd(mkstemp(mut_name));
+ScopedTempFD::ScopedTempFD() : name_(get_tmp_path() + "/proc_test_file_XXXXXX") {
+  fd_ = fbl::unique_fd(mkstemp(name_.data()));
 }
 
 ScopedTempFD::ScopedTempFD(ScopedTempFD &&other) noexcept
@@ -340,7 +403,7 @@ ScopedTempDir::~ScopedTempDir() {
 }
 
 ScopedTempSymlink::ScopedTempSymlink(const char *target_path) {
-  std::string prefix = "/tmp/syscall_test_symlink_";
+  std::string prefix = get_tmp_path() + "/syscall_test_symlink_";
   size_t retries = 100;
   while (retries--) {
     std::string path = prefix + RandomHexString(6);
@@ -359,9 +422,15 @@ ScopedTempSymlink::~ScopedTempSymlink() {
 }
 
 ScopedPerfEventParanoid::ScopedPerfEventParanoid(int value) {
-  restore_ = files::ReadFileToString(kPerfEventParanoidPath, &previous_value_);
-  EXPECT_TRUE(restore_) << strerror(errno);
-  EXPECT_TRUE(files::WriteFile(kPerfEventParanoidPath, std::to_string(value))) << strerror(errno);
+  if (!files::ReadFileToString(kPerfEventParanoidPath, &previous_value_)) {
+    ADD_FAILURE() << kPerfEventParanoidPath << ": " << strerror(errno);
+    return;
+  }
+  if (!files::WriteFile(kPerfEventParanoidPath, std::to_string(value))) {
+    ADD_FAILURE() << kPerfEventParanoidPath << ": " << strerror(errno);
+    return;
+  }
+  restore_ = true;
 }
 
 ScopedPerfEventParanoid::~ScopedPerfEventParanoid() {
@@ -736,7 +805,8 @@ std::optional<std::string_view> GetTaskState(std::string_view stat) {
 
 testing::AssertionResult WaitForTaskState(pid_t pid, pid_t tid,
                                           fit::function<bool(std::string_view)> predicate) {
-  std::string stat_path = fxl::StringPrintf("/proc/%d/task/%d/stat", pid, tid);
+  std::string stat_path = (pid == tid) ? fxl::StringPrintf("/proc/%d/stat", pid)
+                                       : fxl::StringPrintf("/proc/%d/task/%d/stat", pid, tid);
   std::string stat_buf;
   for (int i = 0; i < 100000; i++) {
     if (!files::ReadFileToString(stat_path, &stat_buf)) {
@@ -849,15 +919,18 @@ fit::result<int, ScopedMount> ScopedMount::CreateDirAndMount(const std::string &
 }
 
 ScopedMount &ScopedMount::operator=(ScopedMount &&other) noexcept {
-  Unmount();
-  is_mounted_ = other.is_mounted_;
-  target_path_ = other.target_path_;
-  other.is_mounted_ = false;
+  if (this != &other) {
+    Unmount();
+    is_mounted_ = other.is_mounted_;
+    target_path_ = std::move(other.target_path_);
+    other.is_mounted_ = false;
+  }
   return *this;
 }
 
-ScopedMount::ScopedMount(ScopedMount &&other) noexcept : ScopedMount("") {
-  *this = std::move(other);
+ScopedMount::ScopedMount(ScopedMount &&other) noexcept
+    : target_path_(std::move(other.target_path_)), is_mounted_(other.is_mounted_) {
+  other.is_mounted_ = false;
 }
 
 ScopedMount::~ScopedMount() { Unmount(); }

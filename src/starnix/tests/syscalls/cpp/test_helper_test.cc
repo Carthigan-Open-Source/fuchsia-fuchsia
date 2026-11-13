@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -17,8 +18,10 @@
 #include <thread>
 
 #include <gmock/gmock.h>
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 
 namespace {
@@ -317,6 +320,76 @@ TEST(SyscallResultMatchersTest, SyscallResultIsErrno) {
 
   fit::result<int> ok_result = fit::ok();
   EXPECT_THAT(ok_result, ::testing::Not(SyscallResultIsErrno(ENOENT)));
+}
+
+TEST(SyscallMatchersTest, SyscallSucceedsRejectsMinusOneEvenWhenErrnoIsZero) {
+  errno = 0;
+  EXPECT_THAT(-1, ::testing::Not(SyscallSucceeds()));
+  EXPECT_THAT(0, SyscallSucceeds());
+}
+
+TEST(TestHelperTest, SignalMaskHelperBlocksMultipleSignalsAndRestoresOnDestroy) {
+  sigset_t initial_mask;
+  ASSERT_THAT(sigprocmask(SIG_SETMASK, nullptr, &initial_mask), SyscallSucceeds());
+  ASSERT_EQ(sigismember(&initial_mask, SIGUSR1), 0);
+  ASSERT_EQ(sigismember(&initial_mask, SIGUSR2), 0);
+
+  {
+    test_helper::SignalMaskHelper mask_helper;
+    mask_helper.blockSignal(SIGUSR1);
+    mask_helper.blockSignal(SIGUSR2);
+
+    sigset_t current_mask;
+    ASSERT_THAT(sigprocmask(SIG_SETMASK, nullptr, &current_mask), SyscallSucceeds());
+    EXPECT_EQ(sigismember(&current_mask, SIGUSR1), 1);
+    EXPECT_EQ(sigismember(&current_mask, SIGUSR2), 1);
+  }
+
+  sigset_t restored_mask;
+  ASSERT_THAT(sigprocmask(SIG_SETMASK, nullptr, &restored_mask), SyscallSucceeds());
+  EXPECT_EQ(sigismember(&restored_mask, SIGUSR1), 0);
+  EXPECT_EQ(sigismember(&restored_mask, SIGUSR2), 0);
+}
+
+TEST(TestHelperTest, SignalMaskHelperWaitsForSpecificPendingSignal) {
+  test_helper::SignalMaskHelper mask_helper;
+  mask_helper.blockSignal(SIGUSR1);
+  mask_helper.blockSignal(SIGUSR2);
+
+  ASSERT_THAT(raise(SIGUSR1), SyscallSucceeds());
+  ASSERT_THAT(raise(SIGUSR2), SyscallSucceeds());
+
+  // Wait for SIGUSR2 even though SIGUSR1 is also pending.
+  ASSERT_NO_FATAL_FAILURE(mask_helper.waitForSignal(SIGUSR2));
+
+  sigset_t pending;
+  ASSERT_THAT(sigpending(&pending), SyscallSucceeds());
+  EXPECT_EQ(sigismember(&pending, SIGUSR1), 1);
+
+  EXPECT_EQ(mask_helper.timedWaitForSignal(SIGUSR1, 100), SIGUSR1);
+  EXPECT_THAT(mask_helper.timedWaitForSignal(SIGUSR1, 1), SyscallFailsWithErrno(EAGAIN));
+}
+
+TEST(TestHelperTest, ScopedMMapDefaultAndSelfMove) {
+  test_helper::ScopedMMap empty;
+  EXPECT_FALSE(empty.is_valid());
+  EXPECT_FALSE(static_cast<bool>(empty));
+
+  const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  auto mapped = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  EXPECT_TRUE(mapped.is_valid());
+
+  test_helper::ScopedMMap* self = &mapped;
+  mapped = std::move(*self);
+  EXPECT_TRUE(mapped.is_valid());
+}
+
+TEST(CapabilitiesHelperTest, RejectsInvalidCapabilityIndex) {
+  EXPECT_NONFATAL_FAILURE(EXPECT_FALSE(test_helper::HasCapabilityEffective(-1)),
+                          "Invalid capability");
+  EXPECT_NONFATAL_FAILURE(EXPECT_FALSE(test_helper::HasCapabilityEffective(64)),
+                          "Invalid capability");
 }
 
 TEST(TestHelperTest, GetTaskState) {
