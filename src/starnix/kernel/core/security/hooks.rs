@@ -2247,10 +2247,10 @@ pub fn check_fs_node_removexattr_access(
 /// modified.
 ///
 /// Corresponds to the `inode_need_killpriv()` LSM hook.
-pub fn fs_node_needs_killpriv(current_task: &CurrentTask, fs_node: &FsNode) -> Result<bool, Errno> {
+pub fn fs_node_needs_killpriv(current_task: &CurrentTask, fs_node: &FsNode) -> bool {
     track_hook_duration!("security.hooks.fs_node_needs_killpriv");
     let Some(fs_node) = NonPrivateFsNode::new(fs_node) else {
-        return Ok(false);
+        return false;
     };
     common_cap::fs_node_needs_killpriv(current_task, fs_node)
 }

@@ -35,25 +35,7 @@ use starnix_uapi::{
     PR_CAP_AMBIENT_RAISE, PR_CAPBSET_DROP, PR_CAPBSET_READ, PR_GET_KEEPCAPS, PR_GET_SECUREBITS,
     PR_SET_KEEPCAPS, PR_SET_SECUREBITS, errno, error, uid_t,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
 use zerocopy::{FromBytes as _, IntoBytes as _};
-
-/// Node security state maintained by the common capabilities LSM.
-///
-/// Caches whether an [`FsNode`] is known not to have a `security.capability` extended attribute,
-/// avoiding `FsNodeOps::get_xattr` and `FsNodeOps::remove_xattr` calls on every `execve(2)`,
-/// `write(2)`, `truncate(2)`, and `chown(2)` for unprivileged files.
-// TODO(https://fxbug.dev/565936266): Serialize `security.*` extended attribute mutations with a
-// per-node lock held across the underlying `FsNodeOps` call, and evolve this state to cache
-// `{ Unknown, Known(Option<FileCapabilities>) }` so lock-free reads only transition from
-// `Unknown` to `Known`.
-#[derive(Debug, Default)]
-pub(super) struct FsNodeState {
-    /// `true` if `fs_node` has been observed to have no `security.capability` extended attribute
-    /// (or resides on a filesystem that does not support extended attributes). Defaults to `false`
-    /// so that pre-existing on-disk inodes are checked on first access.
-    has_no_capabilities: AtomicBool,
-}
 
 /// File capabilities parsed from a `security.capability` extended attribute.
 struct FileCapabilities {
@@ -198,7 +180,7 @@ fn read_file_capabilities(
     current_task: &CurrentTask,
     fs_node: NonPrivateFsNode<'_>,
 ) -> Result<Option<FileCapabilities>, Errno> {
-    if fs_node.common_cap_state().has_no_capabilities.load(Ordering::Relaxed) {
+    if fs_node.has_no_privileges() {
         return Ok(None);
     }
 
@@ -211,9 +193,8 @@ fn read_file_capabilities(
         Ok(ValueOrSize::Value(bytes)) => bytes,
         Ok(ValueOrSize::Size(_)) => return error!(EINVAL),
         Err(err) if err == errno!(ERANGE) => return error!(EINVAL),
-        Err(err) if err == errno!(ENODATA) || err == errno!(ENOTSUP) || err == errno!(ENOSYS) => {
-            // TODO(https://fxbug.dev/565936266): Synchronize with concurrent `setxattr` calls.
-            fs_node.common_cap_state().has_no_capabilities.store(true, Ordering::Relaxed);
+        Err(err) if err == errno!(ENODATA) || err == errno!(ENOTSUP) => {
+            fs_node.set_has_no_privileges_if_not_suid_or_sgid();
             return Ok(None);
         }
         Err(err) => return Err(err),
@@ -581,8 +562,10 @@ pub(super) fn fs_node_setsecurity(
     if name == XATTR_NAME_CAPS.to_bytes() {
         let caps = FileCapabilities::from_bytes(current_task, value)?;
         let serialized = caps.into_bytes(current_task)?;
+        // TODO(https://fxbug.dev/565936266): Serialize `security.*` extended attribute mutations
+        // and `HAS_NO_PRIVILEGES` updates under a per-node lock.
         fs_node.ops().set_xattr(&fs_node, current_task, name, &serialized, op)?;
-        fs_node.common_cap_state().has_no_capabilities.store(false, Ordering::Relaxed);
+        fs_node.clear_has_no_privileges();
         return Ok(Some(()));
     }
     Ok(None)
@@ -615,8 +598,11 @@ pub(super) fn fs_node_removexattr(
 pub(super) fn fs_node_needs_killpriv(
     current_task: &CurrentTask,
     fs_node: NonPrivateFsNode<'_>,
-) -> Result<bool, Errno> {
-    Ok(read_file_capabilities(current_task, fs_node)?.is_some())
+) -> bool {
+    match fs_node.ops().get_xattr(&fs_node, current_task, XATTR_NAME_CAPS.to_bytes().into(), 0) {
+        Err(err) if err == errno!(ENODATA) || err == errno!(ENOTSUP) => false,
+        _ => true,
+    }
 }
 
 /// Removes any `security.capability` extended attribute from `fs_node`.
@@ -626,16 +612,11 @@ pub(super) fn fs_node_killpriv(
     current_task: &CurrentTask,
     fs_node: NonPrivateFsNode<'_>,
 ) -> Result<(), Errno> {
+    // TODO(https://fxbug.dev/565936266): Once `fs_node_needs_killpriv` and `fs_node_killpriv` are
+    // serialized under a per-node lock, `ENODATA` will no longer need to be ignored here.
     match fs_node.ops().remove_xattr(&fs_node, current_task, XATTR_NAME_CAPS.to_bytes().into()) {
-        Ok(()) => {
-            fs_node.common_cap_state().has_no_capabilities.store(true, Ordering::Relaxed);
-            Ok(())
-        }
-        Err(err) if err == errno!(ENODATA) || err == errno!(ENOTSUP) || err == errno!(ENOSYS) => {
-            fs_node.common_cap_state().has_no_capabilities.store(true, Ordering::Relaxed);
-            Ok(())
-        }
-        Err(err) => Err(err),
+        Err(err) if err == errno!(ENODATA) || err == errno!(ENOTSUP) => Ok(()),
+        result => result,
     }
 }
 

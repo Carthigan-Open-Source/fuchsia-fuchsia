@@ -1971,7 +1971,7 @@ impl FileObject {
             return error!(EBADF);
         }
         security::file_permission(current_task, self, security::PermissionFlags::WRITE)?;
-        self.node().clear_suid_and_sgid_bits(current_task)?;
+        self.node().clear_privilege_bits(current_task)?;
         let bytes_written = write()?;
         self.node().update_ctime_mtime();
 

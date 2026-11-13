@@ -251,13 +251,18 @@ impl OverlayNode {
         let entry = upper.as_ref().or(lower.as_ref()).expect("expect either lower or upper node");
         let ino = entry.entry().node.ino;
         let info = entry.entry().node.info().clone();
+        let flags = if entry.entry().node.has_no_privileges() {
+            FsNodeFlags::HAS_NO_PRIVILEGES
+        } else {
+            FsNodeFlags::empty()
+        };
 
         // Parent may be needed to initialize `upper`. We don't need to pass it if we have `upper`.
         let parent = if upper.is_some() { None } else { Some(self.clone()) };
 
         let overlay_node =
             OverlayNodeOps { node: OverlayNode::new(self.stack.clone(), lower, upper, parent) };
-        FsNode::new_uncached(ino, overlay_node, &node.fs(), info, FsNodeFlags::empty())
+        FsNode::new_uncached(ino, overlay_node, &node.fs(), info, flags)
     }
 
     /// If the file is currently in the lower FS, then promote it to the upper FS. No-op if the

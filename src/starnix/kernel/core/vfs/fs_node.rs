@@ -19,6 +19,7 @@ use crate::vfs::{
     NamespaceNode, OPathOps, OpenAccessCheck, RecordLockCommand, RecordLockOwner, RecordLocks,
     WeakFileHandle, checked_add_offset_and_length, inotify_hook,
 };
+use atomic_bitflags::atomic_bitflags;
 use bitflags::bitflags;
 use fuchsia_runtime::UtcInstant;
 use linux_uapi::{XATTR_SECURITY_PREFIX, XATTR_SYSTEM_PREFIX, XATTR_TRUSTED_PREFIX};
@@ -75,9 +76,19 @@ impl Default for FsNodeLinkBehavior {
 pub type AppendLockGuard<'a> = RwQueueReadGuard<'a>;
 pub type AppendLockWriteGuard<'a> = RwQueueWriteGuard<'a>;
 
-bitflags! {
+atomic_bitflags! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct FsNodeFlags: u8 {
+        /// If set, Mandatory and Discretionary Access Control checks are skipped on this node.
         const IS_PRIVATE = 1 << 0;
+
+        /// If set, this node is guaranteed not to have any privileges (such as `S_ISUID`,
+        /// `S_ISGID`, or `security.capability`) that need to be applied on `execve(2)` or
+        /// cleared on modification. Always set for non-regular and private files.
+        // TODO(https://fxbug.dev/565936266): Serialize `security.*` extended attribute mutations
+        // with a per-node lock held across the underlying `FsNodeOps` call and evolve capability
+        // state to cache `{ Unknown, Known(Option<FileCapabilities>) }`.
+        const HAS_NO_PRIVILEGES = 1 << 1;
     }
 }
 
@@ -86,7 +97,7 @@ pub struct FsNode {
     pub ino: ino_t,
 
     /// Flags for this node.
-    pub flags: FsNodeFlags,
+    flags: AtomicFsNodeFlags,
 
     /// The FsNodeOps for this FsNode.
     ///
@@ -253,6 +264,13 @@ impl FsNodeInfo {
         if let Some(group) = group {
             self.gid = group;
         }
+        // From <https://man7.org/linux/man-pages/man2/chown.2.html>:
+        //
+        //   When the owner or group of an executable file is changed by an
+        //   unprivileged user, the S_ISUID and S_ISGID mode bits are cleared.
+        //   POSIX does not specify whether this also should happen when root
+        //   does the chown(); the Linux behavior depends on the kernel version,
+        //   and since Linux 2.2.13, root is treated like other users.
         self.clear_suid_and_sgid_bits();
     }
 
@@ -1199,7 +1217,7 @@ impl FsNode {
     /// Returns true if the `fs_node` is private to the `Kernel`/`FileSystem`, in which
     /// case both MAC and DAC checks should be skipped.
     pub fn is_private(&self) -> bool {
-        self.flags.contains(FsNodeFlags::IS_PRIVATE)
+        self.flags.load(Ordering::Relaxed).contains(FsNodeFlags::IS_PRIVATE)
     }
 
     /// Create a node without inserting it into the FileSystem node cache.
@@ -1222,11 +1240,32 @@ impl FsNode {
         ops: Box<dyn FsNodeOps>,
         fs: Weak<FileSystem>,
         info: FsNodeInfo,
-        flags: FsNodeFlags,
+        mut flags: FsNodeFlags,
     ) -> Self {
         // Allow the FsNodeOps to populate initial info.
         let mut info = info;
         ops.initial_info(&mut info);
+
+        // From <https://man7.org/linux/man-pages/man3/write.3p.html>:
+        //
+        //   If the file is a regular file, the S_ISUID and S_ISGID bits of the file
+        //   mode may be cleared.
+        //
+        // From <https://man7.org/linux/man-pages/man7/capabilities.7.html>:
+        //
+        //   Since Linux 2.6.24, the kernel supports associating capability sets with
+        //   an executable file using setcap(8).  The file capability sets are stored
+        //   in an extended attribute (see setxattr(2) and xattr(7)) named
+        //   security.capability.
+        //
+        // Non-regular and kernel-private nodes never have privileges to clear, whereas
+        // regular files start without `HAS_NO_PRIVILEGES` unless the caller knows that no
+        // capability extended attributes exist on the node.
+        if !info.mode.is_reg() || flags.contains(FsNodeFlags::IS_PRIVATE) {
+            flags |= FsNodeFlags::HAS_NO_PRIVILEGES;
+        } else if info.has_suid_or_sgid_bits() {
+            flags.remove(FsNodeFlags::HAS_NO_PRIVILEGES);
+        }
 
         let is_blk = info.mode.is_blk();
         let fs_lockdep_type =
@@ -1248,7 +1287,7 @@ impl FsNode {
 
         Self {
             ino,
-            flags,
+            flags: flags.into(),
             ops,
             fs,
             info: info_lock,
@@ -1456,6 +1495,9 @@ impl FsNode {
             self.ops().mknod(self, current_task, name, mode, dev, owner)?
         };
 
+        // Newly created nodes do not have pre-existing file capabilities.
+        new_node.set_has_no_privileges_if_not_suid_or_sgid();
+
         // Allow the LSM to apply a security label to the new node.
         self.init_new_node_security_on_create(current_task, &new_node, name)?;
 
@@ -1543,6 +1585,7 @@ impl FsNode {
         )?;
         self.update_metadata_for_child(current_task, &mut mode, &mut owner);
         let node = self.ops().create_tmpfile(self, current_task, mode, owner)?;
+        node.set_has_no_privileges_if_not_suid_or_sgid();
         self.init_new_node_security_on_create(current_task, &node, "".into())?;
         if link_behavior == FsNodeLinkBehavior::Disallowed {
             node.ensure_rare_data().link_behavior.set(link_behavior).unwrap();
@@ -1764,7 +1807,7 @@ impl FsNode {
             send_standard_signal(current_task, SignalInfo::kernel(SIGXFSZ));
             return error!(EFBIG);
         }
-        self.clear_suid_and_sgid_bits(current_task)?;
+        self.clear_privilege_bits(current_task)?;
 
         self.ops().truncate(guard, self, current_task, length)?;
         self.update_ctime_mtime();
@@ -1799,7 +1842,7 @@ impl FsNode {
             return error!(EFBIG);
         }
 
-        self.clear_suid_and_sgid_bits(current_task)?;
+        self.clear_privilege_bits(current_task)?;
 
         self.ops().allocate(guard, self, current_task, mode, offset, length)?;
         self.update_ctime_mtime();
@@ -2025,6 +2068,7 @@ impl FsNode {
         }
 
         *info = new_info;
+        self.update_has_no_privileges(&info);
         Ok(())
     }
 
@@ -2104,17 +2148,17 @@ impl FsNode {
             info.chown(None, None);
             Ok(())
         })?;
+        // `FsNodeInfo::chown` clears `S_ISUID` and `S_ISGID` on `FsNodeInfo` inside
+        // `update_attributes`, but cannot clear `security.capability` there because the
+        // `update_attributes` mutator runs on a cloned `FsNodeInfo` while holding the `info`
+        // write lock and before `check_fs_node_setattr_access` and `FsNodeOps::update_attributes`
+        // validate and persist the change.
+        //
         // From <https://man7.org/linux/man-pages/man2/chown.2.html>:
         //
-        //   When the owner or group of an executable file is changed by an
-        //   unprivileged user, the S_ISUID and S_ISGID mode bits are cleared.
-        //   POSIX does not specify whether this also should happen when root
-        //   does the chown(); the Linux behavior depends on the kernel version,
-        //   and since Linux 2.2.13, root is treated like other users.
-        //   ...
         //   When the owner or group of an executable file is changed (by any user),
         //   all capability sets for the file are cleared.
-        self.clear_suid_and_sgid_bits(current_task)
+        self.clear_privilege_bits(current_task)
     }
 
     /// Forcefully change the owner and group of this node.
@@ -2437,7 +2481,9 @@ impl FsNode {
         current_task: &CurrentTask,
         flags: StatxFlags,
     ) -> Result<LockDepReadGuard<'_, FsNodeInfo>, Errno> {
-        self.ops().fetch_and_refresh_info(self, current_task, &self.info, flags)
+        let info = self.ops().fetch_and_refresh_info(self, current_task, &self.info, flags)?;
+        self.update_has_no_privileges(&info);
+        Ok(info)
     }
 
     pub fn update_info<F, T>(&self, mutator: F) -> T
@@ -2445,35 +2491,80 @@ impl FsNode {
         F: FnOnce(&mut FsNodeInfo) -> T,
     {
         let mut info = self.info.write();
-        mutator(&mut info)
+        let result = mutator(&mut info);
+        self.update_has_no_privileges(&info);
+        result
+    }
+
+    /// Returns `true` if [`FsNodeFlags::HAS_NO_PRIVILEGES`] is set on this node.
+    pub fn has_no_privileges(&self) -> bool {
+        self.flags.load(Ordering::Acquire).contains(FsNodeFlags::HAS_NO_PRIVILEGES)
+    }
+
+    /// Sets [`FsNodeFlags::HAS_NO_PRIVILEGES`] if `self.info()` does not have `S_ISUID` or
+    /// `S_ISGID` mode bits set, holding the `info` read guard across the check and flag update
+    /// to serialize against concurrent [`Self::update_attributes`] and [`Self::update_info`] calls.
+    pub fn set_has_no_privileges_if_not_suid_or_sgid(&self) {
+        // TODO(https://fxbug.dev/565936266): Synchronize with concurrent `setxattr` calls.
+        let info = self.info();
+        if !info.has_suid_or_sgid_bits() {
+            self.flags.fetch_or(FsNodeFlags::HAS_NO_PRIVILEGES, Ordering::Release);
+        }
+    }
+
+    /// Clears [`FsNodeFlags::HAS_NO_PRIVILEGES`] if `info` has `S_ISUID` or `S_ISGID` mode bits
+    /// set, so that subsequent modifications will clear them via [`Self::clear_privilege_bits`].
+    fn update_has_no_privileges(&self, info: &FsNodeInfo) {
+        if self.is_private() || !info.has_suid_or_sgid_bits() {
+            return;
+        }
+        self.flags.fetch_and(!FsNodeFlags::HAS_NO_PRIVILEGES, Ordering::Release);
+    }
+
+    /// Clears [`FsNodeFlags::HAS_NO_PRIVILEGES`] on a non-private regular file so that subsequent
+    /// modifications will clear privilege state via [`Self::clear_privilege_bits`].
+    pub(crate) fn clear_has_no_privileges(&self) {
+        if self.is_private() || !self.is_reg() {
+            return;
+        }
+        self.flags.fetch_and(!FsNodeFlags::HAS_NO_PRIVILEGES, Ordering::Release);
     }
 
     /// Clears the `S_ISUID` and `S_ISGID` mode bits (unless `current_task` has [`CAP_FSETID`]),
     /// and removes any `security.capability` extended attribute.
-    pub fn clear_suid_and_sgid_bits(&self, current_task: &CurrentTask) -> Result<(), Errno> {
-        // Clear `S_ISUID` and `S_ISGID` before removing `security.capability` so that a
-        // SUID-root binary whose capabilities are restricted by `security.capability` cannot
-        // be observed with `S_ISUID` still set after `security.capability` is removed.
-        //
+    pub fn clear_privilege_bits(&self, current_task: &CurrentTask) -> Result<(), Errno> {
+        if self.has_no_privileges() {
+            return Ok(());
+        }
+
         // From <https://man7.org/linux/man-pages/man7/capabilities.7.html>:
         //
         //   CAP_FSETID
         //          •  Don't clear set-user-ID and set-group-ID mode bits when a
         //             file is modified;
-        if self.info().has_suid_or_sgid_bits()
-            && !security::is_task_capable_noaudit(current_task, CAP_FSETID)
-        {
+        let clear_suid_and_sgid = self.info().has_suid_or_sgid_bits()
+            && !security::is_task_capable_noaudit(current_task, CAP_FSETID);
+
+        // Always clear `security.capability` when file contents or ownership are modified,
+        // regardless of `CAP_FSETID`.
+        let kill_priv = security::fs_node_needs_killpriv(current_task, self);
+
+        // Clear `S_ISUID` and `S_ISGID` before removing `security.capability` so that if
+        // `update_attributes` fails (e.g. `check_fs_node_setattr_access` denies `setattr`;
+        // see https://fxbug.dev/584229686), a SUID-root binary whose capabilities are
+        // restricted by `security.capability` is not left with `S_ISUID` still set after
+        // `security.capability` has been removed.
+        if clear_suid_and_sgid {
             self.update_attributes(current_task, |info| {
                 info.clear_suid_and_sgid_bits();
                 Ok(())
             })?;
         }
-
-        // Always clear `security.capability` when file contents or ownership are modified,
-        // regardless of `CAP_FSETID`.
-        if security::fs_node_needs_killpriv(current_task, self)? {
+        if kill_priv {
             security::fs_node_killpriv(current_task, self)?;
         }
+
+        self.set_has_no_privileges_if_not_suid_or_sgid();
         Ok(())
     }
 

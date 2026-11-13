@@ -2549,6 +2549,107 @@ INSTANTIATE_TEST_SUITE_P(
         }),
     [](const ::testing::TestParamInfo<FileCapClearParam> &info) { return info.param.name; });
 
+namespace {
+
+class FilePrivilegeClearTest : public FileCapTest {
+ protected:
+  static constexpr mode_t kPerms = S_IRWXU | S_IRWXG | S_IRWXO;
+  static constexpr uint64_t kTestCaps = (1ULL << CAP_NET_ADMIN);
+
+  void SetUp() override {
+    FileCapTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+
+    test_file_ = path() / "test_file";
+    ASSERT_TRUE(files::WriteFile(test_file_.string(), "initial content"));
+    ASSERT_THAT(chmod(test_file_.c_str(), S_ISUID | S_ISGID | kPerms), SyscallSucceeds());
+    ASSERT_THAT(SetFileCapabilitiesV2(test_file_, kTestCaps, /*inheritable=*/0, /*effective=*/true),
+                SyscallSucceeds());
+
+    fd_ = fbl::unique_fd(open(test_file_.c_str(), O_WRONLY));
+    ASSERT_TRUE(fd_.is_valid());
+  }
+
+  testing::AssertionResult WriteAsUnprivilegedUser() {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([this]() {
+      SwitchToUser1();
+      ASSERT_THAT(write(fd_.get(), "x", 1), SyscallSucceedsWithValue(1));
+    });
+    return helper.WaitForChildren();
+  }
+
+  fit::result<int, mode_t> SuidSgidBits() const {
+    struct stat st{};
+    if (stat(test_file_.c_str(), &st) < 0) {
+      return fit::error(errno);
+    }
+    return fit::ok(st.st_mode & (S_ISUID | S_ISGID));
+  }
+
+  std::filesystem::path test_file_;
+  fbl::unique_fd fd_;
+};
+
+}  // namespace
+
+// From <https://man7.org/linux/man-pages/man7/capabilities.7.html>:
+//
+//   CAP_FSETID
+//          •  Don't clear set-user-ID and set-group-ID mode bits when a
+//             file is modified;
+//
+// From <https://man7.org/linux/man-pages/man3/write.3p.html>:
+//
+//   If the file is a regular file, the S_ISUID and S_ISGID bits of the file
+//   mode may be cleared.
+//
+// Verifies that when a file has both S_ISUID/S_ISGID mode bits and
+// security.capability set, a modification by a caller holding CAP_FSETID
+// clears security.capability while retaining S_ISUID and S_ISGID, and a
+// subsequent modification without CAP_FSETID clears the retained S_ISUID and
+// S_ISGID bits.
+TEST_F(FilePrivilegeClearTest, CapFsetidRetainsSuidSgidWhileClearingFileCapabilities) {
+  ASSERT_THAT(write(fd_.get(), "x", 1), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(getxattr(test_file_.c_str(), "security.capability", nullptr, 0),
+              SyscallFailsWithErrno(ENODATA));
+  EXPECT_THAT(SuidSgidBits(), SyscallResultIsOk(static_cast<mode_t>(S_ISUID | S_ISGID)));
+
+  ASSERT_TRUE(WriteAsUnprivilegedUser());
+  EXPECT_THAT(SuidSgidBits(), SyscallResultIsOk(0u));
+}
+
+// Verifies that re-applying S_ISUID and S_ISGID via chmod(2) after privilege
+// bits have been cleared causes a subsequent unprivileged write to clear them
+// again.
+TEST_F(FilePrivilegeClearTest, ReappliedSuidSgidClearedOnUnprivilegedWrite) {
+  ASSERT_TRUE(WriteAsUnprivilegedUser());
+  ASSERT_THAT(SuidSgidBits(), SyscallResultIsOk(0u));
+
+  ASSERT_THAT(chmod(test_file_.c_str(), S_ISUID | S_ISGID | kPerms), SyscallSucceeds());
+  ASSERT_THAT(SuidSgidBits(), SyscallResultIsOk(static_cast<mode_t>(S_ISUID | S_ISGID)));
+
+  ASSERT_TRUE(WriteAsUnprivilegedUser());
+  EXPECT_THAT(SuidSgidBits(), SyscallResultIsOk(0u));
+}
+
+// Verifies that re-applying security.capability via setxattr(2) after it has
+// been cleared by a prior write causes a subsequent write to clear it again.
+TEST_F(FilePrivilegeClearTest, ReappliedFileCapabilitiesClearedOnWrite) {
+  ASSERT_TRUE(WriteAsUnprivilegedUser());
+  ASSERT_THAT(SuidSgidBits(), SyscallResultIsOk(0u));
+  ASSERT_THAT(getxattr(test_file_.c_str(), "security.capability", nullptr, 0),
+              SyscallFailsWithErrno(ENODATA));
+
+  ASSERT_THAT(SetFileCapabilitiesV2(test_file_, kTestCaps, /*inheritable=*/0, /*effective=*/true),
+              SyscallSucceeds());
+  ASSERT_THAT(write(fd_.get(), "x", 1), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(getxattr(test_file_.c_str(), "security.capability", nullptr, 0),
+              SyscallFailsWithErrno(ENODATA));
+}
+
 // From <https://man7.org/linux/man-pages/man7/capabilities.7.html>:
 //
 //   The file capability sets are stored in an extended attribute (see

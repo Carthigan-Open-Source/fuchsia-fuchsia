@@ -298,6 +298,7 @@ fn create_child_node(
     // blksize is PAGE_SIZE for in memory node.
     info.blksize = *PAGE_SIZE as usize;
     let child = parent.fs().create_node_and_allocate_node_id(ops, info);
+    child.set_has_no_privileges_if_not_suid_or_sgid();
     if mode.fmt() == FileMode::IFREG {
         // For files created in tmpfs, forbid sealing, by sealing the seal operation.
         child.write_guard_state.lock().enable_sealing(SealFlags::SEAL);

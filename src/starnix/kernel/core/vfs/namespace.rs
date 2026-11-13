@@ -2237,7 +2237,7 @@ impl NamespaceNode {
         //   The aforementioned transformations of the effective IDs are not
         //   performed ... if ... the underlying filesystem is mounted nosuid
         //   (the MS_NOSUID flag for mount(2)).
-        if self.mount.flags().contains(MountFlags::NOSUID) {
+        if self.entry.node.has_no_privileges() || self.mount.flags().contains(MountFlags::NOSUID) {
             return;
         }
         self.entry.node.info().apply_suid_and_sgid(creds)

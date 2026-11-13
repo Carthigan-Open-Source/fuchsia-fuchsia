@@ -32,7 +32,7 @@ use starnix_uapi::file_mode::FileMode;
 use starnix_uapi::mount_flags::FileSystemFlags;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::vfs::FdEvents;
-use starnix_uapi::{errno, error, from_status_like_fdio, off_t, statfs};
+use starnix_uapi::{XATTR_NAME_CAPS, errno, error, from_status_like_fdio, off_t, statfs};
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -500,7 +500,7 @@ impl FsNodeOps for DirectoryObject {
                         server_end.into_channel(),
                     )
                     .map_err(|_| errno!(EIO))?;
-                Ok(fs.create_node(
+                let node = fs.create_node(
                     ino,
                     File {
                         inner: Inner::NeedsVmo(file).into(),
@@ -508,7 +508,11 @@ impl FsNodeOps for DirectoryObject {
                         info_refreshed: LockGuarded::new(AtomicBool::new(false)),
                     },
                     info,
-                ))
+                );
+                if metadata_node.extended_attributes.get(XATTR_NAME_CAPS.to_bytes()).is_none() {
+                    node.set_has_no_privileges_if_not_suid_or_sgid();
+                }
+                Ok(node)
             }
         }
     }
