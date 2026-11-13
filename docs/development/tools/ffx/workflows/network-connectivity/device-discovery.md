@@ -15,7 +15,7 @@ using standard Linux command-line tools:
 * [USB VSOCK discovery](#usb-vsock-discovery)
 * [Emulator discovery](#emulator-discovery)
 * [Manual target discovery](#manual-target-discovery)
-* [Fastboot file discovery](#fastboot-file-discovery)
+* [Network Fastboot discovery](#fastboot-file-discovery)
 * [GCE instance discovery](#gce-discovery)
 * [UART discovery](#uart-discovery)
 
@@ -440,21 +440,33 @@ To manually diagnose manual target discovery using standard Linux commands:
    ip -6 --oneline addr
    ```
 
-## Fastboot file discovery {:#fastboot-file-discovery}
+## Network Fastboot discovery {:#fastboot-file-discovery}
 
 `ffx` discovers network-attached Fastboot targets listed in the Fastboot devices
 file (by default `~/.fastboot/devices`, configured via
-`fastboot.devices_file.path`). Each non-empty line must be formatted as
-`tcp:<ip>:<port>` or `udp:<ip>:<port>`. During discovery, `ffx` connects to each
-entry and sends a Fastboot `getvar:serialno` query.
+`fastboot.devices_file.path`), as well as Fastboot-over-TCP/UDP targets
+advertising `_fastboot._tcp.local.` or `_fastboot._udp.local.` over
+[mDNS](#multicast-dns-resolution). In `~/.fastboot/devices`, each non-empty line
+must be formatted as `tcp:<ip>:<port>` or `udp:<ip>:<port>`. During discovery,
+`ffx` connects to each target and sends a Fastboot `getvar:serialno` query.
 
-To manually diagnose Fastboot file discovery using standard Linux commands:
+To manually diagnose network Fastboot discovery using standard Linux commands:
 
-1. Inspect the Fastboot devices file and verify that each line uses lowercase
-   `tcp:` or `udp:` followed by a valid socket address (`<ip>:<port>`):
+1. If using a Fastboot devices file, inspect the file and verify that each line
+   uses lowercase `tcp:` or `udp:` followed by a valid socket address
+   (`<ip>:<port>`):
 
    ```posix-terminal
    cat ~/.fastboot/devices
+   ```
+
+   If the target uses Fastboot over mDNS, check whether `_fastboot._tcp` or
+   `_fastboot._udp` is advertised on the network (see
+   [Multicast DNS resolution](#multicast-dns-resolution)):
+
+   ```posix-terminal
+   avahi-browse --resolve _fastboot._tcp
+   avahi-browse --resolve _fastboot._udp
    ```
 
 2. For `tcp:<ip>:<port>` entries, test TCP reachability with `nc`:
