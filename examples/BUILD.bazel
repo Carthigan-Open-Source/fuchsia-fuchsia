@@ -25,6 +25,7 @@ test_suite(
         "//examples/diagnostics/inspect/rust-ergonomic:ergonomic-inspect-tests",
         "//examples/diagnostics/logs/rust:tests",
         "//examples/fidl:target_tests",
+        "//examples/power/suspend_config/rust:tests",
         "//examples/rust:rust-examples_test",
         "//examples/rust/cdylib:tests",
         "//examples/rust/rust_static_linking:static_linking_tests",
