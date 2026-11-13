@@ -13,5 +13,8 @@ cml_shard(
         "//sdk/lib/trace:use.shard.cml",
     ],
     shard = "client.shard.cml",
-    visibility = ["//src/lib/ui/fuchsia-vulkan:__pkg__"],
+    visibility = [
+        "//src/lib/ui/fuchsia-vulkan:__pkg__",
+        "//src/sys/runners/dso:__pkg__",
+    ],
 )

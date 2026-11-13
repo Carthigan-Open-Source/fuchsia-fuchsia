@@ -46,5 +46,8 @@ cml_shard(
 cml_shard(
     name = "rust_test_runner.shard",
     shard = "rust_test_runner.shard.cml",
-    visibility = ["//src/media/haptics:__pkg__"],
+    visibility = [
+        "//src/media/haptics:__pkg__",
+        "//src/sys/runners/dso:__pkg__",
+    ],
 )
