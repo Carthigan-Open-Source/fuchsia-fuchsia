@@ -18,7 +18,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::symlink;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -112,11 +112,18 @@ impl ScriptedControlRule {
 struct OutEndpointQueue {
     packets: Mutex<VecDeque<Vec<u8>>>,
     cv: Condvar,
+    worker_tid: AtomicI32,
+    in_read_syscall: AtomicBool,
 }
 
 impl OutEndpointQueue {
     fn new() -> Self {
-        Self { packets: Mutex::new(VecDeque::new()), cv: Condvar::new() }
+        Self {
+            packets: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            worker_tid: AtomicI32::new(0),
+            in_read_syscall: AtomicBool::new(false),
+        }
     }
 }
 
@@ -282,10 +289,18 @@ fn wait_for_enumeration(vendor_id: u16, product_id: u16) -> Result<(), String> {
     ))
 }
 
-fn wait_for_disconnection(vendor_id: u16, product_id: u16) -> Result<(), String> {
+fn wait_for_disconnection(
+    vendor_id: u16,
+    product_id: u16,
+    real_sysfs_dir: Option<&Path>,
+    dev_node: Option<&Path>,
+) -> Result<(), String> {
     let deadline = Instant::now() + ENUMERATION_TIMEOUT;
     while Instant::now() < deadline {
-        if find_enumerated_usb_device(vendor_id, product_id).is_none() {
+        let bus_link_gone = find_enumerated_usb_device(vendor_id, product_id).is_none();
+        let sysfs_gone = real_sysfs_dir.is_none_or(|dir| !dir.exists());
+        let dev_node_gone = dev_node.is_none_or(|node| !node.exists());
+        if bus_link_gone && sysfs_gone && dev_node_gone {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(10));
@@ -294,6 +309,21 @@ fn wait_for_disconnection(vendor_id: u16, product_id: u16) -> Result<(), String>
         "timed out waiting for USB device {:04x}:{:04x} to disconnect",
         vendor_id, product_id
     ))
+}
+
+fn is_tid_sleeping(tid: i32) -> bool {
+    if tid <= 0 {
+        return true;
+    }
+    let stat_path = format!("/proc/self/task/{tid}/stat");
+    let Ok(stat_str) = fs::read_to_string(&stat_path) else {
+        return true;
+    };
+    let Some(rparen) = stat_str.rfind(')') else {
+        return false;
+    };
+    let state_ch = stat_str[rparen + 1..].trim_start().chars().next().unwrap_or(' ');
+    state_ch == 'S'
 }
 
 fn teardown_gadget(active: &mut Option<ActiveGadget>) {
@@ -373,7 +403,7 @@ fn teardown_gadget(active: &mut Option<ActiveGadget>) {
     }
 
     if let Some((vid, pid)) = old_vid_pid {
-        let _ = wait_for_disconnection(vid, pid);
+        let _ = wait_for_disconnection(vid, pid, None, None);
     }
 }
 
@@ -619,19 +649,26 @@ fn spawn_out_ep_worker(
     tid_tx: std::sync::mpsc::SyncSender<libc::pthread_t>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        // SAFETY: Queries current thread's pthread_t handle.
-        let _ = tid_tx.send(unsafe { libc::pthread_self() });
+        // SAFETY: Calling `pthread_self` and `SYS_gettid` on the current thread has no
+        // preconditions and is always sound.
+        let (pthread, worker_tid) =
+            unsafe { (libc::pthread_self(), libc::syscall(libc::SYS_gettid) as i32) };
+        let _ = tid_tx.send(pthread);
+        out_q.worker_tid.store(worker_tid, Ordering::SeqCst);
         // Read one USB packet (`wMaxPacketSize`) per FunctionFS `read()` call so each max-packet
         // transfer and any trailing 0-byte ZLP (`USBDEVFS_URB_ZERO_PACKET`) completes a distinct
         // `usb_request` on `dummy_hcd`.
         let mut buf = vec![0u8; (max_packet_size as usize).max(64)];
         while !runtime.stop.load(Ordering::SeqCst) {
             if !runtime.enabled.load(Ordering::SeqCst) {
+                out_q.in_read_syscall.store(false, Ordering::SeqCst);
                 thread::sleep(Duration::from_millis(5));
                 continue;
             }
+            out_q.in_read_syscall.store(true, Ordering::SeqCst);
             // SAFETY: Reads one OUT packet from FunctionFS OUT endpoint fd.
             let n = unsafe { libc::read(ep_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            out_q.in_read_syscall.store(false, Ordering::SeqCst);
             if runtime.stop.load(Ordering::SeqCst) {
                 break;
             }
@@ -1048,22 +1085,41 @@ pub fn handle_command(cmd: DeviceCommand) -> DeviceResponse {
             }
         }
         DeviceCommand::AssertEmpty { ep } => {
-            let guard = gadget_state().lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ref gadget) = *guard else {
-                return DeviceResponse {
-                    ok: false,
-                    error: Some("no active gadget".to_string()),
-                    data: None,
+            let out_q = {
+                let guard = gadget_state().lock().unwrap_or_else(|e| e.into_inner());
+                let Some(ref gadget) = *guard else {
+                    return DeviceResponse {
+                        ok: false,
+                        error: Some("no active gadget".to_string()),
+                        data: None,
+                    };
                 };
-            };
-            let Some(out_q) = gadget.runtime.out_queues.get(&ep) else {
-                return DeviceResponse {
-                    ok: false,
-                    error: Some(format!("unknown OUT endpoint {ep:#x}")),
-                    data: None,
+                let Some(q) = gadget.runtime.out_queues.get(&ep) else {
+                    return DeviceResponse {
+                        ok: false,
+                        error: Some(format!("unknown OUT endpoint {ep:#x}")),
+                        data: None,
+                    };
                 };
+                Arc::clone(q)
             };
-            let len = out_q.packets.lock().unwrap().len();
+            // On Linux, a completed host OUT transfer wakes both the host-side `usbfs` waiter and
+            // the FunctionFS endpoint worker thread, so `AssertEmpty` can arrive before the worker
+            // thread finishes copying the payload to user space and pushing it onto `out_q.packets`.
+            // Wait until either a packet is queued or the worker is parked in interruptible sleep
+            // waiting for the next `read()`.
+            let settle_deadline = Instant::now() + Duration::from_millis(500);
+            let mut pkts = out_q.packets.lock().unwrap();
+            while pkts.is_empty() && Instant::now() < settle_deadline {
+                let tid = out_q.worker_tid.load(Ordering::SeqCst);
+                if out_q.in_read_syscall.load(Ordering::SeqCst) && is_tid_sleeping(tid) {
+                    break;
+                }
+                let (next_pkts, _) = out_q.cv.wait_timeout(pkts, Duration::from_millis(2)).unwrap();
+                pkts = next_pkts;
+            }
+            let len = pkts.len();
+            drop(pkts);
             if len == 0 {
                 DeviceResponse { ok: true, error: None, data: None }
             } else {
@@ -1083,10 +1139,17 @@ pub fn handle_command(cmd: DeviceCommand) -> DeviceResponse {
                 // Trigger host-side sysfs removal before unbinding the UDC so
                 // usbcore flushes in-flight URBs with -ESHUTDOWN before the
                 // simulated HCD timer sees the deactivated port and returns
-                // -EPROTO.
-                if let Some((sysfs_dir, _, _)) =
+                // -EPROTO. Capture the canonical sysfs kobject directory and
+                // character device path beforehand because `/sys/bus/usb/devices`
+                // unlinks the bus symlink before driver unbind and `usbfs`
+                // removal notification complete.
+                let mut real_sysfs_dir = None;
+                let mut dev_node = None;
+                if let Some((sysfs_dir, busnum, devnum)) =
                     find_enumerated_usb_device(gadget.spec.vendor_id, gadget.spec.product_id)
                 {
+                    real_sysfs_dir = fs::canonicalize(&sysfs_dir).ok();
+                    dev_node = Some(PathBuf::from(format!("/dev/bus/usb/{busnum:03}/{devnum:03}")));
                     let _ = fs::write(sysfs_dir.join("remove"), "1\n");
                 }
                 gadget.runtime.enabled.store(false, Ordering::SeqCst);
@@ -1098,9 +1161,12 @@ pub fn handle_command(cmd: DeviceCommand) -> DeviceResponse {
                         data: None,
                     };
                 }
-                if let Err(e) =
-                    wait_for_disconnection(gadget.spec.vendor_id, gadget.spec.product_id)
-                {
+                if let Err(e) = wait_for_disconnection(
+                    gadget.spec.vendor_id,
+                    gadget.spec.product_id,
+                    real_sysfs_dir.as_deref(),
+                    dev_node.as_deref(),
+                ) {
                     return DeviceResponse { ok: false, error: Some(e), data: None };
                 }
                 gadget.connected = false;

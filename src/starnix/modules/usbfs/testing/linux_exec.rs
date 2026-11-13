@@ -418,6 +418,7 @@ struct SharedExecState {
     fds: HashMap<String, RawFd>,
     urbs: HashMap<String, UrbSlot>,
     addr_to_urb: HashMap<usize, String>,
+    unpopped_out_packets: HashMap<u8, usize>,
 }
 
 impl SharedExecState {
@@ -432,6 +433,7 @@ impl SharedExecState {
             fds: HashMap::new(),
             urbs: HashMap::new(),
             addr_to_urb: HashMap::new(),
+            unpopped_out_packets: HashMap::new(),
         };
         st.discover_device();
         st
@@ -970,7 +972,12 @@ fn execute_step(
             let raw_fd = state.lock().unwrap().get_fd(p);
             // SAFETY: Calls USBDEVFS_RESET ioctl.
             let rc = unsafe { libc::ioctl(raw_fd, USBDEVFS_RESET as libc::Ioctl, 0) };
-            if rc < 0 { outcome_err(last_errno()) } else { outcome_ok(json!({ "reset": true })) }
+            if rc < 0 {
+                outcome_err(last_errno())
+            } else {
+                state.lock().unwrap().unpopped_out_packets.clear();
+                outcome_ok(json!({ "reset": true }))
+            }
         }
         "raw_ioctl" => {
             let raw_fd = state.lock().unwrap().get_fd(p);
@@ -1118,6 +1125,7 @@ fn execute_step(
                         "unwritten_tail_intact": canary_buf.unwritten_tail_intact(actual),
                     }))
                 } else {
+                    *state.lock().unwrap().unpopped_out_packets.entry(ep as u8).or_insert(0) += 1;
                     outcome_ok(json!({
                         "bytes_transferred": actual,
                         "canary_intact": canary_buf.canary_intact(),
@@ -1510,6 +1518,9 @@ fn execute_step(
             let resp = send_device_command(&addr, &DeviceCommand::PopOut { ep, timeout_ms })
                 .expect("PopOut RPC failed");
             if resp.ok {
+                if let Some(cnt) = state.lock().unwrap().unpopped_out_packets.get_mut(&ep) {
+                    *cnt = cnt.saturating_sub(1);
+                }
                 let data = resp.data.unwrap_or_default();
                 outcome_ok(json!({
                     "ep": ep,
@@ -1523,10 +1534,31 @@ fn execute_step(
             }
         }
         "device_ep_assert_empty" => {
-            let addr = state.lock().unwrap().control_addr.clone();
+            let (addr, expect_non_empty) = {
+                let st = state.lock().unwrap();
+                (
+                    st.control_addr.clone(),
+                    st.unpopped_out_packets
+                        .get(&(p.get("ep").and_then(Value::as_u64).unwrap_or(0x02) as u8))
+                        .copied()
+                        .unwrap_or(0)
+                        > 0,
+                )
+            };
             let ep = p.get("ep").and_then(Value::as_u64).unwrap_or(0x02) as u8;
-            let resp = send_device_command(&addr, &DeviceCommand::AssertEmpty { ep })
+            let deadline = Instant::now() + Duration::from_millis(2000);
+            let mut resp = send_device_command(&addr, &DeviceCommand::AssertEmpty { ep })
                 .expect("AssertEmpty RPC failed");
+            while expect_non_empty && resp.ok && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+                resp = send_device_command(&addr, &DeviceCommand::AssertEmpty { ep })
+                    .expect("AssertEmpty RPC failed");
+            }
+            if expect_non_empty && resp.ok {
+                panic!(
+                    "AssertEmpty timed out waiting for unpopped packet on ep 0x{ep:02x} to arrive at daemon"
+                );
+            }
             if resp.ok {
                 outcome_ok(json!({ "ep": ep, "empty": true }))
             } else if resp.error.as_deref() == Some("EAGAIN") {
@@ -1536,19 +1568,45 @@ fn execute_step(
             }
         }
         "device_disconnect" => {
-            let (addr, wait_for_held_transfer) = {
+            let (addr, wait_for_held_transfer, open_fds) = {
                 let mut st = state.lock().unwrap();
                 let has_inflight_urb =
                     st.urbs.values().any(|u| u.in_flight && (u.is_in || u.is_control));
                 for u in st.urbs.values_mut() {
                     u.in_flight = false;
                 }
-                (st.control_addr.clone(), !tasks.is_empty() || has_inflight_urb)
+                st.unpopped_out_packets.clear();
+                let fds: Vec<RawFd> = st.fds.values().copied().collect();
+                (st.control_addr.clone(), !tasks.is_empty() || has_inflight_urb, fds)
             };
             let resp =
                 send_device_command(&addr, &DeviceCommand::Disconnect { wait_for_held_transfer })
                     .expect("Disconnect RPC failed");
             assert!(resp.ok, "Disconnect failed: {:?}", resp.error);
+            // Wait until host-side USB device removal has finished notifying all open `usbfs` file
+            // descriptors (`POLLERR | POLLHUP`) before running subsequent `poll` steps.
+            let poll_deadline = Instant::now() + Duration::from_secs(2);
+            for fd in open_fds {
+                loop {
+                    let remaining_ms = poll_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(libc::c_int::MAX as u128)
+                        as libc::c_int;
+                    let mut pfd = libc::pollfd { fd, events: 0, revents: 0 };
+                    // SAFETY: Polls open `usbfs` fd to observe disconnect revents.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+                    let expected = libc::POLLERR | libc::POLLHUP;
+                    if rc < 0
+                        || (pfd.revents & libc::POLLNVAL) != 0
+                        || (pfd.revents & expected) == expected
+                        || remaining_ms == 0
+                    {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+            }
             outcome_ok(json!({ "disconnected": true }))
         }
         "device_reconnect" => {
@@ -1556,7 +1614,9 @@ fn execute_step(
             let resp = send_device_command(&addr, &DeviceCommand::Reconnect)
                 .expect("Reconnect RPC failed");
             assert!(resp.ok, "Reconnect failed: {:?}", resp.error);
-            state.lock().unwrap().discover_device();
+            let mut st = state.lock().unwrap();
+            st.unpopped_out_packets.clear();
+            st.discover_device();
             outcome_ok(json!({ "reconnected": true }))
         }
         other => panic!("unsupported Step op: {other}"),
