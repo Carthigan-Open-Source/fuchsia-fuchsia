@@ -65,10 +65,7 @@ rustc_test(
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-component",
-        # In GN, `//src/lib/fuchsia-component-test` is a group that forwards
-        # `:fuchsia-component-test-lib` and also pulls in `:includes` and the
-        # GN-only `realm_builder_server_component` into `utc-time-tests`.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
         "//src/storage/lib/vfs/rust:vfs",
         "//src/sys/lib/component-events",
         "//third_party/rust_crates/vendor:anyhow",

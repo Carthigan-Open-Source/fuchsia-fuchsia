@@ -90,10 +90,7 @@ rustc_test(
         "//src/lib/diagnostics/reader/rust",
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
         "//src/lib/fuchsia",
-        # GN's //src/lib/fuchsia-component-test group also pulls in the
-        # RealmBuilder server component, which Bazel adds via the test
-        # package's `components`.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
         # TODO(https://fxbug.dev/42161852): Remove this dep during post-migration cleanup.
         "//src/sys/lib/component-events",
         "//third_party/rust_crates/vendor:assert_matches",

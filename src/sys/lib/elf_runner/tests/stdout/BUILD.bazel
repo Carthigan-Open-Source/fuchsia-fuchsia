@@ -36,7 +36,7 @@ rustc_test(
         "//src/lib/diagnostics/reader/rust",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
+        "//src/lib/fuchsia-component-test",
         "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:test-case",

@@ -41,10 +41,7 @@ rustc_test(
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
-        # GN depended on the default :fuchsia-component-test group; Bazel
-        # depends on the Rust library directly, and the package below adds
-        # the realm builder server component that the group carried.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
+        "//src/lib/fuchsia-component-test",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
     ],

@@ -58,17 +58,13 @@ fx_package(
 
 rustc_test(
     name = "factoryctl_bin_test",
-    # The RealmBuilder shard is added to the generated test manifest via
-    # `aspect_hints`, and the RealmBuilder server via the test package's
-    # `components`.
-    aspect_hints = ["//src/lib/fuchsia-component-test:includes"],
     crate = ":bin",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/rust/zx",
         "//src/lib/fuchsia-async",
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
+        "//src/lib/fuchsia-component-test",
         "//src/storage/lib/vfs/rust:vfs",
     ],
 )

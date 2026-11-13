@@ -73,10 +73,7 @@ rustc_test(
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
-        # GN's `//src/lib/fuchsia-component-test` group bundles the Rust library
-        # with `:includes` and `realm_builder_server_component` for the GN test
-        # package; Bazel `rustc_test` depends on `:fuchsia-component-test-lib`.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
         "//src/lib/fuchsia-fs",
         "//src/lib/fuchsia-sync",
         "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",

@@ -47,9 +47,7 @@ rustc_library(
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
-        # GN depends on the `fuchsia-component-test` group which bundles
-        # `realm_builder_server_component`; Bazel depends on the Rust library.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
         "//src/lib/fuchsia-fs",
         "//src/lib/fuchsia-sync",
         "//src/lib/fuchsia-url",

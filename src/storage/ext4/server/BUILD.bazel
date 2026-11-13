@@ -95,7 +95,6 @@ fx_component(
 rustc_test(
     name = "ext4_server_integration_test",
     srcs = ["tests/ext4_server_test.rs"],
-    aspect_hints = ["//src/lib/fuchsia-component-test:includes"],
     crate_root = "tests/ext4_server_test.rs",
     edition = "2024",
     target_compatible_with = ["@platforms//os:fuchsia"],
@@ -105,10 +104,7 @@ rustc_test(
         "//sdk/rust/zx",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
-        # GN's //src/lib/fuchsia-component-test group also pulls in the
-        # RealmBuilder shard and server, which Bazel adds via `aspect_hints`
-        # and the test package's `components`.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
         "//src/lib/fuchsia-fs",
         "//src/storage/lib/block_server/vmo_backed:test_vmo_backed_block_server",
         "//src/storage/lib/vfs/rust:vfs",

@@ -40,7 +40,7 @@ rustc_test(
     tags = ["manual"],
     deps = [
         "//src/lib/fuchsia",
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
+        "//src/lib/fuchsia-component-test",
         "//src/sys/lib/component-events",
         "//third_party/rust_crates/vendor:anyhow",
     ],

@@ -116,12 +116,6 @@ expect_includes("includes") {
   includes = [ "//sdk/lib/sys/component/realm_builder.shard.cml" ]
   visibility = [
     ":*",
-    "//examples/components/runner/colocated/integration_tests:*",
     "//sdk/lib/sys/component/cpp/testing:*",
-    "//src/factory/factoryctl:*",
-    "//src/lib/fidl/rust/fidl-contrib:*",
-    "//src/lib/fuchsia-component-test/tests:*",
-    "//src/storage/ext4/server:*",
-    "//src/sys/component_manager/*",
   ]
 }

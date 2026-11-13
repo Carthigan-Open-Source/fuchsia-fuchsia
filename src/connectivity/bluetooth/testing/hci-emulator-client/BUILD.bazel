@@ -50,8 +50,6 @@ rustc_test(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/lib/fuchsia",
-        # GN depends on the default :fuchsia-component-test group; Bazel depends
-        # on the Rust library directly.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
     ],
 )

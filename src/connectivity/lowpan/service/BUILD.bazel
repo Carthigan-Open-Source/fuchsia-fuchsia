@@ -71,9 +71,7 @@ rustc_test(
     deps = [
         "//sdk/rust/zx",
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
-        # In GN, `//src/lib/fuchsia-component-test` is a group that bundles
-        # `:fuchsia-component-test-lib` alongside `realm_builder_server_component`.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
     ],
 )
 

@@ -143,6 +143,5 @@ if (is_fuchsia) {
       "//third_party/rust_crates:sha2",
       "//third_party/rust_crates:test-case",
     ]
-    deps += [ "//src/lib/fuchsia-component-test:includes" ]
   }
 }

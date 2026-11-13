@@ -21,10 +21,7 @@ rustc_library(
         "//sdk/fidl/fuchsia.process:fuchsia.process_rust",
         "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
         "//sdk/fidl/fuchsia.storage.partitions:fuchsia.storage.partitions_rust",
-        # GN depends on the `:fuchsia-component-test` group (which bundles
-        # `:includes` and `realm_builder_server_component`); Bazel depends on
-        # the Rust library target directly.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
         "//src/storage/crypt/policy",
         "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",
         "//src/storage/fshost/config",

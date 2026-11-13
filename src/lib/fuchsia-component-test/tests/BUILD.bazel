@@ -33,17 +33,14 @@ test_suite(
 rustc_test(
     name = "fuchsia_component_test_tests_bin",
     srcs = ["src/lib.rs"],
-    # GN gets :includes transitively via the :fuchsia-component-test group alias.
-    # @bazel2gn:skip
-    aspect_hints = ["//src/lib/fuchsia-component-test:includes"],
     edition = "2024",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//examples/components/routing/fidl:echo_rust",
         "//examples/components/services/fidl:fuchsia.examples.services_rust",
-        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
         "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_rust",
         "//sdk/fidl/fuchsia.data:fuchsia.data_rust",
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
@@ -54,9 +51,7 @@ rustc_test(
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
-        # GN depends on the default :fuchsia-component-test group alias; Bazel
-        # depends on the library directly.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
         "//src/lib/fuchsia-fs",
         "//src/sys/lib/cm_rust",
         "//src/sys/lib/cm_rust/testing",
@@ -158,18 +153,13 @@ fx_component(
 rustc_test(
     name = "scoped-instance-test",
     srcs = ["scoped_instance/lib.rs"],
-    # GN gets :includes transitively via the :fuchsia-component-test group alias.
-    # @bazel2gn:skip
-    aspect_hints = ["//src/lib/fuchsia-component-test:includes"],
     crate_root = "scoped_instance/lib.rs",
     edition = "2024",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/lib/fuchsia",
-        # GN depends on the default :fuchsia-component-test group alias; Bazel
-        # depends on the library directly.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
         "//src/sys/lib/component-events",
         "//third_party/rust_crates/vendor:test-case",
     ],
@@ -178,9 +168,6 @@ rustc_test(
 rustc_test(
     name = "offered-cap-passthrough-test",
     srcs = ["offered_cap_passthrough/lib.rs"],
-    # GN gets :includes transitively via the :fuchsia-component-test group alias.
-    # @bazel2gn:skip
-    aspect_hints = ["//src/lib/fuchsia-component-test:includes"],
     crate_root = "offered_cap_passthrough/lib.rs",
     edition = "2024",
     tags = ["manual"],
@@ -188,9 +175,7 @@ rustc_test(
     deps = [
         "//examples/components/routing/fidl:echo_rust",
         "//src/lib/fuchsia",
-        # GN depends on the default :fuchsia-component-test group alias; Bazel
-        # depends on the library directly.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",
     ],
@@ -200,9 +185,6 @@ rustc_binary(
     name = "realm",
     testonly = True,
     srcs = ["scoped_instance/realm.rs"],
-    # GN gets :includes transitively via the :fuchsia-component-test group alias.
-    # @bazel2gn:skip
-    aspect_hints = ["//src/lib/fuchsia-component-test:includes"],
     crate_root = "scoped_instance/realm.rs",
     edition = "2024",
     tags = ["manual"],
@@ -210,9 +192,7 @@ rustc_binary(
         "//examples/components/routing/fidl:echo_rust",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-component",
-        # GN depends on the default :fuchsia-component-test group alias; Bazel
-        # depends on the library directly.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
         "//src/sys/lib/component-events",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:argh",
@@ -359,9 +339,7 @@ rustc_test(
         "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-component",
-        # GN depends on the default :fuchsia-component-test group alias; Bazel
-        # depends on the library directly.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
         "//third_party/rust_crates/vendor:anyhow",
     ],
 )

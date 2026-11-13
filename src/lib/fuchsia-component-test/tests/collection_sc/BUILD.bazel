@@ -29,9 +29,7 @@ rustc_binary(
     deps = [
         ":config_lib",
         "//src/lib/fuchsia",
-        # GN depends on the default :fuchsia-component-test group alias; Bazel
-        # depends on the library directly.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
     ],
 )
 

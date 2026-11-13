@@ -12,6 +12,7 @@ load(
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library_group.bzl", "rustc_library_group")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
@@ -28,8 +29,17 @@ cml_shard(
 )
 
 # @bazel2gn:skip
-alias(
+rustc_library_group(
     name = "fuchsia-component-test",
+    testonly = True,
+    aspect_hints = [":includes"],
+    visibility = ["//:__subpackages__"],
+    deps = [":fuchsia-component-test-lib"],
+)
+
+# @bazel2gn:skip
+alias(
+    name = "lib",
     testonly = True,
     actual = ":fuchsia-component-test-lib",
     visibility = ["//:__subpackages__"],
@@ -76,15 +86,7 @@ rustc_library(
 expect_includes(
     name = "includes",
     includes = ["//sdk/lib/sys/component:realm_builder.shard"],
-    visibility = [
-        "//examples/components/runner/colocated/integration_tests:__pkg__",
-        "//sdk/lib/sys/component/cpp/testing:__pkg__",
-        "//src/factory/factoryctl:__pkg__",
-        "//src/lib/fidl/rust/fidl-contrib:__pkg__",
-        "//src/lib/fuchsia-component-test/tests:__pkg__",
-        "//src/storage/ext4/server:__pkg__",
-        "//src/sys/component_manager:__subpackages__",
-    ],
+    visibility = ["//sdk/lib/sys/component/cpp/testing:__pkg__"],
 )
 
 # @bazel2gn:skip

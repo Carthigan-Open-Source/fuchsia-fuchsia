@@ -41,7 +41,7 @@ rustc_test(
         "//sdk/rust/zx",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
+        "//src/lib/fuchsia-component-test",
         "//src/sys/lib/cm_rust",
         "//src/sys/lib/component-events",
         "//third_party/rust_crates/vendor:assert_matches",

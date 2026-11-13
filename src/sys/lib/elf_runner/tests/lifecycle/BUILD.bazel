@@ -32,7 +32,7 @@ rustc_test(
     edition = "2024",
     deps = [
         "//src/lib/fuchsia",
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
+        "//src/lib/fuchsia-component-test",
         "//src/sys/lib/component-events",
     ],
 )
@@ -102,7 +102,7 @@ rustc_test(
     edition = "2024",
     deps = [
         "//src/lib/fuchsia",
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
+        "//src/lib/fuchsia-component-test",
         "//src/sys/component_manager/tests/fidl:components_rust",
         "//src/sys/lib/component-events",
     ],
@@ -118,7 +118,7 @@ rustc_test(
     edition = "2024",
     deps = [
         "//src/lib/fuchsia",
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
+        "//src/lib/fuchsia-component-test",
         "//src/sys/lib/component-events",
         "//third_party/rust_crates/vendor:log",
     ],
@@ -134,7 +134,7 @@ rustc_test(
     edition = "2024",
     deps = [
         "//src/lib/fuchsia",
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
+        "//src/lib/fuchsia-component-test",
         "//src/sys/lib/component-events",
         "//third_party/rust_crates/vendor:log",
     ],
@@ -152,7 +152,7 @@ rustc_test(
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
+        "//src/lib/fuchsia-component-test",
         "//src/lib/fuchsia-fs",
         "//src/sys/lib/component-events",
     ],

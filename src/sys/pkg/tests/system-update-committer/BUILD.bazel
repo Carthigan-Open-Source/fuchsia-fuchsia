@@ -30,9 +30,7 @@ rustc_test(
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
-        # GN `//src/lib/fuchsia-component-test` is a group that also pulls in
-        # `:includes` and `realm_builder_server_component`.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
         "//src/lib/fuchsia-sync",
         "//src/sys/lib/cm_rust",
         "//src/sys/lib/component-events",

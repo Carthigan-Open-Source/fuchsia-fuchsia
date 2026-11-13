@@ -47,11 +47,7 @@ rustc_test(
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
-        # In GN, `//src/lib/fuchsia-component-test` is a group that bundles
-        # `:fuchsia-component-test-lib` with `realm_builder_server_component`.
-        # Bazel depends on the Rust library here and adds the component to the
-        # test package below.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
+        "//src/lib/fuchsia-component-test",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:bitflags",
         "//third_party/rust_crates/vendor:futures",

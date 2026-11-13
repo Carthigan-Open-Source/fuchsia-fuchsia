@@ -21,8 +21,7 @@ rustc_test(
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-component",
-        # GN depends on the fuchsia-component-test group; Bazel depends on the library directly.
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
+        "//src/lib/fuchsia-component-test",
         "//src/lib/fuchsia-runtime",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
