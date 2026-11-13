@@ -17,17 +17,17 @@
 #include "src/developer/debug/shared/register_info.h"
 #include "src/lib/fxl/memory/ref_counted.h"
 
-#ifdef __Fuchsia__
+#if defined(__Fuchsia__)
 #include <lib/zx/thread.h>
-#elifdef __linux__
+#elif defined(__linux__)
 #include "src/developer/debug/debug_agent/linux_task.h"
 #endif
 
 namespace debug_agent {
 
-#ifdef __Fuchsia__
+#if defined(__Fuchsia__)
 using NativeThreadHandle = zx::thread;
-#elifdef __linux__
+#elif defined(__linux__)
 using NativeThreadHandle = fxl::RefPtr<LinuxTask>;
 #else
 #error Unknown platform
@@ -82,11 +82,6 @@ class ThreadHandle {
   // suspended. Returns true if we could find a valid suspension condition (either suspended or on
   // an exception). False if timeout or error.
   virtual bool WaitForSuspension(TickTimePoint deadline) const = 0;
-
-  // Waits strictly for the OS suspended signal (or thread termination) up to |deadline|, without
-  // polling GetState().is_blocked_on_exception(). Returns true only if the thread reached the
-  // suspended state without terminating.
-  virtual bool WaitForSuspensionSignal(TickTimePoint deadline) const = 0;
 
   // Registers -------------------------------------------------------------------------------------
 

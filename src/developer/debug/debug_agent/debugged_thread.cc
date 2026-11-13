@@ -10,7 +10,6 @@
 #include <zircon/syscalls/debug.h>
 #include <zircon/syscalls/exception.h>
 
-#include <algorithm>
 #include <memory>
 
 #include "src/developer/debug/debug_agent/arch.h"
@@ -119,25 +118,20 @@ void DebuggedThread::OnException(std::unique_ptr<ExceptionHandle> exception_hand
 
   switch (type) {
     case debug_ipc::ExceptionType::kSingleStep:
-      HandleSingleStep(&exception, *regs);
-      return;
+      return HandleSingleStep(&exception, *regs);
     case debug_ipc::ExceptionType::kSoftwareBreakpoint:
-      HandleSoftwareBreakpoint(&exception, *regs);
-      return;
+      return HandleSoftwareBreakpoint(&exception, *regs);
     case debug_ipc::ExceptionType::kHardwareBreakpoint:
-      HandleHardwareBreakpoint(&exception, *regs);
-      return;
+      return HandleHardwareBreakpoint(&exception, *regs);
     case debug_ipc::ExceptionType::kWatchpoint:
-      HandleWatchpoint(&exception, *regs);
-      return;
+      return HandleWatchpoint(&exception, *regs);
     case debug_ipc::ExceptionType::kNone:
     case debug_ipc::ExceptionType::kLast:
       break;
     // TODO(donosoc): Should synthetic be general or invalid?
     case debug_ipc::ExceptionType::kSynthetic:
     default:
-      HandleGeneralException(&exception, *regs);
-      return;
+      return HandleGeneralException(&exception, *regs);
   }
 
   FX_NOTREACHED() << "Invalid exception notification type: "
@@ -520,8 +514,8 @@ std::vector<debug::RegisterValue> DebuggedThread::WriteRegisters(
   debug::RegisterID rip_id =
       GetSpecialRegisterID(arch::GetCurrentArch(), debug::SpecialRegisterType::kIP);
 
-  auto ip = std::ranges::find_if(
-      regs, [rip_id](const debug::RegisterValue& rv) { return rv.id == rip_id; });
+  auto ip = std::find_if(regs.begin(), regs.end(),
+                         [rip_id](const debug::RegisterValue& rv) { return rv.id == rip_id; });
 
   if (ip != regs.end()) {
     auto current_registers = thread_handle_->GetGeneralRegisters();
@@ -542,19 +536,6 @@ void DebuggedThread::SendThreadNotification() const {
   DEBUG_LOG(Thread) << ThreadPreamble(this) << "Sending starting notification.";
   debug_ipc::NotifyThreadStarting notify;
   notify.record = GetThreadRecord(debug_ipc::ThreadRecord::StackAmount::kMinimal);
-  notify.timestamp = GetNowTimestamp();
-
-  debug_agent_->SendNotification(notify);
-}
-
-void DebuggedThread::SendRunningThreadNotification() const {
-  DEBUG_LOG(Thread) << ThreadPreamble(this) << "Sending running starting notification.";
-  debug_ipc::NotifyThreadStarting notify;
-  notify.record.id = {.process = process_->koid(), .thread = koid()};
-  notify.record.name = thread_handle_->GetName();
-  notify.record.state = debug_ipc::ThreadRecord::State::kRunning;
-  notify.record.blocked_reason = debug_ipc::ThreadRecord::BlockedReason::kNotBlocked;
-  notify.record.stack_amount = debug_ipc::ThreadRecord::StackAmount::kNone;
   notify.timestamp = GetNowTimestamp();
 
   debug_agent_->SendNotification(notify);
@@ -583,7 +564,7 @@ DebuggedThread::OnStop DebuggedThread::UpdateForSoftwareBreakpoint(
   }
 
   if (SoftwareBreakpoint* found_bp = process_->FindSoftwareBreakpoint(breakpoint_address)) {
-#ifdef __linux__
+#if defined(__linux__)
     // OnLinux, the loader breakpoint is a software breakpoint we inserted. Special-case this.
     if (found_bp->IsInternalLdSoBreakpoint()) {
       if (process_->HandleLoaderBreakpoint(breakpoint_address)) {
