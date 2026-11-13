@@ -153,10 +153,16 @@ camera_gym_component("auto") {
   manifest = "meta/camera-gym.cml"
 }
 
+camera_gym_component("no_display") {
+  component_name = "camera-gym-no-display"
+  manifest = "meta/camera-gym-no-display.cml"
+}
+
 fuchsia_package("camera_gym_pkg") {
   package_name = "camera-gym"
   deps = [
     ":camera_gym_auto",
+    ":camera_gym_no_display",
     "controller_client:bin",
   ]
 }
