@@ -84,7 +84,6 @@ if (is_fuchsia) {
     ]
     deps = [
       ":diagnostics-text",
-      "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
       "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
       "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
       "//sdk/lib/component/incoming/cpp",

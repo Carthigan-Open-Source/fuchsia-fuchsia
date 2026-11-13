@@ -33,6 +33,11 @@
             value: false,
         },
         {
+            config: "fuchsia.diagnostics.StorageStallWatchdogSimulateStallSecs",
+            type: "uint64",
+            value: 0,
+        },
+        {
             directory: "input",
             rights: [ "r*" ],
             path: "/input",
@@ -49,6 +54,7 @@
             config: [
                 "fuchsia.diagnostics.ExceptionHandlerAvailable",
                 "fuchsia.diagnostics.StorageStallWatchdogEnabled",
+                "fuchsia.diagnostics.StorageStallWatchdogSimulateStallSecs",
             ],
             from: "self",
             to: "#critical-services",

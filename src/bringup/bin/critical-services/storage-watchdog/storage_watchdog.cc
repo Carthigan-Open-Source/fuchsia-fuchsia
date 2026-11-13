@@ -4,13 +4,12 @@
 
 #include "src/bringup/bin/critical-services/storage-watchdog/storage_watchdog.h"
 
-#include <fidl/fuchsia.boot/cpp/wire.h>
 #include <fidl/fuchsia.kernel/cpp/wire.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/zx/job.h>
 #include <lib/zx/process.h>
 #include <lib/zx/thread.h>
-#include <stdlib.h>
+#include <lib/zx/time.h>
 #include <zircon/syscalls/object.h>
 
 #include <atomic>
@@ -42,25 +41,6 @@ zx::job GetRootJob() {
   return result.ok() ? std::move(result.value().job) : zx::job();
 }
 
-std::optional<zx::duration> SimulateStallDelay() {
-  zx::result client = component::Connect<fuchsia_boot::Arguments>();
-  if (client.is_error()) {
-    return std::nullopt;
-  }
-  fidl::WireResult result =
-      fidl::WireCall(*client)->GetString("storage-watchdog.simulate-stall-secs");
-  if (!result.ok() || result->value.is_null()) {
-    return std::nullopt;
-  }
-  const std::string text(result->value.get());
-  char* end = nullptr;
-  const uint64_t secs = strtoull(text.c_str(), &end, 10);
-  if (end == text.c_str() || *end != '\0') {
-    return std::nullopt;
-  }
-  return zx::sec(static_cast<int64_t>(secs));
-}
-
 // Does what fxfs's I/O watchdog does when an I/O request exceeds WATCHDOG_BACKTRACE_TIMEOUT.
 void SimulateStall(zx::duration delay) {
   zx::nanosleep(zx::deadline_after(delay));
@@ -86,7 +66,7 @@ bool IsTrustedCaller(const zx::process& process) {
 
 }  // namespace
 
-void Arm() {
+void Arm(uint64_t simulate_stall_secs) {
   root_job = GetRootJob();
   if (!root_job.is_valid()) {
     std::println("storage-watchdog: no root job, not arming");
@@ -94,8 +74,12 @@ void Arm() {
   }
   armed = true;
   std::println("storage-watchdog: armed");
-  if (std::optional delay = SimulateStallDelay()) {
-    std::thread(SimulateStall, *delay).detach();
+  if (simulate_stall_secs > 0) {
+    const zx::duration delay =
+        simulate_stall_secs <= static_cast<uint64_t>(zx::duration::infinite().to_secs())
+            ? zx::sec(static_cast<int64_t>(simulate_stall_secs))
+            : zx::duration::infinite();
+    std::thread(SimulateStall, delay).detach();
   }
 }
 

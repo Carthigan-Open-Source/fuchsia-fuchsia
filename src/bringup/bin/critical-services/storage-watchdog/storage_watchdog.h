@@ -6,6 +6,7 @@
 #define SRC_BRINGUP_BIN_CRITICAL_SERVICES_STORAGE_WATCHDOG_STORAGE_WATCHDOG_H_
 
 #include <lib/zx/process.h>
+#include <stdint.h>
 #include <zircon/syscalls/exception.h>
 
 #include <string_view>
@@ -43,10 +44,11 @@ inline constexpr std::string_view kTriggerThreadPrefix = "fxfs-watchdog:";
 
 // Arms the watchdog. Gets the root job now, while the system is healthy.
 //
-// Test only: with the boot argument storage-watchdog.simulate-stall-secs=<n> (e.g. on the assembly
-// kernel command line), a thread named like fxfs's makes a backtrace request after n seconds.
-// That reboots every boot, so remove it once done.
-void Arm();
+// Test only: if |simulate_stall_secs| > 0 (from the optional
+// fuchsia.diagnostics.StorageStallWatchdogSimulateStallSecs config capability), a thread named like
+// fxfs's makes a backtrace request after |simulate_stall_secs| seconds. That reboots every boot, so
+// unset it once done.
+void Arm(uint64_t simulate_stall_secs = 0);
 
 // Called for every backtrace request with the requesting process and thread name. If the watchdog
 // is armed, the thread name starts with kTriggerThreadPrefix, and the process is fxfs (or
