@@ -219,7 +219,8 @@ pub struct HandleOptions {
     /// If true, transactions used by this handle will skip journal space checks.
     pub skip_journal_checks: bool,
     /// If true, data written to any attribute of this handle will not have per-block checksums
-    /// computed.
+    /// stored in the extent records.  Checksums are still recorded in the journal when barriers
+    /// are disabled, since they are required to detect torn writes during replay.
     pub skip_checksums: bool,
     /// If true, any files using fsverity will not attempt to perform any verification. This is
     /// useful to open an object without the correct encryption keys to look at the metadata.

@@ -101,13 +101,6 @@ impl MaybeChecksums {
         }
     }
 
-    pub fn to_mode(self) -> ExtentMode {
-        match self {
-            Self::None => ExtentMode::Raw,
-            Self::Fletcher(sums) => ExtentMode::Cow(Checksums::fletcher(sums)),
-        }
-    }
-
     pub fn into_option(self) -> Option<Vec<Checksum>> {
         match self {
             Self::None => None,
@@ -552,7 +545,12 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
                     false,
                 )
             }
-            None => (WriteOptions { flags, ..Default::default() }, !self.options.skip_checksums),
+            // Even if checksums aren't being stored in the extent records, they are still needed
+            // for the journal when barriers are disabled so that replay can detect torn writes.
+            None => (
+                WriteOptions { flags, ..Default::default() },
+                !self.options.skip_checksums || !store.filesystem().options().barriers_enabled,
+            ),
         };
 
         if compute_checksums {
@@ -1543,7 +1541,16 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
                             ),
                             ObjectValue::Extent(ExtentValue::new(
                                 device_offset,
-                                checksums.to_mode(),
+                                match checksums {
+                                    MaybeChecksums::Fletcher(sums) => {
+                                        if self.options.skip_checksums {
+                                            ExtentMode::Raw
+                                        } else {
+                                            ExtentMode::Cow(Checksums::fletcher(sums))
+                                        }
+                                    }
+                                    MaybeChecksums::None => ExtentMode::Raw,
+                                },
                                 key_id,
                             )),
                         ));
@@ -2420,10 +2427,13 @@ pub struct NeedsTrim(pub bool);
 mod tests {
     use super::{ChecksumRangeChunk, OverwriteBitmaps};
     use crate::errors::FxfsError;
-    use crate::filesystem::{FxFilesystem, OpenFxFilesystem};
+    use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem};
+    use crate::lsm_tree::types::Item;
     use crate::object_handle::{ObjectHandle, WriteObjectHandle};
     use crate::object_store::data_object_handle::WRITE_ATTR_BATCH_SIZE;
-    use crate::object_store::transaction::{Mutation, Options, lock_keys};
+    use crate::object_store::extent_record::{ExtentMode, ExtentValue};
+    use crate::object_store::object_record::ObjectKeyData;
+    use crate::object_store::transaction::{Mutation, ObjectStoreMutation, Options, lock_keys};
     use crate::object_store::{
         AttributeId, AttributeKey, DataObjectHandle, Directory, HandleOptions, LockKey, ObjectKey,
         ObjectStore, ObjectValue, SetExtendedAttributeMode, StoreObjectHandle,
@@ -2435,6 +2445,7 @@ mod tests {
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
     use storage_units::BlockSize;
+    use test_case::test_case;
 
     const TEST_DEVICE_BLOCK_SIZE: u32 = 512;
     const TEST_OBJECT_NAME: &str = "foo";
@@ -3454,6 +3465,79 @@ mod tests {
             .multi_write(&mut transaction, AttributeId::DATA, &[0..write_len as u64], buf.as_mut())
             .await
             .expect("multi_write");
+    }
+
+    #[test_case(false; "barriers disabled")]
+    #[test_case(true; "barriers enabled")]
+    #[fuchsia::test]
+    async fn test_skip_checksums_still_journals_checksums(barriers_enabled: bool) {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystemBuilder::new()
+            .barriers_enabled(barriers_enabled)
+            .format(device)
+            .await
+            .expect("format failed");
+        let store = fs.root_store();
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(
+                    store.store_object_id(),
+                    store.root_directory_object_id()
+                )],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let object = ObjectStore::create_object(
+            &store,
+            &mut transaction,
+            HandleOptions { skip_checksums: true, ..Default::default() },
+            None,
+        )
+        .await
+        .expect("create_object failed");
+        transaction.commit().await.expect("commit failed");
+
+        let block_size = fs.block_size().get();
+        let write_len = 2 * block_size;
+        let mut buf = object.allocate_buffer(write_len as usize).await;
+        buf.fill(0x11);
+        let mut transaction = object.new_transaction().await.expect("new_transaction failed");
+        object
+            .multi_write(&mut transaction, AttributeId::DATA, &[0..write_len], buf.as_mut())
+            .await
+            .expect("multi_write failed");
+
+        // The extent record should never hold checksums...
+        let modes: Vec<_> = transaction
+            .mutations()
+            .iter()
+            .filter_map(|m| match &m.mutation {
+                Mutation::ObjectStore(ObjectStoreMutation {
+                    item:
+                        Item {
+                            key:
+                                ObjectKey {
+                                    data: ObjectKeyData::Attribute(_, AttributeKey::Extent(_)),
+                                    ..
+                                },
+                            value: ObjectValue::Extent(ExtentValue::Some { mode, .. }),
+                            ..
+                        },
+                    ..
+                }) => Some(mode.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modes, [ExtentMode::Raw]);
+
+        // ...but without barriers, replay relies on journal checksums to detect torn writes.
+        let journaled_blocks: usize =
+            transaction.checksums().iter().map(|(_, _, checksums, _)| checksums.len()).sum();
+        assert_eq!(journaled_blocks, if barriers_enabled { 0 } else { 2 });
+
+        transaction.commit().await.expect("commit failed");
+        fs.close().await.expect("close failed");
     }
 
     #[fuchsia::test]

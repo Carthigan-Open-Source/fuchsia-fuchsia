@@ -743,16 +743,18 @@ mod tests {
         msg.pop().expect("pop failed");
     }
 
-    async fn fragment_free_space(
-        fixture: TestFixture,
-        block_size: usize,
-        anchor_size: Option<usize>,
-    ) -> TestFixture {
+    /// Size of the blobs `fragment_free_space` uses to consume contiguous free space.  This is
+    /// the blob writer's flush size, so each one is written with a single allocation request.
+    const ANCHOR_BLOB_SIZE: usize = 131_072;
+
+    /// Fills the volume with `block_size` blobs and unlinks every second one, then writes anchor
+    /// blobs until the only free space left is the scattered `block_size` holes.
+    async fn fragment_free_space(fixture: TestFixture, block_size: usize) -> TestFixture {
         let mut data = vec![0u8; block_size];
         let mut hashes = Vec::new();
         let mut i = 0usize;
         loop {
-            rand::fill(&mut data[..]);
+            rand::fill(&mut data[..1024]);
             data[..8].copy_from_slice(&(i as u64).to_le_bytes());
             let hash = fuchsia_merkle::root_from_slice(&data);
             let delivery_data = Type1Blob::generate(&data, CompressionMode::Never);
@@ -783,9 +785,33 @@ mod tests {
         let device = fixture.close().await;
         let fixture = open_blob_fixture(device).await;
 
-        if let Some(size) = anchor_size {
-            let anchor_data = vec![0u8; size];
-            let _ = fixture.write_blob(&anchor_data, CompressionMode::Never).await;
+        // Filling the volume stops when the remaining space is reserved, which can leave a large
+        // contiguous region that was never allocated.  How large depends on how much metadata the
+        // writes above produced, so rather than guessing its size, write anchor blobs (each one is
+        // a single allocation request) until one has to be split across the holes.
+        {
+            let blob_dir = fixture
+                .volume()
+                .root()
+                .clone()
+                .as_node()
+                .into_any()
+                .downcast::<BlobDirectory>()
+                .expect("Failed to downcast root directory to BlobDirectory");
+            let mut anchor_data = vec![0u8; ANCHOR_BLOB_SIZE];
+            loop {
+                rand::fill(&mut anchor_data[..1024]);
+                let hash = fixture.write_blob(&anchor_data, CompressionMode::Never).await;
+                let node = blob_dir
+                    .open_blob(hash)
+                    .await
+                    .expect("Failed to open anchor blob")
+                    .expect("Anchor blob not found");
+                let info = node.get_mapping_info(hash).await.expect("get_mapping_info failed");
+                if info.data.len() > 1 {
+                    break;
+                }
+            }
         }
 
         fixture
@@ -814,7 +840,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_fxfs_blob_mapping_fragmented_data() {
         let fixture = new_blob_fixture().await;
-        let fixture = fragment_free_space(fixture, 32768, Some(1_000_000)).await;
+        let fixture = fragment_free_space(fixture, 32768).await;
 
         let mut uncompressed_data = vec![0u8; 262_144];
         rand::fill(&mut uncompressed_data[..]);
