@@ -1681,23 +1681,24 @@ impl DynamicFileSource for StatFile {
             let page_size = *PAGE_SIZE as usize;
             {
                 let mm_state = mm.state.read();
+                startstack = mm_state.stack_start.ptr();
+                arg_start = mm_state.argv_start.ptr();
+                arg_end = mm_state.argv_end.ptr();
+                env_start = mm_state.environ_start.ptr();
+                env_end = mm_state.environ_end.ptr();
                 let (vm_size, vm_rss) = if should_skip_memory_stats(current_task) {
                     mm.get_stat_vsize_and_rss(&mm_state)
                 } else {
+                    // Releases `mm_state` before walking the Zircon mappings.
                     let mem_stats = mm.get_stats_locked(
                         current_task,
-                        &mm_state,
+                        mm_state,
                         SelfStatsCacheMode::AllowCached,
                     );
                     (mem_stats.vm_size, mem_stats.vm_rss)
                 };
                 vsize = vm_size;
                 rss = vm_rss / page_size;
-                startstack = mm_state.stack_start.ptr();
-                arg_start = mm_state.argv_start.ptr();
-                arg_end = mm_state.argv_end.ptr();
-                env_start = mm_state.environ_start.ptr();
-                env_end = mm_state.environ_end.ptr();
             }
             rsslim = task.thread_group().limits.lock().get(Resource::RSS).rlim_max;
         }

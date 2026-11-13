@@ -39,7 +39,7 @@ use smallvec::SmallVec;
 use starnix_lifecycle::DropNotifier;
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_error, log_warn, track_stub};
 use starnix_sync::{
-    LockDepMutex, LockDepRwLock, LockDepWriteGuard, MemoryManagerCachedStatsLock,
+    LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, MemoryManagerCachedStatsLock,
     MemoryManagerStateLock, assert_lock_level, ordered_write_lock,
 };
 use starnix_types::arch::ArchWidth;
@@ -69,7 +69,7 @@ use std::collections::HashMap;
 use std::hash::Hasher;
 use std::mem::MaybeUninit;
 use std::ops::{ControlFlow, Deref, DerefMut, Range, RangeBounds};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use zerocopy::IntoBytes;
 
@@ -3997,7 +3997,7 @@ impl MemoryManager {
         self.inflight_vmspliced_payloads
             .handle_unmapping(&self.mapping_context.private_anonymous.backing, &(base..end))?;
         self.mapping_context.private_anonymous.zero(base, len)?;
-        *self.cached_stats.lock() = None;
+        self.invalidate_cached_stats();
         Ok(())
     }
 
@@ -4639,6 +4639,14 @@ pub struct MemoryManager {
 
     /// The types of private expedited membarriers this address space is registered to receive.
     membarrier_registrations: MembarrierRegistrations,
+
+    /// The number of times `cached_stats` has been invalidated, only incremented while
+    /// `cached_stats` is locked.
+    ///
+    /// [`Self::get_stats`] walks the Zircon mappings without holding the state lock, and uses this
+    /// to avoid caching stats computed from a snapshot of the mappings taken before an
+    /// invalidation.
+    cached_stats_invalidations: AtomicU64,
 }
 
 impl ArchSpecific for MemoryManager {
@@ -4682,6 +4690,13 @@ impl MemoryManager {
                 Err(_) => op(&[]),
             }
         }
+    }
+
+    /// Invalidates `cached_stats`, so that the next `get_stats` call computes the stats again.
+    fn invalidate_cached_stats(&self) {
+        let mut cached_stats = self.cached_stats.lock();
+        self.cached_stats_invalidations.fetch_add(1, Ordering::Relaxed);
+        *cached_stats = None;
     }
 
     pub fn total_locked_bytes(&self) -> u64 {
@@ -4781,6 +4796,7 @@ impl MemoryManager {
             arch_width,
             cached_stats: LockDepMutex::default(),
             membarrier_registrations: Default::default(),
+            cached_stats_invalidations: AtomicU64::new(0),
         }))
     }
 
@@ -5204,14 +5220,17 @@ impl MemoryManager {
             &mut released_mappings,
         );
 
+        // `MAP_POPULATE` only commits or faults in pages when the mapping is accessible
+        // (`!prot_flags.is_empty()`); `PROT_NONE` mappings leave resident stats unchanged.
+        // Invalidate the cached stats while the state is still locked, so that no `get_stats` call
+        // that locks the state after this change uses or caches stats from before it.
+        if options.contains(MappingOptions::POPULATE) && !prot_flags.is_empty() && result.is_ok() {
+            self.invalidate_cached_stats();
+        }
+
         // Drop the state before the unmapped mappings, since dropping a mapping may acquire a lock
         // in `DirEntry`'s `drop`.
         released_mappings.finalize(state);
-        // `MAP_POPULATE` only commits or faults in pages when the mapping is accessible
-        // (`!prot_flags.is_empty()`); `PROT_NONE` mappings leave resident stats unchanged.
-        if options.contains(MappingOptions::POPULATE) && !prot_flags.is_empty() && result.is_ok() {
-            *self.cached_stats.lock() = None;
-        }
 
         result
     }
@@ -5238,12 +5257,14 @@ impl MemoryManager {
             &mut released_mappings,
         );
 
-        released_mappings.finalize(state);
         // `MAP_POPULATE` only commits or faults in pages when the mapping is accessible
         // (`!prot_flags.is_empty()`); `PROT_NONE` mappings leave resident stats unchanged.
+        // Invalidate the cached stats while the state is still locked, so that no `get_stats` call
+        // that locks the state after this change uses or caches stats from before it.
         if options.contains(MappingOptions::POPULATE) && !prot_flags.is_empty() && result.is_ok() {
-            *self.cached_stats.lock() = None;
+            self.invalidate_cached_stats();
         }
+        released_mappings.finalize(state);
 
         result
     }
@@ -5501,8 +5522,9 @@ impl MemoryManager {
             on_fault,
             &mut released_mappings,
         );
+        // Invalidate the cached stats while the state is still locked (see `map_memory`).
+        self.invalidate_cached_stats();
         released_mappings.finalize(state);
-        *self.cached_stats.lock() = None;
         result
     }
 
@@ -5516,8 +5538,9 @@ impl MemoryManager {
         let mut released_mappings = ReleasedMappings::default();
         let result =
             state.munlock(current_task, desired_addr, desired_length, &mut released_mappings);
+        // Invalidate the cached stats while the state is still locked (see `map_memory`).
+        self.invalidate_cached_stats();
         released_mappings.finalize(state);
-        *self.cached_stats.lock() = None;
         result
     }
 
@@ -6028,22 +6051,25 @@ impl MemoryManager {
     ///   vm_size` (after a large `munmap`) are bypassed so `vm_rss <= vm_size` always holds.
     ///   Callers requiring immediate resident page accuracy on self-reads (such as
     ///   `/proc/self/statm`) pass `SelfStatsCacheMode::BypassCache`.
+    ///
+    /// The Zircon mappings are walked without holding the state lock, so the resident stats are
+    /// best-effort if the mappings change during the walk. They are clamped so that
+    /// `vm_rss <= vm_size` still holds.
     pub fn get_stats(
         &self,
         current_task: &CurrentTask,
         self_cache_mode: SelfStatsCacheMode,
     ) -> MemoryStats {
-        // Grab our state lock before reading zircon mappings so that the two are consistent.
-        // Other Starnix threads should not make any changes to the Zircon mappings while we hold
-        // a read lock to the memory manager state.
-        let state = self.state.read();
-        self.get_stats_locked(current_task, &state, self_cache_mode)
+        self.get_stats_locked(current_task, self.state.read(), self_cache_mode)
     }
 
+    /// Like [`Self::get_stats`], for a caller that already holds the state lock for reading, e.g.
+    /// to read other state with the same lock acquisition. Takes over `state`, and releases it
+    /// before walking the Zircon mappings.
     pub fn get_stats_locked(
         &self,
         current_task: &CurrentTask,
-        state: &MemoryManagerState,
+        state: LockDepReadGuard<'_, MemoryManagerState>,
         self_cache_mode: SelfStatsCacheMode,
     ) -> MemoryStats {
         let is_self_read =
@@ -6084,69 +6110,94 @@ impl MemoryManager {
         stats.vm_size = total_usage;
         stats.vm_stack = stack_usage;
 
+        // Walking the Zircon mappings is slow, and holding the state lock during the walk would
+        // block every mapping change and lazy mapping fault of the process. Instead, take a
+        // snapshot of what the stats need from each mapping, and release the lock before the walk.
+        struct MappingSummary {
+            range: Range<UserAddress>,
+            flags: MappingFlags,
+            is_file: bool,
+        }
+        let mm_mappings: Vec<_> = state
+            .mappings
+            .iter()
+            .map(|(range, mapping)| MappingSummary {
+                range: range.clone(),
+                flags: mapping.flags(),
+                is_file: mapping.name().is_file(),
+            })
+            .collect();
+        let invalidations = self.cached_stats_invalidations.load(Ordering::Relaxed);
+        std::mem::drop(state);
+
         self.with_zx_mappings(current_task, |zx_mappings| {
-            let mut mappings_iter = state.mappings.iter().peekable();
+            let mut mappings_iter = mm_mappings.iter().peekable();
             for zx_mapping in zx_mappings {
                 // We only care about map info for actual mappings.
                 let zx_details = zx_mapping.details();
                 let Some(zx_details) = zx_details.as_mapping() else { continue };
-                let user_address = UserAddress::from(zx_mapping.base as u64);
                 while mappings_iter
                     .peek()
-                    .is_some_and(|(mm_range, _)| mm_range.end.ptr() <= zx_mapping.base)
+                    .is_some_and(|mm_mapping| mm_mapping.range.end.ptr() <= zx_mapping.base)
                 {
                     mappings_iter.next();
                 }
-                let (_, mm_mapping) = mappings_iter
+                // Skip the Zircon mappings that do not start within a mapping of the snapshot,
+                // which can happen if the mappings changed after the snapshot was taken.
+                let Some(mm_mapping) = mappings_iter
                     .peek()
-                    .filter(|(mm_range, _)| mm_range.start.ptr() <= zx_mapping.base)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "mapping bookkeeping must be consistent with zircon's: not found: {user_address:?}"
-                        )
-                    });
-                debug_assert_eq!(
-                    match state.get_mapping_backing(mm_mapping) {
-                        MappingBacking::Memory(m)=>m.memory().get_koid(),
-                        MappingBacking::PrivateAnonymous=>self.mapping_context.private_anonymous.backing.get_koid(),
-                    },
-                    zx_details.vmo_koid,
-                    "MemoryManager and Zircon must agree on which VMO is mapped in this range",
-                );
+                    .filter(|mm_mapping| mm_mapping.range.start.ptr() <= zx_mapping.base)
+                else {
+                    continue;
+                };
 
                 stats.vm_rss += zx_details.committed_bytes;
                 stats.vm_swap += zx_details.populated_bytes - zx_details.committed_bytes;
 
-                if mm_mapping.flags().contains(MappingFlags::SHARED) {
+                if mm_mapping.flags.contains(MappingFlags::SHARED) {
                     stats.rss_shared += zx_details.committed_bytes;
-                } else if mm_mapping.flags().contains(MappingFlags::ANONYMOUS) {
+                } else if mm_mapping.flags.contains(MappingFlags::ANONYMOUS) {
                     stats.rss_anonymous += zx_details.committed_bytes;
-                } else if mm_mapping.name().is_file() {
+                } else if mm_mapping.is_file {
                     stats.rss_file += zx_details.committed_bytes;
                 }
 
-                if mm_mapping.flags().contains(MappingFlags::LOCKED) {
+                if mm_mapping.flags.contains(MappingFlags::LOCKED) {
                     stats.vm_lck += zx_details.committed_bytes;
                 }
 
-                if mm_mapping.flags().contains(MappingFlags::ELF_BINARY)
-                    && mm_mapping.flags().contains(MappingFlags::WRITE)
+                if mm_mapping.flags.contains(MappingFlags::ELF_BINARY)
+                    && mm_mapping.flags.contains(MappingFlags::WRITE)
                 {
                     stats.vm_data += zx_mapping.size;
                 }
 
-                if mm_mapping.flags().contains(MappingFlags::ELF_BINARY)
-                    && mm_mapping.flags().contains(MappingFlags::EXEC)
+                if mm_mapping.flags.contains(MappingFlags::ELF_BINARY)
+                    && mm_mapping.flags.contains(MappingFlags::EXEC)
                 {
                     stats.vm_exe += zx_mapping.size;
                 }
             }
         });
 
+        // A mapping that grew or was replaced by a larger one during the walk can contribute more
+        // committed bytes than the snapshot accounts for. Clamp the resident stats so that, as on
+        // Linux, `vm_rss` does not exceed `vm_size` and none of its breakdowns exceeds `vm_rss`.
+        stats.vm_rss = stats.vm_rss.min(stats.vm_size);
+        stats.rss_anonymous = stats.rss_anonymous.min(stats.vm_rss);
+        stats.rss_file = stats.rss_file.min(stats.vm_rss);
+        stats.rss_shared = stats.rss_shared.min(stats.vm_rss);
+        stats.vm_lck = stats.vm_lck.min(stats.vm_rss);
+
         // TODO(https://fxbug.dev/396221597): Placeholder for now. We need kernel support to track
         // the committed bytes high water mark.
         stats.vm_rss_hwm = STUB_VM_RSS_HWM;
-        *self.cached_stats.lock() = Some((now, stats));
+        // Do not cache the stats if the cache was invalidated after the snapshot was taken, as they
+        // may not reflect the change that invalidated it.
+        let mut cached_stats = self.cached_stats.lock();
+        if self.cached_stats_invalidations.load(Ordering::Relaxed) == invalidations {
+            *cached_stats = Some((now, stats));
+        }
         stats
     }
 
@@ -10843,6 +10894,116 @@ mod tests {
             }
             assert_eq!(seeked_bytes, &all_batches_bytes[seek_offset..]);
         })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_stats_skips_untracked_zircon_mappings() {
+        use crate::task::KernelFeatures;
+        use crate::testing::spawn_kernel_with_features_and_run;
+
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let mm = current_task.mm().unwrap();
+                let page_size = *PAGE_SIZE as usize;
+                let stats_before = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
+
+                // Map and commit a tracked page before and after the untracked one below, so that
+                // matching the Zircon mappings against the snapshot has to skip the untracked
+                // mapping and still attribute the tracked mapping after it.
+                let addr_before = (mm.base_addr + 30 * page_size).unwrap();
+                let addr_after = (mm.base_addr + 34 * page_size).unwrap();
+                for addr in [addr_before, addr_after] {
+                    assert_eq!(map_memory(&current_task, addr, *PAGE_SIZE), addr);
+                    current_task.write_memory(addr, &[1u8; 16]).unwrap();
+                }
+
+                // `get_stats` walks the Zircon mappings without holding the state lock, so it can
+                // find Zircon mappings that are missing from its snapshot of the mappings, e.g. if
+                // they were created during the walk. Simulate this with a committed page that is
+                // mapped directly in the user VMAR, without a corresponding Starnix mapping.
+                let vmo = zx::Vmo::create(page_size as u64).unwrap();
+                vmo.write(&[1u8; 16], 0).unwrap();
+                let untracked_addr = mm
+                    .mapping_context
+                    .user_vmar
+                    .map(
+                        32 * page_size,
+                        &vmo,
+                        0,
+                        page_size,
+                        zx::VmarFlags::SPECIFIC | zx::VmarFlags::PERM_READ,
+                    )
+                    .unwrap();
+
+                // Only the two tracked pages are counted.
+                let stats_after = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
+                assert_eq!(stats_after.vm_size - stats_before.vm_size, 2 * page_size);
+                assert_eq!(stats_after.vm_rss - stats_before.vm_rss, 2 * page_size);
+                assert_eq!(stats_after.rss_anonymous - stats_before.rss_anonymous, 2 * page_size);
+
+                // SAFETY: This only unmaps the page mapped above, which Starnix does not track.
+                unsafe { mm.mapping_context.user_vmar.unmap(untracked_addr, page_size) }.unwrap();
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_stats_clamps_rss_to_vm_size() {
+        use crate::task::KernelFeatures;
+        use crate::testing::spawn_kernel_with_features_and_run;
+
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let mm = current_task.mm().unwrap();
+                let page_size = *PAGE_SIZE as usize;
+                let stats_before = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
+
+                // Simulate a mapping that grew after `get_stats` took its snapshot of the
+                // mappings: Starnix tracks a single page at `addr`, but Zircon maps more committed
+                // bytes there than the snapshot accounts for in total.
+                let addr = (mm.base_addr + 32 * page_size).unwrap();
+                let zx_len = stats_before.vm_size + 2 * page_size;
+                let vmo = zx::Vmo::create(zx_len as u64).unwrap();
+                vmo.write(&vec![1u8; zx_len], 0).unwrap();
+                let zx_addr = mm
+                    .mapping_context
+                    .user_vmar
+                    .map(
+                        32 * page_size,
+                        &vmo,
+                        0,
+                        zx_len,
+                        zx::VmarFlags::SPECIFIC | zx::VmarFlags::PERM_READ,
+                    )
+                    .unwrap();
+                let mapping = Mapping::with_name(
+                    MappingBacking::Memory(MappingBackingMemory::new(
+                        addr,
+                        create_anonymous_mapping_memory(page_size as u64).unwrap(),
+                        0,
+                    )),
+                    MappingFlags::from_access_flags_and_options(
+                        ProtectionFlags::READ,
+                        MappingOptions::ANONYMOUS,
+                    ),
+                    MappingName::None,
+                    MappingMode::Lazy,
+                );
+                mm.state.write().mappings.insert(addr..(addr + page_size).unwrap(), mapping);
+
+                let stats = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
+                assert_eq!(stats.vm_size, stats_before.vm_size + page_size);
+                assert_eq!(stats.vm_rss, stats.vm_size);
+                assert_eq!(stats.rss_anonymous, stats.vm_rss);
+
+                // SAFETY: This only unmaps the memory mapped above directly in the user VMAR.
+                unsafe { mm.mapping_context.user_vmar.unmap(zx_addr, zx_len) }.unwrap();
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
         .await;
     }
 }
