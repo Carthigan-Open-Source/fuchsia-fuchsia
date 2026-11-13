@@ -852,27 +852,16 @@ impl FsNodeOps for OverlayNodeOps {
         guard: &AppendLockWriteGuard<'_>,
         node: &FsNode,
         current_task: &CurrentTask,
+        file: Option<&FileObject>,
         length: u64,
     ) -> Result<(), Errno> {
         self.node.as_mounter(current_task, || {
             let upper = self.node.ensure_upper(current_task, &node.fs())?;
-
-            upper.entry().node.truncate_locked(guard, current_task, length)
-        })
-    }
-
-    fn allocate(
-        &self,
-        guard: &AppendLockWriteGuard<'_>,
-        node: &FsNode,
-        current_task: &CurrentTask,
-        mode: FallocMode,
-        offset: u64,
-        length: u64,
-    ) -> Result<(), Errno> {
-        self.node.as_mounter(current_task, || {
-            let node = &self.node.ensure_upper(current_task, &node.fs())?.entry().node;
-            node.fallocate_locked(guard, current_task, mode, offset, length)
+            let upper_file = file
+                .and_then(|f| f.downcast_file::<OverlayFile>())
+                .and_then(|f| f.upper_file().ok());
+            let upper_file = upper_file.as_ref().map(|f| f as &FileObject);
+            upper.entry().node.truncate_locked(guard, current_task, upper_file, length)
         })
     }
 
@@ -1044,6 +1033,17 @@ struct OverlayFile {
     state: LockDepRwLock<OverlayFileState, OverlayFsStateLock>,
 }
 
+impl OverlayFile {
+    /// Returns the upper file, or `EBADF` if this file was not opened for writing and promoted.
+    fn upper_file(&self) -> Result<FileHandle, Errno> {
+        let state = self.state.read();
+        match &*state {
+            OverlayFileState::Upper(f) => Ok(f.clone()),
+            OverlayFileState::Lower(_) => error!(EBADF),
+        }
+    }
+}
+
 impl FileOps for OverlayFile {
     fileops_impl_seekable!();
 
@@ -1102,6 +1102,28 @@ impl FileOps for OverlayFile {
             std::mem::drop(state);
             security::file_permission(current_task, &file, security::PermissionFlags::WRITE)?;
             file.ops().write(&file, current_task, offset, data)
+        })
+    }
+
+    fn fallocate(
+        &self,
+        guard: &AppendLockWriteGuard<'_>,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        mode: FallocMode,
+        offset: u64,
+        length: u64,
+    ) -> Result<(), Errno> {
+        // `guard` already holds the upper node's append lock (via
+        // `OverlayNodeOps::append_lock_write`). Call the upper file's `FileOps` directly to avoid
+        // deadlocking in `FileObject::fallocate`, and update upper timestamps manually so
+        // `fetch_and_refresh_info` observes them.
+        self.node.as_mounter(current_task, || {
+            let file = self.upper_file()?;
+            security::file_permission(current_task, &file, security::PermissionFlags::WRITE)?;
+            file.ops().fallocate(guard, &file, current_task, mode, offset, length)?;
+            file.node().update_ctime_mtime();
+            Ok(())
         })
     }
 

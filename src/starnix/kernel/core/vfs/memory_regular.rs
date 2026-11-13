@@ -180,6 +180,7 @@ impl FsNodeOps for MemoryRegularNode {
         _guard: &AppendLockWriteGuard<'_>,
         node: &FsNode,
         _current_task: &CurrentTask,
+        _file: Option<&FileObject>,
         length: u64,
     ) -> Result<(), Errno> {
         let length = length as usize;
@@ -215,7 +216,11 @@ impl FsNodeOps for MemoryRegularNode {
             Ok(())
         })
     }
+}
 
+impl MemoryRegularNode {
+    /// Manipulates allocated memory. `_guard` shows that the caller holds the node's append write
+    /// lock.
     fn allocate(
         &self,
         _guard: &AppendLockWriteGuard<'_>,
@@ -784,6 +789,24 @@ impl FileOps for MemoryRegularFile {
     ) -> Result<(), Errno> {
         track_stub!(TODO("https://fxbug.dev/42082608"), "paged VMO readahead");
         Ok(())
+    }
+
+    fn fallocate(
+        &self,
+        guard: &AppendLockWriteGuard<'_>,
+        file: &FileObject,
+        current_task: &CurrentTask,
+        mode: FallocMode,
+        offset: u64,
+        length: u64,
+    ) -> Result<(), Errno> {
+        // Only `MemoryRegularNode`-backed files support resizing; private or read-only VMO files
+        // do not.
+        let node = file.node();
+        let Some(ops) = node.downcast_ops::<MemoryRegularNode>() else {
+            return error!(EOPNOTSUPP);
+        };
+        ops.allocate(guard, node, current_task, mode, offset, length)
     }
 
     fn ioctl(

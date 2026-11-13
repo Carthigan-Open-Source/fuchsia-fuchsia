@@ -17,7 +17,7 @@ use crate::vfs::{
     FileOps, FileSystem, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef,
     FileWriteGuardState, FsLockDepType, FsStr, FsString, MAX_LFS_FILESIZE, MountInfo,
     NamespaceNode, OPathOps, OpenAccessCheck, RecordLockCommand, RecordLockOwner, RecordLocks,
-    WeakFileHandle, checked_add_offset_and_length, inotify_hook,
+    WeakFileHandle, inotify_hook,
 };
 use atomic_bitflags::atomic_bitflags;
 use bitflags::bitflags;
@@ -742,7 +742,7 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     ) -> Result<(), Errno>;
 
     /// Acquire the necessary append lock for the operations that depend on them.
-    /// Should be done before calling `allocate` or `truncate` to avoid lock ordering issues.
+    /// Should be done before calling `fallocate` or `truncate` to avoid lock ordering issues.
     fn append_lock_read<'a>(
         &'a self,
         node: &'a FsNode,
@@ -761,24 +761,16 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     }
 
     /// Change the length of the file.
+    ///
+    /// `file` is `Some` for `ftruncate(2)` so filesystems like FUSE can use the open file handle.
+    /// It is `None` for path-based `truncate(2)` and for `open(2)` with `O_TRUNC`, which
+    /// truncates before the `FileObject` is created.
     fn truncate(
         &self,
         _guard: &AppendLockWriteGuard<'_>,
         _node: &FsNode,
         _current_task: &CurrentTask,
-        _length: u64,
-    ) -> Result<(), Errno> {
-        error!(EINVAL)
-    }
-
-    /// Manipulate allocated disk space for the file.
-    fn allocate(
-        &self,
-        _guard: &AppendLockWriteGuard<'_>,
-        _node: &FsNode,
-        _current_task: &CurrentTask,
-        _mode: FallocMode,
-        _offset: u64,
+        _file: Option<&FileObject>,
         _length: u64,
     ) -> Result<(), Errno> {
         error!(EINVAL)
@@ -1760,12 +1752,17 @@ impl FsNode {
         let _write_guard = self.create_write_guard(FileWriteGuardMode::WriteFile)?;
 
         let guard = self.ops().append_lock_write(self, current_task)?;
-        self.truncate_locked(&guard, current_task, length)
+        self.truncate_locked(&guard, current_task, None, length)
     }
 
     /// Avoid calling this method directly. You probably want to call `FileObject::ftruncate()`
     /// which will also perform all file-descriptor based verifications.
-    pub fn ftruncate(&self, current_task: &CurrentTask, length: u64) -> Result<(), Errno> {
+    pub fn ftruncate(
+        &self,
+        current_task: &CurrentTask,
+        file: &FileObject,
+        length: u64,
+    ) -> Result<(), Errno> {
         if self.is_dir() {
             // When truncating a file descriptor, if the descriptor references a directory,
             // return EINVAL. This is different from the truncate() syscall which returns EISDIR.
@@ -1790,7 +1787,7 @@ impl FsNode {
         // the file must be writable."
 
         let guard = self.ops().append_lock_write(self, current_task)?;
-        self.truncate_locked(&guard, current_task, length)
+        self.truncate_locked(&guard, current_task, Some(file), length)
     }
 
     // Called by `truncate` and `ftruncate` above.
@@ -1798,6 +1795,7 @@ impl FsNode {
         &self,
         guard: &AppendLockWriteGuard<'_>,
         current_task: &CurrentTask,
+        file: Option<&FileObject>,
         length: u64,
     ) -> Result<(), Errno> {
         if length > MAX_LFS_FILESIZE as u64 {
@@ -1809,42 +1807,7 @@ impl FsNode {
         }
         self.clear_privilege_bits(current_task)?;
 
-        self.ops().truncate(guard, self, current_task, length)?;
-        self.update_ctime_mtime();
-        Ok(())
-    }
-
-    /// Avoid calling this method directly. You probably want to call `FileObject::fallocate()`
-    /// which will also perform additional verifications.
-    pub fn fallocate(
-        &self,
-        current_task: &CurrentTask,
-        mode: FallocMode,
-        offset: u64,
-        length: u64,
-    ) -> Result<(), Errno> {
-        let guard = self.ops().append_lock_write(self, current_task)?;
-        self.fallocate_locked(&guard, current_task, mode, offset, length)
-    }
-
-    pub fn fallocate_locked(
-        &self,
-        guard: &AppendLockWriteGuard<'_>,
-        current_task: &CurrentTask,
-        mode: FallocMode,
-        offset: u64,
-        length: u64,
-    ) -> Result<(), Errno> {
-        let allocate_size = checked_add_offset_and_length(offset as usize, length as usize)
-            .map_err(|_| errno!(EFBIG))? as u64;
-        if allocate_size > current_task.thread_group().get_rlimit(Resource::FSIZE) {
-            send_standard_signal(current_task, SignalInfo::kernel(SIGXFSZ));
-            return error!(EFBIG);
-        }
-
-        self.clear_privilege_bits(current_task)?;
-
-        self.ops().allocate(guard, self, current_task, mode, offset, length)?;
+        self.ops().truncate(guard, self, current_task, file, length)?;
         self.update_ctime_mtime();
         Ok(())
     }

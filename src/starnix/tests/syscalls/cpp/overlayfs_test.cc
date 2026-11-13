@@ -13,6 +13,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <tuple>
 
 #include <gtest/gtest.h>
 #include <linux/capability.h>
@@ -717,6 +718,47 @@ TEST_F(OverlayFsTest, DropUncachedDirEntryDuringExecPassesLockDep) {
   ASSERT_TRUE(helper.WaitForChildren());
 }
 
+TEST_F(OverlayFsTest, FallocateUpdatesTimestamps) {
+  ASSERT_THAT(mount(nullptr, lower_.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  ASSERT_THAT(mount(nullptr, upper_base_.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(InitUpperDirs());
+
+  ASSERT_TRUE(files::WriteFile(lower_ + "/file", "x"));
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  std::string path = overlay_ + "/file";
+  fbl::unique_fd fd(open(path.c_str(), O_RDWR));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+  const struct timespec old_times[2] = {{.tv_sec = 1, .tv_nsec = 0}, {.tv_sec = 1, .tv_nsec = 0}};
+  ASSERT_THAT(futimens(fd.get(), old_times), SyscallSucceeds());
+
+  struct stat before = {};
+  ASSERT_THAT(fstat(fd.get(), &before), SyscallSucceeds());
+  ASSERT_EQ(before.st_mtim.tv_sec, 1);
+
+  usleep(20'000);
+  ASSERT_THAT(fallocate(fd.get(), 0, 0, 4096), SyscallSucceeds());
+
+  struct stat after_fd = {};
+  ASSERT_THAT(fstat(fd.get(), &after_fd), SyscallSucceeds());
+  EXPECT_EQ(after_fd.st_size, 4096);
+  EXPECT_GT(after_fd.st_mtim.tv_sec, 1);
+  EXPECT_GT(std::tie(after_fd.st_ctim.tv_sec, after_fd.st_ctim.tv_nsec),
+            std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+
+  struct stat after_path = {};
+  ASSERT_THAT(stat(path.c_str(), &after_path), SyscallSucceeds());
+  EXPECT_EQ(after_path.st_mtim.tv_sec, after_fd.st_mtim.tv_sec);
+  EXPECT_EQ(after_path.st_mtim.tv_nsec, after_fd.st_mtim.tv_nsec);
+  EXPECT_EQ(after_path.st_ctim.tv_sec, after_fd.st_ctim.tv_sec);
+  EXPECT_EQ(after_path.st_ctim.tv_nsec, after_fd.st_ctim.tv_nsec);
+
+  fd.reset();
+  ASSERT_THAT(umount(lower_.c_str()), SyscallSucceeds());
+  ASSERT_THAT(umount(upper_base_.c_str()), SyscallSucceeds());
+}
+
 class OverlayFsAccessTest : public OverlayFsTest {
  protected:
   void SetUp() override {
@@ -772,6 +814,43 @@ class OverlayFsAccessTest : public OverlayFsTest {
   static constexpr unsigned int kOtherUid = 65534;
   static constexpr unsigned int kOtherGid = 65534;
 };
+
+// A `fallocate()` by a user without `CAP_FSETID` clears `S_ISUID` and `S_ISGID`, both on the
+// overlay file and on its upper copy, even though the overlay modifies the upper copy with the
+// mounter's credentials.
+TEST_F(OverlayFsAccessTest, FallocateClearsSuidAndSgid) {
+  ASSERT_THAT(mount(nullptr, lower_.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  ASSERT_THAT(mount(nullptr, upper_base_.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(InitUpperDirs());
+
+  ASSERT_TRUE(files::WriteFile(lower_ + "/file", "x"));
+  ASSERT_NO_FATAL_FAILURE(Mount());
+  ASSERT_THAT(chmod(overlay_.c_str(), 0777), SyscallSucceeds());
+
+  const std::string path = overlay_ + "/file";
+  ASSERT_THAT(chmod(path.c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_NO_FATAL_FAILURE(DropToOtherUser());
+    fbl::unique_fd fd(open(path.c_str(), O_RDWR));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    ASSERT_THAT(fallocate(fd.get(), 0, 0, 4096), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  struct stat overlay_stat = {};
+  ASSERT_THAT(stat(path.c_str(), &overlay_stat), SyscallSucceeds());
+  EXPECT_EQ(overlay_stat.st_mode & (S_ISUID | S_ISGID), 0u);
+
+  struct stat upper_stat = {};
+  ASSERT_THAT(stat((upper_ + "/file").c_str(), &upper_stat), SyscallSucceeds());
+  EXPECT_EQ(upper_stat.st_mode & (S_ISUID | S_ISGID), 0u);
+  EXPECT_EQ(upper_stat.st_size, 4096);
+
+  ASSERT_THAT(umount(lower_.c_str()), SyscallSucceeds());
+  ASSERT_THAT(umount(upper_base_.c_str()), SyscallSucceeds());
+}
 
 // Verify that access checks are made against the overlay permissions for the caller, but use the
 // mounter credentials to check the underlying filesystems.

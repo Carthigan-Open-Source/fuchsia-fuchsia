@@ -1190,6 +1190,19 @@ impl FileOps for FuseFileObject {
         track_stub!(TODO("https://fxbug.dev/322875764"), "fuse fcntl");
         default_fcntl(cmd)
     }
+
+    fn fallocate(
+        &self,
+        _guard: &AppendLockWriteGuard<'_>,
+        _file: &FileObject,
+        _current_task: &CurrentTask,
+        _mode: FallocMode,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<(), Errno> {
+        track_stub!(TODO("https://fxbug.dev/322875414"), "FileOps::fallocate");
+        error!(ENOTSUP)
+    }
 }
 
 struct FuseDirEntry {
@@ -1578,6 +1591,7 @@ impl FsNodeOps for FuseNode {
         _guard: &AppendLockWriteGuard<'_>,
         node: &FsNode,
         current_task: &CurrentTask,
+        _file: Option<&FileObject>,
         length: u64,
     ) -> Result<(), Errno> {
         node.update_info(|info| {
@@ -1607,19 +1621,6 @@ impl FsNodeOps for FuseNode {
             )?;
             Ok(())
         })
-    }
-
-    fn allocate(
-        &self,
-        _guard: &AppendLockWriteGuard<'_>,
-        _node: &FsNode,
-        _current_task: &CurrentTask,
-        _mode: FallocMode,
-        _offset: u64,
-        _length: u64,
-    ) -> Result<(), Errno> {
-        track_stub!(TODO("https://fxbug.dev/322875414"), "FsNodeOps::allocate");
-        error!(ENOTSUP)
     }
 
     fn fetch_and_refresh_info<'a>(

@@ -6,8 +6,8 @@ use starnix_core::security::{self, Auditable, PermissionFlags};
 use starnix_core::task::CurrentTask;
 use starnix_core::vfs::pseudo::simple_directory::{SimpleDirectory, SimpleDirectoryMutator};
 use starnix_core::vfs::{
-    AppendLockWriteGuard, CheckAccessReason, FileOps, FileSystemHandle, FsNode, FsNodeHandle,
-    FsNodeInfo, FsNodeOps, fs_node_impl_not_dir,
+    AppendLockWriteGuard, CheckAccessReason, FileObject, FileOps, FileSystemHandle, FsNode,
+    FsNodeHandle, FsNodeInfo, FsNodeOps, fs_node_impl_not_dir,
 };
 use starnix_sync::DynamicLockDepRwLock;
 use starnix_uapi::auth::Capabilities;
@@ -53,9 +53,10 @@ impl<T: FsNodeOps, const ADMIN_CAP: u32> FsNodeOps for SysctlFsNodeOps<T, ADMIN_
         guard: &AppendLockWriteGuard<'_>,
         node: &FsNode,
         current_task: &CurrentTask,
+        file: Option<&FileObject>,
         length: u64,
     ) -> Result<(), Errno> {
-        self.inner.truncate(guard, node, current_task, length)
+        self.inner.truncate(guard, node, current_task, file, length)
     }
 
     fn check_access(

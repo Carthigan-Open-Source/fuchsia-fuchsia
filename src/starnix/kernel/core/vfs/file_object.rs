@@ -18,9 +18,9 @@ use crate::vfs::fsverity::{
 };
 pub use crate::vfs::pipe::{SpliceInputBuffer, SpliceOutputBuffer};
 use crate::vfs::{
-    ActiveNamespaceNode, DirentSink, EpollFileObject, EpollKey, FallocMode, FdTableId, FileMapping,
-    FileSystemHandle, FileWriteGuardMode, FsNodeHandle, FsString, FscryptPolicyFlags,
-    NamespaceNode, RecordLockCommand, RecordLockOwner,
+    ActiveNamespaceNode, AppendLockWriteGuard, DirentSink, EpollFileObject, EpollKey, FallocMode,
+    FdTableId, FileMapping, FileSystemHandle, FileWriteGuardMode, FsNodeHandle, FsString,
+    FscryptPolicyFlags, NamespaceNode, RecordLockCommand, RecordLockOwner,
 };
 use starnix_crypt::EncryptionKeyId;
 use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
@@ -346,6 +346,22 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
         default_fcntl(cmd)
     }
 
+    /// Manipulates allocated disk space for this open file.
+    ///
+    /// Callers should use [`FileObject::fallocate`], which validates the byte range, acquires the
+    /// append lock, clears SUID/SGID bits, and updates timestamps.
+    fn fallocate(
+        &self,
+        _guard: &AppendLockWriteGuard<'_>,
+        _file: &FileObject,
+        _current_task: &CurrentTask,
+        _mode: FallocMode,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<(), Errno> {
+        error!(EOPNOTSUPP)
+    }
+
     /// Return a handle that allows access to this file descritor through the zxio protocols.
     ///
     /// If None is returned, the file will act as if it was a fd to `/dev/null`.
@@ -591,6 +607,18 @@ impl<T: FileOps + CloseFreeSafe, P: Deref<Target = T> + Send + Sync + 'static> F
         arg: u64,
     ) -> Result<SyscallResult, Errno> {
         self.deref().fcntl(file, current_task, cmd, arg)
+    }
+
+    fn fallocate(
+        &self,
+        guard: &AppendLockWriteGuard<'_>,
+        file: &FileObject,
+        current_task: &CurrentTask,
+        mode: FallocMode,
+        offset: u64,
+        length: u64,
+    ) -> Result<(), Errno> {
+        self.deref().fallocate(guard, file, current_task, mode, offset, length)
     }
 
     fn to_handle(
@@ -2211,7 +2239,7 @@ impl FileObject {
         if !self.can_write() {
             return error!(EINVAL);
         }
-        self.node().ftruncate(current_task, length)?;
+        self.node().ftruncate(current_task, self, length)?;
         self.name.entry.notify_ignoring_excl_unlink(InotifyMask::MODIFY);
         Ok(())
     }
@@ -2243,7 +2271,25 @@ impl FileObject {
 
         security::file_permission(current_task, self, security::PermissionFlags::WRITE)?;
 
-        self.node().fallocate(current_task, mode, offset, length)?;
+        let node = self.node();
+        let guard = node.ops().append_lock_write(node, current_task)?;
+        let allocate_size = checked_add_offset_and_length(offset as usize, length as usize)
+            .map_err(|_| errno!(EFBIG))? as u64;
+        if allocate_size
+            > current_task.thread_group().get_rlimit(starnix_uapi::resource_limits::Resource::FSIZE)
+        {
+            crate::signals::send_standard_signal(
+                current_task,
+                crate::signals::SignalInfo::kernel(starnix_uapi::signals::SIGXFSZ),
+            );
+            return error!(EFBIG);
+        }
+
+        self.ops().fallocate(&guard, self, current_task, mode, offset, length)?;
+        node.clear_privilege_bits(current_task)?;
+        node.update_ctime_mtime();
+        std::mem::drop(guard);
+
         self.notify(InotifyMask::MODIFY);
         Ok(())
     }

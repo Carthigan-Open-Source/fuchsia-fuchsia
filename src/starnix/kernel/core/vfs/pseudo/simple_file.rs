@@ -58,6 +58,7 @@ where
         _guard: &AppendLockWriteGuard<'_>,
         _node: &FsNode,
         _current_task: &CurrentTask,
+        _file: Option<&FileObject>,
         _length: u64,
     ) -> Result<(), Errno> {
         // TODO(tbodt): Is this right? This is the minimum to handle O_TRUNC

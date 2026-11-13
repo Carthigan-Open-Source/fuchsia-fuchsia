@@ -688,6 +688,52 @@ impl<I> RemoteNode<I> {
 }
 
 impl<I: SyncIo> RemoteNode<I> {
+    /// Manipulates allocated disk space. `_guard` shows that the caller holds the node's append
+    /// write lock.
+    fn allocate(
+        &self,
+        _guard: &AppendLockWriteGuard<'_>,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        mode: FallocMode,
+        offset: u64,
+        length: u64,
+    ) -> Result<(), Errno> {
+        match mode {
+            FallocMode::Allocate { keep_size } => {
+                node.fail_if_locked(current_task, &node.info())?;
+
+                let allocate_mode =
+                    if keep_size { AllocateMode::KEEP_SIZE } else { AllocateMode::empty() };
+
+                will_dirty(&[&self.node], || {
+                    self.node
+                        .io
+                        .allocate(offset, length, allocate_mode)
+                        .map_err(|status| from_status_like_fdio!(status))
+                })?;
+                Ok(())
+            }
+            FallocMode::PunchHole => {
+                node.fail_if_locked(current_task, &node.info())?;
+
+                will_dirty(&[&self.node], || {
+                    match self.node.io.allocate(
+                        offset,
+                        length,
+                        AllocateMode::PUNCH_HOLE | AllocateMode::KEEP_SIZE,
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(zx::Status::NOT_SUPPORTED) => Ok(()),
+                        Err(status) => Err(from_status_like_fdio!(status)),
+                    }
+                })?;
+                Ok(())
+            }
+            _ => error!(EINVAL),
+        }
+    }
+
     fn get_memory(
         &self,
         file: &FileObject,
@@ -1428,6 +1474,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         _guard: &AppendLockWriteGuard<'_>,
         node: &FsNode,
         current_task: &CurrentTask,
+        _file: Option<&FileObject>,
         length: u64,
     ) -> Result<(), Errno> {
         node.fail_if_locked(current_task, &node.info())?;
@@ -1435,50 +1482,6 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         let _guard = self.node.info_state.dirty_op_guard(true);
 
         self.node.io.truncate(length).map_err(|status| from_status_like_fdio!(status))
-    }
-
-    fn allocate(
-        &self,
-        _guard: &AppendLockWriteGuard<'_>,
-        node: &FsNode,
-        current_task: &CurrentTask,
-        mode: FallocMode,
-        offset: u64,
-        length: u64,
-    ) -> Result<(), Errno> {
-        match mode {
-            FallocMode::Allocate { keep_size } => {
-                node.fail_if_locked(current_task, &node.info())?;
-
-                let allocate_mode =
-                    if keep_size { AllocateMode::KEEP_SIZE } else { AllocateMode::empty() };
-
-                will_dirty(&[&self.node], || {
-                    self.node
-                        .io
-                        .allocate(offset, length, allocate_mode)
-                        .map_err(|status| from_status_like_fdio!(status))
-                })?;
-                Ok(())
-            }
-            FallocMode::PunchHole => {
-                node.fail_if_locked(current_task, &node.info())?;
-
-                will_dirty(&[&self.node], || {
-                    match self.node.io.allocate(
-                        offset,
-                        length,
-                        AllocateMode::PUNCH_HOLE | AllocateMode::KEEP_SIZE,
-                    ) {
-                        Ok(()) => Ok(()),
-                        Err(zx::Status::NOT_SUPPORTED) => Ok(()),
-                        Err(status) => Err(from_status_like_fdio!(status)),
-                    }
-                })?;
-                Ok(())
-            }
-            _ => error!(EINVAL),
-        }
     }
 
     fn fetch_and_refresh_info<'a>(
@@ -2022,6 +2025,18 @@ impl<I: SyncIo> FileOps for RemoteFileObject<I> {
         prot: ProtectionFlags,
     ) -> Result<Arc<MemoryObject>, Errno> {
         Self::remote_node(file).get_memory(file, prot)
+    }
+
+    fn fallocate(
+        &self,
+        guard: &AppendLockWriteGuard<'_>,
+        file: &FileObject,
+        current_task: &CurrentTask,
+        mode: FallocMode,
+        offset: u64,
+        length: u64,
+    ) -> Result<(), Errno> {
+        Self::remote_node(file).allocate(guard, file.node(), current_task, mode, offset, length)
     }
 
     fn to_handle(
@@ -3440,11 +3455,9 @@ mod test {
                 .lookup_child(&current_task, &mut context, "file".into())
                 .expect("lookup_child failed");
 
-            reg_node
-                .entry
-                .node
-                .fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 0, 20)
-                .expect("truncate failed");
+            let file = reg_node.open(&current_task, OpenFlags::RDWR).expect("open failed");
+            file.fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 0, 20)
+                .expect("fallocate failed");
         })
         .await;
         fixture.close().await;
@@ -3478,11 +3491,9 @@ mod test {
                 .lookup_child(&current_task, &mut context, "file".into())
                 .expect("lookup_child failed");
 
-            reg_node
-                .entry
-                .node
-                .fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 1, u64::MAX)
-                .expect_err("truncate unexpectedly passed");
+            let file = reg_node.open(&current_task, OpenFlags::RDWR).expect("open failed");
+            file.fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 1, u64::MAX)
+                .expect_err("fallocate unexpectedly passed");
         })
         .await;
         fixture.close().await;
