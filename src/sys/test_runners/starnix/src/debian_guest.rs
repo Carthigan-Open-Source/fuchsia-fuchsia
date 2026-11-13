@@ -81,7 +81,7 @@ impl DebianGuest {
                 cfg.virtio_gpu = Some(false);
                 cfg.virtio_sound = Some(false);
                 cfg.virtio_sound_input = Some(false);
-                cfg.virtio_rng = Some(false);
+                cfg.virtio_rng = Some(true);
                 cfg.virtio_balloon = Some(false);
                 cfg.virtio_mem = Some(false);
                 cfg.default_net = Some(false);
