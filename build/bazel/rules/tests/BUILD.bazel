@@ -119,6 +119,9 @@ filegroup(
         # `preprocess_expectations()`, `fx_component_manifest_with_expectations()`,
         # and `fx_test_component_with_expectations()`.
         "//src/lib/testing/expectation/rules/tests:quick_build_only_tests",
+        # Tests `fx_sharded_test_package()`, `testshard_config()`, and
+        # `testshard_offer_shard()`.
+        "//src/lib/testing/sharding/rules/tests:quick_build_only_tests",
         # Build tests for libraries that support next-generation FIDL bindings for Rust.
         "//src/lib/fidl/rust_next:tests",
         "//tools/fidl/fidlgen_rust_next/benchmark:bin",
