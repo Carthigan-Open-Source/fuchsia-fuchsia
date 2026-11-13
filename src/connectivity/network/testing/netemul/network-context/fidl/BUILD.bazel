@@ -14,6 +14,7 @@ fidl_library(
     library_name = "fuchsia.netemul.network",
     visibility = [
         "//src/bringup/bin/netsvc/test/integration:__pkg__",
+        "//src/connectivity/lowpan/tests/thread-integration-tests/common:__pkg__",
         "//src/connectivity/network:__subpackages__",
         "//src/connectivity/policy/tests/integration/common:__pkg__",
         "//src/connectivity/policy/tests/integration/management:__pkg__",

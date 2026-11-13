@@ -15,6 +15,7 @@ fidl_library(
     ],
     visibility = [
         "//src/bringup/bin/netsvc/test/integration:__pkg__",
+        "//src/connectivity/lowpan/tests/thread-integration-tests/common:__pkg__",
         "//src/connectivity/network:__subpackages__",
     ],
     deps = [

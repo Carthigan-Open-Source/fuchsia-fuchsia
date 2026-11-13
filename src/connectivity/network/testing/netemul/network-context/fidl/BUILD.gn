@@ -35,6 +35,7 @@ fidl("network") {
   visibility = [
     ":*",
     "//src/bringup/bin/netsvc/test/integration:*",
+    "//src/connectivity/lowpan/tests/thread-integration-tests/common:*",
     "//src/connectivity/network/*",
     "//src/connectivity/policy/tests/integration/common:*",
     "//src/connectivity/policy/tests/integration/management:*",
