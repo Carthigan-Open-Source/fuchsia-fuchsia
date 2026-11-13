@@ -104,7 +104,6 @@ test_suite(
         "//src/lib/fidl/rust/fidl-contrib:tests",
         "//src/lib/fidl/rust/fidl_test_util:fidl_test_util_target_test",
         "//src/lib/fidl/rust/handle_tests:fidl_rust_handle_tests",
-        "//src/lib/fidl_server:fidl-server-tests",
         "//src/lib/fidl_table_validation/fidl_table_validation_tests:tests",
         "//src/lib/fsl:tests",
         "//src/lib/fuchsia-component-test/tests",
