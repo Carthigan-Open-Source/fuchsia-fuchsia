@@ -10,9 +10,10 @@ or run directly as a standalone CLI tool with subcommands.
 """
 import argparse
 import json
+import os
 import pathlib
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, TextIO
 
 from build.auth import apt, gcloud
@@ -200,9 +201,9 @@ def ensure_oauth(
     return None
 
 
-def _cmd_isolate(args: argparse.Namespace) -> int:
+def _cmd_isolate(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     """Executes the 'isolate' subcommand."""
-    adc_src = gcloud.resolve_global_adc_path()
+    adc_src = gcloud.resolve_global_adc_path(env)
     if not adc_src.is_file():
         # Silent clean exit when no credentials exist yet (fresh machine).
         return 0
@@ -210,6 +211,7 @@ def _cmd_isolate(args: argparse.Namespace) -> int:
         local_adc = isolate_credentials(
             out_dir=args.out_dir.resolve(),
             quota_project=args.quota_project,
+            source_credentials_path=adc_src,
         )
         if local_adc:
             print(local_adc)
@@ -219,7 +221,7 @@ def _cmd_isolate(args: argparse.Namespace) -> int:
         return 1
 
 
-def _cmd_login(args: argparse.Namespace) -> int:
+def _cmd_login(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     """Executes the 'login' subcommand."""
     try:
         _run_gcloud_login()
@@ -229,9 +231,9 @@ def _cmd_login(args: argparse.Namespace) -> int:
         return 1
 
 
-def _cmd_ensure(args: argparse.Namespace) -> int:
+def _cmd_ensure(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     """Executes the 'ensure' subcommand."""
-    adc_src = gcloud.resolve_global_adc_path()
+    adc_src = gcloud.resolve_global_adc_path(env)
     if not adc_src.is_file():
         if args.interactive:
             try:
@@ -251,6 +253,7 @@ def _cmd_ensure(args: argparse.Namespace) -> int:
         local_adc = isolate_credentials(
             out_dir=args.out_dir.resolve(),
             quota_project=args.quota_project,
+            source_credentials_path=adc_src,
         )
         if local_adc:
             print(local_adc)
@@ -260,7 +263,7 @@ def _cmd_ensure(args: argparse.Namespace) -> int:
         return 1
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str], env: Mapping[str, str]) -> int:
     parser = argparse.ArgumentParser(
         description="Manages and isolates Google Cloud SDK credentials for the Fuchsia development environment."
     )
@@ -320,12 +323,12 @@ def main(argv: list[str]) -> int:
         return 0
 
     args = parser.parse_args(argv)
-    return args.func(args)
+    return args.func(args, env)
 
 
 if __name__ == "__main__":
     try:
-        sys.exit(main(sys.argv[1:]))
+        sys.exit(main(sys.argv[1:], os.environ))
     except KeyboardInterrupt:
         # Standard Unix SIGINT exit code (128 + 2) = 130
         sys.exit(130)

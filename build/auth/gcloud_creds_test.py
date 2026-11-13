@@ -6,7 +6,6 @@
 """Unit tests for gcloud_creds.py."""
 
 import json
-import os
 import pathlib
 import shutil
 import subprocess
@@ -62,14 +61,13 @@ class IsolateGcloudCredsTestBase(unittest.TestCase):
         if adc_path:
             environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(adc_path)
 
-        with mock.patch.dict(os.environ, environ):
-            stdout = io.StringIO()
-            stderr = io.StringIO()
-            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
-                stderr
-            ):
-                exit_code = gcloud_creds.main(args)
-            return exit_code, stdout.getvalue(), stderr.getvalue()
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+            stderr
+        ):
+            exit_code = gcloud_creds.main(args, environ)
+        return exit_code, stdout.getvalue(), stderr.getvalue()
 
 
 class IsolateCredentialsTest(IsolateGcloudCredsTestBase):

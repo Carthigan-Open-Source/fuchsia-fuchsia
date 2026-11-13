@@ -17,7 +17,7 @@ import os
 import pathlib
 import shutil
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TextIO
 
 from build.auth import gcloud, loas
@@ -149,7 +149,7 @@ def select_auth_method(
     )
 
 
-def main() -> int:
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "-v",
@@ -157,11 +157,11 @@ def main() -> int:
         action="store_true",
         help="Print diagnostic reasoning to stderr.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         auth_method = select_auth_method(
-            env=os.environ,
+            env=env,
             verbose=args.verbose,
         )
         print(auth_method)
@@ -172,4 +172,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:], os.environ))

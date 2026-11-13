@@ -5,6 +5,8 @@
 
 """Unit tests for select_auth_method.py."""
 
+import contextlib
+import io
 import pathlib
 import tempfile
 import unittest
@@ -132,6 +134,13 @@ class SelectAuthMethodTest(unittest.TestCase):
         self.assertTrue(select_auth_method.AuthType.LOAS.is_user_based)
         self.assertTrue(select_auth_method.AuthType.OAUTH.is_user_based)
         self.assertFalse(select_auth_method.AuthType.MACHINE.is_user_based)
+
+    def test_main_machine_auth(self) -> None:
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = select_auth_method.main([], {"BUILDBUCKET_ID": "123"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(stdout.getvalue().strip(), "machine")
 
 
 if __name__ == "__main__":
