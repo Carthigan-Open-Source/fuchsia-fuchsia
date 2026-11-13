@@ -91,19 +91,6 @@ def _is_known_unresolved_path_overwrite(d: str, line: str) -> bool:
         return False
     bz_lbl = m_lbl.group(1).strip()
 
-    # TODO(https://fxbug.dev/584478730): Remove once //src/lib/fuchsia-component-test:fuchsia-component-test-lib
-    # path overwrites are resolved.
-    if (
-        bz_lbl == "//src/lib/fuchsia-component-test:fuchsia-component-test-lib"
-        and gn_val
-        in (
-            "//src/lib/fuchsia-component-test",
-            "//src/lib/fuchsia-component-test:fuchsia-component-test",
-            "//src/lib/fuchsia-component-test:lib",
-        )
-    ):
-        return True
-
     # TODO(https://fxbug.dev/584478312): Remove once //src/lib/diagnostics/inspect/rust:fuchsia-inspect
     # path overwrites are resolved.
     if (

@@ -144,7 +144,6 @@ fx_packaged_binary(
 cc_library(
     name = "exempt_targets",
     deps = [
-        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",  # @bazel2gn:path_overwrite://src/lib/fuchsia-component-test
         "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",  # @bazel2gn:path_overwrite://src/lib/diagnostics/inspect/rust
         "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gmock
         "//third_party/rust_crates/forks/prettytable-rs:prettytable",  # @bazel2gn:path_overwrite://third_party/rust_crates:prettytable-rs
