@@ -171,6 +171,8 @@ def process_component_profile(
 
         addl_anon_bytes = 0
         starnix_bytes = 0
+        erofs_bytes = 0
+        ext4_bytes = 0
         eng_tools_bytes = 0
 
         for bucket in component_digest["digest"]["buckets"]:
@@ -179,6 +181,10 @@ def process_component_profile(
                 addl_anon_bytes = bucket["populated_size"]
             elif name == "StarnixContainer":
                 starnix_bytes = bucket["populated_size"]
+            elif name == "Erofs":
+                erofs_bytes = bucket["populated_size"]
+            elif name == "Ext4":
+                ext4_bytes = bucket["populated_size"]
             elif name == "EngTools":
                 eng_tools_bytes = bucket["populated_size"]
 
@@ -191,11 +197,17 @@ def process_component_profile(
         # Non-reclaimable populated memory used by Fuchsia OS:
         # + addl_anon_bytes: all the non-reclaimable memory on the system
         # - starnix_bytes: memory of processes running under Starnix (product memory)
+        # - erofs_bytes: memory of EROFS images mounted in Starnix (guest resource)
+        # - ext4_bytes: memory of Ext4 images mounted in Starnix (guest resource)
         # - eng_tools_bytes: memory of engineering tooling (testing overhead)
         # Clamped to 0 in case subtracted buckets exceed addl_anon_bytes.
         fuchsia_anon_memory_bytes = max(
             0,
-            addl_anon_bytes - starnix_bytes - eng_tools_bytes,
+            addl_anon_bytes
+            - starnix_bytes
+            - erofs_bytes
+            - ext4_bytes
+            - eng_tools_bytes,
         )
 
         fuchsia_os_memory_bytes = (

@@ -318,3 +318,64 @@ class ProfileTest(unittest.TestCase):
                 ),
             ],
         )
+
+    def test_fuchsia_os_populated_bytes_excludes_erofs_and_ext4(self) -> None:
+        component_profile = {
+            "ComponentDigest": {
+                "kernel": {
+                    "memory_statistics": {
+                        "total_bytes": 8588746752,
+                    },
+                },
+                "principals": [],
+                "digest": {
+                    "buckets": [
+                        {
+                            "name": "[Addl]PopulatedAnonymousBytes",
+                            "committed_size": 500_000_000,
+                            "populated_size": 500_000_000,
+                        },
+                        {
+                            "name": "StarnixContainer",
+                            "committed_size": 200_000_000,
+                            "populated_size": 200_000_000,
+                        },
+                        {
+                            "name": "Erofs",
+                            "committed_size": 120_000_000,
+                            "populated_size": 120_000_000,
+                        },
+                        {
+                            "name": "Ext4",
+                            "committed_size": 30_000_000,
+                            "populated_size": 30_000_000,
+                        },
+                        {
+                            "name": "EngTools",
+                            "committed_size": 50_000_000,
+                            "populated_size": 50_000_000,
+                        },
+                    ]
+                },
+            }
+        }
+
+        # reserved (8 GiB - 8588746752 = 1187840) +
+        # anon (500M - 200M - 120M - 30M - 50M = 100M) = 101_187_840.
+        results = profile.process_component_profile(
+            principal_groups={},
+            buckets_metrics=None,
+            component_profile=component_profile,
+            board_memory=8 * 1024**3,
+        )
+        self.assertEqual(
+            results,
+            [
+                metrics.TestCaseResult(
+                    label="Memory/System/FuchsiaOSPopulatedBytes",
+                    unit=metrics.Unit.bytes,
+                    values=[101_187_840],
+                    doc="Fuchsia OS Populated Memory",
+                ),
+            ],
+        )
