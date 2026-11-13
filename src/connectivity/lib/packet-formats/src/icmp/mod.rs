@@ -629,8 +629,8 @@ impl<I: IcmpIpExt, B: SplitByteSlice, M: IcmpMessage<I>> IcmpPacket<I, B, M> {
     }
 }
 
-fn compute_checksum_fragmented<I: IcmpIpExt, BB: packet::Fragment, M: IcmpMessage<I>>(
-    header: &Header<M>,
+fn compute_checksum_fragmented<I: IcmpIpExt, BB: packet::Fragment>(
+    header: &[u8],
     message_body: &FragmentedByteSlice<'_, BB>,
     src_ip: I::Addr,
     dst_ip: I::Addr,
@@ -639,16 +639,14 @@ fn compute_checksum_fragmented<I: IcmpIpExt, BB: packet::Fragment, M: IcmpMessag
     if I::VERSION.is_v6() {
         c.add_bytes(src_ip.bytes());
         c.add_bytes(dst_ip.bytes());
-        let icmpv6_len = mem::size_of::<Header<M>>() + message_body.len();
+        let icmpv6_len = header.len() + message_body.len();
         let mut len_bytes = [0; 4];
         NetworkEndian::write_u32(&mut len_bytes, icmpv6_len.try_into().ok()?);
         c.add_bytes(&len_bytes[..]);
         c.add_bytes(&[0, 0, 0]);
         c.add_bytes(&[Ipv6Proto::Icmpv6.into()]);
     }
-    c.add_bytes(&[header.prefix.msg_type, header.prefix.code]);
-    c.add_bytes(&header.prefix.checksum);
-    c.add_bytes(header.message.as_bytes());
+    c.add_bytes(header);
     for p in message_body.iter_fragments() {
         c.add_bytes(p);
     }
@@ -667,7 +665,12 @@ impl<I: IcmpIpExt, B: SplitByteSlice, M: IcmpMessage<I>> IcmpPacket<I, B, M> {
         dst_ip: I::Addr,
     ) -> Option<[u8; 2]> {
         let mut body = [message_body];
-        compute_checksum_fragmented(header, &body.as_fragmented_byte_slice(), src_ip, dst_ip)
+        compute_checksum_fragmented::<I, _>(
+            header.as_bytes(),
+            &body.as_fragmented_byte_slice(),
+            src_ip,
+            dst_ip,
+        )
     }
 }
 
@@ -812,8 +815,8 @@ impl<I: IcmpIpExt, M: IcmpMessage<I>> IcmpPacketBuilder<I, M> {
                 M::EXPECTS_BODY || message_body.is_empty(),
                 "body provided for message that doesn't take a body"
             );
-            let checksum = compute_checksum_fragmented(
-                &header,
+            let checksum = compute_checksum_fragmented::<I, _>(
+                Ref::bytes(&header),
                 &message_body,
                 self.src_ip,
                 self.dst_ip,
@@ -1027,5 +1030,57 @@ mod tests {
             .expect("parse packet raw should succeed");
         assert!(message.try_write_checksum(*I::LOOPBACK_ADDRESS, *I::LOOPBACK_ADDRESS));
         assert_eq!(&icmp_message_with_checksum[..], &icmp_message_without_checksum[..]);
+    }
+
+    #[ip_test(I)]
+    fn test_compute_checksum_fragmented_matches_contiguous<I: IcmpIpExt>() {
+        let src_ip = *I::LOOPBACK_ADDRESS;
+        let dst_ip = *I::LOOPBACK_ADDRESS;
+        let header = Header {
+            prefix: HeaderPrefix {
+                msg_type: <IcmpEchoRequest as IcmpMessage<I>>::TYPE.into(),
+                code: 0,
+                checksum: [0xAB, 0xCD],
+            },
+            message: IcmpEchoRequest::new(0x1234, 0x5678),
+        };
+        let body = [1u8, 2, 3, 4, 5, 6, 7];
+
+        // Compute the reference checksum over the contiguous pseudo-header,
+        // header and body bytes.
+        let mut reference = Checksum::new();
+        if I::VERSION.is_v6() {
+            reference.add_bytes(src_ip.bytes());
+            reference.add_bytes(dst_ip.bytes());
+            let icmpv6_len = u32::try_from(header.as_bytes().len() + body.len()).unwrap();
+            reference.add_bytes(&icmpv6_len.to_be_bytes());
+            reference.add_bytes(&[0, 0, 0, Ipv6Proto::Icmpv6.into()]);
+        }
+        let mut packet = header.as_bytes().to_vec();
+        packet.extend_from_slice(&body);
+        reference.add_bytes(&packet);
+
+        let expected = Some(reference.checksum());
+        assert_eq!(
+            IcmpPacket::<I, &[u8], IcmpEchoRequest>::compute_checksum(
+                &header, &body, src_ip, dst_ip,
+            ),
+            expected,
+        );
+
+        // Odd-sized fragments exercise carrying a trailing byte across
+        // fragments.
+        let (first, rest) = body.split_at(1);
+        let (second, third) = rest.split_at(3);
+        let mut fragments = [first, second, third];
+        assert_eq!(
+            compute_checksum_fragmented::<I, _>(
+                header.as_bytes(),
+                &fragments.as_fragmented_byte_slice(),
+                src_ip,
+                dst_ip,
+            ),
+            expected,
+        );
     }
 }
