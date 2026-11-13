@@ -329,6 +329,10 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Debug + Send,
     F: InterfaceFactory<T>,
 {
+    fn supports_gbl_async_tasks(&self) -> bool {
+        self.interface_factory.supports_gbl_async_tasks()
+    }
+
     fn get_var<'a>(&'a mut self, name: &'a str) -> BoxFuture<'a, Result<String, FastbootError>> {
         Box::pin(async move {
             let command = Command::GetVar(ClientVariable::Oem(name.to_string()));
@@ -719,6 +723,38 @@ where
                         command: command.to_string(),
                         message,
                     });
+                }
+                r @ _ => Err(FastbootError::UnexpectedReply {
+                    method: command.to_string(),
+                    reply: r.to_string(),
+                }),
+            }
+        })
+    }
+
+    fn oem_with_timeout<'a>(
+        &'a mut self,
+        command: &'a str,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<(), FastbootError>> {
+        Box::pin(async move {
+            let command = Command::Oem(command.to_string());
+            let timeout = timeout.max(Duration::zero());
+            let res = send_with_timeout(
+                self.ctx.clone(),
+                command.clone(),
+                self.interface().await?,
+                timeout,
+            )
+            .await
+            .map_err(FastbootError::from);
+            match self.invalidate_on_transport_error(res)? {
+                Reply::Okay(_) => {
+                    log::debug!("Successfully sent oem command \"{}\"", command);
+                    Ok(())
+                }
+                Reply::Fail(message) => {
+                    Err(FastbootError::OemCommandFailed { command: command.to_string(), message })
                 }
                 r @ _ => Err(FastbootError::UnexpectedReply {
                     method: command.to_string(),
@@ -1689,6 +1725,25 @@ mod test {
         );
         assert_eq!(fastboot_client.get_var("version").await?, "0.4");
         assert_eq!(fastboot_client.interface_factory.open_count, 1);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_oem_with_timeout() -> Result<()> {
+        let mut test_transport = TestTransport::new();
+        test_transport
+            .extend([Reply::Okay("".to_string()), Reply::Fail("sync failed".to_string())]);
+        let mut fastboot_client = FastbootProxy {
+            interface: Some(test_transport),
+            interface_factory: TestTransportFactory {},
+            ctx: FastbootContext::new(),
+        };
+
+        fastboot_client.oem_with_timeout("gbl-sync-tasks", Duration::seconds(120)).await?;
+        assert!(matches!(
+            fastboot_client.oem_with_timeout("gbl-sync-tasks", Duration::seconds(120)).await,
+            Err(FastbootError::OemCommandFailed { .. })
+        ));
         Ok(())
     }
 }

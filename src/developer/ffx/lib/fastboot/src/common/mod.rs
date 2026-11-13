@@ -3,8 +3,9 @@
 // found in the LICENSE file.
 
 use crate::common::vars::{
+    GBL_DISABLE_ASYNC_TASK_COMMAND, GBL_ENABLE_ASYNC_TASK_COMMAND, GBL_SYNC_TASKS_COMMAND,
     IS_USERSPACE_VAR, LOCKED_VAR, MAX_DOWNLOAD_SIZE_VAR, PARTITION_SIZE, PARTITION_START,
-    PRODUCT_VAR, REVISION_VAR, STREAM_SEGMENT_SIZE,
+    PRODUCT_VAR, REVISION_VAR, STREAM_SEGMENT_SIZE, VERSION_GBL_VAR,
 };
 use crate::error::FfxFastbootError;
 use crate::file_resolver::FileResolver;
@@ -18,7 +19,7 @@ use assembly_partitions_config::UploadMethod;
 use chrono::{Duration, Utc};
 use ffx_config::EnvironmentContext;
 use ffx_fastboot_interface::fastboot_interface::{
-    FastbootError, FastbootInterface, RebootEvent, UploadProgress,
+    FastbootError, FastbootInterface, FlashError, RebootEvent, StageError, UploadProgress,
 };
 use ffx_fastboot_interface::stream::{RawStreamIterator, SparseStreamIterator, StreamCommand};
 use ffx_fastboot_interface::util::U32_SIZE;
@@ -230,6 +231,7 @@ async fn flash_basic_impl<T: FastbootInterface>(
     min_timeout_secs: u64,
     flash_timeout_rate_mb_per_second: f64,
     override_max_download_size: Option<NonZeroU64>,
+    manage_gbl_async: bool,
 ) -> Result<()> {
     // If the given file to flash is bigger than what the device can download
     // at once, we need to make a sparse image out of the given file
@@ -267,70 +269,90 @@ async fn flash_basic_impl<T: FastbootInterface>(
         None => max_download_size,
     };
 
+    let gbl_async_enabled = if manage_gbl_async {
+        try_enable_gbl_async_tasks(fastboot_interface).await?
+    } else {
+        false
+    };
     let start_time = Utc::now();
 
-    if max_download_size < file_size {
-        // Next check if the file given is ALREADY in the sparse image format
-        match SparseReader::is_sparse_file(&mut file_handle) {
-            Ok(true) => {
-                log::debug!(
-                    "Image is too big to fit into target RAM and is a sparse image. Re-sparsing"
-                );
+    let flash_res: Result<()> = async {
+        if max_download_size < file_size {
+            // Next check if the file given is ALREADY in the sparse image format
+            match SparseReader::is_sparse_file(&mut file_handle) {
+                Ok(true) => {
+                    log::debug!(
+                        "Image is too big to fit into target RAM and is a sparse image. Re-sparsing"
+                    );
 
-                log::debug!("Is already a sparse file. Building Reader");
-                let mut reader = SparseReader::new(file_handle)?;
-                log::debug!("Building sparse image");
-                let sparse_writers = resparse_sparse_img_writers(&mut reader, max_download_size)?;
+                    log::debug!("Is already a sparse file. Building Reader");
+                    let mut reader = SparseReader::new(file_handle)?;
+                    log::debug!("Building sparse image");
+                    let sparse_writers =
+                        resparse_sparse_img_writers(&mut reader, max_download_size)?;
 
-                messenger
-                    .send(Event::Upload(UploadProgress::OnReady {
-                        partition: name.to_owned(),
-                        files: sparse_writers.len().try_into()?,
-                    }))
-                    .await?;
+                    messenger
+                        .send(Event::Upload(UploadProgress::OnReady {
+                            partition: name.to_owned(),
+                            files: sparse_writers.len().try_into()?,
+                        }))
+                        .await?;
 
-                for writer in sparse_writers {
-                    let size = u32::try_from(writer.file_size())?;
-                    let mut slice_reader = writer.slice_reader(&mut reader)?;
-                    do_flash_dynamic_sparse(
+                    for writer in sparse_writers {
+                        let size = u32::try_from(writer.file_size())?;
+                        let mut slice_reader = writer.slice_reader(&mut reader)?;
+                        do_flash_dynamic_sparse(
+                            name,
+                            messenger,
+                            fastboot_interface,
+                            size,
+                            &mut slice_reader,
+                            timeout,
+                        )
+                        .await?;
+                    }
+                }
+                Err(_) | Ok(false) => {
+                    log::debug!("Image is too big to fit into target RAM; flashing in sparse mode");
+                    flash_partition_sparse(
                         name,
-                        messenger,
+                        &messenger,
+                        &file_to_upload,
                         fastboot_interface,
-                        size,
-                        &mut slice_reader,
+                        max_download_size,
                         timeout,
                     )
                     .await?;
                 }
             }
-            Err(_) | Ok(false) => {
-                log::debug!("Image is  too big to fit into target RAM; flashing in sparse mode");
-                flash_partition_sparse(
-                    name,
-                    &messenger,
-                    &file_to_upload,
-                    fastboot_interface,
-                    max_download_size,
-                    timeout,
-                )
+        } else {
+            messenger
+                .send(Event::Upload(UploadProgress::OnReady {
+                    partition: name.to_owned(),
+                    files: 1,
+                }))
                 .await?;
-            }
-        }
-    } else {
-        messenger
-            .send(Event::Upload(UploadProgress::OnReady { partition: name.to_owned(), files: 1 }))
+            let size = u32::try_from(file_size)?;
+            do_flash_dynamic_sparse(
+                name,
+                messenger,
+                fastboot_interface,
+                size,
+                &mut file_handle,
+                timeout,
+            )
             .await?;
-        let size = u32::try_from(file_size)?;
-        do_flash_dynamic_sparse(
-            name,
-            messenger,
-            fastboot_interface,
-            size,
-            &mut file_handle,
-            timeout,
-        )
-        .await?;
+        }
+        Ok(())
     }
+    .await;
+
+    if gbl_async_enabled {
+        finish_gbl_async_tasks(fastboot_interface, timeout, flash_res).await?;
+    } else {
+        flash_res?;
+    }
+
     messenger
         .send(Event::FlashPartitionFinished {
             partition_name: name.to_string(),
@@ -595,9 +617,15 @@ async fn stream_partition_task<'a, T: FastbootInterface>(
     mut streamer_task: StreamerTask<'a>,
     fastboot_interface: &mut T,
     timeouts: FlashTimeouts,
-) -> Result<()> {
+    manage_gbl_async: bool,
+) -> Result<u64> {
     let expanded_file_size = streamer_task.wait_initialized().await?;
     let StreamerTask { partition_name, cmd_rx, handle, .. } = streamer_task;
+    let gbl_async_enabled = if manage_gbl_async {
+        try_enable_gbl_async_tasks(fastboot_interface).await?
+    } else {
+        false
+    };
 
     let (prog_client, prog_server) = mpsc::channel(3);
     let server_task = async |mut prog_server: Receiver<UploadProgress>| -> Result<()> {
@@ -650,14 +678,23 @@ async fn stream_partition_task<'a, T: FastbootInterface>(
         async { try_join!(producer_task, stream_task(prog_client, cmd_rx)) },
         server_task(prog_server),
     );
-    stream_res?;
-    server_res?;
+    let flash_res = stream_res.map(|_| ()).and(server_res);
+    if gbl_async_enabled {
+        finish_gbl_async_tasks(
+            fastboot_interface,
+            timeouts.for_bytes(expanded_file_size),
+            flash_res,
+        )
+        .await?;
+    } else {
+        flash_res?;
+    }
     let duration = Utc::now().signed_duration_since(start_time);
     messenger
         .send(Event::FlashPartitionFinished { partition_name: partition_name.to_owned(), duration })
         .await?;
 
-    Ok(())
+    Ok(expanded_file_size)
 }
 
 /// Timeouts of flash operations: at least `min_secs`, and longer for large writes, which are
@@ -692,6 +729,109 @@ impl FlashTimeouts {
 
 fn parameterized_var(base: &str, parameter: &str) -> String {
     format!("{}:{}", base, parameter)
+}
+
+async fn is_gbl_fastboot(fastboot_interface: &mut impl FastbootInterface) -> Result<bool> {
+    match fastboot_interface.get_var(VERSION_GBL_VAR).await {
+        Ok(ver) => Ok(!ver.trim().is_empty()),
+        Err(FastbootError::GetVariableError { .. }) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Enables GBL background storage tasks when flashing a target over a supported transport (TCP)
+/// that exposes `version-gbl`.
+///
+/// Returns `Ok(true)` if async tasks were enabled and must be synced on completion, or `Ok(false)`
+/// when the transport does not use automatic GBL async tasks, the target is not GBL, or the target
+/// rejects `oem gbl-enable-async-task`.
+async fn try_enable_gbl_async_tasks<T: FastbootInterface>(
+    fastboot_interface: &mut T,
+) -> Result<bool> {
+    if !fastboot_interface.supports_gbl_async_tasks() {
+        return Ok(false);
+    }
+    if !is_gbl_fastboot(fastboot_interface).await? {
+        return Ok(false);
+    }
+    match fastboot_interface.oem(GBL_ENABLE_ASYNC_TASK_COMMAND).await {
+        Ok(()) => {
+            log::debug!("Enabled GBL fastboot async tasks");
+            Ok(true)
+        }
+        Err(FastbootError::OemCommandFailed { message, .. }) => {
+            log::debug!(
+                "GBL target rejected `oem {GBL_ENABLE_ASYNC_TASK_COMMAND}` ({message}); \
+                 continuing synchronously"
+            );
+            Ok(false)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Returns whether the fastboot transport remains connected and synchronized after `err`, making
+/// it safe to drain any in-flight GBL background tasks via `oem gbl-sync-tasks`.
+fn can_sync_gbl_tasks_after_error(err: &FfxFastbootError) -> bool {
+    match err {
+        FfxFastbootError::Interface(fb_err) => matches!(
+            fb_err,
+            FastbootError::GetVariableError { .. }
+                | FastbootError::OemCommandFailed { .. }
+                | FastbootError::SetActiveFailed { .. }
+                | FastbootError::ErasePartitionFailed { .. }
+                | FastbootError::DownloadFailed { .. }
+                | FastbootError::BootFailed(_)
+                | FastbootError::RebootFailed(_)
+                | FastbootError::ContinueBootFailed(_)
+                | FastbootError::RebootBootloaderFailed { .. }
+                | FastbootError::GetAllVarsFailed(_)
+                | FastbootError::StageError(
+                    StageError::UploadFailed { .. } | StageError::InvalidFileSize(_)
+                )
+                | FastbootError::FlashError(
+                    FlashError::FlashFailed { .. }
+                        | FlashError::StreamFailed { .. }
+                        | FlashError::InvalidFileSize(_)
+                        | FlashError::UploadFailed(
+                            StageError::UploadFailed { .. } | StageError::InvalidFileSize(_)
+                        )
+                )
+        ),
+        _ => true,
+    }
+}
+
+async fn finish_gbl_async_tasks<T: FastbootInterface>(
+    fastboot_interface: &mut T,
+    sync_timeout: Duration,
+    flash_res: Result<()>,
+) -> Result<()> {
+    if let Err(ref err) = flash_res
+        && !can_sync_gbl_tasks_after_error(err)
+    {
+        return flash_res;
+    }
+    match fastboot_interface.oem_with_timeout(GBL_SYNC_TASKS_COMMAND, sync_timeout).await {
+        Ok(()) => {
+            if let Err(err) = fastboot_interface.oem(GBL_DISABLE_ASYNC_TASK_COMMAND).await {
+                log::warn!(
+                    "Failed to disable GBL async tasks after sync (`oem {GBL_DISABLE_ASYNC_TASK_COMMAND}`): {err}"
+                );
+            }
+            flash_res
+        }
+        Err(sync_err) => {
+            if flash_res.is_err() {
+                log::warn!(
+                    "Failed to sync GBL async tasks after flash error (`oem {GBL_SYNC_TASKS_COMMAND}`): {sync_err}"
+                );
+                flash_res
+            } else {
+                Err(sync_err.into())
+            }
+        }
+    }
 }
 
 async fn probe_streaming_var<T: FromHexStr>(
@@ -744,8 +884,15 @@ pub async fn flash_partition_impl<T: FastbootInterface>(
                 Ok(_) => {
                     let timeouts =
                         FlashTimeouts::new(min_timeout_secs, flash_timeout_rate_mb_per_second);
-                    return stream_partition_task(&messenger, streamer_task, fb_intf, timeouts)
-                        .await;
+                    return stream_partition_task(
+                        &messenger,
+                        streamer_task,
+                        fb_intf,
+                        timeouts,
+                        true,
+                    )
+                    .await
+                    .map(|_| ());
                 }
                 Err(StreamInitError::Ineligible(reason)) => {
                     let _ = streamer_task.handle.await;
@@ -769,6 +916,7 @@ pub async fn flash_partition_impl<T: FastbootInterface>(
         min_timeout_secs,
         flash_timeout_rate_mb_per_second,
         override_max_download_size,
+        true,
     )
     .await
 }
@@ -989,22 +1137,46 @@ pub async fn flash_partitions<F: FileResolver + Sync, P: Partition, T: FastbootI
     } else {
         let resolved_partitions =
             resolve_partitions(partitions, file_resolver, fastboot_interface).await?;
+        if resolved_partitions.is_empty() {
+            return Ok(());
+        }
+
+        let timeouts = FlashTimeouts::new(min_timeout_secs, flash_timeout_rate_mb_per_second);
+        let gbl_async_enabled = try_enable_gbl_async_tasks(fastboot_interface).await?;
+        let mut attempted_bytes = 0u64;
+        let mut flash_res = Ok(());
 
         // Flash all pre-resolved partitions
         for (name, file_to_upload) in resolved_partitions {
-            flash_basic_impl(
+            let file_bytes = std::fs::metadata(&file_to_upload).map(|m| m.len()).unwrap_or(0);
+            attempted_bytes = attempted_bytes.saturating_add(file_bytes);
+            if let Err(err) = flash_basic_impl(
                 messenger,
-                &name,
+                name,
                 &file_to_upload,
                 fastboot_interface,
                 min_timeout_secs,
                 flash_timeout_rate_mb_per_second,
                 None,
+                false,
             )
-            .await?;
+            .await
+            {
+                flash_res = Err(err);
+                break;
+            }
         }
 
-        Ok(())
+        if gbl_async_enabled {
+            finish_gbl_async_tasks(
+                fastboot_interface,
+                timeouts.for_bytes(attempted_bytes),
+                flash_res,
+            )
+            .await
+        } else {
+            flash_res
+        }
     }
 }
 
@@ -1068,6 +1240,10 @@ pub async fn flash_partitions_stream<F: FileResolver + Sync, P: Partition, T: Fa
         partition_ranges.push((name, file_to_upload, partition_start, partition_size));
     }
 
+    let gbl_async_enabled = try_enable_gbl_async_tasks(fastboot_interface).await?;
+    let mut attempted_bytes = 0u64;
+    let mut flash_res = Ok(());
+
     let mut streamers = partition_ranges.into_iter().map(
         |(name, file_to_upload, partition_start, partition_size)| {
             StreamerTask::spawn(
@@ -1084,12 +1260,44 @@ pub async fn flash_partitions_stream<F: FileResolver + Sync, P: Partition, T: Fa
     // Prepares the commands of the next partition while the current one streams, but no further
     // ahead, which bounds memory use.
     let mut next_streamer = streamers.next();
-    while let Some(streamer_task) = next_streamer {
+    while let Some(mut streamer_task) = next_streamer {
         next_streamer = streamers.next();
-        stream_partition_task(messenger, streamer_task, fastboot_interface, timeouts).await?;
+        match streamer_task.wait_initialized().await {
+            Ok(expanded_size) => {
+                attempted_bytes = attempted_bytes.saturating_add(expanded_size);
+                if let Err(err) = stream_partition_task(
+                    messenger,
+                    streamer_task,
+                    fastboot_interface,
+                    timeouts,
+                    false,
+                )
+                .await
+                {
+                    flash_res = Err(err);
+                    break;
+                }
+            }
+            Err(err) => {
+                let _ = streamer_task.handle.await;
+                flash_res = Err(err.into());
+                break;
+            }
+        }
     }
 
-    Ok(())
+    if let Some(unused_streamer) = next_streamer {
+        let StreamerTask { init_rx, cmd_rx, handle, .. } = unused_streamer;
+        drop((init_rx, cmd_rx));
+        let _ = handle.await;
+    }
+
+    if gbl_async_enabled {
+        finish_gbl_async_tasks(fastboot_interface, timeouts.for_bytes(attempted_bytes), flash_res)
+            .await
+    } else {
+        flash_res
+    }
 }
 
 /// Flashes both bootloader and product partitions.
@@ -1347,6 +1555,10 @@ mod test {
         async fn rediscover(&mut self) -> std::result::Result<(), InterfaceFactoryError> {
             Ok(())
         }
+
+        fn supports_gbl_async_tasks(&self) -> bool {
+            true
+        }
     }
 
     impl InterfaceFactory<TestTransport> for TestTransportFactory {}
@@ -1379,7 +1591,9 @@ mod test {
             partition_start_byte,
             partition_size_bytes,
         );
-        stream_partition_task(messenger, streamer_task, fastboot_interface, timeouts).await
+        stream_partition_task(messenger, streamer_task, fastboot_interface, timeouts, false)
+            .await
+            .map(|_| ())
     }
 
     async fn flash_partition<F: FileResolver + Sync, T: FastbootInterface>(
@@ -1681,23 +1895,24 @@ mod test {
 
         let mut test_transport = TestTransport::new();
         test_transport.extend([
-            Reply::Okay("0x1000".to_owned()),    // Stream segment size
-            Reply::Okay("0x2000".to_owned()),    // Partition zircon_a start
-            Reply::Okay("0x1000000".to_owned()), // Partition zircon_a size
-            Reply::Okay("0x2000".to_owned()),    // Max download size
-            Reply::Data(0x2000),                 // Download request
-            Reply::Okay("".to_owned()),          // Download
-            Reply::Okay("".to_owned()),          // Stream flash
-            Reply::Data(0x2000),                 // Download request
-            Reply::Okay("".to_owned()),          // Download
-            Reply::Okay("".to_owned()),          // Stream flash
-            Reply::Okay("".to_owned()),          // Stream fill
-            Reply::Data(0x2000),                 // Download request
-            Reply::Okay("".to_owned()),          // Download
-            Reply::Okay("".to_owned()),          // Stream flash
-            Reply::Data(0x2000),                 // Download request
-            Reply::Okay("".to_owned()),          // Download
-            Reply::Okay("".to_owned()),          // Stream flash
+            Reply::Okay("0x1000".to_owned()),             // Stream segment size
+            Reply::Okay("0x2000".to_owned()),             // Partition zircon_a start
+            Reply::Okay("0x1000000".to_owned()),          // Partition zircon_a size
+            Reply::Okay("0x2000".to_owned()),             // Max download size
+            Reply::Fail("Variable not found".to_owned()), // version-gbl (non-GBL target)
+            Reply::Data(0x2000),                          // Download request
+            Reply::Okay("".to_owned()),                   // Download
+            Reply::Okay("".to_owned()),                   // Stream flash
+            Reply::Data(0x2000),                          // Download request
+            Reply::Okay("".to_owned()),                   // Download
+            Reply::Okay("".to_owned()),                   // Stream flash
+            Reply::Okay("".to_owned()),                   // Stream fill
+            Reply::Data(0x2000),                          // Download request
+            Reply::Okay("".to_owned()),                   // Download
+            Reply::Okay("".to_owned()),                   // Stream flash
+            Reply::Data(0x2000),                          // Download request
+            Reply::Okay("".to_owned()),                   // Download
+            Reply::Okay("".to_owned()),                   // Stream flash
         ]);
 
         let mut fastboot_client =
@@ -1773,23 +1988,24 @@ mod test {
 
         let mut test_transport = TestTransport::new();
         test_transport.extend([
-            Reply::Okay("0x1000".to_owned()),    // Stream segment size
-            Reply::Okay("0x2000".to_owned()),    // Partition zircon_a start
-            Reply::Okay("0x1000000".to_owned()), // Partition zircon_a size
-            Reply::Okay("0x2000".to_owned()),    // Max download size
-            Reply::Data(0x2000),                 // Download request
-            Reply::Okay("".to_owned()),          // Download
-            Reply::Okay("".to_owned()),          // Stream flash
-            Reply::Data(0x2000),                 // Download request
-            Reply::Okay("".to_owned()),          // Download
-            Reply::Okay("".to_owned()),          // Stream flash
-            Reply::Okay("".to_owned()),          // Stream fill
-            Reply::Data(0x2000),                 // Download request
-            Reply::Okay("".to_owned()),          // Download
-            Reply::Okay("".to_owned()),          // Stream flash
-            Reply::Data(0x2000),                 // Download request
-            Reply::Okay("".to_owned()),          // Download
-            Reply::Okay("".to_owned()),          // Stream flash
+            Reply::Okay("0x1000".to_owned()),             // Stream segment size
+            Reply::Okay("0x2000".to_owned()),             // Partition zircon_a start
+            Reply::Okay("0x1000000".to_owned()),          // Partition zircon_a size
+            Reply::Okay("0x2000".to_owned()),             // Max download size
+            Reply::Fail("Variable not found".to_owned()), // version-gbl (non-GBL target)
+            Reply::Data(0x2000),                          // Download request
+            Reply::Okay("".to_owned()),                   // Download
+            Reply::Okay("".to_owned()),                   // Stream flash
+            Reply::Data(0x2000),                          // Download request
+            Reply::Okay("".to_owned()),                   // Download
+            Reply::Okay("".to_owned()),                   // Stream flash
+            Reply::Okay("".to_owned()),                   // Stream fill
+            Reply::Data(0x2000),                          // Download request
+            Reply::Okay("".to_owned()),                   // Download
+            Reply::Okay("".to_owned()),                   // Stream flash
+            Reply::Data(0x2000),                          // Download request
+            Reply::Okay("".to_owned()),                   // Download
+            Reply::Okay("".to_owned()),                   // Stream flash
         ]);
 
         let mut fastboot_client =
@@ -1941,11 +2157,12 @@ mod test {
 
         let mut test_transport = TestTransport::new();
         test_transport.extend([
-            Reply::Okay("0x2000".to_owned()),    // Max download size
-            Reply::Okay("0x1000000".to_owned()), // Partition zircon_a size
-            Reply::Okay("0x2000".to_owned()),    // Partition zircon_a start
-            Reply::Okay("0x1000000".to_owned()), // Partition zircon_b size
-            Reply::Okay("0x4000".to_owned()),    // Partition zircon_b start
+            Reply::Okay("0x2000".to_owned()),             // Max download size
+            Reply::Okay("0x1000000".to_owned()),          // Partition zircon_a size
+            Reply::Okay("0x2000".to_owned()),             // Partition zircon_a start
+            Reply::Okay("0x1000000".to_owned()),          // Partition zircon_b size
+            Reply::Okay("0x4000".to_owned()),             // Partition zircon_b start
+            Reply::Fail("Variable not found".to_owned()), // version-gbl (non-GBL target)
             // Stream commands for zircon_a
             Reply::Data(0x2000),
             Reply::Okay("".to_owned()),
@@ -2277,13 +2494,14 @@ mod test {
 
         let mut test_transport = TestTransport::new();
         test_transport.extend([
-            Reply::Okay("0x1000".to_owned()),           // Stream segment size
-            Reply::Okay("0x2000".to_owned()),           // Partition zircon_a start
-            Reply::Okay("0x1000000".to_owned()),        // Partition zircon_a size
-            Reply::Okay("0x2000".to_owned()),           // Max download size
-            Reply::Data(0x2000),                        // Download request
-            Reply::Okay("".to_owned()),                 // Download ack
-            Reply::Fail("disk write error".to_owned()), // StreamFlash fails mid-stream
+            Reply::Okay("0x1000".to_owned()),             // Stream segment size
+            Reply::Okay("0x2000".to_owned()),             // Partition zircon_a start
+            Reply::Okay("0x1000000".to_owned()),          // Partition zircon_a size
+            Reply::Okay("0x2000".to_owned()),             // Max download size
+            Reply::Fail("Variable not found".to_owned()), // version-gbl (non-GBL target)
+            Reply::Data(0x2000),                          // Download request
+            Reply::Okay("".to_owned()),                   // Download ack
+            Reply::Fail("disk write error".to_owned()),   // StreamFlash fails mid-stream
         ]);
         let mut fastboot_client =
             FastbootProxy::new("stream".to_string(), test_transport, TestTransportFactory {});
@@ -2408,6 +2626,439 @@ mod test {
             matches!(res, Err(StreamInitError::Fatal(err)) if matches!(*err, FfxFastbootError::Sparse(_))),
             "corrupt sparse image must fail with SparseError rather than raw fallback"
         );
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_flash_gbl_async_auto_enabled_cached_and_synced() -> Result<()> {
+        let tmp_manifest = NamedTempFile::new().unwrap();
+        let (mut bl_file, bl_path) = NamedTempFile::new().unwrap().into_parts();
+        bl_file.write_all(&vec![0x11u8; 0x1000]).unwrap();
+        bl_file.flush().unwrap();
+        let (mut part_file, part_path) = NamedTempFile::new().unwrap().into_parts();
+        part_file.write_all(&vec![0x22u8; 0x2000]).unwrap();
+        part_file.flush().unwrap();
+
+        let manifest = json!({
+            "hw_revision": "fastboot",
+            "products": [{
+                "name": "gbl_product",
+                "requires_unlock": false,
+                "bootloader_partitions": [["bootloader", bl_path.to_str().unwrap()]],
+                "partitions": [["zircon_a", part_path.to_str().unwrap()]],
+                "oem_files": []
+            }],
+        });
+        let v: FlashManifest = from_str(&manifest.to_string()).unwrap();
+
+        let (state, mock) = setup();
+        state.lock().unwrap().set_multiple_vars([
+            (VERSION_GBL_VAR, "gbl.2026"),
+            (IS_USERSPACE_VAR, "no"),
+            (REVISION_VAR, "fastboot"),
+            (MAX_DOWNLOAD_SIZE_VAR, "0x4000"),
+            (STREAM_SEGMENT_SIZE, "0x1000"),
+            ("partition-size:bootloader", "0x10000"),
+            ("partition-start:bootloader", "0x1000"),
+            ("partition-size:zircon_a", "0x10000"),
+            ("partition-start:zircon_a", "0x20000"),
+        ]);
+        let mut cached = CachingFastboot::new(mock);
+        let (messenger, _rx) = mpsc::channel(100);
+
+        v.flash(
+            &messenger,
+            &mut TestResolver::new(),
+            &mut cached,
+            ManifestParams {
+                manifest: Some(tmp_manifest.path().to_path_buf()),
+                product: "gbl_product".to_string(),
+                no_bootloader_reboot: true,
+                flash_min_timeout_seconds: 180,
+                flash_timeout_rate_mb_per_second: 2.0,
+                streaming_flash: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+
+        let state = state.lock().unwrap();
+        // `CachingFastboot` queries `version-gbl` once across bootloader + product batches.
+        assert_eq!(state.get_var_call_count(VERSION_GBL_VAR), (true, 1));
+        assert_eq!(
+            state.oem_commands,
+            vec![
+                "oem gbl-enable-async-task",
+                "oem gbl-sync-tasks",
+                "oem gbl-disable-async-task",
+                "oem gbl-enable-async-task",
+                "oem gbl-sync-tasks",
+                "oem gbl-disable-async-task",
+            ]
+        );
+        assert_eq!(
+            state.oem_timeouts,
+            vec![
+                ("oem gbl-sync-tasks".to_string(), Duration::seconds(180)),
+                ("oem gbl-sync-tasks".to_string(), Duration::seconds(180)),
+            ]
+        );
+        assert_eq!(state.set_actives, vec!["a".to_string()]);
+        assert_eq!(state.continue_boots, 1);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_flash_partition_impl_gbl_async_streaming_wire_sequence() -> Result<()> {
+        let buf = (0u8..=255).cycle().take(0x2000).collect::<Vec<_>>();
+        let (mut file, tmp_path) = NamedTempFile::new().unwrap().into_parts();
+        file.write_all(&buf).unwrap();
+        file.flush().unwrap();
+
+        let mut test_transport = TestTransport::new();
+        test_transport.extend([
+            Reply::Okay("0x1000".to_owned()),    // getvar:stream-segment-size
+            Reply::Okay("0x2000".to_owned()),    // getvar:partition-start:zircon_a
+            Reply::Okay("0x1000000".to_owned()), // getvar:partition-size:zircon_a
+            Reply::Okay("0x2000".to_owned()),    // getvar:max-download-size
+            Reply::Okay("gbl.2026".to_owned()),  // getvar:version-gbl
+            Reply::Okay("".to_owned()),          // oem gbl-enable-async-task
+            Reply::Data(0x2000),                 // download:00002000
+            Reply::Okay("".to_owned()),          // download ack
+            Reply::Okay("".to_owned()),          // stream-flash
+            Reply::Okay("".to_owned()),          // oem gbl-sync-tasks
+            Reply::Okay("".to_owned()),          // oem gbl-disable-async-task
+        ]);
+        let mut fastboot_client =
+            FastbootProxy::new("stream".to_string(), test_transport, TestTransportFactory {});
+        let (messenger, _rx) = mpsc::channel(20);
+
+        flash_partition_impl(
+            messenger,
+            "zircon_a",
+            tmp_path.to_str().unwrap(),
+            &mut fastboot_client,
+            360,
+            1000.0,
+            None,
+            true,
+        )
+        .await
+    }
+
+    #[fuchsia::test]
+    async fn test_flash_non_gbl_target_sends_no_gbl_oem_commands() -> Result<()> {
+        let (mut file, tmp_path) = NamedTempFile::new().unwrap().into_parts();
+        file.write_all(&[0u8; 0x1000]).unwrap();
+        file.flush().unwrap();
+
+        let (state, mock) = setup();
+        state.lock().unwrap().set_multiple_vars([(MAX_DOWNLOAD_SIZE_VAR, "0x2000")]);
+        let mut cached = CachingFastboot::new(mock);
+        let (messenger, _rx) = mpsc::channel(20);
+
+        flash_partition_impl(
+            messenger.clone(),
+            "zircon_a",
+            tmp_path.to_str().unwrap(),
+            &mut cached,
+            120,
+            10.0,
+            None,
+            false,
+        )
+        .await?;
+        flash_partition_impl(
+            messenger,
+            "zircon_b",
+            tmp_path.to_str().unwrap(),
+            &mut cached,
+            120,
+            10.0,
+            None,
+            false,
+        )
+        .await?;
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.get_var_call_count(VERSION_GBL_VAR), (false, 1));
+        assert!(state.oem_commands.is_empty());
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_flash_gbl_unsupported_async_oem_falls_back_cleanly() -> Result<()> {
+        let (mut file, tmp_path) = NamedTempFile::new().unwrap().into_parts();
+        file.write_all(&[0xabu8; 0x1000]).unwrap();
+        file.flush().unwrap();
+
+        let (state, mut mock) = setup();
+        {
+            let mut state = state.lock().unwrap();
+            state.set_multiple_vars([
+                (VERSION_GBL_VAR, "gbl.legacy"),
+                (MAX_DOWNLOAD_SIZE_VAR, "0x2000"),
+            ]);
+            state.fail_oem(GBL_ENABLE_ASYNC_TASK_COMMAND, "Unknown OEM command");
+        }
+        let (messenger, _rx) = mpsc::channel(20);
+
+        flash_partition_impl(
+            messenger,
+            "zircon_a",
+            tmp_path.to_str().unwrap(),
+            &mut mock,
+            120,
+            10.0,
+            None,
+            false,
+        )
+        .await?;
+
+        assert_eq!(state.lock().unwrap().oem_commands, vec!["oem gbl-enable-async-task"]);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_flash_gbl_async_syncs_after_protocol_fail_but_not_transport_disconnect()
+    -> Result<()> {
+        let buf = (0u8..=255).cycle().take(0x2000).collect::<Vec<_>>();
+        let (mut file, tmp_path) = NamedTempFile::new().unwrap().into_parts();
+        file.write_all(&buf).unwrap();
+        file.flush().unwrap();
+
+        // Case 1: Device replies FAIL to stream-flash while session remains connected -> syncs and
+        // disables async tasks before returning the stream error.
+        let mut live_transport = TestTransport::new();
+        live_transport.extend([
+            Reply::Okay("0x1000".to_owned()),         // stream-segment-size
+            Reply::Okay("0x2000".to_owned()),         // partition-start
+            Reply::Okay("0x1000000".to_owned()),      // partition-size
+            Reply::Okay("0x2000".to_owned()),         // max-download-size
+            Reply::Okay("gbl.2026".to_owned()),       // version-gbl
+            Reply::Okay("".to_owned()),               // oem gbl-enable-async-task
+            Reply::Data(0x2000),                      // download
+            Reply::Okay("".to_owned()),               // download ack
+            Reply::Fail("write rejected".to_owned()), // stream-flash FAIL
+            Reply::Okay("".to_owned()),               // oem gbl-sync-tasks
+            Reply::Okay("".to_owned()),               // oem gbl-disable-async-task
+            Reply::Okay("after-sync".to_owned()),     // proves sync + disable were both consumed
+        ]);
+        let mut live_client =
+            FastbootProxy::new("stream".to_string(), live_transport, TestTransportFactory {});
+        let (messenger, _rx) = mpsc::channel(20);
+        let err = flash_partition_impl(
+            messenger,
+            "zircon_a",
+            tmp_path.to_str().unwrap(),
+            &mut live_client,
+            120,
+            10.0,
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            FfxFastbootError::Interface(FastbootError::FlashError(FlashError::StreamFailed { .. }))
+        ));
+        assert!(verify_variable_value("product", "after-sync", &mut live_client).await.unwrap());
+
+        // Case 2: Both stream-flash and oem gbl-sync-tasks reply FAIL -> skips disable, logs sync
+        // warning, and preserves the primary StreamFailed error.
+        let mut sync_fail_transport = TestTransport::new();
+        sync_fail_transport.extend([
+            Reply::Okay("0x1000".to_owned()),          // stream-segment-size
+            Reply::Okay("0x2000".to_owned()),          // partition-start
+            Reply::Okay("0x1000000".to_owned()),       // partition-size
+            Reply::Okay("0x2000".to_owned()),          // max-download-size
+            Reply::Okay("gbl.2026".to_owned()),        // version-gbl
+            Reply::Okay("".to_owned()),                // oem gbl-enable-async-task
+            Reply::Data(0x2000),                       // download
+            Reply::Okay("".to_owned()),                // download ack
+            Reply::Fail("write rejected".to_owned()),  // stream-flash FAIL
+            Reply::Fail("sync failed".to_owned()),     // oem gbl-sync-tasks FAIL
+            Reply::Okay("after-sync-fail".to_owned()), // proves disable was NOT sent after failed sync
+        ]);
+        let mut sync_fail_client =
+            FastbootProxy::new("stream".to_string(), sync_fail_transport, TestTransportFactory {});
+        let (messenger, _rx) = mpsc::channel(20);
+        let err = flash_partition_impl(
+            messenger,
+            "zircon_a",
+            tmp_path.to_str().unwrap(),
+            &mut sync_fail_client,
+            120,
+            10.0,
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            FfxFastbootError::Interface(FastbootError::FlashError(FlashError::StreamFailed { .. }))
+        ));
+        assert!(
+            verify_variable_value("product", "after-sync-fail", &mut sync_fail_client)
+                .await
+                .unwrap()
+        );
+
+        // Case 3: Transport disconnects during download and reconnect also hits EOF -> must NOT
+        // attempt a third `open()` just to send `oem gbl-sync-tasks`.
+        #[derive(Default, Debug)]
+        struct CountingFactory {
+            opens: usize,
+        }
+        impl InterfaceFactoryBase<TestTransport> for CountingFactory {
+            async fn open(&mut self) -> std::result::Result<TestTransport, InterfaceFactoryError> {
+                self.opens += 1;
+                assert!(
+                    self.opens <= 1,
+                    "finish_gbl_async_tasks must not reopen a disconnected transport"
+                );
+                Ok(TestTransport::new()) // Empty -> EOF on retry too
+            }
+            async fn close(&self) {}
+            async fn rediscover(&mut self) -> std::result::Result<(), InterfaceFactoryError> {
+                Ok(())
+            }
+            fn supports_gbl_async_tasks(&self) -> bool {
+                true
+            }
+        }
+        impl InterfaceFactory<TestTransport> for CountingFactory {}
+
+        let mut broken_transport = TestTransport::new();
+        broken_transport.extend([
+            Reply::Okay("0x1000".to_owned()),    // stream-segment-size
+            Reply::Okay("0x2000".to_owned()),    // partition-start
+            Reply::Okay("0x1000000".to_owned()), // partition-size
+            Reply::Okay("0x2000".to_owned()),    // max-download-size
+            Reply::Okay("gbl.2026".to_owned()),  // version-gbl
+            Reply::Okay("".to_owned()),          // oem gbl-enable-async-task
+                                                 // EOF during download -> triggers 1 reconnect retry, then fails with transport error.
+        ]);
+        let mut broken_client =
+            FastbootProxy::new("stream".to_string(), broken_transport, CountingFactory::default());
+        let (messenger, _rx) = mpsc::channel(20);
+        assert!(
+            flash_partition_impl(
+                messenger,
+                "zircon_a",
+                tmp_path.to_str().unwrap(),
+                &mut broken_client,
+                120,
+                10.0,
+                None,
+                true,
+            )
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_flash_partitions_empty_skips_gbl_probe() -> Result<()> {
+        let (state, mut mock) = setup();
+        state
+            .lock()
+            .unwrap()
+            .set_multiple_vars([(VERSION_GBL_VAR, "gbl.2026"), (STREAM_SEGMENT_SIZE, "0x1000")]);
+        let (messenger, _rx) = mpsc::channel(10);
+        let mut resolver = TestResolver::new();
+        let empty: Vec<ffx_flash_manifest::v1::Partition> = vec![];
+
+        flash_partitions(&messenger, &mut resolver, &empty, &mut mock, 120, 10.0, false).await?;
+        flash_partitions(&messenger, &mut resolver, &empty, &mut mock, 120, 10.0, true).await?;
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.get_var_call_count(VERSION_GBL_VAR), (true, 0));
+        assert!(state.oem_commands.is_empty());
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_flash_non_tcp_transport_skips_gbl_async_tasks() -> Result<()> {
+        // Factory with default `supports_gbl_async_tasks() == false` (matching `UsbFactory` /
+        // `UdpFactory`) must not query `version-gbl` or send `oem gbl-enable-async-task`.
+        #[derive(Default, Debug, Clone)]
+        struct NonTcpTransportFactory;
+        impl InterfaceFactoryBase<TestTransport> for NonTcpTransportFactory {
+            async fn open(&mut self) -> std::result::Result<TestTransport, InterfaceFactoryError> {
+                Ok(TestTransport::new())
+            }
+            async fn close(&self) {}
+            async fn rediscover(&mut self) -> std::result::Result<(), InterfaceFactoryError> {
+                Ok(())
+            }
+        }
+        impl InterfaceFactory<TestTransport> for NonTcpTransportFactory {}
+
+        let buf = (0u8..=255).cycle().take(0x1000).collect::<Vec<_>>();
+        let (mut file, tmp_path) = NamedTempFile::new().unwrap().into_parts();
+        file.write_all(&buf).unwrap();
+        file.flush().unwrap();
+
+        let mut usb_transport = TestTransport::new();
+        usb_transport.extend([
+            Reply::Okay("0x1000".to_owned()),    // getvar:stream-segment-size
+            Reply::Okay("0x2000".to_owned()),    // getvar:partition-start:zircon_a
+            Reply::Okay("0x1000000".to_owned()), // getvar:partition-size:zircon_a
+            Reply::Okay("0x2000".to_owned()),    // getvar:max-download-size
+            Reply::Data(0x1000),                 // download:00001000 (no version-gbl / oem!)
+            Reply::Okay("".to_owned()),          // download ack
+            Reply::Okay("".to_owned()),          // stream-flash
+        ]);
+        let mut usb_client = CachingFastboot::new(FastbootProxy::new(
+            "usb-serial".to_string(),
+            usb_transport,
+            NonTcpTransportFactory,
+        ));
+        let (messenger, _rx) = mpsc::channel(20);
+        flash_partition_impl(
+            messenger.clone(),
+            "zircon_a",
+            tmp_path.to_str().unwrap(),
+            &mut usb_client,
+            120,
+            10.0,
+            None,
+            true,
+        )
+        .await?;
+
+        // Also verify multi-partition `flash_partitions` (both streaming and classical) via
+        // `TestFastbootInterface` with `set_supports_gbl_async_tasks(false)`.
+        let (state, mut mock) = setup();
+        mock.set_supports_gbl_async_tasks(false);
+        state.lock().unwrap().set_multiple_vars([
+            (VERSION_GBL_VAR, "gbl.2026"),
+            (MAX_DOWNLOAD_SIZE_VAR, "0x4000"),
+            (STREAM_SEGMENT_SIZE, "0x1000"),
+            ("partition-size:zircon_a", "0x100000"),
+            ("partition-start:zircon_a", "0x2000"),
+        ]);
+        let mut cached_mock = CachingFastboot::new(mock);
+        let mut resolver = TestResolver::new();
+        let parts = vec![ffx_flash_manifest::v1::Partition::new(
+            "zircon_a".to_string(),
+            tmp_path.to_str().unwrap().to_string(),
+            None,
+            None,
+        )];
+        flash_partitions(&messenger, &mut resolver, &parts, &mut cached_mock, 120, 10.0, true)
+            .await?;
+        flash_partitions(&messenger, &mut resolver, &parts, &mut cached_mock, 120, 10.0, false)
+            .await?;
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.get_var_call_count(VERSION_GBL_VAR), (true, 0));
+        assert!(state.oem_commands.is_empty());
         Ok(())
     }
 }
