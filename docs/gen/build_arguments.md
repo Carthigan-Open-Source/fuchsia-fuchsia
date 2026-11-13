@@ -17,7 +17,7 @@ archives.
 
 **Current value (from the default):** `false`
 
-From //build/images/args.gni:35
+From //build/images/args.gni:34
 
 ### additional_bazel_sdk_labels
 
@@ -81,7 +81,7 @@ It will be set below and passed to other toolchains through toolchain_args
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:791
+From //build/config/BUILDCONFIG.gn:790
 
 ### allowed_test_device_types
 
@@ -230,7 +230,7 @@ From //boards/arm64.gni:25
 
 **Overridden from the default:** `false`
 
-From //build/images/args.gni:71
+From //build/images/args.gni:67
 
 **Current value for `target_cpu = "riscv64"`:** `"riscv64"`
 
@@ -238,7 +238,7 @@ From //boards/riscv64.gni:32
 
 **Overridden from the default:** `false`
 
-From //build/images/args.gni:71
+From //build/images/args.gni:67
 
 **Current value for `target_cpu = "x64"`:** `"x64"`
 
@@ -246,7 +246,7 @@ From //boards/x64.gni:28
 
 **Overridden from the default:** `false`
 
-From //build/images/args.gni:71
+From //build/images/args.gni:67
 
 ### bazel_product_bundle_full
 
@@ -275,7 +275,7 @@ The actual bazel_product_bundle used for Bazel assembly is:
 
 **Current value (from the default):** `false`
 
-From //build/images/args.gni:68
+From //build/images/args.gni:64
 
 ### bazel_product_bundle_prefix
 
@@ -285,7 +285,7 @@ From //products/core.gni:26
 
 **Overridden from the default:** `false`
 
-From //build/images/args.gni:70
+From //build/images/args.gni:66
 
 **Current value for `target_cpu = "riscv64"`:** `"//products/minimal:product_bundle"`
 
@@ -293,7 +293,7 @@ From //products/minimal.gni:34
 
 **Overridden from the default:** `false`
 
-From //build/images/args.gni:70
+From //build/images/args.gni:66
 
 **Current value for `target_cpu = "x64"`:** `"//products/core:product_bundle"`
 
@@ -301,13 +301,13 @@ From //products/core.gni:26
 
 **Overridden from the default:** `false`
 
-From //build/images/args.gni:70
+From //build/images/args.gni:66
 
 ### bazel_product_bundle_root
 
 **Current value (from the default):** `"//"`
 
-From //build/images/args.gni:69
+From //build/images/args.gni:65
 
 ### bazel_rbe_download_outputs
 
@@ -696,7 +696,7 @@ be built, they should be included in the build graph through other means.
 
 **Current value (from the default):** `["//build/images:main_assembly"]`
 
-From //build/product.gni:21
+From //build/product.gni:12
 
 ### clang_embed_bitcode
 
@@ -1781,22 +1781,6 @@ Enable compression of debug sections.
 
 From //build/config/compiler.gni:136
 
-### config_example_cpp_greeting
-
-Set this in args.gn to override the greeting emitted by this example.
-
-**Current value (from the default):** `"World"`
-
-From //examples/components/config/cpp/BUILD.gn:10
-
-### config_example_rust_greeting
-
-Set this in args.gn to override the greeting emitted by this example.
-
-**Current value (from the default):** `"World"`
-
-From //examples/components/config/rust/BUILD.gn:11
-
 ### config_have_heap
 
 Tells openweave to include files that require heap access.
@@ -2042,7 +2026,7 @@ This arg is for local developer only, products should not set this arg.
 
 **Current value (from the default):** `1`
 
-From //build/images/args.gni:41
+From //build/images/args.gni:40
 
 ### deny_warnings
 
@@ -3620,7 +3604,7 @@ warning.
 
 **Current value (from the default):** `false`
 
-From //build/images/args.gni:114
+From //build/images/args.gni:106
 
 ### enable_perfetto_android_java_sdk
 
@@ -3638,7 +3622,7 @@ From //third_party/perfetto/gn/perfetto.gni:230
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:433
+From //third_party/perfetto/gn/perfetto.gni:435
 
 ### enable_perfetto_fuzzers
 
@@ -3655,7 +3639,7 @@ enable this by default.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:427
+From //third_party/perfetto/gn/perfetto.gni:429
 
 ### enable_perfetto_heapprofd
 
@@ -3679,7 +3663,7 @@ From //third_party/perfetto/gn/perfetto.gni:174
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:421
+From //third_party/perfetto/gn/perfetto.gni:423
 
 ### enable_perfetto_llvm_symbolizer
 
@@ -3687,7 +3671,7 @@ Enables the use of the LLVM symbolizer in trace_processor.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:437
+From //third_party/perfetto/gn/perfetto.gni:439
 
 ### enable_perfetto_lockfree_taskrunner
 
@@ -3713,7 +3697,7 @@ can take a couple of minutes).
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:462
+From //third_party/perfetto/gn/perfetto.gni:464
 
 ### enable_perfetto_pcre2
 
@@ -3724,7 +3708,7 @@ fall back to the std::regex backend.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:410
+From //third_party/perfetto/gn/perfetto.gni:412
 
 ### enable_perfetto_platform_services
 
@@ -3738,7 +3722,7 @@ Enables the protovm_compiler tool.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:448
+From //third_party/perfetto/gn/perfetto.gni:450
 
 ### enable_perfetto_re2
 
@@ -3746,7 +3730,7 @@ Enables RE2 support.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:413
+From //third_party/perfetto/gn/perfetto.gni:415
 
 ### enable_perfetto_rt_mutex
 
@@ -3788,31 +3772,31 @@ From //third_party/perfetto/gn/perfetto.gni:197
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:380
+From //third_party/perfetto/gn/perfetto.gni:382
 
 ### enable_perfetto_trace_processor_json
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:365
+From //third_party/perfetto/gn/perfetto.gni:367
 
 ### enable_perfetto_trace_processor_linenoise
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:359
+From //third_party/perfetto/gn/perfetto.gni:361
 
 ### enable_perfetto_trace_processor_mac_instruments
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:371
+From //third_party/perfetto/gn/perfetto.gni:373
 
 ### enable_perfetto_trace_processor_percentile
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:354
+From //third_party/perfetto/gn/perfetto.gni:357
 
 ### enable_perfetto_trace_processor_sqlite
 
@@ -3824,7 +3808,7 @@ From //third_party/perfetto/gn/perfetto.gni:349
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:452
+From //third_party/perfetto/gn/perfetto.gni:454
 
 ### enable_perfetto_traced_perf
 
@@ -3851,7 +3835,7 @@ From //third_party/perfetto/gn/perfetto.gni:341
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:456
+From //third_party/perfetto/gn/perfetto.gni:458
 
 ### enable_perfetto_unittests
 
@@ -3875,7 +3859,7 @@ From //third_party/perfetto/gn/perfetto.gni:206
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:442
+From //third_party/perfetto/gn/perfetto.gni:444
 
 ### enable_perfetto_x64_cpu_opt
 
@@ -3887,13 +3871,13 @@ From //third_party/perfetto/gn/perfetto.gni:279
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:388
+From //third_party/perfetto/gn/perfetto.gni:390
 
 ### enable_perfetto_zstd
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:402
+From //third_party/perfetto/gn/perfetto.gni:404
 
 ### enable_sestarnix_userspace_tests_on_linux
 
@@ -4012,6 +3996,15 @@ configuration / Rust custom target definition.
 
 From //zircon/kernel/switch/BUILD.gn:38
 
+### experimental_libc_opt_in
+
+**NOTE: Experimental** Opt supported packages into linking against the new
+libc and startup dynamic linker (https://fxbug.dev/492249787).
+
+**Current value (from the default):** `false`
+
+From //sdk/lib/c/experimental.gni:8
+
 ### experimental_mem_enabled
 
 If true, experimental memory optimization features like the
@@ -4021,16 +4014,6 @@ enabled.
 **Current value (from the default):** `false`
 
 From //build/assembly/tools/assembly/BUILD.gn:21
-
-### export_bazel_tests
-
-Configures whether Bazel tests show up in tests.json so they're visible to
-Fuchsia test runners, i.e. `fx test` and `botanist`.
-LINT.IfChange
-
-**Current value (from the default):** `true`
-
-From //build/config/export_bazel_tests.gni:9
 
 ### exported_package_labels
 
@@ -4050,15 +4033,6 @@ packages instead of explicitly adding the labels of the
 **Current value (from the default):** `[]`
 
 From //BUILD.gn:62
-
-### extra_bazel_assembly_targets
-
-Extra GN targets to include when Bazel assembly is enabled. This list is
-useful for including verification and other Bazel assembly specific targets.
-
-**Current value (from the default):** `[]`
-
-From //build/images/args.gni:75
 
 ### extra_bazel_build_action_labels
 
@@ -4096,7 +4070,7 @@ This is just added to [`known_variants`](#known_variants).
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:551
+From //build/config/BUILDCONFIG.gn:550
 
 ### fat_lto_objects
 
@@ -4190,17 +4164,6 @@ Directory into which all fonts are checked out from CIPD
 
 From //src/fonts/build/font_args.gni:14
 
-### fuchsia_product_assembly_config_label
-
-The product assembly config used to configure the main Fuchsia image.
-For GN products, this is required.
-For Bazel products, this is optional.
-For Bazel products, netboot will only be available when this is supplied.
-
-**Current value (from the default):** `false`
-
-From //build/product.gni:10
-
 ### fuchsia_sdk_root
 
 Consumers of the Fuchsia SDK instantiate templates for various SDK parts at
@@ -4249,12 +4212,6 @@ Toggles a bunch of tests to use fxfs.
 **Current value (from the default):** `true`
 
 From //src/storage/fshost/generated_fshost_config.gni:17
-
-### fxfs_partition
-
-**Current value (from the default):** `""`
-
-From //build/images/args.gni:31
 
 ### gcc_tool_dir
 
@@ -4741,15 +4698,7 @@ LINT.IfChange(in_default_toolchain)
 
 **Current value (from the default):** `true`
 
-From //build/config/BUILDCONFIG.gn:62
-
-### include_account_in_fvm
-
-Include an account partition in the FVM image if set to true.
-
-**Current value (from the default):** `false`
-
-From //build/images/args.gni:44
+From //build/config/BUILDCONFIG.gn:61
 
 ### include_clippy
 
@@ -4832,14 +4781,6 @@ From //third_party/openweave-core/config.gni:14
 
 From //third_party/openweave-core/config.gni:13
 
-### integration_tests_verbose_logging
-
-By default, log verbose font messages in tests.
-
-**Current value (from the default):** `true`
-
-From //src/fonts/tests/integration/BUILD.gn:20
-
 ### is_analysis
 
 If set, the build will produce compilation analysis dumps, used for code
@@ -4849,13 +4790,13 @@ and the analysis overhead turned off by default.
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:35
+From //build/config/BUILDCONFIG.gn:34
 
 ### is_multi_product_build
 
 **Current value (from the default):** `false`
 
-From //build/images/args.gni:108
+From //build/images/args.gni:100
 
 ### is_perfetto_build_generator
 
@@ -5171,7 +5112,7 @@ Each element of the list is one variant, which is a scope defining:
 }]
 ```
 
-From //build/config/BUILDCONFIG.gn:306
+From //build/config/BUILDCONFIG.gn:305
 
 ### link_rbe_check
 
@@ -5287,12 +5228,6 @@ label.
 
 From //zircon/kernel/params.gni:27
 
-### log_startup_sleep
-
-**Current value (from the default):** `"30000"`
-
-From //src/diagnostics/log_listener/BUILD.gn:12
-
 ### lsan_default_options
 
 Default [LeakSanitizer](https://clang.llvm.org/docs/LeakSanitizer.html)
@@ -5347,7 +5282,7 @@ product in a multi-product build is not desired.
 
 **Current value (from the default):** `""`
 
-From //build/images/args.gni:79
+From //build/images/args.gni:71
 
 ### max_build_concurrency
 
@@ -5363,16 +5298,7 @@ An explicit -j on the command line is always honored as-is.
 
 **Current value (from the default):** `0`
 
-From //build/config/BUILDCONFIG.gn:52
-
-### max_log_disk_usage
-
-Controls how many bytes of space on disk are used to persist device logs.
-Should be a string value that only contains digits.
-
-**Current value (from the default):** `"0"`
-
-From //src/diagnostics/log_listener/BUILD.gn:11
+From //build/config/BUILDCONFIG.gn:51
 
 ### mbedtls_config_file
 
@@ -6049,7 +5975,7 @@ Sets if we should output breakpad symbols for Fuchsia binaries.
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:38
+From //build/config/BUILDCONFIG.gn:37
 
 ### output_gsym
 
@@ -6057,7 +5983,7 @@ Controls whether we should output GSYM files for Fuchsia binaries.
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:41
+From //build/config/BUILDCONFIG.gn:40
 
 ### perfetto_amalgamated_sdk
 
@@ -6066,7 +5992,7 @@ to off; the consumer opts in via perfetto_sdk_config.h (see build_config.h).
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:502
+From //third_party/perfetto/gn/perfetto.gni:504
 
 ### perfetto_build_with_android
 
@@ -6135,7 +6061,7 @@ Note: that if this is enabled `perfetto_use_system_protobuf` should be also.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:472
+From //third_party/perfetto/gn/perfetto.gni:474
 
 ### perfetto_use_system_expat
 
@@ -6144,7 +6070,7 @@ from pkg-config instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:476
+From //third_party/perfetto/gn/perfetto.gni:478
 
 ### perfetto_use_system_linenoise
 
@@ -6153,7 +6079,7 @@ from pkg-config instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:480
+From //third_party/perfetto/gn/perfetto.gni:482
 
 ### perfetto_use_system_protobuf
 
@@ -6162,7 +6088,7 @@ from /usr/include instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:484
+From //third_party/perfetto/gn/perfetto.gni:486
 
 ### perfetto_use_system_re2
 
@@ -6171,7 +6097,7 @@ from pkg-config instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:488
+From //third_party/perfetto/gn/perfetto.gni:490
 
 ### perfetto_use_system_sqlite
 
@@ -6180,13 +6106,13 @@ from /usr/include instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:492
+From //third_party/perfetto/gn/perfetto.gni:494
 
 ### perfetto_use_system_zlib
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:494
+From //third_party/perfetto/gn/perfetto.gni:496
 
 ### perfetto_use_system_zstd
 
@@ -6195,7 +6121,7 @@ from pkg-config instead of the hermetic one.
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:498
+From //third_party/perfetto/gn/perfetto.gni:500
 
 ### perfetto_verbose_logs_enabled
 
@@ -6343,12 +6269,6 @@ and functions to be instrumented by `profile` variants.
 **Current value (from the default):** `[]`
 
 From //build/config/profile/config.gni:44
-
-### proprietary_codecs
-
-**Current value (from the default):** `false`
-
-From //build/config/features.gni:9
 
 ### pw_assert_BACKEND
 
@@ -8815,7 +8735,7 @@ is satisfied if any of the strings matches against the candidate string.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:781
+From //build/config/BUILDCONFIG.gn:780
 
 ### select_variant_canonical
 
@@ -8825,7 +8745,7 @@ See //build/toolchain/clang_toolchain.gni for details.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:786
+From //build/config/BUILDCONFIG.gn:785
 
 ### select_variant_shortcuts
 
@@ -8902,7 +8822,7 @@ a list that can be spliced into [`select_variant`](#select_variant).
 }]
 ```
 
-From //build/config/BUILDCONFIG.gn:558
+From //build/config/BUILDCONFIG.gn:557
 
 ### skip_buildtools_check
 
@@ -8910,7 +8830,7 @@ Skip buildtools dependency checks (needed for ChromeOS).
 
 **Current value (from the default):** `false`
 
-From //third_party/perfetto/gn/perfetto.gni:465
+From //third_party/perfetto/gn/perfetto.gni:467
 
 ### smp_max_cpus
 
@@ -9187,7 +9107,7 @@ for details and documentation for each field.
 }
 ```
 
-From //build/config/BUILDCONFIG.gn:968
+From //build/config/BUILDCONFIG.gn:967
 
 ### truncate_build_info_commit_date
 
@@ -9258,12 +9178,6 @@ LINT.IfChange
 
 From //build/testing/config.gni:9
 
-### use_blink
-
-**Current value (from the default):** `false`
-
-From //build/config/features.gni:13
-
 ### use_ccache
 
 Set to true to enable compiling with ccache
@@ -9282,12 +9196,6 @@ extra_kernel_test_images.
 
 From //build/testing/boot_tests/kernel_zbi_test.gni:24
 
-### use_dbus
-
-**Current value (from the default):** `false`
-
-From //build/config/features.gni:11
-
 ### use_direct_for_carnelian_examples
 
 Include a config in the example packages to attempt to use view mode
@@ -9297,12 +9205,6 @@ direct.
 
 From //src/lib/ui/carnelian/BUILD.gn:22
 
-### use_gio
-
-**Current value (from the default):** `false`
-
-From //build/config/features.gni:12
-
 ### use_llvm_libc_string_functions
 
 **NOTE: Experimental** Use the llvm-libc implementations of string
@@ -9311,22 +9213,6 @@ functions.
 **Current value (from the default):** `false`
 
 From //sdk/lib/c/libc.gni:22
-
-### use_null_vulkan_on_host
-
-TODO(liyl): Currently non-x64 platforms don't have Vulkan support,
-so we always use the null Vulkan implementation instead.
-
-Global arguments for whether we use a "null" Vulkan implementation on
-host vulkan_executables and vulkan_tests, so that any attempt to create a
-VkInstances or VkDevice will fail.
-
-This argument will affect all vulkan_{executable/test} build targets.
-
-
-**Current value (from the default):** `true`
-
-From //src/lib/vulkan/build/config.gni:29
 
 ### use_prebuilt_buildidtool
 
@@ -9385,12 +9271,12 @@ Global arguments for whether we use the SwiftShader Vulkan ICD on host
 vulkan_executables and vulkan_tests.
 
 This argument will affect all vulkan_{executable/test} build targets and
-it only works when use_null_vulkan_on_host is set to false.
+it only works when has_prebuilt_vulkan_runtime is set to true.
 
 
 **Current value (from the default):** `true`
 
-From //src/lib/vulkan/build/config.gni:38
+From //src/lib/vulkan/build/config.gni:27
 
 ### use_test_pilot
 
@@ -9401,12 +9287,6 @@ include adding a "path" entry for the test and setting "os" to "linux".
 **Current value (from the default):** `false`
 
 From //build/components/fuchsia_test_package.gni:16
-
-### use_udev
-
-**Current value (from the default):** `false`
-
-From //build/config/features.gni:10
 
 ### use_vbmeta
 
@@ -9586,25 +9466,6 @@ Tells openweave to support Verhoeff checksum.
 
 From //third_party/openweave-core/config.gni:23
 
-### wlancfg_config_type
-
-Selects the wlan configuration type to use. Choices:
-  "client" - client mode
-  "ap" - access point mode
-  "" (empty string) - no configuration
-
-**Current value (from the default):** `"client"`
-
-From //src/connectivity/wlan/wlancfg/BUILD.gn:14
-
-### zedboot_product_assembly_config_label
-
-The product assembly config used to configure the Zedboot image.
-
-**Current value (from the default):** `false`
-
-From //build/product.gni:13
-
 ### zircon_a_partition
 
 Arguments to `fx flash` script (along with any `firmware_prebuilts` which
@@ -9652,16 +9513,7 @@ This allows testing for a Zircon-specific toolchain with:
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:985
-
-### zircon_tracelog
-
-Where to emit a tracelog from Zircon's GN run. No trace will be produced if
-given the empty string. Path can be source-absolute or system-absolute.
-
-**Current value (from the default):** `""`
-
-From //build/zircon/build_args.gni:8
+From //build/config/BUILDCONFIG.gn:984
 
 ### zx_assert_level
 
