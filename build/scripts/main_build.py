@@ -2429,7 +2429,7 @@ def _main_arg_parser() -> argparse.ArgumentParser:
 _MAIN_ARG_PARSER = _main_arg_parser()
 
 
-def main(argv: list[str], env: Mapping[str, str]) -> int:
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     args, unknown = _MAIN_ARG_PARSER.parse_known_args(argv)
 
     env_dict = dict(env)

@@ -5,7 +5,6 @@
 
 """Unit tests for rsninja.py."""
 
-import os
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -128,10 +127,8 @@ class PrepareNinjaInvocationTest(unittest.TestCase):
 
 
 class MainTest(unittest.TestCase):
-    @mock.patch.object(os, "execvpe")
-    def test_main_execs_ninja_wrapper(
-        self, mock_execvpe: mock.MagicMock
-    ) -> None:
+    @mock.patch.object(rsninja, "os", autospec=True, spec_set=True)
+    def test_main_execs_ninja_wrapper(self, mock_os: mock.MagicMock) -> None:
         rsninja.main(
             [
                 "--wrapper=/path/to/rs-ninja.sh",
@@ -143,9 +140,11 @@ class MainTest(unittest.TestCase):
             ],
             {"RS_results_url": "http://go/fake-rs"},
         )
-        mock_execvpe.assert_called_once()
-        cmd = mock_execvpe.call_args[0][1]
-        self.assertEqual(cmd[:2], ["/path/to/rs-ninja.sh", "/path/to/ninja"])
+        mock_os.execvpe.assert_called_once()
+        cmd = mock_os.execvpe.call_args[0][1]
+        self.assertSequenceEqual(
+            cmd[:2], ["/path/to/rs-ninja.sh", "/path/to/ninja"]
+        )
 
 
 if __name__ == "__main__":
