@@ -444,3 +444,26 @@ cobalt_repository = use_repo_rule(
 cobalt_repository(
     name = "cobalt",
 )
+
+local_repository = use_repo_rule(
+    "@bazel_tools//tools/build_defs/repo:local.bzl",
+    "local_repository",
+)
+
+# Unlike the other Vulkan third_party repos whose src/ directories lack a
+# BUILD.bazel, third_party/spirv-headers/src and third_party/spirv-tools/src
+# already ship upstream BUILD.bazel files, creating a subpackage boundary.
+# @spirv_headers works as-is via local_repository, while @spirv_tools uses
+# new_local_repository to substitute our Fuchsia-owned build_file (using
+# fx_cc_library and Fuchsia copt overrides) while still loading upstream
+# :build_defs.bzl for grammar/header generation macros.
+local_repository(
+    name = "spirv_headers",
+    path = "third_party/spirv-headers/src",
+)
+
+new_local_repository(
+    name = "spirv_tools",
+    build_file = "//third_party/spirv-tools:spirv-tools.BUILD.bazel",
+    path = "third_party/spirv-tools/src",
+)

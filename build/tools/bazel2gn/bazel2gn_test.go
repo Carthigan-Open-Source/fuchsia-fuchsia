@@ -67,6 +67,37 @@ metrics_registry(
 }`,
 		},
 		{
+			name: "Vulkan C++ wrapper templates",
+			bazel: `vulkan_executable(
+	name = "escher_rainfall",
+	srcs = ["rainfall_demo.cc"],
+	deps = ["//src/ui/examples/escher/common"],
+)
+
+vulkan_test(
+	name = "escher_unittests",
+	testonly = True,
+	srcs = ["run_all_unittests.cc"],
+	deps = ["//src/ui/lib/escher/test/common:gtest_escher"],
+)`,
+			wantGN: `vulkan_executable("escher_rainfall") {
+	sources = [
+		"rainfall_demo.cc",
+	]
+	deps = [
+		"//src/ui/examples/escher/common",
+	]
+}
+vulkan_test("escher_unittests") {
+	sources = [
+		"run_all_unittests.cc",
+	]
+	deps = [
+		"//src/ui/lib/escher/test/common:gtest_escher",
+	]
+}`,
+		},
+		{
 			name: "Simple Go targets",
 			bazel: `load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 

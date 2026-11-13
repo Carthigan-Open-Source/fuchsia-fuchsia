@@ -786,8 +786,8 @@ func indexGNBinaries(f *syntax.File) (map[string]gnBinaryOutput, error) {
 		}
 
 		rawOut, hasRawOut := rawOutputNameFromStmt(stmt, call)
-		// `gn_output_name` on `fx_cc_binary`, `fx_cc_test_binary`, and `icu_executable` sets the GN `output_name`.
-		if fn.Name == "fx_cc_binary" || fn.Name == "fx_cc_test_binary" || fn.Name == "icu_executable" {
+		// `gn_output_name` on `fx_cc_binary`, `fx_cc_test_binary`, `icu_executable`, `vulkan_executable`, and `vulkan_test` sets the GN `output_name`.
+		if fn.Name == "fx_cc_binary" || fn.Name == "fx_cc_test_binary" || fn.Name == "icu_executable" || fn.Name == "vulkan_executable" || fn.Name == "vulkan_test" {
 			if out, ok := unskippedCallStringAttr(call, "gn_output_name"); ok && out != "" {
 				rawOut, hasRawOut = out, true
 			}
@@ -799,7 +799,7 @@ func indexGNBinaries(f *syntax.File) (map[string]gnBinaryOutput, error) {
 		}
 
 		switch fn.Name {
-		case "cc_binary", "fx_cc_binary", "fx_cc_test_binary", "icu_executable":
+		case "cc_binary", "fx_cc_binary", "fx_cc_test_binary", "icu_executable", "vulkan_executable", "vulkan_test":
 			// GN `executable()` and `cc_test_executable()` (which
 			// `fx_cc_test_binary()` becomes) both install to `"bin/"`.
 			outName := name

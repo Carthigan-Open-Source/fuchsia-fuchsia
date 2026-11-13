@@ -107,6 +107,10 @@ var bazelRuleToGNTemplate = map[string]string{
 	"fx_cc_shared_library":  "shared_library",
 	"fx_cc_test_binary":     "cc_test_executable",
 
+	// Vulkan C++ wrapper templates
+	"vulkan_executable": "vulkan_executable",
+	"vulkan_test":       "vulkan_test",
+
 	// Link stubs of shared libraries that are not built from source.
 	ccLinkStubFromIfsFileRule: "ifs_shared_library",
 
@@ -305,6 +309,8 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// always sets `testonly = true` on the GN `cc_test_executable()` instead.
 	// (`callExprToGN()` rejects non-`True` values.)
 	"fx_cc_test_binary": {"testonly": true},
+	// GN `vulkan_test()` defaults `testonly = true` inside the template.
+	"vulkan_test": {"testonly": true},
 }
 
 // unsupportedAttrsByRules lists attributes that bazel2gn can't translate yet.
@@ -618,6 +624,8 @@ var attrMapsByRules = map[string]map[string]string{
 	"fx_cc_test_binary":     fxCcBinaryAttrMap,
 	"icu_executable":        fxCcBinaryAttrMap,
 	"icu_source_set":        fxCcLibAttrMap,
+	"vulkan_executable":     fxCcBinaryAttrMap,
+	"vulkan_test":           fxCcBinaryAttrMap,
 
 	// C++ Zircon
 	// These macros wrap `fx_cc_library()` and support `build_flags`.

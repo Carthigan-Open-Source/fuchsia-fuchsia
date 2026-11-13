@@ -461,9 +461,9 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments, pkgPath 
 		// it so `testonly = False` (or any non-`True` expression) fails
 		// conversion rather than silently generating a `testonly = true` GN
 		// `cc_test_executable()`.
-		if bazelRule == "fx_cc_test_binary" && ident.Name == "testonly" {
+		if (bazelRule == "fx_cc_test_binary" || bazelRule == "vulkan_test") && ident.Name == "testonly" {
 			if rhsIdent, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.Ident); !ok || rhsIdent.Name != "True" {
-				return nil, errors.New("fx_cc_test_binary targets are always testonly; testonly must be True if specified")
+				return nil, fmt.Errorf("%s targets are always testonly; testonly must be True if specified", bazelRule)
 			}
 		}
 		// `gn_output_name` on `fx_cc_binary` and `fx_cc_test_binary` is renamed to GN
@@ -471,7 +471,7 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments, pkgPath 
 		// require a string literal so that `fx_packaged_binary` and
 		// `linux_resource` lookups (see `indexGNBinaries`) see the same name as
 		// GN, and reject a conflicting raw `output_name` annotation.
-		if (bazelRule == "fx_cc_binary" || bazelRule == "fx_cc_test_binary" || bazelRule == "icu_executable") && ident.Name == "gn_output_name" {
+		if (bazelRule == "fx_cc_binary" || bazelRule == "fx_cc_test_binary" || bazelRule == "icu_executable" || bazelRule == "vulkan_executable" || bazelRule == "vulkan_test") && ident.Name == "gn_output_name" {
 			if _, err := stringLiteralValue(binaryExpr.Y); err != nil {
 				return nil, fmt.Errorf("gn_output_name of %s must be a string literal: %v", bazelRule, err)
 			}
