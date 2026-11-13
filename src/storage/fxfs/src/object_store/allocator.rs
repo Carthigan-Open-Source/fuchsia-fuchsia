@@ -118,6 +118,7 @@ use async_trait::async_trait;
 use either::Either::{Left, Right};
 use event_listener::EventListener;
 use fprint::TypeFingerprint;
+use fuchsia_async as fasync;
 use fuchsia_inspect::HistogramProperty;
 use fuchsia_sync::Mutex;
 use futures::FutureExt;
@@ -2022,30 +2023,36 @@ impl Allocator {
         );
     }
 
-    /// Called when the device has been flush and indicates what the journal log offset was when
+    /// Called when the device has been flushed and indicates what the journal log offset was when
     /// that happened.
-    pub fn did_flush_device(&self, flush_log_offset: u64) {
-        // First take out the deallocations that we now know to be flushed.  The list is maintained
-        // in order, so we can stop on the first entry that we find that should not be unreserved
-        // yet.
-        #[allow(clippy::never_loop)] // Loop used as a for {} else {}.
-        let deallocs = 'deallocs_outer: loop {
-            let mut inner = self.inner.lock();
-            for (index, dealloc) in inner.committed_deallocated.iter().enumerate() {
-                if dealloc.log_file_offset >= flush_log_offset {
-                    let mut deallocs = inner.committed_deallocated.split_off(index);
-                    // Swap because we want the opposite of what split_off does.
-                    std::mem::swap(&mut inner.committed_deallocated, &mut deallocs);
-                    break 'deallocs_outer deallocs;
-                }
-            }
-            break std::mem::take(&mut inner.committed_deallocated);
-        };
+    #[trace]
+    pub async fn did_flush_device(&self, flush_log_offset: u64) {
+        // Free in bounded batches and yield between them so that releasing many extents neither
+        // holds `self.inner` for long nor barges back into it ahead of waiting tasks.
+        while self.free_some_flushed_deallocations(flush_log_offset) {
+            fasync::yield_now().await;
+        }
+    }
 
-        // Now we can free those elements.
+    /// Frees up to a batch of deallocations committed before `flush_log_offset`. Returns true if
+    /// more flushed deallocations remain.
+    fn free_some_flushed_deallocations(&self, flush_log_offset: u64) -> bool {
+        const BATCH_SIZE: usize = 64;
+        let is_flushed =
+            |dealloc: &CommittedDeallocation| dealloc.log_file_offset < flush_log_offset;
+
         let mut inner = self.inner.lock();
+        let inner = &mut *inner;
+        // The list is maintained in order, so we can stop on the first entry that we find that
+        // should not be unreserved yet.
+        let count = inner
+            .committed_deallocated
+            .iter()
+            .take(BATCH_SIZE)
+            .take_while(|d| is_flushed(d))
+            .count();
         let mut totals = BTreeMap::<u64, u64>::new();
-        for dealloc in deallocs {
+        for dealloc in inner.committed_deallocated.drain(..count) {
             *(totals.entry(dealloc.owner_object_id).or_default()) +=
                 dealloc.range.length().unwrap();
             inner.strategy.free(dealloc.range.clone()).expect("dealloced ranges");
@@ -2065,6 +2072,8 @@ impl Allocator {
                 }
             }
         }
+
+        inner.committed_deallocated.front().is_some_and(is_flushed)
     }
 
     /// Returns a reservation that can be used later, or None if there is insufficient space. The
@@ -2518,14 +2527,14 @@ impl<'a> Flusher<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem};
+    use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem, SyncOptions};
     use crate::fsck::fsck;
     use crate::lsm_tree::skip_list_layer::SkipListLayer;
     use crate::lsm_tree::types::{
         CoalescingIterator, FuzzyHash as _, Item, ItemRef, LayerIterator, LayerKey as _,
     };
     use crate::lsm_tree::{LSMTree, Query};
-    use crate::object_handle::ObjectHandle;
+    use crate::object_handle::{ObjectHandle, WriteObjectHandle};
     use crate::object_store::allocator::merge::merge;
     use crate::object_store::allocator::{
         Allocator, AllocatorKey, AllocatorValue, EXTENT_HASH_BUCKET_SIZE,
@@ -2535,18 +2544,25 @@ mod tests {
         Options, ReservationOptions, TRANSACTION_METADATA_MAX_AMOUNT, lock_keys,
     };
     use crate::object_store::volume::root_volume;
-    use crate::object_store::{Directory, FxfsError, LockKey, NewChildStoreOptions, ObjectStore};
+    use crate::object_store::{
+        Directory, FxfsError, HandleOptions, LockKey, NewChildStoreOptions, ObjectStore,
+        StoreOptions,
+    };
     use crate::range::RangeExt;
     use crate::serialized_types::{LATEST_VERSION, Versioned};
     use crate::testing;
+    use anyhow::bail;
     use bincode::Options as _;
     use fuchsia_async as fasync;
     use fuchsia_sync::Mutex;
+    use futures::poll;
     use std::cmp::{max, min};
     use std::ops::{Bound, Range};
+    use std::pin::pin;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use storage_device::DeviceHolder;
-    use storage_device::fake_device::FakeDevice;
+    use storage_device::fake_device::{FakeDevice, Op};
 
     #[test]
     fn test_allocator_key_is_range_based() {
@@ -3974,5 +3990,286 @@ mod tests {
         assert_eq!(hold.remaining(), 4 * bs);
         std::mem::drop(hold);
         fs.close().await.expect("close");
+    }
+
+    #[fuchsia::test]
+    async fn test_did_flush_device_chunked() {
+        const STORE_OBJECT_ID: u64 = 99;
+        let (fs, allocator) = test_fs().await;
+        let bs = fs.block_size().get();
+
+        // Allocate 300 blocks so we can deallocate 150 non-adjacent blocks (> 2 batches of 64).
+        let mut allocated = Vec::new();
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        for _ in 0..300 {
+            allocated.push(
+                allocator
+                    .allocate(&mut transaction, STORE_OBJECT_ID, bs)
+                    .await
+                    .expect("allocate failed"),
+            );
+        }
+        transaction.commit().await.expect("commit failed");
+        let expected_when_all_allocated = collect_allocations(&allocator).await;
+
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        for range in allocated.iter().step_by(2) {
+            allocator
+                .deallocate(&mut transaction, STORE_OBJECT_ID, range.clone())
+                .await
+                .expect("deallocate failed");
+        }
+        transaction.commit().await.expect("commit failed");
+
+        // Drive a device-flushing sync step-by-step until the first batch of 64 deallocated
+        // blocks becomes allocatable while `sync` is suspended at the inter-batch yield point,
+        // then drive `sync_fut` to completion.
+        let mut sync_fut = pin!(fs.sync(SyncOptions { flush_device: true, ..Default::default() }));
+        loop {
+            assert!(
+                poll!(sync_fut.as_mut()).is_pending(),
+                "sync should suspend between did_flush_device batches"
+            );
+            let mut probe_txn = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let first_probe = allocator
+                .allocate(&mut probe_txn, STORE_OBJECT_ID, bs)
+                .await
+                .expect("probe allocate failed");
+            if first_probe == allocated[0] {
+                // Verify that only the first batch of 64 blocks was released at the first yield:
+                // blocks 1..64 match `allocated[2], allocated[4], ..., allocated[126]` while the
+                // 65th block must come from past `allocated[299]`.
+                for i in 1..64 {
+                    let next_probe = allocator
+                        .allocate(&mut probe_txn, STORE_OBJECT_ID, bs)
+                        .await
+                        .expect("probe allocate failed");
+                    assert_eq!(next_probe, allocated[i * 2]);
+                }
+                let batch2_probe = allocator
+                    .allocate(&mut probe_txn, STORE_OBJECT_ID, bs)
+                    .await
+                    .expect("probe allocate failed");
+                assert!(batch2_probe.start >= allocated[299].end);
+                break;
+            }
+            drop(probe_txn);
+            fasync::yield_now().await;
+        }
+        sync_fut.await.expect("sync failed");
+
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        for _ in 0..150 {
+            allocator
+                .allocate(&mut transaction, STORE_OBJECT_ID, bs)
+                .await
+                .expect("reallocate failed");
+        }
+        transaction.commit().await.expect("commit failed");
+
+        check_allocations(&allocator, &expected_when_all_allocated).await;
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_deallocated_not_reused_before_device_flush() {
+        let fail_flushes = Arc::new(AtomicBool::new(false));
+        let fail_flushes_clone = fail_flushes.clone();
+        let write_count = Arc::new(AtomicUsize::new(0));
+        let write_count_clone = write_count.clone();
+        let flush_count = Arc::new(AtomicUsize::new(0));
+        let flush_count_clone = flush_count.clone();
+        let mut fake_device = FakeDevice::new(4096, 4096);
+        fake_device.set_op_callback(move |op| match op {
+            Op::Write => {
+                write_count_clone.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Op::Flush => {
+                if fail_flushes_clone.load(Ordering::Relaxed) {
+                    bail!("Injected flush error");
+                }
+                flush_count_clone.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Op::Read => Ok(()),
+        });
+        let fs = FxFilesystem::new_empty(DeviceHolder::new(fake_device))
+            .await
+            .expect("new_empty failed");
+        let allocator = fs.allocator();
+        let bs = fs.block_size().get();
+
+        // Persist a file with `0xaa` so its extent is durable on disk.
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+        let vol = root_vol.new_volume("vol", NewChildStoreOptions::default()).await.expect("vol");
+        let store_object_id = vol.store_object_id();
+        let dir = Directory::open(&vol, vol.root_directory_object_id()).await.expect("open dir");
+        let (file_a, file_b) = {
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store_object_id, vol.root_directory_object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let file_a = dir.create_child_file(&mut transaction, "a").await.expect("create a");
+            let file_b = dir.create_child_file(&mut transaction, "b").await.expect("create b");
+            transaction.commit().await.expect("commit failed");
+            (file_a, file_b)
+        };
+        let mut buf = file_a.allocate_buffer(bs as usize).await;
+        buf.fill(0xaa);
+        file_a.write_or_append(Some(0), buf.as_ref()).await.expect("write a failed");
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("initial sync failed");
+
+        // Overwrite `file_a` (CoW-deallocating its `0xaa` extent) without flushing the journal yet,
+        // then write `0xcc` to `file_b`. Because `file_a`'s old extent has not been device-flushed,
+        // `file_b`'s data write must not clobber `file_a`'s durable `0xaa` block if power is lost
+        // before the journal writes land.
+        buf.fill(0xbb);
+        file_a.write_or_append(Some(0), buf.as_ref()).await.expect("overwrite a failed");
+        buf.fill(0xcc);
+        file_b.write_or_append(Some(0), buf.as_ref()).await.expect("write b failed");
+
+        let snapshot = fs.device().snapshot().expect("snapshot failed");
+        let fs_reopened = FxFilesystem::open(snapshot).await.expect("open snapshot failed");
+        fsck(fs_reopened.clone()).await.expect("fsck failed");
+        let reopened_vol = root_volume(fs_reopened.clone())
+            .await
+            .expect("root_volume failed")
+            .volume("vol", StoreOptions::default())
+            .await
+            .expect("open vol failed");
+        let reopened_dir = Directory::open(&reopened_vol, reopened_vol.root_directory_object_id())
+            .await
+            .expect("open reopened dir failed");
+        let (reopened_a_id, _, _) =
+            reopened_dir.lookup("a").await.expect("lookup a failed").expect("a missing");
+        let reopened_a =
+            ObjectStore::open_object(&reopened_vol, reopened_a_id, HandleOptions::default(), None)
+                .await
+                .expect("open a failed");
+        let mut read_buf = reopened_a.allocate_buffer(bs as usize).await;
+        assert_eq!(
+            reopened_a.read_aligned(0, read_buf.as_mut()).await.expect("read a"),
+            bs as usize
+        );
+        let mut contents = vec![0u8; bs as usize];
+        read_buf.copy_to_slice(&mut contents);
+        assert_eq!(contents, vec![0xaa; bs as usize]);
+        fs_reopened.close().await.expect("close reopened failed");
+
+        // Sync first to clear earlier deallocations, then verify directly that neither a
+        // journal-only sync (`flush_device: false`) nor a failed device flush releases a
+        // newly deallocated extent for reuse.
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
+
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let deallocated_range = allocator
+            .allocate(&mut transaction, store_object_id, bs)
+            .await
+            .expect("allocate failed");
+        transaction.commit().await.expect("commit failed");
+
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        allocator
+            .deallocate(&mut transaction, store_object_id, deallocated_range.clone())
+            .await
+            .expect("deallocate failed");
+        transaction.commit().await.expect("commit failed");
+
+        // Flushing only the journal to the block device (`flush_device: false`) must not release
+        // `deallocated_range`, even once the background journal write completes on the device.
+        let writes_before = write_count.load(Ordering::Relaxed);
+        let flushes_before = flush_count.load(Ordering::Relaxed);
+        fs.sync(SyncOptions { flush_device: false, ..Default::default() })
+            .await
+            .expect("journal-only sync failed");
+        while write_count.load(Ordering::Relaxed) == writes_before {
+            fasync::yield_now().await;
+        }
+        fasync::yield_now().await;
+        assert_eq!(flush_count.load(Ordering::Relaxed), flushes_before);
+        {
+            let mut probe_txn = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let probe = allocator
+                .allocate(&mut probe_txn, store_object_id, bs)
+                .await
+                .expect("probe allocate failed");
+            assert!(probe.start >= deallocated_range.end);
+        }
+
+        // A failing device flush must also keep `deallocated_range` held back.
+        fail_flushes.store(true, Ordering::Relaxed);
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect_err("sync should fail when device flush fails");
+        {
+            let mut probe_txn = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let probe = allocator
+                .allocate(&mut probe_txn, store_object_id, bs)
+                .await
+                .expect("probe allocate failed");
+            assert!(probe.start >= deallocated_range.end);
+        }
+
+        // Once the device flush succeeds, `deallocated_range` becomes the lowest free offset and
+        // is immediately reused.
+        fail_flushes.store(false, Ordering::Relaxed);
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("device-flushing sync failed");
+        {
+            let mut probe_txn = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let reused = allocator
+                .allocate(&mut probe_txn, store_object_id, bs)
+                .await
+                .expect("reuse allocate failed");
+            assert_eq!(reused, deallocated_range);
+        }
+
+        fs.close().await.expect("close failed");
     }
 }

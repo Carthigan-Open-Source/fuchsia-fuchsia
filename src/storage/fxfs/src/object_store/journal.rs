@@ -1857,7 +1857,7 @@ impl Journal {
 
             // Tell the allocator that we flushed the device so that it can now start using
             // space that was deallocated.
-            self.objects.allocator().did_flush_device(checkpoint_offset);
+            self.objects.allocator().did_flush_device(checkpoint_offset).await;
             if trace {
                 info!("J: did flush device");
             }
