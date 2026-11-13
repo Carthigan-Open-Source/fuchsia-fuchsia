@@ -99,10 +99,11 @@ class FakeDevice {
 
     region_.emplace(sizeof(uint32_t), 2048);
 
-    region()[kHcsParams2].SetReadCallback([]() {
+    region()[kHcsParams2].SetReadCallback([this] {
       auto params = HCSPARAMS2::Get().FromValue(0);
       params.set_ERST_MAX(4);
-      params.set_MAX_SCRATCHPAD_BUFFERS_LOW(1);
+      params.set_MAX_SCRATCHPAD_BUFFERS_LOW(max_scratchpad_buffers_low_);
+      params.set_MAX_SCRATCHPAD_BUFFERS_HIGH(max_scratchpad_buffers_high_);
       return params.reg_value();
     });
 
@@ -236,6 +237,11 @@ class FakeDevice {
 
   FakeTRB* crcr() { return FakeTRB::get(crcr_); }
 
+  void set_max_scratchpad_buffers(uint8_t low, uint8_t high) {
+    max_scratchpad_buffers_low_ = low;
+    max_scratchpad_buffers_high_ = high;
+  }
+
  private:
   std::optional<fake_mmio::FakeMmioRegRegion> region_;
   zx::unowned_interrupt irq_signaller_;
@@ -246,6 +252,8 @@ class FakeDevice {
   bool irq_enable_ = false;
   bool host_system_error_enable_ = false;
   uint8_t max_slots_ = 32;
+  uint8_t max_scratchpad_buffers_low_ = 1;
+  uint8_t max_scratchpad_buffers_high_ = 0;
   uint32_t slots_enabled_ = 0;
   zx_paddr_t crcr_ = 0;
   zx_paddr_t dcbaa_ = 0;
@@ -2504,6 +2512,121 @@ TEST_F(XhciMmioHarness, DestructorDoesNotInstantiateUnusedEndpointsOrLeakConfigu
       EXPECT_EQ(child_hub_state->TryGetEndpoint(i), nullptr);
     }
   }
+}
+
+TEST_F(XhciHarness, HciFinalizeZeroScratchpadBuffers) {
+  driver_test().RunInEnvironmentTypeContext(
+      [](XhciTestEnvironment& env) { env.fake_device().set_max_scratchpad_buffers(0, 0); });
+  ASSERT_TRUE(driver_test()
+                  .StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+                    xhci_config::Config fake_config;
+                    fake_config.enable_suspend() = false;
+                    args.config(fake_config.ToVmo());
+                  })
+                  .is_ok());
+  ASSERT_OK(driver_test().driver()->TestInit(this));
+
+  zx_paddr_t dcbaa_phys = driver_test().RunInEnvironmentTypeContext<zx_paddr_t>(
+      [](XhciTestEnvironment& env) { return env.fake_device().dcbaa_phys(); });
+  ASSERT_NE(dcbaa_phys, 0u);
+  uint64_t* dcbaa_virt = ddk_fake::PhysToVirt<uint64_t*>(dcbaa_phys);
+  EXPECT_EQ(dcbaa_virt[0], 0u);
+
+  ASSERT_TRUE(driver_test().StopDriver().is_ok());
+}
+
+TEST_F(XhciHarness, HciFinalizeMaxSinglePageScratchpadBuffers) {
+  // Exercise the exact maximum count fitting in a single 4 KiB Scratchpad Buffer Array page
+  // (512 * 8 == 4096 bytes when zx_system_get_page_size() == 4096). Previously, an erroneous +1
+  // inflated 512 to 513 and failed HciFinalize() with ZX_ERR_NOT_SUPPORTED.
+  const size_t max_entries = zx_system_get_page_size() / sizeof(uint64_t);
+  if (max_entries > 1023) {
+    GTEST_SKIP() << "System page size exceeds 10-bit HCSPARAMS2 scratchpad count range";
+  }
+  const auto low = static_cast<uint8_t>(max_entries & 0x1fu);
+  const auto high = static_cast<uint8_t>(max_entries >> 5u);
+
+  driver_test().RunInEnvironmentTypeContext([low, high](XhciTestEnvironment& env) {
+    env.fake_device().set_max_scratchpad_buffers(low, high);
+  });
+  ASSERT_TRUE(driver_test()
+                  .StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+                    xhci_config::Config fake_config;
+                    fake_config.enable_suspend() = false;
+                    args.config(fake_config.ToVmo());
+                  })
+                  .is_ok());
+  ASSERT_OK(driver_test().driver()->TestInit(this));
+
+  zx_paddr_t dcbaa_phys = driver_test().RunInEnvironmentTypeContext<zx_paddr_t>(
+      [](XhciTestEnvironment& env) { return env.fake_device().dcbaa_phys(); });
+  ASSERT_NE(dcbaa_phys, 0u);
+  uint64_t* dcbaa_virt = ddk_fake::PhysToVirt<uint64_t*>(dcbaa_phys);
+  ASSERT_NE(dcbaa_virt[0], 0u);
+
+  uint64_t* scratchpad_array = ddk_fake::PhysToVirt<uint64_t*>(dcbaa_virt[0]);
+  EXPECT_NE(scratchpad_array[0], 0u);
+  EXPECT_NE(scratchpad_array[max_entries - 1], 0u);
+
+  ASSERT_TRUE(driver_test().StopDriver().is_ok());
+}
+
+TEST_F(XhciHarness, HciFinalizeScratchpadBufferCountExceedsPageReturnsNotSupported) {
+  const size_t over_entries = (zx_system_get_page_size() / sizeof(uint64_t)) + 1;
+  if (over_entries > 1023) {
+    GTEST_SKIP() << "System page size exceeds 10-bit HCSPARAMS2 scratchpad count range";
+  }
+  const auto low = static_cast<uint8_t>(over_entries & 0x1fu);
+  const auto high = static_cast<uint8_t>(over_entries >> 5u);
+
+  driver_test().RunInEnvironmentTypeContext([low, high](XhciTestEnvironment& env) {
+    env.fake_device().set_max_scratchpad_buffers(low, high);
+  });
+  ASSERT_TRUE(driver_test()
+                  .StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+                    xhci_config::Config fake_config;
+                    fake_config.enable_suspend() = false;
+                    args.config(fake_config.ToVmo());
+                  })
+                  .is_ok());
+  EXPECT_EQ(driver_test().driver()->TestInit(this).status_value(), ZX_ERR_NOT_SUPPORTED);
+
+  ASSERT_TRUE(driver_test().StopDriver().is_ok());
+}
+
+TEST_F(XhciHarness, HciFinalizeHighScratchpadBufferCount) {
+  // Exercise an odd multi-field count: MAX_SCRATCHPAD_BUFFERS_LOW (3) |
+  // (MAX_SCRATCHPAD_BUFFERS_HIGH (2) << 5) == 67, verifying that bit 0 does not mask an erroneous
+  // +1 and all 67 entries (0..66) are populated.
+  constexpr uint8_t kLow = 3;
+  constexpr uint8_t kHigh = 2;
+  constexpr size_t kExpectedCount = static_cast<size_t>(kLow) | (static_cast<size_t>(kHigh) << 5u);
+  static_assert(kExpectedCount == 67);
+
+  driver_test().RunInEnvironmentTypeContext(
+      [](XhciTestEnvironment& env) { env.fake_device().set_max_scratchpad_buffers(kLow, kHigh); });
+  ASSERT_TRUE(driver_test()
+                  .StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+                    xhci_config::Config fake_config;
+                    fake_config.enable_suspend() = false;
+                    args.config(fake_config.ToVmo());
+                  })
+                  .is_ok());
+  ASSERT_OK(driver_test().driver()->TestInit(this));
+
+  zx_paddr_t dcbaa_phys = driver_test().RunInEnvironmentTypeContext<zx_paddr_t>(
+      [](XhciTestEnvironment& env) { return env.fake_device().dcbaa_phys(); });
+  ASSERT_NE(dcbaa_phys, 0u);
+  uint64_t* dcbaa_virt = ddk_fake::PhysToVirt<uint64_t*>(dcbaa_phys);
+  ASSERT_NE(dcbaa_virt[0], 0u);
+
+  uint64_t* scratchpad_array = ddk_fake::PhysToVirt<uint64_t*>(dcbaa_virt[0]);
+  for (size_t i = 0; i < kExpectedCount; ++i) {
+    EXPECT_NE(scratchpad_array[i], 0u) << "scratchpad_array[" << i << "] was left uninitialized";
+  }
+  EXPECT_EQ(scratchpad_array[kExpectedCount], 0u);
+
+  ASSERT_TRUE(driver_test().StopDriver().is_ok());
 }
 
 }  // namespace

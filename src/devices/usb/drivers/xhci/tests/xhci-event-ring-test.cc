@@ -235,11 +235,18 @@ class EventRingHarness : public ::testing::Test {
   }
 
   zx_status_t CompleteTRB(TRB* trb, std::unique_ptr<TRBContext>* context) {
+    if (pending_contexts_.is_empty()) {
+      return ZX_ERR_CANCELED;
+    }
     if (trb != expected_completion_) {
       return ZX_ERR_IO;
     }
     *context = pending_contexts_.pop_front();
     return ZX_OK;
+  }
+
+  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakePendingTRBs() {
+    return std::move(pending_contexts_);
   }
 
   void SetCompletion(TRB* expected) { expected_completion_ = expected; }
@@ -383,8 +390,7 @@ fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs
 }
 
 fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs() {
-  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> empty;
-  return empty;
+  return hci_->GetTestHarness<EventRingHarness>()->TakePendingTRBs();
 }
 
 TRB* TransferRing::PhysToVirt(zx_paddr_t paddr) {
@@ -481,10 +487,85 @@ TEST_F(EventRingHarness, NormalStall) {
   });
   ctx->request = Borrow(std::move(*request));
   AddContext(std::move(ctx));
+
+  auto trailing_ctx = AllocateContext();
+  size_t trailing_len = 999;
+  zx_status_t trailing_status = ZX_OK;
+  trailing_ctx->trb = start;
+  std::optional<TestRequest> trailing_request;
+  ASSERT_OK(
+      AllocateRequest(&trailing_request, 1, zx_system_get_page_size(), 5, [&](TestRequest req) {
+        trailing_status = req.request()->response.status;
+        trailing_len = req.request()->response.actual;
+      }));
+  ASSERT_TRUE(trailing_request.has_value());
+  trailing_ctx->request = Borrow(std::move(*trailing_request));
+  AddContext(std::move(trailing_ctx));
+
   SetCompletion(reinterpret_cast<TRB*>(kFakeTrbVirt));
   Interrupt();
   ASSERT_EQ(transfer_status, ZX_ERR_IO_REFUSED);
   ASSERT_EQ(transfer_len, 0UL);
+  ASSERT_EQ(trailing_status, ZX_ERR_IO_REFUSED);
+  ASSERT_EQ(trailing_len, 0UL);
+}
+
+TEST_F(EventRingHarness, StallWithNullTrbPointerAndEmptyRequestContexts) {
+  InitSlot(1);
+  TRB* start = trb();
+
+  // 1. StallError with null TRB pointer (erdp_virt_->ptr == 0, xHCI 1.2 Section 4.17.4) drains
+  // queued TRBContexts via TakePendingTRBs() and safely ignores empty-request contexts.
+  TRB null_ptr_stall{};
+  null_ptr_stall.ptr = 0;
+  Control::FromTRB(&null_ptr_stall).set_Type(Control::TransferEvent).ToTrb(&null_ptr_stall);
+  auto* null_evt = static_cast<TransferEvent*>(&null_ptr_stall);
+  null_evt->set_SlotID(1);
+  null_evt->set_EndpointID(2);
+  null_evt->set_CompletionCode(CommandCompletionEvent::StallError);
+  null_evt->set_TransferLength(0);
+  AddTRB(null_ptr_stall);
+
+  auto empty_pending_ctx = AllocateContext();
+  empty_pending_ctx->trb = start;
+  AddContext(std::move(empty_pending_ctx));
+
+  zx_status_t drained_status = ZX_OK;
+  size_t drained_len = 999;
+  std::optional<TestRequest> drained_req;
+  ASSERT_OK(AllocateRequest(&drained_req, 1, zx_system_get_page_size(), 5, [&](TestRequest req) {
+    drained_status = req.request()->response.status;
+    drained_len = req.request()->response.actual;
+  }));
+  ASSERT_TRUE(drained_req.has_value());
+  auto req_ctx = AllocateContext();
+  req_ctx->trb = start;
+  req_ctx->request = Borrow(std::move(*drained_req));
+  AddContext(std::move(req_ctx));
+
+  Interrupt();
+  EXPECT_EQ(drained_status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(drained_len, 0u);
+  EXPECT_FALSE(HasCommand());
+
+  // 2. StallError with a non-null TRB pointer and an empty-request head TRBContext does not crash.
+  TRB head_stall{};
+  head_stall.ptr = kFakeTrb;
+  Control::FromTRB(&head_stall).set_Type(Control::TransferEvent).ToTrb(&head_stall);
+  auto* head_evt = static_cast<TransferEvent*>(&head_stall);
+  head_evt->set_SlotID(1);
+  head_evt->set_EndpointID(2);
+  head_evt->set_CompletionCode(CommandCompletionEvent::StallError);
+  head_evt->set_TransferLength(0);
+  AddTRB(head_stall);
+
+  auto empty_head_ctx = AllocateContext();
+  empty_head_ctx->trb = start;
+  AddContext(std::move(empty_head_ctx));
+  SetCompletion(reinterpret_cast<TRB*>(kFakeTrbVirt));
+
+  Interrupt();
+  EXPECT_FALSE(HasCommand());
 }
 
 TEST_F(EventRingHarness, BadHubStallOnDtDeviceQualifier) {

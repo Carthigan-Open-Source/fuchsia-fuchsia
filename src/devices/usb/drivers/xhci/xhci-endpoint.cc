@@ -375,27 +375,25 @@ zx_status_t Endpoint::ControlRequestDataPhase(UsbRequestState* state) {
 }
 
 void Endpoint::ControlRequestSetupPhase(UsbRequestState* state) {
-  // Setup phase (4.11.2.2)
-  auto bm_request_type =
-      std::holds_alternative<Request>(*state->context->request)
-          ? std::get<Request>(*state->context->request).request()->setup.bm_request_type
-          : std::get<usb::FidlRequest>(*state->context->request)
-                ->information()
-                ->control()
-                ->setup()
-                ->bm_request_type();
-  const auto& setup = std::holds_alternative<Request>(*state->context->request)
-                          ? std::get<Request>(*state->context->request).request()->setup
-                          : ToBanjo(*std::get<usb::FidlRequest>(*state->context->request)
-                                         ->information()
-                                         ->control()
-                                         ->setup());
+  // Per USB 2.0 Sections 8.5.3 and 9.3 (Table 9-2) and Intel xHCI 1.2 Section 4.11.2.2
+  // (Table 4-7) and Section 6.4.1.2.1 (Table 6-26), control transfers with no Data stage
+  // (wLength == 0, so state->first_trb == nullptr) must set Setup Stage TRB Transfer Type (TRT)
+  // to 0 (No Data Stage) rather than OUT (2) or IN (3). See:
+  // https://www.usb.org/document-library/usb-20-specification
+  // https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf
+  const usb_setup_t setup = std::holds_alternative<Request>(*state->context->request)
+                                ? std::get<Request>(*state->context->request).request()->setup
+                                : ToBanjo(*std::get<usb::FidlRequest>(*state->context->request)
+                                               ->information()
+                                               ->control()
+                                               ->setup());
   memcpy(&state->setup->ptr, &setup, sizeof(setup));
   Setup* setup_trb = reinterpret_cast<Setup*>(state->setup);
-  setup_trb->set_INTERRUPTER(state->interrupter)
-      .set_length(8)
-      .set_IDT(1)
-      .set_TRT(usb_request_is_in(bm_request_type) ? Setup::IN : Setup::OUT);
+  uint32_t trt = Setup::NoDataStage;
+  if (state->first_trb != nullptr) {
+    trt = usb_request_is_in(setup.bm_request_type) ? Setup::IN : Setup::OUT;
+  }
+  setup_trb->set_INTERRUPTER(state->interrupter).set_length(8).set_IDT(1).set_TRT(trt);
   hw_mb();
 }
 

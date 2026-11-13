@@ -367,6 +367,80 @@ TEST_F(EndpointHarness, QueueControlRequest) {
   EXPECT_TRUE(status_trb->IOC());
 }
 
+TEST_F(EndpointHarness, QueueControlOutAndNoDataRequests) {
+  Init(0);
+
+  std::vector<fendpoint::VmoInfo> vmo_info;
+  vmo_info.emplace_back(fendpoint::VmoInfo().id(8).size(zx_system_get_page_size()));
+  {
+    fidl::Result<fendpoint::Endpoint::RegisterVmos> result =
+        client_->RegisterVmos({std::move(vmo_info)});
+    ASSERT_TRUE(result.is_ok());
+  }
+
+  // 1. Control OUT with a data stage -> Setup::OUT (TRT=2), Data DIRECTION=0, Status DIRECTION=1.
+  expected_ring_doorbell_.emplace(kSlot, 1);
+  {
+    std::vector<frequest::Request> requests;
+    requests.emplace_back()
+        .defer_completion(false)
+        .information(frequest::RequestInfo::WithControl(frequest::ControlRequestInfo().setup(
+            fdescriptor::UsbSetup()
+                .bm_request_type(kStandardDeviceOut)
+                .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kSetDescriptor))
+                .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+                .w_length(64))))
+        .data()
+        .emplace()
+        .emplace_back()
+        .offset(0)
+        .size(64)
+        .buffer(frequest::Buffer::WithVmoId(8));
+    ASSERT_TRUE(client_->QueueRequests(std::move(requests)).is_ok());
+  }
+  sync_completion_wait(&doorbell_, zx::time::infinite().get());
+
+  auto iter = trbs().begin();
+  // First TRB in trbs() is the ring's initial TRB from TransferRing::Init.
+  auto setup_trb = static_cast<struct Setup*>(static_cast<TRB*>((++iter)->get()));
+  EXPECT_EQ(setup_trb->length(), 8UL);
+  EXPECT_EQ(setup_trb->IDT(), 1UL);
+  EXPECT_EQ(setup_trb->TRT(), Setup::OUT);
+
+  auto data_trb = static_cast<ControlData*>(static_cast<TRB*>((++iter)->get()));
+  EXPECT_EQ(data_trb->DIRECTION(), 0UL);
+  EXPECT_EQ(data_trb->LENGTH(), 64UL);
+
+  auto status_trb = static_cast<Status*>(static_cast<TRB*>((++iter)->get()));
+  EXPECT_EQ(status_trb->DIRECTION(), 1UL);
+  EXPECT_TRUE(status_trb->IOC());
+
+  // 2. Control with no data stage -> Setup::NoDataStage (TRT=0), Status DIRECTION=1.
+  sync_completion_reset(&doorbell_);
+  expected_ring_doorbell_.emplace(kSlot, 1);
+  {
+    std::vector<frequest::Request> requests;
+    requests.emplace_back().defer_completion(false).information(
+        frequest::RequestInfo::WithControl(frequest::ControlRequestInfo().setup(
+            fdescriptor::UsbSetup()
+                .bm_request_type(kStandardDeviceOut)
+                .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration))
+                .w_value(1)
+                .w_length(0))));
+    ASSERT_TRUE(client_->QueueRequests(std::move(requests)).is_ok());
+  }
+  sync_completion_wait(&doorbell_, zx::time::infinite().get());
+
+  auto no_data_setup = static_cast<struct Setup*>(static_cast<TRB*>((++iter)->get()));
+  EXPECT_EQ(no_data_setup->length(), 8UL);
+  EXPECT_EQ(no_data_setup->IDT(), 1UL);
+  EXPECT_EQ(no_data_setup->TRT(), Setup::NoDataStage);
+
+  auto no_data_status = static_cast<Status*>(static_cast<TRB*>((++iter)->get()));
+  EXPECT_EQ(no_data_status->DIRECTION(), 1UL);
+  EXPECT_TRUE(no_data_status->IOC());
+}
+
 TEST_F(EndpointHarness, QueueNormalRequest) {
   // ep_addr needs to be non-0 to queue a normal request.
   Init(1);

@@ -1844,47 +1844,60 @@ zx_status_t UsbXhci::HciFinalize() {
                             : /* microframes */ RoundUp(ist & 0x7, kMicroframesPerFrame);
   RuntimeRegisterOffset offset = RuntimeRegisterOffset::Get().ReadFrom(&mmio_.value());
   runtime_offset_ = offset;
-  uint32_t buffers = hcsparams2.MAX_SCRATCHPAD_BUFFERS_LOW() |
-                     ((hcsparams2.MAX_SCRATCHPAD_BUFFERS_HIGH() << 5) + 1);
-  scratchpad_buffers_ = fbl::MakeArray<std::unique_ptr<dma_buffer::ContiguousBuffer>>(&ac, buffers);
-  if (!ac.check()) {
-    fdf::error("fbl::MakeArray<std::unique_ptr<dma_buffer::ContiguousBuffer>> allocation fails");
-    return ZX_ERR_NO_MEMORY;
-  }
-  if (fbl::round_up(buffers * sizeof(uint64_t), zx_system_get_page_size()) >
-      zx_system_get_page_size()) {
-    // We can't create multi-page contiguously physical uncached buffers.
-    // This is presently not supported in the kernel.
-    // TODO(b/409558323): The above comment is no longer true.
-    fdf::error("physically-contiguous buffer exceeds system pagesize");
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  if (buffer_factory_->CreatePaged(bti_, zx_system_get_page_size(),
-                                   dma_buffer::CacheOptions::kDisabled,
-                                   &scratchpad_buffer_array_) != ZX_OK) {
-    fdf::error("buffer_factory_->CreatePaged(buffer[0]): {}", zx_status_get_string(status));
-    return ZX_ERR_INTERNAL;
-  }
-  if (is_32bit_ && (scratchpad_buffer_array_->phys()[0] >= UINT32_MAX)) {
-    fdf::error("xHC using 32bit mode but scratchpad buffer[0] address overflows 32bits");
-    return ZX_ERR_INTERNAL;
-  }
-  uint64_t* scratchpad_buffer_array = static_cast<uint64_t*>(scratchpad_buffer_array_->virt());
-  for (size_t i = 0; i < buffers - 1; i++) {
-    status = buffer_factory_->CreateContiguous(
-        bti_, page_size, align_log2, dma_buffer::CacheOptions::kEnabled, &scratchpad_buffers_[i]);
+  // Per Intel xHCI 1.2 Section 5.3.4 (Table 5-11), Max Scratchpad Buffers is the 10-bit count
+  // formed by (Max Scratchpad Bufs Hi << 5) | Max Scratchpad Bufs Lo. When positive, DCBAA[0]
+  // points to a Scratchpad Buffer Array populated with all 0..max_scratchpad_buffers - 1
+  // page-sized buffer addresses (Sections 4.20 and 6.6); when 0, DCBAA[0] shall be 0 (Section 6.1,
+  // Table 6-1). See:
+  // https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf
+  uint32_t max_scratchpad_buffers =
+      hcsparams2.MAX_SCRATCHPAD_BUFFERS_LOW() | (hcsparams2.MAX_SCRATCHPAD_BUFFERS_HIGH() << 5);
+  if (max_scratchpad_buffers > 0) {
+    scratchpad_buffers_ =
+        fbl::MakeArray<std::unique_ptr<dma_buffer::ContiguousBuffer>>(&ac, max_scratchpad_buffers);
+    if (!ac.check()) {
+      fdf::error("fbl::MakeArray<std::unique_ptr<dma_buffer::ContiguousBuffer>> allocation fails");
+      return ZX_ERR_NO_MEMORY;
+    }
+    if (fbl::round_up(max_scratchpad_buffers * sizeof(uint64_t), zx_system_get_page_size()) >
+        zx_system_get_page_size()) {
+      // We can't create multi-page contiguously physical uncached buffers.
+      // This is presently not supported in the kernel.
+      // TODO(b/409558323): The above comment is no longer true.
+      fdf::error("physically-contiguous buffer exceeds system pagesize");
+      return ZX_ERR_NOT_SUPPORTED;
+    }
+    status = buffer_factory_->CreatePaged(bti_, zx_system_get_page_size(),
+                                          dma_buffer::CacheOptions::kDisabled,
+                                          &scratchpad_buffer_array_);
     if (status != ZX_OK) {
-      fdf::error("buffer_factory_->CreateContiguous(buffer[{}]): {}", i,
+      fdf::error("buffer_factory_->CreatePaged(scratchpad_buffer_array): {}",
                  zx_status_get_string(status));
       return ZX_ERR_INTERNAL;
     }
-    if (is_32bit_ && (scratchpad_buffers_[i]->phys() >= UINT32_MAX)) {
-      fdf::error("xHC using 32bit mode but scratchpad buffer[{}] address overflows 32bits", i);
+    if (is_32bit_ && (scratchpad_buffer_array_->phys()[0] >= UINT32_MAX)) {
+      fdf::error("xHC using 32bit mode but scratchpad buffer[0] address overflows 32bits");
       return ZX_ERR_INTERNAL;
     }
-    scratchpad_buffer_array[i] = scratchpad_buffers_[i]->phys();
+    uint64_t* scratchpad_buffer_array = static_cast<uint64_t*>(scratchpad_buffer_array_->virt());
+    for (size_t i = 0; i < max_scratchpad_buffers; i++) {
+      status = buffer_factory_->CreateContiguous(
+          bti_, page_size, align_log2, dma_buffer::CacheOptions::kEnabled, &scratchpad_buffers_[i]);
+      if (status != ZX_OK) {
+        fdf::error("buffer_factory_->CreateContiguous(buffer[{}]): {}", i,
+                   zx_status_get_string(status));
+        return ZX_ERR_INTERNAL;
+      }
+      if (is_32bit_ && (scratchpad_buffers_[i]->phys() >= UINT32_MAX)) {
+        fdf::error("xHC using 32bit mode but scratchpad buffer[{}] address overflows 32bits", i);
+        return ZX_ERR_INTERNAL;
+      }
+      scratchpad_buffer_array[i] = scratchpad_buffers_[i]->phys();
+    }
+    dcbaa_[0] = scratchpad_buffer_array_->phys()[0];
+  } else {
+    dcbaa_[0] = 0;
   }
-  static_cast<uint64_t*>(dcbaa_buffer_->virt())[0] = scratchpad_buffer_array_->phys()[0];
   max_slots_ = hcsparams1.MaxSlots();
   slot_size_bytes_ = hcc_.CSZ() == 1 ? 64 : 32;
   device_state_ = fbl::MakeArray<fbl::RefPtr<DeviceState>>(&ac, max_slots_);

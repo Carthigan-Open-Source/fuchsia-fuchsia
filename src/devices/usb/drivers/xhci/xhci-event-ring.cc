@@ -907,14 +907,19 @@ void EventRing::HandleTransferInterrupt() {
     fdf::debug("Transfer ring stall on slot {} endpoint {}", transfer_event->SlotID(),
                transfer_event->EndpointID());
     ring.set_stall(true);
-    auto completions = ring.TakePendingTRBs();
 
-    // A stall error may not have an associated transfer TRB. Section 4.17.4.
+    // Per Intel xHCI 1.2 Sections 4.10.2.1, 4.17.4, and 6.4.2.1 (Table 6-37), a Stall Error
+    // Transfer Event halts the endpoint and (when its TRB Pointer is non-zero) identifies the
+    // stalled Transfer TRB at the head of the Transfer Ring. Complete that head TD into `context`
+    // before draining any trailing TDs with TakePendingTRBs(), so `pending_trbs_` is not emptied
+    // before CompleteTRB() inspects it. See:
+    // https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf
     std::unique_ptr<TRBContext> context;
     if (erdp_virt_->ptr) {
       TRB* trb = ring.PhysToVirt(erdp_virt_->ptr);
       ring.CompleteTRB(trb, &context);
     }
+    auto completions = ring.TakePendingTRBs();
     l.release();
 
     if (context) {
