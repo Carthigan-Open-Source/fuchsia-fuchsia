@@ -190,8 +190,8 @@ Then validate:
   show <origin>:<lesson path>` and cite it by name. `git log -S` stops at the
   import commit `b4381f9bbc6`; if that is the oldest hit, write "origin predates
   import".
-- Include the validation results, a `Test:` line, and `No-Try: true`. No
-  personal names or emails.
+- Include the validation results and a `Test:` line. Don't add `No-Try: true`,
+  which skips the static checks these CLs change. No personal names or emails.
 - For several rules, make one commit per rule, each based on origin/main
   (separate CLs, not a stack). Two CLs that edit the same check may conflict;
   rebase the later one after the first lands.
