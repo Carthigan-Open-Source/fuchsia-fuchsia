@@ -80,6 +80,7 @@ cc_source_library://pkg/driver_metadata_cpp (unstable)
 cc_source_library://pkg/driver_mmio_cpp
 cc_source_library://pkg/driver_node_cpp
 cc_source_library://pkg/driver_outgoing_cpp
+cc_source_library://pkg/driver_pci_cpp (unstable)
 cc_source_library://pkg/driver_platform_device_cpp (unstable)
 cc_source_library://pkg/driver_power_cpp (unstable)
 cc_source_library://pkg/driver_runtime

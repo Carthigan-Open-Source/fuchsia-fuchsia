@@ -41,6 +41,7 @@ group("tests") {
     "mmio/rust:tests",
     "mock-mmio/cpp:tests",
     "mock-mmio/rust:tests",
+    "pci/cpp:tests",
     "platform-device/cpp:tests",
     "platform-device/rust:tests",
     "power:tests",

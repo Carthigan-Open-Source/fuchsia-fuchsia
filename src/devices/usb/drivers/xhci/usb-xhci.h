@@ -11,13 +11,13 @@
 #include <fuchsia/hardware/usb/hci/cpp/banjo.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/executor.h>
-#include <lib/device-protocol/pci.h>
 #include <lib/dma-buffer/buffer.h>
 #include <lib/driver/compat/cpp/banjo_server.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/mmio/cpp/mmio.h>
+#include <lib/driver/pci/cpp/pci.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
 #include <lib/fit/function.h>
 #include <lib/fpromise/promise.h>

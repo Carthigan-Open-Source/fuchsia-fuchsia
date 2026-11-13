@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <lib/device-protocol/pci.h>
+#include <lib/driver/pci/cpp/pci.h>
 #include <zircon/syscalls.h>
 
 #include <utility>
@@ -241,6 +241,9 @@ zx_status_t Pci::GetNextCapability(fpci::CapabilityId id, uint8_t start_offset,
     return result.status();
   }
   fidl::VectorView<uint8_t> offsets = result.value().offsets;
+  if (offsets.size() <= 1) {
+    return ZX_ERR_NOT_FOUND;
+  }
   for (size_t i = 0; i + 1 < offsets.size(); i++) {
     if (offsets[i] == start_offset) {
       *out_offset = offsets[i + 1];
@@ -276,6 +279,9 @@ zx_status_t Pci::GetNextExtendedCapability(fpci::ExtendedCapabilityId id, uint16
     return result.status();
   }
   fidl::VectorView<uint16_t> offsets = result.value().offsets;
+  if (offsets.size() <= 1) {
+    return ZX_ERR_NOT_FOUND;
+  }
   for (size_t i = 0; i + 1 < offsets.size(); i++) {
     if (offsets[i] == start_offset) {
       *out_offset = offsets[i + 1];

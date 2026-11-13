@@ -10,9 +10,9 @@
 #include <lib/async/default.h>
 #include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
-#include <lib/device-protocol/pci.h>
 #include <lib/driver/fake-bti/cpp/fake-bti.h>
 #include <lib/driver/fake-resource/cpp/fake-resource.h>
+#include <lib/driver/pci/cpp/pci.h>
 #include <lib/zx/interrupt.h>
 #include <lib/zx/vmo.h>
 #include <zircon/errors.h>

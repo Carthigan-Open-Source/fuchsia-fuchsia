@@ -8,10 +8,10 @@
 #include <lib/ddk/hw/arch_ops.h>
 #include <lib/ddk/metadata.h>
 #include <lib/ddk/platform-defs.h>
-#include <lib/device-protocol/pci.h>
 #include <lib/driver/component/cpp/driver_export.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
+#include <lib/driver/pci/cpp/pci.h>
 #include <lib/fit/defer.h>
 #include <lib/fpromise/promise.h>
 #include <lib/trace/event.h>

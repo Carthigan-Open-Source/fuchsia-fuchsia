@@ -132,6 +132,7 @@ _partner_idk_unstable_source_sets_list = [
   "//sdk/lib/driver/fake-resource/cpp",
   "//sdk/lib/driver/fake-vreg/cpp",
   "//sdk/lib/driver/metadata/cpp",
+  "//sdk/lib/driver/pci/cpp",
   "//sdk/lib/driver/power/cpp",
   "//sdk/lib/driver/platform-device/cpp",
   "//sdk/lib/driver_test_realm:internal_server_cpp",

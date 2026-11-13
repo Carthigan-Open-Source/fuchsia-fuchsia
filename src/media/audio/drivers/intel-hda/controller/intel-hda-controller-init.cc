@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 #include <lib/ddk/hw/arch_ops.h>
-#include <lib/device-protocol/pci.h>
+#include <lib/driver/pci/cpp/pci.h>
 #include <lib/fit/defer.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <lib/zx/profile.h>

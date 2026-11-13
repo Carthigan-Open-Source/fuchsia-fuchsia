@@ -5,7 +5,7 @@
 import("//build/components.gni")
 import("//build/test.gni")
 
-test("device-protocol-pci-test") {
+test("driver-pci-cpp-test") {
   sources = [ "pci-test.cc" ]
 
   deps = [
@@ -17,13 +17,13 @@ test("device-protocol-pci-test") {
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/driver/fake-bti/cpp",
     "//sdk/lib/driver/fake-resource/cpp",
-    "//src/devices/pci/lib/device-protocol-pci",
+    "//sdk/lib/driver/pci/cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
   ]
 }
 
-fuchsia_unittest_package("device-protocol-pci-test-package") {
-  package_name = "device-protocol-pci-test"
-  deps = [ ":device-protocol-pci-test" ]
+fuchsia_unittest_package("package") {
+  package_name = "driver-pci-cpp-test"
+  deps = [ ":driver-pci-cpp-test" ]
 }

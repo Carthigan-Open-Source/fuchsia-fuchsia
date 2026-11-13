@@ -5,10 +5,10 @@
 #ifndef SRC_DEVICES_BLOCK_DRIVERS_NVME_NVME_H_
 #define SRC_DEVICES_BLOCK_DRIVERS_NVME_NVME_H_
 
-#include <lib/device-protocol/pci.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
+#include <lib/driver/pci/cpp/pci.h>
 #include <lib/inspect/component/cpp/component.h>
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/sync/completion.h>
