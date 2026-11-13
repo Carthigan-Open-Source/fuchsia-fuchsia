@@ -187,7 +187,7 @@ var bazelRuleToGNTemplate = map[string]string{
 
 	// A package released in CTF keeps a GN copy until the CTF release is
 	// built with Bazel, see `ctfFxPackageToGN()`.
-	ctfFxPackageRule: "ctf_fuchsia_package",
+	"ctf_fx_package": "ctf_fuchsia_package",
 
 	// Tests of a library run in both build systems while the library has
 	// users in both, so these test rules get a GN copy. See
