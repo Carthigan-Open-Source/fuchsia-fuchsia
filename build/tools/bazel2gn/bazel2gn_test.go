@@ -201,6 +201,28 @@ python_binary("generate_version_history_bin") {
 }`,
 		},
 		{
+			name: "Python zipapp binary is Bazel-only",
+			bazel: `load("@rules_python//python:defs.bzl", "py_library")
+load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")
+
+py_library(
+	name = "lib",
+	srcs = ["lib.py"],
+)
+
+py_zipapp_binary(
+	name = "tool",
+	main = "tool.py",
+	deps = [":lib"],
+)`,
+			wantGN: `python_library("lib") {
+	sources = [
+		"lib.py",
+	]
+	enable_mypy = false
+}`,
+		},
+		{
 			name: "Empty list attributes",
 			bazel: `fx_cc_library(
 	name = "has_empty_lists",

@@ -228,6 +228,10 @@ var bazelRuleToGNTemplate = map[string]string{
 	// handwritten `bazel_ffx_tool()` / `bazel_host_tool()` wrappers when needed.
 	"ffx_tool":     noGNEquivalent,
 	"idk_ffx_tool": noGNEquivalent,
+
+	// `py_zipapp_binary` targets are Bazel-only and reach GN via handwritten
+	// `bazel_py_host_tool()` wrappers.
+	"py_zipapp_binary": noGNEquivalent,
 }
 
 // attrsToOmitByRules stores a mapping from known Bazel rules to attributes to

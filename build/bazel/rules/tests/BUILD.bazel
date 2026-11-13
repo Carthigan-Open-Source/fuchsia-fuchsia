@@ -265,6 +265,7 @@ test_suite(
         "//build/bazel/rules/bind/tests:host_tests",
         "//build/bazel/rules/build_flags/tests:host_tests",
         "//build/bazel/rules/host_tests/tests:host_tests",
+        "//build/bazel/rules/python/tests:host_tests",
         "//src/lib/fostr/build/tests:host_tests",
     ],
     visibility = ["//build/tools:__pkg__"],

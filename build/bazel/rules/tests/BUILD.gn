@@ -25,6 +25,7 @@ group("all") {
     ":test_shared_name_package_a",
     ":test_shared_name_package_b",
     ":tests",
+    "//build/bazel/rules/python/tests:py_zipapp_binary_test($host_toolchain)",
   ]
   visibility += [
     # Ensures the test targets are always available.

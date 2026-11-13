@@ -1,0 +1,53 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    tests = [":py_zipapp_binary_test"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+py_library(
+    name = "zipapp_test_lib",
+    testonly = True,
+    srcs = ["lib/zipapp_test_lib.py"],
+    imports = ["lib"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+py_zipapp_binary(
+    name = "zipapp_test_bin",
+    testonly = True,
+    srcs = ["zipapp_test_helper.py"],
+    data_package_name = "zipapp_test_data",
+    data_sources = ["data/greeting.txt"],
+    main = "zipapp_test_main.py",
+    deps = [":zipapp_test_lib"],
+)
+
+py_zipapp_binary(
+    name = "zipapp_test_async_bin",
+    testonly = True,
+    main = "zipapp_test_async_main.py",
+    output_name = "zipapp_test_async.pyz",
+    unbuffered_output = True,
+    deps = [":zipapp_test_lib"],
+)
+
+host_py_test(
+    name = "py_zipapp_binary_test",
+    srcs = ["py_zipapp_binary_test.py"],
+    test_data = [
+        ":zipapp_test_async_bin",
+        ":zipapp_test_bin",
+    ],
+    deps = ["@rules_python//python/runfiles"],
+)
