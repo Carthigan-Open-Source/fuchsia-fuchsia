@@ -2047,10 +2047,12 @@ TEST_P(ReplyThreadModeTest, AsyncTeardownWhileReadableWaitArmedDoesNotAssertOrUa
 
     libsync::Completion import_started;
     libsync::Completion release_import;
+    libsync::Completion import_returned;
     mock_coordinator_->set_import_image_fn(
         [&](fuchsia_hardware_display::wire::CoordinatorImportImageRequest*) {
           import_started.Signal();
           release_import.Wait();
+          import_returned.Signal();
         });
 
     auto img = importer_->ImportImage(MakeMetadata(coll.id, 0, 64, 64),
@@ -2063,6 +2065,11 @@ TEST_P(ReplyThreadModeTest, AsyncTeardownWhileReadableWaitArmedDoesNotAssertOrUa
     });
     importer_->StopOnMain();
     EXPECT_EQ(coordinator_->channel_handle(), ZX_HANDLE_INVALID);
+    // The teardown cancels the import, so `StopOnMain()` can return while the coordinator thread is
+    // still returning from `release_import.Wait()`. Wait for it before the completions go out of
+    // scope. Do not clear the handler here: the coordinator thread may still be returning through
+    // it, and `TearDown()` shuts down `coord_loop_` before destroying `mock_coordinator_`.
+    import_returned.Wait();
     img.reset();
     importer_.reset();
     RunLoopUntilIdle();
@@ -2280,6 +2287,9 @@ TEST_F(ImageImporterImplTest, DisplayReplyHistogramAndFrameDurationMetrics) {
     ImageImporterImpl::Config stale_cfg;
     stale_cfg.display_reply_thread = false;
     stale_cfg.never_shown_imports = NeverShownImports::kWhenFree;
+    // With `kPredictedKindFirst`, a GPU job still running on the worker would keep `img1`'s display
+    // import from being sent before `second_reply_sent.Wait()` blocks main.
+    stale_cfg.import_kinds = ImportKinds::kConcurrent;
     CreateImporter(stale_cfg);
 
     auto coll = RegisterCollection(CollectionSpec{.buffer_count = 2});
@@ -2541,9 +2551,12 @@ TEST_F(ImageImporterImplTest, PredictedKindFirstDefersOtherKindAndHonorsPresentG
   RunLoopUntilIdle();
   EXPECT_EQ(deferred_gpu->gpu_state(), ImportState::kQueued);
 
+  // `deferred_gpu` reaching `kReady` shows the release unblocked it. Do not check
+  // `GpuJobsDeferred()` afterwards: with the GPU queue empty, `RefreshGpuCanStartLocked()` sets it
+  // back to true (on the worker right after the import completes, and again in main-thread
+  // cleanup), racing with any check here.
   importer_->ReleaseImage(deferring_disp);
   RunLoopUntil([&] { return deferred_gpu->gpu_state() == ImportState::kReady; });
-  EXPECT_FALSE(ImageImporterImplTestPeer::GpuJobsDeferred(*importer_));
 
   // Readiness latch on a waiting mixed present: `pre_gpu_only` (`kWaitForImports`) on an
   // unallocated GPU-only collection does NOT set `present_named_gpu_only_` while its import is
@@ -2737,6 +2750,9 @@ TEST_F(ImageImporterImplTest, HigherPriorityOtherKindDrainsInFlightInsteadOfPopp
 
     allow_g3.Signal();
     RunLoopUntil([&] { return g3->gpu_state() == ImportState::kReady; });
+    // Join the GPU workers before this block's completions go out of scope: the hook is not
+    // limited to `g3`, so `d1`'s GPU import can still be returning from `allow_g3.Wait()`.
+    importer_->StopOnMain();
     renderer_->SetCreateGpuImageHook(nullptr);
     mock_coordinator_->set_import_image_fn(nullptr);
   }
@@ -2816,6 +2832,9 @@ TEST_F(ImageImporterImplTest, HigherPriorityOtherKindDrainsInFlightInsteadOfPopp
     RunLoopUntil([&] {
       return g1->gpu_state() == ImportState::kReady && d3->display_state() == ImportState::kReady;
     });
+    // Join the GPU workers before this block's locals go out of scope: GPU imports of `d1`..`d3`
+    // can still be running the hook, which reads `gpu_coll` and the completions above.
+    importer_->StopOnMain();
     renderer_->SetCreateGpuImageHook(nullptr);
     mock_coordinator_->set_import_image_fn(nullptr);
   }
@@ -2889,6 +2908,15 @@ TEST_F(ImageImporterImplTest, PostCommitDeferralDisplayedTimeoutAndSkippedFrame)
   importer_->OnCpuWorkDone();
   RunLoopUntilIdle();
   RunLoopUntil([&] { return deferred_until_timeout->display_state() == ImportState::kReady; });
+  // `deferred_until_timeout`'s GPU job becomes eligible once its display import finishes. Wait for
+  // the worker to finish it: with `kPredictedKindFirst`, a GPU job still running would hold back
+  // the display import that the expired deadline below must start.
+  RunLoopUntil([&] {
+    const auto root = ReadInspectRoot();
+    const auto* node = root.GetByPath({"image_import"});
+    return deferred_until_timeout->gpu_state() == ImportState::kReady && node != nullptr &&
+           GetInspectUint(*node, "in_flight_gpu_jobs") == 0u;
+  });
 
   // Lazy deadline expiry check inside `IsDeferred()` when `RunDispatcher()` runs: when
   // `OnFrameCommitted()` sets an already-expired deadline (`deadline <= async::Now()`), the posted
@@ -3259,16 +3287,25 @@ TEST_F(ImageImporterImplTest, FrameWaitContentionOnWorkerAndDisplayInFlightAndFa
 
     zx::thread main_thread;
     ASSERT_EQ(zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &main_thread), ZX_OK);
-    std::thread releaser([&] {
+    // Returns once `main_thread` has been blocked on a futex for two polls about 1 ms apart, so a
+    // brief futex wait elsewhere (such as in thread creation) is not mistaken for main waiting on
+    // `gpu_run_mutex_`.
+    auto wait_until_main_blocked = [&main_thread] {
       const zx::time deadline = zx::deadline_after(zx::sec(2));
-      while (zx::clock::get_monotonic() < deadline) {
+      int consecutive_blocked = 0;
+      while (consecutive_blocked < 2 && zx::clock::get_monotonic() < deadline) {
         zx_info_thread_t info{};
-        if (main_thread.get_info(ZX_INFO_THREAD, &info, sizeof(info), nullptr, nullptr) == ZX_OK &&
-            info.state == ZX_THREAD_STATE_BLOCKED_FUTEX) {
-          break;
+        const bool blocked =
+            main_thread.get_info(ZX_INFO_THREAD, &info, sizeof(info), nullptr, nullptr) == ZX_OK &&
+            info.state == ZX_THREAD_STATE_BLOCKED_FUTEX;
+        consecutive_blocked = blocked ? consecutive_blocked + 1 : 0;
+        if (consecutive_blocked < 2) {
+          zx::nanosleep(zx::deadline_after(blocked ? zx::msec(1) : zx::usec(50)));
         }
-        zx::nanosleep(zx::deadline_after(zx::usec(50)));
       }
+    };
+    std::thread releaser([&] {
+      wait_until_main_blocked();
       zx::nanosleep(zx::deadline_after(zx::usec(100)));
       allow_worker_finish.Signal();
     });
@@ -3304,15 +3341,7 @@ TEST_F(ImageImporterImplTest, FrameWaitContentionOnWorkerAndDisplayInFlightAndFa
         MakeMetadata(coll.id, 1), ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
     worker2_entered.Wait();
     std::thread releaser2([&] {
-      const zx::time deadline = zx::deadline_after(zx::sec(2));
-      while (zx::clock::get_monotonic() < deadline) {
-        zx_info_thread_t info{};
-        if (main_thread.get_info(ZX_INFO_THREAD, &info, sizeof(info), nullptr, nullptr) == ZX_OK &&
-            info.state == ZX_THREAD_STATE_BLOCKED_FUTEX) {
-          break;
-        }
-        zx::nanosleep(zx::deadline_after(zx::usec(50)));
-      }
+      wait_until_main_blocked();
       zx::nanosleep(zx::deadline_after(zx::usec(100)));
       allow_worker2_finish.Signal();
     });
@@ -3708,9 +3737,12 @@ TEST_F(ImageImporterImplTest,
     return img->display_state() == ImportState::kReleased &&
            img->gpu_state() == ImportState::kReleased;
   });
+  // The worker posts `on_failure` and the coordinator counts `ReleaseImage()` on their own threads,
+  // possibly after `CleanUp()` on main has already marked both sides `kReleased`.
+  RunLoopUntil([&] { return failure_called.load(); });
+  RunLoopUntil([&] { return mock_coordinator_->release_image_count() == 1u; });
   RunLoopUntilIdle();
 
-  EXPECT_TRUE(failure_called.load());
   EXPECT_EQ(ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr), ZX_OK);
   EXPECT_EQ(mock_coordinator_->release_image_count(), 1u);
 }
@@ -4093,8 +4125,8 @@ TEST_F(ImageImporterImplTest, LiveQueueAndInFlightInspectGaugesAndReleasePruning
     EXPECT_EQ(GetInspectUint(*node, "queued_gpu_jobs"), 1u);
   }
 
-  mock_coordinator_->set_import_image_fn(nullptr);
-  renderer_->SetCreateGpuImageHook(nullptr);
+  // Leave the hooks installed until the imports finish: the coordinator and worker threads are
+  // still inside them, and once signaled the completions no longer block `img2`.
   allow_disp.Signal();
   allow_gpu.Signal();
   RunLoopUntil([&] {
@@ -4102,6 +4134,14 @@ TEST_F(ImageImporterImplTest, LiveQueueAndInFlightInspectGaugesAndReleasePruning
            img1->gpu_state() == ImportState::kReady &&
            img2->display_state() == ImportState::kReady && img2->gpu_state() == ImportState::kReady;
   });
+  // The worker decrements `in_flight_gpu_jobs` after publishing `kReady`.
+  RunLoopUntil([&] {
+    const auto root = ReadInspectRoot();
+    const auto* node = root.GetByPath({"image_import"});
+    return node != nullptr && GetInspectUint(*node, "in_flight_gpu_jobs") == 0u;
+  });
+  mock_coordinator_->set_import_image_fn(nullptr);
+  renderer_->SetCreateGpuImageHook(nullptr);
 
   {
     const auto root = ReadInspectRoot();
