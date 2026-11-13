@@ -36,7 +36,9 @@ set -euo pipefail
 #    BUILD.bazel, multi-line explanatory comment blocks removed from BUILD.gn
 #    must be preserved in BUILD.bazel (rather than dropped or collapsed into a
 #    brief paraphrase) and placed directly above the migrated attribute when the
-#    original comment documented a specific GN list attribute (e.g. test_deps).
+#    original comment documented a specific GN list attribute (e.g. test_deps),
+#    excluding obsolete dual-build cross-reference, GN-bridge, and pre-migration
+#    scaffolding comments.
 #
 # 7. redundant_builtin_label_directive: a new `# @bazel2gn:` directive that
 #    overrides an external Bazel repository label which bazel2gn already maps
@@ -1210,6 +1212,34 @@ PRE_MIGRATION_HISTORY_COMMENT_RE = re.compile(
     re.I,
 )
 
+# Match multi-line BUILD.gn comments that coordinate GN/Bazel dual-build target
+# parity, GN-to-Bazel bridges, or prior missing-Bazel-rule blockers.
+DUAL_BUILD_MIGRATION_COMMENT_RE = re.compile(
+    r"(?:"
+    r"\b(?:the\s+)?bazel\s+build\s+(?:defines|uses|has|provides)\b"
+    r"|\bBUILD\.bazel\s+(?:defines|uses|has|provides|already\s+defines)\b"
+    r"|\b(?:the\s+)?gn\s+build\s+(?:defines|uses|has|keeps)\b"
+    r"|\brefer(?:s)?\s+to\s+the\s+same\s+label\s+in\s+both\s+builds\b"
+    r"|\bsame\s+(?:label|name|target)\s+in\s+both\s+"
+    r"(?:gn\s+and\s+bazel|bazel\s+and\s+gn|builds)\b"
+    r"|\b(?:above|below)\s+the\s+(?:##\s*)?bazel2gn\s+sentinel\b"
+    r"|\b(?:mirrored|duplicated|synced|synchronized)\s+(?:in|with|from|to)\s+"
+    r"(?:bazel|BUILD\.bazel|BUILD\.gn)\b"
+    r"|\bkeep\s+in\s+sync\s+with\s+(?:BUILD\.bazel|BUILD\.gn)\b"
+    r"|\b(?:has|have)\s+no\s+(?:in[- ]tree\s+)?bazel\s+"
+    r"(?:rule|equivalent|macro|support)\b"
+    r"|\bno\s+(?:in[- ]tree\s+)?(?:\w+\s+)?bazel\s+(?:rule|equivalent|macro)\b"
+    r"|\b(?:not\s+yet|cannot\s+be)\s+migrated\s+to\s+bazel\b"
+    r"|\bstill\s+(?:uses?|depends?\s+on|consumes?|references?|needs?)\b[^.;]*\bfrom\s+gn\b"
+    r")",
+    re.I,
+)
+
+GN_BAZEL_BRIDGE_CALL_RE = re.compile(
+    r"^\s*bazel_(?:fuchsia_(?:test_)?package|test_suite|host_tool|ffx_tool|"
+    r"action|build_action|input_\w+)\s*\("
+)
+
 
 # Return significant prose tokens for a comment block, or empty set for boilerplate.
 def _substantive_comment_tokens(raw_lines, require_multiline=True):
@@ -1235,6 +1265,7 @@ def _substantive_comment_tokens(raw_lines, require_multiline=True):
         GN_RETENTION_COMMENT_RE.search(joined)
         or GN_TEMPLATE_GENERATED_COMMENT_RE.search(joined)
         or PRE_MIGRATION_HISTORY_COMMENT_RE.search(joined)
+        or DUAL_BUILD_MIGRATION_COMMENT_RE.search(joined)
     ):
         return set()
     if any(
@@ -1311,6 +1342,8 @@ def check_dropped_gn_comments(d, rel, text):
     ]
 
     for start, end, lead_indent, raw, _, next_line in _extract_comment_blocks(base_gn):
+        if lead_indent == 0 and GN_BAZEL_BRIDGE_CALL_RE.match(next_line):
+            continue
         gn_tokens = _substantive_comment_tokens(raw, require_multiline=True)
         if not gn_tokens:
             continue
@@ -1783,14 +1816,55 @@ def check_fx_cc_output_name_and_default_include_dirs(d, rel, text):
             )
 
 
-# Check for stale GN-retention comments copied onto Bazel targets in BUILD.bazel.
+BAZEL_EQUIV_SELF_REF_RE = re.compile(
+    r"\b(?:the\s+)?bazel\s+build\s+(?:defines|uses|has|provides)\s+an?\s+"
+    r"(?:equivalent|matching)\b",
+    re.I,
+)
+
+PRE_SENTINEL_GN_TARGET_REF_RE = re.compile(
+    r"(?:"
+    r"\bdefined\s+above\s+the\s+(?:##\s*)?bazel2gn\s+sentinel\b"
+    r"|\b(?:the\s+)?gn\s+build\s+uses\b[^.;]*\binstead\b"
+    r")",
+    re.I,
+)
+
+
+# Find the 1-based line number of a stale GN-retention or dual-build sync comment
+# on a BUILD.bazel target, or None when the comment block is valid.
+def _find_stale_bazel_target_comment(
+    start, raw, has_skip, has_dual_build_sentinel
+):
+    prose_lines = [
+        (offset, ln.lstrip("#").strip())
+        for offset, ln in enumerate(raw)
+        if not DIRECTIVE_RE.search(ln) and ln.lstrip("#").strip()
+    ]
+    if not prose_lines:
+        return None
+    joined_prose = " ".join(body for _, body in prose_lines)
+    for offset, body in prose_lines:
+        if GN_RETENTION_COMMENT_RE.search(body):
+            return start + offset + 1, "retention"
+    if BAZEL_EQUIV_SELF_REF_RE.search(joined_prose):
+        return start + prose_lines[0][0] + 1, "dual_build"
+    if not (has_skip and has_dual_build_sentinel) and (
+        PRE_SENTINEL_GN_TARGET_REF_RE.search(joined_prose)
+    ):
+        return start + prose_lines[0][0] + 1, "dual_build"
+    return None
+
+
+# Check for stale GN-retention or dual-build sync comments on targets in BUILD.bazel.
 def check_stale_gn_retention_comments(d, rel, text):
     base_src = base_text(rel)
     base_blocks = {
         "\n".join(ln.strip() for ln in blk[3])
         for blk in _extract_comment_blocks(base_src)
     }
-    gn_path = os.path.join(workdir, d, "BUILD.gn")
+    gn_rel = os.path.join(d, "BUILD.gn")
+    gn_path = os.path.join(workdir, gn_rel)
     has_dual_build_sentinel = False
     if os.path.isfile(gn_path):
         try:
@@ -1798,22 +1872,16 @@ def check_stale_gn_retention_comments(d, rel, text):
                 has_dual_build_sentinel = "BAZEL2GN SENTINEL" in gf.read()
         except OSError:
             has_dual_build_sentinel = False
+    sentinel_removed = (
+        "BAZEL2GN SENTINEL" in base_text(gn_rel) and not has_dual_build_sentinel
+    )
     for start, end, _, raw, next_idx, next_line in _extract_comment_blocks(text):
         norm_blk = "\n".join(ln.strip() for ln in raw)
-        if norm_blk in base_blocks:
+        if norm_blk in base_blocks and not sentinel_removed:
             continue
         if next_idx is None or not re.match(r"^\s*[a-z_][a-z0-9_]*\(\s*$", next_line):
             continue
         if re.match(r"^\s*package\(\s*$", next_line):
-            continue
-        hit_line = None
-        for offset, ln in enumerate(raw):
-            if DIRECTIVE_RE.search(ln):
-                continue
-            if GN_RETENTION_COMMENT_RE.search(ln):
-                hit_line = start + offset + 1
-                break
-        if hit_line is None:
             continue
         has_skip = any(
             m.group(1) == "skip"
@@ -1821,16 +1889,38 @@ def check_stale_gn_retention_comments(d, rel, text):
             for m in [DIRECTIVE_RE.search(ln)]
             if m
         )
+        stale_hit = _find_stale_bazel_target_comment(
+            start, raw, has_skip, has_dual_build_sentinel
+        )
+        if stale_hit is None:
+            continue
+        hit_line, stale_kind = stale_hit
         # Allow newly authored comments above `# @bazel2gn:skip` in dual-build packages
         # that explain why bazel2gn skips generating the target above the GN sentinel.
         joined_low = " ".join(ln.lstrip("#").strip() for ln in raw).lower()
         if (
-            has_skip
+            stale_kind == "retention"
+            and has_skip
             and has_dual_build_sentinel
             and ("bazel2gn" in joined_low or "sentinel" in joined_low)
         ):
             continue
-        if has_skip:
+        if stale_kind == "dual_build":
+            msg = (
+                f"Comment in `{rel}` carries an obsolete dual-build cross-reference "
+                "or pre-sentinel GN sync note that no longer applies."
+            )
+            rem = (
+                f"Remove the obsolete dual-build sync comment lines from `{rel}` "
+                f"(lines {start + 1}-{end + 1}). Once all deterministic checks pass, "
+                "dispute any resulting `review_diff/dropped_comment` false positive "
+                "in `CoderReport.disputed_findings`."
+            )
+        elif has_skip:
+            msg = (
+                f"Comment in `{rel}` describes a Bazel target in `BUILD.bazel` as "
+                "retained or staying in GN (`BUILD.gn`)."
+            )
             rem = (
                 f"In `{rel}` (lines {start + 1}-{end + 1}), replace the stale "
                 '"Retained in GN / stay in GN" wording above `# @bazel2gn:skip` '
@@ -1840,6 +1930,10 @@ def check_stale_gn_retention_comments(d, rel, text):
                 "preserving any general domain description of the component/target."
             )
         else:
+            msg = (
+                f"Comment in `{rel}` describes a Bazel target in `BUILD.bazel` as "
+                "retained or staying in GN (`BUILD.gn`)."
+            )
             rem = (
                 f"Remove the obsolete GN-retention comment lines from `{rel}` "
                 f"(lines {start + 1}-{end + 1}); the target is now migrated to "
@@ -1851,8 +1945,7 @@ def check_stale_gn_retention_comments(d, rel, text):
             "ERROR",
             rel,
             hit_line,
-            f"Comment in `{rel}` describes a Bazel target in `BUILD.bazel` as "
-            "retained or staying in GN (`BUILD.gn`).",
+            msg,
             rem,
         )
 
