@@ -66,5 +66,6 @@ test_suite(
         "//src/connectivity/bluetooth/tools/bt-le-peripheral:tests",
         "//src/connectivity/bluetooth/tools/bt-snoop:bt-snoop-unittests",
         "//src/connectivity/bluetooth/tools/lib/pairing-delegate:tests",
+        "//src/connectivity/bluetooth/tools/tests/bt-tool-cli-tests:tests",
     ],
 )
