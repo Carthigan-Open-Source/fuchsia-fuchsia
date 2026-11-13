@@ -374,18 +374,18 @@ def _should_retry_remote_action(status: cl_utils.SubprocessResult) -> bool:
     return status.returncode in _RETRIABLE_REWRAPPER_STATUSES
 
 
-def _reproxy_log_dir() -> str | None:
+def _reproxy_log_dir(env: Mapping[str, str]) -> str | None:
     # Set by build/rbe/fuchsia-reproxy-wrap.sh.
-    return os.environ.get("RBE_proxy_log_dir", None)
+    return env.get("RBE_proxy_log_dir", None)
 
 
-def _rewrapper_log_dir() -> str | None:
+def _rewrapper_log_dir(env: Mapping[str, str]) -> str | None:
     # Set by build/rbe/fuchsia-reproxy-wrap.sh.
-    return os.environ.get("RBE_log_dir", None)
+    return env.get("RBE_log_dir", None)
 
 
-def _rewrapper_platform_env() -> str | None:
-    return os.environ.get("RBE_platform", None)
+def _rewrapper_platform_env(env: Mapping[str, str]) -> str | None:
+    return env.get("RBE_platform", None)
 
 
 def _remove_prefix(text: str, prefix: str) -> str:
@@ -592,7 +592,9 @@ def _diagnose_reproxy_error_line(line: str) -> None:
 
 
 def analyze_rbe_logs(
-    rewrapper_pid: int, action_log: Path | None = None
+    rewrapper_pid: int,
+    env: Mapping[str, str],
+    action_log: Path | None = None,
 ) -> None:
     """Attempt to explain failure by examining various logs.
 
@@ -600,17 +602,18 @@ def analyze_rbe_logs(
 
     Args:
       rewrapper_pid: process id of the failed rewrapper invocation.
+      env: environment variable mapping.
       action_log: The .rrpl file from `rewrapper --action_log=LOG`,
         which is a proxy.LogRecord textproto.
     """
     # See build/rbe/fuchsia-reproxy-wrap.sh for the setup of these
     # environment variables.
-    reproxy_logdir_str = _reproxy_log_dir()
+    reproxy_logdir_str = _reproxy_log_dir(env)
     if not reproxy_logdir_str:
         return  # give up
     reproxy_logdir = Path(reproxy_logdir_str)
 
-    rewrapper_logdir_str = _rewrapper_log_dir()
+    rewrapper_logdir_str = _rewrapper_log_dir(env)
     if not rewrapper_logdir_str:
         return  # give up
     rewrapper_logdir = Path(rewrapper_logdir_str)
@@ -1286,6 +1289,7 @@ class RemoteAction(object):
         self,
         rewrapper: Path,
         command: Sequence[str],
+        env: Mapping[str, str],
         rbe_profile: rbe_profile.RbeProfile | None = None,
         local_only_command: Sequence[str] | None = None,
         options: Sequence[str] | None = None,
@@ -1385,6 +1389,7 @@ class RemoteAction(object):
             casfs.ari_size instead of downloading them.
         """
         self._rewrapper = rewrapper
+        self._env = env
         self._config = cfg  # can be None
         self._exec_strategy = exec_strategy  # can be None
         self._save_temps = save_temps
@@ -1717,7 +1722,7 @@ exec "${{cmd[@]}}"
                 ).items()
             }
 
-        platform_env = _rewrapper_platform_env()
+        platform_env = _rewrapper_platform_env(self._env)
         if platform_env:
             # env takes precedence over the cfg (not merged)
             merged_values.update(take_dict_last_values(platform_env))
@@ -2133,7 +2138,7 @@ exec "${{cmd[@]}}"
             return
 
         self.vmsg("Collecting digests for all remote outputs.")
-        unique_log_dir = _reproxy_log_dir()  # unique per build
+        unique_log_dir = _reproxy_log_dir(self._env)  # unique per build
         build_id = Path(unique_log_dir).name if unique_log_dir else "unknown"
         stub_infos = log_record.make_download_stubs(
             files=self.output_files_relative_to_working_dir,
@@ -2358,6 +2363,7 @@ exec "${{cmd[@]}}"
         ] and self.diagnose_nonzero:
             analyze_rbe_logs(
                 rewrapper_pid=result.pid,
+                env=self._env,
                 action_log=self._action_log,
             )
 
@@ -3154,6 +3160,7 @@ _MAIN_ARG_PARSER = _main_arg_parser()
 
 def remote_action_from_args(
     main_args: argparse.Namespace,
+    env: Mapping[str, str],
     remote_options: Sequence[str] | None = None,
     command: Sequence[str] | None = None,
     # These inputs and outputs can come from application-specific logic.
@@ -3169,7 +3176,7 @@ def remote_action_from_args(
         rbe_prof = kwargs.pop("rbe_profile", None)
     if rbe_prof is None:
         try:
-            rbe_prof = rbe_profile.load(PROJECT_ROOT, os.environ)
+            rbe_prof = rbe_profile.load(PROJECT_ROOT, env)
         except (ValueError, FileNotFoundError) as e:
             raise ValueError(str(e))
 
@@ -3199,6 +3206,7 @@ def remote_action_from_args(
         rewrapper=main_args.bindir / "rewrapper",
         options=(remote_options or []),
         command=command or main_args.command,
+        env=env,
         rbe_profile=rbe_prof,
         cfg=main_args.cfg,
         exec_strategy=main_args.exec_strategy,
@@ -3224,7 +3232,7 @@ def remote_action_from_args(
         remote_debug_command=main_args.remote_debug_command,
         use_xattr=_CAN_HAVE_XATTR and not main_args.disable_xattr,
         casfs_virtualize=kwargs.pop(
-            "casfs_virtualize", casfs.load().virtualize
+            "casfs_virtualize", casfs.load(PROJECT_ROOT, env).virtualize
         ),
         **kwargs,
     )
@@ -3303,7 +3311,10 @@ def forward_remote_flags(
 
 
 def auto_relaunch_with_reproxy(
-    script: Path, argv: Sequence[str], args: argparse.Namespace
+    script: Path,
+    argv: Sequence[str],
+    args: argparse.Namespace,
+    env: Mapping[str, str],
 ) -> None:
     """If reproxy is not already running, re-launch with reproxy running.
 
@@ -3312,6 +3323,7 @@ def auto_relaunch_with_reproxy(
       argv: the original complete invocation
       args: argparse Namespace for argv.  Only needs to be partially
           processed as far as inherit_main_arg_parser_flags().
+      env: environment variable mapping.
 
     Returns:
       nothing when reproxy is already running.
@@ -3327,8 +3339,8 @@ def auto_relaunch_with_reproxy(
         # Don't need reproxy when no call to rewrapper is expected.
         return
 
-    proxy_log_dir = _reproxy_log_dir()
-    rewrapper_log_dir = _rewrapper_log_dir()
+    proxy_log_dir = _reproxy_log_dir(env)
+    rewrapper_log_dir = _rewrapper_log_dir(env)
     if args.verbose:
         msg(f"Detected RBE_proxy_log_dir={proxy_log_dir}")
         msg(f"Detected RBE_log_dir={rewrapper_log_dir}")
@@ -3345,7 +3357,7 @@ def auto_relaunch_with_reproxy(
         script=script,
         argv=argv,
         fuchsia_dir=PROJECT_ROOT,
-        env=os.environ,
+        env=env,
         verbose=True,
     )
     cmd_str = cl_utils.command_quoted_str(relaunch_cmd)
@@ -3354,7 +3366,7 @@ def auto_relaunch_with_reproxy(
     assert False, "exec_relaunch() should never return"
 
 
-def main(argv: Sequence[str]) -> int:
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     # Move --remote-* flags from the wrapped command to equivalent main args.
     main_argv, filtered_command = forward_remote_flags(argv)
 
@@ -3371,11 +3383,13 @@ def main(argv: Sequence[str]) -> int:
         script=Path(__file__),
         argv=argv,
         args=main_args,
+        env=env,
     )
     # At this point, reproxy is guaranteed to be running.
 
     remote_action = remote_action_from_args(
         main_args=main_args,
+        env=env,
         remote_options=other_remote_options,
         command=filtered_command,
     )
@@ -3385,4 +3399,4 @@ def main(argv: Sequence[str]) -> int:
 
 if __name__ == "__main__":
     init_from_main_once()
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv[1:], os.environ))

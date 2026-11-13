@@ -267,6 +267,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         command = _strs([compiler, source, "-o", rlib])
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -313,6 +314,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         cxx_libdir = Path("../tools/clang/find/libcxx/here")
         r = rustc_remote_wrapper.RustRemoteAction(
             [f"--cxx-stdlibdir={cxx_libdir}", "--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -335,6 +337,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         clang_target = "aarch64-unknown-fuchsia"
         r = rustc_remote_wrapper.RustRemoteAction(
             [f"--clang-target={clang_target}", "--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -360,6 +363,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
             command = _strs([compiler, source, "-o", rlib])
             r = rustc_remote_wrapper.RustRemoteAction(
                 ["--", *command],
+                env={},
                 exec_root=exec_root,
                 working_dir=working_dir,
                 auto_reproxy=False,
@@ -411,6 +415,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
             command = _strs([compiler, source, "-o", rlib])
             r = rustc_remote_wrapper.RustRemoteAction(
                 ["--", *command],
+                env={},
                 exec_root=exec_root,
                 working_dir=working_dir,
                 auto_reproxy=False,
@@ -469,6 +474,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
             )  # pass args through response file
             r = rustc_remote_wrapper.RustRemoteAction(
                 ["--", *command],
+                env={},
                 exec_root=exec_root,
                 working_dir=working_dir,
                 auto_reproxy=False,
@@ -517,6 +523,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -541,6 +548,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -589,6 +597,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -626,6 +635,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -653,6 +663,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         command = _strs([compiler, source, "-o", rlib, f"--emit=llvm-ir"])
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -700,6 +711,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -754,6 +766,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         ]
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -793,6 +806,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -848,6 +862,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -898,6 +913,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -937,6 +953,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -977,6 +994,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -1018,6 +1036,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         command = _strs([compiler, source, "-o", rlib])
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             host_platform=host_platform,
@@ -1043,6 +1062,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
             )
             r = rustc_remote_wrapper.RustRemoteAction(
                 ["--", *command],
+                env={},
                 exec_root=exec_root,
                 working_dir=working_dir,
                 auto_reproxy=False,
@@ -1070,6 +1090,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -1105,6 +1126,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -1134,6 +1156,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -1187,6 +1210,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             host_platform=host_platform,
@@ -1254,6 +1278,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             [f"--inputs={input_rlib}", "--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -1312,6 +1337,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -1355,6 +1381,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -1433,6 +1460,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
             )
             r = rustc_remote_wrapper.RustRemoteAction(
                 ["--canonicalize_working_dir=true", "--", *command],
+                env={},
                 exec_root=exec_root,
                 working_dir=working_dir,
                 auto_reproxy=False,
@@ -1475,6 +1503,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -1520,6 +1549,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         )
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
+            env={},
             exec_root=exec_root,
             working_dir=working_dir,
             auto_reproxy=False,
@@ -1550,7 +1580,7 @@ class MainTests(unittest.TestCase):
                 sys, "exit", side_effect=ImmediateExit
             ) as mock_exit:
                 with self.assertRaises(ImmediateExit):
-                    rustc_remote_wrapper.main([])
+                    rustc_remote_wrapper.main([], {})
         mock_exit.assert_called_with(0)
 
     def test_help_flag(self) -> None:
@@ -1562,20 +1592,16 @@ class MainTests(unittest.TestCase):
                 sys, "exit", side_effect=ImmediateExit
             ) as mock_exit:
                 with self.assertRaises(ImmediateExit):
-                    rustc_remote_wrapper.main(["--help"])
+                    rustc_remote_wrapper.main(["--help"], {})
         mock_exit.assert_called_with(0)
 
     def test_auto_relaunched_with_reproxy(self) -> None:
         argv = ["--", "rustc", "foo.rs", "-o", "foo.rlib"]
         with mock.patch.object(
-            os.environ, "get", return_value=None
-        ) as mock_env:
-            with mock.patch.object(
-                cl_utils, "exec_relaunch", side_effect=ImmediateExit
-            ) as mock_relaunch:
-                with self.assertRaises(ImmediateExit):
-                    rustc_remote_wrapper.main(argv)
-        mock_env.assert_called()
+            cl_utils, "exec_relaunch", side_effect=ImmediateExit
+        ) as mock_relaunch:
+            with self.assertRaises(ImmediateExit):
+                rustc_remote_wrapper.main(argv, {})
         mock_relaunch.assert_called_once()
         args, kwargs = mock_relaunch.call_args_list[0]
         relaunch_cmd = args[0]

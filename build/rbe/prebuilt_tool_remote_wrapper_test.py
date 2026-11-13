@@ -128,6 +128,7 @@ class PrebuiltToolActionTests(unittest.TestCase):
                 f"{real_tool}",
                 "my/input.txt",
             ],
+            env={},
             exec_root=fake_root,
             working_dir=fake_cwd,
             host_platform=fuchsia.REMOTE_PLATFORM,  # host = remote exec
@@ -153,6 +154,7 @@ class PrebuiltToolActionTests(unittest.TestCase):
         command = _strs([local_tool, "-i", source, "-o", output])
         c = prebuilt_tool_remote_wrapper.PrebuiltToolAction(
             [f"--inputs={source}", f"--output_files={output}", "--", *command],
+            env={},
             exec_root=fake_root,
             working_dir=fake_cwd,
             host_platform=fuchsia.REMOTE_PLATFORM,  # host = remote exec
@@ -203,6 +205,7 @@ class PrebuiltToolActionTests(unittest.TestCase):
         command = _strs([local_tool, "-i", source, "-o", output])
         c = prebuilt_tool_remote_wrapper.PrebuiltToolAction(
             [f"--inputs={source}", f"--output_files={output}", "--", *command],
+            env={},
             exec_root=fake_root,
             working_dir=fake_cwd,
             host_platform="mac-arm64",  # host != remote exec
@@ -251,6 +254,7 @@ class PrebuiltToolActionTests(unittest.TestCase):
         command = _strs([local_tool])
         c = prebuilt_tool_remote_wrapper.PrebuiltToolAction(
             ["--", *command],
+            env={},
             exec_root=fake_root,
             working_dir=fake_cwd,
             host_platform=fuchsia.REMOTE_PLATFORM,  # host = remote exec
@@ -284,6 +288,7 @@ class PrebuiltToolActionTests(unittest.TestCase):
         filtered_command = _strs([tool])
         c = prebuilt_tool_remote_wrapper.PrebuiltToolAction(
             ["--", *command],
+            env={},
             host_platform=fuchsia.REMOTE_PLATFORM,  # host = remote exec
             auto_reproxy=False,
         )
@@ -312,7 +317,7 @@ class MainTests(unittest.TestCase):
                 sys, "exit", side_effect=ImmediateExit
             ) as mock_exit:
                 with self.assertRaises(ImmediateExit):
-                    prebuilt_tool_remote_wrapper.main([])
+                    prebuilt_tool_remote_wrapper.main([], {})
         mock_exit.assert_called_with(0)
 
     def test_help_flag(self) -> None:
@@ -324,7 +329,7 @@ class MainTests(unittest.TestCase):
                 sys, "exit", side_effect=ImmediateExit
             ) as mock_exit:
                 with self.assertRaises(ImmediateExit):
-                    prebuilt_tool_remote_wrapper.main(["--help"])
+                    prebuilt_tool_remote_wrapper.main(["--help"], {})
         mock_exit.assert_called_with(0)
 
     def test_local_mode_forced(self) -> None:
@@ -347,7 +352,8 @@ class MainTests(unittest.TestCase):
                             "flu.cc",
                             "-o",
                             "cuckoo",
-                        ]
+                        ],
+                        {},
                     ),
                     exit_code,
                 )
@@ -357,14 +363,10 @@ class MainTests(unittest.TestCase):
     def test_auto_relaunched_with_reproxy(self) -> None:
         argv = ["--", "shebang", "-c", "flu.cc", "-o", "cuckoo"]
         with mock.patch.object(
-            os.environ, "get", return_value=None
-        ) as mock_env:
-            with mock.patch.object(
-                cl_utils, "exec_relaunch", side_effect=ImmediateExit
-            ) as mock_relaunch:
-                with self.assertRaises(ImmediateExit):
-                    prebuilt_tool_remote_wrapper.main(argv)
-        mock_env.assert_called()
+            cl_utils, "exec_relaunch", side_effect=ImmediateExit
+        ) as mock_relaunch:
+            with self.assertRaises(ImmediateExit):
+                prebuilt_tool_remote_wrapper.main(argv, {})
         mock_relaunch.assert_called_once()
         args, kwargs = mock_relaunch.call_args_list[0]
         relaunch_cmd = args[0]

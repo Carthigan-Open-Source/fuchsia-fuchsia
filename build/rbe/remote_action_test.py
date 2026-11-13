@@ -1071,7 +1071,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         main_args, other = p.parse_known_args([f"--cfg={cfg}", "--", "echo"])
         self.assertEqual(main_args.cfg, cfg)
         self.assertEqual(other, [])
-        action = remote_action.remote_action_from_args(main_args)
+        action = remote_action.remote_action_from_args(main_args, env={})
         self.assertEqual(action.config, cfg)
         self.assertEqual(action.local_only_command, ["echo"])
         self.assertEqual(action.options, ["--cfg", str(cfg)])
@@ -1093,6 +1093,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
             self.assertEqual(main_args.platform, platform_value)
             action = remote_action.remote_action_from_args(
                 main_args=main_args,
+                env={},
                 remote_options=remote_options,
             )
             self.assertEqual(action.config, cfg)
@@ -1109,20 +1110,16 @@ class RemoteActionMainParserTests(unittest.TestCase):
                     ]
                 ),
             ) as mock_read_cfg:
-                with mock.patch.object(
-                    remote_action, "_rewrapper_platform_env", return_value=None
-                ) as mock_env:
-                    self.assertEqual(
-                        action.options,
-                        [
-                            "--cfg",
-                            str(cfg),
-                            "--platform=alice=bob,baz=quux,foo=zoo",
-                        ],
-                    )
+                self.assertEqual(
+                    action.options,
+                    [
+                        "--cfg",
+                        str(cfg),
+                        "--platform=alice=bob,baz=quux,foo=zoo",
+                    ],
+                )
 
             mock_read_cfg.assert_called_once_with()
-            mock_env.assert_called_once_with()
 
     def test_platform_merge_env_no_flag(self) -> None:
         p = self._make_main_parser()
@@ -1135,6 +1132,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         self.assertEqual(main_args.cfg, cfg)
         action = remote_action.remote_action_from_args(
             main_args=main_args,
+            env={"RBE_platform": platform_env},
             remote_options=remote_options,
         )
         self.assertEqual(action.config, cfg)
@@ -1150,30 +1148,24 @@ class RemoteActionMainParserTests(unittest.TestCase):
                 ]
             ),
         ) as mock_read_cfg:
-            with mock.patch.object(
-                remote_action,
-                "_rewrapper_platform_env",
-                return_value=platform_env,
-            ) as mock_env:
-                self.assertEqual(
-                    action.options,
-                    [
-                        "--cfg",
-                        str(cfg),
-                        # no need to rewrite --platform flag
-                    ],
-                )
-                self.assertEqual(
-                    action.merged_platform,
-                    # did not use cfg's platform values
-                    {
-                        "alice": "joe",
-                        "foo": "notfoo",
-                    },
-                )
+            self.assertEqual(
+                action.options,
+                [
+                    "--cfg",
+                    str(cfg),
+                    # no need to rewrite --platform flag
+                ],
+            )
+            self.assertEqual(
+                action.merged_platform,
+                # did not use cfg's platform values
+                {
+                    "alice": "joe",
+                    "foo": "notfoo",
+                },
+            )
 
         mock_read_cfg.assert_not_called()  # used env, not cfg
-        mock_env.assert_called_once_with()
 
     def test_platform_merge_override_with_env(self) -> None:
         p = self._make_main_parser()
@@ -1192,6 +1184,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
             self.assertEqual(main_args.platform, platform_value)
             action = remote_action.remote_action_from_args(
                 main_args=main_args,
+                env={"RBE_platform": "foo=env_foo,baz=env_baz"},
                 remote_options=remote_options,
             )
             self.assertEqual(action.config, cfg)
@@ -1208,22 +1201,16 @@ class RemoteActionMainParserTests(unittest.TestCase):
                     ]
                 ),
             ) as mock_read_cfg:
-                with mock.patch.object(
-                    remote_action,
-                    "_rewrapper_platform_env",
-                    return_value="foo=env_foo,baz=env_baz",
-                ) as mock_env:
-                    self.assertEqual(
-                        action.options,
-                        [
-                            "--cfg",
-                            str(cfg),
-                            "--platform=alice=bob,baz=env_baz,foo=zoo",
-                        ],
-                    )
+                self.assertEqual(
+                    action.options,
+                    [
+                        "--cfg",
+                        str(cfg),
+                        "--platform=alice=bob,baz=env_baz,foo=zoo",
+                    ],
+                )
 
             mock_read_cfg.assert_not_called()  # because env was used
-            mock_env.assert_called_once_with()
 
     def test_bindir(self) -> None:
         p = self._make_main_parser()
@@ -1232,14 +1219,14 @@ class RemoteActionMainParserTests(unittest.TestCase):
             ["--bindir", str(bindir), "--", "echo"]
         )
         self.assertEqual(main_args.bindir, bindir)
-        action = remote_action.remote_action_from_args(main_args)
+        action = remote_action.remote_action_from_args(main_args, env={})
         self.assertEqual(action.local_only_command, ["echo"])
 
     def test_local_command_with_env(self) -> None:
         local_command = ["FOO=BAR", "echo"]
         p = self._make_main_parser()
         main_args, other = p.parse_known_args(["--"] + local_command)
-        action = remote_action.remote_action_from_args(main_args)
+        action = remote_action.remote_action_from_args(main_args, env={})
         self.assertEqual(
             action.local_only_command, [cl_utils._ENV] + local_command
         )
@@ -1256,7 +1243,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         p = self._make_main_parser()
         main_args, other = p.parse_known_args(["--dry-run", "--", "echo"])
         self.assertTrue(main_args.dry_run)
-        action = remote_action.remote_action_from_args(main_args)
+        action = remote_action.remote_action_from_args(main_args, env={})
         with mock.patch.object(remote_action.RemoteAction, "run") as mock_run:
             exit_code = action.run_with_main_args(main_args)
         self.assertEqual(exit_code, 0)
@@ -1267,7 +1254,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         p = self._make_main_parser()
         main_args, other = p.parse_known_args(["--auto-reproxy", "--", "echo"])
         self.assertTrue(main_args.auto_reproxy)
-        action = remote_action.remote_action_from_args(main_args)
+        action = remote_action.remote_action_from_args(main_args, env={})
         self.assertEqual(action.local_only_command, ["echo"])
         rewrapper_prefix, _, remote_command = cl_utils.partition_sequence(
             action.launch_command, "--"
@@ -1279,7 +1266,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         p = self._make_main_parser()
         main_args, other = p.parse_known_args(["--save-temps", "--", "echo"])
         self.assertTrue(main_args.save_temps)
-        action = remote_action.remote_action_from_args(main_args)
+        action = remote_action.remote_action_from_args(main_args, env={})
         self.assertEqual(action.local_only_command, ["echo"])
         self.assertTrue(action.save_temps)
 
@@ -1296,7 +1283,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
             ["--diagnose-nonzero", "--", "echo"]
         )
         self.assertTrue(main_args.diagnose_nonzero)
-        action = remote_action.remote_action_from_args(main_args)
+        action = remote_action.remote_action_from_args(main_args, env={})
         self.assertTrue(action.diagnose_nonzero)
 
     def test_input_list_paths(self) -> None:
@@ -1325,6 +1312,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
             )
             action = remote_action.remote_action_from_args(
                 main_args,
+                env={},
                 exec_root=exec_root,
                 working_dir=working_dir,
             )
@@ -1349,6 +1337,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             inputs=[input],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -1390,6 +1379,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         main_args, other = p.parse_known_args(["--log", "--"] + command)
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             output_files=[output],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -1435,6 +1425,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             output_files=[output],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -1485,6 +1476,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         self.assertEqual(main_args.fsatrace_path, Path(""))
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             output_files=[output],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -1529,6 +1521,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             output_files=[output],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -1576,6 +1569,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             output_files=[output],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -1640,6 +1634,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             output_files=[output],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -1671,6 +1666,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             output_files=[output],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -1686,6 +1682,7 @@ class RemoteActionMainParserTests(unittest.TestCase):
         action = remote_action.RemoteAction(
             rewrapper=Path("/test-build/rewrapper"),
             command=["sleep", "1h"],
+            env={},
             rbe_profile=_FAKE_PROFILE,
             options=["--canonicalize_working_dir=true"],
             exec_root=exec_root,
@@ -1721,6 +1718,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         action = remote_action.RemoteAction(
             rewrapper=Path("/test-build/rewrapper"),
             command=["sleep", "1h"],
+            env={},
             rbe_profile=_FAKE_PROFILE,
             options=["--canonicalize_working_dir=true"],
             exec_root=exec_root,
@@ -1756,6 +1754,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         action = remote_action.RemoteAction(
             rewrapper=Path("/test-build/rewrapper"),
             command=["sleep", "1h"],
+            env={},
             rbe_profile=_FAKE_PROFILE,
             options=["--canonicalize_working_dir=true"],
             exec_root=exec_root,
@@ -1790,6 +1789,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         action = remote_action.RemoteAction(
             rewrapper=Path("/test-build/rewrapper"),
             command=["sleep", "1h"],
+            env={},
             rbe_profile=_FAKE_PROFILE,
             options=["--canonicalize_working_dir=true"],
             exec_root=exec_root,
@@ -1831,6 +1831,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             output_files=[output],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -1885,6 +1886,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             output_files=[output],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -1944,6 +1946,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             output_files=[output],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -2008,6 +2011,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             inputs=[input],
             output_files=[output],
             exec_root=exec_root,
@@ -2102,6 +2106,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             output_files=[output],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -2177,6 +2182,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             output_files=[output],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -2231,6 +2237,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             output_files=[output],
             exec_root=exec_root,
             working_dir=working_dir,
@@ -2283,6 +2290,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             remote_options=other,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -2318,6 +2326,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             remote_options=other,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -2350,6 +2359,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             remote_options=other,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -2378,6 +2388,7 @@ w|{remote_root}/set_by_reclient/a/a/obj/input.o
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             remote_options=other,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -2551,6 +2562,7 @@ class RemoteActionConstructionTests(unittest.TestCase):
         return remote_action.RemoteAction(
             rewrapper=rewrapper or self._rewrapper,
             command=command,  # type: ignore[arg-type]
+            env=kwargs.pop("env", {}),
             rbe_profile=rbe_profile or _FAKE_PROFILE,
             exec_root=exec_root or self._PROJECT_ROOT,
             working_dir=working_dir or self._WORKING_DIR,
@@ -2592,6 +2604,7 @@ class RemoteActionConstructionTests(unittest.TestCase):
                 action = remote_action.RemoteAction(
                     rewrapper=self._rewrapper,
                     command=command,
+                    env={},
                     rbe_profile=_FAKE_PROFILE,
                 )
                 self.assertEqual(action.exec_root, fake_root)
@@ -2607,6 +2620,7 @@ class RemoteActionConstructionTests(unittest.TestCase):
             action = remote_action.RemoteAction(
                 rewrapper=self._rewrapper,
                 command=command,
+                env={},
                 rbe_profile=_FAKE_PROFILE,
                 exec_root=fake_root,
             )
@@ -2622,6 +2636,7 @@ class RemoteActionConstructionTests(unittest.TestCase):
         action = remote_action.RemoteAction(
             rewrapper=self._rewrapper,
             command=command,
+            env={},
             rbe_profile=_FAKE_PROFILE,
             exec_root=fake_root,
             working_dir=fake_cwd,
@@ -2646,6 +2661,7 @@ class RemoteActionConstructionTests(unittest.TestCase):
             rewrapper=self._rewrapper,
             options=["--canonicalize_working_dir=true"],
             command=command,
+            env={},
             rbe_profile=_FAKE_PROFILE,
             exec_root=fake_root,
             working_dir=fake_cwd,
@@ -3450,6 +3466,7 @@ remote_metadata: {{
         main_args, other = p.parse_known_args(["--"] + command)
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             remote_options=other,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -3494,6 +3511,7 @@ remote_metadata: {{
         main_args, other = p.parse_known_args([download_option, "--"] + command)
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             remote_options=other,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -3558,6 +3576,7 @@ remote_metadata: {{
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             remote_options=other,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -3623,6 +3642,7 @@ remote_metadata: {{
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             remote_options=other,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -3668,6 +3688,7 @@ remote_metadata: {{
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             remote_options=other,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -3729,6 +3750,7 @@ remote_metadata: {{
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             remote_options=other,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -3789,6 +3811,7 @@ remote_metadata: {{
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             remote_options=other,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -3851,6 +3874,7 @@ remote_metadata: {{
         )
         action = remote_action.remote_action_from_args(
             main_args,
+            env={},
             remote_options=other,
             exec_root=exec_root,
             working_dir=self.working_dir,
@@ -4087,6 +4111,7 @@ class RbeDiagnosticsTests(unittest.TestCase):
         return remote_action.RemoteAction(
             rewrapper=Path("/path/to/rewrapper"),
             command=command,
+            env=kwargs.pop("env", {}),
             rbe_profile=_FAKE_PROFILE,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -4222,6 +4247,7 @@ class RbeDiagnosticsTests(unittest.TestCase):
                         ) as mock_diagnose_line:
                             remote_action.analyze_rbe_logs(
                                 rewrapper_pid=pid,
+                                env={},
                                 action_log=action_log,
                             )
         mock_glob.assert_called_once()
@@ -4368,7 +4394,7 @@ class MainTests(unittest.TestCase):
                 sys, "exit", side_effect=ImmediateExit
             ) as mock_exit:
                 with self.assertRaises(ImmediateExit):
-                    remote_action.main(["--help"])
+                    remote_action.main(["--help"], {})
         mock_exit.assert_called_with(0)
 
     def test_auto_relaunch_with_reproxy_not_needed_for_local(self) -> None:
@@ -4379,11 +4405,11 @@ class MainTests(unittest.TestCase):
             "run_with_main_args",
             return_value=exit_code,
         ):
-            self.assertEqual(remote_action.main(command), exit_code)
+            self.assertEqual(remote_action.main(command, {}), exit_code)
 
     def test_auto_relaunch_with_reproxy_not_needed_for_dry_run(self) -> None:
         command = ["--dry-run", "--", "echo", "hello"]
-        self.assertEqual(remote_action.main(command), 0)
+        self.assertEqual(remote_action.main(command, {}), 0)
 
     def test_auto_relaunch_with_reproxy_not_needed_with_env(self) -> None:
         command = ["--", "echo", "hello"]
@@ -4395,13 +4421,12 @@ class MainTests(unittest.TestCase):
             "RBE_proxy_log_dir": "/fake/proxy/log/dir",
             "RBE_log_dir": "/fake/log/dir",
         }
-        with mock.patch.dict(os.environ, mock_env):
-            with mock.patch.object(
-                remote_action.RemoteAction,
-                "run_with_main_args",
-                return_value=exit_code,
-            ) as mock_run:
-                self.assertEqual(remote_action.main(command), exit_code)
+        with mock.patch.object(
+            remote_action.RemoteAction,
+            "run_with_main_args",
+            return_value=exit_code,
+        ) as mock_run:
+            self.assertEqual(remote_action.main(command, mock_env), exit_code)
         mock_run.assert_called_once()
 
     def test_auto_relaunch_with_reproxy_needed(self) -> None:
@@ -4409,13 +4434,10 @@ class MainTests(unittest.TestCase):
         # Expect to relaunch because the necessary env variables
         # are absent.
         with mock.patch.object(
-            os.environ, "get", return_value=None
-        ) as mock_env:
-            with mock.patch.object(
-                cl_utils, "exec_relaunch", side_effect=ImmediateExit
-            ) as mock_relaunch:
-                with self.assertRaises(ImmediateExit):
-                    remote_action.main(command)
+            cl_utils, "exec_relaunch", side_effect=ImmediateExit
+        ) as mock_relaunch:
+            with self.assertRaises(ImmediateExit):
+                remote_action.main(command, {})
         mock_relaunch.assert_called_once()
         args, kwargs = mock_relaunch.call_args_list[0]
         relaunch_cmd = args[0]
@@ -4438,7 +4460,7 @@ class MainTests(unittest.TestCase):
             with mock.patch.object(
                 remote_action.RemoteAction, "run_with_main_args", return_value=0
             ) as mock_run:
-                self.assertEqual(remote_action.main(command), 0)
+                self.assertEqual(remote_action.main(command, {}), 0)
         mock_relaunch.assert_called_once()
         mock_run.assert_called_once()
         args, kwargs = mock_run.call_args_list[0]
@@ -4460,7 +4482,7 @@ class MainTests(unittest.TestCase):
             with mock.patch.object(
                 remote_action.RemoteAction, "run_with_main_args", return_value=0
             ) as mock_run:
-                self.assertEqual(remote_action.main(command), 0)
+                self.assertEqual(remote_action.main(command, {}), 0)
         mock_relaunch.assert_called_once()
         mock_run.assert_called_once()
         args, kwargs = mock_run.call_args_list[0]
@@ -4475,7 +4497,7 @@ class MainTests(unittest.TestCase):
             with mock.patch.object(
                 remote_action.RemoteAction, "run_with_main_args", return_value=0
             ) as mock_run:
-                self.assertEqual(remote_action.main(command), 0)
+                self.assertEqual(remote_action.main(command, {}), 0)
         mock_relaunch.assert_called_once()
         mock_run.assert_called_once()
         args, kwargs = mock_run.call_args_list[0]
@@ -4490,7 +4512,7 @@ class MainTests(unittest.TestCase):
             with mock.patch.object(
                 remote_action.RemoteAction, "run_with_main_args", return_value=0
             ) as mock_run:
-                self.assertEqual(remote_action.main(command), 0)
+                self.assertEqual(remote_action.main(command, {}), 0)
         mock_relaunch.assert_called_once()
         mock_run.assert_called_once()
         args, kwargs = mock_run.call_args_list[0]
@@ -4505,7 +4527,7 @@ class MainTests(unittest.TestCase):
             with mock.patch.object(
                 remote_action.RemoteAction, "run_with_main_args", return_value=0
             ) as mock_run:
-                self.assertEqual(remote_action.main(command), 0)
+                self.assertEqual(remote_action.main(command, {}), 0)
         mock_relaunch.assert_called_once()
         mock_run.assert_called_once()
         args, kwargs = mock_run.call_args_list[0]
@@ -4560,6 +4582,7 @@ class WriteOutputFileHashXattrsTests(unittest.TestCase):
             action = remote_action.RemoteAction(
                 rewrapper=Path("/path/to/rewrapper"),
                 command=["echo"],
+                env={},
                 rbe_profile=_FAKE_PROFILE,
                 exec_root=tdp,
                 working_dir=tdp,
@@ -4606,6 +4629,7 @@ class WriteOutputFileHashXattrsTests(unittest.TestCase):
             action = remote_action.RemoteAction(
                 rewrapper=Path("/path/to/rewrapper"),
                 command=["echo"],
+                env={},
                 rbe_profile=_FAKE_PROFILE,
                 exec_root=tdp,
                 working_dir=tdp,
@@ -4650,6 +4674,7 @@ class WriteOutputFileHashXattrsTests(unittest.TestCase):
             action = remote_action.RemoteAction(
                 rewrapper=Path("/path/to/rewrapper"),
                 command=["echo"],
+                env={},
                 rbe_profile=_FAKE_PROFILE,
                 exec_root=tdp,
                 working_dir=tdp,
@@ -4685,6 +4710,7 @@ class CasfsVirtualizationTests(unittest.TestCase):
         action = remote_action.RemoteAction(
             rewrapper=Path("/path/to/rewrapper"),
             command=["clang++", "-c", "foo.cc", "-o", "foo.o"],
+            env={},
             rbe_profile=_FAKE_PROFILE,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -4709,6 +4735,7 @@ class CasfsVirtualizationTests(unittest.TestCase):
         ):
             action = remote_action.remote_action_from_args(
                 main_args,
+                env={},
                 remote_options=other,
                 exec_root=exec_root,
                 working_dir=working_dir,
@@ -4732,6 +4759,7 @@ class CasfsVirtualizationTests(unittest.TestCase):
             action = remote_action.RemoteAction(
                 rewrapper=Path("/path/to/rewrapper"),
                 command=["rustc", "foo.rs"],
+                env={},
                 download_outputs=True,
                 rbe_profile=_FAKE_PROFILE,
                 exec_root=tdp,
@@ -4824,6 +4852,7 @@ class CasfsVirtualizationTests(unittest.TestCase):
             remote_action.RemoteAction(
                 rewrapper=Path("/path/to/rewrapper"),
                 command=["clang++", "-c", "foo.cc", "-o", "foo.o"],
+                env={},
                 rbe_profile=_FAKE_PROFILE,
                 exec_root=exec_root,
                 working_dir=working_dir,
@@ -4839,6 +4868,7 @@ class CasfsVirtualizationTests(unittest.TestCase):
             action = remote_action.RemoteAction(
                 rewrapper=Path("/path/to/rewrapper"),
                 command=["clang++", "-c", "foo.cc", "-o", "foo.o"],
+                env={},
                 download_regex="-.*\\.o$",
                 rbe_profile=_FAKE_PROFILE,
                 exec_root=exec_root,
@@ -4915,6 +4945,7 @@ remote_metadata: {{
             action = remote_action.RemoteAction(
                 rewrapper=Path("/path/to/rewrapper"),
                 command=["echo"],
+                env={},
                 options=["--preserve_unchanged_output_mtime"],
                 rbe_profile=_FAKE_PROFILE,
                 exec_root=tdp,
@@ -4993,6 +5024,7 @@ remote_metadata: {{
         action = remote_action.RemoteAction(
             rewrapper=Path("/path/to/rewrapper"),
             command=["echo"],
+            env={},
             rbe_profile=_FAKE_PROFILE,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -5017,6 +5049,7 @@ remote_metadata: {{
         action = remote_action.RemoteAction(
             rewrapper=Path("/path/to/rewrapper"),
             command=["echo"],
+            env={},
             rbe_profile=_FAKE_PROFILE,
             exec_root=exec_root,
             working_dir=working_dir,
@@ -5044,6 +5077,7 @@ remote_metadata: {{
         action = remote_action.RemoteAction(
             rewrapper=Path("/path/to/rewrapper"),
             command=["echo"],
+            env={},
             rbe_profile=_FAKE_PROFILE,
             exec_root=exec_root,
             working_dir=working_dir,
