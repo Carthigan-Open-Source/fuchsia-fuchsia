@@ -100,9 +100,7 @@ impl KObjectStore {
                     /* parent = */ None,
                     /* subsystem = */ None,
                     /* metadata = */ None,
-                    |_, dir| {
-                        dir.subdir("leds", 0o755, |_| {});
-                    },
+                    |_, _| {},
                 )
                 .expect("can create virtual root device")
             })

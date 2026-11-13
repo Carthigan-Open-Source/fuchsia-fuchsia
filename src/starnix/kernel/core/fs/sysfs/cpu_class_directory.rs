@@ -106,15 +106,6 @@ fn build_cpu_subsystem_directory(
             dir.subdir(&name, 0o755, |dir| build_cpufreq_directory(dir, domain));
         }
     });
-    dir.subdir("soc", 0o755, |dir| {
-        dir.subdir("0", 0o755, |dir| {
-            dir.entry(
-                "machine",
-                StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
-                mode!(IFREG, 0o444),
-            );
-        });
-    });
 }
 
 /// Retrieves CPU topology and domain information with a tiered fallback approach.

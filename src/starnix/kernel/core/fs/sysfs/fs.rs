@@ -64,19 +64,7 @@ impl SysFs {
         });
 
         dir.subdir("block", dir_mode, empty_dir);
-
-        dir.subdir("bus", dir_mode, |dir| {
-            dir.subdir("platform", dir_mode, |dir| {
-                dir.subdir("drivers", dir_mode, |dir| {
-                    dir.entry(
-                        "trusty",
-                        StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
-                        mode!(IFREG, 0o444),
-                    );
-                });
-            });
-        });
-
+        dir.subdir("bus", dir_mode, empty_dir);
         dir.subdir("class", dir_mode, |dir| {
             dir.subdir("net", dir_mode, empty_dir);
         });
@@ -156,19 +144,8 @@ impl SysFs {
             build_power_directory(kernel, dir);
         });
 
-        dir.subdir("leds", dir_mode, |dir| {
-            dir.entry(
-                "leds",
-                StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
-                mode!(IFREG, 0o444),
-            );
-        });
-
         dir.subdir("module", dir_mode, empty_dir);
-
-        dir.subdir("devices", dir_mode, |dir| {
-            dir.subdir("leds", dir_mode, |_dir| {});
-        });
+        dir.subdir("devices", dir_mode, empty_dir);
 
         fs
     }
