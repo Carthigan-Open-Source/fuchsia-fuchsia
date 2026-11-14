@@ -21,7 +21,7 @@
             service: "fuchsia.hardware.network.Service",
         },
 
-        // For netcp access.
+        // For netruncmd access.
         {
             directory: "boot",
             rights: [ "rx*" ],

@@ -53,7 +53,6 @@ source_set("netsvc_common") {
   sources = [
     "debuglog.cc",
     "netboot.cc",
-    "netcp.cc",
   ]
   deps = [
     "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
@@ -74,7 +73,6 @@ test("netsvc-test") {
     "test/args-test.cc",
     "test/debuglog-test.cc",
     "test/match-test.cc",
-    "test/netcp-test.cc",
   ]
   deps = [
     ":args",
