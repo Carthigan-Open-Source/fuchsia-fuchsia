@@ -23,6 +23,7 @@ if (is_host) {
       "//build/rbe:rbe_profile",
       "//build/rbe:rbe_settings",
       "//build/resultstore:rs_profile",
+      "//build/scripts/python_forkserver:setting",
     ]
   }
 
@@ -177,5 +178,6 @@ group("tests") {
     ":service_profile_test($host_toolchain)",
     ":signal_utils_test($host_toolchain)",
     ":top_build_wrap_test($host_toolchain)",
+    "python_forkserver:tests",
   ]
 }

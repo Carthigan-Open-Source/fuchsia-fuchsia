@@ -42,6 +42,7 @@ BT_FILE_DEPS=(
     "build/scripts/build_timeout.py"
     "build/scripts/properties.py"
     "build/scripts/pstree.py"
+    "build/scripts/python_forkserver/setting.py"
     "build/scripts/python_subprocess.py"
     "build/scripts/signal_utils.py"
     "build/scripts/top_build_wrap.py"

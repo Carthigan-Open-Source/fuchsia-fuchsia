@@ -51,6 +51,7 @@ from build.scripts import (
     signal_utils,
     top_build_wrap,
 )
+from build.scripts.python_forkserver import setting as forkserver_setting
 
 # LINT.ThenChange(//tools/devshell/BUILD.gn:main_build_python_imports, //tools/devshell/tests/subcommands/fx_build_test:main_build_python_imports)
 
@@ -190,6 +191,8 @@ class FuchsiaBuildConfig(object):
     Fields:
       rbe: if True, build uses RBE
       rbe_casfs: if True, virtualize RBE outputs on casfs instead of downloading them
+      python_forkserver: if True, run Python build actions through a
+        per-build forkserver
       resultstore: "all", "none", "ninja", or "bazel"
       profile: if True, collect system profile during build
       tui: if True, enable terminal UI for monitoring build
@@ -231,6 +234,7 @@ class FuchsiaBuildConfig(object):
     timeout: str | None = None
     timeout_grace_period: str | None = None
     rbe_casfs: bool = False
+    python_forkserver: bool = False
     summarize_failures: bool = False
 
     @staticmethod
@@ -238,6 +242,7 @@ class FuchsiaBuildConfig(object):
         args: argparse.Namespace,
         default_resultstore: str | None = None,
         default_rbe_casfs: bool = False,
+        python_forkserver: bool = False,
     ) -> "FuchsiaBuildConfig":
         resultstore_val = args.resultstore or default_resultstore or "none"
         rbe_casfs_val = (
@@ -259,6 +264,7 @@ class FuchsiaBuildConfig(object):
         return FuchsiaBuildConfig(
             rbe=args.rbe,
             rbe_casfs=rbe_casfs_val,
+            python_forkserver=python_forkserver,
             resultstore=resultstore_val,
             profile=args.profile,
             tui=args.tui,
@@ -1004,6 +1010,7 @@ class FuchsiaBuildContext(object):
                 args,
                 default_resultstore=resultstore_pref,
                 default_rbe_casfs=rbe_casfs_pref,
+                python_forkserver=forkserver_setting.load(source_dir, environ),
             ),
         )
 

@@ -44,6 +44,7 @@ from build.scripts import (
     signal_utils,
     top_build_wrap,
 )
+from build.scripts.python_forkserver import setting as forkserver_setting
 
 _FAKE_RBE_SETTINGS = rbe_settings.fake()
 
@@ -602,6 +603,21 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                     expected,
                     f"Failed precedence: args={args}, env={env_val}, config={config_val}",
                 )
+
+    def test_python_forkserver_setting(self) -> None:
+        environ = {"FUCHSIA_DIR": "/tmp/fuchsia"}
+        parsed_args = main_build._MAIN_ARG_PARSER.parse_args(
+            ["--build-dir", "out/default", "ninja"]
+        )
+        for setting in (False, True):
+            with mock.patch.object(
+                forkserver_setting, "load", return_value=setting
+            ) as mock_load:
+                ctx = main_build.FuchsiaBuildContext.from_args(
+                    parsed_args, environ
+                )
+            mock_load.assert_called_once_with(ctx.source_dir, environ)
+            self.assertEqual(ctx.config.python_forkserver, setting)
 
     def test_log_dir_argument_parsing(self) -> None:
         environ = {"FUCHSIA_DIR": "/tmp/fuchsia"}
