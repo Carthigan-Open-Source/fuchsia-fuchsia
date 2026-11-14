@@ -4,7 +4,7 @@
 
 //! Sink `Rp` tracking and `tRpValueChange` debounce transitions for [`Machine`].
 
-use super::{Event, Machine, Phase, Transition};
+use super::{Effect, Event, Machine, Phase, Step};
 use crate::cc::{CcStatus, PowerRole, RpValue};
 
 /// Sub-stage within [`Phase::AttachedSnk`].
@@ -33,15 +33,15 @@ impl Machine {
     /// Settles a persistent `CC_STATUS` read error when `tRpValueChange` expires without
     /// overwriting [`Self::cc_status`]: drops a pending Sink `Rp` rise to `Steady` and commits
     /// `floor` on a pending fall so `tSinkAdj` is not delayed.
-    pub(crate) fn settle_rp_debounce_read_error(&mut self) -> Transition {
+    pub(crate) fn settle_rp_debounce_read_error(&mut self) -> Step {
         if self.disabled {
-            return Transition::Absorbed;
+            return Step::Absorbed;
         }
         match self.phase {
             Phase::AttachedSnk { cc_status, rp, stage } => {
                 self.on_sink_rp_lost(cc_status, rp, stage, true)
             }
-            _ => Transition::Absorbed,
+            _ => Step::Absorbed,
         }
     }
 
@@ -60,10 +60,10 @@ impl Machine {
         committed_cc: CcStatus,
         next_rp: RpValue,
         stage: SinkStage,
-    ) -> Transition {
+    ) -> Step {
         self.telemetry.rp_change_count += 1;
         self.set_phase(Phase::AttachedSnk { cc_status: committed_cc, rp: next_rp, stage });
-        Transition::SinkRpChanged(next_rp)
+        Step::Advanced(Some(Effect::NotifySinkRp(next_rp)))
     }
 
     pub(super) fn sink_attached_transition(
@@ -72,14 +72,14 @@ impl Machine {
         committed_rp: RpValue,
         stage: SinkStage,
         event: Event,
-    ) -> Transition {
+    ) -> Step {
         match event {
             // `Attached.SNK` and `DebugAccessory.SNK` exit only on VBUS loss (`vSinkDisconnect`,
             // R2.5 §4.5.2.2.5.2, §4.5.2.2.19.2); once the runner re-samples CC in
             // `Unattached.SNK`, a still-asserted `Rp` re-enters `AttachWait.SNK` and `tCCDebounce`.
             Event::VbusChanged { .. } => {
                 self.telemetry.disconnect_count += 1;
-                self.enter_unattached(true)
+                self.enter_unattached(Some(PowerRole::Sink))
             }
             // Partner still present on the same CC pin(s): debounce `Rp` rises strictly by
             // pin-pair (`tRpValueChange`, R2.5 §4.5.2.3, §B.2.4.2.2.2, §B.2.4.2.4.2) and `Rp`
@@ -91,9 +91,9 @@ impl Machine {
                         std::cmp::Ordering::Equal => {
                             self.set_sink_stage(committed_cc, committed_rp, SinkStage::Steady);
                             if stage == SinkStage::Steady {
-                                Transition::Absorbed
+                                Step::Absorbed
                             } else {
-                                Transition::Uncommitted
+                                Step::Advanced(None)
                             }
                         }
                         std::cmp::Ordering::Greater => {
@@ -121,7 +121,7 @@ impl Machine {
         stage: SinkStage,
         event: Event,
         new_rp: RpValue,
-    ) -> Transition {
+    ) -> Step {
         let cc = event.cc();
         match (stage, event) {
             (SinkStage::DebouncingRpRise { candidate }, Event::DebounceExpired { .. })
@@ -130,7 +130,7 @@ impl Machine {
                 self.commit_sink_rp_change(committed_cc, new_rp, SinkStage::Steady)
             }
             (SinkStage::DebouncingRpRise { candidate }, Event::CcChanged(_)) if candidate == cc => {
-                Transition::Absorbed
+                Step::Absorbed
             }
             _ => {
                 self.set_sink_stage(
@@ -138,7 +138,7 @@ impl Machine {
                     committed_rp,
                     SinkStage::DebouncingRpRise { candidate: cc },
                 );
-                Transition::Uncommitted
+                Step::Advanced(None)
             }
         }
     }
@@ -150,7 +150,7 @@ impl Machine {
         stage: SinkStage,
         event: Event,
         new_rp: RpValue,
-    ) -> Transition {
+    ) -> Step {
         let cc = event.cc();
         match (stage, event) {
             (SinkStage::DebouncingRpFall { floor }, Event::DebounceExpired { .. }) => {
@@ -170,7 +170,7 @@ impl Machine {
                         SinkStage::DebouncingRpFall { floor: new_rp },
                     );
                 }
-                Transition::Absorbed
+                Step::Absorbed
             }
             _ => {
                 self.set_sink_stage(
@@ -178,7 +178,7 @@ impl Machine {
                     committed_rp,
                     SinkStage::DebouncingRpFall { floor: new_rp },
                 );
-                Transition::Uncommitted
+                Step::Advanced(None)
             }
         }
     }
@@ -193,17 +193,15 @@ impl Machine {
         committed_rp: RpValue,
         stage: SinkStage,
         expired: bool,
-    ) -> Transition {
+    ) -> Step {
         match (stage, expired) {
             (SinkStage::DebouncingRpFall { floor }, true) => {
                 self.commit_sink_rp_change(committed_cc, floor, SinkStage::Steady)
             }
-            (SinkStage::DebouncingRpFall { .. }, false) | (SinkStage::Steady, _) => {
-                Transition::Absorbed
-            }
+            (SinkStage::DebouncingRpFall { .. }, false) | (SinkStage::Steady, _) => Step::Absorbed,
             _ => {
                 self.set_sink_stage(committed_cc, committed_rp, SinkStage::Steady);
-                Transition::Uncommitted
+                Step::Advanced(None)
             }
         }
     }

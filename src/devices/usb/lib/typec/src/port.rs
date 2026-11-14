@@ -29,6 +29,14 @@ pub(crate) const DEFAULT_T_SRC_DISCONNECT: zx::BootDuration = zx::BootDuration::
 /// Default `tRpValueChange` (15ms within the 10ms - 20ms window; R2.5 Table 4-34).
 pub(crate) const DEFAULT_T_RP_VALUE_CHANGE: zx::BootDuration = zx::BootDuration::from_millis(15);
 
+/// Default safety bound on a VBUS discharge that never reaches `vSafe0V`: 650ms, matching
+/// `tVBUSOFF` and `tVsafe0V` (R2.5 Table 4-32).
+pub(crate) const DEFAULT_DISCHARGE_TIMEOUT: zx::BootDuration = zx::BootDuration::from_millis(650);
+
+/// Default post-`vSafe0V` debounce duration (`0ms`; configurable via
+/// [`TypecPort::with_vsafe0v_debounce`]).
+pub(crate) const DEFAULT_VSAFE0V_DEBOUNCE: zx::BootDuration = zx::BootDuration::ZERO;
+
 /// Connection state of a Type-C port, named as in USB Type-C R2.5 §4.5.2.2.
 ///
 /// New spec states may be added, so drivers should use the query methods
@@ -149,6 +157,11 @@ pub(crate) struct PortConfig {
     pub(crate) src_disconnect: zx::BootDuration,
     /// `tRpValueChange`, before reporting a new `Attached.SNK` `Rp` level.
     pub(crate) rp_value_change: zx::BootDuration,
+    /// Post-`vSafe0V` debounce applied by [`crate::TypecExt::handle_vbus_change`] before
+    /// re-verifying [`crate::PortController::is_vbus_safe0v`] and disarming VBUS discharge.
+    pub(crate) vsafe0v_debounce: zx::BootDuration,
+    /// Bound on a VBUS discharge that never reaches `vSafe0V` (`INFINITE` disables it).
+    pub(crate) discharge_timeout: zx::BootDuration,
 }
 
 /// USB Type-C Port state container embedded in a driver implementing [`crate::Typec`].
@@ -175,6 +188,9 @@ impl fmt::Debug for TypecPort {
                 .field("attached_power_role", &typec_state.power_role())
                 .field("is_connected", &typec_state.is_attached())
                 .field("is_sourcing_vbus", &typec_state.is_sourcing_vbus())
+                .field("vbus_discharge_armed", &state.runner.hw.vbus_discharge.is_enabled())
+                .field("vbus_seen_below_present", &state.runner.hw.vbus_seen_below_present)
+                .field("vbus_sink_enabled", &state.runner.hw.vbus_sink.is_enabled())
                 .field("is_disabled", &state.machine.is_disabled())
                 .field("sink_debug_accessory_mode", &state.machine.sink_debug_accessory_mode);
             Some(state.machine.telemetry.last_updated_time)
@@ -186,7 +202,9 @@ impl fmt::Debug for TypecPort {
             .field("cc_debounce", &self.config.cc_debounce)
             .field("pd_debounce", &self.config.pd_debounce)
             .field("src_disconnect", &self.config.src_disconnect)
-            .field("rp_value_change", &self.config.rp_value_change);
+            .field("rp_value_change", &self.config.rp_value_change)
+            .field("vsafe0v_debounce", &self.config.vsafe0v_debounce)
+            .field("discharge_timeout", &self.config.discharge_timeout);
         if let Some(last_updated_time) = last_updated_time {
             debug.field("last_updated_time", &last_updated_time);
         }
@@ -196,12 +214,13 @@ impl fmt::Debug for TypecPort {
 
 impl TypecPort {
     /// Creates a new [`TypecPort`] with USB Type-C timing (`tCCDebounce` 170ms, `tPDDebounce`
-    /// 20ms, `tSRCDisconnect` 0ms, `tRpValueChange` 15ms) and `DebugAccessory.SNK` disabled.
+    /// 20ms, `tSRCDisconnect` 0ms, `tRpValueChange` 15ms), a 650ms discharge bound, no `vSafe0V`
+    /// debounce, and `DebugAccessory.SNK` disabled.
     ///
     /// Cancelling `scope` aborts in-flight runner tasks and timers without invoking detach
     /// callbacks (whereas closing `scope` blocks new actor spawns and timers while letting an
-    /// in-flight actor finish), so drivers shutting down must place hardware in a safe state
-    /// directly.
+    /// in-flight actor finish), so drivers shutting down must disarm VBUS discharge, close or
+    /// restore the sink path, and place hardware in a safe state directly.
     pub fn new(scope: fasync::ScopeHandle) -> Self {
         Self {
             scope,
@@ -210,6 +229,8 @@ impl TypecPort {
                 pd_debounce: DEFAULT_T_PD_DEBOUNCE,
                 src_disconnect: DEFAULT_T_SRC_DISCONNECT,
                 rp_value_change: DEFAULT_T_RP_VALUE_CHANGE,
+                vsafe0v_debounce: DEFAULT_VSAFE0V_DEBOUNCE,
+                discharge_timeout: DEFAULT_DISCHARGE_TIMEOUT,
             },
             state: Mutex::new(PortState::new()),
             #[cfg(test)]
@@ -255,6 +276,28 @@ impl TypecPort {
     /// Out-of-range durations (such as `0ms`) are permitted for deterministic unit testing.
     pub const fn with_rp_value_change(mut self, t_rp_value_change: zx::BootDuration) -> Self {
         self.config.rp_value_change = t_rp_value_change;
+        self
+    }
+
+    /// Configures a post-`vSafe0V` debounce duration (defaults to `0ms`) applied by
+    /// [`crate::TypecExt::handle_vbus_change`] before re-verifying
+    /// [`crate::PortController::is_vbus_safe0v`], disarming VBUS discharge, and (in `Unattached`)
+    /// invoking [`crate::Typec::on_vsafe0v`].
+    ///
+    /// This is a noise filter for the `vSafe0V` comparator, not a Type-C timing parameter.
+    pub const fn with_vsafe0v_debounce(mut self, vsafe0v_debounce: zx::BootDuration) -> Self {
+        self.config.vsafe0v_debounce = vsafe0v_debounce;
+        self
+    }
+
+    /// Configures how long VBUS discharge may run without reaching `vSafe0V` (defaults to 650ms,
+    /// matching `tVBUSOFF` and `tVsafe0V` in R2.5 Table 4-32 as a safety bound). On expiry
+    /// [`TypecPort`] stops discharge.
+    ///
+    /// `zx::BootDuration::INFINITE` disables the bound, which unit tests use to keep discharge
+    /// armed without a real-time timer.
+    pub const fn with_discharge_timeout(mut self, discharge_timeout: zx::BootDuration) -> Self {
+        self.config.discharge_timeout = discharge_timeout;
         self
     }
 

@@ -43,6 +43,7 @@ _LIB_SRCS = [
   "src/inspect.rs",
   "src/lib.rs",
   "src/port.rs",
+  "src/power.rs",
   "src/runner.rs",
   "src/state.rs",
   "src/state/sink.rs",
@@ -88,6 +89,7 @@ if (is_fuchsia) {
                 "src/tests/state.rs",
                 "src/tests/state_sink.rs",
                 "src/tests/vbus.rs",
+                "src/tests/vbus_discharge.rs",
               ]
     edition = "2024"
     deps = _LIB_DEPS + [

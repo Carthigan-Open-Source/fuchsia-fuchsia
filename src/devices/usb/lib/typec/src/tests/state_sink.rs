@@ -4,7 +4,7 @@
 
 use super::SinkStage;
 use crate::cc::{CcPinState, CcStatus, PowerRole, RpValue};
-use crate::state::{DebounceTimer, Event, Machine, Phase, Transition};
+use crate::state::{DebounceTimer, Effect, Event, Machine, Phase, Step};
 use fidl_next_fuchsia_hardware_usb_connector::Orientation;
 
 /// Verifies that Sink `Rp` rises require every sample across `tRpValueChange` to match `candidate`
@@ -22,42 +22,42 @@ fn test_sink_rp_rise_debounce() {
     let mut machine = Machine::new();
     machine.cc_status = snk_cc1;
     machine.set_phase(attached(RpValue::Default, SinkStage::Steady));
-    assert_eq!(machine.settle_rp_debounce_read_error(), Transition::Absorbed);
+    assert_eq!(machine.settle_rp_debounce_read_error(), Step::Absorbed);
 
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Step::Advanced(None));
     assert_eq!(machine.phase, attached(RpValue::Default, rise(snk_cc1_1a5)));
-    assert_eq!(machine.settle_rp_debounce_read_error(), Transition::Uncommitted);
+    assert_eq!(machine.settle_rp_debounce_read_error(), Step::Advanced(None));
     assert_eq!(machine.visible_cc_status(), snk_cc1_1a5);
     assert_eq!(machine.phase, attached(RpValue::Default, SinkStage::Steady));
 
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Step::Advanced(None));
     assert_eq!(machine.debounce_timer(), Some(DebounceTimer::RpValueChange));
     assert_eq!(machine.uncommitted_debounce_direction(), None);
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Transition::Absorbed);
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Step::Absorbed);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Step::Advanced(None));
     assert_eq!(machine.phase, attached(RpValue::Default, rise(snk_cc1_3a0)));
-    assert_eq!(machine.transition(Event::CcChanged(open)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(open)), Step::Advanced(None));
     assert_eq!(machine.phase, attached(RpValue::Default, SinkStage::Steady));
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Transition::Uncommitted);
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Step::Advanced(None));
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Step::Advanced(None));
     assert_eq!(machine.phase, attached(RpValue::Default, SinkStage::Steady));
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Step::Advanced(None));
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: open, vbus_ready: false }),
-        Transition::Uncommitted
+        Step::Advanced(None)
     );
     assert_eq!(machine.phase, attached(RpValue::Default, SinkStage::Steady));
 
     // A different higher level seen only at expiry restarts the rise window instead of committing.
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Step::Advanced(None));
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_cc1_3a0, vbus_ready: false }),
-        Transition::Uncommitted
+        Step::Advanced(None)
     );
     assert_eq!(machine.phase, attached(RpValue::Default, rise(snk_cc1_3a0)));
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_cc1_3a0, vbus_ready: false }),
-        Transition::SinkRpChanged(RpValue::Rp3_0A)
+        Step::Advanced(Some(Effect::NotifySinkRp(RpValue::Rp3_0A)))
     );
     assert_eq!(machine.phase, attached(RpValue::Rp3_0A, SinkStage::Steady));
     assert_eq!(machine.sink_rp_level(), Some(RpValue::Rp3_0A));
@@ -83,30 +83,30 @@ fn test_sink_rp_fall_debounce_and_chatter() {
     machine.set_phase(attached(RpValue::Rp3_0A, SinkStage::Steady));
 
     // Returning `>= committed` (via `CcChanged` or at `DebounceExpired`) cancels the fall.
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Step::Advanced(None));
     assert_eq!(machine.phase, attached(RpValue::Rp3_0A, fall(RpValue::Default)));
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Step::Advanced(None));
     assert_eq!(machine.phase, attached(RpValue::Rp3_0A, SinkStage::Steady));
     assert_eq!(machine.debounce_timer(), None);
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Step::Advanced(None));
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_cc1_3a0, vbus_ready: false }),
-        Transition::Uncommitted
+        Step::Advanced(None)
     );
     assert_eq!(machine.phase, attached(RpValue::Rp3_0A, SinkStage::Steady));
 
     // Stepping `3.0A -> 1.5A -> Default` and flapping `SNK.Open` lowers `floor` without restarting
-    // the timer (`Transition::Absorbed`), and commits `floor` even if CC reads `Open` at expiry.
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Transition::Uncommitted);
+    // the timer (`Step::Absorbed`), and commits `floor` even if CC reads `Open` at expiry.
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Step::Advanced(None));
     assert_eq!(machine.phase, attached(RpValue::Rp3_0A, fall(RpValue::Rp1_5A)));
-    assert_eq!(machine.transition(Event::CcChanged(open)), Transition::Absorbed);
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Absorbed);
+    assert_eq!(machine.transition(Event::CcChanged(open)), Step::Absorbed);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Step::Absorbed);
     assert_eq!(machine.phase, attached(RpValue::Rp3_0A, fall(RpValue::Default)));
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Transition::Absorbed);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Step::Absorbed);
     assert_eq!(machine.phase, attached(RpValue::Rp3_0A, fall(RpValue::Default)));
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: open, vbus_ready: false }),
-        Transition::SinkRpChanged(RpValue::Default)
+        Step::Advanced(Some(Effect::NotifySinkRp(RpValue::Default)))
     );
     assert_eq!(machine.phase, attached(RpValue::Default, SinkStage::Steady));
     assert_eq!(machine.sink_rp_level(), Some(RpValue::Default));
@@ -114,48 +114,48 @@ fn test_sink_rp_fall_debounce_and_chatter() {
 
     // If a fall dipped to `Default` (`floor`) and expiry reads `1.5A` (`floor < 1.5A < 3.0A`),
     // `floor` commits immediately and `1.5A` enters `DebouncingRpRise`.
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Step::Advanced(None));
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_cc1_3a0, vbus_ready: false }),
-        Transition::SinkRpChanged(RpValue::Rp3_0A)
+        Step::Advanced(Some(Effect::NotifySinkRp(RpValue::Rp3_0A)))
     );
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Step::Advanced(None));
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_cc1_1a5, vbus_ready: false }),
-        Transition::SinkRpChanged(RpValue::Default)
+        Step::Advanced(Some(Effect::NotifySinkRp(RpValue::Default)))
     );
     assert_eq!(machine.phase, attached(RpValue::Default, rise(snk_cc1_1a5)));
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_cc1_1a5, vbus_ready: false }),
-        Transition::SinkRpChanged(RpValue::Rp1_5A)
+        Step::Advanced(Some(Effect::NotifySinkRp(RpValue::Rp1_5A)))
     );
     assert_eq!(machine.sink_rp_level(), Some(RpValue::Rp1_5A));
 
     // Cross-stage switches from committed `1.5A`: a pending rise (`3.0A`) switches directly into
     // `DebouncingRpFall` on `Default`, and a pending fall (`Default`) switches directly into
     // `DebouncingRpRise` on `3.0A` (both via `CcChanged` and at `DebounceExpired`).
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Step::Advanced(None));
     assert_eq!(machine.phase, attached(RpValue::Rp1_5A, rise(snk_cc1_3a0)));
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Step::Advanced(None));
     assert_eq!(machine.phase, attached(RpValue::Rp1_5A, fall(RpValue::Default)));
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_cc1_3a0, vbus_ready: false }),
-        Transition::Uncommitted
+        Step::Advanced(None)
     );
     assert_eq!(machine.phase, attached(RpValue::Rp1_5A, rise(snk_cc1_3a0)));
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Step::Advanced(None));
     assert_eq!(machine.phase, attached(RpValue::Rp1_5A, fall(RpValue::Default)));
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Step::Advanced(None));
     assert_eq!(machine.phase, attached(RpValue::Rp1_5A, rise(snk_cc1_3a0)));
 
     // `RpValue`'s derived `Ord` matches increasing pull-up strength, and an opposite-pin `Rp` at
     // fall expiry is treated as lost `Rp` on the monitored pin (`floor` commits).
     assert!(RpValue::Default < RpValue::Rp1_5A && RpValue::Rp1_5A < RpValue::Rp3_0A);
     let snk_cc2_3a0 = CcStatus::new(CcPinState::Open, CcPinState::SnkPower3_0);
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Step::Advanced(None));
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_cc2_3a0, vbus_ready: false }),
-        Transition::SinkRpChanged(RpValue::Default)
+        Step::Advanced(Some(Effect::NotifySinkRp(RpValue::Default)))
     );
     assert_eq!(machine.phase, attached(RpValue::Default, SinkStage::Steady));
 }
@@ -176,7 +176,7 @@ fn test_sink_rp_cancel_debounce_preserves_cc_status() {
         stage: SinkStage::Steady,
     });
 
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Transition::Uncommitted);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Step::Advanced(None));
     machine.cancel_debounce();
     assert_eq!(
         machine.phase,
@@ -190,7 +190,7 @@ fn test_sink_rp_cancel_debounce_preserves_cc_status() {
     assert_eq!(machine.visible_cc_status(), snk_cc1_3a0);
     assert_eq!(machine.telemetry.debounce_cancelled_count, 0);
 
-    assert_eq!(machine.transition(Event::CcChanged(open)), Transition::Absorbed);
+    assert_eq!(machine.transition(Event::CcChanged(open)), Step::Absorbed);
     assert_eq!(machine.visible_cc_status(), open);
     machine.cancel_debounce();
     assert_eq!(machine.visible_cc_status(), open);
@@ -215,32 +215,38 @@ fn test_dts_sink_rp_changes_preserve_attached_orientation() {
     // oriented (`3.0/1.5`, `Normal`) attachment.
     let mut step_before = Machine::new();
     step_before.sink_debug_accessory_mode = true;
-    assert_eq!(step_before.transition(Event::CcChanged(dts_def_equal)), Transition::Uncommitted);
-    assert_eq!(step_before.transition(Event::CcChanged(dts_3a0_normal)), Transition::Absorbed);
+    assert_eq!(
+        step_before.transition(Event::CcChanged(dts_def_equal)),
+        Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
+    );
+    assert_eq!(step_before.transition(Event::CcChanged(dts_3a0_normal)), Step::Absorbed);
     assert_eq!(
         step_before.transition(Event::DebounceExpired { cc: dts_3a0_normal, vbus_ready: true }),
-        Transition::Attached(PowerRole::Sink)
+        Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert_eq!(step_before.orientation(), None);
     assert_eq!(step_before.sink_rp_level(), Some(RpValue::Default));
     assert_eq!(
         step_before.transition(Event::DebounceExpired { cc: dts_3a0_normal, vbus_ready: false }),
-        Transition::SinkRpChanged(RpValue::Rp3_0A)
+        Step::Advanced(Some(Effect::NotifySinkRp(RpValue::Rp3_0A)))
     );
 
     let mut step_after = Machine::new();
     step_after.sink_debug_accessory_mode = true;
-    assert_eq!(step_after.transition(Event::CcChanged(dts_def_equal)), Transition::Uncommitted);
+    assert_eq!(
+        step_after.transition(Event::CcChanged(dts_def_equal)),
+        Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
+    );
     assert_eq!(
         step_after.transition(Event::DebounceExpired { cc: dts_def_equal, vbus_ready: true }),
-        Transition::Attached(PowerRole::Sink)
+        Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert_eq!(step_after.orientation(), None);
     assert_eq!(step_after.sink_rp_level(), Some(RpValue::Default));
-    assert_eq!(step_after.transition(Event::CcChanged(dts_3a0_normal)), Transition::Uncommitted);
+    assert_eq!(step_after.transition(Event::CcChanged(dts_3a0_normal)), Step::Advanced(None));
     assert_eq!(
         step_after.transition(Event::DebounceExpired { cc: dts_3a0_normal, vbus_ready: false }),
-        Transition::SinkRpChanged(RpValue::Rp3_0A)
+        Step::Advanced(Some(Effect::NotifySinkRp(RpValue::Rp3_0A)))
     );
     assert_eq!(step_before.orientation(), step_after.orientation());
     assert_eq!(step_before.orientation(), None);
@@ -251,19 +257,19 @@ fn test_dts_sink_rp_changes_preserve_attached_orientation() {
     glitch_at_attach.sink_debug_accessory_mode = true;
     assert_eq!(
         glitch_at_attach.transition(Event::CcChanged(dts_def_mixed)),
-        Transition::Uncommitted
+        Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
     );
     assert_eq!(
         glitch_at_attach
             .transition(Event::DebounceExpired { cc: dts_3a0_reverse, vbus_ready: true }),
-        Transition::Attached(PowerRole::Sink)
+        Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert_eq!(glitch_at_attach.orientation(), Some(Orientation::Normal));
     assert_eq!(glitch_at_attach.sink_rp_level(), Some(RpValue::Default));
     assert_eq!(
         glitch_at_attach
             .transition(Event::DebounceExpired { cc: dts_def_mixed, vbus_ready: false }),
-        Transition::Uncommitted
+        Step::Advanced(None)
     );
     assert_eq!(glitch_at_attach.orientation(), Some(Orientation::Normal));
     assert_eq!(glitch_at_attach.sink_rp_level(), Some(RpValue::Default));
@@ -272,10 +278,13 @@ fn test_dts_sink_rp_changes_preserve_attached_orientation() {
     // `1.5/Default -> Default/1.5`) preserve the pre-step orientation, matching post-attach steps.
     let mut equal_rp_step = Machine::new();
     equal_rp_step.sink_debug_accessory_mode = true;
-    assert_eq!(equal_rp_step.transition(Event::CcChanged(dts_def_equal)), Transition::Uncommitted);
+    assert_eq!(
+        equal_rp_step.transition(Event::CcChanged(dts_def_equal)),
+        Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
+    );
     assert_eq!(
         equal_rp_step.transition(Event::DebounceExpired { cc: dts_def_mixed, vbus_ready: true }),
-        Transition::Attached(PowerRole::Sink)
+        Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert_eq!(equal_rp_step.orientation(), None);
     assert_eq!(equal_rp_step.sink_rp_level(), Some(RpValue::Default));
@@ -284,12 +293,12 @@ fn test_dts_sink_rp_changes_preserve_attached_orientation() {
     equal_rp_glitch.sink_debug_accessory_mode = true;
     assert_eq!(
         equal_rp_glitch.transition(Event::CcChanged(dts_1a5_normal)),
-        Transition::Uncommitted
+        Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
     );
     assert_eq!(
         equal_rp_glitch
             .transition(Event::DebounceExpired { cc: dts_1a5_reverse, vbus_ready: true }),
-        Transition::Attached(PowerRole::Sink)
+        Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert_eq!(equal_rp_glitch.orientation(), Some(Orientation::Normal));
     assert_eq!(equal_rp_glitch.sink_rp_level(), Some(RpValue::Rp1_5A));
@@ -305,11 +314,11 @@ fn test_dts_sink_rp_changes_preserve_attached_orientation() {
         stage: SinkStage::Steady,
     });
     assert_eq!(dts_machine.orientation(), Some(Orientation::Normal));
-    assert_eq!(dts_machine.transition(Event::CcChanged(dts_1a5_reverse)), Transition::Absorbed);
+    assert_eq!(dts_machine.transition(Event::CcChanged(dts_1a5_reverse)), Step::Absorbed);
     assert_eq!(dts_machine.orientation(), Some(Orientation::Normal));
 
-    assert_eq!(dts_machine.transition(Event::CcChanged(dts_3a0_normal)), Transition::Uncommitted);
-    assert_eq!(dts_machine.transition(Event::CcChanged(dts_3a0_reverse)), Transition::Uncommitted);
+    assert_eq!(dts_machine.transition(Event::CcChanged(dts_3a0_normal)), Step::Advanced(None));
+    assert_eq!(dts_machine.transition(Event::CcChanged(dts_3a0_reverse)), Step::Advanced(None));
     assert_eq!(
         dts_machine.phase,
         Phase::AttachedSnk {
@@ -320,15 +329,15 @@ fn test_dts_sink_rp_changes_preserve_attached_orientation() {
     );
     assert_eq!(
         dts_machine.transition(Event::DebounceExpired { cc: dts_3a0_reverse, vbus_ready: false }),
-        Transition::SinkRpChanged(RpValue::Rp3_0A)
+        Step::Advanced(Some(Effect::NotifySinkRp(RpValue::Rp3_0A)))
     );
     assert_eq!(dts_machine.orientation(), Some(Orientation::Normal));
 
-    assert_eq!(dts_machine.transition(Event::CcChanged(dts_def_equal)), Transition::Uncommitted);
-    assert_eq!(dts_machine.transition(Event::CcChanged(dts_def_mixed)), Transition::Absorbed);
+    assert_eq!(dts_machine.transition(Event::CcChanged(dts_def_equal)), Step::Advanced(None));
+    assert_eq!(dts_machine.transition(Event::CcChanged(dts_def_mixed)), Step::Absorbed);
     assert_eq!(
         dts_machine.transition(Event::DebounceExpired { cc: dts_def_equal, vbus_ready: false }),
-        Transition::SinkRpChanged(RpValue::Default)
+        Step::Advanced(Some(Effect::NotifySinkRp(RpValue::Default)))
     );
     assert_eq!(dts_machine.orientation(), Some(Orientation::Normal));
 }
@@ -346,22 +355,28 @@ fn test_rp_rise_at_attach_without_cc_changed_is_debounced() {
     };
 
     let mut machine = Machine::new();
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Uncommitted);
+    assert_eq!(
+        machine.transition(Event::CcChanged(snk_cc1)),
+        Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
+    );
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_cc1_1a5, vbus_ready: true }),
-        Transition::Attached(PowerRole::Sink)
+        Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert_eq!(machine.phase, debouncing_rp(snk_cc1, RpValue::Default, snk_cc1_1a5));
 
     let mut machine = Machine::new();
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Uncommitted);
+    assert_eq!(
+        machine.transition(Event::CcChanged(snk_cc1)),
+        Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
+    );
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_cc1, vbus_ready: false }),
-        Transition::Uncommitted
+        Step::Advanced(None)
     );
     assert_eq!(
         machine.transition(Event::VbusChanged { cc: snk_cc1_1a5, vbus_ready: true }),
-        Transition::Attached(PowerRole::Sink)
+        Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert_eq!(machine.phase, debouncing_rp(snk_cc1, RpValue::Default, snk_cc1_1a5));
 }
@@ -375,12 +390,15 @@ fn test_rp_steps_during_cc_debounce_commit_lowest_level() {
     let snk_cc1_3a0 = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
 
     let mut machine = Machine::new();
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1)), Transition::Uncommitted);
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Transition::Absorbed);
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Transition::Absorbed);
+    assert_eq!(
+        machine.transition(Event::CcChanged(snk_cc1)),
+        Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
+    );
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_1a5)), Step::Absorbed);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Step::Absorbed);
     assert_eq!(
         machine.transition(Event::DebounceExpired { cc: snk_cc1_3a0, vbus_ready: true }),
-        Transition::Attached(PowerRole::Sink)
+        Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert_eq!(machine.sink_rp_level(), Some(RpValue::Default));
 }

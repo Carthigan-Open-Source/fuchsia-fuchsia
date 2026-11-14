@@ -202,7 +202,10 @@ fn test_default_debounce_durations() {
     let snk_exit_debounce =
         fasync::MonotonicDuration::from_nanos(DEFAULT_T_PD_DEBOUNCE.into_nanos());
 
-    let tcpc = FakeTcpc::new_with_port(TypecPort::new(scope.to_handle()), open);
+    let tcpc = FakeTcpc::new_with_port(
+        TypecPort::new(scope.to_handle()).with_discharge_timeout(zx::BootDuration::INFINITE),
+        open,
+    );
     assert!(tcpc.port.debounce_gate.get().is_none());
 
     // 1. Trigger Sink attach: 1ms before `DEFAULT_T_CC_DEBOUNCE` the port is still in
@@ -319,7 +322,8 @@ async fn test_opt_in_sink_debug_and_unsupported_accessories() {
     let default_tcpc = FakeTcpc::new_with_port(
         TypecPort::new(scope.to_handle())
             .with_cc_debounce(zx::BootDuration::ZERO)
-            .with_pd_debounce(zx::BootDuration::ZERO),
+            .with_pd_debounce(zx::BootDuration::ZERO)
+            .with_discharge_timeout(zx::BootDuration::INFINITE),
         open,
     );
     default_tcpc.set_cc(snk_dbg);
@@ -445,10 +449,12 @@ async fn test_boot_attach_read_errors_fail_cleanly() {
 
     tcpc.set_cc(src_cc2);
     tcpc.set_vsafe0v(true);
-    tcpc.set_vsafe0v_err_once("vsafe0v read error");
+    let gate = tcpc.port.debounce_gate().lock().await;
     let before_unattached = tcpc.unattached_count.load(Ordering::SeqCst);
     tcpc.sync_initial_state(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
+    tcpc.set_vsafe0v_err_once("vsafe0v read error");
+    drop(gate);
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), before_unattached + 1);
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
@@ -502,15 +508,33 @@ async fn test_sync_initial_state_future_drop_completes_attach() {
 }
 
 /// Verifies that a cold-boot `sync_initial_state` while the TCPC is DRP-toggling still runs
-/// `on_unattached`.
+/// `on_unattached`, and that a cold-boot Sink attach (which skips `AttachWait`) stops VBUS
+/// discharge before `on_partner_attached`.
 #[fuchsia::test]
-async fn test_cold_boot_while_toggling_runs_on_unattached() {
+async fn test_cold_boot_unattached_and_sink_attach_disarm_discharge() {
     let scope = fasync::Scope::new();
 
     let toggling = FakeTcpc::new(&scope, CcStatus::LOOKING4CONNECTION);
     toggling.sync_initial_state(None).await.unwrap();
     assert_eq!(toggling.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(toggling.unattached_count.load(Ordering::SeqCst), 1);
+
+    let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
+    let unsynced = FakeTcpc::new(&scope, snk_cc1);
+    unsynced.sync_initial_state(None).await.unwrap();
+    assert_eq!(unsynced.typec_state(), TypecState::AttachedSnk);
+    assert!(!unsynced.is_vbus_discharge_armed());
+    assert_eq!(*unsynced.discharge_writes.lock(), vec![false]);
+
+    let attached = FakeTcpc::new(&scope, CcStatus::default());
+    attached.set_vsafe0v(false);
+    attached.sync_initial_state(None).await.unwrap();
+    assert!(attached.is_vbus_discharge_armed());
+    attached.set_cc(snk_cc1);
+    attached.sync_initial_state(None).await.unwrap();
+    assert_eq!(attached.typec_state(), TypecState::AttachedSnk);
+    assert!(!attached.is_vbus_discharge_armed());
+    assert_eq!(*attached.discharge_writes.lock(), vec![true, false]);
 }
 
 /// Verifies that each debounce uses its own configured duration: `tCCDebounce` for attach,

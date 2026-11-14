@@ -6,7 +6,7 @@
 //! - [`PortController`]: hardware mechanism (CC and VBUS register operations), kept separate from
 //!   policy so register-layer crates can implement it independently of board wiring.
 //! - [`Typec`]: board and product policy (embedding [`TypecPort`] and handling attach, Sink `Rp`,
-//!   detach, and unattached transitions).
+//!   detach, unattached, and `vSafe0V` notifications).
 //! - [`TypecExt`]: blanket-implemented entry points and queries callers invoke on the driver,
 //!   kept separate from [`Typec`] so drivers cannot override state-machine invariants.
 
@@ -38,6 +38,40 @@ pub trait PortController: Send + Sync + 'static {
     /// `vSinkDisconnect` (`0.8 V`–`3.67 V`, R2.5 Table 4-3; `< 3.5 V` in TCPCI) for VBUS-loss
     /// disconnect (`Attached.SNK -> Unattached.SNK`, §4.5.2.2.5.2).
     fn is_vbus_present(&self) -> impl Future<Output = Result<bool>> + Send;
+
+    /// Starts or stops applying a load that discharges VBUS toward `vSafe0V`, returning whether
+    /// software-controlled discharge is now armed (`Ok(false)` when disarmed or when the hardware
+    /// lacks a controllable discharge load, such as TCPCI `DEVICE_CAPABILITIES_1.ForceDischarge =
+    /// 0`).
+    ///
+    /// [`TypecPort`] arms discharge when entering `Unattached` or `AttachWait.SRC` (USB Type-C
+    /// R2.5 §4.5.2.2.8.1) with residual VBUS above `vSafe0V`, re-arms on a `vSafe0V` bounce, and
+    /// disarms on `AttachWait.SNK`, at attach, and once `vSafe0V` is debounced (or on
+    /// [`TypecPort::with_discharge_timeout`]). On edge-triggered hardware like TCPCI
+    /// `POWER_CONTROL.ForceDischarge` (TCPCI Rev 2.0 Ver 1.3 §4.4.5.4.3, §4.4.18.2),
+    /// implementations must always produce a `0 -> 1` edge when `armed = true` (clearing the bit
+    /// first if already set). [`TypecPort`] caches the last confirmed state, so drivers must not
+    /// reset controller power-path registers directly.
+    fn write_vbus_discharge(&self, _armed: bool) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(false) }
+    }
+
+    /// Opens or closes the path from VBUS to the system load (TCPCI `COMMAND.SinkVbus` /
+    /// `DisableSinkVbus`), returning whether a controller-managed sink path is now open
+    /// (`Ok(false)` when closed or when VBUS sinking is managed externally).
+    ///
+    /// [`TypecPort`] opens the path before [`Typec::on_partner_attached`] on `Attached.SNK` and
+    /// closes it on detach, `AttachWait.SRC`, and `Unattached`. Controllers whose `SinkVbus` gates
+    /// power-path FETs must keep a hardware input-current ceiling `<= 500 mA` (Default USB Power,
+    /// USB Type-C R2.5 Table 4-20) until `on_partner_attached` configures the committed `Rp` limit.
+    /// Because `DisableSinkVbus` (`0x44`) may also discharge VBUS to `vSafe0V` (TCPCI Rev 2.0 Ver
+    /// 1.3 §4.4.8 Table 4-27), [`TypecPort`] skips closing across `AttachWait.SNK`, held Sink
+    /// attaches, and non-detach `Unattached` entries on live partner VBUS until VBUS drops.
+    /// [`TypecPort`] caches the last confirmed state; defaults to `Ok(false)` when managed
+    /// externally.
+    fn write_vbus_sink(&self, _enable: bool) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(false) }
+    }
 }
 
 /// Board and product policy a driver implements to integrate [`TypecPort`]: the state container
@@ -55,7 +89,9 @@ pub trait Typec: PortController {
     /// Returns a reference to the driver's [`TypecPort`] state container.
     fn typec(&self) -> &TypecPort;
 
-    /// Invoked when the port returns to `Unattached`.
+    /// Invoked when the port returns to `Unattached`, after updating the sink path and VBUS
+    /// discharge (see [`TypecExt::is_vbus_discharge_armed`]; attach-debounce read-error recovery
+    /// leaves both unchanged so live partner VBUS is not disturbed).
     fn on_unattached(&self) -> impl Future<Output = ()> + Send {
         async {}
     }
@@ -66,9 +102,12 @@ pub trait Typec: PortController {
     /// [`PowerRole::Sink`], read the initial committed `Rp` advertisement via
     /// [`TypecExt::sink_rp_level`]; later changes arrive via [`Self::on_sink_rp_changed`].
     ///
-    /// On `Err`, the port holds the partner in `AttachWait` until its CC terminations change and
-    /// does not call [`Self::on_partner_detached`], so retry transient bus errors internally and
-    /// undo any partial setup before returning `Err` for an unrecoverable fault.
+    /// On `Err`, the port holds the partner in `AttachWait` until its CC terminations change
+    /// (including across VBUS power cycles while `Rp` stays asserted) and does not call
+    /// [`Self::on_partner_detached`], so retry transient bus errors internally and undo any
+    /// partial setup before returning `Err` for an unrecoverable fault. For [`PowerRole::Sink`],
+    /// the sink path stays open while partner VBUS remains present (closing once VBUS drops or the
+    /// partner detaches), so keep a safe hardware input-current ceiling.
     fn on_partner_attached(
         &self,
         _role: PowerRole,
@@ -97,6 +136,18 @@ pub trait Typec: PortController {
         &self,
         _wake_lease: Option<&zx::EventPair>,
     ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
+    /// Informational notification invoked in `Unattached` once an armed VBUS discharge disarms at
+    /// `vSafe0V` (after [`TypecPort::with_vsafe0v_debounce`], or when
+    /// [`TypecPort::with_discharge_timeout`] samples `vSafe0V`).
+    ///
+    /// Not invoked when `Unattached` is entered already at `vSafe0V`, when
+    /// [`PortController::write_vbus_discharge`] reports `Ok(false)` (unsupported), or when the
+    /// discharge timeout stops discharge above `vSafe0V`, so do not gate connection detection solely
+    /// on this hook.
+    fn on_vsafe0v(&self, _wake_lease: Option<&zx::EventPair>) -> impl Future<Output = ()> + Send {
         async {}
     }
 }
@@ -141,12 +192,19 @@ pub trait TypecExt: Typec {
     }
 
     /// Processes a hardware VBUS status change interrupt:
-    /// - In `AttachWait.SRC`: qualifies Source attach once VBUS drops to 0 V (`vSafe0V`).
+    /// - In `AttachWait.SRC`: qualifies Source attach once VBUS drops to 0 V (`vSafe0V`), or
+    ///   debounces `vSafe0V` to disarm residual VBUS discharge while `tCCDebounce` or a hold is
+    ///   active.
     /// - In `AttachWait.SNK`: qualifies Sink attach once [`PortController::is_vbus_present`]
-    ///   reports VBUS.
+    ///   reports VBUS, or closes a held Sink's open sink path once VBUS drops.
     /// - In `Attached.SNK` / `DebugAccessory.SNK`: immediately detaches the port if VBUS falls
     ///   below `vSinkDisconnect` (returning any `CC_STATUS` read error after completing the
     ///   detach).
+    /// - In `Unattached`: closes an open sink path preserved on live VBUS once VBUS drops, disarms
+    ///   VBUS discharge if live external VBUS arrives after VBUS was already below `vVBUSPresent`
+    ///   (or after a failed disarm), and if residual VBUS discharge is armed at `vSafe0V`, starts a
+    ///   [`TypecPort::with_vsafe0v_debounce`] timer that re-verifies `vSafe0V`, stops VBUS
+    ///   discharge, and invokes [`Typec::on_vsafe0v`].
     fn handle_vbus_change(
         self: &Arc<Self>,
         wake_lease: Option<zx::EventPair>,
@@ -158,12 +216,12 @@ pub trait TypecExt: Typec {
     }
 
     /// Synchronizes port state once during driver startup with initial hardware `CC_STATUS`, when a
-    /// partner may already be attached (e.g. at cold boot). Commits a Source partner
-    /// (`Attached.SNK` / `DebugAccessory.SNK`) without `tCCDebounce` when VBUS is present
-    /// (otherwise debouncing `tCCDebounce`); a Sink partner still gets `tCCDebounce` (R2.5
-    /// §4.5.2.2.8.2); with no partner, runs [`Typec::on_unattached`]. Callers should use
-    /// [`Self::handle_cc_status`] and [`Self::handle_vbus_change`] at runtime so `tCCDebounce` is
-    /// enforced.
+    /// partner may already be attached (e.g. at cold boot). Commits `Attached.SNK` /
+    /// `DebugAccessory.SNK` from `Unattached` or a pending `AttachWait.SNK` without `tCCDebounce`
+    /// when a VBUS-supplying Source partner is present (otherwise debouncing `tCCDebounce`); a Sink
+    /// partner still gets `tCCDebounce` (R2.5 §4.5.2.2.8.2); with no partner, runs
+    /// [`Typec::on_unattached`]. Callers should use [`Self::handle_cc_status`] and
+    /// [`Self::handle_vbus_change`] at runtime so `tCCDebounce` is enforced.
     fn sync_initial_state(
         self: &Arc<Self>,
         wake_lease: Option<zx::EventPair>,
@@ -216,6 +274,12 @@ pub trait TypecExt: Typec {
         self.typec().state.lock().machine.visible_cc_status()
     }
 
+    /// Returns `true` if VBUS discharge is armed, or if disarming through
+    /// [`PortController::write_vbus_discharge`] failed.
+    fn is_vbus_discharge_armed(&self) -> bool {
+        self.typec().state.lock().runner.hw.vbus_discharge.is_enabled()
+    }
+
     /// Returns `true` if the port's CC terminations are currently disabled.
     fn is_disabled(&self) -> bool {
         self.typec().state.lock().machine.is_disabled()
@@ -248,7 +312,7 @@ pub trait TypecExt: Typec {
 
     /// Records the port's Type-C state and debounce telemetry properties onto `node`.
     fn record_typec_inspect(&self, node: &fuchsia_inspect::Node) {
-        crate::inspect::record(&self.typec().state.lock(), node);
+        crate::inspect::record(self.typec(), node);
     }
 
     /// Returns `true` if a debounce timer or async operation is currently in flight.

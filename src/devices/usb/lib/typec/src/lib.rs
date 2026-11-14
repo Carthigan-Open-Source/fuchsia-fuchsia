@@ -16,6 +16,7 @@ mod actor;
 mod cc;
 mod inspect;
 mod port;
+mod power;
 mod runner;
 mod state;
 mod typec;

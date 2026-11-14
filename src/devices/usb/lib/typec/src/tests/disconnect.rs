@@ -26,6 +26,8 @@ async fn test_sink_and_source_debounce() {
         attach_count: 0u64,
         disconnect_count: 0u64,
         debounce_cancelled_count: 0u64,
+        vbus_discharge_armed: false,
+        vbus_sink_enabled: false,
         pending_timer: "none",
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
@@ -107,6 +109,8 @@ async fn test_sink_and_source_debounce() {
         attach_count: 2u64,
         disconnect_count: 1u64,
         debounce_cancelled_count: 2u64,
+        vbus_discharge_armed: false,
+        vbus_sink_enabled: false,
         pending_timer: "none",
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
@@ -505,7 +509,8 @@ async fn test_on_unattached_hook_on_role_switch_and_detach() {
     let audio_tcpc = FakeTcpc::new_with_port(
         TypecPort::new(scope.to_handle())
             .with_cc_debounce(zx::BootDuration::ZERO)
-            .with_pd_debounce(zx::BootDuration::ZERO),
+            .with_pd_debounce(zx::BootDuration::ZERO)
+            .with_discharge_timeout(zx::BootDuration::INFINITE),
         CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRa),
     );
     let (cc_hold, cc_started_rx) = audio_tcpc.cc_read.arm().await;

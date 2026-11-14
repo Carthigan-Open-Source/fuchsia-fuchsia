@@ -86,6 +86,8 @@ async fn test_attach_debounce_cancellation_and_pin_swap() {
         attach_count: 1u64,
         disconnect_count: 0u64,
         debounce_cancelled_count: 3u64,
+        vbus_discharge_armed: false,
+        vbus_sink_enabled: false,
         pending_timer: "none",
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,

@@ -6,6 +6,110 @@
 
 use super::*;
 
+/// Returns `true` once the peer handle of `observer` has closed.
+pub(in crate::tests) fn is_lease_closed(observer: &zx::EventPair) -> bool {
+    match observer
+        .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+        .to_result()
+    {
+        Ok(signals) => signals.contains(zx::Signals::EVENTPAIR_PEER_CLOSED),
+        Err(zx::Status::TIMED_OUT) => false,
+        Err(status) => panic!("unexpected wait_one status: {status:?}"),
+    }
+}
+
+/// Fake-time test harness driving [`FakeTcpc`] and its background `Scope` tasks deterministically.
+pub(in crate::tests) struct FakeTimeHarness {
+    pub(in crate::tests) tcpc: Arc<FakeTcpc>,
+    // Declared before `exec` so spawned `Scope` timers drop before their `TestExecutor`.
+    pub(in crate::tests) scope: Option<fasync::Scope>,
+    pub(in crate::tests) exec: fasync::TestExecutor,
+}
+
+impl FakeTimeHarness {
+    pub(in crate::tests) fn new(
+        initial_cc: CcStatus,
+        configure: impl FnOnce(TypecPort) -> TypecPort,
+    ) -> Self {
+        let exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+        let scope = fasync::Scope::new();
+        let port = configure(
+            TypecPort::new(scope.to_handle())
+                .with_cc_debounce(zx::BootDuration::ZERO)
+                .with_pd_debounce(zx::BootDuration::ZERO)
+                .with_rp_value_change(zx::BootDuration::ZERO)
+                .with_vsafe0v_debounce(zx::BootDuration::ZERO)
+                .with_discharge_timeout(zx::BootDuration::INFINITE)
+                .with_sink_debug_accessory_mode(true),
+        );
+        let tcpc = FakeTcpc::new_with_port(port, initial_cc);
+        Self { tcpc, scope: Some(scope), exec }
+    }
+
+    pub(in crate::tests) fn run<T>(&mut self, fut: impl Future<Output = T>) -> T {
+        let mut fut = pin!(fut);
+        match self.exec.run_until_stalled(&mut fut) {
+            Poll::Ready(val) => {
+                self.flush();
+                val
+            }
+            Poll::Pending => panic!("expected future to complete without stalling"),
+        }
+    }
+
+    pub(in crate::tests) fn flush(&mut self) {
+        let _ = self.exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
+    }
+
+    pub(in crate::tests) fn sync(&mut self, lease: Option<zx::EventPair>) -> Result<()> {
+        let tcpc = Arc::clone(&self.tcpc);
+        self.run(async move { tcpc.sync_initial_state(lease).await })
+    }
+
+    pub(in crate::tests) fn cc_alert(
+        &mut self,
+        cc: CcStatus,
+        lease: Option<zx::EventPair>,
+    ) -> Result<()> {
+        self.tcpc.set_cc(cc);
+        let tcpc = Arc::clone(&self.tcpc);
+        self.run(async move { tcpc.handle_cc_status(lease).await })
+    }
+
+    pub(in crate::tests) fn vbus_alert(&mut self, lease: Option<zx::EventPair>) -> Result<()> {
+        let tcpc = Arc::clone(&self.tcpc);
+        self.run(async move { tcpc.handle_vbus_change(lease).await })
+    }
+
+    /// Advances fake time by `duration`, returning whether any timer expired and flushing woken
+    /// scope tasks.
+    pub(in crate::tests) fn advance(&mut self, duration: zx::BootDuration) -> bool {
+        self.flush();
+        let delta = fasync::MonotonicDuration::from_nanos(duration.into_nanos());
+        self.exec.set_fake_time(self.exec.now() + delta);
+        let woke = self.exec.wake_expired_timers();
+        if woke {
+            self.flush();
+        }
+        woke
+    }
+
+    /// Asserts that no timer expires `1ns` before `duration` and that a timer expires on the final
+    /// `1ns` of `duration`.
+    pub(in crate::tests) fn advance_to_expiry(&mut self, duration: zx::BootDuration) {
+        const ONE_NS: zx::BootDuration = zx::BootDuration::from_nanos(1);
+        assert!(!self.advance(duration - ONE_NS), "timer expired before {duration:?}");
+        assert!(self.advance(ONE_NS), "expected timer to expire at {duration:?}");
+    }
+
+    pub(in crate::tests) fn cancel_scope(&mut self) {
+        let scope = self.scope.take().expect("scope already cancelled");
+        let mut fut = pin!(scope.cancel());
+        assert_matches!(self.exec.run_until_stalled(&mut fut), Poll::Ready(()));
+    }
+}
+
 pub(in crate::tests) async fn poll_until_oneshot<F: Future>(
     fut: Pin<&mut F>,
     rx: oneshot::Receiver<()>,
@@ -128,6 +232,19 @@ pub(in crate::tests) struct FakeTcpc {
     pub(in crate::tests) yield_in_callbacks: AtomicBool,
     pub(in crate::tests) active_callbacks: Arc<AtomicUsize>,
     pub(in crate::tests) fail_attach: AtomicBool,
+    pub(in crate::tests) supports_vbus_discharge: AtomicBool,
+    pub(in crate::tests) fail_discharge_write: AtomicBool,
+    pub(in crate::tests) fail_discharge_write_once: AtomicBool,
+    pub(in crate::tests) discharge_stuck_on: AtomicBool,
+    pub(in crate::tests) fail_sink_write: AtomicBool,
+    pub(in crate::tests) fail_sink_write_once: AtomicBool,
+    pub(in crate::tests) supports_vbus_sink: AtomicBool,
+    pub(in crate::tests) sink_stuck_open: AtomicBool,
+    pub(in crate::tests) hw_discharge: Mutex<Option<bool>>,
+    pub(in crate::tests) hw_discharge_bleeding: AtomicBool,
+    pub(in crate::tests) hw_sink: Mutex<Option<bool>>,
+    pub(in crate::tests) discharge_writes: Mutex<Vec<bool>>,
+    pub(in crate::tests) sink_writes: Mutex<Vec<bool>>,
     pub(in crate::tests) cc_read: Gate,
     pub(in crate::tests) attach: Gate,
     pub(in crate::tests) detach: Gate,
@@ -147,6 +264,13 @@ impl FakeTcpc {
             state.reset_to_disconnected();
         }
         self.vbus.lock().override_level = None;
+        self.supports_vbus_discharge.store(true, Ordering::SeqCst);
+        self.discharge_stuck_on.store(false, Ordering::SeqCst);
+        self.supports_vbus_sink.store(true, Ordering::SeqCst);
+        self.sink_stuck_open.store(false, Ordering::SeqCst);
+        *self.hw_discharge.lock() = None;
+        self.hw_discharge_bleeding.store(false, Ordering::SeqCst);
+        *self.hw_sink.lock() = None;
     }
 
     pub(in crate::tests) fn new(scope: &fasync::Scope, initial_cc: CcStatus) -> Arc<Self> {
@@ -155,6 +279,8 @@ impl FakeTcpc {
                 .with_cc_debounce(zx::BootDuration::ZERO)
                 .with_pd_debounce(zx::BootDuration::ZERO)
                 .with_rp_value_change(zx::BootDuration::ZERO)
+                .with_vsafe0v_debounce(zx::BootDuration::ZERO)
+                .with_discharge_timeout(zx::BootDuration::INFINITE)
                 .with_sink_debug_accessory_mode(true),
             initial_cc,
         )
@@ -175,6 +301,19 @@ impl FakeTcpc {
             yield_in_callbacks: AtomicBool::new(false),
             active_callbacks: Arc::new(AtomicUsize::new(0)),
             fail_attach: AtomicBool::new(false),
+            supports_vbus_discharge: AtomicBool::new(true),
+            fail_discharge_write: AtomicBool::new(false),
+            fail_discharge_write_once: AtomicBool::new(false),
+            discharge_stuck_on: AtomicBool::new(false),
+            fail_sink_write: AtomicBool::new(false),
+            fail_sink_write_once: AtomicBool::new(false),
+            supports_vbus_sink: AtomicBool::new(true),
+            sink_stuck_open: AtomicBool::new(false),
+            hw_discharge: Mutex::new(None),
+            hw_discharge_bleeding: AtomicBool::new(false),
+            hw_sink: Mutex::new(None),
+            discharge_writes: Mutex::new(Vec::new()),
+            sink_writes: Mutex::new(Vec::new()),
             cc_read: Gate::new(),
             attach: Gate::new(),
             detach: Gate::new(),
@@ -198,10 +337,15 @@ impl FakeTcpc {
     }
 
     pub(in crate::tests) fn set_vsafe0v(&self, is_vsafe0v: bool) {
-        let mut vbus = self.vbus.lock();
-        vbus.vsafe0v_err = None;
-        vbus.override_level = None;
-        vbus.residual_gap = !is_vsafe0v;
+        {
+            let mut vbus = self.vbus.lock();
+            vbus.vsafe0v_err = None;
+            vbus.override_level = None;
+            vbus.residual_gap = !is_vsafe0v;
+        }
+        if self.current_vbus_level() == VbusLevel::Safe0V {
+            self.hw_discharge_bleeding.store(false, Ordering::SeqCst);
+        }
     }
 
     pub(in crate::tests) fn set_vsafe0v_err(&self, msg: &'static str) {
@@ -213,17 +357,27 @@ impl FakeTcpc {
     }
 
     pub(in crate::tests) fn set_vbus_present(&self, is_present: bool) {
-        let mut vbus = self.vbus.lock();
-        vbus.vbus_present_err = None;
-        vbus.override_level = None;
-        vbus.partner_drives_vbus = is_present;
+        {
+            let mut vbus = self.vbus.lock();
+            vbus.vbus_present_err = None;
+            vbus.override_level = None;
+            vbus.partner_drives_vbus = is_present;
+        }
+        if self.current_vbus_level() == VbusLevel::Safe0V {
+            self.hw_discharge_bleeding.store(false, Ordering::SeqCst);
+        }
     }
 
     pub(in crate::tests) fn set_vbus_level(&self, level: VbusLevel) {
-        let mut vbus = self.vbus.lock();
-        vbus.vsafe0v_err = None;
-        vbus.vbus_present_err = None;
-        vbus.override_level = Some(level);
+        {
+            let mut vbus = self.vbus.lock();
+            vbus.vsafe0v_err = None;
+            vbus.vbus_present_err = None;
+            vbus.override_level = Some(level);
+        }
+        if level == VbusLevel::Safe0V {
+            self.hw_discharge_bleeding.store(false, Ordering::SeqCst);
+        }
     }
 
     pub(in crate::tests) fn set_vbus_present_err(&self, msg: &'static str) {
@@ -237,6 +391,38 @@ impl FakeTcpc {
     pub(in crate::tests) fn current_vbus_level(&self) -> VbusLevel {
         let partner_rp = has_partner_rp(*self.raw_cc.lock());
         self.vbus.lock().level(partner_rp)
+    }
+
+    /// Asserts cross-register hardware-model invariants across `typec_state`, `vbus_sourced`,
+    /// `hw_discharge`, and `hw_sink`.
+    pub(in crate::tests) fn assert_tcpci_invariants(&self) {
+        let state = self.typec_state();
+        let hw_discharge = *self.hw_discharge.lock();
+        let hw_sink = *self.hw_sink.lock();
+        let expected_sink = |open| self.supports_vbus_sink.load(Ordering::SeqCst).then_some(open);
+        if self.vbus_sourced.load(Ordering::SeqCst) {
+            assert_eq!(state, TypecState::AttachedSrc);
+            assert_eq!(hw_sink, expected_sink(false));
+            assert_ne!(hw_discharge, Some(true));
+        }
+        match state {
+            TypecState::AttachedSrc => {
+                assert_eq!(hw_sink, expected_sink(false));
+                assert_ne!(hw_discharge, Some(true));
+                assert!(!self.is_vbus_discharge_armed());
+            }
+            TypecState::AttachedSnk | TypecState::DebugAccessorySnk => {
+                assert_eq!(hw_sink, expected_sink(true));
+                assert_ne!(
+                    self.port.state.lock().runner.hw.vbus_discharge,
+                    PowerPathState::Enabled { confirmed: true }
+                );
+            }
+            _ => {}
+        }
+        if !self.port.state.lock().machine.sink_debug_accessory_mode {
+            assert_eq!(self.accessory(), None);
+        }
     }
 }
 
@@ -260,6 +446,9 @@ impl PortController for FakeTcpc {
             Some(msg) => Err(msg),
             None => Ok(self.current_vbus_level() == VbusLevel::Safe0V),
         };
+        if matches!(sample, Ok(true)) {
+            self.hw_discharge_bleeding.store(false, Ordering::SeqCst);
+        }
         self.vsafe0v_read.pass().await;
         sample.map_err(|msg| anyhow::anyhow!("{msg}"))
     }
@@ -275,6 +464,38 @@ impl PortController for FakeTcpc {
         };
         self.vbus_present_read.pass().await;
         sample.map_err(|msg| anyhow::anyhow!("{msg}"))
+    }
+
+    async fn write_vbus_discharge(&self, armed: bool) -> Result<bool> {
+        if self.fail_discharge_write_once.swap(false, Ordering::SeqCst)
+            || self.fail_discharge_write.load(Ordering::SeqCst)
+        {
+            return Err(anyhow::anyhow!("simulated POWER_CONTROL write failure"));
+        }
+        if !self.supports_vbus_discharge.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let active = armed || self.discharge_stuck_on.load(Ordering::SeqCst);
+        *self.hw_discharge.lock() = Some(active);
+        self.hw_discharge_bleeding
+            .store(active && self.current_vbus_level() != VbusLevel::Safe0V, Ordering::SeqCst);
+        self.discharge_writes.lock().push(armed);
+        Ok(active)
+    }
+
+    async fn write_vbus_sink(&self, enable: bool) -> Result<bool> {
+        if self.fail_sink_write_once.swap(false, Ordering::SeqCst)
+            || self.fail_sink_write.load(Ordering::SeqCst)
+        {
+            return Err(anyhow::anyhow!("simulated SinkVbus write failure"));
+        }
+        if !self.supports_vbus_sink.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let open = enable || self.sink_stuck_open.load(Ordering::SeqCst);
+        *self.hw_sink.lock() = Some(open);
+        self.sink_writes.lock().push(enable);
+        Ok(open)
     }
 }
 
@@ -307,6 +528,16 @@ impl Typec for FakeTcpc {
         wake_lease: Option<&zx::EventPair>,
     ) -> Result<()> {
         let _guard = ActiveCallbackGuard::enter(&self.active_callbacks);
+        let expected_sink = |open| self.supports_vbus_sink.load(Ordering::SeqCst).then_some(open);
+        match role {
+            PowerRole::Source => {
+                assert_eq!(*self.hw_sink.lock(), expected_sink(false));
+                assert_ne!(*self.hw_discharge.lock(), Some(true));
+            }
+            PowerRole::Sink => {
+                assert_eq!(*self.hw_sink.lock(), expected_sink(true));
+            }
+        }
         if self.reentrant_query_in_callbacks.load(Ordering::SeqCst) {
             let _ = self.sample_attachable_role().await.unwrap();
             let _ = self.typec_state();
@@ -337,5 +568,10 @@ impl Typec for FakeTcpc {
         }
         self.vbus_sourced.store(false, Ordering::SeqCst);
         self.events.lock().push(format!("detached:lease={}", wake_lease.is_some()));
+    }
+
+    async fn on_vsafe0v(&self, wake_lease: Option<&zx::EventPair>) {
+        let _guard = ActiveCallbackGuard::enter(&self.active_callbacks);
+        self.events.lock().push(format!("vsafe0v:lease={}", wake_lease.is_some()));
     }
 }

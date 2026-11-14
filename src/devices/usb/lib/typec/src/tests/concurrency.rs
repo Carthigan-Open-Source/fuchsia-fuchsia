@@ -12,6 +12,7 @@ const RANDOM_CHOICE_COUNT: u64 = 8;
 const RANDOM_VBUS_CHOICE_COUNT: u64 = 5;
 const RANDOM_CC_ERR_PERIOD: u64 = 8;
 const RANDOM_FAIL_ATTACH_PERIOD: u64 = 11;
+const RANDOM_FAIL_POWER_WRITE_PERIOD: u64 = 13;
 const RANDOM_SEED: u64 = 0x5eed_cafe_d00d_beef;
 
 /// Verifies that dropping the driver mid-attach debounce frees the
@@ -483,6 +484,8 @@ async fn test_randomized_state_machine_invariants() {
         let port = TypecPort::new(scope.to_handle())
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
+            .with_rp_value_change(zx::BootDuration::ZERO)
+            .with_discharge_timeout(zx::BootDuration::INFINITE)
             .with_sink_debug_accessory_mode(cfg_idx & 1 != 0);
         let tcpc = FakeTcpc::new_with_port(port, CcStatus::LOOKING4CONNECTION);
         tcpc.yield_in_callbacks.store(true, Ordering::SeqCst);
@@ -506,6 +509,10 @@ async fn test_randomized_state_machine_invariants() {
                 _ => tcpc.set_vbus_present_err("simulated vbus_present read error"),
             }
             tcpc.fail_attach.store(next_u64() % RANDOM_FAIL_ATTACH_PERIOD == 0, Ordering::SeqCst);
+            tcpc.fail_sink_write
+                .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
+            tcpc.fail_discharge_write
+                .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
 
             match choice {
                 0..=3 => {
@@ -527,9 +534,7 @@ async fn test_randomized_state_machine_invariants() {
                 }
             }
 
-            if !tcpc.port.state.lock().machine.sink_debug_accessory_mode {
-                assert_eq!(tcpc.accessory(), None);
-            }
+            tcpc.assert_tcpci_invariants();
 
             if step % RANDOM_OVERLAP_WINDOW == RANDOM_OVERLAP_WINDOW - 1
                 || step == RANDOM_STEPS_PER_CONFIG - 1

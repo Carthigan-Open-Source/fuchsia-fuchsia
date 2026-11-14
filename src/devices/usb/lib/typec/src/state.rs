@@ -128,6 +128,16 @@ impl Machine {
         matches!(self.phase, Phase::AttachWait { stage: AttachWaitStage::Held, .. })
     }
 
+    /// Returns `true` while a Sink partner is held in `AttachWait.SNK` until its terminations
+    /// change.
+    pub(crate) const fn is_held_sink(&self) -> bool {
+        !self.disabled
+            && matches!(
+                self.phase,
+                Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held }
+            )
+    }
+
     /// Returns the externally visible `CC_STATUS` (`Open` while disabled).
     pub(crate) fn visible_cc_status(&self) -> CcStatus {
         if self.disabled { CcStatus::default() } else { self.cc_status }
@@ -239,13 +249,13 @@ impl Machine {
 
     /// Enters `Phase::Unattached`, clearing any pre-`Unattached` partner termination from
     /// [`Self::cc_status`] and reporting whether one was present (`resample_cc`).
-    fn enter_unattached(&mut self, detached: bool) -> Transition {
+    fn enter_unattached(&mut self, detached_from: Option<PowerRole>) -> Step {
         let resample_cc = self.classify(self.cc_status).is_some();
         if resample_cc {
             self.cc_status = CcStatus::default();
         }
         self.set_phase(Phase::Unattached);
-        Transition::Unattached { detached, resample_cc }
+        Step::Advanced(Some(Effect::EnterUnattached { detached_from, resample_cc }))
     }
 
     /// Settles `phase` when cancelling an uncommitted debounce (`AttachedSrc { disconnecting: true
@@ -299,9 +309,9 @@ impl Machine {
     }
 
     /// Advances the state machine on `event` by dispatching on the current [`Phase`].
-    pub(crate) fn transition(&mut self, event: Event) -> Transition {
+    pub(crate) fn transition(&mut self, event: Event) -> Step {
         if self.ignores_event(event) {
-            return Transition::Absorbed;
+            return Step::Absorbed;
         }
         let cc = event.cc();
         let prev_cc = std::mem::replace(&mut self.cc_status, cc);
@@ -329,8 +339,8 @@ impl Machine {
         match event {
             Event::DebounceExpired { .. } => self.phase.debounce_timer().is_none(),
             Event::VbusChanged { vbus_ready, .. } => !matches!(
-                self.vbus_change_target(),
-                Some(target) if target.expect_ready == vbus_ready
+                (self.vbus_action(), vbus_ready),
+                (VbusAction::QualifyAttach(_), true) | (VbusAction::CheckSinkDisconnect, false)
             ),
             // Ignore intermediate hardware DRP toggle samples (`Looking4Connection == 1`) while
             // `Unattached`.
@@ -346,19 +356,19 @@ impl Machine {
         stage: AttachWaitStage,
         event: Event,
         prev_cc: CcStatus,
-    ) -> Transition {
+    ) -> Step {
         match (stage, event) {
             // Keep the `tPDDebounce` exit timer running while CC remains Open/toggling.
             (AttachWaitStage::DebouncingSnkExit, Event::CcChanged(cc))
                 if self.classify(cc).is_none() =>
             {
-                Transition::Absorbed
+                Step::Absorbed
             }
             // `tPDDebounce` elapsed with CC still Open (USB Type-C R2.5 §4.5.2.2.4.2).
             (AttachWaitStage::DebouncingSnkExit, Event::DebounceExpired { cc, .. })
                 if self.classify(cc).is_none() =>
             {
-                self.enter_unattached(false)
+                self.enter_unattached(None)
             }
             // A held partner stays held until its terminations change.
             (AttachWaitStage::Held, Event::CcChanged(cc))
@@ -368,7 +378,7 @@ impl Machine {
                         Some(ClassifiedPartner { role: r, attachable: false }) if r == role
                     ) =>
             {
-                Transition::Absorbed
+                Step::Absorbed
             }
             // Same-pin `Rp` value or `Ra` change does not reset `tCCDebounce` or VBUS wait; a
             // new `Rp` level must still be stable for `tRpValueChange` once attached.
@@ -377,7 +387,7 @@ impl Machine {
                 Event::CcChanged(cc),
             ) if self.matches_partner(role, prev_cc, cc) => {
                 self.note_sink_attach_sample(role, prev_cc, cc);
-                Transition::Absorbed
+                Step::Absorbed
             }
             // `tCCDebounce` elapsed: commit if VBUS is qualified (`vSafe0V` / `vVBUSPresent`),
             // otherwise wait in `AttachWait` for `Event::VbusChanged`.
@@ -392,7 +402,7 @@ impl Machine {
                         role,
                         stage: AttachWaitStage::WaitingForVbus,
                     });
-                    Transition::Uncommitted
+                    Step::Advanced(None)
                 }
             }
             // VBUS became qualified after `tCCDebounce` had already completed.
@@ -422,7 +432,7 @@ impl Machine {
         committed_cc: CcStatus,
         disconnecting: bool,
         event: Event,
-    ) -> Transition {
+    ) -> Step {
         match event {
             // Partner `Rd` still present on the monitored CC pin: cancel any pending
             // `tSRCDisconnect` debounce.
@@ -435,35 +445,31 @@ impl Machine {
                         cc_status: committed_cc,
                         disconnecting: false,
                     });
-                    Transition::Uncommitted
+                    Step::Advanced(None)
                 } else {
-                    Transition::Absorbed
+                    Step::Absorbed
                 }
             }
             // Keep the running `tSRCDisconnect` timer across non-matching CC bounces.
-            Event::CcChanged(_) if disconnecting => Transition::Absorbed,
+            Event::CcChanged(_) if disconnecting => Step::Absorbed,
             // Source partner `Rd` lost on the active CC pin: start `tSRCDisconnect` (R2.5
             // §4.5.2.2.9.2).
             Event::CcChanged(_) => {
                 self.set_phase(Phase::AttachedSrc { cc_status: committed_cc, disconnecting: true });
-                Transition::Uncommitted
+                Step::Advanced(None)
             }
             // `tSRCDisconnect` elapsed without `Rd` returning: commit detach.
             Event::DebounceExpired { .. } if disconnecting => {
                 self.telemetry.disconnect_count += 1;
-                self.enter_unattached(true)
+                self.enter_unattached(Some(PowerRole::Source))
             }
-            _ => Transition::Absorbed,
+            _ => Step::Absorbed,
         }
     }
 
     /// Transitions from `current_wait_role` (`None` when in `Unattached`) into `AttachWait` or the
     /// appropriate `Open` exit path for `cc`.
-    fn enter_attach_wait(
-        &mut self,
-        current_wait_role: Option<PowerRole>,
-        cc: CcStatus,
-    ) -> Transition {
+    fn enter_attach_wait(&mut self, current_wait_role: Option<PowerRole>, cc: CcStatus) -> Step {
         match self.classify(cc) {
             Some(ClassifiedPartner { role, attachable }) => {
                 let stage =
@@ -471,7 +477,11 @@ impl Machine {
                 self.set_phase(Phase::AttachWait { role, stage });
                 // A new `tCCDebounce` starts, so an `Rp` change seen before it is already settled.
                 self.sink_attach_base = None;
-                Transition::Uncommitted
+                if current_wait_role == Some(role) {
+                    Step::Advanced(None)
+                } else {
+                    Step::Advanced(Some(Effect::EnterAttachWait(role)))
+                }
             }
             None => match current_wait_role {
                 // `AttachWait.SNK -> Unattached.SNK` requires `tPDDebounce` (R2.5 §4.5.2.2.4.2).
@@ -480,12 +490,12 @@ impl Machine {
                         role: PowerRole::Sink,
                         stage: AttachWaitStage::DebouncingSnkExit,
                     });
-                    Transition::Uncommitted
+                    Step::Advanced(None)
                 }
                 // `AttachWait.SRC` exits immediately on `SRC.Open`, a DRP to `Unattached.SNK` (R2.5
                 // §4.5.2.2.8.2). In `Unattached`, `Looking4Connection == 0` with `Open` or lone
                 // `SRC.Ra` means autonomous DRP toggling halted and must be re-armed.
-                Some(PowerRole::Source) | None => self.enter_unattached(false),
+                Some(PowerRole::Source) | None => self.enter_unattached(None),
             },
         }
     }
@@ -496,7 +506,7 @@ impl Machine {
     /// sample seen during `AttachWait.SNK`: a rise debounces the higher sample for
     /// `tRpValueChange` (R2.5 §4.5.2.3), an equal-`Rp` DTS pin-pair step keeps the initial
     /// orientation, and a drop commits the lower sample at once.
-    fn commit_attached(&mut self, role: PowerRole, cc: CcStatus) -> Transition {
+    fn commit_attached(&mut self, role: PowerRole, cc: CcStatus) -> Step {
         let sink_base = self.sink_attach_base.take();
         match role {
             PowerRole::Sink => {
@@ -512,29 +522,26 @@ impl Machine {
                     _ => (cc, cc_rp, SinkStage::Steady),
                 };
                 self.set_phase(Phase::AttachedSnk { cc_status, rp, stage });
-                Transition::Attached(PowerRole::Sink)
+                Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
             }
             PowerRole::Source => {
                 self.set_phase(Phase::AttachedSrc { cc_status: cc, disconnecting: false });
-                Transition::Attached(PowerRole::Source)
+                Step::Advanced(Some(Effect::EnterAttached(PowerRole::Source)))
             }
         }
     }
 
-    /// Returns the [`VbusTarget`] that VBUS change notifications should sample in the current
-    /// phase, or `None` if the current phase does not react to VBUS changes.
-    pub(crate) const fn vbus_change_target(&self) -> Option<VbusTarget> {
+    /// Returns the [`VbusAction`] that VBUS change notifications should run in the current phase.
+    pub(crate) const fn vbus_action(&self) -> VbusAction {
         if self.disabled {
-            return None;
+            return VbusAction::NoTransition;
         }
         match self.phase {
             Phase::AttachWait { role, stage: AttachWaitStage::WaitingForVbus } => {
-                Some(VbusTarget { role, expect_ready: true })
+                VbusAction::QualifyAttach(role)
             }
-            Phase::AttachedSnk { .. } => {
-                Some(VbusTarget { role: PowerRole::Sink, expect_ready: false })
-            }
-            _ => None,
+            Phase::AttachedSnk { .. } => VbusAction::CheckSinkDisconnect,
+            _ => VbusAction::NoTransition,
         }
     }
 
@@ -573,41 +580,47 @@ impl Machine {
         unattachable_role.map(|role| ClassifiedPartner { role, attachable: false })
     }
 
-    /// Advances the state machine on initial hardware sync (`sync_initial_state`): skips
-    /// `tCCDebounce` for a Source partner already attached with VBUS (partner and VBUS were
-    /// already settled prior to driver startup, committing `Attached.SNK` directly), debounces
-    /// `tCCDebounce` when VBUS is absent, qualifies an existing `WaitingForVbus` stage once VBUS
-    /// is ready, and still enters `Unattached` when DRP toggling (`Looking4Connection`) left
-    /// the port unattached so `on_unattached` runs.
-    pub(crate) fn transition_initial(&mut self, cc: CcStatus, vbus_ready: bool) -> Transition {
+    /// Advances the state machine on initial hardware sync (`sync_initial_state`): commits
+    /// `Attached.SNK` directly from `Unattached` or a pending `AttachWait.SNK` when a
+    /// VBUS-supplying Source partner is present (partner and VBUS were already settled prior to
+    /// driver startup), debounces `tCCDebounce` when VBUS is absent, qualifies an existing
+    /// `WaitingForVbus` stage once VBUS is ready, and still enters `Unattached` when DRP toggling
+    /// (`Looking4Connection`) left the port unattached so `on_unattached` runs.
+    pub(crate) fn transition_initial(&mut self, cc: CcStatus, vbus_ready: bool) -> Step {
         if self.disabled {
-            return Transition::Absorbed;
+            return Step::Absorbed;
         }
-        let mut t = self.transition(Event::CcChanged(cc));
         if vbus_ready
-            && matches!(
+            && self.phase == Phase::Unattached
+            && !cc.looking4connection
+            && self.attachable_role(cc) == Some(PowerRole::Sink)
+        {
+            debug_assert!(self.sink_attach_base.is_none());
+            self.cc_status = cc;
+            return self.commit_attached(PowerRole::Sink, cc);
+        }
+        let mut step = self.transition(Event::CcChanged(cc));
+        // Only cold-boot `Unattached` (handled above) or an already-pending `AttachWait.SNK`
+        // bypasses `tCCDebounce`: switching from `AttachWait.SRC` must run `enter_attach_wait`
+        // and `tCCDebounce` before attaching.
+        if vbus_ready && matches!(step, Step::Absorbed | Step::Advanced(None)) {
+            if matches!(
                 self.phase,
                 Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc }
-            )
-        {
-            // Entering `AttachWait` cannot detach from `Attached`.
-            debug_assert!(!matches!(t, Transition::Unattached { detached: true, .. }));
-            t = self.transition(Event::DebounceExpired { cc, vbus_ready });
-        } else if vbus_ready
-            && matches!(
+            ) {
+                step = self.transition(Event::DebounceExpired { cc, vbus_ready });
+            } else if matches!(
                 self.phase,
                 Phase::AttachWait { stage: AttachWaitStage::WaitingForVbus, .. }
-            )
-        {
-            // Staying in `AttachWait` cannot detach from `Attached`.
-            debug_assert!(!matches!(t, Transition::Unattached { detached: true, .. }));
-            t = self.transition(Event::VbusChanged { cc, vbus_ready });
+            ) {
+                step = self.transition(Event::VbusChanged { cc, vbus_ready });
+            }
         }
-        if t == Transition::Absorbed && self.phase == Phase::Unattached {
+        if self.phase == Phase::Unattached && step == Step::Absorbed {
             self.cc_status = cc;
-            t = self.enter_unattached(false);
+            step = self.enter_unattached(None);
         }
-        t
+        step
     }
 
     /// Returns the VBUS predicate role to pre-sample during [`Self::transition_initial`].
@@ -644,6 +657,31 @@ impl Machine {
             _ => None,
         }
     }
+
+    /// Returns `true` if the current phase permits disarming an armed VBUS discharge once
+    /// `vSafe0V` is debounced (`Unattached` or `AttachWait.SRC`, where residual VBUS from a prior
+    /// session may still be decaying toward `vSafe0V`).
+    pub(crate) const fn allows_vsafe0v_disarm(&self) -> bool {
+        !self.disabled
+            && matches!(
+                self.phase,
+                Phase::Unattached | Phase::AttachWait { role: PowerRole::Source, .. }
+            )
+    }
+
+    /// Returns `true` when the current phase must not keep VBUS discharge armed and is not
+    /// debouncing a disconnect back to `Unattached`.
+    pub(crate) const fn should_retry_failed_disarm(&self) -> bool {
+        !self.disabled
+            && !self.allows_vsafe0v_disarm()
+            && !matches!(self.uncommitted_debounce_direction(), Some(DebounceDirection::Disconnect))
+    }
+
+    /// Returns `true` if the current phase permits invoking [`crate::Typec::on_vsafe0v`]
+    /// (`Unattached` only).
+    pub(crate) const fn allows_on_vsafe0v(&self) -> bool {
+        !self.disabled && matches!(self.phase, Phase::Unattached)
+    }
 }
 
 /// Partner role and whether its terminations can reach `Attached.*` rather than staying `Held`.
@@ -653,14 +691,17 @@ struct ClassifiedPartner {
     attachable: bool,
 }
 
-/// VBUS condition that triggers an [`Event::VbusChanged`] transition in the current [`Phase`].
+/// Action [`crate::runner`] should perform on a VBUS change notification in the current [`Phase`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct VbusTarget {
-    /// Power role whose VBUS predicate (`is_vbus_present` or `is_vbus_safe0v`) is sampled.
-    pub(crate) role: PowerRole,
-    /// Whether the phase waits for the predicate to become `true` (attach qualification) or `false`
-    /// (`Attached.SNK` VBUS loss).
-    pub(crate) expect_ready: bool,
+pub(crate) enum VbusAction {
+    /// `AttachWait.{SNK,SRC}` has completed `tCCDebounce` and waits for VBUS qualification
+    /// (`is_vbus_present` for Sink, `is_vbus_safe0v` for Source).
+    QualifyAttach(PowerRole),
+    /// `Attached.SNK` / `DebugAccessory.SNK` monitors for VBUS falling below `vSinkDisconnect`.
+    CheckSinkDisconnect,
+    /// Phase does not transition on VBUS changes (`runner` checks only deferred sink-path cleanup
+    /// and residual `vSafe0V` discharge disarm).
+    NoTransition,
 }
 
 /// State machine transition events. Each carries the latest `CC_STATUS` sample.
@@ -672,7 +713,7 @@ pub(crate) enum Event {
     /// `AttachWait` role (`vVBUSPresent` for Sink, `vSafe0V` for Source).
     DebounceExpired { cc: CcStatus, vbus_ready: bool },
     /// VBUS crossed a threshold; `vbus_ready` is the role's VBUS predicate (`vVBUSPresent` for
-    /// Sink, `vSafe0V` for Source), matched against [`Machine::vbus_change_target`].
+    /// Sink, `vSafe0V` for Source), matched against [`Machine::vbus_action`].
     VbusChanged { cc: CcStatus, vbus_ready: bool },
 }
 
@@ -710,23 +751,39 @@ impl DebounceTimer {
     }
 }
 
-/// Runner-level outcome of a [`Machine`] transition.
+/// Outcome of feeding an [`Event`] into [`Machine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
-pub(crate) enum Transition {
-    /// Event absorbed without changing the active debounce timer (sub-stage bounds such as
-    /// `SinkStage::DebouncingRpFall::floor` may tighten).
+pub(crate) enum Step {
+    /// Event was ignored or absorbed without resetting the running debounce timer (sub-stage
+    /// bounds such as `SinkStage::DebouncingRpFall::floor` may tighten).
     Absorbed,
-    /// Entered or updated an uncommitted stage; cancel any running debounce timer and arm
-    /// [`Machine::debounce_timer`] if any.
-    Uncommitted,
+    /// Phase updated: run `Option<Effect>` on the runner, then sync the debounce timer to
+    /// [`Machine::debounce_timer`].
+    Advanced(Option<Effect>),
+}
+
+impl Step {
+    /// Whether this step stayed in the current phase (or only updated Sink `Rp`) rather than
+    /// running `enter_attach_wait`, `attach_partner`, or `EnterUnattached`.
+    pub(crate) const fn is_settled_non_transition(self) -> bool {
+        matches!(self, Self::Absorbed | Self::Advanced(None | Some(Effect::NotifySinkRp(_))))
+    }
+}
+
+/// Runner entry or notification hook emitted by [`Step::Advanced`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Effect {
+    /// Entered `Unattached` (`detached_from` carries the ended `Attached.*` role on detach;
+    /// `resample_cc` when the triggering sample still carried a partner termination).
+    EnterUnattached { detached_from: Option<PowerRole>, resample_cc: bool },
+    /// Entered `AttachWait.{SNK,SRC}` for `role` from `Unattached` or the opposite `AttachWait`
+    /// role.
+    EnterAttachWait(PowerRole),
     /// Committed `Attached.{SNK,SRC}` for `role`.
-    Attached(PowerRole),
+    EnterAttached(PowerRole),
     /// Confirmed a new `Rp` current advertisement while attached as a Sink.
-    SinkRpChanged(RpValue),
-    /// Entered `Unattached` (`detached` when leaving `Attached.*`; `resample_cc` when the
-    /// triggering sample still carried a partner termination).
-    Unattached { detached: bool, resample_cc: bool },
+    NotifySinkRp(RpValue),
 }
 
 /// Inspect-only telemetry: transitions update it but never branch on it.
@@ -741,10 +798,13 @@ pub(crate) struct Telemetry {
     pub(crate) debounce_cancelled_count: u64,
     /// Debounced Sink `Rp` level changes reported through `on_sink_rp_changed`.
     pub(crate) rp_change_count: u64,
-    /// Sink attaches whose `on_partner_attached` failed, holding the partner.
+    /// Sink attaches whose sink path or `on_partner_attached` failed, holding the partner.
     pub(crate) sink_attach_failure_count: u64,
-    /// Source attaches that failed, holding the partner.
+    /// Source attaches whose discharge disarm, sink path close, or `on_partner_attached` failed,
+    /// holding the partner.
     pub(crate) source_attach_failure_count: u64,
+    /// Times `vSafe0V` did not arrive within the discharge timeout.
+    pub(crate) discharge_timeout_count: u64,
 }
 
 impl Telemetry {
@@ -757,6 +817,7 @@ impl Telemetry {
             rp_change_count: 0,
             sink_attach_failure_count: 0,
             source_attach_failure_count: 0,
+            discharge_timeout_count: 0,
         }
     }
 }

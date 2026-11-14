@@ -56,6 +56,8 @@ async fn test_inspect_sink_rp_level() {
         attach_count: 3u64,
         disconnect_count: 2u64,
         debounce_cancelled_count: 0u64,
+        vbus_discharge_armed: false,
+        vbus_sink_enabled: false,
         pending_timer: "none",
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
@@ -67,8 +69,8 @@ async fn test_inspect_sink_rp_level() {
     assert!(hierarchy.get_property("sink_rp_level").is_none());
 }
 
-/// Verifies that Inspect reports a Sink session's committed `Rp` level, a pending
-/// `tRpValueChange` debounce, and the reported `Rp` change.
+/// Verifies that Inspect reports a Sink session's open sink path, its committed `Rp` level, a
+/// pending `tRpValueChange` debounce, and the reported `Rp` change.
 #[fuchsia::test]
 async fn test_inspect_sink_session() {
     let scope = fasync::Scope::new();
@@ -85,6 +87,7 @@ async fn test_inspect_sink_session() {
     assert_data_tree!(inspector, root: contains {
         typec_state: "Attached.SNK",
         sink_rp_level: "Default",
+        vbus_sink_enabled: true,
         pending_timer: "rp_value_change",
         rp_change_count: 0u64,
     });
@@ -109,19 +112,27 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(default_port.config.cc_debounce, DEFAULT_T_CC_DEBOUNCE);
     assert_eq!(default_port.config.pd_debounce, DEFAULT_T_PD_DEBOUNCE);
     assert_eq!(default_port.config.src_disconnect, DEFAULT_T_SRC_DISCONNECT);
+    assert_eq!(default_port.config.vsafe0v_debounce, DEFAULT_VSAFE0V_DEBOUNCE);
+    assert_eq!(default_port.config.discharge_timeout, DEFAULT_DISCHARGE_TIMEOUT);
     assert_eq!(default_port.config.rp_value_change, DEFAULT_T_RP_VALUE_CHANGE);
     assert!(!default_port.state.lock().machine.sink_debug_accessory_mode);
 
     const CUSTOM_SRC_DISCONNECT_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(5);
+    const CUSTOM_VSAFE0V_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(15);
+    const CUSTOM_DISCHARGE_TIMEOUT: zx::BootDuration = zx::BootDuration::from_millis(100);
     let custom_port = TypecPort::new(scope.to_handle())
         .with_cc_debounce(zx::BootDuration::ZERO)
         .with_pd_debounce(zx::BootDuration::ZERO)
         .with_src_disconnect(CUSTOM_SRC_DISCONNECT_DEBOUNCE)
+        .with_vsafe0v_debounce(CUSTOM_VSAFE0V_DEBOUNCE)
+        .with_discharge_timeout(CUSTOM_DISCHARGE_TIMEOUT)
         .with_rp_value_change(zx::BootDuration::ZERO)
         .with_sink_debug_accessory_mode(true);
     assert_eq!(custom_port.config.cc_debounce, zx::BootDuration::ZERO);
     assert_eq!(custom_port.config.pd_debounce, zx::BootDuration::ZERO);
     assert_eq!(custom_port.config.src_disconnect, CUSTOM_SRC_DISCONNECT_DEBOUNCE);
+    assert_eq!(custom_port.config.vsafe0v_debounce, CUSTOM_VSAFE0V_DEBOUNCE);
+    assert_eq!(custom_port.config.discharge_timeout, CUSTOM_DISCHARGE_TIMEOUT);
     assert_eq!(custom_port.config.rp_value_change, zx::BootDuration::ZERO);
     assert!(custom_port.state.lock().machine.sink_debug_accessory_mode);
     assert!(format!("{default_port:?}").contains("TypecPort"));
@@ -149,10 +160,13 @@ async fn test_port_config_and_minimal_trait_impl() {
         attach_count: 0u64,
         disconnect_count: 0u64,
         debounce_cancelled_count: 0u64,
+        vbus_discharge_armed: false,
+        vbus_sink_enabled: false,
         pending_timer: "none",
         rp_change_count: 0u64,
         sink_attach_failure_count: 0u64,
         source_attach_failure_count: 0u64,
+        discharge_timeout_count: 0u64,
     });
 
     assert_eq!(tcpc.cc_status(), CcStatus::default());
@@ -176,23 +190,45 @@ async fn test_port_config_and_minimal_trait_impl() {
     tcpc.set_cc(searching);
     assert_eq!(tcpc.sample_attachable_role().await.unwrap(), None);
 
-    let minimal = Arc::new(MinimalTcpc(TypecPort::new(scope.to_handle()), snk_dbg));
+    let minimal = Arc::new(MinimalTcpc {
+        port: TypecPort::new(scope.to_handle()).with_vsafe0v_debounce(zx::BootDuration::ZERO),
+        cc: Mutex::new(snk_dbg),
+        vsafe0v: AtomicBool::new(false),
+    });
     assert_eq!(minimal.sample_attachable_role().await.unwrap(), None);
+    assert!(!minimal.write_vbus_discharge(true).await.unwrap());
+    assert!(!minimal.write_vbus_sink(true).await.unwrap());
+    assert!(!minimal.is_vbus_discharge_armed());
+    *minimal.cc.lock() = CcStatus::default();
+    let (minimal_lease, minimal_lease_peer) = zx::EventPair::create();
+    minimal.sync_initial_state(Some(minimal_lease)).await.unwrap();
+    assert!(!minimal.is_vbus_discharge_armed());
+    assert_eq!(minimal.port.state.lock().pending_timer(), "none");
+    assert!(is_lease_closed(&minimal_lease_peer));
+    minimal.vsafe0v.store(true, Ordering::SeqCst);
+    minimal.handle_vbus_change(None).await.unwrap();
+    minimal.wait_for_debounce().await;
+    assert!(!minimal.is_vbus_discharge_armed());
     minimal.on_sink_rp_changed(RpValue::Default, None).await;
     minimal.on_unattached().await;
+    minimal.on_vsafe0v(None).await;
     minimal.wait_for_debounce().await;
     assert!(!minimal.is_disabled());
     assert_eq!(minimal.typec_state(), TypecState::UnattachedSnk);
 }
 
-struct MinimalTcpc(TypecPort, CcStatus);
+struct MinimalTcpc {
+    port: TypecPort,
+    cc: Mutex<CcStatus>,
+    vsafe0v: AtomicBool,
+}
 
 impl PortController for MinimalTcpc {
     async fn read_cc_status(&self) -> Result<CcStatus> {
-        Ok(self.1)
+        Ok(*self.cc.lock())
     }
     async fn is_vbus_safe0v(&self) -> Result<bool> {
-        Ok(true)
+        Ok(self.vsafe0v.load(Ordering::SeqCst))
     }
     async fn is_vbus_present(&self) -> Result<bool> {
         Ok(false)
@@ -201,7 +237,7 @@ impl PortController for MinimalTcpc {
 
 impl Typec for MinimalTcpc {
     fn typec(&self) -> &TypecPort {
-        &self.0
+        &self.port
     }
     async fn on_partner_attached(
         &self,

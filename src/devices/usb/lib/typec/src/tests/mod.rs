@@ -11,11 +11,13 @@ mod fixture;
 mod inspect;
 mod spec;
 mod vbus;
+mod vbus_discharge;
 
 pub(in crate::tests) use crate::port::{
-    DEFAULT_T_CC_DEBOUNCE, DEFAULT_T_PD_DEBOUNCE, DEFAULT_T_RP_VALUE_CHANGE,
-    DEFAULT_T_SRC_DISCONNECT,
+    DEFAULT_DISCHARGE_TIMEOUT, DEFAULT_T_CC_DEBOUNCE, DEFAULT_T_PD_DEBOUNCE,
+    DEFAULT_T_RP_VALUE_CHANGE, DEFAULT_T_SRC_DISCONNECT, DEFAULT_VSAFE0V_DEBOUNCE,
 };
+pub(in crate::tests) use crate::power::PowerPathState;
 pub(in crate::tests) use crate::*;
 pub(in crate::tests) use anyhow::Result;
 pub(in crate::tests) use assert_matches::assert_matches;

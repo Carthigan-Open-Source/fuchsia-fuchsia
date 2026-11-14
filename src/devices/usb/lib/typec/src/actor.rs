@@ -2,10 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Per-port sequential FIFO actor loop and debounce timer scheduling.
+//! Per-port sequential FIFO actor loop and timers.
 
-use crate::port::TypecPort;
-use crate::runner::PortState;
+use crate::port::{PortConfig, TypecPort};
+use crate::runner::{PortState, RunnerState};
 use crate::state::DebounceTimer;
 use crate::typec::Typec;
 use anyhow::Result;
@@ -27,13 +27,15 @@ pub(crate) enum CcSampleMode {
     InitialSync,
 }
 
-/// Sequential execution context for a [`TypecPort`], constructed only by [`run_actor`].
+/// Sequential execution context for a [`TypecPort`], constructed for an actor turn by
+/// [`execute_command`].
 ///
 /// Dereferences to `T` so [`crate::PortController`], [`Typec`], and `&self`
 /// [`crate::TypecExt`] queries run directly on `self`, while actor-enqueueing
 /// `self: &Arc<Self>` [`crate::TypecExt`] methods remain uncallable from inside an actor turn.
 pub(crate) struct PortActor<'a, T: Typec> {
     driver: &'a Arc<T>,
+    pub(crate) wake_lease: Option<&'a zx::EventPair>,
 }
 
 impl<T: Typec> Copy for PortActor<'_, T> {}
@@ -61,60 +63,43 @@ impl<'a, T: Typec> PortActor<'a, T> {
         self.driver.typec().state.lock()
     }
 
-    /// Executes a single queued [`Command`] on this actor turn, returning the caller's reply
-    /// channel and result when `cmd` came from [`run_command`].
-    async fn execute(self, cmd: Command) -> Option<(oneshot::Sender<Result<()>>, Result<()>)> {
-        match cmd {
-            Command::Action { action, wake_lease, reply } => {
-                let res = match action {
-                    Action::CcStatus(mode) => self.handle_cc_status(wake_lease, mode).await,
-                    Action::VbusChange => self.handle_vbus_change(wake_lease).await,
-                };
-                Some((reply, res))
-            }
-            Command::TimerExpired { id, allow_recovery } => {
-                self.handle_timer_expired(id, allow_recovery).await;
-                None
-            }
-        }
+    /// Returns a sub-context without the turn's wake lease so helper-armed timers only retain
+    /// any wake lease they already hold.
+    pub(crate) const fn without_wake_lease(self) -> Self {
+        Self { driver: self.driver, wake_lease: None }
     }
 
-    /// Arms or clears the port's `fasync::Timer` task on `port.scope` for the debounce window
-    /// requested by [`crate::state::Machine::debounce_timer`] (`Machine` itself is synchronous
-    /// and holds no timer).
-    pub(crate) fn arm_debounce_timer(
-        self,
-        wake_lease: &mut Option<zx::EventPair>,
-        allow_recovery: bool,
-    ) {
+    /// Arms or clears `kind`'s [`TimerSlot`] on `port.scope`: clears the slot when `kind` has no
+    /// active duration, retains an already-running countdown when `!kind.replaces_existing()`, or
+    /// spawns a new sleeping timer that enqueues [`Command::TimerExpired`] onto the actor.
+    pub(crate) fn arm_timer(self, kind: TimerKind) {
         let port = self.port();
         let (id, abort_reg, duration) = {
             let mut state = self.state();
-            if state.machine.is_disabled() {
-                state.cancel_timer();
+            let Some(duration) = kind.duration_for(&state, &port.config) else {
+                kind.slot_mut(&mut state.runner).clear();
+                state.wake_if_idle();
+                return;
+            };
+            if !kind.replaces_existing()
+                && kind.slot_mut(&mut state.runner).retain_active(self.wake_lease)
+            {
                 return;
             }
-            let Some(kind) = state.machine.debounce_timer() else {
-                state.cancel_timer();
-                return;
-            };
-            let duration = match kind {
-                DebounceTimer::CcAttach => port.config.cc_debounce,
-                DebounceTimer::SnkExit => port.config.pd_debounce,
-                DebounceTimer::SrcDisconnect => port.config.src_disconnect,
-                DebounceTimer::RpValueChange => port.config.rp_value_change,
-            };
             let (abort, abort_reg) = AbortHandle::new_pair();
-            let id = state.runner.timer.replace(abort, wake_lease.take());
+            let id = kind.slot_mut(&mut state.runner).replace(abort, self.wake_lease);
             (id, abort_reg, duration)
         };
 
         let weak = Arc::downgrade(self.driver);
         let guard_weak = weak.clone();
-        let debounce_gate = capture_debounce_gate(port);
+        let debounce_gate = capture_debounce_gate(port, kind);
         let guard = Defer::new(move || {
             if let Some(driver) = guard_weak.upgrade() {
-                driver.typec().state.lock().clear_timer_if_id(id);
+                let mut state = driver.typec().state.lock();
+                if kind.slot_mut(&mut state.runner).take_if_id(id).is_some() {
+                    state.wake_if_idle();
+                }
             }
         });
         let timer_fut = async move {
@@ -123,7 +108,7 @@ impl<'a, T: Typec> PortActor<'a, T> {
             }
             await_debounce_gate(debounce_gate).await;
             let Some(driver) = weak.upgrade() else { return };
-            if enqueue_command(&driver, Command::TimerExpired { id, allow_recovery }) {
+            if enqueue_command(&driver, Command::TimerExpired { kind, id }) {
                 guard.defuse();
             }
         };
@@ -136,15 +121,80 @@ impl<'a, T: Typec> PortActor<'a, T> {
 pub(crate) enum Action {
     /// Sample `CC_STATUS` for an alert or initial hardware sync.
     CcStatus(CcSampleMode),
-    /// Sample VBUS to qualify a pending attach or detect Sink VBUS loss.
+    /// Sample VBUS to qualify a pending attach, detect Sink VBUS loss, or debounce `vSafe0V`.
     VbusChange,
 }
 
-/// Pending work item in [`crate::runner::RunnerState::queue`], executed in FIFO order on
-/// `port.scope`.
+/// Pending work item in [`RunnerState::queue`], executed in FIFO order on `port.scope`.
 pub(crate) enum Command {
     Action { action: Action, wake_lease: Option<zx::EventPair>, reply: oneshot::Sender<Result<()>> },
-    TimerExpired { id: u64, allow_recovery: bool },
+    TimerExpired { kind: TimerKind, id: u64 },
+}
+
+/// Timer category spawned on `port.scope` and delivered through [`Command::TimerExpired`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimerKind {
+    /// State-machine debounce window (`tCCDebounce`, `tPDDebounce`, `tSRCDisconnect`, or
+    /// `tRpValueChange`); `allow_recovery` permits one `CC_STATUS` resample recovery if
+    /// `tCCDebounce` expires on a bus read error.
+    Debounce { allow_recovery: bool },
+    /// Post-`vSafe0V` noise filter (`vsafe0v_debounce`), keeping an active countdown across
+    /// duplicate alerts.
+    Vsafe0v,
+    /// Safety bound on an armed VBUS discharge (`discharge_timeout`), keeping an active deadline
+    /// across bounces back to `Unattached` and omitting [`PortState::is_busy`]; `allow_retry`
+    /// permits re-arming once if disarming fails.
+    DischargeTimeout { allow_retry: bool },
+}
+
+impl TimerKind {
+    fn slot(self, runner: &RunnerState) -> &TimerSlot {
+        match self {
+            Self::Debounce { .. } => &runner.timer,
+            Self::Vsafe0v => &runner.vsafe0v_timer,
+            Self::DischargeTimeout { .. } => &runner.discharge_timer,
+        }
+    }
+
+    fn slot_mut(self, runner: &mut RunnerState) -> &mut TimerSlot {
+        match self {
+            Self::Debounce { .. } => &mut runner.timer,
+            Self::Vsafe0v => &mut runner.vsafe0v_timer,
+            Self::DischargeTimeout { .. } => &mut runner.discharge_timer,
+        }
+    }
+
+    fn can_fire(self, state: &PortState) -> bool {
+        match self {
+            Self::Debounce { .. } => !state.machine.is_disabled(),
+            Self::Vsafe0v => state.can_disarm_vsafe0v(),
+            Self::DischargeTimeout { .. } => state.runner.hw.vbus_discharge.is_enabled(),
+        }
+    }
+
+    fn duration_for(self, state: &PortState, config: &PortConfig) -> Option<zx::BootDuration> {
+        if !self.can_fire(state) {
+            return None;
+        }
+        match self {
+            Self::Debounce { .. } => state.machine.debounce_timer().map(|kind| match kind {
+                DebounceTimer::CcAttach => config.cc_debounce,
+                DebounceTimer::SnkExit => config.pd_debounce,
+                DebounceTimer::SrcDisconnect => config.src_disconnect,
+                DebounceTimer::RpValueChange => config.rp_value_change,
+            }),
+            Self::Vsafe0v => Some(config.vsafe0v_debounce),
+            Self::DischargeTimeout { .. } => (config.discharge_timeout
+                != zx::BootDuration::INFINITE)
+                .then_some(config.discharge_timeout),
+        }
+    }
+
+    /// Whether arming `self` replaces an already-running timer (`true`) or preserves its
+    /// countdown (`false`).
+    const fn replaces_existing(self) -> bool {
+        matches!(self, Self::Debounce { .. })
+    }
 }
 
 /// Sleeping timer handle; aborted and any held wake lease released when dropped.
@@ -180,20 +230,42 @@ impl TimerSlot {
         self.active = None;
     }
 
+    pub(crate) fn take_wake_lease_and_clear(&mut self) -> Option<zx::EventPair> {
+        self.active.take().and_then(|mut h| h.wake_lease.take())
+    }
+
     fn has_id(&self, id: u64) -> bool {
         self.active.as_ref().is_some_and(|h| h.id == id)
     }
 
-    fn replace(&mut self, abort: AbortHandle, wake_lease: Option<zx::EventPair>) -> u64 {
+    fn replace(&mut self, abort: AbortHandle, wake_lease: Option<&zx::EventPair>) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
         let id = self.next_id;
+        let wake_lease = wake_lease.and_then(|l| {
+            l.duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .inspect_err(|e| log::warn!("Failed to duplicate wake lease for timer: {e:?}"))
+                .ok()
+        });
         self.active = Some(TimerHandle { id, abort, wake_lease });
         id
     }
 
+    fn retain_active(&mut self, wake_lease: Option<&zx::EventPair>) -> bool {
+        let Some(handle) = &mut self.active else {
+            return false;
+        };
+        if let Some(lease) = wake_lease {
+            match lease.duplicate_handle(zx::Rights::SAME_RIGHTS) {
+                Ok(dup) => handle.wake_lease = Some(dup),
+                Err(e) => log::warn!("Failed to duplicate wake lease for active timer: {e:?}"),
+            }
+        }
+        true
+    }
+
     /// Clears the active timer if its ID matches `id`, returning `Some(wake_lease)` on match
     /// (`Some(None)` when it held no lease) or `None` if already cancelled or superseded.
-    pub(crate) fn take_if_id(&mut self, id: u64) -> Option<Option<zx::EventPair>> {
+    fn take_if_id(&mut self, id: u64) -> Option<Option<zx::EventPair>> {
         self.active.take_if(|h| h.id == id).map(|mut h| h.wake_lease.take())
     }
 }
@@ -215,6 +287,39 @@ pub(crate) async fn run_command<T: Typec>(
     res
 }
 
+/// Executes a single queued [`Command`] on this actor turn under its wake lease, returning the
+/// caller's reply channel and result when `cmd` came from [`run_command`].
+async fn execute_command<T: Typec>(
+    driver: &Arc<T>,
+    cmd: Command,
+) -> Option<(oneshot::Sender<Result<()>>, Result<()>)> {
+    match cmd {
+        Command::Action { action, wake_lease, reply } => {
+            let actor = PortActor { driver, wake_lease: wake_lease.as_ref() };
+            let res = match action {
+                Action::CcStatus(mode) => actor.handle_cc_status(mode).await,
+                Action::VbusChange => actor.handle_vbus_change().await,
+            };
+            Some((reply, res))
+        }
+        Command::TimerExpired { kind, id } => {
+            let (wake_lease, debounce_timer) = {
+                let mut state = driver.typec().state.lock();
+                let Some(wake_lease) = kind.slot_mut(&mut state.runner).take_if_id(id) else {
+                    return None;
+                };
+                if !kind.can_fire(&state) {
+                    return None;
+                }
+                (wake_lease, state.machine.debounce_timer())
+            };
+            let actor = PortActor { driver, wake_lease: wake_lease.as_ref() };
+            actor.handle_timer_expired(kind, debounce_timer).await;
+            None
+        }
+    }
+}
+
 /// Sequential actor loop running on `port.scope`.
 async fn run_actor<T: Typec>(weak: Weak<T>, scope_guard: Defer<impl FnOnce()>) {
     let mut next_cmd = None;
@@ -223,15 +328,16 @@ async fn run_actor<T: Typec>(weak: Weak<T>, scope_guard: Defer<impl FnOnce()>) {
             scope_guard.defuse();
             return;
         };
-        let actor = PortActor { driver: &driver };
-        let Some(cmd) = next_cmd.take().or_else(|| actor.state().pop_or_retire_actor()) else {
+        let Some(cmd) =
+            next_cmd.take().or_else(|| driver.typec().state.lock().pop_or_retire_actor())
+        else {
             scope_guard.defuse();
             return;
         };
-        let reply = actor.execute(cmd).await;
+        let reply = execute_command(&driver, cmd).await;
         // Pop the next queued command, or retire `actor_running` and wake idle waiters before
         // replying so `wait_for_debounce()` observes an idle port as soon as a caller resolves.
-        next_cmd = actor.state().pop_or_retire_actor();
+        next_cmd = driver.typec().state.lock().pop_or_retire_actor();
         drop(driver);
         if let Some((reply, res)) = reply {
             // Receiver dropped if the caller cancelled its `run_command` future.
@@ -252,8 +358,8 @@ fn enqueue_command<T: Typec>(driver: &Arc<T>, cmd: Command) -> bool {
         return false;
     }
     let mut state = port.state.lock();
-    if let Command::TimerExpired { id, .. } = &cmd
-        && (!state.runner.timer.has_id(*id) || state.machine.is_disabled())
+    if let Command::TimerExpired { kind, id } = &cmd
+        && (!kind.slot(&state.runner).has_id(*id) || !kind.can_fire(&state))
     {
         return false;
     }
@@ -298,7 +404,7 @@ impl<F: FnOnce()> Drop for Defer<F> {
 }
 
 #[cfg(not(test))]
-fn capture_debounce_gate(_port: &TypecPort) {}
+fn capture_debounce_gate(_port: &TypecPort, _kind: TimerKind) {}
 
 #[cfg(not(test))]
 async fn await_debounce_gate((): ()) {}
@@ -311,8 +417,13 @@ impl TimerSlot {
 }
 
 #[cfg(test)]
-fn capture_debounce_gate(port: &TypecPort) -> Option<Arc<futures::lock::Mutex<()>>> {
-    port.debounce_gate.get().cloned()
+fn capture_debounce_gate(
+    port: &TypecPort,
+    kind: TimerKind,
+) -> Option<Arc<futures::lock::Mutex<()>>> {
+    (!matches!(kind, TimerKind::DischargeTimeout { .. }))
+        .then(|| port.debounce_gate.get().cloned())
+        .flatten()
 }
 
 #[cfg(test)]
