@@ -16,7 +16,7 @@ use crate::object_store::transaction::{
     LockKey, LockKeys, Mutation, Options, ReservationOptions, Transaction, lock_keys,
 };
 use crate::object_store::{
-    AttributeId, DataObjectHandle, HandleOptions, HandleOwner, ObjectStore,
+    AttributeId, DataObjectHandle, HandleOptions, LocalHandleOwner, ObjectStore,
     SetExtendedAttributeMode, StoreObjectHandle, TombstoneMode, TrimMode, TrimResult,
 };
 use anyhow::{Error, anyhow, bail, ensure};
@@ -60,7 +60,7 @@ pub struct LookupEntry {
 }
 
 /// A directory stores name to child object mappings.
-pub struct Directory<S: HandleOwner> {
+pub struct Directory<S: LocalHandleOwner> {
     handle: StoreObjectHandle<S>,
     /// True if the directory has been deleted and is no longer accessible.
     is_deleted: AtomicBool,
@@ -110,7 +110,7 @@ pub(crate) fn decrypt_filename(
 }
 
 #[fxfs_trace::trace]
-impl<S: HandleOwner> Directory<S> {
+impl<S: LocalHandleOwner> Directory<S> {
     fn new(owner: Arc<S>, object_id: u64, dir_type: DirType) -> Self {
         Directory {
             handle: StoreObjectHandle::new(
@@ -254,7 +254,7 @@ impl<S: HandleOwner> Directory<S> {
         owner: &Arc<S>,
         dir_type: DirType,
     ) -> Result<Directory<S>, Error> {
-        let store = owner.as_ref().as_ref();
+        let store = owner.store();
         let object_id = store.get_next_object_id(transaction).await?;
         let now = Timestamp::now();
 
@@ -395,7 +395,7 @@ impl<S: HandleOwner> Directory<S> {
 
     #[trace]
     pub async fn open(owner: &Arc<S>, object_id: u64) -> Result<Directory<S>, Error> {
-        let store = owner.as_ref().as_ref();
+        let store = owner.store();
         let dir_type = store
             .tree
             .find_map(&ObjectKey::object(object_id), |item| match item.value {
@@ -1619,7 +1619,7 @@ fn long_proxy_prefix_predicate(
     }
 }
 
-impl<S: HandleOwner> fmt::Debug for Directory<S> {
+impl<S: LocalHandleOwner> fmt::Debug for Directory<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Directory")
             .field("store_id", &self.store().store_object_id())
@@ -1820,7 +1820,7 @@ pub enum ReplacedChild {
 /// be deleted permanently (and must be empty).
 ///
 /// If |src| is None, this is effectively the same as unlink(dst.0/dst.1).
-pub async fn replace_child<'a, S: HandleOwner>(
+pub async fn replace_child<'a, S: LocalHandleOwner>(
     transaction: &mut Transaction<'a>,
     src: Option<(&'a Directory<S>, &str)>,
     dst: (&'a Directory<S>, &str),
@@ -1831,7 +1831,7 @@ pub async fn replace_child<'a, S: HandleOwner>(
 /// Like `replace_child`, but if `can_purge` is true and the replaced child is a file or symlink
 /// with no remaining references, it will attempt to purge the object directly in the current
 /// transaction, skipping the graveyard.
-pub async fn replace_child_with_purge<'a, S: HandleOwner>(
+pub async fn replace_child_with_purge<'a, S: LocalHandleOwner>(
     transaction: &mut Transaction<'a>,
     src: Option<(&'a Directory<S>, &str)>,
     dst: (&'a Directory<S>, &str),
@@ -1916,7 +1916,7 @@ pub async fn replace_child_with_purge<'a, S: HandleOwner>(
 ///
 /// `sub_dirs_delta` can be used if `src` is a directory and happened to already be a child of
 /// `dst`.
-pub async fn replace_child_with_object<'a, S: HandleOwner>(
+pub async fn replace_child_with_object<'a, S: LocalHandleOwner>(
     transaction: &mut Transaction<'a>,
     src: Option<(u64, ObjectDescriptor)>,
     dst: (&'a Directory<S>, &str),
@@ -1936,7 +1936,7 @@ pub async fn replace_child_with_object<'a, S: HandleOwner>(
     .await
 }
 
-async fn replace_child_with_object_impl<'a, S: HandleOwner>(
+async fn replace_child_with_object_impl<'a, S: LocalHandleOwner>(
     transaction: &mut Transaction<'a>,
     src: Option<(u64, ObjectDescriptor)>,
     dst: (&'a Directory<S>, &str),

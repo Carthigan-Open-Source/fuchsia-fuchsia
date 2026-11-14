@@ -40,7 +40,7 @@ use fxfs::object_store::project_id::ProjectIdExt;
 use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
 use fxfs::object_store::{
     AttributeId, AttributeKey, DataObjectHandle, DirType, HandleOptions, HandleOwner,
-    ObjectDescriptor, ObjectKey, ObjectKind, ObjectStore, ObjectStoreTrait, ObjectValue, ProjectId,
+    ObjectDescriptor, ObjectKey, ObjectKind, ObjectStore, ObjectValue, ProjectId,
 };
 use refaults_vmo::PageFaultCounter;
 use scopeguard::ScopeGuard;
@@ -1074,17 +1074,11 @@ impl Drop for FxVolume {
     }
 }
 
-impl HandleOwner for FxVolume {}
+impl HandleOwner for FxVolume {
+    type Store = ObjectStore;
 
-impl AsRef<ObjectStore> for FxVolume {
-    fn as_ref(&self) -> &ObjectStore {
+    fn store(&self) -> &ObjectStore {
         &self.store
-    }
-}
-
-impl AsRef<dyn ObjectStoreTrait> for FxVolume {
-    fn as_ref(&self) -> &dyn ObjectStoreTrait {
-        &*self.store
     }
 }
 

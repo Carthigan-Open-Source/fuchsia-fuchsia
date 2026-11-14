@@ -118,9 +118,21 @@ const CACHED_KEYS_LIMIT: usize = 4;
 pub const VOLUME_DATA_KEY_ID: u64 = 0;
 pub const FSCRYPT_KEY_ID: u64 = 1;
 
-/// DataObjectHandle stores an owner that must implement this trait, which allows the handle to get
-/// back to an ObjectStore.
-pub trait HandleOwner: AsRef<ObjectStore> + Send + Sync + 'static {}
+/// Handles store an owner that must implement this trait, which allows the handle to get back to
+/// the store that holds its object.
+///
+/// Handle methods that need a local `ObjectStore` (anything that writes or touches the device,
+/// the allocator, extents or the graveyard) require [`LocalHandleOwner`].
+pub trait HandleOwner: Send + Sync + 'static {
+    type Store: ObjectStoreTrait;
+
+    /// Returns the store that holds the handle's object.
+    fn store(&self) -> &Self::Store;
+}
+
+/// A [`HandleOwner`] backed by a local [`ObjectStore`].
+pub trait LocalHandleOwner: HandleOwner<Store = ObjectStore> {}
+impl<T: HandleOwner<Store = ObjectStore> + ?Sized> LocalHandleOwner for T {}
 
 /// StoreInfo stores information about the object store.  This is stored within the parent object
 /// store, and is used, for example, to get the persistent layer objects.
@@ -1159,13 +1171,13 @@ impl ObjectStore {
     /// prevent this.  One example where this can cause an issue is if the object ends up using a
     /// permanent key (which is the case if a value is passed for `crypt`), the permanent key is
     /// dropped when a handle is dropped, which will impact any other handles for the same object.
-    pub async fn open_object<S: HandleOwner>(
+    pub async fn open_object<S: LocalHandleOwner>(
         owner: &Arc<S>,
         obj_id: u64,
         options: HandleOptions,
         crypt: Option<Arc<dyn Crypt>>,
     ) -> Result<DataObjectHandle<S>, Error> {
-        let store = owner.as_ref().as_ref();
+        let store = owner.store();
         let mut fsverity_descriptor = None;
         let mut overwrite_ranges = Vec::new();
         let value = store
@@ -1281,14 +1293,14 @@ impl ObjectStore {
         Ok(data_object_handle)
     }
 
-    pub fn create_object_with_id<S: HandleOwner>(
+    pub fn create_object_with_id<S: LocalHandleOwner>(
         owner: &Arc<S>,
         transaction: &mut Transaction<'_>,
         reserved_object_id: ReservedId<'_>,
         options: HandleOptions,
         encryption_options: Option<ObjectEncryptionOptions>,
     ) -> Result<DataObjectHandle<S>, Error> {
-        let store = owner.as_ref().as_ref();
+        let store = owner.store();
         // Don't permit creating unencrypted objects in an encrypted store.  The converse is OK.
         debug_assert!(store.crypt().is_none() || encryption_options.is_some());
         let now = Timestamp::now();
@@ -1358,13 +1370,13 @@ impl ObjectStore {
     /// If the store is encrypted, the object will be automatically encrypted as well.
     /// If `wrapping_key_id` is set, the new keys will be wrapped with that specific key, and
     /// otherwise the default data key is used.
-    pub async fn create_object<S: HandleOwner>(
+    pub async fn create_object<S: LocalHandleOwner>(
         owner: &Arc<S>,
         mut transaction: &mut Transaction<'_>,
         options: HandleOptions,
         fscrypt_info: Option<FscryptDirInfo>,
     ) -> Result<DataObjectHandle<S>, Error> {
-        let store = owner.as_ref().as_ref();
+        let store = owner.store();
         let object_id = store.get_next_object_id(transaction).await?;
         let crypt = store.crypt();
         let encryption_options = if let Some(crypt) = crypt {
@@ -1401,7 +1413,7 @@ impl ObjectStore {
     /// There are some cases where an encrypted object needs to be created in an unencrypted store.
     /// For example, when layer files for a child store are created in the root store, but they must
     /// be encrypted using the child store's keys.  This method exists for that purpose.
-    pub(crate) async fn create_object_with_key<S: HandleOwner>(
+    pub(crate) async fn create_object_with_key<S: LocalHandleOwner>(
         owner: &Arc<S>,
         mut transaction: &mut Transaction<'_>,
         object_id: ReservedId<'_>,
@@ -3130,12 +3142,6 @@ impl ObjectStoreTrait for ObjectStore {
     }
 }
 
-impl AsRef<dyn ObjectStoreTrait> for ObjectStore {
-    fn as_ref(&self) -> &dyn ObjectStoreTrait {
-        self
-    }
-}
-
 #[async_trait]
 impl JournalingObject for ObjectStore {
     fn apply_mutation(
@@ -3582,10 +3588,10 @@ impl Drop for ObjectStore {
     }
 }
 
-impl HandleOwner for ObjectStore {}
+impl HandleOwner for ObjectStore {
+    type Store = Self;
 
-impl AsRef<ObjectStore> for ObjectStore {
-    fn as_ref(&self) -> &ObjectStore {
+    fn store(&self) -> &Self {
         self
     }
 }
@@ -3645,7 +3651,7 @@ pub async fn load_store_info(
 }
 
 async fn load_store_info_from_handle(
-    handle: &DataObjectHandle<impl HandleOwner>,
+    handle: &DataObjectHandle<impl LocalHandleOwner>,
 ) -> Result<StoreInfo, Error> {
     Ok(if handle.get_size() > 0 {
         let serialized_info = handle.contents(MAX_STORE_INFO_SERIALIZED_SIZE).await?;
@@ -6926,7 +6932,7 @@ mod tests {
     async fn test_object_store_trait() {
         let fs = test_filesystem().await;
         let root_store = fs.root_store();
-        let store_trait: &dyn super::ObjectStoreTrait = (*root_store).as_ref();
+        let store_trait: &dyn super::ObjectStoreTrait = &*root_store;
 
         // Test filesystem() and tree() accessors via trait
         let fs_from_trait = store_trait.filesystem();

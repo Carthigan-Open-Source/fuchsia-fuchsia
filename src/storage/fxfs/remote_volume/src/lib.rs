@@ -250,12 +250,6 @@ impl ObjectStoreTrait for RemoteObjectStore {
     }
 }
 
-impl AsRef<dyn ObjectStoreTrait> for RemoteObjectStore {
-    fn as_ref(&self) -> &dyn ObjectStoreTrait {
-        self
-    }
-}
-
 #[derive(Debug)]
 enum NodeKind {
     Directory(u64),
@@ -507,7 +501,7 @@ mod tests {
     #[fuchsia::test]
     fn remote_object_store() {
         let test_volume = TestVolume::new();
-        let store: &dyn ObjectStoreTrait = test_volume.volume().store.as_ref().as_ref();
+        let store: &dyn ObjectStoreTrait = &*test_volume.volume().store;
         assert!(store.filesystem().is_remote());
 
         let root_id = test_volume.root_directory_object_id();

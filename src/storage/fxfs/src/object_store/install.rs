@@ -25,9 +25,9 @@ use crate::object_store::transaction::{
 };
 use crate::object_store::volume::{RootVolume, root_volume};
 use crate::object_store::{
-    AttributeId, DataObjectHandle, DirectWriter, Directory, FileExtent, HandleOptions, HandleOwner,
-    LastObjectId, LastObjectIdInfo, ObjectHandle, ObjectStore, ReadObjectHandle as _, ReservedId,
-    StoreInfo, StoreOptions, merge,
+    AttributeId, DataObjectHandle, DirectWriter, Directory, FileExtent, HandleOptions,
+    LastObjectId, LastObjectIdInfo, LocalHandleOwner, ObjectHandle, ObjectStore,
+    ReadObjectHandle as _, ReservedId, StoreInfo, StoreOptions, merge,
 };
 use crate::range::RangeExt;
 use crate::virtual_device::ReadOnlyDevice;
@@ -425,11 +425,11 @@ async fn create_metadata_ownership_layer(
 }
 
 /// Returns true if all extent records within `owner` are those referenced by `item`.
-async fn item_is_unique<H: HandleOwner>(
+async fn item_is_unique<H: LocalHandleOwner>(
     owner: &H,
     handle: &DataObjectHandle<H>,
 ) -> Result<bool, Error> {
-    let layer_set = owner.as_ref().tree().layer_set();
+    let layer_set = owner.store().tree().layer_set();
     let mut merger = layer_set.merger();
     let mut iter = merger.query(Query::FullScan).await?;
     while let Some(item) = iter.get() {

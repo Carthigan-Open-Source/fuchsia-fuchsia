@@ -21,7 +21,7 @@ use crate::object_store::transaction::{
     ReadGuard, ReservationOptions, Transaction, lock_keys,
 };
 use crate::object_store::{
-    AttributeId, Extent, HandleOptions, HandleOwner, RootDigest, StoreObjectHandle,
+    AttributeId, Extent, HandleOptions, LocalHandleOwner, RootDigest, StoreObjectHandle,
     TRANSACTION_MUTATION_THRESHOLD, TrimMode, TrimResult,
 };
 use crate::range::RangeExt;
@@ -61,7 +61,7 @@ pub const WRITE_ATTR_BATCH_SIZE: usize = 524_288;
 /// It caches the content size of the data attribute it was configured for, and has helpers for
 /// complex extent manipulation, as well as implementations of ReadObjectHandle and
 /// WriteObjectHandle.
-pub struct DataObjectHandle<S: HandleOwner> {
+pub struct DataObjectHandle<S: LocalHandleOwner> {
     handle: StoreObjectHandle<S>,
     attribute_id: AttributeId,
     content_size: AtomicU64,
@@ -170,14 +170,14 @@ impl FsverityStateInner {
     }
 }
 
-impl<S: HandleOwner> Deref for DataObjectHandle<S> {
+impl<S: LocalHandleOwner> Deref for DataObjectHandle<S> {
     type Target = StoreObjectHandle<S>;
     fn deref(&self) -> &Self::Target {
         &self.handle
     }
 }
 
-impl<S: HandleOwner> DataObjectHandle<S> {
+impl<S: LocalHandleOwner> DataObjectHandle<S> {
     pub fn new(
         owner: Arc<S>,
         object_id: u64,
@@ -2037,7 +2037,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
     }
 }
 
-impl<S: HandleOwner> AssociatedObject for DataObjectHandle<S> {
+impl<S: LocalHandleOwner> AssociatedObject for DataObjectHandle<S> {
     fn will_apply_mutation(&self, mutation: &Mutation, _object_id: u64, _manager: &ObjectManager) {
         match mutation {
             Mutation::ObjectStore(ObjectStoreMutation {
@@ -2086,7 +2086,7 @@ impl<S: HandleOwner> AssociatedObject for DataObjectHandle<S> {
     }
 }
 
-impl<S: HandleOwner> ObjectHandle for DataObjectHandle<S> {
+impl<S: LocalHandleOwner> ObjectHandle for DataObjectHandle<S> {
     fn set_trace(&self, v: bool) {
         self.handle.set_trace(v)
     }
@@ -2104,7 +2104,7 @@ impl<S: HandleOwner> ObjectHandle for DataObjectHandle<S> {
     }
 }
 
-impl<S: HandleOwner> ReadObjectHandle for DataObjectHandle<S> {
+impl<S: LocalHandleOwner> ReadObjectHandle for DataObjectHandle<S> {
     fn read_aligned<'a, 'b, 'c>(
         &'a self,
         offset: u64,
@@ -2123,9 +2123,9 @@ impl<S: HandleOwner> ReadObjectHandle for DataObjectHandle<S> {
     }
 }
 
-impl<S: HandleOwner> LayerObject for DataObjectHandle<S> {}
+impl<S: LocalHandleOwner> LayerObject for DataObjectHandle<S> {}
 
-impl<S: HandleOwner> WriteObjectHandle for DataObjectHandle<S> {
+impl<S: LocalHandleOwner> WriteObjectHandle for DataObjectHandle<S> {
     async fn write_or_append(&self, offset: Option<u64>, buf: BufferRef<'_>) -> Result<u64, Error> {
         let offset = offset.unwrap_or_else(|| self.get_size());
         let mut transaction = self.new_transaction().await?;
@@ -2146,7 +2146,7 @@ impl<S: HandleOwner> WriteObjectHandle for DataObjectHandle<S> {
 
 /// Like object_handle::Writer, but allows custom transaction options to be set, and makes every
 /// write go directly to the handle in a transaction.
-pub struct DirectWriter<'a, S: HandleOwner> {
+pub struct DirectWriter<'a, S: LocalHandleOwner> {
     handle: &'a DataObjectHandle<S>,
     options: transaction::Options<'a>,
     buffer: Buffer<'a>,
@@ -2156,7 +2156,7 @@ pub struct DirectWriter<'a, S: HandleOwner> {
 
 const BUFFER_SIZE: usize = 1_048_576;
 
-impl<S: HandleOwner> Drop for DirectWriter<'_, S> {
+impl<S: LocalHandleOwner> Drop for DirectWriter<'_, S> {
     fn drop(&mut self) {
         if self.buf_offset != 0 {
             warn!("DirectWriter: dropping data, did you forget to call complete?");
@@ -2164,7 +2164,7 @@ impl<S: HandleOwner> Drop for DirectWriter<'_, S> {
     }
 }
 
-impl<'a, S: HandleOwner> DirectWriter<'a, S> {
+impl<'a, S: LocalHandleOwner> DirectWriter<'a, S> {
     pub async fn new(
         handle: &'a DataObjectHandle<S>,
         options: transaction::Options<'a>,
@@ -2190,7 +2190,7 @@ impl<'a, S: HandleOwner> DirectWriter<'a, S> {
     }
 }
 
-impl<'a, S: HandleOwner> WriteBytes for DirectWriter<'a, S> {
+impl<'a, S: LocalHandleOwner> WriteBytes for DirectWriter<'a, S> {
     fn block_size(&self) -> BlockSize {
         self.handle.block_size()
     }

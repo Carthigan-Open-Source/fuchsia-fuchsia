@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::object_store::{AttributeId, DataObjectHandle, HandleOwner, StoreObjectHandle};
+use crate::object_store::{AttributeId, DataObjectHandle, LocalHandleOwner, StoreObjectHandle};
 use crate::serialized_types::{Versioned, VersionedLatest};
 use anyhow::{Context, Error};
 use fuchsia_merkle::{Hash, LeafHashCollector};
@@ -13,13 +13,13 @@ pub(crate) use blob_metadata::{BlobMetadataV53, BlobMetadataV64};
 pub trait FxfsBlobMetadataExt: Sized {
     /// Reads the blob metadata from an attribute on `blob_object`. If the attribute doesn't exist
     /// then it's assumed to be `BlobMetadata::empty()`.
-    fn read_from<S: HandleOwner>(
+    fn read_from<S: LocalHandleOwner>(
         blob_object: &StoreObjectHandle<S>,
     ) -> impl std::future::Future<Output = Result<Self, Error>> + Send;
 
     /// Writes the metadata to the `AttributeId::BLOB_METADATA` attribute on `blob_object`. If the
     /// metadata is equal to `BlobMetadata::empty()` then the attribute isn't written.
-    fn write_to<S: HandleOwner>(
+    fn write_to<S: LocalHandleOwner>(
         &self,
         blob_object: &DataObjectHandle<S>,
     ) -> impl std::future::Future<Output = Result<(), Error>> + Send;
@@ -30,7 +30,7 @@ pub trait FxfsBlobMetadataExt: Sized {
 }
 
 impl FxfsBlobMetadataExt for BlobMetadata {
-    fn read_from<S: HandleOwner>(
+    fn read_from<S: LocalHandleOwner>(
         blob_object: &StoreObjectHandle<S>,
     ) -> impl std::future::Future<Output = Result<Self, Error>> + Send {
         async move {
@@ -43,7 +43,7 @@ impl FxfsBlobMetadataExt for BlobMetadata {
         }
     }
 
-    fn write_to<S: HandleOwner>(
+    fn write_to<S: LocalHandleOwner>(
         &self,
         blob_object: &DataObjectHandle<S>,
     ) -> impl std::future::Future<Output = Result<(), Error>> + Send {

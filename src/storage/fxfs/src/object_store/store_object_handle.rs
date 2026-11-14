@@ -24,7 +24,7 @@ use crate::object_store::transaction::{
     TRANSACTION_MAX_JOURNAL_USAGE, Transaction, lock_keys,
 };
 use crate::object_store::{
-    AttributeId, Extent, FSCRYPT_KEY_ID, FileExtent, HandleOptions, HandleOwner, ObjectStore,
+    AttributeId, Extent, FSCRYPT_KEY_ID, FileExtent, HandleOptions, LocalHandleOwner, ObjectStore,
     TrimMode, TrimResult, VOLUME_DATA_KEY_ID,
 };
 use crate::range::RangeExt;
@@ -281,7 +281,7 @@ impl ChecksumRangeChunk {
 ///
 /// For directory-like objects, Directory knows how to add and remove child objects and enumerate
 /// its children.
-pub struct StoreObjectHandle<S: HandleOwner> {
+pub struct StoreObjectHandle<S: LocalHandleOwner> {
     owner: Arc<S>,
     object_id: u64,
     options: HandleOptions,
@@ -289,7 +289,7 @@ pub struct StoreObjectHandle<S: HandleOwner> {
     encryption: Encryption,
 }
 
-impl<S: HandleOwner> ObjectHandle for StoreObjectHandle<S> {
+impl<S: LocalHandleOwner> ObjectHandle for StoreObjectHandle<S> {
     fn set_trace(&self, v: bool) {
         info!(store_id = self.store().store_object_id, oid = self.object_id(), trace = v; "trace");
         self.trace.store(v, atomic::Ordering::Relaxed);
@@ -372,7 +372,7 @@ impl Watchdog {
     }
 }
 
-impl<S: HandleOwner> StoreObjectHandle<S> {
+impl<S: LocalHandleOwner> StoreObjectHandle<S> {
     /// Make a new StoreObjectHandle for the object with id [`object_id`] in store [`owner`].
     pub fn new(
         owner: Arc<S>,
@@ -383,7 +383,7 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
     ) -> Self {
         let encryption = if permanent_keys {
             Encryption::PermanentKeys
-        } else if owner.as_ref().as_ref().is_encrypted() {
+        } else if owner.store().is_encrypted() {
             Encryption::CachedKeys
         } else {
             Encryption::None
@@ -396,7 +396,7 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
     }
 
     pub fn store(&self) -> &ObjectStore {
-        self.owner.as_ref().as_ref()
+        self.owner.store()
     }
 
     pub fn trace(&self) -> bool {
@@ -1934,7 +1934,7 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
                     let owner = self.owner.clone();
                     let object_id = self.object_id();
                     committed.on_abort(move || {
-                        let store = owner.as_ref().as_ref();
+                        let store = owner.store();
                         store.filesystem().ensure_local().graveyard().queue_tombstone_attribute(
                             store.store_object_id(),
                             object_id,
@@ -2348,7 +2348,7 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
             let owner = self.owner.clone();
             let object_id = self.object_id;
             Some(async move {
-                let store = owner.as_ref().as_ref();
+                let store = owner.store();
                 if let Some(crypt) = store.crypt() {
                     let _ = store
                         .key_manager
@@ -2447,7 +2447,7 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
     }
 }
 
-impl<S: HandleOwner> Drop for StoreObjectHandle<S> {
+impl<S: LocalHandleOwner> Drop for StoreObjectHandle<S> {
     fn drop(&mut self) {
         if self.is_encrypted() {
             let _ = self.store().key_manager.remove(self.object_id);

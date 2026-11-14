@@ -40,7 +40,8 @@ use crate::object_store::object_record::{
 use crate::object_store::transaction::{AssocObj, Options, ReservationOptions};
 use crate::object_store::tree::MajorCompactable;
 use crate::object_store::{
-    DataObjectHandle, HandleOptions, HandleOwner, Mutation, ObjectKey, ObjectStore, ObjectValue,
+    DataObjectHandle, HandleOptions, LocalHandleOwner, Mutation, ObjectKey, ObjectStore,
+    ObjectValue,
 };
 use crate::range::RangeExt;
 use crate::serialized_types::{
@@ -364,7 +365,7 @@ async fn read(
 
 /// Write a super-block to the given file handle.
 /// Requires that the filesystem is fully loaded and writable as this may require allocation.
-async fn write<S: HandleOwner>(
+async fn write<S: LocalHandleOwner>(
     super_block_header: &SuperBlockHeader,
     items: LayerSet<ObjectKey, ObjectValue>,
     handle: DataObjectHandle<S>,
@@ -640,14 +641,14 @@ impl SuperBlockHeader {
     }
 }
 
-struct SuperBlockWriter<S: HandleOwner> {
+struct SuperBlockWriter<S: LocalHandleOwner> {
     handle: DataObjectHandle<S>,
     writer: JournalWriter,
     existing_extents: VecDeque<FileExtent>,
     size: u64,
 }
 
-impl<S: HandleOwner> SuperBlockWriter<S> {
+impl<S: LocalHandleOwner> SuperBlockWriter<S> {
     /// Create a new writer, outputs FXFS magic, version and SuperBlockHeader.
     /// On success, the writer is ready to accept root parent store mutations.
     pub async fn new(

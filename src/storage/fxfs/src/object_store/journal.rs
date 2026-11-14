@@ -50,8 +50,8 @@ use crate::object_store::transaction::{
     ReservationOptions, TRANSACTION_MAX_JOURNAL_USAGE, Transaction, lock_keys,
 };
 use crate::object_store::{
-    AssocObj, AttributeId, DataObjectHandle, Extent, HandleOptions, HandleOwner, INVALID_OBJECT_ID,
-    Item, ItemRef, NewChildStoreOptions, ObjectStore, ReservedId,
+    AssocObj, AttributeId, DataObjectHandle, Extent, HandleOptions, INVALID_OBJECT_ID, Item,
+    ItemRef, LocalHandleOwner, NewChildStoreOptions, ObjectStore, ReservedId,
 };
 use crate::range::RangeExt;
 use crate::round::round_div;
@@ -498,7 +498,7 @@ pub trait JournalHandle: ReadObjectHandle {
 // Provide a stub implementation for DataObjectHandle so we can use it in
 // Journal::read_transactions.  Manual extent management is a NOP (which is OK since presumably the
 // DataObjectHandle already knows where its extents live).
-impl<S: HandleOwner> JournalHandle for DataObjectHandle<S> {
+impl<S: LocalHandleOwner> JournalHandle for DataObjectHandle<S> {
     fn end_offset(&self) -> Option<u64> {
         None
     }
