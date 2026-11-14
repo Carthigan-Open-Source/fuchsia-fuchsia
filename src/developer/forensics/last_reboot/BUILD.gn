@@ -20,8 +20,6 @@ source_set("last_reboot_info_provider") {
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//src/developer/forensics/feedback/reboot_log",
   ]
-
-  deps = [ "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp_hlcpp_conversion" ]
 }
 
 source_set("reporter") {

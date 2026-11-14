@@ -4,7 +4,7 @@
 
 #include "src/developer/forensics/feedback/reboot_log/reboot_log.h"
 
-#include <fuchsia/hardware/power/statecontrol/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.power.statecontrol/cpp/fidl.h>
 #include <lib/syslog/cpp/macros.h>
 
 #include <format>
@@ -27,8 +27,8 @@ namespace forensics {
 namespace feedback {
 namespace {
 
-using fuchsia::hardware::power::statecontrol::ShutdownAction;
-using fuchsia::hardware::power::statecontrol::ShutdownReason;
+using fuchsia_hardware_power_statecontrol::ShutdownAction;
+using fuchsia_hardware_power_statecontrol::ShutdownReason;
 
 using ::testing::HasSubstr;
 using ::testing::Not;
@@ -111,7 +111,7 @@ class RebootLogTest : public UnitTestFixture {
   }
 
   void WriteGracefulShutdownInfoContents(
-      fuchsia::hardware::power::statecontrol::ShutdownOptions options) {
+      fuchsia_hardware_power_statecontrol::ShutdownOptions options) {
     FX_CHECK(tmp_dir_.NewTempFileWithData("", &graceful_shutdown_info_path_))
         << "Failed to create temporary graceful shutdown info";
 
@@ -122,7 +122,7 @@ class RebootLogTest : public UnitTestFixture {
   }
 
   std::string WriteLegacyGracefulRebootLogContents(
-      fuchsia::hardware::power::statecontrol::ShutdownOptions options) {
+      fuchsia_hardware_power_statecontrol::ShutdownOptions options) {
     std::string path;
     FX_CHECK(tmp_dir_.NewTempFileWithData("", &path))
         << "Failed to create temporary graceful reboot log";
@@ -158,11 +158,11 @@ class RebootLogTest : public UnitTestFixture {
 class RebootLogReasonTest : public RebootLogTest,
                             public testing::WithParamInterface<RebootReasonTestParam> {};
 
-fuchsia::hardware::power::statecontrol::ShutdownOptions NewShutdownOptions(
+fuchsia_hardware_power_statecontrol::ShutdownOptions NewShutdownOptions(
     ShutdownAction action, std::vector<ShutdownReason> reasons) {
-  fuchsia::hardware::power::statecontrol::ShutdownOptions options;
-  options.set_action(action);
-  options.set_reasons(std::move(reasons));
+  fuchsia_hardware_power_statecontrol::ShutdownOptions options;
+  options.action(action);
+  options.reasons(std::move(reasons));
   return options;
 }
 
@@ -180,35 +180,35 @@ INSTANTIATE_TEST_SUITE_P(
             "ZirconCleanGracefulUserRequest",
             "HW REBOOT REASON (WARM BOOT)\n\n"
             "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
-            ShutdownReason::USER_REQUEST,
+            ShutdownReason::kUserRequest,
             "USER REQUEST",
         },
         {
             "ZirconCleanGracefulSystemUpdate",
             "HW REBOOT REASON (WARM BOOT)\n\n"
             "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
-            ShutdownReason::SYSTEM_UPDATE,
+            ShutdownReason::kSystemUpdate,
             "SYSTEM UPDATE",
         },
         {
             "ZirconCleanGracefulNetstackMigration",
             "HW REBOOT REASON (WARM BOOT)\n\n"
             "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
-            ShutdownReason::NETSTACK_MIGRATION,
+            ShutdownReason::kNetstackMigration,
             "NETSTACK MIGRATION",
         },
         {
             "ZirconCleanGracefulHighTemperature",
             "HW REBOOT REASON (WARM BOOT)\n\n"
             "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
-            ShutdownReason::HIGH_TEMPERATURE,
+            ShutdownReason::kHighTemperature,
             "HIGH TEMPERATURE",
         },
         {
             "ZirconCleanGracefulSessionFailure",
             "HW REBOOT REASON (WARM BOOT)\n\n"
             "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
-            ShutdownReason::SESSION_FAILURE,
+            ShutdownReason::kSessionFailure,
             "SESSION FAILURE",
         },
         {
@@ -221,13 +221,13 @@ INSTANTIATE_TEST_SUITE_P(
         {
             "Cold",
             std::nullopt,
-            ShutdownReason::USER_REQUEST,
+            ShutdownReason::kUserRequest,
             "USER REQUEST",
         },
         {
             "ColdWithHwReason",
             "HW REBOOT REASON (COLD BOOT)\n\n",
-            ShutdownReason::USER_REQUEST,
+            ShutdownReason::kUserRequest,
             "USER REQUEST",
         },
         {
@@ -241,33 +241,33 @@ INSTANTIATE_TEST_SUITE_P(
             "KernelPanic",
             "HW REBOOT REASON (UNKNOWN)\n\n"
             "ZIRCON REBOOT REASON (KERNEL PANIC)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
-            ShutdownReason::USER_REQUEST,
+            ShutdownReason::kUserRequest,
             "KERNEL PANIC",
         },
         {
             "OOM",
             "HW REBOOT REASON (UNKNOWN)\n\n"
             "ZIRCON REBOOT REASON (OOM)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
-            ShutdownReason::USER_REQUEST,
+            ShutdownReason::kUserRequest,
             "OOM",
         },
         {
             "SwWatchdog",
             "HW REBOOT REASON (UNKNOWN)\n\n"
             "ZIRCON REBOOT REASON (SW WATCHDOG)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
-            ShutdownReason::USER_REQUEST,
+            ShutdownReason::kUserRequest,
             "SOFTWARE WATCHDOG TIMEOUT",
         },
         {
             "HwWatchdog",
             "HW REBOOT REASON (HW WATCHDOG)\n\n",
-            ShutdownReason::USER_REQUEST,
+            ShutdownReason::kUserRequest,
             "HARDWARE WATCHDOG TIMEOUT",
         },
         {
             "Brownout",
             "HW REBOOT REASON (BROWNOUT)\n\n",
-            ShutdownReason::USER_REQUEST,
+            ShutdownReason::kUserRequest,
             "BROWNOUT",
         },
         {
@@ -281,14 +281,14 @@ INSTANTIATE_TEST_SUITE_P(
             "SpontaneousDuringShutdown",
             "HW REBOOT REASON (UNKNOWN)\n\n"
             "ZIRCON REBOOT REASON (UNKNOWN)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
-            ShutdownReason::USER_REQUEST,
+            ShutdownReason::kUserRequest,
             "SPONTANEOUS DURING SHUTDOWN",
         },
         {
             "RootJobTermination",
             "HW REBOOT REASON (UNKNOWN)\n\n"
             "ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
-            ShutdownReason::USER_REQUEST,
+            ShutdownReason::kUserRequest,
             "ROOT JOB TERMINATION",
         },
         {
@@ -307,7 +307,7 @@ INSTANTIATE_TEST_SUITE_P(
         {
             "NotParseable",
             "NOT PARSEABLE",
-            ShutdownReason::USER_REQUEST,
+            ShutdownReason::kUserRequest,
             "NOT PARSEABLE",
         },
     })),
@@ -321,7 +321,7 @@ TEST_P(RebootLogReasonTest, Succeed) {
 
   if (param.shutdown_reason.has_value()) {
     WriteGracefulShutdownInfoContents(
-        NewShutdownOptions(ShutdownAction::REBOOT, {param.shutdown_reason.value()}));
+        NewShutdownOptions(ShutdownAction::kReboot, {param.shutdown_reason.value()}));
   }
 
   const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
@@ -339,22 +339,22 @@ INSTANTIATE_TEST_SUITE_P(WithVariousShutdownActions, ColdBootTest,
                          ::testing::ValuesIn(std::vector<ShutdownActionTestParam>({
                              {
                                  "Poweroff",
-                                 ShutdownAction::POWEROFF,
+                                 ShutdownAction::kPoweroff,
                                  GracefulShutdownAction::kPoweroff,
                              },
                              {
                                  "Reboot",
-                                 ShutdownAction::REBOOT,
+                                 ShutdownAction::kReboot,
                                  GracefulShutdownAction::kReboot,
                              },
                              {
                                  "RebootToRecovery",
-                                 ShutdownAction::REBOOT_TO_RECOVERY,
+                                 ShutdownAction::kRebootToRecovery,
                                  GracefulShutdownAction::kRebootToRecovery,
                              },
                              {
                                  "RebootToBootloader",
-                                 ShutdownAction::REBOOT_TO_BOOTLOADER,
+                                 ShutdownAction::kRebootToBootloader,
                                  GracefulShutdownAction::kRebootToBootloader,
                              },
                          })),
@@ -367,7 +367,7 @@ TEST_P(ColdBootTest, UsesGracefulReasons) {
   const ShutdownActionTestParam& param = GetParam();
 
   WriteGracefulShutdownInfoContents(
-      NewShutdownOptions(*param.shutdown_action, {ShutdownReason::USER_REQUEST}));
+      NewShutdownOptions(*param.shutdown_action, {ShutdownReason::kUserRequest}));
 
   const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                                             /*legacy_graceful_reboot_log_path=*/"",
@@ -380,7 +380,7 @@ TEST_P(ColdBootTest, UsesGracefulReasons) {
 }
 
 TEST_F(ColdBootTest, EmptyGracefulReasonsIsGenericGraceful) {
-  WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::POWEROFF, {}));
+  WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::kPoweroff, /*reasons=*/{}));
 
   const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                                             /*legacy_graceful_reboot_log_path=*/"",
@@ -393,7 +393,7 @@ TEST_F(ColdBootTest, EmptyGracefulReasonsIsGenericGraceful) {
 }
 
 TEST_F(ColdBootTest, EmptyGracefulReasonsRebootIsGenericGraceful) {
-  WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::REBOOT, {}));
+  WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::kReboot, /*reasons=*/{}));
 
   const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                                             /*legacy_graceful_reboot_log_path=*/"",
@@ -432,22 +432,22 @@ INSTANTIATE_TEST_SUITE_P(WithVariousShutdownAction, ShutdownActionTest,
                          ::testing::ValuesIn(std::vector<ShutdownActionTestParam>({
                              {
                                  "Poweroff",
-                                 ShutdownAction::POWEROFF,
+                                 ShutdownAction::kPoweroff,
                                  GracefulShutdownAction::kPoweroff,
                              },
                              {
                                  "Reboot",
-                                 ShutdownAction::REBOOT,
+                                 ShutdownAction::kReboot,
                                  GracefulShutdownAction::kReboot,
                              },
                              {
                                  "RebootToRecovery",
-                                 ShutdownAction::REBOOT_TO_RECOVERY,
+                                 ShutdownAction::kRebootToRecovery,
                                  GracefulShutdownAction::kRebootToRecovery,
                              },
                              {
                                  "RebootToBootloader",
-                                 ShutdownAction::REBOOT_TO_BOOTLOADER,
+                                 ShutdownAction::kRebootToBootloader,
                                  GracefulShutdownAction::kRebootToBootloader,
                              },
                              {
@@ -488,7 +488,7 @@ TEST_P(RebootLogReasonTest, LegacyTxtFallback) {
   std::string legacy_graceful_reboot_log_path;
   if (param.shutdown_reason.has_value()) {
     legacy_graceful_reboot_log_path = WriteLegacyGracefulRebootLogContents(
-        NewShutdownOptions(ShutdownAction::REBOOT, {param.shutdown_reason.value()}));
+        NewShutdownOptions(ShutdownAction::kReboot, {param.shutdown_reason.value()}));
   }
 
   const RebootLog reboot_log(ParseRebootLog(
@@ -503,7 +503,7 @@ TEST_F(RebootLogReasonTest, Succeed_ZirconCleanGracefulFdr) {
       "HW REBOOT REASON (UNKNOWN)\n\n"
       "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098");
   WriteGracefulShutdownInfoContents(
-      NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::SYSTEM_UPDATE}));
+      NewShutdownOptions(ShutdownAction::kReboot, {ShutdownReason::kSystemUpdate}));
 
   const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                                             /*legacy_graceful_reboot_log_path=*/"",
@@ -534,8 +534,8 @@ TEST_F(RebootLogReasonTest, Succeed_ZirconUnknownDuringShutdownKeepsAction) {
   WriteZirconRebootLogContents(
       "HW REBOOT REASON (UNKNOWN)\n\n"
       "ZIRCON REBOOT REASON (UNKNOWN)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098");
-  WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::REBOOT_TO_BOOTLOADER,
-                                                       {ShutdownReason::DEVELOPER_REQUEST}));
+  WriteGracefulShutdownInfoContents(
+      NewShutdownOptions(ShutdownAction::kRebootToBootloader, {ShutdownReason::kDeveloperRequest}));
 
   const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                                             /*legacy_graceful_reboot_log_path=*/"",
@@ -576,8 +576,8 @@ TEST_F(RebootLogReasonTest, Succeed_RebootReasonsUnset) {
   WriteZirconRebootLogContents(
       "HW REBOOT REASON (UNKNOWN)\n\n"
       "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098");
-  fuchsia::hardware::power::statecontrol::ShutdownOptions options;
-  options.set_action(ShutdownAction::REBOOT);
+  fuchsia_hardware_power_statecontrol::ShutdownOptions options;
+  options.action(ShutdownAction::kReboot);
   WriteGracefulShutdownInfoContents(std::move(options));
   const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                                             /*legacy_graceful_reboot_log_path=*/"",
@@ -591,7 +591,7 @@ TEST_F(RebootLogReasonTest, Succeed_RebootReasonsEmpty) {
   WriteZirconRebootLogContents(
       "HW REBOOT REASON (UNKNOWN)\n\n"
       "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098");
-  WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::REBOOT, {}));
+  WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::kReboot, /*reasons=*/{}));
   const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                                             /*legacy_graceful_reboot_log_path=*/"",
                                             /*not_a_fdr=*/true,
@@ -622,24 +622,24 @@ INSTANTIATE_TEST_SUITE_P(WithVariousRebootLogs, RebootLogMultiReasonTest,
                              {{
                                   "SystemUpdateThenNetstackMigration",
                                   {
-                                      ShutdownReason::SYSTEM_UPDATE,
-                                      ShutdownReason::NETSTACK_MIGRATION,
+                                      ShutdownReason::kSystemUpdate,
+                                      ShutdownReason::kNetstackMigration,
                                   },
                                   "SYSTEM UPDATE",
                               },
                               {
                                   "NetstackMigrationThenSystemUpdate",
                                   {
-                                      ShutdownReason::NETSTACK_MIGRATION,
-                                      ShutdownReason::SYSTEM_UPDATE,
+                                      ShutdownReason::kNetstackMigration,
+                                      ShutdownReason::kSystemUpdate,
                                   },
                                   "SYSTEM UPDATE",
                               },
                               {
                                   "UnexpectedCombination",
                                   {
-                                      ShutdownReason::OUT_OF_MEMORY,
-                                      ShutdownReason::SYSTEM_UPDATE,
+                                      ShutdownReason::kOutOfMemory,
+                                      ShutdownReason::kSystemUpdate,
                                   },
                                   "UNEXPECTED REASON GRACEFUL",
                               }})),
@@ -654,7 +654,7 @@ TEST_P(RebootLogMultiReasonTest, Succeed) {
       "HW REBOOT REASON (UNKNOWN)\n\n"
       "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098");
 
-  WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::REBOOT, param.reasons));
+  WriteGracefulShutdownInfoContents(NewShutdownOptions(ShutdownAction::kReboot, param.reasons));
 
   const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                                             /*legacy_graceful_reboot_log_path=*/"",
@@ -1091,7 +1091,7 @@ INSTANTIATE_TEST_SUITE_P(
             "ConcatenatesZirconAndGraceful",
             "HW REBOOT REASON (WARM BOOT)\n\n"
             "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
-            {ShutdownReason::USER_REQUEST},
+            {ShutdownReason::kUserRequest},
             "HW REBOOT REASON (WARM BOOT)\n\n"
             "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098\n"
             "GRACEFUL SHUTDOWN ACTION: (REBOOT)\n"
@@ -1103,7 +1103,7 @@ INSTANTIATE_TEST_SUITE_P(
             "ConcatenatesZirconUngracefulAndGraceful",
             "HW REBOOT REASON (WARM BOOT)\n\n"
             "ZIRCON REBOOT REASON (KERNEL PANIC)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
-            {ShutdownReason::USER_REQUEST},
+            {ShutdownReason::kUserRequest},
             "HW REBOOT REASON (WARM BOOT)\n\n"
             "ZIRCON REBOOT REASON (KERNEL PANIC)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098\n"
             "GRACEFUL SHUTDOWN ACTION: (REBOOT)\n"
@@ -1123,7 +1123,7 @@ INSTANTIATE_TEST_SUITE_P(
             "MultipleGracefulRebootLog",
             "HW REBOOT REASON (WARM BOOT)\n\n"
             "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098",
-            {ShutdownReason::NETSTACK_MIGRATION, ShutdownReason::SYSTEM_UPDATE},
+            {ShutdownReason::kNetstackMigration, ShutdownReason::kSystemUpdate},
             "HW REBOOT REASON (WARM BOOT)\n\n"
             "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098\n"
             "GRACEFUL SHUTDOWN ACTION: (REBOOT)\n"
@@ -1132,7 +1132,7 @@ INSTANTIATE_TEST_SUITE_P(
         {
             "NoZirconRebootLog",
             std::nullopt,
-            {ShutdownReason::USER_REQUEST},
+            {ShutdownReason::kUserRequest},
             "HW REBOOT REASON (COLD BOOT)\n"
             "FALLBACK UPTIME (ms)\n6543\n"
             "FALLBACK RUNTIME (ms)\n5432\n\n"
@@ -1150,7 +1150,7 @@ TEST_P(RebootLogStrTest, Succeed) {
 
   if (!param.shutdown_reasons.empty()) {
     WriteGracefulShutdownInfoContents(
-        NewShutdownOptions(ShutdownAction::REBOOT, param.shutdown_reasons));
+        NewShutdownOptions(ShutdownAction::kReboot, param.shutdown_reasons));
   }
 
   const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
@@ -1168,7 +1168,7 @@ TEST_F(RebootLogStrTest, Succeed_SetGracefulFDR) {
       "HW REBOOT REASON (UNKNOWN)\n\n"
       "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n1234\nRUNTIME (ms)\n1098");
   WriteGracefulShutdownInfoContents(
-      NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::FACTORY_DATA_RESET}));
+      NewShutdownOptions(ShutdownAction::kReboot, {ShutdownReason::kFactoryDataReset}));
 
   const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                                             /*legacy_graceful_reboot_log_path=*/"",
@@ -1224,7 +1224,7 @@ FINAL REBOOT REASON (ROOT JOB TERMINATION))";
 
   WriteZirconRebootLogContents(std::string(kContents));
   WriteGracefulShutdownInfoContents(
-      NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::CRITICAL_COMPONENT_FAILURE}));
+      NewShutdownOptions(ShutdownAction::kReboot, {ShutdownReason::kCriticalComponentFailure}));
 
   ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                  /*legacy_graceful_reboot_log_path=*/"",
@@ -1254,7 +1254,7 @@ TEST_F(RebootLogStrTest, Succeed_SetDlogWithEmbeddedNullCharacters) {
 
   WriteZirconRebootLogContents(std::string(kContents));
   WriteGracefulShutdownInfoContents(
-      NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::CRITICAL_COMPONENT_FAILURE}));
+      NewShutdownOptions(ShutdownAction::kReboot, {ShutdownReason::kCriticalComponentFailure}));
 
   const RebootLog reboot_log =
       ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
@@ -1285,7 +1285,7 @@ test dlog dump line2
 
   WriteZirconRebootLogContents(std::string(kContents));
   WriteGracefulShutdownInfoContents(
-      NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::CRITICAL_COMPONENT_FAILURE}));
+      NewShutdownOptions(ShutdownAction::kReboot, {ShutdownReason::kCriticalComponentFailure}));
 
   const RebootLog reboot_log =
       ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
@@ -1319,7 +1319,7 @@ ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)
 
   WriteZirconRebootLogContents(std::string(kContents));
   WriteGracefulShutdownInfoContents(
-      NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::CRITICAL_COMPONENT_FAILURE}));
+      NewShutdownOptions(ShutdownAction::kReboot, {ShutdownReason::kCriticalComponentFailure}));
 
   ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                  /*legacy_graceful_reboot_log_path=*/"",
@@ -1348,7 +1348,7 @@ ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)
 
   WriteZirconRebootLogContents(std::string(kContents));
   WriteGracefulShutdownInfoContents(
-      NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::CRITICAL_COMPONENT_FAILURE}));
+      NewShutdownOptions(ShutdownAction::kReboot, {ShutdownReason::kCriticalComponentFailure}));
 
   ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                  /*legacy_graceful_reboot_log_path=*/"",
@@ -1375,7 +1375,7 @@ ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)
 
   WriteZirconRebootLogContents(std::string(kNoDlogContents));
   WriteGracefulShutdownInfoContents(
-      NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::CRITICAL_COMPONENT_FAILURE}));
+      NewShutdownOptions(ShutdownAction::kReboot, {ShutdownReason::kCriticalComponentFailure}));
 
   RebootLog::ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                             /*legacy_graceful_reboot_log_path=*/"",
@@ -1445,7 +1445,7 @@ FINAL REBOOT REASON (ROOT JOB TERMINATION))";
 
   WriteZirconRebootLogContents(std::string(kContents));
   WriteGracefulShutdownInfoContents(
-      NewShutdownOptions(ShutdownAction::REBOOT, {ShutdownReason::CRITICAL_COMPONENT_FAILURE}));
+      NewShutdownOptions(ShutdownAction::kReboot, {ShutdownReason::kCriticalComponentFailure}));
 
   redactor_ = std::make_unique<SimpleRedactor>();
   ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,

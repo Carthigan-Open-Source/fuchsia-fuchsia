@@ -5,7 +5,7 @@
 #ifndef SRC_DEVELOPER_FORENSICS_FEEDBACK_REBOOT_LOG_GRACEFUL_SHUTDOWN_INFO_H_
 #define SRC_DEVELOPER_FORENSICS_FEEDBACK_REBOOT_LOG_GRACEFUL_SHUTDOWN_INFO_H_
 
-#include <fuchsia/hardware/power/statecontrol/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.power.statecontrol/cpp/fidl.h>
 #include <lib/zx/time.h>
 
 #include <optional>
@@ -80,10 +80,10 @@ GracefulShutdownAction FromGracefulShutdownActionString(std::string_view action)
 // Extracts the ShutdownAction from |options| and returns the action as a GracefulShutdownAction.
 // Check-fails that |options| has the action set.
 GracefulShutdownAction ToGracefulShutdownAction(
-    const fuchsia::hardware::power::statecontrol::ShutdownOptions& options);
+    const fuchsia_hardware_power_statecontrol::ShutdownOptions& options);
 
 std::vector<GracefulShutdownReason> ToGracefulShutdownReasons(
-    const fuchsia::hardware::power::statecontrol::ShutdownOptions& options);
+    const fuchsia_hardware_power_statecontrol::ShutdownOptions& options);
 
 // The input is limited to values corresponding to |power::statecontrol::ShutdownReason|.
 std::vector<GracefulShutdownReason> FromLegacyTxtFile(std::string_view content);

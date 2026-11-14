@@ -4,6 +4,8 @@
 
 #include "src/developer/forensics/feedback/reboot_log/graceful_shutdown_info.h"
 
+#include <fidl/fuchsia.hardware.power.statecontrol/cpp/fidl.h>
+
 #include <format>
 #include <vector>
 
@@ -20,8 +22,8 @@ namespace forensics {
 namespace feedback {
 namespace {
 
-using ::fuchsia::hardware::power::statecontrol::ShutdownAction;
-using ::fuchsia::hardware::power::statecontrol::ShutdownOptions;
+using ::fuchsia_hardware_power_statecontrol::ShutdownAction;
+using ::fuchsia_hardware_power_statecontrol::ShutdownOptions;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 
@@ -395,22 +397,22 @@ INSTANTIATE_TEST_SUITE_P(WithVariousShutdownActions, ToGracefulShutdownActionTes
                          ::testing::ValuesIn(std::vector<ToGracefulShutdownActionTestParam>({
                              {
                                  "Poweroff",
-                                 ShutdownAction::POWEROFF,
+                                 ShutdownAction::kPoweroff,
                                  GracefulShutdownAction::kPoweroff,
                              },
                              {
                                  "Reboot",
-                                 ShutdownAction::REBOOT,
+                                 ShutdownAction::kReboot,
                                  GracefulShutdownAction::kReboot,
                              },
                              {
                                  "RebootToRecovery",
-                                 ShutdownAction::REBOOT_TO_RECOVERY,
+                                 ShutdownAction::kRebootToRecovery,
                                  GracefulShutdownAction::kRebootToRecovery,
                              },
                              {
                                  "RebootToBootloader",
-                                 ShutdownAction::REBOOT_TO_BOOTLOADER,
+                                 ShutdownAction::kRebootToBootloader,
                                  GracefulShutdownAction::kRebootToBootloader,
                              },
                              {
@@ -427,7 +429,7 @@ TEST_P(ToGracefulShutdownActionTest, ToGracefulShutdownAction) {
   const ToGracefulShutdownActionTestParam& param = GetParam();
 
   ShutdownOptions options;
-  options.set_action(param.input_shutdown_action);
+  options.action(param.input_shutdown_action);
   EXPECT_EQ(ToGracefulShutdownAction(options), param.output_reason);
 }
 
