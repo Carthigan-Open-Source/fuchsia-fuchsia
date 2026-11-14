@@ -201,7 +201,7 @@ class MainTests(unittest.TestCase):
         ) as mock_parse_log:
             with mock.patch.object(
                 remotetool,
-                "configure_remotetool",
+                "configure",
                 return_value=_FAKE_REMOTETOOL,
             ) as mock_remotetool:
                 with mock.patch.object(
@@ -232,7 +232,7 @@ class MainTests(unittest.TestCase):
         ) as mock_parse_log:
             with mock.patch.object(
                 remotetool,
-                "configure_remotetool",
+                "configure",
                 return_value=_FAKE_REMOTETOOL,
             ) as mock_remotetool:
                 with mock.patch.object(

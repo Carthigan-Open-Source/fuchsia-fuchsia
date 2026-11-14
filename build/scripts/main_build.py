@@ -168,9 +168,6 @@ BUILD_TIMEOUT_SCRIPT = pathlib.Path("build/scripts/build_timeout.py")
 FINT_BUILD_PY_RELATIVE_PATH = pathlib.Path(
     "tools/integration/fint/fint_build.py"
 )
-BAZEL_CRED_HELPER = pathlib.Path(
-    "/google/src/head/depot/google3/devtools/blaze/bazel/credhelper/credhelper"
-)
 
 
 @dataclasses.dataclass
@@ -291,12 +288,6 @@ class FuchsiaBuildConfig(object):
 
 def check_shell_command(cmd: str) -> bool:
     return shutil.which(cmd) is not None
-
-
-@functools.lru_cache()
-def has_loas() -> bool:
-    """Checks whether the host system supports LOAS/gcert authentication."""
-    return check_shell_command("gcert") and check_shell_command("gcertstatus")
 
 
 def _collect_rbe_metadata(reproxy_log_dir: pathlib.Path) -> JSONObject:

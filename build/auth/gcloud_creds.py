@@ -1,19 +1,12 @@
-#!/usr/bin/env fuchsia-vendored-python
 # Copyright 2026 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Manages and isolates Google Cloud SDK credentials for the Fuchsia development environment.
-
-This module can be imported as a library by other Python scripts,
-or run directly as a standalone CLI tool with subcommands.
-"""
-import argparse
+"""Manages and isolates Google Cloud SDK credentials for the Fuchsia development environment."""
 import json
-import os
 import pathlib
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any, TextIO
 
 from build.auth import apt, gcloud
@@ -199,136 +192,3 @@ def ensure_oauth(
             source_credentials_path=adc_src,
         )
     return None
-
-
-def _cmd_isolate(args: argparse.Namespace, env: Mapping[str, str]) -> int:
-    """Executes the 'isolate' subcommand."""
-    adc_src = gcloud.resolve_global_adc_path(env)
-    if not adc_src.is_file():
-        # Silent clean exit when no credentials exist yet (fresh machine).
-        return 0
-    try:
-        local_adc = isolate_credentials(
-            out_dir=args.out_dir.resolve(),
-            quota_project=args.quota_project,
-            source_credentials_path=adc_src,
-        )
-        if local_adc:
-            print(local_adc)
-        return 0
-    except Exception as e:
-        _msg(f"Error: {e}", file=sys.stderr)
-        return 1
-
-
-def _cmd_login(args: argparse.Namespace, env: Mapping[str, str]) -> int:
-    """Executes the 'login' subcommand."""
-    try:
-        _run_gcloud_login()
-        return 0
-    except Exception as e:
-        _msg(f"Error: {e}", file=sys.stderr)
-        return 1
-
-
-def _cmd_ensure(args: argparse.Namespace, env: Mapping[str, str]) -> int:
-    """Executes the 'ensure' subcommand."""
-    adc_src = gcloud.resolve_global_adc_path(env)
-    if not adc_src.is_file():
-        if args.interactive:
-            try:
-                _run_gcloud_login()
-            except Exception as e:
-                _msg(f"Error: {e}", file=sys.stderr)
-                return 1
-        else:
-            _msg(
-                "Error: No credentials found and --interactive is not set.",
-                file=sys.stderr,
-            )
-            return 1
-
-    # Credentials are now guaranteed to exist.
-    try:
-        local_adc = isolate_credentials(
-            out_dir=args.out_dir.resolve(),
-            quota_project=args.quota_project,
-            source_credentials_path=adc_src,
-        )
-        if local_adc:
-            print(local_adc)
-        return 0
-    except Exception as e:
-        _msg(f"Error: {e}", file=sys.stderr)
-        return 1
-
-
-def main(argv: list[str], env: Mapping[str, str]) -> int:
-    parser = argparse.ArgumentParser(
-        description="Manages and isolates Google Cloud SDK credentials for the Fuchsia development environment."
-    )
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    # 1. Isolate Subcommand
-    isolate_parser = subparsers.add_parser(
-        "isolate",
-        help="Creates a copy of global user default credentials with overridden quota project.",
-    )
-    isolate_parser.add_argument(
-        "--out-dir",
-        type=pathlib.Path,
-        required=True,
-        help="Path to a writable shared output directory, typically '<fuchsia_dir>/out'.",
-    )
-    isolate_parser.add_argument(
-        "--quota-project",
-        required=True,
-        help="The Google Cloud quota project ID to write.",
-    )
-    isolate_parser.set_defaults(func=_cmd_isolate)
-
-    # 2. Login Subcommand
-    login_parser = subparsers.add_parser(
-        "login",
-        help="Runs 'gcloud auth application-default login' interactively.",
-    )
-    login_parser.set_defaults(func=_cmd_login)
-
-    # 3. Ensure Subcommand
-    ensure_parser = subparsers.add_parser(
-        "ensure",
-        help="Checks if ADC exists, prompts interactive login if missing, then isolates them.",
-    )
-    ensure_parser.add_argument(
-        "--out-dir",
-        type=pathlib.Path,
-        required=True,
-        help="Path to a writable shared output directory, typically '<fuchsia_dir>/out'.",
-    )
-    ensure_parser.add_argument(
-        "--quota-project",
-        required=True,
-        help="The Google Cloud quota project ID to write.",
-    )
-    ensure_parser.add_argument(
-        "--interactive",
-        action="store_true",
-        help="Launch interactive gcloud login if credentials are missing.",
-    )
-    ensure_parser.set_defaults(func=_cmd_ensure)
-
-    # If no arguments are provided, default to displaying the help message
-    if not argv:
-        parser.print_help()
-        return 0
-
-    args = parser.parse_args(argv)
-    return args.func(args, env)
-
-
-if __name__ == "__main__":
-    try:
-        sys.exit(main(sys.argv[1:], os.environ))
-    except KeyboardInterrupt:
-        # Standard Unix SIGINT exit code (128 + 2) = 130
-        sys.exit(130)

@@ -2212,7 +2212,7 @@ exec "${{cmd[@]}}"
 
     def downloader(self) -> remotetool.RemoteTool:
         cfg = self.exec_root / _REPROXY_CFG
-        return remotetool.configure_remotetool(cfg)
+        return remotetool.configure(cfg, env=self._env)
 
     def _cleanup(self) -> None:
         self.vmsg("Cleaning up temporary files.")

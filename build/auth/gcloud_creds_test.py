@@ -18,10 +18,7 @@ from build.auth import apt, gcloud, gcloud_creds
 
 
 class IsolateGcloudCredsTestBase(unittest.TestCase):
-    """Shared base class for isolating credentials tests.
-
-    De-duplicates temporary directories, mock ADC file creation, and CLI runner helpers.
-    """
+    """Shared base class for isolating credentials tests."""
 
     def setUp(self) -> None:
         gcloud.path.cache_clear()
@@ -49,25 +46,6 @@ class IsolateGcloudCredsTestBase(unittest.TestCase):
             content.update(content_dict)
         path.write_text(json.dumps(content))
         return path
-
-    def _run_main_cli(
-        self, args: list[str], adc_path: pathlib.Path | None = None
-    ) -> tuple[int, str, str]:
-        """Helper to execute main() as a CLI, capturing exit code, stdout, and stderr."""
-        import contextlib
-        import io
-
-        environ = {}
-        if adc_path:
-            environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(adc_path)
-
-        stdout = io.StringIO()
-        stderr = io.StringIO()
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
-            stderr
-        ):
-            exit_code = gcloud_creds.main(args, environ)
-        return exit_code, stdout.getvalue(), stderr.getvalue()
 
 
 class IsolateCredentialsTest(IsolateGcloudCredsTestBase):
@@ -193,37 +171,8 @@ class IsolateCredentialsSafeTest(IsolateGcloudCredsTestBase):
         self.assertIsNone(local_adc)
 
 
-class MainCliTest(IsolateGcloudCredsTestBase):
-    """Tests the CLI entrypoint 'main()' function directly."""
-
-    def test_main_cli_no_args_displays_help(self) -> None:
-        exit_code, stdout, _ = self._run_main_cli([])
-        self.assertEqual(exit_code, 0)
-        self.assertIn("usage:", stdout)
-        self.assertIn("{isolate,login,ensure}", stdout)
-
-    def test_main_cli_isolate_subcommand_success(self) -> None:
-        adc_src = self._create_mock_adc()
-        exit_code, stdout, _ = self._run_main_cli(
-            [
-                "isolate",
-                "--out-dir",
-                str(self.out_dir),
-                "--quota-project",
-                "cli-project-sub",
-            ],
-            adc_src,
-        )
-
-        self.assertEqual(exit_code, 0)
-        local_adc_path = self.out_dir / gcloud_creds._ISOLATED_ADC_FILENAME
-        self.assertEqual(stdout.strip(), str(local_adc_path))
-        self.assertTrue(local_adc_path.is_file())
-
-        isolated_content = json.loads(local_adc_path.read_text())
-        self.assertEqual(
-            isolated_content["quota_project_id"], "cli-project-sub"
-        )
+class EnsureOauthAndLoginTest(IsolateGcloudCredsTestBase):
+    """Tests OAuth credential verification, login, and installation helpers."""
 
     @mock.patch.object(shutil, "which", return_value="/bin/gcloud")
     @mock.patch.object(subprocess, "run")
@@ -281,93 +230,6 @@ class MainCliTest(IsolateGcloudCredsTestBase):
         self.assertIn(
             "https://cloud.google.com/sdk/docs/install", str(ctx.exception)
         )
-
-    @mock.patch.object(shutil, "which", return_value="/bin/gcloud")
-    @mock.patch.object(subprocess, "run")
-    def test_main_cli_login_success(
-        self, mock_run: mock.Mock, mock_which: mock.Mock
-    ) -> None:
-        exit_code, _, _ = self._run_main_cli(["login"])
-        self.assertEqual(exit_code, 0)
-        mock_run.assert_called_once_with(
-            ("/bin/gcloud", "auth", "application-default", "login"),
-            stdin=mock.ANY,
-            stdout=mock.ANY,
-            stderr=mock.ANY,
-            check=True,
-        )
-
-    def test_main_cli_ensure_when_already_exists(self) -> None:
-        adc_src = self._create_mock_adc()
-        exit_code, stdout, _ = self._run_main_cli(
-            [
-                "ensure",
-                "--out-dir",
-                str(self.out_dir),
-                "--quota-project",
-                "ensure-project",
-            ],
-            adc_src,
-        )
-
-        self.assertEqual(exit_code, 0)
-        local_adc_path = self.out_dir / gcloud_creds._ISOLATED_ADC_FILENAME
-        self.assertEqual(stdout.strip(), str(local_adc_path))
-
-    @mock.patch.object(gcloud_creds, "_run_gcloud_login")
-    def test_main_cli_ensure_when_missing_with_interactive(
-        self, mock_login: mock.Mock
-    ) -> None:
-        # Simulate missing global credentials file during resolve
-        with mock.patch.object(
-            gcloud, "resolve_global_adc_path"
-        ) as mock_resolve:
-            mock_resolve.return_value = self.temp_dir / "missing.json"
-
-            # Create the file after login is mock-called
-            def side_effect() -> None:
-                self._create_mock_adc(filename="missing.json")
-
-            mock_login.side_effect = side_effect
-
-            exit_code, stdout, _ = self._run_main_cli(
-                [
-                    "ensure",
-                    "--out-dir",
-                    str(self.out_dir),
-                    "--quota-project",
-                    "ensure-project-interactive",
-                    "--interactive",
-                ]
-            )
-
-            self.assertEqual(exit_code, 0)
-            mock_login.assert_called_once()
-            local_adc_path = self.out_dir / gcloud_creds._ISOLATED_ADC_FILENAME
-            self.assertEqual(stdout.strip(), str(local_adc_path))
-
-    def test_main_cli_ensure_when_missing_non_interactive_returns_one(
-        self,
-    ) -> None:
-        with mock.patch.object(
-            gcloud, "resolve_global_adc_path"
-        ) as mock_resolve:
-            mock_resolve.return_value = self.temp_dir / "missing.json"
-
-            exit_code, _, stderr = self._run_main_cli(
-                [
-                    "ensure",
-                    "--out-dir",
-                    str(self.out_dir),
-                    "--quota-project",
-                    "ensure-project",
-                ]
-            )
-
-            self.assertEqual(exit_code, 1)
-            self.assertIn(
-                "No credentials found and --interactive is not set.", stderr
-            )
 
     @mock.patch.object(gcloud_creds, "_ensure_gcloud_installed", autospec=True)
     @mock.patch.object(gcloud_creds, "_run_gcloud_login", autospec=True)

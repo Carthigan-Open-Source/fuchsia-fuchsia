@@ -129,7 +129,7 @@ def fetch_artifact_from_reproxy_log(
     if verbose:
         msg(f"Digest of {artifact_path} is {digest}")
 
-    downloader = remotetool.configure_remotetool(cfg)
+    downloader = remotetool.configure(cfg, env=os.environ)
 
     output = output or Path(artifact_path.name)
     exit_code = download_artifact(downloader, digest, output)

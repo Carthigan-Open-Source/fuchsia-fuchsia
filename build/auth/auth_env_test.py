@@ -128,6 +128,28 @@ class RequiresGcertTest(unittest.TestCase):
         self.assertFalse(auth_env.requires_gcert(env))
 
 
+class IsMachineTest(unittest.TestCase):
+    def test_empty_env_returns_false(self) -> None:
+        self.assertFalse(auth_env.is_machine({}))
+
+    def test_rbe_machine_returns_true(self) -> None:
+        self.assertTrue(
+            auth_env.is_machine({auth_env.ENV_RBE_AUTH_TYPE: "machine"})
+        )
+
+    def test_rs_machine_returns_true(self) -> None:
+        self.assertTrue(
+            auth_env.is_machine({auth_env.ENV_RS_AUTH_TYPE: "machine"})
+        )
+
+    def test_non_machine_returns_false(self) -> None:
+        env = {
+            auth_env.ENV_RBE_AUTH_TYPE: "oauth",
+            auth_env.ENV_RS_AUTH_TYPE: "loas",
+        }
+        self.assertFalse(auth_env.is_machine(env))
+
+
 class AuthPredicatesTest(unittest.TestCase):
     def test_is_user_auth(self) -> None:
         self.assertTrue(auth_env.is_user_auth(auth_env.LOAS))
@@ -617,6 +639,42 @@ class ResolveBuildAuthTypeTest(unittest.TestCase):
                 use_machine_credentials=False,
                 env={},
             )
+
+
+class ResolveRbeAuthEnvTest(unittest.TestCase):
+    @mock.patch.object(
+        auth_env, "resolve_build_auth_type", autospec=True, return_value="loas"
+    )
+    def test_returns_resolved_auth_env(self, mock_resolve: mock.Mock) -> None:
+        res = auth_env.resolve_rbe_auth_env(
+            env={"FOO": "bar"}, fuchsia_dir=Path("/fuchsia")
+        )
+        self.assertEqual(
+            res,
+            {
+                auth_env.ENV_RBE_AUTH_TYPE: "loas",
+                auth_env.ENV_RS_AUTH_TYPE: "none",
+            },
+        )
+        mock_resolve.assert_called_once_with(
+            env={"FOO": "bar"}, fuchsia_dir=Path("/fuchsia")
+        )
+
+    @mock.patch.object(
+        auth_env,
+        "resolve_build_auth_type",
+        autospec=True,
+        side_effect=RuntimeError("probe failed"),
+    )
+    def test_fallback_on_error(self, _mock_resolve: mock.Mock) -> None:
+        res = auth_env.resolve_rbe_auth_env(env={})
+        self.assertEqual(
+            res,
+            {
+                auth_env.ENV_RBE_AUTH_TYPE: "oauth",
+                auth_env.ENV_RS_AUTH_TYPE: "none",
+            },
+        )
 
 
 if __name__ == "__main__":

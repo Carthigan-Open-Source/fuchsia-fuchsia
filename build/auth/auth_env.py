@@ -88,6 +88,11 @@ def requires_gcert(env: Mapping[str, str]) -> bool:
     return is_loas(env)
 
 
+def is_machine(env: Mapping[str, str]) -> bool:
+    """True if either RBE or ResultStore is configured to use machine credentials."""
+    return AuthType.MACHINE.value in (rbe_auth_type(env), rs_auth_type(env))
+
+
 def is_user_auth(auth_type: str | AuthType) -> bool:
     """Returns True if auth_type represents interactive user credentials."""
     return auth_type in (AuthType.LOAS, AuthType.OAUTH)
@@ -285,6 +290,19 @@ def resolve_build_auth_type(
         raise ValueError(f"Unhandled authentication type: {resolved!r}")
 
     return resolved
+
+
+def resolve_rbe_auth_env(
+    env: Mapping[str, str],
+    fuchsia_dir: Path | None = None,
+    default: str | AuthType = AuthType.OAUTH,
+) -> dict[str, str]:
+    """Resolves RBE authentication from env/cache/system into a canonical auth_env dict."""
+    try:
+        resolved = resolve_build_auth_type(env=env, fuchsia_dir=fuchsia_dir)
+    except (RuntimeError, ValueError):
+        resolved = default.value if isinstance(default, AuthType) else default
+    return make_auth_env(rbe_auth=resolved)
 
 
 def _cmd_ensure(

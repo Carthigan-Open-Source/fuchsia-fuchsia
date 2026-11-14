@@ -179,26 +179,6 @@ function setup_bazel_workspace() {
     --topdir="$BAZEL_TEST_DIR"
 }
 
-function get_loas_cert_type_for_bazel() {
-  local -r loas_cert_type="$(get_loas_cert_type)"
-  if [[ "$loas_cert_type" == "unrestricted" ]]; then
-    # In corporate environments, an unrestricted LOAS type implies we can use
-    # Bazel's gcert credential helper. However, if that helper is not executable or
-    # accessible (e.g. on new systems, cloudtops with unmounted SrcFS, or due to
-    # specific subdirectory permission/ACL restrictions), any attempt to run Bazel
-    # with --config=gcertauth will fail immediately with permission denied.
-    # In these circumstances, we gracefully downgrade to "restricted" mode to fall
-    # back to local gcloud Application Default Credentials (ADC).
-    if [[ ! -x "$BAZEL_CRED_HELPER" ]]; then
-      style::echo --warning "Bazel credential helper on SrcFS is not accessible: $BAZEL_CRED_HELPER"
-      style::echo --warning "Gracefully falling back to restricted (local gcloud/ADC) mode."
-      echo "restricted"
-      return 0
-    fi
-  fi
-  echo "$loas_cert_type"
-}
-
 function test_bazel_rbe() {
   local -r no_rs="$1"
   shift
@@ -506,7 +486,7 @@ function last_logdir_subcommand() {
 }
 
 function diagnose_subcommand() {
-  "$python" -S "$FUCHSIA_DIR/build/rbe/rbe_diagnose.py" "$@"
+  env PYTHONPATH="$FUCHSIA_DIR" "$python" -S "$FUCHSIA_DIR/build/rbe/rbe_diagnose.py" "$@"
 }
 
 function version_subcommand() {

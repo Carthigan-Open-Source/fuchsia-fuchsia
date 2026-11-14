@@ -717,14 +717,10 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             new_callable=mock.PropertyMock,
             return_value=False,
         ):
-            self.assertEqual(
-                context.auth_env,
-                {
-                    "USER": "fake-user",
-                    "FX_BUILD_RBE_AUTH_TYPE": "none",
-                    "FX_BUILD_RS_AUTH_TYPE": "none",
-                },
-            )
+            env = context.auth_env
+            self.assertEqual(auth_env.rbe_auth_type(env), "none")
+            self.assertEqual(auth_env.rs_auth_type(env), "none")
+            self.assertEqual(env["USER"], "fake-user")
 
     @mock.patch.object(
         pathlib.Path, "home", return_value=pathlib.Path("/mock/home")
@@ -742,10 +738,10 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             return_value=True,
         ), mock.patch.object(getpass, "getuser", side_effect=Exception()):
             env = context.auth_env
-            self.assertEqual(env["FX_BUILD_RBE_AUTH_TYPE"], "none")
-            self.assertEqual(env["FX_BUILD_RS_AUTH_TYPE"], "machine")
+            self.assertEqual(auth_env.rbe_auth_type(env), "none")
+            self.assertEqual(auth_env.rs_auth_type(env), "machine")
             self.assertEqual(env["USER"], "builder")
-            self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", env)
+            self.assertIsNone(auth_env.credentials_file(env))
 
     def test_auth_env_gce_metadata_host_propagation(self) -> None:
         """Verifies that GCE_METADATA_HOST is translated into G_CLOUD_METADATA_HOST and GCLOUD_METADATA_HOST."""
@@ -794,8 +790,10 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
     @mock.patch.object(
         pathlib.Path, "home", return_value=pathlib.Path("/mock/home")
     )
-    def test_auth_env_has_loas_true(self, mock_home: mock.Mock) -> None:
-        """Verifies auth_env when needs_auth is True and has_loas() is True."""
+    def test_auth_env_oauth_forwards_user_and_creds(
+        self, mock_home: mock.Mock
+    ) -> None:
+        """Verifies auth_env when needs_auth is True and auth_type is oauth."""
         expected_creds = pathlib.Path("/mock/home") / gcloud.ADC_SUBPATH
         self.mock_resolve_creds.return_value = expected_creds
         context = self.create_context(resultstore="all")
@@ -806,21 +804,16 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             new_callable=mock.PropertyMock,
             return_value=True,
         ), mock.patch.object(
-            main_build, "has_loas", return_value=True
-        ), mock.patch.object(
             main_build.FuchsiaBuildContext,
             "_detected_auth_type",
             new_callable=mock.PropertyMock,
             return_value="oauth",
         ):
             env = context.auth_env
-            self.assertEqual(env["FX_BUILD_RS_AUTH_TYPE"], "oauth")
-            self.assertEqual(env["FX_BUILD_RBE_AUTH_TYPE"], "none")
+            self.assertEqual(auth_env.rs_auth_type(env), "oauth")
+            self.assertEqual(auth_env.rbe_auth_type(env), "none")
             self.assertEqual(env["USER"], "custom-user")
-            self.assertEqual(
-                env["GOOGLE_APPLICATION_CREDENTIALS"],
-                str(expected_creds),
-            )
+            self.assertEqual(auth_env.credentials_file(env), expected_creds)
 
     def test_auth_env_loas_omits_default_adc(self) -> None:
         """Verifies auth_env omits GOOGLE_APPLICATION_CREDENTIALS when resolve_credentials_file returns None."""
@@ -845,14 +838,14 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             ),
         ):
             env = context.auth_env
-            self.assertEqual(env["FX_BUILD_RS_AUTH_TYPE"], "loas")
+            self.assertEqual(auth_env.rs_auth_type(env), "loas")
             self.assertEqual(env["USER"], "corp-user")
-            self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", env)
+            self.assertIsNone(auth_env.credentials_file(env))
 
     @mock.patch.object(
         pathlib.Path, "home", return_value=pathlib.Path("/mock/home")
     )
-    def test_auth_env_has_loas_false_defaults_to_builder(
+    def test_auth_env_machine_defaults_to_builder(
         self, mock_home: mock.Mock
     ) -> None:
         """Verifies auth_env defaults USER to builder when auth_type is machine and USER is absent."""
@@ -872,17 +865,17 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             getpass, "getuser", side_effect=Exception()
         ):
             env = context.auth_env
-            self.assertEqual(env["FX_BUILD_RS_AUTH_TYPE"], "machine")
-            self.assertEqual(env["FX_BUILD_RBE_AUTH_TYPE"], "none")
+            self.assertEqual(auth_env.rs_auth_type(env), "machine")
+            self.assertEqual(auth_env.rbe_auth_type(env), "none")
             self.assertEqual(env["USER"], "builder")
 
     @mock.patch.object(
         pathlib.Path, "home", return_value=pathlib.Path("/mock/home")
     )
-    def test_auth_env_has_loas_false_forwards_user(
+    def test_auth_env_forwards_explicit_user(
         self, mock_home: mock.Mock
     ) -> None:
-        """Verifies auth_env forwards USER when has_loas() is False and USER is explicitly set."""
+        """Verifies auth_env forwards USER when USER is explicitly set."""
         expected_creds = pathlib.Path("/mock/home") / gcloud.ADC_SUBPATH
         self.mock_resolve_creds.return_value = expected_creds
         context = self.create_context(resultstore="all")
@@ -892,19 +885,12 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             "needs_auth",
             new_callable=mock.PropertyMock,
             return_value=True,
-        ), mock.patch.object(
-            main_build, "has_loas", return_value=False
-        ), mock.patch.object(
-            getpass, "getuser", side_effect=Exception()
-        ):
+        ), mock.patch.object(getpass, "getuser", side_effect=Exception()):
             env = context.auth_env
-            self.assertEqual(env["FX_BUILD_RS_AUTH_TYPE"], "oauth")
-            self.assertEqual(env["FX_BUILD_RBE_AUTH_TYPE"], "none")
+            self.assertEqual(auth_env.rs_auth_type(env), "oauth")
+            self.assertEqual(auth_env.rbe_auth_type(env), "none")
             self.assertEqual(env["USER"], "custom-bot")
-            self.assertEqual(
-                env["GOOGLE_APPLICATION_CREDENTIALS"],
-                str(expected_creds),
-            )
+            self.assertEqual(auth_env.credentials_file(env), expected_creds)
 
     def test_auth_env_home_raises_runtime_error(self) -> None:
         """Verifies that auth_env handles Path.home() raising RuntimeError safely by omitting credentials."""
@@ -919,7 +905,6 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                     new_callable=mock.PropertyMock,
                     return_value=True,
                 ),
-                mock.patch.object(main_build, "has_loas", return_value=False),
                 mock.patch.object(
                     pathlib.Path,
                     "home",
@@ -927,10 +912,10 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                 ),
             ):
                 env = context.auth_env
-                self.assertEqual(env["FX_BUILD_RS_AUTH_TYPE"], "oauth")
-                self.assertEqual(env["FX_BUILD_RBE_AUTH_TYPE"], "none")
+                self.assertEqual(auth_env.rs_auth_type(env), "oauth")
+                self.assertEqual(auth_env.rbe_auth_type(env), "none")
                 self.assertEqual(env["USER"], "test-user")
-                self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", env)
+                self.assertIsNone(auth_env.credentials_file(env))
         finally:
             self.mock_resolve_creds = self.resolve_creds_patcher.start()
 
@@ -997,8 +982,8 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                         out_dir / "application_default_credentials.json"
                     )
                     self.assertEqual(
-                        env["GOOGLE_APPLICATION_CREDENTIALS"],
-                        str(local_adc_path),
+                        auth_env.credentials_file(env),
+                        local_adc_path,
                     )
                     self.assertTrue(local_adc_path.is_file())
 
@@ -1620,8 +1605,8 @@ class BuildInvocationTest(MainBuildTestBase):
         configured = context.configured_env
         self.assertIn("NINJA_STATUS", configured)
         self.assertIn("PYTHONPATH", configured)
-        self.assertIn("FX_BUILD_RBE_AUTH_TYPE", configured)
-        self.assertIn("FX_BUILD_RS_AUTH_TYPE", configured)
+        self.assertEqual(auth_env.rbe_auth_type(configured), "none")
+        self.assertEqual(auth_env.rs_auth_type(configured), "none")
         self.assertNotIn("FX_BUILD_UUID", configured)
         self.assertNotIn("FX_BUILD_LOGDIR", configured)
         self.assertNotIn("HOME", configured)

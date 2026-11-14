@@ -30,6 +30,7 @@ group("tests") {
     ":rbe_diagnose_test($host_toolchain)",
     ":rbe_profile_test($host_toolchain)",
     ":rbe_settings_test($host_toolchain)",
+    ":reclient_test($host_toolchain)",
     ":relativize_args_test($host_toolchain)",
     ":remote_action_test($host_toolchain)",
     ":remotetool_test($host_toolchain)",
@@ -115,6 +116,7 @@ if (is_host) {
 
   python_library("rbe_diagnose") {
     sources = [ "rbe_diagnose.py" ]
+    library_deps = [ "//build/auth:auth_env" ]
   }
 
   python_build_time_tests("rbe_diagnose_test") {
@@ -171,12 +173,25 @@ if (is_host) {
     deps = [ ":build_summary" ]
   }
 
+  python_library("reclient") {
+    sources = [ "reclient.py" ]
+    library_deps = [ ":cl_utils" ]
+  }
+
+  python_build_time_tests("reclient_test") {
+    tests = [ "reclient_test.py" ]
+    inputs = [ "fuchsia-reproxy-gcertauth.cfg" ]
+    deps = [ ":reclient" ]
+  }
+
   python_library("remotetool") {
     sources = [ "remotetool.py" ]
     library_deps = [
       ":cl_utils",
       ":fuchsia",
       ":rbe_profile",
+      ":reclient",
+      "//build/auth:auth_env",
     ]
   }
 

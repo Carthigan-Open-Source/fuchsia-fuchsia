@@ -121,7 +121,7 @@ def expand_to_rpl_command(args: argparse.Namespace) -> int:
         reclient_bindir=fuchsia.RECLIENT_BINDIR,
         verbose=False,
     )
-    rtool = remotetool.configure_remotetool(args.cfg)
+    rtool = remotetool.configure(args.cfg, env=os.environ)
 
     # Stream records out to avoid losing data in the event of an error.
     outf: contextlib.AbstractContextManager[object]
