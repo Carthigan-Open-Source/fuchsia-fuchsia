@@ -28,6 +28,7 @@ _tools = [
   "//src/developer/ffx/plugins/test",
   "//src/developer/ffx/plugins/trace",
   "//src/developer/ffx/plugins/wlan",
+  "agent",
   "auth",
   "bluetooth",
   "driver",
