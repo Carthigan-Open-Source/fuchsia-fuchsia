@@ -1091,15 +1091,9 @@ impl FileOps for OverlayFile {
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno> {
         self.node.as_mounter(current_task, || {
-            let state = self.state.read();
-            let file = match &*state {
-                OverlayFileState::Upper(f) => f.clone(),
-
-                // `write()` should be called only for files that were opened for write, and that
-                // required the file to be promoted to the upper FS.
-                OverlayFileState::Lower(_) => panic!("write() called for a lower FS file."),
-            };
-            std::mem::drop(state);
+            // `write()` should be called only for files that were opened for write, and that
+            // required the file to be promoted to the upper FS.
+            let file = self.upper_file()?;
             security::file_permission(current_task, &file, security::PermissionFlags::WRITE)?;
             file.ops().write(&file, current_task, offset, data)
         })

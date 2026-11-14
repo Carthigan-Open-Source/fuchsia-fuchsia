@@ -710,9 +710,18 @@ impl<I: SyncIo> RemoteNode<I> {
                     self.node
                         .io
                         .allocate(offset, length, allocate_mode)
-                        .map_err(|status| from_status_like_fdio!(status))
-                })?;
-                Ok(())
+                        .map_err(|status| from_status_like_fdio!(status))?;
+                    // Keep `FsNodeInfo::size` accurate for `get_size`, matching `write`.
+                    if !keep_size {
+                        let new_size = (offset + length) as usize;
+                        node.update_info(|info| {
+                            if new_size > info.size {
+                                info.size = new_size;
+                            }
+                        });
+                    }
+                    Ok(())
+                })
             }
             FallocMode::PunchHole => {
                 node.fail_if_locked(current_task, &node.info())?;
@@ -730,7 +739,7 @@ impl<I: SyncIo> RemoteNode<I> {
                 })?;
                 Ok(())
             }
-            _ => error!(EINVAL),
+            _ => error!(EOPNOTSUPP),
         }
     }
 
@@ -3458,6 +3467,19 @@ mod test {
             let file = reg_node.open(&current_task, OpenFlags::RDWR).expect("open failed");
             file.fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 0, 20)
                 .expect("fallocate failed");
+            assert_eq!(file.node().get_size(&current_task), Ok(20));
+
+            // Ranges within the current size and `keep_size` must not change `FsNodeInfo::size`.
+            file.fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 0, 10)
+                .expect("fallocate within size failed");
+            assert_eq!(file.node().get_size(&current_task), Ok(20));
+            file.fallocate(&current_task, FallocMode::Allocate { keep_size: true }, 0, 40)
+                .expect("fallocate keep_size failed");
+            assert_eq!(file.node().get_size(&current_task), Ok(20));
+            assert_eq!(
+                file.fallocate(&current_task, FallocMode::Zero { keep_size: false }, 0, 20),
+                error!(EOPNOTSUPP)
+            );
         })
         .await;
         fixture.close().await;
