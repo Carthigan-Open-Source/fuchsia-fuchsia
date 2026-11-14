@@ -3,8 +3,36 @@
 # found in the LICENSE file.
 
 import("//build/python/python_host_test.gni")
+import("//build/testing/host_test_data.gni")
 
 if (is_host) {
+  python_host_test("builder_test") {
+    main_source = "builder_test.py"
+    sources = [
+      "__init__.py",
+      "builder.py",
+      "registry.py",
+    ]
+  }
+
+  python_host_test("fx_builtins_test") {
+    main_source = "fx_builtins_test.py"
+    sources = [
+      "__init__.py",
+      "builder.py",
+      "fx_builtins.py",
+      "locator.py",
+      "registry.py",
+    ]
+    data_package_name = "data"
+    data_sources = [
+      "//tools/devshell/lib/agent_session_ids.txt",
+      "//tools/devshell/lib/agents.txt",
+      "//tools/devshell/lib/fx-optional-features.sh",
+      "//tools/devshell/lib/platform.sh",
+    ]
+  }
+
   python_host_test("locator_test") {
     main_source = "locator_test.py"
     sources = [
@@ -14,19 +42,35 @@ if (is_host) {
     ]
   }
 
+  host_test_data("main_test_data") {
+    sources = [ "//scripts/fx" ]
+    outputs = [ "${target_out_dir}/main_test/test_data/fx" ]
+  }
+
+  python_host_test("main_test") {
+    main_source = "main_test.py"
+    sources = [
+      "__init__.py",
+      "builder.py",
+      "fx_builtins.py",
+      "locator.py",
+      "main.py",
+      "registry.py",
+    ]
+    data_package_name = "data"
+    data_sources = [
+      "//tools/devshell/lib/agent_session_ids.txt",
+      "//tools/devshell/lib/agents.txt",
+      "//tools/devshell/lib/fx-optional-features.sh",
+      "//tools/devshell/lib/platform.sh",
+    ]
+    test_data_deps = [ ":main_test_data" ]
+  }
+
   python_host_test("registry_test") {
     main_source = "registry_test.py"
     sources = [
       "__init__.py",
-      "registry.py",
-    ]
-  }
-
-  python_host_test("builder_test") {
-    main_source = "builder_test.py"
-    sources = [
-      "__init__.py",
-      "builder.py",
       "registry.py",
     ]
   }
@@ -36,7 +80,9 @@ group("tests") {
   testonly = true
   deps = [
     ":builder_test($host_toolchain)",
+    ":fx_builtins_test($host_toolchain)",
     ":locator_test($host_toolchain)",
+    ":main_test($host_toolchain)",
     ":registry_test($host_toolchain)",
   ]
 }

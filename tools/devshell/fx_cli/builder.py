@@ -21,10 +21,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Sequence, TextIO
 
-try:
-    from fx_cli import registry
-except ImportError:
-    import registry
+import registry
 
 _RUNTIME_DIR_ALT_RE = re.compile(rb"/([A-Za-z0-9_.+-]+)\.runtime_dir")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")

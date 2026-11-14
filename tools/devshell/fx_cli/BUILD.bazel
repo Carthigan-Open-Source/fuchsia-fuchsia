@@ -13,8 +13,14 @@ filegroup(
     srcs = [
         "__init__.py",
         "builder.py",
+        "fx_builtins.py",
         "locator.py",
+        "main.py",
         "registry.py",
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+        "//tools/devshell/lib:platform.sh",
     ],
     visibility = [
         "//scripts/shac:__pkg__",
@@ -69,6 +75,51 @@ host_py_test(
     ],
     imports = ["."],
     main = "builder_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools:__subpackages__"],
+)
+
+host_py_test(
+    name = "fx_builtins_test",
+    srcs = [
+        "__init__.py",
+        "builder.py",
+        "fx_builtins.py",
+        "fx_builtins_test.py",
+        "locator.py",
+        "registry.py",
+    ],
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+        "//tools/devshell/lib:platform.sh",
+    ],
+    imports = ["."],
+    main = "fx_builtins_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools:__subpackages__"],
+)
+
+host_py_test(
+    name = "main_test",
+    srcs = [
+        "__init__.py",
+        "builder.py",
+        "fx_builtins.py",
+        "locator.py",
+        "main.py",
+        "main_test.py",
+        "registry.py",
+    ],
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+        "//tools/devshell/lib:platform.sh",
+    ],
+    imports = ["."],
+    main = "main_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__subpackages__"],
 )

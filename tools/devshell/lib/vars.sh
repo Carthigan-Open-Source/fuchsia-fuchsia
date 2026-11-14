@@ -673,6 +673,7 @@ function get-device-raw {
   echo "${device}"
 }
 
+# LINT.IfChange
 function is-valid-device {
   local device="$1"
   if [[ -n "${device}" ]] \
@@ -685,6 +686,7 @@ function is-valid-device {
     return 1
   fi
 }
+# LINT.ThenChange(//tools/devshell/fx_cli/main.py)
 
 # Shared among a few subcommands to configure and identify a remote forward
 # target for a device.

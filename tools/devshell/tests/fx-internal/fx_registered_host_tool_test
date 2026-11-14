@@ -14,7 +14,9 @@ BT_FILE_DEPS=(
   "tools/devshell/helpdoc"
   "tools/devshell/fx_cli/__init__.py"
   "tools/devshell/fx_cli/builder.py"
+  "tools/devshell/fx_cli/fx_builtins.py"
   "tools/devshell/fx_cli/locator.py"
+  "tools/devshell/fx_cli/main.py"
   "tools/devshell/fx_cli/registry.py"
   "tools/devshell/fx_host_tools.json"
   "tools/devshell/lib/bazel_utils.sh"
@@ -744,6 +746,7 @@ TEST_hermetic_env_preserves_fx_host_tool_vars() {
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "${herm_out}" "RUNFILES_MANIFEST_FILE=/tmp/rf_manifest"
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "${herm_out}" "XDG_CACHE_HOME=/tmp/xdg_cache"
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "${herm_out}" "JIRI_PROXY_SOCKET=/tmp/jiri.sock"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${herm_out}" "/third_party/python3/"
   if [[ "${herm_out}" == *"/third_party/clang/"* ]]; then
     BT_FAIL "Expected hermetic-env to omit PREBUILT_ALL_PATHS when FX_INJECT_PREBUILT_PATHS=0, got: ${herm_out}"
   fi

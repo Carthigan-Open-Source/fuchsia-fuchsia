@@ -4,8 +4,10 @@
 # found in the LICENSE file.
 
 # Capture the start_time as early as possible to best reflect the user
-# experienced start time.
-declare -r start_time="${EPOCHREALTIME/./}"
+# experienced start time (inheriting the entry timestamp from scripts/fx when
+# present and unsetting it so nested fx calls measure their own duration).
+declare -r start_time="${_FX_START_TIME_MICROS:-${EPOCHREALTIME/./}}"
+unset _FX_START_TIME_MICROS
 
 function help_options {
   cat <<END
@@ -275,15 +277,76 @@ fi
 #   //src/developer/ffx/scripts/ffx,
 # )
 
+if [[ -n "${_FX_TEST_FUCHSIA_DIR:-}" ]]; then
+  fuchsia_dir="${_FX_TEST_FUCHSIA_DIR}"
+fi
+
 # If `fx` is run in a plain OSS fuchsia.git clone without a Jiri checkout,
 # synchronize local dependencies via `fx sync`.
-if [[ -e "${fuchsia_dir}/.git" ]] && [[ ! -e "${fuchsia_dir}/.jiri_root" || -d "${fuchsia_dir}/.fxsync" ]] && [[ -x "${fuchsia_dir}/tools/devshell/sync" ]]; then
+if [[ "${_FX_LEGACY_FALLBACK:-0}" != "1" ]] && [[ -e "${fuchsia_dir}/.git" ]] && [[ ! -e "${fuchsia_dir}/.jiri_root" || -d "${fuchsia_dir}/.fxsync" ]] && [[ -x "${fuchsia_dir}/tools/devshell/sync" ]]; then
   "${fuchsia_dir}/tools/devshell/sync" || exit $?
 fi
 
 # This line allows commands to find other scripts even if they have not
 # run `source scripts/fx-env.sh`
-export PATH="${script_dir}:$PATH"
+case ":${PATH:-}:" in
+  *":${script_dir}:"*) ;;
+  *) export PATH="${script_dir}${PATH:+:${PATH}}" ;;
+esac
+
+# Experimental opt-in (FX_PYTHON_CLI=1) to dispatch through the Python front
+# door (tools/devshell/fx_cli/main.py). Unregistered commands re-exec this
+# script with _FX_LEGACY_FALLBACK=1 to run the bash dispatcher below.
+if [[ "${_FX_LEGACY_FALLBACK:-0}" == "1" ]]; then
+  unset _FX_LEGACY_FALLBACK
+elif [[ "${FX_PYTHON_CLI:-0}" != "0" ]]; then
+  case "${OSTYPE:-}" in
+    darwin*) _host_os="mac" ;;
+    *) _host_os="linux" ;;
+  esac
+  case "${MACHTYPE:-}" in
+    aarch64*|arm64*) _host_cpu="arm64" ;;
+    *) _host_cpu="x64" ;;
+  esac
+  _py3_bin="${fuchsia_dir}/prebuilt/third_party/python3/${_host_os}-${_host_cpu}/bin/python3"
+  _main_py="${fuchsia_dir}/tools/devshell/fx_cli/main.py"
+  unset _host_os _host_cpu
+  if [[ -x "${_py3_bin}" && -f "${_main_py}" ]]; then
+    _fuchsia_out_dir="${FUCHSIA_OUT_DIR:-${fuchsia_dir}/out}"
+    if command -v setfattr >/dev/null 2>&1; then
+      { [[ -d "${_fuchsia_out_dir}" ]] || mkdir -p "${_fuchsia_out_dir}"; } 2>/dev/null &&
+        setfattr -n casfs.exclude -v 1 "${_fuchsia_out_dir}" 2>/dev/null || true
+    fi
+    if [[ "${PYTHONHOME:-}" == *"/_fx_host_tools/"* ]]; then
+      unset PYTHONHOME PYTHONPATH PYTHONSAFEPATH
+    fi
+    unset _FX_SYNTHESIZED_PYCACHE
+    if [[ -z "${PYTHONPYCACHEPREFIX:-}" ]]; then
+      if [[ -f "${fuchsia_dir}/.fx-build-dir" ]]; then
+        _fx_build_dir="$(<"${fuchsia_dir}/.fx-build-dir")"
+        if [[ "${_fx_build_dir}" == //* ]]; then
+          _fx_build_dir="${fuchsia_dir}/${_fx_build_dir#//}"
+        elif [[ "${_fx_build_dir:0:1}" != "/" ]]; then
+          _fx_build_dir="${fuchsia_dir}/${_fx_build_dir}"
+        fi
+        if [[ -d "${_fx_build_dir}" ]]; then
+          export PYTHONPYCACHEPREFIX="${_fx_build_dir}/__pycache__"
+        else
+          export PYTHONPYCACHEPREFIX="${_fuchsia_out_dir}/__pycache__"
+        fi
+        unset _fx_build_dir
+      else
+        export PYTHONPYCACHEPREFIX="${_fuchsia_out_dir}/__pycache__"
+      fi
+      export _FX_SYNTHESIZED_PYCACHE=1
+    fi
+    unset _fuchsia_out_dir
+    export FUCHSIA_DIR="${fuchsia_dir}"
+    export _FX_START_TIME_MICROS="${start_time}"
+    exec "${_py3_bin}" -S "${_main_py}" "$@"
+  fi
+  unset _py3_bin _main_py
+fi
 
 declare -r vars_sh="${fuchsia_dir}/tools/devshell/lib/vars.sh"
 # shellcheck disable=SC1090
@@ -427,7 +490,7 @@ while [[ $# -ne 0 ]]; do
       shift
       break
       ;;
-    help|--help)
+    help|--help|-h)
       if [[ "$2" =~ ^\-\-full ]]; then
         shift
         fullhelp "$@"

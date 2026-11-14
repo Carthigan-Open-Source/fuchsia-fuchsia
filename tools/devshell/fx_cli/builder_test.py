@@ -13,10 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-try:
-    from fx_cli import builder
-except ImportError:
-    import builder
+import builder
 
 
 def _git_blob_sha1(data: bytes) -> str:
