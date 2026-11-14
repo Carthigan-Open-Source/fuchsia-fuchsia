@@ -43,7 +43,6 @@ fx_packaged_binary(
     binary_name = "filter_setup",
 )
 
-# @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component_manifest(
     name = "filter-setup-manifest",
     testonly = True,
@@ -55,7 +54,6 @@ fx_component_manifest(
     manifest = "meta/filter-setup.cml",
 )
 
-# @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component(
     name = "filter-setup",
     testonly = True,

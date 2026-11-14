@@ -40,7 +40,6 @@ fx_packaged_binary(
     binary_name = "fake_socket_proxy_svc",
 )
 
-# @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component_manifest(
     name = "svc_manifest",
     testonly = True,
@@ -49,7 +48,6 @@ fx_component_manifest(
     manifest = "meta/fake_socket_proxy.cml",
 )
 
-# @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component(
     name = "svc",
     testonly = True,

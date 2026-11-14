@@ -56,7 +56,6 @@ rustc_binary(
     ],
 )
 
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "null_update_checker_packaged_bin",
     binary = ":bin",
@@ -84,7 +83,6 @@ fx_component(
     ],
 )
 
-# @bazel2gn:skip
 fx_package(
     name = "package",
     package_name = "null-update-checker",

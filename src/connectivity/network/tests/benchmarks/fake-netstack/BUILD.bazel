@@ -57,7 +57,6 @@ fx_packaged_binary(
     binary_name = "fake_netstack",
 )
 
-# @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component_manifest(
     name = "fake-netstack-manifest",
     testonly = True,
@@ -66,7 +65,6 @@ fx_component_manifest(
     manifest = "meta/fake-netstack.cml",
 )
 
-# @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component(
     name = "fake-netstack",
     testonly = True,
@@ -74,7 +72,6 @@ fx_component(
     deps = [":fake_netstack_packaged_bin"],
 )
 
-# @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component_manifest(
     name = "component-dropin-manifest",
     testonly = True,
@@ -83,8 +80,7 @@ fx_component_manifest(
     manifest = "meta/fake-netstack.cml",
 )
 
-# Used only by the Bazel fx_package target below.
-# @bazel2gn:skip
+# Used only by :fake-netstack-pkg below.
 fx_component(
     name = "component-dropin",
     testonly = True,

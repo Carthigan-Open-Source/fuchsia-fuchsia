@@ -6,8 +6,7 @@ load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 
 package(default_applicable_licenses = ["//:license"])
 
-# //src/developer/debug/zxdb is not yet migrated to Bazel; keep the GN runtime data_deps.
-# @bazel2gn:raw_attribute:data_deps = [ "//src/developer/debug/zxdb" ]
+# TODO: Add runtime data dep on //src/developer/debug/zxdb once migrated to Bazel.
 ffx_plugin(
     name = "ffx_debug_stop",
     srcs = ["src/lib.rs"],

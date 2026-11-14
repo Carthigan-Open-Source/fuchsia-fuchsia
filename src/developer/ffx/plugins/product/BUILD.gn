@@ -74,21 +74,3 @@ if (is_host) {
     public_deps = [ ":ffx_product_tool_versioned" ]
   }
 }
-
-group("tests") {
-  testonly = true
-  deps = [
-    # create_old:ffx_product_create_old_lib_test uses Bazel host_test_data and
-    # is wired into //src/developer/ffx:tests.
-    "common:tests($host_toolchain)",
-    "download:lib_test($host_toolchain)",
-    "extract_blobs:lib_test($host_toolchain)",
-    "get_artifacts:lib_test($host_toolchain)",
-    "get_image_path:lib_test($host_toolchain)",
-    "get_repository:lib_test($host_toolchain)",
-    "get_version:lib_test($host_toolchain)",
-    "list:lib_test($host_toolchain)",
-    "lookup:lib_test($host_toolchain)",
-    "show:lib_test($host_toolchain)",
-  ]
-}
