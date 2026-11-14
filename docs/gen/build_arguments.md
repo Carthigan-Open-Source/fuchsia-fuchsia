@@ -81,7 +81,7 @@ It will be set below and passed to other toolchains through toolchain_args
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:790
+From //build/config/BUILDCONFIG.gn:796
 
 ### allowed_test_device_types
 
@@ -705,7 +705,7 @@ primarily for external tools that use bitcode for analysis.
 
 **Current value (from the default):** `false`
 
-From //build/config/clang/clang.gni:12
+From //build/config/clang/clang.gni:13
 
 ### clang_enable_error_reproducers
 
@@ -718,7 +718,7 @@ clang.
 
 **Current value (from the default):** `false`
 
-From //build/config/clang/clang.gni:20
+From //build/config/clang/clang.gni:21
 
 ### clang_ml_inliner
 
@@ -726,7 +726,7 @@ Controls whether to use the ML inliner in Clang to reduce size.
 
 **Current value (from the default):** `true`
 
-From //build/config/clang/clang.gni:25
+From //build/config/clang/clang.gni:24
 
 ### clang_prefix
 
@@ -2030,11 +2030,13 @@ From //build/images/args.gni:40
 
 ### deny_warnings
 
-Controls whether to promote warnings to errors.
+Controls whether to promote Rust warnings to errors (-Dwarnings in
+//build/config:werror). Note that C/C++ -Werror in //build/config:werror is
+gated on !use_ccache rather than deny_warnings.
 
 **Current value (from the default):** `true`
 
-From //build/config/BUILD.gn:26
+From //build/config/deny_warnings.gni:10
 
 ### developer_test_labels
 
@@ -3553,7 +3555,7 @@ IDK sub-builds at the same time without risking overloading the current
 machine.
 
 IMPORTANT: This feature requires a version of Ninja that implements
-the `--jobserver` option. See https://fxbug.dev/42163397 for details.
+the `--jobserver-pool` option. See https://fxbug.dev/42163397 for details.
 
 
 **Current value (from the default):** `false`
@@ -3971,7 +3973,7 @@ will be able to load any ELF binaries produced by this build.
 
 **Current value (from the default):** `4096`
 
-From //build/config/fuchsia/BUILD.gn:34
+From //build/config/fuchsia/elf_page_size.gni:20
 
 ### experimental_force_enable_new_wakeup_accounting
 
@@ -4070,7 +4072,7 @@ This is just added to [`known_variants`](#known_variants).
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:550
+From //build/config/BUILDCONFIG.gn:556
 
 ### fat_lto_objects
 
@@ -4510,15 +4512,6 @@ injected that way can override that option's setting in this list.
 **Current value (from the default):** `["allocator_may_return_null=1"]`
 
 From //build/config/sanitizers/sanitizer_default_options.gni:97
-
-### i_can_haz_atlas_camera
-
-If true, power on the Atlas camera at boot.
-TODO(https://fxbug.dev/42162166): remove once we have a better way to manage ACPI device power.
-
-**Current value (from the default):** `false`
-
-From //src/devices/board/lib/acpi/BUILD.gn:10
 
 ### ice_detection
 
@@ -5112,7 +5105,7 @@ Each element of the list is one variant, which is a scope defining:
 }]
 ```
 
-From //build/config/BUILDCONFIG.gn:305
+From //build/config/BUILDCONFIG.gn:311
 
 ### link_rbe_check
 
@@ -8735,7 +8728,7 @@ is satisfied if any of the strings matches against the candidate string.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:780
+From //build/config/BUILDCONFIG.gn:786
 
 ### select_variant_canonical
 
@@ -8745,7 +8738,7 @@ See //build/toolchain/clang_toolchain.gni for details.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:785
+From //build/config/BUILDCONFIG.gn:791
 
 ### select_variant_shortcuts
 
@@ -8822,7 +8815,7 @@ a list that can be spliced into [`select_variant`](#select_variant).
 }]
 ```
 
-From //build/config/BUILDCONFIG.gn:557
+From //build/config/BUILDCONFIG.gn:563
 
 ### skip_buildtools_check
 
@@ -9107,7 +9100,7 @@ for details and documentation for each field.
 }
 ```
 
-From //build/config/BUILDCONFIG.gn:967
+From //build/config/BUILDCONFIG.gn:973
 
 ### truncate_build_info_commit_date
 
@@ -9513,7 +9506,7 @@ This allows testing for a Zircon-specific toolchain with:
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:984
+From //build/config/BUILDCONFIG.gn:990
 
 ### zx_assert_level
 
