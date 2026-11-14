@@ -49,6 +49,7 @@ Examples:
 
 import argparse
 import fcntl
+import itertools
 import json
 import os
 import pathlib
@@ -515,7 +516,7 @@ def pair_flag_values(args: list[str], raw: str) -> list[str]:
     except ValueError:
         return args
     flag_of: dict[str, str] = {}
-    for prev, tok in zip(tokens, tokens[1:]):
+    for prev, tok in itertools.pairwise(tokens):
         if prev in _VALUE_FLAGS and not tok.startswith("-"):
             flag_of.setdefault(tok, prev)
     out = []
