@@ -2827,7 +2827,11 @@ fn convert_scan_result(
         Nl80211BssAttr::Bssid(result.bss_description.bssid),
         Nl80211BssAttr::Frequency(center_freq),
         Nl80211BssAttr::InformationElement(result.bss_description.ies),
-        Nl80211BssAttr::LastSeenBoottime(fasync::BootInstant::now().into_nanos() as u64),
+        Nl80211BssAttr::LastSeenBoottime(if result.timestamp_nanos > 0 {
+            result.timestamp_nanos as u64
+        } else {
+            fasync::BootInstant::now().into_nanos() as u64
+        }),
         Nl80211BssAttr::SignalMbm(result.bss_description.rssi_dbm as i32 * 100),
         Nl80211BssAttr::Capability(result.bss_description.capability_info),
         Nl80211BssAttr::Status(bss_status),
