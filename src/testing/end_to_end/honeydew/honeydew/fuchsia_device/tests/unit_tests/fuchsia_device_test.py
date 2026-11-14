@@ -461,6 +461,47 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
 
     @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        return_value=json.dumps(
+            [
+                {
+                    "nodename": "fuchsia-emulator",
+                    "addresses": [{"type": "Usb", "cid": 42}],
+                }
+            ]
+        ),
+        autospec=True,
+    )
+    def test_ffx_transport_refreshes_usb_device_info_address(
+        self,
+        mock_ffx_run: mock.Mock,
+        mock_ffx_check_connection: mock.Mock,
+    ) -> None:
+        """Verify FuchsiaDevice.ffx updates _device_info.address with the refreshed UsbAddress."""
+        orig_device_info = self.fd_fc_obj._device_info
+        self.fd_fc_obj.__dict__.pop("ffx", None)
+        try:
+            self.fd_fc_obj._device_info = dataclasses.replace(
+                orig_device_info,
+                address=custom_types.UsbAddress(target_id=7),
+            )
+            ffx_obj = self.fd_fc_obj.ffx
+            expected_usb = custom_types.UsbAddress(target_id=42)
+            self.assertEqual(ffx_obj.get_target_address(), expected_usb)
+            self.assertEqual(self.fd_fc_obj._device_info.address, expected_usb)
+            mock_ffx_run.assert_called_once()
+            mock_ffx_check_connection.assert_called_once()
+        finally:
+            self.fd_fc_obj.__dict__.pop("ffx", None)
+            self.fd_fc_obj._device_info = orig_device_info
+
+    @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
         "_check_running_monitor",
         return_value=True,
@@ -2133,6 +2174,170 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             mock.ANY, include_target_name=True
         )
         mock_resolve_device_address.assert_called()
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "is_static_address",
+        new_callable=mock.PropertyMock,
+        return_value=False,
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "resolve_device_address",
+        side_effect=(
+            errors.FuchsiaDeviceError("Failed to resolve address"),
+            None,
+        ),
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "wait_for_rcs_connection",
+        autospec=True,
+    )
+    async def test_wait_for_online_retries_transient_resolve_address_failure(
+        self,
+        mock_ffx_wait_for_rcs_connection: mock.Mock,
+        mock_resolve_device_address: mock.Mock,
+        mock_is_static_address: mock.Mock,
+    ) -> None:
+        """Testcase for FuchsiaDevice.wait_for_online() retrying when resolve_device_address fails transiently on USB."""
+        orig_device_info = self.fd_fc_obj._device_info
+        try:
+            self.fd_fc_obj._device_info = dataclasses.replace(
+                orig_device_info,
+                address=custom_types.UsbAddress(target_id=42),
+            )
+            await self.fd_fc_obj.wait_for_online()
+        finally:
+            self.fd_fc_obj._device_info = orig_device_info
+
+        mock_is_static_address.assert_called_once()
+        self.assertEqual(mock_ffx_wait_for_rcs_connection.call_count, 2)
+        self.assertEqual(mock_resolve_device_address.call_count, 2)
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "is_static_address",
+        new_callable=mock.PropertyMock,
+        return_value=False,
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "resolve_device_address",
+        side_effect=errors.FuchsiaDeviceError("Failed to resolve address"),
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "wait_for_rcs_connection",
+        autospec=True,
+    )
+    async def test_wait_for_online_raises_after_max_resolve_address_attempts(
+        self,
+        mock_ffx_wait_for_rcs_connection: mock.Mock,
+        mock_resolve_device_address: mock.Mock,
+        mock_is_static_address: mock.Mock,
+    ) -> None:
+        """Testcase for FuchsiaDevice.wait_for_online() raising after exhausting resolve_device_address retries on USB."""
+        orig_device_info = self.fd_fc_obj._device_info
+        try:
+            self.fd_fc_obj._device_info = dataclasses.replace(
+                orig_device_info,
+                address=custom_types.UsbAddress(target_id=42),
+            )
+            with self.assertRaisesRegex(
+                errors.FuchsiaDeviceError, "failed to go online"
+            ):
+                await self.fd_fc_obj.wait_for_online()
+        finally:
+            self.fd_fc_obj._device_info = orig_device_info
+
+        mock_is_static_address.assert_called_once()
+        self.assertEqual(
+            mock_ffx_wait_for_rcs_connection.call_count,
+            fuchsia_device._RESOLVE_DEVICE_ADDRESS_MAX_ATTEMPTS,
+        )
+        self.assertEqual(
+            mock_resolve_device_address.call_count,
+            fuchsia_device._RESOLVE_DEVICE_ADDRESS_MAX_ATTEMPTS,
+        )
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "is_static_address",
+        new_callable=mock.PropertyMock,
+        return_value=False,
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "resolve_device_address",
+        side_effect=errors.FuchsiaDeviceError("Failed to resolve address"),
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "wait_for_rcs_connection",
+        autospec=True,
+    )
+    async def test_wait_for_online_does_not_retry_non_usb_resolve_address_failure(
+        self,
+        mock_ffx_wait_for_rcs_connection: mock.Mock,
+        mock_resolve_device_address: mock.Mock,
+        mock_is_static_address: mock.Mock,
+    ) -> None:
+        """Testcase for FuchsiaDevice.wait_for_online() not retrying resolve_device_address failures on non-USB targets."""
+        with self.assertRaisesRegex(
+            errors.FuchsiaDeviceError, "failed to go online"
+        ):
+            await self.fd_fc_obj.wait_for_online()
+
+        mock_is_static_address.assert_called_once()
+        mock_ffx_wait_for_rcs_connection.assert_called_once_with(
+            mock.ANY, include_target_name=True
+        )
+        mock_resolve_device_address.assert_called_once()
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "is_static_address",
+        new_callable=mock.PropertyMock,
+        return_value=False,
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "resolve_device_address",
+        side_effect=errors.HealthCheckError("Health check failed"),
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "wait_for_rcs_connection",
+        autospec=True,
+    )
+    async def test_wait_for_online_does_not_retry_health_check_error(
+        self,
+        mock_ffx_wait_for_rcs_connection: mock.Mock,
+        mock_resolve_device_address: mock.Mock,
+        mock_is_static_address: mock.Mock,
+    ) -> None:
+        """Testcase for FuchsiaDevice.wait_for_online() not retrying HealthCheckError on USB targets."""
+        orig_device_info = self.fd_fc_obj._device_info
+        try:
+            self.fd_fc_obj._device_info = dataclasses.replace(
+                orig_device_info,
+                address=custom_types.UsbAddress(target_id=42),
+            )
+            with self.assertRaises(errors.HealthCheckError):
+                await self.fd_fc_obj.wait_for_online()
+        finally:
+            self.fd_fc_obj._device_info = orig_device_info
+
+        mock_is_static_address.assert_called_once()
+        mock_ffx_wait_for_rcs_connection.assert_called_once_with(
+            mock.ANY, include_target_name=True
+        )
+        mock_resolve_device_address.assert_called_once()
 
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,

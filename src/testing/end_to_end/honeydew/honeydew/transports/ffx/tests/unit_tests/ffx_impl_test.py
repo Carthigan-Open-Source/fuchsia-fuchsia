@@ -278,6 +278,41 @@ class FfxTests(unittest.TestCase):
             )
         self.assertEqual(ffx_obj._target_addr, target_addr)
 
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        return_value=_MOCK_USB_ADDRESS,
+        autospec=True,
+    )
+    def test_ffx_init_with_usb_target_addr_refreshes_stale_cid(
+        self, mock_ffx_run: mock.Mock
+    ) -> None:
+        """Verify FfxImpl() refreshes a stale UsbAddress by target_name before check_connection()."""
+        stale_usb = custom_types.UsbAddress(target_id=7)
+        observed_addr_during_check: custom_types.TargetAddr | None = None
+
+        def _record_addr(instance: ffx_impl.FfxImpl) -> None:
+            nonlocal observed_addr_during_check
+            observed_addr_during_check = instance._target_addr
+
+        with mock.patch.object(
+            ffx_impl.FfxImpl,
+            "check_connection",
+            side_effect=_record_addr,
+            autospec=True,
+        ):
+            ffx_obj = ffx_impl.FfxImpl(
+                target_name=_INPUT_ARGS["target_query"],
+                config_data=_INPUT_ARGS["ffx_config_data"],
+                target_addr=stale_usb,
+                device_address_change=self.device_address_change,
+            )
+
+        expected_usb = custom_types.UsbAddress(target_id=42)
+        mock_ffx_run.assert_called_once()
+        self.assertEqual(observed_addr_during_check, expected_usb)
+        self.assertEqual(ffx_obj._target_addr, expected_usb)
+
     def test_ffx_init_with_target_addr_raises_when_no_device_address_change(
         self,
     ) -> None:
@@ -299,7 +334,10 @@ class FfxTests(unittest.TestCase):
         new_addr = custom_types.IpPort(ipaddress.ip_address("127.0.0.1"), 8022)
         self.ffx_obj_with_ip._on_device_address_change(new_addr)
         self.assertEqual(self.ffx_obj_with_ip._target_addr, new_addr)
-        mock_check_connection.assert_called_once_with(self.ffx_obj_with_ip)
+        mock_check_connection.assert_called_once_with(
+            self.ffx_obj_with_ip,
+            timeout=ffx_impl._ADDRESS_CHANGE_CHECK_CONNECTION_TIMEOUT_SECS,
+        )
 
     @mock.patch.object(
         ffx_impl.FfxImpl,
@@ -491,6 +529,82 @@ class FfxTests(unittest.TestCase):
             self.ffx_obj_wo_ip.get_target_address(refresh=True)
         mock_ffx_run.assert_called_once()
         mock_sleep.assert_not_called()
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        side_effect=(
+            ffx_errors.FfxCommandError(
+                f'{{"type":"user","message":"Device {_TARGET_NAME} not found.","code":2}}'
+            ),
+            json.dumps([]),
+            json.dumps([{"nodename": _TARGET_NAME, "addresses": []}]),
+            _MOCK_USB_ADDRESS,
+        ),
+        autospec=True,
+    )
+    def test_get_target_address_refresh_retries_on_transient_missing_target(
+        self,
+        mock_ffx_run: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify get_target_address(refresh=True) retries when target or addresses are transiently missing."""
+        mock_time.monotonic.side_effect = (0.0, 2.0, 4.0, 6.0)
+        self.ffx_obj_wo_ip._target_addr = custom_types.UsbAddress(target_id=3)
+
+        self.assertEqual(
+            self.ffx_obj_wo_ip.get_target_address(refresh=True),
+            custom_types.UsbAddress(target_id=42),
+        )
+        self.assertEqual(mock_ffx_run.call_count, 4)
+        self.assertEqual(mock_time.sleep.call_count, 3)
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        side_effect=ffx_errors.FfxCommandError(
+            f'{{"type":"user","message":"Device {_TARGET_NAME} not found.","code":2}}'
+        ),
+        autospec=True,
+    )
+    def test_get_target_address_refresh_raises_after_deadline_on_missing_target(
+        self,
+        mock_ffx_run: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify get_target_address(refresh=True) raises FfxCommandError when target remains missing past deadline."""
+        mock_time.monotonic.side_effect = (0.0, 10.0, 35.0)
+        self.ffx_obj_wo_ip._target_addr = custom_types.UsbAddress(target_id=3)
+
+        with self.assertRaises(ffx_errors.FfxCommandError):
+            self.ffx_obj_wo_ip.get_target_address(refresh=True)
+        self.assertEqual(mock_ffx_run.call_count, 2)
+        mock_time.sleep.assert_called_once_with(
+            ffx_impl._RESOLVE_TARGET_ADDRESS_POLL_INTERVAL_SECS
+        )
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        side_effect=ffx_errors.FfxCommandError("Invalid arguments"),
+        autospec=True,
+    )
+    def test_get_target_address_refresh_does_not_retry_unexpected_command_error(
+        self,
+        mock_ffx_run: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify get_target_address(refresh=True) fails immediately on non-not-found FfxCommandError."""
+        mock_time.monotonic.return_value = 0.0
+        self.ffx_obj_wo_ip._target_addr = custom_types.UsbAddress(target_id=3)
+
+        with self.assertRaises(ffx_errors.FfxCommandError):
+            self.ffx_obj_wo_ip.get_target_address(refresh=True)
+        mock_ffx_run.assert_called_once()
+        mock_time.sleep.assert_not_called()
 
     @mock.patch.object(
         ffx_impl.FfxImpl,

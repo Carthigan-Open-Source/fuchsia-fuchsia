@@ -91,7 +91,23 @@ class FFX(transport.Transport):
     def get_target_address(
         self, refresh: bool = False
     ) -> custom_types.TargetAddr:
-        """Returns the TargetAddr. Resolves and caches it if not already cached or if refresh is True."""
+        """Returns the target's address, resolving and caching it if needed.
+
+        Args:
+            refresh: Pass True after operations that may change the target's
+                address (such as reboots or USB disconnects) to bypass any
+                cached address, re-query FFX, and wait for the target and its
+                expected address family to reappear if transiently absent. If
+                False (default), returns the cached address when available or
+                performs a one-shot initial lookup.
+
+        Returns:
+            The resolved TargetAddr.
+
+        Raises:
+            DeviceNotConnectedError: If FFX fails to reach target.
+            FfxCommandError: If the target address cannot be resolved or parsed.
+        """
 
     @abc.abstractmethod
     def get_target_board(self) -> str:

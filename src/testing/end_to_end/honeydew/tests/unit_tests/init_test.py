@@ -193,6 +193,12 @@ class InitTests(unittest.TestCase):
         return_value=FuchsiaDevice,
         autospec=True,
     )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        return_value='[{"nodename": "fuchsia-emulator", "addresses": [{"type": "Usb", "cid": 42}]}]',
+        autospec=True,
+    )
     @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
     @mock.patch.object(
         fuchsia_controller_transport.FuchsiaController,
@@ -205,25 +211,27 @@ class InitTests(unittest.TestCase):
         mock_fc_context: mock.Mock,
         mock_fc_check_connection: mock.Mock,
         mock_ffx_check_connection: mock.Mock,
+        mock_ffx_run: mock.Mock,
         mock_get_device_class: mock.Mock,
     ) -> None:
-        """Test case for honeydew.create_device() where it returns a device
-        from a UsbAddress."""
-        target_usb = custom_types.UsbAddress(42)
-        self.assertIsInstance(
-            honeydew.create_device(
-                custom_types.DeviceInfo(
-                    name=_INPUT_ARGS["target_name"],
-                    serial_number=None,
-                    address=target_usb,
-                    serial_socket=None,
-                ),
-                ffx_config_data=_INPUT_ARGS["ffx_config_data"],
+        """Test case for honeydew.create_device() refreshing a stale UsbAddress
+        so FFX and FuchsiaController connect to the current USB CID."""
+        stale_usb = custom_types.UsbAddress(7)
+        refreshed_usb = custom_types.UsbAddress(42)
+        device = honeydew.create_device(
+            custom_types.DeviceInfo(
+                name=_INPUT_ARGS["target_name"],
+                serial_number=None,
+                address=stale_usb,
+                serial_socket=None,
             ),
-            FuchsiaDevice,
+            ffx_config_data=_INPUT_ARGS["ffx_config_data"],
         )
+        self.assertIsInstance(device, FuchsiaDevice)
+        self.assertEqual(device._device_info.address, refreshed_usb)
 
         mock_get_device_class.assert_called_once()
+        mock_ffx_run.assert_called_once()
         mock_fc_context.assert_called_once_with(
             config={
                 "log.level": "debug",
@@ -232,7 +240,7 @@ class InitTests(unittest.TestCase):
                 "connectivity.enable_usb": "false",
                 "connectivity.usb_driver_autostart": "false",
             },
-            target=str(target_usb),
+            target=str(refreshed_usb),
         )
         mock_fc_check_connection.assert_called()
         mock_ffx_check_connection.assert_called()

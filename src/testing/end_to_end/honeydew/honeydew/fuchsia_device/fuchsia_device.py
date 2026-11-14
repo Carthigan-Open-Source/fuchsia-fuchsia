@@ -129,6 +129,7 @@ _USB_CLI_HEALTH_TIMEOUT_SECS: float = 5.0
 _CHECK_CONNECTIONS_TIMEOUT_SECS: int = 30
 # 30s (ffx) + 30s (fc) + 3 * 30s (adb retries) + 10s buffer.
 _HEALTH_CHECK_TIMEOUT_SECS: int = 160
+_RESOLVE_DEVICE_ADDRESS_MAX_ATTEMPTS = 3
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -356,19 +357,27 @@ class FuchsiaDevice(
             )
             if config_use_monitor_state is not None:
                 use_monitor_state = bool(config_use_monitor_state)
+        ffx_obj: ffx_transport.FFX
         if use_monitor_state:
-            return ffx_with_monitor.FFXWithMonitor(
+            ffx_obj = ffx_with_monitor.FFXWithMonitor(
                 target_name=self.device_name,
                 config_data=self._ffx_config_data,
                 target_addr=self._device_info.address,
                 device_address_change=self,
             )
-        return ffx_impl.FfxImpl(
-            target_name=self.device_name,
-            config_data=self._ffx_config_data,
-            target_addr=self._device_info.address,
-            device_address_change=self,
-        )
+        else:
+            ffx_obj = ffx_impl.FfxImpl(
+                target_name=self.device_name,
+                config_data=self._ffx_config_data,
+                target_addr=self._device_info.address,
+                device_address_change=self,
+            )
+        if isinstance(self._device_info.address, custom_types.UsbAddress):
+            self._device_info = dataclasses.replace(
+                self._device_info,
+                address=ffx_obj.get_target_address(),
+            )
+        return ffx_obj
 
     @properties.Transport
     def fuchsia_controller(
@@ -1347,14 +1356,38 @@ class FuchsiaDevice(
             else:
                 # If the device was not specified as an address, it may change
                 # addresses, so first wait for it by name, then update the
-                # address. This is the appropriate way when run locally,
-                # because in most environments the device may have a new
-                # address after reboots, so the target name is the stable
-                # query to use.
-                self.ffx.wait_for_rcs_connection(include_target_name=True)
-                # Now that we know that the device is available, find
-                # out and store its new target address.
-                await self.resolve_device_address()
+                # address. This is the appropriate way when run locally or over
+                # USB, where the device may have a new address after reboots.
+                # For USB targets, retry if the device goes offline between
+                # `wait_for_rcs_connection` and `resolve_device_address` (e.g.
+                # if `wait_for_rcs_connection` observed a dying pre-reboot
+                # instance during composite USB teardown).
+                max_attempts = (
+                    _RESOLVE_DEVICE_ADDRESS_MAX_ATTEMPTS
+                    if isinstance(
+                        self._device_info.address, custom_types.UsbAddress
+                    )
+                    else 1
+                )
+                for attempt in range(1, max_attempts + 1):
+                    self.ffx.wait_for_rcs_connection(include_target_name=True)
+                    try:
+                        await self.resolve_device_address()
+                        break
+                    except errors.FuchsiaDeviceError as err:
+                        if attempt == max_attempts:
+                            raise errors.FuchsiaDeviceError(
+                                f"'{self.device_name}' failed to go online."
+                            ) from err
+                        _LOGGER.warning(
+                            "Failed to resolve address for %s on attempt %d/%d "
+                            "(device may still be shutting down or "
+                            "re-enumerating); retrying: %s",
+                            self.device_name,
+                            attempt,
+                            max_attempts,
+                            err,
+                        )
             _LOGGER.info("%s is online.", self.device_name)
         except (
             errors.DeviceNotConnectedError,

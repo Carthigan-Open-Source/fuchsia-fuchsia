@@ -77,6 +77,13 @@ _TARGET_WAIT_HOST_SLACK_SEC: float = 10.0
 _RESOLVE_TARGET_ADDRESS_TIMEOUT_SECS: float = 30.0
 _RESOLVE_TARGET_ADDRESS_POLL_INTERVAL_SECS: float = 2.0
 
+# Timeout for verifying RCS connectivity in `_on_device_address_change()` after
+# updating the cached target address. Bounding this check prevents an unbounded
+# hang (`ffx target wait --timeout 0`) if a newly resolved ephemeral address
+# (such as a pre-reboot or pre-re-enumeration `usb:cid:<id>`) disconnects before
+# the connection check runs, allowing callers to retry address resolution.
+_ADDRESS_CHANGE_CHECK_CONNECTION_TIMEOUT_SECS = 30.0
+
 
 class FfxImpl(ffx_interface.FFX):
     """Provides methods for Host-(Fuchsia)Target interactions via FFX.
@@ -119,6 +126,13 @@ class FfxImpl(ffx_interface.FFX):
             )
 
         self.verify_supported()
+        if isinstance(self._target_addr, custom_types.UsbAddress):
+            # USB CIDs are ephemeral across reboots, so a UsbAddress supplied
+            # from a static testbed config (e.g. FUCHSIA_TESTBED_CONFIG after an
+            # earlier test binary rebooted the target) may hold a stale CID.
+            # Refresh by target_name before checking connectivity while
+            # preserving the expected Usb address type.
+            self.get_target_address(refresh=True)
         self.check_connection()
 
     def verify_supported(self) -> None:
@@ -228,8 +242,17 @@ class FfxImpl(ffx_interface.FFX):
         )
         return ffx_target_show_info.target.name
 
-    def _resolve_target_address(self) -> None:
-        """Resolves the target using 'ffx target list' and caches it."""
+    def _resolve_target_address(self, wait_for_target: bool) -> None:
+        """Resolves the target using 'ffx target list' and caches it.
+
+        Args:
+            wait_for_target: If True, polls up to
+                `_RESOLVE_TARGET_ADDRESS_TIMEOUT_SECS` when the target or its
+                addresses are transiently missing from `ffx target list` (e.g.
+                while composite USB re-enumerates during a refresh). If False
+                (initial uncached lookup), fails immediately when the target is
+                not present so callers do not stall on an offline/unknown target.
+        """
         cmd: list[str] = _FFX_CMDS["TARGET_ADDRESS"] + [self._target_name]
         expected_type: str | None = None
         if isinstance(self._target_addr, custom_types.IpPort):
@@ -237,28 +260,57 @@ class FfxImpl(ffx_interface.FFX):
         elif isinstance(self._target_addr, custom_types.UsbAddress):
             expected_type = "Usb"
 
-        deadline: float = (
-            time.monotonic() + _RESOLVE_TARGET_ADDRESS_TIMEOUT_SECS
-        )
+        deadline = time.monotonic() + _RESOLVE_TARGET_ADDRESS_TIMEOUT_SECS
         address_obj: dict[str, Any] | None = None
+        not_found_msg = f"Device {self._target_name} not found."
 
         while True:
             # Skip the `ffx target status` triage on failure: it needs the target
             # address that is being resolved here, so running it would call back
             # into this method and recurse indefinitely.
-            output: str = self.run(
-                cmd=cmd, include_target=False, log_status_on_failure=False
-            )
+            try:
+                output = self.run(
+                    cmd=cmd, include_target=False, log_status_on_failure=False
+                )
+            except ffx_errors.FfxCommandError as err:
+                if (
+                    not wait_for_target
+                    or not_found_msg not in str(err)
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                _LOGGER.debug(
+                    "Target '%s' not yet found in 'ffx target list'; retrying...",
+                    self._target_name,
+                )
+                time.sleep(_RESOLVE_TARGET_ADDRESS_POLL_INTERVAL_SECS)
+                continue
+
             targets = json.loads(output)
             if not targets:
-                raise ffx_errors.FfxCommandError(
-                    f"Target '{self._target_name}' not found in 'ffx target list'"
+                if not wait_for_target or time.monotonic() >= deadline:
+                    raise ffx_errors.FfxCommandError(
+                        f"Target '{self._target_name}' not found in 'ffx target list'"
+                    )
+                _LOGGER.debug(
+                    "Target '%s' not yet found in 'ffx target list'; retrying...",
+                    self._target_name,
                 )
+                time.sleep(_RESOLVE_TARGET_ADDRESS_POLL_INTERVAL_SECS)
+                continue
+
             target = targets[0]
             if not target.get("addresses"):
-                raise ffx_errors.FfxCommandError(
-                    f"No addresses found for target '{self._target_name}'"
+                if not wait_for_target or time.monotonic() >= deadline:
+                    raise ffx_errors.FfxCommandError(
+                        f"No addresses found for target '{self._target_name}'"
+                    )
+                _LOGGER.debug(
+                    "No addresses found yet for target '%s'; retrying...",
+                    self._target_name,
                 )
+                time.sleep(_RESOLVE_TARGET_ADDRESS_POLL_INTERVAL_SECS)
+                continue
             addresses: list[dict[str, Any]] = target["addresses"]
 
             if expected_type is None:
@@ -320,9 +372,25 @@ class FfxImpl(ffx_interface.FFX):
     def get_target_address(
         self, refresh: bool = False
     ) -> custom_types.TargetAddr:
-        """Returns the TargetAddr. Resolves and caches it if not already cached or if refresh is True."""
+        """Returns the target's address, resolving and caching it if needed.
+
+        Args:
+            refresh: Pass True after operations that may change the target's
+                address (such as reboots or USB disconnects) to bypass any
+                cached address, re-query `ffx target list`, and poll up to
+                `_RESOLVE_TARGET_ADDRESS_TIMEOUT_SECS` if the target or its
+                expected address family is transiently absent during
+                re-enumeration. If False (default), returns the cached address
+                when available or performs a one-shot initial lookup.
+
+        Returns:
+            The resolved TargetAddr.
+
+        Raises:
+            FfxCommandError: If the target address cannot be resolved or parsed.
+        """
         if self._target_addr is None or refresh:
-            self._resolve_target_address()
+            self._resolve_target_address(wait_for_target=refresh)
         assert self._target_addr is not None
         return self._target_addr
 
@@ -832,4 +900,6 @@ class FfxImpl(ffx_interface.FFX):
         """
         self._target_addr = target_addr
 
-        self.check_connection()
+        self.check_connection(
+            timeout=_ADDRESS_CHANGE_CHECK_CONNECTION_TIMEOUT_SECS
+        )

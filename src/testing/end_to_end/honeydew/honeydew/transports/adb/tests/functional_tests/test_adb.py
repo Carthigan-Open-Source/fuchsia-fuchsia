@@ -251,8 +251,10 @@ class AdbTest(fuchsia_base_test.FuchsiaBaseTest):
 
     async def test_android_reboot(self) -> None:
         """Test case for ensuring ADB transport works after rebooting via Android."""
+        self.dut.ffx.notify_intentional_disconnect()
         self.adb.run(["reboot"])
 
+        self.dut.wait_for_offline()
         await self.dut.wait_for_online()
         await self.dut.on_device_boot()
 

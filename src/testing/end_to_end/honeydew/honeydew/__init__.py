@@ -110,7 +110,7 @@ def create_device(
     _LOGGER.debug("create_device has been called with: %s", locals())
 
     try:
-        if device_info.address:
+        if isinstance(device_info.address, custom_types.IpPort):
             _LOGGER.info(
                 "CAUTION: address='%s' argument has been passed. Please "
                 "make sure this value associated with the device is persistent "
