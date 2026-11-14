@@ -471,6 +471,49 @@ func TestSubprocessTester(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("mounts usb_socket_path from testbed config when sandboxing", func(t *testing.T) {
+		tbConfigPath := filepath.Join(tmpDir, "testbed_config.json")
+		usbSocketPath := filepath.Join(tmpDir, "ffx_usb_driver_socketpath")
+		serialSocketPath := filepath.Join(tmpDir, "serial_socket")
+		sshKeyPath := filepath.Join(tmpDir, "ssh_key")
+		tbJSON := fmt.Sprintf(`[{"serial_socket":%q,"ssh_key":%q,"usb_socket_path":%q}]`, serialSocketPath, sshKeyPath, usbSocketPath)
+		if err := os.WriteFile(tbConfigPath, []byte(tbJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(botanistconstants.TestbedConfigEnvKey, tbConfigPath)
+
+		runner := &fakeCmdRunner{}
+		oldNewRunner := newRunner
+		t.Cleanup(func() { newRunner = oldNewRunner })
+		newRunner = func(dir string, env []string) cmdRunner { return runner }
+
+		tester := SubprocessTester{
+			localOutputDir: tmpDir,
+			testRuns:       make(map[string]subprocessTestRun),
+			sProps:         &sandboxingProps{nsjailPath: "./fake_nsjail"},
+		}
+		test := testsharder.Test{Test: build.Test{Path: "uninstrumented_test"}}
+		outDir := filepath.Join(tmpDir, "usb_mount_out")
+		if err := tester.SetupTest(context.Background(), test); err != nil {
+			t.Fatalf("tester.SetupTest failed: %v", err)
+		}
+		if _, err := tester.Test(context.Background(), test, io.Discard, io.Discard, outDir); err != nil {
+			t.Fatalf("tester.Test failed: %v", err)
+		}
+
+		wantUSBMount := fmt.Sprintf("%s:%s", usbSocketPath, usbSocketPath)
+		foundWritableUSBMount := false
+		for i := 0; i+1 < len(runner.lastCmd); i++ {
+			if runner.lastCmd[i] == "--bindmount" && runner.lastCmd[i+1] == wantUSBMount {
+				foundWritableUSBMount = true
+				break
+			}
+		}
+		if !foundWritableUSBMount {
+			t.Errorf("expected writable --bindmount %s in nsjail command, got %v", wantUSBMount, runner.lastCmd)
+		}
+	})
 }
 
 type fakeDataSinkCopier struct {

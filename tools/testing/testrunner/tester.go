@@ -436,10 +436,11 @@ func (t *SubprocessTester) Test(ctx context.Context, test testsharder.Test, stdo
 			// Mount the actual config.
 			testCmdBuilder.MountPoints = append(testCmdBuilder.MountPoints, &MountPt{Src: testbedConfigPath})
 
-			// Mount the SSH keys and serial sockets for each target in the testbed.
+			// Mount the SSH keys and serial/USB sockets for each target in the testbed.
 			type targetInfo struct {
-				SerialSocket string `json:"serial_socket"`
-				SSHKey       string `json:"ssh_key"`
+				SerialSocket  string `json:"serial_socket"`
+				SSHKey        string `json:"ssh_key"`
+				USBSocketPath string `json:"usb_socket_path"`
 			}
 			b, err := os.ReadFile(testbedConfigPath)
 			if err != nil {
@@ -451,17 +452,20 @@ func (t *SubprocessTester) Test(ctx context.Context, test testsharder.Test, stdo
 				testResult.FailureReason = runtests.FailureReasonFromMessage(err.Error())
 				return testResult, nil
 			}
-			serialSockets := make(map[string]struct{})
+			writableSockets := make(map[string]struct{})
 			sshKeys := make(map[string]struct{})
 			for _, config := range testbedConfig {
 				if config.SSHKey != "" {
 					sshKeys[config.SSHKey] = struct{}{}
 				}
 				if config.SerialSocket != "" {
-					serialSockets[config.SerialSocket] = struct{}{}
+					writableSockets[config.SerialSocket] = struct{}{}
+				}
+				if config.USBSocketPath != "" {
+					writableSockets[config.USBSocketPath] = struct{}{}
 				}
 			}
-			for socket := range serialSockets {
+			for socket := range writableSockets {
 				absSocketPath, err := filepath.Abs(socket)
 				if err != nil {
 					testResult.FailureReason = runtests.FailureReasonFromMessage(err.Error())
