@@ -67,13 +67,6 @@ fn get_or_create_device_idx(
     devices.len() - 1
 }
 
-/// Allocates a sequential, non-zero interrupt controller ID.
-fn allocate_controller_id(next_id: &mut u32) -> u32 {
-    let allocated = *next_id;
-    *next_id = next_id.checked_add(1).expect("Exhausted interrupt controller IDs");
-    allocated
-}
-
 fn resolve_single_irq_controller(
     irq_obj: &mut serde_json::Map<String, Value>,
     devices: &[fbdc::Device],
@@ -684,7 +677,7 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
     let mut auto_incrementer =
         crate::workarounds::AutoIncrementer::new(&board_dml.metadata_mappings);
     let mut aggregates_list = Vec::<((String, String), Vec<LocalResourceEntry>)>::new();
-    let mut next_controller_id: u32 = 1;
+    let mut allocated_controller_ids = HashMap::<u32, String>::new();
 
     // Allocate interrupt controller IDs for devices receiving ControllerRegistryService from parent
     for offer in &board_dml.offer {
@@ -717,7 +710,13 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
                     )
                 })?;
             if devices[dev_idx].interrupt_controller_id.is_none() {
-                let allocated = allocate_controller_id(&mut next_controller_id);
+                let allocated = fbdc::parser::compute_instance_id(&to_name);
+                if let Some(existing) = allocated_controller_ids.insert(allocated, to_name.clone())
+                {
+                    anyhow::bail!(
+                        "Interrupt controller ID hash collision ({allocated}) between '{existing}' and '{to_name}'"
+                    );
+                }
                 devices[dev_idx].interrupt_controller_id = Some(allocated);
             }
         }
@@ -1422,9 +1421,10 @@ mod tests {
         let fidl_bytes = fs::read(&fidl_out).unwrap();
         let board_config: fbdc::BoardConfig = fidl::unpersist(&fidl_bytes).unwrap();
         let devices = board_config.devices.as_ref().unwrap();
+        let expected_id = fbdc::parser::compute_instance_id("gia_node");
         assert_eq!(devices.len(), 2);
         assert_eq!(devices[0].name.as_deref(), Some("gia_node"));
-        assert_eq!(devices[0].interrupt_controller_id, Some(1));
+        assert_eq!(devices[0].interrupt_controller_id, Some(expected_id));
         assert_eq!(devices[1].name.as_deref(), Some("regular_node"));
         assert_eq!(devices[1].interrupt_controller_id, None);
 
@@ -1434,7 +1434,7 @@ mod tests {
         assert_eq!(irqs.len(), 2);
         assert_eq!(irqs[0].number, 10);
         assert_eq!(irqs[0].mode.as_deref(), Some("LevelHigh"));
-        assert_eq!(irqs[0].controller, Some(1));
+        assert_eq!(irqs[0].controller, Some(expected_id));
 
         assert_eq!(irqs[1].number, 20);
         assert_eq!(irqs[1].mode.as_deref(), Some("EdgeHigh"));
@@ -1554,9 +1554,12 @@ mod tests {
 
         let find_dev =
             |name: &str| devices.iter().find(|d| d.name.as_deref() == Some(name)).unwrap();
-        assert_eq!(find_dev("auto_gia_1").interrupt_controller_id, Some(1));
-        assert_eq!(find_dev("auto_gia_2").interrupt_controller_id, Some(2));
-        assert_eq!(find_dev("auto_gia_3").interrupt_controller_id, Some(3));
+        let id_1 = fbdc::parser::compute_instance_id("auto_gia_1");
+        let id_2 = fbdc::parser::compute_instance_id("auto_gia_2");
+        let id_3 = fbdc::parser::compute_instance_id("auto_gia_3");
+        assert_eq!(find_dev("auto_gia_1").interrupt_controller_id, Some(id_1));
+        assert_eq!(find_dev("auto_gia_2").interrupt_controller_id, Some(id_2));
+        assert_eq!(find_dev("auto_gia_3").interrupt_controller_id, Some(id_3));
         assert_eq!(find_dev("unreferenced_node").interrupt_controller_id, None);
         assert_eq!(find_dev("client_node").interrupt_controller_id, None);
 
@@ -1564,21 +1567,21 @@ mod tests {
         let irqs = fbdc::irq_list(pdev_dict);
         assert_eq!(irqs.len(), 5);
 
-        // First reference to #auto_gia_1 gets allocated ID 1
+        // First reference to #auto_gia_1 gets hashed controller ID
         assert_eq!(irqs[0].number, 10);
-        assert_eq!(irqs[0].controller, Some(1));
+        assert_eq!(irqs[0].controller, Some(id_1));
 
-        // Second reference to #auto_gia_1 reuses ID 1
+        // Second reference to #auto_gia_1 reuses the same ID
         assert_eq!(irqs[1].number, 11);
-        assert_eq!(irqs[1].controller, Some(1));
+        assert_eq!(irqs[1].controller, Some(id_1));
 
-        // Reference to auto_gia_2 gets allocated ID 2
+        // Reference to auto_gia_2 gets hashed controller ID
         assert_eq!(irqs[2].number, 20);
-        assert_eq!(irqs[2].controller, Some(2));
+        assert_eq!(irqs[2].controller, Some(id_2));
 
-        // Reference to auto_gia_3 (without leading #) gets allocated ID 3
+        // Reference to auto_gia_3 (without leading #) gets hashed controller ID
         assert_eq!(irqs[3].number, 30);
-        assert_eq!(irqs[3].controller, Some(3));
+        assert_eq!(irqs[3].controller, Some(id_3));
 
         // No controller specified
         assert_eq!(irqs[4].number, 40);
@@ -1950,15 +1953,16 @@ mod tests {
         let board_config: fbdc::BoardConfig = fidl::unpersist(&fidl_bytes).unwrap();
         let devices = board_config.devices.as_ref().unwrap();
 
+        let expected_id = fbdc::parser::compute_instance_id("ctrl_node");
         let ctrl = devices.iter().find(|d| d.name.as_deref() == Some("ctrl_node")).unwrap();
-        assert_eq!(ctrl.interrupt_controller_id, Some(1));
+        assert_eq!(ctrl.interrupt_controller_id, Some(expected_id));
 
         let client = devices.iter().find(|d| d.name.as_deref() == Some("client_node")).unwrap();
         assert_eq!(client.interrupt_controller_id, None);
 
         let pdev_dict = fbdc::pdev_constraints(&board_config, "client_node").unwrap();
         let irq_ctrl = fbdc::get_uint32(pdev_dict, "interrupt.controller");
-        assert_eq!(irq_ctrl, Some(1));
+        assert_eq!(irq_ctrl, Some(expected_id));
         let irq_num = fbdc::get_uint32(pdev_dict, "interrupt.number");
         assert_eq!(irq_num, Some(42));
 
@@ -2042,21 +2046,141 @@ mod tests {
 
         let find_dev =
             |name: &str| devices.iter().find(|d| d.name.as_deref() == Some(name)).unwrap();
-        // controller_x is offered first -> ID 1
-        assert_eq!(find_dev("controller_x").interrupt_controller_id, Some(1));
-        // controller_y is offered next -> ID 2
-        assert_eq!(find_dev("controller_y").interrupt_controller_id, Some(2));
+        let id_x = fbdc::parser::compute_instance_id("controller_x");
+        let id_y = fbdc::parser::compute_instance_id("controller_y");
+        assert_eq!(find_dev("controller_x").interrupt_controller_id, Some(id_x));
+        assert_eq!(find_dev("controller_y").interrupt_controller_id, Some(id_y));
 
         let pdev_a = fbdc::pdev_constraints(&board_config, "client_a").unwrap();
         let irqs_a = fbdc::irq_list(pdev_a);
         assert_eq!(irqs_a.len(), 1);
-        assert_eq!(irqs_a[0].controller, Some(1));
+        assert_eq!(irqs_a[0].controller, Some(id_x));
 
         let pdev_b = fbdc::pdev_constraints(&board_config, "client_b").unwrap();
         let irqs_b = fbdc::irq_list(pdev_b);
         assert_eq!(irqs_b.len(), 2);
-        assert_eq!(irqs_b[0].controller, Some(2));
-        assert_eq!(irqs_b[1].controller, Some(1));
+        assert_eq!(irqs_b[0].controller, Some(id_y));
+        assert_eq!(irqs_b[1].controller, Some(id_x));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_interrupt_controller_id_stable_when_controllers_change() {
+        let temp_dir = std::env::temp_dir().join("test_temp_intr_ctrl_stable");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let compile = |dml_src: &str, suffix: &str| -> fbdc::BoardConfig {
+            let main_file = temp_dir.join(format!("main_{suffix}.dml"));
+            fs::write(&main_file, dml_src).unwrap();
+            let fidl_out = temp_dir.join(format!("board_{suffix}.fidl"));
+            let bind_out = temp_dir.join(format!("board_{suffix}.bind"));
+            let cml_out = temp_dir.join(format!("board_{suffix}.cml"));
+            let args = CompileBoardArgs {
+                input_file: main_file.to_str().unwrap().to_string(),
+                out_dir: None,
+                fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
+                bind_output: Some(bind_out.to_str().unwrap().to_string()),
+                cml_output: Some(cml_out.to_str().unwrap().to_string()),
+                driver_dml: vec![],
+            };
+            compile_board(&args, "2026").unwrap();
+            let fidl_bytes = fs::read(&fidl_out).unwrap();
+            fidl::unpersist(&fidl_bytes).unwrap()
+        };
+
+        let before = compile(
+            r##"{
+                "name": "test_board",
+                "children": [
+                    { "name": "unused_ctrl" },
+                    { "name": "active_ctrl" },
+                    { "name": "client_node" }
+                ],
+                "offers": [
+                    {
+                        "name": "pdev",
+                        "from": "parent",
+                        "to": "#unused_ctrl",
+                        "service": "fuchsia.hardware.interrupt.ControllerRegistryService"
+                    },
+                    {
+                        "name": "pdev",
+                        "from": "parent",
+                        "to": "#active_ctrl",
+                        "service": "fuchsia.hardware.interrupt.ControllerRegistryService"
+                    },
+                    {
+                        "from": "parent",
+                        "to": "client_node",
+                        "service": "fuchsia.hardware.platform.device.Service",
+                        "constraints": {
+                            "interrupts": [
+                                { "number": 7, "controller": "#active_ctrl" }
+                            ]
+                        }
+                    }
+                ]
+            }"##,
+            "before",
+        );
+
+        let after = compile(
+            r##"{
+                "name": "test_board",
+                "children": [
+                    { "name": "unused_ctrl" },
+                    { "name": "active_ctrl" },
+                    { "name": "client_node" }
+                ],
+                "offers": [
+                    {
+                        "name": "pdev",
+                        "from": "parent",
+                        "to": "#active_ctrl",
+                        "service": "fuchsia.hardware.interrupt.ControllerRegistryService"
+                    },
+                    {
+                        "from": "parent",
+                        "to": "client_node",
+                        "service": "fuchsia.hardware.platform.device.Service",
+                        "constraints": {
+                            "interrupts": [
+                                { "number": 7, "controller": "#active_ctrl" }
+                            ]
+                        }
+                    }
+                ]
+            }"##,
+            "after",
+        );
+
+        let id_before = before
+            .devices
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|d| d.name.as_deref() == Some("active_ctrl"))
+            .unwrap()
+            .interrupt_controller_id;
+        let id_after = after
+            .devices
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|d| d.name.as_deref() == Some("active_ctrl"))
+            .unwrap()
+            .interrupt_controller_id;
+        assert_eq!(id_before, Some(fbdc::parser::compute_instance_id("active_ctrl")));
+        assert_eq!(id_before, id_after);
+
+        let irq_before =
+            fbdc::irq_list(fbdc::pdev_constraints(&before, "client_node").unwrap())[0].controller;
+        let irq_after =
+            fbdc::irq_list(fbdc::pdev_constraints(&after, "client_node").unwrap())[0].controller;
+        assert_eq!(irq_before, id_before);
+        assert_eq!(irq_after, id_after);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
