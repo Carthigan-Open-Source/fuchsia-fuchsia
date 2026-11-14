@@ -16,173 +16,90 @@ license(
     license_text = "src/LICENSE",
 )
 
-# GN python_library parameters (enable_mypy, library_name, source_root) and non-.py
-# type-hint files (py.typed) have no direct bazel2gn py_library mapping.
-# @bazel2gn:raw_attribute:enable_mypy = false
-# @bazel2gn:raw_attribute:library_name = "pydantic"
-# @bazel2gn:raw_attribute:source_root = "src/pydantic"
-# @bazel2gn:raw_attribute:sources += [ "_internal/__init__.py", "_internal/_config.py", "_internal/_core_metadata.py", "_internal/_core_utils.py", "_internal/_dataclasses.py", "_internal/_decorators.py", "_internal/_decorators_v1.py", "_internal/_discriminated_union.py", "_internal/_docs_extraction.py", "_internal/_fields.py", "_internal/_forward_ref.py", "_internal/_generate_schema.py", "_internal/_generics.py", "_internal/_git.py", "_internal/_import_utils.py", "_internal/_internal_dataclass.py", "_internal/_known_annotated_metadata.py", "_internal/_mock_val_ser.py", "_internal/_model_construction.py", "_internal/_namespace_utils.py", "_internal/_repr.py", "_internal/_schema_gather.py", "_internal/_schema_generation_shared.py", "_internal/_serializers.py", "_internal/_signature.py", "_internal/_typing_extra.py", "_internal/_utils.py", "_internal/_validate_call.py", "_internal/_validators.py", "deprecated/__init__.py", "deprecated/class_validators.py", "deprecated/config.py", "deprecated/copy_internals.py", "deprecated/decorator.py", "deprecated/json.py", "deprecated/parse.py", "deprecated/tools.py", "experimental/__init__.py", "experimental/arguments_schema.py", "experimental/missing_sentinel.py", "experimental/pipeline.py", "plugin/__init__.py", "plugin/_loader.py", "plugin/_schema_validator.py", "py.typed" ]
+# GN python_library() lists py.typed in sources rather than data.
+# @bazel2gn:raw_attribute:sources += [ "src/pydantic/py.typed" ]
 py_library(
     name = "pydantic",
     srcs = [
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/__init__.py",  # @bazel2gn:path_overwrite:__init__.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/__init__.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_config.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_core_metadata.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_core_utils.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_dataclasses.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_decorators.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_decorators_v1.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_discriminated_union.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_docs_extraction.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_fields.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_forward_ref.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_generate_schema.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_generics.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_git.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_import_utils.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_internal_dataclass.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_known_annotated_metadata.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_mock_val_ser.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_model_construction.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_namespace_utils.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_repr.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_schema_gather.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_schema_generation_shared.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_serializers.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_signature.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_typing_extra.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_utils.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_validate_call.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_internal/_validators.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/_migration.py",  # @bazel2gn:path_overwrite:_migration.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/alias_generators.py",  # @bazel2gn:path_overwrite:alias_generators.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/aliases.py",  # @bazel2gn:path_overwrite:aliases.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/annotated_handlers.py",  # @bazel2gn:path_overwrite:annotated_handlers.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/class_validators.py",  # @bazel2gn:path_overwrite:class_validators.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/color.py",  # @bazel2gn:path_overwrite:color.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/config.py",  # @bazel2gn:path_overwrite:config.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/dataclasses.py",  # @bazel2gn:path_overwrite:dataclasses.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/datetime_parse.py",  # @bazel2gn:path_overwrite:datetime_parse.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/decorator.py",  # @bazel2gn:path_overwrite:decorator.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/deprecated/__init__.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/deprecated/class_validators.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/deprecated/config.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/deprecated/copy_internals.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/deprecated/decorator.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/deprecated/json.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/deprecated/parse.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/deprecated/tools.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/env_settings.py",  # @bazel2gn:path_overwrite:env_settings.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/error_wrappers.py",  # @bazel2gn:path_overwrite:error_wrappers.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/errors.py",  # @bazel2gn:path_overwrite:errors.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/experimental/__init__.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/experimental/arguments_schema.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/experimental/missing_sentinel.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/experimental/pipeline.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/fields.py",  # @bazel2gn:path_overwrite:fields.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/functional_serializers.py",  # @bazel2gn:path_overwrite:functional_serializers.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/functional_validators.py",  # @bazel2gn:path_overwrite:functional_validators.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/generics.py",  # @bazel2gn:path_overwrite:generics.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/json.py",  # @bazel2gn:path_overwrite:json.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/json_schema.py",  # @bazel2gn:path_overwrite:json_schema.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/main.py",  # @bazel2gn:path_overwrite:main.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/mypy.py",  # @bazel2gn:path_overwrite:mypy.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/networks.py",  # @bazel2gn:path_overwrite:networks.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/parse.py",  # @bazel2gn:path_overwrite:parse.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/plugin/__init__.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/plugin/_loader.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/plugin/_schema_validator.py",  # @bazel2gn:skip
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/root_model.py",  # @bazel2gn:path_overwrite:root_model.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/schema.py",  # @bazel2gn:path_overwrite:schema.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/tools.py",  # @bazel2gn:path_overwrite:tools.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/type_adapter.py",  # @bazel2gn:path_overwrite:type_adapter.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/types.py",  # @bazel2gn:path_overwrite:types.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/typing.py",  # @bazel2gn:path_overwrite:typing.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/utils.py",  # @bazel2gn:path_overwrite:utils.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/validate_call_decorator.py",  # @bazel2gn:path_overwrite:validate_call_decorator.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/validators.py",  # @bazel2gn:path_overwrite:validators.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/version.py",  # @bazel2gn:path_overwrite:version.py
-        # Path in GN is relative to source_root ("src/pydantic").
-        "src/pydantic/warnings.py",  # @bazel2gn:path_overwrite:warnings.py
+        "src/pydantic/__init__.py",
+        "src/pydantic/_internal/__init__.py",
+        "src/pydantic/_internal/_config.py",
+        "src/pydantic/_internal/_core_metadata.py",
+        "src/pydantic/_internal/_core_utils.py",
+        "src/pydantic/_internal/_dataclasses.py",
+        "src/pydantic/_internal/_decorators.py",
+        "src/pydantic/_internal/_decorators_v1.py",
+        "src/pydantic/_internal/_discriminated_union.py",
+        "src/pydantic/_internal/_docs_extraction.py",
+        "src/pydantic/_internal/_fields.py",
+        "src/pydantic/_internal/_forward_ref.py",
+        "src/pydantic/_internal/_generate_schema.py",
+        "src/pydantic/_internal/_generics.py",
+        "src/pydantic/_internal/_git.py",
+        "src/pydantic/_internal/_import_utils.py",
+        "src/pydantic/_internal/_internal_dataclass.py",
+        "src/pydantic/_internal/_known_annotated_metadata.py",
+        "src/pydantic/_internal/_mock_val_ser.py",
+        "src/pydantic/_internal/_model_construction.py",
+        "src/pydantic/_internal/_namespace_utils.py",
+        "src/pydantic/_internal/_repr.py",
+        "src/pydantic/_internal/_schema_gather.py",
+        "src/pydantic/_internal/_schema_generation_shared.py",
+        "src/pydantic/_internal/_serializers.py",
+        "src/pydantic/_internal/_signature.py",
+        "src/pydantic/_internal/_typing_extra.py",
+        "src/pydantic/_internal/_utils.py",
+        "src/pydantic/_internal/_validate_call.py",
+        "src/pydantic/_internal/_validators.py",
+        "src/pydantic/_migration.py",
+        "src/pydantic/alias_generators.py",
+        "src/pydantic/aliases.py",
+        "src/pydantic/annotated_handlers.py",
+        "src/pydantic/class_validators.py",
+        "src/pydantic/color.py",
+        "src/pydantic/config.py",
+        "src/pydantic/dataclasses.py",
+        "src/pydantic/datetime_parse.py",
+        "src/pydantic/decorator.py",
+        "src/pydantic/deprecated/__init__.py",
+        "src/pydantic/deprecated/class_validators.py",
+        "src/pydantic/deprecated/config.py",
+        "src/pydantic/deprecated/copy_internals.py",
+        "src/pydantic/deprecated/decorator.py",
+        "src/pydantic/deprecated/json.py",
+        "src/pydantic/deprecated/parse.py",
+        "src/pydantic/deprecated/tools.py",
+        "src/pydantic/env_settings.py",
+        "src/pydantic/error_wrappers.py",
+        "src/pydantic/errors.py",
+        "src/pydantic/experimental/__init__.py",
+        "src/pydantic/experimental/arguments_schema.py",
+        "src/pydantic/experimental/missing_sentinel.py",
+        "src/pydantic/experimental/pipeline.py",
+        "src/pydantic/fields.py",
+        "src/pydantic/functional_serializers.py",
+        "src/pydantic/functional_validators.py",
+        "src/pydantic/generics.py",
+        "src/pydantic/json.py",
+        "src/pydantic/json_schema.py",
+        "src/pydantic/main.py",
+        "src/pydantic/mypy.py",
+        "src/pydantic/networks.py",
+        "src/pydantic/parse.py",
+        "src/pydantic/plugin/__init__.py",
+        "src/pydantic/plugin/_loader.py",
+        "src/pydantic/plugin/_schema_validator.py",
+        "src/pydantic/root_model.py",
+        "src/pydantic/schema.py",
+        "src/pydantic/tools.py",
+        "src/pydantic/type_adapter.py",
+        "src/pydantic/types.py",
+        "src/pydantic/typing.py",
+        "src/pydantic/utils.py",
+        "src/pydantic/validate_call_decorator.py",
+        "src/pydantic/validators.py",
+        "src/pydantic/version.py",
+        "src/pydantic/warnings.py",
     ],
     # Non-.py files (py.typed) are passed via data in Bazel and added to GN sources via raw_attribute.
     # @bazel2gn:skip

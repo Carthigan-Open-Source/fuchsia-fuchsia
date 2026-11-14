@@ -16,46 +16,26 @@ license(
     license_text = "src/LICENSE",
 )
 
-# Bazel py_library lacks GN's source_root parameter
-# (TODO(https://fxbug.dev/570694755)).
-# @bazel2gn:raw_attribute:source_root = "//third_party/pyyaml/src/lib/yaml"
 py_library(
     name = "yaml",
     srcs = [
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/__init__.py",  # @bazel2gn:path_overwrite:__init__.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/composer.py",  # @bazel2gn:path_overwrite:composer.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/constructor.py",  # @bazel2gn:path_overwrite:constructor.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/cyaml.py",  # @bazel2gn:path_overwrite:cyaml.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/dumper.py",  # @bazel2gn:path_overwrite:dumper.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/emitter.py",  # @bazel2gn:path_overwrite:emitter.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/error.py",  # @bazel2gn:path_overwrite:error.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/events.py",  # @bazel2gn:path_overwrite:events.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/loader.py",  # @bazel2gn:path_overwrite:loader.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/nodes.py",  # @bazel2gn:path_overwrite:nodes.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/parser.py",  # @bazel2gn:path_overwrite:parser.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/reader.py",  # @bazel2gn:path_overwrite:reader.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/representer.py",  # @bazel2gn:path_overwrite:representer.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/resolver.py",  # @bazel2gn:path_overwrite:resolver.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/scanner.py",  # @bazel2gn:path_overwrite:scanner.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/serializer.py",  # @bazel2gn:path_overwrite:serializer.py
-        # GN resolves sources relative to source_root, whereas Bazel paths are package-relative.
-        "src/lib/yaml/tokens.py",  # @bazel2gn:path_overwrite:tokens.py
+        "src/lib/yaml/__init__.py",
+        "src/lib/yaml/composer.py",
+        "src/lib/yaml/constructor.py",
+        "src/lib/yaml/cyaml.py",
+        "src/lib/yaml/dumper.py",
+        "src/lib/yaml/emitter.py",
+        "src/lib/yaml/error.py",
+        "src/lib/yaml/events.py",
+        "src/lib/yaml/loader.py",
+        "src/lib/yaml/nodes.py",
+        "src/lib/yaml/parser.py",
+        "src/lib/yaml/reader.py",
+        "src/lib/yaml/representer.py",
+        "src/lib/yaml/resolver.py",
+        "src/lib/yaml/scanner.py",
+        "src/lib/yaml/serializer.py",
+        "src/lib/yaml/tokens.py",
     ],
     imports = ["src/lib"],
     # Bazel only registers a host Python toolchain; GN python_library is not gated on is_host.

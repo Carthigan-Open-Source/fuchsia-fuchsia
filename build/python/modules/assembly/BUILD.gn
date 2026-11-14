@@ -38,6 +38,7 @@ python_library("assembly") {
     "package_copier.py",
     "package_manifest.py",
   ]
+  imports = [ ".." ]
   visibility = [
     ":*",
     "//build/assembly/*",

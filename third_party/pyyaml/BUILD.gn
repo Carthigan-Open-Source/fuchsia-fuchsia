@@ -31,24 +31,25 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 python_library("yaml") {
   sources = [
-    "__init__.py",
-    "composer.py",
-    "constructor.py",
-    "cyaml.py",
-    "dumper.py",
-    "emitter.py",
-    "error.py",
-    "events.py",
-    "loader.py",
-    "nodes.py",
-    "parser.py",
-    "reader.py",
-    "representer.py",
-    "resolver.py",
-    "scanner.py",
-    "serializer.py",
-    "tokens.py",
+    "src/lib/yaml/__init__.py",
+    "src/lib/yaml/composer.py",
+    "src/lib/yaml/constructor.py",
+    "src/lib/yaml/cyaml.py",
+    "src/lib/yaml/dumper.py",
+    "src/lib/yaml/emitter.py",
+    "src/lib/yaml/error.py",
+    "src/lib/yaml/events.py",
+    "src/lib/yaml/loader.py",
+    "src/lib/yaml/nodes.py",
+    "src/lib/yaml/parser.py",
+    "src/lib/yaml/reader.py",
+    "src/lib/yaml/representer.py",
+    "src/lib/yaml/resolver.py",
+    "src/lib/yaml/scanner.py",
+    "src/lib/yaml/serializer.py",
+    "src/lib/yaml/tokens.py",
   ]
+  imports = [ "src/lib" ]
   visibility = [
     ":*",
     "//build/dart:*",
@@ -62,5 +63,4 @@ python_library("yaml") {
     "//vendor/google/*",
   ]
   enable_mypy = false
-  source_root = "//third_party/pyyaml/src/lib/yaml"
 }

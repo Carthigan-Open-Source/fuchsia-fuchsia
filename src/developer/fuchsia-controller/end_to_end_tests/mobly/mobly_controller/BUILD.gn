@@ -34,6 +34,7 @@ python_library("mobly_controller") {
     "__init__.py",
     "fuchsia_device.py",
   ]
+  imports = [ ".." ]
   visibility = [
     ":*",
     "//src/developer/fuchsia-controller/end_to_end_tests/mobly:*",

@@ -17,36 +17,21 @@ license(
 )
 
 # TODO(https://fxbug.dev/570694755): Verify whether tenacity should use target_compatible_with (was not gated by if (is_host) in GN).
-# GN python_library() uses source_root, which has no Bazel py_library() equivalent
-# (Bazel uses imports = ["src"]).
-# @bazel2gn:raw_attribute:source_root = "src/tenacity"
 py_library(
     name = "tenacity",
     srcs = [
-        # GN sources are relative to source_root ("src/tenacity"); Bazel srcs are package-relative.
-        "src/tenacity/__init__.py",  # @bazel2gn:path_overwrite:__init__.py
-        # GN sources are relative to source_root ("src/tenacity"); Bazel srcs are package-relative.
-        "src/tenacity/_utils.py",  # @bazel2gn:path_overwrite:_utils.py
-        # GN sources are relative to source_root ("src/tenacity"); Bazel srcs are package-relative.
-        "src/tenacity/after.py",  # @bazel2gn:path_overwrite:after.py
-        # GN sources are relative to source_root ("src/tenacity"); Bazel srcs are package-relative.
-        "src/tenacity/asyncio/__init__.py",  # @bazel2gn:path_overwrite:asyncio/__init__.py
-        # GN sources are relative to source_root ("src/tenacity"); Bazel srcs are package-relative.
-        "src/tenacity/asyncio/retry.py",  # @bazel2gn:path_overwrite:asyncio/retry.py
-        # GN sources are relative to source_root ("src/tenacity"); Bazel srcs are package-relative.
-        "src/tenacity/before.py",  # @bazel2gn:path_overwrite:before.py
-        # GN sources are relative to source_root ("src/tenacity"); Bazel srcs are package-relative.
-        "src/tenacity/before_sleep.py",  # @bazel2gn:path_overwrite:before_sleep.py
-        # GN sources are relative to source_root ("src/tenacity"); Bazel srcs are package-relative.
-        "src/tenacity/nap.py",  # @bazel2gn:path_overwrite:nap.py
-        # GN sources are relative to source_root ("src/tenacity"); Bazel srcs are package-relative.
-        "src/tenacity/retry.py",  # @bazel2gn:path_overwrite:retry.py
-        # GN sources are relative to source_root ("src/tenacity"); Bazel srcs are package-relative.
-        "src/tenacity/stop.py",  # @bazel2gn:path_overwrite:stop.py
-        # GN sources are relative to source_root ("src/tenacity"); Bazel srcs are package-relative.
-        "src/tenacity/tornadoweb.py",  # @bazel2gn:path_overwrite:tornadoweb.py
-        # GN sources are relative to source_root ("src/tenacity"); Bazel srcs are package-relative.
-        "src/tenacity/wait.py",  # @bazel2gn:path_overwrite:wait.py
+        "src/tenacity/__init__.py",
+        "src/tenacity/_utils.py",
+        "src/tenacity/after.py",
+        "src/tenacity/asyncio/__init__.py",
+        "src/tenacity/asyncio/retry.py",
+        "src/tenacity/before.py",
+        "src/tenacity/before_sleep.py",
+        "src/tenacity/nap.py",
+        "src/tenacity/retry.py",
+        "src/tenacity/stop.py",
+        "src/tenacity/tornadoweb.py",
+        "src/tenacity/wait.py",
     ],
     imports = ["src"],
     # Fuchsia Bazel only provides a host Python toolchain; the sole caller (legacy_access_point)

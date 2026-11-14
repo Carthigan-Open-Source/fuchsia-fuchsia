@@ -46,6 +46,7 @@ if (is_host) {
       "command.py",
       "signals.py",
     ]
+    imports = [ ".." ]
     visibility = [
       ":*",
       "//scripts/fxtest/python:*",

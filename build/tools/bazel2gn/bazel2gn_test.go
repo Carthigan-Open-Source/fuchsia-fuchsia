@@ -218,6 +218,9 @@ py_binary(
 	sources = [
 		"__init__.py",
 	]
+	imports = [
+		"..",
+	]
 	enable_mypy = false
 }
 python_binary("generate_version_history_bin") {
@@ -251,6 +254,74 @@ py_zipapp_binary(
 		"lib.py",
 	]
 	enable_mypy = false
+}`,
+		},
+		{
+			name: "py_library with imports",
+			bazel: `py_library(
+	name = "current_dir",
+	srcs = ["current_dir.py"],
+	imports = ["."],
+)
+
+py_library(
+	name = "vendored",
+	srcs = [
+		"src/foo/__init__.py",
+		"src/foo/bar.py",
+	],
+	imports = ["src"],
+)`,
+			wantGN: `python_library("current_dir") {
+	sources = [
+		"current_dir.py",
+	]
+	imports = [
+		".",
+	]
+	enable_mypy = false
+}
+python_library("vendored") {
+	sources = [
+		"src/foo/__init__.py",
+		"src/foo/bar.py",
+	]
+	imports = [
+		"src",
+	]
+	enable_mypy = false
+}`,
+		},
+		{
+			name: "py_library omits imports when legacy source_root or library_name raw_attribute is set",
+			bazel: `# @bazel2gn:raw_attribute:source_root = "src/src"
+py_library(
+	name = "portpicker",
+	srcs = [
+		"src/src/portpicker.py",  # @bazel2gn:path_overwrite:portpicker.py
+	],
+	imports = ["src/src"],
+)
+
+# @bazel2gn:raw_attribute:library_name = "png"
+py_library(
+	name = "pypng",
+	srcs = ["src/code/png.py"],
+	imports = ["src/code"],
+)`,
+			wantGN: `python_library("portpicker") {
+	sources = [
+		"portpicker.py",
+	]
+	enable_mypy = false
+	source_root = "src/src"
+}
+python_library("pypng") {
+	sources = [
+		"src/code/png.py",
+	]
+	enable_mypy = false
+	library_name = "png"
 }`,
 		},
 		{
@@ -2795,6 +2866,16 @@ func TestUnsupportedTestAttributes(t *testing.T) {
 	name = "foo_test",
 	srcs = ["src/lib.rs"],
 	test_data = [":testdata"],
+)`,
+		},
+		{
+			// GN python_binary() doesn't support `imports`.
+			name: "py_binary with imports",
+			bazel: `py_binary(
+	name = "bin",
+	srcs = ["main.py"],
+	imports = ["."],
+	main = "main.py",
 )`,
 		},
 		{

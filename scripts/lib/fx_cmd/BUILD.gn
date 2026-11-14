@@ -54,6 +54,7 @@ if (is_host) {
       "__init__.py",
       "lib.py",
     ]
+    imports = [ ".." ]
     visibility = [
       ":*",
       "//scripts/debug/zxdb_cli/cli:*",

@@ -37,6 +37,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   python_library("generate_version_history") {
     sources = [ "__init__.py" ]
+    imports = [ ".." ]
     visibility = [
       ":*",
       "//build:*",

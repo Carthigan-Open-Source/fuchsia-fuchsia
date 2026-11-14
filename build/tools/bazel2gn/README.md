@@ -619,6 +619,46 @@ python_library("lib") {
 }
 ```
 
+#### Python `imports`
+
+`imports` of `py_library()` passes through unchanged to GN `python_library()`,
+which stages sources the same way Bazel adds them to the import path: each
+source is importable by its path relative to the closest directory in `imports`
+that contains it (or relative to the root of the source tree if none does).
+`srcs` therefore don't need `# @bazel2gn:path_overwrite:` annotations, and
+`source_root` and `library_name` (which can't be used together with `imports`)
+don't need `# @bazel2gn:raw_attribute:` annotations:
+
+```bzl
+py_library(
+    name = "yaml",
+    srcs = [
+        "src/lib/yaml/__init__.py",
+        "src/lib/yaml/composer.py",
+    ],
+    imports = ["src/lib"],
+)
+```
+
+is synced to:
+
+```gn
+python_library("yaml") {
+  sources = [
+    "src/lib/yaml/__init__.py",
+    "src/lib/yaml/composer.py",
+  ]
+  imports = [ "src/lib" ]
+  enable_mypy = false
+}
+```
+
+and both builds import it with `import yaml`. (While legacy targets finish
+migrating, `bazel2gn` omits `imports` on a `py_library()` that still sets a
+`# @bazel2gn:raw_attribute:` for `source_root` or `library_name`.) GN
+`python_binary()` doesn't support `imports`, so `imports` on `py_binary()` is an
+error.
+
 ### Starlark vs GN
 
 [Starlark][starlark] is the language of Bazel for defining build targets, while
