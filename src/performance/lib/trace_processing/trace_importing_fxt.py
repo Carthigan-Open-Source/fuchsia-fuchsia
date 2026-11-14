@@ -774,40 +774,15 @@ class _FxtImporter:
         }
         IDLE_TID = 0
         IDLE_PRIO = trace_model.INT32_MIN
-
-        class CpuState(NamedTuple):
-            last_end_ts: int | None
-            last_tid: int
-            last_prio: int | None
-            last_end_state: trace_model.ThreadState
-
-        default_cpu_state = CpuState(
-            last_end_ts=None,
-            last_tid=IDLE_TID,
-            last_prio=None,
-            last_end_state=END_STATE_MAP["R"],
-        )
-
-        def make_idle_switch(state: CpuState) -> trace_model.ContextSwitch:
-            assert state.last_end_ts is not None
-            return trace_model.ContextSwitch(
-                start=trace_time.TimePoint.from_epoch_delta(
-                    trace_time.TimeDelta.from_nanoseconds(
-                        float(state.last_end_ts)
-                    )
-                ),
-                incoming_tid=IDLE_TID,
-                outgoing_tid=state.last_tid,
-                incoming_prio=IDLE_PRIO,
-                outgoing_prio=state.last_prio,
-                outgoing_state=state.last_end_state,
-                args={},
-            )
+        DEFAULT_RUNNING_STATE = END_STATE_MAP["R"]
 
         for cpu_row in self._query_as(_CpuRow, cpu_sql):
             cpu = cpu_row.cpu
             records = scheduling_records[cpu]
-            cpu_state = default_cpu_state
+            last_end_ts: int | None = None
+            last_tid = IDLE_TID
+            last_prio: int | None = None
+            last_end_state = DEFAULT_RUNNING_STATE
 
             sql = f"""
             WITH cs AS (
@@ -845,30 +820,33 @@ class _FxtImporter:
 
             for row in self._query_as(_CpuSchedRow, sql):
                 ts_ns = row.ts
-                state = row.state
-                timestamp = trace_time.TimePoint.from_epoch_delta(
-                    trace_time.TimeDelta.from_nanoseconds(float(ts_ns))
-                )
+                timestamp = trace_time.TimePoint(ts_ns)
 
                 if (
-                    cpu_state.last_end_ts is not None
-                    and ts_ns > cpu_state.last_end_ts
-                    and cpu_state.last_tid != IDLE_TID
+                    last_end_ts is not None
+                    and ts_ns > last_end_ts
+                    and last_tid != IDLE_TID
                 ):
-                    records.append(make_idle_switch(cpu_state))
-                    cpu_state = cpu_state._replace(
-                        last_tid=IDLE_TID,
-                        last_prio=IDLE_PRIO,
-                        last_end_state=END_STATE_MAP["R"],
+                    records.append(
+                        trace_model.ContextSwitch(
+                            start=trace_time.TimePoint(last_end_ts),
+                            incoming_tid=IDLE_TID,
+                            outgoing_tid=last_tid,
+                            incoming_prio=IDLE_PRIO,
+                            outgoing_prio=last_prio,
+                            outgoing_state=last_end_state,
+                        )
                     )
+                    last_tid = IDLE_TID
+                    last_prio = IDLE_PRIO
+                    last_end_state = DEFAULT_RUNNING_STATE
 
-                if state == "W":
+                if row.state == "W":
                     records.append(
                         trace_model.Waking(
                             start=timestamp,
                             tid=row.tid,
                             prio=0,
-                            args={},
                         )
                     )
                     continue
@@ -881,28 +859,31 @@ class _FxtImporter:
                     trace_model.ContextSwitch(
                         start=timestamp,
                         incoming_tid=tid,
-                        outgoing_tid=cpu_state.last_tid,
+                        outgoing_tid=last_tid,
                         incoming_prio=prio,
-                        outgoing_prio=cpu_state.last_prio,
-                        outgoing_state=cpu_state.last_end_state,
-                        args={},
+                        outgoing_prio=last_prio,
+                        outgoing_state=last_end_state,
                     )
                 )
 
-                cpu_state = CpuState(
-                    last_end_ts=ts_ns + raw_dur if raw_dur >= 0 else None,
-                    last_tid=tid,
-                    last_prio=prio,
-                    last_end_state=END_STATE_MAP.get(
-                        row.end_state, END_STATE_MAP["R"]
-                    ),
+                last_end_ts = ts_ns + raw_dur if raw_dur >= 0 else None
+                last_tid = tid
+                last_prio = prio
+                last_end_state = END_STATE_MAP.get(
+                    row.end_state, DEFAULT_RUNNING_STATE
                 )
 
-            if (
-                cpu_state.last_end_ts is not None
-                and cpu_state.last_tid != IDLE_TID
-            ):
-                records.append(make_idle_switch(cpu_state))
+            if last_end_ts is not None and last_tid != IDLE_TID:
+                records.append(
+                    trace_model.ContextSwitch(
+                        start=trace_time.TimePoint(last_end_ts),
+                        incoming_tid=IDLE_TID,
+                        outgoing_tid=last_tid,
+                        incoming_prio=IDLE_PRIO,
+                        outgoing_prio=last_prio,
+                        outgoing_state=last_end_state,
+                    )
+                )
 
         return self._SchedulingRecords(scheduling_records)
 
