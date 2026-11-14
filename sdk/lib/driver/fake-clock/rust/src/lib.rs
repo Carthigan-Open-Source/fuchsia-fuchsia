@@ -10,22 +10,72 @@ use fuchsia_component::server::{ServiceFs, ServiceObjTrait};
 use fuchsia_sync::Mutex;
 use std::sync::Arc;
 
-struct FakeClockState {
-    enabled: bool,
-    rate: u64,
+/// One-shot or sticky injected error occupying a single shared slot.
+#[derive(Clone, Copy, Default)]
+enum InjectedError {
+    #[default]
+    None,
+    Once(zx::Status),
+    Always(zx::Status),
 }
 
+impl InjectedError {
+    fn from_option(error: Option<zx::Status>) -> Self {
+        match error {
+            Some(status) => Self::Always(status),
+            None => Self::None,
+        }
+    }
+
+    fn take(&mut self) -> Option<zx::Status> {
+        match *self {
+            Self::None => None,
+            Self::Once(status) => {
+                *self = Self::None;
+                Some(status)
+            }
+            Self::Always(status) => Some(status),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FakeClockState {
+    ref_count: u32,
+    enable_calls: u32,
+    disable_calls: u32,
+    rate: u64,
+    rate_locked: bool,
+    enable_error: InjectedError,
+    disable_error: InjectedError,
+    get_rate_error: InjectedError,
+}
+
+#[derive(Clone, Default)]
 pub struct FakeClock {
     state: Arc<Mutex<FakeClockState>>,
 }
 
 impl FakeClock {
     pub fn new() -> Self {
-        Self { state: Arc::new(Mutex::new(FakeClockState { enabled: false, rate: 0 })) }
+        Self::default()
     }
 
+    /// Returns whether at least one reference is held (`ref_count() > 0`), matching `IsEnabled`.
     pub fn enabled(&self) -> bool {
-        self.state.lock().enabled
+        self.state.lock().ref_count > 0
+    }
+
+    pub fn ref_count(&self) -> u32 {
+        self.state.lock().ref_count
+    }
+
+    pub fn enable_calls(&self) -> u32 {
+        self.state.lock().enable_calls
+    }
+
+    pub fn disable_calls(&self) -> u32 {
+        self.state.lock().disable_calls
     }
 
     pub fn rate(&self) -> u64 {
@@ -34,6 +84,50 @@ impl FakeClock {
 
     pub fn set_rate(&self, hz: u64) {
         self.state.lock().rate = hz;
+    }
+
+    /// When `true`, `SetRate` requests succeed without changing the clock rate.
+    pub fn set_rate_locked(&self, locked: bool) {
+        self.state.lock().rate_locked = locked;
+    }
+
+    /// Sets a sticky `Enable` error (`None` also clears any pending [`Self::fail_next_enable`]).
+    pub fn set_enable_error(&self, error: Option<zx::Status>) {
+        self.state.lock().enable_error = InjectedError::from_option(error);
+    }
+
+    /// Fails the next `Enable` call with `status` (sharing a slot with [`Self::set_enable_error`]).
+    pub fn fail_next_enable(&self, status: zx::Status) {
+        self.state.lock().enable_error = InjectedError::Once(status);
+    }
+
+    /// Sets a sticky `Disable` error (`None` also clears any pending [`Self::fail_next_disable`]).
+    /// A failed `Disable` keeps the reference count unchanged, matching the provider contract.
+    pub fn set_disable_error(&self, error: Option<zx::Status>) {
+        self.state.lock().disable_error = InjectedError::from_option(error);
+    }
+
+    /// Fails the next `Disable` call with `status`, keeping the reference count unchanged
+    /// (sharing a slot with [`Self::set_disable_error`]).
+    pub fn fail_next_disable(&self, status: zx::Status) {
+        self.state.lock().disable_error = InjectedError::Once(status);
+    }
+
+    /// Sets a sticky `GetRate` error (`None` also clears any pending [`Self::fail_next_get_rate`]).
+    pub fn set_get_rate_error(&self, error: Option<zx::Status>) {
+        self.state.lock().get_rate_error = InjectedError::from_option(error);
+    }
+
+    /// Fails the next `GetRate` call with `status` (sharing a slot with
+    /// [`Self::set_get_rate_error`]).
+    pub fn fail_next_get_rate(&self, status: zx::Status) {
+        self.state.lock().get_rate_error = InjectedError::Once(status);
+    }
+
+    pub fn connect(&self, scope: &fasync::ScopeHandle) -> fidl_next::Client<fclock::Clock> {
+        let (client_end, server_end) = fidl_next::fuchsia::create_channel();
+        server_end.spawn_on(FakeClockServer { state: self.state.clone() }, scope);
+        client_end.spawn_on(scope)
     }
 
     pub fn serve<O: ServiceObjTrait>(
@@ -69,17 +163,40 @@ struct FakeClockServer {
 
 impl ClockServerHandler for FakeClockServer {
     async fn enable(&mut self, responder: Responder<fclock::clock::Enable>) {
-        self.state.lock().enabled = true;
-        let _ = responder.respond(()).await;
+        let result = {
+            let mut state = self.state.lock();
+            state.enable_calls += 1;
+            match state.enable_error.take() {
+                Some(status) => Err(status),
+                None => {
+                    state.ref_count += 1;
+                    Ok(())
+                }
+            }
+        };
+        let _ = responder.respond_with(result).await;
     }
 
     async fn disable(&mut self, responder: Responder<fclock::clock::Disable>) {
-        self.state.lock().enabled = false;
-        let _ = responder.respond(()).await;
+        let result = {
+            let mut state = self.state.lock();
+            state.disable_calls += 1;
+            match state.disable_error.take() {
+                Some(status) => Err(status),
+                None => match state.ref_count.checked_sub(1) {
+                    Some(new_count) => {
+                        state.ref_count = new_count;
+                        Ok(())
+                    }
+                    None => Err(zx::Status::BAD_STATE),
+                },
+            }
+        };
+        let _ = responder.respond_with(result).await;
     }
 
     async fn is_enabled(&mut self, responder: Responder<fclock::clock::IsEnabled>) {
-        let enabled = self.state.lock().enabled;
+        let enabled = self.state.lock().ref_count > 0;
         let _ = responder.respond(enabled).await;
     }
 
@@ -88,7 +205,12 @@ impl ClockServerHandler for FakeClockServer {
         request: Request<fclock::clock::SetRate>,
         responder: Responder<fclock::clock::SetRate>,
     ) {
-        self.state.lock().rate = request.payload().hz;
+        {
+            let mut state = self.state.lock();
+            if !state.rate_locked {
+                state.rate = request.payload().hz;
+            }
+        }
         let _ = responder.respond(()).await;
     }
 
@@ -101,8 +223,14 @@ impl ClockServerHandler for FakeClockServer {
     }
 
     async fn get_rate(&mut self, responder: Responder<fclock::clock::GetRate>) {
-        let rate = self.state.lock().rate;
-        let _ = responder.respond(rate).await;
+        let result = {
+            let mut state = self.state.lock();
+            match state.get_rate_error.take() {
+                Some(status) => Err(status),
+                None => Ok(fclock::natural::ClockGetRateResponse { hz: state.rate }),
+            }
+        };
+        let _ = responder.respond_with(result).await;
     }
 
     async fn set_input(
@@ -128,5 +256,106 @@ impl ClockServerHandler for FakeClockServer {
                 name: "clock".to_string(),
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[fuchsia::test]
+    async fn ref_counting_and_counters() {
+        let scope = fasync::Scope::new_with_name("test");
+        let clock = FakeClock::new();
+        let client = clock.connect(&scope.to_handle());
+
+        assert!(!clock.enabled());
+        assert_eq!(clock.ref_count(), 0);
+        assert!(!client.is_enabled().await.unwrap().unwrap().enabled);
+
+        client.enable().await.unwrap().unwrap();
+        client.enable().await.unwrap().unwrap();
+        assert!(clock.enabled());
+        assert_eq!(clock.ref_count(), 2);
+        assert_eq!(clock.enable_calls(), 2);
+        assert!(client.is_enabled().await.unwrap().unwrap().enabled);
+
+        client.disable().await.unwrap().unwrap();
+        assert!(clock.enabled());
+        assert_eq!(clock.ref_count(), 1);
+        assert_eq!(clock.disable_calls(), 1);
+
+        client.disable().await.unwrap().unwrap();
+        assert!(!clock.enabled());
+        assert_eq!(clock.ref_count(), 0);
+        assert_eq!(clock.disable_calls(), 2);
+
+        assert_eq!(client.disable().await.unwrap(), Err(zx::Status::BAD_STATE));
+        assert!(!clock.enabled());
+        assert_eq!(clock.ref_count(), 0);
+        assert_eq!(clock.disable_calls(), 3);
+    }
+
+    #[fuchsia::test]
+    async fn error_injection_keeps_reference_on_failed_disable() {
+        let scope = fasync::Scope::new_with_name("test");
+        let clock = FakeClock::new();
+        let client = clock.connect(&scope.to_handle());
+
+        clock.fail_next_enable(zx::Status::IO);
+        assert_eq!(client.enable().await.unwrap(), Err(zx::Status::IO));
+        assert_eq!(clock.ref_count(), 0);
+        assert_eq!(clock.enable_calls(), 1);
+
+        clock.set_enable_error(Some(zx::Status::TIMED_OUT));
+        assert_eq!(client.enable().await.unwrap(), Err(zx::Status::TIMED_OUT));
+        assert_eq!(client.enable().await.unwrap(), Err(zx::Status::TIMED_OUT));
+        assert_eq!(clock.ref_count(), 0);
+        assert_eq!(clock.enable_calls(), 3);
+
+        clock.set_enable_error(None);
+        client.enable().await.unwrap().unwrap();
+        assert_eq!(clock.ref_count(), 1);
+        assert_eq!(clock.enable_calls(), 4);
+
+        clock.set_disable_error(Some(zx::Status::TIMED_OUT));
+        assert_eq!(client.disable().await.unwrap(), Err(zx::Status::TIMED_OUT));
+        assert_eq!(clock.ref_count(), 1);
+        assert_eq!(clock.disable_calls(), 1);
+
+        clock.set_disable_error(None);
+        clock.fail_next_disable(zx::Status::BAD_STATE);
+        assert_eq!(client.disable().await.unwrap(), Err(zx::Status::BAD_STATE));
+        assert_eq!(clock.ref_count(), 1);
+
+        client.disable().await.unwrap().unwrap();
+        assert_eq!(clock.ref_count(), 0);
+    }
+
+    #[fuchsia::test]
+    async fn rate_locking_and_get_rate_errors() {
+        let scope = fasync::Scope::new_with_name("test");
+        let clock = FakeClock::new();
+        clock.set_rate(200_000_000);
+        let client = clock.connect(&scope.to_handle());
+
+        assert_eq!(client.get_rate().await.unwrap().unwrap().hz, 200_000_000);
+
+        clock.set_rate_locked(true);
+        client.set_rate(100_000_000).await.unwrap().unwrap();
+        assert_eq!(clock.rate(), 200_000_000);
+
+        clock.set_rate_locked(false);
+        client.set_rate(100_000_000).await.unwrap().unwrap();
+        assert_eq!(clock.rate(), 100_000_000);
+
+        clock.fail_next_get_rate(zx::Status::IO);
+        assert_eq!(client.get_rate().await.unwrap(), Err(zx::Status::IO));
+        assert_eq!(client.get_rate().await.unwrap().unwrap().hz, 100_000_000);
+
+        clock.set_get_rate_error(Some(zx::Status::UNAVAILABLE));
+        assert_eq!(client.get_rate().await.unwrap(), Err(zx::Status::UNAVAILABLE));
+        clock.set_get_rate_error(None);
+        assert_eq!(client.get_rate().await.unwrap().unwrap().hz, 100_000_000);
     }
 }

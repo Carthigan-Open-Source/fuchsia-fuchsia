@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -22,4 +24,16 @@ rustc_library(
         "//src/lib/fuchsia-component",
         "//src/lib/fuchsia-sync",
     ],
+)
+
+rustc_test(
+    name = "driver_fake_clock_lib_test",
+    crate = ":rust",
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "driver_fake_clock_tests",
+    unit_tests = [":driver_fake_clock_lib_test"],
+    visibility = ["//sdk/lib:__pkg__"],
 )
