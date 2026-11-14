@@ -43,12 +43,10 @@ fuchsia_package("pkg") {
 # A hermetic fonts provider which includes the fonts resources useful for
 # testing. Retained in GN for //src/chromium/base_deps.gni.
 fuchsia_package("fonts_hermetic_for_test") {
-  testonly = true
   deps = [ ":font_provider_hermetic_for_test" ]
 }
 
 export_fuchsia_package_to_bazel("fonts_hermetic_for_test.bazel_input") {
-  testonly = true
   package = ":fonts_hermetic_for_test"
 }
 
@@ -56,7 +54,6 @@ export_fuchsia_package_to_bazel("fonts_hermetic_for_test.bazel_input") {
 # The user must route the fonts in via `config-data`.
 # Retained in GN for //src/chromium/base_deps.gni.
 fuchsia_package("fonts_configurable_for_test") {
-  testonly = true
   deps = [
     ":font_provider_cm",
     ":fonts_configurable_for_test_component",
@@ -64,7 +61,6 @@ fuchsia_package("fonts_configurable_for_test") {
 }
 
 export_fuchsia_package_to_bazel("fonts_configurable_for_test.bazel_input") {
-  testonly = true
   package = ":fonts_configurable_for_test"
 }
 
@@ -78,7 +74,6 @@ group("open-fonts") {
 # Font collection for semi-hermetic downstream tests (e.g. Chromium) that need
 # to use a fixed set of fonts.
 group("downstream-test-fonts-collection") {
-  testonly = true
   deps = [ "collections:downstream-test-fonts-collection" ]
 }
 
@@ -292,13 +287,11 @@ fuchsia_test_package("font_provider_unit_tests") {
 }
 
 fuchsia_component_manifest("font_provider_hermetic_for_test_manifest") {
-  testonly = true
   component_name = "font_provider_hermetic_for_test"
   manifest = "meta/fonts_for_test.cml"
 }
 
 fuchsia_component("font_provider_hermetic_for_test") {
-  testonly = true
   cm_label = ":font_provider_hermetic_for_test_manifest"
   visibility = [
     ":*",
@@ -312,12 +305,10 @@ fuchsia_component("font_provider_hermetic_for_test") {
 }
 
 fuchsia_component_manifest("fonts_configurable_for_test_manifest") {
-  testonly = true
   component_name = "fonts_configurable_for_test"
   manifest = "meta/fonts_configurable_for_test.cml"
 }
 
 fuchsia_component("fonts_configurable_for_test_component") {
-  testonly = true
   cm_label = ":fonts_configurable_for_test_manifest"
 }

@@ -182,7 +182,6 @@ fx_test(
 
 fx_component_manifest(
     name = "font_provider_hermetic_for_test_manifest",
-    testonly = True,
     component_name = "font_provider_hermetic_for_test",
     includes = [
         "//sdk/lib/inspect:client.shard",
@@ -193,7 +192,6 @@ fx_component_manifest(
 
 fx_component(
     name = "font_provider_hermetic_for_test",
-    testonly = True,
     compiled_manifest = ":font_provider_hermetic_for_test_manifest",
     visibility = [
         "//src/ui/a11y/lib/semantics/tests:__pkg__",
@@ -220,7 +218,6 @@ fuchsia_prebuilt_package(
 
 fx_component_manifest(
     name = "fonts_configurable_for_test_manifest",
-    testonly = True,
     component_name = "fonts_configurable_for_test",
     includes = [
         "//sdk/lib/inspect:client.shard",
@@ -231,7 +228,6 @@ fx_component_manifest(
 
 fx_component(
     name = "fonts_configurable_for_test_component",
-    testonly = True,
     compiled_manifest = ":fonts_configurable_for_test_manifest",
 )
 
