@@ -1,34 +1,34 @@
-#!/usr/bin/env fuchsia-vendored-python
+#!/usr/bin/env python3
+# allow-non-vendored-python
 # Copyright 2026 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 """Status, triage, and retrigger tool for Fuchsia libc rollers.
 
-Dynamically discovers the LLVM-based libc repositories from //sdk/lib/c/manual-roll.sh
-and resolves their current Buildbucket builders and LUCI Scheduler job IDs on the fly
-from roller names via Buildbucket build tags, live LUCI Scheduler APIs, and
-//integration/infra/config.
+Dynamically discovers the LLVM-based libc repositories from
+//sdk/lib/c/manual-roll.sh alongside companion repositories maintained in
+concert with libc (such as linux-syscall-support, used by elfldltl and the
+dynamic linker), and resolves their current Buildbucket builders and LUCI
+Scheduler job IDs on the fly from roller names via Buildbucket build tags, live
+LUCI Scheduler APIs, and //integration/infra/config.
 """
 
 import argparse
 import base64
 import datetime
-import hmac
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
-import traceback
+import urllib.error
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import quote
 
 # BEGIN AUTO-GENERATED DEFAULT_ROLLERS
 DEFAULT_ROLLERS = {
@@ -53,36 +53,132 @@ DEFAULT_ROLLERS = {
         "path": "third_party/scudo/gwp_asan",
         "schedule": "0 4 * * *",
     },
+    "linux-syscall-support-roller": {
+        "bucket": "global.roller",
+        "manifest_project": "linux-syscall-support",
+        "remote": "https://chromium.googlesource.com/linux-syscall-support",
+        "path": "third_party/linux-syscall-support/src",
+        "schedule": "triggered",
+    },
 }
 # END AUTO-GENERATED DEFAULT_ROLLERS
-
-
-def parse_default_luci_project(fuchsia_root: Path) -> str:
-    """Extract the roller LUCI project name from //sdk/lib/c/README.md if present."""
-    readme = fuchsia_root / "sdk" / "lib" / "c" / "README.md"
-    if readme.exists():
-        m = re.search(
-            r"\[LUCI\]:\s*https://[^\s]+/p/([^/\s]+)/",
-            readme.read_text(),
-        )
-        if m:
-            return m.group(1)
-    return "fuchsia"
 
 
 MANIFEST_URL = (
     "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/"
     "manifests/third_party/all?format=TEXT"
 )
+README_URL = (
+    "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/"
+    "sdk/lib/c/README.md?format=TEXT"
+)
+MANUAL_ROLL_URL = (
+    "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/"
+    "sdk/lib/c/manual-roll.sh?format=TEXT"
+)
 SCHEDULER_PRPC_BASE = (
     "https://luci-scheduler.appspot.com/prpc/scheduler.Scheduler"
 )
 
+_REMOTE_TEXT_CACHE: dict[str, str] = {}
+_TOOL_OVERRIDES: dict[str, Path | str | None] = {
+    "bb": None,
+    "luci-auth": None,
+    "luci_project": None,
+}
+_TOOL_ENV_VARS = {
+    "bb": "BB_BIN",
+    "luci-auth": "LUCI_AUTH_BIN",
+}
+_TOOL_PREBUILT_DIRS: dict[str, tuple[str, ...]] = {
+    "bb": ("prebuilt", "tools", "buildbucket"),
+    "luci-auth": ("prebuilt", "tools", "luci-auth"),
+}
 
-def find_fuchsia_root(explicit_dir: str | None = None) -> Path:
-    """Locate the Fuchsia source checkout root."""
-    if explicit_dir:
-        return Path(explicit_dir).resolve()
+
+def resolve_tool_bin(
+    fuchsia_root: Path | None,
+    tool_name: str,
+) -> Path | None:
+    """Resolve an external CLI binary from explicit overrides, checkout prebuilts, or PATH."""
+    override = _TOOL_OVERRIDES.get(tool_name)
+    if not override and tool_name in _TOOL_ENV_VARS:
+        override = os.environ.get(_TOOL_ENV_VARS[tool_name])
+    if override:
+        resolved = Path(override).expanduser().resolve()
+        if resolved.is_file() and os.access(resolved, os.X_OK):
+            return resolved
+        raise FileNotFoundError(
+            f"Configured {tool_name} binary is not executable: {resolved}"
+        )
+
+    search_dirs: list[str] = []
+    prebuilt_dir = _TOOL_PREBUILT_DIRS.get(tool_name)
+    if fuchsia_root is not None and prebuilt_dir is not None:
+        search_dirs.append(str(fuchsia_root.joinpath(*prebuilt_dir)))
+    home = Path.home()
+    search_dirs.extend([str(home / ".local" / "bin"), str(home / "bin")])
+    env_path = os.environ.get("PATH", "")
+    if env_path:
+        search_dirs.append(env_path)
+
+    found = shutil.which(tool_name, path=os.pathsep.join(search_dirs))
+    return Path(found) if found else None
+
+
+def require_tool_bin(fuchsia_root: Path | None, tool_name: str) -> Path:
+    """Resolve a required external CLI binary or raise FileNotFoundError."""
+    resolved = resolve_tool_bin(fuchsia_root, tool_name)
+    if resolved is not None:
+        return resolved
+    env_var = _TOOL_ENV_VARS.get(tool_name, tool_name.upper())
+    raise FileNotFoundError(
+        f"Executable {tool_name!r} not found in checkout prebuilts, ~/.local/bin, ~/bin, or PATH "
+        f"(pass --{tool_name}-bin or set {env_var})"
+    )
+
+
+def _fetch_remote_gob_text(url: str) -> str | None:
+    """Fetch and base64-decode a ?format=TEXT file from Gitiles once per process."""
+    if url in _REMOTE_TEXT_CACHE:
+        return _REMOTE_TEXT_CACHE[url]
+    try:
+        raw_b64 = _urlopen_bytes(url, timeout=15)
+        decoded = base64.b64decode(raw_b64).decode("utf-8")
+        _REMOTE_TEXT_CACHE[url] = decoded
+        return decoded
+    except Exception:
+        return None
+
+
+def parse_default_luci_project(fuchsia_root: Path) -> str:
+    """Extract the roller LUCI project name from explicit override or //sdk/lib/c/README.md."""
+    explicit_proj = _TOOL_OVERRIDES.get("luci_project") or os.environ.get(
+        "LUCI_PROJECT", ""
+    )
+    if explicit_proj and re.fullmatch(r"[a-z0-9_-]+", explicit_proj.strip()):
+        return explicit_proj.strip()
+
+    readme = fuchsia_root / "sdk" / "lib" / "c" / "README.md"
+    readme_text: str | None = None
+    if readme.exists():
+        readme_text = readme.read_text(encoding="utf-8")
+    else:
+        readme_text = _fetch_remote_gob_text(README_URL)
+    if readme_text:
+        m = re.search(
+            r"\[LUCI\]:\s*https://[^\s]+/p/([^/\s]+)/",
+            readme_text,
+        )
+        if m:
+            return m.group(1)
+    return "fuchsia"
+
+
+def find_fuchsia_root(explicit_dir: Path | None = None) -> Path:
+    """Locate the Fuchsia source checkout root if present, or fall back to cwd."""
+    if explicit_dir is not None:
+        return explicit_dir.expanduser().resolve()
     env_dir = os.environ.get("FUCHSIA_DIR")
     if env_dir and (Path(env_dir) / ".jiri_root").exists():
         return Path(env_dir).resolve()
@@ -90,55 +186,41 @@ def find_fuchsia_root(explicit_dir: str | None = None) -> Path:
     for parent in [curr, *curr.parents]:
         if (parent / "prebuilt" / "tools" / "buildbucket" / "bb").exists():
             return parent
+        if (parent / "sdk" / "lib" / "c" / "manual-roll.sh").exists():
+            dot_git = parent / ".git"
+            if dot_git.is_file():
+                try:
+                    git_text = dot_git.read_text(encoding="utf-8").strip()
+                    m = re.match(
+                        r"^gitdir:\s*(.+)/\.git/worktrees/[^/]+$", git_text
+                    )
+                    if m:
+                        main_checkout = (parent / m.group(1)).resolve()
+                        if (
+                            main_checkout
+                            / "prebuilt"
+                            / "tools"
+                            / "buildbucket"
+                            / "bb"
+                        ).exists():
+                            return main_checkout
+                except OSError:
+                    pass
+            return parent
     return Path.cwd().resolve()
 
 
-def resolve_checkout_and_worktree_dirs(
-    explicit_fuchsia_dir: str | None, explicit_worktree_dir: str | None
-) -> tuple[Path, Path]:
-    """Resolve the reference Fuchsia checkout and dedicated Jiri worktree paths."""
-    detected_root = find_fuchsia_root(explicit_fuchsia_dir)
-    if explicit_fuchsia_dir and explicit_worktree_dir:
-        return (
-            Path(explicit_fuchsia_dir).resolve(),
-            Path(explicit_worktree_dir).resolve(),
-        )
-
-    dot_git = detected_root / ".git"
-    if not explicit_fuchsia_dir and dot_git.is_file():
-        try:
-            git_text = dot_git.read_text(encoding="utf-8").strip()
-            m = re.match(
-                r"^gitdir:\s*(.+)/\.git/worktrees/[^/]+$",
-                git_text,
-            )
-            if m:
-                main_checkout = (detected_root / m.group(1)).resolve()
-                wt = (
-                    Path(explicit_worktree_dir).resolve()
-                    if explicit_worktree_dir
-                    else detected_root
-                )
-                return main_checkout, wt
-        except OSError:
-            pass
-
-    wt = (
-        Path(explicit_worktree_dir).resolve()
-        if explicit_worktree_dir
-        else detected_root.parent / f"{detected_root.name}-libc-rollers"
-    )
-    return detected_root, wt
-
-
 def parse_manual_roll_repos(fuchsia_root: Path) -> dict[str, str]:
-    """Parse REPOS=([path]=manifest_project ...) from //sdk/lib/c/manual-roll.sh."""
+    """Parse REPOS=([path]=manifest_project ...) from //sdk/lib/c/manual-roll.sh (local or Gitiles)."""
     manual_roll = fuchsia_root / "sdk" / "lib" / "c" / "manual-roll.sh"
-    if not manual_roll.exists():
+    if manual_roll.exists():
+        text = manual_roll.read_text(encoding="utf-8")
+    else:
+        text = _fetch_remote_gob_text(MANUAL_ROLL_URL) or ""
+    if not text:
         return {
             v["path"]: v["manifest_project"] for v in DEFAULT_ROLLERS.values()
         }
-    text = manual_roll.read_text()
     m = re.search(r"declare\s+-r\s+-A\s+REPOS=\((.*?)\)", text, re.DOTALL)
     if not m:
         return {
@@ -214,15 +296,54 @@ def parse_luci_scheduler_configs(fuchsia_root: Path) -> dict[str, dict]:
 
 
 def get_luci_token(fuchsia_root: Path) -> str:
-    """Obtain a LUCI auth token using the prebuilt luci-auth binary."""
-    luci_auth = fuchsia_root / "prebuilt" / "tools" / "luci-auth" / "luci-auth"
-    res = subprocess.run(
-        [str(luci_auth), "token"],
-        capture_output=True,
-        text=True,
-        check=True,
+    """Obtain a LUCI OAuth token via luci-auth or LUCI_AUTH_CREDENTIAL_HELPER."""
+    luci_auth = resolve_tool_bin(fuchsia_root, "luci-auth")
+    luci_auth_err: subprocess.CalledProcessError | None = None
+    if luci_auth is not None:
+        res = subprocess.run(
+            [str(luci_auth), "token"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+        luci_auth_err = subprocess.CalledProcessError(
+            res.returncode, res.args, output=res.stdout, stderr=res.stderr
+        )
+
+    cred_helper = os.environ.get("LUCI_AUTH_CREDENTIAL_HELPER", "").strip()
+    if cred_helper:
+        helper_path = Path(cred_helper).expanduser()
+        if helper_path.is_file() and os.access(helper_path, os.X_OK):
+            res = subprocess.run(
+                [str(helper_path)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            raw_out = res.stdout.strip()
+            if raw_out.startswith("{"):
+                parsed = json.loads(raw_out)
+                tok = str(
+                    parsed.get("token") or parsed.get("access_token") or ""
+                ).strip()
+                if tok:
+                    return tok
+                raise ValueError(
+                    f"LUCI_AUTH_CREDENTIAL_HELPER ({helper_path}) JSON output missing non-empty token"
+                )
+            if raw_out:
+                return raw_out.splitlines()[0].strip()
+            raise ValueError(
+                f"LUCI_AUTH_CREDENTIAL_HELPER ({helper_path}) returned empty output"
+            )
+
+    if luci_auth_err is not None:
+        raise luci_auth_err
+    raise FileNotFoundError(
+        "Neither executable luci-auth nor LUCI_AUTH_CREDENTIAL_HELPER is configured"
     )
-    return res.stdout.strip()
 
 
 def scheduler_rpc(token: str, method: str, payload: dict) -> dict:
@@ -292,16 +413,35 @@ def resolve_live_scheduler_jobs(
                     break
 
 
+def _urlopen_bytes(url: str, timeout: int = 15) -> bytes:
+    """Fetch a URL with bounded retries on transient HTTP 429/5xx errors."""
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                raise
+        except urllib.error.URLError:
+            if attempt == 2:
+                raise
+        time.sleep(0.5 * (attempt + 1))
+    raise RuntimeError(f"Unreachable retry exhaustion for {url}")
+
+
 def discover_rollers_and_pending(
     fuchsia_root: Path,
 ) -> tuple[dict[str, dict], dict[str, dict]]:
     """Dynamically discover roller configs and pending upstream commits."""
-    manifest_b64 = urllib.request.urlopen(MANIFEST_URL, timeout=15).read()
+    manifest_b64 = _urlopen_bytes(MANIFEST_URL, timeout=15)
     manifest_xml = base64.b64decode(manifest_b64).decode("utf-8")
     root = ET.fromstring(manifest_xml)
 
     path_to_proj = parse_manual_roll_repos(fuchsia_root)
-    proj_to_path = {proj: path for path, proj in path_to_proj.items()}
+    proj_to_path = {
+        v["manifest_project"]: v["path"] for v in DEFAULT_ROLLERS.values()
+    }
+    proj_to_path.update({proj: path for path, proj in path_to_proj.items()})
     sched_by_remote = parse_luci_scheduler_configs(fuchsia_root)
 
     default_proj = parse_default_luci_project(fuchsia_root)
@@ -319,8 +459,8 @@ def discover_rollers_and_pending(
         for k, v in DEFAULT_ROLLERS.items()
     }
 
-    rollers: dict[str, dict] = {}
-    pending: dict[str, dict] = {}
+    raw_rollers: dict[str, dict] = {}
+    raw_pending: dict[str, dict] = {}
 
     for proj_el in root.findall("./projects/project"):
         proj_name = proj_el.attrib.get("name")
@@ -350,7 +490,7 @@ def discover_rollers_and_pending(
 
         cfg_meta = sched_by_remote.get(remote, {})
         roller_name = cfg_meta.get("builder_name", fb_name)
-        rollers[roller_name] = {
+        raw_rollers[roller_name] = {
             "luci_project": cfg_meta.get(
                 "luci_project", fb_info["luci_project"]
             ),
@@ -366,7 +506,7 @@ def discover_rollers_and_pending(
         }
 
         log_url = f"{remote}/+log/{rev}..refs/heads/main?format=JSON"
-        raw = urllib.request.urlopen(log_url, timeout=15).read().decode("utf-8")
+        raw = _urlopen_bytes(log_url, timeout=15).decode("utf-8")
         if raw.startswith(")]}"):
             raw = raw.split("\n", 1)[1]
         data = json.loads(raw)
@@ -395,7 +535,7 @@ def discover_rollers_and_pending(
                     "epoch": c_epoch,
                 }
             )
-        pending[roller_name] = {
+        raw_pending[roller_name] = {
             "project": proj_name,
             "remote": remote,
             "pinned_revision": rev,
@@ -409,6 +549,12 @@ def discover_rollers_and_pending(
             ),
             "pending_commits": parsed_commits,
         }
+
+    ordered_names = [k for k in DEFAULT_ROLLERS if k in raw_rollers] + [
+        k for k in raw_rollers if k not in DEFAULT_ROLLERS
+    ]
+    rollers = {k: raw_rollers[k] for k in ordered_names}
+    pending = {k: raw_pending[k] for k in ordered_names}
 
     resolve_live_scheduler_jobs(fuchsia_root, rollers)
     return rollers, pending
@@ -438,7 +584,7 @@ def fetch_recent_builds(
     fuchsia_root: Path, builder: str, count: int = 3
 ) -> list[dict]:
     """Run `bb ls` for a single roller builder and return parsed JSON records."""
-    bb_bin = fuchsia_root / "prebuilt" / "tools" / "buildbucket" / "bb"
+    bb_bin = require_tool_bin(fuchsia_root, "bb")
     res = subprocess.run(
         [
             str(bb_bin),
@@ -464,7 +610,7 @@ def fetch_last_failed_build(
     for b in recent_builds:
         if b.get("status") in ("FAILURE", "INFRA_FAILURE"):
             return b
-    bb_bin = fuchsia_root / "prebuilt" / "tools" / "buildbucket" / "bb"
+    bb_bin = require_tool_bin(fuchsia_root, "bb")
     res = subprocess.run(
         [
             str(bb_bin),
@@ -512,13 +658,6 @@ def update_scheduler_job_from_builds(
 
 def inspect_roll_build_steps(fuchsia_root: Path, build_id: str) -> dict:
     """Inspect build steps for Gerrit CL/patchset, commit count, revision, and whether it restored a prior CL."""
-    bb_bin = fuchsia_root / "prebuilt" / "tools" / "buildbucket" / "bb"
-    res = subprocess.run(
-        [str(bb_bin), "get", str(build_id), "-steps"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
     info: dict = {
         "cl_num": None,
         "patchset": None,
@@ -526,6 +665,15 @@ def inspect_roll_build_steps(fuchsia_root: Path, build_id: str) -> dict:
         "roll_revision": None,
         "restored_previous_attempt": False,
     }
+    bb_bin = resolve_tool_bin(fuchsia_root, "bb")
+    if bb_bin is None:
+        return info
+    res = subprocess.run(
+        [str(bb_bin), "get", str(build_id), "-steps"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     if res.returncode != 0:
         return info
 
@@ -666,12 +814,15 @@ def fetch_cl_builds(
     fuchsia_root: Path, change_num: str, patchset: str | None = None
 ) -> tuple[str, list[dict], str | None]:
     """Return (cl_url, builds, error) for a Gerrit CL from Buildbucket."""
-    bb_bin = fuchsia_root / "prebuilt" / "tools" / "buildbucket" / "bb"
     cl_url = f"https://fuchsia-review.googlesource.com/c/fuchsia/+/{change_num}"
     if patchset:
         cl_url += f"/{patchset}"
     else:
         cl_url += "/1"
+
+    bb_bin = resolve_tool_bin(fuchsia_root, "bb")
+    if bb_bin is None:
+        return cl_url, [], "bb executable not found"
 
     res = subprocess.run(
         [str(bb_bin), "ls", "-cl", cl_url, "-json"],
@@ -684,11 +835,107 @@ def fetch_cl_builds(
     return cl_url, _decode_json_stream(res.stdout), None
 
 
+DOWNSTREAM_WRAPPER_PATTERN = re.compile(
+    r"(?:"
+    r"\bdownstream presubmits? failed\b|"
+    r"\bexternal tryjobs? failed\b|"
+    r"\bfailed to roll changes:\s*presubmit failed\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _resolve_downstream_leaf_builds(
+    fuchsia_root: Path,
+    build_id: str,
+    cache: dict[str, list[dict]] | None = None,
+    _depth: int = 0,
+) -> list[dict]:
+    """Follow linked Buildbucket child IDs in failing steps up to depth 3."""
+    bid_key = str(build_id)
+    if _depth > 3 or not re.fullmatch(r"[0-9]{15,25}", bid_key):
+        return []
+    if cache is not None and bid_key in cache:
+        return cache[bid_key]
+    if cache is not None:
+        cache[bid_key] = []
+
+    bb_bin = resolve_tool_bin(fuchsia_root, "bb")
+    if bb_bin is None:
+        return []
+    try:
+        with subprocess.Popen(
+            [str(bb_bin), "get", "-json", "-steps", bid_key],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as proc:
+            assert proc.stdout is not None
+            try:
+                b_data = json.load(proc.stdout)
+            except json.JSONDecodeError:
+                b_data = None
+            if proc.wait() != 0 or not isinstance(b_data, dict):
+                return []
+    except OSError:
+        return []
+
+    child_ids: list[str] = []
+    for step in b_data.get("steps") or []:
+        if step.get("status") not in ("FAILURE", "INFRA_FAILURE"):
+            continue
+        step_md = step.get("summaryMarkdown") or ""
+        for m_id in re.finditer(
+            r"(?:cr-buildbucket\.appspot\.com/build|ci\.chromium\.org/b)/([0-9]{15,25})",
+            step_md,
+        ):
+            cid = m_id.group(1)
+            if cid != bid_key and cid not in child_ids:
+                child_ids.append(cid)
+
+    if not child_ids:
+        result = [b_data] if _depth > 0 else []
+    elif len(child_ids) > 4:
+        result = []
+    else:
+        leaves: list[dict] = []
+        for cid in child_ids:
+            sub = _resolve_downstream_leaf_builds(
+                fuchsia_root, cid, cache=cache, _depth=_depth + 1
+            )
+            if not sub:
+                return []
+            leaves.extend(sub)
+        result = leaves
+
+    if cache is not None:
+        cache[bid_key] = result
+    return result
+
+
+def _format_downstream_leaf_note(leaf_builds: list[dict]) -> str:
+    """Format a short bracketed note summarizing leaf child build failures."""
+    if not leaf_builds:
+        return ""
+    parts: list[str] = []
+    for lb in leaf_builds[:2]:
+        lb_status = lb.get("status", "FAILURE")
+        lb_first = _first_meaningful_summary_line(
+            lb.get("summaryMarkdown", "") or ""
+        )
+        parts.append(
+            f"leaf {lb_status}: {lb_first}" if lb_first else f"leaf {lb_status}"
+        )
+    if len(leaf_builds) > 2:
+        parts.append(f"+{len(leaf_builds) - 2} more")
+    return f" [{'; '.join(parts)}]"
+
+
 def run_triage_cl(
     fuchsia_root: Path,
     change_num: str,
     patchset: str | None = None,
     builds: list[dict] | None = None,
+    subbuild_cache: dict[str, list[dict]] | None = None,
 ) -> tuple[str, str]:
     """Query Buildbucket for all tryjobs on a Gerrit CL and return (report_md, brief_summary)."""
     if builds is None:
@@ -743,9 +990,13 @@ def run_triage_cl(
         bid = b.get("id", "unknown")
         b_name = b.get("builder", {}).get("builder", "unknown")
         st = b.get("status", "FAILURE")
-        first_line = _first_meaningful_summary_line(
-            b.get("summaryMarkdown", "")
-        )
+        raw_summary = b.get("summaryMarkdown", "") or ""
+        first_line = _first_meaningful_summary_line(raw_summary)
+        if DOWNSTREAM_WRAPPER_PATTERN.search(raw_summary):
+            leaf_builds = _resolve_downstream_leaf_builds(
+                fuchsia_root, str(bid), cache=subbuild_cache
+            )
+            first_line += _format_downstream_leaf_note(leaf_builds)
         lines.append(f"| **{b_name}** | `{st}` | `{bid}` | {first_line} |")
         if (
             b_name == "run-postsubmit-tryjobs"
@@ -769,24 +1020,28 @@ def run_triage_cl(
 
 REAL_FAILURE_PATTERNS = re.compile(
     r"(?:"
-    r"sdk/lib/c|"
+    r"sdk/lib/c(?:/|\b)|"
+    r"sdk/lib/ld(?:/|\b)|"
+    r"src/lib/elfldltl|"
     r"third_party/llvm-libc|"
     r"third_party/scudo|"
+    r"third_party/linux-syscall-support|"
     r"llvm-libc|"
     r"gwp[_-]asan|"
+    r"linux[_-]syscall[_-]support|"
     r"\bscudo\b|"
-    r"zircon/system/ulib/c|"
+    r"zircon/system/ulib/c(?:/|\b)|"
     r"zircon/third_party/ulib/musl|"
     r"zircon/system/utest/core|"
-    r"libc[_-]unittests|"
-    r"libc[_-]test|"
-    r"c[_-]ulib[_-]test|"
-    r"scudo[_-]unittests|"
-    r"gwp[_-]asan[_-]test|"
-    r"core[_-]tests|"
-    r"userboot|"
-    r"ld[_-]tests|"
-    r"dl[_-]tests|"
+    r"(?<![A-Za-z0-9_-])(?:boot[_-])?libc[_-]unittests\b|"
+    r"(?<![A-Za-z0-9_-])libc[_-](?:sanitizer[_-])?tests?\b|"
+    r"(?<![A-Za-z0-9_-])c[_-]ulib[_-]tests?\b|"
+    r"(?<![A-Za-z0-9_-])scudo[_-]unittests\b|"
+    r"(?<![A-Za-z0-9_-])gwp[_-]asan[_-]tests?\b|"
+    r"(?<![A-Za-z0-9_-])core[_-]tests\b|"
+    r"\buserboot\b|"
+    r"(?<![A-Za-z0-9_-])ld[_-](?:unittests|tests)\b|"
+    r"(?<![A-Za-z0-9_-])dl[_-](?:unittests|tests)\b|"
     r"elfldltl|"
     r"\.ifs\b|"
     r"ifs_shared_library|"
@@ -810,6 +1065,10 @@ UNRELATED_FLAKE_PATTERNS = re.compile(
     r"astro_[a-z]+_release_to_canary|"
     r"fx_script_tests\.sh|"
     r"compare built artifacts in gen/build/bazel|"
+    r"verify_bazel2gn|"
+    r"out of sync with BUILD\.bazel|"
+    r"bazel_target_can_only_be_referenced_by_one_bazel_action|"
+    r"FAILED:\s*\[code=\d+\]\s*\S+\.clippy\b|"
     r"This failure may be a false rejection|"
     r"bot_died|"
     r"timed out|"
@@ -820,6 +1079,62 @@ UNRELATED_FLAKE_PATTERNS = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+_NINJA_AUX_SUFFIXES = (
+    ".stamp",
+    ".rmeta",
+    ".d",
+    ".rsp",
+    ".debug_symbols.json",
+    ".sym",
+    ".map",
+    ".toc",
+)
+
+
+def _extract_ninja_failed_targets(summary_md: str) -> list[str]:
+    """Extract normalized Ninja output target names from FAILED lines."""
+    targets: list[str] = []
+    for m in re.finditer(
+        r"^[ \t]*FAILED:[ \t]*(?:\[code=\d+\][ \t]+)?([^\r\n]+)",
+        summary_md or "",
+        re.MULTILINE,
+    ):
+        line_rest = m.group(1).strip()
+        if not line_rest or re.match(
+            r"^(?:Build\s+did\s+not\b|Streaming\s+build\b)",
+            line_rest,
+            re.IGNORECASE,
+        ):
+            continue
+        raw_tokens = line_rest.split()
+        line_targets: list[str] = []
+        fallback_targets: list[str] = []
+        for tok in raw_tokens:
+            tok = tok.strip("`'\",;")
+            if (
+                not tok
+                or tok.startswith(("-", "../../", "/"))
+                or "=" in tok
+                or tok in ("&&", "||", ";", "|")
+            ):
+                break
+            if not re.fullmatch(r"[A-Za-z0-9_./+-]+", tok):
+                continue
+            if tok.endswith(".clippy") and tok.startswith("gen/"):
+                norm = tok.removeprefix("gen/")
+            else:
+                norm = tok.rsplit("/", 1)[-1]
+            if not norm:
+                continue
+            if norm.endswith(_NINJA_AUX_SUFFIXES):
+                fallback_targets.append(norm)
+            else:
+                line_targets.append(norm)
+        for cand in line_targets or fallback_targets[:1]:
+            if cand not in targets:
+                targets.append(cand)
+    return targets
 
 
 def _extract_failure_signatures(builder: str, summary_md: str) -> list[str]:
@@ -839,11 +1154,18 @@ def _extract_failure_signatures(builder: str, summary_md: str) -> list[str]:
         else:
             sigs.append(f"test:{pkg}")
 
+    for ninja_target in _extract_ninja_failed_targets(summary_md or ""):
+        sigs.append(f"target:{ninja_target}")
+
     for m_host in re.finditer(
-        r"(?:host_x64|linux_x64|host_arm64)/[^\s`]+/([A-Za-z0-9_.-]+)",
+        r"(?:host_x64|linux_x64|host_arm64)/(?!obj/)[^\s`]+/([A-Za-z0-9_.-]+)",
         summary_md or "",
     ):
-        sigs.append(f"test:{m_host.group(1)}")
+        host_bin = m_host.group(1)
+        if not host_bin.endswith(
+            (*_NINJA_AUX_SUFFIXES, ".json", ".o", ".a", ".so")
+        ):
+            sigs.append(f"test:{host_bin}")
 
     for m_task in re.finditer(
         r"failed to process test results for \d+ tasks?:\s*([^\s`\[]+)",
@@ -855,6 +1177,8 @@ def _extract_failure_signatures(builder: str, summary_md: str) -> list[str]:
 
     for tok in (
         "bazel_tests_utils.py",
+        "verify_bazel2gn",
+        "bazel_target_can_only_be_referenced_by_one_bazel_action",
         "mypy_checked",
         "Fastboot_error",
         "Timeout_attempting_to_reach_target",
@@ -878,21 +1202,81 @@ def _extract_failure_signatures(builder: str, summary_md: str) -> list[str]:
     return unique_sigs
 
 
+# Path components too generic to identify a component in a revert subject.
+_GENERIC_DIRS = frozenset(
+    (
+        "core",
+        "main",
+        "test",
+        "tests",
+        "util",
+        "utils",
+        "common",
+        "impl",
+        "fuchsia",
+        "commit",
+        "change",
+        "revert",
+        "reverts",
+        "review",
+        "reason",
+        "original",
+    )
+)
+
+
 def _extract_failure_keywords(signatures: list[str]) -> list[str]:
     """Extract search keywords from failure signatures to match against gardener reverts/fixes on main."""
     keywords: list[str] = []
     for sig in signatures:
-        _, _, val = sig.partition(":")
-        val = re.sub(r"\.(?:cm|py|sh|cc|rs)$", "", val)
-        val = re.sub(
-            r"[-_](?:integration[-_])?tests?$", "", val, flags=re.IGNORECASE
+        kind, _, val = sig.partition(":")
+        if kind == "builder" or not val:
+            continue
+        if val in (
+            "verify_bazel2gn",
+            "bazel_target_can_only_be_referenced_by_one_bazel_action",
+        ) or val.endswith(
+            ".bazel_target_can_only_be_referenced_by_one_bazel_action"
+        ):
+            keywords.extend(["bazel2gn", "bazel_migration"])
+        clean = val
+        if "/" in clean:
+            clean = re.sub(r"^(?:src|zircon|sdk|tools|vendor)/", "", clean)
+            clean = re.sub(
+                r"/(?:bin|lib)(?:_(?:test|unittests))?(?:\.clippy)?$",
+                "",
+                clean,
+            )
+        clean = re.sub(
+            r"\.(?:cm|py|sh|cc|rs|clippy|bazel_target_can_only_be_referenced_by_one_bazel_action)(?:\.host)?$",
+            "",
+            clean,
         )
-        if len(val) >= 4 and not sig.startswith("builder:"):
-            keywords.append(val.lower())
-            if "-" in val:
-                keywords.append(val.replace("-", "_").lower())
-            elif "_" in val:
-                keywords.append(val.replace("_", "-").lower())
+        clean = re.sub(r"\.host$", "", clean)
+        clean = re.sub(
+            r"[-_](?:(?:bin|lib|integration|unit)[-_])?tests?$",
+            "",
+            clean,
+            flags=re.IGNORECASE,
+        )
+        low = clean.lower()
+        if len(low) >= 4 and low not in _GENERIC_DIRS:
+            keywords.append(low)
+            norm_sep = low.replace("/", "_").replace("-", "_")
+            if norm_sep not in _GENERIC_DIRS:
+                keywords.append(norm_sep)
+                keywords.append(norm_sep.replace("_", "-"))
+            # Gardener reverts name the component (e.g. `[pkg-resolver]`),
+            # not its source directory, so key on the last path component.
+            base = low.rsplit("/", 1)[-1]
+            if base != low and len(base) >= 4 and base not in _GENERIC_DIRS:
+                base_sep = base.replace("-", "_")
+                keywords.extend([base, base_sep, base_sep.replace("_", "-")])
+            else:
+                base_sep = norm_sep
+            parts = [p for p in base_sep.split("_") if p]
+            if len(parts) >= 2:
+                keywords.append("".join(f"[{p}]" for p in parts[:3]))
     return sorted(set(keywords))
 
 
@@ -912,11 +1296,28 @@ def _parse_iso_utc(ts_str: str | None) -> datetime.datetime | None:
         return None
 
 
+def _is_unrelated_leaf_build(leaf_build: dict) -> bool:
+    """Return True when a resolved leaf child build is an unrelated infra/test flake."""
+    lb_status = leaf_build.get("status", "FAILURE")
+    lb_summary = leaf_build.get("summaryMarkdown", "") or ""
+    if REAL_FAILURE_PATTERNS.search(lb_summary):
+        return False
+    lb_first = _first_meaningful_summary_line(lb_summary)
+    return (
+        lb_status == "INFRA_FAILURE"
+        or bool(UNRELATED_FLAKE_PATTERNS.search(lb_summary))
+        or bool(re.search(r"^\d+\s+tests?\s+failed:", lb_first, re.IGNORECASE))
+    )
+
+
 def classify_roll_failures(
     roller_name: str,
     latest_build: dict,
     latest_steps: dict,
     cl_builds: list[dict],
+    fuchsia_root: Path | None = None,
+    subbuild_cache: dict[str, list[dict]] | None = None,
+    luci_project: str = "fuchsia",
 ) -> dict:
     """Classify a roller build's failures into unrelated flakes vs actionable issues."""
     failed = [
@@ -936,6 +1337,17 @@ def classify_roll_failures(
     actionable: list[dict] = []
     flakes: list[dict] = []
     flake_signatures: list[str] = []
+    exonerated_targets: set[str] = set()
+
+    def _record_flake(flake_entry: dict, note: str = "") -> None:
+        if note and note not in flake_entry["first_line"]:
+            flake_entry[
+                "first_line"
+            ] = f"{flake_entry['first_line']} {note}".strip()
+        flakes.append(flake_entry)
+        for s in flake_entry.get("signatures", []):
+            if s not in flake_signatures:
+                flake_signatures.append(s)
 
     for b in leaf_failed:
         b_name = (
@@ -946,6 +1358,7 @@ def classify_roll_failures(
         summary = b.get("summaryMarkdown", "") or ""
         first_line = _first_meaningful_summary_line(summary)
         sigs = _extract_failure_signatures(b_name, summary)
+        ninja_targets = _extract_ninja_failed_targets(summary)
         entry = {
             "build_id": b.get("id", "unknown"),
             "builder": b_name,
@@ -953,20 +1366,110 @@ def classify_roll_failures(
             "first_line": first_line,
             "summary": summary,
             "signatures": sigs,
+            "ninja_targets": ninja_targets,
+            "matched_real_pattern": False,
         }
         if REAL_FAILURE_PATTERNS.search(summary):
+            entry["matched_real_pattern"] = True
             actionable.append(entry)
         elif (
             b.get("status") == "INFRA_FAILURE"
             or UNRELATED_FLAKE_PATTERNS.search(summary)
             or re.search(r"^\d+\s+tests?\s+failed:", first_line, re.IGNORECASE)
         ):
-            flakes.append(entry)
-            for s in sigs:
-                if s not in flake_signatures:
-                    flake_signatures.append(s)
+            if "false rejection" in summary.lower():
+                exonerated_targets.update(ninja_targets)
+            _record_flake(entry)
+        elif fuchsia_root is not None and DOWNSTREAM_WRAPPER_PATTERN.search(
+            summary
+        ):
+            leaf_builds = _resolve_downstream_leaf_builds(
+                fuchsia_root, str(b.get("id", "")), cache=subbuild_cache
+            )
+            entry["first_line"] += _format_downstream_leaf_note(leaf_builds)
+            if leaf_builds and all(
+                _is_unrelated_leaf_build(lb) for lb in leaf_builds
+            ):
+                _record_flake(entry)
+            else:
+                actionable.append(entry)
         else:
             actionable.append(entry)
+
+    # Propagate LUCI [false rejection] exonerations across sibling builders on
+    # the same CL that failed on the exact same non-libc Ninja target(s).
+    if exonerated_targets and actionable:
+        still_actionable: list[dict] = []
+        for entry in actionable:
+            entry_targets = set(entry.get("ninja_targets") or [])
+            if (
+                not entry.get("matched_real_pattern")
+                and entry_targets
+                and entry_targets <= exonerated_targets
+            ):
+                _record_flake(entry, "[sibling false rejection]")
+            else:
+                still_actionable.append(entry)
+        actionable = still_actionable
+
+    # For remaining fallback failures that did not match REAL_FAILURE_PATTERNS,
+    # check whether the exact same non-builder signature is also failing on
+    # global.ci or was reverted on fuchsia.git main after the roll started.
+    fallback_entries = [
+        e for e in actionable if not e.get("matched_real_pattern")
+    ]
+    if fuchsia_root is not None and fallback_entries:
+        specific_sigs = sorted(
+            {
+                s
+                for e in fallback_entries
+                for s in e.get("signatures", [])
+                if not s.startswith("builder:")
+            }
+        )
+        if specific_sigs:
+            since_dt = _parse_iso_utc(latest_build.get("createTime"))
+            ci_check = check_ci_builders_for_flakes(
+                fuchsia_root,
+                luci_project,
+                fallback_entries,
+                specific_sigs,
+                since_dt,
+            )
+            matched_ci_sigs = set(ci_check.get("matched_signatures", []))
+            gardener_check = fetch_gardener_and_main_fixes(
+                since_dt, _extract_failure_keywords(specific_sigs)
+            )
+            revert_subjects = [
+                r.get("subject", "").lower()
+                for r in gardener_check.get("reverts_since_roll", [])
+            ]
+            still_actionable = []
+            for entry in actionable:
+                if entry.get("matched_real_pattern"):
+                    still_actionable.append(entry)
+                    continue
+                entry_sigs = [
+                    s
+                    for s in entry.get("signatures", [])
+                    if not s.startswith("builder:")
+                ]
+                entry_kws = _extract_failure_keywords(entry_sigs)
+                if set(entry_sigs) & matched_ci_sigs:
+                    _record_flake(entry, "[also failing on global.ci]")
+                elif (
+                    entry_kws
+                    and revert_subjects
+                    and any(
+                        kw in r_subj
+                        for kw in entry_kws
+                        for r_subj in revert_subjects
+                    )
+                ):
+                    _record_flake(entry, "[reverted on main]")
+                else:
+                    still_actionable.append(entry)
+            actionable = still_actionable
 
     # Also detect when the roller build itself failed before/outside CQ tryjobs
     latest_status = latest_build.get("status", "UNKNOWN")
@@ -1028,7 +1531,7 @@ def classify_roll_failures(
             f"{safe_builder} ({sig_token}){rev_suffix}"
         )
         issue_key = (
-            f"{safe_roller}:{safe_cl or safe_bid}:{safe_builder}:{sig_token}"
+            f"{safe_roller}:{safe_cl or safe_bid}:{safe_rev or sig_token}"
         )
 
     return {
@@ -1107,7 +1610,7 @@ def fetch_gardener_and_main_fixes(
     }
     try:
         url = "https://fuchsia.googlesource.com/fuchsia/+log/refs/heads/main?n=40&format=JSON"
-        raw = urllib.request.urlopen(url, timeout=15).read().decode("utf-8")
+        raw = _urlopen_bytes(url, timeout=15).decode("utf-8")
         if raw.startswith(")]}"):
             raw = raw.split("\n", 1)[1]
         commits = json.loads(raw).get("log", [])
@@ -1117,30 +1620,39 @@ def fetch_gardener_and_main_fixes(
                 c_dt = datetime.datetime.strptime(
                     t_str, "%a %b %d %H:%M:%S %Y %z"
                 ).astimezone(datetime.timezone.utc)
-            except Exception:
+            except ValueError:
                 continue
             if since_dt and c_dt <= since_dt:
                 continue
             msg = c.get("message", "")
             subj = msg.splitlines()[0] if msg else ""
+            if re.search(r"^(?:Reland\b|\[reland\])", subj, re.IGNORECASE):
+                continue
+            msg_lower = msg.lower()
             entry = {
                 "short_sha": c.get("commit", "")[:12],
                 "subject": subj,
                 "time": c_dt.isoformat(),
+                "message_lower": msg_lower,
             }
             is_revert = bool(
                 re.search(r"^(?:Revert\b|\[revert\])", subj, re.IGNORECASE)
             )
             if is_revert:
                 result["reverts_since_roll"].append(entry)
-            msg_lower = msg.lower()
             if keywords and any(kw in msg_lower for kw in keywords):
                 if is_revert or re.search(
                     r"\b(?:fix|disable|flake|flaky|skip|workaround|revert)\b",
                     msg_lower,
                 ):
-                    result["matching_fixes_since_roll"].append(entry)
-    except Exception:
+                    result["matching_fixes_since_roll"].append(
+                        {
+                            "short_sha": entry["short_sha"],
+                            "subject": entry["subject"],
+                            "time": entry["time"],
+                        }
+                    )
+    except (OSError, ValueError, urllib.error.URLError, RuntimeError):
         pass
     return result
 
@@ -1160,6 +1672,7 @@ def check_ci_builders_for_flakes(
     now = datetime.datetime.now(datetime.timezone.utc)
 
     ci_streams: dict[str, dict] = {}
+    matched_signatures: set[str] = set()
     ci_also_failed = False
     ci_still_failing = False
     ci_persistently_failing = False
@@ -1176,7 +1689,7 @@ def check_ci_builders_for_flakes(
             ci_builder = f"{proj}/global.ci/{b_name}"
             try:
                 builds = fetch_recent_builds(fuchsia_root, ci_builder, count=5)
-            except Exception:
+            except (OSError, subprocess.SubprocessError):
                 continue
             if not builds:
                 continue
@@ -1203,7 +1716,9 @@ def check_ci_builders_for_flakes(
                             b_name, b.get("summaryMarkdown", "")
                         )
                     )
-                    if b_sigs & sig_set:
+                    overlap = b_sigs & sig_set
+                    if overlap:
+                        matched_signatures.update(overlap)
                         stream_failed_matching = True
                         ci_also_failed = True
                         if counting_consec:
@@ -1261,6 +1776,7 @@ def check_ci_builders_for_flakes(
 
     return {
         "streams": ci_streams,
+        "matched_signatures": sorted(matched_signatures),
         "ci_also_failed": ci_also_failed,
         "ci_still_failing": ci_still_failing,
         "ci_persistently_failing": ci_persistently_failing,
@@ -1482,110 +1998,45 @@ def evaluate_flake_retrigger_policy(
     }
 
 
-def prune_duplicate_baseline_conversations(
-    worktree_dir: Path, state: dict
-) -> str | None:
-    """Ensure at most one baseline roller status conversation exists in worktree_dir."""
-    ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
-    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
-    if not ls_addr or not csrf:
-        return state.get("baseline_conversation_id")
-
-    base_url = f"http://{ls_addr}/exa.language_server_pb.LanguageServerService"
-    headers = {
-        "Content-Type": "application/json",
-        "x-codeium-csrf-token": csrf,
-    }
-    try:
-        req = urllib.request.Request(
-            f"{base_url}/GetAllCascadeTrajectories",
-            data=b"{}",
-            headers=headers,
-            method="POST",
-        )
-        data = json.loads(
-            urllib.request.urlopen(req, timeout=10).read().decode("utf-8")
-        )
-    except Exception:
-        return state.get("baseline_conversation_id")
-
-    wt_uri = f"file://{worktree_dir}"
-    baseline_convs: list[tuple[str, str]] = []
-    for cid, info in data.get("trajectorySummaries", {}).items():
-        ws_uris = [
-            w.get("workspaceFolderAbsoluteUri", "")
-            for w in info.get("workspaces", [])
-        ]
-        if wt_uri not in ws_uris:
-            continue
-        summary = (info.get("summary") or "").strip()
-        if summary.startswith("Fuchsia Libc Roller Status"):
-            baseline_convs.append((info.get("createdTime", ""), cid))
-
-    if not baseline_convs:
-        return state.get("baseline_conversation_id")
-
-    baseline_convs.sort()
-    keep_cid = baseline_convs[-1][1]
-    for _, old_cid in baseline_convs[:-1]:
-        try:
-            del_req = urllib.request.Request(
-                f"{base_url}/DeleteCascadeTrajectory",
-                data=json.dumps({"cascade_id": old_cid}).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            urllib.request.urlopen(del_req, timeout=10).read()
-            print(
-                f"[MONITOR] Deleted duplicate baseline status conversation {old_cid}"
-            )
-        except Exception:
-            pass
-
-    state["baseline_conversation_id"] = keep_cid
-    return keep_cid
-
-
 def load_monitor_state(state_file: Path) -> dict:
-    """Load persistent monitor state from disk."""
+    """Load persistent flake-retrigger state from disk, preserving any caller-managed keys."""
     state: dict = {
-        "baseline_conversation_id": None,
         "retriggered_builds": {},
         "flake_streaks": {},
-        "alerted_issues": {},
-        "alerted_titles": {},
     }
     if state_file.exists():
         try:
-            loaded = json.loads(state_file.read_text())
+            loaded = json.loads(state_file.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 state.update(loaded)
-        except Exception:
+        except (OSError, json.JSONDecodeError):
             pass
     return state
 
 
 def save_monitor_state(state_file: Path, state: dict) -> None:
-    """Write persistent monitor state to disk."""
+    """Write persistent flake-retrigger state to disk."""
     state_file.parent.mkdir(parents=True, exist_ok=True)
-    state_file.write_text(json.dumps(state, indent=2) + "\n")
+    state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
 
 def run_monitor_actions(
     fuchsia_root: Path,
-    worktree_dir: Path,
     rollers: dict[str, dict],
     report: dict[str, dict],
     state: dict,
     state_file: Path,
-) -> None:
-    """Auto-retrigger unrelated flakes (with persistent-failure backoff) and spawn issue-named conversations only for actionable failures."""
-    prune_duplicate_baseline_conversations(worktree_dir, state)
-
-    bb_bin = fuchsia_root / "prebuilt" / "tools" / "buildbucket" / "bb"
-    rdb_bin = fuchsia_root / "prebuilt" / "tools" / "resultdb" / "rdb"
+    disable_retrigger: bool = False,
+) -> dict[str, list[dict]]:
+    """Evaluate flake auto-retrigger policy with persistent-failure backoff and return structured actionable issues."""
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     state_dirty = False
+    summary: dict[str, list[dict]] = {
+        "retriggered": [],
+        "retrigger_errors": [],
+        "held_flakes": [],
+        "actionable_issues": [],
+    }
 
     for name, data in report.items():
         builds = data.get("recent_builds", [])
@@ -1599,9 +2050,7 @@ def run_monitor_actions(
             if name in state.get("flake_streaks", {}):
                 state["flake_streaks"].pop(name, None)
                 state_dirty = True
-            print(
-                f"[MONITOR] {name}: latest build {latest_id} succeeded (no conversation needed)"
-            )
+            print(f"[MONITOR] {name}: latest build {latest_id} succeeded")
             continue
 
         classification = data.get("failure_classification") or {}
@@ -1610,7 +2059,7 @@ def run_monitor_actions(
 
         if not actionable and not flakes:
             print(
-                f"[MONITOR] {name}: build {latest_id} is {latest_status} with 0 failures so far (no conversation needed)"
+                f"[MONITOR] {name}: build {latest_id} is {latest_status} with 0 failures so far"
             )
             continue
 
@@ -1633,7 +2082,7 @@ def run_monitor_actions(
             streak_entry["is_persistent"] = policy.get("is_persistent", False)
             state_dirty = True
 
-            if policy.get("should_retrigger"):
+            if policy.get("should_retrigger") and not disable_retrigger:
                 fix_note = (
                     f" (fix signals: {'; '.join(policy['fix_signals'])})"
                     if policy.get("fix_signals")
@@ -1650,22 +2099,57 @@ def run_monitor_actions(
                     streak_entry["last_retrigger_at"] = now_iso
                     save_monitor_state(state_file, state)
                     state_dirty = False
+                    summary["retriggered"].append(
+                        {
+                            "roller": name,
+                            "build_id": str(latest_id),
+                            "flakes": flake_desc,
+                        }
+                    )
                     print(
                         f"[MONITOR] {name}: auto-retriggered after unrelated flake(s) [{flake_desc}] "
-                        f"on build {latest_id}{fix_note}: {json.dumps(resp)} (no conversation needed)"
+                        f"on build {latest_id}{fix_note}: {json.dumps(resp)}"
                     )
                 except Exception as exc:
+                    summary["retrigger_errors"].append(
+                        {
+                            "roller": name,
+                            "build_id": str(latest_id),
+                            "error": str(exc),
+                        }
+                    )
                     print(
                         f"[MONITOR] {name}: failed to auto-retrigger build {latest_id}: {exc}"
                     )
             else:
-                reasons = "; ".join(
-                    policy.get("backoff_reasons") or ["holding off retrigger"]
+                reasons = (
+                    ["retrigger disabled (--disable-retrigger)"]
+                    if policy.get("should_retrigger") and disable_retrigger
+                    else (
+                        policy.get("backoff_reasons")
+                        or ["holding off retrigger"]
+                    )
+                )
+                reason_text = "; ".join(reasons)
+                summary["held_flakes"].append(
+                    {
+                        "roller": name,
+                        "build_id": str(latest_id),
+                        "reasons": reasons,
+                    }
                 )
                 print(
                     f"[MONITOR] {name}: holding off retrigger on build {latest_id} "
-                    f"for unrelated flake(s) [{flake_desc}] -- {reasons} (no conversation needed)"
+                    f"for unrelated flake(s) [{flake_desc}] -- {reason_text}"
                 )
+            continue
+
+        if latest_status in ("STARTED", "SCHEDULED"):
+            print(
+                f"[MONITOR] {name}: build {latest_id} is still {latest_status} "
+                f"with {len(actionable)} candidate actionable failure(s); "
+                "waiting for build completion"
+            )
             continue
 
         safe_name = (
@@ -1681,22 +2165,25 @@ def run_monitor_actions(
             if re.fullmatch(r"[A-Z_]+", str(latest_status))
             else "UNKNOWN"
         )
-        issue_key = (
+        raw_issue_key = (
             classification.get("issue_key") or f"{safe_name}:{safe_latest_id}"
         )
-        issue_title = (
+        safe_issue_key = (
+            str(raw_issue_key)
+            if re.fullmatch(r"[A-Za-z0-9_./:-]{1,160}", str(raw_issue_key))
+            else f"{safe_name}:{safe_latest_id}"
+        )
+        raw_issue_title = (
             classification.get("issue_title")
             or f"[{safe_name}] Issue on build {safe_latest_id}"
         )
-        existing_conv = state.get("alerted_issues", {}).get(
-            issue_key
-        ) or state.get("alerted_titles", {}).get(issue_title)
-        if existing_conv:
-            print(
-                f"[MONITOR] {safe_name}: actionable issue '{issue_title}' already alerted in "
-                f"conversation {existing_conv}; skipping duplicate conversation"
+        safe_issue_title = (
+            str(raw_issue_title)
+            if re.fullmatch(
+                r"[A-Za-z0-9_./:() \[\]-]{1,200}", str(raw_issue_title)
             )
-            continue
+            else f"[{safe_name}] Issue on build {safe_latest_id}"
+        )
 
         raw_cl_url = str(data.get("active_or_failed_cl") or "")
         safe_cl_url = (
@@ -1705,86 +2192,111 @@ def run_monitor_actions(
                 r"https://fuchsia-review\.googlesource\.com/c/fuchsia/\+/[0-9]+(?:/[0-9]+)?",
                 raw_cl_url,
             )
-            else "N/A"
+            else ""
         )
+        m_cl_num = re.search(r"/\+/([0-9]+)", safe_cl_url)
+        safe_cl_num = m_cl_num.group(1) if m_cl_num else ""
         lf = data.get("last_failed_run") or {}
         lf_bid = str(lf.get("build_id") or "")
         safe_lf_url = (
             f"https://cr-buildbucket.appspot.com/build/{lf_bid}"
             if re.fullmatch(r"[0-9]+", lf_bid)
-            else "none"
+            else ""
         )
-        pending_commits = data.get("pending", {}).get("pending_commits", [])
+        p_info = data.get("pending") or {}
+        pending_commits = p_info.get("pending_commits", [])
         safe_shas = [
             str(c.get("short_sha", ""))
             for c in pending_commits[:15]
             if re.fullmatch(r"[0-9a-f]{7,40}", str(c.get("short_sha", "")))
         ]
-        commits_lines = "\n".join(f"- `{sha}`" for sha in safe_shas)
-        safe_failure_items = []
+        raw_pinned = str(p_info.get("pinned_revision", ""))
+        safe_pinned = (
+            raw_pinned if re.fullmatch(r"[0-9a-f]{7,40}", raw_pinned) else ""
+        )
+        raw_head = str(p_info.get("upstream_head", ""))
+        safe_head = (
+            raw_head if re.fullmatch(r"[0-9a-f]{7,40}", raw_head) else ""
+        )
+        failing_builders = []
         for f in actionable[:10]:
             f_builder = str(f.get("builder", ""))
             f_bid = str(f.get("build_id", ""))
             if re.fullmatch(r"[A-Za-z0-9_.-]+", f_builder) and re.fullmatch(
                 r"[0-9]+", f_bid
             ):
-                safe_failure_items.append(
-                    f"- **{f_builder}** (`https://cr-buildbucket.appspot.com/build/{f_bid}`)"
+                failing_builders.append(
+                    {
+                        "builder": f_builder,
+                        "build_id": f_bid,
+                        "build_url": f"https://cr-buildbucket.appspot.com/build/{f_bid}",
+                    }
                 )
-        failures_lines = "\n".join(safe_failure_items) or "- See roller build"
-
-        # Security note: Only strictly validated identifiers/IDs (never untrusted
-        # commit messages or build failure logs) are interpolated into the prompt.
-        prompt = (
-            f"Investigate an actionable roller failure on `{safe_name}` that needs attention:\n\n"
-            f"- **Issue**: {issue_title}\n"
-            f"- **Roller Build**: https://cr-buildbucket.appspot.com/build/{safe_latest_id} (`{safe_status}`)\n"
-            f"- **Roll Gerrit CL**: {safe_cl_url}\n"
-            f"- **Last Failed Build**: {safe_lf_url}\n\n"
-            f"### Failing Builder(s)\n{failures_lines}\n\n"
-            f"### Pending Upstream Commit SHAs ({len(safe_shas)})\n{commits_lines or '- None'}\n\n"
-            "**CRITICAL WORKSPACE & WORKTREE RULE**:\n"
-            f"- NEVER modify `{fuchsia_root}` (keep it as a clean reference checkout).\n"
-            f"- Use the dedicated Jiri worktree at `{worktree_dir}` for any local inspection, "
-            "reproduction, or fixes.\n\n"
-            "### Next Steps\n"
-            f"1. Inspect the failing step/test logs using `{bb_bin} log` and `{rdb_bin} query`.\n"
-            "2. Identify the root cause and culprit upstream commit(s), and summarize what needs "
-            "the user's attention (including the roll status, whether it restored a previous roll "
-            "attempt or added new commits, and the last failed run summary + Gerrit link)."
+        roller_build_url = (
+            f"https://cr-buildbucket.appspot.com/build/{safe_latest_id}"
+        )
+        raw_remote = str(data.get("remote", ""))
+        safe_remote = (
+            raw_remote
+            if re.fullmatch(r"https://[A-Za-z0-9_./-]+", raw_remote)
+            else ""
+        )
+        raw_path = str(data.get("path", ""))
+        safe_path = (
+            raw_path if re.fullmatch(r"[A-Za-z0-9_./-]+", raw_path) else ""
+        )
+        safe_proj = (
+            str(data.get("luci_project", ""))
+            if re.fullmatch(r"[a-z0-9_-]+", str(data.get("luci_project", "")))
+            else "fuchsia"
+        )
+        safe_bucket = (
+            str(data.get("bucket", ""))
+            if re.fullmatch(r"[A-Za-z0-9_.-]+", str(data.get("bucket", "")))
+            else "global.roller"
+        )
+        safe_job = (
+            str(data.get("scheduler_job", ""))
+            if re.fullmatch(
+                r"[A-Za-z0-9_.-]+", str(data.get("scheduler_job", ""))
+            )
+            else ""
         )
 
-        res = subprocess.run(
-            [
-                "agentapi",
-                "new-conversation",
-                f"--title={issue_title}",
-                "--",
-                prompt,
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+        summary["actionable_issues"].append(
+            {
+                "roller": safe_name,
+                "luci_project": safe_proj,
+                "bucket": safe_bucket,
+                "builder": f"{safe_proj}/{safe_bucket}/{safe_name}",
+                "scheduler_job": safe_job,
+                "issue_key": safe_issue_key,
+                "issue_title": safe_issue_title,
+                "roller_build_id": safe_latest_id,
+                "roller_build_url": roller_build_url,
+                "roller_status": safe_status,
+                "roll_cl_num": safe_cl_num,
+                "roll_cl_url": safe_cl_url,
+                "last_failed_url": safe_lf_url,
+                "failing_builders": failing_builders,
+                "pending_shas": safe_shas,
+                "pending_count": int(
+                    p_info.get("pending_count", len(pending_commits))
+                ),
+                "pinned_revision": safe_pinned,
+                "upstream_head": safe_head,
+                "upstream_remote": safe_remote,
+                "target_path": safe_path,
+            }
         )
-        conv_id = "spawned"
-        if res.returncode == 0:
-            m_cid = re.search(r'"conversationId":\s*"([^"]+)"', res.stdout)
-            if m_cid:
-                conv_id = m_cid.group(1)
-            state.setdefault("alerted_issues", {})[issue_key] = conv_id
-            state.setdefault("alerted_titles", {})[issue_title] = conv_id
-            save_monitor_state(state_file, state)
-            state_dirty = False
-            print(
-                f"[MONITOR] {name}: spawned conversation {conv_id} titled '{issue_title}'"
-            )
-        else:
-            print(
-                f"[MONITOR] {name}: agentapi new-conversation failed ({res.returncode}): {res.stderr.strip()}"
-            )
+        print(
+            f"[MONITOR] {safe_name}: actionable failure '{safe_issue_title}' "
+            f"on build {safe_latest_id}"
+        )
 
     if state_dirty:
         save_monitor_state(state_file, state)
+    return summary
 
 
 def retrigger_roller(
@@ -1903,12 +2415,26 @@ def _replace_delimited_section(
 
 
 def sync_skill_files(
-    rollers: dict[str, dict], force_write: bool = False
+    rollers: dict[str, dict],
+    force_write: bool = False,
+    worktree_dir: Path | None = None,
 ) -> list[str]:
     """Check if SKILL.md or DEFAULT_ROLLERS drifted from discovered LUCI config and self-update."""
     updates = []
-    script_path = Path(__file__).resolve()
-    skill_md_path = script_path.parent.parent / "SKILL.md"
+    if (
+        worktree_dir is not None
+        and (
+            worktree_dir / "sdk" / "lib" / "c" / "skills" / "libc-rollers"
+        ).is_dir()
+    ):
+        skill_dir = (
+            worktree_dir / "sdk" / "lib" / "c" / "skills" / "libc-rollers"
+        )
+        script_path = skill_dir / "scripts" / "check_libc_rollers.py"
+        skill_md_path = skill_dir / "SKILL.md"
+    else:
+        script_path = Path(__file__).resolve()
+        skill_md_path = script_path.parent.parent / "SKILL.md"
     if skill_md_path.exists():
         old_text = skill_md_path.read_text()
         new_table = render_skill_table(rollers)
@@ -1945,30 +2471,6 @@ def sync_skill_files(
                     f"Detected LUCI config drift in {script_path} (run with --update-skill to write)"
                 )
     return updates
-
-
-UI_BIND_HOST = "127.0.0.1"
-PRELOAD_JS_TEXT = """\
-(function() {
-  const params = new URLSearchParams(window.location.search);
-  const token = params.get('token');
-  const conversationId = params.get('conversationId');
-  window.addEventListener('message', (event) => {
-    if (event.data && event.data.type === 'theme-change' && event.data.payload && event.data.payload.cssVariables) {
-      for (const [k, v] of Object.entries(event.data.payload.cssVariables)) {
-        document.documentElement.style.setProperty(k, v);
-      }
-    }
-  });
-  function secureFetch(url, options = {}) {
-    const headers = new Headers(options.headers || {});
-    headers.set('Content-Type', 'application/json');
-    if (token) headers.set('X-Sidecar-Token', token);
-    return fetch(url, { ...options, headers });
-  }
-  window.sidecar = { conversationId, fetch: secureFetch };
-})();
-"""
 
 
 def _iso_to_epoch(ts: str | None) -> float | None:
@@ -2108,54 +2610,55 @@ def fetch_last_landed_roll(
     except Exception:
         pass
 
-    try:
-        res = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(fuchsia_root),
-                "log",
-                "-n",
-                "1",
-                "--format=%H|%ct|%B",
-                "-S",
-                pinned_rev[:12],
-                "--",
-                "manifests/third_party/all",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
-        )
-        out = res.stdout.strip()
-        if out and "|" in out:
-            parts = out.split("|", 2)
-            commit_sha = parts[0][:12]
-            epoch = float(parts[1]) if parts[1].isdigit() else None
-            body = parts[2] if len(parts) > 2 else ""
-            first_line = body.splitlines()[0] if body else ""
-            cl_match = re.search(
-                r"Reviewed-on:\s*https://fuchsia-review\.googlesource\.com/c/fuchsia/\+/(\d+)",
-                body,
+    if (fuchsia_root / ".git").exists():
+        try:
+            res = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(fuchsia_root),
+                    "log",
+                    "-n",
+                    "1",
+                    "--format=%H|%ct|%B",
+                    "-S",
+                    pinned_rev[:12],
+                    "--",
+                    "manifests/third_party/all",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
             )
-            cl_num = cl_match.group(1) if cl_match else None
-            info = {
-                "commit": commit_sha,
-                "epoch": epoch,
-                "subject": first_line,
-                "cl_num": cl_num,
-                "cl_url": (
-                    f"https://fuchsia-review.googlesource.com/c/fuchsia/+/{cl_num}"
-                    if cl_num
-                    else None
-                ),
-            }
-            if cache is not None:
-                cache[cache_key] = info
-            return info
-    except Exception:
-        pass
+            out = res.stdout.strip()
+            if out and "|" in out:
+                parts = out.split("|", 2)
+                commit_sha = parts[0][:12]
+                epoch = float(parts[1]) if parts[1].isdigit() else None
+                body = parts[2] if len(parts) > 2 else ""
+                first_line = body.splitlines()[0] if body else ""
+                cl_match = re.search(
+                    r"Reviewed-on:\s*https://fuchsia-review\.googlesource\.com/c/fuchsia/\+/(\d+)",
+                    body,
+                )
+                cl_num = cl_match.group(1) if cl_match else None
+                info = {
+                    "commit": commit_sha,
+                    "epoch": epoch,
+                    "subject": first_line,
+                    "cl_num": cl_num,
+                    "cl_url": (
+                        f"https://fuchsia-review.googlesource.com/c/fuchsia/+/{cl_num}"
+                        if cl_num
+                        else None
+                    ),
+                }
+                if cache is not None:
+                    cache[cache_key] = info
+                return info
+        except Exception:
+            pass
 
     return {
         "commit": None,
@@ -2312,6 +2815,12 @@ DEFAULT_SLO_CONFIG: dict[str, dict] = {
         "breach_hours": 36.0,
         "target_compliance_pct": 80.0,
         "cadence_note": "Gitiles trigger + daily 04:00 UTC fallback (1-2 attempts <= 18h, breach > 36h)",
+    },
+    "linux-syscall-support-roller": {
+        "target_hours": 18.0,
+        "breach_hours": 36.0,
+        "target_compliance_pct": 80.0,
+        "cadence_note": "Gitiles trigger on refs/heads/main (1-2 attempts <= 18h, breach > 36h)",
     },
 }
 
@@ -2472,8 +2981,7 @@ def update_and_evaluate_roller_slo(
     last_landed: dict,
     recent_builds: list[dict],
     failure_classification: dict | None,
-    pending_attempt_ui: dict | None,
-    backoff_ui: dict | None,
+    pending_attempt: dict | None,
     now_epoch: float,
 ) -> dict:
     """Update historical roll/build stats for a roller and evaluate its current SLO health tier."""
@@ -2674,8 +3182,8 @@ def update_and_evaluate_roller_slo(
     )
     actionable_count = len(actionable_list)
     active_cq_failed = (
-        int((pending_attempt_ui.get("cq") or {}).get("failed", 0))
-        if (pending_count > 0 and pending_attempt_ui)
+        int((pending_attempt.get("cq") or {}).get("failed", 0))
+        if (pending_count > 0 and pending_attempt)
         else 0
     )
 
@@ -2749,7 +3257,7 @@ def update_and_evaluate_roller_slo(
 
 
 def render_markdown_status_table(
-    ui_rollers: list[dict],
+    roller_rows: list[dict],
     watched_cls: list[dict] | None = None,
     now_sec: float | None = None,
 ) -> str:
@@ -2759,7 +3267,7 @@ def render_markdown_status_table(
         "| Roller / CL & SLO Health | Pinned → Head (Pending) & Last Landed | Pending Attempt | Last Failed Attempt |",
         "| :--- | :--- | :--- | :--- |",
     ]
-    for r in ui_rollers:
+    for r in roller_rows:
         name = r["name"]
         slo = r.get("slo") or {}
         slo_icon = slo.get("icon", "🟢")
@@ -2878,23 +3386,24 @@ def render_markdown_status_table(
 
 def collect_rollers_snapshot(
     fuchsia_root: Path,
-    worktree_dir: Path,
     state_path: Path,
+    history_path: Path,
+    worktree_dir: Path | None = None,
     watched_cl_nums: list[str] | None = None,
     landed_cache: dict[tuple[str, str], dict] | None = None,
     run_monitor: bool = False,
     update_skill: bool = False,
+    disable_retrigger: bool = False,
 ) -> tuple[dict, dict, list[str]]:
-    """Collect full roller report, UI snapshot dict, and skill sync messages."""
+    """Collect full roller report, summary snapshot dict, and skill sync messages."""
     rollers, pending = discover_rollers_and_pending(fuchsia_root)
     monitor_state = load_monitor_state(state_path)
-    history_path = state_path.parent / "roller_health_history.json"
     health_history = load_health_history(history_path)
     tree_info = fetch_tree_status(fuchsia_root)
     now_epoch = time.time()
 
     report: dict[str, dict] = {}
-    ui_rollers: list[dict] = []
+    roller_rows: list[dict] = []
 
     for name, info in rollers.items():
         builds = fetch_recent_builds(fuchsia_root, info["builder"], count=3)
@@ -2902,6 +3411,9 @@ def collect_rollers_snapshot(
 
         step_cache: dict[str, dict] = {}
         cl_builds_cache: dict[tuple[str, str | None], list[dict]] = {}
+        subbuild_cache: dict[str, list[dict]] = {}
+        cls_cache: dict[str, dict] = {}
+        roller_proj = info.get("luci_project", "fuchsia")
         for b in builds:
             bid = b.get("id")
             if bid and b.get("status") in (
@@ -2939,7 +3451,11 @@ def collect_rollers_snapshot(
                         b,
                         step_cache[bid],
                         cl_builds_cache[cache_key],
+                        fuchsia_root=fuchsia_root,
+                        subbuild_cache=subbuild_cache,
+                        luci_project=roller_proj,
                     )
+                    cls_cache[bid] = b_cls
                     b["flake_signatures"] = b_cls.get("flake_signatures", [])
 
         latest = builds[0] if builds else {}
@@ -2959,7 +3475,11 @@ def collect_rollers_snapshot(
             if cache_key in cl_builds_cache:
                 cl_builds = cl_builds_cache[cache_key]
                 triage_md, _ = run_triage_cl(
-                    fuchsia_root, cl_num, patchset, builds=cl_builds
+                    fuchsia_root,
+                    cl_num,
+                    patchset,
+                    builds=cl_builds,
+                    subbuild_cache=subbuild_cache,
                 )
             else:
                 _, cl_builds, cl_err = fetch_cl_builds(
@@ -2969,20 +3489,34 @@ def collect_rollers_snapshot(
                     triage_md = cl_err
                 else:
                     triage_md, _ = run_triage_cl(
-                        fuchsia_root, cl_num, patchset, builds=cl_builds
+                        fuchsia_root,
+                        cl_num,
+                        patchset,
+                        builds=cl_builds,
+                        subbuild_cache=subbuild_cache,
                     )
 
         failure_classification = None
         if latest_status in ("STARTED", "FAILURE", "INFRA_FAILURE"):
-            failure_classification = classify_roll_failures(
-                name, latest, latest_steps, cl_builds
+            failure_classification = (
+                cls_cache[latest_id]
+                if latest_id in cls_cache
+                else classify_roll_failures(
+                    name,
+                    latest,
+                    latest_steps,
+                    cl_builds,
+                    fuchsia_root=fuchsia_root,
+                    subbuild_cache=subbuild_cache,
+                    luci_project=roller_proj,
+                )
             )
 
         last_failed = fetch_last_failed_build(
             fuchsia_root, info["builder"], builds
         )
         last_failed_info = None
-        last_failed_ui = None
+        last_failed_attempt = None
         if last_failed:
             f_id = last_failed.get("id")
             f_steps = step_cache.get(f_id) or inspect_roll_build_steps(
@@ -3022,10 +3556,24 @@ def collect_rollers_snapshot(
                     if f_err is not None:
                         f_cl_builds = []
                 f_triage_md, f_brief = run_triage_cl(
-                    fuchsia_root, f_cl, f_ps, builds=f_cl_builds
+                    fuchsia_root,
+                    f_cl,
+                    f_ps,
+                    builds=f_cl_builds,
+                    subbuild_cache=subbuild_cache,
                 )
-                f_cls = classify_roll_failures(
-                    name, last_failed, f_steps, f_cl_builds
+                f_cls = (
+                    cls_cache[f_id]
+                    if f_id in cls_cache
+                    else classify_roll_failures(
+                        name,
+                        last_failed,
+                        f_steps,
+                        f_cl_builds,
+                        fuchsia_root=fuchsia_root,
+                        subbuild_cache=subbuild_cache,
+                        luci_project=roller_proj,
+                    )
                 )
                 f_flake_sigs = f_cls.get("flake_signatures", [])
             elif f_gerrit_url:
@@ -3042,7 +3590,7 @@ def collect_rollers_snapshot(
                 "triage_report": f_triage_md,
                 "flake_signatures": f_flake_sigs,
             }
-            last_failed_ui = {
+            last_failed_attempt = {
                 "build_id": f_id,
                 "build_url": f"https://cr-buildbucket.appspot.com/build/{f_id}",
                 "start_epoch": _iso_to_epoch(last_failed.get("createTime")),
@@ -3056,7 +3604,7 @@ def collect_rollers_snapshot(
                 "failure_summary": f_brief,
             }
 
-        pending_attempt_ui = None
+        pending_attempt = None
         if latest_status == "STARTED":
             cl_url = (
                 f"https://fuchsia-review.googlesource.com/c/fuchsia/+/{cl_num}/{patchset}"
@@ -3072,7 +3620,7 @@ def collect_rollers_snapshot(
                 if (cl_num and cl_builds)
                 else None
             )
-            pending_attempt_ui = {
+            pending_attempt = {
                 "build_id": latest_id,
                 "build_url": (
                     f"https://cr-buildbucket.appspot.com/build/{latest_id}"
@@ -3110,9 +3658,9 @@ def collect_rollers_snapshot(
         )
 
         r_state = monitor_state.get("flake_streaks", {}).get(name, {})
-        backoff_ui = None
+        backoff_info = None
         if r_state.get("streak_count", 0) >= 2:
-            backoff_ui = {
+            backoff_info = {
                 "streak": r_state.get("streak_count", 0),
                 "signatures": r_state.get("signatures", []),
             }
@@ -3126,8 +3674,7 @@ def collect_rollers_snapshot(
             last_landed=last_landed,
             recent_builds=builds,
             failure_classification=failure_classification,
-            pending_attempt_ui=pending_attempt_ui,
-            backoff_ui=backoff_ui,
+            pending_attempt=pending_attempt,
             now_epoch=now_epoch,
         )
 
@@ -3135,7 +3682,7 @@ def collect_rollers_snapshot(
         bucket = info.get("bucket", "global.roller")
         job_id = info.get("scheduler_job", "")
 
-        ui_rollers.append(
+        roller_rows.append(
             {
                 "name": name,
                 "manifest_project": info["manifest_project"],
@@ -3148,9 +3695,9 @@ def collect_rollers_snapshot(
                 "pending_count": pending_count,
                 "pending_commits": pending_commits,
                 "last_landed": last_landed,
-                "pending_attempt": pending_attempt_ui,
-                "last_failed_attempt": last_failed_ui,
-                "backoff": backoff_ui,
+                "pending_attempt": pending_attempt,
+                "last_failed_attempt": last_failed_attempt,
+                "backoff": backoff_info,
                 "slo": slo_eval,
             }
         )
@@ -3175,7 +3722,7 @@ def collect_rollers_snapshot(
 
     try:
         save_health_history(history_path, health_history)
-    except Exception:
+    except OSError:
         pass
 
     for name, data in report.items():
@@ -3193,17 +3740,18 @@ def collect_rollers_snapshot(
             data["retrigger_policy"] = None
 
     skill_updates = sync_skill_files(
-        rollers, force_write=(update_skill or run_monitor)
+        rollers, force_write=update_skill, worktree_dir=worktree_dir
     )
 
+    monitor_summary = None
     if run_monitor:
-        run_monitor_actions(
+        monitor_summary = run_monitor_actions(
             fuchsia_root,
-            worktree_dir,
             rollers,
             report,
             monitor_state,
             state_path,
+            disable_retrigger=disable_retrigger,
         )
 
     watched_cls = []
@@ -3213,9 +3761,9 @@ def collect_rollers_snapshot(
             watched_cls.append(cl_status)
 
     markdown_table = render_markdown_status_table(
-        ui_rollers, watched_cls=watched_cls, now_sec=now_epoch
+        roller_rows, watched_cls=watched_cls, now_sec=now_epoch
     )
-    ui_snapshot = {
+    snapshot = {
         "updated_epoch": now_epoch,
         "tree_status": {
             "tree": tree_info.get("tree", "fuchsia-stem"),
@@ -3226,449 +3774,74 @@ def collect_rollers_snapshot(
                 tree_info.get("last_reopened_at")
             ),
         },
-        "rollers": ui_rollers,
+        "rollers": roller_rows,
         "watched_cls": watched_cls,
         "skill_cl": watched_cls[0] if watched_cls else None,
         "markdown_table": markdown_table,
+        "monitor_summary": monitor_summary,
     }
-    return report, ui_snapshot, skill_updates
+    return report, snapshot, skill_updates
 
 
-class RollersSidecarState:
-    """Thread-safe state container and background monitor loop for --ui-server."""
-
-    def __init__(
-        self,
-        fuchsia_dir: Path,
-        worktree_dir: Path,
-        state_file: Path,
-        ui_cache_file: Path,
-        html_path: Path,
-        watched_cl_nums: list[str] | None = None,
-    ):
-        self.fuchsia_dir = fuchsia_dir
-        self.worktree_dir = worktree_dir
-        self.state_file = state_file
-        self.ui_cache_file = ui_cache_file
-        self.html_path = html_path
-        self.watched_cl_nums = watched_cl_nums or []
-        self._lock = threading.Lock()
-        self._refresh_event = threading.Event()
-        self._stop_event = threading.Event()
-        self._is_refreshing = False
-        self._last_monitor_action_epoch = 0.0
-        self._landed_cache: dict[tuple[str, str], dict] = {}
-        self._snapshot: dict = self._load_initial_cache()
-
-    def _load_initial_cache(self) -> dict:
-        if self.ui_cache_file.is_file():
-            try:
-                return json.loads(
-                    self.ui_cache_file.read_text(encoding="utf-8")
-                )
-            except Exception:
-                pass
-        return {
-            "updated_epoch": None,
-            "tree_status": {
-                "tree": "fuchsia-stem",
-                "state": "UNKNOWN",
-                "message": "Initializing...",
-            },
-            "rollers": [],
-            "watched_cls": [],
-            "skill_cl": None,
-        }
-
-    def get_snapshot(self) -> dict:
-        with self._lock:
-            data = dict(self._snapshot)
-            data["is_refreshing"] = self._is_refreshing
-            data["server_time_epoch"] = time.time()
-            try:
-                data["ui_mtime"] = self.html_path.stat().st_mtime
-            except OSError:
-                data["ui_mtime"] = 0
-            return data
-
-    def trigger_refresh(self) -> None:
-        self._refresh_event.set()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        self._refresh_event.set()
-
-    def retrigger_roller_from_ui(self, roller_name: str) -> dict:
-        rollers, _ = discover_rollers_and_pending(self.fuchsia_dir)
-        if roller_name not in rollers:
-            raise ValueError(f"Unknown roller: {roller_name}")
-        info = rollers[roller_name]
-        builds = fetch_recent_builds(self.fuchsia_dir, info["builder"], count=1)
-        update_scheduler_job_from_builds(info, builds)
-        resp = retrigger_roller(
-            self.fuchsia_dir,
-            rollers,
-            roller_name,
-            "Manual retrigger from Libc Rollers UI panel",
-        )
-        self.trigger_refresh()
-        return {
-            "ok": True,
-            "output": json.dumps(resp),
-            "job_id": f"{info['luci_project']}/{info['scheduler_job']}",
-        }
-
-    def poll_once(self, force_monitor: bool = False) -> None:
-        with self._lock:
-            if self._is_refreshing:
-                return
-            self._is_refreshing = True
-
-        try:
-            now_epoch = time.time()
-            should_run_monitor = force_monitor or (
-                now_epoch - self._last_monitor_action_epoch >= 900
-            )
-            _, new_snapshot, _ = collect_rollers_snapshot(
-                self.fuchsia_dir,
-                self.worktree_dir,
-                self.state_file,
-                watched_cl_nums=self.watched_cl_nums,
-                landed_cache=self._landed_cache,
-                run_monitor=should_run_monitor,
-            )
-            if should_run_monitor:
-                self._last_monitor_action_epoch = now_epoch
-
-            with self._lock:
-                self._snapshot = new_snapshot
-            try:
-                self.ui_cache_file.parent.mkdir(parents=True, exist_ok=True)
-                self.ui_cache_file.write_text(
-                    json.dumps(new_snapshot, indent=2) + "\n", encoding="utf-8"
-                )
-            except Exception:
-                pass
-        except Exception:
-            traceback.print_exc(file=sys.stderr)
-        finally:
-            with self._lock:
-                self._is_refreshing = False
-
-    def run_background_loop(self) -> None:
-        first_run = True
-        while not self._stop_event.is_set():
-            self.poll_once(force_monitor=first_run)
-            first_run = False
-
-            snap = self.get_snapshot()
-            has_active = any(
-                r.get("pending_attempt") is not None
-                for r in snap.get("rollers", [])
-            ) or any(
-                c.get("status") == "NEW" for c in snap.get("watched_cls", [])
-            )
-            wait_sec = 180.0 if has_active else 900.0
-            self._refresh_event.wait(timeout=wait_sec)
-            self._refresh_event.clear()
-
-
-def _make_ui_http_handler(
-    state: RollersSidecarState, html_path: Path, token: str | None
-):
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, fmt, *args):
-            pass
-
-        def _validate_token(self) -> bool:
-            if not token:
-                return True
-            provided = self.headers.get("X-Sidecar-Token")
-            if not provided:
-                parsed = urlparse(self.path)
-                provided = parse_qs(parsed.query).get("token", [None])[0]
-            if not provided or not isinstance(provided, str):
-                return False
-            try:
-                return hmac.compare_digest(provided, token)
-            except TypeError:
-                return False
-
-        def _send_json(self, payload: dict, status: int = 200) -> None:
-            body = json.dumps(payload).encode("utf-8")
-            try:
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
-
-        def _send_text(
-            self, text: str, content_type: str, status: int = 200
-        ) -> None:
-            body = text.encode("utf-8")
-            try:
-                self.send_response(status)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
-
-        def do_GET(self):
-            parsed = urlparse(self.path)
-            path = parsed.path
-            if path == "/preload.js":
-                self._send_text(
-                    PRELOAD_JS_TEXT, "application/javascript; charset=utf-8"
-                )
-                return
-
-            if path in ("/", "/index.html"):
-                html = html_path.read_text(encoding="utf-8")
-                self._send_text(html, "text/html; charset=utf-8")
-                return
-
-            if not self._validate_token():
-                self._send_json({"error": "unauthorized"}, status=401)
-                return
-
-            if path == "/api/status":
-                self._send_json(state.get_snapshot())
-                return
-
-            self._send_json({"error": "not found"}, status=404)
-
-        def do_POST(self):
-            if not self._validate_token():
-                self._send_json({"error": "unauthorized"}, status=401)
-                return
-
-            parsed = urlparse(self.path)
-            path = parsed.path
-            length = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(length) if length > 0 else b""
-            req_data = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-
-            if path == "/api/refresh":
-                state.trigger_refresh()
-                self._send_json({"ok": True, "is_refreshing": True})
-                return
-
-            if path == "/api/retrigger":
-                roller_name = req_data.get("roller", "")
-                try:
-                    res = state.retrigger_roller_from_ui(roller_name)
-                    self._send_json(res)
-                except Exception as exc:
-                    self._send_json(
-                        {"ok": False, "error": str(exc)}, status=400
-                    )
-                return
-
-            self._send_json({"error": "not found"}, status=404)
-
-    return Handler
-
-
-def run_ui_server(
-    fuchsia_root: Path,
-    worktree_dir: Path,
-    state_path: Path,
-    watched_cl_nums: list[str] | None = None,
-) -> None:
-    """Start the AuxPane Web UI & background monitor HTTP server."""
-    port_str = os.environ.get("ANTIGRAVITY_SIDECAR_WEB_PORT", "38987")
-    port = int(port_str)
-    token = os.environ.get("ANTIGRAVITY_SIDECAR_UI_TOKEN")
-
-    data_dir = state_path.parent
-    data_dir.mkdir(parents=True, exist_ok=True)
-    ui_cache_file = data_dir / "ui_status.json"
-
-    skill_html = (
-        Path(__file__).resolve().parent.parent / "resources" / "index.html"
-    )
-    fallback_html = (
-        Path.home()
-        / ".gemini"
-        / "config"
-        / "sidecars"
-        / "libc-rollers-monitor"
-        / "index.html"
-    )
-    html_path = skill_html if skill_html.is_file() else fallback_html
-
-    state = RollersSidecarState(
-        fuchsia_dir=fuchsia_root,
-        worktree_dir=worktree_dir,
-        state_file=state_path,
-        ui_cache_file=ui_cache_file,
-        html_path=html_path,
-        watched_cl_nums=watched_cl_nums,
-    )
-
-    bg_thread = threading.Thread(target=state.run_background_loop, daemon=True)
-    bg_thread.start()
-
-    handler_cls = _make_ui_http_handler(state, html_path, token)
-    server = ThreadingHTTPServer((UI_BIND_HOST, port), handler_cls)
-    print(
-        f"[libc-rollers-monitor] UI & monitor server listening on http://{UI_BIND_HOST}:{port}",
-        flush=True,
-    )
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        state.stop()
-        server.server_close()
-
-
-def install_sidecar(
-    fuchsia_root: Path,
-    worktree_dir: Path,
-    watched_cl_nums: list[str] | None = None,
-    sidecar_id: str = "libc-rollers-monitor",
-) -> Path:
-    """Install the live AuxPane Web UI & background monitor sidecar for the current user."""
-    script_rel = Path(
-        "sdk/lib/c/skills/libc-rollers/scripts/check_libc_rollers.py"
-    )
-    script_path = worktree_dir / script_rel
-    if not script_path.exists():
-        script_path = fuchsia_root / script_rel
-
-    bb_bin = fuchsia_root / "prebuilt" / "tools" / "buildbucket" / "bb"
-    rdb_bin = fuchsia_root / "prebuilt" / "tools" / "resultdb" / "rdb"
-    luci_auth_bin = (
-        fuchsia_root / "prebuilt" / "tools" / "luci-auth" / "luci-auth"
-    )
-
-    args_list = [
-        str(script_path),
-        "--ui-server",
-        "--fuchsia-dir",
-        str(fuchsia_root),
-        "--worktree-dir",
-        str(worktree_dir),
-    ]
-    for cl_num in watched_cl_nums or []:
-        if re.fullmatch(r"[0-9]+", str(cl_num)):
-            args_list.extend(["--watch-cl", str(cl_num)])
-
-    sidecar_config = {
-        "command": "/usr/bin/python3",
-        "args": args_list,
-        "restart_policy": "always",
-        "has_web_ui": True,
-        "display_name": "Libc Rollers Monitor",
-        "description": (
-            "Live AuxPane status table and background monitor for llvm-libc-roller, "
-            "scudo-roller, and gwp_asan-roller. Silently auto-retriggers unrelated "
-            f"Fuchsia flakes and only spawns a new conversation in {worktree_dir} "
-            "when a non-flake failure needs attention."
-        ),
-        "ui_config": {
-            "views": [
-                {
-                    "title": "Libc Rollers",
-                    "path": "/",
-                    "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
-                    "icon": (
-                        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
-                        'fill="none" stroke="currentColor" stroke-width="2" '
-                        'stroke-linecap="round" stroke-linejoin="round">'
-                        '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>'
-                        '<path d="M3 3v5h5"/>'
-                        '<path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>'
-                        '<path d="M16 16h5v5"/></svg>'
-                    ),
-                }
-            ]
-        },
-        "agent_permissions": {
-            "workspace_uris": [],
-            "access_grants": [
-                f"command({bb_bin} ls)",
-                f"command({bb_bin} get)",
-                f"command({bb_bin} log)",
-                f"command({rdb_bin} query)",
-                f"command({luci_auth_bin} token)",
-                f"read_file({fuchsia_root})",
-                f"read_file({worktree_dir})",
-                "read_url(fuchsia.googlesource.com)",
-                "read_url(fuchsia-review.googlesource.com)",
-                "read_url(llvm.googlesource.com)",
-            ],
-        },
-    }
-
-    sidecar_dir = Path.home() / ".gemini" / "config" / "sidecars" / sidecar_id
-    sidecar_dir.mkdir(parents=True, exist_ok=True)
-    sidecar_path = sidecar_dir / "sidecar.json"
-    sidecar_path.write_text(json.dumps(sidecar_config, indent=2) + "\n")
-
-    skill_html = (
-        Path(__file__).resolve().parent.parent / "resources" / "index.html"
-    )
-    if skill_html.is_file():
-        shutil.copyfile(skill_html, sidecar_dir / "index.html")
-
-    ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
-    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
-    if ls_addr and csrf:
-        for action_payload in (
-            {
-                "sidecarId": sidecar_id,
-                "action": "SIDECAR_ACTION_UPDATE",
-                "config": sidecar_config,
-            },
-            {
-                "sidecarId": sidecar_id,
-                "action": "SIDECAR_ACTION_RESTART",
-            },
-        ):
-            try:
-                req = urllib.request.Request(
-                    f"http://{ls_addr}/exa.language_server_pb.LanguageServerService/ManageSidecar",
-                    data=json.dumps(action_payload).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-codeium-csrf-token": csrf,
-                    },
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=5):
-                    pass
-            except Exception:
-                pass
-
-    return sidecar_path
+_JSON_SCHEMA_EPILOG = """\
+JSON Output Schema (--json):
+  {
+    "tree_status": {"tree": str, "state": str, "message": str, "epoch": float | null},
+    "rollers": {
+      "<roller_name>": {
+        "luci_project": str, "bucket": str, "builder": str, "scheduler_job": str,
+        "pending": {"pinned_revision": str, "upstream_head": str, "pending_count": int, "pending_commits": list},
+        "last_landed": {"commit": str | null, "epoch": float | null, "cl_num": str | null, "cl_url": str | null},
+        "slo": {"status": "healthy" | "warning" | "breach", "lag_hours": float, "stats": dict},
+        "recent_builds": list[dict],
+        "failure_classification": {"actionable": list[dict], "flakes": list[dict], "issue_key": str | null, "issue_title": str | null} | null,
+        "retrigger_policy": {"should_retrigger": bool, "is_persistent": bool, "streak_count": int, "backoff_reasons": list[str]} | null
+      }
+    },
+    "snapshot": {"updated_epoch": float, "rollers": list[dict], "watched_cls": list[dict], "markdown_table": str},
+    "markdown_table": str,
+    "skill_updates": list[str],
+    "monitor_summary": {
+      "retriggered": list[{"roller": str, "build_id": str, "flakes": str}],
+      "retrigger_errors": list[{"roller": str, "build_id": str, "error": str}],
+      "held_flakes": list[{"roller": str, "build_id": str, "reasons": list[str]}],
+      "actionable_issues": list[{"roller": str, "builder": str, "issue_key": str, "issue_title": str,
+                                 "roller_build_id": str, "roller_build_url": str, "roll_cl_num": str,
+                                 "roll_cl_url": str, "failing_builders": list[dict], "pending_shas": list[str],
+                                 "pinned_revision": str, "upstream_head": str, "upstream_remote": str, "target_path": str}]
+    } | null
+  }
+"""
 
 
 def main() -> int:
+    default_state_dir = (
+        Path(
+            os.environ.get(
+                "XDG_STATE_HOME", str(Path.home() / ".local" / "state")
+            )
+        )
+        / "fuchsia-libc-rollers"
+    )
     parser = argparse.ArgumentParser(
-        description="Monitor, triage, retrigger, and self-update Fuchsia libc rollers."
+        description="Pure CLI status, triage, flake retrigger, and SLO calibration tool for Fuchsia libc rollers.",
+        epilog=_JSON_SCHEMA_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--fuchsia-dir",
-        help="Path to the reference Fuchsia checkout (auto-detected if omitted).",
+        type=Path,
+        help="Optional path to a Fuchsia checkout (auto-detected if present; runs checkout-free via Gitiles if absent).",
     )
     parser.add_argument(
         "--worktree-dir",
-        help="Dedicated Jiri worktree path (auto-detected or <fuchsia-dir>-libc-rollers if omitted).",
+        type=Path,
+        help="Optional writable Fuchsia worktree path targeted when --update-skill writes drifted config.",
     )
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Output status report as JSON.",
+        help="Output structured status report (and --monitor summary when enabled) as JSON.",
     )
     parser.add_argument(
         "--table-only",
@@ -3678,7 +3851,10 @@ def main() -> int:
     parser.add_argument(
         "--retrigger",
         action="append",
-        help="Retrigger the specified roller (e.g., llvm-libc-roller, scudo-roller, gwp_asan-roller).",
+        help=(
+            "Manually retrigger the specified roller (e.g., llvm-libc-roller, scudo-roller, "
+            "gwp_asan-roller, linux-syscall-support-roller)."
+        ),
     )
     parser.add_argument(
         "--reason",
@@ -3694,25 +3870,47 @@ def main() -> int:
         "--monitor",
         action="store_true",
         help=(
-            "Run scheduled monitoring: log status, silently auto-retrigger unrelated flakes, "
-            "and only spawn a new conversation (titled with the specific issue) when an "
-            "actionable failure needs attention."
+            "Evaluate automated flake retrigger policy across all rollers (auto-retriggering "
+            "transient unrelated flakes with persistent-failure backoff in --state-file) and "
+            "populate monitor_summary in --json output."
         ),
     )
     parser.add_argument(
-        "--ui-server",
+        "--disable-retrigger",
         action="store_true",
-        help="Run the live AuxPane Web UI & background monitor server for the sidecar panel.",
+        help="Evaluate --monitor flake policy without sending LUCI Scheduler EmitTriggers RPCs.",
     )
     parser.add_argument(
         "--watch-cl",
         action="append",
         default=[],
-        help="Optional Gerrit CL number(s) to include in the status table and UI panel.",
+        help="Optional Gerrit CL number(s) to include in the status table and JSON snapshot.",
     )
     parser.add_argument(
         "--state-file",
-        help="Path to persistent monitor state JSON file for --monitor deduplication.",
+        type=Path,
+        default=default_state_dir / "monitor_state.json",
+        help="Path to persistent JSON file tracking flake retrigger streaks for --monitor.",
+    )
+    parser.add_argument(
+        "--history-file",
+        type=Path,
+        default=default_state_dir / "roller_health_history.json",
+        help="Path to persistent JSON file tracking historical roll convergence and SLO thresholds.",
+    )
+    parser.add_argument(
+        "--bb-bin",
+        type=Path,
+        help="Explicit path to the Buildbucket (bb) CLI binary (or set BB_BIN).",
+    )
+    parser.add_argument(
+        "--luci-auth-bin",
+        type=Path,
+        help="Explicit path to the luci-auth CLI binary (optional when LUCI_AUTH_CREDENTIAL_HELPER is set).",
+    )
+    parser.add_argument(
+        "--luci-project",
+        help="Explicit LUCI project owning global.roller builders (auto-discovered from //sdk/lib/c/README.md if omitted).",
     )
     parser.add_argument(
         "--set-slo",
@@ -3720,83 +3918,37 @@ def main() -> int:
         default=[],
         metavar="ROLLER=TARGET_H:BREACH_H",
         help=(
-            "Update per-roller SLO thresholds in roller_health_history.json "
+            "Update per-roller SLO thresholds in --history-file "
             "(e.g., --set-slo llvm-libc-roller=12:24 --set-slo scudo-roller=18:36)."
         ),
     )
-    parser.add_argument(
-        "--install-sidecar",
-        action="store_true",
-        help="Install and start the live Libc Rollers AuxPane UI & monitor sidecar for this user.",
-    )
-    parser.add_argument(
-        "--schedule",
-        default="CRON_TZ=America/Los_Angeles 0 * * * *",
-        help="Deprecated (kept for backwards compatibility with --install-sidecar).",
-    )
     args = parser.parse_args()
 
-    fuchsia_root, wt_dir = resolve_checkout_and_worktree_dirs(
-        args.fuchsia_dir, args.worktree_dir
-    )
+    _TOOL_OVERRIDES["bb"] = args.bb_bin
+    _TOOL_OVERRIDES["luci-auth"] = args.luci_auth_bin
+    _TOOL_OVERRIDES["luci_project"] = args.luci_project
 
-    default_data_dir = Path(
-        os.environ.get(
-            "ANTIGRAVITY_EXECUTABLE_DATA_DIR",
-            str(
-                Path.home()
-                / ".gemini"
-                / "jetski"
-                / "sidecar_data"
-                / "libc-rollers-monitor"
-                / "data"
-            ),
-        )
+    fuchsia_root = find_fuchsia_root(args.fuchsia_dir)
+    wt_dir = (
+        args.worktree_dir.expanduser().resolve()
+        if args.worktree_dir is not None
+        else None
     )
-    state_path = (
-        Path(args.state_file).resolve()
-        if args.state_file
-        else default_data_dir / "monitor_state.json"
-    )
-    history_path = state_path.parent / "roller_health_history.json"
+    state_path = args.state_file.expanduser().resolve()
+    history_path = args.history_file.expanduser().resolve()
 
     if args.set_slo:
         updated_cfg = apply_slo_overrides(history_path, args.set_slo)
-        print(f"Updated SLO configuration in {history_path}:")
+        slo_out = sys.stderr if (args.json or args.table_only) else sys.stdout
+        print(f"Updated SLO configuration in {history_path}:", file=slo_out)
         for r_name, cfg in updated_cfg.items():
             print(
                 f"  - {r_name}: target <= {cfg['target_hours']:g}h, "
-                f"breach > {cfg['breach_hours']:g}h"
+                f"breach > {cfg['breach_hours']:g}h",
+                file=slo_out,
             )
-        if (
-            not args.table_only
-            and not args.json
-            and not args.monitor
-            and not args.install_sidecar
-            and not args.ui_server
-        ):
+        if not args.table_only and not args.json and not args.monitor:
             return 0
-
-    if args.install_sidecar:
-        out_path = install_sidecar(
-            fuchsia_root, wt_dir, watched_cl_nums=args.watch_cl
-        )
-        print(f"Installed live Libc Rollers sidecar to {out_path}")
-        print(f"  Reference checkout (read-only): {fuchsia_root}")
-        print(f"  Dedicated worktree (read/write): {wt_dir}")
-        print(
-            "  Open in chat or AuxPane: [Libc Rollers](sidecar://libc-rollers-monitor/)"
-        )
-        return 0
-
-    if args.ui_server:
-        run_ui_server(
-            fuchsia_root,
-            wt_dir,
-            state_path,
-            watched_cl_nums=args.watch_cl,
-        )
-        return 0
 
     if args.retrigger:
         rollers, _ = discover_rollers_and_pending(fuchsia_root)
@@ -3808,24 +3960,35 @@ def main() -> int:
             )
         return 0
 
-    report, ui_snapshot, skill_updates = collect_rollers_snapshot(
-        fuchsia_root,
-        wt_dir,
-        state_path,
-        watched_cl_nums=args.watch_cl,
-        run_monitor=args.monitor,
-        update_skill=args.update_skill,
-    )
+    # Redirect [MONITOR] progress lines to stderr when --json is requested
+    # alongside --monitor so stdout remains pure parseable JSON.
+    orig_stdout = sys.stdout
+    if args.json and args.monitor:
+        sys.stdout = sys.stderr
+    try:
+        report, snapshot, skill_updates = collect_rollers_snapshot(
+            fuchsia_root,
+            state_path,
+            history_path,
+            worktree_dir=wt_dir,
+            watched_cl_nums=args.watch_cl,
+            run_monitor=args.monitor,
+            update_skill=args.update_skill,
+            disable_retrigger=args.disable_retrigger,
+        )
+    finally:
+        sys.stdout = orig_stdout
 
-    if args.json and not args.monitor:
+    if args.json:
         print(
             json.dumps(
                 {
-                    "tree_status": ui_snapshot["tree_status"],
+                    "tree_status": snapshot["tree_status"],
                     "rollers": report,
-                    "ui_snapshot": ui_snapshot,
-                    "markdown_table": ui_snapshot["markdown_table"],
+                    "snapshot": snapshot,
+                    "markdown_table": snapshot["markdown_table"],
                     "skill_updates": skill_updates,
+                    "monitor_summary": snapshot.get("monitor_summary"),
                 },
                 indent=2,
             )
@@ -3833,18 +3996,18 @@ def main() -> int:
         return 0
 
     if args.table_only:
-        print(ui_snapshot["markdown_table"])
+        print(snapshot["markdown_table"])
         return 0
 
     for msg in skill_updates:
         print(f"[SKILL SYNC] {msg}")
 
-    t_info = ui_snapshot["tree_status"]
+    t_info = snapshot["tree_status"]
     print(
         f"=== Tree Status ({t_info['tree']}): {t_info['state']} "
         f"({t_info['message']}) ===\n"
     )
-    print(ui_snapshot["markdown_table"])
+    print(snapshot["markdown_table"])
     print()
 
     for name, data in report.items():
