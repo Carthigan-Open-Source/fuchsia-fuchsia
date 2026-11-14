@@ -64,11 +64,6 @@
             to: "#netsvc",
         },
         {
-            protocol: "fuchsia.sysinfo.SysInfo",
-            from: "#sysinfo",
-            to: "#netsvc",
-        },
-        {
             protocol: "fuchsia.logger.Log",
             from: "#archivist",
             to: "#netsvc",

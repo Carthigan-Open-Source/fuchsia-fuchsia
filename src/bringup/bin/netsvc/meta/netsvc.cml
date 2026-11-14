@@ -39,7 +39,6 @@
                 "fuchsia.device.NameProvider",
                 "fuchsia.hardware.power.statecontrol.Admin",
                 "fuchsia.logger.Log",
-                "fuchsia.sysinfo.SysInfo",
             ],
         },
         {
