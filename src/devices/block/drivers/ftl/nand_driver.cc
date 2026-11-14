@@ -110,6 +110,14 @@ const char* NandDriverImpl::Init() {
           info_.page_size, info_.pages_per_block, info_.num_blocks, info_.ecc_bits, info_.oob_size,
           op_size_);
 
+  if (parent_.active()) {
+    // Every page read by the FTL is two page reads on the underlying nand, and the FTL only counts
+    // the former when deciding if a block has been read enough to be at risk of read-disturb
+    // errors. Halve the limit to compensate.
+    set_read_wear_limit(ftl::kDefaultReadWearLimit / 2);
+    FDF_LOG(INFO, "FTL: Nand: pages are doubled, read wear limit set to %u", read_wear_limit());
+  }
+
   if (!GetBadBlocks()) {
     return "Failed to query bad blocks";
   }

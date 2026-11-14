@@ -140,6 +140,9 @@ TEST_F(NandDriverTest, TrivialLifetime) {
 TEST_F(NandDriverTest, Init) {
   auto driver = ftl::NandDriver::Create(nand_proto(), bad_block_proto());
   ASSERT_EQ(nullptr, driver->Init());
+
+  // The OOB is small enough for pages to be doubled, so each page read is really two reads.
+  EXPECT_EQ(ftl::kDefaultReadWearLimit / 2, driver->read_wear_limit());
 }
 
 TEST(NandDriverTest, InitWithBigNand) {
@@ -149,6 +152,9 @@ TEST(NandDriverTest, InitWithBigNand) {
   FakeBadBlock bad_block_proto;
   auto driver = ftl::NandDriver::Create(nand_proto.proto(), bad_block_proto.proto());
   ASSERT_EQ(nullptr, driver->Init());
+
+  // Pages are not doubled, so the default read wear limit should be used.
+  EXPECT_EQ(0u, driver->read_wear_limit());
 }
 
 TEST_F(NandDriverTest, InitFailure) {
