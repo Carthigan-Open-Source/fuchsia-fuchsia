@@ -384,38 +384,10 @@ fn apply_simulated_overrides(info: &mut fpower::BatteryInfo, overrides: &fpower:
     }
 }
 
-pub(crate) trait BatterySimulationStateObserver {
-    fn update_simulation(&self, new_state: bool);
-    fn update_simulated_battery_info(&self, battery_info: fpower::BatteryInfo);
-    fn get_battery_info_copy(&self) -> fpower::BatteryInfo;
-}
-
-impl BatterySimulationStateObserver for BatteryManager {
-    fn update_simulation(&self, is_simulating: bool) {
-        let mut sim_state = self.simulation_state.borrow_mut();
-        *sim_state = is_simulating;
-        drop(sim_state);
-        if !is_simulating {
-            self.common_update_watchers(self.get_battery_info_copy(), None);
-        }
-    }
-    fn update_simulated_battery_info(&self, battery_info: fpower::BatteryInfo) {
-        *self.simulated_battery_info.borrow_mut() = battery_info;
-        if self.is_simulating() {
-            self.common_update_watchers(self.get_battery_info_copy(), None);
-        }
-    }
-    fn get_battery_info_copy(&self) -> fpower::BatteryInfo {
-        BatteryManager::get_battery_info_copy(self)
-    }
-}
-
 /// Core component for the battery manager system.
 ///
 /// BatteryManager maintains the current state info for the battery system
 /// as well as the watchers that share this information with subscribed clients.
-///
-/// simulation_state: true when the simulator is running
 pub struct BatteryManager {
     /// Cached battery info representing the last committed state.
     ///
@@ -425,13 +397,13 @@ pub struct BatteryManager {
     /// - Maintain state across simulation mode toggles.
     cached_battery_info: RefCell<fpower::BatteryInfo>,
     watchers: Rc<RefCell<Vec<fpower::BatteryInfoWatcherProxy>>>,
-    simulation_state: RefCell<bool>,
-    /// Per-field overrides set via `fuchsia.power.battery.test.BatterySimulator`.
+    /// Per-field overrides set via `fuchsia.power.battery.test.BatterySimulator` while
+    /// simulating (`Some`), or `None` when connected to the real battery.
     ///
-    /// When `simulation_state` is `true`, any `Some(...)` field here replaces the corresponding
+    /// When `Some(overrides)`, any `Some(...)` field in `overrides` replaces the corresponding
     /// field in `cached_battery_info`, while `None` fields leave the live `cached_battery_info`
     /// values untouched.
-    simulated_battery_info: RefCell<fpower::BatteryInfo>,
+    simulated_overrides: RefCell<Option<fpower::BatteryInfo>>,
     data_polisher: RefCell<Polisher>,
     info_recorders: BatteryInfoRecorders,
     /// Blocking suspension if charging
@@ -483,8 +455,7 @@ impl BatteryManager {
                 ..Default::default()
             }),
             watchers: watchers_rc,
-            simulation_state: RefCell::new(false),
-            simulated_battery_info: RefCell::new(fpower::BatteryInfo::default()),
+            simulated_overrides: RefCell::new(None),
             data_polisher: RefCell::new(Polisher::new_with_battery_manager_config(
                 battery_manager_config,
             )),
@@ -805,14 +776,34 @@ impl BatteryManager {
 
     pub fn get_battery_info_copy(&self) -> fpower::BatteryInfo {
         let mut info = self.cached_battery_info.borrow().clone();
-        if *self.simulation_state.borrow() {
-            apply_simulated_overrides(&mut info, &self.simulated_battery_info.borrow());
+        if let Some(overrides) = self.simulated_overrides.borrow().as_ref() {
+            apply_simulated_overrides(&mut info, overrides);
         }
         info
     }
 
     pub fn is_simulating(&self) -> bool {
-        *self.simulation_state.borrow()
+        self.simulated_overrides.borrow().is_some()
+    }
+
+    /// Updates the simulation state (`Some(overrides)` when simulating, `None` when connected to
+    /// the real battery) and notifies watchers.
+    pub(crate) fn update_simulation(&self, simulated_overrides: Option<fpower::BatteryInfo>) {
+        *self.simulated_overrides.borrow_mut() = simulated_overrides;
+        self.common_update_watchers(self.get_battery_info_copy(), None);
+    }
+
+    pub(crate) fn update_override(&self, f: impl FnOnce(&mut fpower::BatteryInfo)) {
+        {
+            let mut simulated_overrides = self.simulated_overrides.borrow_mut();
+            let Some(overrides) = simulated_overrides.as_mut() else {
+                warn!("Ignoring BatterySimulator setter while not simulating");
+                return;
+            };
+            f(overrides);
+            overrides.timestamp = Some(get_current_time());
+        }
+        self.common_update_watchers(self.get_battery_info_copy(), None);
     }
 
     pub(crate) async fn serve(
@@ -1778,17 +1769,25 @@ mod tests {
     // Note: Must be `async fn` because `create_manager()` spawns an `fasync::Task`,
     // which requires `#[fuchsia::test]` to initialize a Fuchsia async executor.
     #[fuchsia::test]
-    async fn test_update_simulated_battery_info_updates_simulated_cache() {
+    async fn test_update_simulation_toggles_simulated_overrides() {
         let (_dir, battery_manager) = create_manager();
 
         // Ensure we are initially in real mode (not simulating)
         assert_eq!(battery_manager.is_simulating(), false);
+        assert!(battery_manager.simulated_overrides.borrow().is_none());
 
-        // Even though is_simulating() is false, simulated_battery_info should still be updated.
         let mut simulated_info = fpower::BatteryInfo::default();
         simulated_info.level_percent = Some(42.0);
-        battery_manager.update_simulated_battery_info(simulated_info);
-        assert_eq!(battery_manager.simulated_battery_info.borrow().level_percent, Some(42.0));
+        battery_manager.update_simulation(Some(simulated_info));
+        assert_eq!(battery_manager.is_simulating(), true);
+        assert_eq!(
+            battery_manager.simulated_overrides.borrow().as_ref().and_then(|o| o.level_percent),
+            Some(42.0)
+        );
+
+        battery_manager.update_simulation(None);
+        assert_eq!(battery_manager.is_simulating(), false);
+        assert!(battery_manager.simulated_overrides.borrow().is_none());
     }
 
     // Note: Must be `async fn` because `create_manager()` spawns an `fasync::Task`,
@@ -1798,7 +1797,7 @@ mod tests {
         let (_dir, battery_manager) = create_manager();
 
         // Switch to simulating mode
-        battery_manager.update_simulation(true);
+        battery_manager.update_simulation(Some(fpower::BatteryInfo::default()));
         assert_eq!(battery_manager.is_simulating(), true);
 
         // Even though is_simulating() is true, cached_battery_info should still be updated.
