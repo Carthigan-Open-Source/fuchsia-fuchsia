@@ -21,6 +21,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
+#include <format>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -49,23 +50,26 @@ namespace {
 constexpr char kTag[] = "STORAGE WATCHDOG";
 constexpr zx::duration kDeadline = zx::sec(60);
 constexpr zx::duration kSuspendTimeout = zx::msec(100);
+constexpr zx::duration kRuntimeSampleWindow = zx::msec(250);
 constexpr zx::duration kModuleTimeout = zx::sec(2);
 constexpr size_t kMaxFrames = 48;
 constexpr size_t kMaxStarnixThreads = 64;
 // stdout goes to the debuglog, one record (40 byte header + text) per line. The crashlog keeps
-// only the newest 128 KiB of the debuglog, so the dump must stay well below that, or its end
-// would evict its start. Stacks come first and stop at kMaxStackDebuglogBytes. Logs and Inspect
-// get what's left of kMaxDebuglogBytes, which leaves room for what the kernel and other
-// processes log until the reboot.
-constexpr size_t kMaxStackDebuglogBytes = 80ULL * 1024;
-constexpr size_t kMaxDebuglogBytes = 112ULL * 1024;
+// only the newest 128 KiB of the debuglog, so the dump must stay well below that (~40 KiB of
+// headroom) so critical-process teardown and kernel page-fault diagnostics during root-job kill
+// cannot evict the start of the dump. Runtime deltas are capped at kMaxRuntimeDebuglogBytes so
+// primary stacks always fit within kMaxStackDebuglogBytes; logs and Inspect get what's left of
+// kMaxDebuglogBytes.
+constexpr size_t kMaxRuntimeDebuglogBytes = 16ULL * 1024;
+constexpr size_t kMaxStackDebuglogBytes = 56ULL * 1024;
+constexpr size_t kMaxDebuglogBytes = 88ULL * 1024;
 constexpr zx::duration kArchivistTimeout = zx::sec(10);
 
 size_t debuglog_used = 0;
 
 void Print(std::string_view text) {
   fwrite(text.data(), 1, text.size(), stdout);
-  debuglog_used += text.size() + (kDebuglogRecordHeader * std::ranges::count(text, '\n'));
+  debuglog_used += DebuglogCost(text);
 }
 
 const char* StateName(zx_thread_state_t state) {
@@ -113,9 +117,9 @@ struct Process {
   bool pager_backed_code = false;
 };
 
-// Picks the threads worth a backtrace: all of the focus pager process and fxfs, the threads of the
-// focus faulting process that are stopped in an exception, any thread blocked on a pager, and the
-// non-idle threads of driver hosts (incl. the storage drivers) and Starnix.
+// Picks the threads worth a backtrace: all of the focus pager process, fxfs, and fshost, the
+// threads of the focus faulting process that are stopped in an exception, any thread blocked on a
+// pager, and the non-idle threads of driver hosts (incl. the storage drivers) and Starnix.
 class ThreadPicker final : public TaskEnumerator {
  public:
   explicit ThreadPicker(const WedgeDumpFocus& focus) : focus_(focus) {}
@@ -160,6 +164,7 @@ class ThreadPicker final : public TaskEnumerator {
                         (process.koid == focus_.faulting_process_koid &&
                          state == ZX_THREAD_STATE_BLOCKED_EXCEPTION) ||
                         state == ZX_THREAD_STATE_BLOCKED_PAGER || has(process.name, "fxfs") ||
+                        has(process.name, "fshost") ||
                         (busy && (process.driver_host || has(process.name, "starnix_runner"))) ||
                         (has(process.name, "starnix_kernel") &&
                          (has(name, "crypt") || (busy && state != ZX_THREAD_STATE_BLOCKED_FUTEX &&
@@ -456,9 +461,11 @@ std::optional<std::string> ModuleContext(const zx::process& process, std::vector
   return result->text;
 }
 
-// Prints each distinct stack of |process|'s picked threads once, and appends its summary line to
-// |summary|. Returns false if reading module headers timed out.
-bool DumpProcess(const Process& process, bool skip_pager_backed_modules, std::string& summary) {
+// Prints each distinct stack of |process|'s picked threads once, as many as fit in |budget| bytes
+// of debuglog, and appends its summary line to |summary|. Returns false if reading module headers
+// timed out.
+bool DumpProcess(const Process& process, bool skip_pager_backed_modules, size_t budget,
+                 std::string& summary) {
   const Mappings maps(process.handle);
   struct Stack {
     std::vector<uint64_t> pcs;
@@ -466,7 +473,6 @@ bool DumpProcess(const Process& process, bool skip_pager_backed_modules, std::st
     std::string owners;
   };
   std::vector<Stack> stacks;
-  std::vector<uint64_t> all_pcs;
   size_t skipped = 0;
   for (const Thread& thread : process.threads) {
     std::optional pcs = SampleThread(process.handle, maps, thread);
@@ -476,7 +482,6 @@ bool DumpProcess(const Process& process, bool skip_pager_backed_modules, std::st
     }
     auto it = std::ranges::find(stacks, *pcs, &Stack::pcs);
     if (it == stacks.end()) {
-      all_pcs.insert(all_pcs.end(), pcs->begin(), pcs->end());
       it = stacks.insert(stacks.end(), Stack{.pcs = std::move(*pcs)});
     }
     // Keep the line within one debuglog record.
@@ -488,34 +493,186 @@ bool DumpProcess(const Process& process, bool skip_pager_backed_modules, std::st
     }
   }
 
-  std::optional<std::string> modules;
-  if (!stacks.empty() && !process.pager_backed_code) {
-    modules = BootfsModuleContext(process.handle, maps, all_pcs);
-  } else if (!stacks.empty() && !skip_pager_backed_modules) {
-    modules = ModuleContext(process.handle, std::move(all_pcs));
-  }
-
-  std::string text = "{{{reset}}}\n";
   char line[256];
-  snprintf(line, sizeof(line), "%s: %s (%" PRIu64 "): %zu threads, %zu skipped, %zu stacks%s\n",
-           kTag, process.name.c_str(), process.koid, process.threads.size(), skipped, stacks.size(),
-           modules ? "" : "; no module info (pager stuck?)");
-  text += line;
-  summary += line;
-  if (modules) {
-    text += *modules;
-  }
+  std::vector<std::string> stack_texts;
+  stack_texts.reserve(stacks.size());
   for (const Stack& stack : stacks) {
     snprintf(line, sizeof(line), "%s: %zu threads:%s\n", kTag, stack.threads, stack.owners.c_str());
-    text += line;
+    std::string& text = stack_texts.emplace_back(line);
     for (size_t i = 0; i < stack.pcs.size(); i++) {
       snprintf(line, sizeof(line), "{{{bt:%zu:0x%" PRIx64 ":%s}}}\n", i, stack.pcs[i],
                i == 0 ? "pc" : "ra");
       text += line;
     }
   }
+  // A process with many distinct stacks (e.g. kMaxStarnixThreads threads of kMaxFrames frames) can
+  // cost more than the whole dump's budget, so the budget has to be enforced per stack. Dropping
+  // stacks before the module lookup also keeps their modules out of the markup.
+  const size_t kept = FirstWithinBudget(stack_texts, budget).size();
+  std::vector<uint64_t> kept_pcs;
+  for (const Stack& stack : std::span(stacks).first(kept)) {
+    kept_pcs.insert(kept_pcs.end(), stack.pcs.begin(), stack.pcs.end());
+  }
+
+  std::optional<std::string> modules;
+  if (kept > 0 && !process.pager_backed_code) {
+    modules = BootfsModuleContext(process.handle, maps, kept_pcs);
+  } else if (kept > 0 && !skip_pager_backed_modules) {
+    modules = ModuleContext(process.handle, std::move(kept_pcs));
+  }
+
+  std::string omitted;
+  if (kept < stacks.size()) {
+    omitted = std::format(" ({} omitted, out of debuglog space)", stacks.size() - kept);
+  }
+  std::string text = "{{{reset}}}\n";
+  snprintf(line, sizeof(line), "%s: %s (%" PRIu64 "): %zu threads, %zu skipped, %zu stacks%s%s\n",
+           kTag, process.name.c_str(), process.koid, process.threads.size(), skipped, stacks.size(),
+           omitted.c_str(), (modules || kept == 0) ? "" : "; no module info (pager stuck?)");
+  text += line;
+  summary += line;
+  if (modules) {
+    text += *modules;
+  }
+  for (const std::string& stack_text : std::span(stack_texts).first(kept)) {
+    text += stack_text;
+  }
   Print(text);
-  return modules.has_value() || stacks.empty() || !process.pager_backed_code;
+  return modules.has_value() || kept == 0 || !process.pager_backed_code;
+}
+
+std::optional<TaskRuntimeSample> ReadTaskRuntime(zx_handle_t handle) {
+  zx_info_task_runtime_t info = {};
+  if (zx_object_get_info(handle, ZX_INFO_TASK_RUNTIME, &info, sizeof(info), nullptr, nullptr) !=
+      ZX_OK) {
+    return std::nullopt;
+  }
+  return TaskRuntimeSample{
+      .cpu_ns = info.cpu_time,
+      .queue_ns = info.queue_time,
+      .page_fault_ns = info.page_fault_time,
+      .lock_contention_ns = info.lock_contention_time,
+  };
+}
+
+// Samples ZX_INFO_TASK_RUNTIME twice across kRuntimeSampleWindow for bootfs processes, driver
+// hosts, and the focus pager. cpu_time and queue_time include the time a thread has spent in its
+// current state, so their deltas show CPU spin and run-queue starvation. The kernel only charges
+// page_fault_time and lock_contention_time when a page fault or kernel lock wait ends, so their
+// deltas show churn. A thread stuck in one fault or lock wait for the whole window has 0 deltas,
+// like an idle thread; the thread state in the stack dump (e.g. "pager") tells those apart.
+void LogPrimaryTaskRuntimeDeltas(std::span<const Process> processes, const WedgeDumpFocus& focus) {
+  struct ThreadSnapshot {
+    const Thread* thread = nullptr;
+    std::optional<TaskRuntimeSample> before;
+  };
+  struct ProcessSnapshot {
+    const Process* process = nullptr;
+    std::optional<TaskRuntimeSample> before;
+    std::vector<ThreadSnapshot> threads;
+  };
+
+  std::vector<ProcessSnapshot> snapshots;
+  for (const Process& process : processes) {
+    // ZX_INFO_TASK_RUNTIME only queries kernel task counters and never touches pager-backed memory,
+    // so package-backed driver hosts are safe to sample alongside bootfs processes.
+    if (process.pager_backed_code && !process.driver_host &&
+        process.koid != focus.pager_process_koid) {
+      continue;
+    }
+    ProcessSnapshot& proc_snap = snapshots.emplace_back(ProcessSnapshot{
+        .process = &process,
+        .before = ReadTaskRuntime(process.handle.get()),
+    });
+    proc_snap.threads.reserve(process.threads.size());
+    for (const Thread& thread : process.threads) {
+      proc_snap.threads.push_back(ThreadSnapshot{
+          .thread = &thread,
+          .before = ReadTaskRuntime(thread.handle.get()),
+      });
+    }
+  }
+  if (snapshots.empty()) {
+    return;
+  }
+
+  const zx::time sample_start = zx::clock::get_monotonic();
+  zx::nanosleep(sample_start + kRuntimeSampleWindow);
+  const int64_t window_ms = (zx::clock::get_monotonic() - sample_start).to_msecs();
+
+  constexpr size_t kMaxThreadsPerProcess = 16;
+  constexpr size_t kOverflowLineSlack = 128;
+  std::string text;
+  size_t runtime_cost = 0;
+  size_t printed_processes = 0;
+  size_t omitted_processes = 0;
+  for (const ProcessSnapshot& proc_snap : snapshots) {
+    const Process& process = *proc_snap.process;
+    std::string proc_delta;
+    if (proc_snap.before) {
+      if (std::optional<TaskRuntimeSample> after = ReadTaskRuntime(process.handle.get())) {
+        proc_delta = FormatTaskRuntimeDelta(*proc_snap.before, *after);
+      }
+    }
+
+    std::string thread_lines;
+    size_t active_threads = 0;
+    for (const ThreadSnapshot& thread_snap : proc_snap.threads) {
+      if (!thread_snap.before) {
+        continue;
+      }
+      const Thread& thread = *thread_snap.thread;
+      std::optional<TaskRuntimeSample> after = ReadTaskRuntime(thread.handle.get());
+      if (!after) {
+        continue;
+      }
+      const std::string delta = FormatTaskRuntimeDelta(*thread_snap.before, *after);
+      if (delta.empty()) {
+        continue;
+      }
+      if (active_threads < kMaxThreadsPerProcess) {
+        zx_info_thread_t info = {};
+        const zx_thread_state_t state =
+            zx_object_get_info(thread.handle.get(), ZX_INFO_THREAD, &info, sizeof(info), nullptr,
+                               nullptr) == ZX_OK
+                ? info.state
+                : thread.state;
+        thread_lines += std::format("{}:   thread {}({},{}): {}\n", kTag, thread.name, thread.koid,
+                                    StateName(state), delta);
+      }
+      active_threads++;
+    }
+    if (active_threads > kMaxThreadsPerProcess) {
+      thread_lines += std::format("{}:   ... +{} active threads\n", kTag,
+                                  active_threads - kMaxThreadsPerProcess);
+    }
+
+    if (proc_delta.empty() && thread_lines.empty()) {
+      continue;
+    }
+    std::string entry =
+        std::format("{}: runtime +{}ms {} ({}): {}\n", kTag, window_ms, process.name, process.koid,
+                    proc_delta.empty() ? "threads active" : std::string_view(proc_delta));
+    entry += thread_lines;
+    const size_t entry_cost = DebuglogCost(entry);
+    if (runtime_cost + entry_cost + kOverflowLineSlack > kMaxRuntimeDebuglogBytes) {
+      omitted_processes++;
+      continue;
+    }
+    runtime_cost += entry_cost;
+    printed_processes++;
+    text += entry;
+  }
+
+  if (omitted_processes > 0) {
+    text += std::format("{}: runtime budget reached, skipped {} active processes\n", kTag,
+                        omitted_processes);
+  } else if (printed_processes == 0) {
+    text += std::format(
+        "{}: runtime +{}ms: no cpu, queue, or completed fault/lock time in {} primary processes\n",
+        kTag, window_ms, snapshots.size());
+  }
+  Print(text);
 }
 
 // Dies as a process critical to the root job, or kills the root job if that fails. Either way
@@ -553,45 +710,62 @@ void DumpWedgeDiagnosticsAndReboot(std::string_view reason, zx::job root_job,
     Reboot(*job, "wedge dump deadline reached");
   }).detach();
 
-  std::println("{}: ==== WEDGE DUMP ==== storage stall: {}", kTag, reason);
+  const int64_t start_ns = start.get();
+  Print(std::format("{}: ==== WEDGE DUMP ==== storage stall: {} (mono={}.{:03}s)\n", kTag, reason,
+                    start_ns / 1'000'000'000, (start_ns / 1'000'000) % 1000));
   if (std::optional<std::string> focus_line = focus.FormatLine(kTag)) {
-    std::println("{}", *focus_line);
+    Print(*focus_line + "\n");
   }
   ThreadPicker picker(focus);
   picker.WalkJobTree(job->get());
   std::vector<Process> processes = picker.TakeProcesses();
   std::erase_if(processes, [](const Process& p) { return p.threads.empty(); });
-  // The focus processes first, then the other processes running bootfs code, whose module headers
-  // can always be read.
+  // Sample bootfs storage and driver processes first before walking or unwinding pager-backed
+  // client processes, whose module reads can block on the wedged pager or sample after recovery.
   for (Process& process : processes) {
     process.pager_backed_code = Mappings(process.handle).any_pager_backed_code();
   }
   std::ranges::stable_sort(processes, {}, [&focus](const Process& p) {
+    if (!p.pager_backed_code) {
+      if (p.koid == focus.pager_process_koid) {
+        return 0;
+      }
+      if (p.name.contains("fxfs") || p.name.contains("fshost")) {
+        return 1;
+      }
+      return 2;
+    }
     if (p.koid == focus.pager_process_koid) {
-      return 0;
+      return 3;
     }
     if (p.koid == focus.faulting_process_koid) {
-      return 1;
+      return 4;
     }
-    return p.pager_backed_code ? 3 : 2;
+    if (p.driver_host) {
+      return 5;
+    }
+    return 6;
   });
+
+  LogPrimaryTaskRuntimeDeltas(processes, focus);
 
   bool pager_stuck = false;
   std::string summary;
   for (size_t i = 0; i < processes.size(); i++) {
-    if (debuglog_used > kMaxStackDebuglogBytes) {
-      std::println("{}: out of debuglog space, skipped {} processes", kTag, processes.size() - i);
+    if (debuglog_used >= kMaxStackDebuglogBytes) {
+      Print(std::format("{}: out of debuglog space, skipped {} processes\n", kTag,
+                        processes.size() - i));
       break;
     }
-    pager_stuck |= !DumpProcess(processes[i], pager_stuck, summary);
+    pager_stuck |=
+        !DumpProcess(processes[i], pager_stuck, kMaxStackDebuglogBytes - debuglog_used, summary);
   }
 
   // Then the log tail and storage Inspect data, as much as fits. Inspect is small, so it gets
   // room first, and the log tail drops its oldest lines to fit in the rest.
   ArchivistSnapshots snapshots = TakeArchivistSnapshots(zx::deadline_after(kArchivistTimeout));
   // Leave room for the two snapshot summary lines and the trailer below.
-  const size_t reserved = (3 * (kMaxLineLength + kDebuglogRecordHeader)) + summary.size() +
-                          (kDebuglogRecordHeader * std::ranges::count(summary, '\n'));
+  const size_t reserved = (3 * (kMaxLineLength + kDebuglogRecordHeader)) + DebuglogCost(summary);
   size_t room = kMaxDebuglogBytes - std::min(kMaxDebuglogBytes, debuglog_used + reserved);
   std::span<const std::string> inspect = snapshots.inspect.lines;
   while (DebuglogCost(inspect) > room) {
@@ -614,10 +788,10 @@ void DumpWedgeDiagnosticsAndReboot(std::string_view reason, zx::job root_job,
   Print(std::string(kTag) + ": ==== WEDGE DUMP END ==== storage stall: " + std::string(reason) +
         "\n" + summary);
 
-  char why[64];
-  snprintf(why, sizeof(why), "wedge dump done in %.1f s",
-           static_cast<double>((zx::clock::get_monotonic() - start).to_msecs()) / 1000);
-  Reboot(*job, why);
+  const std::string why =
+      std::format("wedge dump done in {:.1f} s",
+                  static_cast<double>((zx::clock::get_monotonic() - start).to_msecs()) / 1000.0);
+  Reboot(*job, why.c_str());
 }
 
 }  // namespace storage_watchdog
