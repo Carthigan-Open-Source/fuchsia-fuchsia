@@ -670,5 +670,26 @@ TEST(ElfLib, GetSharedObjectDependencies) {
   EXPECT_EQ(object_vec[2], "libc.so");
 }
 
+TEST(ElfLib, GetSegmentDataBounds) {
+  TestData t(/*with_symbols=*/true);
+  std::unique_ptr<ElfLib> elf = ElfLib::Create(t.Data(), t.Size());
+  ASSERT_NE(elf.get(), nullptr);
+
+  const size_t segment_count = elf->GetSegmentHeaders().size();
+  ASSERT_GT(segment_count, 0u);
+
+  ElfLib::MemoryRegion valid_segment = elf->GetSegmentData(0);
+  EXPECT_NE(valid_segment.ptr, nullptr);
+  EXPECT_GT(valid_segment.size, 0u);
+
+  ElfLib::MemoryRegion boundary_segment = elf->GetSegmentData(segment_count);
+  EXPECT_EQ(boundary_segment.ptr, nullptr);
+  EXPECT_EQ(boundary_segment.size, 0u);
+
+  ElfLib::MemoryRegion past_end_segment = elf->GetSegmentData(segment_count + 1);
+  EXPECT_EQ(past_end_segment.ptr, nullptr);
+  EXPECT_EQ(past_end_segment.size, 0u);
+}
+
 }  // namespace
 }  // namespace elflib
