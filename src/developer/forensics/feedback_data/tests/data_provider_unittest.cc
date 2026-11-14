@@ -165,10 +165,7 @@ class DataProviderTest : public UnitTestFixture {
 
   std::map<std::string, std::string> UnpackArchive(const fuchsia_feedback::Attachment& archive) {
     std::map<std::string, std::string> unpacked_attachments;
-    fuchsia::mem::Buffer buffer;
-    FX_CHECK(archive.value().vmo().duplicate(ZX_RIGHT_SAME_RIGHTS, &buffer.vmo) == ZX_OK);
-    buffer.size = archive.value().size();
-    FX_CHECK(Unpack(buffer, &unpacked_attachments));
+    FX_CHECK(Unpack(archive.value(), &unpacked_attachments));
     return unpacked_attachments;
   }
 
