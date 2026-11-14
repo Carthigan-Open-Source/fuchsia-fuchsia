@@ -80,6 +80,38 @@ class LexTests(unittest.TestCase):
         self._test_tokens(
             [textpb.Token(text="value:", type=textpb.TokenType.FIELD_NAME)]
         )
+        self._test_tokens(
+            [
+                textpb.Token(
+                    text="[AcctRestrictions]:",
+                    type=textpb.TokenType.FIELD_NAME,
+                )
+            ]
+        )
+        self._test_tokens(
+            [
+                textpb.Token(
+                    text="[AcctRestrictions]",
+                    type=textpb.TokenType.FIELD_NAME,
+                )
+            ]
+        )
+        self._test_tokens(
+            [
+                textpb.Token(
+                    text="[pkg.sub.Ext]:",
+                    type=textpb.TokenType.FIELD_NAME,
+                )
+            ]
+        )
+        self._test_tokens(
+            [
+                textpb.Token(
+                    text="[type.googleapis.com/pkg.Message]:",
+                    type=textpb.TokenType.FIELD_NAME,
+                )
+            ]
+        )
 
     def test_strings(self) -> None:
         self._test_tokens(
@@ -146,6 +178,21 @@ class LexTests(unittest.TestCase):
                 textpb.Token(text="\n", type=textpb.TokenType.NEWLINE),
             ]
         )
+
+    def test_unrecognized_text(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Unrecognized text"):
+            list(textpb._lex_line('"unterminated string'))
+        with self.assertRaisesRegex(ValueError, "Unrecognized text"):
+            list(textpb._lex_line("[unterminated_extension"))
+
+    def test_unrecognized_text_snippet_truncation(self) -> None:
+        long_tail = "x" * (textpb._MAX_ERROR_SNIPPET_LEN + 50)
+        with self.assertRaises(ValueError) as cm:
+            list(textpb._lex_line(f'"{long_tail}'))
+        msg = str(cm.exception)
+        expected_snippet = f'"{long_tail}'[: textpb._MAX_ERROR_SNIPPET_LEN]
+        self.assertIn(expected_snippet, msg)
+        self.assertNotIn(long_tail, msg)
 
 
 class AutoDictTests(unittest.TestCase):
@@ -446,6 +493,75 @@ class ParseTests(unittest.TestCase):
             },
         )
 
+    def test_extensions_and_colonless_blocks(self) -> None:
+        self.assertEqual(
+            textpb.parse(
+                [
+                    'role: "alice"',
+                    "[AcctRestrictions]: {}",
+                    "[pkg.sub.ext_val]: 42",
+                ]
+            ),
+            {
+                "role": [
+                    textpb.Token('"alice"', type=textpb.TokenType.STRING_VALUE)
+                ],
+                "[AcctRestrictions]": [{}],
+                "[pkg.sub.ext_val]": [
+                    textpb.Token("42", type=textpb.TokenType.OTHER_VALUE)
+                ],
+            },
+        )
+        self.assertEqual(
+            textpb.parse(
+                [
+                    "[AcctRestrictions] {",
+                    "  destination_restriction {",
+                    "    destination_permissions {",
+                    "      type: PROD",
+                    "    }",
+                    "  }",
+                    "  restricted_role: true",
+                    "}",
+                ]
+            ),
+            {
+                "[AcctRestrictions]": [
+                    {
+                        "destination_restriction": [
+                            {
+                                "destination_permissions": [
+                                    {
+                                        "type": [
+                                            textpb.Token(
+                                                "PROD",
+                                                type=textpb.TokenType.OTHER_VALUE,
+                                            )
+                                        ]
+                                    }
+                                ]
+                            }
+                        ],
+                        "restricted_role": [
+                            textpb.Token(
+                                "true", type=textpb.TokenType.OTHER_VALUE
+                            )
+                        ],
+                    }
+                ]
+            },
+        )
+
+    def test_colonless_scalar_field_error(self) -> None:
+        with self.assertRaises(textpb.ParseError):
+            textpb.parse(["foo 123"])
+        with self.assertRaises(textpb.ParseError):
+            textpb.parse(["[AcctRestrictions] 123"])
+
+    def test_bracketed_list_value_rejected(self) -> None:
+        with self.assertRaises((textpb.ParseError, ValueError)):
+            textpb.parse(["field: [v1, v2]"])
+
 
 class ParseLazyTests(unittest.TestCase):
     def test_empty(self) -> None:
@@ -613,6 +729,157 @@ class ParseLazyTests(unittest.TestCase):
         self.assertEqual(lazy["foo"][0].text, "1")
         self.assertEqual(lazy["bar"][0].text, "2")
         self.assertEqual(lazy["baz"][0].text, "3")
+
+    def test_extensions_and_colonless_blocks(self) -> None:
+        text = """
+        role: "alice"
+        [AcctRestrictions] {
+            destination_restriction {
+                destination_permissions {
+                    type: PROD
+                }
+            }
+            restricted_role: true
+        }
+        [pkg.sub.ext_val]: 42
+        [type.googleapis.com/pkg.Message]: {
+            id: "abc"
+        }
+        """
+        lazy = textpb.parse_lazy(text)
+        self.assertEqual(lazy, textpb.parse(text.splitlines()))
+        acct = lazy["[AcctRestrictions]"][0]
+        self.assertEqual(
+            acct["destination_restriction"][0]["destination_permissions"][0][
+                "type"
+            ][0].text,
+            "PROD",
+        )
+        self.assertEqual(acct["restricted_role"][0].text, "true")
+        self.assertEqual(lazy["[pkg.sub.ext_val]"][0].text, "42")
+        self.assertEqual(
+            lazy["[type.googleapis.com/pkg.Message]"][0]["id"][0].text, '"abc"'
+        )
+
+    def test_colonless_scalar_field_error(self) -> None:
+        with self.assertRaises(textpb.ParseError):
+            len(textpb.parse_lazy("foo 123"))
+        with self.assertRaises(textpb.ParseError):
+            len(textpb.parse_lazy("[AcctRestrictions] 123"))
+
+    def test_bracketed_list_value_rejected(self) -> None:
+        with self.assertRaises(textpb.ParseError):
+            len(textpb.parse_lazy("field: [v1, v2]"))
+
+    def test_expected_field_error_snippet_truncation(self) -> None:
+        long_str = '"' + ("y" * (textpb._MAX_ERROR_SNIPPET_LEN + 50)) + '"'
+        with self.assertRaises(textpb.ParseError) as cm:
+            len(textpb.parse_lazy(long_str))
+        msg = str(cm.exception)
+        self.assertIn(long_str[: textpb._MAX_ERROR_SNIPPET_LEN], msg)
+        self.assertNotIn(long_str, msg)
+
+    def test_next_delim_re_single_pass_over_strings_and_comments(self) -> None:
+        body = (
+            "args: \"awk '{print $1}'\"\n"
+            'args: "escaped \\" } < > # \\\\"\n'
+            '# comment with unmatched " quote and } < > delimiters\n'
+            "count: 42\n"
+            "}"
+        )
+        m = textpb._NEXT_DELIM_RE.match(body, 0, len(body))
+        self.assertIsNotNone(m)
+        assert m is not None
+        # A single match() call must consume all strings and comments and land
+        # directly on the final closing '}'.
+        self.assertEqual(m.group(1), "}")
+        self.assertEqual(m.end(), len(body))
+
+    def test_next_delim_re_possessive_unterminated_string(self) -> None:
+        body = 'a: "first closed" b: "second unclosed with } and \\" inside'
+        m = textpb._NEXT_DELIM_RE.match(body, 0, len(body))
+        self.assertIsNotNone(m)
+        assert m is not None
+        # Possessive quantifiers lock in "first closed" and stop at the opening
+        # quote of the second (unterminated) string without backtracking.
+        self.assertEqual(m.group(1), '"')
+        self.assertEqual(m.end() - 1, body.index('"second'))
+
+    def test_next_delim_re_possessive_unclosed_block_no_backtracking(
+        self,
+    ) -> None:
+        body = 'args: "-Ifoo/bar/baz" # comment\n' * 2000
+        self.assertIsNone(textpb._NEXT_DELIM_RE.match(body, 0, len(body)))
+
+    def test_comment_with_unmatched_quote_and_braces(self) -> None:
+        text = """
+        msg: {
+            # don't stop at } or > inside this comment
+            value: "ok"
+        }
+        """
+        lazy = textpb.parse_lazy(text)
+        self.assertEqual(lazy, textpb.parse(text.splitlines()))
+        self.assertEqual(lazy["msg"][0]["value"][0].text, '"ok"')
+
+    def test_field_step_re_dispatch_and_rejections(self) -> None:
+        cases = (
+            (
+                '  # comment\n  name: "hello"',
+                "str",
+                "name",
+                '"hello"',
+            ),
+            (
+                ", ; [pkg.ext_val]: # inline comment\n  42",
+                "val",
+                "[pkg.ext_val]",
+                "42",
+            ),
+            (
+                "msg: {",
+                "block",
+                "msg",
+                "{",
+            ),
+            (
+                "[AcctRestrictions] <",
+                "colonless_block",
+                "[AcctRestrictions]",
+                "<",
+            ),
+            (
+                "  # trailing comment\n}",
+                "end_block",
+                None,
+                "}",
+            ),
+        )
+        for text, expected_group, expected_key, expected_token in cases:
+            with self.subTest(text=text):
+                m = textpb._FIELD_STEP_RE.match(text, 0, len(text))
+                self.assertIsNotNone(m)
+                assert m is not None
+                self.assertEqual(m.lastgroup, expected_group)
+                self.assertEqual(m.group("key"), expected_key)
+                self.assertEqual(m.group(expected_group), expected_token)
+                self.assertEqual(m.end(), len(text))
+
+        # Colon-less scalars and whitespace-only tails must NOT match
+        # _FIELD_STEP_RE so _index_fields routes them to EOF or error handling.
+        for non_matching in (
+            "foo 123",
+            'foo "bar"',
+            "[AcctRestrictions] 123",
+            "   # just a comment\n  ",
+            "foo: ",
+        ):
+            with self.subTest(non_matching=non_matching):
+                self.assertIsNone(
+                    textpb._FIELD_STEP_RE.match(
+                        non_matching, 0, len(non_matching)
+                    )
+                )
 
 
 if __name__ == "__main__":
