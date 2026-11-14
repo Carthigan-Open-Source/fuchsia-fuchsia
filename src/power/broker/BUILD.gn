@@ -10,10 +10,7 @@ group("broker") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":power-broker-unittests",
-    "tests/integration:tests",
-  ]
+  deps = [ ":power-broker-unittests" ]
 }
 
 # TODO(https://fxbug.dev/570694755): Kept in GN because many GN packages
