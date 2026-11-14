@@ -5,10 +5,12 @@
 import("//build/components/fuchsia_test_component.gni")
 import("//build/python/python_action.gni")
 import("//build/python/python_mobly_test.gni")
+import("//build/testing/environments.gni")
 import("//build/testing/host_test_data.gni")
 
 performance_testing_environments = [
   astro_env,
+  iris_env,
   nelson_env,
   nuc7_env,
   nuc11_env,
