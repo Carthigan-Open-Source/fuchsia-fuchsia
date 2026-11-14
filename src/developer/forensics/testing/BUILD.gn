@@ -68,8 +68,6 @@ source_set("gpretty_printers") {
   sources = [ "gpretty_printers.h" ]
 
   public_deps = [
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
-    "//sdk/fidl/fuchsia.mem:fuchsia.mem_hlcpp",
     "//sdk/lib/fit-promise",
     "//sdk/lib/syslog/cpp",
     "//src/developer/forensics/crash_reports:filing_result",
@@ -80,8 +78,6 @@ source_set("gpretty_printers") {
     "//src/developer/forensics/utils:errors",
     "//src/developer/forensics/utils/cobalt",
     "//src/lib/fostr",
-    "//src/lib/fostr/fidl/fuchsia.mem",
-    "//src/lib/fsl",
     "//zircon/system/ulib/zx",
   ]
 }
