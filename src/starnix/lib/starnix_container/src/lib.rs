@@ -10,7 +10,7 @@ use std::path::{Component, Path};
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use ext4_extract::ext4_extract;
-use fidl_fuchsia_component_decl as fcdecl;
+use fidl_fuchsia_component_decl_common as fcdecl;
 use flate2::read::GzDecoder;
 use fuchsia_pkg::{PackageBuilder, PackageManifest};
 use fuchsia_url::{FuchsiaPkgAbsoluteComponentUrl, RelativeComponentUrl, RelativePackageUrl};
