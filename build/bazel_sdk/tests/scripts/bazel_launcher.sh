@@ -101,7 +101,11 @@ fi
 # Auto-detect authentication method when invoked directly outside `fx build`.
 if [[ -z "${FX_BUILD_RBE_AUTH_TYPE:-}" ]]; then
   if [[ -x "${_FUCHSIA_SOURCE_DIR}/build/auth/select_auth_method.py" ]]; then
-    FX_BUILD_RBE_AUTH_TYPE="$("${_PYTHON_PREBUILT_DIR}/bin/python3" -S "${_FUCHSIA_SOURCE_DIR}/build/auth/select_auth_method.py" 2>/dev/null | tail -n 1 || true)"
+    FX_BUILD_RBE_AUTH_TYPE="$(
+      PYTHONPATH="${_FUCHSIA_SOURCE_DIR}${PYTHONPATH:+:${PYTHONPATH}}" \
+      "${_PYTHON_PREBUILT_DIR}/bin/python3" -S \
+        "${_FUCHSIA_SOURCE_DIR}/build/auth/select_auth_method.py" 2>/dev/null | tail -n 1 || true
+    )"
     export FX_BUILD_RBE_AUTH_TYPE
     export FX_BUILD_RS_AUTH_TYPE="${FX_BUILD_RS_AUTH_TYPE:-"${FX_BUILD_RBE_AUTH_TYPE}"}"
   fi

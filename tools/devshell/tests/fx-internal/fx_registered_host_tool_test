@@ -6,6 +6,12 @@
 ### Test fx_host_tool registry lookup, script mode, PATH isolation, and vendor precedence
 
 BT_FILE_DEPS=(
+  "build/auth/apt.py"
+  "build/auth/auth_env.py"
+  "build/auth/gcloud.py"
+  "build/auth/gcloud_creds.py"
+  "build/auth/loas.py"
+  "build/auth/select_auth_method.py"
   "build/bazel/config/bazel_top_dir"
   "scripts/fx"
   "scripts/fx-env.sh"

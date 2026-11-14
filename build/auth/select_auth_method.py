@@ -65,10 +65,12 @@ def _is_infra_env(env: Mapping[str, str]) -> bool:
 
 def _has_gcloud_or_adc(env: Mapping[str, str]) -> bool:
     """Checks if local gcloud ADC credentials or gcloud binary are present."""
+    env_adc = env.get("GOOGLE_APPLICATION_CREDENTIALS", "")
+    has_env_adc = bool(env_adc and pathlib.Path(env_adc).is_file())
     home = env.get("HOME", "")
     adc_file = pathlib.Path(home) / gcloud.ADC_SUBPATH if home else None
     has_gcloud = shutil.which("gcloud", path=env.get("PATH")) is not None
-    return bool((adc_file and adc_file.exists()) or has_gcloud)
+    return bool(has_env_adc or (adc_file and adc_file.exists()) or has_gcloud)
 
 
 def _check_loas_type(

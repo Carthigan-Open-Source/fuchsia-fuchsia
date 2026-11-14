@@ -130,6 +130,35 @@ class SelectAuthMethodTest(unittest.TestCase):
             "oauth",
         )
 
+    @mock.patch.object(
+        loas,
+        "check_loas_restrictions",
+        autospec=True,
+        side_effect=loas.LoasError("missing gcert"),
+    )
+    def test_oauth_fallback_with_google_application_credentials_env(
+        self, _mock_loas: mock.Mock
+    ) -> None:
+        custom_adc = pathlib.Path(self.temp_dir.name) / "custom_adc.json"
+        env = {
+            "GOOGLE_APPLICATION_CREDENTIALS": str(custom_adc),
+            "PATH": "",
+        }
+        with self.assertRaises(ValueError):
+            select_auth_method.select_auth_method(
+                env=env,
+                cred_helper=self.cred_helper,
+            )
+
+        custom_adc.write_text("{}")
+        self.assertEqual(
+            select_auth_method.select_auth_method(
+                env=env,
+                cred_helper=self.cred_helper,
+            ),
+            "oauth",
+        )
+
     def test_is_user_based_property(self) -> None:
         self.assertTrue(select_auth_method.AuthType.LOAS.is_user_based)
         self.assertTrue(select_auth_method.AuthType.OAUTH.is_user_based)

@@ -471,8 +471,21 @@ class CachedAuthTypeTest(unittest.TestCase):
 
     def test_missing_file_or_key(self) -> None:
         self.assertIsNone(auth_env.cached_auth_type(self.fuchsia_dir))
-        self.config.write_text("loas_cert_type=unrestricted\n")
+        self.config.write_text("other_key=value\n")
         self.assertIsNone(auth_env.cached_auth_type(self.fuchsia_dir))
+
+    def test_legacy_loas_cert_type_fallback(self) -> None:
+        self.config.write_text("loas_cert_type=unrestricted\n")
+        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "loas")
+
+        self.config.write_text("loas_cert_type=restricted\n")
+        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "oauth")
+
+        self.config.write_text("loas_cert_type=unknown\n")
+        self.assertIsNone(auth_env.cached_auth_type(self.fuchsia_dir))
+
+        self.config.write_text("loas_cert_type=unrestricted\nauth_type=oauth\n")
+        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "oauth")
 
     def test_strips_whitespace_comments_and_quotes(self) -> None:
         for content in (

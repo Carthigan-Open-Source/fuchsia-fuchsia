@@ -18,10 +18,12 @@ import sys
 import tempfile
 import time
 import urllib.parse
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Sequence, TextIO
+from typing import Any, TextIO
 
 import registry
+from build.auth import auth_env
 
 _RUNTIME_DIR_ALT_RE = re.compile(rb"/([A-Za-z0-9_.+-]+)\.runtime_dir")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -36,6 +38,19 @@ _BAZEL_PROGRESS_RE = re.compile(
 
 class HostToolBuildError(RuntimeError):
     """Raised when a registered host tool cannot be resolved or built."""
+
+
+def _resolve_build_auth_type(
+    bazel_env: Mapping[str, str], fuchsia_dir: Path
+) -> str | None:
+    """Resolve effective build authentication type via build.auth.auth_env."""
+    try:
+        return auth_env.resolve_build_auth_type(
+            env=bazel_env,
+            fuchsia_dir=fuchsia_dir,
+        )
+    except (RuntimeError, ValueError):
+        return None
 
 
 def _extract_bazel_progress(line: str) -> str | None:
@@ -617,6 +632,7 @@ def _run_bazel_build_and_stage(
     no_build: bool = False,
     force_build: bool = False,
     rebuild_reason: str = "",
+    env: Mapping[str, str] | None = None,
 ) -> None:
     clean_label = target.lstrip("@")
     label_no_slashes = clean_label.removeprefix("//")
@@ -674,7 +690,7 @@ def _run_bazel_build_and_stage(
                 "Run 'fx set' first to configure a build directory."
             )
 
-    bazel_env = os.environ.copy()
+    bazel_env = dict(os.environ if env is None else env)
     existing_py = bazel_env.get("PYTHONPATH", "")
     bazel_env["PYTHONPATH"] = (
         f"{fuchsia_dir}:{existing_py}" if existing_py else str(fuchsia_dir)
@@ -682,13 +698,17 @@ def _run_bazel_build_and_stage(
     bazel_env["FX_BUILD_LOGDIR"] = bazel_env.get("FX_BUILD_LOGDIR") or str(
         build_dir
     )
-    if (
-        not bazel_env.get("FX_BUILD_RBE_AUTH_TYPE")
-        and Path(
-            "/google/src/head/depot/google3/devtools/blaze/bazel/credhelper/credhelper"
-        ).is_file()
-    ):
-        bazel_env["FX_BUILD_RBE_AUTH_TYPE"] = "loas"
+    resolved_auth = _resolve_build_auth_type(bazel_env, fuchsia_dir)
+    if resolved_auth:
+        rs_auth = auth_env.rs_auth_type(bazel_env)
+        bazel_env.update(
+            auth_env.make_auth_env(
+                rbe_auth=resolved_auth,
+                rs_auth=(
+                    resolved_auth if rs_auth == auth_env.NONE.value else rs_auth
+                ),
+            )
+        )
 
     bazel_build_args = [
         "--config=host",

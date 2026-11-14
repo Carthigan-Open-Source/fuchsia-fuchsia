@@ -770,7 +770,7 @@ class MainTest(unittest.TestCase):
 
         main_py_path = pathlib.Path(fx_main.__file__).resolve()
         if main_py_path.is_file():
-            pypath_entry = str(main_py_path.parent)
+            pypath_entry = f"{main_py_path.parent}:{main_py_path.parents[3]}"
             cmd_argv = [sys.executable, str(main_py_path), "sig-tool"]
         else:
             archive_path = next(p for p in main_py_path.parents if p.is_file())

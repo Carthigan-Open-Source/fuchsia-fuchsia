@@ -117,6 +117,7 @@ if (is_host) {
       "//build/rbe:*",
       "//build/resultstore:*",
       "//build/scripts:*",
+      "//tools/devshell/fx_cli:*",
     ]
     deps = [
       ":gcloud",

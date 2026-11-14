@@ -6,6 +6,12 @@
 ### Test expected behavior of optional features library
 
 BT_FILE_DEPS=(
+  "build/auth/apt.py"
+  "build/auth/auth_env.py"
+  "build/auth/gcloud.py"
+  "build/auth/gcloud_creds.py"
+  "build/auth/loas.py"
+  "build/auth/select_auth_method.py"
   "scripts/fx"
   "tools/devshell/fx_cli/__init__.py"
   "tools/devshell/fx_cli/builder.py"
@@ -169,7 +175,7 @@ TEST_python_optional_features_meta_matches_bash() {
 
   local py_summary
   py_summary="$(
-    PYTHONPATH="${BT_TEMP_DIR}/tools/devshell/fx_cli" python3 -c '
+    PYTHONPATH="${BT_TEMP_DIR}/tools/devshell/fx_cli:${BT_TEMP_DIR}" python3 -c '
 import pathlib
 import sys
 import fx_builtins

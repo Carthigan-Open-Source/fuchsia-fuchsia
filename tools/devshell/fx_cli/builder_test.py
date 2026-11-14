@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 import builder
+from build.auth import auth_env
 
 
 def _git_blob_sha1(data: bytes) -> str:
@@ -27,6 +28,13 @@ class BuilderTest(unittest.TestCase):
         self.fuchsia_dir = Path(self._tmp.name)
         (self.fuchsia_dir / ".fx-root").write_text("", encoding="utf-8")
         (self.fuchsia_dir / "out").mkdir(parents=True, exist_ok=True)
+        self._resolve_auth_patcher = mock.patch.object(
+            auth_env,
+            "resolve_build_auth_type",
+            return_value=auth_env.LOAS.value,
+        )
+        self.mock_resolve_auth = self._resolve_auth_patcher.start()
+        self.addCleanup(self._resolve_auth_patcher.stop)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -1167,6 +1175,121 @@ done
 
         with self.assertRaises(SystemExit):
             builder.main(["--no-build", "--build", "my-tool"])
+
+    def test_run_bazel_build_resolves_auth_env(self) -> None:
+        build_dir = self.fuchsia_dir / "out/default"
+        bazel_top_dir = build_dir / "gen/build/bazel"
+        output_base = bazel_top_dir / "output_base"
+        (bazel_top_dir / "workspace").mkdir(parents=True, exist_ok=True)
+        bin_dir = (
+            output_base
+            / "execroot/_main/bazel-out/x86_64-opt/bin/tools/my_tool"
+        )
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        built_bin = bin_dir / "my-tool"
+        built_bin.write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
+        built_bin.chmod(0o755)
+
+        captured_env_file = self.fuchsia_dir / "captured_auth_env.txt"
+        bazel_bin = bazel_top_dir / "bazel"
+        bazel_bin.write_text(
+            f"""#!/bin/bash
+set -euo pipefail
+env > "{captured_env_file}"
+for arg in "$@"; do
+  case "${{arg}}" in
+    --build_event_json_file=*)
+      bep_file="${{arg#--build_event_json_file=}}"
+      printf '{{"id":{{"targetCompleted":{{}}}},"namedSetOfFiles":{{"files":[{{"uri":"file://{built_bin}"}}]}}}}\\n' > "${{bep_file}}"
+      ;;
+  esac
+done
+""",
+            encoding="utf-8",
+        )
+        bazel_bin.chmod(0o755)
+
+        install_dir = self.fuchsia_dir / "out/_fx_host_tools"
+        stamp_file = install_dir / ".stamps/my-tool.stamp"
+
+        self.mock_resolve_auth.return_value = auth_env.OAUTH.value
+        builder._run_bazel_build_and_stage(
+            fuchsia_dir=self.fuchsia_dir,
+            cmd_name="my-tool",
+            target="//tools/my_tool:my-tool",
+            install_dir=install_dir,
+            stamp_file=stamp_file,
+            expected_stamp="stamp",
+            build_dir=build_dir,
+            stderr=io.StringIO(),
+            env={},
+        )
+        captured_env = dict(
+            line.split("=", 1)
+            for line in captured_env_file.read_text(
+                encoding="utf-8"
+            ).splitlines()
+            if "=" in line
+        )
+        self.assertEqual(
+            auth_env.rbe_auth_type(captured_env), auth_env.OAUTH.value
+        )
+        self.assertEqual(
+            auth_env.rs_auth_type(captured_env), auth_env.OAUTH.value
+        )
+
+        # Explicit ResultStore auth is preserved when RBE auth resolves.
+        builder._run_bazel_build_and_stage(
+            fuchsia_dir=self.fuchsia_dir,
+            cmd_name="my-tool",
+            target="//tools/my_tool:my-tool",
+            install_dir=install_dir,
+            stamp_file=stamp_file,
+            expected_stamp="stamp",
+            build_dir=build_dir,
+            stderr=io.StringIO(),
+            env=auth_env.make_auth_env(rs_auth=auth_env.LOAS),
+        )
+        captured_env = dict(
+            line.split("=", 1)
+            for line in captured_env_file.read_text(
+                encoding="utf-8"
+            ).splitlines()
+            if "=" in line
+        )
+        self.assertEqual(
+            auth_env.rbe_auth_type(captured_env), auth_env.OAUTH.value
+        )
+        self.assertEqual(
+            auth_env.rs_auth_type(captured_env), auth_env.LOAS.value
+        )
+
+        # RuntimeError during auth resolution is ignored and preserves env.
+        self.mock_resolve_auth.side_effect = RuntimeError("no auth")
+        builder._run_bazel_build_and_stage(
+            fuchsia_dir=self.fuchsia_dir,
+            cmd_name="my-tool",
+            target="//tools/my_tool:my-tool",
+            install_dir=install_dir,
+            stamp_file=stamp_file,
+            expected_stamp="stamp",
+            build_dir=build_dir,
+            stderr=io.StringIO(),
+            env=auth_env.make_auth_env(rs_auth=auth_env.LOAS),
+        )
+        captured_env = dict(
+            line.split("=", 1)
+            for line in captured_env_file.read_text(
+                encoding="utf-8"
+            ).splitlines()
+            if "=" in line
+        )
+        self.assertEqual(
+            auth_env.rbe_auth_type(captured_env), auth_env.NONE.value
+        )
+        self.assertEqual(
+            auth_env.rs_auth_type(captured_env), auth_env.LOAS.value
+        )
 
 
 if __name__ == "__main__":

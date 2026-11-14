@@ -390,17 +390,19 @@ function get_auth_type() {
   then
     # Print the cached value
     local cached_auth
-    cached_auth=$(grep "^auth_type=" "$auth_config" | cut -d"=" -f2)
+    cached_auth="$(grep "^auth_type=" "$auth_config" | cut -d"=" -f2 || true)"
     if [[ -n "$cached_auth" ]]; then
       echo "$cached_auth"
       return
     fi
     # Fallback/migration for older cached build-auth files with "loas_cert_type"
-    cached_auth=$(grep "^loas_cert_type=" "$auth_config" | cut -d"=" -f2)
+    cached_auth="$(grep "^loas_cert_type=" "$auth_config" | cut -d"=" -f2 || true)"
     if [[ "$cached_auth" == "unrestricted" ]]; then
+      echo "auth_type=loas" > "$auth_config"
       echo "loas"
       return
     elif [[ "$cached_auth" == "restricted" ]]; then
+      echo "auth_type=oauth" > "$auth_config"
       echo "oauth"
       return
     fi

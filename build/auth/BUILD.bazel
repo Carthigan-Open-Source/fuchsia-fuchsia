@@ -17,6 +17,7 @@ py_library(
         "//build/rbe:__pkg__",
         "//build/resultstore:__pkg__",
         "//build/scripts:__pkg__",
+        "//tools/devshell/fx_cli:__pkg__",
     ],
     deps = [
         ":gcloud",

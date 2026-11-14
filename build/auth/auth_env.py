@@ -210,12 +210,19 @@ def cached_auth_type(fuchsia_dir: Path) -> str | None:
         text = (fuchsia_dir / _BUILD_AUTH_CONFIG).read_text(errors="replace")
     except OSError:
         return None
+    legacy_auth: str | None = None
     for line in text.splitlines():
         key, _, value = line.partition("#")[0].partition("=")
+        key = key.strip()
         value = value.strip().strip("'\"")
-        if key.strip() == "auth_type" and value:
+        if key == "auth_type" and value:
             return value
-    return None
+        if key == "loas_cert_type":
+            if value == "unrestricted":
+                legacy_auth = AuthType.LOAS.value
+            elif value == "restricted":
+                legacy_auth = AuthType.OAUTH.value
+    return legacy_auth
 
 
 def _probe_system_auth_type(env: Mapping[str, str]) -> AuthType:
