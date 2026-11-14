@@ -6,7 +6,7 @@
 
 #include <fidl/fuchsia.feedback/cpp/fidl.h>
 #include <fidl/fuchsia.mem/cpp/fidl.h>
-#include <fuchsia/time/cpp/fidl.h>
+#include <fidl/fuchsia.time/cpp/fidl.h>
 #include <lib/fpromise/result.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/clock.h>
@@ -220,7 +220,7 @@ class CrashReporterTest : public UnitTestFixture {
 
     if (const zx_status_t status =
             clock_handle_.signal(/*clear_mask=*/0,
-                                 /*set_mask=*/fuchsia::time::SIGNAL_UTC_CLOCK_LOGGING_QUALITY);
+                                 /*set_mask=*/fuchsia_time::kSignalUtcClockLoggingQuality);
         status != ZX_OK) {
       FX_PLOGS(FATAL, status) << "Failed to sync clock";
     }

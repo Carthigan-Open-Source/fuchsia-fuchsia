@@ -183,7 +183,7 @@ source_set("utc_clock_ready_watcher") {
   ]
 
   deps = [
-    "//sdk/fidl/fuchsia.time:fuchsia.time_hlcpp",
+    "//sdk/fidl/fuchsia.time:fuchsia.time_cpp",
     "//sdk/lib/syslog/cpp",
   ]
 }
