@@ -330,48 +330,11 @@ impl SortByU64 for AllocatorKey {
     }
 }
 
-const EXTENT_HASH_BUCKET_SIZE: BlockSize = BlockSize::SIZE_1MIB;
-
-pub struct AllocatorKeyPartitionIterator {
-    device_range: Range<u64>,
-}
-
-impl Iterator for AllocatorKeyPartitionIterator {
-    type Item = u64;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.device_range.start >= self.device_range.end {
-            None
-        } else {
-            let start = self.device_range.start;
-            self.device_range.start = start.saturating_add(EXTENT_HASH_BUCKET_SIZE.get());
-            let end = std::cmp::min(self.device_range.start, self.device_range.end);
-            let key = AllocatorKey { device_range: Extent(start..end) };
-            let hash = crate::stable_hash::stable_hash(key);
-            Some(hash)
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = if self.device_range.start >= self.device_range.end {
-            0
-        } else {
-            let diff = self.device_range.end - self.device_range.start;
-            let count = EXTENT_HASH_BUCKET_SIZE.align_up_to_blocks(diff);
-            usize::try_from(count).unwrap_or(usize::MAX)
-        };
-        (len, Some(len))
-    }
-}
-
-impl ExactSizeIterator for AllocatorKeyPartitionIterator {}
-
 impl FuzzyHash for AllocatorKey {
     fn fuzzy_hash(&self) -> impl ExactSizeIterator<Item = u64> {
-        AllocatorKeyPartitionIterator {
-            device_range: EXTENT_HASH_BUCKET_SIZE.align_down(self.device_range.start)
-                ..EXTENT_HASH_BUCKET_SIZE.align_up(self.device_range.end).unwrap_or(u64::MAX),
-        }
+        // The allocator only uses FullScan and FullRange queries, which never consult bloom
+        // filters.
+        std::iter::empty()
     }
 
     fn is_range_key(&self) -> bool {
@@ -2411,16 +2374,16 @@ impl<'a> Flusher<'a> {
         let txn_options = Self::txn_options();
 
         let layer_set = self.allocator.tree.immutable_layer_set();
-        let total_len = layer_set.sum_len();
         {
             let start_time = std::time::Instant::now();
             let merged_layer_count = layer_set.layers.len();
             let mut merger = layer_set.merger();
             let iter = self.allocator.filter(merger.query(Query::FullScan).await?, true).await?;
             let iter = CoalescingIterator::new(iter).await?;
+            // The allocator never consults bloom filters, so omit them.
             let bytes_written = compact_with_iterator(
                 iter,
-                total_len,
+                None,
                 DirectWriter::new(&layer_object_handle, txn_options).await,
                 layer_object_handle.block_size(),
                 Some(self.fs.journal().get_compaction_yielder()),
@@ -2533,13 +2496,14 @@ mod tests {
     use crate::lsm_tree::types::{
         CoalescingIterator, FuzzyHash as _, Item, ItemRef, LayerIterator, LayerKey as _,
     };
-    use crate::lsm_tree::{LSMTree, Query};
+    use crate::lsm_tree::{
+        BloomFilterOptions, LSMTree, Query, compact_with_iterator, layers_from_handles,
+    };
     use crate::object_handle::{ObjectHandle, WriteObjectHandle};
     use crate::object_store::allocator::merge::merge;
-    use crate::object_store::allocator::{
-        Allocator, AllocatorKey, AllocatorValue, EXTENT_HASH_BUCKET_SIZE,
-    };
+    use crate::object_store::allocator::{Allocator, AllocatorKey, AllocatorValue};
     use crate::object_store::extent::MIN_BLOCK_SIZE;
+    use crate::object_store::journal::CompactionYielder;
     use crate::object_store::transaction::{
         Options, ReservationOptions, TRANSACTION_METADATA_MAX_AMOUNT, lock_keys,
     };
@@ -2550,7 +2514,9 @@ mod tests {
     };
     use crate::range::RangeExt;
     use crate::serialized_types::{LATEST_VERSION, Versioned};
-    use crate::testing;
+    use crate::testing::fake_object::{FakeObject, FakeObjectHandle};
+    use crate::testing::writer::Writer;
+    use crate::testing::{self};
     use anyhow::bail;
     use bincode::Options as _;
     use fuchsia_async as fasync;
@@ -2570,31 +2536,51 @@ mod tests {
         assert!(AllocatorKey { device_range: (0..100).into() }.is_range_key());
     }
 
-    #[test]
-    fn test_allocator_key_fuzzy_hash_len() {
+    #[fuchsia::test]
+    async fn test_allocator_layers_have_no_bloom_filter() {
         let key = AllocatorKey { device_range: (0..512).into() };
         let mut iter = key.fuzzy_hash();
-        assert_eq!(iter.len(), 1);
-        assert_eq!(iter.size_hint(), (1, Some(1)));
-        assert!(iter.next().is_some());
         assert_eq!(iter.len(), 0);
-        assert_eq!(iter.size_hint(), (0, Some(0)));
         assert_eq!(iter.next(), None);
 
-        let key = AllocatorKey { device_range: (0..3 * EXTENT_HASH_BUCKET_SIZE).into() };
-        let mut iter = key.fuzzy_hash();
-        assert_eq!(iter.len(), 3);
-        assert_eq!(iter.size_hint(), (3, Some(3)));
-        assert!(iter.next().is_some());
-        assert_eq!(iter.len(), 2);
-        assert_eq!(iter.size_hint(), (2, Some(2)));
-        assert!(iter.next().is_some());
-        assert_eq!(iter.len(), 1);
-        assert_eq!(iter.size_hint(), (1, Some(1)));
-        assert!(iter.next().is_some());
-        assert_eq!(iter.len(), 0);
-        assert_eq!(iter.size_hint(), (0, Some(0)));
-        assert_eq!(iter.next(), None);
+        let (fs, allocator) = test_fs().await;
+        allocator.flush().await.expect("flush failed");
+        let legacy_layer_object = Arc::new(FakeObject::new());
+        {
+            let layer_set = allocator.tree().immutable_layer_set();
+            assert!(!layer_set.layers.is_empty());
+            for layer in &layer_set.layers {
+                assert!(!layer.has_bloom_filter());
+            }
+
+            // Simulate a pre-existing on-disk allocator layer file written with a bloom filter
+            // before this change and verify that `fsck` still succeeds.
+            let legacy_handle =
+                FakeObjectHandle::new_with_block_size(legacy_layer_object.clone(), fs.block_size());
+            let mut merger = layer_set.merger();
+            let iter = merger.query(Query::FullScan).await.expect("query failed");
+            compact_with_iterator(
+                iter,
+                Some(BloomFilterOptions { num_items: layer_set.sum_len() }),
+                Writer::new(&legacy_handle).await,
+                fs.block_size(),
+                None::<CompactionYielder<'_>>,
+            )
+            .await
+            .expect("compact_with_iterator failed");
+        }
+
+        let legacy_layers = layers_from_handles([FakeObjectHandle::new_with_block_size(
+            legacy_layer_object,
+            fs.block_size(),
+        )])
+        .await
+        .expect("layers_from_handles failed");
+        assert!(legacy_layers[0].has_bloom_filter());
+        allocator.tree().set_layers(legacy_layers);
+        fsck(fs.clone()).await.expect("fsck failed");
+
+        fs.close().await.expect("close failed");
     }
 
     #[test]

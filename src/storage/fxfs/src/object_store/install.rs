@@ -9,7 +9,7 @@
 
 use crate::errors::FxfsError;
 use crate::filesystem::FxFilesystemBuilder;
-use crate::lsm_tree::persistent_layer::PersistentLayerWriter;
+use crate::lsm_tree::persistent_layer::{BloomFilterOptions, PersistentLayerWriter};
 use crate::lsm_tree::skip_list_layer::SkipListLayer;
 use crate::lsm_tree::types::{Item, ItemRef, Layer, LayerIterator, LayerWriter as _};
 use crate::lsm_tree::{LayerSet, Query, layer_from_handle};
@@ -189,7 +189,12 @@ impl ObjectStore {
             // than are in the current layer set so `num_items` will likely be too small here. We
             // should calculate the correct amount ahead of time before emitting the object records.
             let num_items = inner_layer_set.sum_len();
-            let mut writer = PersistentLayerWriter::new(writer, num_items, fs.block_size()).await?;
+            let mut writer = PersistentLayerWriter::new(
+                writer,
+                Some(BloomFilterOptions { num_items }),
+                fs.block_size(),
+            )
+            .await?;
             let mut merger = inner_layer_set.merger();
             let mut iter =
                 ExtentMappingIterator::new(merger.query(Query::FullScan).await?, extents)?;

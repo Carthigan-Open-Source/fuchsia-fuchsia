@@ -3,7 +3,9 @@
 // found in the LICENSE file.
 
 use crate::lsm_tree::types::{LayerIterator, MergeableKey, Value};
-use crate::lsm_tree::{LSMTree, LockedLayer, Query, Yielder, compact_with_iterator};
+use crate::lsm_tree::{
+    BloomFilterOptions, LSMTree, LockedLayer, Query, Yielder, compact_with_iterator,
+};
 use crate::object_handle::WriteBytes;
 use crate::object_store::journal;
 use anyhow::{Context, Error};
@@ -90,15 +92,17 @@ where
         let start_time = std::time::Instant::now();
         let merged_layer_count = layer_set.layers.len();
         let block_size = writer.block_size();
-        let total_len = layer_set.sum_len();
+        let bloom_filter_options = Some(BloomFilterOptions { num_items: layer_set.sum_len() });
         let mut merger = layer_set.merger();
         let iter = merger.query(Query::FullScan).await?;
         let bytes_written = if layers_to_keep.is_empty() {
             let major_iter = LSMTree::<K, V>::major_iter(iter).await?;
-            compact_with_iterator(major_iter, total_len, writer, block_size, yielder).await
+            compact_with_iterator(major_iter, bloom_filter_options, writer, block_size, yielder)
+                .await
         } else {
             let minor_iter = LSMTree::<K, V>::minor_iter(iter, &layers_to_keep).await?;
-            compact_with_iterator(minor_iter, total_len, writer, block_size, yielder).await
+            compact_with_iterator(minor_iter, bloom_filter_options, writer, block_size, yielder)
+                .await
         }
         .context("ObjectStore::flush")?;
 

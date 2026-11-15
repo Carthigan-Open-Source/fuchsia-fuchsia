@@ -41,7 +41,8 @@ pub trait FuzzyHash: Hash + Sized {
     /// suffices, in which case None is returned and the hash value of `self` should be checked.
     /// Note that in general only a small number of partitions (e.g. 2) should be checked at once.
     /// Queries checking too many partitions will fall back to returning true from bloom filter
-    /// checks to avoid degenerate performance.
+    /// checks to avoid degenerate performance.  Keys that return an empty iterator are never
+    /// filtered (bloom filter checks always return `Maybe` for them).
     fn fuzzy_hash(&self) -> impl ExactSizeIterator<Item = u64>;
 
     /// Returns whether the type is a range-based key. Used to prevent use of range-based keys as

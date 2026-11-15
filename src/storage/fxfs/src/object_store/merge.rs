@@ -191,7 +191,9 @@ pub fn merge(
 mod tests {
     use super::merge;
     use crate::checksum::Checksums;
-    use crate::lsm_tree::persistent_layer::{PersistentLayer, PersistentLayerWriter};
+    use crate::lsm_tree::persistent_layer::{
+        BloomFilterOptions, PersistentLayer, PersistentLayerWriter,
+    };
     use crate::lsm_tree::types::{
         Item, LayerIterator, LayerWriter, MaybeContainsKey, MergeableKey, Value,
     };
@@ -1869,7 +1871,7 @@ mod tests {
         let write_handle = FakeObjectHandle::new(object.clone());
         let mut writer = PersistentLayerWriter::<_, ObjectKey, ObjectValue>::new(
             Writer::new(&write_handle).await,
-            num_items,
+            Some(BloomFilterOptions { num_items }),
             BlockSize::SIZE_512B,
         )
         .await

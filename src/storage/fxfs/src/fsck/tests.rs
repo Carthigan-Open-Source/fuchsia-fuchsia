@@ -6,7 +6,7 @@ use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem, Syn
 use crate::fsck::errors::{FsckError, FsckFatal, FsckIssue, FsckWarning};
 use crate::fsck::{FsckOptions, fsck_volume_with_options, fsck_with_options};
 use crate::lsm_tree::Query;
-use crate::lsm_tree::persistent_layer::PersistentLayerWriter;
+use crate::lsm_tree::persistent_layer::{BloomFilterOptions, PersistentLayerWriter};
 use crate::lsm_tree::types::{
     CoalescingIterator, Item, ItemRef, Key, LayerIterator, LayerWriter, Value,
 };
@@ -182,7 +182,7 @@ async fn install_items_in_store<K: Key, V: Value>(
     {
         let mut writer = PersistentLayerWriter::<_, K, V>::new(
             Writer::new(&layer_handle).await,
-            items.as_ref().len(),
+            Some(BloomFilterOptions { num_items: items.as_ref().len() }),
             filesystem.block_size(),
         )
         .await
@@ -374,7 +374,7 @@ async fn test_malformed_allocation() {
             let mut writer =
                 PersistentLayerWriter::<_, AllocatorKey, AllocatorValue>::new_with_version(
                     Writer::new(&layer_handle).await,
-                    1,
+                    None,
                     fs.block_size(),
                     OLD_KEY_SERIALIZATION_VERSION,
                 )
@@ -4291,7 +4291,7 @@ async fn test_full_disk(read_only: bool) {
         {
             let mut writer = PersistentLayerWriter::<_, AllocatorKey, AllocatorValue>::new(
                 Writer::new(&layer_handle).await,
-                1,
+                None,
                 fs.block_size(),
             )
             .await
@@ -4680,94 +4680,6 @@ async fn test_overwrite_extent_flag_not_set() {
 }
 
 #[fuchsia::test]
-async fn test_invalid_bloom_filter_for_allocator() {
-    let mut test = FsckTest::new().await;
-
-    {
-        let fs = test.filesystem();
-        let root_store = fs.root_store();
-        let device = fs.device();
-
-        let mut transaction = fs
-            .root_store()
-            .new_transaction(lock_keys![], Options::default())
-            .await
-            .expect("new_transaction failed");
-        let layer_handle = ObjectStore::create_object(
-            &root_store,
-            &mut transaction,
-            HandleOptions::default(),
-            None,
-        )
-        .await
-        .expect("create_object failed");
-        transaction.commit().await.expect("commit failed");
-
-        {
-            // Fill persistent layers with enough items to start using bloom filter. The following
-            // value was chosen from trial and error. The minimum number of items to add is
-            // complicated to calculate. It depends on the serialized size of the item,
-            // `MINIMUM_DATA_BLOCKS_FOR_BLOOM_FILTER`, and `fs.block_size()`. See the
-            // `PersistentLayerWriter`'s implementation of`LayerWriter::write(..)` for details of
-            // of how the items are written to the persistent layer.
-            let item_count = 3000;
-            let mut items: Vec<Item<AllocatorKey, AllocatorValue>> = vec![];
-            for i in 0..item_count as u64 {
-                // The range per item needs to be disjoint to avoid them being merged.
-                items.push(Item::new(
-                    AllocatorKey {
-                        device_range: ((2 * i * 100 * 512)..(2 * i + 1) * 100 * 512).into(),
-                    },
-                    AllocatorValue::Abs { count: 1, owner_object_id: 1 },
-                ));
-            }
-
-            let mut writer = PersistentLayerWriter::<_, AllocatorKey, AllocatorValue>::new(
-                Writer::new(&layer_handle).await,
-                items.len(),
-                fs.block_size(),
-            )
-            .await
-            .expect("Writer::new failed");
-
-            // Write the items into the layer - requires a minimum amount of items before the bloom
-            // filter is used.
-            for item in AsRef::<Vec<Item<AllocatorKey, AllocatorValue>>>::as_ref(&items) {
-                writer.write(item.as_item_ref()).await.expect("write failed");
-            }
-
-            // Corrupt the bloom filter by clearing it. This will cause the filter to report that
-            // no items exist.
-            writer.bloom_filter().clear();
-
-            writer.complete().await.expect("flush failed");
-        }
-        let mut allocator_info = fs.allocator().info();
-        allocator_info.layers.push(layer_handle.object_id());
-        let mut allocator_info_vec = vec![];
-        allocator_info.serialize_with_version(&mut allocator_info_vec).expect("serialize failed");
-        let mut buf = device.allocate_buffer(allocator_info_vec.len()).await;
-        buf.copy_from_slice(&allocator_info_vec[..]);
-
-        let handle = ObjectStore::open_object(
-            &root_store,
-            fs.allocator().object_id(),
-            HandleOptions::default(),
-            None,
-        )
-        .await
-        .expect("open allocator handle failed");
-        let mut transaction = handle.new_transaction().await.expect("new_transaction failed");
-        handle.txn_write(&mut transaction, 0, buf.as_ref()).await.expect("txn_write failed");
-        transaction.commit().await.expect("commit failed");
-    }
-
-    test.remount().await.expect("remount failed");
-    test.run(TestOptions::default()).await.expect_err("Fsck should fail");
-    assert_matches!(test.errors()[..], [FsckIssue::Fatal(FsckFatal::InvalidBloomFilter(..))]);
-}
-
-#[fuchsia::test]
 async fn test_invalid_bloom_filter_for_volume() {
     let mut test = FsckTest::new().await;
 
@@ -4818,7 +4730,7 @@ async fn test_invalid_bloom_filter_for_volume() {
 
             let mut writer = PersistentLayerWriter::<_, ObjectKey, ObjectValue>::new(
                 Writer::new(&layer_handle).await,
-                items.len(),
+                Some(BloomFilterOptions { num_items: items.len() }),
                 fs.block_size(),
             )
             .await
@@ -4832,7 +4744,7 @@ async fn test_invalid_bloom_filter_for_volume() {
 
             // Corrupt the bloom filter by clearing it. This will cause the filter to report that
             // no items exist.
-            writer.bloom_filter().clear();
+            writer.bloom_filter().unwrap().clear();
 
             writer.complete().await.expect("flush failed");
         }

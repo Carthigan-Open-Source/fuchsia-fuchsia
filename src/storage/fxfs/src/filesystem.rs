@@ -3038,7 +3038,7 @@ mod tests {
 
             let writer = PersistentLayerWriter::<_, ObjectKey, ObjectValue>::new_with_version(
                 DirectWriter::new(&old_layer, Options::default()).await,
-                0,
+                None,
                 fs.block_size(),
                 EARLIEST_SUPPORTED_VERSION,
             )

@@ -870,7 +870,9 @@ pub(super) fn merge_into<K: Coalesce<V> + Debug + OrdLowerBound, V: Debug>(
 mod tests {
     use super::ItemOp::{Discard, Keep, Replace};
     use super::{MergeLayerIterator, MergeResult, Merger};
-    use crate::lsm_tree::persistent_layer::{PersistentLayer, PersistentLayerWriter};
+    use crate::lsm_tree::persistent_layer::{
+        BloomFilterOptions, PersistentLayer, PersistentLayerWriter,
+    };
     use crate::lsm_tree::skip_list_layer::SkipListLayer;
     use crate::lsm_tree::types::{
         Coalesce, FuzzyHash, Item, ItemRef, Key, Layer, LayerIterator, LayerKey, LayerWriter,
@@ -1876,7 +1878,7 @@ mod tests {
         let write_handle = FakeObjectHandle::new(object.clone());
         let mut writer = PersistentLayerWriter::<_, K, V>::new(
             Writer::new(&write_handle).await,
-            items.len(),
+            Some(BloomFilterOptions { num_items: items.len() }),
             BlockSize::SIZE_512B,
         )
         .await
