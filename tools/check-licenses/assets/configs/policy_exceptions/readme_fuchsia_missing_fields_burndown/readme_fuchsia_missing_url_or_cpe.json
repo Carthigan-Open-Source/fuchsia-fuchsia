@@ -10,10 +10,6 @@
                     "prebuilt/third_party/llvm/linux-arm64",
                     "prebuilt/third_party/llvm/linux-x64",
                     "src/security/bin/root_ssl_certificates/third_party/cert",
-                    "src/starnix/lib/third_party/rust_netlink",
-                    "src/starnix/lib/third_party/rust_netlink/netlink_packet_core",
-                    "src/starnix/lib/third_party/rust_netlink/netlink_packet_generic",
-                    "src/starnix/lib/third_party/rust_netlink/netlink_packet_route",
                     "third_party/abseil-cpp",
                     "zircon/scripts"
                 ]

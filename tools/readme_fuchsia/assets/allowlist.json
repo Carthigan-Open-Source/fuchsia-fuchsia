@@ -5,10 +5,6 @@
         "vendor/"
     ],
     "ignored_files": [
-        "src/starnix/lib/third_party/rust_netlink/README.fuchsia",
-        "src/starnix/lib/third_party/rust_netlink/netlink_packet_core/README.fuchsia",
-        "src/starnix/lib/third_party/rust_netlink/netlink_packet_generic/README.fuchsia",
-        "src/starnix/lib/third_party/rust_netlink/netlink_packet_route/README.fuchsia",
         "third_party/Vulkan-Loader/README.fuchsia",
         "third_party/Vulkan-Tools/README.fuchsia",
         "third_party/abseil-cpp/README.fuchsia",
