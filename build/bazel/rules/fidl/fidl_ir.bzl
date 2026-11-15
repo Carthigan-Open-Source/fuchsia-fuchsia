@@ -35,6 +35,12 @@ def _fidlc_impl(ctx):
     response_file = ctx.actions.declare_file("%s.args" % file_basename)
     libraries_file = ctx.actions.declare_file("%s.libraries" % file_basename)
     json_representation = ctx.actions.declare_file("%s.fidl.json" % file_basename)
+    fidlc_outputs = [json_representation]
+    index_json_files = []
+    if "output_index_json" in ctx.attr.experimental_flags:
+        index_json_representation = ctx.actions.declare_file("%s.fidl.index.json" % file_basename)
+        fidlc_outputs.append(index_json_representation)
+        index_json_files.append(index_json_representation)
 
     dep_libraries = [dep[FidlLibraryInfo].libraries_file for dep in ctx.attr.deps]
     srcs_depset = depset(
@@ -79,11 +85,11 @@ def _fidlc_impl(ctx):
         executable = ctx.executable._fidlc,
         arguments = ["@" + response_file.path],
         inputs = [response_file] + srcs_depset.to_list(),
-        outputs = [json_representation],
+        outputs = fidlc_outputs,
         mnemonic = "Fidlc",
     )
 
-    return [
+    providers = [
         DefaultInfo(files = depset([json_representation])),
         FidlLibraryInfo(
             name = library_name,
@@ -91,6 +97,9 @@ def _fidlc_impl(ctx):
             libraries_file = libraries_file,
         ),
     ]
+    if index_json_files:
+        providers.append(OutputGroupInfo(index_json = depset(index_json_files)))
+    return providers
 
 _fidlc = rule(
     doc = "Runs the FIDL compiler to generate the FIDL IR.",
@@ -286,6 +295,13 @@ _fidl_lint = rule(
 # LINT.ThenChange(//build/fidl/fidl_library.gni:lint)
 
 def _validated_ir_file_impl(ctx):
+    output_groups = {
+        "_validation": depset(ctx.files.validation_targets),
+    }
+    if OutputGroupInfo in ctx.attr.unvalidated_file:
+        unvalidated_output_groups = ctx.attr.unvalidated_file[OutputGroupInfo]
+        if hasattr(unvalidated_output_groups, "index_json"):
+            output_groups["index_json"] = unvalidated_output_groups.index_json
     return [
         # Allow the target to be used as the IR file.
         ctx.attr.unvalidated_file[DefaultInfo],
@@ -293,7 +309,7 @@ def _validated_ir_file_impl(ctx):
         # as a `deps` by `_fidlc()`.
         ctx.attr.unvalidated_file[FidlLibraryInfo],
         # Ensure the `validation_targets` are built.
-        OutputGroupInfo(_validation = depset(ctx.files.validation_targets)),
+        OutputGroupInfo(**output_groups),
     ]
 
 _validated_ir_file = rule(
@@ -407,6 +423,15 @@ def fidl_ir(
             name = name,
             unvalidated_file = fidlc_target_name,
             validation_targets = [lint_target_name, validate_json_target_name],
+            testonly = testonly,
+            visibility = visibility,
+        )
+
+    if "output_index_json" in experimental_flags:
+        native.filegroup(
+            name = "%s_index_json" % name,
+            srcs = [fidlc_target_name if skip_linting_and_validation else name],
+            output_group = "index_json",
             testonly = testonly,
             visibility = visibility,
         )
