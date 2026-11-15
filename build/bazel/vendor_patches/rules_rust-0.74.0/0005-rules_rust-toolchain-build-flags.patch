@@ -1,0 +1,527 @@
+Subject: [rules_rust] Support opt-out toolchain flags and response files
+
+Upstream rules_rust has three limitations when managing default and
+per-target compiler flags via Starlark rules and generated response
+files:
+
+1. `toolchain.extra_rustc_flags_for_crate_types` is applied
+   unconditionally, leaking target-only crate-type flags (e.g. `bin` or
+   `cdylib` flags) into exec-configuration host tools such as
+   `process_wrapper` and build scripts (unlike `extra_rustc_flags`,
+   which already distinguishes exec vs non-exec).
+2. `rust_toolchain` provides no feature gate for individual targets to
+   opt out of toolchain-level `extra_rustc_flags`,
+   `extra_exec_rustc_flags`, `extra_rustc_flags_for_crate_types`, and
+   `env` when replacing toolchain defaults with a target-computed subset.
+3. Passing generated `@response_file` arguments via
+   `rustc_flags = ["@$(location :rsp)"]` breaks Bazel RBE path mapping
+   (`--experimental_output_paths=strip`) and is not inherited by
+   `rust_test(crate = ...)` or `rustdoc`:
+   - `$(location ...)` expands during analysis to a plain string
+     containing the unmapped configuration directory (e.g.
+     `@bazel-out/k8-opt-ST-<hash>/bin/pkg/rsp`), which Bazel's `Args`
+     cannot rewrite to `@bazel-out/cfg/bin/pkg/rsp` when staging a
+     path-mapped RBE sandbox. Consequently, `has_location_expansion()`
+     disables `supports-path-mapping`, losing cross-transition RBE
+     cache hits.
+   - Passing `File` artifacts directly to
+     `rustc_flags.add_all(..., format_each = "@%s")` defers path
+     formatting to execution time so `--experimental_output_paths=strip`
+     rewrites both the sandbox input path and the `@%s` argument while
+     keeping `supports-path-mapping` enabled.
+
+This patch:
+- Guards `toolchain.extra_rustc_flags_for_crate_types` with
+  `if not is_exec`.
+- Adds an optional `extra_rustc_flags_feature` (`attr.string`) to
+  `rust_toolchain` to omit toolchain `extra_*_rustc_flags*` and `env`
+  (leaving `//rust/settings:extra_*` unaffected) when that feature is in
+  `ctx.disabled_features`, propagating `disable_extra_rustc_flags` via
+  `CrateInfo` to wrapped `rust_test`, `rustdoc`, and `rustdoc_test`
+  targets.
+- Adds two `File`-backed response-file attributes to `rust_*` rules and
+  `CrateInfo` to preserve `rustc`'s last-wins lint flag precedence around
+  `rust_flags` (`lint_config`):
+    1. `default_rustc_flags_files` (surviving defaults when toolchain
+       defaults are disabled, before `extra_rustc_flags` and `lint_config`)
+    2. `collect_extra_rustc_flags()` (toolchain defaults on fast path, plus
+       CLI `//rust/settings:extra_*` and `unstable_rust_features_config`)
+    3. `rust_flags` (`lint_config`, `--test`)
+    4. `rustc_flags_files` (target-specific flags overriding `lint_config`)
+    5. `rustc_flags` (explicit target string flags)
+  and forwards `--cfg` entries from response files to `_collect_cfgs`
+  via `TemplateVariableInfo` (`RUSTC_FLAGS_FILE_CFGS`).
+---
+diff --git a/third_party/bazel_vendor/rules_rust+/rust/private/common.bzl b/third_party/bazel_vendor/rules_rust+/rust/private/common.bzl
+index 81b58acc0dd..21551d4c5d7 100644
+--- a/third_party/bazel_vendor/rules_rust+/rust/private/common.bzl
++++ b/third_party/bazel_vendor/rules_rust+/rust/private/common.bzl
+@@ -61,6 +61,16 @@ def _create_crate_info(**kwargs):
+         kwargs.update({"extra_named_deps": depset([])})
+     if not "rustc_env_files" in kwargs:
+         kwargs.update({"rustc_env_files": []})
++    if not "default_rustc_flags_cfgs" in kwargs:
++        kwargs.update({"default_rustc_flags_cfgs": []})
++    if not "default_rustc_flags_files" in kwargs:
++        kwargs.update({"default_rustc_flags_files": []})
++    if not "rustc_flags_cfgs" in kwargs:
++        kwargs.update({"rustc_flags_cfgs": []})
++    if not "rustc_flags_files" in kwargs:
++        kwargs.update({"rustc_flags_files": []})
++    if not "disable_extra_rustc_flags" in kwargs:
++        kwargs.update({"disable_extra_rustc_flags": False})
+     if not "data" in kwargs:
+         kwargs.update({"data": depset([])})
+     if not "root_path" in kwargs:
+diff --git a/third_party/bazel_vendor/rules_rust+/rust/private/providers.bzl b/third_party/bazel_vendor/rules_rust+/rust/private/providers.bzl
+index fdb952c155b..85905d04724 100644
+--- a/third_party/bazel_vendor/rules_rust+/rust/private/providers.bzl
++++ b/third_party/bazel_vendor/rules_rust+/rust/private/providers.bzl
+@@ -25,7 +25,10 @@ CrateInfo = provider(
+         "compile_data": "depset[File]: Compile data required by this crate.",
+         "compile_data_targets": "depset[Label]: Compile data targets required by this crate.",
+         "data": "depset[File]: Runtime data associated with the target. Not passed to `Rustc` actions, except for `proc-macro` targets where `Rustc` is the runtime.",
++        "default_rustc_flags_cfgs": "List[str]: --cfg specs (without --cfg=) from default_rustc_flags_files, populated when @rules_rust//rust/settings:collect_cfgs is set.",
++        "default_rustc_flags_files": "List[File]: Response files containing default toolchain flags to pass to rustc before lint_config.",
+         "deps": "depset[DepVariantInfo]: This crate's direct (rust or cc) dependencies' providers.",
++        "disable_extra_rustc_flags": "bool: Whether toolchain extra flags and environment variables are disabled for this crate.",
+         "edition": "str: The edition of this crate.",
+         "extra_named_deps": "depset[AliasableDepInfo]: Extra named dependencies.",
+         "is_test": "bool: If the crate is being compiled in a test context",
+@@ -40,6 +43,8 @@ CrateInfo = provider(
+         "root_path": "str: If root is a directory, path to the source entrypoint under it.",
+         "rustc_env": "Dict[String, String]: Additional `\"key\": \"value\"` environment variables to set for rustc.",
+         "rustc_env_files": "[File]: Files containing additional environment variables to set for rustc.",
++        "rustc_flags_cfgs": "List[str]: --cfg specs (without --cfg=) from rustc_flags_files, populated when @rules_rust//rust/settings:collect_cfgs is set.",
++        "rustc_flags_files": "List[File]: Response files containing target-specific flags to pass to rustc after lint_config.",
+         "rustc_output": "File: The output from rustc from producing the output file. It is optional.",
+         "rustc_rmeta_output": "File: The rmeta file produced for this crate. It is optional.",
+         "srcs": "depset[File]: All source Files that are part of the crate.",
+diff --git a/third_party/bazel_vendor/rules_rust+/rust/private/rust.bzl b/third_party/bazel_vendor/rules_rust+/rust/private/rust.bzl
+index c656c989c94..a00cbdfc83f 100644
+--- a/third_party/bazel_vendor/rules_rust+/rust/private/rust.bzl
++++ b/third_party/bazel_vendor/rules_rust+/rust/private/rust.bzl
+@@ -34,6 +34,7 @@ load(
+     ":rustc.bzl",
+     "UnstableSelfProfileInfo",
+     "collect_extra_rustc_flags",
++    "is_extra_rustc_flags_disabled",
+     "is_no_std",
+     "rustc_compile_action",
+ )
+@@ -304,6 +305,8 @@ def _rust_library_common(ctx, crate_type):
+         deps += transform_link_deps(ctx.attr.link_deps)
+     proc_macro_deps = transform_deps(ctx.attr.proc_macro_deps)
+ 
++    disable_extra_rustc_flags = is_extra_rustc_flags_disabled(ctx, toolchain)
++
+     return rustc_compile_action(
+         ctx = ctx,
+         attr = ctx.attr,
+@@ -326,12 +329,17 @@ def _rust_library_common(ctx, crate_type):
+             edition = get_edition(ctx.attr, toolchain, ctx.label),
+             rustc_env = ctx.attr.rustc_env,
+             rustc_env_files = ctx.files.rustc_env_files,
++            default_rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.default_rustc_flags_files),
++            default_rustc_flags_files = ctx.files.default_rustc_flags_files,
++            rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.rustc_flags_files),
++            rustc_flags_files = ctx.files.rustc_flags_files,
++            disable_extra_rustc_flags = disable_extra_rustc_flags,
+             is_test = False,
+             data = depset(ctx.files.data),
+             compile_data = depset(compile_data),
+             compile_data_targets = depset(ctx.attr.compile_data),
+             owner = ctx.label,
+-            cfgs = _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test = False),
++            cfgs = _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test = False, disable_extra_rustc_flags = disable_extra_rustc_flags),
+         ),
+     )
+ 
+@@ -374,6 +382,8 @@ def _rust_binary_impl(ctx):
+         )
+         rustc_rmeta_output = generate_output_diagnostics(ctx, rust_metadata)
+ 
++    disable_extra_rustc_flags = is_extra_rustc_flags_disabled(ctx, toolchain)
++
+     providers = rustc_compile_action(
+         ctx = ctx,
+         attr = ctx.attr,
+@@ -394,12 +404,17 @@ def _rust_binary_impl(ctx):
+             edition = get_edition(ctx.attr, toolchain, ctx.label),
+             rustc_env = ctx.attr.rustc_env,
+             rustc_env_files = ctx.files.rustc_env_files,
++            default_rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.default_rustc_flags_files),
++            default_rustc_flags_files = ctx.files.default_rustc_flags_files,
++            rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.rustc_flags_files),
++            rustc_flags_files = ctx.files.rustc_flags_files,
++            disable_extra_rustc_flags = disable_extra_rustc_flags,
+             is_test = False,
+             data = depset(ctx.files.data),
+             compile_data = depset(compile_data),
+             compile_data_targets = depset(ctx.attr.compile_data),
+             owner = ctx.label,
+-            cfgs = _collect_cfgs(ctx, toolchain, crate_root, ctx.attr.crate_type, crate_is_test = False),
++            cfgs = _collect_cfgs(ctx, toolchain, crate_root, ctx.attr.crate_type, crate_is_test = False, disable_extra_rustc_flags = disable_extra_rustc_flags),
+         ),
+     )
+ 
+@@ -489,7 +504,36 @@ def _rust_test_impl(ctx):
+             compile_data_targets = depset(ctx.attr.compile_data, transitive = [crate.compile_data_targets])
+         else:
+             compile_data_targets = depset(ctx.attr.compile_data)
+-        rustc_env_files = ctx.files.rustc_env_files + crate.rustc_env_files
++        crate_default_rustc_flags_cfgs = getattr(crate, "default_rustc_flags_cfgs", [])
++        crate_default_rustc_flags_files = getattr(crate, "default_rustc_flags_files", [])
++        crate_rustc_flags_cfgs = getattr(crate, "rustc_flags_cfgs", [])
++        crate_rustc_flags_files = getattr(crate, "rustc_flags_files", [])
++        crate_rustc_env_files = getattr(crate, "rustc_env_files", [])
++        crate_disable_extra_rustc_flags = getattr(crate, "disable_extra_rustc_flags", False)
++
++        self_disable_extra_rustc_flags = is_extra_rustc_flags_disabled(ctx, toolchain)
++        extra_flags_feature = getattr(toolchain, "extra_rustc_flags_feature", "")
++        target_explicitly_disables_extra_flags = bool(extra_flags_feature) and ("-" + extra_flags_feature) in getattr(ctx.attr, "features", [])
++        replace_default_rustc_flags_files = self_disable_extra_rustc_flags and (
++            bool(ctx.files.default_rustc_flags_files) or target_explicitly_disables_extra_flags
++        )
++        own_default_rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.default_rustc_flags_files)
++        own_rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.rustc_flags_files)
++        if replace_default_rustc_flags_files:
++            default_rustc_flags_files = ctx.files.default_rustc_flags_files
++            default_rustc_flags_cfgs = own_default_rustc_flags_cfgs
++            inherited_cfgs = crate_rustc_flags_cfgs
++        else:
++            default_rustc_flags_files = [f for f in crate_default_rustc_flags_files if f not in ctx.files.default_rustc_flags_files] + ctx.files.default_rustc_flags_files
++            default_rustc_flags_cfgs = [c for c in crate_default_rustc_flags_cfgs if c not in own_default_rustc_flags_cfgs] + own_default_rustc_flags_cfgs
++            inherited_cfgs = crate_default_rustc_flags_cfgs + [c for c in crate_rustc_flags_cfgs if c not in crate_default_rustc_flags_cfgs]
++        rustc_flags_files = [f for f in crate_rustc_flags_files if f not in ctx.files.rustc_flags_files] + ctx.files.rustc_flags_files
++        rustc_flags_cfgs = [c for c in crate_rustc_flags_cfgs if c not in own_rustc_flags_cfgs] + own_rustc_flags_cfgs
++
++        # Append test env files after crate env files so test values override
++        # in process_wrapper's sequential env_from_files lookup, matching rustc_env.
++        rustc_env_files = [f for f in crate_rustc_env_files if f not in ctx.files.rustc_env_files] + ctx.files.rustc_env_files
++        disable_extra_rustc_flags = self_disable_extra_rustc_flags or crate_disable_extra_rustc_flags
+ 
+         # crate.rustc_env is already expanded upstream in rust_library rule implementation
+         rustc_env = dict(crate.rustc_env)
+@@ -520,12 +564,25 @@ def _rust_test_impl(ctx):
+             edition = crate.edition,
+             rustc_env = rustc_env,
+             rustc_env_files = rustc_env_files,
++            default_rustc_flags_cfgs = default_rustc_flags_cfgs,
++            default_rustc_flags_files = default_rustc_flags_files,
++            rustc_flags_cfgs = rustc_flags_cfgs,
++            rustc_flags_files = rustc_flags_files,
++            disable_extra_rustc_flags = disable_extra_rustc_flags,
+             is_test = True,
+             compile_data = depset(compile_data),
+             compile_data_targets = compile_data_targets,
+             wrapped_crate_type = crate.type,
+             owner = ctx.label,
+-            cfgs = _collect_cfgs(ctx, toolchain, crate.root, crate_type, crate_is_test = True),
++            cfgs = _collect_cfgs(
++                ctx,
++                toolchain,
++                crate.root,
++                crate_type,
++                crate_is_test = True,
++                disable_extra_rustc_flags = disable_extra_rustc_flags,
++                extra_cfgs = inherited_cfgs,
++            ),
+         )
+     else:
+         crate_name = compute_crate_name(ctx.workspace_name, ctx.label, toolchain, ctx.attr.crate_name)
+@@ -561,6 +618,8 @@ def _rust_test_impl(ctx):
+         else:
+             rustc_env = {}
+ 
++        disable_extra_rustc_flags = is_extra_rustc_flags_disabled(ctx, toolchain)
++
+         # Target is a standalone crate. Build the test binary as its own crate.
+         crate_info_dict = dict(
+             name = crate_name,
+@@ -578,11 +637,16 @@ def _rust_test_impl(ctx):
+             edition = get_edition(ctx.attr, toolchain, ctx.label),
+             rustc_env = rustc_env,
+             rustc_env_files = ctx.files.rustc_env_files,
++            default_rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.default_rustc_flags_files),
++            default_rustc_flags_files = ctx.files.default_rustc_flags_files,
++            rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.rustc_flags_files),
++            rustc_flags_files = ctx.files.rustc_flags_files,
++            disable_extra_rustc_flags = disable_extra_rustc_flags,
+             is_test = True,
+             compile_data = depset(compile_data),
+             compile_data_targets = depset(ctx.attr.compile_data),
+             owner = ctx.label,
+-            cfgs = _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test = True),
++            cfgs = _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test = True, disable_extra_rustc_flags = disable_extra_rustc_flags),
+         )
+ 
+     providers = rustc_compile_action(
+@@ -889,6 +953,28 @@ _COMMON_ATTRS = {
+             file of arguments to rustc: `@$(location //package:target)`.
+         """),
+     ),
++    "default_rustc_flags_files": attr.label_list(
++        doc = dedent("""\
++            Files containing default toolchain compiler flags passed to rustc as `@file` before `lint_config`.
++
++            Targets may also provide `platform_common.TemplateVariableInfo` with
++            `RUSTC_FLAGS_FILE_CFGS` containing newline-delimited `--cfg` specs (without
++            the `--cfg=` prefix) so `_collect_cfgs` includes them when
++            `@rules_rust//rust/settings:collect_cfgs` is enabled.
++        """),
++        allow_files = True,
++    ),
++    "rustc_flags_files": attr.label_list(
++        doc = dedent("""\
++            Files containing additional compiler flags passed to rustc as `@file`.
++
++            Targets may also provide `platform_common.TemplateVariableInfo` with
++            `RUSTC_FLAGS_FILE_CFGS` containing newline-delimited `--cfg` specs (without
++            the `--cfg=` prefix) so `_collect_cfgs` includes them when
++            `@rules_rust//rust/settings:collect_cfgs` is enabled.
++        """),
++        allow_files = True,
++    ),
+     # TODO(stardoc): How do we provide additional documentation to an inherited attribute?
+     # "name": attr.string(
+     #     doc = "This name will also be used as the name of the crate built by this rule.",
+@@ -1885,11 +1971,25 @@ def _replace_illlegal_chars(name):
+         name = name.replace(illegal_char, "_")
+     return name
+ 
+-def _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test):
++def _collect_flags_files_cfgs(ctx, targets):
++    """Extract `--cfg` specs from `TemplateVariableInfo["RUSTC_FLAGS_FILE_CFGS"]` on `targets` when `collect_cfgs` is enabled."""
++    if not (hasattr(ctx.attr, "_collect_cfgs") and ctx.attr._collect_cfgs[BuildSettingInfo].value):
++        return []
++    cfgs = {}
++    for flags_file_target in targets:
++        if platform_common.TemplateVariableInfo in flags_file_target:
++            raw_cfgs = flags_file_target[platform_common.TemplateVariableInfo].variables.get("RUSTC_FLAGS_FILE_CFGS", "")
++            for cfg in raw_cfgs.splitlines():
++                if cfg:
++                    cfgs[cfg] = True
++    return list(cfgs)
++
++def _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test, disable_extra_rustc_flags = False, extra_cfgs = []):
+     """Collect all cfg flags for a crate but only when @rules_rust//rust/settings:collect_cfgs is set.
+ 
+-    Cfgs are gathered from the target's own attributes (e.g., rustc_flags, crate_features, etc.), as
+-    well as from the toolchain (e.g., toolchain.extra_rustc_flags).
++    Cfgs are gathered from the target's own attributes (e.g., rustc_flags, crate_features,
++    default_rustc_flags_files, rustc_flags_files, etc.), as well as from the toolchain
++    (e.g., toolchain.extra_rustc_flags) and any wrapped crate's cfgs.
+ 
+     Args:
+         ctx (ctx): The current rule's context object.
+@@ -1897,6 +1997,8 @@ def _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test):
+         crate_root (File): The root file of the crate.
+         crate_type (str): The crate type.
+         crate_is_test (bool): Whether the crate is a test target or not.
++        disable_extra_rustc_flags (bool): Whether toolchain extra flags are disabled.
++        extra_cfgs (List[str]): Additional cfg values inherited from a wrapped crate.
+ 
+     Returns:
+         List[str]: All cfg flags for the target (or empty list if build setting is unset).
+@@ -1910,8 +2012,19 @@ def _collect_cfgs(ctx, toolchain, crate_root, crate_type, crate_is_test):
+     if is_no_std(ctx, toolchain, crate_is_test):
+         cfgs['feature="no_std"'] = True
+ 
+-    rustc_flags = getattr(ctx.attr, "rustc_flags", []) + collect_extra_rustc_flags(ctx, toolchain, crate_root, crate_type)
++    rustc_flags = getattr(ctx.attr, "rustc_flags", []) + collect_extra_rustc_flags(ctx, toolchain, crate_root, crate_type, disable_extra_rustc_flags = disable_extra_rustc_flags)
+     cfgs |= {flag.removeprefix("--cfg="): True for flag in rustc_flags if flag.startswith("--cfg=")}
+     cfgs |= {value: True for (flag, value) in zip(rustc_flags[:-1], rustc_flags[1:]) if flag == "--cfg"}
++    for cfg in extra_cfgs:
++        cfgs[cfg] = True
++
++    # Response files cannot be read during Starlark analysis, so targets can expose
++    # their `--cfg` specs (without `--cfg=`, one per line) via
++    # TemplateVariableInfo["RUSTC_FLAGS_FILE_CFGS"].
++    for cfg in _collect_flags_files_cfgs(
++        ctx,
++        getattr(ctx.attr, "default_rustc_flags_files", []) + getattr(ctx.attr, "rustc_flags_files", []),
++    ):
++        cfgs[cfg] = True
+ 
+     return list(cfgs)
+diff --git a/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl b/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl
+index 85d2e88738d..c530b60766e 100644
+--- a/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl
++++ b/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl
+@@ -862,7 +862,11 @@ def collect_inputs(
+     if build_env_file:
+         build_env_files = list(build_env_files)
+         build_env_files.append(build_env_file)
+-    compile_inputs = depset(build_env_files + lint_files, transitive = [build_script_compile_inputs, compile_inputs])
++    crate_default_rustc_flags_files = getattr(crate_info, "default_rustc_flags_files", [])
++    crate_rustc_flags_files = getattr(crate_info, "rustc_flags_files", [])
++    default_rustc_flags_files = crate_default_rustc_flags_files if crate_default_rustc_flags_files else getattr(files, "default_rustc_flags_files", [])
++    rustc_flags_files = crate_rustc_flags_files if crate_rustc_flags_files else getattr(files, "rustc_flags_files", [])
++    compile_inputs = depset(build_env_files + lint_files + default_rustc_flags_files + rustc_flags_files, transitive = [build_script_compile_inputs, compile_inputs])
+     return compile_inputs, out_dir, build_env_files, build_flags_files, linkstamp_outs, ambiguous_libs
+ 
+ def _will_emit_object_file(emit):
+@@ -1450,7 +1454,8 @@ def construct_arguments(
+                 env["CARGO_BIN_EXE_" + env_basename] = dep_crate_info.output.short_path
+ 
+     # Add environment variables from the Rust toolchain.
+-    env.update(toolchain.env)
++    if _use_toolchain_extra_flags(ctx, toolchain, getattr(crate_info, "disable_extra_rustc_flags", False)):
++        env.update(toolchain.env)
+ 
+     # Update environment with user provided variables.
+     if skip_expanding_rustc_env:
+@@ -1495,7 +1500,7 @@ def construct_arguments(
+     # Fuchsia: Only extract `-Zallow-features=` when there is a feature config
+     # to merge it with. Otherwise, pass toolchain-wide `-Zallow-features=`
+     # through unchanged, as rules_rust <= 0.69 did, so that it is enforced.
+-    extra_rustc_flags = collect_extra_rustc_flags(ctx, toolchain, crate_info.root, crate_info.type)
++    extra_rustc_flags = collect_extra_rustc_flags(ctx, toolchain, crate_info.root, crate_info.type, disable_extra_rustc_flags = getattr(crate_info, "disable_extra_rustc_flags", False))
+     if getattr(ctx.attr, "unstable_rust_features_config", None):
+         extra_rustc_flags = _extract_allowed_unstable_features_from_flags(
+             extra_rustc_flags,
+@@ -1508,6 +1513,26 @@ def construct_arguments(
+         # require_explicit_unstable_features makes no sense when all features are allowed anyway
+         if require_explicit_unstable_features:
+             process_wrapper_flags.add("--require-explicit-unstable-features", "true")
++
++    # Response files containing surviving toolchain/macro defaults when
++    # `extra_rustc_flags_feature` is disabled on a target. Emitted before
++    # `extra_rustc_flags` (CLI `//rust/settings:extra_rustc_flag*` and
++    # `unstable_rust_features_config`) and `rust_flags` (`lint_config`) so
++    # CLI overrides, allowed unstable features, and target lint allowances
++    # still win. Passing `File` objects via `Args.add_all(format_each = "@%s")`
++    # instead of `$(location ...)` strings in `rustc_flags` lets Bazel's path
++    # mapping (`--experimental_output_paths=strip`) rewrite `@bazel-out/<cfg>/...`
++    # at execution time while keeping `supports-path-mapping` enabled.
++    default_rustc_flags_files = getattr(crate_info, "default_rustc_flags_files", None)
++    if not default_rustc_flags_files:
++        default_rustc_flags_files = [
++            f
++            for t in getattr(attr, "default_rustc_flags_files", [])
++            for f in t[DefaultInfo].files.to_list()
++        ]
++    if default_rustc_flags_files:
++        rustc_flags.add_all(default_rustc_flags_files, format_each = "@%s")
++
+     rustc_flags.add_all(extra_rustc_flags, map_each = map_flag)
+ 
+     if is_no_std(ctx, toolchain, crate_info.is_test):
+@@ -1551,6 +1576,20 @@ def construct_arguments(
+                 if flag != None:
+                     rustc_flags.add(flag)
+ 
++    # Response files containing target-specific flags, emitted after
++    # `rust_flags` (`lint_config`) so they override `lint_config` defaults,
++    # and before `authored_rustc_flags` (`rustc_flags`) so explicit target
++    # flags still win. Passed as `File` objects to preserve path mapping.
++    rustc_flags_files = getattr(crate_info, "rustc_flags_files", None)
++    if not rustc_flags_files:
++        rustc_flags_files = [
++            f
++            for t in getattr(attr, "rustc_flags_files", [])
++            for f in t[DefaultInfo].files.to_list()
++        ]
++    if rustc_flags_files:
++        rustc_flags.add_all(rustc_flags_files, format_each = "@%s")
++
+     # Add target specific flags last, so they can override previous flags
+     authored_rustc_flags = getattr(attr, "rustc_flags", [])
+     rustc_flags.add_all(
+@@ -1600,7 +1639,20 @@ def construct_arguments(
+ 
+     return args, env
+ 
+-def collect_extra_rustc_flags(ctx, toolchain, crate_root, crate_type):
++def is_extra_rustc_flags_disabled(ctx, toolchain):
++    """Returns True if toolchain-level extra flags and `env` are disabled via `ctx.disabled_features`.
++
++    Note: This only gates `toolchain.extra_rustc_flags`, `toolchain.extra_exec_rustc_flags`,
++    `toolchain.extra_rustc_flags_for_crate_types`, and `toolchain.env`, not command-line
++    `//rust/settings:extra_rustc_flags` build settings.
++    """
++    feature = getattr(toolchain, "extra_rustc_flags_feature", "")
++    return bool(feature) and feature in ctx.disabled_features
++
++def _use_toolchain_extra_flags(ctx, toolchain, disable_extra_rustc_flags = False):
++    return not disable_extra_rustc_flags and not is_extra_rustc_flags_disabled(ctx, toolchain)
++
++def collect_extra_rustc_flags(ctx, toolchain, crate_root, crate_type, disable_extra_rustc_flags = False):
+     """Gather all 'extra' rustc flags from the target's attributes and toolchain.
+ 
+     Args:
+@@ -1608,18 +1660,18 @@ def collect_extra_rustc_flags(ctx, toolchain, crate_root, crate_type):
+         toolchain (rust_toolchain): The current Rust toolchain.
+         crate_root (File): The root file of the crate.
+         crate_type (str): The crate type.
++        disable_extra_rustc_flags (bool): Whether toolchain extra flags are disabled.
+ 
+     Returns:
+         List[str]: Extra rustc flags.
+     """
+     flags = []
+ 
+-    if crate_type in toolchain.extra_rustc_flags_for_crate_types.keys():
+-        flags.extend(toolchain.extra_rustc_flags_for_crate_types[crate_type])
+-
+     is_exec = is_exec_configuration(ctx)
+-
+-    flags.extend(toolchain.extra_exec_rustc_flags if is_exec else toolchain.extra_rustc_flags)
++    if _use_toolchain_extra_flags(ctx, toolchain, disable_extra_rustc_flags):
++        if not is_exec and crate_type in toolchain.extra_rustc_flags_for_crate_types.keys():
++            flags.extend(toolchain.extra_rustc_flags_for_crate_types[crate_type])
++        flags.extend(toolchain.extra_exec_rustc_flags if is_exec else toolchain.extra_rustc_flags)
+ 
+     if hasattr(ctx.attr, "_extra_rustc_flags") and not is_exec:
+         flags.extend(ctx.attr._extra_rustc_flags[ExtraRustcFlagsInfo].extra_rustc_flags)
+diff --git a/third_party/bazel_vendor/rules_rust+/rust/private/rustdoc.bzl b/third_party/bazel_vendor/rules_rust+/rust/private/rustdoc.bzl
+index 2114d3790d7..0154c84e74c 100644
+--- a/third_party/bazel_vendor/rules_rust+/rust/private/rustdoc.bzl
++++ b/third_party/bazel_vendor/rules_rust+/rust/private/rustdoc.bzl
+@@ -62,6 +62,9 @@ def _rustdoc_crate_info(crate_info, output):
+         edition = crate_info.edition,
+         rustc_env = crate_info.rustc_env,
+         rustc_env_files = crate_info.rustc_env_files,
++        default_rustc_flags_files = getattr(crate_info, "default_rustc_flags_files", []),
++        rustc_flags_files = getattr(crate_info, "rustc_flags_files", []),
++        disable_extra_rustc_flags = getattr(crate_info, "disable_extra_rustc_flags", False),
+         is_test = crate_info.is_test,
+         compile_data = crate_info.compile_data,
+         compile_data_targets = crate_info.compile_data_targets,
+diff --git a/third_party/bazel_vendor/rules_rust+/rust/private/rustdoc_test.bzl b/third_party/bazel_vendor/rules_rust+/rust/private/rustdoc_test.bzl
+index 664878cecd9..0bb994b37a0 100644
+--- a/third_party/bazel_vendor/rules_rust+/rust/private/rustdoc_test.bzl
++++ b/third_party/bazel_vendor/rules_rust+/rust/private/rustdoc_test.bzl
+@@ -141,6 +141,9 @@ def _create_crate_info(ctx):
+         edition = crate.edition,
+         rustc_env = crate.rustc_env,
+         rustc_env_files = crate.rustc_env_files,
++        default_rustc_flags_files = getattr(crate, "default_rustc_flags_files", []),
++        rustc_flags_files = getattr(crate, "rustc_flags_files", []),
++        disable_extra_rustc_flags = getattr(crate, "disable_extra_rustc_flags", False),
+         is_test = True,
+         compile_data = crate.compile_data,
+         compile_data_targets = crate.compile_data_targets,
+diff --git a/third_party/bazel_vendor/rules_rust+/rust/private/toolchain.bzl b/third_party/bazel_vendor/rules_rust+/rust/private/toolchain.bzl
+index b31e5e8a7e6..20b39fda0cb 100644
+--- a/third_party/bazel_vendor/rules_rust+/rust/private/toolchain.bzl
++++ b/third_party/bazel_vendor/rules_rust+/rust/private/toolchain.bzl
+@@ -630,6 +630,7 @@ def _rust_toolchain_impl(ctx):
+         staticlib_ext = ctx.attr.staticlib_ext,
+         stdlib_linkflags = stdlib_linkflags_cc_info,
+         extra_rustc_flags = expanded_extra_rustc_flags,
++        extra_rustc_flags_feature = ctx.attr.extra_rustc_flags_feature,
+         extra_rustc_flags_for_crate_types = ctx.attr.extra_rustc_flags_for_crate_types,
+         extra_exec_rustc_flags = expanded_extra_exec_rustc_flags,
+         per_crate_rustc_flags = ctx.attr.per_crate_rustc_flags,
+@@ -751,6 +752,9 @@ rust_toolchain = rule(
+         "extra_rustc_flags": attr.string_list(
+             doc = "Extra flags to pass to rustc in non-exec configuration. Subject to location expansion with respect to the srcs of the `rust_std` attribute. Subject to Make variable expansion with respect to RUST_SYSROOT, RUST_SYSROOT_SHORT, RUSTC, etc.",
+         ),
++        "extra_rustc_flags_feature": attr.string(
++            doc = "Optional feature name that, when disabled on a target (e.g. `features = [\"-<name>\"]`), omits toolchain `extra_rustc_flags`, `extra_exec_rustc_flags`, `extra_rustc_flags_for_crate_types`, and `env`.",
++        ),
+         "extra_rustc_flags_for_crate_types": attr.string_list_dict(
+             doc = "Extra flags to pass to rustc based on crate type",
+         ),
