@@ -58,6 +58,7 @@ py_library(
     srcs = ["loas.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//visibility:private"],
+    deps = ["//build/rbe:textpb"],
 )
 
 py_library(

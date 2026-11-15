@@ -8,30 +8,19 @@ import enum
 import getpass
 import os
 import pathlib
-import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any
+
+from build.rbe import textpb
 
 _CREDENTIAL_PRINTER = pathlib.Path(
     "/google/bin/releases/prodsec/tools/credential_printer"
 )
 
 _BASENAME = pathlib.Path(__file__).name
-# TODO(fangism): Add extension support to build/rbe/textpb.py for more robust
-# parsing than regex.
-_EMPTY_ACCT_RESTRICTIONS_RE = re.compile(r"\[AcctRestrictions\]:?\s*\{\s*\}")
-_CORP_DEST_PERM_RE = re.compile(
-    r"\[AcctRestrictions\]:?\s*\{\s*"
-    r"destination_permissions:?\s*\{\s*type:\s*CORP\s*\}\s*\}"
-)
-_DEST_RESTRICTION_PROD_RE = re.compile(
-    r"\[AcctRestrictions\]:?\s*\{\s*"
-    r"destination_restriction:?\s*\{[\s\S]*?"
-    r"destination_permissions:?\s*\{\s*type:\s*PROD\b"
-)
-_RESTRICTED_ROLE_RE = re.compile(r"\brestricted_role:\s*true\b")
 
 
 class LoasError(Exception):
@@ -165,15 +154,89 @@ def ensure_loas(
         raise LoasError("Failed to authenticate with gcert.")
 
 
-def _classify_loas2(output: str) -> RestrictionType:
-    """Classifies LOAS2 restrictions from gcertstatus (or credential_printer) output text."""
-    if _RESTRICTED_ROLE_RE.search(output) is not None:
-        return RestrictionType.RESTRICTED
-    if (
-        _EMPTY_ACCT_RESTRICTIONS_RE.search(output) is not None
-        or _CORP_DEST_PERM_RE.search(output) is not None
-        or _DEST_RESTRICTION_PROD_RE.search(output) is not None
+def _is_other_token(value: Any, expected: str) -> bool:
+    """Returns True if value is an unquoted textpb token matching expected."""
+    return (
+        isinstance(value, textpb.Token)
+        and value.type == textpb.TokenType.OTHER_VALUE
+        and value.text == expected
+    )
+
+
+def _has_token_value(msg: Mapping[str, Any], key: str, expected: str) -> bool:
+    """Returns True if msg[key] contains an unquoted token matching expected."""
+    values = msg.get(key)
+    if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
+        return False
+    return any(_is_other_token(v, expected) for v in values)
+
+
+def _has_restricted_role(msg: Mapping[str, Any]) -> bool:
+    """Returns True if any message in msg sets restricted_role: true."""
+    return any(
+        _has_token_value(sub_msg, "restricted_role", "true")
+        for sub_msg in textpb.walk_messages(msg)
+    )
+
+
+def _has_dest_perm_type(msg: Mapping[str, Any], expected_type: str) -> bool:
+    """Returns True if msg has a destination_permissions entry of expected_type."""
+    perms = msg.get("destination_permissions")
+    if not isinstance(perms, Sequence) or isinstance(perms, (str, bytes)):
+        return False
+    return any(
+        isinstance(perm, Mapping)
+        and _has_token_value(perm, "type", expected_type)
+        for perm in perms
+    )
+
+
+def _is_unrestricted_acct(acct: Mapping[str, Any]) -> bool:
+    """Returns True if an [AcctRestrictions] block permits unrestricted access."""
+    if len(acct) == 0 or _has_dest_perm_type(acct, "CORP"):
+        return True
+    dest_restrictions = acct.get("destination_restriction")
+    if not isinstance(dest_restrictions, Sequence) or isinstance(
+        dest_restrictions, (str, bytes)
     ):
+        return False
+    return any(
+        isinstance(restr, Mapping) and _has_dest_perm_type(restr, "PROD")
+        for restr in dest_restrictions
+    )
+
+
+def _iter_acct_restrictions(
+    msg: Mapping[str, Any],
+) -> Iterator[Mapping[str, Any]]:
+    """Yields all [AcctRestrictions] message blocks in msg."""
+    for sub_msg in textpb.walk_messages(msg):
+        if (acct_values := sub_msg.get("[AcctRestrictions]")) is None:
+            continue
+        if not isinstance(acct_values, Sequence) or isinstance(
+            acct_values, (str, bytes)
+        ):
+            raise textpb.ParseError(
+                "Expected sequence of blocks for [AcctRestrictions]."
+            )
+        for item in acct_values:
+            if not isinstance(item, Mapping):
+                raise textpb.ParseError(
+                    "Expected message block for [AcctRestrictions]."
+                )
+            yield item
+
+
+def _classify_loas2(output: str) -> RestrictionType:
+    """Classifies LOAS2 restrictions from gcertstatus or credential_printer text."""
+    try:
+        msg = textpb.parse(output.splitlines())
+        if _has_restricted_role(msg):
+            return RestrictionType.RESTRICTED
+        acct_blocks = tuple(_iter_acct_restrictions(msg))
+    except textpb.ParseError:
+        return RestrictionType.RESTRICTED
+    if acct_blocks and all(_is_unrestricted_acct(acct) for acct in acct_blocks):
         return RestrictionType.UNRESTRICTED
     return RestrictionType.RESTRICTED
 

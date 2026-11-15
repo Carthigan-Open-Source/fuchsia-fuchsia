@@ -13,6 +13,7 @@ BT_FILE_DEPS=(
   "build/auth/loas.py"
   "build/auth/select_auth_method.py"
   "build/bazel/config/bazel_top_dir"
+  "build/rbe/textpb.py"
   "scripts/fx"
   "scripts/fx-env.sh"
   "scripts/fx-help.awk"

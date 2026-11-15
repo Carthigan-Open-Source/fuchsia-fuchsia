@@ -63,6 +63,7 @@ if (is_host) {
 
   python_build_time_tests("loas_test") {
     tests = [ "loas_test.py" ]
+    inputs = [ "loas.py" ]
     deps = [ ":loas" ]
   }
 
@@ -167,6 +168,7 @@ if (is_host) {
   python_library("loas") {
     sources = [ "loas.py" ]
     visibility = [ ":*" ]
+    deps = [ "//build/rbe:textpb" ]
     enable_mypy = false
   }
 }

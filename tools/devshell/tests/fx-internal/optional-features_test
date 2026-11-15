@@ -12,6 +12,7 @@ BT_FILE_DEPS=(
   "build/auth/gcloud_creds.py"
   "build/auth/loas.py"
   "build/auth/select_auth_method.py"
+  "build/rbe/textpb.py"
   "scripts/fx"
   "tools/devshell/fx_cli/__init__.py"
   "tools/devshell/fx_cli/builder.py"

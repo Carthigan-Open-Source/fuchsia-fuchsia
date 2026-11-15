@@ -126,6 +126,168 @@ class CheckLoasRestrictionsTest(unittest.TestCase):
                 "[AcctRestrictions]: {\n  restricted_role: true\n}\n",
                 loas.RestrictionType.RESTRICTED,
             ),
+            # Missing [AcctRestrictions] block.
+            (
+                'role: "alice"\n',
+                loas.RestrictionType.RESTRICTED,
+            ),
+            # Extra sibling fields and reordered fields inside [AcctRestrictions]
+            # and destination_permissions (CORP).
+            (
+                "[AcctRestrictions]: {\n"
+                '  other_field: "extra"\n'
+                "  restricted_role: false\n"
+                "  destination_permissions: {\n"
+                '    label: "corp_default"\n'
+                "    type: CORP\n"
+                "  }\n"
+                "}\n",
+                loas.RestrictionType.UNRESTRICTED,
+            ),
+            # Extra sibling fields and reordered fields inside [AcctRestrictions],
+            # destination_restriction, and destination_permissions (PROD).
+            (
+                "[AcctRestrictions]: {\n"
+                '  metadata: "before"\n'
+                "  destination_restriction: {\n"
+                '    reason: "allow_prod"\n'
+                "    destination_permissions: {\n"
+                '      scope: "global"\n'
+                "      type: PROD\n"
+                "    }\n"
+                "  }\n"
+                '  trailing_field: "after"\n'
+                "}\n",
+                loas.RestrictionType.UNRESTRICTED,
+            ),
+            # Extra sibling fields in [AcctRestrictions] without CORP/PROD permissions.
+            (
+                "[AcctRestrictions]: {\n"
+                "  restricted_role: false\n"
+                '  other_field: "only_metadata"\n'
+                "}\n",
+                loas.RestrictionType.RESTRICTED,
+            ),
+            # Empty destination_restriction followed by a sibling block containing
+            # destination_permissions with type: PROD (must not bleed across braces).
+            (
+                "[AcctRestrictions]: {\n"
+                "  destination_restriction: {}\n"
+                "  unrelated_block: {\n"
+                "    destination_permissions: {\n"
+                "      type: PROD\n"
+                "    }\n"
+                "  }\n"
+                "}\n",
+                loas.RestrictionType.RESTRICTED,
+            ),
+            # Repeated [AcctRestrictions] blocks where one is unrestricted and
+            # another is restricted must fail closed to RESTRICTED.
+            (
+                "[AcctRestrictions]: {}\n"
+                "[AcctRestrictions]: {\n"
+                "  destination_restriction: {\n"
+                "    destination_permissions: {\n"
+                "      type: CORP\n"
+                "    }\n"
+                "  }\n"
+                "}\n",
+                loas.RestrictionType.RESTRICTED,
+            ),
+            # Comments or quoted strings containing fake fields must be ignored.
+            (
+                "[AcctRestrictions]: {\n"
+                "  destination_restriction: {\n"
+                "    # destination_permissions: { type: PROD }\n"
+                "    // destination_permissions: { type: PROD }\n"
+                "    destination_permissions: {\n"
+                "      type: CORP\n"
+                "    }\n"
+                "  }\n"
+                "}\n",
+                loas.RestrictionType.RESTRICTED,
+            ),
+            (
+                'note: "restricted_role: true"\n'
+                "[AcctRestrictions]: {\n"
+                "  # restricted_role: true\n"
+                "  // restricted_role: true\n"
+                "}\n",
+                loas.RestrictionType.UNRESTRICTED,
+            ),
+            # Malformed [AcctRestrictions] textpb inputs must fail closed to RESTRICTED.
+            (
+                "[AcctRestrictions]: {\n",
+                loas.RestrictionType.RESTRICTED,
+            ),
+            (
+                "[AcctRestrictions]: 123\n",
+                loas.RestrictionType.RESTRICTED,
+            ),
+            # Realistic gcertstatus -format=loas2 nested output with trailing // comments.
+            (
+                "Credentials: <\n"
+                "  Cert: <\n"
+                "    ThinMintDescription: <\n"
+                "      not_before: 1794639622886\n"
+                "      restrictions: {\n"
+                "        [AcctRestrictions]: {}\n"
+                "        [security_loas_l2.ProcessCertificate]: {}\n"
+                "        [security_loas_l2.RoleCertificate]: {\n"
+                "          revocation_ids: 2522015791582419034\n"
+                "        }\n"
+                "      }\n"
+                "      revocation_id: 2594073385620346970\n"
+                "    >  // ThinMintDescription\n"
+                "    ThinMintDescription: <\n"
+                "      restrictions: {\n"
+                "        [security_loas_l2.SubjectPublicKey]: {\n"
+                "          handshake: {\n"
+                "            ciphers: CURVE25519_SHA512\n"
+                "          }\n"
+                "        }\n"
+                "      }\n"
+                "    >  // ThinMintDescription\n"
+                "    Key: <\n"
+                "      curve: CURVE25519\n"
+                '      serialized_private_key: "Private key data redacted"\n'
+                "    >  // Key\n"
+                "  >  // Cert\n"
+                ">  // Credentials\n",
+                loas.RestrictionType.UNRESTRICTED,
+            ),
+            (
+                "Credentials: <\n"
+                "  Cert: <\n"
+                "    ThinMintDescription: <\n"
+                "      restrictions: {\n"
+                "        [AcctRestrictions]: {\n"
+                "          restricted_role: true\n"
+                "        }\n"
+                "      }\n"
+                "    >  // ThinMintDescription\n"
+                "  >  // Cert\n"
+                ">  // Credentials\n",
+                loas.RestrictionType.RESTRICTED,
+            ),
+            (
+                "Credentials: <\n"
+                "  Cert: <\n"
+                "    ThinMintDescription: <\n"
+                "      restrictions: {\n"
+                "        [AcctRestrictions]: {\n"
+                "          destination_restriction: {\n"
+                "            destination_permissions: {\n"
+                "              type: CORP\n"
+                "            }\n"
+                "          }\n"
+                "        }\n"
+                "      }\n"
+                "    >  // ThinMintDescription\n"
+                "  >  // Cert\n"
+                ">  // Credentials\n",
+                loas.RestrictionType.RESTRICTED,
+            ),
         )
         for loas2_out, expected in cases:
             with self.subTest(loas2_out=loas2_out):

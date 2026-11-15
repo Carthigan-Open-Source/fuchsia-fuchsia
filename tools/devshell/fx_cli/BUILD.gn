@@ -7,6 +7,13 @@ import("//build/python/python_library.gni")
 import("//build/testing/host_test_data.gni")
 
 if (is_host) {
+  python_library("build_rbe_textpb_pyz_lib") {
+    library_name = "build/rbe"
+    source_root = "//build/rbe"
+    sources = [ "textpb.py" ]
+    enable_mypy = false
+  }
+
   python_library("build_auth_pyz_lib") {
     library_name = "build/auth"
     source_root = "//build/auth"
@@ -18,6 +25,7 @@ if (is_host) {
       "loas.py",
       "select_auth_method.py",
     ]
+    library_deps = [ ":build_rbe_textpb_pyz_lib" ]
     enable_mypy = false
   }
 
