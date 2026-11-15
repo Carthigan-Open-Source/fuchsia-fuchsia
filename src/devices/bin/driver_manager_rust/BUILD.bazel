@@ -10,6 +10,7 @@ test_suite(
         "//src/devices/bin/driver_manager_rust/bind:tests",
         "//src/devices/bin/driver_manager_rust/composite:tests",
         "//src/devices/bin/driver_manager_rust/core:tests",
+        "//src/devices/bin/driver_manager_rust/development:tests",
         "//src/devices/bin/driver_manager_rust/devfs:tests",
         "//src/devices/bin/driver_manager_rust/driver_host:driver-manager-driver-host-unittests",
         "//src/devices/bin/driver_manager_rust/firmware_crash:driver-manager-firmware-crash-unittests",
