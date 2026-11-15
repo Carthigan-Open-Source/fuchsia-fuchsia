@@ -75,6 +75,7 @@ group("tests") {
     "//src/developer/ffx/plugins/forward",
     "//src/developer/ffx/plugins/fuzz",
     "//src/developer/ffx/plugins/inspect",
+    "//src/developer/ffx/plugins/process",
     "//src/developer/ffx/plugins/product",
     "//src/developer/ffx/plugins/session",
     "//src/developer/ffx/plugins/setui",
@@ -88,6 +89,7 @@ group("tests") {
     "triage",
     "uart",
     "uart_driver",
+    "verify-ssh-keys",
   ]
   foreach(tool, _tools - _bazel_tested_tools) {
     deps += [ "$tool:tests" ]
