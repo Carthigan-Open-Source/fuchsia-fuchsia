@@ -90,12 +90,12 @@ def get_action_category_and_metric(text: str) -> tuple[str | None, str]:
     return None, metric
 
 
-def _get_stat_name(stat: dict[str, Any]) -> str:
+def _get_stat_name(stat: textpb.TextProtoMapping) -> str:
     # based on textpb structure and stats.Stat_pb2 proto
     return stat["name"][0].text.strip('"')
 
 
-def _get_stat_count(stat: dict[str, Any]) -> int:
+def _get_stat_count(stat: textpb.TextProtoMapping) -> int:
     return int(stat["count"][0].text)
 
 
@@ -177,7 +177,7 @@ class RbeMetrics(object):
     bandwidth_metrics: dict[str, dict[str, Any]]
 
 
-def load_rbe_metrics(data: dict[str, Any]) -> RbeMetrics:
+def load_rbe_metrics(data: textpb.TextProtoMapping) -> RbeMetrics:
     """Extracts RBE metrics into a structure of tables."""
     # Construct a table by action type
     status_metrics: dict[str, dict[str, Any]] = collections.defaultdict(dict)

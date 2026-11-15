@@ -32,6 +32,10 @@ class Token(object):
     type: TokenType
 
 
+TextProtoDict = dict[str, Any]
+TextProtoMapping = Mapping[str, Any]
+
+
 _IDENT_PATTERN = r"[a-zA-Z_][a-zA-Z0-9_]*"
 _EXT_IDENT_PATTERN = r"\[[a-zA-Z_](?:[a-zA-Z0-9_.-]++|/(?!/))*+\]"
 _FIELD_KEY_PATTERN = f"(?:{_IDENT_PATTERN}|{_EXT_IDENT_PATTERN})"
@@ -134,7 +138,7 @@ def _auto_dict(values: Sequence[Any]) -> Any:
     return values
 
 
-def _parse_block(tokens: Iterator[Token], top: bool) -> dict[str, Any]:
+def _parse_block(tokens: Iterator[Token], top: bool) -> TextProtoDict:
     """Parse text proto tokens into a structure.
 
     Args:
@@ -184,7 +188,7 @@ def _parse_block(tokens: Iterator[Token], top: bool) -> dict[str, Any]:
                 "Unexpected EOF, expecting a value or start-of-block."
             )
 
-        value: dict[str, Any] | Token
+        value: TextProtoDict | Token
         if value_or_block.type == TokenType.START_BLOCK:
             value = _parse_block(tokens, top=False)
         elif has_colon and value_or_block.type in {
@@ -201,11 +205,11 @@ def _parse_block(tokens: Iterator[Token], top: bool) -> dict[str, Any]:
     return {k: _auto_dict(v) for k, v in result.items()}
 
 
-def _parse_tokens(tokens: Iterator[Token]) -> dict[str, Any]:
+def _parse_tokens(tokens: Iterator[Token]) -> TextProtoDict:
     return _parse_block(tokens, top=True)
 
 
-def parse(lines: Iterable[str]) -> dict[str, Any]:
+def parse(lines: Iterable[str]) -> TextProtoDict:
     """Parse a text protobuf into a recursive dictionary.
 
     Args:
@@ -465,7 +469,7 @@ def _index_fields(
     return fields
 
 
-class LazyMapping(Mapping[str, Any]):
+class LazyMapping(TextProtoMapping):
     """Lazy, hierarchical mapping representation of a text protobuf message.
 
     This class provides a drop-in replacement for the nested dictionary structure
@@ -593,7 +597,7 @@ class LazyMapping(Mapping[str, Any]):
             return False
         return dict(self.items()) == dict(other.items())
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> TextProtoDict:
         """Recursively converts this LazyMapping into a standard Python dict."""
 
         def _conv(v: Any) -> Any:
@@ -629,7 +633,7 @@ def parse_lazy(text: str) -> LazyMapping:
     return LazyMapping(text, start=0, end=len(text), top=True)
 
 
-def walk_messages(msg: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+def walk_messages(msg: TextProtoMapping) -> Iterator[TextProtoMapping]:
     """Yields msg and all nested Mapping blocks within it in pre-order."""
     yield msg
     for values in msg.values():

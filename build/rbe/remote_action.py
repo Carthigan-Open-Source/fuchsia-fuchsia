@@ -405,11 +405,11 @@ class ReproxyLogEntry(object):
         self._raw = textpb.parse_lazy(log_record)
 
     @property
-    def command(self) -> Mapping[str, Any]:
+    def command(self) -> textpb.TextProtoMapping:
         return self._raw.get("command", [dict()])[0]
 
     @property
-    def identifiers(self) -> Mapping[str, Any]:
+    def identifiers(self) -> textpb.TextProtoMapping:
         return self.command["identifiers"][0]
 
     @property
@@ -417,7 +417,7 @@ class ReproxyLogEntry(object):
         return self.identifiers["execution_id"][0].text.strip('"')
 
     @property
-    def remote_metadata(self) -> Mapping[str, Any]:
+    def remote_metadata(self) -> textpb.TextProtoMapping:
         # remote_metadata does not always exist in the action log
         return self._raw.get("remote_metadata", [dict()])[0]
 

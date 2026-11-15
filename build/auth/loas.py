@@ -163,7 +163,9 @@ def _is_other_token(value: Any, expected: str) -> bool:
     )
 
 
-def _has_token_value(msg: Mapping[str, Any], key: str, expected: str) -> bool:
+def _has_token_value(
+    msg: textpb.TextProtoMapping, key: str, expected: str
+) -> bool:
     """Returns True if msg[key] contains an unquoted token matching expected."""
     values = msg.get(key)
     if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
@@ -171,7 +173,7 @@ def _has_token_value(msg: Mapping[str, Any], key: str, expected: str) -> bool:
     return any(_is_other_token(v, expected) for v in values)
 
 
-def _has_restricted_role(msg: Mapping[str, Any]) -> bool:
+def _has_restricted_role(msg: textpb.TextProtoMapping) -> bool:
     """Returns True if any message in msg sets restricted_role: true."""
     return any(
         _has_token_value(sub_msg, "restricted_role", "true")
@@ -179,7 +181,9 @@ def _has_restricted_role(msg: Mapping[str, Any]) -> bool:
     )
 
 
-def _has_dest_perm_type(msg: Mapping[str, Any], expected_type: str) -> bool:
+def _has_dest_perm_type(
+    msg: textpb.TextProtoMapping, expected_type: str
+) -> bool:
     """Returns True if msg has a destination_permissions entry of expected_type."""
     perms = msg.get("destination_permissions")
     if not isinstance(perms, Sequence) or isinstance(perms, (str, bytes)):
@@ -191,7 +195,7 @@ def _has_dest_perm_type(msg: Mapping[str, Any], expected_type: str) -> bool:
     )
 
 
-def _is_unrestricted_acct(acct: Mapping[str, Any]) -> bool:
+def _is_unrestricted_acct(acct: textpb.TextProtoMapping) -> bool:
     """Returns True if an [AcctRestrictions] block permits unrestricted access."""
     if len(acct) == 0 or _has_dest_perm_type(acct, "CORP"):
         return True
@@ -207,8 +211,8 @@ def _is_unrestricted_acct(acct: Mapping[str, Any]) -> bool:
 
 
 def _iter_acct_restrictions(
-    msg: Mapping[str, Any],
-) -> Iterator[Mapping[str, Any]]:
+    msg: textpb.TextProtoMapping,
+) -> Iterator[textpb.TextProtoMapping]:
     """Yields all [AcctRestrictions] message blocks in msg."""
     for sub_msg in textpb.walk_messages(msg):
         if (acct_values := sub_msg.get("[AcctRestrictions]")) is None:
