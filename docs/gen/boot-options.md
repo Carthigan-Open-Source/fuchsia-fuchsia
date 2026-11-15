@@ -1384,6 +1384,18 @@ CPU-specific issues on entry to EL1 from EL0.  Values can be:
 As on SoCs with heterogeneous cores, a different selection should be made for
 each individual CPU, values other than `auto` should only be used in testing.
 
+### kernel.arm64.atomics=\[auto | llsc | lse\]
+
+**Default:** `auto`
+
+This selects whether the helper functions that the kernel's compiled code calls
+for atomic operations use FEAT_LSE instructions or load-exclusive /
+store-exclusive loops.  Values can be:
+ * `auto` (default) - Use FEAT_LSE instructions if the boot CPU supports them,
+   except on Cortex-A55.
+ * `lse` - Use FEAT_LSE instructions.  Panic if the boot CPU doesn't support them.
+ * `llsc` - Use load-exclusive / store-exclusive loops.
+
 ### kernel.arm64.force-pct=\<bool>
 
 **Default:** `false`
