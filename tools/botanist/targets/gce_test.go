@@ -117,7 +117,7 @@ func (f *fakePipeSerial) Close() error {
 	return f.r.Close()
 }
 
-var provisionCmdRe = regexp.MustCompile(`echo "([^"]+)" > /data/ssh/authorized_keys.*echo "(SSH_KEY_PROVISIONED_\d+) \$line"`)
+var provisionCmdRe = regexp.MustCompile(`echo "([^"]+)" > /data/ssh/authorized_keys.*echo "(SSH_KEY_PROVISIONED) \$line"`)
 
 func TestGCEProvisionSSHKeyAndSerialLog(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -145,11 +145,13 @@ func TestGCEProvisionSSHKeyAndSerialLog(t *testing.T) {
 
 	var corruptFirstAttempt atomic.Bool
 	corruptFirstAttempt.Store(true)
+	var provisionAttempts atomic.Int32
 
 	// Simulate early boot serial logs (replay-from=0) and shell responses.
 	go func() {
 		defer targetOutW.Close()
 		_, _ = io.WriteString(targetOutW, "[00000.000] early boot log from replay-from=0\n$ ")
+		dumbTerm := false
 		scanner := bufio.NewScanner(hostInR)
 		for scanner.Scan() {
 			line := scanner.Text()
@@ -157,9 +159,21 @@ func TestGCEProvisionSSHKeyAndSerialLog(t *testing.T) {
 				_, _ = io.WriteString(targetOutW, "$ ")
 				continue
 			}
-			// Echo the typed command line just like UART echo mode.
-			_, _ = fmt.Fprintf(targetOutW, "%s\n", line)
+			if !dumbTerm {
+				// Echo the typed command line just like UART echo mode.
+				_, _ = fmt.Fprintf(targetOutW, "%s\n", line)
+			}
+			if strings.Contains(line, "export TERM=dumb") && strings.Contains(line, "echo TERM_IS_$TERM") {
+				dumbTerm = true
+				_, _ = io.WriteString(targetOutW, "TERM_IS_dumb\n$ ")
+				continue
+			}
+			if strings.Contains(line, `echo "DATA_MOUNTED $d"`) {
+				_, _ = io.WriteString(targetOutW, "DATA_MOUNTED /data\n$ ")
+				continue
+			}
 			if m := provisionCmdRe.FindStringSubmatch(line); m != nil {
+				provisionAttempts.Add(1)
 				writtenKey := m[1]
 				marker := m[2]
 				if corruptFirstAttempt.CompareAndSwap(true, false) {
@@ -226,6 +240,9 @@ func TestGCEProvisionSSHKeyAndSerialLog(t *testing.T) {
 	if err := g.Start(ctx, nil, "", false); err != nil {
 		t.Fatalf("g.Start() failed: %s", err)
 	}
+	if got := provisionAttempts.Load(); got != 2 {
+		t.Errorf("provisionAttempts = %d, want 2", got)
+	}
 
 	if err := g.Stop(); err != nil {
 		t.Fatalf("g.Stop() failed: %s", err)
@@ -242,8 +259,286 @@ func TestGCEProvisionSSHKeyAndSerialLog(t *testing.T) {
 	if !strings.Contains(logStr, "early boot log from replay-from=0") {
 		t.Errorf("serial_log.txt missing early boot log; got:\n%s", logStr)
 	}
-	if !strings.Contains(logStr, "SSH_KEY_PROVISIONED_2") {
-		t.Errorf("serial_log.txt missing retry provisioning marker SSH_KEY_PROVISIONED_2; got:\n%s", logStr)
+	if !strings.Contains(logStr, "TERM_IS_dumb") {
+		t.Errorf("serial_log.txt missing TERM_IS_dumb confirmation; got:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "DATA_MOUNTED /data") {
+		t.Errorf("serial_log.txt missing DATA_MOUNTED /data confirmation; got:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "SSH_KEY_PROVISIONED ") {
+		t.Errorf("serial_log.txt missing provisioning marker SSH_KEY_PROVISIONED; got:\n%s", logStr)
+	}
+}
+
+func TestGCEProvisionSSHKeyAcceptsDelayedAttemptOutput(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pkeyPath, err := generatePrivateKey()
+	if err != nil {
+		t.Fatalf("generatePrivateKey() failed: %s", err)
+	}
+	defer os.Remove(pkeyPath)
+	pubkeyPath, err := generatePublicKey(pkeyPath)
+	if err != nil {
+		t.Fatalf("generatePublicKey() failed: %s", err)
+	}
+	defer os.Remove(pubkeyPath)
+
+	targetOutR, targetOutW := io.Pipe()
+	hostInR, hostInW := io.Pipe()
+	fakeSerial := &fakePipeSerial{
+		r:  targetOutR,
+		w:  hostInW,
+		in: targetOutW,
+	}
+
+	var provisionAttempts atomic.Int32
+	var firstAttemptKey string
+	var firstAttemptMarker string
+	go func() {
+		defer targetOutW.Close()
+		_, _ = io.WriteString(targetOutW, "[00000.665] Console.shell: enabled\n$ ")
+		scanner := bufio.NewScanner(hostInR)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.TrimSpace(line) == "" {
+				_, _ = io.WriteString(targetOutW, "$ ")
+				continue
+			}
+			_, _ = fmt.Fprintf(targetOutW, "%s\n", line)
+			if strings.Contains(line, "export TERM=dumb") && strings.Contains(line, "echo TERM_IS_$TERM") {
+				_, _ = io.WriteString(targetOutW, "TERM_IS_dumb\n$ ")
+				continue
+			}
+			if strings.Contains(line, `echo "DATA_MOUNTED $d"`) {
+				_, _ = io.WriteString(targetOutW, "DATA_MOUNTED /data\n$ ")
+				continue
+			}
+			if m := provisionCmdRe.FindStringSubmatch(line); m != nil {
+				attempt := provisionAttempts.Add(1)
+				if attempt == 1 {
+					// Record Attempt 1's key and marker, but withhold the output
+					// until Attempt 2 arrives so Attempt 1 deterministically
+					// hits serialReadTimeout without relying on wall-clock sleeps.
+					firstAttemptKey = m[1]
+					firstAttemptMarker = m[2]
+					continue
+				}
+				if attempt == 2 {
+					_, _ = fmt.Fprintf(targetOutW, "%s %s\n$ ", firstAttemptMarker, firstAttemptKey)
+				}
+			}
+		}
+	}()
+
+	cfg := GCEConfig{
+		InstanceName: "fuchsia-gce-delayed-serial",
+		Zone:         "us-east1-b",
+		CloudProject: "fuchsia-infra",
+	}
+	opts := Options{
+		ExpectsSSH:    true,
+		SSHKey:        pkeyPath,
+		AuthorizedKey: pubkeyPath,
+	}
+	base, err := newGenericFuchsia(ctx, cfg.InstanceName, "", []string{opts.SSHKey}, fakeSerial)
+	if err != nil {
+		t.Fatalf("newGenericFuchsia() failed: %s", err)
+	}
+	g := &GCE{
+		genericFuchsiaTarget: base,
+		config:               cfg,
+		currentUser:          "swarming",
+		loggerCtx:            ctx,
+		opts:                 opts,
+		serial:               fakeSerial,
+		serialBootTimeout:    5 * time.Second,
+		serialReadTimeout:    100 * time.Millisecond,
+		serialRetryDelay:     20 * time.Millisecond,
+	}
+	defer func() {
+		_ = g.Stop()
+	}()
+
+	if err := g.Start(ctx, nil, "", false); err != nil {
+		t.Fatalf("g.Start() failed when Attempt 1 output arrived after readTimeout: %s", err)
+	}
+	if got := provisionAttempts.Load(); got != 2 {
+		t.Errorf("provisionAttempts = %d, want 2", got)
+	}
+}
+
+func TestGCEProvisionSSHKeyFailsClearlyWhenTermNotSet(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pkeyPath, err := generatePrivateKey()
+	if err != nil {
+		t.Fatalf("generatePrivateKey() failed: %s", err)
+	}
+	defer os.Remove(pkeyPath)
+	pubkeyPath, err := generatePublicKey(pkeyPath)
+	if err != nil {
+		t.Fatalf("generatePublicKey() failed: %s", err)
+	}
+	defer os.Remove(pubkeyPath)
+
+	targetOutR, targetOutW := io.Pipe()
+	hostInR, hostInW := io.Pipe()
+	fakeSerial := &fakePipeSerial{
+		r:  targetOutR,
+		w:  hostInW,
+		in: targetOutW,
+	}
+
+	// Echo commands verbatim (as in UART echo mode) without ever executing
+	// export TERM=dumb or printing TERM_IS_dumb, verifying that echoed
+	// "TERM=dumb" does not falsely satisfy the readiness check.
+	var dataWaitSeen atomic.Bool
+	go func() {
+		defer targetOutW.Close()
+		_, _ = io.WriteString(targetOutW, "$ ")
+		scanner := bufio.NewScanner(hostInR)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.TrimSpace(line) == "" {
+				_, _ = io.WriteString(targetOutW, "$ ")
+				continue
+			}
+			_, _ = fmt.Fprintf(targetOutW, "%s\n$ ", line)
+			if strings.Contains(line, "DATA_MOUNTED") {
+				dataWaitSeen.Store(true)
+			}
+		}
+	}()
+
+	cfg := GCEConfig{
+		InstanceName: "fuchsia-gce-term-fail",
+		Zone:         "us-east1-b",
+		CloudProject: "fuchsia-infra",
+	}
+	opts := Options{
+		ExpectsSSH:    true,
+		SSHKey:        pkeyPath,
+		AuthorizedKey: pubkeyPath,
+	}
+	base, err := newGenericFuchsia(ctx, cfg.InstanceName, "", []string{opts.SSHKey}, fakeSerial)
+	if err != nil {
+		t.Fatalf("newGenericFuchsia() failed: %s", err)
+	}
+	g := &GCE{
+		genericFuchsiaTarget: base,
+		config:               cfg,
+		currentUser:          "swarming",
+		loggerCtx:            ctx,
+		opts:                 opts,
+		serial:               fakeSerial,
+		serialBootTimeout:    5 * time.Second,
+		serialReadTimeout:    80 * time.Millisecond,
+		serialRetryDelay:     10 * time.Millisecond,
+	}
+	defer func() {
+		_ = g.Stop()
+	}()
+
+	err = g.Start(ctx, nil, "", false)
+	if err == nil {
+		t.Fatal("g.Start() succeeded, want error when TERM=dumb is only echoed and never executed")
+	}
+	if !strings.Contains(err.Error(), "failed to set TERM=dumb over serial") {
+		t.Errorf("g.Start() error = %q, want substring %q", err.Error(), "failed to set TERM=dumb over serial")
+	}
+	if dataWaitSeen.Load() {
+		t.Errorf("sent /data wait command even though TERM=dumb readiness check failed")
+	}
+}
+
+func TestGCEProvisionSSHKeyFailsClearlyWhenDataNotMounted(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pkeyPath, err := generatePrivateKey()
+	if err != nil {
+		t.Fatalf("generatePrivateKey() failed: %s", err)
+	}
+	defer os.Remove(pkeyPath)
+	pubkeyPath, err := generatePublicKey(pkeyPath)
+	if err != nil {
+		t.Fatalf("generatePublicKey() failed: %s", err)
+	}
+	defer os.Remove(pubkeyPath)
+
+	targetOutR, targetOutW := io.Pipe()
+	hostInR, hostInW := io.Pipe()
+	fakeSerial := &fakePipeSerial{
+		r:  targetOutR,
+		w:  hostInW,
+		in: targetOutW,
+	}
+
+	// Confirm TERM=dumb, but simulate /data never mounting (echoing the
+	// command without printing DATA_MOUNTED /data).
+	var provisionSeen atomic.Bool
+	go func() {
+		defer targetOutW.Close()
+		_, _ = io.WriteString(targetOutW, "$ ")
+		scanner := bufio.NewScanner(hostInR)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.TrimSpace(line) == "" {
+				_, _ = io.WriteString(targetOutW, "$ ")
+				continue
+			}
+			_, _ = fmt.Fprintf(targetOutW, "%s\n", line)
+			if strings.Contains(line, "export TERM=dumb") && strings.Contains(line, "echo TERM_IS_$TERM") {
+				_, _ = io.WriteString(targetOutW, "TERM_IS_dumb\n$ ")
+				continue
+			}
+			if provisionCmdRe.MatchString(line) {
+				provisionSeen.Store(true)
+			}
+		}
+	}()
+
+	cfg := GCEConfig{
+		InstanceName: "fuchsia-gce-data-fail",
+		Zone:         "us-east1-b",
+		CloudProject: "fuchsia-infra",
+	}
+	opts := Options{
+		ExpectsSSH:    true,
+		SSHKey:        pkeyPath,
+		AuthorizedKey: pubkeyPath,
+	}
+	base, err := newGenericFuchsia(ctx, cfg.InstanceName, "", []string{opts.SSHKey}, fakeSerial)
+	if err != nil {
+		t.Fatalf("newGenericFuchsia() failed: %s", err)
+	}
+	g := &GCE{
+		genericFuchsiaTarget: base,
+		config:               cfg,
+		currentUser:          "swarming",
+		loggerCtx:            ctx,
+		opts:                 opts,
+		serial:               fakeSerial,
+		serialBootTimeout:    5 * time.Second,
+		serialReadTimeout:    80 * time.Millisecond,
+		serialRetryDelay:     10 * time.Millisecond,
+	}
+	defer func() {
+		_ = g.Stop()
+	}()
+
+	err = g.Start(ctx, nil, "", false)
+	if err == nil {
+		t.Fatal("g.Start() succeeded, want error when /data never mounts")
+	}
+	if !strings.Contains(err.Error(), "failed waiting for /data to be mounted over serial") {
+		t.Errorf("g.Start() error = %q, want substring %q", err.Error(), "failed waiting for /data to be mounted over serial")
+	}
+	if provisionSeen.Load() {
+		t.Errorf("sent SSH key provisioning command even though /data was not mounted")
 	}
 }
 

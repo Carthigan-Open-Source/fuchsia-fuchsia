@@ -39,10 +39,14 @@ const (
 	defaultSerialConnectTimeout = 3 * time.Minute
 	defaultSerialDialTimeout    = 30 * time.Second
 	defaultSerialBootTimeout    = 2 * time.Minute
-	defaultSerialReadTimeout    = 5 * time.Second
+	defaultSerialReadTimeout    = 30 * time.Second
 	defaultSerialRetryDelay     = 5 * time.Second
 	defaultResolveIPTimeout     = 1 * time.Minute
 	maxCreateInstanceAttempts   = 3
+
+	serialTermReadyMarker   = "TERM_IS_dumb"
+	serialDataMountedMarker = "DATA_MOUNTED /data"
+	sshKeyProvisionedMarker = "SSH_KEY_PROVISIONED"
 )
 
 // gceSerial is a ReadWriteCloser that talks to a GCE serial port via SSH.
@@ -461,6 +465,49 @@ func (g *GCE) waitForSerialReady(ctx context.Context, bootTimeout, readTimeout, 
 	return socket, nil
 }
 
+// runSerialCommandWithRetry sends cmd over *socket and waits up to readTimeout
+// for expected to appear in serial output, retrying up to maxAttempts times on
+// error or timeout. On a failed attempt, *socket is closed so the next attempt
+// opens a fresh connection; on success, *socket remains open for reuse.
+func (g *GCE) runSerialCommandWithRetry(
+	ctx context.Context,
+	socket **serial.SerialSocket,
+	cmd []string,
+	expected string,
+	readTimeout, retryDelay time.Duration,
+	maxAttempts uint64,
+	timeoutWarning string,
+) error {
+	retryBackoff := retry.WithMaxAttempts(retry.NewConstantBackoff(retryDelay), maxAttempts)
+	return retry.Retry(ctx, retryBackoff, func() error {
+		if *socket == nil {
+			s, err := serial.NewSocketWithIOTimeout(ctx, g.SerialSocketPath(), readTimeout, false)
+			if err != nil {
+				return err
+			}
+			*socket = s
+		}
+		if err := serial.RunCommands(ctx, *socket, []serial.Command{{Cmd: cmd}}); err != nil {
+			(*socket).Close()
+			*socket = nil
+			return err
+		}
+		truncCtx, cancel := context.WithTimeout(ctx, readTimeout)
+		_, readErr := iomisc.ReadUntilMatchString(truncCtx, *socket, expected)
+		cancel()
+		if readErr != nil {
+			if errors.Is(readErr, truncCtx.Err()) || errors.Is(readErr, os.ErrDeadlineExceeded) {
+				logger.Warningf(ctx, "%s", timeoutWarning)
+			} else {
+				logger.Errorf(ctx, "unexpected error checking serial output for %q: %s", expected, readErr)
+			}
+			(*socket).Close()
+			*socket = nil
+		}
+		return readErr
+	}, nil)
+}
+
 // Provisions an SSH key over the serial connection.
 func (g *GCE) provisionSSHKey(ctx context.Context) error {
 	if g.serial == nil {
@@ -492,50 +539,70 @@ func (g *GCE) provisionSSHKey(ctx context.Context) error {
 		}
 	}()
 
-	logger.Infof(g.loggerCtx, "provisioning SSH key over serial")
-	attempt := 0
-	retryBackoff := retry.WithMaxAttempts(retry.NewConstantBackoff(retryDelay), 5)
-	return retry.Retry(ctx, retryBackoff, func() error {
-		attempt++
-		if socket == nil {
-			var err error
-			socket, err = serial.NewSocketWithIOTimeout(ctx, g.SerialSocketPath(), readTimeout, false)
-			if err != nil {
-				return err
-			}
-		}
-		defer func() {
-			socket.Close()
-			socket = nil
-		}()
+	logger.Infof(g.loggerCtx, "disabling serial echo (TERM=dumb)")
+	// Switch zxsh (sh:console) from UartEcho (TERM=uart) to PromptOnly
+	// (TERM=dumb) so the shell does not echo subsequent commands
+	// character-by-character through the kernel serial lock or overflow
+	// console.cm's 255-byte input FIFO. Validate via "$TERM" expansion so
+	// echoed command text cannot false-match before export takes effect.
+	termCmd := []string{"export", "TERM=dumb", "&&", "echo", "TERM_IS_$TERM"}
+	if err := g.runSerialCommandWithRetry(
+		ctx,
+		&socket,
+		termCmd,
+		serialTermReadyMarker,
+		readTimeout,
+		retryDelay,
+		3,
+		"timed out waiting for TERM=dumb confirmation over serial",
+	); err != nil {
+		return fmt.Errorf("failed to set TERM=dumb over serial: %w", err)
+	}
 
-		marker := fmt.Sprintf("SSH_KEY_PROVISIONED_%d", attempt)
-		expected := fmt.Sprintf("%s %s", marker, pubkey)
-		cmds := []serial.Command{
-			{
-				Cmd: []string{
-					"mkdir", "-p", "/data/ssh",
-					"&&", "echo", fmt.Sprintf("%q", pubkey), ">", "/data/ssh/authorized_keys",
-					"&&", "read", "-r", "line", "<", "/data/ssh/authorized_keys",
-					"&&", "echo", fmt.Sprintf("\"%s $line\"", marker),
-				},
-			},
-		}
-		if err := serial.RunCommands(ctx, socket, cmds); err != nil {
-			return err
-		}
-		truncCtx, cancel := context.WithTimeout(ctx, readTimeout)
-		_, readErr := iomisc.ReadUntilMatchString(truncCtx, socket, expected)
-		cancel()
-		if readErr == nil {
-			logger.Infof(g.loggerCtx, "successfully provisioned SSH key")
-		} else if errors.Is(readErr, truncCtx.Err()) || errors.Is(readErr, os.ErrDeadlineExceeded) {
-			logger.Warningf(ctx, "ssh key is corrupted")
-		} else {
-			logger.Errorf(ctx, "unexpected error checking for ssh key: %s", readErr)
-		}
-		return readErr
-	}, nil)
+	logger.Infof(g.loggerCtx, "waiting for /data to be mounted over serial")
+	// Wait for console-launcher/fshost to mount /data in a bounded loop
+	// (up to 15s per attempt) before writing /data/ssh/authorized_keys, so
+	// storage mount failures surface distinctly from SSH key corruption.
+	dataWaitCmd := []string{
+		"d=/data;", "i=0;",
+		"while", "!", "[", "-d", "\"$d\"", "]", "&&", "[", "$i", "-lt", "150", "];", "do", "msleep", "100;", "i=$((i+1));", "done;",
+		"[", "-d", "\"$d\"", "]", "&&", "echo", "\"DATA_MOUNTED $d\"",
+	}
+	if err := g.runSerialCommandWithRetry(
+		ctx,
+		&socket,
+		dataWaitCmd,
+		serialDataMountedMarker,
+		readTimeout,
+		retryDelay,
+		3,
+		"timed out waiting for /data to be mounted over serial",
+	); err != nil {
+		return fmt.Errorf("failed waiting for /data to be mounted over serial: %w", err)
+	}
+
+	logger.Infof(g.loggerCtx, "provisioning SSH key over serial")
+	expected := fmt.Sprintf("%s %s", sshKeyProvisionedMarker, pubkey)
+	provisionCmd := []string{
+		"mkdir", "-p", "/data/ssh",
+		"&&", "echo", fmt.Sprintf("%q", pubkey), ">", "/data/ssh/authorized_keys",
+		"&&", "read", "-r", "line", "<", "/data/ssh/authorized_keys",
+		"&&", "echo", fmt.Sprintf("\"%s $line\"", sshKeyProvisionedMarker),
+	}
+	if err := g.runSerialCommandWithRetry(
+		ctx,
+		&socket,
+		provisionCmd,
+		expected,
+		readTimeout,
+		retryDelay,
+		5,
+		"ssh key is corrupted",
+	); err != nil {
+		return fmt.Errorf("failed to provision SSH key over serial: %w", err)
+	}
+	logger.Infof(g.loggerCtx, "successfully provisioned SSH key")
+	return nil
 }
 
 func getSerialEndpoint(zone string) string {
