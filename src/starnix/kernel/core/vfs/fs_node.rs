@@ -1971,10 +1971,19 @@ impl FsNode {
 
     /// Updates node attributes and persists changes via [`FsNodeOps::update_attributes`].
     ///
+    /// If `force` is `true`, bypasses [`security::check_fs_node_setattr_access`] (for example,
+    /// during kernel-enforced privilege revocation or when forwarding an already-checked update to
+    /// an underlying node).
+    ///
     /// For directory-level attributes like `casefold` and `wrapping_key_id`, callers should
     /// use directory helpers (such as [`DirEntry::set_casefold`]) to synchronize child caches
     /// and directory locks.
-    pub fn update_attributes<F>(&self, current_task: &CurrentTask, mutator: F) -> Result<(), Errno>
+    pub fn update_attributes<F>(
+        &self,
+        current_task: &CurrentTask,
+        force: bool,
+        mutator: F,
+    ) -> Result<(), Errno>
     where
         F: FnOnce(&mut FsNodeInfo) -> Result<(), Errno>,
     {
@@ -2015,7 +2024,9 @@ impl FsNode {
         if has.casefold && !self.fs().has_casefold_support() {
             return error!(ENOTSUP);
         }
-        security::check_fs_node_setattr_access(current_task, &self, &has)?;
+        if !force {
+            security::check_fs_node_setattr_access(current_task, &self, &has)?;
+        }
 
         // Call `update_attributes(..)` to persist the changes for the following fields.
         if has.modification_time
@@ -2045,7 +2056,7 @@ impl FsNode {
         mut mode: FileMode,
     ) -> Result<(), Errno> {
         mount.check_readonly_filesystem()?;
-        self.update_attributes(current_task, |info| {
+        self.update_attributes(current_task, /* force = */ false, |info| {
             if info.uid != current_task.current_creds().fsuid {
                 security::check_task_capable(current_task, CAP_FOWNER)?;
             }
@@ -2066,7 +2077,7 @@ impl FsNode {
         group: Option<gid_t>,
     ) -> Result<(), Errno> {
         mount.check_readonly_filesystem()?;
-        self.update_attributes(current_task, |info| {
+        self.update_attributes(current_task, /* force = */ false, |info| {
             if security::is_task_capable_noaudit(current_task, CAP_CHOWN) {
                 info.chown(owner, group);
                 return Ok(());
@@ -2513,12 +2524,11 @@ impl FsNode {
         let kill_priv = security::fs_node_needs_killpriv(current_task, self);
 
         // Clear `S_ISUID` and `S_ISGID` before removing `security.capability` so that if
-        // `update_attributes` fails (e.g. `check_fs_node_setattr_access` denies `setattr`;
-        // see https://fxbug.dev/584229686), a SUID-root binary whose capabilities are
-        // restricted by `security.capability` is not left with `S_ISUID` still set after
+        // persisting the mode update fails, a SUID-root binary whose capabilities are restricted
+        // by `security.capability` is not left with `S_ISUID` still set after
         // `security.capability` has been removed.
         if clear_suid_and_sgid {
-            self.update_attributes(current_task, |info| {
+            self.update_attributes(current_task, /* force = */ true, |info| {
                 info.clear_suid_and_sgid_bits();
                 Ok(())
             })?;
@@ -2579,7 +2589,7 @@ impl FsNode {
             // This function is called by `utimes(..)` which will update the access and
             // modification time. We need to call `update_attributes()` to update the mtime of
             // filesystems that manages file timestamps.
-            self.update_attributes(current_task, |info| {
+            self.update_attributes(current_task, /* force = */ false, |info| {
                 let now = utc::utc_now();
                 let get_time = |time: TimeUpdateType| match time {
                     TimeUpdateType::Now => Some(now),
@@ -3052,7 +3062,7 @@ mod tests {
 
             assert!(!file_node.node.fs().has_casefold_support());
             assert_eq!(
-                file_node.node.update_attributes(&current_task, |info| {
+                file_node.node.update_attributes(&current_task, /* force = */ false, |info| {
                     info.casefold = true;
                     Ok(())
                 }),

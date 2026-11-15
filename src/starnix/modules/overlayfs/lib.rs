@@ -801,7 +801,7 @@ impl FsNodeOps for OverlayNodeOps {
     ) -> Result<(), Errno> {
         self.node.as_mounter(current_task, || {
             let upper = self.node.ensure_upper(current_task, &node.fs())?.entry();
-            upper.node.update_attributes(current_task, |info| {
+            upper.node.update_attributes(current_task, /* force = */ true, |info| {
                 if has.modification_time {
                     info.time_modify = new_info.time_modify;
                 }

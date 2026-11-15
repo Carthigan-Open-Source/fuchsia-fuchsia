@@ -1167,7 +1167,7 @@ pub fn default_vfs_ioctl(
             } else {
                 // Don't deadlock! update_attributes will also lock the attributes.
                 std::mem::drop(attributes);
-                file.node().update_attributes(current_task, |info| {
+                file.node().update_attributes(current_task, /* force = */ false, |info| {
                     info.encryption_policy = Some(new_policy);
                     Ok(())
                 })?;

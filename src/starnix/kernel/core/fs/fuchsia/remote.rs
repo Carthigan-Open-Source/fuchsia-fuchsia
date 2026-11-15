@@ -4320,7 +4320,7 @@ mod test {
             // 2. Update attributes. This should dirty the node.
             fs.root()
                 .node
-                .update_attributes(current_task, |attrs| {
+                .update_attributes(current_task, /* force = */ false, |attrs| {
                     attrs.time_modify += UtcDuration::from_seconds(1);
                     Ok(())
                 })
@@ -5499,10 +5499,14 @@ mod test {
 
             assert!(!root.entry.node.fs().has_casefold_support());
             assert_eq!(
-                root.entry.node.update_attributes(&current_task, |info| {
-                    info.casefold = true;
-                    Ok(())
-                }),
+                root.entry.node.update_attributes(
+                    &current_task,
+                    /* force = */ false,
+                    |info| {
+                        info.casefold = true;
+                        Ok(())
+                    }
+                ),
                 error!(ENOTSUP)
             );
             assert_eq!(root.entry.set_casefold(&current_task, true), error!(ENOTSUP));

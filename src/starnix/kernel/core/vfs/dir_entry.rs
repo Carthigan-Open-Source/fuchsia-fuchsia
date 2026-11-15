@@ -267,7 +267,7 @@ impl DirEntry {
             return Ok(());
         }
 
-        self.node.update_attributes(current_task, |info| {
+        self.node.update_attributes(current_task, /* force = */ false, |info| {
             info.casefold = casefold;
             Ok(())
         })?;
