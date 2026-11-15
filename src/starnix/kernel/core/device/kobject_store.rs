@@ -54,15 +54,17 @@ impl KObjectStore {
 
         // TODO(https://fxbug.dev/452096300): Register backing_dev_info devices from actual
         // superblocks instead of a hardcoded 0:80 stub.
-        registry.add_numberless_device(
-            "0:80".into(),
-            /* parent = */ None,
-            self.get_or_create_class("bdi".into()),
-            |device, dir| {
-                build_device_directory(device, dir);
-                add_stub_attributes(dir, &["max_ratio", "read_ahead_kb"]);
-            },
-        );
+        registry
+            .add_numberless_device(
+                "0:80".into(),
+                /* parent = */ None,
+                self.get_or_create_class("bdi".into()),
+                |device, dir| {
+                    build_device_directory(device, dir);
+                    add_stub_attributes(dir, &["max_ratio", "read_ahead_kb"]);
+                },
+            )
+            .expect("can add bdi 0:80");
 
         // TODO(https://fxbug.dev/452096300): Replace hardcoded board/SoC stub devices with dynamic
         // device configuration.
@@ -71,15 +73,17 @@ impl KObjectStore {
 
         // TODO(https://fxbug.dev/452096300): Stub SoC identification device (`/sys/devices/soc0`),
         // attached to the `soc` bus.
-        registry.add_bus_device(
-            "soc0".into(),
-            /* parent = */ None,
-            self.get_or_create_bus("soc".into()),
-            |device, dir| {
-                build_device_directory(device, dir);
-                add_stub_attributes(dir, &["revision", "serial_number"]);
-            },
-        );
+        registry
+            .add_bus_device(
+                "soc0".into(),
+                /* parent = */ None,
+                self.get_or_create_bus("soc".into()),
+                |device, dir| {
+                    build_device_directory(device, dir);
+                    add_stub_attributes(dir, &["revision", "serial_number"]);
+                },
+            )
+            .expect("can add soc0");
     }
 
     pub(super) fn fs(&self) -> &FileSystemHandle {

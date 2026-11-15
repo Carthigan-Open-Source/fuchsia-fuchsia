@@ -153,21 +153,9 @@ fn add_power_residency_devices(
     }
     let registry = &kernel.device_registry;
     for (device_name, files) in files_by_device {
-        if registry
-            .objects
-            .root
-            .lookup(format!("devices/platform/{device_name}").as_str().into())
-            .is_some()
-        {
-            log_warn!(
-                "Ignoring {device_name} power residency entities from additional provider {}",
-                provider.instance_name()
-            );
-            continue;
-        }
         let has_dsu = files.iter().any(|spec| spec.entity == DSU_DVFS_ENTITY);
         let provider_for_files = provider.clone();
-        let device = registry.add_bus_device(
+        let Ok(device) = registry.add_bus_device(
             device_name.into(),
             Some(registry.objects.platform_device()),
             registry.objects.platform_bus(),
@@ -182,28 +170,36 @@ fn add_power_residency_devices(
                     dir.entry(&spec.file, BytesFile::new_node(file), mode!(IFREG, 0o444));
                 }
             },
-        );
+        ) else {
+            log_warn!(
+                "Ignoring {device_name} power residency entities from additional provider {}",
+                provider.instance_name()
+            );
+            continue;
+        };
         scope.add_scoped_device(device);
         if has_dsu {
-            add_dsu_devfreq_device(kernel, scope);
+            if let Err(err) = add_dsu_devfreq_device(kernel, scope) {
+                log_warn!("Failed to register DSU devfreq device: {:?}", err);
+            }
         }
     }
 }
 
 /// Adds the DSU's platform device and its devfreq device, which lists the DSU's frequencies in
 /// `available_frequencies`.
-fn add_dsu_devfreq_device(kernel: &Kernel, scope: &mut ServiceBindingScope) {
+fn add_dsu_devfreq_device(kernel: &Kernel, scope: &mut ServiceBindingScope) -> Result<(), Errno> {
     let registry = &kernel.device_registry;
-    let platform_device = scope.add_scoped_device(registry.add_bus_device(
+    let platform_device = registry.add_bus_device(
         DSU_DEVFREQ_DEVICE_NAME.into(),
         Some(registry.objects.platform_device()),
         registry.objects.platform_bus(),
         |device, dir| build_device_directory(device, dir),
-    ));
+    )?;
     let devfreq_class = registry.objects.get_or_create_class("devfreq".into());
-    scope.add_scoped_device(registry.add_numberless_device(
+    let devfreq_device = match registry.add_numberless_device(
         DSU_DEVFREQ_DEVICE_NAME.into(),
-        Some(platform_device),
+        Some(platform_device.clone()),
         devfreq_class,
         |device, dir| {
             build_device_directory(device, dir);
@@ -213,7 +209,16 @@ fn add_dsu_devfreq_device(kernel: &Kernel, scope: &mut ServiceBindingScope) {
                 mode!(IFREG, 0o444),
             );
         },
-    ));
+    ) {
+        Ok(device) => device,
+        Err(err) => {
+            registry.remove_device_with_kernel(kernel, platform_device);
+            return Err(err);
+        }
+    };
+    scope.add_scoped_device(platform_device);
+    scope.add_scoped_device(devfreq_device);
+    Ok(())
 }
 
 /// Returns the contents of the DSU's `available_frequencies` file: its frequencies in Hz, from

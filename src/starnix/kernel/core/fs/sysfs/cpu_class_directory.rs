@@ -54,26 +54,29 @@ pub fn register_cpu_devices(kernel: &Kernel) {
     let core_count = core_to_domain_map.len();
     let registry = &kernel.device_registry;
     let system_device = registry.objects.system_device();
-    let cpu_root =
-        registry.add_subsystemless_device("cpu".into(), Some(system_device), |device, dir| {
+    let cpu_root = registry
+        .add_subsystemless_device("cpu".into(), Some(system_device), |device, dir| {
             build_device_directory(device, dir);
             build_cpu_subsystem_directory(dir, &cpu_domains, core_count);
-        });
+        })
+        .expect("can add cpu root device");
 
     let cpu_bus = registry.objects.get_or_create_bus("cpu".into());
     let c2_provider = kernel.expando.get::<CpuC2Provider>();
     for (core_id, domain) in &core_to_domain_map {
         let name: FsString = format!("cpu{}", core_id).into();
         let c2_provider = c2_provider.clone();
-        registry.add_bus_device(
-            name.as_ref(),
-            Some(cpu_root.clone()),
-            cpu_bus.clone(),
-            |device, dir| {
-                build_device_directory(device, dir);
-                build_cpu_directory(dir, *core_id, domain, c2_provider);
-            },
-        );
+        registry
+            .add_bus_device(
+                name.as_ref(),
+                Some(cpu_root.clone()),
+                cpu_bus.clone(),
+                |device, dir| {
+                    build_device_directory(device, dir);
+                    build_cpu_directory(dir, *core_id, domain, c2_provider);
+                },
+            )
+            .expect("can add cpu bus device");
     }
 }
 

@@ -581,14 +581,16 @@ impl DirectInputManager {
         let input_device =
             InputDevice::from_device_descriptor(&descriptor, None, &name, &inspect_node);
 
+        let mut tried_minors = HashSet::new();
         let (starnix_device, minor, _minor_guard) = loop {
-            let candidate_minor = {
+            let (candidate_minor, guard) = {
                 let mut reserved = self.reserved_minors.lock();
                 let state = self.state.lock();
                 let mut used_minors: HashSet<u32> =
                     state.devices.values().map(|d| d.minor).collect();
                 drop(state);
                 used_minors.extend(reserved.iter().copied());
+                used_minors.extend(tried_minors.iter().copied());
                 let devt_start = starnix_uapi::device_id::DeviceId::new(
                     starnix_uapi::device_id::INPUT_MAJOR,
                     crate::DIRECT_INPUT_MINOR_RANGE.start,
@@ -608,20 +610,17 @@ impl DirectInputManager {
                     .find(|m| !used_minors.contains(m))
                     .ok_or_else(|| errno!(ENOSPC))?;
                 reserved.insert(cand);
-                cand
+                let guard =
+                    ReservedMinorGuard { reserved_minors: &self.reserved_minors, minor: cand };
+                (cand, guard)
             };
 
             match input_device.clone().register(&kernel, candidate_minor) {
-                Ok(dev) => {
-                    let guard = ReservedMinorGuard {
-                        reserved_minors: &self.reserved_minors,
-                        minor: candidate_minor,
-                    };
-                    break (dev, candidate_minor, guard);
-                }
+                Ok(dev) => break (dev, candidate_minor, guard),
                 Err(e) => {
-                    self.reserved_minors.lock().remove(&candidate_minor);
-                    if e == errno!(EEXIST) {
+                    drop(guard);
+                    if e == errno!(EEXIST) || e == errno!(EBUSY) {
+                        tried_minors.insert(candidate_minor);
                         continue;
                     }
                     return Err(e);
@@ -2750,6 +2749,42 @@ mod tests {
                 .await;
             assert_eq!(result.unwrap_err(), errno!(ENOTSUP));
             assert_eq!(manager.num_devices(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_add_device_skips_conflicting_minor() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let first_minor = crate::DIRECT_INPUT_MINOR_RANGE.start;
+
+            // Occupy `input{first_minor}` in sysfs without registering `(INPUT_MAJOR, first_minor)`
+            // in char_devices so `list_minor_devices` does not report `first_minor`.
+            let input_class = kernel.device_registry.objects.input_class();
+            let _conflicting_device = kernel
+                .device_registry
+                .add_numberless_device(
+                    format!("input{first_minor}").as_str().into(),
+                    None,
+                    input_class,
+                    starnix_core::fs::sysfs::build_device_directory,
+                )
+                .expect("register conflicting input device");
+
+            let manager = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            let (device_proxy, _server_end) = endpoints::create_proxy::<fir::InputDeviceMarker>();
+
+            let device_id = manager
+                .add_device_with_descriptor(
+                    device_proxy,
+                    Some("touch0".to_string()),
+                    make_test_descriptor(),
+                )
+                .await
+                .expect("add_device_with_descriptor skips conflicting minor");
+            let dev = manager.device(device_id).expect("registered device");
+            assert_eq!(dev.minor, first_minor + 1);
         })
         .await;
     }

@@ -75,6 +75,19 @@ impl DevTmpFs {
     }
 }
 
+fn run_devtmpfs_op(
+    kernel: &Kernel,
+    debug_name: &'static str,
+    op: impl FnOnce(&CurrentTask) -> Result<(), Errno> + Send + 'static,
+) -> Result<(), Errno> {
+    let (result_fn, req) = SpawnRequestBuilder::new()
+        .with_debug_name(debug_name)
+        .with_sync_closure(op)
+        .build_with_sync_result();
+    kernel.kthreads.spawner().spawn_from_request(req);
+    result_fn()?
+}
+
 /// Creates a device node in the devtmpfs filesystem.
 ///
 /// This function executes the creation in a background thread and blocks the
@@ -84,15 +97,9 @@ pub fn devtmpfs_create_device(
     kernel: &Kernel,
     device_metadata: DeviceMetadata,
 ) -> Result<(), Errno> {
-    let closure = move |current_task: &CurrentTask| {
+    run_devtmpfs_op(kernel, "devtmpfs-create-device", move |current_task| {
         devtmpfs_create_device_internal(current_task, &device_metadata)
-    };
-    let (result_fn, req) = SpawnRequestBuilder::new()
-        .with_debug_name("devtmpfs-create-device")
-        .with_sync_closure(closure)
-        .build_with_sync_result();
-    kernel.kthreads.spawner().spawn_from_request(req);
-    result_fn()?
+    })
 }
 
 fn devtmpfs_create_device_internal(
@@ -170,4 +177,15 @@ pub fn devtmpfs_remove_device(
         info.mode.fmt() == device_metadata.mode.file_type() && info.rdev == device_metadata.devt
     });
     Ok(())
+}
+
+/// Removes the device node for `device_metadata` from `devtmpfs` on a kernel worker thread when the
+/// caller only holds `&Kernel`.
+pub fn devtmpfs_remove_device_on_kernel(
+    kernel: &Kernel,
+    device_metadata: DeviceMetadata,
+) -> Result<(), Errno> {
+    run_devtmpfs_op(kernel, "devtmpfs-remove-device", move |current_task| {
+        devtmpfs_remove_device(current_task, &device_metadata)
+    })
 }

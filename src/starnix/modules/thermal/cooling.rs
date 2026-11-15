@@ -111,7 +111,12 @@ impl CoolingDeviceRegistrar {
     }
 
     /// Register a device in the thermal class.
-    fn register<T: CoolingOps>(&mut self, kernel: &Kernel, device_type: String, ops: T) -> Device {
+    fn register<T: CoolingOps>(
+        &mut self,
+        kernel: &Kernel,
+        device_type: String,
+        ops: T,
+    ) -> Result<Device, Errno> {
         let device_registry = &kernel.device_registry;
         let device_class = device_registry.objects.thermal_class();
 
@@ -165,7 +170,7 @@ fn register_cpu_domains(
     for domain in domains.iter().filter(|d| d.is_tunable()) {
         let device_type = domain.name().context("name not provided")?.to_string();
         let ops = CpuCoolingOps::new(domain.clone());
-        registrar.register(kernel, device_type, ops);
+        registrar.register(kernel, device_type, ops)?;
     }
     Ok(())
 }
@@ -541,17 +546,18 @@ fn register_fcc_device(
     // Register the cooling device synchronously so sysfs scanners (such as Android's thermal
     // init scripts and Thermal HAL) find `/sys/class/thermal/cooling_device*` at startup before
     // asynchronous ChargerService discovery completes.
-    registrar.register(kernel, "fcc".to_string(), ops.clone());
+    registrar.register(kernel, "fcc".to_string(), ops.clone())?;
     kernel.kthreads.spawn_future(move || worker, "fcc_charger_worker");
 
     ServiceWatcher::register_singleton(
         kernel,
         fbattery::ChargerServiceMarker,
-        move |_current_task, instance, scope| {
+        move |current_task, instance, scope| {
             let proxy = match instance.connect_to_device() {
                 Ok(proxy) => proxy,
                 Err(e) => {
                     log_error!("Failed to connect to battery Charger: {e:?}");
+                    scope.teardown(current_task);
                     return;
                 }
             };

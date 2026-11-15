@@ -136,7 +136,7 @@ impl Modules {
                 usb_device_init(kernel).context("Failed to add android usb device nodes")?;
             }
             "ashmem" => ashmem_device_init(kernel),
-            "battery_manager" => battery_manager_device_init(kernel),
+            "battery_manager" => battery_manager_device_init(kernel)?,
             "boot_notifier" => starnix_modules_boot::module_init(kernel, args)?,
             "data_collection_consent_sync" => consent_sync_init(kernel),
             "device_mapper" => {
@@ -150,7 +150,7 @@ impl Modules {
                     ),
                     registry.objects.misc_class(),
                     create_device_mapper,
-                );
+                )?;
                 device_mapper_init(kernel)?;
             }
             "fastrpc" => fastrpc_device_init(kernel),
@@ -161,7 +161,7 @@ impl Modules {
                 &self.initial_view_id_annotation,
             )?,
             "gfxstream" => gpu_device_init(kernel),
-            "goog_chip_info" => goog_chip_info_device_init(kernel),
+            "goog_chip_info" => goog_chip_info_device_init(kernel)?,
             // Note: `google_odpm` and `hvdcp_opti` both statically register `iio:device0`;
             // `Modules::validate` rejects enabling both simultaneously.
             "google_odpm" => odpm_device_init(kernel),
@@ -180,7 +180,7 @@ impl Modules {
                     DeviceMetadata::new("hwrng".into(), DeviceId::HW_RANDOM, DeviceMode::Char),
                     registry.objects.misc_class(),
                     simple_device_ops::<DevRandom>,
-                );
+                )?;
             }
             "kgsl" => kgsl_device_init(kernel),
             "loop" => {
@@ -194,7 +194,7 @@ impl Modules {
                     ),
                     registry.objects.misc_class(),
                     create_loop_control_device,
-                );
+                )?;
                 loop_device_init(kernel)?;
             }
             "magma" => starnix_modules_magma::module_init(kernel, args)?,
@@ -219,7 +219,7 @@ impl Modules {
                     DeviceMetadata::new("tun".into(), DeviceId::TUN, DeviceMode::Char),
                     registry.objects.misc_class(),
                     simple_device_ops::<DevTun>,
-                );
+                )?;
             }
             "usbfs" => {
                 usbfs_init(kernel).context("Failed to initialize usbfs")?;
@@ -463,7 +463,7 @@ pub fn init_common_devices(kernel: &Kernel) -> Result<(), Errno> {
         DeviceMetadata::new("fuse".into(), DeviceId::FUSE, DeviceMode::Char),
         registry.objects.misc_class(),
         open_fuse_device,
-    );
+    )?;
     mem_device_init(kernel)?;
     tty_device_init(kernel)?;
     Ok(())
