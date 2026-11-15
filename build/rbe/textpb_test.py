@@ -179,11 +179,48 @@ class LexTests(unittest.TestCase):
             ]
         )
 
+    def test_comments(self) -> None:
+        self.assertEqual(
+            list(textpb._lex_line(">  // ThinMintDescription\n")),
+            [
+                textpb.Token(text=">", type=textpb.TokenType.END_BLOCK),
+                textpb.Token(text="  ", type=textpb.TokenType.SPACE),
+            ],
+        )
+        self.assertEqual(
+            list(textpb._lex_line("cost: 24//inline comment\n")),
+            [
+                textpb.Token(text="cost:", type=textpb.TokenType.FIELD_NAME),
+                textpb.Token(text=" ", type=textpb.TokenType.SPACE),
+                textpb.Token(text="24", type=textpb.TokenType.OTHER_VALUE),
+            ],
+        )
+        self.assertEqual(
+            list(
+                textpb._lex_line(
+                    'url: "https://example.com/a//b" // trailing\n'
+                )
+            ),
+            [
+                textpb.Token(text="url:", type=textpb.TokenType.FIELD_NAME),
+                textpb.Token(text=" ", type=textpb.TokenType.SPACE),
+                textpb.Token(
+                    text='"https://example.com/a//b"',
+                    type=textpb.TokenType.STRING_VALUE,
+                ),
+                textpb.Token(text=" ", type=textpb.TokenType.SPACE),
+            ],
+        )
+
     def test_unrecognized_text(self) -> None:
-        with self.assertRaisesRegex(ValueError, "Unrecognized text"):
+        with self.assertRaisesRegex(textpb.ParseError, "Unrecognized text"):
             list(textpb._lex_line('"unterminated string'))
-        with self.assertRaisesRegex(ValueError, "Unrecognized text"):
+        with self.assertRaisesRegex(textpb.ParseError, "Unrecognized text"):
             list(textpb._lex_line("[unterminated_extension"))
+        with self.assertRaisesRegex(textpb.ParseError, "Unrecognized text"):
+            list(textpb._lex_line("[foo//bar]: 1"))
+        with self.assertRaisesRegex(textpb.ParseError, "Unrecognized text"):
+            list(textpb._lex_line("cost: 24/5"))
 
     def test_unrecognized_text_snippet_truncation(self) -> None:
         long_tail = "x" * (textpb._MAX_ERROR_SNIPPET_LEN + 50)
@@ -559,8 +596,79 @@ class ParseTests(unittest.TestCase):
             textpb.parse(["[AcctRestrictions] 123"])
 
     def test_bracketed_list_value_rejected(self) -> None:
-        with self.assertRaises((textpb.ParseError, ValueError)):
+        with self.assertRaises(textpb.ParseError):
             textpb.parse(["field: [v1, v2]"])
+        with self.assertRaises(textpb.ParseError):
+            textpb.parse(
+                "outer: {\n  [foo//bar]: {\n    a: 1\n  }\n}".splitlines()
+            )
+
+    def test_slash_slash_comments(self) -> None:
+        lines = [
+            "// leading comment",
+            "Credentials: <",
+            "  Cert: <",
+            "    ThinMintDescription: <",
+            '      url: "https://example.com/path//to#anchor" // trailing comment',
+            "      count: 42//no-space comment",
+            "      restrictions: {",
+            "        [AcctRestrictions]: {}",
+            "      }",
+            "    >  // ThinMintDescription",
+            "  >  // Cert",
+            ">  // Credentials",
+        ]
+        parsed = textpb.parse(lines)
+        thin_mint = parsed["Credentials"][0]["Cert"][0]["ThinMintDescription"][
+            0
+        ]
+        self.assertEqual(
+            thin_mint["url"],
+            [
+                textpb.Token(
+                    '"https://example.com/path//to#anchor"',
+                    type=textpb.TokenType.STRING_VALUE,
+                )
+            ],
+        )
+        self.assertEqual(
+            thin_mint["count"],
+            [textpb.Token("42", type=textpb.TokenType.OTHER_VALUE)],
+        )
+        self.assertEqual(
+            thin_mint["restrictions"][0]["[AcctRestrictions]"],
+            [{}],
+        )
+
+    def test_walk_messages(self) -> None:
+        text = (
+            "outer: {\n"
+            "  id: 1\n"
+            "  inner: {\n"
+            "    id: 2\n"
+            "  }\n"
+            "  kv: {\n"
+            '    key: "k"\n'
+            '    value: "v"\n'
+            "  }\n"
+            "}\n"
+        )
+        parsed = textpb.parse(text.splitlines())
+        walked = list(textpb.walk_messages(parsed))
+        self.assertEqual(
+            walked,
+            [
+                parsed,
+                parsed["outer"][0],
+                parsed["outer"][0]["inner"][0],
+                parsed["outer"][0]["kv"],
+            ],
+        )
+        lazy_walked = [
+            m.to_dict() if isinstance(m, textpb.LazyMapping) else m
+            for m in textpb.walk_messages(textpb.parse_lazy(text))
+        ]
+        self.assertEqual(lazy_walked, walked)
 
 
 class ParseLazyTests(unittest.TestCase):
@@ -685,6 +793,12 @@ class ParseLazyTests(unittest.TestCase):
             len(textpb.parse_lazy('msg: { a: "unclosed string'))
         with self.assertRaisesRegex(textpb.ParseError, "Unterminated string"):
             len(textpb.parse_lazy('msg: { a: "unclosed string with brace }'))
+        with self.assertRaisesRegex(textpb.ParseError, "Unterminated string"):
+            len(
+                textpb.parse_lazy(
+                    'msg: {\n  a: "unclosed on line 1\n  // comment with "\n}\n'
+                )
+            )
 
     def test_lazy_evaluation_unaccessed_block(self) -> None:
         text = """
@@ -770,6 +884,10 @@ class ParseLazyTests(unittest.TestCase):
     def test_bracketed_list_value_rejected(self) -> None:
         with self.assertRaises(textpb.ParseError):
             len(textpb.parse_lazy("field: [v1, v2]"))
+        with self.assertRaises(textpb.ParseError):
+            _ = textpb.parse_lazy(
+                "outer: {\n  [foo//bar]: {\n    a: 1\n  }\n}\n"
+            ).to_dict()
 
     def test_expected_field_error_snippet_truncation(self) -> None:
         long_str = '"' + ("y" * (textpb._MAX_ERROR_SNIPPET_LEN + 50)) + '"'
@@ -782,8 +900,11 @@ class ParseLazyTests(unittest.TestCase):
     def test_next_delim_re_single_pass_over_strings_and_comments(self) -> None:
         body = (
             "args: \"awk '{print $1}'\"\n"
-            'args: "escaped \\" } < > # \\\\"\n'
+            'args: "escaped \\" } < > # // \\\\"\n'
+            'url: "https://example.com/a//b"\n'
             '# comment with unmatched " quote and } < > delimiters\n'
+            '// slash comment with unmatched " quote and } < > delimiters\n'
+            "[type.googleapis.com/pkg.Message]: 1\n"
             "count: 42\n"
             "}"
         )
@@ -815,12 +936,20 @@ class ParseLazyTests(unittest.TestCase):
         text = """
         msg: {
             # don't stop at } or > inside this comment
+            // or inside this slash-slash comment with " } > <
+            url: "https://example.com/a//b"
+            count: 42//inline comment
             value: "ok"
-        }
-        """
+        }  // msg
+        // trailing comment without newline: fake_field: 1"""
         lazy = textpb.parse_lazy(text)
         self.assertEqual(lazy, textpb.parse(text.splitlines()))
+        self.assertEqual(
+            lazy["msg"][0]["url"][0].text, '"https://example.com/a//b"'
+        )
+        self.assertEqual(lazy["msg"][0]["count"][0].text, "42")
         self.assertEqual(lazy["msg"][0]["value"][0].text, '"ok"')
+        self.assertNotIn("fake_field", lazy)
 
     def test_field_step_re_dispatch_and_rejections(self) -> None:
         cases = (

@@ -33,16 +33,16 @@ class Token(object):
 
 
 _IDENT_PATTERN = r"[a-zA-Z_][a-zA-Z0-9_]*"
-_EXT_IDENT_PATTERN = r"\[[a-zA-Z_][a-zA-Z0-9_./-]*\]"
+_EXT_IDENT_PATTERN = r"\[[a-zA-Z_](?:[a-zA-Z0-9_.-]++|/(?!/))*+\]"
 _FIELD_KEY_PATTERN = f"(?:{_IDENT_PATTERN}|{_EXT_IDENT_PATTERN})"
 # Possessive quantifiers (++ and *+) prevent backtracking inside string bodies,
 # ensuring O(N) fail-fast behavior on unterminated strings.
-_STRING_PATTERN = r'"(?:[^\\"]++|\\.)*+"'
+_STRING_PATTERN = r'"(?:[^\\"\r\n]++|\\[^\r\n])*+"'
 # Value token excluding delimiters, brackets, quotes, and comments.
 # Note: Bracketed list syntax for repeated scalar values (e.g. `field: [a, b]`)
 # is not supported; repeated fields in RBE logs and LOAS textprotos repeat the
 # `field: value` entry instead.
-_VALUE_PATTERN = r'[^ \t\r\n,;{}<>#\[\]"]+'
+_VALUE_PATTERN = r'[^ \t\r\n,;{}<>#/\[\]"]+'
 _MAX_ERROR_SNIPPET_LEN = 100
 
 _IDENT_RE = re.compile(_IDENT_PATTERN)
@@ -61,7 +61,7 @@ _FIELD_NAME_RE = re.compile(f"{_FIELD_KEY_PATTERN}:?")
 #   identifiers without a colon (e.g. booleans `true`/`false`, enum names, or
 #   colon-less block field names) fall through to `OTHER_VALUE`.
 _TOKEN_SPEC = (
-    ("COMMENT", r"#"),
+    ("COMMENT", r"#|//"),
     ("SEPARATOR", r"[,;]+"),
     ("START_BLOCK", r"[<{]"),
     ("END_BLOCK", r"[>}]"),
@@ -87,6 +87,11 @@ _TOKEN_TYPE_BY_GROUP = {
 }
 
 
+class ParseError(ValueError):
+    def __init__(self, msg: str):
+        super().__init__(msg)
+
+
 def _lex_line(line: str) -> Iterable[Token]:
     for m in _LEX_TOKEN_RE.finditer(line):
         kind = m.lastgroup
@@ -98,7 +103,7 @@ def _lex_line(line: str) -> Iterable[Token]:
             continue
         if kind == "MISMATCH" or kind is None:
             snippet = line[m.start() : m.start() + _MAX_ERROR_SNIPPET_LEN]
-            raise ValueError(f'[textpb.lex] Unrecognized text: "{snippet}"')
+            raise ParseError(f'[textpb.lex] Unrecognized text: "{snippet}"')
         yield Token(text=m.group(0), type=_TOKEN_TYPE_BY_GROUP[kind])
 
 
@@ -112,11 +117,6 @@ def _lex(lines: Iterable[str]) -> Iterable[Token]:
     """Divides proto text into tokens."""
     for line in lines:
         yield from _lex_line(line)
-
-
-class ParseError(ValueError):
-    def __init__(self, msg: str):
-        super().__init__(msg)
 
 
 def _auto_dict(values: Sequence[Any]) -> Any:
@@ -224,27 +224,31 @@ def parse(lines: Iterable[str]) -> dict[str, Any]:
     )
 
 
-_WS_OR_COMMENT_PATTERN = r"(?:[ \t\r\n,;]+|#[^\r\n]*)*"
+_COMMENT_PATTERN = r"(?:#|//)[^\r\n]*+"
+_WS_OR_COMMENT_PATTERN = rf"(?:[ \t\r\n,;]++|{_COMMENT_PATTERN})*+"
 _WHITESPACE_OR_COMMENT_RE = re.compile(_WS_OR_COMMENT_PATTERN)
 
 # Non-structural chunks skipped in a single C regex pass by _find_block_end():
 #   1. Runs of ordinary characters (excluding delimiters, quotes, and comments)
-#   2. Complete quoted string literals (ignoring any '{', '}', '<', '>', '#' inside)
-#   3. Line comments (ignoring any quotes or delimiters until end-of-line)
+#   2. Complete quoted string literals (ignoring any '{', '}', '<', '>', '#', '//' inside)
+#   3. Line comments ('#' or '//', ignoring any quotes or delimiters until end-of-line)
+#   4. Standalone '/' characters (e.g. inside '[type.googleapis.com/pkg.Message]')
 #
 # Performance note:
 #   Skipping complete string literals and comments inside C avoids returning to
-#   Python on every '"' and '#' (eliminating thousands of Python<->C transitions
-#   and Python backslash-counting loops when skipping large submessages like
-#   `command` with 1,500+ quoted arguments).
-#   The three chunk alternatives begin with mutually exclusive character classes
-#   ([^"{}<>#], '"', '#'), and the possessive quantifiers (++ and *+) lock in
-#   each matched chunk so the engine never backtracks across already-scanned
-#   strings if a subsequent string is unterminated or a block is unclosed at EOF.
+#   Python on every '"', '#', and '//' (eliminating thousands of Python<->C
+#   transitions and Python backslash-counting loops when skipping large
+#   submessages like `command` with 1,500+ quoted arguments).
+#   The chunk alternatives begin with mutually exclusive patterns
+#   ([^"{}<>#/], '"', '#' or '//', '/(?!/)'), and the possessive quantifiers
+#   (++ and *+) lock in each matched chunk so the engine never backtracks across
+#   already-scanned strings if a subsequent string is unterminated or a block is
+#   unclosed at EOF.
 _BLOCK_SKIP_CHUNKS = (
-    r'[^"{}<>#]++',
+    r'[^"{}<>#/]++',
     _STRING_PATTERN,
-    r"#[^\r\n]*",
+    _COMMENT_PATTERN,
+    r"/(?!/)",
 )
 _BLOCK_SKIP_PATTERN = f"(?:{'|'.join(_BLOCK_SKIP_CHUNKS)})*+"
 _NEXT_DELIM_RE = re.compile(rf'{_BLOCK_SKIP_PATTERN}([{{}}<>"])')
@@ -623,6 +627,20 @@ def parse_lazy(text: str) -> LazyMapping:
       repeated (lists) or as key-value dictionaries.
     """
     return LazyMapping(text, start=0, end=len(text), top=True)
+
+
+def walk_messages(msg: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+    """Yields msg and all nested Mapping blocks within it in pre-order."""
+    yield msg
+    for values in msg.values():
+        if isinstance(values, Mapping):
+            yield from walk_messages(values)
+        elif isinstance(values, Sequence) and not isinstance(
+            values, (str, bytes)
+        ):
+            for item in values:
+                if isinstance(item, Mapping):
+                    yield from walk_messages(item)
 
 
 def _main_arg_parser() -> argparse.ArgumentParser:
