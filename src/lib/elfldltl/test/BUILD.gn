@@ -37,6 +37,7 @@ test("elfldltl-unittests") {
     "phdr-tests.cc",
     "relocation-tests.cc",
     "resolve-tests.cc",
+    "shdr-tests.cc",
     "soname-tests.cc",
     "symbol-tests.cc",
     "symbol-tests.h",
