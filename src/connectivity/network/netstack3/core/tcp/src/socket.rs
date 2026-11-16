@@ -4283,6 +4283,7 @@ where
 
     fn on_icmp_error(
         &mut self,
+        device: <C::CoreContext as DeviceIdContext<AnyDevice>>::WeakDeviceId,
         orig_src_ip: SpecifiedAddr<I::Addr>,
         orig_dst_ip: SpecifiedAddr<I::Addr>,
         orig_src_port: NonZeroU16,
@@ -4314,14 +4315,11 @@ where
 
         let id = TcpDemuxContext::<I, _, _>::with_demux(core_ctx, |DemuxState { socketmap }| {
             socketmap
-                .conns()
-                .get_by_addr(&ConnAddr {
-                    ip: ConnIpAddr {
-                        local: (orig_src_ip, orig_src_port),
-                        remote: (orig_dst_ip, orig_dst_port),
-                    },
-                    device: None,
-                })
+                .lookup_connected(
+                    (orig_dst_ip, orig_dst_port),
+                    (orig_src_ip, orig_src_port),
+                    device,
+                )
                 .map(|ConnAddrState { sharing: _, id }| id.clone())
         });
 
@@ -9064,7 +9062,7 @@ mod tests {
     #[test_case(Icmpv4ErrorCode::TimeExceeded(Icmpv4TimeExceededCode::TtlExpired) => ConnectionError::HostUnreachable)]
     #[test_case(Icmpv4ErrorCode::TimeExceeded(Icmpv4TimeExceededCode::FragmentReassemblyTimeExceeded) => ConnectionError::TimedOut)]
     fn icmp_destination_unreachable_connect_v4(error: Icmpv4ErrorCode) -> ConnectionError {
-        icmp_destination_unreachable_connect_inner::<Ipv4>(error)
+        icmp_destination_unreachable_connect_inner::<Ipv4>(error, false)
     }
 
     #[test_case(Icmpv6ErrorCode::DestUnreachable(Icmpv6DestUnreachableCode::NoRoute) => ConnectionError::NetworkUnreachable)]
@@ -9080,11 +9078,12 @@ mod tests {
     #[test_case(Icmpv6ErrorCode::TimeExceeded(Icmpv6TimeExceededCode::HopLimitExceeded) => ConnectionError::HostUnreachable)]
     #[test_case(Icmpv6ErrorCode::TimeExceeded(Icmpv6TimeExceededCode::FragmentReassemblyTimeExceeded) => ConnectionError::HostUnreachable)]
     fn icmp_destination_unreachable_connect_v6(error: Icmpv6ErrorCode) -> ConnectionError {
-        icmp_destination_unreachable_connect_inner::<Ipv6>(error)
+        icmp_destination_unreachable_connect_inner::<Ipv6>(error, false)
     }
 
     fn icmp_destination_unreachable_connect_inner<I: TcpTestIpExt + IcmpIpExt>(
         icmp_error: I::ErrorCode,
+        bind_to_device: bool,
     ) -> ConnectionError
     where
         TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<I, TcpBindingsCtx<FakeDeviceId>>
@@ -9097,6 +9096,9 @@ mod tests {
         let mut api = ctx.tcp_api::<I>();
 
         let connection = api.create(Default::default());
+        if bind_to_device {
+            api.set_device(&connection, Some(FakeDeviceId)).expect("failed to set device");
+        }
         api.connect(&connection, Some(ZonedAddr::Unzoned(I::TEST_ADDRS.remote_ip)), PORT_1)
             .expect("failed to create a connection socket");
 
@@ -9120,6 +9122,27 @@ mod tests {
         assert_eq!(api.get_socket_error(&connection), None);
         // Failure due to ICMP error.
         assert_matches!(err, ConnectError::ConnectionError(e) => e)
+    }
+
+    #[test]
+    fn icmp_destination_unreachable_device_bound_connect_v4() {
+        let error = Icmpv4ErrorCode::DestUnreachable(
+            Icmpv4DestUnreachableCode::DestPortUnreachable,
+            IcmpDestUnreachable::default(),
+        );
+        assert_eq!(
+            icmp_destination_unreachable_connect_inner::<Ipv4>(error, true),
+            ConnectionError::PortUnreachable
+        );
+    }
+
+    #[test]
+    fn icmp_destination_unreachable_device_bound_connect_v6() {
+        let error = Icmpv6ErrorCode::DestUnreachable(Icmpv6DestUnreachableCode::PortUnreachable);
+        assert_eq!(
+            icmp_destination_unreachable_connect_inner::<Ipv6>(error, true),
+            ConnectionError::PortUnreachable
+        );
     }
 
     #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::DestNetworkUnreachable, IcmpDestUnreachable::default()) => ConnectionError::NetworkUnreachable)]
