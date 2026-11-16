@@ -19,6 +19,7 @@ test_suite(
     testonly = True,
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//scripts/fxtest/python/dataparse:host_tests",
         "//scripts/shac/tests:host_tests",
     ],
 )
