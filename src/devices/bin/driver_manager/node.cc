@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <optional>
 #include <queue>
 #include <unordered_set>
@@ -761,6 +762,30 @@ std::string Node::MakeComponentMoniker() const {
   std::ranges::replace(topo_path, '.', '_');
   std::ranges::replace(topo_path, '/', '.');
   return topo_path;
+}
+
+std::string Node::MakeDisambiguator() const {
+  std::deque<std::string_view> names;
+  for (auto node = this; node != nullptr; node = node->GetPrimaryParent()) {
+    names.push_front(node->name());
+  }
+
+  // 64-bit FNV-1a over length-prefixed primary-parent names so the hash input is
+  // injective across arbitrary node names, unstripped, and undeduplicated.
+  uint64_t hash = 14695981039346656037ULL;
+  constexpr uint64_t kPrime = 1099511628211ULL;
+  for (std::string_view name : names) {
+    uint64_t len = name.size();
+    for (size_t i = 0; i < sizeof(len); ++i) {
+      hash ^= (len >> (i * 8)) & 0xff;
+      hash *= kPrime;
+    }
+    for (unsigned char c : name) {
+      hash ^= c;
+      hash *= kPrime;
+    }
+  }
+  return std::format("{:016x}", hash);
 }
 
 void Node::SetController(fidl::ClientEnd<fcomponent::Controller> component_controller) {

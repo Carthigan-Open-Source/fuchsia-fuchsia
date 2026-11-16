@@ -393,13 +393,13 @@ void PowerManager::OnNodeUnbinding(std::shared_ptr<const Node> node) {
   }
 }
 
-void PowerManager::StartSuspendSession(std::string_view topological_path, zx::eventpair token,
-                                       fit::callback<void(zx::result<>)> cb) {
+void PowerManager::StartSuspendSession(const fuchsia_driver_development::NodeTarget& target,
+                                       zx::eventpair token, fit::callback<void(zx::result<>)> cb) {
   if (!SuspendEnabled() || !all_drivers_) {
     cb(zx::error(ZX_ERR_NOT_SUPPORTED));
     return;
   }
-  all_drivers_->StartSuspendSession(topological_path, std::move(token), std::move(cb));
+  all_drivers_->StartSuspendSession(target, std::move(token), std::move(cb));
 }
 
 void PowerManager::CreateAllDriversPowerElement(std::weak_ptr<Node> root_node) {

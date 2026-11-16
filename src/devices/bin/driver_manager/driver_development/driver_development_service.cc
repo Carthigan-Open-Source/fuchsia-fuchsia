@@ -127,6 +127,7 @@ zx::result<fdd::wire::NodeInfo> CreateDeviceInfo(fidl::AnyArena& allocator,
 
   std::vector topo_path = node->GetBusTopology();
   device_info.bus_topology(fidl::ToWire(allocator, topo_path));
+  device_info.disambiguator(fidl::StringView(allocator, node->MakeDisambiguator()));
 
   return zx::ok(device_info.Build());
 }
@@ -663,7 +664,7 @@ void DriverDevelopmentService::RunHealthCheck(RunHealthCheckRequestView request,
 void DriverDevelopmentService::StartSuspendSession(StartSuspendSessionRequestView request,
                                                    StartSuspendSessionCompleter::Sync& completer) {
   driver_runner_.StartSuspendSession(
-      request->topological_path.get(), std::move(request->token),
+      fidl::ToNatural(request->target), std::move(request->token),
       [completer = completer.ToAsync()](zx::result<> result) mutable {
         if (result.is_ok()) {
           completer.ReplySuccess();

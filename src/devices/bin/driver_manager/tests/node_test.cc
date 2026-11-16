@@ -16,6 +16,9 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/sync/cpp/completion.h>
 
+#include <algorithm>
+#include <cctype>
+
 #include <bind/fuchsia/platform/cpp/bind.h>
 
 #include "src/devices/bin/driver_manager/driver_host.h"
@@ -3196,4 +3199,42 @@ TEST_F(Dfv2NodeTest, IsHermeticPowerTestCompositeAndDiamondAncestors) {
                                        nullptr, nullptr),
             ZX_OK);
   EXPECT_EQ(dep_info.koid, expected_info.koid);
+}
+
+TEST_F(Dfv2NodeTest, MakeDisambiguatorDeterministicAndDistinct) {
+  auto is_lowercase_hex16 = [](const std::string& s) {
+    return s.size() == 16 && std::all_of(s.begin(), s.end(), [](unsigned char c) {
+             return std::isxdigit(c) && !std::isupper(c);
+           });
+  };
+
+  auto root = CreateNode("root");
+
+  // 1. Deterministic and 16 lowercase hex chars.
+  auto dev_a = CreateNode("dev_a", root);
+  std::string disamb_a1 = dev_a->MakeDisambiguator();
+  std::string disamb_a2 = dev_a->MakeDisambiguator();
+  EXPECT_TRUE(is_lowercase_hex16(disamb_a1)) << disamb_a1;
+  EXPECT_EQ(disamb_a1, disamb_a2);
+
+  // 2. Moniker-normalization collision ("dev:0" vs "dev.0" both normalize to "dev_0").
+  auto colon_node = CreateNode("dev:0", root);
+  auto dot_node = CreateNode("dev.0", root);
+  EXPECT_EQ(colon_node->MakeComponentMoniker(), dot_node->MakeComponentMoniker());
+  EXPECT_NE(colon_node->MakeDisambiguator(), dot_node->MakeDisambiguator());
+
+  // 3. Repeated-name/ancestry collision ("bus" -> "dev" vs "bus" -> "bus" -> "dev").
+  auto bus1 = CreateNode("bus", root);
+  auto dev_under_bus1 = CreateNode("dev", bus1);
+  auto bus2_outer = CreateNode("bus", root);
+  auto bus2_inner = CreateNode("bus", bus2_outer);
+  auto dev_under_bus2 = CreateNode("dev", bus2_inner);
+  EXPECT_NE(dev_under_bus1->MakeDisambiguator(), dev_under_bus2->MakeDisambiguator());
+
+  // 4. Length-prefix boundary collision ("ab" -> "c" vs "a" -> "bc").
+  auto ab = CreateNode("ab", root);
+  auto ab_c = CreateNode("c", ab);
+  auto a = CreateNode("a", root);
+  auto a_bc = CreateNode("bc", a);
+  EXPECT_NE(ab_c->MakeDisambiguator(), a_bc->MakeDisambiguator());
 }

@@ -22,6 +22,8 @@
 #include <lib/inspect/cpp/reader.h>
 #include <lib/inspect/testing/cpp/inspect.h>
 
+#include <unordered_set>
+
 #include <bind/fuchsia/platform/cpp/bind.h>
 
 #include "src/devices/bin/driver_manager/driver_runner.h"
@@ -136,6 +138,34 @@ class TestElementControl final
     completer.Reply(zx::ok());
   }
 
+  void AddDependency(AddDependencyRequest& request,
+                     AddDependencyCompleter::Sync& completer) override {
+    if (request.requires_token().has_value()) {
+      zx_koid_t koid = GetKoid(*request.requires_token());
+      if (!dependency_koids_.insert(koid).second) {
+        completer.Reply(fit::error(fuchsia_power_broker::ModifyDependencyError::kAlreadyExists));
+        return;
+      }
+    }
+    completer.Reply(fit::ok());
+  }
+
+  void RemoveDependency(RemoveDependencyRequest& request,
+                        RemoveDependencyCompleter::Sync& completer) override {
+    if (request.requires_token().has_value()) {
+      zx_koid_t koid = GetKoid(*request.requires_token());
+      if (dependency_koids_.erase(koid) == 0) {
+        completer.Reply(fit::error(fuchsia_power_broker::ModifyDependencyError::kNotFound));
+        return;
+      }
+    }
+    completer.Reply(fit::ok());
+  }
+
+  bool HasDependencyOn(const zx::event& token) const {
+    return dependency_koids_.contains(GetKoid(token));
+  }
+
   void handle_unknown_method(
       fidl::UnknownMethodMetadata<fuchsia_power_broker::ElementControl> metadata,
       fidl::UnknownMethodCompleter::Sync& completer) override {}
@@ -143,8 +173,15 @@ class TestElementControl final
   void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {}
 
  private:
+  static zx_koid_t GetKoid(const zx::event& token) {
+    zx_info_handle_basic_t info{};
+    ZX_ASSERT(token.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr) == ZX_OK);
+    return info.koid;
+  }
+
   async_dispatcher_t* dispatcher_;
   fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> bindings_;
+  std::unordered_set<zx_koid_t> dependency_koids_;
 };
 
 class TestLessor final : public fidl::testing::TestBase<fuchsia_power_broker::Lessor> {
@@ -223,6 +260,9 @@ class TestTopology final : public fidl::testing::TestBase<fuchsia_power_broker::
     if (request.lessor_channel().has_value()) {
       lessor_.Bind(std::move(request.lessor_channel().value()));
     }
+    if (request.element_name() == "AllDrivers" && request.element_runner().has_value()) {
+      all_drivers_runner_.Bind(std::move(*request.element_runner()), dispatcher_);
+    }
     completer.Reply(zx::ok());
   }
 
@@ -230,6 +270,16 @@ class TestTopology final : public fidl::testing::TestBase<fuchsia_power_broker::
     lease_requests_.push_back(std::move(request));
     completer.Reply(fit::ok());
   }
+
+  void SetAllDriversLevel(uint8_t level) {
+    ZX_ASSERT(all_drivers_runner_.is_valid());
+    all_drivers_runner_->SetLevel(level).Then(
+        [](fidl::WireUnownedResult<fuchsia_power_broker::ElementRunner::SetLevel>& result) {
+          EXPECT_TRUE(result.ok());
+        });
+  }
+
+  const TestElementControl& element_control() const { return element_control_; }
 
   std::vector<LeaseRequest>& lease_requests() { return lease_requests_; }
 
@@ -243,6 +293,7 @@ class TestTopology final : public fidl::testing::TestBase<fuchsia_power_broker::
   fidl::ServerBindingGroup<fuchsia_power_broker::Topology> bindings_;
   TestElementControl element_control_;
   TestLessor lessor_;
+  fidl::WireClient<fuchsia_power_broker::ElementRunner> all_drivers_runner_;
   std::vector<LeaseRequest> lease_requests_;
 };
 

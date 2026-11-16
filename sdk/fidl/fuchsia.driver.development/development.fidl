@@ -30,6 +30,20 @@ type NodePowerTokenOverride = resource struct {
     token zx.Handle:EVENT;
 };
 
+/// Identifies a target driver node by its component moniker and optional disambiguator.
+///
+/// Field values can be retrieved from `Manager.GetNodeInfo` or viewed by driver
+/// developers with `ffx driver node list -v` and `ffx driver node show`.
+@available(added=HEAD)
+type NodeTarget = table {
+    /// Required. Component moniker of the target node.
+    1: moniker string:NODE_MONIKER_MAX;
+
+    /// Optional. 16-character deterministic structural disambiguator of the
+    /// target node, used to disambiguate colliding monikers.
+    2: disambiguator string:16;
+};
+
 /// Interface for the driver development manager.
 /// This interface should only be used for development and disabled in release builds.
 @discoverable(server="platform")
@@ -220,7 +234,7 @@ open protocol Manager {
         request fuchsia.driver.framework.HealthCheckRequest;
     }) -> (fuchsia.driver.framework.HealthCheckResponse) error fuchsia.driver.framework.HealthCheckError;
 
-    /// Allows the driver node at the given |topological_path| and its descendants to
+    /// Allows the driver node matching |target| and its descendants to
     /// power down by removing the power dependencies that the AllDrivers element holds
     /// on each bound leaf node in the subtree rooted at the node (or on the node itself
     /// if it is a leaf).
@@ -232,7 +246,9 @@ open protocol Manager {
     ///
     /// Errors:
     /// * `ZX_ERR_INTERNAL`: If an internal error occurred.
-    /// * `ZX_ERR_NOT_FOUND`: If no node matches |topological_path|, or a power
+    /// * `ZX_ERR_INVALID_ARGS`: If |target.moniker| is missing or empty, or if |target| matches
+    ///   multiple nodes and requires `disambiguator` to disambiguate.
+    /// * `ZX_ERR_NOT_FOUND`: If no node matches |target|, or a power
     ///   dependency was not found in Power Broker.
     /// * `ZX_ERR_BAD_STATE`: If the target node or a node in its subtree is
     ///   not bound to a driver (for example, if the target or a descendant leaf
@@ -249,7 +265,7 @@ open protocol Manager {
     ///   completed.
     @available(added=HEAD)
     flexible StartSuspendSession(resource struct {
-        topological_path string:NODE_MONIKER_MAX;
+        target NodeTarget;
         token zx.Handle:EVENTPAIR;
     }) -> () error zx.Status;
 };

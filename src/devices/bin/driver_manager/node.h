@@ -333,6 +333,10 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
   // E.g: dev.sys.topo.path
   std::string MakeComponentMoniker() const;
 
+  // Computes a deterministic, stable 16-character hex hash over the node's unstripped,
+  // undeduplicated primary-parent name chain to disambiguate colliding monikers.
+  std::string MakeDisambiguator() const;
+
   // Returns a duplicate of the node's power element token, if available.
   // If the node has no power token, this will return an invalid zx::event.
   zx::event DuplicatePowerToken() const {

@@ -858,15 +858,15 @@ void DriverRunner::RebindCompositesWithDriver(const std::string& url,
   }
 }
 
-void DriverRunner::StartSuspendSession(std::string_view topological_path, zx::eventpair token,
-                                       fit::callback<void(zx::result<>)> cb) {
+void DriverRunner::StartSuspendSession(const fuchsia_driver_development::NodeTarget& target,
+                                       zx::eventpair token, fit::callback<void(zx::result<>)> cb) {
   if (!power_manager_) {
     fdf_log::error("Failed to suspend driver at node '{}': power is not supported",
-                   topological_path);
+                   target.moniker().value_or("<unknown>"));
     cb(zx::error(ZX_ERR_NOT_SUPPORTED));
     return;
   }
-  power_manager_->StartSuspendSession(topological_path, std::move(token), std::move(cb));
+  power_manager_->StartSuspendSession(target, std::move(token), std::move(cb));
 }
 
 DriverHost* DriverRunner::GetDriverHost(std::string_view driver_host_name_for_colocation) {

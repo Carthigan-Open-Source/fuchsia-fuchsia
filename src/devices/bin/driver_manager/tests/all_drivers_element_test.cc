@@ -212,25 +212,36 @@ class AllDriversElementTest : public DriverManagerTestBase {
     SetCurrentLevel(element, 1);
   }
 
-  // Suspends the driver at node |topological_path| using a session token and runs the loop until
-  // idle. Returns the result, or nullopt if the request has not completed. If |out_token| is
-  // provided, the client token is moved into it; otherwise, the token is retained in
-  // |active_tokens_| keyed by topological path.
-  std::optional<zx::result<>> Suspend(AllDriversElement& element, std::string_view topological_path,
+  static fuchsia_driver_development::NodeTarget MakeTarget(std::string_view moniker) {
+    return fuchsia_driver_development::NodeTarget{{.moniker = std::string(moniker)}};
+  }
+
+  // Suspends the driver matching |target| using a session token and runs the loop until idle.
+  // Returns the result, or nullopt if the request has not completed. If |out_token| is provided,
+  // the client token is moved into it; otherwise, the token is retained in |active_tokens_| keyed
+  // by moniker.
+  std::optional<zx::result<>> Suspend(AllDriversElement& element,
+                                      const fuchsia_driver_development::NodeTarget& target,
                                       zx::eventpair* out_token = nullptr) {
+    std::string token_key = target.moniker().value_or("");
     zx::eventpair client_token, server_token;
     zx_status_t status = zx::eventpair::create(0, &client_token, &server_token);
     ZX_ASSERT(status == ZX_OK);
     auto result = std::make_shared<std::optional<zx::result<>>>();
-    element.StartSuspendSession(topological_path, std::move(server_token),
+    element.StartSuspendSession(target, std::move(server_token),
                                 [result](zx::result<> res) { *result = res; });
     RunLoopUntilIdle();
     if (out_token) {
       *out_token = std::move(client_token);
-    } else {
-      active_tokens_[std::string(topological_path)] = std::move(client_token);
+    } else if (!*result || (*result)->is_ok()) {
+      active_tokens_[std::move(token_key)] = std::move(client_token);
     }
     return *result;
+  }
+
+  std::optional<zx::result<>> Suspend(AllDriversElement& element, std::string_view moniker,
+                                      zx::eventpair* out_token = nullptr) {
+    return Suspend(element, MakeTarget(moniker), out_token);
   }
 
   // Creates and retains a shared AllDriversElement instance bound to dispatcher().
@@ -245,10 +256,10 @@ class AllDriversElementTest : public DriverManagerTestBase {
     DriverManagerTestBase::TearDown();
   }
 
-  // Resumes the driver at |topological_path| by dropping its active session token and running
-  // the loop until idle.
-  void Resume(std::string_view topological_path) {
-    auto it = active_tokens_.find(topological_path);
+  // Resumes the driver at |moniker| by dropping its active session token and running the loop
+  // until idle.
+  void Resume(std::string_view moniker) {
+    auto it = active_tokens_.find(moniker);
     if (it != active_tokens_.end()) {
       it->second.reset();
       active_tokens_.erase(it);
@@ -1173,7 +1184,7 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionAndResume) {
   zx::eventpair client_token, server_token;
   ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
   std::optional<zx::result<>> suspend_result;
-  element.StartSuspendSession("root/parent", std::move(server_token),
+  element.StartSuspendSession(MakeTarget("root.parent"), std::move(server_token),
                               [&suspend_result](zx::result<> res) { suspend_result = res; });
   RunLoopUntilIdle();
 
@@ -1212,7 +1223,7 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionAndResume) {
   ASSERT_EQ(zx::eventpair::create(0, &client_token2, &server_token2), ZX_OK);
   suspend_result.reset();
   fake_control.removed_dependencies_.clear();
-  element.StartSuspendSession("root/parent", std::move(server_token2),
+  element.StartSuspendSession(MakeTarget("root.parent"), std::move(server_token2),
                               [&suspend_result](zx::result<> res) { suspend_result = res; });
   RunLoopUntilIdle();
 
@@ -1229,29 +1240,40 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionAndResume) {
   zx::eventpair client_token3, server_token3;
   ASSERT_EQ(zx::eventpair::create(0, &client_token3, &server_token3), ZX_OK);
   std::optional<zx::result<>> not_found_result;
-  element.StartSuspendSession("root/nonexistent", std::move(server_token3),
+  element.StartSuspendSession(MakeTarget("root.nonexistent"), std::move(server_token3),
                               [&not_found_result](zx::result<> res) { not_found_result = res; });
   RunLoopUntilIdle();
   ASSERT_TRUE(not_found_result.has_value());
   EXPECT_EQ(not_found_result->error_value(), ZX_ERR_NOT_FOUND);
 
-  // Suspending with an empty path returns ZX_ERR_NOT_FOUND.
+  // Suspending with an empty moniker returns ZX_ERR_INVALID_ARGS.
   zx::eventpair client_token_empty, server_token_empty;
   ASSERT_EQ(zx::eventpair::create(0, &client_token_empty, &server_token_empty), ZX_OK);
   std::optional<zx::result<>> empty_path_result;
-  element.StartSuspendSession("", std::move(server_token_empty),
+  element.StartSuspendSession(MakeTarget(""), std::move(server_token_empty),
                               [&empty_path_result](zx::result<> res) { empty_path_result = res; });
   RunLoopUntilIdle();
   ASSERT_TRUE(empty_path_result.has_value());
-  EXPECT_EQ(empty_path_result->error_value(), ZX_ERR_NOT_FOUND);
+  EXPECT_EQ(empty_path_result->status_value(), ZX_ERR_INVALID_ARGS);
 
-  // Suspending with a path whose root doesn't match returns ZX_ERR_NOT_FOUND.
+  // Suspending with a missing moniker returns ZX_ERR_INVALID_ARGS.
+  zx::eventpair client_token_missing, server_token_missing;
+  ASSERT_EQ(zx::eventpair::create(0, &client_token_missing, &server_token_missing), ZX_OK);
+  std::optional<zx::result<>> missing_moniker_result;
+  element.StartSuspendSession(
+      fuchsia_driver_development::NodeTarget{}, std::move(server_token_missing),
+      [&missing_moniker_result](zx::result<> res) { missing_moniker_result = res; });
+  RunLoopUntilIdle();
+  ASSERT_TRUE(missing_moniker_result.has_value());
+  EXPECT_EQ(missing_moniker_result->status_value(), ZX_ERR_INVALID_ARGS);
+
+  // Suspending with a moniker whose root doesn't match returns ZX_ERR_NOT_FOUND.
   zx::eventpair client_token_invalid_root, server_token_invalid_root;
   ASSERT_EQ(zx::eventpair::create(0, &client_token_invalid_root, &server_token_invalid_root),
             ZX_OK);
   std::optional<zx::result<>> invalid_root_result;
   element.StartSuspendSession(
-      "not_root/child", std::move(server_token_invalid_root),
+      MakeTarget("not_root.child"), std::move(server_token_invalid_root),
       [&invalid_root_result](zx::result<> res) { invalid_root_result = res; });
   RunLoopUntilIdle();
   ASSERT_TRUE(invalid_root_result.has_value());
@@ -1261,7 +1283,7 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionAndResume) {
   zx::eventpair client_token4, server_token4;
   ASSERT_EQ(zx::eventpair::create(0, &client_token4, &server_token4), ZX_OK);
   std::optional<zx::result<>> unbound_result;
-  element.StartSuspendSession("root/unbound", std::move(server_token4),
+  element.StartSuspendSession(MakeTarget("root.unbound"), std::move(server_token4),
                               [&unbound_result](zx::result<> res) { unbound_result = res; });
   RunLoopUntilIdle();
   ASSERT_TRUE(unbound_result.has_value());
@@ -1281,7 +1303,7 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionAndResume) {
   ASSERT_EQ(zx::eventpair::create(0, &client_token5, &server_token5), ZX_OK);
   std::optional<zx::result<>> access_denied_result;
   element.StartSuspendSession(
-      "root/parent/child", std::move(server_token5),
+      MakeTarget("root.parent.child"), std::move(server_token5),
       [&access_denied_result](zx::result<> res) { access_denied_result = res; });
   RunLoopUntilIdle();
   ASSERT_TRUE(access_denied_result.has_value());
@@ -1308,26 +1330,26 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionFailsWhenSessionExists) {
   RunLoopUntilIdle();
   ASSERT_EQ(fake_control.added_dependencies_.size(), 1u);
 
-  auto suspend_child = Suspend(element, "root/parent/child");
+  auto suspend_child = Suspend(element, "root.parent.child");
   ASSERT_TRUE(suspend_child.has_value());
   EXPECT_TRUE(suspend_child->is_ok());
 
   // Suspending the same child again fails with ZX_ERR_ALREADY_EXISTS.
-  auto suspend_child_again = Suspend(element, "root/parent/child");
+  auto suspend_child_again = Suspend(element, "root.parent.child");
   ASSERT_TRUE(suspend_child_again.has_value());
   EXPECT_TRUE(suspend_child_again->is_error());
   EXPECT_EQ(suspend_child_again->error_value(), ZX_ERR_ALREADY_EXISTS);
 
   // Resume child so we can test ancestor suspension.
-  Resume("root/parent/child");
+  Resume("root.parent.child");
 
   // Suspend parent.
-  auto suspend_parent = Suspend(element, "root/parent");
+  auto suspend_parent = Suspend(element, "root.parent");
   ASSERT_TRUE(suspend_parent.has_value());
   EXPECT_TRUE(suspend_parent->is_ok());
 
   // Suspending child when its parent is already suspended fails with ZX_ERR_ALREADY_EXISTS.
-  auto suspend_child_when_parent_suspended = Suspend(element, "root/parent/child");
+  auto suspend_child_when_parent_suspended = Suspend(element, "root.parent.child");
   ASSERT_TRUE(suspend_child_when_parent_suspended.has_value());
   EXPECT_TRUE(suspend_child_when_parent_suspended->is_error());
   EXPECT_EQ(suspend_child_when_parent_suspended->error_value(), ZX_ERR_ALREADY_EXISTS);
@@ -1347,12 +1369,12 @@ TEST_F(AllDriversElementTest, TestResumeLeafDriver) {
   RunLoopUntilIdle();
   ASSERT_TRUE(fake_control.HasDependencyOn(leaf->DuplicatePowerToken()));
 
-  auto suspend_result = Suspend(element, "root/leaf");
+  auto suspend_result = Suspend(element, "root.leaf");
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_ok());
   EXPECT_FALSE(fake_control.HasDependencyOn(leaf->DuplicatePowerToken()));
 
-  Resume("root/leaf");
+  Resume("root.leaf");
   EXPECT_TRUE(fake_control.HasDependencyOn(leaf->DuplicatePowerToken()));
   EXPECT_EQ(fake_control.added_dependencies_.size(), 2u);
 }
@@ -1408,7 +1430,7 @@ TEST_F(AllDriversElementTest, TestResumeRestoresDescendantLeaves) {
   EXPECT_TRUE(has_dependency(deep_sensor));
   EXPECT_TRUE(has_dependency(standalone));
 
-  auto suspend_result = Suspend(element, "root/touch");
+  auto suspend_result = Suspend(element, "root.touch");
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_ok());
   EXPECT_EQ(fake_control.removed_dependencies_.size(), 3u);
@@ -1420,7 +1442,7 @@ TEST_F(AllDriversElementTest, TestResumeRestoresDescendantLeaves) {
   // The leaf outside of touch's subtree is not affected.
   EXPECT_TRUE(has_dependency(standalone));
 
-  Resume("root/touch");
+  Resume("root.touch");
 
   // Every suspended leaf has its dependency back.
   EXPECT_TRUE(has_dependency(display));
@@ -1460,12 +1482,12 @@ TEST_F(AllDriversElementTest, TestResumeSkipsHermeticPowerTestNodes) {
   ASSERT_EQ(fake_control.added_dependencies_.size(), 1u);
   ASSERT_TRUE(fake_control.HasDependencyOn(regular->DuplicatePowerToken()));
 
-  auto suspend_result = Suspend(element, "root/parent");
+  auto suspend_result = Suspend(element, "root.parent");
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_ok());
   EXPECT_FALSE(fake_control.HasDependencyOn(regular->DuplicatePowerToken()));
 
-  Resume("root/parent");
+  Resume("root.parent");
   EXPECT_TRUE(fake_control.HasDependencyOn(regular->DuplicatePowerToken()));
   EXPECT_FALSE(fake_control.HasDependencyOn(hermetic->DuplicatePowerToken()));
   EXPECT_EQ(fake_control.added_dependencies_.size(), 2u);
@@ -1492,14 +1514,14 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionFailsWhenNoLeafDriverNodes)
   RunLoopUntilIdle();
 
   // Suspending a hermetic node directly returns ZX_ERR_NOT_SUPPORTED.
-  auto hermetic_suspend = Suspend(element, "root/parent/hermetic");
+  auto hermetic_suspend = Suspend(element, "root.parent.hermetic");
   ASSERT_TRUE(hermetic_suspend.has_value());
   EXPECT_TRUE(hermetic_suspend->is_error());
   EXPECT_EQ(hermetic_suspend->error_value(), ZX_ERR_NOT_SUPPORTED);
 
   // Suspending parent, whose only bound descendant is hermetic (so no non-hermetic leaf exists),
   // returns ZX_ERR_INTERNAL.
-  auto parent_suspend = Suspend(element, "root/parent");
+  auto parent_suspend = Suspend(element, "root.parent");
   ASSERT_TRUE(parent_suspend.has_value());
   EXPECT_TRUE(parent_suspend->is_error());
   EXPECT_EQ(parent_suspend->error_value(), ZX_ERR_INTERNAL);
@@ -1537,10 +1559,11 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionReportsRemoveDependencyErro
     std::optional<zx::result<>> result;
     zx::eventpair client_token, server_token;
     ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
-    element.StartSuspendSession("root/parent", std::move(server_token), [&](zx::result<> res) {
-      callback_count++;
-      result = res;
-    });
+    element.StartSuspendSession(MakeTarget("root.parent"), std::move(server_token),
+                                [&](zx::result<> res) {
+                                  callback_count++;
+                                  result = res;
+                                });
     RunLoopUntilIdle();
 
     EXPECT_EQ(callback_count, 1u);
@@ -1584,7 +1607,7 @@ TEST_F(AllDriversElementTest, TestSuspendNotAuthorizedRollsBackRemovedDependenci
   zx::eventpair client_token, server_token;
   ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
   std::optional<zx::result<>> result;
-  element.StartSuspendSession("root/parent", std::move(server_token),
+  element.StartSuspendSession(MakeTarget("root.parent"), std::move(server_token),
                               [&](zx::result<> res) { result = res; });
   RunLoopUntilIdle();
   RunLoopUntilIdle();
@@ -1617,7 +1640,7 @@ TEST_F(AllDriversElementTest, TestResumeCompletesAfterAllDependenciesAreAdded) {
   CompleteStartupTransition(element);
   RunLoopUntilIdle();
   zx::eventpair token;
-  auto suspend_result = Suspend(element, "root/parent", &token);
+  auto suspend_result = Suspend(element, "root.parent", &token);
   ASSERT_TRUE(suspend_result.has_value());
   ASSERT_EQ(fake_control.removed_dependencies_.size(), 2u);
 
@@ -1918,7 +1941,7 @@ TEST_F(AllDriversElementTest, TestSuspendedLeafRestartCancelsSuspendSession) {
 
   // Suspend the leaf node.
   zx::eventpair token;
-  auto suspend_result = Suspend(element, "root/leaf", &token);
+  auto suspend_result = Suspend(element, "root.leaf", &token);
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_ok());
   EXPECT_EQ(fake_control.removed_dependencies_.size(), 1u);
@@ -1975,7 +1998,7 @@ TEST_F(AllDriversElementTest, TestSuspendedParentDescendantRestartCancelsSuspend
 
   // Suspend the parent node, which removes dependencies on its leaf descendant (child).
   zx::eventpair token;
-  auto suspend_result = Suspend(element, "root/parent", &token);
+  auto suspend_result = Suspend(element, "root.parent", &token);
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_ok());
   EXPECT_EQ(fake_control.removed_dependencies_.size(), 1u);
@@ -2071,7 +2094,7 @@ TEST_F(AllDriversElementTest, TestSuspendedLeafUnbindingPromotesParentToLeaf) {
   EXPECT_TRUE(element.HasDependency(child));
 
   // Suspend the child node.
-  auto suspend_result = Suspend(element, "root/parent/child");
+  auto suspend_result = Suspend(element, "root.parent.child");
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_ok());
   EXPECT_EQ(fake_control.removed_dependencies_.size(), 1u);
@@ -2113,7 +2136,7 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionOverlappingSubtrees) {
   EXPECT_TRUE(element.HasDependency(child_b));
 
   // Suspend child_a first.
-  auto suspend_child_a = Suspend(element, "root/parent/child_a");
+  auto suspend_child_a = Suspend(element, "root.parent.child_a");
   ASSERT_TRUE(suspend_child_a.has_value());
   EXPECT_TRUE(suspend_child_a->is_ok());
   EXPECT_EQ(fake_control.removed_dependencies_.size(), 1u);
@@ -2122,7 +2145,7 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionOverlappingSubtrees) {
 
   // Now suspend parent. Since child_a is already suspended (no dependency),
   // StartSuspendSession only removes child_b and does not fail with ZX_ERR_NOT_FOUND on child_a.
-  auto suspend_parent = Suspend(element, "root/parent");
+  auto suspend_parent = Suspend(element, "root.parent");
   ASSERT_TRUE(suspend_parent.has_value());
   EXPECT_TRUE(suspend_parent->is_ok());
   EXPECT_EQ(fake_control.removed_dependencies_.size(), 2u);
@@ -2131,7 +2154,7 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionOverlappingSubtrees) {
   EXPECT_TRUE(element.IsNodeOrAncestorSuspended(parent));
 
   // Suspending parent again fails with ZX_ERR_ALREADY_EXISTS.
-  auto suspend_parent_again = Suspend(element, "root/parent");
+  auto suspend_parent_again = Suspend(element, "root.parent");
   ASSERT_TRUE(suspend_parent_again.has_value());
   EXPECT_TRUE(suspend_parent_again->is_error());
   EXPECT_EQ(suspend_parent_again->error_value(), ZX_ERR_ALREADY_EXISTS);
@@ -2159,10 +2182,11 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionInFlightNodeBoundDropsLease
   zx::eventpair client_token, server_token;
   ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
   bool suspend_completed = false;
-  element.StartSuspendSession("root/parent", std::move(server_token), [&](zx::result<> res) {
-    EXPECT_TRUE(res.is_ok());
-    suspend_completed = true;
-  });
+  element.StartSuspendSession(MakeTarget("root.parent"), std::move(server_token),
+                              [&](zx::result<> res) {
+                                EXPECT_TRUE(res.is_ok());
+                                suspend_completed = true;
+                              });
   RunLoopUntilIdle();
 
   // The suspend is still in flight (auto_reply_remove_dependency_ is false).
@@ -2217,7 +2241,7 @@ TEST_F(AllDriversElementTest, TestResumeInFlightNodeBoundAddsDependency) {
 
   // Suspend parent node, removing dependency on child_a.
   zx::eventpair token;
-  auto suspend_result = Suspend(element, "root/parent", &token);
+  auto suspend_result = Suspend(element, "root.parent", &token);
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_ok());
   EXPECT_FALSE(element.HasDependency(child_a));
@@ -2277,7 +2301,7 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionRollbackRestoresInFlightBou
   zx::eventpair client_token, server_token;
   ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
   std::optional<zx::result<>> suspend_result;
-  element.StartSuspendSession("root/parent", std::move(server_token),
+  element.StartSuspendSession(MakeTarget("root.parent"), std::move(server_token),
                               [&](zx::result<> res) { suspend_result = res; });
   RunLoopUntilIdle();
 
@@ -2330,7 +2354,7 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionRollbackOnFailureClearsSusp
   RunLoopUntilIdle();
   ASSERT_EQ(fake_control.added_dependencies_.size(), 1u);
 
-  auto suspend_result = Suspend(element, "root/leaf");
+  auto suspend_result = Suspend(element, "root.leaf");
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_error());
   EXPECT_EQ(suspend_result->error_value(), ZX_ERR_INTERNAL);
@@ -2348,7 +2372,7 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionBeforeStartupTransitionRetu
   AttachFakeControl(element, fake_control, bindings);
 
   // Calling StartSuspendSession before CompleteStartupTransition() must return ZX_ERR_UNAVAILABLE.
-  auto suspend_result = Suspend(element, "root/leaf");
+  auto suspend_result = Suspend(element, "root.leaf");
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_error());
   EXPECT_EQ(suspend_result->error_value(), ZX_ERR_UNAVAILABLE);
@@ -2382,7 +2406,7 @@ TEST_F(AllDriversElementTest, TestSuspendRollbackDefersCallbackUntilAddDependenc
   zx::eventpair client_token, server_token;
   ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
   std::optional<zx::result<>> result;
-  element.StartSuspendSession("root/parent", std::move(server_token),
+  element.StartSuspendSession(MakeTarget("root.parent"), std::move(server_token),
                               [&](zx::result<> res) { result = res; });
   RunLoopUntilIdle();
 
@@ -2428,7 +2452,7 @@ TEST_F(AllDriversElementTest, TestIsNodeOrAncestorSuspendedCompositeDAG) {
   EXPECT_FALSE(element.IsNodeOrAncestorSuspended(primary_parent));
 
   // Case 1: Suspend secondary_parent directly (non-primary parent).
-  auto suspend_result = Suspend(element, "root/secondary_grandparent/secondary_parent");
+  auto suspend_result = Suspend(element, "root.secondary_grandparent.secondary_parent");
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_ok());
 
@@ -2440,13 +2464,13 @@ TEST_F(AllDriversElementTest, TestIsNodeOrAncestorSuspendedCompositeDAG) {
   EXPECT_FALSE(element.IsNodeOrAncestorSuspended(primary_parent));
 
   // Resume secondary_parent.
-  Resume("root/secondary_grandparent/secondary_parent");
+  Resume("root.secondary_grandparent.secondary_parent");
 
   EXPECT_FALSE(element.IsNodeOrAncestorSuspended(composite));
   EXPECT_FALSE(element.IsNodeOrAncestorSuspended(child));
 
   // Case 2: Suspend secondary_grandparent (multi-hop on non-primary branch).
-  suspend_result = Suspend(element, "root/secondary_grandparent");
+  suspend_result = Suspend(element, "root.secondary_grandparent");
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_ok());
 
@@ -2457,13 +2481,13 @@ TEST_F(AllDriversElementTest, TestIsNodeOrAncestorSuspendedCompositeDAG) {
   EXPECT_FALSE(element.IsNodeOrAncestorSuspended(primary_parent));
 
   // Resume secondary_grandparent.
-  Resume("root/secondary_grandparent");
+  Resume("root.secondary_grandparent");
 
   EXPECT_FALSE(element.IsNodeOrAncestorSuspended(composite));
   EXPECT_FALSE(element.IsNodeOrAncestorSuspended(child));
 
   // Case 3: Suspend primary_parent (covers starts_with check without DAG walk).
-  suspend_result = Suspend(element, "root/primary_parent");
+  suspend_result = Suspend(element, "root.primary_parent");
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_ok());
 
@@ -2496,7 +2520,7 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionMidRestartChildReturnsBadSt
   child->UpdateBoundStateForTesting(false);
 
   // Calling StartSuspendSession on parent while child is mid-restart returns ZX_ERR_BAD_STATE.
-  auto suspend_result = Suspend(element, "root/parent");
+  auto suspend_result = Suspend(element, "root.parent");
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_error());
   EXPECT_EQ(suspend_result->error_value(), ZX_ERR_BAD_STATE);
@@ -2524,13 +2548,13 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionDriverWithUnboundServiceChi
             FakeElementControl::GetKoid(parent->DuplicatePowerToken()));
 
   // Suspend parent driver.
-  auto suspend_result = Suspend(element, "root/parent");
+  auto suspend_result = Suspend(element, "root.parent");
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_ok());
   EXPECT_TRUE(element.IsNodeOrAncestorSuspended(parent));
 
   // Resume parent driver.
-  Resume("root/parent");
+  Resume("root.parent");
   EXPECT_FALSE(element.IsNodeOrAncestorSuspended(parent));
 }
 
@@ -2554,7 +2578,7 @@ TEST_F(AllDriversElementTest, TestSuspendSessionTokenDroppedResumesDriver) {
   ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
 
   std::optional<zx::result<>> suspend_result;
-  element.StartSuspendSession("root/parent", std::move(server_token),
+  element.StartSuspendSession(MakeTarget("root.parent"), std::move(server_token),
                               [&](zx::result<> res) { suspend_result = res; });
   RunLoopUntilIdle();
 
@@ -2585,7 +2609,7 @@ TEST_F(AllDriversElementTest, TestSuspendRejectsInvalidToken) {
   RunLoopUntilIdle();
 
   std::optional<zx::result<>> suspend_result;
-  element.StartSuspendSession("root/leaf", zx::eventpair(),
+  element.StartSuspendSession(MakeTarget("root.leaf"), zx::eventpair(),
                               [&](zx::result<> res) { suspend_result = res; });
   RunLoopUntilIdle();
 
@@ -2615,7 +2639,7 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionRollsBackWhenWaitBeginFails
   ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
 
   std::optional<zx::result<>> suspend_result;
-  element.StartSuspendSession("root/leaf", std::move(server_token),
+  element.StartSuspendSession(MakeTarget("root.leaf"), std::move(server_token),
                               [&](zx::result<> res) { suspend_result = res; });
   RunLoopUntilIdle();
 
@@ -2655,7 +2679,7 @@ TEST_F(AllDriversElementTest, TestSuspendLeafAddsEligibleAncestorDependencyAndRe
 
   // Suspend the leaf node (child).
   zx::eventpair token;
-  auto suspend_result = Suspend(element, "root/parent/child", &token);
+  auto suspend_result = Suspend(element, "root.parent.child", &token);
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_ok());
 
@@ -2700,7 +2724,7 @@ TEST_F(AllDriversElementTest,
 
   // Suspend child_a first.
   zx::eventpair token_a;
-  auto suspend_a = Suspend(element, "root/parent/child_a", &token_a);
+  auto suspend_a = Suspend(element, "root.parent.child_a", &token_a);
   ASSERT_TRUE(suspend_a.has_value());
   EXPECT_TRUE(suspend_a->is_ok());
 
@@ -2712,7 +2736,7 @@ TEST_F(AllDriversElementTest,
 
   // Now suspend child_b as well.
   zx::eventpair token_b;
-  auto suspend_b = Suspend(element, "root/parent/child_b", &token_b);
+  auto suspend_b = Suspend(element, "root.parent.child_b", &token_b);
   ASSERT_TRUE(suspend_b.has_value());
   EXPECT_TRUE(suspend_b->is_ok());
 
@@ -2755,7 +2779,7 @@ TEST_F(AllDriversElementTest, TestSuspendLeafIneligibleAncestorTraversesToCloses
 
   // Suspend child.
   zx::eventpair token;
-  auto suspend_result = Suspend(element, "root/grandparent/parent/child", &token);
+  auto suspend_result = Suspend(element, "root.grandparent.parent.child", &token);
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_ok());
 
@@ -2796,7 +2820,7 @@ TEST_F(AllDriversElementTest, TestSuspendLeafAddsAncestorDependencyBeforeRemovin
   zx::eventpair client_token, server_token;
   ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
   std::optional<zx::result<>> suspend_result;
-  element.StartSuspendSession("root/parent/child", std::move(server_token),
+  element.StartSuspendSession(MakeTarget("root.parent.child"), std::move(server_token),
                               [&](zx::result<> res) { suspend_result = res; });
   RunLoopUntilIdle();
 
@@ -2837,7 +2861,7 @@ TEST_F(AllDriversElementTest, TestSuspendLeafAncestorAddFailureDoesNotRemoveLeaf
   fake_control.add_dependency_error_ = fuchsia_power_broker::ModifyDependencyError::kNotAuthorized;
 
   zx::eventpair token;
-  auto suspend_result = Suspend(element, "root/parent/child", &token);
+  auto suspend_result = Suspend(element, "root.parent.child", &token);
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_error());
   EXPECT_EQ(suspend_result->error_value(), ZX_ERR_ACCESS_DENIED);
@@ -2868,7 +2892,7 @@ TEST_F(AllDriversElementTest, TestSuspendLeafRemoveFailureRollsBackAddedAncestor
       FakeElementControl::GetKoid(child->DuplicatePowerToken());
 
   zx::eventpair token;
-  auto suspend_result = Suspend(element, "root/parent/child", &token);
+  auto suspend_result = Suspend(element, "root.parent.child", &token);
   ASSERT_TRUE(suspend_result.has_value());
   EXPECT_TRUE(suspend_result->is_error());
   EXPECT_EQ(suspend_result->error_value(), ZX_ERR_ACCESS_DENIED);
@@ -2913,7 +2937,7 @@ TEST_F(AllDriversElementTest,
   zx::eventpair client_token, server_token;
   ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
   std::optional<zx::result<>> suspend_result;
-  element.StartSuspendSession("root/grandparent/target", std::move(server_token),
+  element.StartSuspendSession(MakeTarget("root.grandparent.target"), std::move(server_token),
                               [&](zx::result<> res) { suspend_result = res; });
   RunLoopUntilIdle();
 
@@ -2963,7 +2987,7 @@ TEST_F(AllDriversElementTest,
   zx::eventpair client_token, server_token;
   ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
   std::optional<zx::result<>> suspend_result;
-  element.StartSuspendSession("root/parent", std::move(server_token),
+  element.StartSuspendSession(MakeTarget("root.parent"), std::move(server_token),
                               [&](zx::result<> res) { suspend_result = res; });
   RunLoopUntilIdle();
 
@@ -2991,6 +3015,133 @@ TEST_F(AllDriversElementTest,
   EXPECT_EQ(suspend_result->error_value(), ZX_ERR_INTERNAL);
   EXPECT_TRUE(element.HasDependency(child));
   EXPECT_TRUE(fake_control.HasDependencyOn(child->DuplicatePowerToken()));
+}
+
+TEST_F(AllDriversElementTest, TestStartSuspendSessionDisambiguatesSanitizedMonikerCollision) {
+  auto node_a = CreateNode("dev:0", root());
+  auto node_b = CreateNode("dev.0", root());
+  node_a->UpdateBoundStateForTesting(true);
+  node_b->UpdateBoundStateForTesting(true);
+  ASSERT_EQ(node_a->MakeComponentMoniker(), "root.dev_0");
+  ASSERT_EQ(node_b->MakeComponentMoniker(), "root.dev_0");
+  ASSERT_NE(node_a->MakeDisambiguator(), node_b->MakeDisambiguator());
+
+  AllDriversElement& element = CreateElement();
+  FakeElementControl fake_control;
+  fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> bindings;
+  AttachFakeControl(element, fake_control, bindings);
+
+  CompleteStartupTransition(element);
+  RunLoopUntilIdle();
+  ASSERT_TRUE(element.HasDependency(node_a));
+  ASSERT_TRUE(element.HasDependency(node_b));
+
+  // Moniker alone is ambiguous and returns ZX_ERR_INVALID_ARGS without changing dependencies.
+  auto suspend_ambiguous = Suspend(element, "root.dev_0");
+  ASSERT_TRUE(suspend_ambiguous.has_value());
+  EXPECT_EQ(suspend_ambiguous->status_value(), ZX_ERR_INVALID_ARGS);
+  EXPECT_TRUE(element.HasDependency(node_a));
+  EXPECT_TRUE(element.HasDependency(node_b));
+
+  // Providing node_a's disambiguator selects only node_a.
+  zx::eventpair token_a;
+  auto suspend_a = Suspend(element,
+                           fuchsia_driver_development::NodeTarget{{
+                               .moniker = "root.dev_0",
+                               .disambiguator = node_a->MakeDisambiguator(),
+                           }},
+                           &token_a);
+  ASSERT_TRUE(suspend_a.has_value());
+  EXPECT_TRUE(suspend_a->is_ok());
+  EXPECT_FALSE(element.HasDependency(node_a));
+  EXPECT_TRUE(element.HasDependency(node_b));
+}
+
+TEST_F(AllDriversElementTest, TestStartSuspendSessionDisambiguatesByDisambiguator) {
+  // Two nodes with identical moniker ("root.bus.dev") via consecutive duplicate segment
+  // deduplication.
+  auto bus = CreateNode("bus", root());
+  auto bus_dup = CreateNode("bus", bus);
+  auto dev_a = CreateNode("dev", bus);
+  auto dev_b = CreateNode("dev", bus_dup);
+  for (const auto& node : {bus, bus_dup, dev_a, dev_b}) {
+    node->UpdateBoundStateForTesting(true);
+  }
+  ASSERT_EQ(dev_a->MakeComponentMoniker(), "root.bus.dev");
+  ASSERT_EQ(dev_b->MakeComponentMoniker(), "root.bus.dev");
+  ASSERT_NE(dev_a->MakeDisambiguator(), dev_b->MakeDisambiguator());
+
+  AllDriversElement& element = CreateElement();
+  FakeElementControl fake_control;
+  fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> bindings;
+  AttachFakeControl(element, fake_control, bindings);
+
+  CompleteStartupTransition(element);
+  RunLoopUntilIdle();
+
+  // Moniker alone still collides and returns ZX_ERR_INVALID_ARGS.
+  auto suspend_ambiguous = Suspend(element, "root.bus.dev");
+  ASSERT_TRUE(suspend_ambiguous.has_value());
+  EXPECT_EQ(suspend_ambiguous->status_value(), ZX_ERR_INVALID_ARGS);
+
+  // Providing dev_b's structural disambiguator selects only dev_b.
+  zx::eventpair token_b;
+  auto suspend_b = Suspend(element,
+                           fuchsia_driver_development::NodeTarget{{
+                               .moniker = "root.bus.dev",
+                               .disambiguator = dev_b->MakeDisambiguator(),
+                           }},
+                           &token_b);
+  ASSERT_TRUE(suspend_b.has_value());
+  EXPECT_TRUE(suspend_b->is_ok());
+  EXPECT_TRUE(element.HasDependency(dev_a));
+  EXPECT_FALSE(element.HasDependency(dev_b));
+
+  // Mismatched disambiguator returns ZX_ERR_NOT_FOUND.
+  auto suspend_wrong = Suspend(element, fuchsia_driver_development::NodeTarget{{
+                                            .moniker = "root.bus.dev",
+                                            .disambiguator = "0000000000000000",
+                                        }});
+  ASSERT_TRUE(suspend_wrong.has_value());
+  EXPECT_EQ(suspend_wrong->status_value(), ZX_ERR_NOT_FOUND);
+}
+
+TEST_F(AllDriversElementTest, TestStartSuspendSessionCompositeNodeDirectly) {
+  auto parent_a = CreateNode("parent_a", root());
+  auto parent_b = CreateNode("parent_b", root());
+  std::vector<std::weak_ptr<Node>> parents = {parent_a, parent_b};
+  auto composite = CreateCompositeNode("composite", parents, {{}, {}});
+
+  for (const auto& node : {parent_a, parent_b, composite}) {
+    node->UpdateBoundStateForTesting(true);
+  }
+
+  AllDriversElement& element = CreateElement();
+  FakeElementControl fake_control;
+  fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> bindings;
+  AttachFakeControl(element, fake_control, bindings);
+
+  CompleteStartupTransition(element);
+  RunLoopUntilIdle();
+  ASSERT_TRUE(element.HasDependency(composite));
+  ASSERT_FALSE(element.HasDependency(parent_a));
+  ASSERT_FALSE(element.HasDependency(parent_b));
+
+  // Targeting the multi-parent composite node by moniker must visit it once despite being
+  // reachable via both parent_a and parent_b, rather than failing with ZX_ERR_INVALID_ARGS.
+  auto suspend_result = Suspend(element, composite->MakeComponentMoniker());
+  ASSERT_TRUE(suspend_result.has_value());
+  EXPECT_TRUE(suspend_result->is_ok());
+  EXPECT_FALSE(element.HasDependency(composite));
+  EXPECT_TRUE(element.HasDependency(parent_a));
+  EXPECT_TRUE(element.HasDependency(parent_b));
+  EXPECT_TRUE(element.IsNodeOrAncestorSuspended(composite));
+
+  Resume(composite->MakeComponentMoniker());
+  EXPECT_TRUE(element.HasDependency(composite));
+  EXPECT_FALSE(element.HasDependency(parent_a));
+  EXPECT_FALSE(element.HasDependency(parent_b));
+  EXPECT_FALSE(element.IsNodeOrAncestorSuspended(composite));
 }
 
 }  // namespace

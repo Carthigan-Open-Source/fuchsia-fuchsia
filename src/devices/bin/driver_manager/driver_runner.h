@@ -7,7 +7,7 @@
 
 #include <fidl/fuchsia.component/cpp/wire.h>
 #include <fidl/fuchsia.driver.crash/cpp/wire.h>
-#include <fidl/fuchsia.driver.development/cpp/wire.h>
+#include <fidl/fuchsia.driver.development/cpp/fidl.h>
 #include <fidl/fuchsia.driver.host/cpp/wire.h>
 #include <fidl/fuchsia.driver.index/cpp/wire.h>
 #include <fidl/fuchsia.driver.token/cpp/fidl.h>
@@ -181,8 +181,8 @@ class DriverRunner : public fidl::WireServer<fuchsia_driver_framework::Composite
   void RebindCompositesWithDriver(const std::string& url,
                                   fit::callback<void(size_t)> complete_callback);
 
-  void StartSuspendSession(std::string_view topological_path, zx::eventpair token,
-                           fit::callback<void(zx::result<>)> cb);
+  void StartSuspendSession(const fuchsia_driver_development::NodeTarget& target,
+                           zx::eventpair token, fit::callback<void(zx::result<>)> cb);
 
   bool IsTestShutdownDelayEnabled() const override { return enable_test_shutdown_delays_; }
   std::weak_ptr<std::mt19937> GetShutdownTestRng() const override {

@@ -8,13 +8,15 @@
 #include <zircon/assert.h>
 
 #include <algorithm>
+#include <deque>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
 #include "src/devices/bin/driver_manager/power/power_manager.h"
 #include "src/devices/lib/log/log.h"
-#include "src/lib/fxl/strings/split_string.h"
 
 namespace driver_manager {
 
@@ -133,35 +135,47 @@ bool HasPowerEnabledDescendants(const std::shared_ptr<const Node>& start_node) {
   return false;
 }
 
-std::shared_ptr<const Node> FindNodeByTopologicalPath(const std::shared_ptr<const Node>& root,
-                                                      std::string_view topological_path) {
-  // Split topological_path into segments, ignoring empty segments caused by leading, trailing,
-  // or duplicate slashes.
-  std::vector<std::string_view> segments =
-      fxl::SplitString(topological_path, "/", fxl::kKeepWhitespace, fxl::kSplitWantNonEmpty);
-
-  if (segments.empty() || segments[0] != root->name()) {
-    return nullptr;
+zx::result<std::shared_ptr<const Node>> FindNodeByTarget(
+    const std::shared_ptr<const Node>& root, const fuchsia_driver_development::NodeTarget& target) {
+  if (!target.moniker().has_value() || target.moniker()->empty()) {
+    fdf_log::error("StartSuspendSession target is missing required moniker");
+    return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
-  std::shared_ptr<const Node> current = root;
-  for (size_t i = 1; i < segments.size(); ++i) {
-    std::string_view segment = segments[i];
-    std::shared_ptr<const Node> next_node = nullptr;
+  const std::string& target_moniker = *target.moniker();
+  std::vector<std::shared_ptr<const Node>> matches;
+
+  std::unordered_set<const Node*> visited;
+  std::deque<std::shared_ptr<const Node>> queue;
+  visited.insert(root.get());
+  queue.push_back(root);
+
+  while (!queue.empty()) {
+    auto current = std::move(queue.front());
+    queue.pop_front();
+
+    if (current->MakeComponentMoniker() == target_moniker &&
+        (!target.disambiguator().has_value() ||
+         current->MakeDisambiguator() == *target.disambiguator())) {
+      matches.push_back(current);
+    }
+
     for (const auto& child : current->children()) {
-      if (child->name() == segment &&
-          (!child->GetPrimaryParent() || child->GetPrimaryParent() == current.get())) {
-        next_node = child;
-        break;
+      if (visited.insert(child.get()).second) {
+        queue.push_back(child);
       }
     }
-    if (!next_node) {
-      return nullptr;
-    }
-    current = std::move(next_node);
   }
 
-  return current;
+  if (matches.empty()) {
+    return zx::error(ZX_ERR_NOT_FOUND);
+  }
+  if (matches.size() > 1) {
+    fdf_log::error("Ambiguous suspend target for moniker '{}': matched {} nodes", target_moniker,
+                   matches.size());
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  return zx::ok(std::move(matches[0]));
 }
 
 // Converts the error of a failed Power Broker AddDependency or RemoveDependency call to a
@@ -455,7 +469,7 @@ void AllDriversElement::SetLevel(SetLevelRequestView request, SetLevelCompleter:
 }
 
 zx::result<AllDriversElement::SubtreeLeafNodes> AllDriversElement::GetSubtreeLeafNodes(
-    std::string_view topological_path) const {
+    const fuchsia_driver_development::NodeTarget& target) const {
   if (!transition_complete_) {
     return zx::error(ZX_ERR_UNAVAILABLE);
   }
@@ -465,10 +479,11 @@ zx::result<AllDriversElement::SubtreeLeafNodes> AllDriversElement::GetSubtreeLea
     return zx::error(ZX_ERR_INTERNAL);
   }
 
-  auto target_node = FindNodeByTopologicalPath(root, topological_path);
-  if (!target_node) {
-    return zx::error(ZX_ERR_NOT_FOUND);
+  auto target_node_result = FindNodeByTarget(root, target);
+  if (target_node_result.is_error()) {
+    return target_node_result.take_error();
   }
+  auto target_node = std::move(target_node_result.value());
 
   if (!target_node->is_bound() || target_node->IsStoppingOrStopped()) {
     return zx::error(ZX_ERR_BAD_STATE);
@@ -493,7 +508,8 @@ zx::result<AllDriversElement::SubtreeLeafNodes> AllDriversElement::GetSubtreeLea
   std::vector<std::shared_ptr<const Node>> leaf_nodes = GetLeafDriverNodes(target_node);
 
   if (leaf_nodes.empty()) {
-    fdf_log::error("No leaf driver nodes found for driver at node '{}'", topological_path);
+    fdf_log::error("No leaf driver nodes found for driver at node '{}'",
+                   target_node->MakeComponentMoniker());
     if (target_node->IsHermeticPowerTest()) {
       return zx::error(ZX_ERR_NOT_SUPPORTED);
     }
@@ -512,22 +528,25 @@ zx::result<AllDriversElement::SubtreeLeafNodes> AllDriversElement::GetSubtreeLea
   });
 }
 
-void AllDriversElement::StartSuspendSession(std::string_view topological_path, zx::eventpair token,
+void AllDriversElement::StartSuspendSession(const fuchsia_driver_development::NodeTarget& target,
+                                            zx::eventpair token,
                                             fit::callback<void(zx::result<>)> cb) {
+  std::string_view moniker =
+      target.moniker().has_value() ? std::string_view(*target.moniker()) : "<missing>";
   if (!token.is_valid()) {
-    fdf_log::error("Invalid suspend token provided for driver at node '{}'", topological_path);
+    fdf_log::error("Invalid suspend token provided for driver at node '{}'", moniker);
     cb(zx::error(ZX_ERR_BAD_HANDLE));
     return;
   }
 
-  auto nodes_result = GetSubtreeLeafNodes(topological_path);
+  auto nodes_result = GetSubtreeLeafNodes(target);
   if (nodes_result.is_error()) {
     cb(nodes_result.take_error());
     return;
   }
   auto target_node = nodes_result.value().target_node.lock();
   if (!target_node) {
-    fdf_log::error("Target node '{}' was destroyed during GetSubtreeLeafNodes", topological_path);
+    fdf_log::error("Target node '{}' was destroyed during GetSubtreeLeafNodes", moniker);
     cb(zx::error(ZX_ERR_INTERNAL));
     return;
   }
@@ -536,8 +555,7 @@ void AllDriversElement::StartSuspendSession(std::string_view topological_path, z
   // If the driver or an ancestor is already suspended, reject the request as
   // ZX_ERR_ALREADY_EXISTS.
   if (suspended_sessions_.contains(target_node.get()) || IsNodeOrAncestorSuspended(target_node)) {
-    fdf_log::error("Cannot suspend driver at node '{}': suspend session already exists",
-                   topological_path);
+    fdf_log::error("Cannot suspend driver at node '{}': suspend session already exists", moniker);
     cb(zx::error(ZX_ERR_ALREADY_EXISTS));
     return;
   }
@@ -555,7 +573,7 @@ void AllDriversElement::StartSuspendSession(std::string_view topological_path, z
   if (active_leaves.empty()) {
     fdf_log::error(
         "Cannot suspend driver at node '{}': all leaf drivers in subtree are already suspended",
-        topological_path);
+        moniker);
     cb(zx::error(ZX_ERR_ALREADY_EXISTS));
     return;
   }

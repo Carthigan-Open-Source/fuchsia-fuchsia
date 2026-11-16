@@ -5,6 +5,7 @@
 #ifndef SRC_DEVICES_BIN_DRIVER_MANAGER_POWER_ALL_DRIVERS_ELEMENT_H_
 #define SRC_DEVICES_BIN_DRIVER_MANAGER_POWER_ALL_DRIVERS_ELEMENT_H_
 
+#include <fidl/fuchsia.driver.development/cpp/fidl.h>
 #include <fidl/fuchsia.power.broker/cpp/wire.h>
 #include <lib/async/cpp/wait.h>
 #include <lib/async/dispatcher.h>
@@ -84,12 +85,12 @@ class AllDriversElement : public fidl::WireServer<fuchsia_power_broker::ElementR
   // suspended ancestor to a leaf driver.
   bool IsNodeOrAncestorSuspended(const std::shared_ptr<const Node>& node) const;
 
-  // Suspends the driver node at |topological_path| and its dependents by removing their
+  // Suspends the driver node matching |target| and its dependents by removing their
   // dependencies from the AllDrivers element. Fails with ZX_ERR_ALREADY_EXISTS if a session is
   // already running for the driver, an ancestor, or all leaf drivers in its subtree. The driver
   // remains suspended until |token| is dropped or closed.
-  void StartSuspendSession(std::string_view topological_path, zx::eventpair token,
-                           fit::callback<void(zx::result<>)> cb);
+  void StartSuspendSession(const fuchsia_driver_development::NodeTarget& target,
+                           zx::eventpair token, fit::callback<void(zx::result<>)> cb);
 
  private:
   // Traverses the topology bottom-up (post-order) to identify leaf driver nodes and adds
@@ -182,13 +183,14 @@ class AllDriversElement : public fidl::WireServer<fuchsia_power_broker::ElementR
     std::unique_ptr<async::WaitOnce> wait;
   };
 
-  // Finds the target node at |topological_path| and collects all bound leaf driver nodes in its
+  // Finds the target node matching |target| and collects all bound leaf driver nodes in its
   // subtree (or the target itself if it is a leaf). A leaf keeps all of its ancestors powered, so
   // only leaves have dependencies on AllDrivers.
   // Validates that the root node is reachable, the target node exists and is bound (and not
   // stopping), and that active leaf driver nodes exist in the subtree (returning ZX_ERR_BAD_STATE
   // if the target or a descendant leaf driver is unbound, stopping, or mid-restart).
-  zx::result<SubtreeLeafNodes> GetSubtreeLeafNodes(std::string_view topological_path) const;
+  zx::result<SubtreeLeafNodes> GetSubtreeLeafNodes(
+      const fuchsia_driver_development::NodeTarget& target) const;
 
   fidl::ServerBindingGroup<fuchsia_power_broker::ElementRunner> element_runner_bindings_;
   fidl::Client<fuchsia_power_broker::ElementControl> element_control_;
