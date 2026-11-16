@@ -31,6 +31,7 @@ cml_shard(
     name = "use.shard",
     shard = "use.shard.cml",
     visibility = [
+        "//src/ui/examples/simplest-app-flatland:__pkg__",
         "//src/ui/lib/input_pipeline:__pkg__",
         "//src/ui/testing/input_helper:__pkg__",
         "//src/virtualization/bin/vmm/device:__subpackages__",
