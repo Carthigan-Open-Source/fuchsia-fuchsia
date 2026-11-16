@@ -331,11 +331,20 @@ class ProcSysNetTest : public ProcTestBase,
     char buf[100] = {};
     sprintf(buf, path_fmt, dev);
     std::string path = proc_path() + "/sys/net" + buf;
+    scoped_sysctl_ = test_helper::ScopedSysctl(path);
+    ASSERT_TRUE(scoped_sysctl_.is_valid());
     fd_.reset(open(path.c_str(), O_RDWR));
     ASSERT_TRUE(fd_.is_valid()) << "path: " + path + "; " + strerror(errno);
   }
 
+  void TearDown() override {
+    fd_.reset();
+    scoped_sysctl_ = {};
+    ProcTestBase::TearDown();
+  }
+
   fbl::unique_fd fd_;
+  test_helper::ScopedSysctl scoped_sysctl_;
 };
 
 TEST_P(ProcSysNetTest, Write) {

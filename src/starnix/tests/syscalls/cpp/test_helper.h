@@ -240,6 +240,7 @@ class ScopedSysctl {
   // previous value.
   static ScopedSysctl PerfEventParanoid(int value);
 
+  ScopedSysctl() = default;
   explicit ScopedSysctl(std::string path);
   ScopedSysctl(std::string path, std::string_view value);
   ~ScopedSysctl();
