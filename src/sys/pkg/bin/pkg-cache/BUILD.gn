@@ -11,27 +11,6 @@ import("//build/toolchain/concurrent_jobs.gni")
 import("//src/storage/fshost/generated_fshost_config.gni")
 import("//src/sys/pkg/bin/grand-swd-binary/gsb.gni")
 
-fuchsia_structured_config_values2("config_values_from_gn") {
-  cm_label = ":manifest"
-  component_name = "pkg-cache"
-  output_component_name = "pkg-cache-config"
-  values = {
-    # TODO(https://fxbug.dev/331302451) Populate this correctly.
-    all_packages_executable = false
-    require_system_image = true
-    enable_upgradable_packages = false
-  }
-  visibility = [ ":*" ]
-}
-
-group("production-component-and-config") {
-  testonly = true
-  public_deps = [
-    ":component",
-    ":config_values_from_gn",
-  ]
-}
-
 # Assembly consumes this package through its bazel_inputs export: a Bazel
 # package would ship the vfs Rust dylib, whose debug symbols the Bazel
 # build does not export yet.
@@ -313,9 +292,12 @@ fuchsia_component("component") {
   cm_label = ":manifest"
   visibility = [
     ":*",
+    "//src/security/tests/pkg_test/tests:*",
     "//src/sys/pkg/lib/isolated-swd:*",
     "//src/sys/pkg/tests/isolated-ota:*",
     "//src/sys/pkg/tests/pkg-cache:*",
+    "//src/sys/pkg/tests/pkg-cache-as-base-resolver/as-a-component-resolver:*",
+    "//src/sys/pkg/tests/pkg-resolver:*",
   ]
   deps = [ ":bin" ]
 }

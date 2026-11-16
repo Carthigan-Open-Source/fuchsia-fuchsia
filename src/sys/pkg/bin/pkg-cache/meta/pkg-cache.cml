@@ -122,6 +122,8 @@
             config: "fuchsia.pkgcache.AllPackagesExecutable",
             key: "all_packages_executable",
             type: "bool",
+            availability: "transitional",
+            default: false,
         },
         {
             // If true, pkg-cache requires the system_image package to be present and will exit with
@@ -131,6 +133,8 @@
             config: "fuchsia.pkgcache.RequireSystemImage",
             key: "require_system_image",
             type: "bool",
+            availability: "transitional",
+            default: true,
         },
         {
             // If true, upgradable packages can be set and upgraded (outside of OTA) and base
@@ -138,6 +142,8 @@
             config: "fuchsia.pkgcache.EnableUpgradablePackages",
             key: "enable_upgradable_packages",
             type: "bool",
+            availability: "transitional",
+            default: false,
         },
         {
             // The maximum number of blobs that can be fetched concurrently.

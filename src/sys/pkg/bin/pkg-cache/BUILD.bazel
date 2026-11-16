@@ -195,9 +195,12 @@ fx_component(
     name = "component",
     compiled_manifest = ":manifest",
     visibility = [
+        "//src/security/tests/pkg_test/tests:__pkg__",
         "//src/sys/pkg/lib/isolated-swd:__pkg__",
         "//src/sys/pkg/tests/isolated-ota:__pkg__",
         "//src/sys/pkg/tests/pkg-cache:__pkg__",
+        "//src/sys/pkg/tests/pkg-cache-as-base-resolver/as-a-component-resolver:__pkg__",
+        "//src/sys/pkg/tests/pkg-resolver:__pkg__",
     ],
     deps = [":pkg_cache_packaged_bin"],
 )

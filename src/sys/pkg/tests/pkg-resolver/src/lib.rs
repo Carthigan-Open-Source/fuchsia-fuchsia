@@ -669,24 +669,6 @@ where
             .await
             .unwrap();
 
-        // Unconditionally overwrite `use_fxblob` because the value in the production config is
-        // outside of SWD control.
-        let pkg_cache_config = builder
-            .add_child("pkg_cache_config", "#meta/pkg-cache-config.cm", ChildOptions::new())
-            .await
-            .unwrap();
-        builder
-            .add_route(
-                Route::new()
-                    .capability(Capability::configuration("fuchsia.pkgcache.AllPackagesExecutable"))
-                    .capability(Capability::configuration(
-                        "fuchsia.pkgcache.EnableUpgradablePackages",
-                    ))
-                    .from(&pkg_cache_config)
-                    .to(&pkg_cache),
-            )
-            .await
-            .unwrap();
         builder
             .add_route(
                 Route::new()

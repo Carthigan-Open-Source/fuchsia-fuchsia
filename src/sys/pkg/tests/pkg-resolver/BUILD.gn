@@ -168,7 +168,7 @@ fuchsia_test_package("pkg-resolver-integration-tests") {
     ":ca.cert-resource",
     ":empty-repo",
     ":pkg-resolver-component",
-    "//src/sys/pkg/bin/pkg-cache:production-component-and-config",
+    "//src/sys/pkg/bin/pkg-cache:component",
     "//src/sys/pkg/bin/system-update-committer:component",
 
     # For ramdisk devices, needed to back blobfs (which in turn backs pkg-cache)

@@ -78,9 +78,8 @@ rustc_library(
 # `//src/storage/testing/driver_test_realm/meta/client.shard.cml`,
 # `//src/storage/testing:storage_driver_test_realm`,
 # `//src/storage/fxfs:fxfs_component`,
-# `//src/connectivity/network/dns:component`,
-# `//src/connectivity/network/netstack3:component-for-tests`, and
-# `//src/sys/pkg/bin/pkg-cache:production-component-and-config`.
+# `//src/connectivity/network/dns:component`, and
+# `//src/connectivity/network/netstack3:component-for-tests`.
 rustc_test(
     name = "dynamic_repositories_disabled",
     srcs = ["src/dynamic_repositories_disabled.rs"],
