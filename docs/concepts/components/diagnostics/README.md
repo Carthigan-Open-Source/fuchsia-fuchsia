@@ -68,7 +68,7 @@ To begin working with logging, you may want to:
 * [Understand how Fuchsia writes logs][recording]
 * [Understand how to view Fuchsia logs][viewing]
 
-## Inspect
+## Inspect {#inspect}
 
 Inspect provides components with the ability to expose structured, hierarchical
 information about their state at runtime. Components host a mapped Virtual
@@ -83,7 +83,7 @@ To begin working with Inspect, you may want to:
 * [Understand Fuchsia component inspection][inspect_dev_overview]
 * [Understand Inspect discovery and hosting][inspect_discovery_hosting]
 
-## Archivist
+## Archivist {#archivist}
 
 Archivist ingests data from Inspect and Fuchsia logs, making them available over
 the [`fuchsia.diagnostics/ArchiveAccessor`][ArchiveAccessor-protocol] protocol.
