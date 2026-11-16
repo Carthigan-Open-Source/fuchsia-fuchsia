@@ -6694,12 +6694,22 @@ for td in effective_target_dirs:
     for t_name, rule_name, lineno, check_linenos in reachability_targets:
         # Check if this test target (or test attribute) has `# @bazel2gn:skip` in BUILD.bazel
         # (so bazel2gn does not generate a GN copy; migration_sanity.sh validates the skip).
+        no_gn_equivalents = {
+            "fx_test_component",
+            "fx_test_component_with_expectations",
+            "fx_unittest_component",
+            "host_cc_test",
+            "host_py_test",
+            "host_shac_test",
+            "host_test",
+            "wrap_host_rust_test",
+        }
         is_skipped = any(has_skip_above(bazel_lines, ln) for ln in check_linenos)
         m_sent = SENTINEL_RE.search(gn_src)
         gn_t_name = (
             fx_test_gn_pkg_map.get(t_name) if rule_name == "fx_test" else t_name
         )
-        if m_sent and not is_skipped and gn_t_name:
+        if m_sent and not is_skipped and gn_t_name and rule_name not in no_gn_equivalents:
             gn_pre_no_suites = strip_bazel_test_suites(gn_code(gn_src[: m_sent.start()]))
             gn_post_code = gn_code(gn_src[m_sent.end() :])
             ref_in_gn_pre = bool(
@@ -6818,7 +6828,7 @@ for td in effective_target_dirs:
                     "remediation": rem_text,
                 })
                 continue
-        if m_sent or rule_name in (
+        if (m_sent and rule_name not in no_gn_equivalents) or rule_name in (
             "fx_test",
             "fx_package",
             "fx_unittest_package",
@@ -6851,12 +6861,12 @@ for td in effective_target_dirs:
                 "line": lineno,
                 "message": (
                     f"Test target ':{t_name}' ({rule_name}) in '{bazel_rel}' is not referenced by "
-                    "`group(\"tests\")`, a test package, or the parent directory's `tests` group, "
-                    "so it would be silently dropped from CQ."
+                    "`test_suite(name = \"tests\")` (or `host_tests`), a test package, or the parent "
+                    "directory's test suite, so it would be silently dropped from CQ."
                 ),
                 "remediation": (
-                    f"Wire ':{t_name}' into `group(\"tests\")` (or its enclosing `fuchsia_unittest_package` / "
-                    "parent `BUILD.gn` `tests` group) so CQ continues to build and run this test."
+                    f"Wire ':{t_name}' into `test_suite(name = \"tests\")` (or `host_tests`) in "
+                    f"'{bazel_rel}' (or its enclosing test package) so CQ continues to build and run this test."
                 ),
             })
 
