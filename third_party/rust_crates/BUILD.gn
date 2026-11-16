@@ -444,11 +444,11 @@ group("crc-3.4.0") {
 }
 
 group("crc32fast") {
-  public_deps = [ ":crc32fast-v1_5_3" ]
+  public_deps = [ ":crc32fast-v1_5_4" ]
 }
 
-group("crc32fast-1.5.3") {
-  public_deps = [ ":crc32fast-v1_5_3" ]
+group("crc32fast-1.5.4") {
+  public_deps = [ ":crc32fast-v1_5_4" ]
 }
 
 group("criterion") {
@@ -6629,18 +6629,18 @@ rustc_library("crc-v3_4_0") {
   applicable_licenses = [ ":crc-v3_4_0.license" ]
 }
 
-license("crc32fast-v1_5_3.license") {
+license("crc32fast-v1_5_4.license") {
   public_package_name = "crc32fast"
   license_files = [
-    "//third_party/rust_crates/vendor/crc32fast-1.5.3/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/crc32fast-1.5.3/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/crc32fast-1.5.4/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/crc32fast-1.5.4/LICENSE-MIT",
   ]
 }
 
-rustc_library("crc32fast-v1_5_3") {
+rustc_library("crc32fast-v1_5_4") {
   crate_name = "crc32fast"
-  source_root = "//third_party/rust_crates/vendor/crc32fast-1.5.3/src/lib.rs"
-  output_name = "crc32fast-2202bfd70fe6bffc"
+  source_root = "//third_party/rust_crates/vendor/crc32fast-1.5.4/src/lib.rs"
+  output_name = "crc32fast-2e8a7e0bfebadd3d"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -6653,8 +6653,8 @@ rustc_library("crc32fast-v1_5_3") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=2202bfd70fe6bffc",
-    "-Cextra-filename=-2202bfd70fe6bffc",
+    "-Cmetadata=2e8a7e0bfebadd3d",
+    "-Cextra-filename=-2e8a7e0bfebadd3d",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
     "--cfg=stable_arm_crc32_intrinsics",
@@ -6662,7 +6662,7 @@ rustc_library("crc32fast-v1_5_3") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":crc32fast-v1_5_3.license" ]
+  applicable_licenses = [ ":crc32fast-v1_5_4.license" ]
 }
 
 license("crc-catalog-v2_5_0.license") {
@@ -9299,7 +9299,7 @@ rustc_library("flate2-v1_1_10") {
 
   deps = []
   deps += [ ":zlib-rs-v0_6_8" ]
-  deps += [ ":crc32fast-v1_5_3" ]
+  deps += [ ":crc32fast-v1_5_4" ]
   deps += [ ":miniz_oxide-v0_9_1" ]
 
   rustenv = []
@@ -16458,7 +16458,7 @@ rustc_library("png-v0_18_1") {
 
   deps = []
   deps += [ ":bitflags-v2_13_2" ]
-  deps += [ ":crc32fast-v1_5_3" ]
+  deps += [ ":crc32fast-v1_5_4" ]
   deps += [ ":fdeflate-v0_3_7" ]
   deps += [ ":flate2-v1_1_10" ]
   deps += [ ":miniz_oxide-v0_8_9" ]
@@ -26705,7 +26705,7 @@ rustc_library("zip-v9_2_2") {
 
   deps = []
   deps += [ ":memchr-v2_8_3" ]
-  deps += [ ":crc32fast-v1_5_3" ]
+  deps += [ ":crc32fast-v1_5_4" ]
   deps += [ ":flate2-v1_1_10" ]
   deps += [ ":indexmap-v2_14_2" ]
   deps += [ ":typed-path-v0_13_0" ]
