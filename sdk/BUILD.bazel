@@ -278,5 +278,6 @@ test_suite(
     name = "target_tests",
     tests = [
         "//sdk/rust/iob:tests",
+        "//sdk/rust/zx-status:tests",
     ],
 )
