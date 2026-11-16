@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 import fidl_fuchsia_lowpan_device as f_lowpan_device
+import fidl_fuchsia_lowpan_thread as f_lowpan_thread
 from fidl import GlobalHandleWaker
 from fuchsia_controller_py import FcTransportStatus
 from honeydew import affordances_capable, errors
@@ -85,6 +86,49 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual(await self.thread.get_role(), ThreadRole.LEADER)
             self.assertEqual(await self.thread.get_role(), ThreadRole.DISABLED)
+
+    async def test_form_and_leave_network_via_fidl(self) -> None:
+        self.thread._ready = True
+        mock_device_proxy = mock.AsyncMock()
+        mock_dataset_proxy = mock.AsyncMock()
+        mock_dataset_proxy.get_active_tlvs.return_value = (
+            f_lowpan_thread.DatasetGetActiveTlvsResponse(
+                dataset=list(bytes.fromhex("0e080000000000010000"))
+            )
+        )
+        self.thread._device_proxy = mock_device_proxy
+        self.thread._dataset_proxy = mock_dataset_proxy
+
+        tlvs = await self.thread.form_network(
+            channel=15,
+            network_name="TestMesh",
+            pan_id=0x1234,
+            ext_pan_id="0011223344556677",
+            network_key="00112233445566778899aabbccddeeff",
+        )
+        self.assertEqual(tlvs, "0e080000000000010000")
+        mock_device_proxy.provision_network.assert_awaited_once()
+        mock_device_proxy.set_active.assert_awaited_once_with(active=True)
+
+        await self.thread.leave_network()
+        mock_device_proxy.leave_network.assert_awaited_once()
+        mock_device_proxy.set_active.assert_awaited_with(active=False)
+
+    async def test_dataset_fidl_methods(self) -> None:
+        self.thread._ready = True
+        mock_dataset_proxy = mock.AsyncMock()
+        mock_dataset_proxy.attach_all_nodes_to.return_value = (
+            f_lowpan_thread.DatasetAttachAllNodesToResponse(delay_ms=30000)
+        )
+        self.thread._dataset_proxy = mock_dataset_proxy
+
+        await self.thread.set_active_dataset_tlvs("0e080000000000010000")
+        mock_dataset_proxy.set_active_tlvs.assert_awaited_once_with(
+            dataset=list(bytes.fromhex("0e080000000000010000"))
+        )
+
+        delay = await self.thread.attach_all_nodes_to("0e080000000000010000")
+        self.assertEqual(delay, 30000)
 
     async def test_transport_error_raises_honeydew_thread_error(self) -> None:
         self.thread._ready = True
