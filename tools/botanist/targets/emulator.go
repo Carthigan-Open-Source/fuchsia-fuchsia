@@ -100,7 +100,7 @@ type Emulator struct {
 	netProxy *emuNetProxy
 	opts     Options
 	process  *os.Process
-	ptm      *os.File
+	pts      *os.File
 	serial   io.ReadWriteCloser
 }
 
@@ -160,7 +160,7 @@ func NewEmulator(ctx context.Context, config EmulatorConfig, opts Options, emuTy
 		var err error
 		// TODO(joshuaseaton): Figure out how to manage ownership so that this may
 		// be closed.
-		t.ptm, t.serial, err = pty.Open()
+		t.serial, t.pts, err = openPTY()
 		if err != nil {
 			return nil, fmt.Errorf("failed to create ptm/pts pair: %w", err)
 		}
@@ -172,6 +172,9 @@ func NewEmulator(ctx context.Context, config EmulatorConfig, opts Options, emuTy
 	t.genericFuchsiaTarget = base
 	return t, nil
 }
+
+// openPTY is pty.Open, as a variable so that tests can fake it.
+var openPTY = pty.Open
 
 // Nodename returns the name of the target node.
 func (t *Emulator) Nodename() string { return DefaultEmulatorNodename }
@@ -388,9 +391,9 @@ func (t *Emulator) Start(ctx context.Context, args []string, pbPath string, isBo
 		stdout = io.MultiWriter(serialWriter, stdout)
 	}
 
-	if t.ptm != nil {
-		cmd.Stdin = t.ptm
-		cmd.Stdout = io.MultiWriter(t.ptm, stdout)
+	if t.pts != nil {
+		cmd.Stdin = t.pts
+		cmd.Stdout = io.MultiWriter(t.pts, stdout)
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Setctty: true,
 			Setsid:  true,
