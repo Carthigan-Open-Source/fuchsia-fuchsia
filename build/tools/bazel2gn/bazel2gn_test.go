@@ -370,6 +370,36 @@ fuchsia_structured_config_rust_lib("my_test_config") {
 }`,
 		},
 		{
+			name: "fuchsia_structured_config_cpp_elf_lib",
+			bazel: `load("//build/bazel/rules/components:structured_config.bzl", "fuchsia_structured_config_cpp_elf_lib")
+
+fuchsia_structured_config_cpp_elf_lib(
+	name = "my_component_config",
+	cm_label = ":manifest",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+	name = "my_test_config",
+	testonly = True,
+	cm_label = ":test_manifest",
+	fidl_library_name = "my.fidl.config",
+	namespace = "my_ns",
+	visibility = ["//visibility:public"],
+)`,
+			wantGN: `fuchsia_structured_config_cpp_elf_lib("my_component_config") {
+	cm_label = ":manifest"
+}
+fuchsia_structured_config_cpp_elf_lib("my_test_config") {
+	testonly = true
+	cm_label = ":test_manifest"
+	fidl_library_name = "my.fidl.config"
+	namespace = "my_ns"
+	visibility = [
+		"*",
+	]
+}`,
+		},
+		{
 			name: "Bazel-only rules with no GN equivalent",
 			bazel: `exports_files(["meta/foo.cml"])
 

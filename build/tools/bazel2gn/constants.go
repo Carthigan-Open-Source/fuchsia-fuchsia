@@ -131,6 +131,7 @@ var bazelRuleToGNTemplate = map[string]string{
 	// Components
 	"cmc_merge":                                 "cmc_merge",
 	"expect_includes":                           "expect_includes",
+	"fuchsia_structured_config_cpp_elf_lib":     "fuchsia_structured_config_cpp_elf_lib",
 	"fuchsia_structured_config_rust_lib":        "fuchsia_structured_config_rust_lib",
 	"fx_compiled_manifest":                      "cm",
 	"fx_component":                              "fuchsia_component",

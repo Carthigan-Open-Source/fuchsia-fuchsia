@@ -155,7 +155,7 @@ _fx_manifest_profile_merge_test = analysistest.make(
     },
 )
 
-def cmc_merge_test_suite(name, visibility = None):
+def cmc_merge_test_suite(name, visibility = None, extra_build_only_tests = []):
     """Defines analysis tests for `cmc_merge`.
 
     Args:
@@ -247,7 +247,7 @@ def cmc_merge_test_suite(name, visibility = None):
     native.filegroup(
         name = "build_only_tests",
         testonly = True,
-        srcs = [":compiled_merged_manifest"],
+        srcs = [":compiled_merged_manifest"] + extra_build_only_tests,
         visibility = visibility,
     )
 

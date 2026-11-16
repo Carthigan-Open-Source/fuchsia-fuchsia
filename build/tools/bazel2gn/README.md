@@ -266,12 +266,14 @@ provided at runtime by something else:
     `fx_component_manifest()` referenced via `compiled_manifest` only by
     Bazel-only `fx_test_component()`s (see [Tests](#tests)) or skipped
     `fx_component()`s in the same `BUILD.bazel` (and not by any converted
-    component or `fuchsia_structured_config_rust_lib()`) is skipped
+    component, `fuchsia_structured_config_rust_lib()`, or
+    `fuchsia_structured_config_cpp_elf_lib()`) is skipped
     automatically.
 *   `fx_component()` maps `compiled_manifest` (which must refer to a
     `:<manifest>` target in the same `BUILD` file) to `cm_label`. If the
     `fx_component_manifest()` or `fx_compiled_manifest()` appears after a
-    consumer (including `fuchsia_structured_config_rust_lib()`) in
+    consumer (including `fuchsia_structured_config_rust_lib()` and
+    `fuchsia_structured_config_cpp_elf_lib()`) in
     `BUILD.bazel`, `bazel2gn` hoists it earlier in `BUILD.gn` so GN's
     `get_target_outputs()` succeeds.
 *   `fx_compiled_manifest()` maps to the low-level GN `cm()`, which compiles

@@ -378,9 +378,11 @@ type packagedBinaryRecord struct {
 //     `fx_component_manifest_with_expectations()` statement referenced via
 //     `compiled_manifest` only by an unconverted test component or a skipped
 //     component in the same file when not referenced by any un-skipped
-//     converted component or `fuchsia_structured_config_rust_lib()`.
+//     converted component, `fuchsia_structured_config_rust_lib()`, or
+//     `fuchsia_structured_config_cpp_elf_lib()`.
 //  2. Hoists any manifest statement that appears after an earlier converted
-//     component or `fuchsia_structured_config_rust_lib()` referencing it via
+//     component, `fuchsia_structured_config_rust_lib()`, or
+//     `fuchsia_structured_config_cpp_elf_lib()` referencing it via
 //     `:manifest`, since GN's `get_target_outputs(cm_label)` requires the
 //     manifest target to be evaluated earlier in `BUILD.gn`.
 //  3. Resolves `fx_packaged_binary()` targets referenced by converted
@@ -560,8 +562,8 @@ func checkCompiledManifestConsumers(f *syntax.File) error {
 // skipBazelOnlyComponentManifests omits any un-skipped `fx_component_manifest`
 // or `fx_component_manifest_with_expectations` statement referenced via
 // `compiled_manifest` by an unconverted test component or a skipped component
-// in the same file and not by any un-skipped converted component or
-// `fuchsia_structured_config_rust_lib`.
+// in the same file and not by any un-skipped converted component,
+// `fuchsia_structured_config_rust_lib`, or `fuchsia_structured_config_cpp_elf_lib`.
 func skipBazelOnlyComponentManifests(f *syntax.File) error {
 	convertedConsumers := map[string]bool{}
 	bazelOnlyConsumers := map[string]bool{}
@@ -581,7 +583,7 @@ func skipBazelOnlyComponentManifests(f *syntax.File) error {
 			"fx_test_component", internalFxTestComponentRule,
 			"fx_test_component_with_expectations", internalFxTestComponentWithExpectationsRule:
 			cmAttr = "compiled_manifest"
-		case "fuchsia_structured_config_rust_lib":
+		case "fuchsia_structured_config_rust_lib", "fuchsia_structured_config_cpp_elf_lib":
 			cmAttr = "cm_label"
 		default:
 			continue
@@ -688,7 +690,7 @@ func hoistComponentManifests(f *syntax.File) error {
 		switch {
 		case isConvertedFxComponentRule(fn.Name) || fn.Name == "icu_fuchsia_component":
 			cmAttr = "compiled_manifest"
-		case fn.Name == "fuchsia_structured_config_rust_lib":
+		case fn.Name == "fuchsia_structured_config_rust_lib" || fn.Name == "fuchsia_structured_config_cpp_elf_lib":
 			cmAttr = "cm_label"
 		default:
 			continue
