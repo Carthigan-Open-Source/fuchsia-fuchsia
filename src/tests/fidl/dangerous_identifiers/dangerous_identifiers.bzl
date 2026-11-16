@@ -57,6 +57,7 @@ DANGEROUS_TESTS = [
         "shard": shard,
         "fidl_library": "%s.%s.%s%s" % (FIDL_LIBRARY_PREFIX, use, style, shard),
         "fidl_target": "%s.%s.%s%s" % (FIDL_LIBRARY_PREFIX, use, style, shard),
+        "cpp_target": "cpp_%s_%s_%s" % (use, style, shard),
         "hlcpp_target": "hlcpp_%s_%s_%s" % (use, style, shard),
         # Deny list of libraries we can compile in Rust.
         # [BindingsDenyList] on struct members doesn't work in Rust.
@@ -128,7 +129,7 @@ def dangerous_fidl(*, name, use, style, shard, library_name, enable_rust = True)
         name = name,
         testonly = True,
         srcs = [":" + generate_target_name],
-        enable_cpp = False,
+        enable_cpp = True,
         enable_hlcpp = True,
         enable_rust = enable_rust,
         enable_rust_next = False,

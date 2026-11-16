@@ -63,6 +63,7 @@ IDENTIFIERS = [
     Identifier("become", RUST_KEYWORD),
     Identifier("bitand"),
     Identifier("bitor"),
+    Identifier("body"),
     Identifier("bool", FIDL_PRIMITIVE),
     # TODO(https://fxbug.dev/42157590): this can be re-enabled once builtin shadowing works.
     # Identifier('box', RUST_KEYWORD),
@@ -139,7 +140,20 @@ IDENTIFIERS = [
     Identifier("handles"),
     Identifier("has_invalid_tag"),
     Identifier("hash_code"),
-    Identifier("header"),
+    # TODO(https://fxbug.dev/383345297): Fix header shadowing in fidlgen_cpp txn ctors.
+    Identifier(
+        "header",
+        [
+            Deny(
+                bindings=["llcpp"],
+                uses=[
+                    "method.event.arguments",
+                    "method.request.arguments",
+                    "method.response.arguments",
+                ],
+            )
+        ],
+    ),
     Identifier("if", RUST_KEYWORD),
     Identifier("impl", RUST_KEYWORD),
     Identifier("implements"),
