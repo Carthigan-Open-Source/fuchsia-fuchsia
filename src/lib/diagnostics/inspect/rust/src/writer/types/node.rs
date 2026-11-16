@@ -567,6 +567,8 @@ impl Node {
     }
 
     /// Add a byte vector property to this node.
+    ///
+    /// The content of this property type is opaque to the diagnostics and forensics systems.
     #[must_use]
     pub fn create_bytes<'a>(
         &self,
@@ -593,6 +595,8 @@ impl Node {
     }
 
     /// Creates and saves a bytes property for the lifetime of the node.
+    ///
+    /// The content of this property type is opaque to the diagnostics and forensics systems.
     pub fn record_bytes<'a>(&self, name: impl Into<Cow<'a, str>>, value: impl AsRef<[u8]>) {
         let property = self.create_bytes(name.into(), value);
         self.record(property);
@@ -604,6 +608,8 @@ impl Node {
     /// The underlying VMO allocation is automatically padded up to the next full 4 KiB page
     /// boundary if `32 + payload_size` is not already page-aligned, while read, write, and
     /// snapshot operations strictly enforce the requested `payload_size` boundary.
+    ///
+    /// The content of this property type is opaque to the diagnostics and forensics systems.
     #[must_use]
     pub fn create_blob_property<'a>(
         &self,
@@ -631,6 +637,8 @@ impl Node {
     /// Creates and keeps track of a `BlobProperty` with the given `name` and `payload_size`
     /// (in bytes, excluding the 32-byte `"BLOB"` header) for the lifetime of the node,
     /// invoking `initialize` to populate it.
+    ///
+    /// The content of this property type is opaque to the diagnostics and forensics systems.
     pub fn record_blob_property<'a, F>(
         &self,
         name: impl Into<Cow<'a, str>>,

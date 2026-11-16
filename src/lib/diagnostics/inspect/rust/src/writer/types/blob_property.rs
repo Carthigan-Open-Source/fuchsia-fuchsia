@@ -43,6 +43,8 @@ impl Drop for LockedBlobGuard<'_> {
 /// Even when the underlying VMO is padded up to the next 4 KiB page boundary, all reads,
 /// writes, and snapshots strictly enforce the requested `payload_size`.
 ///
+/// The content of this property type is opaque to the diagnostics and forensics systems.
+///
 /// NOTE: do not rely on PartialEq implementation for true comparison.
 /// Instead leverage the reader.
 ///
