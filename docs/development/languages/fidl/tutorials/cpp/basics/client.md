@@ -360,7 +360,7 @@ checkout at [`//examples/fidl/cpp/client/wire`][cpp-wire-client-src].
 [build-components]: /docs/development/components/build.md
 [cpp-client-src]: /examples/fidl/cpp/client
 [cpp-wire-client-src]: /examples/fidl/cpp/client/wire
-[resultof]: /docs/reference/fidl/bindings/cpp-bindings.md#resultof
+[resultof]: /docs/reference/fidl/bindings/cpp-bindings.md#result
 [server-handler]: /docs/development/languages/fidl/tutorials/cpp/basics/server.md#server-handler
 [server-tut]: /docs/development/languages/fidl/tutorials/cpp/basics/server.md
 [sync-client]: /docs/development/languages/fidl/tutorials/cpp/basics/sync-client.md
@@ -371,6 +371,6 @@ checkout at [`//examples/fidl/cpp/client/wire`][cpp-wire-client-src].
 [pipelining-tut]: /docs/development/languages/fidl/tutorials/cpp/topics/request-pipelining.md
 [products]: /docs/development/build/software_assembly/build_configuration.md
 [natural-types]: /docs/development/languages/fidl/tutorials/cpp/basics/domain-objects.md#using-natural
-[natural-structs]: /docs/development/languages/fidl/tutorials/cpp/basics/domain-objects.md#natural_structs
-[natural-tables]: /docs/development/languages/fidl/tutorials/cpp/basics/domain-objects.md#natural_tables
+[natural-structs]: /docs/development/languages/fidl/tutorials/cpp/basics/domain-objects.md#natural-structs
+[natural-tables]: /docs/development/languages/fidl/tutorials/cpp/basics/domain-objects.md#natural-tables
 [wire-types]: /docs/development/languages/fidl/tutorials/cpp/basics/domain-objects.md#using-wire

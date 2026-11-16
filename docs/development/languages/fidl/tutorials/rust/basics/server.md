@@ -376,7 +376,7 @@ the [component instance tree][glossary.component-instance-tree]
 [control-handle]: /docs/reference/fidl/bindings/rust-bindings.md#protocol-control-handle
 [declaring-fidl]: /docs/development/languages/fidl/tutorials/fidl.md
 [component-manager]: /docs/concepts/components/v2/component_manager.md
-[protocol-open]: /docs/concepts/components/v2/capabilities/life_of_a_protocol_open.md#binding_to_a_component_and_sending_a_protocol_channel
+[protocol-open]: /docs/concepts/components/v2/capabilities/life_of_a_protocol_open.md#binding-to-a-component-and-sending-a-protocol-channel
 [compiling-fidl]: /docs/development/languages/fidl/tutorials/fidl.md
 [async-loop]: /sdk/lib/async-loop/include/lib/async-loop/cpp/loop.h
 [overview]: /docs/development/languages/fidl/tutorials/overview.md

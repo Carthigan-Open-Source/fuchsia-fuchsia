@@ -167,7 +167,7 @@ examples:
 {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/cpp/domain_objects/main.cc" region_tag="natural-enums" adjust_indentation="auto" exclude_regexp="^TEST|^}" %}
 ```
 
-### Natural structs
+### Natural structs {#natural-structs}
 
 Natural structs are straightforward record objects that expose const and mutable
 accessors. Using the [`fuchsia.examples/Color`][fidl-file] FIDL type as an
@@ -187,7 +187,7 @@ Natural unions are sum types similar to `std::variant`. Using the strict
 {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/cpp/domain_objects/main.cc" region_tag="natural-unions" adjust_indentation="auto" exclude_regexp="^TEST|^}" %}
 ```
 
-### Natural tables
+### Natural tables {#natural-tables}
 
 Natural tables are record types where every field is optional. Using the
 [`fuchsia.examples/User`][fidl-file] FIDL type as an example:

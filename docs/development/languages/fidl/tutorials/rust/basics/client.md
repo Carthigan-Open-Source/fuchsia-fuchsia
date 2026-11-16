@@ -224,7 +224,7 @@ ffx component destroy /core/ffx-laboratory:echo_realm
 <!-- xrefs -->
 [glossary.realm]: /docs/glossary/README.md#realm
 [bindings-ref]: /docs/reference/fidl/bindings/rust-bindings.md
-[events]: /docs/reference/fidl/bindings/rust-bindings.md#protocol-events-client
+[events]: /docs/reference/fidl/bindings/rust-bindings.md#protocols-events-client
 [rustdoc]: https://fuchsia.dev/go/rustdoc/
 [server-tut]: /docs/development/languages/fidl/tutorials/rust/basics/server.md
 [sync-client]: /docs/development/languages/fidl/tutorials/rust/basics/sync-client.md

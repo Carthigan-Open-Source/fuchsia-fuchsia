@@ -28,7 +28,7 @@ For more on FIDL methods and messaging models, refer to the
 This document covers how to complete the following tasks:
 
 * [Implement the FIDL protocol](#protocol).
-* [Publish the protocol implementation](#serve).
+* [Publish the protocol implementation](#server).
 * [Run the server](#run).
 
 ## Structure of the server example
@@ -278,7 +278,7 @@ at [`//examples/fidl/cpp/server/wire`][cpp-wire-server-src].
 [domain-objects]: /docs/development/languages/fidl/tutorials/cpp/basics/domain-objects.md
 [build-components]: /docs/development/components/build.md
 [products]: /docs/development/build/software_assembly/build_configuration.md
-[protocol-open]: /docs/concepts/components/v2/capabilities/life_of_a_protocol_open.md#binding_to_a_component_and_sending_a_protocol_channel
+[protocol-open]: /docs/concepts/components/v2/capabilities/life_of_a_protocol_open.md#binding-to-a-component-and-sending-a-protocol-channel
 [compiling-fidl]: /docs/development/languages/fidl/tutorials/fidl.md
 [async-loop]: /sdk/lib/async-loop/include/lib/async-loop/cpp/loop.h
 [overview]: /docs/development/languages/fidl/tutorials/overview.md

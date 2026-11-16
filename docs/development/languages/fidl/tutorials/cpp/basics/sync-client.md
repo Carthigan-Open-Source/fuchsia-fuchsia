@@ -108,7 +108,7 @@ server implementation.
 
 An important point to note here is that this code assumes that the component's
 namespace already contains an instance of the `Echo` protocol. When
-[running the example](#run) at the end of the tutorial, a
+[running the example](#run-the-client) at the end of the tutorial, a
 [realm][glossary.realm] component is used to route the protocol from the server
 and offer it to the client component.
 
@@ -239,7 +239,7 @@ There are also differences in pointers vs references and argument structure:
   {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/fidl/cpp/client_sync/main.cc" region_tag="send-string-wire-first-line" adjust_indentation="auto" %}
   ```
 
-## Run the client
+## Run the client {#run-the-client}
 
 In order for the client and server to communicate using the `Echo` protocol,
 component framework must route the `fuchsia.examples.Echo` capability from the
@@ -347,6 +347,6 @@ checkout at [`//examples/fidl/cpp/client_sync/wire`][cpp-wire-client-src].
 [sync-client]: /docs/reference/fidl/bindings/cpp-bindings.md#sync-client
 [event-handlers]: /docs/reference/fidl/bindings/cpp-bindings.md#events
 [natural-types]: /docs/development/languages/fidl/tutorials/cpp/basics/domain-objects.md#using-natural
-[natural-structs]: /docs/development/languages/fidl/tutorials/cpp/basics/domain-objects.md#natural_structs
-[natural-tables]: /docs/development/languages/fidl/tutorials/cpp/basics/domain-objects.md#natural_tables
+[natural-structs]: /docs/development/languages/fidl/tutorials/cpp/basics/domain-objects.md#natural-structs
+[natural-tables]: /docs/development/languages/fidl/tutorials/cpp/basics/domain-objects.md#natural-tables
 [wire-types]: /docs/development/languages/fidl/tutorials/cpp/basics/domain-objects.md#using-wire
