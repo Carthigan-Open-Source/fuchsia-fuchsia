@@ -823,6 +823,20 @@ TEST_F(ProcTaskDirTest, AttrDirListingFailsWithEnoentAfterExit) {
               SyscallFailsWithErrno(ENOENT));
 }
 
+TEST_F(ProcTaskDirTest, FdDirLookupFailsWithEnoentAfterExit) {
+  fbl::unique_fd fd_dir = OpenTaskSubdirOfReapedChild("fd");
+  ASSERT_TRUE(fd_dir.is_valid());
+  EXPECT_THAT(fbl::unique_fd(openat(fd_dir.get(), "0", O_RDONLY)).get(),
+              SyscallFailsWithErrno(ENOENT));
+}
+
+TEST_F(ProcTaskDirTest, FdInfoDirLookupFailsWithEnoentAfterExit) {
+  fbl::unique_fd fdinfo_dir = OpenTaskSubdirOfReapedChild("fdinfo");
+  ASSERT_TRUE(fdinfo_dir.is_valid());
+  EXPECT_THAT(fbl::unique_fd(openat(fdinfo_dir.get(), "0", O_RDONLY)).get(),
+              SyscallFailsWithErrno(ENOENT));
+}
+
 // Returns the d_ino and d_type of each entry of the directory open at `dir_fd`, by name,
 // without "." and "..".
 std::map<std::string, std::pair<uint64_t, unsigned char>> ListDirEntries(int dir_fd) {
@@ -2406,6 +2420,57 @@ void ForkZombie(pid_t* child_pid) {
   cleanup_child.cancel();
 }
 
+// Forks a child process that blocks until `ExitToZombie()` signals it to exit, and reaps the child
+// on destruction if `Reap()` has not already been called.
+class BlockedChild {
+ public:
+  BlockedChild() = default;
+  BlockedChild(const BlockedChild&) = delete;
+  BlockedChild& operator=(const BlockedChild&) = delete;
+
+  ~BlockedChild() {
+    if (pid_ > 0) {
+      kill(pid_, SIGKILL);
+      HANDLE_EINTR(waitpid(pid_, nullptr, 0));
+    }
+  }
+
+  void Start() {
+    ASSERT_EQ(pid_, -1);
+    test_helper::Rendezvous exit_now = test_helper::MakeRendezvous();
+    pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+      exit_now.poker = {};
+      exit_now.holder.hold();
+      _exit(0);
+    }
+    pid_ = pid;
+    exit_poker_ = std::move(exit_now.poker);
+  }
+
+  void ExitToZombie() {
+    ASSERT_GT(pid_, 0);
+    ASSERT_TRUE(exit_poker_.is_valid());
+    exit_poker_.poke();
+    siginfo_t info{};
+    ASSERT_THAT(HANDLE_EINTR(waitid(P_PID, pid_, &info, WEXITED | WNOWAIT)), SyscallSucceeds());
+  }
+
+  void Reap() {
+    ASSERT_GT(pid_, 0);
+    pid_t pid = pid_;
+    pid_ = -1;
+    ASSERT_THAT(HANDLE_EINTR(waitpid(pid, nullptr, 0)), SyscallSucceeds());
+  }
+
+  pid_t pid() const { return pid_; }
+
+ private:
+  pid_t pid_ = -1;
+  test_helper::Poker exit_poker_;
+};
+
 std::string ReadLink(const std::string& path) {
   char buf[256];
   ssize_t len = readlink(path.c_str(), buf, sizeof(buf));
@@ -2431,6 +2496,84 @@ TEST_F(ProcfsTest, NsLinkReadlinkZombieFails) {
   std::string path = fxl::StringPrintf("/proc/%d/ns/mnt", child_pid);
   char buf[256];
   EXPECT_THAT(readlink(path.c_str(), buf, sizeof(buf)), SyscallFailsWithErrno(ENOENT));
+}
+
+TEST_F(ProcfsTest, FdInfoLookupZombieFailsWithEnoent) {
+  test_helper::ScopedPipe target_pipe;
+  ASSERT_TRUE(target_pipe.ReadSide().is_valid());
+  const int target_fd = target_pipe.ReadSide().get();
+  const std::string target_fd_name = std::to_string(target_fd);
+
+  BlockedChild child;
+  ASSERT_NO_FATAL_FAILURE(child.Start());
+
+  std::string fdinfo_dir_path = fxl::StringPrintf("/proc/%d/fdinfo", child.pid());
+  std::string fdinfo_path = fxl::StringPrintf("%s/%d", fdinfo_dir_path.c_str(), target_fd);
+  fbl::unique_fd fdinfo_dir(open(fdinfo_dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  ASSERT_THAT(fdinfo_dir.get(), SyscallSucceeds());
+
+  struct stat st{};
+  ASSERT_THAT(stat(fdinfo_path.c_str(), &st), SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(child.ExitToZombie());
+
+  EXPECT_THAT(fbl::unique_fd(open(fdinfo_path.c_str(), O_RDONLY)).get(),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(fbl::unique_fd(openat(fdinfo_dir.get(), target_fd_name.c_str(), O_RDONLY)).get(),
+              SyscallFailsWithErrno(ENOENT));
+}
+
+TEST_F(ProcfsTest, FdLookupZombieFailsWithEnoent) {
+  if (geteuid() != 0 && !test_helper::HasCapability(CAP_DAC_OVERRIDE)) {
+    GTEST_SKIP() << "Linux resets /proc/<pid>/fd (mode 0500) to root:root once mm is released on "
+                    "exit, requiring root or CAP_DAC_OVERRIDE to traverse.";
+  }
+
+  test_helper::ScopedPipe target_pipe;
+  ASSERT_TRUE(target_pipe.ReadSide().is_valid());
+  const int target_fd = target_pipe.ReadSide().get();
+  const std::string target_fd_name = std::to_string(target_fd);
+
+  BlockedChild child;
+  ASSERT_NO_FATAL_FAILURE(child.Start());
+
+  std::string fd_dir_path = fxl::StringPrintf("/proc/%d/fd", child.pid());
+  std::string fd_path = fxl::StringPrintf("%s/%d", fd_dir_path.c_str(), target_fd);
+  fbl::unique_fd fd_dir(open(fd_dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  ASSERT_THAT(fd_dir.get(), SyscallSucceeds());
+
+  struct stat st{};
+  ASSERT_THAT(fstatat(AT_FDCWD, fd_path.c_str(), &st, AT_SYMLINK_NOFOLLOW), SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(child.ExitToZombie());
+
+  EXPECT_THAT(fstatat(AT_FDCWD, fd_path.c_str(), &st, AT_SYMLINK_NOFOLLOW),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(fstatat(fd_dir.get(), target_fd_name.c_str(), &st, AT_SYMLINK_NOFOLLOW),
+              SyscallFailsWithErrno(ENOENT));
+  char buf[256];
+  EXPECT_THAT(readlink(fd_path.c_str(), buf, sizeof(buf)), SyscallFailsWithErrno(ENOENT));
+}
+
+TEST_F(ProcfsTest, HeldFdSymlinkReadlinkZombieAndReaped) {
+  test_helper::ScopedPipe target_pipe;
+  ASSERT_TRUE(target_pipe.ReadSide().is_valid());
+  const int target_fd = target_pipe.ReadSide().get();
+
+  BlockedChild child;
+  ASSERT_NO_FATAL_FAILURE(child.Start());
+
+  std::string fd_path = fxl::StringPrintf("/proc/%d/fd/%d", child.pid(), target_fd);
+  fbl::unique_fd held_link(open(fd_path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+  ASSERT_THAT(held_link.get(), SyscallSucceeds());
+  char buf[256];
+  ASSERT_THAT(readlinkat(held_link.get(), "", buf, sizeof(buf)), SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(child.ExitToZombie());
+  EXPECT_THAT(readlinkat(held_link.get(), "", buf, sizeof(buf)), SyscallFailsWithErrno(ENOENT));
+
+  ASSERT_NO_FATAL_FAILURE(child.Reap());
+  EXPECT_THAT(readlinkat(held_link.get(), "", buf, sizeof(buf)), SyscallFailsWithErrno(EACCES));
 }
 
 TEST_F(ProcfsTest, NsPidForChildrenLinksToPidNamespace) {

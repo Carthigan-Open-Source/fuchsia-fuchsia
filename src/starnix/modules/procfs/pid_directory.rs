@@ -22,12 +22,12 @@ use starnix_core::vfs::pseudo::stub_empty_file::StubEmptyFile;
 use starnix_core::vfs::pseudo::vec_directory::{VecDirectory, VecDirectoryEntry};
 use starnix_core::vfs::{
     CallbackSymlinkNode, CheckAccessReason, CloseFreeSafe, DirEntry, DirEntryOps,
-    DirectoryEntryType, DirentSink, FdFlags, FdNumber, FileObject, FileOps, FileSystemHandle,
-    FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, MountNamespaceFile, Namespace,
-    ProcMountinfoFile, ProcMountsFile, SeekTarget, StatxFlags, SymlinkTarget, default_seek,
-    emit_dotdot, fileops_impl_directory, fileops_impl_noop_sync, fileops_impl_seekable,
-    fileops_impl_unbounded_seek, fs_node_impl_dir_readonly, fs_node_impl_dir_readonly_ops,
-    fs_node_impl_not_dir, fs_node_impl_symlink,
+    DirectoryEntryType, DirentSink, FdFlags, FdNumber, FileHandle, FileObject, FileOps,
+    FileSystemHandle, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString,
+    MountNamespaceFile, Namespace, ProcMountinfoFile, ProcMountsFile, SeekTarget, StatxFlags,
+    SymlinkTarget, default_seek, emit_dotdot, fileops_impl_directory, fileops_impl_noop_sync,
+    fileops_impl_seekable, fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
+    fs_node_impl_dir_readonly_ops, fs_node_impl_not_dir, fs_node_impl_symlink,
 };
 use starnix_logging::{bug_ref, track_stub};
 use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard};
@@ -415,6 +415,20 @@ fn tid_directory(
     fs_node
 }
 
+/// Resolves the task, FD number, and open file for `fd_as_str` in `target`, returning `ENOENT` if
+/// `fd_as_str` is not a valid FD number, the task has exited (including unreaped zombies whose
+/// `FdTable` has been released), or the FD is no longer open.
+fn resolve_open_fd(
+    target: &TaskContainer,
+    fd_as_str: &FsStr,
+) -> Result<(Arc<Task>, FdNumber, FileHandle), Errno> {
+    let fd = FdNumber::from_fs_str(fd_as_str).map_err(|_| errno!(ENOENT))?;
+    let task = target.get_task().map_err(|_| errno!(ENOENT))?;
+    let files = task.files().map_err(|_| errno!(ENOENT))?;
+    let file = files.get_allowing_opath(fd).map_err(|_| errno!(ENOENT))?;
+    Ok((task, fd, file))
+}
+
 /// `FdDirectory` implements the directory listing operations for a `proc/<pid>/fd` directory.
 ///
 /// Reading the directory returns a list of all the currently open file descriptors for the
@@ -451,10 +465,8 @@ impl FsNodeOps for FdDirectory {
         _current_task: &CurrentTask,
         name: &FsStr,
     ) -> Result<FsNodeHandle, Errno> {
-        let fd = FdNumber::from_fs_str(name).map_err(|_| errno!(ENOENT))?;
-        let task = self.target.get_task()?;
-        // Make sure that the file descriptor exists before creating the node.
-        let file = task.files()?.get_allowing_opath(fd).map_err(|_| errno!(ENOENT))?;
+        // Make sure that the task is alive and the file descriptor exists before creating the node.
+        let (task, fd, file) = resolve_open_fd(&self.target, name)?;
         // Derive the symlink's mode from the mode in which the file was opened.
         // Readable and/or writable file descriptors also set execute permission on the symlink
         // (0500 for O_RDONLY, 0300 for O_WRONLY, 0700 for O_RDWR, and 0000 for O_PATH).
@@ -466,8 +478,11 @@ impl FsNodeOps for FdDirectory {
         let target = self.target.clone();
         Ok(entry.node.fs().create_node_and_allocate_node_id(
             CallbackSymlinkNode::new(move || {
-                let task = target.get_task()?;
-                let file = task.files()?.get_allowing_opath(fd).map_err(|_| errno!(ENOENT))?;
+                // On Linux, reading a held `fd/<n>` symlink fails with `EACCES` once the task is
+                // reaped, and `ENOENT` on an unreaped zombie or closed descriptor.
+                let task = target.get_task().map_err(|_| errno!(EACCES))?;
+                let files = task.files().map_err(|_| errno!(ENOENT))?;
+                let file = files.get_allowing_opath(fd).map_err(|_| errno!(ENOENT))?;
                 Ok(SymlinkTarget::Node(file.name.to_passive()))
             }),
             FsNodeInfo::new(mode, task.real_creds().euid_as_fscred()),
@@ -966,12 +981,10 @@ impl FsNodeOps for FdInfoDirectory {
         _current_task: &CurrentTask,
         name: &FsStr,
     ) -> Result<FsNodeHandle, Errno> {
-        let task = self.target.get_task()?;
-        let fd = FdNumber::from_fs_str(name).map_err(|_| errno!(ENOENT))?;
         // Verify that the FD exists at lookup time. We intentionally do not store the
         // `FileHandle` in `FdInfoFile` to avoid pinning the file in memory after the FD is
         // closed, and to reflect live `FD_CLOEXEC` flags and closed/reassigned FDs on read.
-        task.files()?.get_allowing_opath(fd).map_err(|_| errno!(ENOENT))?;
+        let (task, fd, _file) = resolve_open_fd(&self.target, name)?;
         Ok(entry.node.fs().create_node_and_allocate_node_id(
             FdInfoFile::new_node(self.target.clone(), fd),
             FsNodeInfo::new(mode!(IFREG, 0o444), task.real_creds().euid_as_fscred()),
@@ -2081,6 +2094,7 @@ mod tests {
     use starnix_uapi::auth::{CAP_DAC_OVERRIDE, Credentials};
     use starnix_uapi::signals::SIGCHLD;
     use starnix_uapi::{SIG_IGN, gid_t, sigaction_t, uid_t};
+    use test_case::test_case;
 
     #[::fuchsia::test]
     async fn test_fdinfo_file_lazy_and_cloexec() {
@@ -3152,6 +3166,67 @@ mod tests {
             })
             .join()
             .expect("join thread");
+        })
+        .await;
+    }
+
+    /// Adds a file opened with `flags` to `current_task`'s FD table and returns its FD.
+    fn add_test_fd(current_task: &CurrentTask, flags: OpenFlags) -> FdNumber {
+        let file = anon_test_file(current_task, Box::new(BytesFile::new(vec![])), flags);
+        current_task.files().add(current_task, file, FdFlags::empty()).expect("add fd")
+    }
+
+    /// Creates a task with an open FD, looks up `/proc/<pid>/<subpath>` while it is alive, and
+    /// exits the task (reaping it when `reap` is true, or leaving it as an unreaped zombie
+    /// otherwise), returning the held [`NamespaceNode`] and the FD number.
+    fn lookup_before_task_exit(
+        current_task: &CurrentTask,
+        reap: bool,
+        subpath: impl FnOnce(FdNumber) -> String,
+    ) -> (NamespaceNode, FdNumber) {
+        if reap {
+            current_task
+                .thread_group()
+                .signal_actions
+                .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
+        }
+        let target_task = create_task(current_task.kernel(), "exited_target");
+        let fd = add_test_fd(&target_task, OpenFlags::RDONLY);
+        let path = format!("/proc/{}/{}", target_task.get_pid(), subpath(fd));
+        let held = lookup_no_follow(current_task, &path).expect("lookup before exit");
+        target_task.write().set_exiting(ExitStatus::Exit(0));
+        (held, fd)
+    }
+
+    #[test_case("fd", false; "fd_zombie")]
+    #[test_case("fdinfo", false; "fdinfo_zombie")]
+    #[test_case("fd", true; "fd_reaped")]
+    #[test_case("fdinfo", true; "fdinfo_reaped")]
+    #[::fuchsia::test]
+    async fn test_fd_dir_lookup_exited_task_returns_enoent(dir: &'static str, reap: bool) {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let (held_dir, fd) = lookup_before_task_exit(current_task, reap, |_| dir.to_string());
+            let fd_name = fd.raw().to_string();
+            assert_matches!(
+                held_dir.lookup_child(
+                    current_task,
+                    &mut LookupContext::default(),
+                    fd_name.as_str().into(),
+                ),
+                Err(e) if e == errno!(ENOENT)
+            );
+        })
+        .await;
+    }
+
+    #[test_case(false, errno!(ENOENT); "zombie")]
+    #[test_case(true, errno!(EACCES); "reaped")]
+    #[::fuchsia::test]
+    async fn test_fd_symlink_readlink_exited_task(reap: bool, expected: Errno) {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let (held_link, _fd) =
+                lookup_before_task_exit(current_task, reap, |fd| format!("fd/{}", fd.raw()));
+            assert_matches!(held_link.readlink(current_task), Err(e) if e == expected);
         })
         .await;
     }

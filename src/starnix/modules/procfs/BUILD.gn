@@ -182,6 +182,7 @@ rustc_test("procfs_test") {
          [
            "//src/lib/fuchsia",
            "//third_party/rust_crates:assert_matches",
+           "//third_party/rust_crates:test-case",
          ]
   lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   exclude_toolchain_tags = [
