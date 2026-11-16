@@ -829,7 +829,7 @@ function track-build-event {
   local -i args_json_size=$(wc -c < "${build_dir}"/args.json)
   local -i target_count=0
   if [[ "${is_no_op}" -eq 0 ]]; then
-    target_count=$("${PREBUILT_PYTHON3}" "$FUCHSIA_DIR/tools/devshell/contrib/lib/count-ninja-actions.py")
+    target_count=$("${PREBUILT_PYTHON3}" -B -S "$FUCHSIA_DIR/tools/devshell/contrib/lib/count-ninja-actions.py")
   fi
 
   event_params=$("${PREBUILT_JQ}" -c -n \
@@ -932,7 +932,7 @@ function __add-to-analytics-batch {
   event_name=$1
   shift
 
-  timestamp_micros=$("${PREBUILT_PYTHON3}" \
+  timestamp_micros=$("${PREBUILT_PYTHON3}" -B -S \
     -c 'import time; print(int(time.time() * 1000000))')
   if [[ $# -eq 0 ]]; then
     event=$("${PREBUILT_JQ}" -c -n \
@@ -1027,6 +1027,7 @@ function __send-analytics-batch {
 
 # Metrics/analytics are processed asynchronously by the following function.
 function _metrics-service {
+  export PYTHONDONTWRITEBYTECODE=1
   # redirect stdout and stderr away from parent process so that parent
   # stdout and stderr can be safely closed. Otherwise, dart will
   # wait for stdout and stderr being closed, defeating the purpose of

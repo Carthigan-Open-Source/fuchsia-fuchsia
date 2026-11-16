@@ -399,13 +399,16 @@ while [[ $# -ne 0 ]]; do
         fx-error "$error_message"
         exit 1
       fi
-      # Remove trailing slash, as it can impede other checks elsewhere in the code.
-      export _FX_BUILD_DIR="${1%/}"
-      if [[ "$_FX_BUILD_DIR" == //* ]]; then
-        _FX_BUILD_DIR="${fuchsia_dir}/${_FX_BUILD_DIR#//}"
+      # Remove trailing slashes, as they can impede other checks elsewhere in the code.
+      _FX_BUILD_DIR="${1%"${1##*[!/]}"}"
+      if [[ "${_FX_BUILD_DIR}" == //* ]]; then
+        _FX_BUILD_DIR="${_FX_BUILD_DIR#"${_FX_BUILD_DIR%%[!/]*}"}"
+        _FX_BUILD_DIR="${fuchsia_dir}/${_FX_BUILD_DIR}"
       else
         export FUCHSIA_BUILD_DIR_FROM_FX="${_FX_BUILD_DIR}"
       fi
+      export _FX_BUILD_DIR
+      unset FUCHSIA_BUILD_DIR
       ;;
     --disable)
       if [[ $# -lt 2 ]]; then
