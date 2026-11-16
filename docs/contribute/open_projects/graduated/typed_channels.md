@@ -339,7 +339,7 @@ https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/component/incoming/c
 [open-service-root]:
 https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/component/incoming/cpp/protocol.h;l=28
 [lib-component]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/sys/component/cpp/
-[rfc-0023]: /docs/contribute/governance/rfcs/0023_compositional_model_protocols.md#is_a_relationship_considered_harmful
+[rfc-0023]: /docs/contribute/governance/rfcs/0023_compositional_model_protocols.md#is-a-relationship-considered-harmful
 [target-allowlist]:
 https://cs.opensource.google/fuchsia/fuchsia/+/main:build/cpp/BUILD.gn?q=%22could%20be%20migrated%20to%20use%20typed%20channels%22&ss=fuchsia%2Ffuchsia:build%2Fcpp%2F
 [protocol-allowlist]:
