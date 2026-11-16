@@ -110,7 +110,6 @@ group("tests_no_e2e") {
     "//tools/net/mdns:tests($host_toolchain)",
     "//tools/net/netboot:tests($host_toolchain)",
     "//tools/net/sshutil:tests($host_toolchain)",
-    "//tools/net/tftp:tests($host_toolchain)",
     "//tools/power_config:tests",
     "//tools/qemu:tests($host_toolchain)",
     "//tools/shush:tests($host_toolchain)",

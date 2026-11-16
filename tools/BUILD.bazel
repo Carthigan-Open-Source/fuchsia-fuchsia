@@ -108,7 +108,6 @@ test_suite(
         "//tools/net/mdns:mdns_tests",
         "//tools/net/netboot:netboot_tests",
         "//tools/net/sshutil:sshutil_tests",
-        "//tools/net/tftp:tftp_tests",
         "//tools/orchestrate:tests",
         "//tools/pbtool:pbtool_test",
         "//tools/pkgstats:host_tests",
