@@ -1915,7 +1915,15 @@ if has_local_commit and not worktree_dirty_vs_head:
                         "is the required convention, not a `machinery_conflict` (do not report it in `disputed_findings`)."
                     ),
                 })
-    if len(test_footer_lines) > 3:
+    # Cap build/test `Test:` lines only. The trailing shac/bazel2gn verification line
+    # (`fx lint`, `shac check`, `verify_bazel2gn`, `fx bazel2gn`) is excluded: its form is
+    # owned by commit_message_format's test_footer_bazel2gn_form, and upload may re-add or
+    # strip it, so counting it here made the cap contradict one `fx test` per test target.
+    build_test_footer_lines = [
+        l for l in test_footer_lines
+        if not re.search(r"\bfx\s+lint\b|\bshac\s+check\b|verify_bazel2gn|\bfx bazel2gn\b", l)
+    ]
+    if len(build_test_footer_lines) > 3:
         findings.append({
             "source": "build_verification",
             "category": "too_many_test_footer_lines",
@@ -1923,15 +1931,17 @@ if has_local_commit and not worktree_dirty_vs_head:
             "file": "COMMIT_MSG",
             "line": 0,
             "message": (
-                f"Commit message has {len(test_footer_lines)} `Test:` footer lines (at most 3 allowed). "
-                "Per-package incremental build or query lines clutter the commit message when more than 3 `Test:` lines are present."
+                f"Commit message has {len(build_test_footer_lines)} build/test `Test:` footer lines "
+                "(at most 3 allowed, not counting the trailing `fx lint` line). Per-package "
+                "incremental build or query lines clutter the commit message."
             ),
             "remediation": (
-                "Consolidate the commit message `Test:` footers (and `CoderReport.test_footers`) to at most 3 lines: "
-                "one `fx bazel test|build --config=fuchsia_platform @//<dir>:<test>` line for the migrated test targets, "
-                "one `fx bazel test --config=host @//<dir>:<host test>` line when host tests exist, and "
-                "`fx lint` last; "
-                "remove redundant per-package `fx build` / `fx bazel build` / `fx bazel query` lines."
+                "Consolidate the build/test `Test:` footers (and `CoderReport.test_footers`) to at "
+                "most 3 lines, e.g. one `fx test //<dir>:<test>` per migrated test target, or one "
+                "`fx bazel test|build --config=fuchsia_platform @//<dir>:<test>` line covering them "
+                "plus one `fx bazel test --config=host @//<dir>:<host test>` line; keep a single "
+                "`fx lint` last and drop any extra shac/bazel2gn line. Remove redundant per-package "
+                "`fx build` / `fx bazel build` / `fx bazel query` lines."
             ),
         })
 
