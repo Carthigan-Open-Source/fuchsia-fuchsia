@@ -10,6 +10,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//src/devices/tests/fhcp:host_tests",
         "//src/devices/tools/fidlgen_banjo:fidlgen_banjo_lib_test",
     ],
 )
