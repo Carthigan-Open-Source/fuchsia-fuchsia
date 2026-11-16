@@ -17,6 +17,7 @@ namespace dwc3 {
 class Dwc3CommandsTest : public TestFixture<true> {
  protected:
   std::atomic<uint32_t> depcmd_val_{0};
+  std::atomic<uint32_t> last_depcmd_raw_{0};
   std::atomic<uint32_t> depcfg0_val_{0};
   std::atomic<uint32_t> depcfg1_val_{0};
   std::atomic<uint32_t> depcmdpar0_val_{0};
@@ -36,6 +37,7 @@ class Dwc3CommandsTest : public TestFixture<true> {
                 if (out_written) {
                   out_written->store(true, std::memory_order_relaxed);
                 }
+                last_depcmd_raw_.store(val, std::memory_order_relaxed);
                 depcmd_val_.store(timeout ? val : (val & ~(1 << 10)));
                 if (out_command_param) {
                   out_command_param->store(DEPCMD::Get(ep_num).FromValue(val).COMMANDPARAM(),
@@ -233,18 +235,48 @@ TEST_F(Dwc3CommandsTest, CmdEpSetStall) {
     Dwc3TestHelper::CmdEpSetStall(drv, ep);
   });
 
-  EXPECT_TRUE(cmd_written_.load());
+  ASSERT_TRUE(cmd_written_.load());
+  const auto cmd = DEPCMD::Get(2).FromValue(last_depcmd_raw_.load());
+  EXPECT_EQ(cmd.CMDTYP(), DEPCMD::DEPSSTALL);
+  EXPECT_EQ(cmd.CMDACT(), 1u);
+  EXPECT_EQ(cmd.CMDIOC(), 0u);
 }
 
 TEST_F(Dwc3CommandsTest, CmdEpClearStall) {
   MockDepCmd(2, &cmd_written_);
+  MockDepCmd(3);
 
   dut_.RunInDriverContext([&](Dwc3& drv) {
-    auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, 2);
-    ASSERT_NE(uep, nullptr);
-    auto& ep = uep->ep;
+    auto* out_uep = Dwc3TestHelper::GetUserEndpoint(drv, 2);
+    auto* in_uep = Dwc3TestHelper::GetUserEndpoint(drv, 3);
+    ASSERT_NE(out_uep, nullptr);
+    ASSERT_NE(in_uep, nullptr);
 
-    Dwc3TestHelper::CmdEpClearStall(drv, ep);
+    Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kSuper);
+    Dwc3TestHelper::CmdEpClearStall(drv, in_uep->ep);
+    const auto ss_in_cmd = DEPCMD::Get(3).FromValue(last_depcmd_raw_.load());
+    EXPECT_EQ(ss_in_cmd.CMDTYP(), DEPCMD::DEPCSTALL);
+    EXPECT_EQ(ss_in_cmd.CMDACT(), 1u);
+    EXPECT_EQ(ss_in_cmd.CMDIOC(), 0u);
+    EXPECT_EQ(ss_in_cmd.CLEARPENDIN(), 1u);
+
+    Dwc3TestHelper::CmdEpClearStall(drv, out_uep->ep);
+    const auto ss_out_cmd = DEPCMD::Get(2).FromValue(last_depcmd_raw_.load());
+    EXPECT_EQ(ss_out_cmd.CMDTYP(), DEPCMD::DEPCSTALL);
+    EXPECT_EQ(ss_out_cmd.CMDACT(), 1u);
+    EXPECT_EQ(ss_out_cmd.CMDIOC(), 0u);
+    EXPECT_EQ(ss_out_cmd.CLEARPENDIN(), 0u);
+
+    Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kEnhancedSuper);
+    Dwc3TestHelper::CmdEpClearStall(drv, in_uep->ep);
+    EXPECT_EQ(DEPCMD::Get(3).FromValue(last_depcmd_raw_.load()).CLEARPENDIN(), 1u);
+
+    Dwc3TestHelper::CmdEpClearStall(drv, out_uep->ep);
+    EXPECT_EQ(DEPCMD::Get(2).FromValue(last_depcmd_raw_.load()).CLEARPENDIN(), 0u);
+
+    Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kHigh);
+    Dwc3TestHelper::CmdEpClearStall(drv, in_uep->ep);
+    EXPECT_EQ(DEPCMD::Get(3).FromValue(last_depcmd_raw_.load()).CLEARPENDIN(), 0u);
   });
 
   EXPECT_TRUE(cmd_written_.load());

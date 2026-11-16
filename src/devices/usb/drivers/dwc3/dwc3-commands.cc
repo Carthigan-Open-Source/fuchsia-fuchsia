@@ -222,7 +222,7 @@ void Dwc3::CmdEpSetStall(const Endpoint& ep) {
       .FromValue(0)
       .set_CMDTYP(DEPCMD::DEPSSTALL)
       .set_CMDACT(1)
-      .set_CMDIOC(1)
+      .set_CMDIOC(0)
       .WriteTo(mmio);
 
   WaitForCmdAct(__func__, ep_num);
@@ -233,6 +233,11 @@ void Dwc3::CmdEpClearStall(const Endpoint& ep) {
   auto* mmio = get_mmio();
 
   const uint8_t ep_num = ep.ep_num;
+  // Per Synopsys STAR 9000614252, set ClearPendIN when clearing stall on SuperSpeed+ IN endpoints
+  // so any stale ERDY/pending IN state is cleared.
+  const bool clear_pend_in =
+      ep.IsInput() && (connection_speed_ == fdescriptor::UsbSpeed::kSuper ||
+                       connection_speed_ == fdescriptor::UsbSpeed::kEnhancedSuper);
 
   DEPCMDPAR0::Get(ep_num).FromValue(0).WriteTo(mmio);
   DEPCMDPAR1::Get(ep_num).FromValue(0).WriteTo(mmio);
@@ -240,8 +245,9 @@ void Dwc3::CmdEpClearStall(const Endpoint& ep) {
   DEPCMD::Get(ep_num)
       .FromValue(0)
       .set_CMDTYP(DEPCMD::DEPCSTALL)
+      .set_CLEARPENDIN(clear_pend_in ? 1 : 0)
       .set_CMDACT(1)
-      .set_CMDIOC(1)
+      .set_CMDIOC(0)
       .WriteTo(mmio);
 
   WaitForCmdAct(__func__, ep_num);

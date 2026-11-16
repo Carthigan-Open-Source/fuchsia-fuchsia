@@ -520,6 +520,9 @@ class Dwc3 : public fdf::DriverBase2,
   void WaitForAllUserEndpointsIdle(fit::callback<void(bool)> callback);
   void NotifyEndpointIdle(UserEndpoint& uep);
   void CancelAllEndpointIdleCallbacks();
+  void ApplyEndpointStall(Endpoint& ep, bool stall);
+  template <typename Completer>
+  void SetOrClearEndpointStall(uint8_t ep_address, bool stall, Completer& completer);
 
   // Resets only user endpoints without touching EP0 or its state.
   void ResetUserEndpoints();

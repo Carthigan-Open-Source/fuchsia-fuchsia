@@ -380,6 +380,11 @@ class DEPCMD : public hwreg::RegisterBase<DEPCMD, uint32_t> {
   DEF_BIT(10, CMDACT);
   DEF_BIT(8, CMDIOC);
   DEF_FIELD(3, 0, CMDTYP);
+
+  // Bit 11 serves as ClearPendIN for DEPCSTALL commands (Synopsys STAR 9000614252).
+  uint32_t CLEARPENDIN() const { return HIPRI_FORCERM(); }
+  DEPCMD& set_CLEARPENDIN(uint32_t val) { return set_HIPRI_FORCERM(val); }
+
   static auto Get(uint32_t index) { return hwreg::RegisterAddr<DEPCMD>(0xc80c + index * 0x10); }
 
   // Command Types
