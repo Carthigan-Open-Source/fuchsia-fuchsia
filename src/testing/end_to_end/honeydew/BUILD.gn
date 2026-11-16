@@ -95,6 +95,7 @@ python_library("honeydew_no_testonly") {
     "affordances/connectivity/netstack/types.py",
     "affordances/connectivity/thread/__init__.py",
     "affordances/connectivity/thread/errors.py",
+    "affordances/connectivity/thread/thread.py",
     "affordances/connectivity/thread/types.py",
     "affordances/connectivity/thread/utils/__init__.py",
     "affordances/connectivity/thread/utils/ot_cli.py",
