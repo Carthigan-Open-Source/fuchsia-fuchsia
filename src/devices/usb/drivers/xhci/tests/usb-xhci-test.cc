@@ -218,6 +218,14 @@ class FakeDevice {
                        .FromValue(static_cast<uint32_t>(value));
       imodi_ = static_cast<uint16_t>(imodi.MODI());
     });
+    for (uint8_t port = 1; port <= kMaxPorts; port++) {
+      region()[PORTSC::Get(kCapLength, port).addr()].SetReadCallback([this, port]() {
+        return PORTSC::Get(kCapLength, port)
+            .FromValue(0)
+            .set_PortSpeed(port_speeds_[port - 1])
+            .reg_value();
+      });
+    }
 
     // Control register
   }
@@ -242,7 +250,14 @@ class FakeDevice {
     max_scratchpad_buffers_high_ = high;
   }
 
+  void set_port_speed(uint8_t port, usb_speed_t speed) {
+    if (port >= 1 && port <= kMaxPorts) {
+      port_speeds_[port - 1] = speed;
+    }
+  }
+
  private:
+  static constexpr uint8_t kMaxPorts = 4;
   std::optional<fake_mmio::FakeMmioRegRegion> region_;
   zx::unowned_interrupt irq_signaller_;
   bool driver_owned_controller_ = false;
@@ -254,6 +269,7 @@ class FakeDevice {
   uint8_t max_slots_ = 32;
   uint8_t max_scratchpad_buffers_low_ = 1;
   uint8_t max_scratchpad_buffers_high_ = 0;
+  usb_speed_t port_speeds_[kMaxPorts] = {};
   uint32_t slots_enabled_ = 0;
   zx_paddr_t crcr_ = 0;
   zx_paddr_t dcbaa_ = 0;
@@ -433,6 +449,8 @@ class XhciHarness : public ::testing::Test {
   FakeUsbDevice ConnectDevice(uint8_t port, usb_speed_t speed) {
     std::optional<HubInfo> hub;
     uint8_t slot = AllocateSlot();
+    driver_test().RunInEnvironmentTypeContext(
+        [port, speed](XhciTestEnvironment& env) { env.fake_device().set_port_speed(port, speed); });
     driver_test().driver()->GetPortState(port).is_connected = true;
     driver_test().driver()->GetPortState(port).link_active = true;
     driver_test().driver()->GetPortState(port).slot_id = slot;
@@ -2627,6 +2645,316 @@ TEST_F(XhciHarness, HciFinalizeHighScratchpadBufferCount) {
   EXPECT_EQ(scratchpad_array[kExpectedCount], 0u);
 
   ASSERT_TRUE(driver_test().StopDriver().is_ok());
+}
+
+TEST_F(XhciMmioHarness, ConfigureHubWithActiveEndpointAndDisableEndpoint) {
+  usb_hub_descriptor_t hs_hub_desc = {};
+  hs_hub_desc.b_nbr_ports = 4;
+  hs_hub_desc.w_hub_characteristics = htole16(0x0040);  // TTT = 2
+
+  // Invalid device_id, null descriptor, and unallocated slot checks.
+  EXPECT_EQ(driver_test().driver()->UsbHciConfigureHub(1000, USB_SPEED_HIGH, &hs_hub_desc, true),
+            ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(driver_test().driver()->UsbHciConfigureHub(0, USB_SPEED_HIGH, nullptr, true),
+            ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(driver_test().driver()->UsbHciConfigureHub(0, USB_SPEED_HIGH, &hs_hub_desc, true),
+            ZX_ERR_IO_NOT_PRESENT);
+
+  ConnectDevice(1, USB_SPEED_FULL);
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+  CommandCompletionEvent param_error_event;
+  param_error_event.set_CompletionCode(CommandCompletionEvent::ParameterError);
+
+  auto cr = crcr_next();
+  ASSERT_NE(cr, nullptr);
+  ASSERT_EQ(Control::FromTRB(cr).Type(), Control::AddressDeviceCommand);
+  ASSERT_OK(CompleteCommand(cr, &success_event));
+
+  CommandCompletionEvent* next_event = &success_event;
+  size_t configure_cmd_count = 0;
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t target) {
+    if (doorbell == 0) {
+      cr = FakeTRB::get(cr->next);
+      ASSERT_NE(cr, nullptr);
+      if (Control::FromTRB(cr).Type() == Control::ConfigureEndpointCommand) {
+        ++configure_cmd_count;
+      }
+      EXPECT_OK(CompleteCommand(cr, next_event));
+    }
+  });
+
+  // Enable interrupt IN endpoint 0x81 first so CONTEXT_ENTRIES becomes 3.
+  usb_endpoint_descriptor_t int_ep_desc = {};
+  int_ep_desc.b_length = sizeof(usb_endpoint_descriptor_t);
+  int_ep_desc.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+  int_ep_desc.b_endpoint_address = 0x81;
+  int_ep_desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt);
+  int_ep_desc.w_max_packet_size = htole16(8);
+  int_ep_desc.b_interval = 4;
+
+  ASSERT_OK(driver_test().driver()->UsbHciEnableEndpoint(0, &int_ep_desc, nullptr, true));
+  ASSERT_EQ(configure_cmd_count, 1u);
+
+  // Verify both command failure rollback (preserving CONTEXT_ENTRIES) and High-Speed / Full-Speed
+  // TTT handling on success.
+  usb_hub_descriptor_t fs_hub_desc = {};
+  fs_hub_desc.b_nbr_ports = 7;
+  fs_hub_desc.w_hub_characteristics = htole16(0x0060);
+
+  auto state = driver_test().driver()->GetDeviceState()[0];
+  ASSERT_TRUE(state);
+  const size_t slot_size = driver_test().driver()->slot_size_bytes();
+
+  next_event = &param_error_event;
+  EXPECT_EQ(driver_test().driver()->UsbHciConfigureHub(0, USB_SPEED_FULL, &fs_hub_desc, false),
+            ZX_ERR_IO);
+  EXPECT_EQ(configure_cmd_count, 2u);
+  {
+    fbl::AutoLock l(&state->transaction_lock());
+    EXPECT_FALSE(state->GetHubLocked().has_value());
+    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    EXPECT_EQ(control[0], 0u);
+    EXPECT_EQ(control[1], 0u);
+    auto* slot_ctx =
+        reinterpret_cast<SlotContext*>(reinterpret_cast<uint8_t*>(control) + slot_size);
+    EXPECT_EQ(slot_ctx->CONTEXT_ENTRIES(), 3u);
+    EXPECT_EQ(slot_ctx->HUB(), 0u);
+    EXPECT_EQ(slot_ctx->PORT_COUNT(), 0u);
+  }
+
+  next_event = &success_event;
+  EXPECT_OK(driver_test().driver()->UsbHciConfigureHub(0, USB_SPEED_HIGH, &hs_hub_desc, true));
+  EXPECT_EQ(configure_cmd_count, 3u);
+  {
+    fbl::AutoLock l(&state->transaction_lock());
+    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    auto* slot_ctx =
+        reinterpret_cast<SlotContext*>(reinterpret_cast<uint8_t*>(control) + slot_size);
+    EXPECT_EQ(slot_ctx->HUB(), 1u);
+    EXPECT_EQ(slot_ctx->PORT_COUNT(), 4u);
+    EXPECT_EQ(slot_ctx->TTT(), 2u);
+    EXPECT_EQ(slot_ctx->MULTI_TT(), 1u);
+    EXPECT_EQ(slot_ctx->SPEED(), USB_SPEED_HIGH);
+  }
+
+  EXPECT_OK(driver_test().driver()->UsbHciConfigureHub(0, USB_SPEED_FULL, &fs_hub_desc, false));
+  EXPECT_EQ(configure_cmd_count, 4u);
+
+  {
+    fbl::AutoLock l(&state->transaction_lock());
+    ASSERT_TRUE(state->GetHubLocked().has_value());
+    EXPECT_EQ(state->GetHubLocked()->hub_state.get(), nullptr);
+    EXPECT_TRUE(state->GetHubLocked()->hub_configured);
+    EXPECT_EQ(state->GetHubLocked()->hub_depth, 0u);
+    for (const auto& dev_id : state->GetHubLocked()->port_to_device) {
+      EXPECT_EQ(dev_id, std::nullopt);
+    }
+    state->GetHubLocked()->port_to_device[2] = 5;
+
+    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    EXPECT_EQ(control[0], 0u);
+    EXPECT_EQ(control[1], 1u);
+    auto* slot_ctx =
+        reinterpret_cast<SlotContext*>(reinterpret_cast<uint8_t*>(control) + slot_size);
+    EXPECT_EQ(slot_ctx->HUB(), 1u);
+    EXPECT_EQ(slot_ctx->PORT_COUNT(), 7u);
+    EXPECT_EQ(slot_ctx->TTT(), 0u);
+    EXPECT_EQ(slot_ctx->MULTI_TT(), 0u);
+  }
+
+  // Reconfiguring an already-configured hub must preserve hub_depth and port_to_device without
+  // creating a self-referencing hub_state RefPtr cycle.
+  EXPECT_OK(driver_test().driver()->UsbHciConfigureHub(0, USB_SPEED_FULL, &fs_hub_desc, false));
+  EXPECT_EQ(configure_cmd_count, 5u);
+  {
+    fbl::AutoLock l(&state->transaction_lock());
+    ASSERT_TRUE(state->GetHubLocked().has_value());
+    EXPECT_EQ(state->GetHubLocked()->hub_state.get(), nullptr);
+    EXPECT_TRUE(state->GetHubLocked()->hub_configured);
+    EXPECT_EQ(state->GetHubLocked()->hub_depth, 0u);
+    EXPECT_EQ(state->GetHubLocked()->port_to_device[2], 5u);
+    EXPECT_EQ(state->GetHubLocked()->port_to_device[0], std::nullopt);
+  }
+
+  // Enable a second endpoint (0x82, index 4 -> DCI 5) so CONTEXT_ENTRIES becomes 5.
+  usb_endpoint_descriptor_t second_ep_desc = int_ep_desc;
+  second_ep_desc.b_endpoint_address = 0x82;
+  ASSERT_OK(driver_test().driver()->UsbHciEnableEndpoint(0, &second_ep_desc, nullptr, true));
+  EXPECT_EQ(configure_cmd_count, 6u);
+
+  // Disabling 0x82 (DCI 5) while 0x81 (DCI 3) remains active must update CONTEXT_ENTRIES to 3.
+  EXPECT_OK(driver_test().driver()->UsbHciEnableEndpoint(0, &second_ep_desc, nullptr, false));
+  EXPECT_EQ(configure_cmd_count, 7u);
+  {
+    fbl::AutoLock l(&state->transaction_lock());
+    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    EXPECT_EQ(control[0], 1u << 5u);
+    EXPECT_EQ(control[1], 1u);
+    auto* slot_ctx =
+        reinterpret_cast<SlotContext*>(reinterpret_cast<uint8_t*>(control) + slot_size);
+    EXPECT_EQ(slot_ctx->CONTEXT_ENTRIES(), 3u);
+  }
+
+  // Disabling the last remaining non-EP0 endpoint (0x81, DCI 3) must reset CONTEXT_ENTRIES to 1.
+  EXPECT_OK(driver_test().driver()->UsbHciEnableEndpoint(0, &int_ep_desc, nullptr, false));
+  EXPECT_EQ(configure_cmd_count, 8u);
+  {
+    fbl::AutoLock l(&state->transaction_lock());
+    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    EXPECT_EQ(control[0], 1u << 3u);
+    EXPECT_EQ(control[1], 1u);
+    auto* slot_ctx =
+        reinterpret_cast<SlotContext*>(reinterpret_cast<uint8_t*>(control) + slot_size);
+    EXPECT_EQ(slot_ctx->CONTEXT_ENTRIES(), 1u);
+  }
+
+  // Configuring a nested Tier-2 hub attached downstream of slot 1 must preserve its parent
+  // hub_state (pointing to slot 1 rather than creating a self-reference), increment hub_depth to 1
+  // once, and preserve both on subsequent reconfiguration.
+  const uint8_t tier2_slot = AllocateSlot();
+  ASSERT_EQ(tier2_slot, 2u);
+  HubInfo tier2_parent(state, 0, USB_SPEED_FULL, false);
+  tier2_parent.speed = USB_SPEED_FULL;
+  tier2_parent.rh_port = 1;
+  tier2_parent.parent_port_number = 1;
+  tier2_parent.route_string = 1;
+  driver_test().driver()->SetDeviceInformation(tier2_slot, 1, tier2_parent);
+  (void)driver_test().driver()->AddressDeviceCommand(tier2_slot, 1, tier2_parent, true);
+
+  EXPECT_OK(driver_test().driver()->UsbHciConfigureHub(1, USB_SPEED_FULL, &fs_hub_desc, false));
+  auto tier2_state = driver_test().driver()->GetDeviceState()[1];
+  ASSERT_TRUE(tier2_state);
+  {
+    fbl::AutoLock l(&tier2_state->transaction_lock());
+    ASSERT_TRUE(tier2_state->GetHubLocked().has_value());
+    EXPECT_EQ(tier2_state->GetHubLocked()->hub_state.get(), state.get());
+    EXPECT_TRUE(tier2_state->GetHubLocked()->hub_configured);
+    EXPECT_EQ(tier2_state->GetHubLocked()->hub_depth, 1u);
+    tier2_state->GetHubLocked()->port_to_device[0] = 9;
+  }
+
+  EXPECT_OK(driver_test().driver()->UsbHciConfigureHub(1, USB_SPEED_FULL, &fs_hub_desc, false));
+  {
+    fbl::AutoLock l(&tier2_state->transaction_lock());
+    ASSERT_TRUE(tier2_state->GetHubLocked().has_value());
+    EXPECT_EQ(tier2_state->GetHubLocked()->hub_state.get(), state.get());
+    EXPECT_TRUE(tier2_state->GetHubLocked()->hub_configured);
+    EXPECT_EQ(tier2_state->GetHubLocked()->hub_depth, 1u);
+    EXPECT_EQ(tier2_state->GetHubLocked()->port_to_device[0], 9u);
+  }
+
+  // If the device disconnects (ResetHci clears hub_ and marks disconnecting_) while ConfigureHub's
+  // ConfigureEndpointCommand is in flight and the command fails, rollback must not resurrect hub_
+  // or its parent hub_state reference.
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t target) {
+    if (doorbell == 0) {
+      cr = FakeTRB::get(cr->next);
+      ASSERT_NE(cr, nullptr);
+      if (Control::FromTRB(cr).Type() == Control::ConfigureEndpointCommand) {
+        ++configure_cmd_count;
+      }
+      tier2_state->ResetHci();
+      EXPECT_OK(CompleteCommand(cr, &param_error_event));
+    }
+  });
+  EXPECT_EQ(driver_test().driver()->UsbHciConfigureHub(1, USB_SPEED_FULL, &fs_hub_desc, false),
+            ZX_ERR_IO);
+  {
+    fbl::AutoLock l(&tier2_state->transaction_lock());
+    EXPECT_TRUE(tier2_state->IsDisconnecting());
+    EXPECT_FALSE(tier2_state->GetHubLocked().has_value());
+  }
+}
+
+TEST_F(XhciMmioHarness, HighBandwidthAndSuperSpeedInterruptEsitPayload) {
+  ConnectDevice(1, USB_SPEED_HIGH);
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+
+  auto cr = crcr_next();
+  ASSERT_NE(cr, nullptr);
+  ASSERT_EQ(Control::FromTRB(cr).Type(), Control::AddressDeviceCommand);
+  ASSERT_OK(CompleteCommand(cr, &success_event));
+
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t target) {
+    if (doorbell == 0) {
+      cr = FakeTRB::get(cr->next);
+      ASSERT_NE(cr, nullptr);
+      EXPECT_OK(CompleteCommand(cr, &success_event));
+    }
+  });
+
+  // High-Speed high-bandwidth interrupt endpoint: bits 12:11 == 2 (3 transactions per microframe)
+  // and 1024-byte max packet size -> MaxBurstSize == 2, MAX_ESIT_PAYLOAD_LOW == 3072.
+  usb_endpoint_descriptor_t hs_int_ep = {};
+  hs_int_ep.b_length = sizeof(usb_endpoint_descriptor_t);
+  hs_int_ep.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+  hs_int_ep.b_endpoint_address = 0x81;
+  hs_int_ep.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt);
+  hs_int_ep.w_max_packet_size = htole16(static_cast<uint16_t>((2u << 11) | 1024u));
+  hs_int_ep.b_interval = 1;
+
+  ASSERT_OK(driver_test().driver()->UsbHciEnableEndpoint(0, &hs_int_ep, nullptr, true));
+
+  auto state = driver_test().driver()->GetDeviceState()[0];
+  ASSERT_TRUE(state);
+  const size_t slot_size = driver_test().driver()->slot_size_bytes();
+  const uint8_t ep_index = XhciEndpointIndex(hs_int_ep.b_endpoint_address);
+  {
+    fbl::AutoLock l(&state->transaction_lock());
+    auto* control = static_cast<uint8_t*>(state->GetInputContext()->virt());
+    auto* ep_ctx = reinterpret_cast<EndpointContext*>(control + (slot_size * (2 + ep_index)));
+    EXPECT_EQ(ep_ctx->MAX_PACKET_SIZE(), 1024u);
+    EXPECT_EQ(ep_ctx->MaxBurstSize(), 2u);
+    EXPECT_EQ(ep_ctx->MAX_ESIT_PAYLOAD_LOW(), 3072u);
+  }
+
+  ASSERT_OK(driver_test().driver()->UsbHciEnableEndpoint(0, &hs_int_ep, nullptr, false));
+
+  // SuperSpeed interrupt endpoint with companion descriptor: b_max_burst == 3 and
+  // w_bytes_per_interval == 2048 (distinct from 1024 * (3 + 1) == 4096) -> MaxBurstSize == 3,
+  // MAX_ESIT_PAYLOAD_LOW == 2048.
+  usb_endpoint_descriptor_t ss_int_ep = {};
+  ss_int_ep.b_length = sizeof(usb_endpoint_descriptor_t);
+  ss_int_ep.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+  ss_int_ep.b_endpoint_address = 0x82;
+  ss_int_ep.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt);
+  ss_int_ep.w_max_packet_size = htole16(1024);
+  ss_int_ep.b_interval = 1;
+
+  usb_ss_ep_comp_descriptor_t ss_comp = {};
+  ss_comp.b_length = sizeof(usb_ss_ep_comp_descriptor_t);
+  ss_comp.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion);
+  ss_comp.b_max_burst = 3;
+  ss_comp.w_bytes_per_interval = htole16(2048);
+
+  ASSERT_OK(driver_test().driver()->UsbHciEnableEndpoint(0, &ss_int_ep, &ss_comp, true));
+
+  const uint8_t ss_ep_index = XhciEndpointIndex(ss_int_ep.b_endpoint_address);
+  {
+    fbl::AutoLock l(&state->transaction_lock());
+    auto* control = static_cast<uint8_t*>(state->GetInputContext()->virt());
+    auto* ep_ctx = reinterpret_cast<EndpointContext*>(control + (slot_size * (2 + ss_ep_index)));
+    EXPECT_EQ(ep_ctx->MAX_PACKET_SIZE(), 1024u);
+    EXPECT_EQ(ep_ctx->MaxBurstSize(), 3u);
+    EXPECT_EQ(ep_ctx->MAX_ESIT_PAYLOAD_LOW(), 2048u);
+  }
+
+  ASSERT_OK(driver_test().driver()->UsbHciEnableEndpoint(0, &ss_int_ep, &ss_comp, false));
+
+  // When w_bytes_per_interval is 0, MAX_ESIT_PAYLOAD_LOW falls back to
+  // max_packet_size * (max_burst + 1) == 1024 * (3 + 1) == 4096.
+  ss_comp.w_bytes_per_interval = 0;
+  ASSERT_OK(driver_test().driver()->UsbHciEnableEndpoint(0, &ss_int_ep, &ss_comp, true));
+  {
+    fbl::AutoLock l(&state->transaction_lock());
+    auto* control = static_cast<uint8_t*>(state->GetInputContext()->virt());
+    auto* ep_ctx = reinterpret_cast<EndpointContext*>(control + (slot_size * (2 + ss_ep_index)));
+    EXPECT_EQ(ep_ctx->MAX_PACKET_SIZE(), 1024u);
+    EXPECT_EQ(ep_ctx->MaxBurstSize(), 3u);
+    EXPECT_EQ(ep_ctx->MAX_ESIT_PAYLOAD_LOW(), 4096u);
+  }
 }
 
 }  // namespace

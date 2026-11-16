@@ -581,12 +581,23 @@ fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_
                                                                 usb_speed_t speed,
                                                                 const usb_hub_descriptor_t* desc,
                                                                 bool multi_tt) {
+  if (!desc || !IsValidDeviceId(device_id)) {
+    return fpromise::make_error_promise<zx_status_t>(ZX_ERR_INVALID_ARGS);
+  }
   auto state = device_state_[device_id];
   if (!state) {
     fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
     return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
   }
   HubInfo hub;
+  std::optional<HubInfo> prev_hub;
+  uint32_t prev_speed = 0;
+  uint32_t prev_multi_tt = 0;
+  uint32_t prev_hub_bit = 0;
+  uint32_t prev_port_count = 0;
+  uint32_t prev_ttt = 0;
+  uint32_t* control = nullptr;
+  SlotContext* slot_context = nullptr;
   struct AddressDeviceStruct cmd;
   std::unique_ptr<TRBContext> context;
   {
@@ -594,34 +605,48 @@ fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_
     if (state->IsDisconnecting()) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
+    prev_hub = state->GetHubLocked();
     hub.speed = speed;
     hub.hub_speed = speed;
     hub.multi_tt = multi_tt;
+    hub.hub_configured = true;
     hub.rh_port = state->GetPort();
     if (state->GetHubLocked()) {
       hub.hub_state = state->GetHubLocked()->hub_state;
       hub.parent_port_number = state->GetHubLocked()->parent_port_number;
       hub.route_string = state->GetHubLocked()->route_string;
-      hub.hub_depth = static_cast<uint8_t>(state->GetHubLocked()->hub_depth + 1);
+      hub.hub_depth = state->GetHubLocked()->hub_configured
+                          ? state->GetHubLocked()->hub_depth
+                          : static_cast<uint8_t>(state->GetHubLocked()->hub_depth + 1);
       hub.rh_port = state->GetHubLocked()->rh_port;
       hub.tt_info = state->GetHubLocked()->tt_info;
+      if (state->GetHubLocked()->hub_configured) {
+        std::copy(std::begin(state->GetHubLocked()->port_to_device),
+                  std::end(state->GetHubLocked()->port_to_device), std::begin(hub.port_to_device));
+      }
     }
     state->GetHubLocked() = hub;
     uint8_t slot = state->GetSlot();
     // Initialize input slot context data structure (6.2.2) with 1 context entry
     // Set root hub port number to port number and context entries to 1
-    auto control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    control = static_cast<uint32_t*>(state->GetInputContext()->virt());
     // Evaluate slot context
     control[0] = 0;
     control[1] = 1;
-    auto slot_context = reinterpret_cast<SlotContext*>(reinterpret_cast<unsigned char*>(control) +
-                                                       slot_size_bytes_);
+    slot_context = reinterpret_cast<SlotContext*>(reinterpret_cast<unsigned char*>(control) +
+                                                  slot_size_bytes_);
+    prev_speed = slot_context->SPEED();
+    prev_multi_tt = slot_context->MULTI_TT();
+    prev_hub_bit = slot_context->HUB();
+    prev_port_count = slot_context->PORT_COUNT();
+    prev_ttt = slot_context->TTT();
     slot_context->set_SPEED(speed)
         .set_MULTI_TT(multi_tt)
         .set_HUB(1)
         .set_PORT_COUNT(desc->b_nbr_ports)
-        .set_TTT((speed == fdescriptor::UsbSpeed::kHigh) ? ((desc->w_hub_characteristics >> 5) & 3)
-                                                         : 0);
+        .set_TTT((speed == fdescriptor::UsbSpeed::kHigh)
+                     ? ((le16toh(desc->w_hub_characteristics) >> 5) & 3)
+                     : 0);
     // Use ConfigureEndpointCommand according to sections 6.2.2.2 and 6.2.2.3.
     Control::Get().FromValue(0).set_Type(Control::ConfigureEndpointCommand).ToTrb(&cmd);
     cmd.set_SlotID(slot).set_BSR(0);
@@ -632,6 +657,21 @@ fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_
   return SubmitCommand(cmd, std::move(context))
       .then([=, this](fpromise::result<TRB*, zx_status_t>& result)
                 -> fpromise::promise<void, zx_status_t> {
+        auto rollback_hub = fit::defer([=]() {
+          fbl::AutoLock _(&state->transaction_lock());
+          if (!state->IsDisconnecting()) {
+            state->GetHubLocked() = prev_hub;
+            if (state->GetInputContext()) {
+              control[0] = 0;
+              control[1] = 0;
+              slot_context->set_SPEED(prev_speed)
+                  .set_MULTI_TT(prev_multi_tt)
+                  .set_HUB(prev_hub_bit)
+                  .set_PORT_COUNT(prev_port_count)
+                  .set_TTT(prev_ttt);
+            }
+          }
+        });
         if (result.is_error()) {
           return fpromise::make_error_promise<zx_status_t>(result.error());
         }
@@ -641,6 +681,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_
                      completion->CompletionCode());
           return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO);
         }
+        rollback_hub.cancel();
         if (speed != fdescriptor::UsbSpeed::kSuper) {
           return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
         }
@@ -966,7 +1007,9 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
     fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
     return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
   }
+  uint32_t* control;
   SlotContext* slot_context;
+  EndpointContext* endpoint_context;
   TRB trb;
   uint32_t context_entries;
   uint8_t index;
@@ -975,7 +1018,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
     if (state->IsDisconnecting()) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
-    auto control = reinterpret_cast<uint32_t*>(state->GetInputContext()->virt());
+    control = reinterpret_cast<uint32_t*>(state->GetInputContext()->virt());
 
     // Initialize input slot context data structure (6.2.2) with 1 context entry
     // Set root hub port number to port number and context entries to 1
@@ -993,12 +1036,14 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
         ep_desc->b_endpoint_address, &this->interrupter(state->GetInterrupterTarget()).ring(),
         &mmio_.value());
     if (status != ZX_OK) {
+      control[1] = 0;
+      slot_context->set_CONTEXT_ENTRIES(context_entries);
       return fpromise::make_error_promise<zx_status_t>(status);
     }
     CRCR trb_phys = state->GetEndpoint(index - 1).transfer_ring().phys(cap_length_);
     // Initialize endpoint context 0
     // Set CERR to 3, TR dequeue pointer, max packet size, EP type = control, DCS = 1
-    auto endpoint_context = reinterpret_cast<EndpointContext*>(
+    endpoint_context = reinterpret_cast<EndpointContext*>(
         reinterpret_cast<unsigned char*>(control) + (slot_size_bytes_ * (2 + index)));
 
     // See section 4.3.6
@@ -1011,8 +1056,9 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
     if (usb_ep_is_in(ep_desc)) {
       ep_index += 4;
     }
+    const uint32_t max_packet_size = le16toh(ep_desc->w_max_packet_size) & 0x07FF;
     endpoint_context->Init(static_cast<EndpointContext::EndpointType>(ep_index), trb_phys,
-                           ep_desc->w_max_packet_size & 0x07FF);
+                           static_cast<uint16_t>(max_packet_size));
     int interval = ComputeInterval(ep_desc, slot_context->SPEED());
     if (interval == -1) {
       interval = 1;
@@ -1022,16 +1068,17 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
     uint32_t max_burst = 0;
     if (ss_com_desc) {
       max_burst = ss_com_desc->b_max_burst;
-    } else {
-      // TODO: Handle special case for interrupt/isochronous endpoints
-      if ((slot_context->SPEED() == fdescriptor::UsbSpeed::kHigh) && (usb_ep_is_isoch(ep_desc))) {
-        max_burst = (le16toh((ep_desc)->w_max_packet_size) >> 11) & 3;
-      }
+    } else if ((slot_context->SPEED() == fdescriptor::UsbSpeed::kHigh) &&
+               (usb_ep_is_isoch(ep_desc) || usb_ep_is_int(ep_desc))) {
+      max_burst = (le16toh(ep_desc->w_max_packet_size) >> 11) & 3;
     }
     endpoint_context->set_MaxBurstSize(max_burst);
-    if (usb_ep_is_isoch(ep_desc)) {
-      endpoint_context->set_MAX_ESIT_PAYLOAD_LOW((ep_desc->w_max_packet_size & 0x07FF) *
-                                                 (max_burst + 1));
+    if (usb_ep_is_isoch(ep_desc) || usb_ep_is_int(ep_desc)) {
+      const uint32_t max_esit_payload =
+          (ss_com_desc && le16toh(ss_com_desc->w_bytes_per_interval) > 0)
+              ? le16toh(ss_com_desc->w_bytes_per_interval)
+              : (max_packet_size * (max_burst + 1));
+      endpoint_context->set_MAX_ESIT_PAYLOAD_LOW(max_esit_payload & 0xFFFF);
     }
     trb.ptr = state->GetInputContext()->phys()[0];
     Control::Get()
@@ -1046,8 +1093,13 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
           [=](fpromise::result<TRB*, zx_status_t>& result) -> fpromise::result<void, zx_status_t> {
             auto free_buffers = fit::defer([=]() {
               fbl::AutoLock _(&state->transaction_lock());
+              if (!state->IsDisconnecting()) {
+                control[0] = 0;
+                control[1] = 0;
+                endpoint_context->Deinit();
+                slot_context->set_CONTEXT_ENTRIES(context_entries);
+              }
               state->GetEndpoint(index - 1).transfer_ring().Deinit();
-              slot_context->set_CONTEXT_ENTRIES(context_entries);
             });
             if (result.is_error()) {
               return fpromise::error(result.error());
@@ -1090,6 +1142,8 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
     return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
   }
   uint8_t index = XhciEndpointIndex(ep_addr);
+  SlotContext* slot_context;
+  uint32_t prev_context_entries;
   TRB trb;
   uint32_t* control;
   {
@@ -1098,10 +1152,27 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
     control = reinterpret_cast<uint32_t*>(state->GetInputContext()->virt());
-    // Initialize input slot context data structure (6.2.2) with 1 context entry
-    // Set root hub port number to port number and context entries to 1
+    // Set the Drop Context flag for the disabled endpoint and A0 = 1 for the Slot Context,
+    // and update CONTEXT_ENTRIES to the highest remaining active endpoint context index (or 1
+    // for EP0 if no non-EP0 endpoints remain active), per xHCI 1.2 section 6.2.2.2.
     control[0] = (1 << (index + 1));
     control[1] = 1;
+    slot_context = reinterpret_cast<SlotContext*>(reinterpret_cast<unsigned char*>(control) +
+                                                  slot_size_bytes_);
+    prev_context_entries = slot_context->CONTEXT_ENTRIES();
+    uint32_t max_context_entries = 1;
+    for (uint8_t i = kMaxEndpoints - 2; i >= 1; --i) {
+      if (i == index) {
+        continue;
+      }
+      auto* ep_ctx = reinterpret_cast<EndpointContext*>(reinterpret_cast<unsigned char*>(control) +
+                                                        (slot_size_bytes_ * (2 + i)));
+      if (ep_ctx->EP_TYPE() != EndpointContext::Invalid) {
+        max_context_entries = i + 1;
+        break;
+      }
+    }
+    slot_context->set_CONTEXT_ENTRIES(max_context_entries);
     trb.ptr = state->GetInputContext()->phys()[0];
     Control::Get()
         .FromValue((device_id + 1) << 24)
@@ -1113,6 +1184,14 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
   return SubmitCommand(trb, std::move(context))
       .then([=, this](fpromise::result<TRB*, zx_status_t>& result)
                 -> fpromise::result<void, zx_status_t> {
+        auto restore_context_entries = fit::defer([=]() {
+          fbl::AutoLock _(&state->transaction_lock());
+          if (!state->IsDisconnecting()) {
+            control[0] = 0;
+            control[1] = 0;
+            slot_context->set_CONTEXT_ENTRIES(prev_context_entries);
+          }
+        });
         if (result.is_error()) {
           return fpromise::error(ZX_ERR_BAD_STATE);
         }
@@ -1122,13 +1201,15 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
                      completion->CompletionCode());
           return fpromise::error(ZX_ERR_BAD_STATE);
         }
+        fbl::AutoLock _(&state->transaction_lock());
+        if (state->IsDisconnecting()) {
+          restore_context_entries.cancel();
+          return fpromise::error(ZX_ERR_IO_NOT_PRESENT);
+        }
         auto endpoint_context = reinterpret_cast<EndpointContext*>(
             reinterpret_cast<unsigned char*>(control) + (slot_size_bytes_ * (2 + index)));
         endpoint_context->Deinit();
-        fbl::AutoLock _(&state->transaction_lock());
-        if (state->IsDisconnecting()) {
-          return fpromise::error(ZX_ERR_IO_NOT_PRESENT);
-        }
+        restore_context_entries.cancel();
         zx_status_t status = state->GetEndpoint(index - 1).transfer_ring().Deinit();
         // If we can't deinit the ring something is seriously wrong.
         if (status != ZX_OK) {
