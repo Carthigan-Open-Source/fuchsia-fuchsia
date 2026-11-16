@@ -25,6 +25,13 @@ _FFX_MONITOR_CMDS: dict[str, list[str]] = {
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
+# Maximum time to wait for `ffx monitor` to observe a disconnection that has
+# already been confirmed by querying the target directly.
+_MONITOR_DISCONNECTION_TIMEOUT_SECS: float = 30.0
+# Delay between `ffx monitor status` polls while waiting for the monitor to
+# observe a change in connection state.
+_MONITOR_CONNECTION_POLL_INTERVAL_SECS: float = 0.5
+
 
 class FFXWithMonitor(ffx_impl.FfxImpl):
     """Provides methods for Host-(Fuchsia)Target interactions via FFX with `ffx monitor`.
@@ -200,6 +207,51 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
                     f"{self._target_name} did not connect to host within "
                     f"{timeout} seconds."
                 )
+            time.sleep(_MONITOR_CONNECTION_POLL_INTERVAL_SECS)
+
+    def wait_for_rcs_disconnection(self) -> None:
+        """Wait until FFX observes that the RCS connection to the target has been disconnected.
+
+        In addition to confirming the disconnection by querying the target
+        directly, this waits for `ffx monitor` to observe the disconnection.
+        Otherwise, a subsequent `wait_for_rcs_connection()` may observe stale
+        monitor state from before the disconnection and return immediately,
+        e.g. while the target is still rebooting.
+
+        If the monitor does not observe the disconnection within
+        `_MONITOR_DISCONNECTION_TIMEOUT_SECS`, a warning is logged and this
+        method returns.
+
+        Raises:
+            DeviceNotConnectedError: If FFX fails to reach target.
+            FfxCommandError: In case of other FFX command failure.
+        """
+        super().wait_for_rcs_disconnection()
+
+        _LOGGER.info(
+            "Waiting for ffx monitor to observe that %s disconnected...",
+            self._target_name,
+        )
+        deadline: float = time.monotonic() + _MONITOR_DISCONNECTION_TIMEOUT_SECS
+        while True:
+            target = self._get_target_status()
+            if not (
+                target.target_state == "Product" and target.rcs_state == "Y"
+            ):
+                _LOGGER.info(
+                    "ffx monitor observed that %s disconnected",
+                    self._target_name,
+                )
+                return
+            if time.monotonic() >= deadline:
+                _LOGGER.warning(
+                    "ffx monitor did not observe that %s disconnected within "
+                    "%s seconds.",
+                    self._target_name,
+                    _MONITOR_DISCONNECTION_TIMEOUT_SECS,
+                )
+                return
+            time.sleep(_MONITOR_CONNECTION_POLL_INTERVAL_SECS)
 
     def _get_target_status(self) -> MonitorTargetInfo:
         """Gets the status information of the target node from 'ffx monitor status'.
@@ -221,7 +273,6 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
             cmd=cmd,
             include_target=False,
         )
-        _LOGGER.info("DEBUG: statuses: %s", statuses)
         targets = json.loads(statuses).get("targets", [])
         for target in targets:
             if target["nodename"] == self._target_name:

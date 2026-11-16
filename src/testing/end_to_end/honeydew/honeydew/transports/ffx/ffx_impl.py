@@ -816,7 +816,7 @@ class FfxImpl(ffx_interface.FFX):
         return
 
     def wait_for_rcs_disconnection(self) -> None:
-        """Wait until FFX is able to disconnect RCS connection to the target.
+        """Wait until FFX observes that the RCS connection to the target has been disconnected.
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
