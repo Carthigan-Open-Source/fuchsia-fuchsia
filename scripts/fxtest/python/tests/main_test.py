@@ -2001,10 +2001,23 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         self._mock_has_package_server_connected_to_device(True)
         self._mock_has_tests_in_base([])
 
+        recorder = event.EventRecorder()
         ret = await main.async_main_wrapper(
-            args.parse_args(["--simple", "--no-e2e"])
+            args.parse_args(["--simple", "--no-e2e"]), recorder=recorder
         )
         self.assertEqual(ret, 0)
+
+        # The build event reports the Bazel targets even though they're
+        # built outside of the GN `fx build` invocation.
+        build_targets = [
+            payload.build_targets
+            async for e in recorder.iter()
+            if (payload := e.payload) is not None
+            and payload.build_targets is not None
+        ]
+        self.assertIn(host_label, build_targets[0])
+        self.assertIn(device_label, build_targets[0])
+        self.assertNotIn("--default", build_targets[0])
 
         # Host and device tests are built in mutually exclusive Bazel
         # configurations, so each gets its own invocation.

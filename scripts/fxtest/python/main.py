@@ -1508,7 +1508,15 @@ class AsyncMain:
                     ]
                 )
 
-        build_id = recorder.emit_build_start(targets=build_command_line)
+        # Bazel targets are built by separate `fx build` invocations below, but
+        # they still count as targets being refreshed.
+        build_id = recorder.emit_build_start(
+            targets=[
+                arg for arg in build_command_line if not arg.startswith("-")
+            ]
+            + build_bazel_host_targets
+            + build_bazel_device_targets
+        )
         recorder.emit_instruction_message("Use --no-build to skip building")
 
         recorder.emit_info_message("\nExecuting build.")
