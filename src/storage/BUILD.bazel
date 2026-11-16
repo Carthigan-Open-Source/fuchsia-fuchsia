@@ -36,6 +36,16 @@ test_suite(
     ],
 )
 
+# Storage tests defined in Bazel that require Fxfs (cannot run on minfs).
+# Exported through `:bazel_fxfs_required_tests` in BUILD.gn.
+test_suite(
+    name = "fxfs_required_target_tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tests = [
+        "//src/storage/io_stress:tests",
+    ],
+)
+
 test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,

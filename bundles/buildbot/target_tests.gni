@@ -11,6 +11,7 @@
 fxfs_required_target_tests = [
   "//src/connectivity/network/tests/benchmarks/socket-loopback:starnix_tests",
   "//src/starnix:tests",
+  "//src/storage:bazel_fxfs_required_tests",
   "//src/storage/io_stress:tests",
   "//src/tests/microbenchmarks:starnix_tests",
   "//src/ui/tests/integration_input_tests/starnix-input:tests",
