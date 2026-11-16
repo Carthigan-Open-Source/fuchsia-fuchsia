@@ -46,7 +46,7 @@ use starnix_uapi::file_mode::FileMode;
 use starnix_uapi::{errno, error};
 use std::cell::Ref;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Empty permission set to pass to `has_file_permissions()`.
@@ -210,17 +210,6 @@ fn check_permission_and_xperms(
     );
 
     if let Some(audit_permissions) = result.audit_permissions(permission.class()) {
-        if !result.permit() {
-            current_task
-                .kernel()
-                .security_state
-                .state
-                .as_ref()
-                .unwrap()
-                .access_denial_count
-                .fetch_add(1, Ordering::Release);
-        }
-
         audit_decision(
             current_task,
             permission_check,
@@ -378,17 +367,6 @@ fn check_permissions(
     let result = permission_check.has_permissions(source_sid, target_sid, permissions);
 
     if let Some(audit_permissions) = result.audit_permissions(permissions.class()) {
-        if !result.permit() {
-            current_task
-                .kernel()
-                .security_state
-                .state
-                .as_ref()
-                .unwrap()
-                .access_denial_count
-                .fetch_add(1, Ordering::Release);
-        }
-
         audit_decision(
             current_task,
             permission_check,
@@ -450,7 +428,6 @@ pub(super) fn kernel_init_security(
         server,
         pending_file_systems: LockDepMutex::default(),
         selinuxfs_null: OnceLock::default(),
-        access_denial_count: AtomicU64::new(0u64),
         has_policy: false.into(),
         _inspect_node: inspect_node,
     }
@@ -475,18 +452,11 @@ pub(super) struct KernelState {
     /// with a null file.
     pub(super) selinuxfs_null: OnceLock<FileHandle>,
 
-    /// Counts the number of times that an AVC denial is audit-logged.
-    pub(super) access_denial_count: AtomicU64,
-
     /// Inspect node through which SELinux status is exposed.
     pub(super) _inspect_node: fuchsia_inspect::Node,
 }
 
 impl KernelState {
-    pub(super) fn access_denial_count(&self) -> u64 {
-        self.access_denial_count.load(Ordering::Acquire)
-    }
-
     pub(super) fn has_policy(&self) -> bool {
         self.has_policy.load(Ordering::Acquire)
     }

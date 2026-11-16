@@ -2590,7 +2590,6 @@ pub mod testing {
     use super::{Arc, KernelState, SecurityServer, selinux_hooks};
     use starnix_sync::LockDepMutex;
     use std::sync::OnceLock;
-    use std::sync::atomic::AtomicU64;
 
     /// Used by Starnix' `testing.rs` to create `KernelState` wrapping a test-
     /// supplied `SecurityServer`.
@@ -2599,7 +2598,6 @@ pub mod testing {
             server,
             pending_file_systems: LockDepMutex::default(),
             selinuxfs_null: OnceLock::default(),
-            access_denial_count: AtomicU64::new(0u64),
             has_policy: false.into(),
             _inspect_node: fuchsia_inspect::Node::default(),
         });
@@ -2940,16 +2938,13 @@ mod tests {
             // (which would fail with `EPERM` on `capability { setpcap }`), so it reaches
             // `selinux_hooks::task::capset` and fails with `EACCES` on
             // `process { setcap }`.
-            let initial_denials = current_task.kernel().security_state.access_denial_count();
+            let initial_audits = current_task.kernel().audit_logger().audit_count();
             let mut new_creds = caller_creds.clone();
             assert_eq!(
                 capset(current_task, &mut new_creds, CAP_SETPCAP, CAP_NET_RAW, CAP_SETPCAP),
                 error!(EACCES)
             );
-            assert_eq!(
-                current_task.kernel().security_state.access_denial_count(),
-                initial_denials + 1
-            );
+            assert_eq!(current_task.kernel().audit_logger().audit_count(), initial_audits + 1);
 
             security_server.set_enforcing(false);
             let mut new_creds = caller_creds;
@@ -3657,7 +3652,7 @@ mod tests {
             );
 
             // 1. Same UID/GID and dumpable: fails in `selinux_hooks::task::ptrace_access_check`.
-            let initial_denials = current_task.kernel().security_state.access_denial_count();
+            let initial_audits = current_task.kernel().audit_logger().audit_count();
             assert_eq!(
                 tracer_task.check_ptrace_access_mode(
                     PTRACE_MODE_ATTACH_REALCREDS | PTRACE_MODE_NOAUDIT,
@@ -3665,16 +3660,13 @@ mod tests {
                 ),
                 error!(EACCES)
             );
-            assert_eq!(current_task.kernel().security_state.access_denial_count(), initial_denials);
+            assert_eq!(current_task.kernel().audit_logger().audit_count(), initial_audits);
 
             assert_eq!(
                 tracer_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee_task),
                 error!(EACCES)
             );
-            assert_eq!(
-                current_task.kernel().security_state.access_denial_count(),
-                initial_denials + 1
-            );
+            assert_eq!(current_task.kernel().audit_logger().audit_count(), initial_audits + 1);
 
             // 2. Mismatched UID/GID (Step 3 of `CurrentTask::check_ptrace_access_mode`):
             //    fails in `security::check_task_ptrace_capable`.
@@ -3683,7 +3675,7 @@ mod tests {
             diff_uid_creds.uid = 1000;
             tracee_task.set_creds(diff_uid_creds);
 
-            let denials_before_uid = current_task.kernel().security_state.access_denial_count();
+            let audits_before_uid = current_task.kernel().audit_logger().audit_count();
             assert_eq!(
                 tracer_task.check_ptrace_access_mode(
                     PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
@@ -3691,26 +3683,19 @@ mod tests {
                 ),
                 error!(EPERM)
             );
-            assert_eq!(
-                current_task.kernel().security_state.access_denial_count(),
-                denials_before_uid
-            );
+            assert_eq!(current_task.kernel().audit_logger().audit_count(), audits_before_uid);
 
             assert_eq!(
                 tracer_task.check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task),
                 error!(EPERM)
             );
-            assert_eq!(
-                current_task.kernel().security_state.access_denial_count(),
-                denials_before_uid + 1
-            );
+            assert_eq!(current_task.kernel().audit_logger().audit_count(), audits_before_uid + 1);
             tracee_task.set_creds(orig_tracee_creds);
 
             // 3. Non-dumpable target (Step 4 of `CurrentTask::check_ptrace_access_mode`):
             //    fails in `security::check_task_ptrace_capable`.
             tracee_task.mm().unwrap().dumpable.store(DumpPolicy::Disable);
-            let denials_before_dumpable =
-                current_task.kernel().security_state.access_denial_count();
+            let audits_before_dumpable = current_task.kernel().audit_logger().audit_count();
             assert_eq!(
                 tracer_task.check_ptrace_access_mode(
                     PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
@@ -3718,18 +3703,15 @@ mod tests {
                 ),
                 error!(EPERM)
             );
-            assert_eq!(
-                current_task.kernel().security_state.access_denial_count(),
-                denials_before_dumpable
-            );
+            assert_eq!(current_task.kernel().audit_logger().audit_count(), audits_before_dumpable);
 
             assert_eq!(
                 tracer_task.check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task),
                 error!(EPERM)
             );
             assert_eq!(
-                current_task.kernel().security_state.access_denial_count(),
-                denials_before_dumpable + 1
+                current_task.kernel().audit_logger().audit_count(),
+                audits_before_dumpable + 1
             );
             tracee_task.mm().unwrap().dumpable.store(DumpPolicy::User);
 
@@ -3740,8 +3722,7 @@ mod tests {
             reduced_cap_creds.cap_effective = CAP_SYS_PTRACE;
             tracer_task.set_creds(reduced_cap_creds);
 
-            let denials_before_common_cap =
-                current_task.kernel().security_state.access_denial_count();
+            let audits_before_common_cap = current_task.kernel().audit_logger().audit_count();
             assert_eq!(
                 tracer_task.check_ptrace_access_mode(
                     PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
@@ -3750,8 +3731,8 @@ mod tests {
                 error!(EPERM)
             );
             assert_eq!(
-                current_task.kernel().security_state.access_denial_count(),
-                denials_before_common_cap
+                current_task.kernel().audit_logger().audit_count(),
+                audits_before_common_cap
             );
 
             assert_eq!(
@@ -3759,8 +3740,8 @@ mod tests {
                 error!(EPERM)
             );
             assert_eq!(
-                current_task.kernel().security_state.access_denial_count(),
-                denials_before_common_cap + 1
+                current_task.kernel().audit_logger().audit_count(),
+                audits_before_common_cap + 1
             );
             tracer_task.set_creds(orig_caller_creds);
 
@@ -3768,8 +3749,7 @@ mod tests {
             //    fails in `security::check_task_ptrace_capable`.
             for scope in [yama::SCOPE_RESTRICTED, yama::SCOPE_ADMIN_ONLY] {
                 current_task.kernel().ptrace_scope.store(scope, Ordering::Relaxed);
-                let denials_before_yama =
-                    current_task.kernel().security_state.access_denial_count();
+                let audits_before_yama = current_task.kernel().audit_logger().audit_count();
                 assert_eq!(
                     tracer_task.check_ptrace_access_mode(
                         PTRACE_MODE_ATTACH_REALCREDS | PTRACE_MODE_NOAUDIT,
@@ -3777,10 +3757,7 @@ mod tests {
                     ),
                     error!(EPERM)
                 );
-                assert_eq!(
-                    current_task.kernel().security_state.access_denial_count(),
-                    denials_before_yama
-                );
+                assert_eq!(current_task.kernel().audit_logger().audit_count(), audits_before_yama);
 
                 assert_eq!(
                     tracer_task
@@ -3788,8 +3765,8 @@ mod tests {
                     error!(EPERM)
                 );
                 assert_eq!(
-                    current_task.kernel().security_state.access_denial_count(),
-                    denials_before_yama + 1
+                    current_task.kernel().audit_logger().audit_count(),
+                    audits_before_yama + 1
                 );
             }
             current_task.kernel().ptrace_scope.store(yama::SCOPE_CLASSIC, Ordering::Relaxed);
