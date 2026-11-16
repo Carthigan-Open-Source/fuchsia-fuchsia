@@ -848,6 +848,7 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
         target_deps = {}
         target_unskipped_deps = {}
         if bz_txt and "glob(" not in bz_txt:
+            private_cc_targets = set()
             for cm in cc_call_re.finditer(bz_txt):
                 cblock = block_at(bz_txt, cm.end() - 1)
                 nm = re.search(r'^\s+name\s*=\s*"([^"]+)"', cblock, re.M)
@@ -857,6 +858,11 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
                 cnorm = f"//{pkg}:{cname}"
                 pre_start = max(0, cm.start() - 120)
                 target_skipped = "@bazel2gn:skip" in bz_txt[pre_start : cm.end()]
+                vis_items = list_attr(cblock, "visibility")
+                if re.search(r"^\s+visibility\s*=\s*\[\s*\]", cblock, re.M) or (
+                    vis_items == ["//visibility:private"]
+                ):
+                    private_cc_targets.add(cname)
                 for h in list_attr(cblock, "hdrs") + list_attr(cblock, "textual_hdrs"):
                     if not h.startswith((":", "//", "@")):
                         hdr_owners.setdefault(h, []).append((cname, target_skipped))
@@ -875,6 +881,33 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
                 target_unskipped_deps[cnorm] = (
                     set() if target_skipped else (cdeps - skipped_in_block)
                 )
+            # Follow Bazel `alias(name = ..., actual = ...)` forwarding targets so
+            # dependencies on public aliases reach the underlying C/C++ library's
+            # headers and public `deps`.
+            for am in re.finditer(r"^alias\(\s*$", bz_txt, re.M):
+                ablock = block_at(bz_txt, am.end() - 1)
+                nm = re.search(r'\bname\s*=\s*"([^"]+)"', ablock)
+                act_m = re.search(r'\bactual\s*=\s*"([^"]+)"', ablock)
+                if not nm or not act_m:
+                    continue
+                aname = nm.group(1)
+                anorm = f"//{pkg}:{aname}"
+                act_norm = _norm_bz_cc_dep(act_m.group(1), pkg)
+                if not act_norm:
+                    continue
+                pre_start = max(0, am.start() - 120)
+                alias_skipped = "@bazel2gn:skip" in bz_txt[pre_start : am.end()]
+                target_deps.setdefault(anorm, set()).add(act_norm)
+                if not alias_skipped:
+                    target_unskipped_deps.setdefault(anorm, set()).add(act_norm)
+                act_pkg, _, act_tname = act_norm[2:].partition(":")
+                if act_pkg == pkg and act_tname:
+                    for owners in hdr_owners.values():
+                        if any(o == act_tname for o, _ in owners):
+                            if act_tname in private_cc_targets:
+                                owners.insert(0, (aname, alias_skipped))
+                            else:
+                                owners.append((aname, alias_skipped))
         info = (bz_txt, gn_txt, hdr_owners, target_deps, target_unskipped_deps)
         pkg_info_cache[pkg] = info
         return info
@@ -906,7 +939,7 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
 
         reached_bz = set(direct_norms)
         reached_gn = set(direct_norms - set(skipped_line_by_norm))
-        for _ in range(2):
+        for _ in range(3):
             for dn in list(reached_bz):
                 dpkg = dn[2:].split(":", 1)[0]
                 _, _, _, t_deps, _ = _get_pkg_cc_info(dpkg)
