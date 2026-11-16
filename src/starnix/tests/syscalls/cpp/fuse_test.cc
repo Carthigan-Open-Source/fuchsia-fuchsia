@@ -374,21 +374,21 @@ class FuseServer {
     HANDLE_EINTR(poll(fds, 2, -1));
 
     bool continue_server_processing = true;
-    if (fds[0].revents & POLLIN) {
-      // When the poll event came from the fuse_fd_, process it normally.
-      continue_server_processing = true;
-      EXPECT_TRUE(ReadRequest(&buffer));
-      EXPECT_TRUE(HandleFuseMessage(buffer));
-    } else if (fds[0].revents & POLLERR) {
+    if (fds[0].revents & POLLERR) {
       // POLLERR on the fuse_fd_ is semi-expected when the file descriptor has been closed, for
       // instance when the kernel unmounts the backing directory. This is exercised specifically
       // in the InvalidateMountDir test case, which implicitly unmounts the backing dir.
       continue_server_processing = false;
+    } else if (fds[0].revents & POLLIN) {
+      // When the poll event came from the fuse_fd_, process it normally.
+      continue_server_processing = true;
+      EXPECT_TRUE(ReadRequest(&buffer));
+      EXPECT_TRUE(HandleFuseMessage(buffer));
     } else if (fds[1].revents & POLLIN) {
       // If the poll event came from interrupt_pipe_, then it's a signal to flush any remaining
       // requests from the FUSE node and complete the server loop;
       continue_server_processing = false;
-      while (poll(&fds[0], 1, 0) > 0) {
+      while (poll(&fds[0], 1, 0) > 0 && !(fds[0].revents & POLLERR) && (fds[0].revents & POLLIN)) {
         if (!ReadRequest(&buffer))
           break;
         EXPECT_TRUE(HandleFuseMessage(buffer));
@@ -1453,14 +1453,85 @@ TEST_F(FuseServerTest, NoReqsUntilInitResponse) {
 }
 
 TEST_F(FuseServerTest, OpenAndClose) {
-  std::shared_ptr<FuseServer> server(new FuseServer());
+  class AsyncReleaseServer : public FuseServer {
+   public:
+    bool flush_called() const { return flush_called_.load(std::memory_order_relaxed); }
+
+    bool forget_called() {
+      std::lock_guard guard(mtx_);
+      return forget_called_;
+    }
+
+    fuse_in_header WaitForRelease() {
+      std::unique_lock guard(mtx_);
+      cv_.wait(guard, [&]() { return release_hdr_.has_value(); });
+      return *release_hdr_;
+    }
+
+    void WaitForForget() {
+      std::unique_lock guard(mtx_);
+      cv_.wait(guard, [&]() { return forget_called_; });
+    }
+
+    testing::AssertionResult CompleteRelease(const fuse_in_header& in_header) {
+      return WriteAckResponse(in_header);
+    }
+
+   protected:
+    testing::AssertionResult HandleFlush(const std::shared_ptr<Node>& node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_flush_in* flush_in) override {
+      flush_called_.store(true, std::memory_order_relaxed);
+      return WriteAckResponse(in_header);
+    }
+
+    testing::AssertionResult HandleRelease(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_release_in* release_in) override {
+      // Defer replying to FUSE_RELEASE until after close() has returned on the
+      // client thread to verify that FUSE_RELEASE is dispatched asynchronously.
+      std::lock_guard guard(mtx_);
+      release_hdr_ = in_header;
+      cv_.notify_all();
+      return testing::AssertionSuccess();
+    }
+
+    testing::AssertionResult HandleForget(const struct fuse_in_header& in_header,
+                                          const struct fuse_forget_in* forget_in) override {
+      std::lock_guard guard(mtx_);
+      forget_called_ = true;
+      cv_.notify_all();
+      return testing::AssertionSuccess();
+    }
+
+   private:
+    std::atomic<bool> flush_called_ = false;
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    std::optional<fuse_in_header> release_hdr_;
+    bool forget_called_ = false;
+  };
+
+  auto server = std::make_shared<AsyncReleaseServer>();
   ASSERT_TRUE(server->fs().AddFileAtRoot("file"));
   ASSERT_TRUE(Mount(server));
 
   std::string filename = GetMountDir() + "/file";
-  fbl::unique_fd fd(open(filename.c_str(), O_RDWR | O_CREAT));
+  fbl::unique_fd fd(open(filename.c_str(), O_RDWR));
   ASSERT_TRUE(fd.is_valid()) << strerror(errno);
-  fd.reset();
+  ASSERT_THAT(unlink(filename.c_str()), SyscallSucceeds());
+  ASSERT_THAT(close(fd.release()), SyscallSucceeds());
+  EXPECT_TRUE(server->flush_called());
+
+  fuse_in_header release_hdr = server->WaitForRelease();
+  // Drain the FUSE queue with a synchronous getattr on the mount root and
+  // verify that FUSE_FORGET is not queued before FUSE_RELEASE completes.
+  struct stat s;
+  ASSERT_THAT(stat(GetMountDir().c_str(), &s), SyscallSucceeds());
+  EXPECT_FALSE(server->forget_called());
+
+  ASSERT_TRUE(server->CompleteRelease(release_hdr));
+  server->WaitForForget();
 }
 
 TEST_F(FuseServerTest, HeaderLengthUnderflow) {
@@ -2346,6 +2417,10 @@ TEST_F(FuseServerTest, InvalidateMountDir) {
   });
   const std::string node_path = child_mount_dir + "/node";
   ASSERT_NO_FATAL_FAILURE(TestOpenWithFlags(node_path, O_RDONLY));
+  // Synchronize with child_server so that the asynchronous FUSE_RELEASE from
+  // closing the file in TestOpenWithFlags is drained before triggering the
+  // implicit unmount below.
+  ASSERT_NO_FATAL_FAILURE(TestStat(node_path));
 
   // The following open operation will trigger a revalidation on the child
   // mount directory which will fail because we update the generation. This

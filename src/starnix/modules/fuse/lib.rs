@@ -771,23 +771,20 @@ impl FileOps for FuseFileObject {
     fn close(self: Box<Self>, file: &FileObjectState, current_task: &CurrentTask) {
         let node = FuseNode::from_node(file.node());
         let is_dir = file.node().is_dir();
-        {
-            let mut connection = self.connection.lock();
-            if let Err(e) = connection.execute_operation(
-                current_task,
-                node,
-                if is_dir {
-                    FuseOperation::ReleaseDir(self.open_out)
-                } else {
-                    FuseOperation::Release(self.open_out)
-                },
-            ) {
-                if e.code != ENOSYS {
-                    log_error!("Error when releasing fh: {e:?}");
-                }
-            }
-            connection.clear_released_passthrough_fds();
+        let fs_node = Some(file.node().clone());
+        let mut connection = self.connection.lock();
+        if let Err(e) = connection.execute_operation(
+            current_task,
+            node,
+            if is_dir {
+                FuseOperation::ReleaseDir(self.open_out, fs_node)
+            } else {
+                FuseOperation::Release(self.open_out, fs_node)
+            },
+        ) {
+            log_error!("Error when releasing fh: {e:?}");
         }
+        connection.clear_released_passthrough_fds();
     }
 
     fn flush(&self, file: &FileObject, current_task: &CurrentTask) {
@@ -1453,7 +1450,7 @@ impl FsNodeOps for FuseNode {
                         if let Err(e) = connection.execute_operation(
                             current_task,
                             &fuse_node,
-                            FuseOperation::Release(response.open),
+                            FuseOperation::Release(response.open, None),
                         ) {
                             log_error!("Error when releasing fh: {e:?}");
                         }
@@ -1995,17 +1992,13 @@ impl<'a> FuseMutableStateGuard<'a> {
         if let Some(result) = self.operations_state.get(&operation.opcode()) {
             return result.clone();
         }
-        if !operation.has_response() {
-            self.queue_operation(current_task, node.nodeid, operation, None)?;
+        if !operation.has_response() || operation.is_async() {
+            self.queue_operation(current_task, node.nodeid, operation, /* waiter = */ None)?;
             return Ok(FuseResponse::None);
         }
         let waiter = Waiter::with_options(WaiterOptions::UNSAFE_CALLSTACK);
-        let is_async = operation.is_async();
         let unique_id =
             self.queue_operation(current_task, node.nodeid, operation, Some(&waiter))?;
-        if is_async {
-            return Ok(FuseResponse::None);
-        }
         let mut first_loop = true;
         loop {
             if !self.is_connected() {
@@ -2076,7 +2069,7 @@ impl FuseMutableState {
 
     /// Queue the given operation on the internal queue for the userspace daemon to read. If
     /// `waiter` is not None, register `waiter` to be notified when userspace responds to the
-    /// operation. This should only be used if the operation expects a response.
+    /// operation. This should only be used if the operation expects a synchronous response.
     fn queue_operation(
         &mut self,
         current_task: &CurrentTask,
@@ -2084,7 +2077,10 @@ impl FuseMutableState {
         operation: FuseOperation,
         waiter: Option<&Waiter>,
     ) -> Result<u64, Errno> {
-        debug_assert!(waiter.is_some() == operation.has_response(), "{operation:?}");
+        debug_assert!(
+            waiter.is_some() == (operation.has_response() && !operation.is_async()),
+            "{operation:?}"
+        );
         if !self.is_connected() {
             return error!(ECONNABORTED);
         }
@@ -2222,7 +2218,10 @@ impl FuseMutableState {
             let errno = errno_from_code!(code);
             let response = operation.handle_error(&mut self.operations_state, errno);
             if is_async {
-                running_operation.remove();
+                let operation = running_operation.remove();
+                if let Ok(response) = response {
+                    self.handle_async(operation, response)?;
+                }
             } else {
                 running_operation.get_mut().response = Some(response);
             }
@@ -2240,7 +2239,9 @@ impl FuseMutableState {
                 running_operation.get_mut().response = Some(Ok(response));
             }
         }
-        self.waiters.notify_value(header.unique);
+        if !is_async {
+            self.waiters.notify_value(header.unique);
+        }
         Ok(data.bytes_read())
     }
 
@@ -2268,8 +2269,11 @@ impl FuseMutableState {
                 self.set_configuration(configuration);
                 Ok(())
             }
+            (RunningOperationKind::Release { .. }, FuseResponse::None) => {
+                self.clear_released_passthrough_fds();
+                Ok(())
+            }
             operation => {
-                // Init is the only async operation.
                 panic!("Incompatible operation={operation:?}");
             }
         }
@@ -2414,6 +2418,7 @@ enum RunningOperationKind {
     Readlink,
     Release {
         dir: bool,
+        _node: Option<FsNodeHandle>,
     },
     RemoveXAttr,
     Rename,
@@ -2429,7 +2434,7 @@ enum RunningOperationKind {
 
 impl RunningOperationKind {
     fn is_async(&self) -> bool {
-        matches!(self, Self::Init { .. })
+        matches!(self, Self::Init { .. } | Self::Release { .. })
     }
 
     fn opcode(&self) -> u32 {
@@ -2471,7 +2476,7 @@ impl RunningOperationKind {
                 }
             }
             Self::Readlink => uapi::fuse_opcode_FUSE_READLINK,
-            Self::Release { dir } => {
+            Self::Release { dir, .. } => {
                 if *dir {
                     uapi::fuse_opcode_FUSE_RELEASEDIR
                 } else {
@@ -2631,6 +2636,7 @@ impl RunningOperationKind {
                 state.insert(self.opcode(), response.clone());
                 response
             }
+            Self::Release { .. } => Ok(FuseResponse::None),
             _ => Err(errno),
         }
     }
@@ -2698,8 +2704,8 @@ enum FuseOperation {
         use_readdirplus: bool,
     },
     Readlink,
-    Release(uapi::fuse_open_out),
-    ReleaseDir(uapi::fuse_open_out),
+    Release(uapi::fuse_open_out, Option<FsNodeHandle>),
+    ReleaseDir(uapi::fuse_open_out, Option<FsNodeHandle>),
     RemoveXAttr {
         /// Name of the attribute
         name: FsString,
@@ -2848,7 +2854,7 @@ impl FuseOperation {
             Self::Read(read_in) | Self::Readdir { read_in, .. } => {
                 data.write_all(read_in.as_bytes())
             }
-            Self::Release(open_out) | Self::ReleaseDir(open_out) => {
+            Self::Release(open_out, _) | Self::ReleaseDir(open_out, _) => {
                 let message = uapi::fuse_release_in {
                     fh: open_out.fh,
                     flags: 0,
@@ -2946,8 +2952,8 @@ impl FuseOperation {
                 }
             }
             Self::Readlink => uapi::fuse_opcode_FUSE_READLINK,
-            Self::Release(_) => uapi::fuse_opcode_FUSE_RELEASE,
-            Self::ReleaseDir(_) => uapi::fuse_opcode_FUSE_RELEASEDIR,
+            Self::Release(..) => uapi::fuse_opcode_FUSE_RELEASE,
+            Self::ReleaseDir(..) => uapi::fuse_opcode_FUSE_RELEASEDIR,
             Self::RemoveXAttr { .. } => uapi::fuse_opcode_FUSE_REMOVEXATTR,
             Self::Rename { .. } => uapi::fuse_opcode_FUSE_RENAME2,
             Self::Rmdir { .. } => uapi::fuse_opcode_FUSE_RMDIR,
@@ -2990,8 +2996,12 @@ impl FuseOperation {
                 RunningOperationKind::Readdir { use_readdirplus: *use_readdirplus }
             }
             Self::Readlink => RunningOperationKind::Readlink,
-            Self::Release(_) => RunningOperationKind::Release { dir: false },
-            Self::ReleaseDir(_) => RunningOperationKind::Release { dir: true },
+            Self::Release(_, node) => {
+                RunningOperationKind::Release { dir: false, _node: node.clone() }
+            }
+            Self::ReleaseDir(_, node) => {
+                RunningOperationKind::Release { dir: true, _node: node.clone() }
+            }
             Self::RemoveXAttr { .. } => RunningOperationKind::RemoveXAttr,
             Self::Rename { .. } => RunningOperationKind::Rename,
             Self::Rmdir { .. } => RunningOperationKind::Rmdir,
@@ -3064,6 +3074,6 @@ impl FuseOperation {
     }
 
     fn is_async(&self) -> bool {
-        matches!(self, Self::Init { .. })
+        matches!(self, Self::Init { .. } | Self::Release(..) | Self::ReleaseDir(..))
     }
 }
