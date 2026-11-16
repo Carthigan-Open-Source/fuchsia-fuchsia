@@ -16,6 +16,11 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["fake_log_sink.h"],
+    visibility = ["//src/lib/diagnostics/fake-log-sink/cpp:__pkg__"],
+)
+
 rustc_library(
     name = "rust",
     testonly = True,
