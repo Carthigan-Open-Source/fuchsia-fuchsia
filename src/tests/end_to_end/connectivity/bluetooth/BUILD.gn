@@ -7,7 +7,7 @@ import("//build/python/python_library.gni")
 python_library("bluetooth_utils") {
   library_name = "bluetooth_utils_lib"
   testonly = true
-  source_root = "//src/tests/end_to_end/connectivity/bluetooth"
+  source_root = "bluetooth_utils_lib"
   sources = [
     "__init__.py",
     "bluetooth_utils.py",
