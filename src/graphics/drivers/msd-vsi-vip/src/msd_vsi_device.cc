@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <iterator>
+#include <limits>
 #include <thread>
 
 #include <fbl/string_printf.h>
@@ -1203,10 +1204,15 @@ bool MsdVsiDevice::SubmitCommandBuffer(std::shared_ptr<MsdVsiContext> context,
     TRACE_VTHREAD_DURATION_BEGIN("magma", "Command Buffer", "NPU", buf->id(),
                                  magma::PlatformTrace::GetCurrentTicks(), "id", buf->id());
 
-    uint32_t write_offset = command_buf->GetBatchBufferWriteOffset();
+    std::optional<uint64_t> maybe_write_offset = command_buf->GetBatchBufferWriteOffset();
+    if (!maybe_write_offset || *maybe_write_offset > std::numeric_limits<uint32_t>::max()) {
+      MAGMA_LOG(ERROR, "Batch buffer write offset overflow");
+      return false;
+    }
 
     // Write a LINK at the end of the command buffer that links back to the ringbuffer.
-    if (!WriteLinkCommand(buf, write_offset, kRbPrefetch, rb_complete_addr)) {
+    if (!WriteLinkCommand(buf, static_cast<uint32_t>(*maybe_write_offset), kRbPrefetch,
+                          rb_complete_addr)) {
       MAGMA_LOG(ERROR, "Failed to write LINK from command buffer to ringbuffer");
       return false;
     }
