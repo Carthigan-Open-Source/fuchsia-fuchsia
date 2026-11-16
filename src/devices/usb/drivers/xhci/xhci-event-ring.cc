@@ -987,6 +987,24 @@ void EventRing::HandleTransferInterrupt() {
     resynchronize_completions = ring.TakePendingTRBsUntil(trb);
   }
 
+  // TODO(https://fxbug.dev/578577141): Handle Stopped completions on bulk and interrupt
+  // endpoints too. They are currently left to the catch-all below, which completes them
+  // with ZX_ERR_IO_INVALID and a warning instead of ZX_ERR_CANCELED.
+  if ((transfer_event->CompletionCode() == CommandCompletionEvent::Stopped ||
+       transfer_event->CompletionCode() == CommandCompletionEvent::StoppedLengthInvalid ||
+       transfer_event->CompletionCode() == CommandCompletionEvent::StoppedShortPacket) &&
+      ring.IsIsochronous()) {
+    // Stopped (codes 26/27/28) are the normal result of Stop Endpoint cancelling in-flight
+    // isochronous TRBs during ring buffer teardown. Leave the TRB in the pending list so that
+    // UsbHciCancelAllAsync drains and completes all pending requests after the Stop Endpoint
+    // command completes, avoiding RequestComplete calls (and resulting FIDL callbacks) from
+    // within the event ring handler.
+    return;
+  }
+
+  // Read while the ring lock is still held; the error path below runs after it is released.
+  const bool is_isochronous = ring.IsIsochronous();
+
   // If the TRB is not at the head of the pending list then we're out of sync with the device, which
   // indicates a bug in the driver.
   std::unique_ptr<TRBContext> context;
@@ -1031,9 +1049,18 @@ void EventRing::HandleTransferInterrupt() {
 
   if ((transfer_event->CompletionCode() != CommandCompletionEvent::Success) &&
       (transfer_event->CompletionCode() != CommandCompletionEvent::ShortPacket)) {
-    // asix-88179 will stall the endpoint if we're sending data too fast. The driver expects us to
-    // give it a ZX_ERR_IO_INVALID response when this happens.
-    fdf::warn("transfer_event->CompletionCode() == {}", transfer_event->CompletionCode());
+    // DataBuffer Error (code 2) on an isochronous endpoint means the controller could not
+    // buffer an incoming microframe. It is expected and non-fatal under load: isochronous
+    // transfers are loss-tolerant and need no retry or endpoint reset. Do not log it. At high
+    // channel counts it occurs hundreds to thousands of times per second, and each log call is
+    // a syscall on the event ring interrupt thread that delays later events, including the
+    // command completions RunSynchronously callers are waiting on.
+    if (transfer_event->CompletionCode() != CommandCompletionEvent::DataBufferError ||
+        !is_isochronous) {
+      // asix-88179 will stall the endpoint if we're sending data too fast. The driver expects us
+      // to give it a ZX_ERR_IO_INVALID response when this happens.
+      fdf::warn("transfer_event->CompletionCode() == {}", transfer_event->CompletionCode());
+    }
     ep->RequestComplete(ZX_ERR_IO_INVALID, 0, std::move(*context->request));
     return;
   }
