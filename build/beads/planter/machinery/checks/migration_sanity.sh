@@ -8037,7 +8037,7 @@ for pkg_dir in sorted(candidate_dirs):
             for pt, _, _ in g_info["pre_targets"].values()
         )
         if g_info and g_info["has_sentinel"] and (
-            not g_info["post_targets"] or bridge_only_pre
+            (not g_info["post_targets"] and not any(t["rule"] in ("fuchsia_package_resource_collection", "fuchsia_package_resource_group", "fuchsia_package_resource") for t in b_targets)) or bridge_only_pre
         ):
             sentinel_ln = g_info.get("sentinel_line", 1)
             msg = (

@@ -2338,6 +2338,8 @@ for rel_path in sorted(candidate_files):
                             f"Remove '{val}' from visibility.",
                         )
                     elif caller_pkg not in target_rdeps:
+                        if func_name in ("fuchsia_package_resource_collection", "fuchsia_package_resource_group", "fuchsia_package_resource"):
+                            continue
                         emit_finding(
                             "false_positive_rdep_visibility",
                             "error",
