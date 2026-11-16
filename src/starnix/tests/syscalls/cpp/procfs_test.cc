@@ -2926,6 +2926,146 @@ TEST(ProcHidePidTest, HidePidAndGidMountOptions) {
               SyscallFailsWithErrno(EINVAL));
 }
 
+struct ProcHidePidSubdirParam {
+  const char* name;
+  bool hold_child;
+};
+
+// Under hidepid=invisible, /proc/<pid> itself rejects lookups by an unprivileged caller with
+// ENOENT, whereas already-open subdirectory FDs (fd, fdinfo, ns, attr) continue to allow lookups
+// on both fresh entries (NewEntry) and pinned entries (HeldEntry).
+class ProcHidePidHeldSubdirTest : public ProcTestBase,
+                                  public ::testing::WithParamInterface<ProcHidePidSubdirParam> {
+ protected:
+  static constexpr uid_t kUnprivUid = 1000;
+  static constexpr gid_t kUnprivGid = 1000;
+
+  void SetUp() override {
+    ProcTestBase::SetUp();
+    if (!CanMountAndDropCreds()) {
+      GTEST_SKIP() << "Requires root with CAP_SYS_ADMIN, CAP_SETUID, CAP_SETGID, and "
+                      "CAP_DAC_OVERRIDE";
+    }
+    ASSERT_TRUE(target_pipe_.ReadSide().is_valid());
+    ASSERT_THAT(mount("proc", proc_dir_.path().c_str(), "proc", 0, "hidepid=invisible"),
+                SyscallSucceeds());
+    mounted_ = true;
+  }
+
+  void TearDown() override {
+    EXPECT_TRUE(fork_helper_.WaitForChildren());
+    if (mounted_) {
+      EXPECT_THAT(umount2(proc_dir_.path().c_str(), MNT_DETACH), SyscallSucceeds());
+    }
+    ProcTestBase::TearDown();
+  }
+
+  static bool CanMountAndDropCreds() {
+    return geteuid() == 0 && getegid() == 0 && test_helper::HasSysAdmin() &&
+           test_helper::HasCapability(CAP_SETUID) && test_helper::HasCapability(CAP_SETGID) &&
+           test_helper::HasCapability(CAP_DAC_OVERRIDE);
+  }
+
+  fbl::unique_fd OpenTargetDir(const char* subdir = nullptr) const {
+    std::string path =
+        subdir == nullptr
+            ? fxl::StringPrintf("%s/%d", proc_dir_.path().c_str(), getpid())
+            : fxl::StringPrintf("%s/%d/%s", proc_dir_.path().c_str(), getpid(), subdir);
+    return fbl::unique_fd(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  }
+
+  // Drops to kUnprivUid:kUnprivGid so hidepid=invisible hides the root-owned parent process, while
+  // retaining CAP_DAC_OVERRIDE so 0500 fd and fdinfo directories remain searchable.
+  static void DropToHiddenUserWithDacOverride() {
+    ASSERT_THAT(prctl(PR_SET_KEEPCAPS, 1), SyscallSucceeds());
+    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(setresgid(kUnprivGid, kUnprivGid, kUnprivGid), SyscallSucceeds());
+    ASSERT_THAT(setresuid(kUnprivUid, kUnprivUid, kUnprivUid), SyscallSucceeds());
+    test_helper::SetCapabilityEffective(CAP_DAC_OVERRIDE);
+  }
+
+  void ExpectSubdirLookupSucceeds(const char* subdir, const std::string& entry_name) {
+    fbl::unique_fd dir_fd = OpenTargetDir(subdir);
+    ASSERT_THAT(dir_fd.get(), SyscallSucceeds());
+    fbl::unique_fd held_child;
+    struct stat held_st{};
+    if (GetParam().hold_child) {
+      held_child.reset(openat(dir_fd.get(), entry_name.c_str(), O_PATH | O_NOFOLLOW));
+      ASSERT_THAT(held_child.get(), SyscallSucceeds());
+      ASSERT_THAT(fstatat(dir_fd.get(), entry_name.c_str(), &held_st, AT_SYMLINK_NOFOLLOW),
+                  SyscallSucceeds());
+    }
+    fork_helper_.RunInForkedProcess([&] {
+      ASSERT_NO_FATAL_FAILURE(DropToHiddenUserWithDacOverride());
+      struct stat st{};
+      ASSERT_THAT(fstatat(dir_fd.get(), entry_name.c_str(), &st, AT_SYMLINK_NOFOLLOW),
+                  SyscallSucceeds());
+      if (GetParam().hold_child) {
+        EXPECT_EQ(st.st_ino, held_st.st_ino);
+      }
+    });
+  }
+
+  int target_fd() const { return target_pipe_.ReadSide().get(); }
+
+  test_helper::ScopedTempDir proc_dir_;
+  test_helper::ScopedPipe target_pipe_;
+  test_helper::ForkHelper fork_helper_;
+  bool mounted_ = false;
+};
+
+TEST_P(ProcHidePidHeldSubdirTest, PidDirLookupFailsWithEnoent) {
+  fbl::unique_fd pid_dir = OpenTargetDir();
+  ASSERT_THAT(pid_dir.get(), SyscallSucceeds());
+  fbl::unique_fd held_child;
+  if (GetParam().hold_child) {
+    held_child.reset(openat(pid_dir.get(), "stat", O_PATH | O_NOFOLLOW));
+    ASSERT_THAT(held_child.get(), SyscallSucceeds());
+  }
+  fork_helper_.RunInForkedProcess([&] {
+    ASSERT_NO_FATAL_FAILURE(DropToHiddenUserWithDacOverride());
+    struct stat st{};
+    EXPECT_THAT(fstatat(pid_dir.get(), "stat", &st, AT_SYMLINK_NOFOLLOW),
+                SyscallFailsWithErrno(ENOENT));
+  });
+}
+
+TEST_P(ProcHidePidHeldSubdirTest, FdDirLookupSucceeds) {
+  ExpectSubdirLookupSucceeds("fd", std::to_string(target_fd()));
+}
+
+TEST_P(ProcHidePidHeldSubdirTest, FdInfoDirLookupSucceeds) {
+  ExpectSubdirLookupSucceeds("fdinfo", std::to_string(target_fd()));
+}
+
+TEST_P(ProcHidePidHeldSubdirTest, NsDirLinkLookupSucceeds) {
+  ExpectSubdirLookupSucceeds("ns", "mnt");
+}
+
+TEST_P(ProcHidePidHeldSubdirTest, NsDirTargetOpenFailsWithEacces) {
+  fbl::unique_fd ns_dir = OpenTargetDir("ns");
+  ASSERT_THAT(ns_dir.get(), SyscallSucceeds());
+  fbl::unique_fd held_target;
+  if (GetParam().hold_child) {
+    held_target.reset(openat(ns_dir.get(), "mnt", O_RDONLY));
+    ASSERT_THAT(held_target.get(), SyscallSucceeds());
+  }
+  fork_helper_.RunInForkedProcess([&] {
+    ASSERT_NO_FATAL_FAILURE(DropToHiddenUserWithDacOverride());
+    EXPECT_THAT(openat(ns_dir.get(), "mnt", O_RDONLY), SyscallFailsWithErrno(EACCES));
+  });
+}
+
+TEST_P(ProcHidePidHeldSubdirTest, AttrDirLookupSucceeds) {
+  ExpectSubdirLookupSucceeds("attr", "current");
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ProcHidePidHeldSubdirTest, ProcHidePidHeldSubdirTest,
+    ::testing::Values(ProcHidePidSubdirParam{.name = "NewEntry", .hold_child = false},
+                      ProcHidePidSubdirParam{.name = "HeldEntry", .hold_child = true}),
+    [](const auto& info) { return info.param.name; });
+
 blksize_t ExpectedProcfsBlksize() {
   // Linux's procfs sets s_blocksize = 1024 in proc_fill_super, whereas Starnix sets st_blksize to
   // PAGE_SIZE so Bionic stdio buffers size to a full page.

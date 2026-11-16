@@ -164,26 +164,70 @@ impl TaskDirectory {
     }
 }
 
+/// Resolves `target` and checks that `hidepid=invisible` on `node`'s procfs mount lets
+/// `current_task` see it.
+///
+/// Returns `Ok(None)` if the task has exited (so that a caller revalidating a `DirEntry` evicts
+/// it), or `Err(ENOENT)` if `hidepid=invisible` hides the task from `current_task`.
+fn resolve_visible_task(
+    target: &TaskContainer,
+    current_task: &CurrentTask,
+    node: &FsNode,
+) -> Result<Option<Arc<Task>>, Errno> {
+    let Ok(task) = target.get_task() else {
+        return Ok(None);
+    };
+    if let Some(proc_fs) = node.fs().downcast_ops::<ProcFs>() {
+        if !proc_fs.has_pid_permissions(current_task, &task, HidePid::Invisible) {
+            return error!(ENOENT);
+        }
+    }
+    Ok(Some(task))
+}
+
+/// Revalidates `/proc/<pid>` and `/proc/<pid>/task/<tid>` `DirEntry`s against task liveness and
+/// `hidepid=invisible`, and updates `uid`/`gid` on credential changes.
 struct TaskDirectoryDirEntryOps {
     target: TaskContainer,
 }
 
 impl DirEntryOps for TaskDirectoryDirEntryOps {
     fn revalidate(&self, current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
-        let Ok(target_task) = self.target.get_task() else {
+        let Some(task) = resolve_visible_task(&self.target, current_task, &dir_entry.node)? else {
             return Ok(false);
         };
-        if let Some(proc_fs) = dir_entry.node.fs().downcast_ops::<ProcFs>() {
-            if !proc_fs.has_pid_permissions(current_task, &target_task, HidePid::Invisible) {
-                return error!(ENOENT);
-            }
-        }
+        update_task_node_info(&dir_entry.node, &task);
+        Ok(true)
+    }
+}
+
+/// Revalidates `/proc/<pid>` child `DirEntry`s against task liveness and updates `uid`/`gid` on
+/// credential changes.
+///
+/// Unlike [`TaskDirectoryDirEntryOps`], this does not check `hidepid`: path walks through
+/// `/proc/<pid>` or `task/<tid>` already enforce `hidepid` on the parent directory, while lookups
+/// through an already-open subdirectory FD (`attr`, `fd`, `fdinfo`, `ns`) remain allowed.
+struct TaskChildDirEntryOps {
+    target: TaskContainer,
+}
+
+impl DirEntryOps for TaskChildDirEntryOps {
+    fn revalidate(&self, _current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
+        let Ok(task) = self.target.get_task() else {
+            return Ok(false);
+        };
+        update_task_node_info(&dir_entry.node, &task);
         Ok(true)
     }
 }
 
 macro_rules! task_dir_impl_readonly {
     () => {
+        // Used for `/proc/<pid>` and `/proc/<pid>/task/<tid>`, whose parents (`ProcDirectory` and
+        // `TaskListDirectory`) do not implement `create_child_dir_entry_ops`. For
+        // `TaskListDirectory` (`/proc/<pid>/task`), `DirEntry` creation prefers the parent
+        // `TaskDirectoryNode::create_child_dir_entry_ops` (`TaskChildDirEntryOps`), which is safe
+        // because `/proc/<pid>`'s `check_access` already enforces `hidepid`.
         fn create_dir_entry_ops(&self) -> Box<dyn DirEntryOps> {
             Box::new(TaskDirectoryDirEntryOps { target: self.target.clone() })
         }
@@ -219,13 +263,7 @@ macro_rules! task_dir_impl_readonly {
             info: &'a DynamicLockDepRwLock<FsNodeInfo>,
             _flags: StatxFlags,
         ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
-            if let Ok(target_task) = self.target.get_task() {
-                if let Some(proc_fs) = node.fs().downcast_ops::<ProcFs>() {
-                    if !proc_fs.has_pid_permissions(current_task, &target_task, HidePid::Invisible)
-                    {
-                        return error!(ENOENT);
-                    }
-                }
+            if let Some(target_task) = resolve_visible_task(&self.target, current_task, node)? {
                 update_task_node_info(node, &target_task);
             }
             Ok(info.read())
@@ -237,6 +275,14 @@ macro_rules! task_dir_impl_readonly {
 
 impl FsNodeOps for TaskDirectoryNode {
     task_dir_impl_readonly!();
+
+    // Revalidate direct children (`stat`, `fd`, `attr`, `task`, ...) against task liveness and
+    // credential changes. `DirEntry` creation prefers these parent ops over a child node's own
+    // `create_dir_entry_ops` (including `TaskListDirectory` for `/proc/<pid>/task`), which is safe
+    // because `/proc/<pid>`'s `check_access` already enforces `hidepid`.
+    fn create_child_dir_entry_ops(&self) -> Option<Box<dyn DirEntryOps>> {
+        Some(Box::new(TaskChildDirEntryOps { target: self.target.clone() }))
+    }
 
     fn create_file_ops(
         &self,
@@ -415,6 +461,18 @@ fn tid_directory(
     fs_node
 }
 
+/// Derives the symlink's mode from the mode in which the file was opened.
+///
+/// Readable and/or writable file descriptors also set execute permission on the symlink
+/// (0500 for O_RDONLY, 0300 for O_WRONLY, 0700 for O_RDWR, and 0000 for O_PATH).
+fn fd_symlink_mode(flags: OpenFlags) -> FileMode {
+    let mut access = Access::from_open_flags(flags);
+    if access.is_nontrivial() {
+        access |= Access::EXEC;
+    }
+    FileMode::IFLNK | access.user_mode()
+}
+
 /// Resolves the task, FD number, and open file for `fd_as_str` in `target`, returning `ENOENT` if
 /// `fd_as_str` is not a valid FD number, the task has exited (including unreaped zombies whose
 /// `FdTable` has been released), or the FD is no longer open.
@@ -427,6 +485,62 @@ fn resolve_open_fd(
     let files = task.files().map_err(|_| errno!(ENOENT))?;
     let file = files.get_allowing_opath(fd).map_err(|_| errno!(ENOENT))?;
     Ok((task, fd, file))
+}
+
+/// Resolves the task, FD number, and open file behind a `/proc/<pid>/{fd,fdinfo}/<fd>` `DirEntry`.
+///
+/// Returns `None` if the task has exited or the FD is no longer open, so that the caller evicts
+/// the entry.
+fn resolve_open_fd_entry(
+    target: &TaskContainer,
+    dir_entry: &DirEntry,
+) -> Option<(Arc<Task>, FdNumber, FileHandle)> {
+    resolve_open_fd(target, dir_entry.local_name(&RcuReadScope::new())).ok()
+}
+
+/// Revalidates `/proc/<pid>/fd/<fd>` symlinks against task and FD liveness, refreshing `uid`/`gid`
+/// and updating the symlink mode when the FD number now refers to a file opened with a different
+/// access mode (e.g. after `dup2()`, or `close()` and reopen).
+struct FdDirEntryOps {
+    target: TaskContainer,
+}
+
+impl DirEntryOps for FdDirEntryOps {
+    fn revalidate(&self, _current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
+        let Some((task, fd, file)) = resolve_open_fd_entry(&self.target, dir_entry) else {
+            return Ok(false);
+        };
+        let need_update = {
+            let creds = task.real_creds().euid_as_fscred();
+            let mode = fd_symlink_mode(file.flags());
+            let info = dir_entry.node.info();
+            info.uid != creds.uid || info.gid != creds.gid || info.mode != mode
+        };
+        if !need_update {
+            return Ok(true);
+        }
+        let Ok(running_state) = task.running_state() else {
+            return Ok(false);
+        };
+        let current_file = {
+            // Hold `running_state.files` across `update_info` so `unshare(CLONE_FILES)` cannot swap
+            // out the task's `FdTable` mid-update.
+            let files_guard = running_state.files.lock();
+            files_guard.as_ref().and_then(|files| {
+                dir_entry.node.update_info(|info| {
+                    // Re-read the FD and credentials so a stalled refresh cannot overwrite a newer
+                    // mode (e.g. after `dup2()`) or owner with a stale one.
+                    let current_file = files.table.get_allowing_opath(fd).ok()?;
+                    let creds = task.real_creds().euid_as_fscred();
+                    info.uid = creds.uid;
+                    info.gid = creds.gid;
+                    info.mode = fd_symlink_mode(current_file.flags());
+                    Some(current_file)
+                })
+            })
+        };
+        Ok(current_file.is_some())
+    }
 }
 
 /// `FdDirectory` implements the directory listing operations for a `proc/<pid>/fd` directory.
@@ -445,6 +559,10 @@ impl FdDirectory {
 
 impl FsNodeOps for FdDirectory {
     fs_node_impl_dir_readonly!();
+
+    fn create_child_dir_entry_ops(&self) -> Option<Box<dyn DirEntryOps>> {
+        Some(Box::new(FdDirEntryOps { target: self.target.clone() }))
+    }
 
     fn create_file_ops(
         &self,
@@ -467,14 +585,7 @@ impl FsNodeOps for FdDirectory {
     ) -> Result<FsNodeHandle, Errno> {
         // Make sure that the task is alive and the file descriptor exists before creating the node.
         let (task, fd, file) = resolve_open_fd(&self.target, name)?;
-        // Derive the symlink's mode from the mode in which the file was opened.
-        // Readable and/or writable file descriptors also set execute permission on the symlink
-        // (0500 for O_RDONLY, 0300 for O_WRONLY, 0700 for O_RDWR, and 0000 for O_PATH).
-        let mut access = Access::from_open_flags(file.flags());
-        if access.is_nontrivial() {
-            access |= Access::EXEC;
-        }
-        let mode = FileMode::IFLNK | access.user_mode();
+        let mode = fd_symlink_mode(file.flags());
         let target = self.target.clone();
         Ok(entry.node.fs().create_node_and_allocate_node_id(
             CallbackSymlinkNode::new(move || {
@@ -640,6 +751,10 @@ impl AttrDirectory {
 
 impl FsNodeOps for AttrDirectory {
     fs_node_impl_dir_readonly!();
+
+    fn create_child_dir_entry_ops(&self) -> Option<Box<dyn DirEntryOps>> {
+        Some(Box::new(TaskChildDirEntryOps { target: self.target.clone() }))
+    }
 
     fn create_file_ops(
         &self,
@@ -822,8 +937,9 @@ impl FsNodeOps for NsSymlinkNode {
     }
 }
 
-/// Revalidates `/proc/<pid>/ns` entries against task liveness and, for `<ns>:[<id>]` entries,
-/// ptrace access and namespace ID changes on unshare or setns.
+/// Revalidates `/proc/<pid>/ns` entries against task liveness. Link entries also refresh
+/// `uid`/`gid`; `<ns>:[<id>]` entries instead check ptrace access and namespace ID changes on
+/// unshare or setns.
 struct NsDirEntryOps {
     target: TaskContainer,
 }
@@ -838,7 +954,11 @@ impl DirEntryOps for NsDirEntryOps {
         let parsed = parse_ns_entry_name(dir_entry.local_name(&RcuReadScope::new()));
         match parsed {
             None => Ok(false),
-            Some((_ns_type, None)) => Ok(true),
+            Some((_ns_type, None)) => {
+                // Only the links follow the task's owner; `<ns>:[<id>]` entries stay root-owned.
+                update_task_node_info(&dir_entry.node, &task);
+                Ok(true)
+            }
             Some((ns_type, Some(id))) => {
                 // Linux requires ptrace access to read or follow a `/proc/<pid>/ns` link but not
                 // to look up the link itself (e.g. `lstat`). Starnix follows the link by looking
@@ -940,6 +1060,22 @@ impl FsNodeOps for NsDirectory {
     }
 }
 
+/// Revalidates `/proc/<pid>/fdinfo/<fd>` regular files against task and FD liveness,
+/// refreshing `uid`/`gid`.
+struct FdInfoDirEntryOps {
+    target: TaskContainer,
+}
+
+impl DirEntryOps for FdInfoDirEntryOps {
+    fn revalidate(&self, _current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
+        let Some((task, _fd, _file)) = resolve_open_fd_entry(&self.target, dir_entry) else {
+            return Ok(false);
+        };
+        update_task_node_info(&dir_entry.node, &task);
+        Ok(true)
+    }
+}
+
 /// `FdInfoDirectory` implements the directory listing operations for a `proc/<pid>/fdinfo`
 /// directory.
 ///
@@ -957,6 +1093,10 @@ impl FdInfoDirectory {
 
 impl FsNodeOps for FdInfoDirectory {
     fs_node_impl_dir_readonly!();
+
+    fn create_child_dir_entry_ops(&self) -> Option<Box<dyn DirEntryOps>> {
+        Some(Box::new(FdInfoDirEntryOps { target: self.target.clone() }))
+    }
 
     fn create_file_ops(
         &self,
@@ -2082,7 +2222,9 @@ impl BytesFileOps for ClearRefsFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{lookup_no_follow, spawn_kernel_with_procfs};
+    use crate::testing::{
+        lookup_no_follow, spawn_kernel_with_procfs, spawn_kernel_with_procfs_and_options,
+    };
     use assert_matches::assert_matches;
     use starnix_core::mm::DumpPolicy;
     use starnix_core::task::{ExitStatus, KernelFeatures};
@@ -2090,10 +2232,13 @@ mod tests {
         anon_test_file, create_task, map_memory_anywhere, spawn_kernel_and_run,
         spawn_kernel_with_features_and_run,
     };
-    use starnix_core::vfs::{LookupContext, NamespaceNode, SymlinkMode, VecOutputBuffer};
+    use starnix_core::vfs::fs_args::MountParams;
+    use starnix_core::vfs::{
+        FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecOutputBuffer,
+    };
     use starnix_uapi::auth::{CAP_DAC_OVERRIDE, Credentials};
     use starnix_uapi::signals::SIGCHLD;
-    use starnix_uapi::{SIG_IGN, gid_t, sigaction_t, uid_t};
+    use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, SIG_IGN, gid_t, sigaction_t, uid_t};
     use test_case::test_case;
 
     #[::fuchsia::test]
@@ -3170,10 +3315,70 @@ mod tests {
         .await;
     }
 
+    /// Returns the path of `name` in `current_task`'s own `/proc/<pid>` directory.
+    fn own_proc_path(current_task: &CurrentTask, name: &str) -> String {
+        format!("/proc/{}/{name}", current_task.get_pid())
+    }
+
     /// Adds a file opened with `flags` to `current_task`'s FD table and returns its FD.
     fn add_test_fd(current_task: &CurrentTask, flags: OpenFlags) -> FdNumber {
         let file = anon_test_file(current_task, Box::new(BytesFile::new(vec![])), flags);
         current_task.files().add(current_task, file, FdFlags::empty()).expect("add fd")
+    }
+
+    /// Makes `fd` refer to a new file opened with `flags`, and returns that file.
+    fn replace_test_fd(current_task: &CurrentTask, fd: FdNumber, flags: OpenFlags) -> FileHandle {
+        let file = anon_test_file(current_task, Box::new(BytesFile::new(vec![])), flags);
+        current_task.files().insert(current_task, fd, file.clone()).expect("insert fd");
+        file
+    }
+
+    /// Looks up `/proc/<pid>/fd/<fd>` for a new `O_RDONLY` FD, makes the FD refer to a file opened
+    /// with `flags` while holding the entry, and returns the mode of the entry that a second
+    /// lookup returns.
+    fn fd_mode_after_replace(current_task: &CurrentTask, flags: OpenFlags) -> FileMode {
+        let fd = add_test_fd(current_task, OpenFlags::RDONLY);
+        let path = own_proc_path(current_task, &format!("fd/{}", fd.raw()));
+        let _held = lookup_no_follow(current_task, &path).expect("lookup fd");
+        replace_test_fd(current_task, fd, flags);
+        lookup_no_follow(current_task, &path).expect("re-lookup fd").entry.node.info().mode
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_entry_reused_after_fd_replace() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let fd = add_test_fd(current_task, OpenFlags::RDONLY);
+            let path = own_proc_path(current_task, &format!("fd/{}", fd.raw()));
+            let held = lookup_no_follow(current_task, &path).expect("lookup fd");
+            replace_test_fd(current_task, fd, OpenFlags::RDWR);
+            let relookup = lookup_no_follow(current_task, &path).expect("re-lookup fd");
+            assert!(Arc::ptr_eq(&held.entry, &relookup.entry));
+        })
+        .await;
+    }
+
+    #[test_case(OpenFlags::RDWR, mode!(IFLNK, 0o700); "rdwr")]
+    #[test_case(OpenFlags::PATH, mode!(IFLNK, 0o000); "opath")]
+    #[::fuchsia::test]
+    async fn test_fd_entry_mode_follows_replaced_file(flags: OpenFlags, expected: FileMode) {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            assert_eq!(fd_mode_after_replace(current_task, flags), expected);
+        })
+        .await;
+    }
+
+    #[test_case("fd")]
+    #[test_case("fdinfo")]
+    #[::fuchsia::test]
+    async fn test_fd_dir_entry_relookup_after_close_fails(dir: &'static str) {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let fd = add_test_fd(current_task, OpenFlags::RDONLY);
+            let path = own_proc_path(current_task, &format!("{dir}/{}", fd.raw()));
+            let _held = lookup_no_follow(current_task, &path).expect("lookup entry");
+            current_task.files().close(fd).expect("close fd");
+            assert_matches!(lookup_no_follow(current_task, &path), Err(e) if e == errno!(ENOENT));
+        })
+        .await;
     }
 
     /// Creates a task with an open FD, looks up `/proc/<pid>/<subpath>` while it is alive, and
@@ -3228,6 +3433,104 @@ mod tests {
                 lookup_before_task_exit(current_task, reap, |fd| format!("fd/{}", fd.raw()));
             assert_matches!(held_link.readlink(current_task), Err(e) if e == expected);
         })
+        .await;
+    }
+
+    /// Looks up `path`, changes the creds with `set_distinct_creds` while holding the entry, and
+    /// returns the owner of the entry that a second lookup returns, without refreshing it on stat.
+    fn owner_after_relookup(current_task: &CurrentTask, path: &str) -> (uid_t, gid_t) {
+        let _held = lookup_no_follow(current_task, path).expect(path);
+        set_distinct_creds(current_task);
+        owner(&lookup_no_follow(current_task, path).expect(path))
+    }
+
+    #[test_case("stat"; "pid_stat")]
+    #[test_case("fd"; "fd_dir")]
+    #[test_case("ns/mnt"; "ns_link")]
+    #[test_case("attr/current"; "attr_entry")]
+    #[::fuchsia::test]
+    async fn test_pid_entry_owner_refreshes_on_relookup(subpath: &'static str) {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let path = own_proc_path(current_task, subpath);
+            assert_eq!(owner_after_relookup(current_task, &path), (2000, 2001));
+        })
+        .await;
+    }
+
+    #[test_case("fd")]
+    #[test_case("fdinfo")]
+    #[::fuchsia::test]
+    async fn test_fd_dir_entry_owner_refreshes_on_relookup(dir: &'static str) {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let fd = add_test_fd(current_task, OpenFlags::RDONLY);
+            let path = own_proc_path(current_task, &format!("{dir}/{}", fd.raw()));
+            assert_eq!(owner_after_relookup(current_task, &path), (2000, 2001));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_tid_dir_child_owner_refreshes_on_relookup() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let path =
+                own_proc_path(current_task, &format!("task/{}/stat", current_task.get_tid()));
+            assert_eq!(owner_after_relookup(current_task, &path), (2000, 2001));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_target_owner_stays_root_on_relookup() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let ns_id = current_task.fs().namespace().id;
+            let path = own_proc_path(current_task, &format!("ns/mnt:[{ns_id}]"));
+            assert_eq!(owner_after_relookup(current_task, &path), (0, 0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_tid_entry_relookup_after_thread_exit_fails() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let (tid_path, _held) = {
+                let thread = current_task
+                    .clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+                let tid_path = own_proc_path(current_task, &format!("task/{}", thread.get_tid()));
+                let held = lookup_no_follow(current_task, &tid_path).expect("lookup tid");
+                thread.write().set_exiting(ExitStatus::Exit(0));
+                (tid_path, held)
+            };
+            // The process is still alive, so this fails only if the entry has thread-scoped ops.
+            assert_matches!(
+                lookup_no_follow(current_task, &tid_path),
+                Err(e) if e == errno!(ENOENT)
+            );
+        })
+        .await;
+    }
+
+    fn hidepid_invisible_options() -> FileSystemOptions {
+        let params = MountParams::parse(b"hidepid=invisible".into()).expect("parse mount params");
+        FileSystemOptions { params, ..Default::default() }
+    }
+
+    #[::fuchsia::test]
+    async fn test_hidepid_invisible_hides_held_pid_dir() {
+        spawn_kernel_with_procfs_and_options(
+            KernelFeatures::default(),
+            hidepid_invisible_options(),
+            async move |current_task| {
+                let target_task = create_task(current_task.kernel(), "hidden_target");
+                let path = format!("/proc/{}", target_task.get_pid());
+                let _held = lookup_no_follow(current_task, &path).expect("lookup pid dir");
+                current_task.set_creds(Credentials::with_ids(1000, 1000));
+                assert_matches!(
+                    lookup_no_follow(current_task, &path),
+                    Err(e) if e == errno!(ENOENT)
+                );
+                target_task.write().set_exiting(ExitStatus::Exit(0));
+            },
+        )
         .await;
     }
 }

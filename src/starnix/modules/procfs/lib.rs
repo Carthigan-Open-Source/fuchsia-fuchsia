@@ -48,15 +48,18 @@ pub(crate) mod testing {
     use starnix_uapi::errors::Errno;
     use starnix_uapi::mount_flags::MountpointFlags;
 
-    /// Spawns a kernel with `features`, mounts a fresh procfs at `/proc`, and runs `f`.
-    pub(crate) async fn spawn_kernel_with_procfs<F>(features: KernelFeatures, f: F)
-    where
+    /// Spawns a kernel with `features`, mounts a fresh procfs at `/proc` with `options`, and runs
+    /// `f`.
+    pub(crate) async fn spawn_kernel_with_procfs_and_options<F>(
+        features: KernelFeatures,
+        options: FileSystemOptions,
+        f: F,
+    ) where
         F: AsyncFnOnce(&mut CurrentTask) + Send + Sync + 'static,
     {
         spawn_kernel_with_features_and_run(
             async move |current_task| {
-                let proc_fs = crate::proc_fs(current_task, FileSystemOptions::default())
-                    .expect("create procfs");
+                let proc_fs = crate::proc_fs(current_task, options).expect("create procfs");
                 let root = current_task.lookup_path_from_root("/".into()).expect("root");
                 let _ = root
                     .entry
@@ -73,6 +76,14 @@ pub(crate) mod testing {
             features,
         )
         .await;
+    }
+
+    /// Spawns a kernel with `features`, mounts a fresh procfs at `/proc`, and runs `f`.
+    pub(crate) async fn spawn_kernel_with_procfs<F>(features: KernelFeatures, f: F)
+    where
+        F: AsyncFnOnce(&mut CurrentTask) + Send + Sync + 'static,
+    {
+        spawn_kernel_with_procfs_and_options(features, FileSystemOptions::default(), f).await;
     }
 
     /// Looks up `path` from the root without following a trailing symlink.
