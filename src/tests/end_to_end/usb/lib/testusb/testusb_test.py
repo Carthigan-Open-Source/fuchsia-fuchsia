@@ -13,7 +13,9 @@ import errno
 import io
 import json
 import os
+import runpy
 import select
+import sys
 import tempfile
 import unittest
 from typing import Any
@@ -1527,6 +1529,16 @@ class TestCLI(unittest.TestCase):
         with patch("sys.stderr"):
             exit_code = main(["-c", "0"])
         self.assertEqual(exit_code, 1)
+
+    def test_cli_direct_main_execution(self) -> None:
+        with (
+            patch.object(sys, "argv", [cli.__file__, "--help"]),
+            patch("sys.stdout", new_callable=io.StringIO) as mock_stdout,
+            self.assertRaises(SystemExit) as cm,
+        ):
+            runpy.run_path(cli.__file__, run_name="__main__")
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("usage:", mock_stdout.getvalue())
 
 
 class TestUSBTestBackend(unittest.TestCase):
