@@ -1081,8 +1081,11 @@ Fastboot::BlobImageWriter::BlobImageWriter(fidl::ClientEnd<fuchsia_io::File> ima
 }
 
 Fastboot::BlobImageWriter::~BlobImageWriter() {
-  sync_thread_.request_stop();
-  cv_.notify_one();
+  if (sync_thread_.joinable()) {
+    sync_thread_.request_stop();
+    cv_.notify_one();
+    sync_thread_.join();
+  }
 }
 
 zx::result<> Fastboot::BlobImageWriter::EnsureSize(uint64_t new_size) {
@@ -1108,8 +1111,10 @@ zx::result<> Fastboot::BlobImageWriter::CheckSyncError() {
 zx::result<> Fastboot::BlobImageWriter::JoinSyncThread() {
   if (sync_thread_.joinable()) {
     sync_thread_.request_stop();
+    cv_.notify_one();
     sync_thread_.join();
   }
+  std::lock_guard lock(mutex_);
   return sync_error_ ? *sync_error_ : zx::ok();
 }
 

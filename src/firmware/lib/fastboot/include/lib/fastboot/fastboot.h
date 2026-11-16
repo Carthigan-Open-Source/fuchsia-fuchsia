@@ -179,9 +179,9 @@ class Fastboot::BlobImageWriter {
 
   std::mutex mutex_;
   std::condition_variable_any cv_;
-  std::jthread sync_thread_;
   bool sync_requested_ = false;
   std::optional<zx::result<>> sync_error_ = std::nullopt;
+  std::jthread sync_thread_;
 };
 
 }  // namespace fastboot
