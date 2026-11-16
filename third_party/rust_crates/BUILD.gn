@@ -2274,13 +2274,13 @@ if (!(current_os == "fuchsia")) {
 
 if (!(current_os == "fuchsia")) {
   group("signal-hook") {
-    public_deps = [ ":signal-hook-v0_4_5" ]
+    public_deps = [ ":signal-hook-v0_4_6" ]
   }
 }
 
 if (!(current_os == "fuchsia")) {
-  group("signal-hook-0.4.5") {
-    public_deps = [ ":signal-hook-v0_4_5" ]
+  group("signal-hook-0.4.6") {
+    public_deps = [ ":signal-hook-v0_4_6" ]
   }
 }
 
@@ -21424,18 +21424,18 @@ rustc_library("signal-hook-v0_3_18") {
   applicable_licenses = [ ":signal-hook-v0_3_18.license" ]
 }
 
-license("signal-hook-v0_4_5.license") {
+license("signal-hook-v0_4_6.license") {
   public_package_name = "signal_hook"
   license_files = [
-    "//third_party/rust_crates/vendor/signal-hook-0.4.5/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/signal-hook-0.4.5/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/signal-hook-0.4.6/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/signal-hook-0.4.6/LICENSE-MIT",
   ]
 }
 
-rustc_library("signal-hook-v0_4_5") {
+rustc_library("signal-hook-v0_4_6") {
   crate_name = "signal_hook"
-  source_root = "//third_party/rust_crates/vendor/signal-hook-0.4.5/src/lib.rs"
-  output_name = "signal_hook-5ccdaf4bf123f592"
+  source_root = "//third_party/rust_crates/vendor/signal-hook-0.4.6/src/lib.rs"
+  output_name = "signal_hook-5af438983867beae"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -21449,8 +21449,8 @@ rustc_library("signal-hook-v0_4_5") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=5ccdaf4bf123f592",
-    "-Cextra-filename=-5ccdaf4bf123f592",
+    "-Cmetadata=5af438983867beae",
+    "-Cextra-filename=-5af438983867beae",
     "--cfg=feature=\"channel\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"iterator\"",
@@ -21458,7 +21458,7 @@ rustc_library("signal-hook-v0_4_5") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":signal-hook-v0_4_5.license" ]
+  applicable_licenses = [ ":signal-hook-v0_4_6.license" ]
 }
 
 license("signal-hook-mio-v0_2_5.license") {
