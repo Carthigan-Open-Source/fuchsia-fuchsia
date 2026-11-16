@@ -372,8 +372,9 @@ pub struct KMutexGuard<
 > {
     // Safety invariant: When `Some(ptr)`, `ptr` points to a valid, initialized `KMutex<Class, M>`
     // currently held exclusively by the calling thread, whose `GuardState` is active in `state` at
-    // this pinned slot's address, and whose storage remains live continuously until the final
-    // `release()` / `Drop` call returns (including across any `call_unlocked` window). Stored as
+    // this pinned slot's address, and whose storage remains live for as long as `from_raw`
+    // requires (through the final `release()` / `Drop`, including across any `call_unlocked`
+    // window, subject to what the policy documents for `release_raw`). Stored as
     // `NonNull` rather than `&'a KMutex` so `from_raw` / `*_unbounded` with `'a = 'static` do not
     // fabricate a `'static` Rust reference to a shorter-lived allocation (such as a `RefPtr`).
     mutex: Option<NonNull<KMutex<Class, M>>>,
@@ -420,10 +421,16 @@ impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> KMutexGuard<'a
     /// # Safety
     ///
     /// - `mutex` must be non-null, properly aligned, and point to an initialized
-    ///   `KMutex<Class, M>` that remains valid continuously until the final
-    ///   [`release`](Self::release) or `Drop` of this acquisition returns (including across any
-    ///   temporary unlock in [`call_unlocked`](Self::call_unlocked)) and for the duration of any
-    ///   borrows derived from `'a` or its [`LockToken`].
+    ///   `KMutex<Class, M>` that stays valid:
+    ///   1. while this acquisition is held, including for the whole of any
+    ///      [`call_unlocked`](Self::call_unlocked), which borrows `*mutex` across its release and
+    ///      reacquire;
+    ///   2. for the duration of any borrows derived from `'a` or its [`LockToken`]; and
+    ///   3. until the final [`release`](Self::release) or `Drop` of this acquisition returns.
+    ///
+    ///   The final release goes through [`LockPolicy::release_raw`] with no reference to `*mutex`
+    ///   held across it, so the third requirement is replaced by whatever weaker requirement `P`
+    ///   documents, directly or by delegation, for its `release_raw`.
     /// - All acquisition and release-ordering preconditions of `P` (such as thread blockability,
     ///   disabled interrupts, or stack-LIFO release for interrupt-saving policies) must be upheld.
     ///
@@ -658,12 +665,16 @@ impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> KMutexGuard<'a
     #[inline]
     pub fn release(self: Pin<&mut Self>) {
         // SAFETY: `state` is pinned in place, and when `self.mutex` is `Some(mutex_ptr)`,
-        // `mutex_ptr` points to a valid `KMutex` held under `self.state` that stays live until
-        // `P::release` returns.
+        // `mutex_ptr` points to a valid `KMutex` held under `self.state` that stays live for as
+        // long as `P::release_raw` requires. The raw lock is passed by pointer, and no reference to
+        // the `KMutex` is formed (it is `repr(transparent)` over its raw lock, so the pointer is
+        // cast), because a guard created by `from_raw` may be the only thing keeping the mutex
+        // alive, in which case it can be destroyed by another thread as soon as the release is
+        // published.
         unsafe {
             let me = self.get_unchecked_mut();
             if let Some(mutex_ptr) = me.mutex.take() {
-                P::release(&mutex_ptr.as_ref().mutex, &mut me.state);
+                P::release_raw(mutex_ptr.cast::<M>(), &mut me.state);
             }
         }
     }
@@ -712,7 +723,7 @@ impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> KMutexGuard<'a
 
         // SAFETY: `me.state` is pinned in place and `me.mutex` is valid while held. `RetrackGuard`
         // borrows only `mutex_ref.mutex` and `me.state` (disjoint from `me.token`) and guarantees
-        // `P::retrack` runs even if `f` unwinds before `KMutexGuard::drop` calls `P::release`.
+        // `P::retrack` runs even if `f` unwinds before `KMutexGuard::drop` releases the lock.
         unsafe {
             let me = self.get_unchecked_mut();
             let mutex_ptr = me.mutex.expect("cannot call_untracked on a released KMutexGuard");
@@ -790,9 +801,9 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> KMutexGuard<'a
     ///
     /// # Safety
     ///
-    /// If `src` holds a lock, its underlying `KMutex` must remain valid continuously until the
-    /// final `release()` or `Drop` of this acquisition returns and for the duration of any borrows
-    /// derived from `'a` or its [`LockToken`].
+    /// If `src` holds a lock, its underlying `KMutex` must remain valid for this acquisition as
+    /// [`from_raw`](Self::from_raw) requires, and for the duration of any borrows derived from
+    /// `'a` or its [`LockToken`].
     #[inline]
     unsafe fn move_init_from(
         src: Pin<&mut KMutexGuard<'_, Class, M, P>>,
@@ -831,9 +842,9 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> KMutexGuard<'a
     ///
     /// # Safety
     ///
-    /// If `src` holds a lock, its underlying `KMutex` must remain valid continuously until the
-    /// final `release()` or `Drop` of this acquisition returns and for the duration of any borrows
-    /// derived from `'a` or its [`LockToken`].
+    /// If `src` holds a lock, its underlying `KMutex` must remain valid for this acquisition as
+    /// [`from_raw`](Self::from_raw) requires, and for the duration of any borrows derived from
+    /// `'a` or its [`LockToken`].
     #[inline]
     unsafe fn move_into_slot(
         mut self: Pin<&mut Self>,
@@ -877,8 +888,8 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> KMutexGuard<'a
     ///
     /// # Safety
     ///
-    /// The underlying `KMutex` held by `adoptable` must remain valid continuously until the final
-    /// [`release`](Self::release) or `Drop` of this acquisition returns (including across any
+    /// The underlying `KMutex` held by `adoptable` must remain valid for this acquisition as
+    /// [`from_raw`](Self::from_raw) requires (through its final release, including across any
     /// temporary unlock in [`call_unlocked`](Self::call_unlocked)) and for the duration of any
     /// borrows derived from `'a` or its [`LockToken`].
     ///
@@ -943,8 +954,8 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> KMutexGuard<'a
     ///
     /// # Safety
     ///
-    /// The underlying `KMutex` must remain valid continuously until the final
-    /// [`Adoptable::release`] or `Drop` of this acquisition returns (including across any
+    /// The underlying `KMutex` must remain valid for this acquisition as
+    /// [`from_raw`](Self::from_raw) requires (through its final release, including across any
     /// temporary unlock in [`Adoptable::call_unlocked`]) and for the duration of any borrows
     /// derived from `'b` or its [`LockToken`].
     ///
@@ -1070,10 +1081,16 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> Adoptable<'a, 
     /// # Safety
     ///
     /// - `mutex` must be non-null, properly aligned, and point to an initialized
-    ///   `KMutex<Class, M>` that remains valid continuously until the final
-    ///   [`release`](Self::release) or `Drop` of this acquisition returns (including across any
-    ///   temporary unlock in [`call_unlocked`](Self::call_unlocked)) and for the duration of any
-    ///   borrows derived from `'a` or its [`LockToken`].
+    ///   `KMutex<Class, M>` that stays valid:
+    ///   1. while this acquisition is held, including for the whole of any
+    ///      [`call_unlocked`](Self::call_unlocked), which borrows `*mutex` across its release and
+    ///      reacquire;
+    ///   2. for the duration of any borrows derived from `'a` or its [`LockToken`]; and
+    ///   3. until the final [`release`](Self::release) or `Drop` of this acquisition returns.
+    ///
+    ///   The final release goes through [`LockPolicy::release_raw`] with no reference to `*mutex`
+    ///   held across it, so the third requirement is replaced by whatever weaker requirement `P`
+    ///   documents, directly or by delegation, for its `release_raw`.
     /// - All acquisition preconditions of `P` (such as thread blockability or disabled interrupts)
     ///   must be upheld.
     ///
@@ -1129,8 +1146,8 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> Adoptable<'a, 
     ///
     /// # Safety
     ///
-    /// The underlying `KMutex` must remain valid continuously until the final
-    /// [`release`](Self::release) or `Drop` of this acquisition returns (including across any
+    /// The underlying `KMutex` must remain valid for this acquisition as
+    /// [`from_raw`](Self::from_raw) requires (through its final release, including across any
     /// temporary unlock in [`call_unlocked`](Self::call_unlocked)) and for the duration of any
     /// borrows derived from `'a` or its [`LockToken`].
     ///
@@ -1163,8 +1180,8 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> Adoptable<'a, 
     ///
     /// # Safety
     ///
-    /// If `other` holds a lock, the underlying `KMutex` must remain valid continuously until the
-    /// final [`release`](Self::release) or `Drop` of this acquisition returns (including across
+    /// If `other` holds a lock, the underlying `KMutex` must remain valid for this acquisition
+    /// as [`from_raw`](Self::from_raw) requires (through its final release, including across
     /// any temporary unlock in [`call_unlocked`](Self::call_unlocked)) and for the duration of any
     /// borrows derived from `'a` or its [`LockToken`].
     #[inline]
@@ -1192,8 +1209,8 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> Adoptable<'a, 
     ///
     /// # Safety
     ///
-    /// The underlying `KMutex` must remain valid continuously until the final
-    /// [`release`](Self::release) or `Drop` of this acquisition returns (including across any
+    /// The underlying `KMutex` must remain valid for this acquisition as
+    /// [`from_raw`](Self::from_raw) requires (through its final release, including across any
     /// temporary unlock in [`call_unlocked`](Self::call_unlocked)) and for the duration of any
     /// borrows derived from `'a` or its [`LockToken`].
     ///
@@ -1224,8 +1241,8 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> Adoptable<'a, 
     ///
     /// # Safety
     ///
-    /// If `other` holds a lock, the underlying `KMutex` must remain valid continuously until the
-    /// final [`release`](Self::release) or `Drop` of this acquisition returns (including across
+    /// If `other` holds a lock, the underlying `KMutex` must remain valid for this acquisition
+    /// as [`from_raw`](Self::from_raw) requires (through its final release, including across
     /// any temporary unlock in [`call_unlocked`](Self::call_unlocked)) and for the duration of any
     /// borrows derived from `'a` or its [`LockToken`].
     #[inline]
@@ -1806,6 +1823,7 @@ impl<'a, Class1: LockClass, Class2: LockClass, M1: RawLock, M2: RawLock, P: Excl
 mod tests {
     use super::*;
     use crate::{KCell, RawMutex, guarded};
+    use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
     use lockdep::LockClass;
     use pin_init::{pin_init, stack_pin_init};
 
@@ -3295,6 +3313,279 @@ mod tests {
         assert!(res_untracked.is_err());
         assert!(!mu.raw_mutex().held.load(core::sync::atomic::Ordering::Relaxed));
         assert!(!mu.raw_mutex().tracked.load(core::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_guard_releases_through_release_raw() {
+        #[pin_init::pin_data]
+        struct CountingLock {
+            held: AtomicBool,
+            raw_releases: AtomicU32,
+            ref_releases: AtomicU32,
+        }
+
+        impl CountingLock {
+            /// Returns the number of releases through `release_raw` and through `release`.
+            fn releases(&self) -> (u32, u32) {
+                (
+                    self.raw_releases.load(Ordering::Relaxed),
+                    self.ref_releases.load(Ordering::Relaxed),
+                )
+            }
+        }
+
+        struct CountingPolicy;
+
+        // SAFETY: Single-threaded test mock asserting strict acquire/release pairing.
+        unsafe impl LockPolicy<CountingLock> for CountingPolicy {
+            type AcquireArgs = ();
+            type GuardState = ();
+
+            unsafe fn acquire(lock: &CountingLock, _state: &mut (), _args: ()) {
+                assert!(!lock.held.swap(true, Ordering::Acquire));
+            }
+
+            unsafe fn reacquire(lock: &CountingLock, _state: &mut ()) {
+                assert!(!lock.held.swap(true, Ordering::Acquire));
+            }
+
+            unsafe fn release(lock: &CountingLock, _state: &mut ()) {
+                let _ = lock.ref_releases.fetch_add(1, Ordering::Relaxed);
+                assert!(lock.held.swap(false, Ordering::Release));
+            }
+
+            unsafe fn release_raw(lock: NonNull<CountingLock>, _state: &mut ()) {
+                // SAFETY: The test keeps the lock alive for the whole call.
+                let lock = unsafe { lock.as_ref() };
+                let _ = lock.raw_releases.fetch_add(1, Ordering::Relaxed);
+                assert!(lock.held.swap(false, Ordering::Release));
+            }
+        }
+
+        // SAFETY: Single-threaded test mock enforcing exclusive ownership.
+        unsafe impl ExclusiveLockPolicy<CountingLock> for CountingPolicy {}
+
+        // SAFETY: `CountingPolicy` has `GuardState = ()` and no stack-LIFO state.
+        unsafe impl crate::AdoptableLockPolicy<CountingLock> for CountingPolicy {}
+
+        // SAFETY: Non-zero size and unique address per instance.
+        unsafe impl RawLock for CountingLock {
+            type DefaultPolicy = CountingPolicy;
+
+            unsafe fn init(
+                _class_id: *const core::ffi::c_void,
+            ) -> impl PinInit<Self, core::convert::Infallible> {
+                pin_init!(Self {
+                    held: AtomicBool::new(false),
+                    raw_releases: AtomicU32::new(0),
+                    ref_releases: AtomicU32::new(0),
+                })
+            }
+
+            fn as_mut_ptr(&self) -> *mut core::ffi::c_void {
+                core::ptr::from_ref(self).cast_mut().cast()
+            }
+        }
+
+        stack_pin_init!(let mu = KMutex::<MyClass, CountingLock>::init());
+
+        // Dropping a guard and releasing it explicitly both go through `release_raw`, so the
+        // guard holds no reference to the lock across the release.
+        {
+            lock!(let _g = mu.lock());
+        }
+        assert_eq!(mu.raw_mutex().releases(), (1, 0));
+        {
+            lock!(let mut g = mu.lock());
+            g.as_mut().release();
+            assert_eq!(mu.raw_mutex().releases(), (2, 0));
+        }
+        assert_eq!(mu.raw_mutex().releases(), (2, 0));
+
+        // A temporary unlock reacquires the same lock, so it may borrow it for the release.
+        {
+            lock!(let mut g = mu.lock());
+            g.as_mut().call_unlocked(|| ());
+        }
+        assert_eq!(mu.raw_mutex().releases(), (3, 1));
+
+        // An `Adoptable` releases the same way as a guard.
+        {
+            lock!(let mut a = mu.lock_adoptable());
+            a.as_mut().release();
+        }
+        assert_eq!(mu.raw_mutex().releases(), (4, 1));
+
+        // `LockdepTracked` forwards `release_raw` to the wrapped lock's policy.
+        stack_pin_init!(
+            let tracked = KMutex::<MyClass, crate::LockdepTracked<CountingLock>>::init()
+        );
+        {
+            lock!(let _g = tracked.lock());
+        }
+        assert_eq!(tracked.raw_mutex().releases(), (1, 0));
+
+        // So does `OrderedLockPolicy`, which needs a nestable lock class.
+        struct NestableClass;
+        impl LockClass for NestableClass {
+            const ID: *mut core::ffi::c_void = core::ptr::null_mut();
+            const FLAGS: lockdep::LockFlags = lockdep::LOCK_FLAGS_NESTABLE;
+        }
+        stack_pin_init!(
+            let ordered = KMutex::<NestableClass, crate::LockdepTracked<CountingLock>>::init()
+        );
+        {
+            lock!(
+                let _g = ordered.lock_policy_with::<crate::OrderedLockPolicy<CountingPolicy>>(0)
+            );
+        }
+        assert_eq!(ordered.raw_mutex().releases(), (1, 0));
+    }
+
+    /// A guard made by `from_raw` may be the only thing keeping its mutex alive, so the mutex can
+    /// be destroyed as soon as the release is published. Model that with a policy whose
+    /// `release_raw` makes the mutex's memory inaccessible before it returns: any access that the
+    /// guard or `LockdepTracked` made to the mutex after forwarding the release would fault.
+    #[test]
+    fn test_from_raw_guard_does_not_access_mutex_after_release() {
+        static REVOKED: AtomicU32 = AtomicU32::new(0);
+
+        #[pin_init::pin_data]
+        struct RevokingLock {
+            held: AtomicBool,
+            // The mapping containing this lock, which `RevokingPolicy::release_raw` protects.
+            map: AtomicPtr<u8>,
+            map_len: AtomicUsize,
+        }
+
+        struct RevokingPolicy;
+
+        // SAFETY: Single-threaded test mock asserting strict acquire/release pairing.
+        unsafe impl LockPolicy<RevokingLock> for RevokingPolicy {
+            type AcquireArgs = ();
+            type GuardState = ();
+
+            unsafe fn acquire(lock: &RevokingLock, _state: &mut (), _args: ()) {
+                assert!(!lock.held.swap(true, Ordering::Acquire));
+            }
+
+            unsafe fn reacquire(lock: &RevokingLock, _state: &mut ()) {
+                assert!(!lock.held.swap(true, Ordering::Acquire));
+            }
+
+            unsafe fn release(lock: &RevokingLock, _state: &mut ()) {
+                // The caller borrows the lock for the whole call, so it stays accessible.
+                assert!(lock.held.swap(false, Ordering::Release));
+            }
+
+            unsafe fn release_raw(lock: NonNull<RevokingLock>, _state: &mut ()) {
+                // SAFETY: The lock is valid until the release is published by the `swap`, where
+                // this reference ends.
+                let (map, map_len) = unsafe {
+                    let lock = lock.as_ref();
+                    let map = lock.map.load(Ordering::Relaxed);
+                    let map_len = lock.map_len.load(Ordering::Relaxed);
+                    assert!(lock.held.swap(false, Ordering::Release));
+                    (map, map_len)
+                };
+                // The release is published. Make the mutex inaccessible, standing in for another
+                // thread destroying it: from here on, any access to it faults.
+                //
+                // SAFETY: `map_mutex` created this mapping, and nothing may access the mutex
+                // after its final release.
+                assert_eq!(unsafe { libc::mprotect(map.cast(), map_len, libc::PROT_NONE) }, 0);
+                let _ = REVOKED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // SAFETY: Single-threaded test mock enforcing exclusive ownership.
+        unsafe impl ExclusiveLockPolicy<RevokingLock> for RevokingPolicy {}
+
+        // SAFETY: Non-zero size and unique address per instance.
+        unsafe impl RawLock for RevokingLock {
+            type DefaultPolicy = RevokingPolicy;
+
+            unsafe fn init(
+                _class_id: *const core::ffi::c_void,
+            ) -> impl PinInit<Self, core::convert::Infallible> {
+                pin_init!(Self {
+                    held: AtomicBool::new(false),
+                    map: AtomicPtr::new(core::ptr::null_mut()),
+                    map_len: AtomicUsize::new(0),
+                })
+            }
+
+            fn as_mut_ptr(&self) -> *mut core::ffi::c_void {
+                core::ptr::from_ref(self).cast_mut().cast()
+            }
+        }
+
+        /// Initializes a mutex in a page of its own and records the mapping in the `RevokingLock`
+        /// it wraps. The page is never unmapped, so its address stays inaccessible once
+        /// `release_raw` has protected it.
+        fn map_mutex<M: RawLock>(
+            revoking_lock: fn(&M) -> &RevokingLock,
+        ) -> *const KMutex<MyClass, M> {
+            // SAFETY: `sysconf` has no preconditions.
+            let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+            assert!(core::mem::size_of::<KMutex<MyClass, M>>() <= page_size);
+            // SAFETY: Mapping new anonymous memory has no preconditions.
+            let map = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    page_size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(map, libc::MAP_FAILED);
+            let mutex = map.cast::<KMutex<MyClass, M>>();
+            // SAFETY: `mutex` is a valid, page-aligned, uninitialized slot that never moves.
+            let Ok(()) = unsafe { KMutex::<MyClass, M>::init().__pinned_init(mutex) };
+            // SAFETY: `*mutex` was just initialized, and this reference ends with this function.
+            let lock = revoking_lock(unsafe { &*mutex }.raw_mutex());
+            lock.map.store(map.cast(), Ordering::Relaxed);
+            lock.map_len.store(page_size, Ordering::Relaxed);
+            mutex
+        }
+
+        // Dropping the guard makes the mutex inaccessible from inside `release_raw`.
+        let mutex = map_mutex::<RevokingLock>(|lock| lock);
+        {
+            lock!(let _g = {
+                // SAFETY: `*mutex` is initialized and stays valid until its release is
+                // published, which is all that `RevokingPolicy::release_raw` requires.
+                unsafe { KMutexGuard::<MyClass, RevokingLock>::from_raw(mutex) }
+            });
+        }
+        assert_eq!(REVOKED.load(Ordering::Relaxed), 1);
+
+        // So does releasing it explicitly, after which dropping the guard does nothing.
+        let mutex = map_mutex::<RevokingLock>(|lock| lock);
+        {
+            lock!(let mut g = {
+                // SAFETY: As above.
+                unsafe { KMutexGuard::<MyClass, RevokingLock>::from_raw(mutex) }
+            });
+            g.as_mut().release();
+            assert_eq!(REVOKED.load(Ordering::Relaxed), 2);
+        }
+        assert_eq!(REVOKED.load(Ordering::Relaxed), 2);
+
+        // `LockdepTracked` does not access the mutex after forwarding the release either.
+        let mutex = map_mutex::<crate::LockdepTracked<RevokingLock>>(|tracked| tracked);
+        {
+            lock!(let _g = {
+                // SAFETY: As above; `LockdepTracked` documents that it requires no more of the
+                // mutex than the policy of the lock it wraps.
+                unsafe {
+                    KMutexGuard::<MyClass, crate::LockdepTracked<RevokingLock>>::from_raw(mutex)
+                }
+            });
+        }
+        assert_eq!(REVOKED.load(Ordering::Relaxed), 3);
     }
 
     #[test]

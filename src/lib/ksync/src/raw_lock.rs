@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use core::ffi::c_void;
+use core::ptr::NonNull;
 use pin_init::PinInit;
 
 /// Trait defining a policy for how a lock should be acquired and released. A given `RawLock` may
@@ -14,7 +15,7 @@ use pin_init::PinInit;
 /// Implementors must guarantee that:
 /// 1. [`acquire`](Self::acquire) and [`reacquire`](Self::reacquire) establish synchronization
 ///    (shared or exclusive mutual exclusion) on `lock` until the matching
-///    [`release`](Self::release) call completes.
+///    [`release`](Self::release) or [`release_raw`](Self::release_raw) call completes.
 /// 2. The split sequences ([`pre_validate`](Self::pre_validate) followed by
 ///    [`post_validate_acquire`](Self::post_validate_acquire), and
 ///    [`pre_reacquire`](Self::pre_reacquire) followed by
@@ -29,6 +30,12 @@ use pin_init::PinInit;
 ///    without calling [`release`](Self::release). Policies whose `GuardState` is registered by
 ///    address or has non-trivial drop semantics must override the default `core::mem::take`
 ///    implementation.
+/// 4. [`release_raw`](Self::release_raw) releases the lock exactly as
+///    [`release`](Self::release) does. If an implementation documents a weaker requirement on
+///    how long the lock must stay valid than "until the call returns", callers rely on that for
+///    memory safety: the implementation must then neither access `*lock` nor hold a reference
+///    to it beyond what it documents. An implementation whose `release` forwards to
+///    `release_raw` must override `release_raw`, as the default forwards the other way.
 pub unsafe trait LockPolicy<L: RawLock> {
     /// Arguments passed when acquiring the lock under this policy.
     type AcquireArgs: Default + Copy;
@@ -189,6 +196,34 @@ pub unsafe trait LockPolicy<L: RawLock> {
     /// 2. The caller must guarantee that the current thread actually holds `lock` under this
     ///    acquisition.
     unsafe fn release(lock: &L, state: &mut Self::GuardState);
+
+    /// Releases the raw synchronization lock through a pointer, restoring the state.
+    ///
+    /// Once a release has been published (the lock has become available to other threads),
+    /// another thread may acquire, release and destroy the lock before the releasing call
+    /// returns. [`release`](Self::release) borrows the lock for the whole call, so it cannot be
+    /// used when nothing but the lock hold itself keeps the lock alive. The final release of a
+    /// `KMutexGuard` (and so of an `Adoptable`) goes through this method instead, with no
+    /// reference to the lock held across the call.
+    ///
+    /// The default implementation forwards to [`release`](Self::release) and therefore still
+    /// requires `*lock` to outlive the call. A policy for a lock that may be destroyed as soon as
+    /// it is released overrides this method and documents the weaker requirement it supports.
+    ///
+    /// # Safety
+    ///
+    /// 1. `lock` must satisfy the requirements of [`NonNull::as_ref`] when this is called, and
+    ///    `*lock` must stay valid until the call returns, unless the implementation documents a
+    ///    weaker requirement (typically that the lock may be destroyed by a thread that acquires
+    ///    it after this release makes it available).
+    /// 2. The requirements of [`release`](Self::release) on `state` and on the current thread
+    ///    holding the lock apply.
+    #[inline]
+    unsafe fn release_raw(lock: NonNull<L>, state: &mut Self::GuardState) {
+        // SAFETY: The caller guarantees `lock` is valid for the whole call, as this
+        // implementation does not document otherwise, and upholds the `release` contract.
+        unsafe { Self::release(lock.as_ref(), state) }
+    }
 }
 
 /// Marker subtrait for [`LockPolicy`] implementations that enforce exclusive mutual exclusion.
@@ -197,7 +232,7 @@ pub unsafe trait LockPolicy<L: RawLock> {
 ///
 /// In addition to [`LockPolicy`], implementors must guarantee exclusive mutual exclusion
 /// (at most one thread may hold the lock at a time) between acquisition and
-/// [`release`](LockPolicy::release).
+/// [`release`](LockPolicy::release) or [`release_raw`](LockPolicy::release_raw).
 pub unsafe trait ExclusiveLockPolicy<L: RawLock>: LockPolicy<L> {}
 
 /// Marker subtrait for [`ExclusiveLockPolicy`] implementations whose active acquisitions can be
@@ -224,8 +259,8 @@ pub unsafe trait AdoptableLockPolicy<L: RawLock>: ExclusiveLockPolicy<L> {}
 ///
 /// Implementors must guarantee that when [`try_acquire`](Self::try_acquire) returns `true`,
 /// exclusive mutual exclusion on `lock` is established until the matching
-/// [`release`](LockPolicy::release) call completes, and when it returns `false`, `state` holds no
-/// acquired lock or active lockdep registration.
+/// [`release`](LockPolicy::release) or [`release_raw`](LockPolicy::release_raw) call completes,
+/// and when it returns `false`, `state` holds no acquired lock or active lockdep registration.
 pub unsafe trait TryLockPolicy<L: RawLock>: ExclusiveLockPolicy<L> {
     /// Attempts to acquire the raw synchronization lock without blocking.
     ///

@@ -281,6 +281,18 @@ mod ksync_tests {
                 <CriticalMutexOrderedPolicy as ksync::LockPolicy<_>>::release(lock, state);
             }
         }
+
+        unsafe fn release_raw(
+            lock: core::ptr::NonNull<TrackedCriticalMutex>,
+            state: &mut Self::GuardState,
+        ) {
+            // SAFETY: The caller upholds `LockPolicy::release_raw`'s contract as documented by
+            // `CriticalMutexOrderedPolicy`; `state` is as for `release`. Forwarding by pointer
+            // keeps this wrapper from borrowing the lock across the release.
+            unsafe {
+                <CriticalMutexOrderedPolicy as ksync::LockPolicy<_>>::release_raw(lock, state);
+            }
+        }
     }
 
     // SAFETY: `LostOrderPolicy` delegates lock acquisition and release to

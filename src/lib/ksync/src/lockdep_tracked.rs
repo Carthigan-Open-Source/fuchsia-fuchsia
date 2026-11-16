@@ -8,6 +8,7 @@ use crate::raw_lock::{
 };
 use core::ffi::c_void;
 use core::marker::PhantomData;
+use core::ptr::NonNull;
 use pin_init::{PinInit, pin_data, pin_init};
 
 #[cfg(feature = "lock_dep")]
@@ -391,6 +392,22 @@ unsafe impl<
 
     #[inline]
     unsafe fn release(lock: &LockdepTracked<L, LP, LOCK_FLAGS>, state: &mut Self::GuardState) {
+        // SAFETY: Caller upholds the `LockPolicy::release` contract, and `lock` is valid for the
+        // whole call.
+        unsafe { Self::release_raw(NonNull::from(lock), state) }
+    }
+
+    /// Does not access `*lock` after forwarding to `P::release_raw`.
+    ///
+    /// # Safety
+    ///
+    /// As for [`LockPolicy::release_raw`], except that `*lock` only needs to remain valid for as
+    /// long as `P::release_raw` requires of the wrapped lock.
+    #[inline]
+    unsafe fn release_raw(
+        lock: NonNull<LockdepTracked<L, LP, LOCK_FLAGS>>,
+        state: &mut Self::GuardState,
+    ) {
         #[cfg(feature = "lock_dep")]
         // SAFETY: The caller guarantees `state` holds the active, tracked `GuardState` (from
         // `acquire`, `try_acquire`, `reacquire`, or `move_state` with `LOCK_FLAGS`) and that the
@@ -398,9 +415,15 @@ unsafe impl<
         unsafe {
             lockdep_release(&state.entry, LOCK_FLAGS);
         }
-        // SAFETY: Caller upholds the `LockPolicy::release` contract.
+        // SAFETY: `lock` is valid here, as the release has not been published yet. The wrapped
+        // lock is projected to by offsetting the pointer to the `lock` field, which stays within
+        // `*lock`, so no reference to `*lock` is formed, and `*lock` is not accessed again.
+        // Caller upholds the `LockPolicy::release_raw` contract.
         unsafe {
-            P::release(&lock.lock, &mut state.state);
+            let raw = lock
+                .byte_add(core::mem::offset_of!(LockdepTracked<L, LP, LOCK_FLAGS>, lock))
+                .cast::<L>();
+            P::release_raw(raw, &mut state.state);
         }
     }
 }
@@ -597,6 +620,22 @@ unsafe impl<
 
     #[inline]
     unsafe fn release(lock: &LockdepTracked<L, LP, LOCK_FLAGS>, state: &mut Self::GuardState) {
+        // SAFETY: Caller upholds the `LockPolicy::release` contract, and `lock` is valid for the
+        // whole call.
+        unsafe { Self::release_raw(NonNull::from(lock), state) }
+    }
+
+    /// Does not access `*lock` after forwarding to `P::release_raw`.
+    ///
+    /// # Safety
+    ///
+    /// As for [`LockPolicy::release_raw`], except that `*lock` only needs to remain valid for as
+    /// long as `P::release_raw` requires of the wrapped lock.
+    #[inline]
+    unsafe fn release_raw(
+        lock: NonNull<LockdepTracked<L, LP, LOCK_FLAGS>>,
+        state: &mut Self::GuardState,
+    ) {
         #[cfg(feature = "lock_dep")]
         // SAFETY: The caller guarantees `state` holds the active, tracked `GuardState` (from
         // `acquire`, `reacquire`, or `move_state` with `LOCK_FLAGS`) and that the current thread
@@ -604,9 +643,15 @@ unsafe impl<
         unsafe {
             lockdep_release(&state.entry, LOCK_FLAGS);
         }
-        // SAFETY: Caller upholds the `LockPolicy::release` contract.
+        // SAFETY: `lock` is valid here, as the release has not been published yet. The wrapped
+        // lock is projected to by offsetting the pointer to the `lock` field, which stays within
+        // `*lock`, so no reference to `*lock` is formed, and `*lock` is not accessed again.
+        // Caller upholds the `LockPolicy::release_raw` contract.
         unsafe {
-            P::release(&lock.lock, &mut state.state);
+            let raw = lock
+                .byte_add(core::mem::offset_of!(LockdepTracked<L, LP, LOCK_FLAGS>, lock))
+                .cast::<L>();
+            P::release_raw(raw, &mut state.state);
         }
     }
 }
@@ -832,6 +877,24 @@ macro_rules! impl_lockdep_tracked_lock_policy {
                     <$crate::LockdepTracked<$l, $policy, LOCK_FLAGS> as $crate::LockPolicy<
                         $crate::LockdepTracked<$l, $lp, LOCK_FLAGS>,
                     >>::release(lock, state);
+                }
+            }
+
+            /// Forwards to the `release_raw` of the `LockdepTracked` policy this delegates to.
+            ///
+            /// # Safety
+            ///
+            /// As for that `release_raw`.
+            #[inline]
+            unsafe fn release_raw(
+                lock: ::core::ptr::NonNull<$crate::LockdepTracked<$l, $lp, LOCK_FLAGS>>,
+                state: &mut Self::GuardState,
+            ) {
+                // SAFETY: Caller upholds the `LockPolicy::release_raw` contract.
+                unsafe {
+                    <$crate::LockdepTracked<$l, $policy, LOCK_FLAGS> as $crate::LockPolicy<
+                        $crate::LockdepTracked<$l, $lp, LOCK_FLAGS>,
+                    >>::release_raw(lock, state);
                 }
             }
         }
