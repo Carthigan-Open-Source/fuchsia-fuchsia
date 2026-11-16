@@ -142,6 +142,17 @@ class UfsUtilTest : public zxtest::Test,
     completer.ReplySuccess();
   }
 
+  void SendUicCommand(::fuchsia_hardware_ufs::wire::UicCommand* request,
+                      SendUicCommandCompleter::Sync& completer) override {
+    last_uic_command_ = *request;
+    ++uic_command_count_;
+    if (uic_error_ != ZX_OK) {
+      completer.ReplyError(uic_error_);
+      return;
+    }
+    completer.ReplySuccess(uic_result_);
+  }
+
   void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override { FAIL(); }
 
   // Configures per-type descriptor bytes returned by `ReadDescriptor`. Types not configured here
@@ -180,6 +191,10 @@ class UfsUtilTest : public zxtest::Test,
   std::optional<fuchsia_hardware_ufs::wire::QueryErrorCode> query_error_;
   uint8_t flag_value_ = 0;
   uint32_t attr_value_ = 0;
+  uint32_t uic_result_ = 0;
+  zx_status_t uic_error_ = ZX_OK;
+  fuchsia_hardware_ufs::wire::UicCommand last_uic_command_{};
+  size_t uic_command_count_ = 0;
   async::Loop loop_;
 };
 
@@ -543,6 +558,105 @@ TEST_F(UfsUtilTest, ReadFlagPrintsPermanentlyDisableFwUpdateName) {
   zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-flag", "-t", "0x0b"});
   ASSERT_OK(output);
   EXPECT_EQ("fPermanentlyDisableFwUpdate : 0\n", *output);
+}
+
+TEST_F(UfsUtilTest, DmeGet) {
+  // PA_MaxRxHSGear (0x1587) is defined in MIPI UniPro Specification v2.0
+  uic_result_ = 0x4;
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "dme-get", "-i", "0x1587"});
+  ASSERT_OK(output);
+  EXPECT_EQ("0x1587 : 0x4\n", *output);
+  ASSERT_EQ(1u, uic_command_count_);
+  EXPECT_EQ(fuchsia_hardware_ufs::wire::UicCommandOpcode::kDmeGet, last_uic_command_.opcode);
+  EXPECT_EQ(0x15870000u, last_uic_command_.argument[0]);
+  EXPECT_EQ(0u, last_uic_command_.argument[1]);
+  EXPECT_EQ(0u, last_uic_command_.argument[2]);
+}
+
+TEST_F(UfsUtilTest, DmeGetSelectorLongOption) {
+  // PA_MaxRxHSGear (0x1587) is defined in MIPI UniPro Specification v2.0
+  ASSERT_OK(RunCommand({"ufsutil", "<device>", "dme-get", "--id", "0x1587", "--selector", "1"}));
+  ASSERT_EQ(1u, uic_command_count_);
+  EXPECT_EQ(fuchsia_hardware_ufs::wire::UicCommandOpcode::kDmeGet, last_uic_command_.opcode);
+  EXPECT_EQ(0x15870001u, last_uic_command_.argument[0]);
+}
+
+TEST_F(UfsUtilTest, DmeGetMissingID) {
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "dme-get"}), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(0u, uic_command_count_);
+}
+
+TEST_F(UfsUtilTest, DmeGetDriverError) {
+  uic_error_ = ZX_ERR_NOT_SUPPORTED;
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "dme-get", "-i", "0x1587"}),
+                ZX_ERR_NOT_SUPPORTED);
+}
+
+TEST_F(UfsUtilTest, DmePeerGet) {
+  // PA_Peer_TX_LCC_Enable (0x155F) is defined in MIPI UniPro Specification v2.0
+  ASSERT_OK(RunCommand({"ufsutil", "<device>", "dme-get", "-i", "0x155F", "--peer"}));
+  ASSERT_EQ(1u, uic_command_count_);
+  EXPECT_EQ(fuchsia_hardware_ufs::wire::UicCommandOpcode::kDmePeerGet, last_uic_command_.opcode);
+  EXPECT_EQ(0x155F0000u, last_uic_command_.argument[0]);
+}
+
+TEST_F(UfsUtilTest, DmeSet) {
+  // PA_TActivate (0x15A8) is defined in MIPI UniPro Specification v2.0. The driver only accepts
+  // volatile DME_SET of allowlisted attributes such as this one.
+  zx::result<std::string> output =
+      RunCommand({"ufsutil", "<device>", "dme-set", "-i", "0x15A8", "-v", "0x3"});
+  ASSERT_OK(output);
+  EXPECT_TRUE(output->empty());
+  ASSERT_EQ(1u, uic_command_count_);
+  EXPECT_EQ(fuchsia_hardware_ufs::wire::UicCommandOpcode::kDmeSet, last_uic_command_.opcode);
+  EXPECT_EQ(0x15A80000u, last_uic_command_.argument[0]);
+  EXPECT_EQ(0u, last_uic_command_.argument[1]);  // AttrSetType: volatile
+  EXPECT_EQ(0x3u, last_uic_command_.argument[2]);
+}
+
+TEST_F(UfsUtilTest, DmePeerSet) {
+  // PA_TActivate (0x15A8) is defined in MIPI UniPro Specification v2.0
+  ASSERT_OK(RunCommand({"ufsutil", "<device>", "dme-set", "-i", "0x15A8", "--peer", "-v", "0"}));
+  ASSERT_EQ(1u, uic_command_count_);
+  EXPECT_EQ(fuchsia_hardware_ufs::wire::UicCommandOpcode::kDmePeerSet, last_uic_command_.opcode);
+  EXPECT_EQ(0x15A80000u, last_uic_command_.argument[0]);
+  EXPECT_EQ(0u, last_uic_command_.argument[1]);  // AttrSetType: volatile
+  EXPECT_EQ(0u, last_uic_command_.argument[2]);
+}
+
+TEST_F(UfsUtilTest, DmeSetDriverError) {
+  uic_error_ = ZX_ERR_ACCESS_DENIED;
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "dme-set", "-i", "0x1587", "-v", "0"}),
+                ZX_ERR_ACCESS_DENIED);
+}
+
+TEST_F(UfsUtilTest, DmeSetStaticOptionRejected) {
+  // Static (non-volatile) DME_SET is not supported by the driver, so the option is not offered.
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "dme-set", "-i", "0x15A8", "-S", "-v", "0"}),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(0u, uic_command_count_);
+}
+
+TEST_F(UfsUtilTest, DmeSetMissingValue) {
+  // PA_MaxRxHSGear (0x1587) is defined in MIPI UniPro Specification v2.0
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "dme-set", "-i", "0x1587"}),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(0u, uic_command_count_);
+}
+
+TEST_F(UfsUtilTest, DmeSetOutOfRangeAttrId) {
+  // 65536 is out of range for uint16_t.
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "dme-set", "-i", "65536", "-v", "0"}),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(0u, uic_command_count_);
+}
+
+TEST_F(UfsUtilTest, DmeSetOutOfRangeSelector) {
+  // 65536 is out of range for uint16_t.
+  EXPECT_STATUS(
+      RunCommand({"ufsutil", "<device>", "dme-set", "-i", "0x1587", "-s", "65536", "-v", "0"}),
+      ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(0u, uic_command_count_);
 }
 
 }  // namespace ufsutil

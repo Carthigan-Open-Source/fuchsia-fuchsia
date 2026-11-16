@@ -10,12 +10,11 @@
 
 #include <cstdint>
 #include <ostream>
-#include <string>
 #include <unordered_map>
-#include <variant>
 
-using OptionValue = std::variant<uint32_t, std::string>;
+#include "common.h"
 
+namespace ufsutil {
 zx::result<> HandleReadDescriptor(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
                                   const std::unordered_map<uint32_t, OptionValue>& options,
                                   std::ostream& out, std::ostream& err);
@@ -47,5 +46,6 @@ zx::result<> HandleReadAttribute(const fidl::WireSyncClient<fuchsia_hardware_ufs
 zx::result<> HandleWriteAttribute(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
                                   const std::unordered_map<uint32_t, OptionValue>& options,
                                   std::ostream& out, std::ostream& err);
+}  // namespace ufsutil
 
 #endif  // SRC_DEVICES_BLOCK_BIN_UFSUTIL_QUERY_H_

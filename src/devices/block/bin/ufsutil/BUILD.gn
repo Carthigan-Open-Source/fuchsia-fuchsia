@@ -42,11 +42,14 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 executable("ufsutil") {
   sources = [
+    "common.h",
     "main.cc",
     "query.cc",
     "query.h",
     "ufsutil.cc",
     "ufsutil.h",
+    "uic.cc",
+    "uic.h",
   ]
   deps = [
     "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
@@ -58,11 +61,14 @@ executable("ufsutil") {
 
 cc_test_executable("ufsutil-test-bin") {
   sources = [
+    "common.h",
     "query.cc",
     "query.h",
     "ufsutil-test.cc",
     "ufsutil.cc",
     "ufsutil.h",
+    "uic.cc",
+    "uic.h",
   ]
   output_name = "ufsutil-test"
   deps = [

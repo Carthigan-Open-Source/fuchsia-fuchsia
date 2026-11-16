@@ -19,11 +19,11 @@
 #include <type_traits>
 #include <vector>
 
-#include <safemath/safe_conversions.h>
-
+#include "common.h"
 #include "src/lib/files/file.h"
 
 namespace fufs = fuchsia_hardware_ufs::wire;
+namespace ufsutil {
 namespace {
 struct DescriptorField {
   std::string_view name;
@@ -511,15 +511,6 @@ void PrintDescriptor(std::ostream& out, fufs::DescriptorType type,
   }
 }
 
-inline bool CheckRequiredOption(const std::unordered_map<uint32_t, OptionValue>& options, char opt,
-                                const char* long_opt, std::ostream& err) {
-  if (!options.contains(opt)) {
-    err << std::format("error: missing required option -{:c}/--{}\n", opt, long_opt);
-    return false;
-  }
-  return true;
-}
-
 template <typename T>
 zx::result<> ExecuteOperation(
     const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
@@ -533,30 +524,21 @@ zx::result<> ExecuteOperation(
 
   fidl::Arena arena;
   auto id = fufs::Identifier::Builder(arena);
-  id.index(0).selector(0);
 
-  auto set_option_if_valid = [&](char opt, auto setter) -> bool {
-    if (options.contains(opt)) {
-      auto value = std::get<uint32_t>(options.at(opt));
-      if (safemath::IsValueInRangeForNumericType<uint8_t>(value)) {
-        setter(static_cast<uint8_t>(value));
-      } else {
-        err << std::format("error: invalid argument: '-{:c}'\n", opt);
-        return false;
-      }
-    }
-    return true;
-  };
-
-  if (!set_option_if_valid('i', [&](uint8_t v) { id.index(v); })) {
+  uint8_t index = 0;
+  if (!GetOptionAs<uint8_t>(options, 'i', index, err)) {
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
+  id.index(index);
 
-  if (!set_option_if_valid('s', [&](uint8_t v) { id.selector(v); })) {
+  uint8_t selector = 0;
+  if (!GetOptionAs<uint8_t>(options, 's', selector, err)) {
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
+  id.selector(selector);
+
   uint8_t type_value = 0;
-  if (!set_option_if_valid('t', [&](uint8_t v) { type_value = v; })) {
+  if (!GetOptionAs<uint8_t>(options, 't', type_value, err)) {
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
@@ -904,3 +886,5 @@ zx::result<> HandleWriteAttribute(const fidl::WireSyncClient<fuchsia_hardware_uf
         return HandleFidlResult(result, "error: failed to write attribute.", err);
       });
 }
+
+}  // namespace ufsutil

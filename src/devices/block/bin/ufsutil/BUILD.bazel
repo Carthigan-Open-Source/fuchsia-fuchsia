@@ -17,11 +17,14 @@ test_suite(
 fx_cc_binary(
     name = "ufsutil",
     srcs = [
+        "common.h",
         "main.cc",
         "query.cc",
         "query.h",
         "ufsutil.cc",
         "ufsutil.h",
+        "uic.cc",
+        "uic.h",
     ],
     deps = [
         "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
@@ -34,11 +37,14 @@ fx_cc_binary(
 fx_cc_test_binary(
     name = "ufsutil-test-bin",
     srcs = [
+        "common.h",
         "query.cc",
         "query.h",
         "ufsutil.cc",
         "ufsutil.h",
         "ufsutil-test.cc",
+        "uic.cc",
+        "uic.h",
     ],
     gn_output_name = "ufsutil-test",
     # Packaged into :ufsutil-test below; do not run bare.

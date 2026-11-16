@@ -19,6 +19,7 @@
 #include <utility>
 
 #include "query.h"
+#include "uic.h"
 
 namespace ufsutil {
 namespace {
@@ -42,6 +43,22 @@ constexpr char kWriteDescUsageMessage[] = QUERY_REQUEST_COMMAND_USAGE_MESSAGE(
     "  [--file=<FILE_PATH>, -f <FILE_PATH>]  (required by the configuration descriptor)\n");
 constexpr char kWriteAttributeUsageMessage[] =
     QUERY_REQUEST_COMMAND_USAGE_MESSAGE("write-attr", "  [--value=<NUM>, -v <NUM>]\n");
+constexpr char kDmeGetUsageMessage[] =
+    "Usage: ufsutil <device> dme-get [options]\n"
+    "options:\n"
+    "  [--id=<NUM>, -i <NUM>]          ID of the attribute (required)\n"
+    "  [--selector=<NUM>, -s <NUM>]    GenSelectorIndex (default = 0)\n"
+    "  [--peer, -p]                    Access to peer UniPort (default: local)\n";
+constexpr char kDmeSetUsageMessage[] =
+    "Usage: ufsutil <device> dme-set [options]\n"
+    "options:\n"
+    "  [--id=<NUM>, -i <NUM>]          ID of the attribute (required)\n"
+    "  [--selector=<NUM>, -s <NUM>]    GenSelectorIndex (default = 0)\n"
+    "  [--peer, -p]                    Access to peer UniPort (default: local)\n"
+    "  [--value=<NUM>, -v <NUM>]       (required)\n"
+    "\n"
+    "Only volatile values of the attributes allowed by the driver (e.g. PA_TActivate,\n"
+    "PA_Granularity) can be set.\n";
 
 using CommandHandler = std::function<zx::result<>(
     const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>&,
@@ -77,6 +94,25 @@ const struct option kWriteDescriptorOptions[] = {
     {.name = nullptr, .has_arg = 0, .flag = nullptr, .val = 0},
 };
 
+const char* kDmeGetShortOptions = "hi:s:p";
+const struct option kDmeGetLongOptions[] = {
+    {.name = "help", .has_arg = no_argument, .flag = nullptr, .val = 'h'},
+    {.name = "id", .has_arg = required_argument, .flag = nullptr, .val = 'i'},
+    {.name = "selector", .has_arg = required_argument, .flag = nullptr, .val = 's'},
+    {.name = "peer", .has_arg = no_argument, .flag = nullptr, .val = 'p'},
+    {.name = nullptr, .has_arg = 0, .flag = nullptr, .val = 0},
+};
+
+const char* kDmeSetShortOptions = "hi:s:v:p";
+const struct option kDmeSetLongOptions[] = {
+    {.name = "help", .has_arg = no_argument, .flag = nullptr, .val = 'h'},
+    {.name = "id", .has_arg = required_argument, .flag = nullptr, .val = 'i'},
+    {.name = "selector", .has_arg = required_argument, .flag = nullptr, .val = 's'},
+    {.name = "value", .has_arg = required_argument, .flag = nullptr, .val = 'v'},
+    {.name = "peer", .has_arg = no_argument, .flag = nullptr, .val = 'p'},
+    {.name = nullptr, .has_arg = 0, .flag = nullptr, .val = 0},
+};
+
 enum class UfsCommand : uint8_t {
   READ_DESC,
   WRITE_DESC,
@@ -86,6 +122,8 @@ enum class UfsCommand : uint8_t {
   TOGGLE_FLAG,
   READ_ATTR,
   WRITE_ATTR,
+  DME_GET,
+  DME_SET,
 };
 
 struct CommandDefinition {
@@ -171,7 +209,8 @@ zx::result<std::optional<ParsedCommand>> ParseCommand(int argc, char** argv, std
       case 'v': {
         if (cmd->second.command_type == UfsCommand::WRITE_DESC) {
           result.options[opt] = optarg;
-        } else if (cmd->second.command_type == UfsCommand::WRITE_ATTR) {
+        } else if (cmd->second.command_type == UfsCommand::WRITE_ATTR ||
+                   cmd->second.command_type == UfsCommand::DME_SET) {
           auto val = ParseStrToUint32(optarg);
           if (!val) {
             err << std::format("error: invalid argument for -{:c}\n", static_cast<char>(opt));
@@ -180,6 +219,10 @@ zx::result<std::optional<ParsedCommand>> ParseCommand(int argc, char** argv, std
           result.options[opt] = *val;
         }
       } break;
+      case 'p':
+        // Flag option: presence is what matters.
+        result.options[opt] = 0u;
+        break;
       default:
         break;
     }
@@ -252,6 +295,22 @@ void Initialize() {
                    .short_opts = kWriteAttributeShortOptions,
                    .handler = HandleWriteAttribute,
                    .helpMessage = kWriteAttributeUsageMessage});
+  registerCommand(
+      "dme-get",
+      {.command_type = UfsCommand::DME_GET,
+       .description = "Retrieve UniPro and M-PHY attributes of the local or peer UniPort.\n",
+       .long_opts = kDmeGetLongOptions,
+       .short_opts = kDmeGetShortOptions,
+       .handler = HandleDmeGet,
+       .helpMessage = kDmeGetUsageMessage});
+  registerCommand(
+      "dme-set",
+      {.command_type = UfsCommand::DME_SET,
+       .description = "Configure UniPro and M-PHY attributes of the local or peer UniPort.\n",
+       .long_opts = kDmeSetLongOptions,
+       .short_opts = kDmeSetShortOptions,
+       .handler = HandleDmeSet,
+       .helpMessage = kDmeSetUsageMessage});
 }
 
 void PrintUsage(std::ostream& out) {
