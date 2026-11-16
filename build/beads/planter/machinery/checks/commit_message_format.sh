@@ -1045,6 +1045,19 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             f"Use '{pref_subj}'{alt_note}. {hint}")
 
     test_lines = [(i + 1, l) for i, l in enumerate(lines) if l.startswith("Test:")]
+    valid_fx_lint_cmds = (
+        "fx lint",
+        "fx lint --fail-level warning",
+        "fx lint --fail-level=warning",
+        "fx lint -- --fail-level warning",
+        "fx lint -- --fail-level=warning",
+    )
+    has_valid_fx_lint = any(
+        l[len("Test:") :].strip() in valid_fx_lint_cmds for _, l in test_lines
+    )
+    orchestrator_verify_b2g_re = re.compile(
+        r"^fx\s+(?:host-tool\s+)?shac\s+check\s+--only(?:=|\s+)verify_bazel2gn$"
+    )
     for ln, l in test_lines:
         cmd = l[len("Test:"):].strip()
         if re.search(r"\bfx bazel (build|test|run|query|cquery)\b", cmd) and "--config=" not in cmd:
@@ -1064,25 +1077,24 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     add("test_footer_redundant_label", ln,
                         f"`Test:` footer label `@//{pkg}:{name}` repeats the package name.",
                         f"Write `@//{pkg}` instead of `@//{pkg}:{name}` (without repeating `:{name}`).")
-        if (
+        # Allow the orchestrator-appended `fx host-tool shac check --only verify_bazel2gn`
+        # footer when a valid `Test: fx lint` line is already present in the commit message.
+        is_accompanied_verify_b2g = has_valid_fx_lint and bool(
+            orchestrator_verify_b2g_re.match(cmd)
+        )
+        if not is_accompanied_verify_b2g and (
             re.search(r"\bfx bazel2gn\b", cmd)
             or re.search(r"verify_bazel2gn", cmd)
             or re.search(r"\bshac\s+check\b", cmd)
-            or (
-                re.search(r"\bfx\s+lint\b", cmd)
-                and cmd
-                not in (
-                    "fx lint",
-                    "fx lint --fail-level warning",
-                    "fx lint --fail-level=warning",
-                    "fx lint -- --fail-level warning",
-                    "fx lint -- --fail-level=warning",
-                )
-            )
+            or (re.search(r"\bfx\s+lint\b", cmd) and cmd not in valid_fx_lint_cmds)
         ):
-            add("test_footer_bazel2gn_form", ln,
+            add(
+                "test_footer_bazel2gn_form",
+                ln,
                 f"`Test:` footer `{cmd}` verifies bazel2gn/shac in a narrower or indirect form.",
-                "Use the single line `Test: fx lint` (runs `verify_bazel2gn` and all other shac checks).")
+                "Include `Test: fx lint` in the commit message and `CoderReport.test_footers` "
+                "(runs `verify_bazel2gn` and all other shac checks).",
+            )
         # Reject `:all` in `fx bazel build` footers: `:all` silently skips incompatible
         # targets (such as host-only `ffx_plugin`/`ffx_tool`/`HOST_OS_CONSTRAINTS` targets
         # under `--config=fuchsia_platform`) instead of verifying explicit migrated targets.
