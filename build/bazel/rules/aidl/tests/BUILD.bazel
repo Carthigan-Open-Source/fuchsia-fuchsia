@@ -1,0 +1,513 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests of the `aidl()`, `aidl_cpp()`, `aidl_ndk()`, and `aidl_rust()` macros."""
+
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/aidl:aidl.bzl", "aidl", "aidl_cpp", "aidl_ndk", "aidl_rust")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:defs.bzl", "analysis_failure_test")
+load(
+    ":aidl_test.bzl",
+    "aidl_cc_info_test",
+    "aidl_gen_action_test",
+    "aidl_library_info_test",
+    "aidl_rust_glue_action_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# Analysis tests run in the host configuration by //build/bazel/rules/tests:quick_tests.
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":base_aidl_cpp_action_test",
+        ":base_aidl_info_test",
+        ":child_aidl_cpp_action_test",
+        ":child_aidl_cpp_cc_info_test",
+        ":child_aidl_ndk_action_test",
+        ":child_aidl_ndk_cc_info_test",
+        ":child_aidl_rust_action_test",
+        ":child_aidl_rust_glue_test",
+        ":missing_base_failure_test",
+        ":missing_hash_file_failure_test",
+        ":outside_base_failure_test",
+        ":root_rel_aidl_cpp_action_test",
+        ":rust_empty_inputs_failure_test",
+        ":stability_without_version_failure_test",
+        ":unstructured_cpp_action_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# Executed in the host configuration by //build/bazel/rules/tests:host_tests.
+test_suite(
+    name = "host_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tests = [
+        ":aidl_cc_host_test",
+        ":aidl_rust_host_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# Built for Fuchsia by //build/bazel/rules/tests:quick_build_only_tests.
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":aidl_cc_test",
+        ":aidl_rust_test",
+        ":bootstrap_cpp_lib",
+        ":bootstrap_cpp_lib_include",
+        ":child_aidl_ndk",
+        ":root_rel_cpp_lib",
+        ":unstructured_cpp_lib",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+py_binary(
+    name = "mock_aidl_gen",
+    srcs = ["mock_aidl_gen.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+fx_cc_library(
+    name = "stub_binder_cc",
+    testonly = True,
+    srcs = ["stub_binder.cc"],
+    hdrs = ["stub_binder.h"],
+)
+
+rustc_library(
+    name = "stub_binder_rust",
+    testonly = True,
+    srcs = ["stub_binder.rs"],
+    crate_name = "binder",
+    edition = "2024",
+)
+
+# Parent AIDL library generated for all backends (`cpp`, `ndk`, `rust`).
+aidl(
+    name = "base_aidl",
+    testonly = True,
+    aidl_gen = ":mock_aidl_gen",
+    base = "aidl",
+    cc_runtime_deps = [":stub_binder_cc"],
+    parcelables = ["aidl/test/base/BaseData.aidl"],
+    rust_runtime_deps = [
+        ":stub_binder_rust",
+        "//third_party/rust_crates/vendor:static_assertions",
+    ],
+)
+
+# Child AIDL library exercising deps, stability, version, parcelables, interfaces,
+# and custom rust_crate_name.
+aidl(
+    name = "child_aidl",
+    testonly = True,
+    aidl_gen = ":mock_aidl_gen",
+    backends = [
+        "cpp",
+        "ndk",
+        "rust",
+    ],
+    base = "aidl",
+    cc_runtime_deps = [":stub_binder_cc"],
+    interfaces = ["aidl/test/pkg/ITestService.aidl"],
+    parcelables = ["aidl/test/pkg/ChildParcelable.aidl"],
+    rust_runtime_deps = [
+        ":stub_binder_rust",
+        "//third_party/rust_crates/vendor:static_assertions",
+    ],
+    stability = "vintf",
+    version = "2",
+    deps = [":base_aidl"],
+)
+
+# Standalone `aidl_rust` with explicit `rust_crate_name` and `bases`.
+aidl_rust(
+    name = "custom_rust_aidl",
+    testonly = True,
+    aidl_gen = ":mock_aidl_gen",
+    bases = ["aidl"],
+    hash_files = ["aidl/.hash"],
+    interfaces = ["aidl/test/pkg/ITestService.aidl"],
+    parcelables = ["aidl/test/pkg/ChildParcelable.aidl"],
+    rust_crate_name = "custom_rust_crate",
+    stability = "vintf",
+    version = "2",
+    runtime_deps = [
+        ":stub_binder_rust",
+        "//third_party/rust_crates/vendor:static_assertions",
+    ],
+    deps = [":base_aidl_rust"],
+)
+
+# Standalone `aidl_cpp` with `is_bootstrap = True` (no C++ compilation or runtime deps).
+aidl_cpp(
+    name = "bootstrap_cpp_lib",
+    testonly = True,
+    aidl_gen = ":mock_aidl_gen",
+    base = "aidl",
+    is_bootstrap = True,
+    parcelables = ["aidl/test/base/BaseData.aidl"],
+)
+
+# AIDL file directly under `base` (empty sub_directory).
+aidl_cpp(
+    name = "root_rel_cpp_lib",
+    testonly = True,
+    aidl_gen = ":mock_aidl_gen",
+    base = "aidl",
+    is_bootstrap = True,
+    parcelables = ["aidl/Root.aidl"],
+)
+
+# Standalone `aidl_cpp` with `structured = False`, `bases`, `deps`, and an `I<lower>` parcelable.
+aidl_cpp(
+    name = "unstructured_cpp_lib",
+    testonly = True,
+    aidl_gen = ":mock_aidl_gen",
+    bases = ["aidl"],
+    interfaces = ["aidl/test/pkg/ITestService.aidl"],
+    parcelables = [
+        "aidl/test/pkg/ChildParcelable.aidl",
+        "aidl/test/pkg/IpConfig.aidl",
+    ],
+    structured = False,
+    runtime_deps = [":stub_binder_cc"],
+    deps = [":base_aidl_cpp"],
+)
+
+# Standalone `aidl_ndk` exercising `deps`.
+aidl_ndk(
+    name = "standalone_ndk_lib",
+    testonly = True,
+    aidl_gen = ":mock_aidl_gen",
+    base = "aidl",
+    interfaces = ["aidl/test/pkg/ITestService.aidl"],
+    parcelables = ["aidl/test/pkg/ChildParcelable.aidl"],
+    stability = "vintf",
+    version = "2",
+    runtime_deps = [":stub_binder_cc"],
+    deps = [":base_aidl_ndk"],
+)
+
+# Compile and run tests against generated C++, NDK, and Rust bindings.
+fx_cc_test_binary(
+    name = "aidl_cc_test",
+    srcs = ["aidl_test.cc"],
+    deps = [
+        ":child_aidl_cpp",
+        ":standalone_ndk_lib",
+    ],
+)
+
+host_test(
+    name = "aidl_cc_host_test",
+    binary = ":aidl_cc_test",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+rustc_test(
+    name = "aidl_rust_test",
+    srcs = ["aidl_test.rs"],
+    edition = "2024",
+    deps = [
+        ":child_aidl_rust",
+        ":custom_rust_aidl",
+    ],
+)
+
+wrap_host_rust_test(
+    name = "aidl_rust_host_test",
+    binary_name = "aidl_rust_test",
+)
+
+# Analysis tests.
+aidl_library_info_test(
+    name = "base_aidl_info_test",
+    expected_bases = ["aidl"],
+    expected_name = "base_aidl",
+    expected_transitive_files = ["aidl/test/base/BaseData.aidl"],
+    target_under_test = ":base_aidl",
+)
+
+aidl_gen_action_test(
+    name = "base_aidl_cpp_action_test",
+    expected_aidl_gen_flags = [
+        "--lang=cpp",
+        "--min_sdk_version=31",
+        "--structured",
+    ],
+    expected_bases = [
+        "build/bazel/rules/aidl/tests/aidl",
+        "third_party/android/platform/frameworks/native/aidl/binder",
+    ],
+    expected_input_short_paths = [
+        "build/bazel/rules/aidl/tests/aidl/test/base/BaseData.aidl",
+    ],
+    expected_output_short_paths = [
+        "build/bazel/rules/aidl/tests/base_aidl_cpp_aidl/include/test/base/BaseData.h",
+        "build/bazel/rules/aidl/tests/base_aidl_cpp_aidl/include/test/base/BnBaseData.h",
+        "build/bazel/rules/aidl/tests/base_aidl_cpp_aidl/include/test/base/BpBaseData.h",
+        "build/bazel/rules/aidl/tests/base_aidl_cpp_aidl/src/test/base/BaseData.cpp",
+    ],
+    target_under_test = ":base_aidl_cpp_aidl",
+)
+
+aidl_gen_action_test(
+    name = "child_aidl_cpp_action_test",
+    expect_deps_flag = True,
+    expected_aidl_gen_flags = [
+        "--lang=cpp",
+        "--min_sdk_version=31",
+        "--stability=vintf",
+        "--structured",
+    ],
+    expected_bases = [
+        "build/bazel/rules/aidl/tests/aidl",
+        "third_party/android/platform/frameworks/native/aidl/binder",
+    ],
+    expected_input_short_paths = [
+        "build/bazel/rules/aidl/tests/aidl/.hash",
+        "build/bazel/rules/aidl/tests/aidl/test/base/BaseData.aidl",
+        "build/bazel/rules/aidl/tests/aidl/test/pkg/ChildParcelable.aidl",
+        "build/bazel/rules/aidl/tests/aidl/test/pkg/ITestService.aidl",
+    ],
+    expected_output_short_paths = [
+        "build/bazel/rules/aidl/tests/child_aidl_cpp_aidl/include/test/pkg/ChildParcelable.h",
+        "build/bazel/rules/aidl/tests/child_aidl_cpp_aidl/include/test/pkg/BnChildParcelable.h",
+        "build/bazel/rules/aidl/tests/child_aidl_cpp_aidl/include/test/pkg/BpChildParcelable.h",
+        "build/bazel/rules/aidl/tests/child_aidl_cpp_aidl/src/test/pkg/ChildParcelable.cpp",
+        "build/bazel/rules/aidl/tests/child_aidl_cpp_aidl/include/test/pkg/ITestService.h",
+        "build/bazel/rules/aidl/tests/child_aidl_cpp_aidl/include/test/pkg/BnTestService.h",
+        "build/bazel/rules/aidl/tests/child_aidl_cpp_aidl/include/test/pkg/BpTestService.h",
+        "build/bazel/rules/aidl/tests/child_aidl_cpp_aidl/src/test/pkg/ITestService.cpp",
+    ],
+    expected_version = "2",
+    target_under_test = ":child_aidl_cpp_aidl",
+)
+
+aidl_gen_action_test(
+    name = "child_aidl_ndk_action_test",
+    expect_deps_flag = True,
+    expected_aidl_gen_flags = [
+        "--lang=ndk",
+        "--min_sdk_version=31",
+        "--stability=vintf",
+        "--structured",
+    ],
+    expected_bases = [
+        "build/bazel/rules/aidl/tests/aidl",
+        "third_party/android/platform/frameworks/native/aidl/binder",
+    ],
+    expected_input_short_paths = [
+        "build/bazel/rules/aidl/tests/aidl/.hash",
+        "build/bazel/rules/aidl/tests/aidl/test/base/BaseData.aidl",
+        "build/bazel/rules/aidl/tests/aidl/test/pkg/ChildParcelable.aidl",
+        "build/bazel/rules/aidl/tests/aidl/test/pkg/ITestService.aidl",
+    ],
+    expected_output_short_paths = [
+        "build/bazel/rules/aidl/tests/child_aidl_ndk_aidl/include/aidl/test/pkg/ChildParcelable.h",
+        "build/bazel/rules/aidl/tests/child_aidl_ndk_aidl/include/aidl/test/pkg/BnChildParcelable.h",
+        "build/bazel/rules/aidl/tests/child_aidl_ndk_aidl/include/aidl/test/pkg/BpChildParcelable.h",
+        "build/bazel/rules/aidl/tests/child_aidl_ndk_aidl/src/test/pkg/ChildParcelable.cpp",
+        "build/bazel/rules/aidl/tests/child_aidl_ndk_aidl/include/aidl/test/pkg/ITestService.h",
+        "build/bazel/rules/aidl/tests/child_aidl_ndk_aidl/include/aidl/test/pkg/BnTestService.h",
+        "build/bazel/rules/aidl/tests/child_aidl_ndk_aidl/include/aidl/test/pkg/BpTestService.h",
+        "build/bazel/rules/aidl/tests/child_aidl_ndk_aidl/src/test/pkg/ITestService.cpp",
+    ],
+    expected_version = "2",
+    target_under_test = ":child_aidl_ndk_aidl",
+)
+
+aidl_gen_action_test(
+    name = "child_aidl_rust_action_test",
+    expect_deps_flag = True,
+    expected_aidl_gen_flags = [
+        "--lang=rust",
+        "--min_sdk_version=31",
+        "--stability=vintf",
+        "--structured",
+    ],
+    expected_bases = [
+        "build/bazel/rules/aidl/tests/aidl",
+        "third_party/android/platform/frameworks/native/aidl/binder",
+    ],
+    expected_input_short_paths = [
+        "build/bazel/rules/aidl/tests/aidl/.hash",
+        "build/bazel/rules/aidl/tests/aidl/test/base/BaseData.aidl",
+        "build/bazel/rules/aidl/tests/aidl/test/pkg/ChildParcelable.aidl",
+        "build/bazel/rules/aidl/tests/aidl/test/pkg/ITestService.aidl",
+    ],
+    expected_output_short_paths = [
+        "build/bazel/rules/aidl/tests/child_aidl_rust_aidl/test/pkg/ChildParcelable.rs",
+        "build/bazel/rules/aidl/tests/child_aidl_rust_aidl/test/pkg/ITestService.rs",
+    ],
+    expected_version = "2",
+    target_under_test = ":child_aidl_rust_aidl",
+)
+
+aidl_rust_glue_action_test(
+    name = "child_aidl_rust_glue_test",
+    target_under_test = ":child_aidl_rust_aidl_rust_glue",
+)
+
+aidl_gen_action_test(
+    name = "unstructured_cpp_action_test",
+    expect_deps_flag = True,
+    expected_aidl_gen_flags = ["--lang=cpp"],
+    expected_bases = [
+        "build/bazel/rules/aidl/tests/aidl",
+        "third_party/android/platform/frameworks/native/aidl/binder",
+    ],
+    expected_input_short_paths = [
+        "build/bazel/rules/aidl/tests/aidl/test/base/BaseData.aidl",
+        "build/bazel/rules/aidl/tests/aidl/test/pkg/ChildParcelable.aidl",
+        "build/bazel/rules/aidl/tests/aidl/test/pkg/ITestService.aidl",
+        "build/bazel/rules/aidl/tests/aidl/test/pkg/IpConfig.aidl",
+    ],
+    expected_output_short_paths = [
+        "build/bazel/rules/aidl/tests/unstructured_cpp_lib_aidl/include/test/pkg/ChildParcelable.h",
+        "build/bazel/rules/aidl/tests/unstructured_cpp_lib_aidl/include/test/pkg/BnChildParcelable.h",
+        "build/bazel/rules/aidl/tests/unstructured_cpp_lib_aidl/include/test/pkg/BpChildParcelable.h",
+        "build/bazel/rules/aidl/tests/unstructured_cpp_lib_aidl/src/test/pkg/ChildParcelable.cpp",
+        "build/bazel/rules/aidl/tests/unstructured_cpp_lib_aidl/include/test/pkg/ITestService.h",
+        "build/bazel/rules/aidl/tests/unstructured_cpp_lib_aidl/include/test/pkg/BnTestService.h",
+        "build/bazel/rules/aidl/tests/unstructured_cpp_lib_aidl/include/test/pkg/BpTestService.h",
+        "build/bazel/rules/aidl/tests/unstructured_cpp_lib_aidl/src/test/pkg/ITestService.cpp",
+        "build/bazel/rules/aidl/tests/unstructured_cpp_lib_aidl/include/test/pkg/IpConfig.h",
+        "build/bazel/rules/aidl/tests/unstructured_cpp_lib_aidl/include/test/pkg/BnIpConfig.h",
+        "build/bazel/rules/aidl/tests/unstructured_cpp_lib_aidl/include/test/pkg/BpIpConfig.h",
+        "build/bazel/rules/aidl/tests/unstructured_cpp_lib_aidl/src/test/pkg/IpConfig.cpp",
+    ],
+    forbidden_aidl_gen_flags = ["--structured"],
+    target_under_test = ":unstructured_cpp_lib_aidl",
+)
+
+aidl_gen_action_test(
+    name = "root_rel_aidl_cpp_action_test",
+    expected_aidl_gen_flags = ["--lang=cpp"],
+    expected_bases = [
+        "build/bazel/rules/aidl/tests/aidl",
+        "third_party/android/platform/frameworks/native/aidl/binder",
+    ],
+    expected_input_short_paths = [
+        "build/bazel/rules/aidl/tests/aidl/Root.aidl",
+    ],
+    expected_output_short_paths = [
+        "build/bazel/rules/aidl/tests/root_rel_cpp_lib_aidl/include/Root.h",
+        "build/bazel/rules/aidl/tests/root_rel_cpp_lib_aidl/include/BnRoot.h",
+        "build/bazel/rules/aidl/tests/root_rel_cpp_lib_aidl/include/BpRoot.h",
+        "build/bazel/rules/aidl/tests/root_rel_cpp_lib_aidl/src/Root.cpp",
+    ],
+    target_under_test = ":root_rel_cpp_lib_aidl",
+)
+
+aidl_cc_info_test(
+    name = "child_aidl_cpp_cc_info_test",
+    forbidden_defines = ["BINDER_STABILITY_SUPPORT"],
+    target_under_test = ":child_aidl_cpp",
+)
+
+aidl_cc_info_test(
+    name = "child_aidl_ndk_cc_info_test",
+    expected_defines = ["BINDER_STABILITY_SUPPORT"],
+    target_under_test = ":child_aidl_ndk",
+)
+
+# Negative / failure analysis tests.
+aidl_cpp(
+    name = "missing_base_target",
+    testonly = True,
+    aidl_gen = ":mock_aidl_gen",
+    is_bootstrap = True,
+    parcelables = ["aidl/test/base/BaseData.aidl"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "missing_base_failure_test",
+    expected_message = "At least one of `base` or `bases` must be specified.",
+    target_under_test = ":missing_base_target_aidl",
+)
+
+aidl_cpp(
+    name = "missing_hash_file_target",
+    testonly = True,
+    aidl_gen = ":mock_aidl_gen",
+    base = "aidl",
+    hash_files = [],
+    is_bootstrap = True,
+    parcelables = ["aidl/test/base/BaseData.aidl"],
+    tags = ["manual"],
+    version = "2",
+)
+
+analysis_failure_test(
+    name = "missing_hash_file_failure_test",
+    expected_message = "Missing `.hash` file input",
+    target_under_test = ":missing_hash_file_target_aidl",
+)
+
+aidl_cpp(
+    name = "stability_without_version_target",
+    testonly = True,
+    aidl_gen = ":mock_aidl_gen",
+    base = "aidl",
+    is_bootstrap = True,
+    parcelables = ["aidl/test/base/BaseData.aidl"],
+    stability = "vintf",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "stability_without_version_failure_test",
+    expected_message = "`version` must be defined when `stability` is defined.",
+    target_under_test = ":stability_without_version_target_aidl",
+)
+
+aidl_cpp(
+    name = "outside_base_target",
+    testonly = True,
+    aidl_gen = ":mock_aidl_gen",
+    base = "aidl/test/pkg",
+    is_bootstrap = True,
+    parcelables = ["aidl/test/base/BaseData.aidl"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "outside_base_failure_test",
+    expected_message = "not under any configured base directory",
+    target_under_test = ":outside_base_target_aidl",
+)
+
+aidl_rust(
+    name = "rust_empty_inputs_target",
+    testonly = True,
+    aidl_gen = ":mock_aidl_gen",
+    base = "aidl",
+    rust_crate_name = "empty_rust_crate",
+    tags = ["manual"],
+    runtime_deps = [
+        ":stub_binder_rust",
+        "//third_party/rust_crates/vendor:static_assertions",
+    ],
+)
+
+analysis_failure_test(
+    name = "rust_empty_inputs_failure_test",
+    expected_message = "`aidl_rust()` requires at least one `.aidl` file",
+    target_under_test = ":rust_empty_inputs_target_aidl_rust_glue",
+)

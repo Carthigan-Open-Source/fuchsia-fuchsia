@@ -86,6 +86,8 @@ filegroup(
         "//build/bazel/bazel_idk/tests:build_only_tests",
         "//build/bazel/rules/fidl/tests:api_level_and_cpu_combinations_build_only_tests",
         "//build/bazel/rules/fidl/tests:build_only_tests",
+        # Tests `aidl()`, `aidl_cpp()`, `aidl_ndk()`, and `aidl_rust()`.
+        "//build/bazel/rules/aidl/tests:build_only_tests",
         # Tests `bind_library()`.
         "//build/bazel/rules/bind/tests:build_only_tests",
         # Tests `devicetree_visitor()` and `dtb()`.
@@ -145,6 +147,7 @@ filegroup(
         # Aspect and component rule tests
         "//build/bazel/aspects/tests",
         "//build/bazel/aspects/tests:build_only_tests",
+        "//build/bazel/rules/aidl/tests:analysis_tests",
         "//build/bazel/rules/bind/tests:analysis_tests",
         "//build/bazel/rules/components/tests",
         "//build/bazel/rules/devicetree/tests:analysis_tests",
@@ -265,6 +268,7 @@ test_suite(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//build/bazel/aspects/tests:host_tests",
+        "//build/bazel/rules/aidl/tests:host_tests",
         "//build/bazel/rules/bind/tests:host_tests",
         "//build/bazel/rules/build_flags/tests:host_tests",
         "//build/bazel/rules/devicetree/tests:host_tests",
