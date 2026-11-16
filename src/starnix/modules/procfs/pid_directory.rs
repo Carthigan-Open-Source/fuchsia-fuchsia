@@ -2223,7 +2223,9 @@ impl BytesFileOps for ClearRefsFile {
 mod tests {
     use super::*;
     use crate::testing::{
-        lookup_no_follow, spawn_kernel_with_procfs, spawn_kernel_with_procfs_and_options,
+        assert_cached_lookup, cached_entry_survives, lookup_no_follow,
+        spawn_kernel_with_cached_procfs, spawn_kernel_with_cached_procfs_and_options,
+        spawn_kernel_with_procfs, spawn_kernel_with_procfs_and_options,
     };
     use assert_matches::assert_matches;
     use starnix_core::mm::DumpPolicy;
@@ -3528,6 +3530,164 @@ mod tests {
                     lookup_no_follow(current_task, &path),
                     Err(e) if e == errno!(ENOENT)
                 );
+                target_task.write().set_exiting(ExitStatus::Exit(0));
+            },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_procfs_dcache_proc_self() {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            assert_cached_lookup(current_task, "/proc/self");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_procfs_dcache_proc_self_resolves_per_task() {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            // Cache `/proc/self` and this task's `/proc/<pid>` subtree.
+            assert_cached_lookup(current_task, "/proc/self");
+            current_task.lookup_path_from_root("/proc/self/stat".into()).expect("own stat");
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let resolved = child.lookup_path_from_root("/proc/self".into()).expect("child self");
+            let own_dir = lookup_no_follow(&child, &format!("/proc/{}", child.get_pid()))
+                .expect("child pid dir");
+            assert!(Arc::ptr_eq(&resolved.entry, &own_dir.entry));
+            child.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_procfs_dcache_fd_entry_retained_across_fd_replace() {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            let fd = add_test_fd(current_task, OpenFlags::RDONLY);
+            let path = own_proc_path(current_task, &format!("fd/{}", fd.raw()));
+            let weak = Arc::downgrade(&assert_cached_lookup(current_task, &path).entry);
+            replace_test_fd(current_task, fd, OpenFlags::RDWR);
+            let relookup = lookup_no_follow(current_task, &path).expect("re-lookup fd");
+            assert!(Arc::ptr_eq(&weak.upgrade().expect("retained"), &relookup.entry));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_procfs_dcache_fd_readlink_follows_replaced_file() {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            let fd = add_test_fd(current_task, OpenFlags::RDONLY);
+            let path = own_proc_path(current_task, &format!("fd/{}", fd.raw()));
+            assert_cached_lookup(current_task, &path);
+            let file = replace_test_fd(current_task, fd, OpenFlags::RDWR);
+            let entry = lookup_no_follow(current_task, &path).expect("re-lookup fd");
+            assert_matches!(
+                entry.readlink(current_task).expect("readlink"),
+                SymlinkTarget::Node(target) if Arc::ptr_eq(&target.entry, &file.name.entry)
+            );
+        })
+        .await;
+    }
+
+    #[test_case("fd")]
+    #[test_case("fdinfo")]
+    #[::fuchsia::test]
+    async fn test_procfs_dcache_fd_close_evicts_entry(dir: &'static str) {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            let fd = add_test_fd(current_task, OpenFlags::RDONLY);
+            let path = own_proc_path(current_task, &format!("{dir}/{}", fd.raw()));
+            let close = || current_task.files().close(fd).expect("close fd");
+            assert!(!cached_entry_survives(current_task, &path, close));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_procfs_dcache_fd_dir_owner_refreshes_after_setuid() {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            let path = own_proc_path(current_task, "fd");
+            assert_cached_lookup(current_task, &path);
+            set_distinct_creds(current_task);
+            assert_eq!(owner(&lookup_no_follow(current_task, &path).expect("fd")), (2000, 2001));
+        })
+        .await;
+    }
+
+    /// Caches `<task_dir>/fd/<n>` as root, drops all capabilities with `set_creds` while keeping
+    /// the task dumpable, and returns the result of walking `<task_dir>/fd/<n>` again through the
+    /// cached `0500` `fd` directory.
+    fn lookup_cached_fd_after_privilege_drop(
+        current_task: &CurrentTask,
+        task_dir: &str,
+    ) -> Result<NamespaceNode, Errno> {
+        let fd = add_test_fd(current_task, OpenFlags::RDONLY);
+        let path = format!("{task_dir}/fd/{}", fd.raw());
+        assert_cached_lookup(current_task, &path);
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        current_task.mm().expect("mm").dumpable.store(DumpPolicy::User);
+        lookup_no_follow(current_task, &path)
+    }
+
+    #[test_case("/proc/self"; "proc_self")]
+    #[test_case("/proc/thread-self"; "proc_thread_self")]
+    #[::fuchsia::test]
+    async fn test_procfs_dcache_fd_traversal_after_setuid(task_dir: &'static str) {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            assert_matches!(lookup_cached_fd_after_privilege_drop(current_task, task_dir), Ok(_));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_procfs_dcache_unshare_evicts_stale_ns_target() {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            let old_id = current_task.fs().namespace().id;
+            let path = own_proc_path(current_task, &format!("ns/mnt:[{old_id}]"));
+            let unshare = || current_task.fs().unshare_namespace();
+            assert!(!cached_entry_survives(current_task, &path, unshare));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_procfs_dcache_task_exit_evicts_pid_entry() {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            // Auto-reap child tasks when they exit so dropping AutoReleasableTask reaps them.
+            current_task
+                .thread_group()
+                .signal_actions
+                .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
+            let target_task = create_task(current_task.kernel(), "exit_target");
+            let path = format!("/proc/{}", target_task.get_pid());
+            // Moving `target_task` into the closure reaps it when the closure returns.
+            let exit = move || target_task.write().set_exiting(ExitStatus::Exit(0));
+            assert!(!cached_entry_survives(current_task, &path, exit));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_procfs_dcache_thread_exit_evicts_tid_entry() {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            let thread = current_task
+                .clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+            let path = own_proc_path(current_task, &format!("task/{}", thread.get_tid()));
+            let exit = move || thread.write().set_exiting(ExitStatus::Exit(0));
+            assert!(!cached_entry_survives(current_task, &path, exit));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_procfs_dcache_hidepid_invisible_hides_cached_pid_dir() {
+        spawn_kernel_with_cached_procfs_and_options(
+            hidepid_invisible_options(),
+            async move |current_task| {
+                let target_task = create_task(current_task.kernel(), "hidden_target");
+                let path = format!("/proc/{}", target_task.get_pid());
+                assert_cached_lookup(current_task, &path);
+                current_task.set_creds(Credentials::with_ids(1000, 1000));
+                assert_matches!(lookup_no_follow(current_task, &path), Err(e) if e == errno!(ENOENT));
                 target_task.write().set_exiting(ExitStatus::Exit(0));
             },
         )

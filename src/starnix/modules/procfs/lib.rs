@@ -47,6 +47,9 @@ pub(crate) mod testing {
     };
     use starnix_uapi::errors::Errno;
     use starnix_uapi::mount_flags::MountpointFlags;
+    use std::sync::Arc;
+
+    const TEST_DIRENT_CACHE_SIZE: u32 = 2048;
 
     /// Spawns a kernel with `features`, mounts a fresh procfs at `/proc` with `options`, and runs
     /// `f`.
@@ -86,6 +89,28 @@ pub(crate) mod testing {
         spawn_kernel_with_procfs_and_options(features, FileSystemOptions::default(), f).await;
     }
 
+    /// Spawns a kernel with a `TEST_DIRENT_CACHE_SIZE`-entry dcache, mounts a fresh procfs at
+    /// `/proc` with `options`, and runs `f`.
+    pub(crate) async fn spawn_kernel_with_cached_procfs_and_options<F>(
+        options: FileSystemOptions,
+        f: F,
+    ) where
+        F: AsyncFnOnce(&mut CurrentTask) + Send + Sync + 'static,
+    {
+        let features =
+            KernelFeatures { dirent_cache_size: TEST_DIRENT_CACHE_SIZE, ..Default::default() };
+        spawn_kernel_with_procfs_and_options(features, options, f).await;
+    }
+
+    /// Spawns a kernel with a `TEST_DIRENT_CACHE_SIZE`-entry dcache, mounts a fresh procfs at
+    /// `/proc`, and runs `f`.
+    pub(crate) async fn spawn_kernel_with_cached_procfs<F>(f: F)
+    where
+        F: AsyncFnOnce(&mut CurrentTask) + Send + Sync + 'static,
+    {
+        spawn_kernel_with_cached_procfs_and_options(FileSystemOptions::default(), f).await;
+    }
+
     /// Looks up `path` from the root without following a trailing symlink.
     pub(crate) fn lookup_no_follow(
         current_task: &CurrentTask,
@@ -97,5 +122,28 @@ pub(crate) mod testing {
             path.into(),
         )?;
         parent.lookup_child(current_task, &mut LookupContext::new(SymlinkMode::NoFollow), basename)
+    }
+
+    /// Looks up `path` twice and asserts that the dcache retained the first `DirEntry` (only held
+    /// weakly in between) and returned it again. Returns the second lookup.
+    pub(crate) fn assert_cached_lookup(current_task: &CurrentTask, path: &str) -> NamespaceNode {
+        let weak = Arc::downgrade(&lookup_no_follow(current_task, path).expect(path).entry);
+        let second = lookup_no_follow(current_task, path).expect(path);
+        assert!(Arc::ptr_eq(&weak.upgrade().expect("retained by dcache"), &second.entry), "{path}");
+        second
+    }
+
+    /// Caches `path` with `assert_cached_lookup` without holding it, runs `change`, and looks up
+    /// `path` again. Returns whether the cached `DirEntry` is still alive afterwards, i.e. whether
+    /// the second lookup did not evict it.
+    pub(crate) fn cached_entry_survives(
+        current_task: &CurrentTask,
+        path: &str,
+        change: impl FnOnce(),
+    ) -> bool {
+        let weak = Arc::downgrade(&assert_cached_lookup(current_task, path).entry);
+        change();
+        let _ = lookup_no_follow(current_task, path);
+        weak.upgrade().is_some()
     }
 }

@@ -166,7 +166,7 @@ pub enum CacheMode {
     /// Entries are cached.
     Cached(CacheConfig),
     /// Entries are uncached. This can be appropriate in cases where it is difficult for the
-    /// filesystem to keep the cache coherent: e.g. the /proc/<pid>/task directory.
+    /// filesystem to keep the cache coherent.
     Uncached,
 }
 

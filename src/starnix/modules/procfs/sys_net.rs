@@ -1607,7 +1607,10 @@ impl BytesFileOps for WmemMaxFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{lookup_no_follow, spawn_kernel_with_procfs};
+    use crate::testing::{
+        cached_entry_survives, lookup_no_follow, spawn_kernel_with_cached_procfs,
+        spawn_kernel_with_procfs,
+    };
     use assert_matches::assert_matches;
     use futures::StreamExt as _;
     use starnix_core::task::KernelFeatures;
@@ -2044,6 +2047,29 @@ mod tests {
                 remove_test_device(task, "eth0");
                 add_test_device(task, "eth0", 2);
             });
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_procfs_dcache_netstack_recreated_interface_evicts_entry() {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            add_test_device(current_task, "eth0", 1);
+            let recreate = || {
+                remove_test_device(current_task, "eth0");
+                add_test_device(current_task, "eth0", 2);
+            };
+            assert!(!cached_entry_survives(current_task, ETH0_CONF_PATH, recreate));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_procfs_dcache_netstack_removed_interface_evicts_entry() {
+        spawn_kernel_with_cached_procfs(async move |current_task| {
+            add_test_device(current_task, "eth0", 1);
+            let remove = || remove_test_device(current_task, "eth0");
+            assert!(!cached_entry_survives(current_task, ETH0_CONF_PATH, remove));
         })
         .await;
     }
