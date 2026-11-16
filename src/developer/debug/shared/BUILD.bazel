@@ -131,6 +131,9 @@ cc_library(
             "message_loop_poll.h",
         ],
     }),
+    # event_pair_watcher.h uses an angled workspace-root #include <src/...>.
+    # @bazel2gn:skip
+    copts = ["-I."],
     visibility = ["//visibility:public"],
     deps = [
         "//sdk/lib/fit-promise",

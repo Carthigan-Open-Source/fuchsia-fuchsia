@@ -132,6 +132,7 @@ test_suite(
         "//src/lib/testing/loop_fixture:tests",
         "//src/lib/testing/predicates:tests",
         "//src/lib/ui/carnelian:carnelian-tests",
+        "//src/lib/unwinder:tests",
         "//src/lib/utf_conversion:tests",
         "//src/lib/uuid:tests",
         "//src/lib/vmo_store:tests",
