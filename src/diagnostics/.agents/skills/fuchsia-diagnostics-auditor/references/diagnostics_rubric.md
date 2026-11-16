@@ -73,10 +73,27 @@ debugging**, avoiding boilerplate wrappers and low-value metrics.
     translation faults, and wake-lock state.
   - **Lifecycle & State of Health (SoH)**: Hardware initialization status,
     firmware version, degraded mode flags, and device recovery counts.
-  - **DFv2 Lazy Node Pattern**: For modern DFv2 drivers, always publish dynamic
-    state via lazy Inspect nodes (`CreateLazyNode` or `CreateLazyValues`) rather
-    than updating stored `inspect::*Property` members under locks on hot request
-    execution paths.
+  - **Static vs. Lazy Inspect Nodes (Use Lazy Only When Appropriate)**:
+    - **Prefer Static VMO Properties by Default**: Use static properties
+      (`inspect::UintProperty`, `StringProperty`, `Node`, etc.) for fixed
+      configuration and metadata (e.g. VID/PID, revisions, initialization
+      parameters), error and event counters, and lifecycle state. Static
+      properties are preserved directly in the Inspect VMO, making them
+      readable in post-mortem crash dumps, minidumps, and hung-thread triage
+      without needing to execute driver code.
+    - **Use Lazy Nodes (`CreateLazyNode` / `CreateLazyValues`) Only When
+      Appropriate**:
+      * Appropriate for expensive-to-compute or high-cardinality state (e.g.
+        hardware register dumps, routing tables, cache contents) that should
+        only be materialized on-demand when queried.
+      * Appropriate for extremely hot paths where continuous VMO property
+        mutations would cause unacceptable locking or memory churn, provided an
+        active async dispatcher serves `fuchsia.inspect.Tree` (DFv2).
+      * Anti-pattern: Do NOT use lazy nodes for simple counters, static device
+        metadata, or in components/drivers where failure in the async loop would
+        prevent post-mortem crash inspection. Never use lazy nodes in legacy
+        DFv1 drivers that only export a static VMO via
+        `DeviceAddArgs::set_inspect_vmo()`.
   - **Bounded History (`BoundedListNode`)**: A bounded circular buffer (e.g.
     16-32 entries) of recent state transitions or fatal errors -- **only** if
     this history cannot be derived from logs and is strictly budgeted within the

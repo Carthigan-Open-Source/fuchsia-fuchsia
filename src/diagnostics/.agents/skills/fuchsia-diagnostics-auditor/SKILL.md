@@ -154,15 +154,18 @@ across all five pillars:
      modular architecture and no existing file can house the logic.
    - **DO NOT create boilerplate wrapper classes** that wrap every method just
      to increment counters.
-3.  **DFv2 Inspect Standard: Always Use Lazy Inspect Nodes**:
-   - When adding Inspect nodes inside DFv2 drivers (`driver_base.h`), **always
-     use lazy Inspect nodes** (`CreateLazyNode` or `CreateLazyValues`).
-   - DFv2 drivers publish Inspect via the driver component framework
-     (`fuchsia.inspect.Tree`). Using `CreateLazyNode` ensures hot
-     request-processing paths keep using plain/atomic counters without holding
-     shared Inspect VMO mutexes on every request completion, and eliminates
-     stored `inspect::*Property` members from driver classes (matching `dwc3`
-     and `usb-peripheral`).
+3.  **Inspect Pattern: Use Lazy Nodes Only When Appropriate**:
+   - **Default to static Inspect VMO properties** for fixed metadata (e.g.
+     VID/PID, firmware revisions), error counters, and lifecycle state.
+     Static properties survive driver crashes and dispatcher hangs, making
+     them readable in post-mortem crash dumps without executing driver code.
+   - **Use lazy nodes (`CreateLazyNode` / `CreateLazyValues`) only when
+     appropriate**: for expensive-to-compute or high-cardinality state
+     materialized on read, or hot paths where mutating VMO properties causes
+     lock contention. Lazy nodes require an active async dispatcher serving
+     `fuchsia.inspect.Tree` (DFv2); do not use them in legacy DFv1 drivers
+     exporting static VMOs. See the
+     [diagnostics rubric](references/diagnostics_rubric.md) for criteria.
 4.  Update `BUILD.gn` (or `BUILD.bazel`) for dependencies (`fuchsia_inspect`,
     `fuchsia_trace`, `fuchsia.logger`) only if newly required.
 5.  Document specific bitmasks, status codes, or thresholds using inline code
