@@ -457,7 +457,7 @@ additionally impose the following constraints on this graph:
     -   In particular, parent/child relationships behave as one would expect; if
         element C depends on element P, then P may not depend on C.
 
-2.  <a name="min_level_operability">_Minimum level operability_</a>: The minimum
+2.  <a name="min-level-operability">_Minimum level operability_</a>: The minimum
     power level of any power element must always be operable, regardless of the
     current levels of other elements. Furthermore, it may have no power level
     dependencies.
@@ -515,7 +515,7 @@ This table translates to power elements, levels, and dependencies as follows:
 ![Clock depends on voltage rail](resources/0250_power_topology/clock-voltage-example.png "Diagram showing the relationship between two power elements, Clock on the left and Voltage rail on the right. The Clock power element has three power levels: 1.4 GHz, 1.5 GHz, and 1.6 GHz. The Voltage rail element also has three power levels: 600 mV, 800 mV, and 900 mV. The Clock power element depends upon the Voltage rail element, which is indicated by three separate directional arrows. The first connection Clock: 1.4 GHz to Voltage rail: 700mW, Clock 1.5 GHz to Voltage rail: 800 mW, and Clock 1.6 GHz to Voltage rail: 900 mW.")
 
 (Note that the dependency of (Clock Frequency, 1.4 GHz) on (Voltage, 700 mV)
-would [not technically](#min_level_operability) be included in the topology, but
+would [not technically](#min-level-operability) be included in the topology, but
 it is depicted for ease of comparison to the table.)
 
 <a name="video-call"></a>
@@ -782,7 +782,7 @@ level reactively. Because transitive dependencies on (U, RL) are also broken as
 soon as U's current level decreases, there is no clear ordering of level changes
 to impose as the system is driven to its new steady state.
 
-#### Dependency types
+#### Dependency types {#dependency-types}
 
 The formal descriptions above give rise to three distinct types of dependencies,
 which we assign names as follows:

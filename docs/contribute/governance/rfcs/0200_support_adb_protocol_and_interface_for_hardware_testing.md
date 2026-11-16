@@ -137,7 +137,7 @@ responsible for accounting for USB packets and callbacks.
 This component understands the adb protocol and is responsible for parsing and routing the messages
 to appropriate services.
 
-### adb services
+### adb services {:#adb-services}
 
 When an adb client sends a command to the adb server, the server might reach out to the daemon with
 a request to connect to a service on the device such as shell or logger service. The adb daemon
