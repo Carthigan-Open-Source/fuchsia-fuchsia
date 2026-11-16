@@ -293,38 +293,6 @@ python_library("vendored") {
 }`,
 		},
 		{
-			name: "py_library omits imports when legacy source_root or library_name raw_attribute is set",
-			bazel: `# @bazel2gn:raw_attribute:source_root = "src/src"
-py_library(
-	name = "portpicker",
-	srcs = [
-		"src/src/portpicker.py",  # @bazel2gn:path_overwrite:portpicker.py
-	],
-	imports = ["src/src"],
-)
-
-# @bazel2gn:raw_attribute:library_name = "png"
-py_library(
-	name = "pypng",
-	srcs = ["src/code/png.py"],
-	imports = ["src/code"],
-)`,
-			wantGN: `python_library("portpicker") {
-	sources = [
-		"portpicker.py",
-	]
-	enable_mypy = false
-	source_root = "src/src"
-}
-python_library("pypng") {
-	sources = [
-		"src/code/png.py",
-	]
-	enable_mypy = false
-	library_name = "png"
-}`,
-		},
-		{
 			name: "Empty list attributes",
 			bazel: `fx_cc_library(
 	name = "has_empty_lists",

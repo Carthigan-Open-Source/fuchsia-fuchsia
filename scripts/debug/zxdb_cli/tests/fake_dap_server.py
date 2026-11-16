@@ -12,8 +12,8 @@ import tempfile
 import unittest
 from typing import Any
 
+import portpicker
 from daemon.constants import UDS_PATH
-from portpicker import portpicker
 from shared.protocol import PROTOCOL_VERSION, serialize
 from shared.protocol.hello import HelloRequest
 from shared.protocol.start import StartRequest

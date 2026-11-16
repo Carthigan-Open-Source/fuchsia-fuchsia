@@ -483,12 +483,6 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments, pkgPath 
 		if attrsToOmit[ident.Name] {
 			continue
 		}
-		if bazelRule == "py_library" && ident.Name == "imports" && (rawAttrsAssign(rawAttrs, "source_root") || rawAttrsAssign(rawAttrs, "library_name")) {
-			// Transitional: omit `imports` while legacy `source_root` or `library_name`
-			// raw attributes remain on a `py_library`, since GN `python_library()`
-			// rejects combining them.
-			continue
-		}
 		if bazelRule == "fx_cc_shared_library" && ident.Name == "shared_lib_name" {
 			// Converted to `output_name` by `fxCcSharedLibraryOutputNameToGN()`.
 			sharedLibName = binaryExpr.Y

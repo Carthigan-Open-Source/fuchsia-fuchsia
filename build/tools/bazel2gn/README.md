@@ -653,11 +653,8 @@ python_library("yaml") {
 }
 ```
 
-and both builds import it with `import yaml`. (While legacy targets finish
-migrating, `bazel2gn` omits `imports` on a `py_library()` that still sets a
-`# @bazel2gn:raw_attribute:` for `source_root` or `library_name`.) GN
-`python_binary()` doesn't support `imports`, so `imports` on `py_binary()` is an
-error.
+and both builds import it with `import yaml`. GN `python_binary()` doesn't
+support `imports`, so `imports` on `py_binary()` is an error.
 
 ### Starlark vs GN
 
