@@ -26,6 +26,7 @@ test_suite(
         "//examples/diagnostics/logs/rust:tests",
         "//examples/drivers/transport/zircon/v2/tests",
         "//examples/fidl:target_tests",
+        "//examples/hello_world:tests",
         "//examples/power/suspend_config/rust:tests",
         "//examples/rust:rust-examples_test",
         "//examples/rust/cdylib:tests",

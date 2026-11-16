@@ -58,7 +58,7 @@ Unit tests are built by the `rustc_binary` GN template only if the setting
 `with_unit_tests = true` is added:
 
 ```gn
-{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/hello_world/rust/BUILD.gn" region_tag="rustc_tests" adjust_indentation="auto" %}
+{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/hello_world/rust/BUILD.bazel" region_tag="rustc_tests" adjust_indentation="auto" %}
 ```
 
 Setting `with_unit_tests = true` causes this build rule to generate two
@@ -148,7 +148,7 @@ suffix `_test`), and `hello_world_rust_bin_test` (based on the value of `name`
 stanza).
 
 ```gn
-{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/hello_world/rust/BUILD.gn" region_tag="fuchsia_test" adjust_indentation="auto" %}
+{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/hello_world/rust/BUILD.bazel" region_tag="fuchsia_test" adjust_indentation="auto" %}
 ```
 
 To run the tests run:
