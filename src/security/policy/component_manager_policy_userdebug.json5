@@ -481,5 +481,21 @@
                 ],
             },
         ],
+        child_policy: {
+            eager_startup: [
+                "/bootstrap/auto-slot-committer",
+                "/bootstrap/netsvc",
+                "/bootstrap/tee",
+                "/bootstrap/tee/binder-proxy",
+                "/bootstrap/vsock-sshd-host",
+                "/core/adb",
+                "/core/fastboot-tcp",
+                "/core/fastboot-usb",
+                "/core/fdomain-uart-driver",
+                "/core/remote-control",
+                "/core/sshd-host",
+                "/core/usb-policy",
+            ],
+        },
     },
 }

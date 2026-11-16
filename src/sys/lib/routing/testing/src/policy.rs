@@ -708,7 +708,7 @@ impl CapabilityAllowlistPolicyBuilder {
             },
             capability_policy: self.capability_policy.clone(),
             debug_capability_policy: self.debug_capability_policy.clone(),
-            child_policy: ChildPolicyAllowlists { reboot_on_terminate: vec![] },
+            child_policy: ChildPolicyAllowlists::default(),
             ..Default::default()
         }
     }
