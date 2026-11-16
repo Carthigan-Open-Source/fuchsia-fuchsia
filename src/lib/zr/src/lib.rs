@@ -23,9 +23,10 @@ mod string;
 pub use assert::__assert_failed;
 pub use defer::{Deferred, defer};
 pub use inline_fn::{
-    DEFAULT_INLINE_FN_SIZE, FnMutWithSig, FnOnceWithSig, FnSig, FnWithSig, InlineFn, InlineFnMut,
-    InlineFnOnce, Local, SendInlineFn, SendInlineFnMut, SendInlineFnOnce, SendOnly, SendSync,
-    SendSyncInlineFn, SendSyncInlineFnMut, SendSyncInlineFnOnce, ThreadSafety,
+    DEFAULT_INLINE_FN_SIZE, FnArg, FnMutWithSig, FnOnceWithSig, FnSig, FnWithSig, Hrtb, InlineFn,
+    InlineFnMut, InlineFnOnce, Local, MutArg, RefArg, SendInlineFn, SendInlineFnMut,
+    SendInlineFnOnce, SendOnly, SendSync, SendSyncInlineFn, SendSyncInlineFnMut,
+    SendSyncInlineFnOnce, ThreadSafety, ValArg,
 };
 pub use lossy_utf8::from_utf8_lossy;
 pub use opaque::{Opaque, OpaqueFacade};
