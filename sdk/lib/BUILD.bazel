@@ -12,6 +12,7 @@ test_suite(
     tests = [
         "//sdk/lib/fidl/cpp/tests/conformance:fidl_cpp_conformance_tests_bin",
         "//sdk/lib/fidl/cpp/tests/conversion:fidl_cpp_conversion_tests_host_test",
+        "//sdk/lib/fit-promise/tests:host_tests",
         "//sdk/lib/zircon-assert/test:host_tests",
     ],
 )
@@ -60,6 +61,7 @@ test_suite(
         "//sdk/lib/fidl/cpp/tests/natural_ostream:fidl_cpp_natural_ostream_tests",
         "//sdk/lib/fidl/cpp/tests/natural_types:fidl_cpp_natural_type_api_tests",
         "//sdk/lib/fidl_driver/tests",
+        "//sdk/lib/fit-promise/tests",
         "//sdk/lib/fuchsia-mem-ext/tests:fuchsia-mem-ext-test-package",
         "//sdk/lib/inspect/contrib/cpp:tests",
         "//sdk/lib/memory_barriers:memory_barriers_test_package",
