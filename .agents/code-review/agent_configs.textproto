@@ -204,19 +204,6 @@ configs: {
 }
 
 configs: {
-  id: "fuchsia-bazel-non-sdk-rules"
-  display_name: "Fuchsia Bazel Non-SDK Rules"
-  description: "Creating non-SDK in-tree Bazel rules and dependency boundaries."
-  tags: "code-review-agent"
-  skills: "build/bazel/skills/create-non-sdk-rule"
-  include_filters: {
-    project: "fuchsia"
-    path_regex: "build/bazel/rules/.*\\.(bzl|bazel)"
-    path_regex: "build/bazel_sdk/fuchsia_rules_common/.*\\.(bzl|bazel)"
-  }
-}
-
-configs: {
   id: "fuchsia-assembly-bundles"
   display_name: "Fuchsia Assembly Input Bundles"
   description: "Maintaining Assembly Input Bundle Bazel targets and GN inputs bridge."

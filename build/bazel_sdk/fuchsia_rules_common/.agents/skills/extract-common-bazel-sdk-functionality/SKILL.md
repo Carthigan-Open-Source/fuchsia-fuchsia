@@ -1,11 +1,15 @@
 ---
-name: create-non-sdk-rule
+name: extract-common-bazel-sdk-functionality
 description: >
-  Instructions for creating non-SDK versions of Bazel build rules that
-  currently exist in the SDK.
+  Extracts common functionality from Fuchsia Bazel SDK rules into
+  @fuchsia_rules_common for shared use in platform Bazel rules under
+  //build/bazel/rules/. Use when refactoring an existing Fuchsia Bazel SDK
+  rule, macro, and/or provider to create a non-SDK platform counterpart. Do
+  NOT use for general Bazel target or .bzl authoring when not sharing
+  implementation with the Bazel SDK.
 ---
 
-# Creating Non-SDK In-Tree Bazel Rules
+# Extract common functionality from the Bazel SDK for platform Bazel
 
 This guide outlines how to refactor and create in-tree ("non-SDK") versions of
 Fuchsia Bazel build rules. Non-SDK rules allow the platform build to use host
@@ -36,15 +40,17 @@ following phases:
 ### Step 1: Move & Parameterize Core Implementation in `fuchsia_rules_common`
 To ensure identical interfaces and avoid duplication, both providers and
 implementation logic must be shared:
+
 1.  Move or define the necessary Bazel providers (e.g., `FuchsiaPackageInfo`) in
     the shared `fuchsia_rules_common` repository (typically under
     `//build/bazel_sdk/fuchsia_rules_common/<category>/providers.bzl`) so both
     SDK and non-SDK rules can import the same provider types.
-   * **Note**: If you introduce a new subdirectory/category under
-     `fuchsia_rules_common`, you must expose its `.bzl` files (using a
-     `bzl_srcs` `filegroup` target in the subdirectory's `BUILD.bazel`) and
-     register it in the top-level
-     `//build/bazel_sdk/fuchsia_rules_common/BUILD.bazel` `bzl_srcs` target:
+    * **Note**: If you introduce a new subdirectory/category under
+      `fuchsia_rules_common`, you must expose its `.bzl` files (using a
+      `bzl_srcs` `filegroup` target in the subdirectory's `BUILD.bazel`) and
+      register it in the top-level
+      `//build/bazel_sdk/fuchsia_rules_common/BUILD.bazel` `bzl_srcs` target:
+
      ```starlark
      filegroup(
          name = "bzl_srcs",
@@ -55,6 +61,7 @@ implementation logic must be shared:
          ],
      )
      ```
+
 2.  Locate the SDK rule's implementation function (typically under
     `//build/bazel_sdk/bazel_rules_fuchsia/fuchsia/private/`).
 3.  Extract the core execution and action-declaration logic into a parameterized
@@ -81,66 +88,74 @@ implementation logic must be shared:
 
 ### Step 2: Adapt the SDK Rule to Use the Common Implementation
 Update the original SDK-facing rule definition:
+
 1.  Load `COMMON_XXX_ATTRIBUTES` and the helper function `common_xxx_impl` from
     `@fuchsia_rules_common`.
 2.  Implement the SDK rule's attributes by merging the common attributes with
     any SDK-specific attributes using Starlark's dictionary union:
-   ```starlark
-   attrs = COMMON_XXX_ATTRIBUTES | {
-       # SDK-specific attributes go here
-   }
-   ```
+
+    ```starlark
+    attrs = COMMON_XXX_ATTRIBUTES | {
+        # SDK-specific attributes go here
+    }
+    ```
+
 3.  Inside the SDK rule's implementation function, extract the tools from the
     SDK provider (e.g., `sdk.ffx_package`) and forward them to the common helper
     function:
-   ```starlark
-   def _unpack_prebuilt_package_impl(ctx):
-       return unpack_prebuilt_package_impl(
-           ctx,
-           package_tool = sdk.ffx_package,
-           package_tool_is_ffx = True,
-           packaged_components = _make_component_info(ctx),
-       )
-   ```
+
+    ```starlark
+    def _unpack_prebuilt_package_impl(ctx):
+        return unpack_prebuilt_package_impl(
+            ctx,
+            package_tool = sdk.ffx_package,
+            package_tool_is_ffx = True,
+            packaged_components = _make_component_info(ctx),
+        )
+    ```
 
 ### Step 3: Create the Non-SDK In-Tree Rule
 Define the new in-tree rule in the Fuchsia repository (typically under
 `//build/bazel/rules/`):
+
 1.  Load `COMMON_XXX_ATTRIBUTES` and the helper function `common_xxx_impl` from
     `@fuchsia_rules_common`.
 2.  Declare the new rule, defining private implicit attributes (prefixed with
     `_`) that default to host tools:
 
-   > [!IMPORTANT]
-   > **Prefer Bazel-Compiled Tools**: If the host tool is already compiled
-   > directly in Bazel (i.e., it has a `BUILD.bazel` file and can be built
-   > within the Bazel workspace), you should reference its Bazel target
-   > directly (e.g., `//src/sys/pkg/bin/package-tool`). The GN-compiled
-   > version of the tool (resolved via the `@gn_targets//` repository) should
-   > only be used if the tool cannot be compiled in Bazel.
+    > [!IMPORTANT]
+    > **Prefer Bazel-Compiled Tools**: If the host tool is already compiled
+    > directly in Bazel (i.e., it has a `BUILD.bazel` file and can be built
+    > within the Bazel workspace), you should reference its Bazel target
+    > directly (e.g., `//src/sys/pkg/bin/package-tool`). The GN-compiled
+    > version of the tool (resolved via the `@gn_targets//` repository) should
+    > only be used if the tool cannot be compiled in Bazel.
 
-   ```starlark
-   prebuilt_package = rule(
-       implementation = _prebuilt_package_impl,
-       attrs = COMMON_XXX_ATTRIBUTES | {
-           "_package_tool": attr.label(
-               default = "@gn_targets//toolchain_host_x64/src/sys/pkg/bin/package-tool",
-               executable = True,
-               cfg = "exec",
-           ),
-       },
-   )
-   ```
+    ```starlark
+    prebuilt_package = rule(
+        implementation = _prebuilt_package_impl,
+        attrs = COMMON_XXX_ATTRIBUTES | {
+            "_package_tool": attr.label(
+                default = "@gn_targets//toolchain_host_x64/src/sys/pkg/bin/package-tool",
+                executable = True,
+                cfg = "exec",
+            ),
+        },
+    )
+    ```
+
 3.  Implement the rule's implementation function, retrieving the executable from
     the private attribute using `ctx.executable._attribute_name` and forwarding
     it to the common helper:
-   ```starlark
-   def _prebuilt_package_impl(ctx):
-       return unpack_prebuilt_package_impl(
-           ctx,
-           package_tool = ctx.executable._package_tool,
-       )
-   ```
+
+    ```starlark
+    def _prebuilt_package_impl(ctx):
+        return unpack_prebuilt_package_impl(
+            ctx,
+            package_tool = ctx.executable._package_tool,
+        )
+    ```
+
 4.  Wrap the rule inside a public Starlark macro if you need to pre-process
     inputs (e.g., parsing or encoding JSON configurations, setting up default
     dictionary structures, etc.).
@@ -156,24 +171,29 @@ Define the new in-tree rule in the Fuchsia repository (typically under
 
 To make the in-tree host tool accessible under `@gn_targets//`, you must expose
 the host binary build target as a Bazel input:
+
 1.  Open the `BUILD.gn` file defining the host tool (e.g.,
     `//src/sys/pkg/bin/package-tool/BUILD.gn`).
 2.  Import the bazel input template:
-   ```gn
-   import("//build/bazel/bazel_inputs.gni")
-   ```
+
+    ```gn
+    import("//build/bazel/bazel_inputs.gni")
+    ```
+
 3.  Define a `bazel_input_file` or `bazel_input_directory` target to package the
     built binary:
-   ```gn
-   bazel_input_file("bazel_input") {
-     generator = ":package-tool"
-     outputs = [ "${root_out_dir}/package-tool" ]
-   }
-   ```
+
+    ```gn
+    bazel_input_file("bazel_input") {
+      generator = ":package-tool"
+      outputs = [ "${root_out_dir}/package-tool" ]
+    }
+    ```
 
 ### Step 5: Update In-Tree BUILD Usages (User-Managed)
 Transitioning existing target usages from the old SDK rules to the new in-tree
 rules should be done on a case-by-case basis by the user:
+
 1.  Locate references to the old SDK rule (loaded from
     `@rules_fuchsia//fuchsia:...`).
 2.  Change the `load` statements to import the new non-SDK rule (loaded from
@@ -189,6 +209,7 @@ practice:
 
 ### Example A: Prebuilt Package Extraction (`prebuilt_package`)
 This rule extracts a prebuilt Fuchsia package archive (`.far`).
+
 * **Common Providers**:
   [providers.bzl](//build/bazel_sdk/fuchsia_rules_common/packages/providers.bzl)
 * **Common Implementation**:
@@ -202,6 +223,7 @@ This rule extracts a prebuilt Fuchsia package archive (`.far`).
 
 ### Example B: Product Assembly Configuration (`product_configuration`)
 This rule/macro manages complex JSON serialization and config validation.
+
 * **Common Providers**:
   [providers.bzl](//build/bazel_sdk/fuchsia_rules_common/assembly/providers.bzl)
 * **Common Implementation**:
