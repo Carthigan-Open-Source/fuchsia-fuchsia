@@ -128,6 +128,10 @@ var bazelRuleToGNTemplate = map[string]string{
 	// Drivers
 	"bind_library": "bind_library",
 
+	// Devicetree
+	"devicetree_visitor": "devicetree_visitor",
+	"dtb":                "dtb",
+
 	// Components
 	"cmc_merge":                                 "cmc_merge",
 	"expect_includes":                           "expect_includes",
@@ -270,6 +274,7 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// Currently the only use case is to set `includes = ["../.."]`, which is covered by
 	// `"//build/config:default_include_dirs"` in GN.
 	"cc_library":               {"includes": true},
+	"devicetree_visitor":       {"includes": true},
 	"fx_cc_library":            {"includes": true},
 	"icu_source_set":           {"includes": true, "alwayslink": true},
 	"idk_cc_source_library":    {"includes": true},
@@ -307,6 +312,10 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	"fx_cc_test_binary": {"testonly": true},
 	// GN `vulkan_test()` defaults `testonly = true` inside the template.
 	"vulkan_test": {"testonly": true},
+	// `hdrs` lists `.dtsi` and header inputs needed in the Bazel action sandbox.
+	// GN discovers includes via depfiles instead, and `dtb()` does not accept
+	// `public`.
+	"dtb": {"hdrs": true},
 }
 
 // unsupportedAttrsByRules lists attributes that bazel2gn can't translate yet.
@@ -328,6 +337,9 @@ var unsupportedAttrsByRules = map[string]map[string]bool{
 	"py_binary":       {"imports": true},
 	"host_go_test":    {"data": true, "test_data": true},
 	"host_rustc_test": {"test_data": true, "test_label": true},
+	// `additional_linker_inputs` has no GN `devicetree_visitor()` equivalent,
+	// and GN `devicetree_visitor()` only accepts `defines` (not `local_defines`).
+	"devicetree_visitor": {"additional_linker_inputs": true, "local_defines": true},
 }
 
 // implicitConditionsByRules maps Bazel rules that are only compatible with
@@ -677,6 +689,9 @@ var attrMapsByRules = map[string]map[string]string{
 
 	// Others
 	"compiled_action": compiledActionAttrMap,
+	"devicetree_visitor": mustMergeMaps(fxCcLibAttrMap, map[string]string{
+		"linkopts": "ldflags",
+	}),
 	"fuchsia_package_resource_collection": {
 		"resources": "deps",
 	},

@@ -69,6 +69,7 @@ host_go_test(
         "config_test.go",
         "constants_test.go",
         "ctf_fx_package_test.go",
+        "devicetree_test.go",
         "exec_properties_test.go",
         "expectations_test.go",
         "fx_cc_shared_library_test.go",

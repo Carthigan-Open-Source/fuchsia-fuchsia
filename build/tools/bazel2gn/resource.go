@@ -97,10 +97,11 @@ type compiledActionOutputRecord struct {
 }
 
 // resolveResourceTargets rewrites references to outputs of same-file
-// `compiled_action()` targets in `resource()`, `fuchsia_package_resource()`,
-// `resource_group()`, `fuchsia_package_resource_group()`, and `resource_tree()`
-// targets into `$target_gen_dir/...` paths and adds the generating
-// `compiled_action()` targets to `deps`.
+// `compiled_action()` and `dtb()` targets in `resource()`,
+// `fuchsia_package_resource()`, `resource_group()`,
+// `fuchsia_package_resource_group()`, and `resource_tree()` targets into
+// `$target_gen_dir/...` or `$target_out_dir/...` paths and adds the generating
+// targets to `deps`.
 func resolveResourceTargets(f *syntax.File) error {
 	actionOuts := map[string]compiledActionOutputRecord{}
 	for _, stmt := range f.Stmts {
@@ -109,7 +110,7 @@ func resolveResourceTargets(f *syntax.File) error {
 			continue
 		}
 		fn, ok := call.Fn.(*syntax.Ident)
-		if !ok || fn.Name != compiledActionRule {
+		if !ok {
 			continue
 		}
 		skip, err := hasSkipAnnotation(stmt)
@@ -123,24 +124,34 @@ func resolveResourceTargets(f *syntax.File) error {
 		if !ok || actionName == "" {
 			continue
 		}
-		outs, err := compiledActionOuts(call)
-		if err != nil || len(outs) == 0 {
-			continue
-		}
-		bareRecs := map[string]compiledActionOutputRecord{}
-		for key, gnPath := range outs {
-			rec := compiledActionOutputRecord{
-				actionName: actionName,
-				gnPath:     gnPath,
+		switch fn.Name {
+		case compiledActionRule:
+			outs, err := compiledActionOuts(call)
+			if err != nil || len(outs) == 0 {
+				continue
 			}
-			actionOuts[key] = rec
-			if !strings.HasPrefix(key, ":") {
-				bareRecs[key] = rec
+			bareRecs := map[string]compiledActionOutputRecord{}
+			for key, gnPath := range outs {
+				rec := compiledActionOutputRecord{
+					actionName: actionName,
+					gnPath:     gnPath,
+				}
+				actionOuts[key] = rec
+				if !strings.HasPrefix(key, ":") {
+					bareRecs[key] = rec
+				}
 			}
-		}
-		if len(bareRecs) == 1 {
-			for _, rec := range bareRecs {
-				actionOuts[":"+actionName] = rec
+			if len(bareRecs) == 1 {
+				for _, rec := range bareRecs {
+					actionOuts[":"+actionName] = rec
+				}
+			}
+		case "dtb":
+			if gnPath, ok := dtbOutGNPath(call); ok {
+				actionOuts[":"+actionName] = compiledActionOutputRecord{
+					actionName: actionName,
+					gnPath:     gnPath,
+				}
 			}
 		}
 	}
@@ -198,6 +209,43 @@ func resolveResourceTargets(f *syntax.File) error {
 		}
 	}
 	return nil
+}
+
+func dtbOutGNPath(call *syntax.CallExpr) (string, bool) {
+	for _, arg := range call.Args {
+		if skip, err := hasSkipAnnotation(arg); err != nil || skip {
+			continue
+		}
+		attr, hasName := attrName(arg)
+		if !hasName || attr != "srcs" {
+			continue
+		}
+		kv := arg.(*syntax.BinaryExpr)
+		list, ok := unwrapParenExpr(kv.Y).(*syntax.ListExpr)
+		if !ok || len(list.List) != 1 {
+			return "", false
+		}
+		lit, ok := unwrapParenExpr(list.List[0]).(*syntax.Literal)
+		if !ok {
+			return "", false
+		}
+		src, ok := lit.Value.(string)
+		if !ok {
+			return "", false
+		}
+		if idx := strings.LastIndexAny(src, "/:"); idx != -1 {
+			src = src[idx+1:]
+		}
+		switch {
+		case strings.HasSuffix(src, ".dts.S"):
+			return "$target_out_dir/" + strings.TrimSuffix(src, ".dts.S") + ".dtb", true
+		case strings.HasSuffix(src, ".dts"):
+			return "$target_out_dir/" + strings.TrimSuffix(src, ".dts") + ".dtb", true
+		default:
+			return "", false
+		}
+	}
+	return "", false
 }
 
 func rewriteResourceSourceExpr(
