@@ -170,11 +170,9 @@
                 "CPUAcctCgroup.IndirectCharge",
                 "CPUAcctCgroup.NoDoubleAccounting",
                 "CPUCgroup.ControlFilesHaveDefaultValues",
-                "Cgroup.AllControllersExplicit",
                 "Cgroup.AllControllersImplicit",
                 "Cgroup.CantRenameControlFile",
                 "Cgroup.CgroupsCannotMountTwice",
-                "Cgroup.ControllersMustBeInUniqueHierarchy",
                 "Cgroup.Create",
                 "Cgroup.CrossDirRenameNotAllowed",
                 "Cgroup.DuplicateUnlinkOnDirFD",
@@ -183,9 +181,7 @@
                 "Cgroup.MigrateToSubcontainerThread",
                 "Cgroup.MkdirWithPermissions",
                 "Cgroup.MoptAllMustBeExclusive",
-                "Cgroup.MountRace",
                 "Cgroup.MountsForAllControllers",
-                "Cgroup.MountSucceeds",
                 "Cgroup.OnlyContainsControllerSpecificFiles",
                 "Cgroup.PIDZeroMovesSelf",
 
@@ -194,13 +190,11 @@
                 "Cgroup.ProcsAndTasks",
                 "Cgroup.Rename",
                 "Cgroup.RenameNameCollision",
-                "Cgroup.SeparateMounts",
                 "Cgroup.Statfs",
                 "Cgroup.StatfsCgroupDir",
                 "Cgroup.SubcontainerInitiallyEmpty",
                 "Cgroup.SubcontainersHaveIndependentState",
                 "Cgroup.TIDZeroMovesSelf",
-                "Cgroup.UnmountFreesControllers",
                 "Cgroup.UnmountRepeated",
                 "CpusetCgroup.Defaults",
                 "CpusetCgroup.SetEmptyMask",
@@ -218,18 +212,11 @@
                 "PIDsCgroup.LimitEnforced",
                 "PIDsCgroup.MigrationCanExceedLimit",
                 "PIDsCgroup.SetInvalidLimit",
-                "ProcCgroup.MultiControllerHierarchy",
                 "ProcCgroup.PIDCgroupMatchesCgroups",
-                "ProcCgroup.ProcfsReportsCgroupfsMountOptions",
                 "ProcCgroups.Empty",
                 "ProcCgroups.ProcCgroupsEntries",
-                "ProcCgroups.ProcfsReportsTasksCgroup",
-                "ProcCgroups.ProcfsRreportsHierarchyID",
-                "ProcCgroups.UnmountRemovesEntries",
                 "ProcDevices.ExpectedLines",
-                "ProcPIDCgroup.Empty",
                 "ProcPIDCgroup.Entries",
-                "ProcPIDCgroup.UnmountRemovesEntries",
 
                 // clock_nanosleep_test
                 "ClockNanosleepProcessTest.SleepFiveSeconds",
@@ -377,7 +364,6 @@
                 "Inotify.Xattr",
 
                 // ioctl_test
-                "IoctlTest/IoctlTestSIOCGIFCONF.ValidateNoArrayGetsLength/*",
                 "IoctlTest.FIOASYNCFails",
                 "IoctlTest.FIOASYNCHandlesFuseFD",
                 "IoctlTest.FIOASYNCSucceeds",
@@ -499,23 +485,6 @@
                 "MountTest.MountNamespaceSlavesNewUserNamespace",
                 "MountTest.MountTmpfsMagicValIgnored",
                 "MountTest.MountWithStrictAtime",
-                "MountTest.OverlayfsDirectoryRenameInUserNamespace",
-
-                // TODO(https://fxbug.dev/582346862): Support /proc/self/uid_map for overlayfs sticky-dir whiteout rename test.
-                "MountTest.OverlayfsRenameOverWhiteoutInStickyDir",
-
-                // TODO(https://fxbug.dev/578126744): Apply clone_private_mount checks to overlay layers.
-                "MountTest.LockedMountStopsOverlayLowerdir",
-                "MountTest.LockedMountStopsOverlayOfSysfs",
-                "MountTest.LockedMountStopsOverlayUpperdir",
-                "MountTest.OverlayRefusesLayerFromAnotherMountNamespace",
-
-                // TODO(https://fxbug.dev/565372315): Starnix tmpfs rejects mode=1777 and overlayfs lacks stacking limits.
-                "MountTest.OverlayfsRejectedAsUpperdir",
-                "MountTest.OverlayfsStackingDepthLimit",
-
-                // TODO(https://fxbug.dev/564605982)
-                "MountTest.OverlayfsSecurityCapabilityTranslatesRootID",
                 "MountTest.PropagateChildUmountEvent",
                 "MountTest.ReuseGroupIDs",
                 "MountTest.SlaveMaster",
@@ -686,7 +655,6 @@
                 "ProcSysKernelDomainname.MatchesUname",
                 "ProcSysVmMaxmapCount.HasNumericValue",
                 "ProcSysVmOvercommitMemory.HasNumericValue",
-                "ProcSysKernelKeysMax.*",
                 "Proc.PidReuse",
                 "Proc.PidTidIOAccounting",
 

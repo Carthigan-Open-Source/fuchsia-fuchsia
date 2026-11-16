@@ -32,7 +32,6 @@
                 "MMapFileTest.MapOffsetBeyondEnd",
                 "*/MMapFileParamTest.SigBusDeath/*",
                 "WriteTest.PartialWriteSIGBUS",
-                "*/MMapFileParamTest.MapOffsetBeyondEndSigBusDeath/*",
                 "*/*SocketPairTest.SendFromMmapBeyondEof/*",
 
                 // fallocate_test
