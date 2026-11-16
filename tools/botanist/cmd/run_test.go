@@ -7,7 +7,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -884,4 +888,180 @@ func TestDispatchTestsCreatesTestbedConfigAfterTargetSetup(t *testing.T) {
 	if ffxTargetDuringTestConfig != "127.0.0.1" {
 		t.Errorf("FFX target during TestConfig = %q, want %q", ffxTargetDuringTestConfig, "127.0.0.1")
 	}
+}
+
+func writeTestEd25519Key(t *testing.T, dir string) (string, string) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+	privPath := filepath.Join(dir, "id_ed25519")
+	pubPath := privPath + ".pub"
+	if err := os.WriteFile(privPath, pemBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pubPath, []byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return privPath, pubPath
+}
+
+func newStrictTestDevice(t *testing.T, ffxScript string, config targets.DeviceConfig, experiments botanist.Experiments) *targets.Device {
+	t.Helper()
+	tmpDir := t.TempDir()
+	ffxPath := filepath.Join(tmpDir, "ffx")
+	if err := os.WriteFile(ffxPath, []byte(ffxScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sshPriv, sshPub := writeTestEd25519Key(t, tmpDir)
+	baseFFX, err := ffxutil.NewFFXInstance(t.Context(), ffxPath, tmpDir, nil, "", &ffxutil.SSHInfo{SshPriv: sshPriv, SshPub: sshPub}, filepath.Join(tmpDir, "out"), ffxutil.UseFFXStrict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseFFX.SetStdoutStderr(io.Discard, io.Discard)
+
+	config.SSHKeys = []string{sshPriv}
+	dev, err := targets.NewDevice(t.Context(), config, targets.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev.SetFFX(&targets.FFXInstance{FFXInstance: ffxutil.FFXWithTarget(baseFFX, ""), Experiments: experiments}, baseFFX.Env())
+	return dev
+}
+
+func TestSetupFFXUSBDriver(t *testing.T) {
+	t.Run("discovers_usb_address_and_populates_test_config", func(t *testing.T) {
+		baseDir := t.TempDir()
+		t.Chdir(baseDir)
+		// Use a relative output directory to verify USBSocketPath is normalized
+		// to an absolute path for subprocesses running from other directories.
+		t.Setenv(testrunnerconstants.TestOutDirEnvKey, "rel_test_out")
+		wantSocketDir := filepath.Join(baseDir, "rel_test_out")
+		attemptsFile := filepath.Join(baseDir, "attempts")
+		script := fmt.Sprintf(`#!/bin/bash
+attempts=%q
+if [[ "$*" == *"check-ssh-keys"* ]]; then
+  exit 0
+fi
+if [[ "$*" == *"usb-driver"* ]]; then
+  trap 'exit 0' TERM INT
+  while true; do sleep 1 & wait $!; done
+fi
+if [[ "$*" == *"target list"* ]]; then
+  if [[ "$*" != *"id:USB9876"* ]]; then
+    echo '{"type":"user","code":1,"message":"missing target query: '"$*"'"}'
+    exit 1
+  fi
+  count=0
+  if [[ -f "$attempts" ]]; then
+    count=$(cat "$attempts")
+  fi
+  count=$((count + 1))
+  echo "$count" > "$attempts"
+  if [[ "$count" -lt 2 ]]; then
+    echo '[]'
+    exit 0
+  fi
+  echo '[{"nodename":"<unknown>","rcs_state":"U","serial":"USB9876","addresses":[]},{"nodename":"fuchsia-usb-dut","rcs_state":"N","serial":"USB9876","addresses":[{"type":"Usb","cid":7}]}]'
+  exit 0
+fi
+exit 0
+`, attemptsFile)
+
+		experiments := botanist.GetExperiments([]string{string(botanist.ForceFFXUSB)})
+		dev := newStrictTestDevice(t, script, targets.DeviceConfig{
+			SerialNumber: "USB9876",
+			Network: targets.NetworkProperties{
+				Nodename: "fuchsia-usb-dut",
+				IPv4Addr: "192.168.42.99",
+			},
+		}, experiments)
+
+		cmd := &RunCommand{
+			usbTargetDiscoverBackoff: 10 * time.Millisecond,
+			usbTargetDiscoverTimeout: 5 * time.Second,
+		}
+		cleanup, err := cmd.setupFFXUSBDriver(t.Context(), dev)
+		if err != nil {
+			t.Fatalf("setupFFXUSBDriver() failed: %v", err)
+		}
+		t.Cleanup(cleanup)
+
+		gotSocket := dev.USBSocketPath()
+		if !filepath.IsAbs(gotSocket) {
+			t.Errorf("dev.USBSocketPath() = %q, want absolute path", gotSocket)
+		}
+		if filepath.Dir(gotSocket) != wantSocketDir {
+			t.Errorf("filepath.Dir(dev.USBSocketPath()) = %q, want %q", filepath.Dir(gotSocket), wantSocketDir)
+		}
+		if got := dev.USBAddress(); got != "usb:cid:7" {
+			t.Errorf("dev.USBAddress() = %q, want %q", got, "usb:cid:7")
+		}
+		cfgAny, err := dev.TestConfig(true)
+		if err != nil {
+			t.Fatalf("dev.TestConfig(true) failed: %v", err)
+		}
+		cfg := cfgAny.(targets.FuchsiaTestbedConfig)
+		if cfg.IPv4 != "" || cfg.IPv6 != "" {
+			t.Errorf("TestConfig IPv4=%q IPv6=%q, want both empty", cfg.IPv4, cfg.IPv6)
+		}
+		if cfg.DeviceUSB != "usb:cid:7" {
+			t.Errorf("TestConfig DeviceUSB = %q, want %q", cfg.DeviceUSB, "usb:cid:7")
+		}
+		if cfg.USBSocketPath != gotSocket {
+			t.Errorf("TestConfig USBSocketPath = %q, want %q", cfg.USBSocketPath, gotSocket)
+		}
+	})
+
+	t.Run("multiple_usb_targets_fails", func(t *testing.T) {
+		t.Setenv(testrunnerconstants.TestOutDirEnvKey, t.TempDir())
+		script := `#!/bin/bash
+if [[ "$*" == *"check-ssh-keys"* ]]; then
+  exit 0
+fi
+if [[ "$*" == *"usb-driver"* ]]; then
+  trap 'exit 0' TERM INT
+  while true; do sleep 1 & wait $!; done
+fi
+if [[ "$*" == *"target list"* ]]; then
+  echo '[{"nodename":"dut-a","rcs_state":"N","serial":"USB9876","addresses":[{"type":"Usb","cid":7}]},{"nodename":"dut-b","rcs_state":"N","serial":"USB9876","addresses":[{"type":"Usb","cid":8}]}]'
+  exit 0
+fi
+exit 0
+`
+		experiments := botanist.GetExperiments([]string{string(botanist.ForceFFXUSB)})
+		dev := newStrictTestDevice(t, script, targets.DeviceConfig{
+			SerialNumber: "USB9876",
+			Network:      targets.NetworkProperties{Nodename: "fuchsia-usb-dut"},
+		}, experiments)
+		cmd := &RunCommand{
+			usbTargetDiscoverBackoff: 10 * time.Millisecond,
+			usbTargetDiscoverTimeout: 5 * time.Second,
+		}
+		cleanup, err := cmd.setupFFXUSBDriver(t.Context(), dev)
+		cleanup()
+		if err == nil {
+			t.Fatal("setupFFXUSBDriver() with multiple USB targets = nil, want error")
+		}
+	})
+
+	t.Run("missing_serial_fails", func(t *testing.T) {
+		t.Setenv(testrunnerconstants.TestOutDirEnvKey, t.TempDir())
+		experiments := botanist.GetExperiments([]string{string(botanist.ForceFFXUSB)})
+		dev := newStrictTestDevice(t, "#!/bin/bash\nexit 0\n", targets.DeviceConfig{
+			Network: targets.NetworkProperties{Nodename: "fuchsia-usb-dut"},
+		}, experiments)
+		cmd := &RunCommand{}
+		cleanup, err := cmd.setupFFXUSBDriver(t.Context(), dev)
+		cleanup()
+		if err == nil {
+			t.Fatal("setupFFXUSBDriver() with missing serial = nil, want error")
+		}
+	})
 }

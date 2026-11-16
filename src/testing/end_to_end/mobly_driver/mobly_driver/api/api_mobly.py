@@ -107,7 +107,9 @@ def new_testbed_config(
     #       "ipv6":"",
     #       "serial_socket":"/tmp/fuchsia-54b2-030e-eb19_mux",
     #       "ssh_key":"/etc/botanist/keys/pkey_infra",
-    #       "shared_data":"/etc/botanist/shared_data"
+    #       "shared_data":"/etc/botanist/shared_data",
+    #       "device_usb":"usb:cid:7",
+    #       "usb_socket_path":"/tmp/ffx_usb_driver_socketpath"
     #    },
     # LINT.ThenChange(//tools/botanist/targets/target.go)
            {

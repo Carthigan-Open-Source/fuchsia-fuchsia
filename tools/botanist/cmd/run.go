@@ -5,6 +5,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -101,6 +102,13 @@ type RunCommand struct {
 	// process to exit cleanly after cancellation. If unset, defaults to
 	// defaultFFXMonitorExitTimeout in getFFXMonitorExitTimeout().
 	ffxMonitorExitTimeout time.Duration
+
+	// usbTargetDiscoverBackoff and usbTargetDiscoverTimeout override the retry
+	// interval and upper-bound timeout when polling for USB target discovery
+	// under force_ffx_usb. If unset, defaultUSBTargetDiscoverBackoff and
+	// defaultUSBTargetDiscoverTimeout are used.
+	usbTargetDiscoverBackoff time.Duration
+	usbTargetDiscoverTimeout time.Duration
 }
 
 func (*RunCommand) Name() string {
@@ -273,10 +281,38 @@ func (r *RunCommand) setupPackageServer(ctx context.Context) (*botanist.PackageS
 	return pkgSrv, nil
 }
 
-func (r *RunCommand) setupFFXUSBDriver(ctx context.Context, ffx *targets.FFXInstance, serialNum string) (func(), error) {
-	cleanup := func() {}
-	socketPath := filepath.Join(os.Getenv(testrunnerconstants.TestOutDirEnvKey), "ffx_usb_driver_socketpath")
-	logDir := filepath.Join(os.Getenv(testrunnerconstants.TestOutDirEnvKey), "ffx_usb_driver_logs")
+const (
+	defaultUSBTargetDiscoverBackoff = 500 * time.Millisecond
+	// Timeout for waiting for `ffx usb-driver` to start up, bind its Unix
+	// socket, and enumerate the USB VSOCK target. Arbitrarily chosen; the
+	// target has already booted and connected over SSH when `setupFFXUSBDriver`
+	// runs, so discovery normally completes within 1-2s, with headroom for
+	// host/USB bus scheduling load on Swarming bots.
+	defaultUSBTargetDiscoverTimeout = 30 * time.Second
+)
+
+func (r *RunCommand) setupFFXUSBDriver(ctx context.Context, dev *targets.Device) (func(), error) {
+	noop := func() {}
+	cleanup := noop
+	ffx := dev.GetFFX()
+	serialNum := dev.SerialNumber()
+	if s, ok := strings.CutPrefix(ffx.GetTarget(), "id:"); serialNum == "" && ok {
+		serialNum = s
+	}
+	if serialNum == "" {
+		return cleanup, fmt.Errorf("cannot enable force_ffx_usb for target %s without a serial number", dev.Nodename())
+	}
+	targetSpec := "id:" + serialNum
+	ffx.SetTarget(targetSpec)
+
+	socketPath, err := filepath.Abs(filepath.Join(os.Getenv(testrunnerconstants.TestOutDirEnvKey), "ffx_usb_driver_socketpath"))
+	if err != nil {
+		return cleanup, fmt.Errorf("failed to get abspath of ffx usb driver socket: %w", err)
+	}
+	logDir, err := filepath.Abs(filepath.Join(os.Getenv(testrunnerconstants.TestOutDirEnvKey), "ffx_usb_driver_logs"))
+	if err != nil {
+		return cleanup, fmt.Errorf("failed to get abspath of ffx usb driver log dir: %w", err)
+	}
 	if err := os.MkdirAll(logDir, os.ModePerm); err != nil {
 		return cleanup, fmt.Errorf("failed to create ffx usb driver log dir: %w", err)
 	}
@@ -289,12 +325,46 @@ func (r *RunCommand) setupFFXUSBDriver(ctx context.Context, ffx *targets.FFXInst
 		return ffx.USBDriver(processCtx, serialNum, logDir)
 	}, "ffx usb-driver")
 	// LINT.ThenChange(/tools/testing/tefmocheck/check-configs.yaml:ffx_usb_driver_failed)
-	return func() {
+	stopDriver := func() {
 		cleanup()
 		if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
 			logger.Errorf(ctx, "failed to remove ffx usb driver socket path: %s", err)
 		}
-	}, nil
+	}
+
+	timeout := cmp.Or(r.usbTargetDiscoverTimeout, defaultUSBTargetDiscoverTimeout)
+	discoverCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var usbAddr string
+	backoff := retry.NewConstantBackoff(cmp.Or(r.usbTargetDiscoverBackoff, defaultUSBTargetDiscoverBackoff))
+	if err := retry.Retry(discoverCtx, backoff, func() error {
+		entries, err := ffx.TargetList(discoverCtx, map[string]any{"connectivity.enable_usb": true}, "--no-mdns", "--allow-addrs", "usb", "--no-probe", targetSpec)
+		if err != nil {
+			return err
+		}
+		var found string
+		for _, e := range entries {
+			addr := e.USBAddress()
+			if addr == "" {
+				continue
+			}
+			if found != "" {
+				logger.Debugf(ctx, "multiple usb targets discovered for %s: %q and %q", targetSpec, found, addr)
+				return retry.Fatal(errors.New("multiple usb targets discovered for serial"))
+			}
+			found = addr
+		}
+		if found == "" {
+			return fmt.Errorf("usb target %s not discovered yet", targetSpec)
+		}
+		usbAddr = found
+		return nil
+	}, nil); err != nil {
+		stopDriver()
+		return noop, fmt.Errorf("discovering usb target %s: %w", targetSpec, err)
+	}
+	dev.SetUSBConfig(socketPath, usbAddr)
+	return stopDriver, nil
 }
 
 func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFunc, eg *errgroup.Group, baseTargets []targets.Base, fuchsiaTargets []targets.FuchsiaTarget, primaryTarget targets.FuchsiaTarget, pkgSrv *botanist.PackageServer, testsPath string, experiments botanist.Experiments) {
@@ -367,13 +437,11 @@ func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFun
 					return err
 				}
 				forceFFXUSB := false
-				if _, ok := t.(*targets.Device); !ok || !experiments.Contains(botanist.ForceFFXUSB) {
+				if dev, ok := t.(*targets.Device); !ok || !experiments.Contains(botanist.ForceFFXUSB) {
 					t.GetFFX().SetTarget(addr.String())
 				} else {
 					forceFFXUSB = true
-					// For devices, the ffx target has been set to the serial number
-					// already so use that.
-					cleanupUSBDriver, err := r.setupFFXUSBDriver(ctx, t.GetFFX(), strings.TrimPrefix(t.GetFFX().GetTarget(), "id:"))
+					cleanupUSBDriver, err := r.setupFFXUSBDriver(ctx, dev)
 					if err != nil {
 						return fmt.Errorf("failed to set up ffx usb driver: %w", err)
 					}

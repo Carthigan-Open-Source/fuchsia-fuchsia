@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"go.fuchsia.dev/fuchsia/tools/botanist"
 	"go.fuchsia.dev/fuchsia/tools/botanist/constants"
 	"go.fuchsia.dev/fuchsia/tools/lib/ffxutil"
 )
@@ -177,6 +178,101 @@ func TestTestbedConfig(t *testing.T) {
 			}
 			if diff := cmp.Diff(test.want, got); diff != "" {
 				t.Errorf("TestConfig(false) mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestTestbedConfig_Device(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		experiments botanist.Experiments
+		expectsSSH  bool
+		usbSocket   string
+		usbAddr     string
+		want        FuchsiaTestbedConfig
+		wantErr     bool
+	}{
+		{
+			name:       "network_device",
+			expectsSSH: true,
+			want: FuchsiaTestbedConfig{
+				Type:         "FuchsiaDevice",
+				Nodename:     "fuchsia-dev-1",
+				IPv4:         "192.168.42.112",
+				SerialSocket: "/tmp/mux",
+				SSHKey:       "/tmp/pkey",
+			},
+		},
+		{
+			name:        "force_ffx_usb_device_omits_ip_and_sets_usb_fields",
+			experiments: botanist.GetExperiments([]string{string(botanist.ForceFFXUSB)}),
+			expectsSSH:  true,
+			usbSocket:   "/tmp/ffx_usb_driver_socketpath",
+			usbAddr:     "usb:cid:7",
+			want: FuchsiaTestbedConfig{
+				Type:          "FuchsiaDevice",
+				Nodename:      "fuchsia-dev-1",
+				SerialSocket:  "/tmp/mux",
+				SSHKey:        "/tmp/pkey",
+				DeviceUSB:     "usb:cid:7",
+				USBSocketPath: "/tmp/ffx_usb_driver_socketpath",
+			},
+		},
+		{
+			name:        "force_ffx_usb_missing_usb_address_errors",
+			experiments: botanist.GetExperiments([]string{string(botanist.ForceFFXUSB)}),
+			expectsSSH:  true,
+			usbSocket:   "/tmp/ffx_usb_driver_socketpath",
+			wantErr:     true,
+		},
+		{
+			name:        "force_ffx_usb_missing_usb_socket_errors",
+			experiments: botanist.GetExperiments([]string{string(botanist.ForceFFXUSB)}),
+			expectsSSH:  true,
+			usbAddr:     "usb:cid:7",
+			wantErr:     true,
+		},
+		{
+			name:        "force_ffx_usb_without_expects_ssh_succeeds",
+			experiments: botanist.GetExperiments([]string{string(botanist.ForceFFXUSB)}),
+			expectsSSH:  false,
+			want: FuchsiaTestbedConfig{
+				Type:         "FuchsiaDevice",
+				Nodename:     "fuchsia-dev-1",
+				SerialSocket: "/tmp/mux",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := &Device{
+				genericFuchsiaTarget: &genericFuchsiaTarget{
+					nodename:     "fuchsia-dev-1",
+					serialSocket: "/tmp/mux",
+					ffx:          &FFXInstance{Experiments: tc.experiments},
+				},
+				config: DeviceConfig{
+					SerialNumber: "3676a5a3",
+					Network: NetworkProperties{
+						Nodename: "fuchsia-dev-1",
+						IPv4Addr: "192.168.42.112",
+					},
+					SSHKeys: []string{"/tmp/pkey"},
+				},
+			}
+			dev.SetUSBConfig(tc.usbSocket, tc.usbAddr)
+			got, err := dev.TestConfig(tc.expectsSSH)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("dev.TestConfig(%v) = (%+v, nil), want error", tc.expectsSSH, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("dev.TestConfig(%v) failed: %v", tc.expectsSSH, err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("dev.TestConfig(%v) mismatch (-want +got):\n%s", tc.expectsSSH, diff)
 			}
 		})
 	}

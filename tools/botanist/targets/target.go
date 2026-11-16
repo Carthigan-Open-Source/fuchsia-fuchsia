@@ -215,12 +215,18 @@ func (t *genericFuchsiaTarget) GetFFX() *FFXInstance {
 
 // GetSharedData returns the path of shared_data directory used by ffx.
 func (t *genericFuchsiaTarget) GetSharedData() string {
+	if t == nil || t.ffx == nil || t.ffx.FFXInstance == nil {
+		return ""
+	}
 	return t.ffx.SharedData()
 }
 
 // UseFFXExperiment returns whether the provided experiment is enabled.
 // Use to enable experimental ffx features.
 func (t *genericFuchsiaTarget) UseFFXExperiment(experiment botanist.Experiment) bool {
+	if t == nil || t.ffx == nil {
+		return false
+	}
 	return t.ffx.Experiments.Contains(experiment)
 }
 
@@ -981,6 +987,14 @@ type FuchsiaTestbedConfig struct {
 
 	// SharedData is path to shared_data directory
 	SharedData string `json:"shared_data,omitempty"`
+
+	// DeviceUSB is the USB target address (e.g. "usb:cid:<cid>") when
+	// connecting over USB.
+	DeviceUSB string `json:"device_usb,omitempty"`
+
+	// USBSocketPath is the path to the ffx usb-driver socket when
+	// connecting over USB.
+	USBSocketPath string `json:"usb_socket_path,omitempty"`
 }
 
 type targetPDU struct {
@@ -1025,16 +1039,24 @@ func TestbedConfig(t FuchsiaTarget, expectsSSH bool, opts *testbedConfigOptions)
 	}
 
 	cfg.SSHKey = t.SSHKey()
-	if ipv4, err := t.IPv4(); err != nil {
-		return cfg, err
-	} else if ipv4 != nil {
-		cfg.IPv4 = ipv4.String()
-	}
+	if dev, ok := t.(*Device); ok && dev.UseFFXExperiment(botanist.ForceFFXUSB) {
+		if dev.USBAddress() == "" || dev.USBSocketPath() == "" {
+			return cfg, errors.New("missing USB address or socket path for force_ffx_usb target")
+		}
+		cfg.DeviceUSB = dev.USBAddress()
+		cfg.USBSocketPath = dev.USBSocketPath()
+	} else {
+		if ipv4, err := t.IPv4(); err != nil {
+			return cfg, err
+		} else if ipv4 != nil {
+			cfg.IPv4 = ipv4.String()
+		}
 
-	if ipv6, err := t.IPv6(); err != nil {
-		return cfg, err
-	} else if ipv6 != nil {
-		cfg.IPv6 = ipv6.String()
+		if ipv6, err := t.IPv6(); err != nil {
+			return cfg, err
+		} else if ipv6 != nil {
+			cfg.IPv6 = ipv6.String()
+		}
 	}
 
 	cfg.SharedData = t.GetSharedData()

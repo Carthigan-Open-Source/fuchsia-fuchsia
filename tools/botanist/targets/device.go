@@ -131,11 +131,13 @@ func LoadDeviceConfigs(path string) ([]DeviceConfig, error) {
 // Device represents a physical Fuchsia device.
 type Device struct {
 	*genericFuchsiaTarget
-	config   DeviceConfig
-	opts     Options
-	signers  []ssh.Signer
-	serial   io.ReadWriteCloser
-	stopping uint32
+	config        DeviceConfig
+	opts          Options
+	signers       []ssh.Signer
+	serial        io.ReadWriteCloser
+	stopping      uint32
+	usbAddr       string
+	usbSocketPath string
 }
 
 var _ FuchsiaTarget = (*Device)(nil)
@@ -194,6 +196,28 @@ func NewDevice(ctx context.Context, config DeviceConfig, opts Options) (*Device,
 // Nodename returns the name of the node.
 func (t *Device) Nodename() string {
 	return t.config.Network.Nodename
+}
+
+// SerialNumber returns the serial number configured for the device.
+func (t *Device) SerialNumber() string {
+	return t.config.SerialNumber
+}
+
+// SetUSBConfig records the ffx usb-driver socket path and discovered USB
+// target address (usb:cid:<cid>) for the device.
+func (t *Device) SetUSBConfig(socketPath, usbAddr string) {
+	t.usbSocketPath = socketPath
+	t.usbAddr = usbAddr
+}
+
+// USBSocketPath returns the path to the ffx usb-driver socket for the device.
+func (t *Device) USBSocketPath() string {
+	return t.usbSocketPath
+}
+
+// USBAddress returns the discovered USB target address (usb:cid:<cid>) for the device.
+func (t *Device) USBAddress() string {
+	return t.usbAddr
 }
 
 // Serial returns the serial device associated with the target for serial i/o.
