@@ -13,8 +13,8 @@ use crate::vfs::pipe::{Pipe, PipeHandle};
 use crate::vfs::rw_queue::{RwQueue, RwQueueReadGuard, RwQueueWriteGuard};
 use crate::vfs::socket::SocketHandle;
 use crate::vfs::{
-    CheckAccessReason, DefaultDirEntryOps, DirEntry, DirEntryOps, FileObject, FileObjectState,
-    FileOps, FileSystem, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef,
+    CanonicalDirEntry, CheckAccessReason, DefaultDirEntryOps, DirEntry, DirEntryOps, FileObject,
+    FileObjectState, FileOps, FileSystem, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef,
     FileWriteGuardState, FsLockDepType, FsStr, FsString, MAX_LFS_FILESIZE, MountInfo,
     NamespaceNode, OPathOps, OpenAccessCheck, RecordLockCommand, RecordLockOwner, RecordLocks,
     WeakFileHandle, inotify_hook,
@@ -30,9 +30,9 @@ use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
 use starnix_logging::{log_error, track_stub};
 use starnix_sync::{
     BlockDeviceFsNodeAppendLevel, DynamicLockDepRwLock, FsNodeAppend, FsNodeAppendRecursive,
-    FsNodeFlockInfoLock, FsNodeFsVerityLock, FsNodeInfoLevel, FsNodeInfoRecursiveLevel,
-    FsNodeWriteGuardStateLock, FuseFsNodeAppendLevel, FuseFsNodeInfoLevel, LockDepMutex,
-    LockDepReadGuard, allow_subclass,
+    FsNodeCanonicalDirEntryLock, FsNodeFlockInfoLock, FsNodeFsVerityLock, FsNodeInfoLevel,
+    FsNodeInfoRecursiveLevel, FsNodeWriteGuardStateLock, FuseFsNodeAppendLevel,
+    FuseFsNodeInfoLevel, LockDepMutex, LockDepReadGuard, allow_subclass,
 };
 use starnix_types::ownership::{Releasable, ReleaseGuard};
 use starnix_types::time::{NANOS_PER_SECOND, timespec_from_time};
@@ -128,6 +128,12 @@ pub struct FsNode {
 
     /// Cached FsVerity state associated with this node.
     pub fsverity: LockDepMutex<FsVerityState, FsNodeFsVerityLock>,
+
+    /// Canonical live directory entry for this node when it is a directory.
+    ///
+    /// Used to splice an unlocked lookup onto an existing live `DirEntry` (such as a direct-boot
+    /// `NO_KEY` entry pinned by a bind mount) rather than creating a second `DirEntry` tree.
+    pub(crate) canonical_dir_entry: LockDepMutex<CanonicalDirEntry, FsNodeCanonicalDirEntryLock>,
 
     /// The security state associated with this node. Must always be acquired last
     /// relative to other `FsNode` locks.
@@ -1287,6 +1293,7 @@ impl FsNode {
             rare_data: Default::default(),
             write_guard_state: Default::default(),
             fsverity: Default::default(),
+            canonical_dir_entry: Default::default(),
             security_state: Default::default(),
         }
     }

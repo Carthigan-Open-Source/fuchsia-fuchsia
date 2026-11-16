@@ -90,6 +90,10 @@ atomic_bitflags! {
         /// `DirEntry::record_dcache_use` and cleared by `FileSystem::purge_old_entries` and
         /// `FileSystem::forget_dir_entry_uses`.
         const DCACHE_REFERENCED = 1 << 2;
+
+        /// Whether this entry was looked up or created while its parent directory was locked
+        /// (i.e. using an fscrypt no-key name) rather than a plaintext name.
+        const NO_KEY = 1 << 3;
     }
 }
 
@@ -152,6 +156,13 @@ pub struct DirEntry {
     // by the rename operation, which can move nodes around the hierarchy. See the referenced bug
     // for more details, the current mitigations, and potentials for long-term solutions.
     children: DynamicLockDepRwLock<DirEntryChildren>,
+}
+
+/// Canonical live directory entry for a directory [`FsNode`], along with its parent.
+#[derive(Default)]
+pub(crate) struct CanonicalDirEntry {
+    pub parent: Weak<DirEntry>,
+    pub entry: Weak<DirEntry>,
 }
 
 pub type DirEntryHandle = Arc<DirEntry>;
@@ -282,8 +293,19 @@ impl DirEntry {
     }
 
     /// Set the parent of this DirEntry.
-    pub fn set_parent(&self, parent: DirEntryHandle) {
+    fn set_parent(self: &DirEntryHandle, parent: DirEntryHandle, is_dir: bool) {
+        if is_dir {
+            *self.node.canonical_dir_entry.lock() =
+                CanonicalDirEntry { parent: Arc::downgrade(&parent), entry: Arc::downgrade(self) };
+        }
         self.parent.update(Some(parent));
+    }
+
+    fn clear_canonical_dir_entry(&self) {
+        let mut canonical = self.node.canonical_dir_entry.lock();
+        if std::ptr::eq(canonical.entry.as_ptr(), self) {
+            *canonical = Default::default();
+        }
     }
 
     /// The parent DirEntry object or this DirEntry if this entry is the root.
@@ -323,6 +345,9 @@ impl DirEntry {
     ///
     /// Returns the flags of this DirEntry before the flags were raised.
     pub fn raise_flags(&self, flags: DirEntryFlags) -> DirEntryFlags {
+        if flags.contains(DirEntryFlags::IS_DEAD) {
+            self.clear_canonical_dir_entry();
+        }
         self.flags.fetch_or(flags, Ordering::AcqRel)
     }
 
@@ -571,6 +596,7 @@ impl DirEntry {
 
         self.node.unlink(current_task, mount, name, &child_to_unlink.node)?;
         self_children.children.remove(name);
+        child_to_unlink.clear_canonical_dir_entry();
 
         std::mem::drop(self_children);
         child_to_unlink.destroy(&current_task.kernel().mounts);
@@ -905,6 +931,9 @@ impl DirEntry {
                 )?;
             }
 
+            let renamed_is_dir = state.renamed_is_dir();
+            let replaced_is_dir = state.replaced_is_dir();
+
             // In a casefolded directory, renaming an entry to a case variant of itself resolves
             // `lookup_replaced` to the same directory entry (`renamed` or its peer handle on the
             // same parent `FsNode`). At the filesystem level, no distinct directory entry is being
@@ -928,6 +957,7 @@ impl DirEntry {
                     if !Arc::ptr_eq(&peer, &renamed)
                         && !maybe_replaced.as_ref().is_some_and(|r| Arc::ptr_eq(&peer, r))
                     {
+                        peer.clear_canonical_dir_entry();
                         evicted_peer_entries.push(peer);
                     }
                 }
@@ -941,10 +971,15 @@ impl DirEntry {
                 // Reparent `replaced` when exchanging.
                 let replaced =
                     maybe_replaced.as_ref().expect("replaced expected with RENAME_EXCHANGE");
-                replaced.set_parent(old_parent.clone());
+                replaced.set_parent(old_parent.clone(), replaced_is_dir);
                 replaced.local_name.update(old_basename.to_owned());
                 state.old_parent_children().children.insert(old_basename, Arc::downgrade(replaced));
             } else {
+                if let Some(replaced) = maybe_replaced.as_ref() {
+                    if !Arc::ptr_eq(&renamed, replaced) {
+                        replaced.clear_canonical_dir_entry();
+                    }
+                }
                 // Remove the renamed child from the old_parent's child list.
                 // In casefolded directories, removing old_basename before inserting new_basename
                 // prevents removal from clobbering the freshly inserted entry when old and new
@@ -958,7 +993,7 @@ impl DirEntry {
 
             // We need to update the parent and local name for the DirEntry
             // we are renaming to reflect its new parent and its new name.
-            renamed.set_parent(new_parent.clone());
+            renamed.set_parent(new_parent.clone(), renamed_is_dir);
             renamed.local_name.update(new_basename.to_owned());
 
             // Actually add the renamed child to the new_parent's child list.
@@ -1050,6 +1085,9 @@ impl DirEntry {
         child = children.get(name).and_then(|weak| weak.upgrade());
         if child.as_ref().is_none_or(predicate) {
             children.remove(name);
+            if let Some(child) = &child {
+                child.clear_canonical_dir_entry();
+            }
             std::mem::drop(children);
             if let Some(child) = child {
                 child.destroy(mounts);
@@ -1167,6 +1205,7 @@ impl DirEntry {
         let scope = RcuReadScope::new();
         let local_name = child.local_name.read(&scope);
         children.remove_if_child_matches(local_name, child);
+        child.clear_canonical_dir_entry();
     }
 
     /// Notifies watchers on the current node and its parent about an event.
@@ -1428,25 +1467,71 @@ impl<'a> DirEntryLockedChildren<'a> {
             return Ok((child, CreationStatus::Existed));
         }
 
+        let parent_unlocked_before =
+            self.entry.node.fail_if_locked(current_task, &self.entry.node.info()).is_ok();
+
         let (node, status) = create_fn(self.entry, mount, name)?;
 
+        let node_mode = node.info().mode;
         assert!(
-            node.info().mode & FileMode::IFMT != FileMode::EMPTY,
+            node_mode & FileMode::IFMT != FileMode::EMPTY,
             "FsNode initialization did not populate the FileMode in FsNodeInfo."
         );
 
-        let child = DirEntry::new(node, Some(self.entry.clone()), name.to_owned());
+        let parent_unlocked = parent_unlocked_before
+            && self.entry.node.fail_if_locked(current_task, &self.entry.node.info()).is_ok();
 
-        if let Err(err) = security::fs_node_init_with_dentry(current_task, &child) {
-            // Null out the `parent` reference from `child` otherwise dropping `child` will
-            // attempt to remove itself from `parent`, triggering a deadlock with `self`.
-            child.parent.update(None);
-            return Err(err);
+        let reusable_dir = if node_mode.is_dir() {
+            let canonical = node.canonical_dir_entry.lock();
+            if std::ptr::eq(canonical.parent.as_ptr(), Arc::as_ptr(self.entry)) {
+                canonical.entry.upgrade()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let child = if let Some(entry) = reusable_dir {
+            let old_name = {
+                let scope = RcuReadScope::new();
+                let current_name = entry.local_name(&scope);
+                (current_name != name).then(|| current_name.to_owned())
+            };
+            if let Some(old_name) = old_name {
+                self.children.remove_if_child_matches(old_name.as_ref(), &entry);
+                entry.local_name.update(name.to_owned());
+            }
+            entry
+        } else {
+            let child = DirEntry::new_uncached(node, Some(self.entry.clone()), name.to_owned());
+            if let Err(err) = security::fs_node_init_with_dentry(current_task, &child) {
+                // Null out the `parent` reference from `child` otherwise dropping `child` will
+                // attempt to remove itself from `parent`, triggering a deadlock with `self`.
+                child.parent.update(None);
+                return Err(err);
+            }
+            if node_mode.is_dir() {
+                *child.node.canonical_dir_entry.lock() = CanonicalDirEntry {
+                    parent: Arc::downgrade(self.entry),
+                    entry: Arc::downgrade(&child),
+                };
+            }
+            child
+        };
+
+        if parent_unlocked_before {
+            child.lower_flags(DirEntryFlags::NO_KEY);
+        } else {
+            child.raise_flags(DirEntryFlags::NO_KEY);
         }
 
         // Do not cache a child in a locked directory
-        if self.entry.node.fail_if_locked(current_task, &self.entry.node.info()).is_ok() {
+        if parent_unlocked {
             self.children.insert(name, Arc::downgrade(&child));
+            child.node.fs().did_create_dir_entry(&child);
+        } else {
+            child.node.fs().will_destroy_dir_entry(&child);
         }
 
         Ok((child, status))
