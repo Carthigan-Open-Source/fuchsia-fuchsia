@@ -1219,7 +1219,7 @@ class BuildContext:
 
         # Pre-build: Touch rebuild sentinel if incremental
         if self.static_spec.incremental:
-            rebuild_sentinel_path.write_text("")
+            rebuild_sentinel_path.touch()
 
         # Clear previous success stamp
         if success_stamp_path.exists():
