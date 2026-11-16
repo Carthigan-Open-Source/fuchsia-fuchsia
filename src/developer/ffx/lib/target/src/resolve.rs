@@ -454,7 +454,7 @@ pub fn build_discovery_builder_common(ctx: &EnvironmentContext) -> DiscoveryBuil
     // Fastboot targets (bootloaders) are not ssh-able and do not support target
     // address resolution, so we exclude them from configuration-based discovery.
     sources.remove(DiscoverySources::USB_FASTBOOT | DiscoverySources::FASTBOOT_FILE);
-    if !ctx.get(ffx_config::keys::USB_ENABLED).unwrap_or(false) {
+    if !ctx.get(ffx_config::keys::USB_ENABLED).unwrap_or(true) {
         sources.remove(DiscoverySources::USB_VSOCK);
     }
     if !ctx.get(ffx_config::keys::NETWORK_ENABLED).unwrap_or(true) {
@@ -601,7 +601,7 @@ pub fn get_discovery_stream(
     if usb {
         sources = sources | DiscoverySources::USB_FASTBOOT;
 
-        if ctx.get(keys::USB_ENABLED).unwrap_or(false) {
+        if ctx.get(keys::USB_ENABLED).unwrap_or(true) {
             sources = sources | DiscoverySources::USB_VSOCK;
         }
     }
@@ -632,7 +632,7 @@ pub async fn get_discovered_targets(
     if usb {
         sources = sources | DiscoverySources::USB_FASTBOOT;
 
-        if ctx.get(keys::USB_ENABLED).unwrap_or(false) {
+        if ctx.get(keys::USB_ENABLED).unwrap_or(true) {
             sources = sources | DiscoverySources::USB_VSOCK;
         }
     }
@@ -1031,7 +1031,7 @@ impl Resolution {
                 Connection::new(connector).await.map_err(crate::KnockError::from)?
             }
             ResolutionTarget::Usb(cid) => {
-                if !context.get(keys::USB_ENABLED).unwrap_or(false) {
+                if !context.get(keys::USB_ENABLED).unwrap_or(true) {
                     return Err(crate::error::TargetResolutionError::UsbDisabled.into());
                 }
                 let connector = UsbConnector::new(*cid, context).await?;
