@@ -652,6 +652,44 @@ void Index::CreateIndex(DwarfBinary& binary, int32_t dwo_index, bool force_slow_
   IndexFileNames();
 }
 
+void Index::IndexSourceFiles(DwarfBinary& binary) {
+  // Populate the source file mapping directly from the compilation unit line tables without
+  // scanning debug information entries. Line table entries contain the file paths required for
+  // setting breakpoints by file and line. Evicting the decoded line table and DIE arrays ensures
+  // intermediate table representations do not remain resident in memory after indexing.
+  size_t unit_count = binary.GetNormalUnitCount();
+  for (size_t i = 0; i < unit_count; i++) {
+    IndexUnitSourceFiles(binary, UnitIndex(false, static_cast<uint32_t>(i)));
+  }
+
+  size_t dwo_unit_count = binary.GetDWOUnitCount();
+  for (size_t i = 0; i < dwo_unit_count; i++) {
+    IndexUnitSourceFiles(binary, UnitIndex(true, static_cast<uint32_t>(i)));
+  }
+
+  IndexFileNames();
+}
+
+void Index::IndexUnitSourceFiles(DwarfBinary& binary, UnitIndex unit_index) {
+  auto unit_ref_ptr = binary.GetUnitAtIndex(unit_index);
+  if (!unit_ref_ptr) {
+    return;
+  }
+
+  llvm::DWARFUnit* llvm_unit = unit_ref_ptr->GetLLVMUnit();
+  if (llvm_unit && llvm_unit->isTypeUnit()) {
+    return;
+  }
+
+  IndexCompileUnitSourceFiles(*unit_ref_ptr, unit_index);
+  if (llvm_unit) {
+    if (llvm::DWARFContext* context = binary.GetLLVMContext()) {
+      context->clearLineTableForUnit(llvm_unit);
+    }
+    llvm_unit->clear();
+  }
+}
+
 void Index::DumpFileIndex(std::ostream& out) const {
   for (const auto& [filename, file_index_entry] : file_name_index_) {
     const auto& [filepath, compilation_units] = *file_index_entry;

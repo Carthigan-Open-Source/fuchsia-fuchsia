@@ -261,7 +261,14 @@ ModuleSymbolStatus ModuleSymbolsImpl::GetStatus() const {
   status.build_id = binary_->GetBuildID();
   status.base = 0;               // We don't know this, only ProcessSymbols does.
   status.symbols_loaded = true;  // Since this instance exists at all.
-  status.functions_indexed = index_->CountSymbolsIndexed();
+  if (const llvm::DWARFDebugNames* debug_names = GetDebugNames()) {
+    status.functions_indexed = 0;
+    for (const auto& name_index : *debug_names) {
+      status.functions_indexed += name_index.getNameCount();
+    }
+  } else {
+    status.functions_indexed = index_->CountSymbolsIndexed();
+  }
   status.files_indexed = index_->files_indexed();
   status.symbol_file = binary_->GetName();
   return status;
@@ -474,7 +481,12 @@ const llvm::DWARFDebugNames* ModuleSymbolsImpl::GetDebugNames() const {
   return force_slow_index_ ? nullptr : binary_->GetDebugNames();
 }
 
-void ModuleSymbolsImpl::SetForceSlowIndex(bool force) { force_slow_index_ = force; }
+void ModuleSymbolsImpl::SetForceSlowIndex(bool force) {
+  force_slow_index_ = force;
+  if (force && !full_index_built_ && binary_->GetDebugNames()) {
+    CreateIndex();
+  }
+}
 
 bool ModuleSymbolsImpl::force_slow_index() const { return force_slow_index_; }
 
@@ -1185,6 +1197,13 @@ Location ModuleSymbolsImpl::MakeElfSymbolLocation(const SymbolContext& symbol_co
 }
 
 void ModuleSymbolsImpl::CreateIndex() {
+  if (HasDebugNames()) {
+    index_ = std::make_unique<Index>();
+    index_->IndexSourceFiles(*binary_);
+    binary_->ClearLLVMCache();
+    return;
+  }
+
   // Create the index for the main binary.
   //
   // We could consider creating a new binary/object file just for indexing. The indexing will page
@@ -1196,6 +1215,7 @@ void ModuleSymbolsImpl::CreateIndex() {
   ModuleIndexerResult result = IndexModule(GetWeakPtr(), *binary_, build_dir_);
   index_ = std::move(result.index);
   dwos_ = std::move(result.dwo_info);
+  full_index_built_ = true;
 
   // Index the DWOs array by skeleton die offset.
   dwo_skeleton_offset_to_index_.reserve(dwos_.size());

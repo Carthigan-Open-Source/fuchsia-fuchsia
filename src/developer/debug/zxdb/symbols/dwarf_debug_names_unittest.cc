@@ -169,17 +169,30 @@ TEST(DwarfDebugNamesTest, LookupBuiltBinary) {
   EXPECT_FALSE(
       module->ResolveInputLocation(symbol_context, InputLocation(explicit_anon_id)).empty());
 
-  // Forcing the zxdb index disables both HasDebugNames() and GetDebugNames().
+  // When .debug_names is active, the full DIE index is skipped while GetStatus() still reports
+  // indexed files and symbol counts, and line-table-only file matching and breakpoint resolution
+  // succeed before any full DIE scan runs.
+  EXPECT_EQ(module->GetIndex().CountSymbolsIndexed(), 0u);
+  ModuleSymbolStatus status = module->GetStatus();
+  EXPECT_GT(status.files_indexed, 0u);
+  EXPECT_GT(status.functions_indexed, 0u);
+  auto file_matches = module->FindFileMatches("zxdb_symbol_test.cc");
+  EXPECT_FALSE(file_matches.empty());
+  InputLocation line_loc(FileLine("zxdb_symbol_test.cc", TestSymbolModule::kMyFunctionLine));
+  EXPECT_FALSE(module->ResolveInputLocation(symbol_context, line_loc).empty());
+
+  // Forcing the zxdb index disables both HasDebugNames() and GetDebugNames() and lazily builds
+  // the full DIE index so symbol lookups continue to succeed.
   module->SetForceSlowIndex(true);
   EXPECT_FALSE(module->HasDebugNames());
   EXPECT_EQ(module->GetDebugNames(), nullptr);
+  EXPECT_GT(module->GetIndex().CountSymbolsIndexed(), 0u);
+  EXPECT_GT(module->GetStatus().functions_indexed, 0u);
+  EXPECT_FALSE(module->ResolveInputLocation(symbol_context, input_loc).empty());
   module->SetForceSlowIndex(false);
   EXPECT_TRUE(module->HasDebugNames());
   EXPECT_NE(module->GetDebugNames(), nullptr);
-
-  // Source file lookup works via line table indexing without full DIE scans.
-  auto file_matches = module->FindFileMatches("zxdb_symbol_test.cc");
-  EXPECT_FALSE(file_matches.empty());
+  EXPECT_FALSE(module->ResolveInputLocation(symbol_context, input_loc).empty());
 }
 
 TEST(DwarfDebugNamesTest, IndexFallbackWhenAbsent) {

@@ -225,6 +225,7 @@ class ModuleSymbolsImpl final : public ModuleSymbols, public DwarfSymbolFactory:
   std::vector<const ElfSymbolRecord*> elf_addresses_;
 
   bool force_slow_index_ = false;
+  bool full_index_built_ = false;
 
   fxl::WeakPtrFactory<ModuleSymbolsImpl> weak_factory_;
   fxl::WeakPtrFactory<DwarfSymbolFactory::Delegate> symbol_weak_factory_;
