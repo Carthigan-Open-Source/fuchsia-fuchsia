@@ -937,6 +937,12 @@ class FuchsiaBuildContext(object):
             "BUILDBUCKET_ID",  # Propagated in infra environments to tag ResultStore/BES uploads
             "BUILDBUCKET_BUILDER",
             "SWARMING_TASK_ID",
+            # @fuchsia_build_config re-runs, reloading every package that
+            # loads from it, whenever this differs from the previous Bazel
+            # command's value. Forward only the caller's value, even an empty
+            # one, so Bazel sees the same value here as in commands that don't
+            # run through this script, like `fx gen`'s tests.json queries.
+            rbe_profile.ENV_PROFILE_NAME,
         ]
         for var in forward_vars:
             if var in self.env:

@@ -173,7 +173,14 @@ def _get_rbe_config(repo_ctx):
             fail("ERROR: RBE profile '%s' specified by FX_BUILD_RBE_PROFILE does not exist at %s" % (env_profile, candidate))
 
     if not profile_path:
-        candidate = _get_fuchsia_source_path(repo_ctx, ".fx/config/rbe_profile.json")
+        # The in-tree Bazel workspace doesn't symlink .fx, so look it up in
+        # the real source directory, i.e. the parent of `build`'s realpath.
+        fuchsia_source_dir = repo_ctx.path(_get_fuchsia_source_path(repo_ctx, "build")).dirname
+        candidate = "%s/.fx/config/rbe_profile.json" % fuchsia_source_dir
+
+        # Watch the file even if it doesn't exist, so that selecting or
+        # clearing a profile with `fx rbe profile` re-runs this rule.
+        repo_ctx.watch(candidate)
         if repo_ctx.path(candidate).exists:
             profile_path = candidate
 

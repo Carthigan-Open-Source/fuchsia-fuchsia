@@ -1386,6 +1386,25 @@ class BuildInvocationTest(MainBuildTestBase):
             '{"default": "Pool=fake-default-pool", "large": "Pool=fake-large-pool"}',
         )
 
+    def test_configured_env_rbe_profile_matches_caller(self) -> None:
+        # Bazel commands that don't run through main_build.py see the
+        # caller's value, so builds must see exactly the same one, or
+        # @fuchsia_build_config re-runs between them.
+        for rbe in (True, False):
+            for caller_env in (
+                {},
+                {"FX_BUILD_RBE_PROFILE": ""},
+                {"FX_BUILD_RBE_PROFILE": "user-profile"},
+            ):
+                with self.subTest(rbe=rbe, caller_env=caller_env):
+                    env = self.create_context(
+                        env=caller_env, rbe=rbe
+                    ).configured_env
+                    self.assertEqual(
+                        env.get("FX_BUILD_RBE_PROFILE"),
+                        caller_env.get("FX_BUILD_RBE_PROFILE"),
+                    )
+
     def test_build_service_env_custom_overrides(self) -> None:
         context = self.create_context(
             rbe=True,

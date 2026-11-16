@@ -24,7 +24,14 @@ _ENV_CONTAINER_IMAGE = "FX_BUILD_INTERNAL_RBE_CONTAINER_IMAGE"
 _ENV_OS_FAMILY = "FX_BUILD_INTERNAL_RBE_OS_FAMILY"
 _ENV_WORKER_POOLS = "FX_BUILD_INTERNAL_RBE_WORKER_POOLS"
 _ENV_AUTH_TYPE = "FX_BUILD_INTERNAL_RBE_AUTH_TYPE"
-_ENV_PROFILE_NAME = "FX_BUILD_RBE_PROFILE"
+# Unlike ENV_PROFILE_NAME, this isn't in the @fuchsia_build_config repository
+# rule's `environ`, so exporting it to builds doesn't make Bazel re-run that
+# rule.
+_ENV_INTERNAL_PROFILE_NAME = "FX_BUILD_INTERNAL_RBE_PROFILE_NAME"
+# Lets users pick a profile for one command. Unlike the variables above, it's
+# not set by to_env_dict(), because the @fuchsia_build_config repository rule
+# re-runs whenever its value changes between Bazel commands.
+ENV_PROFILE_NAME = "FX_BUILD_RBE_PROFILE"
 # RBE_platform is read directly by reclient's rewrapper tool to select default platform properties.
 _ENV_RBE_PLATFORM = "RBE_platform"
 
@@ -121,7 +128,7 @@ class RbeProfile:
             _ENV_OS_FAMILY: self.os_family,
             _ENV_WORKER_POOLS: json.dumps(self.worker_pools),
             _ENV_AUTH_TYPE: self.auth_type,
-            _ENV_PROFILE_NAME: self.profile_name,
+            _ENV_INTERNAL_PROFILE_NAME: self.profile_name,
             _ENV_RBE_PLATFORM: platform_spec,
         }
 
@@ -172,7 +179,7 @@ class RbeProfile:
             )
 
         auth_type = environ.get(_ENV_AUTH_TYPE, "google")
-        profile_name = environ.get(_ENV_PROFILE_NAME, "default")
+        profile_name = environ.get(_ENV_INTERNAL_PROFILE_NAME, "default")
 
         return cls(
             rbe_instance=rbe_instance,
@@ -236,7 +243,7 @@ def fake(**overrides: Any) -> RbeProfile:
 
 _SPEC = service_profile.ServiceProfileSpec(
     service_name="rbe",
-    env_profile_var=_ENV_PROFILE_NAME,
+    env_profile_var=ENV_PROFILE_NAME,
     profiles_relpath=_PROFILES_DIR,
     config_relpath=_CONFIG_PATH,
     description="Manage RBE (Remote Build Execution) configuration profiles.",
@@ -244,9 +251,7 @@ _SPEC = service_profile.ServiceProfileSpec(
 
 _MANAGER = service_profile.ServiceProfileManager(RbeProfile, _SPEC)
 
-WorkspaceSymlink = service_profile.WorkspaceSymlink
 resolve_paths = _MANAGER.resolve_paths
-workspace_symlinks = _MANAGER.workspace_symlinks
 main = _MANAGER.main
 
 

@@ -5,6 +5,7 @@
 
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -228,20 +229,37 @@ class TestServiceProfileManager(unittest.TestCase):
         self.assertEqual(ret, 0)
         self.assertEqual(buf.getvalue().strip(), "fake-quota-proj")
 
-    def test_workspace_symlinks_empty_when_no_active_config(self) -> None:
-        symlinks = self.manager.workspace_symlinks(self.fuchsia_dir)
-        self.assertEqual(symlinks, [])
+    @mock.patch.object(os, "execvpe", autospec=True)
+    def test_run_with_profile_sets_profile_env_var(
+        self, mock_exec: mock.MagicMock
+    ) -> None:
+        ret = self.manager.main(
+            [
+                f"--fuchsia-dir={self.fuchsia_dir}",
+                "run",
+                "-p",
+                "custom",
+                "--",
+                "true",
+            ],
+            {},
+        )
+        self.assertEqual(ret, 0)
+        mock_exec.assert_called_once()
+        env = mock_exec.call_args.args[2]
+        self.assertEqual(env["MY_ENDPOINT"], "https://custom.example.com")
+        self.assertEqual(env["MYSERVICE_PROFILE"], "custom")
 
-    def test_workspace_symlinks_present_when_active_config_exists(self) -> None:
-        self.manager.select(self.fuchsia_dir, "custom")
-        symlinks = self.manager.workspace_symlinks(self.fuchsia_dir)
-        expected = [
-            service_profile.WorkspaceSymlink(
-                workspace_relpath=self.config_relpath,
-                target_path=self.fuchsia_dir / self.config_relpath,
-            )
-        ]
-        self.assertEqual(symlinks, expected)
+    @mock.patch.object(os, "execvpe", autospec=True)
+    def test_run_without_profile_leaves_profile_env_var_unset(
+        self, mock_exec: mock.MagicMock
+    ) -> None:
+        ret = self.manager.main(
+            [f"--fuchsia-dir={self.fuchsia_dir}", "run", "--", "true"], {}
+        )
+        self.assertEqual(ret, 0)
+        mock_exec.assert_called_once()
+        self.assertNotIn("MYSERVICE_PROFILE", mock_exec.call_args.args[2])
 
 
 if __name__ == "__main__":
