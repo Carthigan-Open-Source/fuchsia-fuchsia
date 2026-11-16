@@ -4,6 +4,7 @@
 
 #include "src/connectivity/ethernet/drivers/usb-cdc-ecm/usb-cdc-ecm.h"
 
+#include <endian.h>
 #include <fuchsia/hardware/usb/c/banjo.h>
 #include <fuchsia/hardware/usb/composite/c/banjo.h>
 #include <fuchsia/hardware/usb/composite/cpp/banjo.h>
@@ -18,6 +19,8 @@
 
 #include <cinttypes>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 #include <usb/cdc.h>
 #include <usb/descriptors.h>
@@ -115,6 +118,9 @@ std::optional<fdf::StopCompleter> UsbCdcEcm::TakeStopCompleterOnLastRequestLocke
 
 void UsbCdcEcm::UpdateOnlineStatus(bool is_online) {
   fbl::AutoLock lock(&mutex_);
+  if (unbound_) {
+    return;
+  }
   fbl::AutoLock ethernet_lock(&ethernet_mutex_);
   if ((is_online && online_) || (!is_online && !online_)) {
     return;
@@ -174,9 +180,14 @@ void UsbCdcEcm::EthernetImplStop() {
   eth::BorrowedOperationQueue<> pending_tx;
   {
     fbl::AutoLock tx_lock(&mutex_);
-    fbl::AutoLock ethernet_lock(&ethernet_mutex_);
-    ethernet_ifc_.ops = nullptr;
+    {
+      fbl::AutoLock ethernet_lock(&ethernet_mutex_);
+      ethernet_ifc_.ops = nullptr;
+    }
     pending_tx = std::move(pending_tx_queue_);
+    while (tx_completions_in_progress_ > 0) {
+      tx_completions_done_.Wait(&mutex_);
+    }
   }
   // Return queued netbufs while the client that owns their completion callbacks is alive.
   pending_tx.CompleteAll(ZX_ERR_UNAVAILABLE);
@@ -211,21 +222,32 @@ void UsbCdcEcm::EthernetImplQueueTx(uint32_t options, ethernet_netbuf_t* netbuf,
 
   fbl::AutoLock lock(&mutex_);
 
+  if (unbound_) {
+    lock.release();
+    op.Complete(ZX_ERR_IO_NOT_PRESENT);
+    return;
+  }
+  {
+    fbl::AutoLock ethernet_lock(&ethernet_mutex_);
+    if (ethernet_ifc_.ops == nullptr) {
+      ethernet_lock.release();
+      lock.release();
+      op.Complete(ZX_ERR_BAD_STATE);
+      return;
+    }
+  }
+
   if (!pending_tx_queue_.is_empty()) {
     pending_tx_queue_.push(std::move(op));
     return;
   }
 
-  if (unbound_) {
-    lock.release();
-    op.Complete(ZX_ERR_IO_NOT_PRESENT);
+  zx_status_t status = SendLocked(op);
+  if (status == ZX_ERR_SHOULD_WAIT) {
+    pending_tx_queue_.push(std::move(op));
   } else {
-    zx_status_t status = SendLocked(op);
-    if (status == ZX_ERR_SHOULD_WAIT) {
-      pending_tx_queue_.push(std::move(op));
-    } else {
-      op.Complete(ZX_OK);
-    }
+    lock.release();
+    op.Complete(status);
   }
 }
 
@@ -286,35 +308,36 @@ void UsbCdcEcm::HandleInterrupt(usb::Request<void>& request) {
     UpdateOnlineStatus(usb_req.wValue != 0);
   } else if (usb_req.bmRequestType == kClassInterfaceIn &&
              usb_req.bNotification == fdescriptor::CdcNotification::kConnectionSpeedChange) {
-    // The ethermac driver doesn't care about speed changes, so even though we track this
-    // information, it's currently unused.
-    if (usb_req.wLength != 8) {
-      fdf::error("Invalid size ({}) for CONNECTION_SPEED_CHANGE notification", usb_req.wLength);
+    // Per USB Class Definitions for Communications Devices (CDC) v1.2, Section 6.3.2
+    // ("ConnectionSpeedChange", Table 69 & Table 70), wLength is 8 and the 8-byte
+    // ConnectionSpeedChange data structure carries two 32-bit little-endian bit rates
+    // (DLBitRate followed by ULBitRate). The ethermac driver doesn't care about speed changes, so
+    // even though we track this information, it's currently unused.
+    const uint16_t notif_length = letoh16(usb_req.wLength);
+    if (notif_length != 8 ||
+        request.request()->response.actual < sizeof(usb_cdc_speed_change_notification_t)) {
+      fdf::error("Invalid size (wLength={}, actual={}) for CONNECTION_SPEED_CHANGE notification",
+                 notif_length, request.request()->response.actual);
       return;
     }
 
-    // Data immediately follows notification in packet
-    uint32_t new_us_bps = 0, new_ds_bps = 0;
-    result = request.CopyFrom(&new_us_bps, sizeof(new_us_bps), sizeof(usb_cdc_notification_t));
-    if (result != static_cast<ssize_t>(sizeof(uint32_t))) {
-      fdf::error("Failed to read new upstream speed: {}", result);
+    // Data immediately follows notification in packet: the downlink rate, then the uplink rate.
+    usb_cdc_speed_change_notification_t speed_change = {};
+    result = request.CopyFrom(&speed_change, sizeof(speed_change), 0);
+    if (result != static_cast<ssize_t>(sizeof(speed_change))) {
+      fdf::error("Failed to read connection speeds: {}", result);
       return;
     }
+    const uint32_t new_ds_bps = letoh32(speed_change.downlink_br);
+    const uint32_t new_us_bps = letoh32(speed_change.uplink_br);
 
-    result = request.CopyFrom(&new_us_bps, sizeof(new_us_bps),
-                              sizeof(usb_cdc_notification_t) + sizeof(uint32_t));
-    if (result != static_cast<ssize_t>(sizeof(uint32_t))) {
-      fdf::error("Failed to read new downstream speed: {}", result);
-      return;
-    }
-
-    if (new_us_bps != us_bps_) {
+    if (new_us_bps != us_bps_.load(std::memory_order_relaxed)) {
       fdf::info("Connection speed change... upstream bits/s: {}", new_us_bps);
-      us_bps_ = new_us_bps;
+      us_bps_.store(new_us_bps, std::memory_order_relaxed);
     }
-    if (new_ds_bps != ds_bps_) {
+    if (new_ds_bps != ds_bps_.load(std::memory_order_relaxed)) {
       fdf::info("Connection speed change... downstream bits/s: {}", new_ds_bps);
-      ds_bps_ = new_ds_bps;
+      ds_bps_.store(new_ds_bps, std::memory_order_relaxed);
     }
   } else {
     fdf::error("Ignored interrupt (type = {}, request = {})", usb_req.bmRequestType,
@@ -347,13 +370,17 @@ void UsbCdcEcm::ScheduleInterruptTask(async_dispatcher_t* dispatcher) {
   };
 
   int_event_.signal(ZX_USER_SIGNAL_0, 0);  // clear signal.
-  fbl::AutoLock lock(&mutex_);
-  if (unbound_) {
-    return;
+  usb_request_t* req = nullptr;
+  {
+    fbl::AutoLock lock(&mutex_);
+    if (unbound_) {
+      return;
+    }
+    in_flight_requests_++;
+    req = interrupt_request_->request();
+    int_wait_.Begin(dispatcher);
   }
-  in_flight_requests_++;
-  usb_.RequestQueue(interrupt_request_->request(), &complete);
-  int_wait_.Begin(dispatcher);
+  usb_.RequestQueue(req, &complete);
 }
 
 void UsbCdcEcm::TaskHandler(async_dispatcher_t* dispatcher, async::WaitBase* wait,
@@ -566,15 +593,6 @@ zx_status_t UsbCdcEcm::SendLocked(const eth::BorrowedOperation<void>& op) {
 
   zx_nanosleep(zx_deadline_after(ZX_USEC(tx_endpoint_delay_)));
 
-  {
-    fbl::AutoLock ethernet_lock(&ethernet_mutex_);
-    if (ethernet_ifc_.ops == nullptr) {
-      fdf::error("No ethernet interface during QueueTx");
-      tx_request_pool_.Add(*std::move(request));
-      return ZX_ERR_BAD_STATE;
-    }
-  }
-
   request->request()->header.length = op.operation()->data_size;
   ssize_t bytes_copied = request->CopyTo(op.operation()->data_buffer, op.operation()->data_size, 0);
   if (bytes_copied < 0) {
@@ -704,21 +722,39 @@ void UsbCdcEcm::UsbWriteComplete(usb_request_t* usb_request) {
 
   // Return transmission buffer to pool
   std::optional<fdf::StopCompleter> completer;
+  std::vector<std::pair<eth::BorrowedOperation<>, zx_status_t>> completed_ops;
   {
     fbl::AutoLock tx_lock(&mutex_);
     tx_request_pool_.Add(std::move(request));
-    if (auto c = TakeStopCompleterOnLastRequestLocked()) {
-      completer.emplace(std::move(*c));
-    }
 
-    while (!pending_tx_queue_.is_empty()) {
+    while (!unbound_ && !pending_tx_queue_.is_empty()) {
       auto op = pending_tx_queue_.pop().value();
       zx_status_t status = SendLocked(op);
       if (status == ZX_ERR_SHOULD_WAIT) {
         pending_tx_queue_.push_next(std::move(op));
         break;
       }
+      completed_ops.emplace_back(std::move(op), status);
+    }
+    if (completed_ops.empty()) {
+      if (auto c = TakeStopCompleterOnLastRequestLocked()) {
+        completer.emplace(std::move(*c));
+      }
+    } else {
+      tx_completions_in_progress_ += completed_ops.size();
+    }
+  }
+  if (!completed_ops.empty()) {
+    for (auto& [op, status] : completed_ops) {
       op.Complete(status);
+    }
+    fbl::AutoLock tx_lock(&mutex_);
+    tx_completions_in_progress_ -= completed_ops.size();
+    if (tx_completions_in_progress_ == 0) {
+      tx_completions_done_.Broadcast();
+    }
+    if (auto c = TakeStopCompleterOnLastRequestLocked()) {
+      completer.emplace(std::move(*c));
     }
   }
   if (completer.has_value()) {
