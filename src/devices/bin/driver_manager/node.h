@@ -840,6 +840,7 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
     std::string driver_url;
     zx::event component_instance;
     zx_koid_t component_instance_koid = 0;
+    bool memory_attributed = false;
 
     DriverState state = DriverState::kBinding;
   };

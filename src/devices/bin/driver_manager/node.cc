@@ -835,18 +835,44 @@ void Node::OnBind() {
     return;
   }
 
-  zx_koid_t process_koid;
   if (g_use_test_process_koid) {
-    process_koid = 1337;
+    if (auto* driver_component = std::get_if<DriverComponent>(&state_); driver_component) {
+      driver_component->memory_attributed = true;
+    }
+    node_manager_.value()->memory_attributor().AddDriver(std::move(node_token.value()),
+                                                         koid.value(), 1337);
   } else {
-    zx::result result = driver_host()->GetProcessKoid();
-    if (result.is_error()) {
+    DriverHost* host = driver_host();
+    if (!host) {
       return;
     }
-    process_koid = result.value();
+    auto sync_failed = std::make_shared<bool>(false);
+    host->GetProcessKoidAsync([weak = weak_from_this(), node_token = std::move(node_token.value()),
+                               koid = koid.value(),
+                               sync_failed](zx::result<uint64_t> result) mutable {
+      if (result.is_error()) {
+        *sync_failed = true;
+        return;
+      }
+      std::shared_ptr self = weak.lock();
+      if (!self || !self->node_manager_.has_value() ||
+          self->GetNodeState() == NodeState::kWaitingOnDestroy ||
+          self->GetNodeState() == NodeState::kDestroyed) {
+        return;
+      }
+      auto* driver_component = std::get_if<DriverComponent>(&self->state_);
+      if (!driver_component || driver_component->component_instance_koid != koid ||
+          driver_component->memory_attributed) {
+        return;
+      }
+      driver_component->memory_attributed = true;
+      self->node_manager_.value()->memory_attributor().AddDriver(std::move(node_token), koid,
+                                                                 result.value());
+    });
+    if (*sync_failed) {
+      return;
+    }
   }
-  node_manager_.value()->memory_attributor().AddDriver(std::move(node_token.value()), koid.value(),
-                                                       process_koid);
 
   // Report on successes immediately without waiting for boot-up to complete.
   bind_err_ = {};
@@ -1009,8 +1035,11 @@ void Node::FinishShutdown(fit::callback<void()> shutdown_callback) {
   ZX_ASSERT_MSG(GetNodeState() == NodeState::kWaitingOnDestroy,
                 "FinishShutdown called in invalid node state: %s",
                 GetNodeShutdownCoordinator().NodeStateAsString());
-  if (auto koid = token_koid(); koid.has_value()) {
-    node_manager_.value()->memory_attributor().RemoveDriver(koid.value());
+  if (auto* driver_component = std::get_if<DriverComponent>(&state_);
+      driver_component && driver_component->memory_attributed) {
+    driver_component->memory_attributed = false;
+    node_manager_.value()->memory_attributor().RemoveDriver(
+        driver_component->component_instance_koid);
   }
   RunShutdownCompleteCallbacks();
   if (shutdown_intent() == ShutdownIntent::kRestart) {

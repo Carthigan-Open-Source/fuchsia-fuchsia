@@ -108,7 +108,25 @@ class FakeDriverHost : public driver_manager::DriverHost {
   zx::result<uint64_t> GetProcessKoid() const override { return zx::error(ZX_ERR_NOT_SUPPORTED); }
 
   void GetProcessKoidAsync(fit::callback<void(zx::result<uint64_t>)> cb) const override {
+    if (defer_process_koid_async_) {
+      pending_process_koid_callbacks_.push_back(std::move(cb));
+      return;
+    }
     cb(zx::error(ZX_ERR_NOT_SUPPORTED));
+  }
+
+  void set_defer_process_koid_async(bool defer) { defer_process_koid_async_ = defer; }
+
+  size_t pending_process_koid_callbacks_count() const {
+    return pending_process_koid_callbacks_.size();
+  }
+
+  void CompletePendingProcessKoid(zx::result<uint64_t> result) {
+    auto callbacks = std::move(pending_process_koid_callbacks_);
+    pending_process_koid_callbacks_.clear();
+    for (auto& cb : callbacks) {
+      cb(result);
+    }
   }
 
   void CloseDriver(std::string node_name, zx_status_t status = ZX_OK) {
@@ -127,6 +145,8 @@ class FakeDriverHost : public driver_manager::DriverHost {
   }
 
  private:
+  bool defer_process_koid_async_ = false;
+  mutable std::vector<fit::callback<void(zx::result<uint64_t>)>> pending_process_koid_callbacks_;
   std::unordered_map<std::string, fidl::ServerEnd<fuchsia_driver_host::Driver>> drivers_;
   std::unordered_map<std::string, fidl::ClientEnd<fuchsia_driver_framework::Node>> clients_;
 };
@@ -3237,4 +3257,103 @@ TEST_F(Dfv2NodeTest, MakeDisambiguatorDeterministicAndDistinct) {
   auto a = CreateNode("a", root);
   auto a_bc = CreateNode("bc", a);
   EXPECT_NE(ab_c->MakeDisambiguator(), a_bc->MakeDisambiguator());
+}
+
+TEST_F(Dfv2NodeTest, OnBindRegistersMemoryAttributionAsynchronously) {
+  node_manager->driver_host().set_defer_process_koid_async(true);
+
+  auto [provider_client, provider_server] =
+      fidl::Endpoints<fuchsia_memory_attribution::Provider>::Create();
+  fidl::BindServer(dispatcher(), std::move(provider_server), &node_manager->memory_attributor());
+  fidl::Client<fuchsia_memory_attribution::Provider> provider(std::move(provider_client),
+                                                              dispatcher());
+
+  auto node = CreateNode("async_koid_node");
+  StartTestDriver(node);
+  auto [driver_server_end, node_client_end] =
+      node_manager->driver_host().TakeDriver("async_koid_node");
+  FakeDriver fake_driver(dispatcher(), std::move(driver_server_end), std::move(node_client_end));
+
+  // Node::OnBind must finish binding immediately without blocking on GetProcessInfo().
+  ASSERT_TRUE(node->is_bound());
+  ASSERT_TRUE(node->is_running());
+  ASSERT_EQ(1u, node_manager->driver_host().pending_process_koid_callbacks_count());
+  const auto expected_koid = node->token_koid();
+  ASSERT_TRUE(expected_koid.has_value());
+
+  std::optional<std::vector<fuchsia_memory_attribution::AttributionUpdate>> updates;
+  provider->Get().Then([&updates](auto& result) {
+    ASSERT_TRUE(result.is_ok());
+    updates = std::move(result->attributions());
+  });
+  RunLoopUntilIdle();
+  EXPECT_FALSE(updates.has_value());
+
+  constexpr uint64_t kFakeProcessKoid = 4242;
+  node_manager->driver_host().CompletePendingProcessKoid(zx::ok(kFakeProcessKoid));
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(updates.has_value());
+  ASSERT_EQ(2u, updates->size());
+  ASSERT_EQ(fuchsia_memory_attribution::AttributionUpdate::Tag::kAdd, (*updates)[0].Which());
+  EXPECT_EQ(*expected_koid, (*updates)[0].add()->identifier());
+  ASSERT_EQ(fuchsia_memory_attribution::AttributionUpdate::Tag::kUpdate, (*updates)[1].Which());
+  EXPECT_EQ(*expected_koid, (*updates)[1].update()->identifier());
+  ASSERT_EQ(1u, (*updates)[1].update()->resources()->data()->resources().size());
+  EXPECT_EQ(kFakeProcessKoid,
+            (*updates)[1].update()->resources()->data()->resources()[0].kernel_object().value());
+
+  updates.reset();
+  provider->Get().Then([&updates](auto& result) {
+    ASSERT_TRUE(result.is_ok());
+    updates = std::move(result->attributions());
+  });
+
+  node->Remove(driver_manager::RemovalSet::kAll, nullptr);
+  RunLoopUntilIdle();
+  ASSERT_EQ(driver_manager::NodeState::kDestroyed, node->GetNodeState());
+
+  ASSERT_TRUE(updates.has_value());
+  ASSERT_EQ(1u, updates->size());
+  ASSERT_EQ(fuchsia_memory_attribution::AttributionUpdate::Tag::kRemove, (*updates)[0].Which());
+  EXPECT_EQ(*expected_koid, (*updates)[0].remove().value());
+}
+
+TEST_F(Dfv2NodeTest, OnBindSkipsLateMemoryAttributionAfterShutdown) {
+  node_manager->driver_host().set_defer_process_koid_async(true);
+
+  auto [provider_client, provider_server] =
+      fidl::Endpoints<fuchsia_memory_attribution::Provider>::Create();
+  fidl::BindServer(dispatcher(), std::move(provider_server), &node_manager->memory_attributor());
+  fidl::Client<fuchsia_memory_attribution::Provider> provider(std::move(provider_client),
+                                                              dispatcher());
+
+  auto node = CreateNode("shutdown_before_koid_node");
+  StartTestDriver(node);
+  auto [driver_server_end, node_client_end] =
+      node_manager->driver_host().TakeDriver("shutdown_before_koid_node");
+  FakeDriver fake_driver(dispatcher(), std::move(driver_server_end), std::move(node_client_end));
+
+  ASSERT_TRUE(node->is_bound());
+  ASSERT_EQ(1u, node_manager->driver_host().pending_process_koid_callbacks_count());
+
+  bool got_updates = false;
+  provider->Get().Then([&got_updates](auto& result) {
+    if (result.is_ok()) {
+      got_updates = true;
+    }
+  });
+  RunLoopUntilIdle();
+  EXPECT_FALSE(got_updates);
+
+  // Shut down the node before GetProcessKoidAsync resolves: neither an unmatched RemoveDriver
+  // during FinishShutdown nor a late AddDriver after shutdown may be emitted.
+  node->Remove(driver_manager::RemovalSet::kAll, nullptr);
+  RunLoopUntilIdle();
+  ASSERT_EQ(driver_manager::NodeState::kDestroyed, node->GetNodeState());
+  EXPECT_FALSE(got_updates);
+
+  node_manager->driver_host().CompletePendingProcessKoid(zx::ok(4242));
+  RunLoopUntilIdle();
+  EXPECT_FALSE(got_updates);
 }
