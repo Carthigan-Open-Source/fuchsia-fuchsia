@@ -112,6 +112,7 @@ test_suite(
         "//src/developer/ffx/plugins/component/graph:host_tests",
         "//src/developer/ffx/plugins/component/list:host_tests",
         "//src/developer/ffx/plugins/component/reload:host_tests",
+        "//src/developer/ffx/plugins/component/run:host_tests",
         "//src/developer/ffx/plugins/component/stop:host_tests",
         "//src/developer/ffx/plugins/component/storage:host_tests",
         "//src/developer/ffx/plugins/config:ffx_config_plugin_args_test",

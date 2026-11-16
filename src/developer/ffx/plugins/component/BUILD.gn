@@ -81,6 +81,7 @@ group("tests") {
     "graph:tests",
     "list:tests",
     "reload:tests",
+    "run:tests",
     "stop:tests",
     "storage:tests",
   ]
