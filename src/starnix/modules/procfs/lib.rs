@@ -36,3 +36,55 @@ mod vmstat;
 mod zoneinfo;
 
 pub use fs::proc_fs;
+
+/// Test helpers shared by the unit tests of several procfs modules.
+#[cfg(test)]
+pub(crate) mod testing {
+    use starnix_core::task::{CurrentTask, KernelFeatures};
+    use starnix_core::testing::spawn_kernel_with_features_and_run;
+    use starnix_core::vfs::{
+        FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, WhatToMount,
+    };
+    use starnix_uapi::errors::Errno;
+    use starnix_uapi::mount_flags::MountpointFlags;
+
+    /// Spawns a kernel with `features`, mounts a fresh procfs at `/proc`, and runs `f`.
+    pub(crate) async fn spawn_kernel_with_procfs<F>(features: KernelFeatures, f: F)
+    where
+        F: AsyncFnOnce(&mut CurrentTask) + Send + Sync + 'static,
+    {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let proc_fs = crate::proc_fs(current_task, FileSystemOptions::default())
+                    .expect("create procfs");
+                let root = current_task.lookup_path_from_root("/".into()).expect("root");
+                let _ = root
+                    .entry
+                    .create_dir_for_testing(current_task, "proc".into())
+                    .expect("mkdir /proc");
+                let proc_mount_point = root
+                    .lookup_child(current_task, &mut LookupContext::default(), "proc".into())
+                    .expect("lookup /proc");
+                proc_mount_point
+                    .mount(WhatToMount::Fs(proc_fs), MountpointFlags::empty())
+                    .expect("mount proc");
+                f(current_task).await;
+            },
+            features,
+        )
+        .await;
+    }
+
+    /// Looks up `path` from the root without following a trailing symlink.
+    pub(crate) fn lookup_no_follow(
+        current_task: &CurrentTask,
+        path: &str,
+    ) -> Result<NamespaceNode, Errno> {
+        let (parent, basename) = current_task.lookup_parent(
+            &mut LookupContext::default(),
+            &current_task.fs().root(),
+            path.into(),
+        )?;
+        parent.lookup_child(current_task, &mut LookupContext::new(SymlinkMode::NoFollow), basename)
+    }
+}

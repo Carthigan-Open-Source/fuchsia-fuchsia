@@ -2069,6 +2069,7 @@ impl BytesFileOps for ClearRefsFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{lookup_no_follow, spawn_kernel_with_procfs};
     use assert_matches::assert_matches;
     use starnix_core::mm::DumpPolicy;
     use starnix_core::task::{ExitStatus, KernelFeatures};
@@ -2076,11 +2077,8 @@ mod tests {
         anon_test_file, create_task, map_memory_anywhere, spawn_kernel_and_run,
         spawn_kernel_with_features_and_run,
     };
-    use starnix_core::vfs::{
-        FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecOutputBuffer, WhatToMount,
-    };
+    use starnix_core::vfs::{LookupContext, NamespaceNode, SymlinkMode, VecOutputBuffer};
     use starnix_uapi::auth::{CAP_DAC_OVERRIDE, Credentials};
-    use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::signals::SIGCHLD;
     use starnix_uapi::{SIG_IGN, gid_t, sigaction_t, uid_t};
 
@@ -2250,41 +2248,6 @@ mod tests {
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
         )
         .await;
-    }
-
-    async fn spawn_kernel_with_procfs<F>(features: KernelFeatures, f: F)
-    where
-        F: AsyncFnOnce(&mut CurrentTask) + Send + Sync + 'static,
-    {
-        spawn_kernel_with_features_and_run(
-            async move |current_task| {
-                let proc_fs = crate::proc_fs(current_task, FileSystemOptions::default())
-                    .expect("create procfs");
-                let root = current_task.lookup_path_from_root("/".into()).expect("root");
-                let _ = root
-                    .entry
-                    .create_dir_for_testing(current_task, "proc".into())
-                    .expect("mkdir /proc");
-                let proc_mount_point = root
-                    .lookup_child(current_task, &mut LookupContext::default(), "proc".into())
-                    .expect("lookup /proc");
-                proc_mount_point
-                    .mount(WhatToMount::Fs(proc_fs), MountpointFlags::empty())
-                    .expect("mount proc");
-                f(current_task).await;
-            },
-            features,
-        )
-        .await;
-    }
-
-    fn lookup_no_follow(current_task: &CurrentTask, path: &str) -> Result<NamespaceNode, Errno> {
-        let (parent, basename) = current_task.lookup_parent(
-            &mut LookupContext::default(),
-            &current_task.fs().root(),
-            path.into(),
-        )?;
-        parent.lookup_child(current_task, &mut LookupContext::new(SymlinkMode::NoFollow), basename)
     }
 
     /// Returns the target of the `/proc/<pid>/ns` link at `path`.

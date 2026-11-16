@@ -146,6 +146,12 @@ impl<const ADMIN_CAP: u32> SysctlDirectory<ADMIN_CAP> {
     pub fn into_node(self, fs: &FileSystemHandle, mode: u32) -> FsNodeHandle {
         self.directory.into_node(fs, mode)
     }
+
+    /// Extracts the underlying [`SimpleDirectory`] so callers can wrap the directory node in
+    /// custom [`FsNodeOps`] while keeping [`SysctlFsNodeOps`] `ADMIN_CAP` checks on leaf entries.
+    pub fn into_inner(self) -> Arc<SimpleDirectory> {
+        self.directory
+    }
 }
 
 /// Builder wrapper around [`SimpleDirectoryMutator`] that automatically wraps leaf files in
