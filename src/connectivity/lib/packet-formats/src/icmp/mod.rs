@@ -574,18 +574,13 @@ impl<B: SplitByteSlice, I: IcmpIpExt, M: IcmpMessage<I>>
         raw: IcmpPacketRaw<I, B, M>,
         args: IcmpParseArgs<I::Addr>,
     ) -> ParseResult<Self> {
-        let IcmpPacketRaw { header, message_body, _marker } = raw;
-        if !M::EXPECTS_BODY && !message_body.is_empty() {
-            return Err(ParseError::Format);
-        }
-        let _: M::Code = M::code_from_u8(header.prefix.code).ok_or(ParseError::Format)?;
-        let checksum = Self::compute_checksum(&header, &message_body, args.src_ip, args.dst_ip)
-            .ok_or(ParseError::Format)?;
-        if checksum != [0, 0] {
-            return Err(ParseError::Checksum);
-        }
-        let message_body = M::Body::parse(message_body)?;
-        Ok(IcmpPacket { header, message_body, _marker })
+        let checksum = ChecksumVerificationResult::from_checksum(Self::compute_checksum(
+            &raw.header,
+            &raw.message_body,
+            args.src_ip,
+            args.dst_ip,
+        ));
+        Self::try_from_raw_with_checksum(raw, checksum)
     }
 }
 
@@ -627,6 +622,57 @@ impl<I: IcmpIpExt, B: SplitByteSlice, M: IcmpMessage<I>> IcmpPacket<I, B, M> {
     pub fn builder(&self, src_ip: I::Addr, dst_ip: I::Addr) -> IcmpPacketBuilder<I, M> {
         IcmpPacketBuilder { src_ip, dst_ip, code: self.code(), msg: *self.message() }
     }
+}
+
+/// The result of verifying an ICMP packet's checksum.
+///
+/// [`Icmpv4Packet::parse`] and [`Icmpv6Packet::parse`] verify the checksum
+/// once over the whole message before dispatching on the message type so
+/// that checksum calculation is not duplicated across every concrete
+/// [`IcmpMessage`] parser. Because [`IcmpPacket`] validates header fields
+/// before reporting checksum errors, this type defers converting checksum
+/// failures into a [`ParseError`] (via [`Self::valid`]) until after header
+/// validation, preserving error precedence.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[must_use]
+enum ChecksumVerificationResult {
+    Valid,
+    InvalidChecksum,
+    LengthOverflow,
+}
+
+impl ChecksumVerificationResult {
+    fn from_checksum(checksum: Option<[u8; 2]>) -> Self {
+        match checksum {
+            Some([0, 0]) => Self::Valid,
+            Some(_) => Self::InvalidChecksum,
+            None => Self::LengthOverflow,
+        }
+    }
+
+    fn valid(self) -> ParseResult<()> {
+        match self {
+            Self::Valid => Ok(()),
+            Self::InvalidChecksum => Err(ParseError::Checksum),
+            Self::LengthOverflow => Err(ParseError::Format),
+        }
+    }
+}
+
+/// Verifies the checksum of a whole serialized ICMP message, including the
+/// checksum field itself.
+fn verify_message_checksum<I: IcmpIpExt>(
+    src_ip: I::Addr,
+    dst_ip: I::Addr,
+    message: &[u8],
+) -> ChecksumVerificationResult {
+    let mut body = [message];
+    ChecksumVerificationResult::from_checksum(compute_checksum_fragmented::<I, _>(
+        &[],
+        &body.as_fragmented_byte_slice(),
+        src_ip,
+        dst_ip,
+    ))
 }
 
 fn compute_checksum_fragmented<I: IcmpIpExt, BB: packet::Fragment>(
@@ -671,6 +717,32 @@ impl<I: IcmpIpExt, B: SplitByteSlice, M: IcmpMessage<I>> IcmpPacket<I, B, M> {
             src_ip,
             dst_ip,
         )
+    }
+
+    /// Like [`FromRaw::try_from_raw_with`], but with a precomputed
+    /// [`ChecksumVerificationResult`] over the whole message.
+    fn try_from_raw_with_checksum(
+        raw: IcmpPacketRaw<I, B, M>,
+        checksum: ChecksumVerificationResult,
+    ) -> ParseResult<Self> {
+        let IcmpPacketRaw { header, message_body, _marker } = raw;
+        if !M::EXPECTS_BODY && !message_body.is_empty() {
+            return Err(ParseError::Format);
+        }
+        let _: M::Code = M::code_from_u8(header.prefix.code).ok_or(ParseError::Format)?;
+        checksum.valid()?;
+        let message_body = M::Body::parse(message_body)?;
+        Ok(IcmpPacket { header, message_body, _marker })
+    }
+
+    /// Like [`ParsablePacket::parse`], but with a precomputed
+    /// [`ChecksumVerificationResult`] over the whole message.
+    fn parse_with_checksum<BV: BufferView<B>>(
+        buffer: BV,
+        checksum: ChecksumVerificationResult,
+    ) -> ParseResult<Self> {
+        let raw = IcmpPacketRaw::parse(buffer, ())?;
+        IcmpPacket::try_from_raw_with_checksum(raw, checksum)
     }
 }
 
@@ -942,7 +1014,10 @@ impl IdAndSeq {
 #[cfg(test)]
 mod tests {
     use ip_test_macro::ip_test;
-    use packet::{EmptyBuf, NoOpSerializationContext, ParseBuffer, Serializer, SliceBufViewMut};
+    use net_types::ip::IpInvariant;
+    use packet::{
+        Buf, EmptyBuf, NoOpSerializationContext, ParseBuffer, Serializer, SliceBufViewMut,
+    };
     use test_case::test_case;
 
     use super::*;
@@ -994,6 +1069,63 @@ mod tests {
         header.prefix.checksum = [1, 1];
         let mut buf = header.as_bytes();
         assert!(buf.parse::<IcmpPacketRaw<Ipv4, _, IcmpEchoRequest>>().is_ok());
+    }
+
+    #[ip_test(I)]
+    #[test_case(|_| (), Ok(()); "valid")]
+    #[test_case(|b| b[2] ^= 0xFF, Err(ParseError::Checksum); "bad_checksum")]
+    // NB: Changing the code also invalidates the checksum, but the code is
+    // validated first.
+    #[test_case(|b| b[1] = 1, Err(ParseError::Format); "bad_code_and_checksum")]
+    #[test_case(|b| b.truncate(6), Err(ParseError::Format); "truncated_header")]
+    fn test_parse_dynamic_matches_typed<I: IcmpIpExt>(
+        corrupt: fn(&mut Vec<u8>),
+        expected: ParseResult<()>,
+    ) {
+        let mut bytes = IcmpPacketBuilder::<I, _>::new(
+            *I::LOOPBACK_ADDRESS,
+            *I::LOOPBACK_ADDRESS,
+            IcmpZeroCode,
+            IcmpEchoRequest::new(1, 1),
+        )
+        .wrap_body(Buf::new(vec![1, 2, 3, 4, 5], ..))
+        .serialize_vec_outer(&mut NoOpSerializationContext)
+        .unwrap()
+        .as_ref()
+        .to_vec();
+        corrupt(&mut bytes);
+
+        let typed = (&mut &bytes[..])
+            .parse_with::<_, IcmpPacket<I, _, IcmpEchoRequest>>(IcmpParseArgs::new(
+                *I::LOOPBACK_ADDRESS,
+                *I::LOOPBACK_ADDRESS,
+            ))
+            .map(|_| ());
+        let IpInvariant(dynamic) = I::map_ip_out(
+            &bytes[..],
+            |mut bytes| {
+                IpInvariant(
+                    bytes
+                        .parse_with::<_, Icmpv4Packet<_>>(IcmpParseArgs::new(
+                            *Ipv4::LOOPBACK_ADDRESS,
+                            *Ipv4::LOOPBACK_ADDRESS,
+                        ))
+                        .map(|_| ()),
+                )
+            },
+            |mut bytes| {
+                IpInvariant(
+                    bytes
+                        .parse_with::<_, Icmpv6Packet<_>>(IcmpParseArgs::new(
+                            *Ipv6::LOOPBACK_ADDRESS,
+                            *Ipv6::LOOPBACK_ADDRESS,
+                        ))
+                        .map(|_| ()),
+                )
+            },
+        );
+        assert_eq!(typed, expected);
+        assert_eq!(dynamic, expected);
     }
 
     #[ip_test(I)]
