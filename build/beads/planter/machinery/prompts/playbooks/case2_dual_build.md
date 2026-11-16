@@ -14,7 +14,9 @@ Use when the package retains `BUILD.gn`.
   targets to `fx_package` / `fx_component` / `fx_component_manifest` / `fx_packaged_binary` in
   `BUILD.bazel` and delete them from `BUILD.gn` (unless the coder prompt's assembly/size-creep
   fallback keeps `fuchsia_package` above the sentinel). Standalone `fx_component` and `fx_component_manifest`
-  targets with GN consumers sync below the sentinel via `bazel2gn`.
+  targets with GN consumers sync below the sentinel via `bazel2gn`. Replacing a GN package (also
+  with a `bazel_fuchsia_package` bridge or by unrolling a package `template()`) is a package
+  cutover: follow **Package cutover (two phases)** in `prompts/coder.md`, stopping after phase 1.
 - **Dual-build tests & `# @bazel2gn:skip` rules**: Define tests in `BUILD.bazel` without
   `# @bazel2gn:skip` so `bazel2gn` generates the GN copies (`<package_name>-gn`) below the sentinel.
   Never add `# @bazel2gn:skip` to a test rule or attribute unless one of the 5 unified test skip

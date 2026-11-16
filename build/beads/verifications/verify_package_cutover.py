@@ -30,11 +30,22 @@ otherwise INFO).
 Cutover phases (see //build/beads/planter/machinery/prompts/coder.md):
 
   parallel  The GN package and the new Bazel package both exist. Both are
-            built and compared, and a phase-1 record is written under
-            `$(git rev-parse --git-common-dir)/planter-cutover/`.
-  final     The GN package was deleted. The recorded findings are reported
-            again, and the Bazel `meta.far` merkle is compared with the
-            recorded one (the guard).
+            built and compared, and a phase-1 record with the facts and
+            build commands of both packages is written to
+            `$PLANTER_CUTOVER_RECORD_DIR` (Planter keeps it per task) or
+            else `$(git rev-parse --git-common-dir)/planter-cutover/`. When
+            the Planter directory has no record for a package, a record
+            this checkout left in the git common dir is used and copied
+            there.
+  final     The GN package was deleted. The Bazel package is built again and
+            compared with the recorded GN package, and the differences found
+            now are reported. The summary says whether the Bazel package
+            changed since phase 1 and which files changed; differences
+            that phase 1 did not report after such a change also get a
+            `cutover_diff_guard`, which needs a verdict. A record from
+            before version 2 has no GN facts: its findings are reported again
+            and the Bazel `meta.far` merkle is compared with the recorded one
+            (the guard, `cutover_diff_guard`).
 
 Examples:
 
@@ -606,10 +617,11 @@ def capture(
         err = checkout.build(side, label)
         if err:
             infos.append(
-                cu.new_finding(
-                    SOURCE,
+                unverified_finding(
                     "cutover_info_not_compared",
                     file,
+                    label,
+                    f"the {side} package did not build",
                     f"[{label}] The {side} package did not build, so the packages were not compared.\n{err}",
                 )
             )
@@ -617,10 +629,11 @@ def capture(
     manifest = checkout.manifest(side, label)
     if not manifest or not os.path.exists(manifest):
         infos.append(
-            cu.new_finding(
-                SOURCE,
+            unverified_finding(
                 "cutover_info_not_compared",
                 file,
+                label,
+                f"no package manifest for the {side} package",
                 f"[{label}] No package_manifest.json for the {side} package ({manifest or 'not found'}); "
                 "build it first or drop PLANTER_SKIP_BUILD.",
             )
@@ -850,11 +863,26 @@ def summary_finding(
     def shown(name: str) -> str:
         return str(counts.get(name, "not compared"))
 
+    contents = shown("package_contents")
+    head = f"**Package cutover:** `{cutover.package_name}` (GN `{cutover.gn_label or 'unknown'}` -> Bazel `{cutover.bazel_label or 'none paired'}`), phase `{phase}`."
+    if contents.startswith("not compared"):
+        # Nothing was compared: say so instead of listing empty results.
+        reason = contents.removeprefix("not compared").strip() or "(unknown)"
+        lines = [
+            head,
+            "",
+            f"- Package contents: {contents}.",
+            f"- Not covered: everything {reason}.",
+            "- Normalizations: n/a.",
+            f"- Guard: {guard}",
+            f"- Reproduce: `{repro}`",
+        ]
+        return cu.new_finding(SOURCE, "cutover_summary", file, "\n".join(lines))
     arch = package_arch or "the build directory's CPU"
     lines = [
-        f"**Package cutover:** `{cutover.package_name}` (GN `{cutover.gn_label}` -> Bazel `{cutover.bazel_label}`), phase `{phase}`.",
+        head,
         "",
-        f"- Differences: package contents {shown('package_contents')}, build commands {shown('build_commands')}.",
+        f"- Differences: package contents {contents}, build commands {shown('build_commands')}.",
         f"- Package contents compared on {arch}"
         + (
             "."
@@ -875,6 +903,22 @@ def summary_finding(
 
 def _info(category: str, file: str, msg: str) -> dict[str, T.Any]:
     return cu.new_finding(SOURCE, category, file, msg)
+
+
+def unverified_finding(
+    category: str, file: str, key: str, reason: str, msg: str
+) -> dict[str, T.Any]:
+    """A note that a cutover was not compared (`cutover_info_not_compared`
+    or `cutover_info_phase1_missing`), fingerprinted by its key, category
+    and reason so that its message's volatile parts (paths, build logs) do
+    not count as a change."""
+    return cu.new_finding(
+        SOURCE,
+        category,
+        file,
+        msg,
+        fingerprint=cu.unverified_fingerprint(key, category, reason),
+    )
 
 
 def not_covered_findings(
@@ -928,15 +972,19 @@ def run_detected(
             checkout.workdir, ["ls-files", "--others", "--exclude-standard"]
         ).splitlines()
     cutovers = cu.detect_cutovers(checkout.workdir, base, changed)
+    unpaired = cu.unpaired_gn_packages(
+        checkout.workdir, base, changed, cutovers
+    )
     findings: list[dict[str, T.Any]] = []
     build = not args.no_build and os.environ.get(
         "PLANTER_SKIP_BUILD", ""
     ).strip() in ("", "0")
     if cutovers:
-        # Records live in the git common dir shared by all worktrees.
-        for path in cu.prune_records(
-            os.path.dirname(cu.record_path(checkout.workdir, "x"))
-        ):
+        # The git common dir is shared by all worktrees, so its records
+        # outlive their tasks; prune them even when Planter passes its own
+        # directory, which it manages itself, so that find_record() never
+        # falls back to an expired one.
+        for path in cu.prune_records(cu.local_records_dir(checkout.workdir)):
             log(f"deleted stale phase-1 record {path}")
     dual_build: list[cu.Cutover] = []
     requested_cpu = checkout.package_cpu
@@ -946,6 +994,9 @@ def run_detected(
         phase = select_phase(c, args)
         if phase == "dual_build":
             dual_build.append(c)
+            continue
+        if phase == "ambiguous":
+            findings += ambiguous_findings(c, base)
             continue
         out: list[dict[str, T.Any]] = []
         try:
@@ -958,11 +1009,21 @@ def run_detected(
                 _info(
                     "cutover_info_tool_unavailable",
                     c.bazel_build_file,
-                    f"[{c.package_name}] The package cutover check failed: {e!r}. Rerun it by hand: "
+                    f"[{c.key}] The package cutover check failed: {e!r}. Rerun it by hand: "
                     f"build/beads/verifications/verify_package_cutover.py --base {base}",
                 )
             )
             if not any(f["category"] == "cutover_summary" for f in out):
+                # Count it as an unverified cutover.
+                out.append(
+                    unverified_finding(
+                        "cutover_info_not_compared",
+                        c.bazel_build_file,
+                        c.key,
+                        "the check failed",
+                        f"[{c.key}] The packages were not compared: the check failed.",
+                    )
+                )
                 out.append(
                     summary_finding(
                         c,
@@ -977,23 +1038,111 @@ def run_detected(
                     )
                 )
         findings += out
+    for u in unpaired:
+        findings += unpaired_findings(u, base)
     if dual_build:
-        names = ", ".join(f"`{c.package_name}`" for c in dual_build)
-        line = (
-            f"Dual-built only, not compared: {names} (GN package still exists or "
-            "is a bazel2gn mirror, and the assembly does not use the Bazel label)."
-        )
-        for f in findings:
-            if f["category"] == "cutover_summary":
-                f["message"] += f"\n- {line}"
-        findings.append(
-            _info(
-                "cutover_info_dual_build_only",
-                dual_build[0].bazel_build_file,
-                f"[dual_build] {line}",
-            )
-        )
+        findings.append(dual_build_finding(dual_build))
     return findings
+
+
+def unpaired_findings(
+    u: cu.UnpairedGnPackage, base: str
+) -> list[dict[str, T.Any]]:
+    """Findings for a GN package deleted or bridged without a detected Bazel
+    package replacing it: its cutover was not compared."""
+    file = u.gn_build_file
+    how = (
+        "deleted"
+        if u.gn_state == "gone"
+        else "replaced by a bridge to a Bazel package that this change does not add"
+    )
+    return [
+        unverified_finding(
+            "cutover_info_not_compared",
+            file,
+            u.gn_label,
+            f"no paired Bazel package ({u.gn_state})",
+            f"[{u.gn_label}] The GN package `{u.package_name}` is {how}, and no Bazel "
+            "package added in this change pairs with it, so it was not compared. Add the "
+            "Bazel package in the same directory with the same target or package name "
+            "while the GN package still exists (phase 1), or explain the deletion.",
+        ),
+        summary_finding(
+            cu.Cutover(
+                package_name=u.package_name,
+                gn_label=u.gn_label,
+                bazel_label="",
+                gn_state=u.gn_state,
+            ),
+            "unknown",
+            not_compared("no paired Bazel package"),
+            {},
+            [],
+            "not run (no paired Bazel package)",
+            f"build/beads/verifications/verify_package_cutover.py --base {base}",
+            file,
+        ),
+    ]
+
+
+# Why a package that stays dual-built is not compared, by `gn_state`.
+DUAL_BUILD_REASONS = {
+    "hand": "held back: the hand-written GN package still exists",
+    "mirror": "bazel2gn mirror: GN builds a generated copy of the Bazel package",
+    "bridge": "bridge: GN re-exports the Bazel package",
+}
+
+
+def dual_build_finding(dual_build: list[cu.Cutover]) -> dict[str, T.Any]:
+    """One note for the whole run listing the packages that stay dual-built."""
+    items = "; ".join(
+        f"`{c.package_name}` ({DUAL_BUILD_REASONS.get(c.gn_state, c.gn_state)})"
+        for c in dual_build
+    )
+    return _info(
+        "cutover_info_dual_build_only",
+        dual_build[0].bazel_build_file,
+        f"[dual_build] Dual-built, not cut over, so not compared: {items}. "
+        "The assembly does not use their Bazel labels.",
+    )
+
+
+def ambiguous_findings(c: cu.Cutover, base: str) -> list[dict[str, T.Any]]:
+    """Findings for a Bazel package whose GN package can't be told apart."""
+    file = c.bazel_build_file
+    if len(c.ambiguous) == 1:
+        detail = (
+            f"[{c.key}] Another Bazel package in this change already replaces "
+            f"`{c.ambiguous[0]}` (package `{c.package_name}`), so "
+            f"`{c.bazel_label}` could not be paired with a GN package."
+        )
+    else:
+        candidates = ", ".join(f"`{l}`" for l in c.ambiguous)
+        detail = (
+            f"[{c.key}] Several GN packages named `{c.package_name}` could be the one "
+            f"`{c.bazel_label}` replaces: {candidates}. Give the Bazel package the "
+            "target name of the GN package it replaces, so the check can pair them."
+        )
+    return [
+        _info("cutover_info_ambiguous", file, detail),
+        unverified_finding(
+            "cutover_info_not_compared",
+            file,
+            c.key,
+            "ambiguous GN package: " + ", ".join(sorted(c.ambiguous)),
+            f"[{c.key}] The packages were not compared: the GN package is ambiguous.",
+        ),
+        summary_finding(
+            c,
+            "unknown",
+            not_compared("ambiguous GN package"),
+            {},
+            [],
+            "not run (ambiguous GN package)",
+            f"build/beads/verifications/verify_package_cutover.py --base {base}",
+            file,
+        ),
+    ]
 
 
 def select_phase(c: cu.Cutover, args: argparse.Namespace) -> str:
@@ -1004,6 +1153,8 @@ def select_phase(c: cu.Cutover, args: argparse.Namespace) -> str:
     Otherwise a package counts as cut over only when its GN package is gone
     or the assembly points at the Bazel label.
     """
+    if c.gn_state == "ambiguous":
+        return "ambiguous"
     if args.phase == "parallel" and c.gn_state == "mirror":
         return "dual_build"
     if args.phase != "auto":
@@ -1030,25 +1181,25 @@ def _run_cutover(
     """Runs the parallel or final phase for one cutover, appending findings."""
     file = c.bazel_build_file
     repro = f"PLANTER_CUTOVER_PHASE={phase} build/beads/verifications/verify_package_cutover.py --base {base}"
-    rpath = cu.record_path(checkout.workdir, c.package_name)
+    rpath = cu.record_path(checkout.workdir, c.package_name, c.bazel_target)
     base_sha = cu.resolve_commit(checkout.workdir, base)
     log(
         f"cutover {c.package_name}: {c.gn_label} -> {c.bazel_label} ({phase}); record {rpath}"
     )
     if phase == "parallel" and not c.gn_exists:
         findings.append(
-            _info(
+            unverified_finding(
                 "cutover_info_phase1_missing",
                 file,
-                f"[{c.package_name}] PLANTER_CUTOVER_PHASE=parallel, but the GN package {c.gn_label} no longer exists; running the final phase.",
+                c.key,
+                "the GN package no longer exists in phase 1",
+                f"[{c.key}] PLANTER_CUTOVER_PHASE=parallel, but the GN package {c.gn_label} no longer exists; running the final phase.",
             )
         )
         phase = "final"
     if phase == "parallel":
-        # Never let an older phase-1 record stand in for this run, even if
-        # this run fails part way.
-        if build and os.path.exists(rpath):
-            os.remove(rpath)
+        if build:
+            drop_records(c, checkout.workdir, rpath)
         gn, infos = capture(
             "gn", checkout, c.gn_label, c.bazel_label, build, args.tier
         )
@@ -1082,7 +1233,7 @@ def _run_cutover(
             bazel,
             normalizations,
             file,
-            c.package_name,
+            c.key,
             make_anchor(checkout.workdir, c),
         )
         findings += diff_findings
@@ -1102,6 +1253,8 @@ def _run_cutover(
                     "counts": counts,
                     "not_covered": command_coverage_gaps(gn, bazel),
                 },
+                gn_facts=gn,
+                build_cpu=checkout.build_cpu,
             )
             guard = f"phase-1 record written (Bazel meta.far {bazel['meta_far_merkle'][:16]})"
         else:
@@ -1121,21 +1274,15 @@ def _run_cutover(
             )
         )
         return
-    record = cu.read_record(rpath)
-    if record is not None and (
-        record.get("bazel_label") != c.bazel_label
-        or record.get("gn_label") != c.gn_label
-        or record.get("workdir", checkout.workdir) != checkout.workdir
-    ):
-        # The git common dir is shared by fx worktrees: ignore a record
-        # written for another checkout or another cutover.
-        record = None
+    record = find_record(c, checkout.workdir, rpath)
     if record is None:
         findings.append(
-            _info(
+            unverified_finding(
                 "cutover_info_phase1_missing",
                 file,
-                f"[{c.package_name}] No phase-1 record at {rpath}, so the Bazel package was not compared "
+                c.key,
+                "no phase-1 record",
+                f"[{c.key}] No phase-1 record at {rpath}, so the Bazel package was not compared "
                 f"with the GN package {c.gn_label}. Planter writes it when the coder stops after phase 1 "
                 "(`cutover_phase: parallel`).",
             )
@@ -1154,9 +1301,330 @@ def _run_cutover(
             )
         )
         return
-    recorded = record.get("findings", [])
-    locate = make_locator(checkout.workdir)
+    # Rebuild the Bazel package for the same CPU as phase 1. The CPU names an
+    # out dir; only accept the CPUs this tool knows.
+    recorded_cpu = record.get("package_cpu")
+    checkout.package_cpu = (
+        recorded_cpu if recorded_cpu in ("x64", "arm64") else checkout.build_cpu
+    )
+    recorded_gn = record.get("gn_facts")
+    if not isinstance(recorded_gn, dict):
+        _final_from_v1_record(
+            c, record, checkout, base_sha, build, findings, phase, repro
+        )
+        return
+    try:
+        bazel, infos = capture(
+            "bazel",
+            checkout,
+            c.bazel_package_label,
+            c.bazel_label,
+            build,
+            args.tier,
+        )
+    except Exception:
+        # run_detected() reports the error; keep what phase 1 found.
+        findings += replay_recorded_findings(record, checkout.workdir)
+        raise
+    findings += infos
+    if bazel is None:
+        # Nothing to compare with; show what phase 1 found.
+        findings += replay_recorded_findings(record, checkout.workdir)
+        summary = record.get("summary") or {}
+        findings.append(
+            summary_finding(
+                c,
+                phase,
+                summary.get("counts")
+                or count_by_comparison(record.get("findings", [])),
+                record.get("normalizations_applied", {}),
+                list(summary.get("not_covered", [])),
+                "not recompared (the Bazel package did not build); the "
+                "differences shown are from phase 1",
+                repro,
+                file,
+                package_arch=checkout.package_cpu,
+            )
+        )
+        return
+    # Compare the Bazel package as it is now with the recorded GN package,
+    # exactly as phase 1 compared them.
+    gn = dict(
+        recorded_gn,
+        commands=cu.rekey_commands(
+            recorded_gn.get("commands", {}),
+            str(record.get("build_cpu") or checkout.build_cpu),
+            checkout.build_cpu,
+        ),
+    )
+    diff_findings, applied, counts = compare(
+        gn,
+        bazel,
+        normalizations,
+        file,
+        c.key,
+        make_anchor(checkout.workdir, c),
+    )
+    findings += diff_findings
+    new_keys = new_difference_keys(
+        rekey_recorded_findings(
+            record.get("findings", []),
+            str(record.get("build_cpu") or checkout.build_cpu),
+            checkout.build_cpu,
+        ),
+        diff_findings,
+    )
+    changed = bazel["meta_far_merkle"] != record.get("bazel_meta_far_merkle")
+    if changed and new_keys:
+        findings.append(
+            guard_finding(
+                c, checkout, record, bazel, base_sha, new_keys, diff_findings
+            )
+        )
+    findings += not_covered_findings(gn, bazel, file, args.tier)
+    findings.append(
+        summary_finding(
+            c,
+            phase,
+            counts,
+            applied,
+            command_coverage_gaps(gn, bazel),
+            recompare_note(record, bazel, base_sha, new_keys),
+            repro,
+            file,
+            package_arch=checkout.package_cpu,
+        )
+    )
+
+
+def _finding_item_key(f: dict[str, T.Any]) -> tuple[str, str, str]:
+    """(category, `[...]` key, key after `<package>:`) of a finding."""
+    m = re.match(r"\[([^\]]*)\]", f.get("message", ""))
+    full = m.group(1) if m else ""
+    return f.get("category", ""), full, full.split(":", 1)[-1]
+
+
+def rekey_recorded_findings(
+    findings: list[dict[str, T.Any]], from_cpu: str, to_cpu: str
+) -> list[dict[str, T.Any]]:
+    """Recorded findings with their build command keys renamed for the
+    current build CPU, as `cu.rekey_commands` renames the recorded commands,
+    so that phase-1 and final keys name the same CPU's commands."""
+    if not from_cpu or from_cpu == to_cpu:
+        return findings
+    out = []
+    for f in findings:
+        m = re.match(r"\[([^\]:]*):([^\]]*)\]", f.get("message", ""))
+        if f.get("category") == "cutover_diff_cmd_flags" and m:
+            key = cu.rekey_command_key(m.group(2), from_cpu, to_cpu)
+            f = dict(
+                f, message=f"[{m.group(1)}:{key}]" + f["message"][m.end() :]
+            )
+        out.append(f)
+    return out
+
+
+def _finding_content(f: dict[str, T.Any]) -> str:
+    """What a difference says, for comparing it across phases.
+
+    The fingerprint when the finding has one; otherwise (records written
+    before fingerprints) its message without the key and target lines,
+    which can differ between phases for the same content.
+    """
+    if f.get("fingerprint"):
+        return "fingerprint:" + str(f["fingerprint"])
+    lines = str(f.get("message", "")).splitlines()[1:]
+    return "message:" + "\n".join(
+        l for l in lines if not l.startswith(("Target: ", "Device impact: "))
+    )
+
+
+def new_difference_keys(
+    recorded: list[dict[str, T.Any]], current: list[dict[str, T.Any]]
+) -> list[str]:
+    """The `[...]` keys of current differences that phase 1 did not report.
+
+    A difference is new when phase 1 reported nothing under its category
+    and key (ignoring a `--<target>` prefix), or reported different details
+    there (e.g. one more flag), so that a verdict on the phase-1 content does
+    not cover the change.
+    """
+    old: dict[tuple[str, str], set[str]] = {}
     for f in recorded:
+        c, _, item = _finding_item_key(f)
+        old.setdefault((c, item), set()).add(_finding_content(f))
+    new = set()
+    for f in current:
+        c, full, item = _finding_item_key(f)
+        if not c.startswith("cutover_diff_"):
+            continue
+        before = old.get((c, item))
+        if before is None:
+            new.add(full)
+            continue
+        content = _finding_content(f)
+        if content.startswith("fingerprint:") and not any(
+            b.startswith("fingerprint:") for b in before
+        ):
+            # A record from before fingerprints: compare the messages.
+            content = _finding_content(dict(f, fingerprint=""))
+        if content not in before:
+            new.add(full)
+    return sorted(new)
+
+
+def base_moved_note(record: dict[str, T.Any], base_sha: str) -> str:
+    old_base = str(record.get("change_base") or base_sha)
+    if old_base == base_sha:
+        return ""
+    return f"the change base moved {old_base[:12]} -> {base_sha[:12]}"
+
+
+def guard_finding(
+    c: cu.Cutover,
+    checkout: Checkout,
+    record: dict[str, T.Any],
+    bazel: dict[str, T.Any],
+    base_sha: str,
+    new_keys: list[str],
+    current: T.Sequence[dict[str, T.Any]],
+) -> dict[str, T.Any]:
+    """`cutover_diff_guard`: the Bazel package changed after phase 1 and
+    the packages now differ in ways phase 1 did not report.
+
+    Its fingerprint covers the new keys and the content of the `current`
+    differences under them, so a verdict on it is asked again when they
+    change."""
+    where, line, label = make_anchor(checkout.workdir, c)(
+        cu.Diff("guard", "meta.far", "", "")
+    )
+    moved = base_moved_note(record, base_sha)
+    return cu.new_finding(
+        SOURCE,
+        "cutover_diff_guard",
+        where,
+        "\n".join(
+            [
+                f"[{c.key}:meta.far] The Bazel package changed after phase 1, "
+                "and comparing it with the GN package again finds differences "
+                "phase 1 did not report, or reported with other details.",
+                f"Target: {label}",
+                f"GN: (phase 1 Bazel meta.far) {record.get('bazel_meta_far_merkle', '')}",
+                f"Bazel: (final) {bazel['meta_far_merkle']}",
+                package_changes(record.get("bazel_facts", {}), bazel),
+                "New or changed differences (reported above): "
+                + ", ".join(f"[{k}]" for k in new_keys),
+            ]
+            + (
+                [f"Note: {moved}; the new differences may come from it."]
+                if moved
+                else []
+            )
+            + [f"Device impact: {cu.device_impact('cutover_diff_guard')}"]
+        ),
+        f"Fix: {cu.DIFF_KINDS['guard'][1]}.",
+        line=line,
+        severity=cu.category_severity("cutover_diff_guard"),
+        fingerprint=cu.fingerprint(
+            [(k, "") for k in new_keys]
+            + [
+                (full, _finding_content(f))
+                for f in current
+                for _, full, _ in [_finding_item_key(f)]
+                if full in new_keys
+            ]
+        ),
+    )
+
+
+def record_matches(
+    record: T.Optional[dict[str, T.Any]],
+    c: cu.Cutover,
+    workdir: str,
+    check_workdir: bool,
+) -> bool:
+    """Whether a phase-1 record was written for this cutover (and checkout).
+
+    The git common dir is shared by fx worktrees, so a record there must come
+    from this checkout (`check_workdir`). Records in
+    `$PLANTER_CUTOVER_RECORD_DIR` belong to the Planter task and follow it to
+    other checkouts.
+    """
+    if (
+        record is None
+        or record.get("bazel_label") != c.bazel_label
+        or record.get("gn_label") != c.gn_label
+        or record.get("package_name", c.package_name) != c.package_name
+    ):
+        return False
+    return not check_workdir or record.get("workdir", workdir) == workdir
+
+
+def record_candidates(
+    c: cu.Cutover, workdir: str
+) -> T.Sequence[tuple[str, bool]]:
+    """Where a cutover's phase-1 record may be, as (path, check_workdir).
+
+    `$PLANTER_CUTOVER_RECORD_DIR` first when set, then the git common dir;
+    in each, the current `<package_name>--<target>.json` name, then the
+    `<package_name>.json` name of older records.
+    """
+    names = ((c.package_name, c.bazel_target), (c.package_name, ""))
+    harness = (
+        tuple((cu.record_path(workdir, n, t), False) for n, t in names)
+        if cu.harness_records_dir()
+        else ()
+    )
+    return harness + tuple(
+        (cu.record_path(workdir, n, t, local=True), True) for n, t in names
+    )
+
+
+def find_record(
+    c: cu.Cutover, workdir: str, rpath: str
+) -> T.Optional[dict[str, T.Any]]:
+    """Returns the phase-1 record for a cutover, or None.
+
+    Planter always sets `$PLANTER_CUTOVER_RECORD_DIR`, to an empty directory
+    when it holds no records for the task. A record found elsewhere (in the
+    git common dir for this checkout, or under its older file name) is used
+    and copied to `rpath` when no file is there yet, so that Planter keeps it
+    from now on. A file Planter stores is never replaced.
+    """
+    for path, check_workdir in record_candidates(c, workdir):
+        record = cu.read_record(path)
+        if not record_matches(record, c, workdir, check_workdir):
+            continue
+        assert record is not None
+        if path != rpath and not os.path.lexists(rpath):
+            cu.store_record(rpath, record)
+            log(f"copied the phase-1 record {path} to {rpath}")
+        return record
+    return None
+
+
+def drop_records(c: cu.Cutover, workdir: str, rpath: str) -> None:
+    """Deletes older phase-1 records that a new phase 1 replaces.
+
+    Never let an older record stand in for this run, even if it fails part
+    way: neither the one at `rpath` nor any that `find_record()` would fall
+    back to.
+    """
+    for path, check_workdir in record_candidates(c, workdir):
+        if path == rpath or record_matches(
+            cu.read_record(path), c, workdir, check_workdir
+        ):
+            if os.path.exists(path):
+                os.remove(path)
+
+
+def replay_recorded_findings(
+    record: dict[str, T.Any], workdir: str
+) -> list[dict[str, T.Any]]:
+    """Phase 1's findings, re-anchored at today's BUILD.bazel lines."""
+    out = []
+    locate = make_locator(workdir)
+    for f in record.get("findings", []):
         # BUILD.bazel lines move between phases: re-anchor on the recorded
         # target, and take the severity from today's category stage.
         f = dict(f, message=f["message"] + "\n(Recorded in phase 1.)")
@@ -1164,17 +1632,69 @@ def _run_cutover(
         if m:
             f["file"], f["line"], _ = locate(m.group(1))
         f["severity"] = cu.category_severity(f["category"])
-        findings.append(f)
+        out.append(f)
+    return out
+
+
+def package_changes(old: dict[str, T.Any], new: dict[str, T.Any]) -> str:
+    """Says which files of the Bazel package changed since phase 1."""
+    changed = cu.blob_changes(old, new)
+    if changed:
+        return "Changed files: " + "; ".join(changed)
+    return "Changed files: none found (only the `meta.far` itself differs)"
+
+
+def recompare_note(
+    record: dict[str, T.Any],
+    bazel: dict[str, T.Any],
+    base_sha: str,
+    new_keys: T.Sequence[str],
+) -> str:
+    """The summary's guard line for a final phase that compared again."""
+    old, new = record.get("bazel_meta_far_merkle", ""), bazel["meta_far_merkle"]
+    if old == new:
+        return (
+            "passed: the Bazel package is unchanged since phase 1 (meta.far "
+            f"{new[:16]}); recompared with the phase-1 GN package"
+        )
+    moved = base_moved_note(record, base_sha)
+    verdict = (
+        f"FAILED: {len(new_keys)} difference(s) new or changed since phase 1 "
+        "(see cutover_diff_guard)"
+        if new_keys
+        else "passed: no difference new or changed since phase 1"
+    )
+    return (
+        f"{verdict}; recompared with the phase-1 GN package; the Bazel "
+        f"package changed since phase 1 (meta.far {old[:16]} -> {new[:16]}"
+        f"{', and ' + moved if moved else ''}). "
+        f"{package_changes(record.get('bazel_facts', {}), bazel)}."
+    )
+
+
+def _final_from_v1_record(
+    c: cu.Cutover,
+    record: dict[str, T.Any],
+    checkout: Checkout,
+    base_sha: str,
+    build: bool,
+    findings: list[dict[str, T.Any]],
+    phase: str,
+    repro: str,
+) -> None:
+    """The final phase for a version 1 record, which has no GN facts.
+
+    Replays the recorded findings and compares the Bazel meta.far merkle with
+    the recorded one (the guard).
+    """
+    file = c.bazel_build_file
+    v1 = "record predates recompare (v1); "
+    recorded = record.get("findings", [])
+    findings += replay_recorded_findings(record, checkout.workdir)
     # Phase 1's counts keep "not compared (...)" reasons; older records
     # only have the findings.
     summary = record.get("summary") or {}
     counts = summary.get("counts") or count_by_comparison(recorded)
-    # Compare meta.far merkles for the same CPU as phase 1.
-    recorded_cpu = record.get("package_cpu")
-    # The CPU names an out dir; only accept the CPUs this tool knows.
-    checkout.package_cpu = (
-        recorded_cpu if recorded_cpu in ("x64", "arm64") else checkout.build_cpu
-    )
     bazel, infos = capture(
         "bazel",
         checkout,
@@ -1185,38 +1705,46 @@ def _run_cutover(
     )
     findings += infos
     if bazel is None:
-        guard = "not run (the Bazel package did not build)"
+        guard = v1 + "not run (the Bazel package did not build)"
     elif bazel["meta_far_merkle"] == record["bazel_meta_far_merkle"]:
-        guard = f"passed (Bazel meta.far {bazel['meta_far_merkle'][:16]} matches phase 1)"
+        guard = (
+            v1
+            + f"passed (Bazel meta.far {bazel['meta_far_merkle'][:16]} matches phase 1)"
+        )
     else:
         changes = cu.compare_facts(record["bazel_facts"], bazel)
-        detail = (
-            "; ".join(
+        detail = package_changes(record["bazel_facts"], bazel) + (
+            "\nChanged facts: "
+            + "; ".join(
                 f"{d.category} {d.key}" + (f" {d.item}" if d.item else "")
                 for d in changes[:20]
             )
-            or "no package-content difference found (non-deterministic build?)"
+            if changes
+            else ""
         )
         rebased = record.get("change_base", base_sha) != base_sha
         if rebased:
             # A rebase changes Bazel inputs outside this change; not a coder edit.
-            guard = "skipped (rebased since phase 1; see cutover_info_guard_rebased)"
+            guard = (
+                v1
+                + "skipped (rebased since phase 1; see cutover_info_guard_rebased)"
+            )
             findings.append(
                 _info(
                     "cutover_info_guard_rebased",
                     file,
                     "\n".join(
                         [
-                            f"[{c.package_name}] The change was rebased since phase 1 "
+                            f"[{c.key}] The change was rebased since phase 1 "
                             f"({record.get('change_base', '')[:12]} -> {base_sha[:12]}) and the Bazel "
                             "meta.far changed. These differences may come from the rebase:",
-                            f"Changed: {detail}",
+                            detail,
                         ]
                     ),
                 )
             )
         else:
-            guard = "FAILED (the Bazel meta.far changed after phase 1)"
+            guard = v1 + "FAILED (the Bazel meta.far changed after phase 1)"
             where, line, label = make_anchor(checkout.workdir, c)(
                 cu.Diff("guard", "meta.far", "", "")
             )
@@ -1227,17 +1755,29 @@ def _run_cutover(
                     where,
                     "\n".join(
                         [
-                            f"[{c.package_name}:meta.far] The Bazel package changed after phase 1 was verified.",
+                            f"[{c.key}:meta.far] The Bazel package changed after phase 1 was verified.",
                             f"Target: {label}",
                             f"GN: (phase 1 Bazel meta.far) {record['bazel_meta_far_merkle']}",
                             f"Bazel: (final) {bazel['meta_far_merkle']}",
-                            f"Changed: {detail}",
+                            detail,
+                            "The phase-1 record predates recompare (v1), so the "
+                            "packages were not compared again; rerun phase 1 to "
+                            "compare them.",
                             f"Device impact: {cu.device_impact('cutover_diff_guard')}",
                         ]
                     ),
                     f"Fix: {cu.DIFF_KINDS['guard'][1]}.",
                     line=line,
                     severity=cu.category_severity("cutover_diff_guard"),
+                    fingerprint=cu.fingerprint(
+                        [
+                            (
+                                "v1",
+                                str(record["bazel_meta_far_merkle"]),
+                                str(bazel["meta_far_merkle"]),
+                            )
+                        ]
+                    ),
                 )
             )
     findings.append(

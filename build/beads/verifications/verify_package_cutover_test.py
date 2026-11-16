@@ -520,43 +520,163 @@ class RunDetectedTest(unittest.TestCase):
         )
         self.assertTrue(all(f["severity"] == "INFO" for f in findings))
         self.assertIn("phase-1 record written", findings[-1]["message"])
-        self.assertTrue(os.path.exists(cu.record_path(self.dir, "snapshot")))
+        self.assertTrue(
+            os.path.exists(cu.record_path(self.dir, "snapshot", "pkg"))
+        )
 
-        # Final: GN package deleted, Bazel package unchanged.
+        # Final: GN package deleted, Bazel package unchanged. The packages are
+        # compared again with the same result.
         self.write("src/snap/BUILD.gn", "")
         findings = self.run_with(None, facts(opt="-O0", merkle="p1"))
         self.assertEqual(
             self.categories(findings),
-            ["cutover_diff_cmd_flags", "cutover_summary"],
+            [
+                "cutover_diff_cmd_flags",
+                "cutover_info_not_covered",
+                "cutover_summary",
+            ],
         )
-        self.assertIn("(Recorded in phase 1.)", findings[0]["message"])
-        self.assertIn("Guard: passed", findings[-1]["message"])
-        # The summary repeats phase 1's coverage gaps, not "nothing".
+        self.assertNotIn("(Recorded in phase 1.)", findings[0]["message"])
+        self.assertIn(
+            "Guard: passed: the Bazel package is unchanged since phase 1 "
+            "(meta.far p1)",
+            findings[-1]["message"],
+        )
         self.assertIn(
             "Not covered: arm64 build commands for bin/snapshot",
             findings[-1]["message"],
         )
 
-        # Final with a changed Bazel package: the guard fires and says what changed.
+        # Final with a changed Bazel package: the recompare reports the real
+        # difference, the summary names the changed file, and the guard
+        # flags the difference that phase 1 did not report.
         bazel = facts(merkle="p2", blobs={})
         findings = self.run_with(None, bazel)
         self.assertEqual(
             self.categories(findings),
-            ["cutover_diff_cmd_flags", "cutover_diff_guard", "cutover_summary"],
+            [
+                "cutover_diff_missing_blob",
+                "cutover_diff_guard",
+                "cutover_summary",
+            ],
+        )
+        self.assertTrue(
+            findings[0]["message"].startswith("[snapshot:bin/snapshot] ")
+        )
+        summary = findings[-1]["message"]
+        self.assertIn("the Bazel package changed since phase 1", summary)
+        self.assertIn("Changed files: bin/snapshot removed", summary)
+        self.assertIn("Guard: FAILED: 1 difference(s)", summary)
+
+    def record(self) -> dict[str, T.Any]:
+        record = cu.read_record(cu.record_path(self.dir, "snapshot", "pkg"))
+        assert record is not None
+        return record
+
+    def rewrite_record(self, record: dict[str, T.Any]) -> None:
+        with open(cu.record_path(self.dir, "snapshot", "pkg"), "w") as f:
+            json.dump(record, f)
+
+    def make_v1_record(self) -> None:
+        record = self.record()
+        del record["gn_facts"], record["build_cpu"]
+        record["schema_version"] = 1
+        self.rewrite_record(record)
+
+    def test_record_keeps_gn_facts_and_commands(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        gn = facts(sources={"bin/snapshot": "/out/exe.unstripped/snapshot"})
+        self.run_with(gn, facts(merkle="p1"))
+        record = self.record()
+        self.assertEqual(record["schema_version"], 2)
+        self.assertEqual(record["build_cpu"], "x64")
+        expected = dict(gn)
+        del expected["sources"]
+        self.assertEqual(record["gn_facts"], expected)
+
+    def test_final_recompares_changed_commands(self) -> None:
+        # Live-run bug (fxr/1971475): `crate_name` was removed after phase 1
+        # and the final phase did not report the `--crate-name` difference.
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        rustc = {
+            "bin/snapshot rustc": {
+                "label": "x",
+                "args": ["--crate-name reachability", "-Copt-level=z"],
+            },
+        }
+        self.run_with(facts(commands=rustc), facts(merkle="p1", commands=rustc))
+        self.write("src/snap/BUILD.gn", "")
+        changed_elf = dict(ELF, needed=[])
+        changed = facts(
+            merkle="p2",
+            blobs={
+                "bin/snapshot": {"merkle": "b", "size": 1, "elf": changed_elf}
+            },
+            commands={
+                "bin/snapshot rustc": {
+                    "label": "x",
+                    "args": ["--crate-name bin", "-Copt-level=z"],
+                },
+            },
+        )
+        findings = self.run_with(None, changed)
+        # New differences after a Bazel change: the guard asks for a verdict.
+        self.assertEqual(
+            self.categories(findings),
+            [
+                "cutover_diff_cmd_flags",
+                "cutover_diff_elf_needed",
+                "cutover_diff_guard",
+                "cutover_info_not_covered",
+                "cutover_summary",
+            ],
+        )
+        guard = findings[2]["message"]
+        self.assertTrue(guard.startswith("[snapshot:meta.far] "))
+        self.assertIn(
+            "New or changed differences (reported above): [snapshot:bin/snapshot], "
+            "[snapshot:bin/snapshot rustc]",
+            guard,
+        )
+        self.assertEqual(findings[2]["severity"], "INFO")
+        self.assertIn("Guard: FAILED: 2 difference(s)", findings[-1]["message"])
+        self.assertIn("GN: --crate-name reachability", findings[0]["message"])
+        self.assertIn("Bazel: --crate-name bin", findings[0]["message"])
+        self.assertIn("GN: libc.so", findings[1]["message"])
+        self.assertIn(
+            "Changed files: bin/snapshot a -> b", findings[-1]["message"]
         )
         self.assertIn(
-            "cutover_diff_missing_blob bin/snapshot", findings[1]["message"]
-        )
-        self.assertIn("Guard: FAILED", findings[-1]["message"])
-        self.assertTrue(
-            findings[1]["message"].startswith("[snapshot:meta.far] ")
+            "Differences: package contents 1, build commands 1.",
+            findings[-1]["message"],
         )
 
-    def test_rebase_turns_guard_into_info(self) -> None:
+    def test_unchanged_package_gives_phase_one_findings(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        bazel = facts(opt="-O0", merkle="p1", blobs={})
+        phase1 = self.run_with(facts(), bazel)
+        self.write("src/snap/BUILD.gn", "")
+        final = self.run_with(None, bazel)
+        self.assertEqual(final[:-1], phase1[:-1])
+        self.assertNotIn("cutover_diff_guard", self.categories(final))
+        self.assertIn("unchanged since phase 1", final[-1]["message"])
+
+    def test_rebase_is_noted_not_failed(self) -> None:
         bazel_build = 'fx_package(name = "pkg", package_name = "snapshot")\n'
         self.write("src/snap/BUILD.bazel", bazel_build)
         self.run_with(facts(), facts(merkle="p1"))
-        # Rebase onto a new base, then finish the cutover.
+        self.rebase(bazel_build)
+        findings = self.run_with(None, facts(merkle="p2"))
+        self.assertEqual(
+            self.categories(findings),
+            ["cutover_info_not_covered", "cutover_summary"],
+        )
+        self.assertIn("the change base moved", findings[-1]["message"])
+        self.assertIn("Guard: passed: no difference", findings[-1]["message"])
+        self.assertIn("Changed files: none found", findings[-1]["message"])
+
+    def rebase(self, bazel_build: str) -> None:
+        """Moves the change onto a new base, then finishes the cutover."""
         os.remove(os.path.join(self.dir, "src/snap/BUILD.bazel"))
         self.write("other.txt", "x")
         self.git("add", "-A")
@@ -571,6 +691,46 @@ class RunDetectedTest(unittest.TestCase):
         )
         self.write("src/snap/BUILD.bazel", bazel_build)
         self.write("src/snap/BUILD.gn", "")
+
+    def test_v1_record_replays_and_guards(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.run_with(facts(), facts(opt="-O0", merkle="p1"))
+        self.make_v1_record()
+        self.write("src/snap/BUILD.gn", "")
+        findings = self.run_with(None, facts(opt="-O0", merkle="p1"))
+        self.assertEqual(
+            self.categories(findings),
+            ["cutover_diff_cmd_flags", "cutover_summary"],
+        )
+        self.assertIn("(Recorded in phase 1.)", findings[0]["message"])
+        self.assertIn(
+            "Guard: record predates recompare (v1); passed",
+            findings[-1]["message"],
+        )
+
+        findings = self.run_with(None, facts(merkle="p2", blobs={}))
+        self.assertEqual(
+            self.categories(findings),
+            ["cutover_diff_cmd_flags", "cutover_diff_guard", "cutover_summary"],
+        )
+        guard = findings[1]["message"]
+        self.assertTrue(guard.startswith("[snapshot:meta.far] "))
+        self.assertIn("Changed files: bin/snapshot removed", guard)
+        self.assertIn(
+            "Changed facts: cutover_diff_missing_blob bin/snapshot", guard
+        )
+        self.assertNotIn("non-deterministic", guard)
+        self.assertIn(
+            "Guard: record predates recompare (v1); FAILED",
+            findings[-1]["message"],
+        )
+
+    def test_v1_record_rebase_turns_guard_into_info(self) -> None:
+        bazel_build = 'fx_package(name = "pkg", package_name = "snapshot")\n'
+        self.write("src/snap/BUILD.bazel", bazel_build)
+        self.run_with(facts(), facts(merkle="p1"))
+        self.make_v1_record()
+        self.rebase(bazel_build)
         findings = self.run_with(None, facts(merkle="p2", blobs={}))
         self.assertEqual(
             self.categories(findings),
@@ -579,7 +739,445 @@ class RunDetectedTest(unittest.TestCase):
         self.assertIn(
             "cutover_diff_missing_blob bin/snapshot", findings[0]["message"]
         )
-        self.assertIn("Guard: skipped (rebased", findings[-1]["message"])
+        self.assertIn("skipped (rebased", findings[-1]["message"])
+
+    def test_harness_record_dir(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        with tempfile.TemporaryDirectory() as records:
+            with mock.patch.dict(os.environ, {cu.RECORD_DIR_ENV: records}):
+                stale = os.path.join(records, "stale.json")
+                with open(stale, "w") as f:
+                    json.dump(
+                        {"schema_version": 2, "timestamp": 0, "workdir": "/x"},
+                        f,
+                    )
+                self.run_with(facts(), facts(opt="-O0", merkle="p1"))
+                path = os.path.join(records, "snapshot--pkg.json")
+                self.assertEqual(
+                    cu.record_path(self.dir, "snapshot", "pkg"), path
+                )
+                self.assertTrue(os.path.exists(path))
+                # Planter owns the directory: nothing is pruned there.
+                self.assertTrue(os.path.exists(stale))
+                # A task resumed in another checkout still finds its record.
+                record = self.record()
+                record["workdir"] = "/some/other/worktree"
+                self.rewrite_record(record)
+                self.write("src/snap/BUILD.gn", "")
+                findings = self.run_with(None, facts(opt="-O0", merkle="p1"))
+                self.assertEqual(
+                    self.categories(findings),
+                    [
+                        "cutover_diff_cmd_flags",
+                        "cutover_info_not_covered",
+                        "cutover_summary",
+                    ],
+                )
+                # Another cutover's record is still ignored.
+                record["gn_label"] = "//src/other:pkg"
+                self.rewrite_record(record)
+                findings = self.run_with(None, facts(opt="-O0", merkle="p1"))
+                self.assertEqual(
+                    self.categories(findings),
+                    ["cutover_info_phase1_missing", "cutover_summary"],
+                )
+        # Nothing was written to the git common dir.
+        self.assertFalse(
+            os.path.exists(os.path.join(self.dir, ".git", "planter-cutover"))
+        )
+
+    def test_harness_record_dir_adopts_a_local_record(self) -> None:
+        # A task that was mid-cutover when Planter started passing the
+        # directory: its record is in the git common dir.
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.run_with(facts(), facts(opt="-O0", merkle="p1"))
+        local = cu.record_path(self.dir, "snapshot", "pkg")
+        self.write("src/snap/BUILD.gn", "")
+        with tempfile.TemporaryDirectory() as records:
+            with mock.patch.dict(os.environ, {cu.RECORD_DIR_ENV: records}):
+                findings = self.run_with(None, facts(opt="-O0", merkle="p1"))
+                self.assertEqual(
+                    self.categories(findings),
+                    [
+                        "cutover_diff_cmd_flags",
+                        "cutover_info_not_covered",
+                        "cutover_summary",
+                    ],
+                )
+                # Copied, so Planter stores it in the ledger.
+                copied = cu.read_record(
+                    os.path.join(records, "snapshot--pkg.json")
+                )
+                self.assertEqual(copied, cu.read_record(local))
+                self.assertEqual(os.listdir(records), ["snapshot--pkg.json"])
+
+    def test_harness_record_dir_never_adopts_an_expired_record(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.run_with(facts(), facts(merkle="p1"))
+        record = self.record()
+        record["timestamp"] = 0
+        self.rewrite_record(record)
+        local = cu.record_path(self.dir, "snapshot", "pkg")
+        self.write("src/snap/BUILD.gn", "")
+        with tempfile.TemporaryDirectory() as records:
+            with mock.patch.dict(os.environ, {cu.RECORD_DIR_ENV: records}):
+                findings = self.run_with(None, facts(merkle="p1"))
+                self.assertEqual(os.listdir(records), [])
+        self.assertFalse(os.path.exists(local))
+        self.assertEqual(
+            self.categories(findings),
+            ["cutover_info_phase1_missing", "cutover_summary"],
+        )
+
+    def test_harness_record_dir_keeps_another_cutovers_record(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.run_with(facts(), facts(merkle="p1"))
+        self.write("src/snap/BUILD.gn", "")
+        with tempfile.TemporaryDirectory() as records:
+            # An old-style record of another cutover with the same name.
+            other = os.path.join(records, "snapshot.json")
+            with open(other, "w") as f:
+                json.dump({"schema_version": 2, "gn_label": "//x:y"}, f)
+            with mock.patch.dict(os.environ, {cu.RECORD_DIR_ENV: records}):
+                findings = self.run_with(None, facts(merkle="p1"))
+            with open(other) as f:
+                self.assertEqual(json.load(f)["gn_label"], "//x:y")
+            self.assertEqual(
+                sorted(os.listdir(records)),
+                ["snapshot--pkg.json", "snapshot.json"],
+            )
+        self.assertEqual(
+            self.categories(findings),
+            ["cutover_info_not_covered", "cutover_summary"],
+        )
+
+    def test_changed_details_under_a_reported_key_trip_the_guard(self) -> None:
+        # Phase 1 reported a flag difference under `bin/snapshot cpp_compile`
+        # and the uploader may have called it benign; after phase 1 another
+        # flag differs under the same key. That is new content: the guard
+        # asks again instead of letting the old verdict cover it (G3).
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.run_with(facts(), facts(opt="-O0", merkle="p1"))
+        phase1 = self.record()["findings"]
+        self.assertTrue(all(f.get("fingerprint") for f in phase1))
+        self.write("src/snap/BUILD.gn", "")
+        findings = self.run_with(None, facts(opt="-O3", merkle="p2"))
+        self.assertEqual(
+            self.categories(findings),
+            [
+                "cutover_diff_cmd_flags",
+                "cutover_diff_guard",
+                "cutover_info_not_covered",
+                "cutover_summary",
+            ],
+        )
+        self.assertIn(
+            "[snapshot:bin/snapshot cpp_compile]", findings[1]["message"]
+        )
+        self.assertNotEqual(
+            findings[0]["fingerprint"], phase1[0]["fingerprint"]
+        )
+        self.assertIn("Guard: FAILED: 1 difference(s)", findings[-1]["message"])
+
+    def test_record_from_another_build_cpu_keeps_guard_keys(self) -> None:
+        # Phase 1 ran in an x64 checkout; the final phase runs in an arm64
+        # one (records move with PLANTER_CUTOVER_RECORD_DIR). The recorded
+        # x64 commands are now keyed `... x64`, and so must the recorded
+        # findings be, or an unchanged flag difference reads as new.
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.run_with(facts(), facts(opt="-O0", merkle="p1"))
+        self.write("src/snap/BUILD.gn", "")
+        with open(os.path.join(self.dir, "args.json"), "w") as f:
+            json.dump({"target_cpu": "arm64"}, f)
+        bazel = facts(
+            opt="-O0",
+            merkle="p2",
+            commands={
+                "bin/snapshot cpp_compile x64": {
+                    "label": "x",
+                    "args": ["clang++", "-O0", "-c"],
+                }
+            },
+        )
+        findings = self.run_with(None, bazel)
+        self.assertNotIn("cutover_diff_guard", self.categories(findings))
+        self.assertTrue(
+            findings[0]["message"].startswith(
+                "[snapshot:bin/snapshot cpp_compile x64] "
+            )
+        )
+        self.assertIn("Guard: passed: no difference", findings[-1]["message"])
+
+    def test_new_difference_keys_compares_content(self) -> None:
+        def f(key: str, fp: str = "", body: str = "GN: a") -> dict[str, T.Any]:
+            out = {
+                "category": "cutover_diff_cmd_flags",
+                "message": f"[snapshot:{key}] x\nTarget: //t\n{body}",
+            }
+            if fp:
+                out["fingerprint"] = fp
+            return out
+
+        self.assertEqual(
+            vpc.new_difference_keys([f("k", "1")], [f("k", "1")]), []
+        )
+        self.assertEqual(
+            vpc.new_difference_keys([f("k", "1")], [f("k", "2")]),
+            ["snapshot:k"],
+        )
+        self.assertEqual(
+            vpc.new_difference_keys([f("k", "1")], [f("j", "1")]),
+            ["snapshot:j"],
+        )
+        # A record from before fingerprints compares the messages, without
+        # the key and target lines.
+        old = f("k")
+        self.assertEqual(vpc.new_difference_keys([old], [f("k", "9")]), [])
+        self.assertEqual(
+            vpc.new_difference_keys([old], [f("k", "9", body="GN: b")]),
+            ["snapshot:k"],
+        )
+
+    def test_unpaired_gn_package_deletion_is_not_compared(self) -> None:
+        # D1: the GN package is deleted, but the Bazel package that replaces
+        # it landed earlier, so no cutover is detected; it was not compared.
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.git("add", "-A")
+        self.git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "bazel",
+        )
+        self.write("src/snap/BUILD.gn", "")
+        findings = self.run_with(None, facts())
+        self.assertEqual(
+            self.categories(findings),
+            ["cutover_info_not_compared", "cutover_summary"],
+        )
+        note, summary = findings
+        self.assertEqual(note["file"], "src/snap/BUILD.gn")
+        self.assertTrue(note["message"].startswith("[//src/snap:pkg] "))
+        self.assertIn("is deleted", note["message"])
+        self.assertRegex(note["fingerprint"], r"^[0-9a-f]{16}$")
+        self.assertIn(
+            "(GN `//src/snap:pkg` -> Bazel `none paired`)", summary["message"]
+        )
+        self.assertIn(
+            "Package contents: not compared (no paired Bazel package)",
+            summary["message"],
+        )
+
+    def test_unverified_notes_have_stable_fingerprints(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.write("src/snap/BUILD.gn", "")
+        first = self.run_with(None, facts())
+        self.assertEqual(
+            self.categories(first),
+            ["cutover_info_phase1_missing", "cutover_summary"],
+        )
+        # The message names the record path, which differs per checkout;
+        # the fingerprint does not.
+        with tempfile.TemporaryDirectory() as records:
+            with mock.patch.dict(os.environ, {cu.RECORD_DIR_ENV: records}):
+                second = self.run_with(None, facts())
+        self.assertNotEqual(first[0]["message"], second[0]["message"])
+        self.assertEqual(first[0]["fingerprint"], second[0]["fingerprint"])
+
+    def test_jiri_sync_shape_has_no_guard(self) -> None:
+        # fxr/1972034 shape: the Bazel package changed after phase 1 (e.g.
+        # a jiri sync), but no difference is new.
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.run_with(facts(), facts(opt="-O0", merkle="p1"))
+        self.write("src/snap/BUILD.gn", "")
+        resynced = facts(
+            opt="-O0",
+            merkle="p2",
+            blobs={
+                "bin/snapshot": {"merkle": "z", "size": 1, "elf": dict(ELF)}
+            },
+        )
+        findings = self.run_with(None, resynced)
+        self.assertEqual(
+            self.categories(findings),
+            [
+                "cutover_diff_cmd_flags",
+                "cutover_info_not_covered",
+                "cutover_summary",
+            ],
+        )
+        summary = findings[-1]["message"]
+        self.assertIn("Guard: passed: no difference", summary)
+        self.assertIn("Changed files: bin/snapshot a -> z", summary)
+
+    def test_shared_package_names_get_their_own_records_and_keys(self) -> None:
+        gn = (
+            'fuchsia_package("package-debug") {\n'
+            '  package_name = "snapshot"\n}\n'
+            'fuchsia_package("package-debug-less-logs") {\n'
+            '  package_name = "snapshot"\n}\n'
+        )
+        self.write("src/snap/BUILD.gn", gn)
+        self.git("add", "-A")
+        self.git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "two",
+        )
+        self.write(
+            "src/snap/BUILD.bazel",
+            'fx_package(name = "package-debug", package_name = "snapshot")\n'
+            'fx_package(name = "package-debug-less-logs", package_name = "snapshot")\n',
+        )
+        findings = self.run_with(facts(), facts(opt="-O0", merkle="p1"))
+        flags = [
+            f["message"].splitlines()[0]
+            for f in findings
+            if f["category"] == "cutover_diff_cmd_flags"
+        ]
+        self.assertEqual(
+            [m.split("]")[0] for m in flags],
+            [
+                "[snapshot--package-debug:bin/snapshot cpp_compile",
+                "[snapshot--package-debug-less-logs:bin/snapshot cpp_compile",
+            ],
+        )
+        for target in ("package-debug", "package-debug-less-logs"):
+            self.assertTrue(
+                os.path.exists(cu.record_path(self.dir, "snapshot", target))
+            )
+
+    def test_ambiguous_gn_package_is_not_compared(self) -> None:
+        gn = (
+            'fuchsia_package("a") {\n  package_name = "snapshot"\n}\n'
+            'fuchsia_package("b") {\n  package_name = "snapshot"\n}\n'
+        )
+        self.write("src/snap/BUILD.gn", gn)
+        self.git("add", "-A")
+        self.git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "two",
+        )
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        findings = self.run_with(facts(), facts())
+        self.assertEqual(
+            self.categories(findings),
+            [
+                "cutover_info_ambiguous",
+                "cutover_info_not_compared",
+                "cutover_summary",
+            ],
+        )
+        self.assertIn("`//src/snap:a`, `//src/snap:b`", findings[0]["message"])
+        self.assertIn("Not covered: everything", findings[-1]["message"])
+
+    def test_bridge_in_place_is_a_cutover(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.write(
+            "src/snap/BUILD.gn",
+            'bazel_fuchsia_package("pkg") {\n  package_name = "snapshot"\n}\n',
+        )
+        findings = self.run_with(None, facts())
+        self.assertEqual(
+            self.categories(findings),
+            ["cutover_info_phase1_missing", "cutover_summary"],
+        )
+        self.assertIn("phase `final`", findings[-1]["message"])
+
+    def test_dual_build_reported_once_with_reason(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        findings = self.run_with(None, facts())
+        (f,) = findings
+        self.assertEqual(f["category"], "cutover_info_dual_build_only")
+        self.assertIn(
+            "`snapshot` (held back: the hand-written GN package still exists)",
+            f["message"],
+        )
+
+    def test_old_record_name_is_read_and_migrated(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.run_with(facts(), facts(opt="-O0", merkle="p1"))
+        new = cu.record_path(self.dir, "snapshot", "pkg")
+        old = cu.record_path(self.dir, "snapshot")
+        os.rename(new, old)
+        self.write("src/snap/BUILD.gn", "")
+        findings = self.run_with(None, facts(opt="-O0", merkle="p1"))
+        self.assertEqual(
+            self.categories(findings),
+            [
+                "cutover_diff_cmd_flags",
+                "cutover_info_not_covered",
+                "cutover_summary",
+            ],
+        )
+        self.assertTrue(os.path.exists(new))
+        # An old unsuffixed `[snapshot:...]` finding key matches a suffixed
+        # `[snapshot--pkg:...]` key when another cutover shares the name.
+        self.assertEqual(
+            vpc.new_difference_keys(
+                [
+                    {
+                        "category": "cutover_diff_cmd_flags",
+                        "message": "[snapshot:bin/snapshot cpp_compile] x",
+                    }
+                ],
+                [
+                    {
+                        "category": "cutover_diff_cmd_flags",
+                        "message": "[snapshot--pkg:bin/snapshot cpp_compile] x",
+                    }
+                ],
+            ),
+            [],
+        )
+
+    def test_harness_record_dir_ignores_other_checkouts_local_record(
+        self,
+    ) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.run_with(facts(), facts(merkle="p1"))
+        record = self.record()
+        record["workdir"] = "/some/other/worktree"
+        self.rewrite_record(record)
+        self.write("src/snap/BUILD.gn", "")
+        with tempfile.TemporaryDirectory() as records:
+            with mock.patch.dict(os.environ, {cu.RECORD_DIR_ENV: records}):
+                findings = self.run_with(None, facts(merkle="p1"))
+                self.assertEqual(os.listdir(records), [])
+        self.assertEqual(
+            self.categories(findings),
+            ["cutover_info_phase1_missing", "cutover_summary"],
+        )
+
+    def test_harness_phase_one_replaces_the_local_record(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.run_with(facts(), facts(merkle="p1"))
+        local = cu.record_path(self.dir, "snapshot", "pkg")
+        with tempfile.TemporaryDirectory() as records:
+            with mock.patch.dict(os.environ, {cu.RECORD_DIR_ENV: records}):
+                # A phase 1 that fails must not leave the old record to be
+                # adopted by the final phase.
+                self.args.phase = "parallel"
+                self.run_with(None, None)
+                self.assertFalse(os.path.exists(local))
+                self.assertEqual(os.listdir(records), [])
+                self.run_with(facts(), facts(merkle="p2"))
+                # Only the compact record: no manifest copy.
+                self.assertEqual(os.listdir(records), ["snapshot--pkg.json"])
+                with open(os.path.join(records, "snapshot--pkg.json")) as f:
+                    self.assertNotIn("\n", f.read())
 
     def test_error_in_one_cutover_keeps_recorded_findings(self) -> None:
         self.write("src/snap/BUILD.bazel", BAZEL_PKG)
@@ -592,6 +1190,7 @@ class RunDetectedTest(unittest.TestCase):
             [
                 "cutover_diff_cmd_flags",
                 "cutover_info_tool_unavailable",
+                "cutover_info_not_compared",
                 "cutover_summary",
             ],
         )
@@ -600,7 +1199,7 @@ class RunDetectedTest(unittest.TestCase):
     def test_record_from_another_checkout_is_ignored(self) -> None:
         self.write("src/snap/BUILD.bazel", BAZEL_PKG)
         self.run_with(facts(), facts(merkle="p1"))
-        path = cu.record_path(self.dir, "snapshot")
+        path = cu.record_path(self.dir, "snapshot", "pkg")
         record = cu.read_record(path)
         assert record is not None
         record["workdir"] = "/some/other/worktree"
@@ -616,7 +1215,7 @@ class RunDetectedTest(unittest.TestCase):
     def test_guard_uses_the_recorded_package_cpu(self) -> None:
         self.write("src/snap/BUILD.bazel", BAZEL_PKG)
         self.run_with(facts(), facts(merkle="p1"))
-        path = cu.record_path(self.dir, "snapshot")
+        path = cu.record_path(self.dir, "snapshot", "pkg")
         record = cu.read_record(path)
         assert record is not None
         self.assertEqual(record["package_cpu"], "x64")
@@ -654,6 +1253,8 @@ class RunDetectedTest(unittest.TestCase):
         with mock.patch.object(
             cu, "detect_cutovers", return_value=[mock.Mock(), mock.Mock()]
         ), mock.patch.object(
+            cu, "unpaired_gn_packages", return_value=[]
+        ), mock.patch.object(
             vpc, "select_phase", return_value="final"
         ), mock.patch.object(
             vpc, "_run_cutover", side_effect=fake_run
@@ -665,9 +1266,13 @@ class RunDetectedTest(unittest.TestCase):
         self.args.phase = "parallel"
         self.write("src/snap/BUILD.bazel", BAZEL_PKG)
         self.run_with(facts(), facts(merkle="p1"))
-        self.assertTrue(os.path.exists(cu.record_path(self.dir, "snapshot")))
+        self.assertTrue(
+            os.path.exists(cu.record_path(self.dir, "snapshot", "pkg"))
+        )
         self.run_with(None, None)
-        self.assertFalse(os.path.exists(cu.record_path(self.dir, "snapshot")))
+        self.assertFalse(
+            os.path.exists(cu.record_path(self.dir, "snapshot", "pkg"))
+        )
 
     def test_bad_normalizations_do_not_block(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -690,7 +1295,9 @@ class RunDetectedTest(unittest.TestCase):
         self.args.no_build = True
         findings = self.run_with(facts(), facts())
         self.assertIn("record not written", findings[-1]["message"])
-        self.assertFalse(os.path.exists(cu.record_path(self.dir, "snapshot")))
+        self.assertFalse(
+            os.path.exists(cu.record_path(self.dir, "snapshot", "pkg"))
+        )
 
     def test_exception_in_parallel_drops_stale_record(self) -> None:
         self.args.phase = "parallel"
@@ -698,7 +1305,9 @@ class RunDetectedTest(unittest.TestCase):
         self.run_with(facts(), facts(merkle="p1"))
         with mock.patch.object(vpc, "capture", side_effect=ValueError("boom")):
             vpc.run_detected(self.args, [])
-        self.assertFalse(os.path.exists(cu.record_path(self.dir, "snapshot")))
+        self.assertFalse(
+            os.path.exists(cu.record_path(self.dir, "snapshot", "pkg"))
+        )
 
     def test_unittest_package_builds_inner_target(self) -> None:
         self.args.phase = "parallel"
@@ -754,7 +1363,9 @@ class RunDetectedTest(unittest.TestCase):
         self.run_with(facts(), facts(merkle="p1"))
         self.args.no_build = True
         self.run_with(facts(), facts(merkle="p1"))
-        self.assertTrue(os.path.exists(cu.record_path(self.dir, "snapshot")))
+        self.assertTrue(
+            os.path.exists(cu.record_path(self.dir, "snapshot", "pkg"))
+        )
 
     def test_malformed_registry_does_not_block(self) -> None:
         for content in ('["oops"]', '{"id": "x"}'):
@@ -863,10 +1474,11 @@ class RunDetectedTest(unittest.TestCase):
         self.assertIn(tail, findings[0]["message"])
         summary = findings[-1]["message"]
         self.assertIn(
-            "Differences: package contents not compared (build failed), "
-            "build commands not compared (build failed).",
-            summary,
+            "- Package contents: not compared (build failed).", summary
         )
+        self.assertIn("- Not covered: everything (build failed).", summary)
+        self.assertIn("- Normalizations: n/a.", summary)
+        self.assertNotIn("compared on", summary)
         self.assertNotIn(" 0,", summary)
 
 

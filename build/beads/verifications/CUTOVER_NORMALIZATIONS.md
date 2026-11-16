@@ -32,9 +32,10 @@ the normalizations it applied.
 
 ## Categories
 
-Each `cutover_diff_*` category, its escalation stage and what it can do
-on a device. Stage 0 and 1 findings are INFO (Planter reads stage 1
-itself); stage 2 findings are WARNING.
+Each finding category, its escalation stage and what it can do on a
+device. Stage 0 and 1 findings are INFO (Planter reads stage 1
+itself); stage 2 findings are WARNING. `cutover_info_phase1_missing`
+and `cutover_info_not_compared` mark a cutover that was not verified.
 
 | Category | Stage | Device impact |
 |---|---|---|
@@ -55,7 +56,15 @@ itself); stage 2 findings are WARNING.
 | `cutover_diff_elf_stripped` | 0 | performance: an unstripped binary is larger, so it takes more storage and page-in time |
 | `cutover_diff_elf_text_size` | 0 | performance: a large code size change suggests a different optimization level, LTO or allocator |
 | `cutover_diff_extra_blob` | 0 | functional or size: usually benign, but it grows the package and can shadow an expected path |
-| `cutover_diff_guard` | 0 | functional: the verified package is not the one that ships |
+| `cutover_diff_guard` | 1 | functional: the Bazel package changed after phase 1 and now differs from the GN package in ways phase 1 did not report; for records from before version 2, it changed and was not compared again |
 | `cutover_diff_missing_blob` | 0 | functional: a component may fail to start or fail to read a file it needs |
 | `cutover_diff_package_name` | 0 | functional: the package URL changes, so components and assembly entries that name the old package no longer resolve |
 | `cutover_diff_subpackages` | 0 | functional: a subpackaged component may be missing |
+| `cutover_info_ambiguous` | 0 | none: several GN packages share the package name, so the cutover was not compared (unverified) |
+| `cutover_info_dual_build_only` | 0 | none: the packages stay dual-built and are not cut over |
+| `cutover_info_guard_rebased` | 0 | none: the change was rebased since a version 1 phase-1 record, so the guard was skipped |
+| `cutover_info_not_compared` | 0 | none: the packages were not compared, so the cutover is unverified |
+| `cutover_info_not_covered` | 0 | none: part of a comparison did not run, so differences there are not detected |
+| `cutover_info_phase1_missing` | 0 | none: there is no phase-1 record, so the cutover is unverified |
+| `cutover_info_tool_unavailable` | 0 | none: a tool or the check itself failed, so part of the comparison is missing |
+| `cutover_summary` | 0 | none: the per-cutover summary |

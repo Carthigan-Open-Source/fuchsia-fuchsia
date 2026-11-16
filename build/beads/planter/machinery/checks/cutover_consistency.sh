@@ -10,24 +10,40 @@ set -uo pipefail
 # A thin wrapper over //build/beads/verifications/verify_package_cutover.py in
 # the target checkout. It prints `[]` unless the change cuts a package over
 # from GN to Bazel: an added Bazel package with the package name of a GN
-# package at the change base, or a `bazel_inputs/...` label in
-# //bundles/assembly/BUILD.bazel replaced with a direct label.
+# package at the change base (paired by target name, a
+# bridge such as `bazel_fuchsia_package`, or a unique package name), or a
+# `bazel_inputs/...` label in //bundles/assembly/BUILD.bazel replaced with a
+# direct label. A package that can't be paired gets cutover_info_ambiguous.
+# A GN package at the change base that the change deletes or bridges without
+# such a pair gets cutover_info_not_compared.
 #
 # Phases (PLANTER_CUTOVER_PHASE=parallel|final, else detected):
 #   parallel  GN and Bazel packages both exist: build both, compare them
 #             (package content comparison on the build dir's CPU; build
 #             command comparison on x64 and arm64), and write a phase-1
-#             record under $(git rev-parse --git-common-dir).
+#             record with both packages' facts and commands.
+#   final     The GN package is gone: rebuild the Bazel package and compare it
+#             with the recorded GN package again, noting whether it changed
+#             since phase 1. Records from before version 2 have no GN facts:
+#             re-emit their findings and check that the Bazel meta.far merkle
+#             still matches phase 1 (guard).
+#
+# Records live in PLANTER_CUTOVER_RECORD_DIR (an absolute path) when it is
+# set (Planter keeps that directory per task and restores it before each
+# run), otherwise in $(git rev-parse --git-common-dir)/planter-cutover/, as
+# `<package_name>--<Bazel target>.json`. A record found only in the git
+# common dir for this checkout, or under the older `<package_name>.json`
+# name, is copied there.
 #
 # PLANTER_CUTOVER_PACKAGE_ARCH=arm64 builds and compares the packages for
 # arm64 instead, in the reusable out dir `<build dir>.cutover-arm64`.
-#   final     The GN package is gone: re-emit the recorded findings and check
-#             that the Bazel meta.far merkle still matches phase 1 (guard).
 #
 # Categories (severity from cutover_categories.json: stage 2 is WARNING,
-# otherwise INFO): cutover_diff_<kind> (a difference the
-# uploader must acknowledge), cutover_summary (one per cutover),
-# cutover_info_<kind> (coverage and status notes).
+# otherwise INFO): cutover_diff_<kind> (a difference the uploader
+# approves in Planter's cutover review, separately from disputes; matched by
+# its key and `fingerprint`), cutover_summary (one per cutover),
+# cutover_info_<kind> (coverage and status notes). Every cutover that was not
+# compared gets cutover_info_phase1_missing or cutover_info_not_compared.
 #
 # This check builds, so it is in SERIAL_BUILD_CHECKS in tools/run_checks.sh
 # and takes the workdir build lock. PLANTER_SKIP_BUILD=1 reuses existing

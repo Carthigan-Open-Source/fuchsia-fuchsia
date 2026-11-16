@@ -39,7 +39,8 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
    and `.` fails (`ENOENT`/`EROFS`/`EIO`), stop without touching tracked files or builds and report
    `workspace_write_error` (`test_footers: ["fx lint"]`, `disputed_findings: []`). Else write
    `<dir>/BUILD.bazel` right after preflight (unrolling any same-file GN `template()` into concrete
-   targets and deleting the `template()` above the sentinel; in multi-directory or integration
+   targets and deleting the `template()` above the sentinel, except that a `template()` defining
+   packages and its invocations stay until phase 2 of a package cutover; in multi-directory or integration
    rounds, write all missing in-scope `BUILD.bazel` files leaf-before-parent prior to ancillary
    outside edits), run `fx bazel2gn -d <dir>` (Case 2) or `git rm` (Case 1), and iterate via
    `run_checks.sh --skip-build`. Never spend a round on read-only analysis that leaves `BUILD.bazel`
@@ -230,26 +231,34 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `## BAZEL2GN SENTINEL` when `BUILD.gn` retains only GN-only targets.
 - **Package cutover (two phases)**: Deleting a GN `fuchsia_package` (or `fuchsia_test_package`,
   `fuchsia_package_with_single_component`, `fuchsia_unittest_package`) and adding a Bazel package
-  with the same package name, or replacing a `//bundles/assembly/bazel_inputs/...` label in
-  `//bundles/assembly/BUILD.bazel`, is a cutover; `cutover_consistency` compares the two packages.
-  Create the Bazel package and cut over in this same change, but never mix in unrelated edits:
-  only the package and its close deps (its components, binaries used only by it, their
-  manifests; `cutover_scope` flags the rest).
+  with the same package name, replacing such a GN package with a `bazel_fuchsia_package` bridge
+  of the same label, unrolling a GN `template()` that defines packages into Bazel packages, or
+  replacing a `//bundles/assembly/bazel_inputs/...` label in `//bundles/assembly/BUILD.bazel`, is
+  a cutover; `cutover_consistency` compares the two packages (give the Bazel package the GN
+  package's target name when several GN packages share a `package_name`). Create the Bazel
+  package and cut over in this same change, but never mix in unrelated edits: only the package
+  and its close deps (its components, binaries used only by it, their manifests;
+  `cutover_scope` flags the rest).
   1. **Phase 1 (parallel)**: add the Bazel package next to the GN one (same `package_name`, not in
-     assembly, no `bazel_fuchsia_package` bridge, GN package untouched), build both
+     assembly, no `bazel_fuchsia_package` bridge, every original GN package and package-defining
+     `template()` unchanged), build both
      (`fx build //<dir>:<gn pkg>`,
      `fx bazel build --config=fuchsia_platform @//<dir>:<pkg>`, or `:<pkg>.package` for
      `fx_unittest_package`), optionally run
      `PLANTER_CUTOVER_PHASE=parallel run_checks.sh --only cutover_consistency` to see differences
      early, then stop (skipping the
-     final full `run_checks.sh`): report `"cutover_phase": "parallel"`. Planter runs
-     `cutover_consistency`, records the Bazel `meta.far`, and resumes you for phase 2 with the
+     final full `run_checks.sh`): report `"cutover_phase": "parallel"`, also when other packages
+     in the change stay dual-built. Planter runs
+     `cutover_consistency`, records both packages, and resumes you for phase 2 with the
      `cutover_diff_*` findings.
-  2. **Phase 2 (final)**: delete the GN package, point `//bundles/assembly/BUILD.bazel` at
+  2. **Phase 2 (final)**: delete the GN package (or the deferred package-defining `template()` and
+     its invocations), point `//bundles/assembly/BUILD.bazel` at
      `//<dir>:<pkg>`, remove the `bazel_inputs` bridge, and add a
      `//build/bazel/bazel_fuchsia_package.gni` bridge only if GN still consumes the package. Do
      not change the Bazel package's inputs unless you are fixing a reported difference (the
-     guard reports `cutover_diff_guard` when its `meta.far` changes after phase 1). Report
+     final run compares the Bazel package with the recorded GN package again and reports every
+     difference it finds; one that your phase-2 edits introduce also gets a `cutover_diff_guard`
+     that the uploader must rule on). Report
      `"cutover_phase": ""` and one `cutover_dispositions` entry per `cutover_diff_*` finding you
      were shown: `{"category", "key" (the `[...]` prefix of its message), "disposition", "note",
      "proposed_normalization"}`. Dispositions (the uploader sees your note next to the raw
@@ -265,11 +274,11 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
        or bug) when benign, or should be fixed; do not use `unexplained` for them.
      Packages that stay dual-built (a bazel2gn `<name>-gn` mirror, or a migrated test package
      that the assembly does not use) are not cut over and get no dispositions. The uploader
-     acknowledges the `cutover_diff_*` findings in one batch together with disputes, and the
-     reviewer sees each one as an inline comment on its target in `BUILD.bazel` (the package,
-     component manifest or binary rule).
-  Without a `cutover_phase` hook in Planter, skip phase 1's stop and do both phases in one round;
-  the check then reports `cutover_info_phase1_missing`.
+     reviews the `cutover_diff_*` and not-compared findings in a cutover review that is stored and
+     enforced separately from the acknowledgment of disputes (`planter ack` asks about both in one
+     session): each item is approved on its own (stage-1 items with a `real` or `benign` verdict)
+     and asked again when its content changes, and `--no-ack` does not waive it. The reviewer sees each difference as an inline comment on its
+     target in `BUILD.bazel` (the package, component manifest or binary rule).
 - **`ffx_plugin`, `ffx_tool` & `idk_ffx_tool`**: Map GN `ffx_plugin` to `ffx_plugin`
   (`//src/developer/ffx/build:ffx_plugin.bzl`, `sources` -> `srcs`, `args_sources` -> `args_srcs`,
   synced via `fx bazel2gn`; never decompose `ffx_plugin` into `rustc_library` targets, and in

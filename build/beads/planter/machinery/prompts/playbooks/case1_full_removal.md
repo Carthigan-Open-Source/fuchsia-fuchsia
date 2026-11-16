@@ -40,5 +40,6 @@ Use when nothing GN-only has to stay in the package (e.g. a pure `fuchsia_packag
 - Cutting an assembly package over is a two-phase cutover: follow "Package cutover (two phases)"
   in the coder prompt (stop after phase 1 with `cutover_phase: "parallel"`, then report one
   `cutover_dispositions` entry per `cutover_diff_*` finding: `fixed`, `expected` or
-  `unexplained`). The uploader acknowledges those findings in one batch with disputes; the
-  reviewer sees them as inline comments on the `BUILD.bazel` targets.
+  `unexplained`). The uploader approves those findings one by one in the cutover review, which is
+  separate from the acknowledgment of disputes; the reviewer sees them as inline comments on the
+  `BUILD.bazel` targets.

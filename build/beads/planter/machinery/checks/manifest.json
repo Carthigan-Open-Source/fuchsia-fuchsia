@@ -1,6 +1,6 @@
 {
     "version": 1,
-    "min_planter_cl": 1017220652,
+    "min_planter_cl": 1022662728,
     "checks": [
         {
             "name": "planter_version",
@@ -166,7 +166,7 @@
         },
         {
             "name": "cutover_consistency",
-            "description": "On a GN-to-Bazel package cutover, builds both packages and compares contents and the x64 and arm64 build commands; records phase 1 and guards the Bazel meta.far in the final phase (INFO cutover_diff_<kind>, cutover_summary, cutover_info_<kind>).",
+            "description": "On a GN-to-Bazel package cutover, builds both packages and compares contents and the x64 and arm64 build commands; records both packages in phase 1 and compares the Bazel package with the recorded GN package again in the final phase (INFO cutover_diff_<kind>, cutover_summary, cutover_info_<kind>).",
             "script_file": "cutover_consistency.sh",
             "enabled": true
         },

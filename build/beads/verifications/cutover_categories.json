@@ -68,8 +68,8 @@
         "device_impact": "functional or size: usually benign, but it grows the package and can shadow an expected path"
     },
     "cutover_diff_guard": {
-        "stage": 0,
-        "device_impact": "functional: the verified package is not the one that ships"
+        "stage": 1,
+        "device_impact": "functional: the Bazel package changed after phase 1 and now differs from the GN package in ways phase 1 did not report; for records from before version 2, it changed and was not compared again"
     },
     "cutover_diff_missing_blob": {
         "stage": 0,
@@ -82,5 +82,37 @@
     "cutover_diff_subpackages": {
         "stage": 0,
         "device_impact": "functional: a subpackaged component may be missing"
+    },
+    "cutover_info_ambiguous": {
+        "stage": 0,
+        "device_impact": "none: several GN packages share the package name, so the cutover was not compared (unverified)"
+    },
+    "cutover_info_dual_build_only": {
+        "stage": 0,
+        "device_impact": "none: the packages stay dual-built and are not cut over"
+    },
+    "cutover_info_guard_rebased": {
+        "stage": 0,
+        "device_impact": "none: the change was rebased since a version 1 phase-1 record, so the guard was skipped"
+    },
+    "cutover_info_not_compared": {
+        "stage": 0,
+        "device_impact": "none: the packages were not compared, so the cutover is unverified"
+    },
+    "cutover_info_not_covered": {
+        "stage": 0,
+        "device_impact": "none: part of a comparison did not run, so differences there are not detected"
+    },
+    "cutover_info_phase1_missing": {
+        "stage": 0,
+        "device_impact": "none: there is no phase-1 record, so the cutover is unverified"
+    },
+    "cutover_info_tool_unavailable": {
+        "stage": 0,
+        "device_impact": "none: a tool or the check itself failed, so part of the comparison is missing"
+    },
+    "cutover_summary": {
+        "stage": 0,
+        "device_impact": "none: the per-cutover summary"
     }
 }

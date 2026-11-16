@@ -35,16 +35,34 @@ import subprocess
 import time
 import typing as T
 
-RECORD_SCHEMA_VERSION = 1
+# Version 2 adds the GN package facts and build commands (`gn_facts`), so the
+# final phase can compare the Bazel package with the GN package again.
+RECORD_SCHEMA_VERSION = 2
+# Version 1 records are still read; the final phase replays them.
+READABLE_RECORD_SCHEMA_VERSIONS = (1, 2)
+# When set, the only directory phase-1 records are read from and written to.
+# Planter sets it to a per-task directory that it keeps in the task's ledger,
+# so a record survives moving the task to another checkout. Use an absolute
+# path: a relative one resolves against the checkout the check runs in.
+RECORD_DIR_ENV = "PLANTER_CUTOVER_RECORD_DIR"
 
 BAZEL_PACKAGE_RULES = (
     "fx_package",
     "fx_test_package",
     "fx_unittest_package",
     "fuchsia_package",
+    "fuchsia_test_package",
+    "fuchsia_unittest_package",
 )
-# Macros whose package is built by an inner `<name>.package` target.
-INNER_PACKAGE_RULES = ("fx_unittest_package",)
+# Macros whose package is built by an inner target: `<name><suffix>`.
+INNER_PACKAGE_SUFFIXES = {
+    "fx_unittest_package": ".package",
+    # @rules_fuchsia: the package is `<name>_fuchsia_package`; `<name>` is
+    # the package's tasks target.
+    "fuchsia_package": "_fuchsia_package",
+    "fuchsia_test_package": "_fuchsia_package",
+    "fuchsia_unittest_package": "_fuchsia_package",
+}
 GN_PACKAGE_TEMPLATES = (
     "fuchsia_package",
     "fuchsia_test_package",
@@ -52,6 +70,16 @@ GN_PACKAGE_TEMPLATES = (
     "fuchsia_unittest_package",
     "fuchsia_system_package",
     "fuchsia_shell_package",
+    "fuchsia_driver_package",
+    "fuchsia_fuzzer_package",
+    "ctf_fuchsia_package",
+)
+# GN templates that re-export a Bazel package (`bazel_target`) under a GN
+# label.
+GN_BRIDGE_TEMPLATES = (
+    "bazel_fuchsia_package",
+    "bazel_fuchsia_test_package",
+    "bazel_driver_package",
 )
 ASSEMBLY_BUILD = "bundles/assembly/BUILD.bazel"
 BAZEL_INPUTS_PREFIX = "bundles/assembly/bazel_inputs/"
@@ -145,6 +173,9 @@ DIFF_KINDS: dict[str, tuple[str, str]] = {
         "a shared library ships under a different name",
         "give the Bazel library the GN output name, or confirm that every user moved to the new name",
     ),
+    # The Bazel package changed after phase 1 and now differs in ways phase 1
+    # did not report (or, for version 1 records, which cannot be compared
+    # again, it changed at all).
     "guard": (
         "the Bazel package changed after phase 1 was verified",
         "revert the Bazel input changes made after phase 1, or rerun phase 1",
@@ -287,24 +318,375 @@ def _strip_gn_comments(text: str) -> str:
 
 
 _GN_CALL = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
+_GN_IDENT_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?")
+_GN_VAR_TOKEN_RE = re.compile(
+    r"\$\{([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)\}|\$([A-Za-z_]\w*)|(\$)"
+)
 
 
-def gn_packages(text: T.Optional[str]) -> dict[str, str]:
-    """Returns {package_name: target_name} for GN package targets."""
+def _skip_gn_string(code: str, i: int) -> int:
+    i += 1
+    while i < len(code):
+        if code[i] == "\\":
+            i += 2
+        elif code[i] == '"':
+            return i + 1
+        else:
+            i += 1
+    return i
+
+
+def _skip_gn_balanced(code: str, i: int, open_ch: str, close_ch: str) -> int:
+    depth = 1
+    i += 1
+    while i < len(code) and depth:
+        ch = code[i]
+        if ch == '"':
+            i = _skip_gn_string(code, i)
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+        i += 1
+    return i
+
+
+def _gn_calls(
+    text: T.Optional[str], templates: T.Container[str]
+) -> T.Iterator[tuple[str, str]]:
+    """Yields (target name, body) for calls of `templates` in a BUILD.gn."""
+    if not text:
+        return
+    code = _strip_gn_comments(text)
+    for m in _GN_CALL.finditer(code):
+        if m.group(1) not in templates:
+            continue
+        end = _skip_gn_balanced(code, m.end() - 1, "{", "}")
+        yield m.group(2), code[m.end() : end]
+
+
+def _gn_string(body: str, name: str) -> T.Optional[str]:
+    m = re.search(rf'^\s*{name}\s*=\s*"([^"$]+)"', body, re.M)
+    return m.group(1) if m else None
+
+
+def _eval_gn_str(
+    expr: str, env: T.Mapping[str, str], inv: T.Mapping[str, str]
+) -> T.Optional[str]:
+    """Evaluates a GN string expression (`"..."`, `$var`, `+`, `invoker.x`)."""
+    expr = expr.strip()
+    if not expr:
+        return None
+    parts = []
+    start, i, depth = 0, 0, 0
+    while i < len(expr):
+        ch = expr[i]
+        if ch == '"':
+            i = _skip_gn_string(expr, i)
+            continue
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "+" and depth == 0:
+            parts.append(expr[start:i].strip())
+            start = i + 1
+        i += 1
+    parts.append(expr[start:].strip())
+    evaluated = []
+    for part in parts:
+        if not part:
+            return None
+        if part.startswith('"') and part.endswith('"') and len(part) >= 2:
+            resolved = []
+            pos = 0
+            raw = part[1:-1]
+            for m in _GN_VAR_TOKEN_RE.finditer(raw):
+                if m.group(3):
+                    return None
+                resolved.append(raw[pos : m.start()])
+                var = m.group(1) or m.group(2)
+                val = (
+                    inv.get(var[8:])
+                    if var.startswith("invoker.")
+                    else env.get(var)
+                )
+                if val is None:
+                    return None
+                resolved.append(val)
+                pos = m.end()
+            resolved.append(raw[pos:])
+            evaluated.append("".join(resolved))
+        elif re.fullmatch(r"invoker\.[A-Za-z_]\w*", part):
+            val = inv.get(part[8:])
+            if val is None:
+                return None
+            evaluated.append(val)
+        elif re.fullmatch(r"[A-Za-z_]\w*", part):
+            val = env.get(part)
+            if val is None:
+                return None
+            evaluated.append(val)
+        else:
+            return None
+    return "".join(evaluated)
+
+
+def _walk_gn_block(
+    code: str,
+    env: dict[str, str],
+    inv: T.Mapping[str, str],
+    packages: list[tuple[str, str]],
+) -> tuple[bool, set[str]]:
+    """Evaluates unconditional statements in a GN block.
+
+    Appends `(package_name, target_name)` for each unconditional package rule
+    whose target and `package_name` resolve statically, and returns
+    `(forwards_package_name, assigned_vars)`.
+    """
+    forwards_pkg_name = False
+    assigned: set[str] = set()
+    i, n = 0, len(code)
+    while i < n:
+        while i < n and code[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        m = _GN_IDENT_RE.match(code, i)
+        if not m:
+            i += 1
+            continue
+        ident = m.group(0)
+        j = m.end()
+        while j < n and code[j] in " \t":
+            j += 1
+        if j < n and (
+            code[j : j + 2] in ("+=", "-=")
+            or (code[j] == "=" and code[j : j + 2] != "==")
+        ):
+            op = code[j : j + 2] if code[j : j + 2] in ("+=", "-=") else "="
+            k = j + len(op)
+            rhs_start = k
+            last_non_ws = "="
+            while k < n:
+                ch = code[k]
+                if ch == '"':
+                    k = _skip_gn_string(code, k)
+                    last_non_ws = '"'
+                    continue
+                if ch == "(":
+                    k = _skip_gn_balanced(code, k, "(", ")")
+                    last_non_ws = ")"
+                    continue
+                if ch == "[":
+                    k = _skip_gn_balanced(code, k, "[", "]")
+                    last_non_ws = "]"
+                    continue
+                if ch == "{":
+                    k = _skip_gn_balanced(code, k, "{", "}")
+                    last_non_ws = "}"
+                    continue
+                if ch == "\n":
+                    if last_non_ws not in ("=", "+"):
+                        k += 1
+                        break
+                elif not ch.isspace():
+                    last_non_ws = ch
+                k += 1
+            assigned.add(ident)
+            if "." not in ident:
+                val = (
+                    _eval_gn_str(code[rhs_start:k], env, inv)
+                    if op == "="
+                    else None
+                )
+                if val is not None:
+                    env[ident] = val
+                else:
+                    env.pop(ident, None)
+            i = k
+            continue
+        k = j
+        while k < n and code[k].isspace():
+            k += 1
+        if k < n and code[k] == "(":
+            end_paren = _skip_gn_balanced(code, k, "(", ")")
+            arg_expr = code[k + 1 : end_paren - 1].strip()
+            b = end_paren
+            while b < n and code[b].isspace():
+                b += 1
+            if ident == "if" and b < n and code[b] == "{":
+                branches: list[tuple[str, str]] = []
+                end_blk = _skip_gn_balanced(code, b, "{", "}")
+                branches.append((arg_expr, code[b + 1 : end_blk - 1]))
+                cur = end_blk
+                while True:
+                    tmp = cur
+                    while tmp < n and code[tmp].isspace():
+                        tmp += 1
+                    em = re.match(r"else\b", code[tmp:])
+                    if not em:
+                        break
+                    tmp += em.end()
+                    while tmp < n and code[tmp].isspace():
+                        tmp += 1
+                    im = re.match(r"if\b", code[tmp:])
+                    if im:
+                        tmp += im.end()
+                        while tmp < n and code[tmp].isspace():
+                            tmp += 1
+                        if tmp < n and code[tmp] == "(":
+                            ep = _skip_gn_balanced(code, tmp, "(", ")")
+                            cond = code[tmp + 1 : ep - 1].strip()
+                            tmp = ep
+                            while tmp < n and code[tmp].isspace():
+                                tmp += 1
+                            if tmp < n and code[tmp] == "{":
+                                eb = _skip_gn_balanced(code, tmp, "{", "}")
+                                branches.append((cond, code[tmp + 1 : eb - 1]))
+                                cur = eb
+                                continue
+                    if tmp < n and code[tmp] == "{":
+                        eb = _skip_gn_balanced(code, tmp, "{", "}")
+                        branches.append(("", code[tmp + 1 : eb - 1]))
+                        cur = eb
+                        break
+                    break
+                for cond, blk in branches:
+                    if cond == "is_fuchsia":
+                        _, sub_assigned = _walk_gn_block(
+                            blk, env, inv, packages
+                        )
+                        assigned |= sub_assigned
+                    else:
+                        for am in re.finditer(
+                            r"\b([A-Za-z_]\w*)\s*[+-]?=(?!=)", blk
+                        ):
+                            assigned.add(am.group(1))
+                            env.pop(am.group(1), None)
+                i = cur
+                continue
+            if b < n and code[b] == "{":
+                end_blk = _skip_gn_balanced(code, b, "{", "}")
+                body = code[b + 1 : end_blk - 1]
+                if ident == "foreach":
+                    for am in re.finditer(
+                        r"\b([A-Za-z_]\w*)\s*[+-]?=(?!=)", body
+                    ):
+                        assigned.add(am.group(1))
+                        env.pop(am.group(1), None)
+                elif ident in GN_PACKAGE_TEMPLATES:
+                    target = _eval_gn_str(arg_expr, env, inv)
+                    if target:
+                        call_env = dict(env)
+                        fwd, call_assigned = _walk_gn_block(
+                            body, call_env, inv, []
+                        )
+                        if "package_name" in call_assigned:
+                            pkg_name = call_env.get("package_name")
+                        elif fwd:
+                            pkg_name = (
+                                None
+                                if "__non_literal_package_name__" in inv
+                                else inv.get("package_name") or target
+                            )
+                        else:
+                            pkg_name = target
+                        if pkg_name:
+                            packages.append((pkg_name, target))
+                i = end_blk
+                continue
+            if ident == "forward_variables_from" and re.match(
+                r"invoker\s*,", arg_expr
+            ):
+                rest = arg_expr.split(",", 1)[1].strip()
+                if rest.startswith('"*"'):
+                    excl = rest[3:].strip()
+                    if not (excl.startswith(",") and '"package_name"' in excl):
+                        forwards_pkg_name = True
+                elif '"package_name"' in rest:
+                    forwards_pkg_name = True
+            i = end_paren
+            continue
+        i = j
+    return forwards_pkg_name, assigned
+
+
+def _template_packages(
+    template_body: str, inv_target: str, inv_body: str
+) -> list[tuple[str, str]]:
+    """`(package_name, target_name)` pairs defined by one template invocation."""
+    inv_env: dict[str, str] = {}
+    _, inv_assigned = _walk_gn_block(inv_body, inv_env, {}, [])
+    inv = {k: inv_env[k] for k in inv_assigned if k in inv_env}
+    if "package_name" in inv_assigned and "package_name" not in inv_env:
+        inv["__non_literal_package_name__"] = ""
+    packages: list[tuple[str, str]] = []
+    _walk_gn_block(template_body, {"target_name": inv_target}, inv, packages)
+    return packages
+
+
+def gn_packages(text: T.Optional[str]) -> dict[str, list[str]]:
+    """Returns {package_name: [target names]} for GN package targets.
+
+    Several targets can build packages with the same name (e.g. a debug and a
+    release variant). Invocations of a same-file `template()` expand the
+    unconditional package targets in that template's body (with `target_name`
+    and string `invoker` bindings substituted).
+    """
     if not text:
         return {}
     code = _strip_gn_comments(text)
-    out: dict[str, str] = {}
+    templates: dict[str, str] = {}
+    masked = list(code)
     for m in _GN_CALL.finditer(code):
-        if m.group(1) not in GN_PACKAGE_TEMPLATES:
+        if m.group(1) != "template":
             continue
-        depth, i = 1, m.end()
-        while i < len(code) and depth:
-            depth += {"{": 1, "}": -1}.get(code[i], 0)
-            i += 1
-        body = code[m.end() : i]
-        pn = re.search(r'^\s*package_name\s*=\s*"([^"$]+)"', body, re.M)
-        out[pn.group(1) if pn else m.group(2)] = m.group(2)
+        end = _skip_gn_balanced(code, m.end() - 1, "{", "}")
+        templates[m.group(2)] = code[m.end() : end - 1]
+        for idx in range(m.start(), end):
+            if masked[idx] != "\n":
+                masked[idx] = " "
+    outer = "".join(masked)
+    out: dict[str, list[str]] = {}
+    for target, body in _gn_calls(outer, GN_PACKAGE_TEMPLATES):
+        out.setdefault(_gn_string(body, "package_name") or target, []).append(
+            target
+        )
+    pkg_call_re = re.compile(
+        r"\b(?:" + "|".join(map(re.escape, GN_PACKAGE_TEMPLATES)) + r")\s*\("
+    )
+    pkg_templates = {
+        name: body
+        for name, body in templates.items()
+        if pkg_call_re.search(body)
+    }
+    if pkg_templates:
+        for m in _GN_CALL.finditer(outer):
+            tbody = pkg_templates.get(m.group(1))
+            if tbody is None:
+                continue
+            end = _skip_gn_balanced(outer, m.end() - 1, "{", "}")
+            inv_body = outer[m.end() : end - 1]
+            for pkg_name, pkg_target in _template_packages(
+                tbody, m.group(2), inv_body
+            ):
+                out.setdefault(pkg_name, []).append(pkg_target)
+    return out
+
+
+def gn_bridges(text: T.Optional[str]) -> dict[str, str]:
+    """Returns {GN target: Bazel target name} for package bridges.
+
+    A `bazel_fuchsia_package("x")` bridge (or another GN_BRIDGE_TEMPLATES
+    template) makes the Bazel package `bazel_target` (default `:x`)
+    available to GN under the label `:x`.
+    """
+    out = {}
+    for target, body in _gn_calls(text, GN_BRIDGE_TEMPLATES):
+        bazel = _gn_string(body, "bazel_target") or f":{target}"
+        out[target] = bazel.split(":")[-1]
     return out
 
 
@@ -318,22 +700,67 @@ def gn_package_state(
 
     "hand" when it is hand-written (above the bazel2gn sentinel), "mirror"
     when only a bazel2gn-generated copy exists below the sentinel (the same
-    target, or a `<package_name>-gn` package), "gone" otherwise.
+    target, or a `<package_name>-gn` package), "bridge" when a
+    `bazel_fuchsia_package` with the same target name replaced it (the
+    package is cut over; GN only re-exports the Bazel package), "gone"
+    otherwise.
     """
     text = text or ""
     m = _SENTINEL_RE.search(text)
     above, below = (text[: m.start()], text[m.start() :]) if m else (text, "")
-    if target in gn_packages(above).values():
+    if any(target in t for t in gn_packages(above).values()):
         return "hand"
     mirrors = gn_packages(below)
-    if target in mirrors.values() or f"{package_name}-gn" in mirrors:
+    if (
+        any(target in t for t in mirrors.values())
+        or f"{package_name}-gn" in mirrors
+    ):
         return "mirror"
+    if target in gn_bridges(text):
+        return "bridge"
     return "gone"
+
+
+def strong_gn_match(
+    bazel_name: str, candidates: T.Sequence[str], bridges: T.Mapping[str, str]
+) -> str:
+    """The candidate with the same target name, or the one bridged to it."""
+    if bazel_name in candidates:
+        return bazel_name
+    bridged = [t for t in candidates if bridges.get(t) == bazel_name]
+    return bridged[0] if len(bridged) == 1 else ""
+
+
+def pair_gn_package(
+    bazel_name: str,
+    candidates: T.Sequence[str],
+    bridges: T.Mapping[str, str],
+    taken: T.Container[str] = (),
+) -> tuple[str, list[str]]:
+    """Picks the GN package target a new Bazel package `bazel_name` replaces.
+
+    `candidates` are the GN package targets with the Bazel package's
+    `package_name`. A candidate with the same target name wins, then one
+    that a bridge now maps to `bazel_name`, then a unique candidate not
+    `taken` by another Bazel package. Returns (target, []) or, when the
+    GN package cannot be paired uniquely, ("", list(candidates)).
+    """
+    strong = strong_gn_match(bazel_name, candidates, bridges)
+    if strong and strong not in taken:
+        return strong, []
+    if len(candidates) == 1 and candidates[0] not in taken:
+        return candidates[0], []
+    return "", list(candidates)
 
 
 def bazel_package_name(attrs: dict[str, T.Any]) -> str:
     pn = attrs.get("package_name")
     return pn if isinstance(pn, str) and pn else str(attrs["name"])
+
+
+def bazel_package_target(label: str, rule: str) -> str:
+    """The label of the target that builds the package of `rule` `label`."""
+    return label + INNER_PACKAGE_SUFFIXES.get(rule, "")
 
 
 def resolve_label(label: str, pkg_dir: str) -> str:
@@ -364,23 +791,36 @@ class Cutover:
     bazel_label: str
     # Where the GN package lives in the working tree: "hand" (still
     # hand-written: parallel state), "mirror" (only a bazel2gn copy remains:
-    # the package stays dual-built) or "gone" (deleted: final state).
+    # the package stays dual-built), "bridge" (replaced by a
+    # `bazel_fuchsia_package` with the same label: final state), "gone"
+    # (deleted: final state) or "ambiguous" (several GN packages could be
+    # the one replaced; see `ambiguous`).
     gn_state: str
     triggers: list[str] = dataclasses.field(default_factory=list)
     # The target that builds the package; differs from `bazel_label` for
     # macros such as `fx_unittest_package` (`<name>.package`).
     bazel_package_label: str = ""
+    # With gn_state "ambiguous": the GN package labels it could replace.
+    ambiguous: list[str] = dataclasses.field(default_factory=list)
+    # The `[<key>:...]` prefix of findings. The package name, plus
+    # `--<Bazel target>` when two cutovers in the change share a name.
+    key: str = ""
 
     def __post_init__(self) -> None:
         self.bazel_package_label = self.bazel_package_label or self.bazel_label
+        self.key = self.key or self.package_name
 
     @property
     def bazel_build_file(self) -> str:
         return f"{label_dir(self.bazel_label)}/BUILD.bazel"
 
     @property
+    def bazel_target(self) -> str:
+        return self.bazel_label.split(":")[-1]
+
+    @property
     def gn_exists(self) -> bool:
-        return self.gn_state != "gone"
+        return self.gn_state not in ("gone", "bridge")
 
     @property
     def state(self) -> str:
@@ -391,10 +831,9 @@ class Cutover:
         (e.g. a migrated test package next to its bazel2gn mirror) and is not
         compared, unless Planter asks for the parallel phase.
         """
-        if (
-            self.gn_state == "gone"
-            or "assembly_label_replaced" in self.triggers
-        ):
+        if self.gn_state == "ambiguous":
+            return "ambiguous"
+        if not self.gn_exists or "assembly_label_replaced" in self.triggers:
             return "final"
         return "dual_build"
 
@@ -436,24 +875,41 @@ def detect_cutovers(
         head_targets = bazel_targets(now(path))
         old = bazel_targets(git_show(workdir, base, path))
         base_gn = gn_packages(git_show(workdir, base, f"{pkg_dir}/BUILD.gn"))
-        for name, attrs in head_targets.items():
-            if attrs["rule"] not in BAZEL_PACKAGE_RULES or name in old:
-                continue
+        bridges = gn_bridges(now(f"{pkg_dir}/BUILD.gn"))
+        new_packages = {
+            name: attrs
+            for name, attrs in head_targets.items()
+            if attrs["rule"] in BAZEL_PACKAGE_RULES
+            and name not in old
+            and bazel_package_name(attrs) in base_gn
+        }
+        # GN packages that a Bazel package claims by target name (or by a
+        # bridge) are not candidates for the other Bazel packages.
+        claims = {
+            n: strong_gn_match(n, base_gn[bazel_package_name(a)], bridges)
+            for n, a in new_packages.items()
+        }
+        for name, attrs in new_packages.items():
             pkg_name = bazel_package_name(attrs)
-            if pkg_name not in base_gn:
-                continue
+            gn_name, ambiguous = pair_gn_package(
+                name,
+                base_gn[pkg_name],
+                bridges,
+                {t for n, t in claims.items() if n != name and t},
+            )
             label = f"//{pkg_dir}:{name}"
             found[label] = Cutover(
                 package_name=pkg_name,
-                gn_label=f"//{pkg_dir}:{base_gn[pkg_name]}",
+                gn_label=f"//{pkg_dir}:{gn_name}" if gn_name else "",
                 bazel_label=label,
-                gn_state=gn_state_now(pkg_dir, base_gn[pkg_name], pkg_name),
-                triggers=["bazel_package_added"],
-                bazel_package_label=(
-                    f"{label}.package"
-                    if attrs["rule"] in INNER_PACKAGE_RULES
-                    else label
+                gn_state=(
+                    gn_state_now(pkg_dir, gn_name, pkg_name)
+                    if gn_name
+                    else "ambiguous"
                 ),
+                triggers=["bazel_package_added"],
+                bazel_package_label=bazel_package_target(label, attrs["rule"]),
+                ambiguous=[f"//{pkg_dir}:{t}" for t in ambiguous],
             )
 
     if ASSEMBLY_BUILD in changed:
@@ -490,13 +946,82 @@ def detect_cutovers(
                         gn_dir, gn_name, bazel_package_name(new_attrs)
                     ),
                     triggers=["assembly_label_replaced"],
-                    bazel_package_label=(
-                        f"{label}.package"
-                        if new_attrs["rule"] in INNER_PACKAGE_RULES
-                        else label
+                    bazel_package_label=bazel_package_target(
+                        label, new_attrs["rule"]
                     ),
                 )
-    return sorted(found.values(), key=lambda c: c.bazel_label)
+    cutovers = sorted(found.values(), key=lambda c: c.bazel_label)
+    names = [c.package_name for c in cutovers]
+    for c in cutovers:
+        if names.count(c.package_name) > 1:
+            c.key = f"{c.package_name}--{c.bazel_target}"
+    return cutovers
+
+
+@dataclasses.dataclass(frozen=True)
+class UnpairedGnPackage:
+    """A GN package at the change base that the change deletes or bridges
+    without a detected Bazel package replacing it."""
+
+    package_name: str
+    gn_label: str
+    # "gone" (deleted) or "bridge" (re-exports a Bazel package the change
+    # did not add, so the check could not pair it).
+    gn_state: str
+
+    @property
+    def gn_build_file(self) -> str:
+        return f"{label_dir(self.gn_label)}/BUILD.gn"
+
+
+def unpaired_gn_packages(
+    workdir: str,
+    base: str,
+    changed: T.Sequence[str],
+    cutovers: T.Sequence[Cutover],
+    head: T.Optional[str] = None,
+) -> list[UnpairedGnPackage]:
+    """GN packages at `base` that the change deletes or bridges unpaired.
+
+    `detect_cutovers` only pairs a GN package with a Bazel package that the
+    change adds in the same directory (or that the assembly now names). A GN
+    package that is deleted or replaced by a bridge otherwise (the Bazel
+    package landed earlier, moved directory, was renamed, or names its
+    package indirectly) is cut over without any comparison; this lists them
+    so they can be reported as not compared.
+    """
+    paired = set()
+    for c in cutovers:
+        paired.add(c.gn_label)
+        paired.update(c.ambiguous)
+    out = []
+    for path in sorted(set(changed)):
+        if os.path.basename(path) != "BUILD.gn":
+            continue
+        base_text = git_show(workdir, base, path)
+        base_gn = gn_packages(base_text)
+        if not base_gn:
+            continue
+        if head:
+            text = git_show(workdir, head, path)
+        else:
+            text = read_text(os.path.join(workdir, path))
+        pkg_dir = os.path.dirname(path)
+        for package_name, targets in sorted(base_gn.items()):
+            for target in sorted(set(targets)):
+                label = f"//{pkg_dir}:{target}"
+                if label in paired:
+                    continue
+                if (
+                    gn_package_state(base_text, target, package_name)
+                    == "mirror"
+                ):
+                    # A bazel2gn copy of a Bazel package: nothing to compare.
+                    continue
+                state = gn_package_state(text, target, package_name)
+                if state in ("gone", "bridge"):
+                    out.append(UnpairedGnPackage(package_name, label, state))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1123,9 +1648,10 @@ def registry_markdown(
         "",
         "## Categories",
         "",
-        "Each `cutover_diff_*` category, its escalation stage and what it can do",
-        "on a device. Stage 0 and 1 findings are INFO (Planter reads stage 1",
-        "itself); stage 2 findings are WARNING.",
+        "Each finding category, its escalation stage and what it can do on a",
+        "device. Stage 0 and 1 findings are INFO (Planter reads stage 1",
+        "itself); stage 2 findings are WARNING. `cutover_info_phase1_missing`",
+        "and `cutover_info_not_compared` mark a cutover that was not verified.",
         "",
         "| Category | Stage | Device impact |",
         "|---|---|---|",
@@ -1148,8 +1674,9 @@ def new_finding(
     remediation: str = "",
     line: int = 0,
     severity: str = "INFO",
+    fingerprint: str = "",
 ) -> dict[str, T.Any]:
-    return {
+    f = {
         "source": source,
         "category": category,
         "severity": severity,
@@ -1158,6 +1685,56 @@ def new_finding(
         "message": message,
         "remediation": remediation,
     }
+    if fingerprint:
+        f["fingerprint"] = fingerprint
+    return f
+
+
+# Out-dir prefixes (`out/<build dir>/`, possibly behind a checkout path) differ
+# between checkouts and build dirs, so they are left out of fingerprints.
+_VOLATILE_OUT_DIR_RE = re.compile(
+    r"(?:[^\s\"'=:;,()]*/)?\bout/[^/\s\"'=:;,()]+/"
+)
+
+
+def fingerprint(parts: T.Iterable[T.Sequence[str]]) -> str:
+    """A stable content fingerprint of a finding's sorted string tuples.
+
+    Planter matches the uploader's decision on a finding by its ID and this
+    fingerprint, so a decision stops covering the finding once its content
+    changes. Out-dir paths are normalized away; order does not matter.
+    """
+    rows = sorted(
+        json.dumps([_VOLATILE_OUT_DIR_RE.sub("<out>/", str(x)) for x in p])
+        for p in parts
+    )
+    return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
+
+
+def _fingerprint_row(d: Diff) -> tuple[str, str, str]:
+    """The (item, gn, bazel) of a diff, without its volatile values."""
+    if d.kind == "cm":
+        # The item is the stripped line: keep its section and indentation
+        # (and side, in `detail`), so a line moving between sections counts.
+        return f"{d.section}\t{d.detail}", d.gn, d.bazel
+    if d.kind == "elf_text_size":
+        # The exact sizes move with any code change; keep the direction only.
+        try:
+            grew = int(d.bazel.split()[0]) > int(d.gn)
+        except (ValueError, IndexError):
+            return d.item, d.gn, d.bazel
+        return d.item, "", "larger" if grew else "smaller"
+    return d.item, d.gn, d.bazel
+
+
+def diffs_fingerprint(diffs: T.Iterable[Diff]) -> str:
+    """The fingerprint of a `cutover_diff_*` finding's grouped diffs."""
+    return fingerprint(_fingerprint_row(d) for d in diffs)
+
+
+def unverified_fingerprint(key: str, category: str, reason: str) -> str:
+    """The fingerprint of a note that a cutover was not compared."""
+    return fingerprint([(key, category, reason)])
 
 
 def _describe_side(diffs: list[Diff], side: str) -> str:
@@ -1209,8 +1786,11 @@ def findings_from_diffs(
     """Groups diffs by (kind, key) into one finding each.
 
     The first message line is `[<package_name>:<key>] <summary>`. The key is
-    unique per category and stable across patchsets, so that the uploader's
-    verdicts carry over by `<category>:<key>`. `anchor` names the BUILD.bazel
+    unique per category and stable across patchsets. Planter's separate
+    cutover review matches the uploader's decision on a finding by
+    `<category>:<key>` and its `fingerprint` (a hash of the grouped
+    `(item, gn, bazel)` values), so a decision is asked again once the
+    content under the key changes. `anchor` names the BUILD.bazel
     target the finding is about (the reviewer sees it as an inline comment
     there); without it the finding anchors at `file`. The severity comes from
     the category's stage in cutover_categories.json.
@@ -1257,6 +1837,7 @@ def findings_from_diffs(
                 f"Fix: {fix}. {NORMALIZATION_HINT}",
                 line=line,
                 severity=category_severity(category),
+                fingerprint=diffs_fingerprint(group),
             )
         )
     return findings
@@ -1270,12 +1851,14 @@ def findings_from_diffs(
 RECORDS_DIRNAME = "planter-cutover"
 
 
-def record_path(workdir: str, package_name: str) -> str:
-    """Returns `<git-common-dir>/planter-cutover/<package_name>.json`.
+def harness_records_dir() -> str:
+    """The absolute `$PLANTER_CUTOVER_RECORD_DIR`, or "" when it is unset."""
+    d = os.environ.get(RECORD_DIR_ENV, "").strip()
+    return os.path.abspath(d) if d else ""
 
-    The record is keyed by package name only, so that it survives a rebase;
-    the change base it was written against is stored inside it.
-    """
+
+def local_records_dir(workdir: str) -> str:
+    """Returns `<git-common-dir>/planter-cutover/`, shared by fx worktrees."""
     common = git(
         workdir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]
     )
@@ -1283,10 +1866,54 @@ def record_path(workdir: str, package_name: str) -> str:
         raise ValueError(
             f"{workdir}: not a git checkout; cannot place the phase-1 record"
         )
-    records = os.path.join(common, RECORDS_DIRNAME)
-    path = os.path.join(records, f"{check_package_name(package_name)}.json")
+    return os.path.join(common, RECORDS_DIRNAME)
+
+
+def records_dir(workdir: str) -> str:
+    """Returns the directory that holds phase-1 records.
+
+    `$PLANTER_CUTOVER_RECORD_DIR` when set (Planter keeps it per task),
+    otherwise `local_records_dir()` (local runs).
+    """
+    return harness_records_dir() or local_records_dir(workdir)
+
+
+def record_path(
+    workdir: str,
+    package_name: str,
+    bazel_target: str = "",
+    local: bool = False,
+) -> str:
+    """Returns `<records dir>/<package_name>--<bazel_target>.json`.
+
+    The records dir is `records_dir()`, or `local_records_dir()` with
+    `local`. Without `bazel_target`, returns the name records had before
+    they were keyed by target (`<package_name>.json`), still read for
+    migration. The record is not keyed by revision, so that it survives a
+    rebase; the change base it was written against is stored inside it.
+    """
+    records = local_records_dir(workdir) if local else records_dir(workdir)
+    stem = check_package_name(package_name)
+    if bazel_target:
+        stem += f"--{check_target_name(bazel_target)}"
+    path = os.path.join(records, f"{stem}.json")
     check_inside(path, records)
     return path
+
+
+# Bazel target names that can name a file: no `/`, and not `.` or `..`.
+_TARGET_NAME_RE = re.compile(r"[0-9A-Za-z\-_.+=,@~]{1,255}")
+
+
+def check_target_name(name: str) -> str:
+    """Returns `name` if it can be part of a record file name, else raises."""
+    if (
+        not isinstance(name, str)
+        or name in (".", "..")
+        or not _TARGET_NAME_RE.fullmatch(name)
+    ):
+        raise ValueError(f"invalid target name {name!r}")
+    return name
 
 
 # Fuchsia package names: lowercase letters, digits, `-`, `_` and `.`, at most
@@ -1324,7 +1951,8 @@ def prune_records(record_dir: str, now: T.Optional[float] = None) -> list[str]:
     """Deletes phase-1 records older than 14 days or whose worktree is gone.
 
     The git common dir is shared by all fx worktrees, so records outlive the
-    tasks that wrote them. Returns the deleted record paths.
+    tasks that wrote them. Not for `$PLANTER_CUTOVER_RECORD_DIR`, whose
+    records Planter keeps per task. Returns the deleted record paths.
     """
     now = time.time() if now is None else now
     deleted: list[str] = []
@@ -1375,18 +2003,26 @@ def write_record(
     workdir: str = "",
     package_cpu: str = "",
     summary: T.Optional[dict[str, T.Any]] = None,
+    gn_facts: T.Optional[dict[str, T.Any]] = None,
+    build_cpu: str = "",
 ) -> None:
-    """Writes the phase-1 record plus a copy of the Bazel package manifest."""
+    """Writes the phase-1 record plus a copy of the Bazel package manifest.
+
+    `gn_facts` (the GN package facts and build commands) let the final phase
+    compare the Bazel package with the GN package again after the GN package
+    is deleted. `build_cpu` is the CPU whose command keys have no suffix.
+    """
     stem = path[: -len(".json")]
-    # `path` comes from record_path(); re-check before writing anything.
-    records = os.path.dirname(os.path.abspath(path))
-    if os.path.basename(records) != RECORDS_DIRNAME:
-        raise ValueError(f"{path} is not in a {RECORDS_DIRNAME} directory")
-    check_package_name(os.path.basename(stem))
-    check_inside(path, records)
+    records = _checked_records_dir(path)
     check_inside(stem + ".bazel", records)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    if bazel_manifest and os.path.exists(bazel_manifest):
+    # Planter stores every file in $PLANTER_CUTOVER_RECORD_DIR in its ledger
+    # (capped per task); the manifest copy is only for people debugging.
+    harness = harness_records_dir()
+    in_harness = bool(harness) and os.path.realpath(
+        records
+    ) == os.path.realpath(harness)
+    if bazel_manifest and os.path.exists(bazel_manifest) and not in_harness:
         os.makedirs(stem + ".bazel", exist_ok=True)
         with open(bazel_manifest, encoding="utf-8") as src:
             _write_new_file(
@@ -1406,20 +2042,75 @@ def write_record(
         "bazel_label": cutover.bazel_label,
         "package_name": cutover.package_name,
         "change_base": change_base,
-        # The git common dir is shared by worktrees; remember which one wrote it.
+        # The git common dir is shared by worktrees; remember which one wrote
+        # it (not checked for records in $PLANTER_CUTOVER_RECORD_DIR).
         "workdir": workdir,
-        # The guard rebuilds the Bazel package for the CPU phase 1 compared.
+        # The final phase rebuilds the Bazel package for the CPU phase 1
+        # compared.
         "package_cpu": package_cpu,
         # Phase 1's per-comparison counts (or reasons) and coverage gaps.
         "summary": summary or {},
         "bazel_meta_far_merkle": bazel_facts.get("meta_far_merkle", ""),
         "findings": findings,
         "normalizations_applied": applied,
-        "bazel_facts": {k: v for k, v in bazel_facts.items() if k != "sources"},
+        "bazel_facts": _recorded_facts(bazel_facts, elf=gn_facts is None),
     }
+    if gn_facts is not None:
+        record["gn_facts"] = _recorded_facts(gn_facts)
+        record["build_cpu"] = build_cpu
+    store_record(path, record)
+
+
+def store_record(path: str, record: dict[str, T.Any]) -> None:
+    """Writes a record as compact JSON, replacing any file at `path`."""
+    records = _checked_records_dir(path)
+    os.makedirs(records, exist_ok=True)
     tmp = path + ".tmp"
-    _write_new_file(tmp, records, json.dumps(record, indent=2, sort_keys=True))
+    _write_new_file(
+        tmp,
+        records,
+        json.dumps(record, sort_keys=True, separators=(",", ":")),
+    )
     os.replace(tmp, path)
+
+
+def _checked_records_dir(path: str) -> str:
+    """Returns the records dir of `path`, raising unless it is a valid one.
+
+    `path` comes from record_path(); re-check it before writing anything.
+    """
+    records = os.path.dirname(os.path.abspath(path))
+    harness = harness_records_dir()
+    if os.path.basename(records) != RECORDS_DIRNAME and not (
+        harness and os.path.realpath(records) == os.path.realpath(harness)
+    ):
+        raise ValueError(f"{path} is not in a {RECORDS_DIRNAME} directory")
+    stem = os.path.basename(path)[: -len(".json")]
+    package_name, _, target = stem.partition("--")
+    check_package_name(package_name)
+    if target:
+        check_target_name(target)
+    check_inside(path, records)
+    return records
+
+
+def _recorded_facts(
+    facts: dict[str, T.Any], elf: bool = True
+) -> dict[str, T.Any]:
+    """Package facts without the local blob source paths.
+
+    Without `elf`, blobs keep only their merkle and size: version 2 records
+    compare the GN facts again, and need the Bazel blobs only to say which
+    files changed since phase 1. ELF facts (mostly exported symbols) are
+    the bulk of a record.
+    """
+    out = {k: v for k, v in facts.items() if k != "sources"}
+    if not elf and isinstance(out.get("blobs"), dict):
+        out["blobs"] = {
+            p: {k: v for k, v in b.items() if k != "elf"}
+            for p, b in out["blobs"].items()
+        }
+    return out
 
 
 def _write_new_file(path: str, directory: str, text: str) -> None:
@@ -1447,6 +2138,71 @@ def read_record(path: str) -> T.Optional[dict[str, T.Any]]:
             record = json.load(f)
     except (OSError, ValueError):
         return None
-    if record.get("schema_version") != RECORD_SCHEMA_VERSION:
+    if (
+        not isinstance(record, dict)
+        or record.get("schema_version") not in READABLE_RECORD_SCHEMA_VERSIONS
+    ):
         return None
     return record
+
+
+def rekey_commands(
+    commands: dict[str, T.Any], from_cpu: str, to_cpu: str
+) -> dict[str, T.Any]:
+    """Re-keys build commands recorded with build CPU `from_cpu` for `to_cpu`.
+
+    Command keys are `<blob> <action>` for the build directory's CPU and
+    `<blob> <action> <cpu>` for others, so a record from a checkout with
+    another build CPU needs its keys renamed before they can be compared.
+    """
+    return {
+        rekey_command_key(key, from_cpu, to_cpu): value
+        for key, value in commands.items()
+    }
+
+
+def rekey_command_key(key: str, from_cpu: str, to_cpu: str) -> str:
+    """Renames one `<blob> <action>[ <cpu>]` command key (see
+    `rekey_commands`)."""
+    if not from_cpu or from_cpu == to_cpu:
+        return key
+    parts = key.split(" ")
+    if len(parts) < 2:
+        return key
+    cpu = parts[2] if len(parts) > 2 else from_cpu
+    return " ".join(parts[:2] + ([] if cpu == to_cpu else [cpu]))
+
+
+def blob_changes(
+    old: dict[str, T.Any], new: dict[str, T.Any], limit: int = 20
+) -> list[str]:
+    """Lists the files that differ between two builds of one package.
+
+    Compares blob merkles, `meta.far` entries, the ABI revision and the
+    subpackages, e.g.
+    `bin/foo 1a2b3c4d5e6f7a8b -> 9c8d7e6f5a4b3c2d`, `lib/x.so added`.
+    """
+    changes = []
+    if old.get("abi_revision") != new.get("abi_revision"):
+        changes.append("meta/fuchsia.abi/abi-revision changed")
+    if sorted(old.get("subpackages", [])) != sorted(new.get("subpackages", [])):
+        changes.append("meta/fuchsia.pkg/subpackages changed")
+    for field in ("blobs", "meta", "cvf", "cm"):
+        o, n = old.get(field, {}), new.get(field, {})
+        for path in sorted(set(o) | set(n)):
+            if path not in n:
+                changes.append(f"{path} removed")
+            elif path not in o:
+                changes.append(f"{path} added")
+            elif field == "blobs" and o[path].get("merkle") != n[path].get(
+                "merkle"
+            ):
+                changes.append(
+                    f"{path} {str(o[path].get('merkle'))[:16]} -> "
+                    f"{str(n[path].get('merkle'))[:16]}"
+                )
+            elif field != "blobs" and o[path] != n[path]:
+                changes.append(f"{path} changed")
+    if len(changes) > limit:
+        return changes[:limit] + [f"and {len(changes) - limit} more"]
+    return changes

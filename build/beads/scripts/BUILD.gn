@@ -55,6 +55,15 @@ if (is_host) {
     inputs = [ "//build/beads/verifications/cutover_categories.json" ]
   }
 
+  python_library("guard_audit") {
+    sources = [ "guard_audit.py" ]
+  }
+
+  python_build_time_tests("guard_audit_test") {
+    tests = [ "guard_audit_test.py" ]
+    deps = [ ":guard_audit" ]
+  }
+
   python_library("shell_utils") {
     sources = [ "shell_utils.py" ]
   }
@@ -126,6 +135,7 @@ if (is_host) {
       ":discover_migration_candidates_test",
       ":flags_differences_test",
       ":gn_runner_test",
+      ":guard_audit_test",
       ":normalize_clang_args_test",
       ":normalize_rustc_args_test",
       ":path_normalizer_test",
