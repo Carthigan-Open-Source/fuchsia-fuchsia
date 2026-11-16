@@ -50,6 +50,24 @@ std::optional<std::string> FieldValue(std::string_view output, std::string_view 
   return std::nullopt;
 }
 
+// Returns the number of descriptor lines matching `name`.
+size_t CountFields(std::string_view output, std::string_view name) {
+  size_t count = 0;
+  size_t pos = 0;
+  while (pos < output.size()) {
+    size_t end = output.find('\n', pos);
+    if (end == std::string_view::npos) {
+      end = output.size();
+    }
+    std::string_view line = output.substr(pos, end - pos);
+    if (line.starts_with(name) && line.size() > name.size() && line[name.size()] == ' ') {
+      ++count;
+    }
+    pos = end + 1;
+  }
+  return count;
+}
+
 }  // namespace
 
 using UfsClient = fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>;
@@ -411,6 +429,120 @@ TEST_F(UfsUtilTest, QueryErrors) {
   client_ = std::move(endpoints.client);
   endpoints.server.reset();
   EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "read-flag", "-t", "1"}), ZX_ERR_PEER_CLOSED);
+}
+
+TEST_F(UfsUtilTest, ReadConfigDescriptorPrintsConfigurationData) {
+  using fuchsia_hardware_ufs::wire::DescriptorType;
+  constexpr size_t kSize = fuchsia_hardware_ufs::wire::kMaxDescriptorSize;
+  std::vector<uint8_t> device(kSize, 0);
+  device[0x00] = 0x59;  // bLength
+  device[0x01] = 0x00;  // bDescriptorIDN
+  device[0x1a] = 0x16;  // bUD0BaseOffset
+  device[0x1b] = 0x1a;  // bUDConfigPLength
+  std::vector<uint8_t> config(kSize, 0);
+  config[0x00] = 0xe6;  // bLength
+  config[0x01] = 0x01;  // bDescriptorIDN
+  SetDescriptor(DescriptorType::kDevice, std::move(device));
+  SetDescriptor(DescriptorType::kConfiguration, std::move(config));
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "1"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0xE6"), FieldValue(*output, "bLength"));
+  EXPECT_EQ(std::optional<std::string>("0x01"), FieldValue(*output, "bDescriptorIDN"));
+}
+
+TEST_F(UfsUtilTest, ReadStringDescriptorPrintsLastCharacter) {
+  // bLength 0x0A: a 2-byte header followed by four UTF-16BE characters "0000".
+  SetDescriptor(fuchsia_hardware_ufs::wire::DescriptorType::kString,
+                {0x0a, 0x05, 0x00, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00, 0x30});
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "5"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0x0030"), FieldValue(*output, "UC[3]"));
+  EXPECT_EQ(std::nullopt, FieldValue(*output, "UC[4]"));
+}
+
+TEST_F(UfsUtilTest, ReadStringDescriptorShorterThanHeader) {
+  SetDescriptor(fuchsia_hardware_ufs::wire::DescriptorType::kString, {0x0a});
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "5"});
+  ASSERT_OK(output);
+  EXPECT_EQ("", *output);
+}
+
+TEST_F(UfsUtilTest, ReadStringDescriptorLengthExceedsBuffer) {
+  // bLength claims four characters, but the response carries only one.
+  SetDescriptor(fuchsia_hardware_ufs::wire::DescriptorType::kString, {0x0a, 0x05, 0x00, 0x41});
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "5"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0x0041"), FieldValue(*output, "UC[0]"));
+  EXPECT_EQ(std::nullopt, FieldValue(*output, "UC[1]"));
+}
+
+TEST_F(UfsUtilTest, ReadDescriptorShorterThanFields) {
+  // The response carries only the 2-byte header of the device descriptor.
+  SetDescriptor(fuchsia_hardware_ufs::wire::DescriptorType::kDevice, {0x59, 0x00});
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "0"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0x59"), FieldValue(*output, "bLength"));
+  EXPECT_EQ(std::optional<std::string>("0x00"), FieldValue(*output, "bDescriptorIDN"));
+  EXPECT_EQ(std::nullopt, FieldValue(*output, "bDevice"));
+}
+
+TEST_F(UfsUtilTest, ReadPowerDescriptorShorterThanFields) {
+  // bLength claims the full descriptor, but the response carries only two VCC levels.
+  SetDescriptor(fuchsia_hardware_ufs::wire::DescriptorType::kPower,
+                {0x62, 0x08, 0x01, 0x2c, 0x00, 0x64});
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "8"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0x012C (300)"),
+            FieldValue(*output, "wActiveICCLevelsVCC[0]"));
+  EXPECT_EQ(std::optional<std::string>("0x0064 (100)"),
+            FieldValue(*output, "wActiveICCLevelsVCC[1]"));
+  EXPECT_EQ(std::nullopt, FieldValue(*output, "wActiveICCLevelsVCC[2]"));
+  EXPECT_EQ(std::nullopt, FieldValue(*output, "wActiveICCLevelsVCCQ[0]"));
+}
+
+TEST_F(UfsUtilTest, ReadPowerDescriptorShorterThanHeader) {
+  SetDescriptor(fuchsia_hardware_ufs::wire::DescriptorType::kPower, {0x62});
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "8"});
+  ASSERT_OK(output);
+  EXPECT_EQ("", *output);
+}
+
+TEST_F(UfsUtilTest, ReadConfigDescriptorDeviceDescriptorTooShort) {
+  // bUD0BaseOffset (0x1A) and bUDConfigPLength (0x1B) are missing from the response.
+  SetDescriptor(fuchsia_hardware_ufs::wire::DescriptorType::kDevice, {0x59, 0x00});
+
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "read-desc", "--type", "1"}), ZX_ERR_IO);
+}
+
+TEST_F(UfsUtilTest, ReadConfigDescriptorUnitsExceedBuffer) {
+  using fuchsia_hardware_ufs::wire::DescriptorType;
+  std::vector<uint8_t> device(fuchsia_hardware_ufs::wire::kMaxDescriptorSize, 0);
+  device[0x1a] = 0x16;  // bUD0BaseOffset
+  device[0x1b] = 0x1a;  // bUDConfigPLength
+  // The header and two of the eight unit descriptor configurable parameters.
+  std::vector<uint8_t> config(0x16 + (2 * 0x1a), 0);
+  config[0x00] = 0xe6;  // bLength
+  config[0x01] = 0x01;  // bDescriptorIDN
+  SetDescriptor(DescriptorType::kDevice, std::move(device));
+  SetDescriptor(DescriptorType::kConfiguration, std::move(config));
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "1"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0xE6"), FieldValue(*output, "bLength"));
+  EXPECT_EQ(2u, CountFields(*output, "bLUEnable"));
+}
+
+TEST_F(UfsUtilTest, ReadFlagPrintsPermanentlyDisableFwUpdateName) {
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-flag", "-t", "0x0b"});
+  ASSERT_OK(output);
+  EXPECT_EQ("fPermanentlyDisableFwUpdate : 0\n", *output);
 }
 
 }  // namespace ufsutil

@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.hardware.ufs/cpp/wire_types.h>
 #include <lib/fidl/cpp/wire/vector_view.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -296,7 +297,7 @@ constexpr FlagField kFlags[] = {
     {.name = "fPhyResourceRemoval", .access_property = (READ | PERSISTENT)},
     {.name = "fBusyRTC", .access_property = READ_ONLY},
     {.name = "Reserved", .access_property = INVALID},
-    {.name = "Reserved", .access_property = INVALID},
+    {.name = "fPermanentlyDisableFwUpdate", .access_property = (READ | WRITE_ONCE)},
     {.name = "Reserved", .access_property = INVALID},
     {.name = "Reserved", .access_property = INVALID},
     {.name = "fWriteBoosterEn", .access_property = (READ | VOLATILE)},
@@ -366,6 +367,10 @@ void PrintDescriptorField(std::ostream& out, cpp20::span<const uint8_t> data_buf
                           cpp20::span<const DescriptorField> fields) {
   out << std::format("{:<55}   {:<8}  {:<8}\n", "[Name]", "[Offset]", "[Value]");
   for (const auto& field : fields) {
+    // Fields are sorted by offset, so stop at the first one past the returned data.
+    if (field.offset + field.size > data_buffer.size()) {
+      break;
+    }
     out << std::format("{:<55}  |  0x{:02X}  |  ", field.name, field.offset);
     switch (field.size) {
       case 1:  // Byte
@@ -416,23 +421,31 @@ void PrintConfigDescriptor(std::ostream& out, cpp20::span<const uint8_t> data_bu
 
   // Print the Unit Descriptors managed by this Configuration Descriptor.
   // Index specifies the LU range: 00h (LU 0-7), 01h (LU 8-15), 02h (LU 16-23), 03h (LU 24-31).
+  // Accumulate in size_t so that a device-reported base_offset and length cannot wrap around.
+  size_t offset = base_offset;
   for (int i = 0; i < 8; ++i) {
-    cpp20::span<const uint8_t> sub_buffer = data_buffer.subspan(base_offset, length);
+    if (offset + length > data_buffer.size()) {
+      break;
+    }
+    cpp20::span<const uint8_t> sub_buffer = data_buffer.subspan(offset, length);
     PrintDescriptorField(out, sub_buffer,
                          {unit_desc_config_params, std::size(unit_desc_config_params)});
-    base_offset += length;
+    offset += length;
   }
 }
 
 void PrintPowerDescriptor(std::ostream& out, cpp20::span<const uint8_t> data_buffer) {
   constexpr size_t vcc_base_offset = 2;
+  if (data_buffer.size() < vcc_base_offset) {
+    return;
+  }
   PrintDescriptorField(out, data_buffer.subspan(0, vcc_base_offset),
                        {power_parameters_desc, vcc_base_offset});
 
   for (size_t i = vcc_base_offset; i < std::size(power_parameters_desc); ++i) {
     const DescriptorField& field = power_parameters_desc[i];
-    for (uint32_t off = field.offset, index = 0; off < field.offset + field.size;
-         off += 2, index++) {
+    for (uint32_t off = field.offset, index = 0;
+         off < field.offset + field.size && off + 1 < data_buffer.size(); off += 2, index++) {
       std::string namestr = std::format("{}[{}]", field.name, index);
       uint16_t value;
       std::memcpy(&value, &data_buffer[off], sizeof(value));
@@ -444,18 +457,21 @@ void PrintPowerDescriptor(std::ostream& out, cpp20::span<const uint8_t> data_buf
 
 void PrintStringDescriptor(std::ostream& out, cpp20::span<const uint8_t> data_buffer) {
   constexpr size_t str_base_offset = 2;
+  if (data_buffer.size() < str_base_offset) {
+    return;
+  }
   PrintDescriptorField(out, data_buffer.subspan(0, str_base_offset),
                        {string_desc, str_base_offset});
 
-  size_t desc_size = data_buffer[0];
+  // bLength is reported by the device and may exceed the bytes actually returned.
+  size_t desc_size = std::min<size_t>(data_buffer[0], data_buffer.size());
   if (desc_size < str_base_offset) {
     return;
   }
-  size_t str_size = desc_size - str_base_offset;
   const DescriptorField& field = string_desc[str_base_offset];
 
   // Print Unicode characters individually
-  for (uint32_t off = field.offset, index = 0; off < str_size; off += 2, index++) {
+  for (uint32_t off = field.offset, index = 0; off + 1 < desc_size; off += 2, index++) {
     std::string namestr = std::format("{}[{}]", field.name, index);
     uint16_t char_value;
     std::memcpy(&char_value, &data_buffer[off], sizeof(char_value));
@@ -627,21 +643,25 @@ zx::result<> HandleConfigDescriptor(const fidl::WireSyncClient<fuchsia_hardware_
   constexpr uint32_t kUDConfigPLength = 0x1b;
 
   const fit::result response = result.value();
+  if (response->data.size() <= kUDConfigPLength) {
+    err << "error: device descriptor is too short.\n";
+    return zx::error(ZX_ERR_IO);
+  }
   // Read the bUD0BaseOffset value from the device descriptor data
   uint8_t base_offset = response->data.at(kUD0BaseOffset);
   // Read the bUDConfigPLength value from the device descriptor data
   uint8_t length = response->data.at(kUDConfigPLength);
 
   // Read config descriptor
-  {
-    const fidl::WireResult result = client->ReadDescriptor(desc);
-    if (zx::result<> status = HandleFidlResult(result, "error: failed to read descriptor.", err);
-        status.is_error()) {
-      return status;
-    }
+  const fidl::WireResult config_result = client->ReadDescriptor(desc);
+  if (zx::result<> status =
+          HandleFidlResult(config_result, "error: failed to read descriptor.", err);
+      status.is_error()) {
+    return status;
   }
 
-  PrintConfigDescriptor(out, response->data.get(), desc.identifier().index(), base_offset, length);
+  PrintConfigDescriptor(out, config_result.value()->data.get(), desc.identifier().index(),
+                        base_offset, length);
 
   return zx::ok();
 }
