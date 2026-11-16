@@ -361,7 +361,7 @@ _NORMAL_DEPENDENCIES = {
             "cipher": Label("//third_party/rust_crates/vendor/cipher-0.5.2:cipher"),
             "clap": Label("//third_party/rust_crates/vendor/clap-4.6.7:clap"),
             "cmac": Label("//third_party/rust_crates/vendor/cmac-0.8.0:cmac"),
-            "cpio": Label("//third_party/rust_crates/vendor/cpio-0.4.1:cpio"),
+            "cpio": Label("//third_party/rust_crates/vendor/cpio-0.4.2:cpio"),
             "crc": Label("//third_party/rust_crates/vendor/crc-3.4.0:crc"),
             "crc32fast": Label("//third_party/rust_crates/vendor/crc32fast-1.5.3:crc32fast"),
             "criterion": Label("//third_party/rust_crates/vendor/criterion-0.8.2:criterion"),

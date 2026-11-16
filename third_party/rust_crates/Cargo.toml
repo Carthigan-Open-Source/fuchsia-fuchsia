@@ -88,7 +88,7 @@ ciborium = { version = "0.2.2", features = ["std"] }
 cipher = "0.5.2"
 clap = { version = "4.6.7", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "derive"] }
 cmac = "0.8"
-cpio = "0.4.1"
+cpio = "0.4.2"
 crc = "3.4.0"
 crc32fast = "1.5.3"
 criterion = { version = "0.8.2", default-features = false, features = ["csv_output", "cargo_bench_support"] }

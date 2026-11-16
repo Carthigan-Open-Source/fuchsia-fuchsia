@@ -622,14 +622,14 @@ alias(
 )
 
 alias(
-    name = "cpio-0.4.1",
-    actual = "//third_party/rust_crates/vendor/cpio-0.4.1:cpio",
+    name = "cpio-0.4.2",
+    actual = "//third_party/rust_crates/vendor/cpio-0.4.2:cpio",
     tags = ["manual"],
 )
 
 alias(
     name = "cpio",
-    actual = "//third_party/rust_crates/vendor/cpio-0.4.1:cpio",
+    actual = "//third_party/rust_crates/vendor/cpio-0.4.2:cpio",
     tags = ["manual"],
 )
 
