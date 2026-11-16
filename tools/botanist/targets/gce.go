@@ -352,6 +352,7 @@ func (g *GCE) initTarget(ctx context.Context) error {
 		return nil
 	}
 
+	// LINT.IfChange(gce_init_failed)
 	if g.config.InstanceName == "" && g.config.Zone == "" {
 		// Note: gce_mediator's RPC interface (and gcem_client) does not expose a
 		// DeleteInstance method, so botanist cannot directly delete an orphaned VM
@@ -379,7 +380,7 @@ func (g *GCE) initTarget(ctx context.Context) error {
 			if err := connectSerial(); err != nil {
 				lastErr = err
 				if ctx.Err() != nil {
-					return err
+					return fmt.Errorf("failed to connect to GCE instance: %w", err)
 				}
 				if attempt == maxCreateInstanceAttempts {
 					break
@@ -395,13 +396,14 @@ func (g *GCE) initTarget(ctx context.Context) error {
 	// The instance has already been created, so add the SSH key to it.
 	logger.Infof(ctx, "adding the SSH public key to GCE instance %s", g.config.InstanceName)
 	if err := retry.Retry(ctx, newBackoff(mediatorTimeout), addKeyFn, nil); err != nil {
-		return err
+		return fmt.Errorf("failed to connect to GCE instance: %w", err)
 	}
 	logger.Infof(ctx, "successfully added SSH key")
 	if err := connectSerial(); err != nil {
-		return err
+		return fmt.Errorf("failed to connect to GCE instance: %w", err)
 	}
 	return resolveIP()
+	// LINT.ThenChange(//tools/testing/tefmocheck/check-configs.yaml:gce_init_failed)
 }
 
 func logErrors(ctx context.Context, functionName string, errs <-chan error) {

@@ -901,6 +901,9 @@ func TestGCEInitTargetStopsOnContextCanceledDuringSerialConnect(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("g.initTarget() error = %v, want %v", err, context.Canceled)
 	}
+	if !strings.Contains(err.Error(), "failed to connect to GCE instance") {
+		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), "failed to connect to GCE instance")
+	}
 	if createCalls != 1 {
 		t.Errorf("createCalls = %d, want 1 (should not recreate after ctx cancel)", createCalls)
 	}
@@ -933,8 +936,12 @@ func TestGCEInitTargetPreexistingInstanceBoundsSerialTimeout(t *testing.T) {
 		},
 	}
 
-	if err := g.initTarget(ctx); err == nil {
+	err := g.initTarget(ctx)
+	if err == nil {
 		t.Fatal("g.initTarget() succeeded, want timeout error")
+	}
+	if !strings.Contains(err.Error(), "failed to connect to GCE instance") {
+		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), "failed to connect to GCE instance")
 	}
 	if addKeyCalls != 1 {
 		t.Errorf("addKeyCalls = %d, want 1", addKeyCalls)

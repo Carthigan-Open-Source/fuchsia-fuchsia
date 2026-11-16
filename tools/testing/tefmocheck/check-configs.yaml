@@ -726,6 +726,21 @@ failure_mode_checks:
   string: "botanist ERROR: cannot connect to address"
   log_types: ["swarmingOutputType"]
 
+# For https://fxbug.dev/549755758 and https://fxbug.dev/527997914.
+# LINT.IfChange(gce_init_failed)
+- kind: "string_in_log"
+  string: "botanist ERROR: failed to create GCE instance"
+  log_types: ["swarmingOutputType"]
+
+- kind: "string_in_log"
+  string: "botanist ERROR: failed to create and connect to GCE instance"
+  log_types: ["swarmingOutputType"]
+
+- kind: "string_in_log"
+  string: "botanist ERROR: failed to connect to GCE instance"
+  log_types: ["swarmingOutputType"]
+# LINT.ThenChange(//tools/botanist/targets/gce.go:gce_init_failed)
+
 # For https://fxbug.dev/42139705.
 - kind: "string_in_log"
   string: "syslog: context cancelled while trying to reconnect over SSH"
