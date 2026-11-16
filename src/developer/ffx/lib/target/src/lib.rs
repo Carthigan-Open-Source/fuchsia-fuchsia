@@ -29,6 +29,7 @@ pub mod usb_connector;
 pub mod vsock_connector;
 
 mod cache;
+mod direct_connector;
 mod error;
 mod fdomain_transport;
 mod fidl_pipe;
@@ -42,6 +43,9 @@ pub use cache::{
     get_discovery_cache_recheck_time, remove_target_cache,
 };
 pub use connection::{Connection, ConnectionError};
+pub use direct_connector::{
+    DirectConnectError, DirectConnector, TargetResolutionError, setup_fake_resolution,
+};
 pub use discovery::desc::{Description, FastbootInterface};
 pub use discovery::query::TargetInfoQuery;
 pub use error::FfxTargetCrateError;

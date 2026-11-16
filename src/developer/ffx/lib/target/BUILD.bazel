@@ -14,6 +14,7 @@ rustc_library(
         "src/analytics.rs",
         "src/cache.rs",
         "src/connection.rs",
+        "src/direct_connector.rs",
         "src/error.rs",
         "src/fdomain_transport.rs",
         "src/fidl_pipe.rs",

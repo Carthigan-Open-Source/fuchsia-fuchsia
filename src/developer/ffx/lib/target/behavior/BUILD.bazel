@@ -16,18 +16,9 @@ rustc_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//src/developer/ffx:__subpackages__"],
     deps = [
-        "//src/developer/ffx/command/error:lib",
         "//src/developer/ffx/config:lib",
-        "//src/developer/ffx/lib/addr:lib",
-        "//src/developer/ffx/lib/discovery:lib",
         "//src/developer/ffx/lib/fho:lib",
-        "//src/developer/ffx/lib/futures:lib",
-        "//src/developer/ffx/lib/ssh:lib",
         "//src/developer/ffx/lib/target:lib",
-        "//src/lib/fdomain/client",
-        "//third_party/rust_crates/vendor:futures",
-        "//third_party/rust_crates/vendor:log",
-        "//third_party/rust_crates/vendor:thiserror",
     ],
 )
 
@@ -42,8 +33,6 @@ host_rustc_test(
     ],
     deps = [
         "//src/lib/fuchsia",
-        "//src/lib/fuchsia-async",
-        "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:serde_json",
     ],
 )
