@@ -177,15 +177,17 @@ if (is_linux && !has_prebuilt_vulkan_runtime) {
 
   vulkan_test("escher_fatal_unittests") {
     sources = [
+      "base/owner_death_unittest.cc",
       "renderer/batch_gpu_uploader_unittest.cc",
       "run_all_unittests.cc",
       "vk/descriptor_set_layout_unittest.cc",
+      "vk/gpu_allocator_death_unittest.cc",
       "vk/shader_utils_unittest.cc",
     ]
 
     deps = [
-      "base:base_unittests",
       "//src/lib/fxl",
+      "//src/ui/lib/escher/base:escher_base",
       "//src/ui/lib/escher/test/common:gtest_escher",
       "//src/ui/lib/escher/test/common:readback_fixtures",
       "//third_party/glm",
