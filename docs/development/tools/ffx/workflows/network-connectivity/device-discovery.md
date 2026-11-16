@@ -120,11 +120,9 @@ To                         Action      From
 Anywhere (v6)              ALLOW       fe80::/10 5353/udp         # Fuchsia MDNS
 33331:33340/udp            ALLOW       fe80::/10                  # Fuchsia Netboot Protocol
 8083/tcp                   ALLOW       fe80::/10                  # Fuchsia Package Server
-Anywhere (v6)              ALLOW       fe80::/10 33340/udp        # Fuchsia Netboot TFTP Source Port
 33331:33340/udp            ALLOW       fc00::/7                   # Fuchsia Netboot Prot
 ocol
 8083/tcp                   ALLOW       fc00::/7                   # Fuchsia Package Server
-Anywhere (v6)              ALLOW       fc00::/7 33340/udp         # Fuchsia Netboot TFTP Source Port
 Anywhere (v6)              ALLOW       fc00::/7 5353/udp          # Fuchsia MDNS
 ```
 
