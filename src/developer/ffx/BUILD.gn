@@ -172,9 +172,9 @@ if (is_host) {
     #
     # The targets to use instead are:
     # - ffx itself (`//src/developer/ffx:test_data`) if only using core
-    #   functionality of ffx (no plugins not listed in `config.gni`'s
-    #   `required_ffx_plugins` or `included_ffx_plugins` lists). This should be
-    #   the rare case.
+    #   functionality of ffx (no plugins outside
+    #   `//src/developer/ffx/frontends/ffx/BUILD.bazel`'s `plugin_deps`). This
+    #   should be the rare case.
     # - the whole "suite" of tools (`//src/developer/ffx:suite_test_data`) if
     #   a many subtools are used, or the subtools used aren't really usefully
     #   constrained.
@@ -252,7 +252,14 @@ if (is_host) {
 
   group("suite_test_data") {
     testonly = true
-    public_deps = [ ":test_data" ] + dual_mode_subtool_test_data
+    public_deps = [
+      ":test_data",
+      "//src/developer/ffx/plugins/component:ffx_component_tool_test_data",
+      "//src/developer/ffx/plugins/debug:ffx_debug_plugin_tool_test_data",
+      "//src/developer/ffx/plugins/emulator:ffx_emulator_tool_test_data",
+      "//src/developer/ffx/plugins/product_bundle:ffx_product_bundle_tool_test_data",
+      "//src/developer/ffx/plugins/repository:ffx_repository_tool_test_data",
+    ]
   }
 
   # LINT.IfChange
@@ -265,10 +272,10 @@ if (is_host) {
     sources = [
       "//src/developer/ffx/data/config.json",
       "//src/developer/ffx/lib/pbms/data/config.json",
+      "//src/developer/ffx/plugins/emulator/data/config.json",
+      "//src/developer/ffx/plugins/product/data/config.json",
+      "//src/developer/ffx/plugins/repository/data/config.json",
     ]
-
-    # Config defaults for the dual-mode plugins, which are separate subtools.
-    sources += dual_mode_defaults
 
     # Merge the values, not just the top level.
     deep_merge = true

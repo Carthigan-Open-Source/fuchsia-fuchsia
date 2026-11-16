@@ -29,9 +29,8 @@ ffx_plugin(
     args_srcs = ["src/args.rs"],
     edition = "2024",
     # Built-in plugins included directly in the main `ffx` binary (synced to
-    # `BUILD.gn` via `fx bazel2gn`). The plugins in `dual_mode_plugins` in
-    # `//src/developer/ffx/config.gni` are built as independent subtools
-    # instead (see `//src/developer/ffx/tools:tools`).
+    # `BUILD.gn` via `fx bazel2gn`). Other subtools are built independently
+    # (see `//src/developer/ffx/tools:tools`).
     plugin_deps = [
         "//src/connectivity/network/net-cli/ffx:ffx_net",
         "//src/developer/ffx/plugins/completion:ffx_completion",

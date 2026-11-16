@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//src/developer/ffx/config.gni")
-
 # The list of tools under this directory
 _tools = [
   "//src/developer/ffx/plugins/assembly",
@@ -51,8 +49,7 @@ _tools = [
 ]
 
 group("tools") {
-  # Dual-mode plugins are built as host tools that ffx can invoke.
-  public_deps = _tools + dual_mode_subtools  # from config.gni
+  public_deps = _tools
 }
 
 group("bins") {
@@ -60,7 +57,6 @@ group("bins") {
   foreach(tool, _tools) {
     public_deps += [ "$tool:bin" ]
   }
-  public_deps += dual_mode_subtool_bins  # from config.gni
 }
 
 group("tests") {
@@ -98,8 +94,6 @@ group("tests") {
   # Playground is experimental so it's not in _tools but we still want to run
   # the tests.
   deps += [ "playground:tests" ]
-
-  deps += dual_mode_subtool_tests  # from config.gni
 }
 
 group("host_tests") {
