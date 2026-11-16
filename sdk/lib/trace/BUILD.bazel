@@ -55,6 +55,7 @@ cml_shard(
         "//src/media:__pkg__",
         "//src/memory/pressure_signaler:__pkg__",
         "//src/power/broker:__pkg__",
+        "//src/power/testing/topology-test-daemon:__pkg__",
         "//src/power/testing/topology-test-daemon/power-element-runner:__pkg__",
         "//src/storage/erofs/component:__pkg__",
         "//src/storage/fvm:__pkg__",
