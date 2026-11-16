@@ -16,7 +16,6 @@ test_suite(
     visibility = ["//src/tests:__pkg__"],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 py_library(
     name = "testusb",
     testonly = True,
@@ -29,7 +28,6 @@ py_library(
         "runner.py",
     ],
     imports = [".."],
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//src/tests/end_to_end/usb/functional/zero_function:__pkg__",
