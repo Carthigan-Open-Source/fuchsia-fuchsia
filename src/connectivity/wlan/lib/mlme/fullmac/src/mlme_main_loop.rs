@@ -626,6 +626,10 @@ mod handle_mlme_request_tests {
         let mut h = TestHelper::set_up();
         let fidl_req = wlan_sme::MlmeRequest::Reconnect(fidl_mlme::ReconnectRequest {
             peer_sta_address: [1u8; 6],
+            owe_public_key: Some(Box::new(fidl_internal::OwePublicKey {
+                group: 19,
+                key: vec![2u8, 3, 4],
+            })),
         });
 
         h.mlme.handle_mlme_request(fidl_req).unwrap();
@@ -636,6 +640,11 @@ mod handle_mlme_request_tests {
             driver_req,
             fidl_fullmac::WlanFullmacImplReconnectRequest {
                 peer_sta_address: Some([1u8; 6]),
+                owe_public_key: Some(fidl_fullmac::WlanFullmacOwePublicKey {
+                    group: Some(19),
+                    key: Some(vec![2u8, 3, 4]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }
         );

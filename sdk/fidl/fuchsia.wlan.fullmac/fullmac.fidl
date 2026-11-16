@@ -512,6 +512,12 @@ open protocol WlanFullmacImpl {
     }) -> ();
     strict Reconnect(table {
         1: peer_sta_address ieee80211.MacAddr;
+
+        /// OWE public key used for Diffie Hellman exchange during reassociation.
+        /// This is only populated for the OWE security type, otherwise this field is empty.
+        /// Each association uses a new ephemeral key pair, so when present, this key replaces the
+        /// owe_public_key from the original Connect request.
+        2: owe_public_key WlanFullmacOwePublicKey;
     }) -> ();
     /// Initiate a roam attempt, which moves association to a different BSS within the ESS.
     strict Roam(table {

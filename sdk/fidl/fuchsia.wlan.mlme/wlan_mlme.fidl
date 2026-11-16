@@ -145,6 +145,11 @@ type ConnectConfirm = struct {
 
 type ReconnectRequest = struct {
     peer_sta_address ieee80211.MacAddr;
+
+    /// OWE public key used for Diffie Hellman exchange during reassociation.
+    /// Only included for OWE security type. Each association uses a new ephemeral key pair, so
+    /// this key replaces the one from the original ConnectRequest.
+    owe_public_key box<internal.OwePublicKey>;
 };
 
 type RoamRequest = struct {

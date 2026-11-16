@@ -736,7 +736,10 @@ impl Associated {
                 protection,
                 authentication: self.authentication,
             };
-            let req = fidl_mlme::ReconnectRequest { peer_sta_address: cmd.bss.bssid.to_array() };
+            let req = fidl_mlme::ReconnectRequest {
+                peer_sta_address: cmd.bss.bssid.to_array(),
+                owe_public_key: None,
+            };
             context.mlme_sink.send(MlmeRequest::Reconnect(req));
             Ok(Connecting {
                 cfg: self.cfg,
