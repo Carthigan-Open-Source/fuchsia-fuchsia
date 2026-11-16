@@ -45,8 +45,8 @@ are summarized below:
 | **`verify_supported()`** | Required (called in `__init__()`) | Required (called in `__init__()`) | Not applicable (external lab hardware) |
 | **How `FuchsiaDevice` exposes it** | `@properties.Affordance` property on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) or [device_classes](../honeydew/device_classes/) | `@properties.Transport` property on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) or [device_classes](../honeydew/device_classes/) | Setter (`set_<name>()`) and optional property on `FuchsiaDevice`, populated by [FuchsiaBaseTest](../../mobly_base_tests/fuchsia_base_test/__init__.py) |
 | **Multi-impl selection** | `honeydew_config` (`config["affordances"]["<name>"]["implementation"]`) on `FuchsiaDevice`, or overridden in [device_classes](../honeydew/device_classes/) | Selected on `FuchsiaDevice` or overridden in [device_classes](../honeydew/device_classes/) | Resolved in [FuchsiaBaseTest](../../mobly_base_tests/fuchsia_base_test/__init__.py) (`_lookup_power_switch()`, `_lookup_usb_power_hub()`) from Mobly testbed config (`<name>_impl` + `<name>_hw`) or infra `DMC_PATH` |
-| **1-impl examples** | [hello_world](../honeydew/affordances/hello_world/), [rtc](../honeydew/affordances/rtc/) | [serial](../honeydew/transports/serial/), [adb](../honeydew/transports/adb/) | Single-implementation lab hardware module `<name>.py` |
-| **Multi-impl / cross-repo examples** | [hello_fuchsia](../honeydew/affordances/hello_fuchsia/), [tracing](../honeydew/affordances/tracing/), [system_power_state_controller](../honeydew/affordances/power/system_power_state_controller/) | [ffx](../honeydew/transports/ffx/) (`FfxImpl`, `FFXWithMonitor`) | [power_switch](../honeydew/auxiliary_devices/power_switch/), [usb_power_hub](../honeydew/auxiliary_devices/usb_power_hub/) |
+| **1-impl examples** | [hello_world](../honeydew/affordances/hello_world/), [rtc](../honeydew/affordances/rtc/), [tracing](../honeydew/affordances/tracing/) | [serial](../honeydew/transports/serial/), [adb](../honeydew/transports/adb/) | Single-implementation lab hardware module `<name>.py` |
+| **Multi-impl / cross-repo examples** | [hello_fuchsia](../honeydew/affordances/hello_fuchsia/), [system_power_state_controller](../honeydew/affordances/power/system_power_state_controller/) | [ffx](../honeydew/transports/ffx/) (`FfxImpl`, `FFXWithMonitor`) | [power_switch](../honeydew/auxiliary_devices/power_switch/), [usb_power_hub](../honeydew/auxiliary_devices/usb_power_hub/) |
 
 ## Single vs. Multiple Implementations
 
@@ -76,8 +76,7 @@ contracts via an ABC whenever multiple implementations exist:
      * If callers or tests can choose which implementation to use at runtime via
        `honeydew_config`, define `class Implementation(enum.StrEnum)` in
        `<name>/types.py` (see
-       [hello_fuchsia/types.py](../honeydew/affordances/hello_fuchsia/types.py)
-       and [tracing/types.py](../honeydew/affordances/tracing/types.py)).
+       [hello_fuchsia/types.py](../honeydew/affordances/hello_fuchsia/types.py)).
      * Annotate the device property on `FuchsiaDevice` and caller type hints
        with `<name>.<Name>` (the ABC), and select the concrete implementation
        either via `self._config` (`honeydew_config`) or by overriding the
@@ -255,7 +254,7 @@ examples):
            via a `_get_<name>_affordance_implementation()` helper that parses
            `<name>_types.Implementation` (raising `errors.ConfigError` on
            invalid values) and returns the selected `<Name>Using<Impl>` class
-           (see `FuchsiaDevice.hello_fuchsia` and `FuchsiaDevice.tracing`), or
+           (see `FuchsiaDevice.hello_fuchsia`), or
         2. Return the default implementation on `FuchsiaDevice` and override the
            property on a device subclass in
            [device_classes](../honeydew/device_classes/) (see

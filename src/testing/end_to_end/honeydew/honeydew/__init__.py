@@ -96,7 +96,7 @@ def create_device(
                     },
                     "affordances": {
                         "tracing": {
-                            "implementation": "fuchsia-controller",
+                            "implementation": "ffx",
                         },
                     },
                 }

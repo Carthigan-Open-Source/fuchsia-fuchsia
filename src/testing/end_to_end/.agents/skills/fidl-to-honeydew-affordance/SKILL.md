@@ -60,9 +60,8 @@ In addition, the affordance is integrated into:
   jump to abstract method stubs instead of the implementation.
 * **Multi-Implementation Affordance (2+ implementations)**: Only when an
   affordance has multiple concrete implementations (e.g.,
-  `hello_fuchsia_using_fc.py` and `hello_fuchsia_using_ffx.py`, or
-  `tracing_using_fc.py` and `tracing_using_ffx.py`), define an ABC named
-  `<AffordanceName>` in `<affordance_name>.py` with `@abc.abstractmethod`
+  `hello_fuchsia_using_fc.py` and `hello_fuchsia_using_ffx.py`), define an ABC
+  named `<AffordanceName>` in `<affordance_name>.py` with `@abc.abstractmethod`
   methods (and an empty `__init__.py`) to enforce the public API contract across
   implementations, place each concrete implementation in
   `<affordance_name>_using_<impl>.py`, define `class
@@ -392,7 +391,6 @@ examples:
   * `battery_manager.py`: Async battery affordance with `get_spec()`,
     `get_status()`, and hanging `watch()`.
   * `tests/unit_tests.py`: Mocked unit test suite.
-* **Tracing Affordance & Minimal `HelloFuchsia` Affordance (Multi-Implementation
-  `Fuchsia-Controller` + `FFX`)**:
+* **Minimal `HelloFuchsia` Affordance (Multi-Implementation `Fuchsia-Controller`
+  + `FFX`)**:
   * [`src/testing/end_to_end/honeydew/honeydew/affordances/hello_fuchsia/`](//src/testing/end_to_end/honeydew/honeydew/affordances/hello_fuchsia/)
-  * [`src/testing/end_to_end/honeydew/honeydew/affordances/tracing/`](//src/testing/end_to_end/honeydew/honeydew/affordances/tracing/)

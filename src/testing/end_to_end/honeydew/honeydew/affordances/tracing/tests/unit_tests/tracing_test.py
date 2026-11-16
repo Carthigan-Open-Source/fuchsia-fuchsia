@@ -1,7 +1,7 @@
 # Copyright 2026 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Unit tests for honeydew.affordances.tracing.tracing_using_ffx.py."""
+"""Unit tests for honeydew.affordances.tracing.tracing.py."""
 
 import os
 import subprocess
@@ -13,7 +13,7 @@ from unittest import mock
 
 import fidl_fuchsia_tracing as f_tracing
 from honeydew import affordances_capable
-from honeydew.affordances.tracing import tracing_using_ffx
+from honeydew.affordances.tracing import tracing
 from honeydew.affordances.tracing.errors import TracingError, TracingStateError
 from honeydew.transports.ffx import ffx
 from honeydew.transports.ffx.errors import FfxCommandError
@@ -33,8 +33,8 @@ def _custom_test_name_func(
 
 
 # pylint: disable=protected-access
-class TracingFfxTests(unittest.IsolatedAsyncioTestCase):
-    """Unit tests for honeydew.affordances.tracing.tracing_using_ffx.py."""
+class TracingTests(unittest.IsolatedAsyncioTestCase):
+    """Unit tests for honeydew.affordances.tracing.tracing.py."""
 
     async def asyncSetUp(self) -> None:
         super().setUp()
@@ -43,7 +43,7 @@ class TracingFfxTests(unittest.IsolatedAsyncioTestCase):
         )
         self.ffx_obj = mock.MagicMock(spec=ffx.FFX)
 
-        self.tracing_obj = tracing_using_ffx.TracingUsingFfx(
+        self.tracing_obj = tracing.Tracing(
             device_name="fuchsia-emulator",
             ffx_inst=self.ffx_obj,
             reboot_affordance=self.reboot_affordance_obj,
@@ -92,10 +92,8 @@ class TracingFfxTests(unittest.IsolatedAsyncioTestCase):
             "dart:profiler",
             "dart:vm",
         ]
-        self.assertEqual(
-            tracing_using_ffx.DEFAULT_CATEGORIES, expected_categories
-        )
-        self.assertEqual(len(tracing_using_ffx.DEFAULT_CATEGORIES), 35)
+        self.assertEqual(tracing.DEFAULT_CATEGORIES, expected_categories)
+        self.assertEqual(len(tracing.DEFAULT_CATEGORIES), 35)
 
     @parameterized.expand(
         [
@@ -147,27 +145,21 @@ class TracingFfxTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "label": "categories_none",
                     "categories": None,
-                    "expected_categories": list(
-                        tracing_using_ffx.DEFAULT_CATEGORIES
-                    ),
+                    "expected_categories": list(tracing.DEFAULT_CATEGORIES),
                 },
             ),
             (
                 {
                     "label": "categories_hash_default",
                     "categories": ["#default"],
-                    "expected_categories": list(
-                        tracing_using_ffx.DEFAULT_CATEGORIES
-                    ),
+                    "expected_categories": list(tracing.DEFAULT_CATEGORIES),
                 },
             ),
             (
                 {
                     "label": "categories_default",
                     "categories": ["default"],
-                    "expected_categories": list(
-                        tracing_using_ffx.DEFAULT_CATEGORIES
-                    ),
+                    "expected_categories": list(tracing.DEFAULT_CATEGORIES),
                 },
             ),
             (
@@ -175,7 +167,7 @@ class TracingFfxTests(unittest.IsolatedAsyncioTestCase):
                     "label": "categories_hash_default_and_custom",
                     "categories": ["#default", "app", "custom_cat"],
                     "expected_categories": [
-                        *tracing_using_ffx.DEFAULT_CATEGORIES,
+                        *tracing.DEFAULT_CATEGORIES,
                         "custom_cat",
                     ],
                 },
@@ -194,7 +186,7 @@ class TracingFfxTests(unittest.IsolatedAsyncioTestCase):
         self,
         parameterized_dict: dict[str, Any],
     ) -> None:
-        """Test category expansion in TracingUsingFfx.initialize()."""
+        """Test category expansion in Tracing.initialize()."""
         self.tracing_obj.initialize(
             categories=parameterized_dict.get("categories")
         )
@@ -202,12 +194,6 @@ class TracingFfxTests(unittest.IsolatedAsyncioTestCase):
             self.tracing_obj._categories or [],
             parameterized_dict["expected_categories"],
         )
-
-    async def test_initialize_with_compression_disabled(self) -> None:
-        """Test for Tracing.initialize() with compression=False."""
-        with self.assertRaises(TracingError):
-            self.tracing_obj.initialize(compression=False)
-        self.assertFalse(self.tracing_obj.is_session_initialized())
 
     @parameterized.expand(
         [
@@ -261,7 +247,7 @@ class TracingFfxTests(unittest.IsolatedAsyncioTestCase):
                     "start",
                     "--background",
                     "--categories",
-                    ",".join(tracing_using_ffx.DEFAULT_CATEGORIES),
+                    ",".join(tracing.DEFAULT_CATEGORIES),
                 ]
             )
             self.assertTrue(self.tracing_obj.is_active())
@@ -699,7 +685,6 @@ class TracingFfxTests(unittest.IsolatedAsyncioTestCase):
                 categories=["category1"],
                 buffer_size=1024,
                 buffering_mode=f_tracing.BufferingMode.ONESHOT,
-                compression=True,
                 download=True,
                 directory=tmpdir,
                 trace_file="trace.fxt",
@@ -739,19 +724,6 @@ class TracingFfxTests(unittest.IsolatedAsyncioTestCase):
             )
             trace_path: str = os.path.join(tmpdir, "trace.fxt")
             self.assertTrue(os.path.exists(trace_path))
-
-    async def test_trace_session_with_compression_disabled(self) -> None:
-        """Test for Tracing.trace_session() when compression is disabled."""
-        self.assertFalse(self.tracing_obj.is_session_initialized())
-
-        with self.assertRaises(TracingError):
-            async with self.tracing_obj.trace_session(
-                categories=["category1"],
-                buffer_size=1024,
-                buffering_mode=f_tracing.BufferingMode.ONESHOT,
-                compression=False,
-            ):
-                pass
 
     async def test_multi_tracing_session(self) -> None:
         """Test multiple stop/start cycles inside trace_session() context manager."""

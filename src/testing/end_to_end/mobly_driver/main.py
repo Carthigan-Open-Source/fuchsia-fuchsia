@@ -233,7 +233,7 @@ def generate_honeydew_config() -> dict[str, Any]:
         }
         "affordances": {
             "tracing": {
-                "implementation": "fuchsia-controller"
+                "implementation": "ffx"
             }
         }
     }

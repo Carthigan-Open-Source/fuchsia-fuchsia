@@ -157,7 +157,7 @@ import("//build/testing/host_test_data.gni")
 #       }
 #       affordances = {
 #         tracing = {
-#           "implementation" = "fuchsia-controller"
+#           "implementation" = "ffx"
 #         }
 #       }
 #     }

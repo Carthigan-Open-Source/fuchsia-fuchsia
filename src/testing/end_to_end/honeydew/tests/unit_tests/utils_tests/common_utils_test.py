@@ -17,7 +17,7 @@ from parameterized import param, parameterized
 CONFIG_DICT: dict[str, Any] = {
     "affordances": {
         "tracing": {
-            "implementation": "fuchsia-controller",
+            "implementation": "ffx",
         },
     },
     "transports": {
@@ -232,7 +232,7 @@ class CommonUtilsTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 should_exist=True,
                 expected_value={
-                    "implementation": "fuchsia-controller",
+                    "implementation": "ffx",
                 },
             ),
             param(
@@ -244,7 +244,7 @@ class CommonUtilsTests(unittest.IsolatedAsyncioTestCase):
                     "implementation",
                 ),
                 should_exist=True,
-                expected_value="fuchsia-controller",
+                expected_value="ffx",
             ),
             param(
                 label="returning_list",

@@ -39,10 +39,7 @@ from honeydew.affordances.power.system_power_state_controller import (
 from honeydew.affordances.rtc import rtc
 from honeydew.affordances.session import session
 from honeydew.affordances.starnix import starnix
-from honeydew.affordances.tracing import (
-    tracing_using_fc,
-    tracing_using_ffx,
-)
+from honeydew.affordances.tracing import tracing as tracing_affordance
 from honeydew.affordances.tracing import types as tracing_types
 from honeydew.affordances.ui.screenshot import screenshot
 from honeydew.affordances.ui.user_input import user_input
@@ -699,7 +696,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         implemented using ffx by default."""
         self.assertIsInstance(
             self.fd_fc_obj.tracing,
-            tracing_using_ffx.TracingUsingFfx,
+            tracing_affordance.Tracing,
         )
 
     @parameterized.expand(
@@ -707,26 +704,10 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             param(
                 label="when_config_is_none",
                 config=None,
-                expected_impl=tracing_types.Implementation.FFX,
-                expected_cls=tracing_using_ffx.TracingUsingFfx,
             ),
             param(
                 label="when_tracing_config_is_missing",
                 config={"affordances": {}},
-                expected_impl=tracing_types.Implementation.FFX,
-                expected_cls=tracing_using_ffx.TracingUsingFfx,
-            ),
-            param(
-                label="when_tracing_config_is_fuchsia_controller",
-                config={
-                    "affordances": {
-                        "tracing": {
-                            "implementation": "fuchsia-controller",
-                        },
-                    },
-                },
-                expected_impl=tracing_types.Implementation.FUCHSIA_CONTROLLER,
-                expected_cls=tracing_using_fc.TracingUsingFc,
             ),
             param(
                 label="when_tracing_config_is_ffx",
@@ -737,8 +718,6 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
                         },
                     },
                 },
-                expected_impl=tracing_types.Implementation.FFX,
-                expected_cls=tracing_using_ffx.TracingUsingFfx,
             ),
         ],
         name_func=_custom_test_name_func,
@@ -747,8 +726,6 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         self,
         label: str,  # pylint: disable=unused-argument
         config: dict[str, Any] | None,
-        expected_impl: tracing_types.Implementation,
-        expected_cls: type[Any],
     ) -> None:
         """Test FuchsiaDevice._get_tracing_affordance_implementation and .tracing."""
         original_config = self.fd_fc_obj._config
@@ -757,14 +734,33 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.fd_fc_obj._config = config
             self.assertEqual(
                 self.fd_fc_obj._get_tracing_affordance_implementation(),
-                expected_impl,
+                tracing_types.Implementation.FFX,
             )
-            self.assertIsInstance(self.fd_fc_obj.tracing, expected_cls)
+            self.assertIsInstance(
+                self.fd_fc_obj.tracing, tracing_affordance.Tracing
+            )
         finally:
             self.fd_fc_obj.__dict__.pop("tracing", None)
             self.fd_fc_obj._config = original_config
 
-    def test_tracing_invalid_config(self) -> None:
+    @parameterized.expand(
+        [
+            param(
+                label="when_tracing_config_is_fuchsia_controller",
+                implementation="fuchsia-controller",
+            ),
+            param(
+                label="when_tracing_config_is_invalid",
+                implementation="invalid-impl",
+            ),
+        ],
+        name_func=_custom_test_name_func,
+    )
+    def test_tracing_invalid_config(
+        self,
+        label: str,  # pylint: disable=unused-argument
+        implementation: str,
+    ) -> None:
         """Test FuchsiaDevice._get_tracing_affordance_implementation raises ConfigError."""
         original_config = self.fd_fc_obj._config
         self.fd_fc_obj.__dict__.pop("tracing", None)
@@ -772,7 +768,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.fd_fc_obj._config = {
                 "affordances": {
                     "tracing": {
-                        "implementation": "invalid-impl",
+                        "implementation": implementation,
                     },
                 },
             }

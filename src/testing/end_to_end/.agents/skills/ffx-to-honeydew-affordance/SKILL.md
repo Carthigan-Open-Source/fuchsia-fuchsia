@@ -48,8 +48,7 @@ when multiple implementations exist:
   exists.
 * **Multi-Implementation Affordance (2+ implementations)**: Only when an
   affordance has multiple concrete implementations (e.g.,
-  `hello_fuchsia_using_ffx.py` and `hello_fuchsia_using_fc.py`,
-  `tracing_using_ffx.py` and `tracing_using_fc.py`, or
+  `hello_fuchsia_using_ffx.py` and `hello_fuchsia_using_fc.py`, or
   `system_power_state_controller_using_starnix.py` and
   `system_power_state_controller_using_usb_cli.py`), define an Abstract Base
   Class named `<AffordanceName>` in `<affordance_name>.py` with
@@ -93,8 +92,7 @@ src/testing/end_to_end/honeydew/honeydew/affordances/<domain>/<affordance_name>/
         └── test_<affordance_name>.py
 ```
 
-A **multi-implementation** affordance (e.g., `hello_fuchsia` or `tracing`) uses
-this layout:
+A **multi-implementation** affordance (e.g., `hello_fuchsia`) uses this layout:
 
 ```
 src/testing/end_to_end/honeydew/honeydew/affordances/<domain>/<affordance_name>/

@@ -59,10 +59,6 @@ from honeydew.affordances.session import session as session_affordance
 from honeydew.affordances.starnix import errors as starnix_errors
 from honeydew.affordances.starnix import starnix as starnix_affordance
 from honeydew.affordances.tracing import tracing as tracing_affordance
-from honeydew.affordances.tracing import (
-    tracing_using_fc,
-    tracing_using_ffx,
-)
 from honeydew.affordances.tracing import types as tracing_types
 from honeydew.affordances.ui.screenshot import (
     screenshot as screenshot_affordance,
@@ -175,7 +171,7 @@ class FuchsiaDevice(
                     },
                     "affordances": {
                         "tracing": {
-                            "implementation": "fuchsia-controller",
+                            "implementation": "ffx",
                         },
                     },
                 }
@@ -553,18 +549,12 @@ class FuchsiaDevice(
         """Returns a tracing affordance object.
 
         Returns:
-            tracing_using_fc.TracingUsingFc | tracing_using_ffx.TracingUsingFfx object
+            tracing.Tracing object
         """
-        impl = self._get_tracing_affordance_implementation()
-        if impl == tracing_types.Implementation.FFX:
-            return tracing_using_ffx.TracingUsingFfx(
-                device_name=self.device_name,
-                ffx_inst=self.ffx,
-                reboot_affordance=self,
-            )
-        return tracing_using_fc.TracingUsingFc(
+        self._get_tracing_affordance_implementation()
+        return tracing_affordance.Tracing(
             device_name=self.device_name,
-            fuchsia_controller=self.fuchsia_controller,
+            ffx_inst=self.ffx,
             reboot_affordance=self,
         )
 
