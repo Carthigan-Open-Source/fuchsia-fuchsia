@@ -101,6 +101,8 @@ fx_cc_library(
         "until_thread_controller.cc",
         "zxdump_preparer.cc",
         "zxdump_preparer.h",
+        "zxdump_thread_state.cc",
+        "zxdump_thread_state.h",
     ],
     hdrs = [
         "analytics.h",

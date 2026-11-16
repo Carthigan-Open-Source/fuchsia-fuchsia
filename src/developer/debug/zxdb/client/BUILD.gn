@@ -94,6 +94,7 @@ source_set("tests") {
     "tracepoint_unittest.cc",
     "until_thread_controller_unittest.cc",
     "zxdump_preparer_unittest.cc",
+    "zxdump_thread_state_unittest.cc",
   ]
 
   data_deps = [
@@ -242,6 +243,8 @@ static_library("client") {
     "until_thread_controller.cc",
     "zxdump_preparer.cc",
     "zxdump_preparer.h",
+    "zxdump_thread_state.cc",
+    "zxdump_thread_state.h",
   ]
   public = [
     "analytics.h",
