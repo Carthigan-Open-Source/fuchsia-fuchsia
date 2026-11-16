@@ -6,6 +6,7 @@
 import fnmatch
 import json
 import re
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -20,6 +21,7 @@ def capture(
     board_memory: int = 2 * 1024**3,
     buckets_metrics: str | None = None,
     abridged: bool = False,
+    measure_elapsed_time: bool = False,
 ) -> metrics.Report:
     """Captures kernel and user space memory metrics using `ffx profile memory`.
     See documentation at
@@ -38,6 +40,8 @@ def capture(
         returned. When not set, none is returned.
       abridged: If True, triggers a fast abridged memory capture via
         `ffx profile memory components --buckets --abridged`.
+      measure_elapsed_time: produce a metric for `ffx profile memory` wallclock
+        time.
 
     Returns:
       metrics.Report containing two sets of memory measurements:
@@ -71,10 +75,23 @@ def capture(
             "memory_monitor_2",
         ]
     )
-    component_profile = json.loads(dut.ffx.run(ffx_args))
+    start_sec = time.perf_counter()
+    component_profile_json = dut.ffx.run(ffx_args)
+    end_sec = time.perf_counter()
+
+    component_profile = json.loads(component_profile_json)
     structured = process_component_profile(
         principal_groups, buckets_metrics, component_profile, board_memory
     )
+    if measure_elapsed_time:
+        structured.append(
+            metrics.TestCaseResult(
+                label="Memory/Tool/MemoryProfileElapsedMs",
+                unit=metrics.Unit.milliseconds,
+                values=[(end_sec - start_sec) * 1000],
+                doc="Wall-clock time taken by 'ffx profile memory' to complete",
+            )
+        )
     description = metrics.describe_callable(capture)
     return metrics.Report(
         structured,

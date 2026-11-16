@@ -4,7 +4,7 @@
 """Test for profile.py"""
 
 import unittest
-from unittest.mock import Mock
+from unittest import mock
 
 from memory import profile
 from reporting import metrics
@@ -74,7 +74,7 @@ class ProfileTest(unittest.TestCase):
         def ffx_run_fake_implementation(args: list[str]) -> str:
             return MM2_OUTPUT
 
-        dut = Mock()
+        dut = mock.Mock()
         dut.ffx.run.side_effect = ffx_run_fake_implementation
         report = profile.capture(
             dut, buckets_metrics=".*Graphics", board_memory=8 * 1024**3
@@ -104,6 +104,30 @@ class ProfileTest(unittest.TestCase):
             ],
         )
 
+    @mock.patch.object(profile, "time", autospec=True, spec_set=True)
+    def test_elapsed_time(self, mock_time: mock.MagicMock) -> None:
+        mock_time.perf_counter.side_effect = (1.0, 1.5)
+        dut = mock.Mock()
+        dut.ffx.run.return_value = MM2_OUTPUT
+        report = profile.capture(dut, measure_elapsed_time=True)
+
+        elapsed_metrics = tuple(
+            m
+            for m in report.structured
+            if m.label == "Memory/Tool/MemoryProfileElapsedMs"
+        )
+        self.assertSequenceEqual(
+            elapsed_metrics,
+            (
+                metrics.TestCaseResult(
+                    label="Memory/Tool/MemoryProfileElapsedMs",
+                    unit=metrics.Unit.milliseconds,
+                    values=(500.0,),
+                    doc="Wall-clock time taken by 'ffx profile memory' to complete",
+                ),
+            ),
+        )
+
     def test_capture_abridged(self) -> None:
         abridged_output = MM2_OUTPUT.replace(
             '"ComponentDigest":', '"Summary":', 1
@@ -126,7 +150,7 @@ class ProfileTest(unittest.TestCase):
             )
             return abridged_output
 
-        dut = Mock()
+        dut = mock.Mock()
         dut.ffx.run.side_effect = ffx_run_fake_implementation
         report = profile.capture(
             dut,
@@ -161,7 +185,7 @@ class ProfileTest(unittest.TestCase):
                 raise RuntimeError("Boom")
             return MM2_OUTPUT
 
-        dut = Mock()
+        dut = mock.Mock()
         dut.ffx.run.side_effect = ffx_run_fake_implementation
         report = profile.capture(
             dut, principal_groups={"fxfs": "*/fxfs"}, board_memory=8 * 1024**3
