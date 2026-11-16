@@ -1,4 +1,4 @@
-# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
@@ -29,9 +29,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 fidl("fuchsia.hardware.badblock") {
   sources = [ "bad-block.fidl" ]
-  enable_banjo = true
-  enable_rust = false
-  enable_rust_next = false
   visibility = [
     ":*",
     "//src/devices/block/drivers/ftl:*",
