@@ -1327,9 +1327,9 @@ impl ClientState {
                     MlmeEvent::OnWmmStatusResp { .. } => (),
                     MlmeEvent::DeauthenticateConf { resp } => {
                         warn!(
-                            "Unexpected MLME message while Idle: {:?} for BSSID {:?}",
+                            "Unexpected MLME message while Idle: {:?} for BSSID {}",
                             mlme_event_name(&event),
-                            resp.peer_sta_address
+                            Bssid::from(resp.peer_sta_address)
                         );
                     }
                     _ => warn!("Unexpected MLME message while Idle: {:?}", mlme_event_name(&event)),

@@ -6,6 +6,7 @@ use crate::ap::authenticator::Authenticator;
 use crate::ap::event::*;
 use crate::ap::remote_client::RemoteClient;
 use crate::ap::{Context, RsnCfg, aid};
+use crate::sec_assoc_update_name;
 use anyhow::{ensure, format_err};
 
 use fidl_fuchsia_wlan_ieee80211 as fidl_ieee80211;
@@ -334,7 +335,9 @@ impl RsnaLinkState {
                         self.negotiation_timeout = None;
                     }
                 }
-                update => error!("Unhandled association update: {:?}", update),
+                update => {
+                    error!("Unhandled association update: {:?}", sec_assoc_update_name(update))
+                }
             }
         }
     }

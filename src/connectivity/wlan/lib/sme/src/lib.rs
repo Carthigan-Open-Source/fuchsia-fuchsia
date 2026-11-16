@@ -227,6 +227,20 @@ fn mlme_event_name(event: &MlmeEvent) -> &str {
     }
 }
 
+/// Safely log SecAssocUpdates without printing private information.
+pub(crate) fn sec_assoc_update_name(update: &wlan_rsn::rsna::SecAssocUpdate) -> &'static str {
+    use wlan_rsn::rsna::SecAssocUpdate;
+    match update {
+        SecAssocUpdate::TxEapolKeyFrame { .. } => "TxEapolKeyFrame",
+        SecAssocUpdate::Key(_) => "Key",
+        SecAssocUpdate::Status(_) => "Status",
+        SecAssocUpdate::TxSaeFrame(_) => "TxSaeFrame",
+        SecAssocUpdate::SaeAuthStatus(_) => "SaeAuthStatus",
+        SecAssocUpdate::ScheduleSaeTimeout(_) => "ScheduleSaeTimeout",
+        SecAssocUpdate::TxOwePublicKey { .. } => "TxOwePublicKey",
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("scan end while not scanning")]

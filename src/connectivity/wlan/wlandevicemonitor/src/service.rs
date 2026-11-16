@@ -538,11 +538,11 @@ async fn create_iface(
     if iface_role != role {
         warn!("Created iface has unexpected role: expected {:?}, actual {:?}", role, iface_role);
     }
-    if sta_address != NULL_ADDR && iface_sta_address != sta_address.to_array() {
+    let iface_sta_address = MacAddr::from(iface_sta_address);
+    if sta_address != NULL_ADDR && iface_sta_address != sta_address {
         warn!(
-            "Created iface has unexpected sta_address: expected {:?}, actual {:?}",
-            sta_address.to_array(),
-            iface_sta_address
+            "Created iface has unexpected sta_address: expected {}, actual {}",
+            sta_address, iface_sta_address
         );
     }
 
