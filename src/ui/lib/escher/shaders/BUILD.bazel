@@ -1,0 +1,113 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/packages:resources.bzl",
+    "fuchsia_package_resource_group",
+    "resource_group",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+resource_group(
+    name = "escher_shaders_resources",
+    files = [
+        # Flatland renderer.
+        {
+            "source": "flatland/flat_main.frag",
+            "dest": "data/shaders/flatland/flat_main.frag",
+        },
+        {
+            "source": "flatland/flat_main.vert",
+            "dest": "data/shaders/flatland/flat_main.vert",
+        },
+
+        # Flatland Color Correction.
+        {
+            "source": "flatland/flat_color_correction.frag",
+            "dest": "data/shaders/flatland/flat_color_correction.frag",
+        },
+        {
+            "source": "flatland/flat_color_correction.vert",
+            "dest": "data/shaders/flatland/flat_color_correction.vert",
+        },
+
+        # Paper renderer.
+        {
+            "source": "model_renderer/main.vert",
+            "dest": "data/shaders/model_renderer/main.vert",
+        },
+        {
+            "source": "paper/common/use.glsl",
+            "dest": "data/shaders/paper/common/use.glsl",
+        },
+        {
+            "source": "paper/frag/main_ambient_light.frag",
+            "dest": "data/shaders/paper/frag/main_ambient_light.frag",
+        },
+        {
+            "source": "paper/frag/main_point_light.frag",
+            "dest": "data/shaders/paper/frag/main_point_light.frag",
+        },
+        {
+            "source": "paper/vert/main_shadow_volume_extrude.vert",
+            "dest": "data/shaders/paper/vert/main_shadow_volume_extrude.vert",
+        },
+
+        # Only used by Escher tests.
+        {
+            "source": "test/main.frag",
+            "dest": "data/shaders/test/main.frag",
+        },
+        {
+            "source": "test/shadow_map_generation.frag",
+            "dest": "data/shaders/test/shadow_map_generation.frag",
+        },
+        {
+            "source": "test/shadow_map_lighting.frag",
+            "dest": "data/shaders/test/shadow_map_lighting.frag",
+        },
+    ],
+    visibility = [
+        "//src/ui/lib/escher:__pkg__",
+        "//src/ui/scenic:__pkg__",
+        "//src/ui/tests/scenic-stress-tests:__pkg__",
+    ],
+)
+
+fuchsia_package_resource_group(
+    name = "escher_shaders_spirv_resources",
+    srcs = [
+        # Flatland renderer.
+        "spirv/shaders_flatland_flat_main_frag14695981039346656037.spirv",
+        "spirv/shaders_flatland_flat_main_vert14695981039346656037.spirv",
+
+        # Flatland Color Correction
+        "spirv/shaders_flatland_flat_color_correction_frag14695981039346656037.spirv",
+        "spirv/shaders_flatland_flat_color_correction_vert14695981039346656037.spirv",
+
+        # Paper renderer.
+        "spirv/shaders_model_renderer_main_vert15064700897732225279.spirv",
+        "spirv/shaders_model_renderer_main_vert4304586084079301274.spirv",
+        "spirv/shaders_model_renderer_main_vert7456302057085141907.spirv",
+        "spirv/shaders_paper_frag_main_ambient_light_frag4304586084079301274.spirv",
+        "spirv/shaders_paper_frag_main_ambient_light_frag7456302057085141907.spirv",
+        "spirv/shaders_paper_frag_main_ambient_light_frag9217636760892358205.spirv",
+        "spirv/shaders_paper_frag_main_point_light_frag15064700897732225279.spirv",
+        "spirv/shaders_paper_vert_main_shadow_volume_extrude_vert15276133142244279294.spirv",
+        "spirv/shaders_paper_vert_main_shadow_volume_extrude_vert9217636760892358205.spirv",
+
+        # Tests
+        "spirv/shaders_model_renderer_main_vert12890958529260787213.spirv",
+        "spirv/shaders_test_main_frag12890958529260787213.spirv",
+        "spirv/shaders_test_main_frag4304586084079301274.spirv",
+    ],
+    basename_only = True,
+    dest = "data/shaders",
+    visibility = [
+        "//src/ui/lib/escher:__pkg__",
+        "//src/ui/scenic:__pkg__",
+        "//src/ui/tests/scenic-stress-tests:__pkg__",
+    ],
+)
