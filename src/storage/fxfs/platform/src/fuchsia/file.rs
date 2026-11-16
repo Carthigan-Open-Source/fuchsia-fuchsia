@@ -945,7 +945,7 @@ mod tests {
     use super::FxFile;
     use crate::fuchsia::directory::FxDirectory;
     use crate::fuchsia::node::FxNode;
-    use crate::fuchsia::paged_object_handle::BACKGROUND_FLUSH_THRESHOLD;
+    use crate::fuchsia::paged_object_handle::{BACKGROUND_FLUSH_THRESHOLD, FLUSH_BATCH_SIZE};
     use crate::fuchsia::symlink::FxSymlink;
     use crate::fuchsia::testing::{
         TestFixture, TestFixtureOptions, close_file_checked, open_dir_checked, open_file,
@@ -957,11 +957,15 @@ mod tests {
     use fuchsia_async::{self as fasync, unblock};
     use fuchsia_fs::file;
     use futures::{FutureExt, join};
+    use fxfs::filesystem::SyncOptions;
     use fxfs::fsck::fsck;
     use fxfs::hooks::Hooks;
     use fxfs::object_handle::INVALID_OBJECT_ID;
-    use fxfs::object_store::Timestamp;
-    use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
+    use fxfs::object_store::allocator::max_extent_size_for_block_size;
+    use fxfs::object_store::transaction::{
+        LockKey, Options, TRANSACTION_MAX_JOURNAL_USAGE, lock_keys,
+    };
+    use fxfs::object_store::{Timestamp, journal};
     use fxfs_crypto::WrappingKeyId;
     use rand::{RngExt as _, rng};
     use std::pin::pin;
@@ -4896,6 +4900,241 @@ mod tests {
         // When that fails, we want to make sure that all the dirty pages still get returned to the
         // dirty page tracking and allocator. There is an assert in the `PagedObjectHandle::drop`
         // that will otherwise trigger.
+        fixture.close().await;
+    }
+
+    /// Logical offsets at or above 4 GiB take the full 9 bytes when serialized, which is the
+    /// largest encoding. Writing at this offset makes every logical extent record as big as it
+    /// can be.
+    const FULL_WIDTH_VARINT_OFFSET: u64 = 1 << 32;
+
+    /// The test devices are smaller than 4 GiB, so each device offset is serialized in 5 bytes.
+    /// On a larger device the same offset can take 9 bytes. This is the extra cost per offset.
+    const U64_WIDENING_FROM_U32: u64 = 4;
+
+    async fn write_stream_at_offsets(
+        stream: &zx::Stream,
+        offsets: impl IntoIterator<Item = u64>,
+        data: &[u8],
+    ) {
+        let stream = stream.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let offsets: Vec<u64> = offsets.into_iter().collect();
+        let data = data.to_vec();
+        unblock(move || {
+            for offset in offsets {
+                stream
+                    .write_at(zx::StreamWriteOptions::empty(), offset, &data)
+                    .expect("write_at failed");
+            }
+        })
+        .await;
+    }
+
+    /// Syncs `file` and returns the bytes of journal written by the flush.
+    ///
+    /// Compactions are paused so nothing else lands in the journal during the measurement. The
+    /// filesystem is synced first, so the flush starts at the next journal block boundary. The
+    /// count runs from that boundary to the end of the flush.
+    async fn measure_sync_journal_usage(fixture: &TestFixture, file: &fio::FileProxy) -> u64 {
+        let journal = fixture.fs().journal();
+        journal.pause_compactions().await;
+        fixture
+            .fs()
+            .sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("fs sync failed");
+        let offset_before = fixture.fs().object_manager().last_end_offset();
+        let writer_offset_before = journal::BLOCK_SIZE.align_up(offset_before).unwrap();
+        file.sync().await.unwrap().expect("sync failed");
+        let offset_after = fixture.fs().object_manager().last_end_offset();
+        journal.resume_compactions();
+        offset_after - writer_offset_before
+    }
+
+    #[fuchsia::test]
+    async fn test_max_transaction_size_fragmented_cow_overwrite() {
+        let fixture = TestFixture::open(
+            DeviceHolder::new(FakeDevice::new(32768, 512)),
+            TestFixtureOptions::default(),
+        )
+        .await;
+        let root = fixture.root();
+        let page_size = page_size().get();
+        let pages_per_batch = FLUSH_BATCH_SIZE / page_size;
+        assert_eq!(pages_per_batch, 128);
+
+        // 1. Write 1 MiB (256 pages) to `target` at a 4 GiB offset and sync it. Step 4 overwrites
+        //    every other page, so the old blocks it frees are not adjacent.
+        let (target, target_id) = open_rw_file_and_id(&root, "target").await;
+        let target_stream = target.describe().await.unwrap().stream.unwrap();
+        let batch_buf = vec![0xaa; FLUSH_BATCH_SIZE as usize];
+        for i in 0..2 {
+            write_stream_at_offsets(
+                &target_stream,
+                [FULL_WIDTH_VARINT_OFFSET + i * FLUSH_BATCH_SIZE],
+                &batch_buf,
+            )
+            .await;
+            target.sync().await.unwrap().expect("sync failed");
+        }
+
+        // 2. Write 5 MiB to `donor`, then overwrite every other page. This frees 640 scattered
+        //    4 KiB blocks. They cannot be reused until the next device flush, so for now the
+        //    allocator only has the contiguous free space at the end of the disk.
+        let (donor, _) = open_rw_file_and_id(&root, "donor").await;
+        let donor_stream = donor.describe().await.unwrap().stream.unwrap();
+        for i in 0..10 {
+            write_stream_at_offsets(&donor_stream, [i * FLUSH_BATCH_SIZE], &batch_buf).await;
+            donor.sync().await.unwrap().expect("sync failed");
+        }
+        for batch in 0..5 {
+            let offsets =
+                (0..pages_per_batch).map(|i| (batch * pages_per_batch + i) * 2 * page_size);
+            write_stream_at_offsets(&donor_stream, offsets, &[0xbb]).await;
+            donor.sync().await.unwrap().expect("sync failed");
+        }
+
+        // 3. Fill the disk with `sponge`, leaving 1 MiB free. This uses up the contiguous space at
+        //    the end of the disk and forces a device flush, which releases the scattered blocks
+        //    from step 2. After this, the only free space left is isolated 4 KiB holes.
+        let (sponge, _) = open_rw_file_and_id(&root, "sponge").await;
+        let (status, info) = root.query_filesystem().await.expect("query_filesystem failed");
+        Status::ok(status).expect("query_filesystem status failed");
+        let info = info.unwrap();
+        let free_bytes = info.total_bytes - info.used_bytes;
+        let target_needed = 2 * FLUSH_BATCH_SIZE;
+        sponge
+            .allocate(0, free_bytes - target_needed, fio::AllocateMode::empty())
+            .await
+            .unwrap()
+            .expect("allocate failed");
+
+        // 4. Overwrite every other page of `target` (128 pages, one full flush batch) and sync.
+        //    Each page needs its own new block and frees its own old block, so one transaction
+        //    records 128 separate allocations, frees, extents and checksums.
+        let even_offsets =
+            (0..pages_per_batch).map(|i| FULL_WIDTH_VARINT_OFFSET + i * 2 * page_size);
+        write_stream_at_offsets(&target_stream, even_offsets, &[0xcc]).await;
+
+        let txn_journal_usage = measure_sync_journal_usage(&fixture, &target).await;
+
+        // Check that the file really is 256 separate one-page extents, and that none of the 128
+        // new blocks are next to each other on disk.
+        let extents = cached_node::<FxFile>(&fixture, target_id)
+            .handle()
+            .uncached_handle()
+            .device_extents()
+            .await
+            .expect("device_extents failed");
+        assert_eq!(extents.len(), (pages_per_batch * 2) as usize);
+        assert!(extents.iter().all(|e| e.length() == page_size));
+        let mut even_device_ranges: Vec<_> =
+            extents.iter().step_by(2).map(|e| e.device_range().clone()).collect();
+        even_device_ranges.sort_by_key(|r| r.start);
+        assert!(
+            even_device_ranges.windows(2).all(|w| w[0].end < w[1].start),
+            "Expected the 128 new blocks to be non-adjacent on disk",
+        );
+
+        // Each page writes 7 device offsets, and each would grow on a disk larger than 4 GiB. The
+        // limit must still hold with that growth added, and with a full block of padding on top.
+        let device_offset_widening = pages_per_batch * 7 * U64_WIDENING_FROM_U32;
+        assert!(
+            txn_journal_usage > 12_000,
+            "Expected the CoW flush to use over 12 KB of journal, got {txn_journal_usage}",
+        );
+        assert!(
+            txn_journal_usage + device_offset_widening + journal::BLOCK_SIZE.get()
+                <= TRANSACTION_MAX_JOURNAL_USAGE,
+            "journal usage {txn_journal_usage} plus offset growth {device_offset_widening} \
+             plus padding is over the limit of {TRANSACTION_MAX_JOURNAL_USAGE}",
+        );
+
+        close_file_checked(target).await;
+        close_file_checked(donor).await;
+        close_file_checked(sponge).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_max_transaction_size_overwrite_partial_flush() {
+        // The allocator hands out free space in 2 MiB chunks. Each 448-block extent takes one
+        // chunk and leaves a small hole behind. The device is 264 MiB so that, after filesystem
+        // metadata, there are still enough whole chunks for all 128 extents.
+        let fixture = TestFixture::open(
+            DeviceHolder::new(FakeDevice::new(67584, 4096)),
+            TestFixtureOptions::default(),
+        )
+        .await;
+        let root = fixture.root();
+        let page_size = page_size().get();
+        let pages_per_batch = FLUSH_BATCH_SIZE / page_size;
+        assert_eq!(pages_per_batch, 128);
+
+        // With 4 KiB blocks, the largest extent the allocator creates is 448 blocks. These extents
+        // are never merged, so allocating 128 of them at a 4 GiB offset gives 128 separate
+        // OverwritePartial extents, each as large as possible.
+        let extent_bytes = max_extent_size_for_block_size(fixture.fs().block_size());
+        let max_extent_blocks = extent_bytes / page_size;
+        assert_eq!(max_extent_blocks, 448);
+
+        let (file, file_id) = open_rw_file_and_id(&root, "overwrite_file").await;
+        file.allocate(
+            FULL_WIDTH_VARINT_OFFSET,
+            pages_per_batch * extent_bytes,
+            fio::AllocateMode::empty(),
+        )
+        .await
+        .unwrap()
+        .expect("allocate failed");
+
+        // Each extent tracks which blocks have been written using a bitmap of 14 32-bit words.
+        // A word with its top bit set takes the most space to serialize. Write the last block
+        // covered by each word so every bitmap is as large as possible. Most blocks stay
+        // unwritten, so the extents remain OverwritePartial.
+        let stream = file.describe().await.unwrap().stream.unwrap();
+        for w in 0..(max_extent_blocks / 32) {
+            let offsets = (0..pages_per_batch)
+                .map(|i| FULL_WIDTH_VARINT_OFFSET + i * extent_bytes + (w * 32 + 31) * page_size);
+            write_stream_at_offsets(&stream, offsets, &[0xee]).await;
+            file.sync().await.unwrap().expect("sync failed");
+        }
+
+        // Write the first block of each extent (128 pages, one full flush batch) and sync. One
+        // transaction then rewrites all 128 large bitmaps and adds 128 checksum records.
+        let first_block_offsets =
+            (0..pages_per_batch).map(|i| FULL_WIDTH_VARINT_OFFSET + i * extent_bytes);
+        write_stream_at_offsets(&stream, first_block_offsets, &[0xdd]).await;
+
+        let txn_journal_usage = measure_sync_journal_usage(&fixture, &file).await;
+
+        // Check that the file is still 128 separate 448-block extents.
+        let extents = cached_node::<FxFile>(&fixture, file_id)
+            .handle()
+            .uncached_handle()
+            .device_extents()
+            .await
+            .expect("device_extents failed");
+        assert_eq!(extents.len(), pages_per_batch as usize);
+        assert!(extents.iter().all(|e| e.length() == extent_bytes));
+
+        // Each extent writes 3 device offsets, and each would grow on a disk larger than 4 GiB.
+        // The limit must still hold with that growth added, and with a full block of padding on
+        // top.
+        let device_offset_widening = pages_per_batch * 3 * U64_WIDENING_FROM_U32;
+        assert!(
+            txn_journal_usage > 16_000,
+            "Expected the OverwritePartial flush to use over 16 KB of journal, got \
+             {txn_journal_usage}",
+        );
+        assert!(
+            txn_journal_usage + device_offset_widening + journal::BLOCK_SIZE.get()
+                <= TRANSACTION_MAX_JOURNAL_USAGE,
+            "journal usage {txn_journal_usage} plus offset growth {device_offset_widening} \
+             plus padding is over the limit of {TRANSACTION_MAX_JOURNAL_USAGE}",
+        );
+
+        close_file_checked(file).await;
         fixture.close().await;
     }
 }
