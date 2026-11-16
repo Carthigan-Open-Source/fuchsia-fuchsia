@@ -47,6 +47,7 @@ class TestSection:
     path: str | None = None
 
     # Experimental host binary paths for test components
+    # TODO(https://fxbug.dev/555387345): remove references to new_path
     new_path: str | None = None
 
     # If the test is a device tests, this is the argument to pass to

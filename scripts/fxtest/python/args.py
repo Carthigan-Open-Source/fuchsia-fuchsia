@@ -20,6 +20,12 @@ import termout
 import selection_action
 
 LOG_TO_STDOUT_OPTION = "-"
+DEPRECATED_FLAGS = {
+    "--use-test-pilot",
+}
+REMOVED_FLAGS = {
+    "--no-use-test-pilot",
+}
 
 
 class PrevOption(enum.StrEnum):
@@ -120,7 +126,6 @@ class Flags:
     agent_debugging_mode: bool
     profiler: bool
     profiler_config: str | None
-    use_test_pilot: bool
     extra_args: typing.List[str]
     env: typing.List[str]
     allow_temporary_package_server: bool
@@ -429,6 +434,13 @@ def parse_args(
             cli_args[:extra_index],
             cli_args[extra_index + 1 :],
         )
+
+    for arg in cli_args:
+        if arg in DEPRECATED_FLAGS:
+            print(f"WARNING: {arg} is deprecated.", file=sys.stderr)
+        elif arg in REMOVED_FLAGS:
+            raise argparse.ArgumentError(None, f"{arg} has been removed.")
+    cli_args = [arg for arg in cli_args if arg not in DEPRECATED_FLAGS]
 
     show_advanced_help = "--help-advanced" in cli_args
 
@@ -886,15 +898,6 @@ def parse_args(
         action=argparse.BooleanOptionalAction,
         help="Perform preflight device reachability and emulator checks before running tests. Use --no-preflight to skip these checks for faster startup when the device is already running. Default is True.",
         default=True,
-    )
-
-    execution.add_argument(
-        "--use-test-pilot",
-        action=argparse.BooleanOptionalAction,
-        help=adv_help(
-            """Run test components using test-pilot. Note: this flag is experimental"""
-        ),
-        default=False,
     )
 
     output = parser.add_argument_group("Output Options")

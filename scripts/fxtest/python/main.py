@@ -1967,9 +1967,7 @@ class AsyncMain:
             return False
 
         device_environment: environment.DeviceEnvironment | None = None
-        if tests.has_device_test() and (
-            tests.has_e2e_test() or flags.use_test_pilot
-        ):
+        if tests.has_device_test():
             try:
                 device_environment = (
                     await execution.get_device_environment_from_exec_env(

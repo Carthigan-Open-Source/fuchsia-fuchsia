@@ -341,14 +341,18 @@ class TestArgs(unittest.TestCase):
         self.assertEqual(flags.e2e, True)
         self.assertEqual(flags.only_e2e, True)
 
-    def test_use_test_pilot(self) -> None:
-        flags = args.parse_args(["--use-test-pilot"])
-        flags.validate()
-        self.assertEqual(flags.use_test_pilot, True)
+    def test_deprecated_and_removed_flags(self) -> None:
+        import contextlib
+        import io
 
-        flags = args.parse_args([])
-        flags.validate()
-        self.assertEqual(flags.use_test_pilot, False)
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            flags = args.parse_args(["--use-test-pilot"])
+            flags.validate()
+        self.assertIn("deprecated", stderr_buf.getvalue())
+
+        with self.assertRaises(argparse.ArgumentError):
+            args.parse_args(["--no-use-test-pilot"])
 
     def test_profiler(self) -> None:
         # Default is off, with no extra `ffx profiler` arguments.

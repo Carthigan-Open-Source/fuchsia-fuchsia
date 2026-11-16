@@ -781,10 +781,7 @@ class TestExecution:
             True if experimental flag is enabled and the test supports new
             interface.
         """
-        return (
-            self._flags.use_test_pilot
-            and self._test.build.test.new_path is not None
-        )
+        return self._test.build.test.new_path is not None
 
     def _calculate_timeout(self) -> float | None:
         # Use the config/default timeout if not specified on the command line. If a zero timeout

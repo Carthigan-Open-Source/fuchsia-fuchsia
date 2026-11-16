@@ -4558,7 +4558,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_device_environment_only_queried_for_e2e_or_test_pilot(
         self,
     ) -> None:
-        """Test that get_device_environment_from_exec_env is skipped for standard device tests."""
+        """Test that get_device_environment_from_exec_env is skipped for host tests and queried for device and E2E tests."""
         self._mock_run_command(0)
         self._mock_has_package_server_connected_to_device(True)
         self._mock_has_tests_in_base([])
@@ -4569,12 +4569,20 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-        # Standard device test (no e2e, no test-pilot) should not query DeviceEnvironment.
+        # Host test (no device, no e2e) should not query DeviceEnvironment.
+        ret = await main.async_main_wrapper(
+            args.parse_args(["--simple", "--no-build", "--host"])
+        )
+        self.assertEqual(ret, 0)
+        mock_get_dev_env.assert_not_awaited()
+
+        # Standard device test (uses test-pilot) should query DeviceEnvironment.
+        mock_get_dev_env.reset_mock()
         ret = await main.async_main_wrapper(
             args.parse_args(["--simple", "--no-build", "--device"])
         )
         self.assertEqual(ret, 0)
-        mock_get_dev_env.assert_not_awaited()
+        mock_get_dev_env.assert_awaited_once()
 
         # E2E test run should query DeviceEnvironment.
         mock_get_dev_env.reset_mock()

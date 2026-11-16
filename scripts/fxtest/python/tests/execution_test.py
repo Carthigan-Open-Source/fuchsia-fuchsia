@@ -446,7 +446,7 @@ class TestExecution(unittest.IsolatedAsyncioTestCase):
                 ),
             ),
             exec_env,
-            args.parse_args(["--use-test-pilot", "--", "--some_extra_arg"]),
+            args.parse_args(["--", "--some_extra_arg"]),
         )
 
         command_line = test.command_line()
@@ -469,56 +469,6 @@ class TestExecution(unittest.IsolatedAsyncioTestCase):
             "FUCHSIA_CUSTOM_TEST_ARGS": "--some_extra_arg",
         }
         self.assertTrue(expected_env_subset.items() <= env.items())
-
-        # without --use-test-pilot flag
-        test = execution.TestExecution(
-            test_list_file.Test(
-                tests_json_file.TestEntry(
-                    tests_json_file.TestSection(
-                        "foo",
-                        "//foo",
-                        "fuchsia",
-                        new_path="bin/test_component_wrapper.sh",
-                    )
-                ),
-                test_list_file.TestListEntry(
-                    "foo",
-                    [],
-                    test_list_file.TestListExecutionEntry(
-                        "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
-                        realm="foo_tests",
-                        max_severity_logs="INFO",
-                        min_severity_logs="TRACE",
-                    ),
-                ),
-            ),
-            exec_env,
-            args.parse_args(
-                ["--no-use-package-hash", "--", "--some_extra_arg"]
-            ),
-        )
-
-        command_line = test.command_line()
-        self.assertContainsSublist(
-            [
-                "fx",
-                "--dir",
-                "/out/fuchsia",
-                "ffx",
-                "test",
-                "run",
-                "--realm",
-                "foo_tests",
-            ],
-            command_line,
-        )
-        self.assertContainsSublist(
-            ["fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm"], command_line
-        )
-
-        self.assertContainsSublist(["--", "--some_extra_arg"], command_line)
-
-        self.assertIsNone(test.environment())
 
     # TODO(b/444203259): Failing on debian 12 Linux. Re-enable once a fix is implemented.
     # async def test_test_execution_host(self) -> None:
