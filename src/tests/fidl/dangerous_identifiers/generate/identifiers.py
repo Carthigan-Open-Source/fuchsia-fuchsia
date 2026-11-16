@@ -140,20 +140,7 @@ IDENTIFIERS = [
     Identifier("handles"),
     Identifier("has_invalid_tag"),
     Identifier("hash_code"),
-    # TODO(https://fxbug.dev/383345297): Fix header shadowing in fidlgen_cpp txn ctors.
-    Identifier(
-        "header",
-        [
-            Deny(
-                bindings=["llcpp"],
-                uses=[
-                    "method.event.arguments",
-                    "method.request.arguments",
-                    "method.response.arguments",
-                ],
-            )
-        ],
-    ),
+    Identifier("header"),
     Identifier("if", RUST_KEYWORD),
     Identifier("impl", RUST_KEYWORD),
     Identifier("implements"),
