@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 #include <fcntl.h>
+#include <lib/fit/defer.h>
 #include <sys/mount.h>
 #include <unistd.h>
 
@@ -10,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gmock/gmock.h>
@@ -167,4 +169,38 @@ TEST_F(TracefsTest, BufferSizeKbReadWrite) {
   EXPECT_LE(*size_2048, 2112u);
 
   ASSERT_TRUE(WriteString(Path("tracing_on"), "0\n"));
+}
+
+TEST_F(TracefsTest, TracePipeRawReadsPartialPage) {
+  ASSERT_TRUE(WriteString(Path("tracing_on"), "1\n"));
+  auto stop_tracing = fit::defer([this] { WriteString(Path("tracing_on"), "0\n"); });
+
+  // One small event leaves the page it lands on far from full.
+  constexpr std::string_view kMarker = "trace_pipe_raw_partial_page_marker";
+  {
+    fbl::unique_fd fd = OpenForWrite(Path("trace_marker"));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(write(fd.get(), kMarker.data(), kMarker.size()),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kMarker.size())));
+  }
+
+  // The event can be on any CPU's buffer. Drain every buffer until it is empty.
+  std::vector<std::string> cpus;
+  ASSERT_TRUE(files::ReadDirContents(Path("per_cpu"), &cpus));
+  std::vector<char> page(static_cast<size_t>(sysconf(_SC_PAGESIZE)));
+  bool found = false;
+  for (const std::string& cpu : cpus) {
+    if (cpu == "." || cpu == "..") {
+      continue;
+    }
+    std::string path = Path("per_cpu/" + cpu + "/trace_pipe_raw");
+    fbl::unique_fd fd(open(path.c_str(), O_RDONLY | O_NONBLOCK));
+    ASSERT_TRUE(fd.is_valid()) << path << ": " << strerror(errno);
+    ssize_t bytes_read;
+    while ((bytes_read = read(fd.get(), page.data(), page.size())) > 0) {
+      found |= std::string_view(page.data(), bytes_read).find(kMarker) != std::string_view::npos;
+    }
+    EXPECT_THAT(bytes_read, SyscallFailsWithErrno(EAGAIN)) << path;
+  }
+  EXPECT_TRUE(found) << "no trace_pipe_raw read returned the partial page with the marker";
 }

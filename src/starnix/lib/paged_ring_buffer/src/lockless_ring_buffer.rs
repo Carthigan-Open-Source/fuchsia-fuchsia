@@ -260,9 +260,10 @@ impl Drop for ActiveWriter<'_> {
     }
 }
 
-/// Shows that the caller found a page closed to new claims: `Node::try_join()` refused the page,
-/// or `ActiveWriter::finalize_and_leave()` closed it. `advance_to_next_page()` requires one, so
-/// the tail never leaves a page that no writer closed.
+/// Proof token showing that the caller found a page closed to new claims because
+/// `Node::try_join()` refused the page or `ActiveWriter::finalize_and_leave()` closed the page.
+/// `advance_to_next_page()` and `move_tail_to_free_page()` require a `PageClosed` value, so the
+/// tail moves off a page only after a writer or the reader has closed that page.
 #[derive(Debug)]
 struct PageClosed(());
 
@@ -273,9 +274,9 @@ mod test_hooks {
     use super::LocklessRingBuffer;
     use std::cell::RefCell;
 
-    /// Points in `reserve()`, `try_reserve_on_page()`, `try_overwrite_head_page()` and
-    /// `swap_reader_page()` where a test can run code, to force an interleaving that another thread
-    /// would otherwise have to hit by chance.
+    /// Points in `reserve()`, `try_reserve_on_page()`, `try_overwrite_head_page()`,
+    /// `try_close_and_advance_tail()`, and `swap_reader_page()` where a test can run code, to
+    /// force an interleaving that another thread would otherwise have to hit by chance.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum TestHook {
         /// In `try_reserve_on_page()`, after the claim is sized and before its CAS.
@@ -283,13 +284,19 @@ mod test_hooks {
         /// In `try_reserve_on_page()`, after the claim CAS succeeds and before the record is
         /// stamped.
         AfterClaim,
-        /// In `reserve()`, after the join increment succeeds and before the `tail_page` re-check.
+        /// In `reserve()` and `try_close_and_advance_tail()`, after `try_join()` succeeds and
+        /// before the `tail_page` re-check.
         AfterJoin,
+        /// In `try_close_and_advance_tail()`, after the last `tail_page` check and before the
+        /// `tail_node.next` load.
+        BeforeCloseNextLoad,
         /// In `try_overwrite_head_page()`, before the lock CAS on `tail_node.next`.
         BeforeOverwriteLock,
         /// In `try_overwrite_head_page()`, after the unlock of `tail_node.next` and before the
         /// `FLAG_HEADER` store that publishes the new head link.
         BeforeOverwritePublish,
+        /// In `swap_reader_page()`, after `head_page` is loaded and before `tail_page` is loaded.
+        AfterHeadLoad,
         /// In `swap_reader_page()`, after the checks before the lock and before taking it.
         BeforeSwapLock,
         /// In `swap_reader_page()`, after the reader page is linked in and before `head_page` is
@@ -950,25 +957,31 @@ impl LocklessRingBuffer {
             }
         }
 
+        self.move_tail_to_free_page(tail_val, next_idx, _closed);
+        AdvanceResult::Advanced
+    }
+
+    /// Moves `tail_page` from `tail_val` to `next_idx`, the free page that the `FLAG_NORMAL` link
+    /// of the tail page names. Does nothing if `tail_val` is stale.
+    fn move_tail_to_free_page(&self, tail_val: TailVal, next_idx: usize, _closed: PageClosed) {
         // The CAS succeeds only while `tail_page` equals `tail_val`. Then the `FLAG_NORMAL` link
-        // loaded above names a free page, which `swap_reader_page()` or
+        // the caller loaded names a free page, which `swap_reader_page()` or
         // `try_overwrite_head_page()` reset before linking it in, or `new()` or `enable()` reset.
         // If the CAS fails, another thread moved the tail, and this thread has nothing to undo.
         // - Release: a writer whose `tail_page.load(Acquire)` in `reserve()` reads the new value
         //   synchronizes-with this CAS. The thread that reset `nodes[next_idx]` did so before its
-        //   Release store of the `FLAG_NORMAL` link, and the Acquire load of `tail_node.next` above
-        //   read that link, so such a writer also sees the reset. `new()` and `enable()` publish
-        //   their resets through `ref_count` instead.
-        // - No Acquire: this function reads nothing after the CAS, and the caller loads
+        //   Release store of the `FLAG_NORMAL` link, and the caller's Acquire load of
+        //   `tail_node.next` read that link, so such a writer also sees the reset. `new()` and
+        //   `enable()` publish their resets through `ref_count` instead.
+        // - No Acquire: this function reads nothing after the CAS, and every caller loads
         //   `tail_page` again with Acquire before it uses the new tail.
-        // Strong CAS: a spurious failure would cost another pass through `reserve()`.
+        // Strong CAS: a spurious failure would cost the caller another pass.
         let _ = self.tail_page.compare_exchange(
             tail_val,
             tail_val.next(next_idx),
             Ordering::Release,
             Ordering::Relaxed,
         );
-        AdvanceResult::Advanced
     }
 
     /// Reserves `size` bytes for a record.
@@ -1141,10 +1154,107 @@ impl LocklessRingBuffer {
         reservation.release();
     }
 
+    /// Closes an idle, non-empty tail page when `head_page` equals `tail_val`'s index and moves
+    /// `tail_page` to the next page. Returns `true` if `head_page` or `tail_page` moved so the
+    /// caller should retry.
+    fn try_close_and_advance_tail(&self, tail_val: TailVal) -> bool {
+        let tail_idx = tail_val.index() as usize;
+        let tail_node = &self.nodes[tail_idx];
+
+        // Acquire: ensures that if `head_now` equals `tail_idx` and a later `tail_page` load here
+        // returns `tail_val`, then `head_page` held `tail_idx` while `tail_page` held `tail_val`.
+        //   1. An overwriter that moved `head_page` off `tail_idx` before `tail_page` reached
+        //      `tail_val` stored `head_page` before releasing the link that let `tail_page` reach
+        //      `tail_val`. `swap_reader_page()`'s Acquire `tail_page` load synchronizes-with the
+        //      `tail_page` CAS, so that `head_page` store happens-before the load below and
+        //      `head_now` returns that store or a later one by coherence.
+        //   2. An overwriter that moved `head_page` back to `tail_idx` either closed `tail_node`
+        //      while `tail_page` held `tail_val` in a 2-node circle, or saw `tail_page` past
+        //      `tail_val` before its Release store of `head_page`. In the second case the Acquire
+        //      load below synchronizes-with that store, so later `tail_page` loads here return a
+        //      value past `tail_val` by coherence.
+        let head_now = Node::get_index(self.head_page.load(Ordering::Acquire));
+        if head_now != tail_idx {
+            return true;
+        }
+
+        // Relaxed loads: `swap_reader_page()` skips `head_node` while a writer is active, and
+        // every `commit()` completed before `read()` entered is visible to both loads below:
+        //   1. Writer W claims space in `write_offset`, writes its record, and calls `commit()`,
+        //      which decrements `active_writers` when its `ActiveWriter` drops and then
+        //      decrements `ref_count` with Release ordering.
+        //   2. `read()` increments `ref_count` with Acquire ordering, synchronizing-with step 1
+        //      through the release sequence of `ref_count` read-modify-writes since `enable()`, so
+        //      step 1's claim and `active_writers` decrement happen-before both loads and are
+        //      visible by coherence.
+        // So a writer that finished before `read()` entered never makes this read report Nothing
+        // ready. A load that returns state from a later use of `tail_node` only makes this read
+        // report Nothing ready. The reader has changed nothing, and the next read retries.
+        if Node::unsealed(tail_node.write_offset.load(Ordering::Relaxed))
+            == LocklessRingBuffer::PAGE_HEADER_SIZE
+            || (tail_node.active_writers.load(Ordering::Relaxed) & ACTIVE_WRITERS_MASK) != 0
+        {
+            return self.tail_page.load(Ordering::Relaxed) != tail_val;
+        }
+
+        let closed = match tail_node.try_join() {
+            Err(closed) => closed,
+            Ok(writer) => {
+                #[cfg(test)]
+                test_hooks::run_test_hook(test_hooks::TestHook::AfterJoin, self);
+
+                // Relaxed: `swap_reader_page()`'s Acquire `tail_page` load rules out older values
+                // by read-read coherence, and `writer`'s Acquire join synchronizes-with any later
+                // reset of `tail_node`, which loaded a newer `tail_page` first.
+                if self.tail_page.load(Ordering::Relaxed) != tail_val {
+                    return true;
+                }
+                // Relaxed: `writer`'s Acquire join synchronizes-with the Release store of
+                // `PAGE_ACTIVE_BIT` that reset `tail_node`, ordering the `write_offset` reset
+                // before this load.
+                if Node::unsealed(tail_node.write_offset.load(Ordering::Relaxed))
+                    == LocklessRingBuffer::PAGE_HEADER_SIZE
+                {
+                    return false;
+                }
+                writer.finalize_and_leave()
+            }
+        };
+
+        // Relaxed: short-circuits when another thread already moved `tail_page` past `tail_val`.
+        if self.tail_page.load(Ordering::Relaxed) != tail_val {
+            return true;
+        }
+
+        #[cfg(test)]
+        test_hooks::run_test_hook(test_hooks::TestHook::BeforeCloseNextLoad, self);
+
+        // Acquire: synchronizes-with the Release store of the `FLAG_NORMAL` link in
+        // `swap_reader_page()` or `try_overwrite_head_page()`, which reset the successor before
+        // storing the link, as `move_tail_to_free_page()` requires. Closing the tail resets no
+        // page. With any other flag, this thread does not move the tail:
+        //   - `FLAG_HEADER`: an overwriter dropped `tail_node` as the head, which it does only
+        //     while its tail is on the page before `tail_node`, so `tail_page` moved past
+        //     `tail_val`.
+        //   - `FLAG_UPDATE`: either `tail_page` moved past `tail_val`, or, in a 2-node circle, an
+        //     overwriter has made `tail_node` the head and has not yet unlocked `tail_node.next`.
+        //     That overwriter moves the tail itself.
+        let next_val = tail_node.next.load(Ordering::Acquire);
+        if Node::get_flags(next_val) == FLAG_NORMAL {
+            self.move_tail_to_free_page(tail_val, Node::get_index(next_val), closed);
+            return true;
+        }
+        // Relaxed: both flags need an active overwriter. A stale `tail_val` only makes this read
+        // report Nothing ready, and the next read retries.
+        self.tail_page.load(Ordering::Relaxed) != tail_val
+    }
+
     fn swap_reader_page(&self) -> Option<usize> {
         loop {
             let head_val = self.head_page.load(Ordering::Acquire);
             let head_idx = Node::get_index(head_val);
+            #[cfg(test)]
+            test_hooks::run_test_hook(test_hooks::TestHook::AfterHeadLoad, self);
             // Acquire: if the `tail_page` load below returns a value whose index is not `head_idx`,
             // the load synchronizes-with the thread that moved the tail off `head_node`. Step 1a
             // of the proof at the `current_writers` load relies on the Acquire. The thread that
@@ -1155,7 +1265,9 @@ impl LocklessRingBuffer {
             let tail_val = self.tail_page.load(Ordering::Acquire);
             let tail_idx = tail_val.index() as usize;
             if head_idx == tail_idx {
-                // Ring is empty or we are writing to the only page.
+                if self.try_close_and_advance_tail(tail_val) {
+                    continue;
+                }
                 return None;
             }
             let head_node = &self.nodes[head_idx];
@@ -1239,8 +1351,8 @@ impl LocklessRingBuffer {
                 head_node.page_data.read_at(LocklessRingBuffer::DATA_SIZE_OFFSET, &mut size_bytes);
                 let size = u64::from_le_bytes(size_bytes);
                 // A closed page holds at least one record: a writer closes a page only when its
-                // record doesn't fit, and `reserve()` rejects records that don't fit on an empty
-                // page.
+                // record doesn't fit, `reserve()` rejects records that don't fit on an empty
+                // page, and the reader closes a page only after seeing a claim on it while joined.
                 debug_assert_ne!(size, 0, "closed head page {head_idx} has data_size 0");
 
                 let next_val = head_node.next.load(Ordering::Acquire);
@@ -1520,7 +1632,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
 
     /// An `OutputBuffer` that collects what is written into a `Vec`, in place of starnix_core's
     /// `VecOutputBuffer`.
@@ -1574,6 +1686,29 @@ mod tests {
         reserve_at(buffer, size, zx::BootInstant::from_nanos(now as i64))
     }
 
+    /// Calls `reserve()` on a ring without overwrite and retries transient `ENOSPC` errors:
+    /// - Writers can catch up to the head page before the reader swaps a page out.
+    /// - The spurious `ENOSPC` of https://fxbug.dev/575881233: a writer preempted in
+    ///   `advance_to_next_page()` can see `FLAG_HEADER` after the reader takes the closed tail
+    ///   page and puts it back before the head. A retry reloads `tail_page`.
+    fn reserve_retrying_enospc(
+        buffer: &LocklessRingBuffer,
+        size: usize,
+    ) -> (Reservation<'_>, zx::BootInstant, zx::Duration<zx::BootTimeline>) {
+        for _ in 0..100 {
+            match buffer.reserve(size) {
+                Ok(r) => return r,
+                Err(e) if e == starnix_uapi::errno!(ENOSPC) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => panic!("Unexpected error: {:?}", e),
+            }
+        }
+        panic!(
+            "LocklessRingBuffer: ENOSPC transient limit exceeded (100ms). Reader may have hung."
+        );
+    }
+
     /// Writes a variable-length ftrace data record (`type_or_length == 0`) into `res`.
     fn write_ftrace_record(res: &Reservation<'_>, payload: &[u8]) {
         assert_eq!(res.size, 8 + payload.len());
@@ -1624,20 +1759,14 @@ mod tests {
     /// of the records that follow a `TIME_STAMP` record.
     fn read_ftrace_pages(buffer: &LocklessRingBuffer) -> Vec<(Vec<DecodedRecord>, Vec<usize>)> {
         let mut pages = vec![];
-        let read_all = |pages: &mut Vec<_>| loop {
+        loop {
             let mut dest = VecOutputBuffer::new((*PAGE_SIZE) as usize);
             match buffer.read(&mut dest) {
                 Ok(_) => pages.push(decode_ftrace_page(dest.data())),
                 Err(e) if e == errno!(EAGAIN) => break,
                 Err(e) => panic!("read failed: {e:?}"),
             }
-        };
-        read_all(&mut pages);
-        // A record that fills a page moves the tail off the last page, so it can be read too.
-        let max_payload = (*PAGE_SIZE) as usize - LocklessRingBuffer::PAGE_HEADER_SIZE;
-        let (res, _, _) = reserve_without_gap(buffer, max_payload).unwrap();
-        buffer.commit(res);
-        read_all(&mut pages);
+        }
         pages
     }
 
@@ -1823,17 +1952,15 @@ mod tests {
                 .unwrap();
         let page_size = (*PAGE_SIZE) as usize;
 
-        // Fill Node 0 exactly. Only a writer whose reservation fails finalizes a page, so the
-        // commit leaves Node 0 open and unsealed even though it has no room left.
+        // Fill Node 0 exactly. Committing a fitting record does not finalize the page, so Node 0
+        // remains open and unsealed until a failed claim or a `read()` call closes Node 0.
         let (res, _, _) = buffer.reserve(page_size - LocklessRingBuffer::PAGE_HEADER_SIZE).unwrap();
         buffer.commit(res);
         assert_eq!(buffer.nodes[0].active_writers.load(Ordering::Relaxed), PAGE_ACTIVE_BIT);
         assert_eq!(buffer.nodes[0].write_offset.load(Ordering::Relaxed), page_size);
-        // Not readable yet, but only because Node 0 is still the tail: `swap_reader_page()` never
-        // takes the tail page, finalized or not, so leaving it open delays no read.
-        assert_eq!(buffer.swap_reader_page(), None);
 
-        // The next reservation fails on Node 0, finalizes it, and lands on Node 1.
+        // Without an intervening read, the next reservation fails on Node 0, finalizes Node 0,
+        // and lands on Node 1.
         let (res, _, _) = buffer.reserve(32).unwrap();
         assert_eq!(res.node_idx, 1);
         buffer.commit(res);
@@ -2498,6 +2625,7 @@ mod tests {
             let mut dest = VecOutputBuffer::new((*PAGE_SIZE) as usize);
             let mut consecutive_eagain = 0;
             loop {
+                let done_before_read = writers_done_reader.load(Ordering::Acquire);
                 dest.reset();
                 match buffer_reader.read(&mut dest) {
                     Ok(bytes_read) => {
@@ -2539,11 +2667,12 @@ mod tests {
                         }
                     }
                     Err(e) if e == starnix_uapi::errno!(EAGAIN) => {
-                        if writers_done_reader.load(Ordering::Acquire) {
+                        if done_before_read {
                             let head_val = buffer_reader.head_page.load(Ordering::Relaxed);
                             let tail_val = buffer_reader.tail_page.load(Ordering::Relaxed);
-                            // If the writers are done and the reader has caught up to the tail page
-                            // index, all readable pages have been drained, so we break the loop.
+                            // Once `done_before_read` is true, every writer committed before this
+                            // `read()` started, so `EAGAIN` with `head_page` on `tail_page` means
+                            // all pages including the final partial tail page have been drained.
                             if Node::get_index(head_val) == tail_val.index() as usize {
                                 break;
                             }
@@ -2597,10 +2726,10 @@ mod tests {
         let num_threads = 4;
         let msgs_per_thread = 64;
         // 4 threads * 64 msgs * 32 bytes = 8192 bytes.
-        // Each page can hold (4096 - 16) / 32 = 127 msgs (with 16 bytes unused at the end).
-        // 256 msgs will take 2 full pages (254 msgs) + 2 msgs on a 3rd page.
+        // Each page holds (4096 - 16) / 32 = 127 msgs, and a concurrent reader can close a partial
+        // tail page mid-run, so use 5 pages (4 circle pages).
         let buffer = Arc::new(
-            LocklessRingBuffer::new(4 * (*PAGE_SIZE) as usize, false, fuchsia_trace::Id::new())
+            LocklessRingBuffer::new(5 * (*PAGE_SIZE) as usize, false, fuchsia_trace::Id::new())
                 .unwrap(),
         );
         let writers_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2616,7 +2745,8 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(10 + thread_index as u64));
                 for _ in 0..msgs_per_thread {
                     // Reserve exactly TestMessage::SIZE bytes
-                    let (res, now, delta) = buffer_clone.reserve(TestMessage::SIZE).unwrap();
+                    let (res, now, delta) =
+                        reserve_retrying_enospc(&buffer_clone, TestMessage::SIZE);
                     let msg = TestMessage {
                         thread_index,
                         timestamp_nanos: now.into_nanos() as u64,
@@ -2637,10 +2767,10 @@ mod tests {
         let all_messages = reader_handle.join().unwrap();
         // Check the messages
         check_all_message_data(&all_messages, num_threads);
-        // Trailing messages might remain on the final unfinalized tail page. We expect between 250 and 256 messages to be successfully read.
-        assert!(
-            all_messages.len() >= 250 && all_messages.len() <= 256,
-            "Expected between 250 and 256 messages, got {}",
+        assert_eq!(
+            all_messages.len(),
+            256,
+            "Expected all 256 messages, got {}",
             all_messages.len()
         );
     }
@@ -2690,8 +2820,8 @@ mod tests {
         check_all_message_data(&all_messages, num_threads);
         assert_eq!(
             all_messages.len(),
-            254,
-            "Expected exactly 254 messages, got {}",
+            256,
+            "Expected all 256 messages, got {}",
             all_messages.len()
         );
     }
@@ -2723,24 +2853,8 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(10 + thread_index as u64));
                 for _ in 0..msgs_per_thread {
                     // Reserve exactly TestMessage::SIZE bytes
-                    let mut retries = 0;
-                    let (res, now, delta) = loop {
-                        match buffer_clone.reserve(TestMessage::SIZE) {
-                            Ok(r) => break r,
-                            Err(e) if e == starnix_uapi::errno!(ENOSPC) => {
-                                retries += 1;
-                                assert!(
-                                    retries < 100,
-                                    "LocklessRingBuffer: ENOSPC transient limit exceeded (100ms). Reader may have hung."
-                                );
-                                // Under high contention, writers can transiently catch up to the head page.
-                                // This is expected and will clear up once the reader thread gets scheduled
-                                // and swaps a page.
-                                std::thread::sleep(std::time::Duration::from_millis(1));
-                            }
-                            Err(e) => panic!("Unexpected error: {:?}", e),
-                        }
-                    };
+                    let (res, now, delta) =
+                        reserve_retrying_enospc(&buffer_clone, TestMessage::SIZE);
                     let msg = TestMessage {
                         thread_index,
                         timestamp_nanos: now.into_nanos() as u64,
@@ -2762,14 +2876,10 @@ mod tests {
         let all_messages = reader_handle.join().unwrap();
         // Check the messages
         check_all_message_data(&all_messages, num_threads);
-        // The last page in the circle (current tail page) cannot be swapped by the reader
-        // (to prevent reading uncommitted/partial data). The number of messages left sitting on
-        // the tail page when the writers finish depends entirely on concurrent thread scheduling
-        // variance under high contention. We expect between 1008 and 1024 messages to be read
-        // (leaving 0 to 16 messages unread on the final tail page).
-        assert!(
-            all_messages.len() >= 1008 && all_messages.len() <= 1024,
-            "Expected between 1008 and 1024 messages, got {}",
+        assert_eq!(
+            all_messages.len(),
+            1024,
+            "Expected all 1024 messages, got {}",
             all_messages.len()
         );
     }
@@ -2827,10 +2937,10 @@ mod tests {
         buffer.commit(res2.0);
     }
     #[test]
-    fn test_overwrite_and_read_4_pages() {
+    fn test_overwrite_and_read_5_pages() {
         let num_threads = 1;
-        // Use 6 pages total (5 data pages) to allow exactly 4 readable pages
-        // (1 page is the active commit page).
+        // 6 pages total gives 5 circle pages plus 1 reader page, so after overwriting 2 pages all
+        // 5 remaining data pages are readable, including the final tail page.
         let buffer = Arc::new(
             LocklessRingBuffer::new(6 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
                 .unwrap(),
@@ -2863,7 +2973,7 @@ mod tests {
         let reader_handle = start_reader_thread(buffer_reader, writers_done_reader);
         let all_messages = reader_handle.join().unwrap();
         check_all_message_data(&all_messages, num_threads);
-        assert_eq!(all_messages.len(), 4 * 127, "Expected exactly 4 pages of messages");
+        assert_eq!(all_messages.len(), 5 * 127, "Expected all 5 surviving pages of messages");
     }
     #[test]
     fn test_reserve_full_producer_consumer() {
@@ -3738,7 +3848,7 @@ mod tests {
         assert_eq!(write_record_at(&buffer, t2, &filler).0, 1);
         let t3 = t2 + gap;
         assert_eq!(write_record_at(&buffer, t3, payload), (1, gap));
-        // Node 1 is full but still open: only a writer whose reservation fails seals a page.
+        // Node 1 is full and remains open until a failed claim or a `read()` call closes Node 1.
         assert_eq!(buffer.nodes[1].write_offset.load(Ordering::Relaxed), page_size);
 
         let pages = read_ftrace_pages(&buffer);
@@ -3897,5 +4007,328 @@ mod tests {
             }
         }
         assert!(pages.iter().map(|page| page.1.len()).sum::<usize>() > 0);
+    }
+
+    #[test]
+    fn test_read_drains_partial_tail_page_and_returns_eagain_when_empty() {
+        let buffer =
+            LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, false, fuchsia_trace::Id::new())
+                .unwrap();
+        let page_size = (*PAGE_SIZE) as usize;
+        let t0 = injected_start(&buffer);
+
+        assert_eq!(write_record_at(&buffer, t0, b"single"), (0, 0));
+
+        let mut dest = VecOutputBuffer::new(page_size);
+        assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
+        let (records, stamped) = decode_ftrace_page(dest.data());
+        assert_eq!(records, vec![DecodedRecord { timestamp: t0, payload: b"single".to_vec() }]);
+        assert!(stamped.is_empty());
+
+        // Reading again finds the new tail page empty, returns EAGAIN, and leaves Node 1 open.
+        dest.reset();
+        assert_eq!(buffer.read(&mut dest), error!(EAGAIN));
+        assert_eq!(buffer.nodes[1].active_writers.load(Ordering::Relaxed), PAGE_ACTIVE_BIT);
+        assert_eq!(
+            buffer.nodes[1].write_offset.load(Ordering::Relaxed),
+            LocklessRingBuffer::PAGE_HEADER_SIZE
+        );
+
+        // Subsequent writes land on Node 1 with accurate relative and TIME_STAMP timestamps.
+        let t1 = t0 + 50;
+        let t2 = t1 + LocklessRingBuffer::MAX_TIME_DELTA_NANOS + 10;
+        assert_eq!(write_record_at(&buffer, t1, b"second"), (1, 0));
+        assert_eq!(write_record_at(&buffer, t2, b"third"), (1, t2 - t1));
+
+        dest.reset();
+        assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
+        let (records, stamped) = decode_ftrace_page(dest.data());
+        assert_eq!(
+            records,
+            vec![
+                DecodedRecord { timestamp: t1, payload: b"second".to_vec() },
+                DecodedRecord { timestamp: t2, payload: b"third".to_vec() },
+            ]
+        );
+        assert_eq!(stamped, vec![1]);
+
+        dest.reset();
+        assert_eq!(buffer.read(&mut dest), error!(EAGAIN));
+    }
+
+    #[test]
+    fn test_swap_reader_page_leaves_tail_open_while_writer_active() {
+        let buffer =
+            LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, false, fuchsia_trace::Id::new())
+                .unwrap();
+        let page_size = (*PAGE_SIZE) as usize;
+        let t0 = injected_start(&buffer);
+        let payload = b"in-flight";
+
+        let (res, _, _) =
+            reserve_at(&buffer, 8 + payload.len(), zx::BootInstant::from_nanos(t0 as i64)).unwrap();
+        assert_eq!(res.node_idx, 0);
+
+        // While `res` is uncommitted, `swap_reader_page()` leaves Node 0 open and unsealed.
+        assert_eq!(buffer.swap_reader_page(), None);
+        assert_eq!(buffer.nodes[0].active_writers.load(Ordering::Relaxed), PAGE_ACTIVE_BIT | 1);
+        assert_eq!(
+            buffer.nodes[0].write_offset.load(Ordering::Relaxed) & WRITE_OFFSET_SEALED_BIT,
+            0
+        );
+        assert_eq!(buffer.tail_page.load(Ordering::Relaxed).index(), 0);
+
+        write_ftrace_record(&res, payload);
+        buffer.commit(res);
+
+        let mut dest = VecOutputBuffer::new(page_size);
+        assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
+        let (records, _) = decode_ftrace_page(dest.data());
+        assert_eq!(records, vec![DecodedRecord { timestamp: t0, payload: payload.to_vec() }]);
+    }
+
+    #[test]
+    fn test_swap_reader_page_stale_head_does_not_close_wrapped_tail() {
+        let buffer =
+            LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
+                .unwrap();
+        let page_size = (*PAGE_SIZE) as usize;
+        let max_payload = page_size - LocklessRingBuffer::PAGE_HEADER_SIZE;
+        let t0 = injected_start(&buffer);
+        let fill_0 = vec![b'a'; max_payload - 8];
+        let fill_1 = vec![b'b'; max_payload - 8];
+        let expected_fill_1 = fill_1.clone();
+
+        // Pause the reader after loading `head_page == 0`, then wrap the ring so `head_page` moves
+        // to 1 while `tail_page` wraps back to index 0 with one partial record. The reader must
+        // deliver Node 1 without closing wrapped Node 0.
+        let hook = set_test_hook(TestHook::AfterHeadLoad, move |buf| {
+            assert_eq!(write_record_at(buf, t0, &fill_0).0, 0);
+            assert_eq!(write_record_at(buf, t0 + 1, &fill_1).0, 1);
+            assert_eq!(write_record_at(buf, t0 + 2, b"tail-0").0, 0);
+            assert_eq!(buf.dropped_pages(), 1);
+            assert_eq!(buf.head_page.load(Ordering::Relaxed), 1);
+        });
+
+        let mut dest = VecOutputBuffer::new(page_size);
+        assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
+        assert!(!test_hook_is_armed());
+        drop(hook);
+
+        let (page_1, _) = decode_ftrace_page(dest.data());
+        assert_eq!(page_1, vec![DecodedRecord { timestamp: t0 + 1, payload: expected_fill_1 }]);
+        assert_eq!(buffer.nodes[0].active_writers.load(Ordering::Relaxed), PAGE_ACTIVE_BIT);
+        assert_eq!(
+            buffer.nodes[0].write_offset.load(Ordering::Relaxed) & WRITE_OFFSET_SEALED_BIT,
+            0
+        );
+        assert_eq!(buffer.tail_page.load(Ordering::Relaxed).index(), 0);
+
+        dest.reset();
+        assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
+        let (page_0, _) = decode_ftrace_page(dest.data());
+        assert_eq!(page_0, vec![DecodedRecord { timestamp: t0 + 2, payload: b"tail-0".to_vec() }]);
+    }
+
+    #[test]
+    fn test_swap_reader_page_retries_when_tail_moves_after_join() {
+        let buffer =
+            LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, false, fuchsia_trace::Id::new())
+                .unwrap();
+        let page_size = (*PAGE_SIZE) as usize;
+        let max_payload = page_size - LocklessRingBuffer::PAGE_HEADER_SIZE;
+        let t0 = injected_start(&buffer);
+        assert_eq!(write_record_at(&buffer, t0, b"page-0"), (0, 0));
+
+        // After the reader joins Node 0 in `try_close_and_advance_tail()`, a concurrent writer
+        // overflows Node 0 onto Node 1. The reader sees `tail_page` moved, leaves Node 1 open,
+        // and swaps out closed Node 0 on the retry iteration.
+        let filler = vec![b'x'; max_payload - 8];
+        let hook = set_test_hook(TestHook::AfterJoin, move |buf| {
+            assert_eq!(write_record_at(buf, t0 + 1, &filler), (1, 0));
+        });
+
+        let mut dest = VecOutputBuffer::new(page_size);
+        assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
+        assert!(!test_hook_is_armed());
+        drop(hook);
+
+        let (records, _) = decode_ftrace_page(dest.data());
+        assert_eq!(records, vec![DecodedRecord { timestamp: t0, payload: b"page-0".to_vec() }]);
+        assert_eq!(buffer.nodes[1].active_writers.load(Ordering::Relaxed), PAGE_ACTIVE_BIT);
+        assert_eq!(
+            buffer.nodes[1].write_offset.load(Ordering::Relaxed) & WRITE_OFFSET_SEALED_BIT,
+            0
+        );
+
+        // The next `read()` closes and swaps out Node 1.
+        dest.reset();
+        assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
+        let (records_1, _) = decode_ftrace_page(dest.data());
+        assert_eq!(records_1.len(), 1);
+        assert_eq!(records_1[0].timestamp, t0 + 1);
+    }
+
+    #[test]
+    fn test_swap_reader_page_race_writer_joins_before_tail_seal() {
+        let buffer = Arc::new(
+            LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, false, fuchsia_trace::Id::new())
+                .unwrap(),
+        );
+        let page_size = (*PAGE_SIZE) as usize;
+        let t0 = injected_start(&buffer);
+        assert_eq!(write_record_at(&buffer, t0, b"first"), (0, 0));
+
+        let reader_joined = Arc::new(Barrier::new(2));
+        let writer_claimed = Arc::new(Barrier::new(2));
+        let allow_commit = Arc::new(Barrier::new(2));
+
+        let writer_thread = {
+            let buffer = Arc::clone(&buffer);
+            let reader_joined = Arc::clone(&reader_joined);
+            let writer_claimed = Arc::clone(&writer_claimed);
+            let allow_commit = Arc::clone(&allow_commit);
+            std::thread::spawn(move || {
+                reader_joined.wait();
+                let payload = b"second";
+                let (res, _, _) = reserve_at(
+                    &buffer,
+                    8 + payload.len(),
+                    zx::BootInstant::from_nanos((t0 + 10) as i64),
+                )
+                .unwrap();
+                assert_eq!(res.node_idx, 0);
+                write_ftrace_record(&res, payload);
+                writer_claimed.wait();
+                allow_commit.wait();
+                buffer.commit(res);
+            })
+        };
+
+        let hook = set_test_hook(TestHook::AfterJoin, move |_| {
+            reader_joined.wait();
+            writer_claimed.wait();
+        });
+
+        // The reader closes Node 0 and advances the tail to Node 1, then refuses to swap Node 0
+        // out because `writer_thread` has not committed yet.
+        let mut dest = VecOutputBuffer::new(page_size);
+        assert_eq!(buffer.read(&mut dest), error!(EAGAIN));
+        assert!(!test_hook_is_armed());
+        drop(hook);
+        assert_eq!(buffer.tail_page.load(Ordering::Relaxed).index(), 1);
+
+        allow_commit.wait();
+        writer_thread.join().unwrap();
+
+        assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
+        let (records, _) = decode_ftrace_page(dest.data());
+        assert_eq!(
+            records,
+            vec![
+                DecodedRecord { timestamp: t0, payload: b"first".to_vec() },
+                DecodedRecord { timestamp: t0 + 10, payload: b"second".to_vec() },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_swap_reader_page_closes_tail_after_two_node_overwrite() {
+        let buffer =
+            LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
+                .unwrap();
+        let page_size = (*PAGE_SIZE) as usize;
+        let max_payload = page_size - LocklessRingBuffer::PAGE_HEADER_SIZE;
+        let t0 = injected_start(&buffer);
+
+        // Fill Node 0, write one record on Node 1, and close Node 1.
+        let stale_payload = vec![b's'; max_payload - 8];
+        assert_eq!(write_record_at(&buffer, t0, &stale_payload).0, 0);
+        assert_eq!(write_record_at(&buffer, t0 + 1, b"kept").0, 1);
+        let closed = buffer.nodes[1].try_join().unwrap().finalize_and_leave();
+
+        // Drop Node 0 without moving the tail yet, leaving `head_page == tail_idx == 1` with the
+        // dropped and reset Node 0 behind `nodes[1].next == (0, FLAG_NORMAL)`.
+        let tail_on_1 = buffer.tail_page.load(Ordering::Acquire);
+        assert_eq!(tail_on_1.index(), 1);
+        let mut yield_tracker = YieldTracker::default();
+        assert_eq!(
+            buffer.advance_to_next_page(&buffer.nodes[1], tail_on_1, closed, &mut yield_tracker),
+            AdvanceResult::Advanced
+        );
+        assert_eq!(buffer.head_page.load(Ordering::Relaxed), 1);
+        assert_eq!(buffer.tail_page.load(Ordering::Relaxed), tail_on_1);
+
+        // Reading moves `tail_page` onto Node 0 and drains Node 1 without touching Node 0.
+        let mut dest = VecOutputBuffer::new(page_size);
+        assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
+        let (records, _) = decode_ftrace_page(dest.data());
+        assert_eq!(records, vec![DecodedRecord { timestamp: t0 + 1, payload: b"kept".to_vec() }]);
+
+        dest.reset();
+        assert_eq!(buffer.read(&mut dest), error!(EAGAIN));
+        assert_eq!(buffer.nodes[0].active_writers.load(Ordering::Relaxed), PAGE_ACTIVE_BIT);
+        assert_eq!(
+            buffer.nodes[0].write_offset.load(Ordering::Relaxed),
+            LocklessRingBuffer::PAGE_HEADER_SIZE
+        );
+
+        assert_eq!(write_record_at(&buffer, t0 + 2, b"fresh"), (0, 0));
+        assert_eq!(write_record_at(&buffer, t0 + 3, b"next"), (0, 1));
+        dest.reset();
+        assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
+        let (records, _) = decode_ftrace_page(dest.data());
+        assert_eq!(
+            records,
+            vec![
+                DecodedRecord { timestamp: t0 + 2, payload: b"fresh".to_vec() },
+                DecodedRecord { timestamp: t0 + 3, payload: b"next".to_vec() },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_swap_reader_page_retries_when_overwriter_drops_closed_tail() {
+        let buffer =
+            LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
+                .unwrap();
+        let page_size = (*PAGE_SIZE) as usize;
+        let max_payload = page_size - LocklessRingBuffer::PAGE_HEADER_SIZE;
+        let t0 = injected_start(&buffer);
+        assert_eq!(write_record_at(&buffer, t0, b"dropped"), (0, 0));
+        let tail_on_0 = buffer.tail_page.load(Ordering::Relaxed);
+
+        // After the reader closes Node 0 in `try_close_and_advance_tail()` and checks
+        // `tail_page`, writers move the tail onto Node 1 and fill it. The next writer drops
+        // Node 0 as the head, which stores `nodes[0].next == (1, FLAG_HEADER)`, and moves the
+        // tail back onto Node 0. The reader sees `FLAG_HEADER` and the moved `tail_page`, and
+        // swaps out Node 1 on the retry instead of reporting Nothing ready.
+        let filler = vec![b'x'; max_payload - 8];
+        let hook = set_test_hook(TestHook::BeforeCloseNextLoad, move |buf| {
+            assert_eq!(write_record_at(buf, t0 + 1, &filler), (1, 0));
+            assert_eq!(write_record_at(buf, t0 + 2, b"fresh"), (0, 0));
+            assert_eq!(buf.nodes[0].next.load(Ordering::Relaxed), Node::make_val(1, FLAG_HEADER));
+        });
+
+        let mut dest = VecOutputBuffer::new(page_size);
+        assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
+        assert!(!test_hook_is_armed());
+        drop(hook);
+
+        let (records, _) = decode_ftrace_page(dest.data());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].timestamp, t0 + 1);
+        assert_eq!(buffer.dropped_pages.load(Ordering::Relaxed), 1);
+        let tail_now = buffer.tail_page.load(Ordering::Relaxed);
+        assert_eq!(tail_now.index(), 0);
+        assert_ne!(tail_now, tail_on_0);
+
+        // The next `read()` closes and swaps out Node 0, which holds only the new record.
+        dest.reset();
+        assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
+        let (records, _) = decode_ftrace_page(dest.data());
+        assert_eq!(records, vec![DecodedRecord { timestamp: t0 + 2, payload: b"fresh".to_vec() }]);
+        dest.reset();
+        assert_eq!(buffer.read(&mut dest), error!(EAGAIN));
     }
 }

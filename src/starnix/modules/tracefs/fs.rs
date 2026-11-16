@@ -389,8 +389,8 @@ mod tests {
             assert!(!has_active_syscall_trace_for_testing());
 
             // 2. When enabled, small writes (<= 128 bytes) use the inline SmallVec buffer,
-            // and large writes (> 128 bytes) spill to the heap. Write enough events across
-            // the per-CPU queues to overflow a full page on queue 0 so we can read it back.
+            // and large writes (> 128 bytes) spill to the heap. A single small write per CPU
+            // is readable immediately from the partial tail page without waiting for overflow.
             // Each write while enabled must end the syscall's trace duration before pushing the
             // event to the ring buffer.
             event_queue_collection.enable().expect("enable queue");
@@ -406,6 +406,22 @@ mod tests {
                     "enabled trace_marker write must end the syscall trace duration before push_event"
                 );
             }
+            let mut partial_buf = VecOutputBuffer::new(*PAGE_SIZE as usize);
+            let partial_read = event_queue_collection.queues[0]
+                .read(&mut partial_buf)
+                .expect("read partial tail page from queue 0");
+            assert_eq!(partial_read, *PAGE_SIZE as usize);
+            let partial_page = partial_buf.data();
+            let data_size = u64::from_le_bytes(partial_page[8..16].try_into().unwrap()) as usize;
+            assert!(data_size > 0 && 16 + data_size <= partial_page.len());
+            assert!(
+                partial_page[16..16 + data_size]
+                    .windows(b"B|1234|activityStart\n".len())
+                    .any(|w| w == b"B|1234|activityStart\n")
+            );
+            let mut empty_buf = VecOutputBuffer::new(*PAGE_SIZE as usize);
+            assert_eq!(event_queue_collection.queues[0].read(&mut empty_buf), error!(EAGAIN));
+
             let large_payload = vec![b'x'; 768];
             for _ in 0..(6 * num_cpus) {
                 let mut large_buf = VecInputBuffer::new(&large_payload);
@@ -421,11 +437,6 @@ mod tests {
                 .expect("read full page from queue 0");
             assert_eq!(bytes_read, *PAGE_SIZE as usize);
             let page_data = read_buf.data();
-            assert!(
-                page_data
-                    .windows(b"B|1234|activityStart\n".len())
-                    .any(|w| w == b"B|1234|activityStart\n")
-            );
             assert!(page_data.windows(large_payload.len()).any(|w| w == large_payload.as_slice()));
             event_queue_collection.disable().expect("disable queue after test");
         })
