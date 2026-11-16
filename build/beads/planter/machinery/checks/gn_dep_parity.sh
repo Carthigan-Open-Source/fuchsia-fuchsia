@@ -1346,6 +1346,8 @@ def _collect_use_root_idents(tokens, idx, used):
         tok = tokens[idx]
         if tok == ";" and brace_depth == 0:
             return idx + 1
+        if tok == "}" and brace_depth == 0:
+            return idx
         if tok == "#" and idx + 1 < n and tokens[idx + 1] == "[":
             b_depth, idx = 1, idx + 2
             while idx < n and b_depth > 0:
@@ -1354,6 +1356,17 @@ def _collect_use_root_idents(tokens, idx, used):
                 elif tokens[idx] == "]":
                     b_depth -= 1
                 idx += 1
+            continue
+        # Handle `}` and `,` before `at_entry_start` so trailing commas in
+        # `use { a, b, };` close `brace_depth` instead of leaving it non-zero.
+        if tok == "}" and brace_depth > 0:
+            brace_depth -= 1
+            at_entry_start = False
+            idx += 1
+            continue
+        if tok == "," and brace_depth > 0:
+            at_entry_start = True
+            idx += 1
             continue
         if at_entry_start:
             if tok == "::":
@@ -1378,10 +1391,6 @@ def _collect_use_root_idents(tokens, idx, used):
                     sub_depth -= 1
                 idx += 1
             continue
-        if tok == "," and brace_depth > 0:
-            at_entry_start = True
-        elif tok == "}" and brace_depth > 0:
-            brace_depth -= 1
         idx += 1
     return idx
 
@@ -1395,6 +1404,10 @@ def extract_rust_used_crates(text, include_cfg_test=True):
     while i < n:
         tok = tokens[i]
         if tok == "use":
+            # Skip Rust 2024 precise-capturing `impl Trait + use<'a, T>` bounds.
+            if i + 1 < n and tokens[i + 1] == "<":
+                i += 2
+                continue
             i = _collect_use_root_idents(tokens, i + 1, used)
             continue
         if tok == "extern" and i + 2 < n and tokens[i + 1] == "crate":
@@ -1716,6 +1729,45 @@ def target_uses_rust_dep(pkg, new_t, label):
         crate_idents & used_crates_in_rs_file(rs, include_cfg_test=include_cfg_test)
         for rs in rs_files
     )
+
+
+# Collect active labels reached from `label` through pure GN forwarding groups.
+def forwarded_active_labels(label, active_set, seen=()):
+    if label in seen or len(seen) >= 6:
+        return set()
+    info, _ = resolve(label)
+    if not info or not info["forwarding_group"]:
+        return set()
+    matched = set()
+    next_seen = seen + (label,)
+    for dep in sorted(info["public_deps"] | info["deps"]):
+        if dep in active_set:
+            matched.add(dep)
+        matched.update(forwarded_active_labels(dep, active_set, next_seen))
+    return matched
+
+
+# Collect base BUILD.gn labels plus targets reached from base deps via pure forwarding groups.
+def collect_base_file_and_forwarded_labels(before_text, old_tgts, pkg_dir, active_set):
+    labels = {
+        norm_l
+        for raw_s in GN_STRING.findall(gn_code(before_text))
+        for norm_l in (normalize(raw_s, pkg_dir),)
+        if norm_l
+    }
+    non_group_deps = set()
+    for ot in old_tgts.values():
+        is_group = ot.get("tmpl") == "group"
+        for d_set in gn_deps(ot, pkg_dir).values():
+            labels.update(d_set)
+            if not is_group:
+                non_group_deps.update(d_set)
+    forwarded = set()
+    for lbl in sorted(labels):
+        forwarded.update(expand_forwarding_group(lbl, active_set))
+    for lbl in sorted(non_group_deps):
+        forwarded.update(forwarded_active_labels(lbl, active_set))
+    return labels | forwarded
 
 
 EXCLUDED_GLOBAL_DIRS = (
@@ -2195,15 +2247,9 @@ for pkg in sorted(candidate_dirs):
         "//sdk/rust/zx:zx",
         "//build/config/rust:proc_macro_test",
     }
-    old_file_labels = {
-        norm_l
-        for raw_s in GN_STRING.findall(gn_code(before))
-        for norm_l in (normalize(raw_s, pkg),)
-        if norm_l
-    }
-    for ot in old_targets.values():
-        for d_set in gn_deps(ot, pkg).values():
-            old_file_labels.update(d_set)
+    old_file_labels = collect_base_file_and_forwarded_labels(
+        before, old_targets, pkg, package_now
+    )
     old_pkgs = {split(l)[0] for l in old_file_labels}
     reported_extra = set()
     for t_name, new_t in sorted(new_targets.items()):
