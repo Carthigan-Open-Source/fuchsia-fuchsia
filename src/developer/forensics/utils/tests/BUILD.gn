@@ -55,7 +55,6 @@ cc_test_executable("component_unittest_exe") {
   sources = [ "component_unittest.cc" ]
 
   deps = [
-    "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_hlcpp",
     "//sdk/lib/sys/cpp",
     "//sdk/lib/sys/cpp/testing:unit",
     "//src/developer/forensics/testing:gtest_with_syslog_main",

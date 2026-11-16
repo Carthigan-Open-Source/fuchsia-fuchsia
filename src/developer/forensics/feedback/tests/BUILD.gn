@@ -32,8 +32,6 @@ cc_test_executable("attachment_manager_unittest_exe") {
   sources = [ "attachment_manager_unittest.cc" ]
 
   deps = [
-    "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_hlcpp",
-    "//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/fit-promise",
     "//src/developer/forensics/feedback/attachments",
@@ -393,7 +391,6 @@ cc_test_executable("last_reboot_unittest_exe") {
   sources = [ "last_reboot_unittest.cc" ]
 
   deps = [
-    "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_hlcpp",
     "//src/developer/forensics/feedback:main_service",
     "//src/developer/forensics/feedback/reboot_log",
     "//src/developer/forensics/testing:gtest_with_syslog_main",

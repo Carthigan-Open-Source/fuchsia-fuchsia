@@ -4,7 +4,6 @@
 
 #include "src/developer/forensics/feedback/last_reboot.h"
 
-#include <fuchsia/hardware/power/statecontrol/cpp/fidl.h>
 #include <lib/inspect/cpp/vmo/types.h>
 
 #include <memory>

@@ -22,7 +22,6 @@ source_set("test_lib") {
   deps = [
     "//sdk/lib/fdio",
     "//sdk/lib/syslog/cpp",
-    "//src/lib/fostr/fidl/fuchsia.exception",
     "//src/lib/fsl",
     "//zircon/system/ulib/zx",
   ]
@@ -124,7 +123,6 @@ cc_test_executable("process_launch_failure_unittest_exe") {
     "//src/developer/forensics/testing:gpretty_printers",
     "//src/developer/forensics/testing:gtest_with_syslog_main",
     "//src/developer/forensics/testing:unit_test_fixture",
-    "//src/lib/fostr/fidl/fuchsia.exception",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/zx",
   ]
