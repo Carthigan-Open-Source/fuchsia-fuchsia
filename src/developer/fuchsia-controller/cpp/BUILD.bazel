@@ -1,0 +1,50 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(python_config)
+# @bazel2gn:skip
+build_flags(
+    name = "python_config",
+    defines = [
+        "Py_LIMITED_API=0x030b00f0",
+        "PY_SSIZE_T_CLEAN",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:python_config)
+
+# LINT.IfChange(fuchsia_controller_abi_config)
+# @bazel2gn:skip
+build_flags(
+    name = "fuchsia_controller_abi_config",
+    include_dirs = ["src/developer/fuchsia-controller/cpp"],
+)
+# LINT.ThenChange(BUILD.gn:fuchsia_controller_abi_config)
+
+fx_cc_library(
+    name = "fuchsia_controller_abi",
+    hdrs = [
+        "fuchsia_controller_abi/abi.h",
+        "fuchsia_controller_abi/utils.h",
+    ],
+    build_flags = [
+        ":fuchsia_controller_abi_config",
+        ":python_config",
+    ],
+    # Propagate defines and include path to Bazel dependents, matching GN public_configs.
+    defines = [
+        "Py_LIMITED_API=0x030b00f0",
+        "PY_SSIZE_T_CLEAN",
+    ],
+    includes = ["."],
+    # If you need to add include directories, use `public_configs` or `configs`
+    public_configs = [
+        ":fuchsia_controller_abi_config",
+        ":python_config",
+    ],
+)
