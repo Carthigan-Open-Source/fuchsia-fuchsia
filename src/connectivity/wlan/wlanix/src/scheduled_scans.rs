@@ -417,6 +417,7 @@ async fn handle_scheduled_scan_transactions(
         match event {
             Ok(fidl_sme::ScheduledScanTransactionEvent::OnScheduledScanMatchesAvailable {
                 scan_results,
+                ..
             }) => {
                 let wake_lease = power_manager.take_wake_lease("wlanix-process-sched-scan").await;
                 info!("Received scheduled scan results from SME for iface {}", iface_id);
@@ -935,7 +936,9 @@ mod test {
 
         // Send scheduled scan matches from SME
         let vmo = wlan_common::scan::write_vmo(vec![fake_scan_result()]).unwrap();
-        control_handle.send_on_scheduled_scan_matches_available(vmo).expect("failed to send event");
+        control_handle
+            .send_on_scheduled_scan_matches_available(vmo, None)
+            .expect("failed to send event");
 
         assert_matches!(exec.run_until_stalled(&mut txn_fut), Poll::Pending);
 

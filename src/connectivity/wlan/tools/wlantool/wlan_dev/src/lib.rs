@@ -766,7 +766,7 @@ async fn handle_connect_transaction(
         .context("failed to receive connect result before the channel was closed")?
     {
         match evt {
-            ConnectTransactionEvent::OnConnectResult { result } => {
+            ConnectTransactionEvent::OnConnectResult { result, .. } => {
                 match (result.code, result.is_credential_rejected) {
                     (fidl_ieee80211::StatusCode::Success, _) => println!("Connected successfully"),
                     (fidl_ieee80211::StatusCode::Canceled, _) => {

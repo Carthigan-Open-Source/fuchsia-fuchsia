@@ -4,6 +4,7 @@
 @available(added=HEAD)
 library fuchsia.wlan.sme;
 
+using fuchsia.power.system;
 using fuchsia.wlan.common;
 using fuchsia.wlan.ieee80211 as ieee80211;
 using fuchsia.wlan.internal;
@@ -209,19 +210,25 @@ type DisconnectInfo = struct {
 
 closed protocol ConnectTransaction {
     /// Return the result of the initial connection request or later SME-initiated reconnection.
-    strict -> OnConnectResult(struct {
+    strict -> OnConnectResult(resource struct {
         result ConnectResult;
+        /// Optional wake lease to prevent system suspension while the platform processes the event.
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
 
     /// Notify that the client has disconnected. If DisconnectInfo indicates that SME is
     /// attempting to reconnect by itself, there's not need for caller to intervene for now.
-    strict -> OnDisconnect(struct {
+    strict -> OnDisconnect(resource struct {
         info DisconnectInfo;
+        /// Optional wake lease to prevent system suspension while the platform processes the event.
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
 
     /// Report the result of a roam attempt.
-    strict -> OnRoamResult(struct {
+    strict -> OnRoamResult(resource struct {
         result RoamResult;
+        /// Optional wake lease to prevent system suspension while the platform processes the event.
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
 
     /// Give an update of the latest signal report.
@@ -230,8 +237,10 @@ closed protocol ConnectTransaction {
     });
 
     /// Report that the monitored RSSI crossed a configured threshold.
-    strict -> OnRssiThresholdBreached(struct {
+    strict -> OnRssiThresholdBreached(resource struct {
         cur_rssi_dbm int8;
+        /// Optional wake lease to prevent system suspension while the platform processes the event.
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
 
     /// Give an update of the channel switching.
@@ -247,6 +256,8 @@ closed protocol ScheduledScanTransaction {
     /// and all results have been sent for that individual scan.
     strict -> OnScheduledScanMatchesAvailable(resource struct {
         scan_results zx.Handle:VMO;
+        /// Optional wake lease to prevent system suspension while the platform processes the event.
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
 };
 

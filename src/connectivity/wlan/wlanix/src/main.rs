@@ -1260,7 +1260,7 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
             None => return,
         };
         match req {
-            Ok(fidl_sme::ConnectTransactionEvent::OnConnectResult { result }) => {
+            Ok(fidl_sme::ConnectTransactionEvent::OnConnectResult { result, .. }) => {
                 let wake_lease =
                     power_manager.take_wake_lease("wlanix-process-connect-result").await;
                 match (disconnect_with_ongoing_reconnect.as_ref(), result.is_reconnect) {
@@ -1291,7 +1291,7 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                     ),
                 }
             }
-            Ok(fidl_sme::ConnectTransactionEvent::OnRoamResult { result }) => {
+            Ok(fidl_sme::ConnectTransactionEvent::OnRoamResult { result, .. }) => {
                 let wake_lease = power_manager.take_wake_lease("wlanix-process-roam-result").await;
                 match result.status_code {
                     fidl_fuchsia_wlan_ieee80211::StatusCode::Success => {
@@ -1326,7 +1326,7 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                     }
                 }
             }
-            Ok(fidl_sme::ConnectTransactionEvent::OnDisconnect { info }) => {
+            Ok(fidl_sme::ConnectTransactionEvent::OnDisconnect { info, .. }) => {
                 let wake_lease = power_manager.take_wake_lease("wlanix-process-disconnect").await;
                 let connected_duration = fasync::BootInstant::now() - ctx.most_recent_connect_time;
                 let (current_rssi_dbm, current_snr_db) =
@@ -1367,7 +1367,9 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                 }
             }
             Ok(fidl_sme::ConnectTransactionEvent::OnSignalReport { .. }) => {}
-            Ok(fidl_sme::ConnectTransactionEvent::OnRssiThresholdBreached { cur_rssi_dbm }) => {
+            Ok(fidl_sme::ConnectTransactionEvent::OnRssiThresholdBreached {
+                cur_rssi_dbm, ..
+            }) => {
                 let _wake_lease =
                     power_manager.take_wake_lease("wlanix-process-rssi-threshold-breached").await;
                 iface.on_rssi_threshold_breached(cur_rssi_dbm);
@@ -5490,10 +5492,13 @@ mod tests {
             transaction_handle
                 .as_ref()
                 .expect("No control handle found")
-                .send_on_disconnect(&fidl_sme::DisconnectInfo {
-                    is_sme_reconnecting: mocked_is_sme_reconnecting,
-                    disconnect_source: mocked_disconnect_source,
-                })
+                .send_on_disconnect(
+                    &fidl_sme::DisconnectInfo {
+                        is_sme_reconnecting: mocked_is_sme_reconnecting,
+                        disconnect_source: mocked_disconnect_source,
+                    },
+                    None,
+                )
                 .expect("Failed to send OnDisconnect");
         }
         test.run_daemon_until_stalled(&mut exec);
@@ -5582,10 +5587,13 @@ mod tests {
             transaction_handle
                 .as_ref()
                 .expect("No control handle found")
-                .send_on_disconnect(&fidl_sme::DisconnectInfo {
-                    is_sme_reconnecting: mocked_is_sme_reconnecting,
-                    disconnect_source: mocked_disconnect_source,
-                })
+                .send_on_disconnect(
+                    &fidl_sme::DisconnectInfo {
+                        is_sme_reconnecting: mocked_is_sme_reconnecting,
+                        disconnect_source: mocked_disconnect_source,
+                    },
+                    None,
+                )
                 .expect("Failed to send OnDisconnect");
         }
 
@@ -5615,7 +5623,7 @@ mod tests {
             locked_handle
                 .as_ref()
                 .unwrap()
-                .send_on_connect_result(&reconnect_result)
+                .send_on_connect_result(&reconnect_result, None)
                 .expect("Failed to send ConnectResult for reconnect");
         }
         test.run_daemon_until_stalled(&mut exec);
@@ -5697,7 +5705,7 @@ mod tests {
             transaction_handle
                 .as_ref()
                 .expect("No control handle found")
-                .send_on_rssi_threshold_breached(-85)
+                .send_on_rssi_threshold_breached(-85, None)
                 .expect("Failed to send OnRssiThresholdBreached");
         }
         test.run_daemon_until_stalled(&mut exec);
@@ -5780,7 +5788,7 @@ mod tests {
             transaction_handle
                 .as_ref()
                 .expect("No control handle found")
-                .send_on_roam_result(&mocked_roam_result)
+                .send_on_roam_result(&mocked_roam_result, None)
                 .expect("Failed to send OnRoamResult");
         }
         test.run_daemon_until_stalled(&mut exec);
@@ -6553,7 +6561,7 @@ mod tests {
         let control_handle = client_iface.pno_transaction_handle.lock().take().unwrap();
         let results = vec![ifaces::test_utils::fake_scan_result()];
         let vmo = wlan_common::scan::write_vmo(results).unwrap();
-        control_handle.send_on_scheduled_scan_matches_available(vmo).unwrap();
+        control_handle.send_on_scheduled_scan_matches_available(vmo, None).unwrap();
         test.run_daemon_until_stalled(&mut exec);
 
         // Verify cache updated

@@ -1222,7 +1222,7 @@ async fn wait_for_connect_result(
             .await
             .map_err(|e| format_err!("Failed to receive connect result from sme: {:?}", e))?
         {
-            Some(fidl_sme::ConnectTransactionEvent::OnConnectResult { result }) => {
+            Some(fidl_sme::ConnectTransactionEvent::OnConnectResult { result, .. }) => {
                 return Ok(result);
             }
             Some(other) => {
@@ -2703,11 +2703,14 @@ mod tests {
         assert_eq!(req.authentication, expected_authentication);
 
         let connect_txn_handle = connect_txn.into_stream_and_control_handle().1;
-        let result = connect_txn_handle.send_on_connect_result(&fidl_sme::ConnectResult {
-            code: fidl_ieee80211::StatusCode::Success,
-            is_credential_rejected: false,
-            is_reconnect: false,
-        });
+        let result = connect_txn_handle.send_on_connect_result(
+            &fidl_sme::ConnectResult {
+                code: fidl_ieee80211::StatusCode::Success,
+                is_credential_rejected: false,
+                is_reconnect: false,
+            },
+            None,
+        );
         assert_matches!(result, Ok(()));
 
         let connect_result = assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Ready(r) => r);
@@ -2853,11 +2856,14 @@ mod tests {
 
         let connect_txn_handle = connect_txn.unwrap().into_stream_and_control_handle().1;
         connect_txn_handle
-            .send_on_connect_result(&fidl_sme::ConnectResult {
-                code: fidl_ieee80211::StatusCode::Success,
-                is_credential_rejected: false,
-                is_reconnect: false,
-            })
+            .send_on_connect_result(
+                &fidl_sme::ConnectResult {
+                    code: fidl_ieee80211::StatusCode::Success,
+                    is_credential_rejected: false,
+                    is_reconnect: false,
+                },
+                None,
+            )
             .unwrap();
 
         let connect_result = test_values.exec.run_singlethreaded(&mut connect_fut).unwrap();
@@ -3026,11 +3032,14 @@ mod tests {
 
         let connect_txn_handle = connect_txn.unwrap().into_stream_and_control_handle().1;
         connect_txn_handle
-            .send_on_connect_result(&fidl_sme::ConnectResult {
-                code: fidl_ieee80211::StatusCode::Success,
-                is_credential_rejected: false,
-                is_reconnect: false,
-            })
+            .send_on_connect_result(
+                &fidl_sme::ConnectResult {
+                    code: fidl_ieee80211::StatusCode::Success,
+                    is_credential_rejected: false,
+                    is_reconnect: false,
+                },
+                None,
+            )
             .unwrap();
 
         let connect_result = test_values.exec.run_singlethreaded(&mut connect_fut).unwrap();
@@ -3077,11 +3086,14 @@ mod tests {
         assert_eq!(req.bss_description, bss_description);
 
         let connect_txn_handle = connect_txn.into_stream_and_control_handle().1;
-        let result = connect_txn_handle.send_on_connect_result(&fidl_sme::ConnectResult {
-            code: fidl_ieee80211::StatusCode::Success,
-            is_credential_rejected: false,
-            is_reconnect: false,
-        });
+        let result = connect_txn_handle.send_on_connect_result(
+            &fidl_sme::ConnectResult {
+                code: fidl_ieee80211::StatusCode::Success,
+                is_credential_rejected: false,
+                is_reconnect: false,
+            },
+            None,
+        );
         assert_matches!(result, Ok(()));
 
         let connect_result = assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Ready(r) => r);
@@ -3144,11 +3156,14 @@ mod tests {
         assert_eq!(req.bss_description, bss_description);
 
         let connect_txn_handle = connect_txn.into_stream_and_control_handle().1;
-        let result = connect_txn_handle.send_on_connect_result(&fidl_sme::ConnectResult {
-            code: fidl_ieee80211::StatusCode::Success,
-            is_credential_rejected: false,
-            is_reconnect: false,
-        });
+        let result = connect_txn_handle.send_on_connect_result(
+            &fidl_sme::ConnectResult {
+                code: fidl_ieee80211::StatusCode::Success,
+                is_credential_rejected: false,
+                is_reconnect: false,
+            },
+            None,
+        );
         assert_matches!(result, Ok(()));
 
         let connect_result = assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Ready(r) => r);
@@ -3251,11 +3266,14 @@ mod tests {
         );
 
         let connect_txn_handle = connect_txn.into_stream_and_control_handle().1;
-        let result = connect_txn_handle.send_on_connect_result(&fidl_sme::ConnectResult {
-            code: fidl_ieee80211::StatusCode::RefusedExternalReason,
-            is_credential_rejected: false,
-            is_reconnect: false,
-        });
+        let result = connect_txn_handle.send_on_connect_result(
+            &fidl_sme::ConnectResult {
+                code: fidl_ieee80211::StatusCode::RefusedExternalReason,
+                is_credential_rejected: false,
+                is_reconnect: false,
+            },
+            None,
+        );
         assert_matches!(result, Ok(()));
 
         let connect_result = assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Ready(Ok(r)) => r);
@@ -3388,7 +3406,7 @@ mod tests {
                 test_values.exec.run_until_stalled(&mut sme_stream.next()),
                 Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Connect { req, txn: Some(txn), .. }))) => (req, txn));
             let connect_txn_handle = connect_txn.into_stream_and_control_handle().1;
-            let _result = connect_txn_handle.send_on_connect_result(&connect_failure);
+            let _result = connect_txn_handle.send_on_connect_result(&connect_failure, None);
             assert_matches!(
                 test_values.exec.run_until_stalled(&mut connect_fut),
                 Poll::Ready(Ok(_r))

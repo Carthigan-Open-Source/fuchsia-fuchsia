@@ -490,12 +490,13 @@ class RoamRequestTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                     f"Timed out after {CONNECT_WAIT_TIME_SECONDS} seconds awaiting a connect result"
                 )
 
-            if next_txn != fidl_sme.ConnectTransactionOnConnectResultRequest(
-                result=fidl_sme.ConnectResult(
-                    code=fidl_ieee80211.StatusCode.SUCCESS,
-                    is_credential_rejected=False,
-                    is_reconnect=False,
-                )
+            if not isinstance(
+                next_txn,
+                fidl_sme.ConnectTransactionOnConnectResultRequest,
+            ) or next_txn.result != fidl_sme.ConnectResult(
+                code=fidl_ieee80211.StatusCode.SUCCESS,
+                is_credential_rejected=False,
+                is_reconnect=False,
             ):
                 raise signals.TestError(f"Failed to connect to initial AP.")
 

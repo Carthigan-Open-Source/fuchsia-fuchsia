@@ -387,7 +387,7 @@ async fn wait_for_connect_result(
             .await
             .map_err(|e| format_err!("Failed to receive connect result from sme: {:?}", e))?
         {
-            Some(fidl_sme::ConnectTransactionEvent::OnConnectResult { result }) => {
+            Some(fidl_sme::ConnectTransactionEvent::OnConnectResult { result, .. }) => {
                 return Ok(result);
             }
             Some(other) => {
@@ -1771,11 +1771,14 @@ mod tests {
                 let (_stream, ctrl) = txn.expect("connect txn unused")
                     .into_stream_and_control_handle();
                 ctrl
-                    .send_on_connect_result(&fidl_sme::ConnectResult {
-                        code: fidl_ieee80211::StatusCode::Success,
-                        is_credential_rejected: false,
-                        is_reconnect: false,
-                    })
+                    .send_on_connect_result(
+                        &fidl_sme::ConnectResult {
+                            code: fidl_ieee80211::StatusCode::Success,
+                            is_credential_rejected: false,
+                            is_reconnect: false,
+                        },
+                        None,
+                    )
                     .expect("failed to send connection completion");
             }
         );
@@ -1830,11 +1833,14 @@ mod tests {
                 let (_stream, ctrl) = txn.expect("connect txn unused")
                     .into_stream_and_control_handle();
                 ctrl
-                    .send_on_connect_result(&fidl_sme::ConnectResult {
-                        code: fidl_ieee80211::StatusCode::RefusedReasonUnspecified,
-                        is_credential_rejected: false,
-                        is_reconnect: false,
-                    })
+                    .send_on_connect_result(
+                        &fidl_sme::ConnectResult {
+                            code: fidl_ieee80211::StatusCode::RefusedReasonUnspecified,
+                            is_credential_rejected: false,
+                            is_reconnect: false,
+                        },
+                        None,
+                    )
                     .expect("failed to send connection completion");
             }
         );
@@ -1962,7 +1968,7 @@ mod tests {
             is_credential_rejected: false,
             is_reconnect: false,
         };
-        request_handle.send_on_connect_result(&sme_result).unwrap();
+        request_handle.send_on_connect_result(&sme_result, None).unwrap();
         assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(response)) => {
             assert_eq!(sme_result, response);
         });

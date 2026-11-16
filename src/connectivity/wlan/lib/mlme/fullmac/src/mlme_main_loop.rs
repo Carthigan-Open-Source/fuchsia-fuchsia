@@ -1623,7 +1623,7 @@ mod handle_driver_event_tests {
             ..Default::default()
         };
         assert_matches!(
-            h.exec.run_until_stalled(&mut h.fullmac_ifc_proxy.deauth_ind(&deauth_ind)),
+            h.exec.run_until_stalled(&mut h.fullmac_ifc_proxy.deauth_ind(deauth_ind)),
             Poll::Ready(Ok(()))
         );
         assert_matches!(h.exec.run_until_stalled(&mut test_fut), Poll::Pending);
@@ -1736,7 +1736,7 @@ mod handle_driver_event_tests {
             ..Default::default()
         };
         assert_matches!(
-            h.exec.run_until_stalled(&mut h.fullmac_ifc_proxy.disassoc_ind(&disassoc_ind)),
+            h.exec.run_until_stalled(&mut h.fullmac_ifc_proxy.disassoc_ind(disassoc_ind)),
             Poll::Ready(Ok(()))
         );
         assert_matches!(h.exec.run_until_stalled(&mut test_fut), Poll::Pending);
@@ -1966,7 +1966,7 @@ mod handle_driver_event_tests {
             ..Default::default()
         };
         assert_matches!(
-            h.exec.run_until_stalled(&mut h.fullmac_ifc_proxy.roam_start_ind(&roam_start_ind)),
+            h.exec.run_until_stalled(&mut h.fullmac_ifc_proxy.roam_start_ind(roam_start_ind)),
             Poll::Ready(Ok(()))
         );
         assert_matches!(h.exec.run_until_stalled(&mut test_fut), Poll::Pending);
@@ -2040,7 +2040,7 @@ mod handle_driver_event_tests {
         };
 
         assert_matches!(
-            h.exec.run_until_stalled(&mut h.fullmac_ifc_proxy.roam_result_ind(&roam_result_ind)),
+            h.exec.run_until_stalled(&mut h.fullmac_ifc_proxy.roam_result_ind(roam_result_ind)),
             Poll::Ready(Ok(()))
         );
         assert_matches!(h.exec.run_until_stalled(&mut test_fut), Poll::Pending);
@@ -2163,7 +2163,7 @@ mod handle_driver_event_tests {
             cur_rssi_dbm: Some(-75),
             ..Default::default()
         };
-        h.fullmac_ifc_proxy.on_rssi_threshold_breached(&breach_req).unwrap();
+        h.fullmac_ifc_proxy.on_rssi_threshold_breached(breach_req).unwrap();
         assert_matches!(h.exec.run_until_stalled(&mut test_fut), Poll::Pending);
 
         let event = assert_matches!(h.mlme_event_receiver.try_recv(), Ok(ev) => ev);
@@ -2186,7 +2186,7 @@ mod handle_driver_event_tests {
             ..Default::default()
         };
         assert_matches!(
-            h.exec.run_until_stalled(&mut h.fullmac_ifc_proxy.eapol_ind(&eapol_ind)),
+            h.exec.run_until_stalled(&mut h.fullmac_ifc_proxy.eapol_ind(eapol_ind)),
             Poll::Ready(Ok(()))
         );
         assert_matches!(h.exec.run_until_stalled(&mut test_fut), Poll::Pending);
