@@ -925,30 +925,28 @@ impl BinderProcess {
     }
 
     /// Handle a binder thread's request to increment/decrement a strong/weak reference to a remote
-    /// binder object.
+    /// binder object. Records the affected objects in `actions`, which must be `release`d by the
+    /// caller without holding a lock on `BinderProcess`.
     pub fn handle_refcount_operation(
         &self,
         command: binder_driver_command_protocol,
         handle: Handle,
+        actions: &mut RefCountActions,
     ) -> Result<(), Errno> {
-        let mut actions = RefCountActions::default();
-        release_after!(actions, (), {
-            self.lock().handle_refcount_operation(command, handle, &mut actions)
-        })
+        self.lock().handle_refcount_operation(command, handle, actions)
     }
 
     /// Handle a binder thread's notification that it successfully incremented a strong/weak
     /// reference to a local (in-process) binder object. This is in response to a
-    /// `BR_ACQUIRE`/`BR_INCREFS` command.
+    /// `BR_ACQUIRE`/`BR_INCREFS` command. Records the affected objects in `actions`, which must be
+    /// `release`d by the caller without holding a lock on `BinderProcess`.
     pub fn handle_refcount_operation_done(
         &self,
         command: binder_driver_command_protocol,
         object: LocalBinderObject,
+        actions: &mut RefCountActions,
     ) -> Result<(), Errno> {
-        let mut actions = RefCountActions::default();
-        release_after!(actions, (), {
-            self.lock().handle_refcount_operation_done(command, object, &mut actions)
-        })
+        self.lock().handle_refcount_operation_done(command, object, actions)
     }
 
     /// Subscribe a process to the death of the owner of `handle`.

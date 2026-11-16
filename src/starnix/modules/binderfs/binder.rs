@@ -937,43 +937,54 @@ impl BinderDriver {
                             cursor.advance(input.write_consumed)?;
 
                             // Handle all the data the calling thread sent, which may include
-                            // multiple commands.
-                            let mut increments_refcount = false;
-                            let mut write_result = Ok(());
-                            while cursor.bytes_read() < input.write_size as usize {
-                                let command = match self.handle_thread_write(
-                                    &context,
-                                    &mut files,
-                                    &mut cursor,
-                                ) {
-                                    Ok(command) => command,
-                                    Err(err) => {
-                                        write_result = Err(err);
-                                        break;
-                                    }
-                                };
-                                increments_refcount |= matches!(
-                                    command,
-                                    binder_driver_command_protocol_BC_INCREFS
-                                        | binder_driver_command_protocol_BC_ACQUIRE
-                                );
-                                has_consumed_write = true;
-                                input.write_consumed = cursor.bytes_read() as u64;
-                            }
+                            // multiple commands. The reference count changes of all the commands
+                            // are applied together once the write buffer is consumed, so that
+                            // the resulting commands are batched per owner process. They must be
+                            // applied before reading, which may block.
+                            let mut actions = RefCountActions::default();
+                            release_after!(actions, (), || -> Result<(), Errno> {
+                                let mut increments_refcount = false;
+                                let mut write_result = Ok(());
+                                while cursor.bytes_read() < input.write_size as usize {
+                                    let command = match self.handle_thread_write(
+                                        &context,
+                                        &mut files,
+                                        &mut cursor,
+                                        &mut actions,
+                                    ) {
+                                        Ok(command) => command,
+                                        Err(err) => {
+                                            write_result = Err(err);
+                                            break;
+                                        }
+                                    };
+                                    increments_refcount |= matches!(
+                                        command,
+                                        binder_driver_command_protocol_BC_INCREFS
+                                            | binder_driver_command_protocol_BC_ACQUIRE
+                                    );
+                                    has_consumed_write = true;
+                                    input.write_consumed = cursor.bytes_read() as u64;
+                                }
 
-                            // libbinder holds a temporary reference on each proxy whose reference
-                            // count it increments, until the write that contains the increment is
-                            // consumed, i.e. until this ioctl returns. Waiting for the next command
-                            // after the BR_TRANSACTION_COMPLETE of a reply sent with
-                            // TF_DEFER_COMPLETE would keep these proxies, and the remote objects
-                            // they reference, alive until an unrelated command arrives. So, return
-                            // the BR_TRANSACTION_COMPLETE without waiting. This also applies if a
-                            // later command of the write fails, as the consumed commands are
-                            // reported to userspace even then.
-                            if increments_refcount {
-                                binder_thread.lock().command_queue.undefer_transaction_complete();
-                            }
-                            write_result?;
+                                // libbinder holds a temporary reference on each proxy whose
+                                // reference count it increments, until the write that contains the
+                                // increment is consumed, i.e. until this ioctl returns. Waiting
+                                // for the next command after the BR_TRANSACTION_COMPLETE of a
+                                // reply sent with TF_DEFER_COMPLETE would keep these proxies, and
+                                // the remote objects they reference, alive until an unrelated
+                                // command arrives. So, return the BR_TRANSACTION_COMPLETE without
+                                // waiting. This also applies if a later command of the write
+                                // fails, as the consumed commands are reported to userspace even
+                                // then.
+                                if increments_refcount {
+                                    binder_thread
+                                        .lock()
+                                        .command_queue
+                                        .undefer_transaction_complete();
+                                }
+                                write_result
+                            })?;
                         }
 
                         if input.read_size > input.read_consumed {
@@ -1072,11 +1083,14 @@ impl BinderDriver {
 
     /// Consumes one command from the userspace binder_write_read buffer and handles it.
     /// This method will never block. Returns the command that was handled.
+    /// Takes a `RefCountActions` that must be `release`d without holding a lock on
+    /// `BinderProcess`.
     fn handle_thread_write(
         &self,
         context: &OperationContext<'_>,
         files: &mut Vec<fbinder::FileHandle>,
         cursor: &mut UserMemoryCursor,
+        actions: &mut RefCountActions,
     ) -> Result<binder_driver_command_protocol, Errno> {
         let command = cursor.read_object::<binder_driver_command_protocol>()?;
         fuchsia_trace::duration!(
@@ -1099,7 +1113,7 @@ impl BinderDriver {
             | binder_driver_command_protocol_BC_DECREFS
             | binder_driver_command_protocol_BC_RELEASE => {
                 let handle = cursor.read_object::<u32>()?.into();
-                context.binder_proc.handle_refcount_operation(command, handle)
+                context.binder_proc.handle_refcount_operation(command, handle, actions)
             }
             binder_driver_command_protocol_BC_INCREFS_DONE
             | binder_driver_command_protocol_BC_ACQUIRE_DONE => {
@@ -1107,7 +1121,7 @@ impl BinderDriver {
                     weak_ref_addr: UserAddress::from(cursor.read_object::<binder_uintptr_t>()?),
                     strong_ref_addr: UserAddress::from(cursor.read_object::<binder_uintptr_t>()?),
                 };
-                context.binder_proc.handle_refcount_operation_done(command, object)
+                context.binder_proc.handle_refcount_operation_done(command, object, actions)
             }
             binder_driver_command_protocol_BC_FREE_BUFFER => {
                 let buffer_ptr = UserAddress::from(cursor.read_object::<binder_uintptr_t>()?);

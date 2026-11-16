@@ -56,7 +56,7 @@ pub mod tests {
     use starnix_sync::WakeReason;
     use starnix_task_command::TaskCommand;
     use starnix_types::convert::IntoFidl;
-    use starnix_types::ownership::{OwnedRef, Releasable, Share, TempRef, WeakRef};
+    use starnix_types::ownership::{OwnedRef, Releasable, Share, TempRef, WeakRef, release_after};
     use starnix_types::user_buffer::UserBuffer;
     use starnix_uapi::auth::Credentials;
     use starnix_uapi::device_id::DeviceId;
@@ -258,6 +258,28 @@ pub mod tests {
         );
         owner.lock().objects.insert(weak_ref_addr, object.clone());
         (object, guard)
+    }
+
+    fn handle_refcount_operation(
+        proc: &BinderProcess,
+        command: starnix_uapi::binder_driver_command_protocol,
+        handle: Handle,
+    ) -> Result<(), Errno> {
+        let mut actions = RefCountActions::default();
+        release_after!(actions, (), {
+            proc.handle_refcount_operation(command, handle, &mut actions)
+        })
+    }
+
+    fn handle_refcount_operation_done(
+        proc: &BinderProcess,
+        command: starnix_uapi::binder_driver_command_protocol,
+        object: LocalBinderObject,
+    ) -> Result<(), Errno> {
+        let mut actions = RefCountActions::default();
+        release_after!(actions, (), {
+            proc.handle_refcount_operation_done(command, object, &mut actions)
+        })
     }
 
     fn assert_flags_are_equivalent(f1: fbinder::FileFlags, f2: OpenFlags) {
@@ -6985,13 +7007,12 @@ pub mod tests {
             );
 
             // 2. Client drops its strong reference before owner reads AcquireRef.
-            client
-                .proc
-                .handle_refcount_operation(
-                    starnix_uapi::binder_driver_command_protocol_BC_RELEASE,
-                    handle,
-                )
-                .unwrap();
+            handle_refcount_operation(
+                &client.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_RELEASE,
+                handle,
+            )
+            .unwrap();
 
             // Enqueue a subsequent command (TransactionComplete) so handle_thread_read has work
             // to return after discarding the cancelled AcquireRef.
@@ -7063,38 +7084,34 @@ pub mod tests {
             let return_proto: starnix_uapi::binder_driver_return_protocol =
                 current_task.read_object(read_buffer_addr.into()).unwrap();
             assert_eq!(return_proto, starnix_uapi::binder_driver_return_protocol_BR_ACQUIRE);
-            owner
-                .proc
-                .handle_refcount_operation_done(
-                    starnix_uapi::binder_driver_command_protocol_BC_ACQUIRE_DONE,
-                    local_obj,
-                )
-                .unwrap();
+            handle_refcount_operation_done(
+                &owner.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_ACQUIRE_DONE,
+                local_obj,
+            )
+            .unwrap();
 
             // 3. Client acquires weak ref (like BpBinder does).
-            client
-                .proc
-                .handle_refcount_operation(
-                    starnix_uapi::binder_driver_command_protocol_BC_INCREFS,
-                    handle,
-                )
-                .unwrap();
+            handle_refcount_operation(
+                &client.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_INCREFS,
+                handle,
+            )
+            .unwrap();
 
             // 4. Client drops both strong ref and weak ref.
-            client
-                .proc
-                .handle_refcount_operation(
-                    starnix_uapi::binder_driver_command_protocol_BC_RELEASE,
-                    handle,
-                )
-                .unwrap();
-            client
-                .proc
-                .handle_refcount_operation(
-                    starnix_uapi::binder_driver_command_protocol_BC_DECREFS,
-                    handle,
-                )
-                .unwrap();
+            handle_refcount_operation(
+                &client.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_RELEASE,
+                handle,
+            )
+            .unwrap();
+            handle_refcount_operation(
+                &client.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_DECREFS,
+                handle,
+            )
+            .unwrap();
 
             // 5. Owner reads next command:
             // IncRef was transient (weak_count dropped to 0 before IncRef was read).
@@ -7145,13 +7162,12 @@ pub mod tests {
             // 2. Client drops its strong reference before owner reads AcquireRef.
             // strong_count becomes WaitingAck(0).
             let obj = owner.proc.lock().objects.get(&local_obj.weak_ref_addr).cloned().unwrap();
-            client
-                .proc
-                .handle_refcount_operation(
-                    starnix_uapi::binder_driver_command_protocol_BC_RELEASE,
-                    handle,
-                )
-                .unwrap();
+            handle_refcount_operation(
+                &client.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_RELEASE,
+                handle,
+            )
+            .unwrap();
 
             // Client acquires a weak reference, simulating the race where inc_deferred() has
             // occurred (weak_count is NoRef(1)) while apply_deferred_refcounts has not yet run.
@@ -7190,13 +7206,12 @@ pub mod tests {
             deferred_actions.release(());
 
             // 5. Owner acknowledges INCREFS.
-            owner
-                .proc
-                .handle_refcount_operation_done(
-                    starnix_uapi::binder_driver_command_protocol_BC_INCREFS_DONE,
-                    local_obj,
-                )
-                .unwrap();
+            handle_refcount_operation_done(
+                &owner.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_INCREFS_DONE,
+                local_obj,
+            )
+            .unwrap();
 
             // 6. Drop the weak guard. Now weak_count drops to 0, and the object is cleaned up.
             let mut drop_actions = RefCountActions::default();
@@ -7246,42 +7261,38 @@ pub mod tests {
 
             // 2. Client acquires a weak ref (IncRef queued on owner.proc) and owner acknowledges
             // BC_INCREFS_DONE (so weak_count is HasRef(1), while strong_count is still WaitingAck).
-            client
-                .proc
-                .handle_refcount_operation(
-                    starnix_uapi::binder_driver_command_protocol_BC_INCREFS,
-                    handle,
-                )
-                .unwrap();
+            handle_refcount_operation(
+                &client.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_INCREFS,
+                handle,
+            )
+            .unwrap();
             assert_matches!(
                 owner.proc.lock().command_queue.pop_front(),
                 Some(QueuedCommand { command: Command::IncRef(o), .. }) if o == local_obj
             );
-            owner
-                .proc
-                .handle_refcount_operation_done(
-                    starnix_uapi::binder_driver_command_protocol_BC_INCREFS_DONE,
-                    local_obj,
-                )
-                .unwrap();
+            handle_refcount_operation_done(
+                &owner.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_INCREFS_DONE,
+                local_obj,
+            )
+            .unwrap();
 
             // 3. Client drops both strong ref and weak ref before owner reads AcquireRef.
             // strong_count becomes WaitingAck(0), and weak_count becomes HasRef(0) (deferring
             // DecRef until strong_count finishes waiting for ack).
-            client
-                .proc
-                .handle_refcount_operation(
-                    starnix_uapi::binder_driver_command_protocol_BC_RELEASE,
-                    handle,
-                )
-                .unwrap();
-            client
-                .proc
-                .handle_refcount_operation(
-                    starnix_uapi::binder_driver_command_protocol_BC_DECREFS,
-                    handle,
-                )
-                .unwrap();
+            handle_refcount_operation(
+                &client.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_RELEASE,
+                handle,
+            )
+            .unwrap();
+            handle_refcount_operation(
+                &client.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_DECREFS,
+                handle,
+            )
+            .unwrap();
 
             // 4. Owner calls handle_thread_read:
             // AcquireRef is lazily cancelled, which unblocks weak_count's deferred DecRef and
@@ -7330,30 +7341,27 @@ pub mod tests {
                 .insert_for_transaction(guard, &mut RefCountActions::default_released());
 
             // 2. Client acquires weak ref (IncRef queued on owner.proc).
-            client
-                .proc
-                .handle_refcount_operation(
-                    starnix_uapi::binder_driver_command_protocol_BC_INCREFS,
-                    handle,
-                )
-                .unwrap();
+            handle_refcount_operation(
+                &client.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_INCREFS,
+                handle,
+            )
+            .unwrap();
 
             // 3. Client drops both strong ref and weak ref before owner reads either command.
             // Both strong_count and weak_count are now WaitingAck(0).
-            client
-                .proc
-                .handle_refcount_operation(
-                    starnix_uapi::binder_driver_command_protocol_BC_RELEASE,
-                    handle,
-                )
-                .unwrap();
-            client
-                .proc
-                .handle_refcount_operation(
-                    starnix_uapi::binder_driver_command_protocol_BC_DECREFS,
-                    handle,
-                )
-                .unwrap();
+            handle_refcount_operation(
+                &client.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_RELEASE,
+                handle,
+            )
+            .unwrap();
+            handle_refcount_operation(
+                &client.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_DECREFS,
+                handle,
+            )
+            .unwrap();
 
             // Enqueue TransactionComplete after IncRef on the process command queue.
             owner.proc.lock().command_queue.push_back(Command::TransactionComplete.into());
@@ -8191,40 +8199,36 @@ pub mod tests {
             .handles
             .insert_for_transaction(guard, &mut RefCountActions::default_released());
         if with_pending_decref {
-            client
-                .proc
-                .handle_refcount_operation(
-                    starnix_uapi::binder_driver_command_protocol_BC_INCREFS,
-                    handle,
-                )
-                .expect("BC_INCREFS");
+            handle_refcount_operation(
+                &client.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_INCREFS,
+                handle,
+            )
+            .expect("BC_INCREFS");
             assert_matches!(
                 owner.proc.lock().command_queue.pop_front(),
                 Some(QueuedCommand { command: Command::IncRef(o), .. }) if o == local
             );
-            owner
-                .proc
-                .handle_refcount_operation_done(
-                    starnix_uapi::binder_driver_command_protocol_BC_INCREFS_DONE,
-                    local,
-                )
-                .expect("BC_INCREFS_DONE");
+            handle_refcount_operation_done(
+                &owner.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_INCREFS_DONE,
+                local,
+            )
+            .expect("BC_INCREFS_DONE");
         }
-        client
-            .proc
-            .handle_refcount_operation(
-                starnix_uapi::binder_driver_command_protocol_BC_RELEASE,
+        handle_refcount_operation(
+            &client.proc,
+            starnix_uapi::binder_driver_command_protocol_BC_RELEASE,
+            handle,
+        )
+        .expect("BC_RELEASE");
+        if with_pending_decref {
+            handle_refcount_operation(
+                &client.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_DECREFS,
                 handle,
             )
-            .expect("BC_RELEASE");
-        if with_pending_decref {
-            client
-                .proc
-                .handle_refcount_operation(
-                    starnix_uapi::binder_driver_command_protocol_BC_DECREFS,
-                    handle,
-                )
-                .expect("BC_DECREFS");
+            .expect("BC_DECREFS");
         }
     }
 
@@ -9794,6 +9798,157 @@ pub mod tests {
             high_aux_thread.release(kernel);
             owner_high.proc.unregister_thread(kernel, &high_aux_task.tid);
             high_aux_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn ref_count_actions_batch_commands_per_owner_process() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let owner = BinderProcessFixture::new(current_task, &device);
+
+            const NUM_OBJECTS: u64 = 6;
+            let register_objects = |base: u64| {
+                (0..NUM_OBJECTS)
+                    .map(|i| {
+                        let addr = base + i * 0x10;
+                        let (object, guard) = register_binder_object(
+                            &owner.proc,
+                            UserAddress::const_from(addr),
+                            UserAddress::const_from(addr + 1),
+                        );
+                        object
+                            .ack_acquire(&mut RefCountActions::default_released())
+                            .expect("ack_acquire");
+                        (object, guard)
+                    })
+                    .unzip::<_, _, Vec<_>, Vec<_>>()
+            };
+
+            // Make the owner thread available.
+            owner.thread.lock().registration = RegistrationState::Main;
+            let reader_guard = owner.thread.lock().begin_wait();
+
+            // Releasing all the objects at once delivers all the ReleaseRef commands to the
+            // single available thread, instead of only the first one.
+            let (objects, guards) = register_objects(0x1000);
+            let mut actions = RefCountActions::default();
+            for guard in guards {
+                guard.release(&mut actions);
+            }
+            actions.release(());
+            let released: Vec<LocalBinderObject> = owner
+                .thread
+                .lock()
+                .command_queue
+                .commands
+                .iter()
+                .map(|q| match q.command {
+                    Command::ReleaseRef(local) => local,
+                    ref command => panic!("unexpected command {command:?}"),
+                })
+                .collect();
+            assert_eq!(released.len(), objects.len());
+            for object in &objects {
+                assert!(released.contains(&object.local));
+                assert!(owner.proc.lock().find_object(&object.local).is_none());
+            }
+            assert!(owner.proc.lock().command_queue.is_empty());
+            assert!(owner.proc.available_threads.is_empty());
+            assert_eq!(reader_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+            while owner.thread.lock().command_queue.pop_front().is_some() {}
+
+            // Without an available thread, all the commands go to the process queue.
+            let (objects, guards) = register_objects(0x2000);
+            let mut actions = RefCountActions::default();
+            for guard in guards {
+                guard.release(&mut actions);
+            }
+            actions.release(());
+            assert!(owner.thread.lock().command_queue.is_empty());
+            let released: Vec<LocalBinderObject> = owner
+                .proc
+                .lock()
+                .command_queue
+                .iter()
+                .map(|q| match q.command {
+                    Command::ReleaseRef(local) => local,
+                    ref command => panic!("unexpected command {command:?}"),
+                })
+                .collect();
+            assert_eq!(released.len(), objects.len());
+            for object in &objects {
+                assert!(released.contains(&object.local));
+            }
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn ref_count_operations_sharing_actions_net_out() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let owner = BinderProcessFixture::new(current_task, &device);
+            let client = BinderProcessFixture::new(current_task, &device);
+
+            let local_obj = LocalBinderObject {
+                weak_ref_addr: UserAddress::from(0x7000),
+                strong_ref_addr: UserAddress::from(0x8000),
+            };
+            let guard = owner
+                .proc
+                .lock()
+                .find_or_register_object(&owner.thread, local_obj, BinderObjectFlags::empty())
+                .expect("find_or_register_object");
+            let handle = client
+                .proc
+                .lock()
+                .handles
+                .insert_for_transaction(guard, &mut RefCountActions::default_released());
+            handle_refcount_operation_done(
+                &owner.proc,
+                starnix_uapi::binder_driver_command_protocol_BC_ACQUIRE_DONE,
+                local_obj,
+            )
+            .expect("BC_ACQUIRE_DONE");
+            while owner.thread.lock().command_queue.pop_front().is_some() {}
+
+            // Like several commands in a single write buffer: a weak increment immediately
+            // followed by a weak decrement nets out, and no command is sent to the owner.
+            let mut actions = RefCountActions::default();
+            for command in [
+                starnix_uapi::binder_driver_command_protocol_BC_INCREFS,
+                starnix_uapi::binder_driver_command_protocol_BC_DECREFS,
+                starnix_uapi::binder_driver_command_protocol_BC_INCREFS,
+                starnix_uapi::binder_driver_command_protocol_BC_DECREFS,
+            ] {
+                client
+                    .proc
+                    .handle_refcount_operation(command, handle, &mut actions)
+                    .expect("refcount operation");
+            }
+            actions.release(());
+            assert!(owner.thread.lock().command_queue.is_empty());
+            assert!(owner.proc.lock().command_queue.is_empty());
+            assert!(owner.proc.lock().find_object(&local_obj).is_some());
+
+            // Releasing the last strong reference sends ReleaseRef and forgets the object.
+            let mut actions = RefCountActions::default();
+            client
+                .proc
+                .handle_refcount_operation(
+                    starnix_uapi::binder_driver_command_protocol_BC_RELEASE,
+                    handle,
+                    &mut actions,
+                )
+                .expect("BC_RELEASE");
+            actions.release(());
+            assert_matches!(
+                owner.proc.lock().command_queue.front(),
+                Some(QueuedCommand { command: Command::ReleaseRef(o), .. }) if *o == local_obj
+            );
+            assert!(owner.proc.lock().find_object(&local_obj).is_none());
         })
         .await;
     }
