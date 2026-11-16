@@ -14,13 +14,16 @@ fx_cc_library(
     name = "lib",
     srcs = ["lib.cc"],
     hdrs = ["lib.h"],
+    visibility = [
+        "//src/sys/component_manager/tests/bootfs_launching_benchmark:__subpackages__",
+    ],
     alwayslink = True,
 )
 
 fx_cc_shared_library(
     name = "test_library_1",
     visibility = [
-        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs:__pkg__",
+        "//src/sys/component_manager/tests/bootfs_launching_benchmark:__subpackages__",
     ],
     deps = [":lib"],
 )
