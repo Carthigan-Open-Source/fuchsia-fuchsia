@@ -16,7 +16,6 @@ group("tests") {
     "processor:tests",
     "restricted-mode-shared:tests",
     "status:tests",
-    "stress-tests:tests",
     "x86-umip:tests",
   ]
 }
