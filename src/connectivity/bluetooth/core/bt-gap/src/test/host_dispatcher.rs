@@ -388,7 +388,7 @@ async fn test_notify_host_watcher_of_active_hosts() {
 
     // Add a second host that should start inactive.
     let host_id_1 = HostId(1);
-    let _host_server_1 =
+    let (_host_stream_1, host_device_1, _gatt_server_1, _bonding_1) =
         hd_test::create_and_add_test_host_to_dispatcher(host_id_1, &host_dispatcher)
             .await
             .expect("add test host succeeds");
@@ -424,7 +424,7 @@ async fn test_notify_host_watcher_of_active_hosts() {
     assert_eq!(hosts[1].active, Some(true));
 
     // Removing active host 1 should mark host 0 as active.
-    host_dispatcher.rm_device(&format!("/dev/host{}", host_id_1.0)).await;
+    host_dispatcher.rm_device(host_device_1.path()).await;
     // The future has a timeout so that tests consistently terminate.
     let hosts = host_watcher_proxy
         .watch()
