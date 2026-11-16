@@ -181,6 +181,7 @@ fx_cc_library(
     ],
     implementation_deps = [
         "//src/lib/files",
+        "//zircon/third_party/ulib/safemath",
     ],
     # Host-only in Bazel (depends on //src/lib/llvm/host:LLVMDebugInfoDWARF and
     # host-only //src/developer/debug/ipc); keep unguarded in BUILD.gn.

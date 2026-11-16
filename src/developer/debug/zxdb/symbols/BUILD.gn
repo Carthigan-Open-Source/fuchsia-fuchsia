@@ -264,7 +264,10 @@ static_library("symbols") {
     "//src/developer/debug/zxdb:zxdb_large_tests",
     "//src/developer/debug/zxdb/client/*",
   ]
-  deps = [ "//src/lib/files" ]
+  deps = [
+    "//src/lib/files",
+    "//zircon/third_party/ulib/safemath",
+  ]
   visibility = [
     ":*",
     "//src/developer/debug/zxdb/client:*",

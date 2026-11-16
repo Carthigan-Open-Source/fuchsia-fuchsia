@@ -11,9 +11,10 @@
 #include <span>
 #include <string>
 
+#include <safemath/checked_math.h>
+
 #include "llvm/DebugInfo/DWARF/DWARFContext.h"
 #include "llvm/Support/Error.h"
-#include "src/developer/debug/zxdb/common/checked_math.h"
 #include "src/developer/debug/zxdb/symbols/dwarf_binary.h"
 
 namespace zxdb {
@@ -56,8 +57,9 @@ std::optional<DwarfDieRef> ResolveEntryDieRef(const llvm::DWARFDebugNames::Entry
   // must be present. Offset 0 is a valid section offset in DWARF.
   const std::optional<uint64_t> cu_offset = entry.getCUOffset();
   if (cu_offset.has_value() && die_unit_offset.has_value()) {
-    if (auto abs_offset = CheckedAdd(*cu_offset, *die_unit_offset)) {
-      return DwarfDieRef::Main(*abs_offset);
+    uint64_t abs_offset = 0;
+    if (safemath::CheckAdd(*cu_offset, *die_unit_offset).AssignIfValid(&abs_offset)) {
+      return DwarfDieRef::Main(abs_offset);
     }
     return std::nullopt;
   }
@@ -65,8 +67,9 @@ std::optional<DwarfDieRef> ResolveEntryDieRef(const llvm::DWARFDebugNames::Entry
   // Handle local type unit entries located in .debug_info for DWARF 5.
   const std::optional<uint64_t> local_tu_offset = entry.getLocalTUOffset();
   if (local_tu_offset.has_value() && die_unit_offset.has_value()) {
-    if (auto abs_offset = CheckedAdd(*local_tu_offset, *die_unit_offset)) {
-      return DwarfDieRef::Main(*abs_offset);
+    uint64_t abs_offset = 0;
+    if (safemath::CheckAdd(*local_tu_offset, *die_unit_offset).AssignIfValid(&abs_offset)) {
+      return DwarfDieRef::Main(abs_offset);
     }
     return std::nullopt;
   }
@@ -97,8 +100,9 @@ bool CandidateMatchesPrefix(std::span<const char> str_data, uint32_t str_off,
   if (prefix.empty()) {
     return false;
   }
-  auto end_off = CheckedAdd(static_cast<size_t>(str_off), prefix.size());
-  if (!end_off.has_value() || *end_off > str_data.size()) {
+  size_t end_off = 0;
+  if (!safemath::CheckAdd(str_off, prefix.size()).AssignIfValid(&end_off) ||
+      end_off > str_data.size()) {
     return false;
   }
   std::span<const char> candidate = str_data.subspan(str_off, prefix.size());
@@ -132,8 +136,9 @@ bool TryScanNameIndexPrefixFast(const llvm::DWARFDebugNames& debug_names, const 
 
   uint64_t str_offsets_base = name_index.getOffsets().StringOffsetsBase;
   uint64_t table_bytes = static_cast<uint64_t>(hdr.NameCount) * sizeof(uint32_t);
-  auto table_end = CheckedAdd(str_offsets_base, table_bytes);
-  if (!table_end.has_value() || *table_end > names_data.size()) {
+  uint64_t table_end = 0;
+  if (!safemath::CheckAdd(str_offsets_base, table_bytes).AssignIfValid(&table_end) ||
+      table_end > names_data.size()) {
     return false;
   }
 

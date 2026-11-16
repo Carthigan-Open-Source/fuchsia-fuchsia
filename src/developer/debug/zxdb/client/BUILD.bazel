@@ -198,6 +198,7 @@ fx_cc_library(
         "//third_party/mini_chromium:base",  # @bazel2gn:path_overwrite://third_party/mini_chromium/src/base
         "//third_party/rapidjson",
         "//third_party/zstd",
+        "//zircon/third_party/ulib/safemath",
     ],
     # Host-only in Bazel (depends on host-only //src/developer/debug/zxdb/symbols
     # and //src/lib/llvm/host:*); keep unguarded in BUILD.gn.

@@ -334,6 +334,7 @@ static_library("client") {
     "//third_party/mini_chromium/src/base",
     "//third_party/rapidjson",
     "//third_party/zstd",
+    "//zircon/third_party/ulib/safemath",
   ]
   visibility = [
     ":*",
