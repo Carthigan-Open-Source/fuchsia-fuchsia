@@ -45,6 +45,29 @@ py_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
+# `no-pyrefly` only skips the tagged target's own sources: the checks of its
+# `deps` still run, so tag each dependency that needs an opt-out too.
+py_binary(
+    name = "pyrefly_type_error_optout_bin",
+    testonly = True,
+    srcs = ["testdata/type_error_optout.py"],
+    main = "testdata/type_error_optout.py",
+    tags = ["no-pyrefly"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":pyrefly_valid_lib"],
+)
+
+# Nor does it affect dependants: this untagged binary is still checked, and
+# errors inside the tagged library it imports are not reported.
+py_binary(
+    name = "pyrefly_optout_dependant_bin",
+    testonly = True,
+    srcs = ["testdata/optout_dependant.py"],
+    main = "testdata/optout_dependant.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":pyrefly_type_error_optout"],
+)
+
 py_binary(
     name = "pyrefly_valid_bin",
     testonly = True,
@@ -163,7 +186,9 @@ pyrefly_build_only_tests_group(
     deps = [
         ":pyrefly_host_test_default_bin",
         ":pyrefly_host_test_disabled_bin",
+        ":pyrefly_optout_dependant_bin",
         ":pyrefly_type_error_optout",
+        ":pyrefly_type_error_optout_bin",
         ":pyrefly_valid_bin",
         ":pyrefly_valid_lib",
         ":pyrefly_valid_pyi_lib",

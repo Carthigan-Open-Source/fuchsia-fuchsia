@@ -162,6 +162,14 @@ def pyrefly_test_suite(name):
         ("host_test_nested_data_map_forwarded", ":pyrefly_host_test_data_map", bin_checks),
         ("label_keyed_dict_forwarded", ":pyrefly_label_keyed_dict", ["pyrefly_valid_lib.pyrefly.ok"]),
         ("private_attr_not_forwarded", ":pyrefly_private_attr_only", []),
+        # `no-pyrefly` skips only the tagged target's own check, not its deps'.
+        ("bin_disabled_deps_still_checked", ":pyrefly_type_error_optout_bin", [
+            "pyrefly_valid_lib.pyrefly.ok",
+        ]),
+        # ... and does not affect the tagged target's dependants.
+        ("bin_with_disabled_dep_still_checked", ":pyrefly_optout_dependant_bin", [
+            "pyrefly_optout_dependant_bin.pyrefly.ok",
+        ]),
     ]
     for case_name, target_under_test, expected_validation_files in validation_cases:
         test_name = case_name + "_pyrefly_validation_test"
