@@ -42,6 +42,9 @@ motivation, and comment annotations.
     `compiled_action` `outs` and `depfile` (placed under `$target_gen_dir`
     unless overwritten), `args` (`$(location <label>)`, `$(execpath <label>)`,
     and `$(RULEDIR)`), `tool`, `tool_output_name`, `deps`, and `mnemonic`.
+-   [`config.go`](./config.go): Loads and validates optional per-directory-tree
+    `.bazel2gn.json` configuration files (`gn_imports` and custom `rules`
+    mappings) along the path from `--fuchsia_dir` to the synced package.
 -   [`ctf_fx_package.go`](./ctf_fx_package.go): Converts `ctf_fx_package`
     into `ctf_fuchsia_package`, keeping `package_name` unchanged (no `-gn`
     suffix) because CTF releases identify packages by name.

@@ -967,6 +967,42 @@ directive:
 2.  It appends an inline comment in the generated GN file: `# BAZEL2GN_WARNING:
     Unknown Bazel repository name`
 
+### Repository-local rule extensions (`.bazel2gn.json`)
+
+Subtrees or nested repositories can extend `bazel2gn` with custom Bazel-to-GN
+rule mappings and extra GN `.gni` imports by placing a `.bazel2gn.json` file in
+an ancestor directory (loaded and merged from `--fuchsia_dir` down to each
+synced directory):
+
+```json
+{
+  "gn_imports": ["//path/to/migration.gni"],
+  "rules": {
+    "custom_rule": {
+      "gn_template": "custom_gn_template",
+      "attrs_to_omit": ["bazel_only_attr"],
+      "attr_map": {"bazel_attr": "gn_attr"},
+      "attr_transformers": {"manifest": "file_paths", "extra_deps": "deps"},
+      "attr_assignment_ops": {"configs": "+="},
+      "extra_gn_expressions": ["from_config = true"],
+      "default_gn_expressions": ["opt_in = false"],
+      "unwrap_packaged_binary_attrs": ["deps"]
+    }
+  }
+}
+```
+
+*   `gn_imports`: Additional `.gni` files imported below the `bazel2gn` sentinel
+    after `//build/tools/bazel2gn/bazel_migration.gni`.
+*   `rules.<name>.gn_template`: Target GN template name, or
+    `"__NO_GN_EQUIVALENT__"` to skip targets of that rule.
+*   `rules.<name>.attr_transformers`: Maps Bazel or converted GN attribute names
+    to one of the transformers listed above (`visibility`, `deps`, `configs`,
+    `file_paths`, `expectations`).
+*   `rules.<name>.unwrap_packaged_binary_attrs`: Lists attributes whose
+    same-file `fx_packaged_binary()` labels should be unwrapped to the
+    underlying GN binary (or rewritten to `renamed_binary()`).
+
 [embedsrcs]: https://github.com/bazel-contrib/rules_go/blob/master/docs/go/core/rules.md#go_library-embedsrcs
 [goembed]: https://pkg.go.dev/embed
 [starlark]: https://bazel.build/rules/language

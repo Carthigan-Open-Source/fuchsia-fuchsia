@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -391,6 +392,10 @@ type packagedBinaryRecord struct {
 //     rewriting the `fx_packaged_binary()` into a GN `renamed_binary()` target
 //     otherwise (when supported by the rule).
 func resolveComponentTargets(f *syntax.File) error {
+	return resolveComponentTargetsWithConfig(f, nil)
+}
+
+func resolveComponentTargetsWithConfig(f *syntax.File, cfg *Config) error {
 	if err := checkCompiledManifestConsumers(f); err != nil {
 		return err
 	}
@@ -404,7 +409,7 @@ func resolveComponentTargets(f *syntax.File) error {
 		return err
 	}
 
-	gnBins, err := indexGNBinaries(f)
+	gnBins, err := indexGNBinariesWithConfig(f, cfg)
 	if err != nil {
 		return err
 	}
@@ -459,16 +464,20 @@ func resolveComponentTargets(f *syntax.File) error {
 		if !ok {
 			continue
 		}
-		var targetAttr string
+		var targetAttrs []string
 		switch {
 		case isConvertedFxComponentRule(fn.Name):
-			targetAttr = "deps"
+			targetAttrs = []string{"deps"}
 		case fn.Name == "fx_unittest_package" || fn.Name == internalFxTestPackageRule || fn.Name == "fuchsia_package_resource_collection":
-			targetAttr = "resources"
+			targetAttrs = []string{"resources"}
 		case isResourceRule(fn.Name):
-			targetAttr = "data_deps"
+			targetAttrs = []string{"data_deps"}
 		default:
-			continue
+			if ruleCfg, ok := cfg.lookupRule(fn.Name); ok && len(ruleCfg.UnwrapPackagedBinaryAttrs) > 0 {
+				targetAttrs = ruleCfg.UnwrapPackagedBinaryAttrs
+			} else {
+				continue
+			}
 		}
 		skip, err := hasSkipAnnotation(stmt)
 		if err != nil {
@@ -487,7 +496,7 @@ func resolveComponentTargets(f *syntax.File) error {
 				continue
 			}
 			attr, ok := attrName(arg)
-			if !ok || attr != targetAttr {
+			if !ok || !slices.Contains(targetAttrs, attr) {
 				continue
 			}
 			kv := arg.(*syntax.BinaryExpr)
@@ -763,6 +772,10 @@ type gnBinaryOutput struct {
 // defined in `f` to the output filename and default distribution destination
 // produced by its converted GN target.
 func indexGNBinaries(f *syntax.File) (map[string]gnBinaryOutput, error) {
+	return indexGNBinariesWithConfig(f, nil)
+}
+
+func indexGNBinariesWithConfig(f *syntax.File, cfg *Config) (map[string]gnBinaryOutput, error) {
 	outputs := map[string]gnBinaryOutput{}
 	for _, stmt := range f.Stmts {
 		call, ok := callOfStmt(stmt)
@@ -770,7 +783,7 @@ func indexGNBinaries(f *syntax.File) (map[string]gnBinaryOutput, error) {
 			continue
 		}
 		fn, ok := call.Fn.(*syntax.Ident)
-		if !ok || bazelRuleToGNTemplate[fn.Name] == noGNEquivalent {
+		if !ok || cfg.isNoGNEquivalent(fn.Name) {
 			continue
 		}
 		skip, err := hasSkipAnnotation(stmt)

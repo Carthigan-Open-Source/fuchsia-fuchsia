@@ -55,6 +55,7 @@ cml_shard(
         "//src:__subpackages__",
         "//tools/fidl/example-tester/example:__subpackages__",
         "//tools/testgen/testdata:__pkg__",
+        "//vendor/google:__subpackages__",
     ],
 )
 
