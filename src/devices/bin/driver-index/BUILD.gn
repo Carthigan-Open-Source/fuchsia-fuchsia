@@ -160,6 +160,7 @@ rustc_binary("bin") {
   output_name = "driver_index"
   configs += [ "//build/config/rust:bootfs" ]
   edition = "2024"
+  assert_no_deps = [ "//third_party/rust_crates:regex" ]
   deps = [
     ":driver_index_config",
     "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
