@@ -22,6 +22,10 @@ load(
     _make_fuchsia_unstripped_binary_info = "make_fuchsia_unstripped_binary_info",
 )
 load(
+    "@fuchsia_rules_common//devicetree:providers.bzl",
+    _FuchsiaDeviceTreeSegmentInfo = "FuchsiaDeviceTreeSegmentInfo",
+)
+load(
     "@fuchsia_rules_common//packages:providers.bzl",
     _FuchsiaCollectedPackageResourcesInfo = "FuchsiaCollectedPackageResourcesInfo",
     _FuchsiaDriverToolInfo = "FuchsiaDriverToolInfo",
@@ -54,13 +58,7 @@ FuchsiaConfigDataInfo = provider(
     },
 )
 
-FuchsiaDeviceTreeSegmentInfo = provider(
-    "Contains information about a fuchsia devicetree fragment",
-    fields = {
-        "includes": "A depset of include directory paths used when compiling the devicetree binary.",
-        "files": "A depset of transitive dependencies needed for future devicetree compile.",
-    },
-)
+FuchsiaDeviceTreeSegmentInfo = _FuchsiaDeviceTreeSegmentInfo
 
 FuchsiaCollectedUnstrippedBinariesInfo = _FuchsiaCollectedUnstrippedBinariesInfo
 FuchsiaUnstrippedBinaryInfo = _FuchsiaUnstrippedBinaryInfo

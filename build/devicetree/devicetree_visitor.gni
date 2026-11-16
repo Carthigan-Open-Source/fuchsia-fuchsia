@@ -62,7 +62,7 @@ template("devicetree_visitor") {
     }
 
     _version_script =
-        "//build/bazel_sdk/bazel_rules_fuchsia/fuchsia/private/visitor.ld"
+        "//build/bazel_sdk/fuchsia_rules_common/devicetree/visitor.ld"
     ldflags += [ "-Wl,--version-script=" +
                  rebase_path(_version_script, root_build_dir) ]
     metadata = {
