@@ -16,7 +16,7 @@
         },
         {
             "name": "migration_sanity",
-            "description": "Checks sentinel sync, @bazel2gn:skip rules, unexported new_local_repository build_file sources, truncated/unlinked working-tree build files, targetless BUILD.bazel files, and //docs/ includecode region tags (skipped_convertible_target, unjustified_test_skip, redundant_bazel2gn_skip, unexported_local_repository_file, unnecessary_manual_tag, corrupted_working_tree_build_file, empty_build_bazel, includecode_region_tag_removed).",
+            "description": "Checks sentinel sync, @bazel2gn:skip rules, unexported new_local_repository build_file sources, truncated/unlinked working-tree build files, targetless BUILD.bazel files, duplicated srcs/hdrs headers, and //docs/ includecode region tags (skipped_convertible_target, unjustified_test_skip, redundant_bazel2gn_skip, unexported_local_repository_file, unnecessary_manual_tag, corrupted_working_tree_build_file, empty_build_bazel, includecode_region_tag_removed, header_duplicated_in_srcs_and_hdrs).",
             "script_file": "migration_sanity.sh",
             "enabled": true
         },
@@ -144,6 +144,12 @@
             "name": "owners_allowlist_scope",
             "description": "Verifies mirrored Starlark allowlist dict entries stay in OWNERS-gated subdirectories matching their GN group definitions (owners_scoped_allowlist_misplaced).",
             "script_file": "owners_allowlist_scope.sh",
+            "enabled": true
+        },
+        {
+            "name": "idk_attributes",
+            "description": "Checks that idk_cc_* targets set api_area, and correctly map deps to implementation_deps when no_headers is true, and that GN runtime_deps survive migration unchanged (runtime_deps_dropped; WARNING runtime_dep_promoted_to_link_dep).",
+            "script_file": "idk_attributes.sh",
             "enabled": true
         },
         {

@@ -12321,6 +12321,7 @@ def _check_unsynced_ancillary_and_hdrs():
             tname = ""
             inc_dirs = []
             src_hdrs = []
+            hdrs_list = set()
             for kw in call.keywords:
                 if kw.arg == "name" and isinstance(kw.value, ast.Constant):
                     tname = str(kw.value.value)
@@ -12330,13 +12331,27 @@ def _check_unsynced_ancillary_and_hdrs():
                             d = elt.value.strip().strip("/")
                             if d:
                                 inc_dirs.append(d + "/")
+                elif kw.arg == "hdrs" and isinstance(kw.value, ast.List):
+                    for elt in kw.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            hdrs_list.add(elt.value)
                 elif kw.arg == "srcs" and isinstance(kw.value, ast.List):
                     for elt in kw.value.elts:
                         if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                             if elt.value.endswith((".h", ".hpp", ".hh")):
                                 src_hdrs.append((elt.value, getattr(elt, "lineno", call.lineno)))
             for h_path, h_line in src_hdrs:
-                if any(h_path.startswith(pfx) for pfx in inc_dirs):
+                if h_path in hdrs_list:
+                    _emit(
+                        findings,
+                        "header_duplicated_in_srcs_and_hdrs",
+                        "error",
+                        bz_rel,
+                        h_line,
+                        f"Target '{tname}' in '{bz_rel}' duplicates public header '{h_path}' in both `srcs` and `hdrs`.",
+                        f"Remove '{h_path}' from `srcs` in '{bz_rel}' and keep it only in `hdrs`.",
+                    )
+                elif any(h_path.startswith(pfx) for pfx in inc_dirs):
                     _emit(
                         findings,
                         "public_include_header_in_srcs",
