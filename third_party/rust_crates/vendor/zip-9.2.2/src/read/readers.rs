@@ -233,7 +233,13 @@ impl<R: Read + ?Sized> Read for ZipFileReader<'_, R> {
             ZipFileReader::Raw(r) => r.read_exact(buf),
             ZipFileReader::Stored(r) => r.read_exact(buf),
             ZipFileReader::Compressed(r) => r.read_exact(buf),
-            ZipFileReader::CompressedAes(r) => r.read_exact(buf),
+            ZipFileReader::CompressedAes(r) => {
+                r.read_exact(buf)?;
+                if r.is_at_limit() {
+                    self.finish_aes()?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -297,12 +303,6 @@ pub(crate) fn make_crypto_reader<'a, R: Read + ?Sized>(
     reader: io::Take<&'a mut R>,
     password: Option<&[u8]>,
 ) -> ZipResult<CryptoReader<'a, R>> {
-    #[allow(deprecated)]
-    {
-        if let CompressionMethod::Unsupported(id) = data.compression_method {
-            return Err(ZipError::CompressionMethodNotSupported(id));
-        }
-    }
     let reader = match (password, data.aes_settings()) {
         #[cfg(not(feature = "aes-crypto"))]
         (Some(_), Some(_)) => {

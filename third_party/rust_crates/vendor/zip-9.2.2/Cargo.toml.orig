@@ -1,6 +1,6 @@
 [package]
 name = "zip"
-version = "9.1.3"
+version = "9.2.2"
 authors = [
     "Mathijs van de Nes <git@mathijs.vd-nes.nl>",
     "Marli Frost <marli@frost.red>",
@@ -10,7 +10,7 @@ authors = [
 license = "MIT"
 repository = "https://github.com/zip-rs/zip2"
 keywords = ["zip", "archive", "compression"]
-# Any change to rust-version must be reflected also in `README.md` and `.github/workflows/ci.yaml`.
+# Any change to rust-version must be reflected also in `README.md` and `.github/workflows/ci-impl.yaml`.
 # The MSRV policy is documented in `README.md`.
 rust-version = "1.88"
 categories = ["compression", "filesystem", "parser-implementations"]
@@ -46,9 +46,13 @@ lzma-rust2 = { version = "^0.23.0", optional = true, default-features = false, f
 bitstream-io = { version = "4.9", optional = true }
 # Only the path parsing is used, which doesn't need std.
 typed-path = { version = "0.13", default-features = false }
+rayon = { version = "1.11", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
 nix = { version = "^0.31.3", features = ["fs"], default-features = false }
@@ -86,6 +90,7 @@ clap = { version = "^4.4.18", features = ["derive"] }
 rayon = "1.11"
 
 [features]
+rayon = ["dep:rayon"]
 _arbitrary = ["dep:arbitrary"]
 aes-crypto = ["dep:aes", "dep:constant_time_eq", "getrandom/std", "dep:hmac", "dep:pbkdf2", "dep:sha1", "dep:zeroize"]
 chrono = ["dep:chrono"]
@@ -164,6 +169,16 @@ name = "memory"
 harness = false
 
 [[bench]]
+name = "zip_file_list"
+harness = false
+
+[[bench]]
 name = "aes"
 harness = false
 required-features = ["aes-crypto"]
+
+[[bench]]
+name = "extract"
+harness = false
+required-features = ["rayon"]
+

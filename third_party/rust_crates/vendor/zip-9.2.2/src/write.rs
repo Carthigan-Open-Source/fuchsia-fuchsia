@@ -29,6 +29,8 @@ use std::io::Cursor;
 use std::io::ErrorKind;
 use std::io::SeekFrom;
 use std::io::{self, Read, Seek, Write};
+#[cfg(feature = "rayon")]
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 pub(crate) mod options;
@@ -151,6 +153,28 @@ enum GenericZipWriter<W: Write + Seek> {
     Xz(Box<lzma_rust2::XzWriter<MaybeEncrypted<W>>>),
     #[cfg(feature = "ppmd")]
     Ppmd(Box<ppmd_rust::Ppmd8Encoder<MaybeEncrypted<W>>>),
+}
+
+enum NextWriter {
+    Stored,
+    #[cfg(feature = "deflate-flate2")]
+    Deflate(u32),
+    #[cfg(feature = "deflate-zopfli")]
+    Zopfli {
+        options: zopfli::Options,
+        buffer_size: Option<usize>,
+    },
+    #[cfg(feature = "_bzip2_any")]
+    Bzip2(u32),
+    #[cfg(feature = "zstd")]
+    Zstd(i32),
+    #[cfg(feature = "xz")]
+    Xz(u32),
+    #[cfg(feature = "ppmd")]
+    Ppmd {
+        order: u32,
+        memory_size: u32,
+    },
 }
 
 impl<W: Write + Seek> Debug for GenericZipWriter<W> {
@@ -831,7 +855,6 @@ impl<W: Write + Seek> ZipWriter<W> {
             }
             Some(EncryptWith::ZipCrypto(keys, ..)) => {
                 let writer = self.close_writer()?;
-                let file = &mut self.files[index];
                 // With ZipCrypto, we _need_ to use a data descriptor so that
                 // we can initialize the stream properly.
                 let mut zipwriter = crate::zipcrypto::ZipCryptoWriter {
@@ -842,6 +865,10 @@ impl<W: Write + Seek> ZipWriter<W> {
                 self.stats.start = zipwriter.writer.stream_position()?;
                 // crypto_header is counted as part of the data
                 let mut crypto_header = [0u8; 12];
+                let rand_result = getrandom::fill(&mut crypto_header[0..10])
+                    .map_err(|e| invalid!("getrandom returned error: {}", e));
+                self.ok_or_abort_file(rand_result)?;
+                let file = &mut self.files[index];
                 // The last two bytes of the header should either be the CRC of
                 // the file _OR_ the last timepart of the last modified time if
                 // a data descriptor is used.
@@ -889,12 +916,12 @@ impl<W: Write + Seek> ZipWriter<W> {
     }
 
     /// [`GenericZipWriter::switch_to`] with this writer's DEFLATE encoder cache.
-    fn switch_inner(&mut self, make_new_self: SwitchWriterFunction<W>) -> ZipResult<()> {
+    fn switch_inner(&mut self, next_writer: NextWriter) -> ZipResult<()> {
         #[cfg(feature = "deflate-flate2")]
         let cache = &mut self.deflate_cache;
         #[cfg(not(feature = "deflate-flate2"))]
         let cache = &mut DeflateCache::default();
-        self.inner.switch_to(cache, make_new_self)
+        self.inner.switch_to(cache, next_writer)
     }
 
     fn finish_file(&mut self) -> ZipResult<()> {
@@ -1571,6 +1598,21 @@ impl<W: Write + Seek> ZipWriter<W> {
         self.finish_file()
     }
 
+    /// Appends multiple pre-compressed [`PreparedZipFile`] entries into the archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if appending any prepared file fails.
+    pub fn add_prepared_files(
+        &mut self,
+        files: impl IntoIterator<Item = PreparedZipFile>,
+    ) -> ZipResult<()> {
+        for file in files {
+            self.add_prepared_file(file)?;
+        }
+        Ok(())
+    }
+
     fn finalize(&mut self) -> ZipResult<u64> {
         /// Longest stale tail that [`Self::finalize`] blanks in place rather than moving the footer.
         const STALE_FILL_MAX_LEN: u64 = 0xFF00;
@@ -1759,10 +1801,337 @@ impl<W: Write + Seek> ZipWriter<W> {
     }
 }
 
+#[cfg(feature = "rayon")]
+#[inline]
+fn default_data_channel_capacity() -> NonZeroUsize {
+    NonZeroUsize::new(rayon::current_num_threads()).unwrap_or(NonZeroUsize::MIN)
+}
+
+#[cfg(feature = "rayon")]
+#[inline]
+fn default_paths_channel_capacity() -> NonZeroUsize {
+    NonZeroUsize::new(rayon::current_num_threads().saturating_mul(2)).unwrap_or(NonZeroUsize::MIN)
+}
+
+#[cfg(feature = "rayon")]
+impl<W: Write + Seek + Send> ZipWriter<W> {
+    /// Compresses a collection of in-memory data entries in parallel using Rayon
+    /// and streams them to the archive via a zero-mutex bounded channel pipeline.
+    ///
+    /// Compression occurs concurrently across available Rayon worker threads. Finished files
+    /// are streamed into a bounded channel and written sequentially by the calling thread.
+    /// Memory consumption is naturally bounded to `num_threads * file_size` via channel
+    /// backpressure.
+    ///
+    /// Duplicate filenames (including CP437 raw byte overrides) are checked before compression
+    /// begins to eliminate wasted CPU work.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any entry fails compression, if duplicate filenames are detected,
+    /// or if appending to the archive fails.
+    pub fn par_append_data<'a, I, N, T, D>(&mut self, entries: I) -> ZipResult<()>
+    where
+        I: rayon::iter::IntoParallelIterator<Item = (N, FileOptions<'a, 'a, T>, D)>,
+        N: AsRef<str> + Send,
+        T: FileOptionExtension + Send + Sync + 'a,
+        D: AsRef<[u8]> + Send,
+    {
+        self.par_append_data_with_capacity(entries, default_data_channel_capacity())
+    }
+
+    /// Compresses a collection of in-memory data entries in parallel using Rayon
+    /// and streams them to the archive with a user-specified channel buffer capacity.
+    ///
+    /// `channel_capacity` bounds the maximum number of compressed files held in memory
+    /// waiting for sequential I/O commit. Rayon worker threads automatically stall when
+    /// the channel fills, providing hardware-level backpressure tailored to your storage
+    /// throughput and memory budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any entry fails compression, if duplicate filenames are detected,
+    /// or if appending to the archive fails.
+    pub fn par_append_data_with_capacity<'a, I, N, T, D>(
+        &mut self,
+        entries: I,
+        channel_capacity: NonZeroUsize,
+    ) -> ZipResult<()>
+    where
+        I: rayon::iter::IntoParallelIterator<Item = (N, FileOptions<'a, 'a, T>, D)>,
+        N: AsRef<str> + Send,
+        T: FileOptionExtension + Send + Sync + 'a,
+        D: AsRef<[u8]> + Send,
+    {
+        use rayon::prelude::*;
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        use std::sync::mpsc::sync_channel;
+
+        let par_iter = entries.into_par_iter();
+        let additional = par_iter.opt_len().unwrap_or(0);
+        let mut initial_seen = HashSet::with_capacity(self.files.len().saturating_add(additional));
+        for key in self.files.keys() {
+            initial_seen.insert(key.clone());
+        }
+        let seen = Mutex::new(initial_seen);
+        let (tx, rx) = sync_channel(channel_capacity.get());
+        let mut write_err = None;
+
+        std::thread::scope(|s| {
+            let consumer_handle = s.spawn(|| -> ZipResult<()> {
+                for item in rx {
+                    self.add_prepared_file(item?)?;
+                }
+                Ok(())
+            });
+
+            let _ = par_iter.try_for_each(|(name, options, data)| -> Result<(), ()> {
+                let name_str = name.as_ref();
+                let name_bytes: Box<[u8]> = options.name.unwrap_or(name_str.as_bytes()).into();
+
+                // Fast pre-check: verify uniqueness before starting expensive compression
+                {
+                    let mut seen_guard = match seen.lock() {
+                        Ok(g) => g,
+                        Err(_) => return Err(()),
+                    };
+                    if !seen_guard.insert(name_bytes) {
+                        let err = invalid!("Duplicate filename: {:?}", name_str);
+                        let _ = tx.send(Err(err));
+                        return Err(());
+                    }
+                }
+
+                // Compress concurrently on worker threads without holding any writer locks
+                let prepared = match PreparedZipFile::from_data(name, options, data.as_ref()) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return Err(());
+                    }
+                };
+
+                // Send to bounded channel; if receiver disconnected, abort immediately
+                if tx.send(Ok(prepared)).is_err() {
+                    return Err(());
+                }
+
+                Ok(())
+            });
+
+            drop(tx);
+
+            if let Ok(res) = consumer_handle.join() {
+                write_err = res.err();
+            }
+        });
+
+        if let Some(err) = write_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Compresses files from disk paths in parallel using Rayon and streams them to the archive
+    /// via a zero-mutex bounded channel pipeline.
+    ///
+    /// Each file is opened, read, and compressed concurrently on worker threads. Finished files
+    /// are streamed into a bounded channel and written sequentially by the calling thread,
+    /// achieving maximum sequential storage bandwidth with zero writer lock contention.
+    ///
+    /// Duplicate filenames (including CP437 raw byte overrides) are checked before disk reading
+    /// begins to eliminate wasted I/O and CPU work.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if opening/reading any path fails, if compression fails, if duplicate
+    /// filenames are detected, or if writing fails.
+    pub fn par_append_from_paths<'a, I, N, P, T>(&mut self, entries: I) -> ZipResult<()>
+    where
+        I: rayon::iter::IntoParallelIterator<Item = (N, P, FileOptions<'a, 'a, T>)>,
+        N: AsRef<str> + Send,
+        P: AsRef<Path> + Send,
+        T: FileOptionExtension + Send + Sync + 'a,
+    {
+        self.par_append_from_paths_with_capacity(entries, default_paths_channel_capacity())
+    }
+
+    /// Compresses files from disk paths in parallel using Rayon and streams them to the archive
+    /// with a user-specified channel buffer capacity.
+    ///
+    /// `channel_capacity` bounds the maximum number of compressed files held in memory
+    /// waiting for sequential I/O commit. Rayon worker threads automatically stall when
+    /// the channel fills, providing hardware-level backpressure tailored to your storage
+    /// throughput and memory budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if opening/reading any path fails, if compression fails, if duplicate
+    /// filenames are detected, or if writing fails.
+    pub fn par_append_from_paths_with_capacity<'a, I, N, P, T>(
+        &mut self,
+        entries: I,
+        channel_capacity: NonZeroUsize,
+    ) -> ZipResult<()>
+    where
+        I: rayon::iter::IntoParallelIterator<Item = (N, P, FileOptions<'a, 'a, T>)>,
+        N: AsRef<str> + Send,
+        P: AsRef<Path> + Send,
+        T: FileOptionExtension + Send + Sync + 'a,
+    {
+        use rayon::prelude::*;
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        use std::sync::mpsc::sync_channel;
+
+        let par_iter = entries.into_par_iter();
+        let additional = par_iter.opt_len().unwrap_or(0);
+        let mut initial_seen = HashSet::with_capacity(self.files.len().saturating_add(additional));
+        for key in self.files.keys() {
+            initial_seen.insert(key.clone());
+        }
+        let seen = Mutex::new(initial_seen);
+        let (tx, rx) = sync_channel(channel_capacity.get());
+        let mut write_err = None;
+
+        std::thread::scope(|s| {
+            let consumer_handle = s.spawn(|| -> ZipResult<()> {
+                for item in rx {
+                    self.add_prepared_file(item?)?;
+                }
+                Ok(())
+            });
+
+            let _ = par_iter.try_for_each(|(name, path, options)| -> Result<(), ()> {
+                let name_str = name.as_ref();
+                let name_bytes: Box<[u8]> = options.name.unwrap_or(name_str.as_bytes()).into();
+
+                // Fast pre-check: verify uniqueness before disk I/O and compression
+                {
+                    let mut seen_guard = match seen.lock() {
+                        Ok(g) => g,
+                        Err(_) => return Err(()),
+                    };
+                    if !seen_guard.insert(name_bytes) {
+                        let err = invalid!("Duplicate filename: {:?}", name_str);
+                        let _ = tx.send(Err(err));
+                        return Err(());
+                    }
+                }
+
+                // Read from disk and compress concurrently without holding any writer locks
+                let prepared = match PreparedZipFile::from_path(name, path, options) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return Err(());
+                    }
+                };
+
+                // Send to bounded channel; if receiver disconnected, abort immediately
+                if tx.send(Ok(prepared)).is_err() {
+                    return Err(());
+                }
+
+                Ok(())
+            });
+
+            drop(tx);
+
+            if let Ok(res) = consumer_handle.join() {
+                write_err = res.err();
+            }
+        });
+
+        if let Some(err) = write_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Compresses a collection of in-memory data entries in parallel with atomic all-or-nothing guarantee.
+    ///
+    /// All entries are compressed into memory and validated before any files are appended to the archive.
+    /// If any entry fails compression or if duplicate filenames are detected, no files are committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any entry fails compression, if duplicates are found, or if writing fails.
+    pub fn par_append_data_atomic<'a, I, N, T, D>(&mut self, entries: I) -> ZipResult<()>
+    where
+        I: rayon::iter::IntoParallelIterator<Item = (N, FileOptions<'a, 'a, T>, D)>,
+        N: AsRef<str> + Send,
+        T: FileOptionExtension + Send + Sync + 'a,
+        D: AsRef<[u8]> + Send,
+    {
+        use rayon::prelude::*;
+        let prepared_files: ZipResult<Vec<PreparedZipFile>> = entries
+            .into_par_iter()
+            .map(|(name, options, data)| PreparedZipFile::from_data(name, options, data.as_ref()))
+            .collect();
+
+        let prepared_files = prepared_files?;
+
+        let mut seen = std::collections::HashSet::with_capacity(prepared_files.len());
+        for file in &prepared_files {
+            let name = file.file_name_raw();
+            if self.files.contains_key(name) || !seen.insert(name) {
+                return Err(invalid!("Duplicate filename: {:?}", name.escape_ascii()));
+            }
+        }
+
+        for file in prepared_files {
+            self.add_prepared_file(file)?;
+        }
+        Ok(())
+    }
+
+    /// Compresses disk files in parallel with atomic all-or-nothing guarantee.
+    ///
+    /// All files are read and compressed before any files are appended to the archive.
+    /// If any file fails to open, read, or compress, no changes are committed to the archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if opening/reading any path fails, if compression fails, or if writing fails.
+    pub fn par_append_from_paths_atomic<'a, I, N, P, T>(&mut self, entries: I) -> ZipResult<()>
+    where
+        I: rayon::iter::IntoParallelIterator<Item = (N, P, FileOptions<'a, 'a, T>)>,
+        N: AsRef<str> + Send,
+        P: AsRef<Path> + Send,
+        T: FileOptionExtension + Send + Sync + 'a,
+    {
+        use rayon::prelude::*;
+        let prepared_files: ZipResult<Vec<PreparedZipFile>> = entries
+            .into_par_iter()
+            .map(|(name, path, options)| PreparedZipFile::from_path(name, path, options))
+            .collect();
+
+        let prepared_files = prepared_files?;
+
+        let mut seen = std::collections::HashSet::with_capacity(prepared_files.len());
+        for file in &prepared_files {
+            let name = file.file_name_raw();
+            if self.files.contains_key(name) || !seen.insert(name) {
+                return Err(invalid!("Duplicate filename: {:?}", name.escape_ascii()));
+            }
+        }
+
+        for file in prepared_files {
+            self.add_prepared_file(file)?;
+        }
+        Ok(())
+    }
+}
+
 impl<W: Write> ZipWriter<StreamWriter<W>> {
     /// Creates a writer that doesn't require the inner writer to implement [Seek], but where
     /// operations that would overwrite previously-written bytes or cause subsequent operations to
     /// do so (such as `abort_file`) will always return an error.
+    ///
+    /// To use this writer from an async runtime, run it on a dedicated thread and forward its
+    /// output through a bounded channel. See `examples/async_bridge.rs`.
     pub fn new_stream(inner: W) -> ZipWriter<StreamWriter<W>> {
         ZipWriter {
             inner: GenericZipWriter::Storer(MaybeEncrypted::Unencrypted(StreamWriter::new(inner))),
@@ -1793,11 +2162,6 @@ impl<W: Write + Seek> Drop for ZipWriter<W> {
         }
     }
 }
-
-/// Builds the next writer around the bare inner writer. The [`DeflateCache`] may hold an idle
-/// DEFLATE encoder recycled from the previous entry.
-type SwitchWriterFunction<W> =
-    Box<dyn FnOnce(MaybeEncrypted<W>, &mut DeflateCache<W>) -> ZipResult<GenericZipWriter<W>>>;
 
 /// Keeps the `flate2` DEFLATE encoder alive between entries, so that consecutive Deflated entries
 /// at the same level reuse its compressor state (several hundred KiB) and output buffer instead of
@@ -1910,7 +2274,7 @@ impl<W: Write + Seek> GenericZipWriter<W> {
         compression: CompressionMethod,
         compression_level: Option<i64>,
         #[cfg(feature = "deflate-zopfli")] zopfli_buffer_size: Option<usize>,
-    ) -> ZipResult<SwitchWriterFunction<W>> {
+    ) -> ZipResult<NextWriter> {
         if let GenericZipWriter::Closed = self {
             return Err(
                 io::Error::new(io::ErrorKind::BrokenPipe, "ZipWriter was already closed").into(),
@@ -1922,7 +2286,7 @@ impl<W: Write + Seek> GenericZipWriter<W> {
                 if compression_level.is_some() {
                     Err(UnsupportedArchive("Unsupported compression level"))
                 } else {
-                    Ok(Box::new(|bare, _| Ok(GenericZipWriter::Storer(bare))))
+                    Ok(NextWriter::Stored)
                 }
             }
             #[allow(unreachable_code)]
@@ -1964,27 +2328,10 @@ impl<W: Write + Seek> GenericZipWriter<W> {
                                 })?,
                                 ..Default::default()
                             };
-                            Ok(Box::new(move |bare, _| {
-                                Ok(match zopfli_buffer_size {
-                                    Some(size) => GenericZipWriter::BufferedZopfliDeflater(
-                                        std::io::BufWriter::with_capacity(
-                                            size,
-                                            zopfli::DeflateEncoder::new(
-                                                options,
-                                                Default::default(),
-                                                bare,
-                                            ),
-                                        ),
-                                    ),
-                                    None => GenericZipWriter::ZopfliDeflater(
-                                        zopfli::DeflateEncoder::new(
-                                            options,
-                                            Default::default(),
-                                            bare,
-                                        ),
-                                    ),
-                                })
-                            }))
+                            Ok(NextWriter::Zopfli {
+                                options,
+                                buffer_size: zopfli_buffer_size,
+                            })
                         }};
                     }
 
@@ -2003,9 +2350,7 @@ impl<W: Write + Seek> GenericZipWriter<W> {
                 }
                 #[cfg(feature = "deflate-flate2")]
                 {
-                    Ok(Box::new(move |bare, cache: &mut DeflateCache<W>| {
-                        Ok(GenericZipWriter::Deflater(cache.encoder(bare, level)?))
-                    }))
+                    Ok(NextWriter::Deflate(level))
                 }
                 #[cfg(not(feature = "deflate-flate2"))]
                 {
@@ -2023,12 +2368,7 @@ impl<W: Write + Seek> GenericZipWriter<W> {
                     bzip2_compression_level_range(),
                 )
                 .ok_or(UnsupportedArchive("Unsupported compression level"))?;
-                Ok(Box::new(move |bare, _| {
-                    Ok(GenericZipWriter::Bzip2(bzip2::write::BzEncoder::new(
-                        bare,
-                        bzip2::Compression::new(level),
-                    )))
-                }))
+                Ok(NextWriter::Bzip2(level))
             }
             CompressionMethod::AES => Err(UnsupportedArchive(
                 "AES encryption is enabled through FileOptions::with_aes_encryption",
@@ -2040,12 +2380,7 @@ impl<W: Write + Seek> GenericZipWriter<W> {
                     zstd::compression_level_range(),
                 )
                 .ok_or(UnsupportedArchive("Unsupported compression level"))?;
-                Ok(Box::new(move |bare, _| {
-                    Ok(GenericZipWriter::Zstd(
-                        zstd::stream::write::Encoder::new(bare, level as i32)
-                            .map_err(ZipError::Io)?,
-                    ))
-                }))
+                Ok(NextWriter::Zstd(level as i32))
             }
             #[cfg(feature = "legacy-zip")]
             CompressionMethod::Shrink => Err(ZipError::UnsupportedArchive(
@@ -2067,12 +2402,7 @@ impl<W: Write + Seek> GenericZipWriter<W> {
             CompressionMethod::Xz => {
                 let level = validate_value_in_range(compression_level.unwrap_or(6), 0_u32..=9_u32)
                     .ok_or(UnsupportedArchive("Unsupported compression level"))?;
-                Ok(Box::new(move |bare, _| {
-                    Ok(GenericZipWriter::Xz(Box::new(
-                        lzma_rust2::XzWriter::new(bare, lzma_rust2::XzOptions::with_preset(level))
-                            .map_err(ZipError::Io)?,
-                    )))
-                }))
+                Ok(NextWriter::Xz(level))
             }
             #[cfg(feature = "ppmd")]
             CompressionMethod::Ppmd => {
@@ -2083,38 +2413,8 @@ impl<W: Write + Seek> GenericZipWriter<W> {
 
                 let order = ORDERS[level as usize];
                 let memory_size = 1 << (level + 19);
-                let memory_size_mb = memory_size / 1024 / 1024;
 
-                Ok(Box::new(move |mut bare, _| {
-                    let parameter: u16 = (order as u16 - 1)
-                        + ((memory_size_mb - 1) << 4) as u16
-                        + ((ppmd_rust::RestoreMethod::Restart as u16) << 12);
-
-                    bare.write_all(&parameter.to_le_bytes())
-                        .map_err(ZipError::Io)?;
-
-                    let encoder = ppmd_rust::Ppmd8Encoder::new(
-                        bare,
-                        order,
-                        memory_size,
-                        ppmd_rust::RestoreMethod::Restart,
-                    )
-                    .map_err(|error| match error {
-                        ppmd_rust::Error::RangeDecoderInitialization => ZipError::InvalidArchive(
-                            "PPMd range coder initialization failed".into(),
-                        ),
-                        ppmd_rust::Error::InvalidParameter => {
-                            ZipError::InvalidArchive("Invalid PPMd parameter".into())
-                        }
-                        ppmd_rust::Error::IoError(io_error) => ZipError::Io(io_error),
-                        ppmd_rust::Error::MemoryAllocation => ZipError::Io(io::Error::new(
-                            ErrorKind::OutOfMemory,
-                            "PPMd could not allocate memory",
-                        )),
-                    })?;
-
-                    Ok(GenericZipWriter::Ppmd(Box::new(encoder)))
-                }))
+                Ok(NextWriter::Ppmd { order, memory_size })
             }
             #[allow(deprecated)]
             CompressionMethod::Unsupported(..) => {
@@ -2126,8 +2426,10 @@ impl<W: Write + Seek> GenericZipWriter<W> {
     fn switch_to(
         &mut self,
         deflate_cache: &mut DeflateCache<W>,
-        make_new_self: SwitchWriterFunction<W>,
+        next_writer: NextWriter,
     ) -> ZipResult<()> {
+        #[cfg(not(feature = "deflate-flate2"))]
+        let _ = deflate_cache;
         let bare = match mem::replace(self, GenericZipWriter::Closed) {
             GenericZipWriter::Storer(w) => w,
             #[cfg(feature = "deflate-flate2")]
@@ -2158,7 +2460,76 @@ impl<W: Write + Seek> GenericZipWriter<W> {
                 .into());
             }
         };
-        *self = make_new_self(bare, deflate_cache)?;
+        *self = match next_writer {
+            NextWriter::Stored => GenericZipWriter::Storer(bare),
+            #[cfg(feature = "deflate-flate2")]
+            NextWriter::Deflate(level) => {
+                GenericZipWriter::Deflater(deflate_cache.encoder(bare, level)?)
+            }
+            #[cfg(feature = "deflate-zopfli")]
+            NextWriter::Zopfli {
+                options,
+                buffer_size,
+            } => match buffer_size {
+                Some(size) => {
+                    GenericZipWriter::BufferedZopfliDeflater(std::io::BufWriter::with_capacity(
+                        size,
+                        zopfli::DeflateEncoder::new(options, Default::default(), bare),
+                    ))
+                }
+                None => GenericZipWriter::ZopfliDeflater(zopfli::DeflateEncoder::new(
+                    options,
+                    Default::default(),
+                    bare,
+                )),
+            },
+            #[cfg(feature = "_bzip2_any")]
+            NextWriter::Bzip2(level) => GenericZipWriter::Bzip2(bzip2::write::BzEncoder::new(
+                bare,
+                bzip2::Compression::new(level),
+            )),
+            #[cfg(feature = "zstd")]
+            NextWriter::Zstd(level) => GenericZipWriter::Zstd(
+                zstd::stream::write::Encoder::new(bare, level).map_err(ZipError::Io)?,
+            ),
+            #[cfg(feature = "xz")]
+            NextWriter::Xz(level) => GenericZipWriter::Xz(Box::new(
+                lzma_rust2::XzWriter::new(bare, lzma_rust2::XzOptions::with_preset(level))
+                    .map_err(ZipError::Io)?,
+            )),
+            #[cfg(feature = "ppmd")]
+            NextWriter::Ppmd { order, memory_size } => {
+                let memory_size_mb = memory_size / 1024 / 1024;
+                let parameter: u16 = (order as u16 - 1)
+                    + ((memory_size_mb - 1) << 4) as u16
+                    + ((ppmd_rust::RestoreMethod::Restart as u16) << 12);
+
+                let mut bare = bare;
+                bare.write_all(&parameter.to_le_bytes())
+                    .map_err(ZipError::Io)?;
+
+                let encoder = ppmd_rust::Ppmd8Encoder::new(
+                    bare,
+                    order,
+                    memory_size,
+                    ppmd_rust::RestoreMethod::Restart,
+                )
+                .map_err(|error| match error {
+                    ppmd_rust::Error::RangeDecoderInitialization => {
+                        ZipError::InvalidArchive("PPMd range coder initialization failed".into())
+                    }
+                    ppmd_rust::Error::InvalidParameter => {
+                        ZipError::InvalidArchive("Invalid PPMd parameter".into())
+                    }
+                    ppmd_rust::Error::IoError(io_error) => ZipError::Io(io_error),
+                    ppmd_rust::Error::MemoryAllocation => ZipError::Io(io::Error::new(
+                        ErrorKind::OutOfMemory,
+                        "PPMd could not allocate memory",
+                    )),
+                })?;
+                GenericZipWriter::Ppmd(Box::new(encoder))
+            }
+        };
         Ok(())
     }
 
@@ -2336,10 +2707,8 @@ impl ZipFileBuilder {
     /// Finishes compressing the file, and returns a [`PreparedZipFile`] that can be appended to
     /// an archive with [`ZipWriter::add_prepared_file`].
     pub fn finish(mut self) -> ZipResult<PreparedZipFile> {
-        self.compressor.switch_to(
-            &mut DeflateCache::default(),
-            Box::new(|bare, _| Ok(GenericZipWriter::Storer(bare))),
-        )?;
+        self.compressor
+            .switch_to(&mut DeflateCache::default(), NextWriter::Stored)?;
         let GenericZipWriter::Storer(MaybeEncrypted::Unencrypted(cursor)) = self.compressor else {
             return Err(ZipError::Io(io::Error::other(
                 "Compressor was in an unexpected state",
@@ -2410,6 +2779,63 @@ impl Debug for PreparedZipFile {
             self.uncompressed_size,
             self.compressed_size
         ))
+    }
+}
+
+impl PreparedZipFile {
+    /// Compresses `data` in memory and prepares it as a [`PreparedZipFile`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if compression fails or options are invalid.
+    pub fn from_data<N: AsRef<str>, T: FileOptionExtension>(
+        name: N,
+        options: FileOptions<'_, '_, T>,
+        data: &[u8],
+    ) -> ZipResult<Self> {
+        let mut builder = ZipFileBuilder::new(name, options)?;
+        builder.write_all(data)?;
+        builder.finish()
+    }
+
+    /// Compresses a file from `path` on disk and prepares it as a [`PreparedZipFile`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if opening `disk_path` fails, if reading fails, or if compression fails.
+    pub fn from_path<N: AsRef<str>, P: AsRef<Path>, T: FileOptionExtension>(
+        archive_name: N,
+        disk_path: P,
+        options: FileOptions<'_, '_, T>,
+    ) -> ZipResult<Self> {
+        let mut file = std::fs::File::open(disk_path)?;
+        let mut builder = ZipFileBuilder::new(archive_name, options)?;
+        std::io::copy(&mut file, &mut builder)?;
+        builder.finish()
+    }
+
+    /// Returns the file name of this prepared file as a byte slice.
+    #[must_use]
+    pub fn file_name_raw(&self) -> &[u8] {
+        &self.file_name
+    }
+
+    /// Returns the CRC-32 checksum of the uncompressed data.
+    #[must_use]
+    pub const fn crc32(&self) -> u32 {
+        self.crc32
+    }
+
+    /// Returns the uncompressed size in bytes.
+    #[must_use]
+    pub const fn uncompressed_size(&self) -> u64 {
+        self.uncompressed_size
+    }
+
+    /// Returns the compressed size in bytes.
+    #[must_use]
+    pub const fn compressed_size(&self) -> u64 {
+        self.compressed_size
     }
 }
 

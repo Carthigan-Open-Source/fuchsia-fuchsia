@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88"
 name = "zip"
-version = "9.1.3"
+version = "9.2.2"
 authors = [
     "Mathijs van de Nes <git@mathijs.vd-nes.nl>",
     "Marli Frost <marli@frost.red>",
@@ -141,6 +141,7 @@ legacy-zip = ["bitstream-io"]
 lzma = ["dep:lzma-rust2"]
 nt-time = ["dep:nt-time"]
 ppmd = ["dep:ppmd-rust"]
+rayon = ["dep:rayon"]
 time = ["dep:time"]
 unreserved = []
 xz = ["dep:lzma-rust2"]
@@ -228,6 +229,10 @@ optional = true
 
 [dependencies.ppmd-rust]
 version = "1.5"
+optional = true
+
+[dependencies.rayon]
+version = "1.11"
 optional = true
 
 [dependencies.sha1]
@@ -322,6 +327,9 @@ default-features = false
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies.wasm-bindgen-test]
 version = "^0.3.56"
+
+[target."cfg(unix)".dependencies.libc]
+version = "0.2"
 
 [target."cfg(windows)".dependencies.windows-sys]
 version = "0.61.2"

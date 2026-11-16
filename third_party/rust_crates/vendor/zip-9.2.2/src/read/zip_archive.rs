@@ -2,12 +2,14 @@
 
 use crate::compression::CompressionMethod;
 use crate::format::MagicPositionCache;
-use crate::format::blocks::{FixedSizeBlock, Zip32CentralDirectoryEnd, ZipCentralEntryBlock};
+use crate::format::blocks::{
+    FixedSizeBlock, Zip32CentralDirectoryEnd, ZipCentralEntryBlock, ZipLocalEntryBlock,
+};
 use crate::format::find_central_directory_end;
 use crate::format::magic::Magic;
 use crate::read::config::Config;
 use crate::read::extract::RootDirFilter;
-use crate::read::magic_finder::MagicFinder;
+use crate::read::magic_finder::{Forward, MagicFinder};
 use crate::read::readers::{ZipFileReader, ZipFileSeekReader};
 use crate::read::zipfile::{ZipFileEntry, ZipFileEntryWithDataDescriptor};
 use crate::read::{
@@ -551,6 +553,11 @@ impl<R: Read + Seek> ZipArchive<R> {
     }
 
     fn has_overlap(&mut self, include_header: bool) -> ZipResult<bool> {
+        let ranges = self.entry_byte_ranges(include_header)?;
+        Ok(Self::ranges_overlap(&ranges, self.shared.dir_start))
+    }
+
+    fn entry_byte_ranges(&mut self, include_header: bool) -> ZipResult<Vec<Range<u64>>> {
         let mut ranges = Vec::<Range<u64>>::with_capacity(self.shared.files.len());
         for file in self.shared.files.values() {
             if !include_header && file.compressed_size == 0 {
@@ -571,8 +578,71 @@ impl<R: Read + Seek> ZipArchive<R> {
             ranges.push(start..end);
         }
         ranges.sort_unstable_by_key(|r| (r.start, r.end));
-        let overlaps_central_directory = ranges.iter().any(|r| r.end > self.shared.dir_start);
-        Ok(overlaps_central_directory || ranges.windows(2).any(|w| w[0].end > w[1].start))
+        Ok(ranges)
+    }
+
+    fn ranges_overlap(ranges: &[Range<u64>], dir_start: u64) -> bool {
+        ranges.iter().any(|r| r.end > dir_start) || ranges.windows(2).any(|w| w[0].end > w[1].start)
+    }
+
+    fn unoccupied_ranges(ranges: &[Range<u64>], end: u64) -> Vec<Range<u64>> {
+        let mut unoccupied = Vec::new();
+        let mut cursor = 0;
+        for range in ranges {
+            let gap_end = range.start.min(end);
+            if cursor < gap_end {
+                unoccupied.push(cursor..gap_end);
+            }
+            cursor = cursor.max(range.end.min(end));
+            if cursor == end {
+                break;
+            }
+        }
+        if cursor < end {
+            unoccupied.push(cursor..end);
+        }
+        unoccupied
+    }
+
+    fn scan_for_unlisted_local_headers(&mut self, gaps: &[Range<u64>]) -> ZipResult<bool> {
+        const LOCAL_FILE_HEADER_SIGNATURE: [u8; size_of::<Magic>()] =
+            Magic::LOCAL_FILE_HEADER_SIGNATURE.to_le_bytes();
+
+        for gap in gaps {
+            let mut finder =
+                MagicFinder::<Forward<'_>>::new(&LOCAL_FILE_HEADER_SIGNATURE, gap.start, gap.end);
+            while let Some(offset) = finder.next(&mut self.reader)? {
+                if Self::is_valid_local_header_at(&mut self.reader, offset, gap.end)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_valid_local_header_at<T: Read + Seek + ?Sized>(
+        reader: &mut T,
+        offset: u64,
+        range_end: u64,
+    ) -> ZipResult<bool> {
+        let fixed_header_end =
+            offset.checked_add((size_of::<Magic>() + size_of::<ZipLocalEntryBlock>()) as u64);
+        if fixed_header_end.is_none_or(|end| end > range_end) {
+            return Ok(false);
+        }
+        reader.seek(SeekFrom::Start(offset))?;
+        let block = match ZipLocalEntryBlock::parse(reader) {
+            Ok(block) => block,
+            Err(ZipError::Io(error)) if error.kind() != std::io::ErrorKind::UnexpectedEof => {
+                return Err(ZipError::Io(error));
+            }
+            Err(_) => return Ok(false),
+        };
+        let variable_fields_len =
+            u64::from(block.file_name_length) + u64::from(block.extra_field_length);
+        Ok(!fixed_header_end
+            .and_then(|end| end.checked_add(variable_fields_len))
+            .is_none_or(|end| end > range_end))
     }
 
     /// Search for a file entry by name, decrypt with given password
@@ -600,10 +670,22 @@ impl<R: Read + Seek> ZipArchive<R> {
         self.by_name_with_optional_password(name, None)
     }
 
+    /// Search for a file entry by its raw name bytes, without decoding the name.
+    /// The running time of this operation doesn't scale with the number of files in the archive,
+    /// only with the length of the name being looked up (since it is hashed).
+    pub fn by_name_raw(&mut self, name: &[u8]) -> ZipResult<ZipFile<'_, R>> {
+        let index = self
+            .index_for_name_raw(name)
+            .ok_or(ZipError::FileNotFound)?;
+        self.by_index_raw(index)
+    }
+
     /// Get the index of a file entry by name, if it's present.
     /// First try to get the index by the name as a binary representation of the name. If not found,
     /// try to find the name with the decoded version of the name. This is a fallback for name
     /// encoded with CP437.
+    /// If you don't need to use the fallback, consider using [`Self::index_for_name_raw`] which doesn't
+    /// have the fallback.
     #[inline]
     pub fn index_for_name(&self, name: &str) -> Option<usize> {
         self.shared.files.get_index_of(name.as_bytes()).or_else(|| {
@@ -612,6 +694,14 @@ impl<R: Read + Seek> ZipArchive<R> {
                 .iter()
                 .position(|(raw, data)| data.name(raw).is_ok_and(|decoded| decoded == name))
         })
+    }
+
+    /// Get the index of a file entry by the raw name, if it's present. The running time of this
+    /// operation doesn't scale with the number of files in the archive, only with the length of the
+    /// name being looked up (since it is hashed).
+    #[inline]
+    pub fn index_for_name_raw(&self, name: &[u8]) -> Option<usize> {
+        self.shared.files.get_index_of(name)
     }
 
     /// Get data and the data descriptor of the file
@@ -812,7 +902,8 @@ impl<R: Read + Seek> ZipArchive<R> {
         })
     }
 
-    /// Validates that all local file headers in the archive match their corresponding central directory headers.
+    /// Validates that local file headers match their corresponding central directory headers and
+    /// that no local file headers are missing from the central directory.
     pub fn validate_header_consistency(&mut self) -> ZipResult<()> {
         if self.shared.has_duplicate_names() {
             return Err(invalid!(
@@ -822,9 +913,16 @@ impl<R: Read + Seek> ZipArchive<R> {
         for (file_name_raw, data) in &self.shared.files {
             data.validate_header_consistency(&mut self.reader, file_name_raw)?;
         }
-        if self.has_overlapping_entries()? {
+        let ranges = self.entry_byte_ranges(true)?;
+        if Self::ranges_overlap(&ranges, self.shared.dir_start) {
             return Err(invalid!(
                 "header inconsistency detected: archive contains overlapping entries"
+            ));
+        }
+        let gaps = Self::unoccupied_ranges(&ranges, self.shared.dir_start);
+        if self.scan_for_unlisted_local_headers(&gaps)? {
+            return Err(invalid!(
+                "header inconsistency detected: local file header missing from central directory"
             ));
         }
         Ok(())
@@ -920,6 +1018,26 @@ mod tests {
     use crate::read::ArchiveOffset;
     use crate::read::magic_finder::{Backwards, MagicFinder};
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn unlisted_local_header_with_malformed_extra_field_is_detected() {
+        let mut bytes = Magic::LOCAL_FILE_HEADER_SIGNATURE.to_le_bytes().to_vec();
+        let mut fixed_header = [0; 26];
+        fixed_header[22..24].copy_from_slice(&1u16.to_le_bytes());
+        fixed_header[24..26].copy_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&fixed_header);
+        bytes.extend_from_slice(b"x");
+        bytes.extend_from_slice(&[1, 0, 5, 0]);
+
+        assert!(
+            super::ZipArchive::<Cursor<Vec<u8>>>::is_valid_local_header_at(
+                &mut Cursor::new(bytes.clone()),
+                0,
+                bytes.len() as u64,
+            )
+            .unwrap()
+        );
+    }
 
     #[test]
     fn invalid_offset() {
