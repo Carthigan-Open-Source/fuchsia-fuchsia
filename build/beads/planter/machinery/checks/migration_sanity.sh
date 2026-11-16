@@ -1340,7 +1340,11 @@ def parse_bazel_targets(bazel_path, pkg_dir="", text=None):
         dep_refs = set()
         gn_dep_refs = set()
         ext_tut_refs = set()
-        is_test_pkg = rule == "fx_unittest_package"
+        is_test_pkg = rule in (
+            "fx_unittest_package",
+            "fuchsia_unittest_package",
+            "fuchsia_test_package",
+        )
         has_test_components = False
         has_resources = False
         has_test_data = False
@@ -1364,12 +1368,6 @@ def parse_bazel_targets(bazel_path, pkg_dir="", text=None):
                     or any(not has_skip_comment(lines, elt.lineno) for elt in kw.value.elts)
                 ):
                     has_test_components = True
-            if (
-                kw.arg == "testonly"
-                and isinstance(kw.value, ast.Constant)
-                and kw.value.value is True
-            ):
-                is_test_pkg = True
             attr_skipped = kw.arg in UNIT_TEST_ATTRS and has_skip_comment(lines, kw.lineno)
             if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
                 tname = kw.value.value
@@ -3783,8 +3781,8 @@ for pkg_dir in sorted(candidate_dirs):
             "fx_bootfs_files_package",
         )
     ]
-    # Non-test fx_package targets (excludes fx_unittest_package and test_components packages).
-    fx_pkgs = [t for t in fx_all_pkgs if not t.get("is_test_pkg")]
+    # Non-test fx_package targets (excludes fx_unittest_package, test_components, and testonly packages).
+    fx_pkgs = [t for t in fx_all_pkgs if not t.get("is_test_pkg") and not t.get("testonly")]
 
     # Check for cross-tree Fuchsia package_name collisions across BUILD.gn and BUILD.bazel
     # so staging packages into amber-files/repository does not fail with conflicting manifests.
@@ -3870,6 +3868,7 @@ for pkg_dir in sorted(candidate_dirs):
                     if (
                         ot["rule"] in BAZEL_FUCHSIA_PKG_RULES
                         and ot.get("package_name") == cand_pkg_name
+                        and not (ot.get("testonly") and not ot.get("is_test_pkg"))
                     ):
                         return other_rel, f'`{ot["rule"]}(name = "{ot["name"]}")`', ot["line"]
         return None
