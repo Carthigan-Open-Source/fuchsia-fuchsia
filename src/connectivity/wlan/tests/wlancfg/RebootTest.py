@@ -455,10 +455,7 @@ class RebootTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                     self.access_point.stop_all_aps()
             elif reboot_type == RebootType.HARD:
                 if self.openwrt_ap:
-                    # TODO(b/520236968): Implement power cycling for OpenWrt AP.
-                    raise NotImplementedError(
-                        "OpenWrt AP power cycling is not supported. (b/520236968)"
-                    )
+                    self.openwrt_ap.hard_reboot_and_reset_wifi_config()
                 elif self.access_point:
                     self.access_point.hard_power_cycle()
             self.log.info(
