@@ -724,10 +724,47 @@ impl Associated {
             });
 
             // Client is disassociating. The ESS-SA must be kept alive but reset.
-            if let Protection::Rsna(rsna) | Protection::LegacyWpa(rsna) = &mut protection {
-                // Reset the state of the ESS-SA and its replay counter to zero per IEEE 802.11-2016 12.7.2.
-                rsna.supplicant.reset();
-            }
+            let owe_public_key = match &mut protection {
+                Protection::Rsna(rsna) | Protection::LegacyWpa(rsna) => {
+                    // Reset the state of the ESS-SA and its replay counter to zero per IEEE 802.11-2016 12.7.2.
+                    rsna.supplicant.reset();
+                    match rsna.supplicant.get_auth_cfg() {
+                        // OWE uses a new ephemeral key pair for each association.
+                        auth::Config::Owe => match initiate_owe(rsna) {
+                            Ok(owe_public_key) => Some(Box::new(owe_public_key)),
+                            Err(e) => {
+                                let msg = format!(
+                                    "Failed to initiate OWE after DisassociateInd, disconnecting: {e}"
+                                );
+                                error!("{}", msg);
+                                state_change_ctx.set_msg(msg);
+                                send_deauthenticate_request(
+                                    &self.latest_ap_state.bssid,
+                                    &context.mlme_sink,
+                                );
+                                let timeout = context.timer.schedule(event::DeauthenticateTimeout);
+                                return Err(Disconnecting {
+                                    cfg: self.cfg,
+                                    action: PostDisconnectAction::ReportConnectFinished {
+                                        sink: self.connect_txn_sink,
+                                        result: AssociationFailure {
+                                            bss_protection: self.latest_ap_state.protection(),
+                                            code: fidl_ieee80211::StatusCode::OweHandshakeFailure,
+                                        }
+                                        .into(),
+                                    },
+                                    _timeout: Some(timeout),
+                                    _wake_lease: context
+                                        .power_manager
+                                        .take_wake_lease("sme-disconnecting"),
+                                });
+                            }
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
 
             context.att_id += 1;
             let cmd = ConnectCommand {
@@ -738,7 +775,7 @@ impl Associated {
             };
             let req = fidl_mlme::ReconnectRequest {
                 peer_sta_address: cmd.bss.bssid.to_array(),
-                owe_public_key: None,
+                owe_public_key,
             };
             context.mlme_sink.send(MlmeRequest::Reconnect(req));
             Ok(Connecting {
@@ -5322,6 +5359,107 @@ mod tests {
     }
 
     #[test]
+    fn owe_disassoc_ind_reconnects_with_new_owe_public_key() {
+        let mut h = TestHelper::new();
+        let (supplicant, suppl_mock) = mock_owe_supplicant();
+        let (cmd, mut connect_txn_stream) = connect_command_owe(supplicant);
+        let bss = (*cmd.bss).clone();
+        let state = link_up_state(cmd);
+
+        // SME should generate a new OWE key pair for the reassociation.
+        suppl_mock.set_initiate_owe_updates(vec![SecAssocUpdate::TxOwePublicKey {
+            group_id: 19,
+            key: vec![0xdd; 32],
+        }]);
+        let disassociate_ind = MlmeEvent::DisassociateInd {
+            ind: fidl_mlme::DisassociateIndication {
+                peer_sta_address: bss.bssid.to_array(),
+                reason_code: fidl_ieee80211::ReasonCode::UnspecifiedReason,
+                locally_initiated: false,
+            },
+        };
+        let state = state.on_mlme_event(disassociate_ind, &mut h.context);
+        assert_matches!(&state, ClientState::Connecting(_));
+        let info = assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnDisconnect { info }) => info
+        );
+        assert!(info.is_sme_reconnecting);
+        assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Reconnect(req)) => {
+            assert_eq!(req, fidl_mlme::ReconnectRequest {
+                peer_sta_address: bss.bssid.to_array(),
+                owe_public_key: Some(Box::new(fidl_internal::OwePublicKey {
+                    group: 19,
+                    key: vec![0xdd; 32],
+                })),
+            });
+        });
+
+        // (mlme->sme) The AP's public key in the ConnectConf completes the new OWE exchange.
+        suppl_mock.set_on_owe_public_key_rx_updates(vec![SecAssocUpdate::Key(Key::Pmk(
+            vec![0xbb; 32].into(),
+        ))]);
+        suppl_mock
+            .set_start_updates(vec![SecAssocUpdate::Status(SecAssocStatus::PmkSaEstablished)]);
+        let connect_conf = create_connect_conf_with_ies(
+            bss.bssid,
+            fidl_ieee80211::StatusCode::Success,
+            vec![
+                0xff, 7, 32, // Diffie Hellman Param Element header (including the length)
+                19, 0, // Group
+                0xcc, 0xcc, 0xcc,
+                0xcc, // AP's public key (invalid len, but doesn't affect test)
+            ],
+        );
+        let state = state.on_mlme_event(connect_conf, &mut h.context);
+        assert!(suppl_mock.is_supplicant_started());
+        assert_matches!(&state, ClientState::Associated(state) => {
+            assert_matches!(&state.link_state, LinkState::EstablishingRsna { .. });
+        });
+    }
+
+    #[test]
+    fn owe_disassoc_ind_fails_reconnect_if_initiate_owe_fails() {
+        let mut h = TestHelper::new();
+        let (supplicant, suppl_mock) = mock_owe_supplicant();
+        let (cmd, mut connect_txn_stream) = connect_command_owe(supplicant);
+        let bss = (*cmd.bss).clone();
+        let state = link_up_state(cmd);
+
+        suppl_mock.set_initiate_owe_failure(format_err!("OWE initiation failed"));
+        let disassociate_ind = MlmeEvent::DisassociateInd {
+            ind: fidl_mlme::DisassociateIndication {
+                peer_sta_address: bss.bssid.to_array(),
+                reason_code: fidl_ieee80211::ReasonCode::UnspecifiedReason,
+                locally_initiated: false,
+            },
+        };
+        let state = state.on_mlme_event(disassociate_ind, &mut h.context);
+
+        // SME should not reconnect with the old key pair. It disconnects instead.
+        assert_matches!(&state, ClientState::Disconnecting(_));
+        assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Deauthenticate(_)));
+        let info = assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnDisconnect { info }) => info
+        );
+        assert!(info.is_sme_reconnecting);
+        let state = state.on_mlme_event(
+            MlmeEvent::DeauthenticateConf {
+                resp: fidl_mlme::DeauthenticateConfirm { peer_sta_address: bss.bssid.to_array() },
+            },
+            &mut h.context,
+        );
+        assert_idle(state);
+        assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: true }) => {
+            assert_eq!(result, AssociationFailure {
+                bss_protection: bss.protection(),
+                code: fidl_ieee80211::StatusCode::OweHandshakeFailure,
+            }.into());
+        });
+    }
+
+    #[test]
     fn do_not_log_disconnect_ctx_on_disassoc_from_non_link_up() {
         let mut h = TestHelper::new();
         let (supplicant, _suppl_mock) = mock_psk_supplicant();
@@ -6141,6 +6279,7 @@ mod tests {
         assert!(!h.fake_power_manager.is_lease_dropped("sme-connecting"));
         assert_matches!(h.mlme_stream.try_recv(), Ok(MlmeRequest::Reconnect(req)) => {
             assert_eq!(&req.peer_sta_address, bss.bssid.as_array());
+            assert_eq!(req.owe_public_key, None);
         });
 
         // 2. Associate succeeds, enters EstablishingRsna
