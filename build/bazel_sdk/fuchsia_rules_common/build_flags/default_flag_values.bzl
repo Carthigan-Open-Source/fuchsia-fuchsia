@@ -85,3 +85,29 @@ THREAD_SAFETY_CFLAGS = [
 #     //build/config/BUILD.bazel:thread_safety_annotations,
 #     //build/config/BUILD.gn:thread_safety_annotations,
 # )
+
+# LINT.IfChange(cpu_baseline)
+# C/C++ flags of the Fuchsia x86-64 platform baseline (cflags only, as in GN).
+X64_BASELINE_CFLAGS = [
+    "-march=x86-64-v2",
+    "-mtune=generic",
+]
+
+# C/C++ flags that mitigate the Skylake Jump Conditional Code erratum, part of
+# the Fuchsia x86-64 platform baseline (cflags only, as in GN).
+X64_MITIGATE_SKYLAKE_JCC_CFLAGS = [
+    "-mbranches-within-32B-boundaries",
+]
+
+# C/C++ flags of the Fuchsia AArch64 platform baseline, used for both
+# compiling and linking (c_family_flags in GN).
+ARM64_BASELINE_C_FAMILY_FLAGS = [
+    "-mtune=generic",
+    "-march=armv8-a+simd+crc+crypto",
+]
+# LINT.ThenChange(
+#     //build/config/arm64/BUILD.bazel:arm64_configs,
+#     //build/config/arm64/BUILD.gn:arm64_configs,
+#     //build/config/x64/BUILD.bazel:x64_configs,
+#     //build/config/x64/BUILD.gn:x64_configs,
+# )
