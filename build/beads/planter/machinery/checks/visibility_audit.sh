@@ -1793,10 +1793,7 @@ for rel_path in sorted(candidate_files):
                         uncovered.add(caller)
             if uncovered:
                 shown = sorted(
-                    {
-                        f"//{rl.VG_ROOT}" if (c == rl.VG_ROOT or c.startswith(rl.VG_ROOT + "/")) else f"//{c}"
-                        for c in uncovered
-                    }
+                    {f"//{rl.sanitize_rdep_pkg(c)}" for c in uncovered}
                 )
                 add_entries = rl.recommend_narrow_visibility(uncovered, pkg_path)
                 emit_finding(
@@ -2115,7 +2112,10 @@ for rel_path in sorted(candidate_files):
                         f"Replace '//:__subpackages__' with {json.dumps(rec_target_vis)} and re-run fx bazel2gn.",
                     )
             else:
-                if val.startswith("//" + rl.VG_ROOT + "/"):
+                if val.startswith("//" + rl.VG_ROOT + "/") or (
+                    val.startswith("//" + rl.VENDOR_ROOT + "/")
+                    and val != rl.VG_SUBPKGS
+                ):
                     # confidentiality_check reports internal vendor subpaths
                     # (confidentiality_violation); skip the narrowing checks.
                     continue

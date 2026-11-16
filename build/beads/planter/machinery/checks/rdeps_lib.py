@@ -26,6 +26,30 @@ has_bazel2gn_skip_comment = pcl.has_bazel2gn_skip_comment
 
 VG_ROOT = "vendor/" + "google"
 VG_SUBPKGS = "//" + VG_ROOT + ":__subpackages__"
+VENDOR_ROOT = VG_ROOT.split("/")[0]
+VENDOR_SUBPKGS = f"//{VENDOR_ROOT}:__subpackages__"
+
+
+# Check whether a package path belongs to the primary internal vendor tree.
+def is_vg_pkg(p):
+    p = (p or "").strip("/")
+    return p == VG_ROOT or p.startswith(VG_ROOT + "/")
+
+
+# Check whether a package path belongs to another vendor sub-repository outside VG_ROOT.
+def is_other_vendor_pkg(p):
+    p = (p or "").strip("/")
+    return (
+        p == VENDOR_ROOT or p.startswith(VENDOR_ROOT + "/")
+    ) and not is_vg_pkg(p)
+
+
+# Check whether a package path belongs to any repository under VENDOR_ROOT.
+def is_any_vendor_pkg(p):
+    p = (p or "").strip("/")
+    return p == VENDOR_ROOT or p.startswith(VENDOR_ROOT + "/")
+
+
 EXCLUDED_GLOBAL_VIS_PREFIXES = tuple(
     f"{d.strip('/')}/" for d in sorted(pcl.EXCLUDED_GLOBAL_DIRS)
 )
@@ -223,7 +247,11 @@ def get_distinct_areas(rdep_pkgs, pkg_path="", with_slash_prefix=False):
 
 def sanitize_rdep_pkg(p):
     p = p.strip("/")
-    return VG_ROOT if (p == VG_ROOT or p.startswith(VG_ROOT + "/")) else p
+    if is_vg_pkg(p):
+        return VG_ROOT
+    if is_other_vendor_pkg(p):
+        return VENDOR_ROOT
+    return p
 
 
 def is_test_support_package(pkg_path):
@@ -249,11 +277,14 @@ def recommend_narrow_visibility(rdep_pkgs, pkg_path=""):
     )
     if not raw_pkgs:
         return []
-    has_vg = any(p == VG_ROOT or p.startswith(VG_ROOT + "/") for p in raw_pkgs)
-    pkgs = [
-        p for p in raw_pkgs if p != VG_ROOT and not p.startswith(VG_ROOT + "/")
-    ]
-    vendor_entries = [VG_SUBPKGS] if has_vg else []
+    has_other_vendor = any(is_other_vendor_pkg(p) for p in raw_pkgs)
+    has_vg = any(is_vg_pkg(p) for p in raw_pkgs)
+    pkgs = [p for p in raw_pkgs if not is_any_vendor_pkg(p)]
+    vendor_entries = (
+        [VENDOR_SUBPKGS]
+        if has_other_vendor
+        else ([VG_SUBPKGS] if has_vg else [])
+    )
     if not pkgs:
         return vendor_entries
     if len(pkgs) <= 5:
@@ -340,14 +371,17 @@ def recommend_area_rollup_visibility(rdep_pkgs, pkg_path=""):
     )
     if not raw_pkgs:
         return []
-    has_vg = any(p == VG_ROOT or p.startswith(VG_ROOT + "/") for p in raw_pkgs)
-    pkgs = [
-        p for p in raw_pkgs if p != VG_ROOT and not p.startswith(VG_ROOT + "/")
-    ]
+    has_other_vendor = any(is_other_vendor_pkg(p) for p in raw_pkgs)
+    has_vg = any(is_vg_pkg(p) for p in raw_pkgs)
+    pkgs = [p for p in raw_pkgs if not is_any_vendor_pkg(p)]
     by_area = {}
     for p in pkgs:
         by_area.setdefault(get_pkg_area(p), []).append(p)
-    result = {VG_SUBPKGS} if has_vg else set()
+    result = (
+        {VENDOR_SUBPKGS}
+        if has_other_vendor
+        else ({VG_SUBPKGS} if has_vg else set())
+    )
     for area, group in sorted(by_area.items()):
         if area in BANNED_UMBRELLA_SUBPKGS:
             result.update(recommend_narrow_visibility(group, pkg_norm))
@@ -427,8 +461,7 @@ def has_only_test_or_bench_rdeps(rdep_pkgs, pkg_path=""):
         for p in rdep_pkgs
         if p.strip("/")
         and p.strip("/") != pkg_norm
-        and p.strip("/") != VG_ROOT
-        and not p.strip("/").startswith(VG_ROOT + "/")
+        and not is_any_vendor_pkg(p.strip("/"))
     ]
     return bool(pkgs) and all(is_test_or_bench_caller_pkg(p) for p in pkgs)
 
@@ -674,14 +707,21 @@ def get_preserved_gn_visibility(
             if p.strip("/") and p.strip("/") != pkg_norm
         }
     )
-    has_vg = any(p == VG_ROOT or p.startswith(VG_ROOT + "/") for p in pkgs)
+    has_other_vendor = any(is_other_vendor_pkg(p) for p in pkgs)
+    has_vg = any(is_vg_pkg(p) for p in pkgs)
     valid_scopes = []
     for sp, kind in gn_scopes:
         if sp == pkg_norm and kind == "pkg":
             continue
-        if sp == VG_ROOT or sp.startswith(VG_ROOT + "/"):
-            if has_vg:
+        if is_vg_pkg(sp):
+            if has_other_vendor:
+                valid_scopes.append((VENDOR_ROOT, "subpackages"))
+            elif has_vg:
                 valid_scopes.append((VG_ROOT, "subpackages"))
+            continue
+        if is_other_vendor_pkg(sp):
+            if has_other_vendor or has_vg:
+                valid_scopes.append((VENDOR_ROOT, "subpackages"))
             continue
         if kind == "subpackages":
             if (
@@ -721,7 +761,13 @@ def get_preserved_gn_visibility(
         if kind == "subpackages":
             if not any(sp != o and sp.startswith(o + "/") for o in sub_roots):
                 preserved.add(
-                    VG_SUBPKGS if sp == VG_ROOT else f"//{sp}:__subpackages__"
+                    VG_SUBPKGS
+                    if sp == VG_ROOT
+                    else (
+                        VENDOR_SUBPKGS
+                        if sp == VENDOR_ROOT
+                        else f"//{sp}:__subpackages__"
+                    )
                 )
         elif not any(sp == o or sp.startswith(o + "/") for o in sub_roots):
             preserved.add(f"//{sp}:__pkg__")
@@ -813,18 +859,54 @@ def recommend_visibility(
     return narrow
 
 
+# Discover all git repositories in the checkout, including nested Jiri sub-repositories
+# under VENDOR_ROOT (up to 3 levels deep, such as nested driver or third_party repos
+# that parent git grep commands skip when a child directory has its own .git).
 def discover_git_repos(workdir):
     """Discovers all git repositories in the checkout (root and vendor sub-repositories)."""
     repos = [workdir]
-    sub_root = os.path.join(workdir, VG_ROOT.split("/")[0])
-    if os.path.isdir(sub_root):
+    sub_root = os.path.join(workdir, VENDOR_ROOT)
+    if not os.path.isdir(sub_root):
+        return repos
+    try:
+        d1_entries = sorted(os.listdir(sub_root))
+    except OSError:
+        return repos
+    for d1 in d1_entries:
+        if d1.startswith("."):
+            continue
+        d1_path = os.path.join(sub_root, d1)
+        if not os.path.isdir(d1_path):
+            continue
+        d1_has_git = os.path.exists(os.path.join(d1_path, ".git"))
+        if d1_has_git:
+            repos.append(d1_path)
         try:
-            for entry in sorted(os.listdir(sub_root)):
-                sub = os.path.join(sub_root, entry)
-                if os.path.exists(os.path.join(sub, ".git")):
-                    repos.append(sub)
+            d2_entries = sorted(os.listdir(d1_path))
         except OSError:
-            pass
+            continue
+        for d2 in d2_entries:
+            if d2.startswith(".") or d2 in ("out", "__pycache__"):
+                continue
+            d2_path = os.path.join(d1_path, d2)
+            if not os.path.isdir(d2_path):
+                continue
+            if os.path.exists(os.path.join(d2_path, ".git")):
+                repos.append(d2_path)
+                continue
+            if d2 == "third_party" or not d1_has_git:
+                try:
+                    d3_entries = sorted(os.listdir(d2_path))
+                except OSError:
+                    continue
+                for d3 in d3_entries:
+                    if d3.startswith("."):
+                        continue
+                    d3_path = os.path.join(d2_path, d3)
+                    if os.path.isdir(d3_path) and os.path.exists(
+                        os.path.join(d3_path, ".git")
+                    ):
+                        repos.append(d3_path)
     return repos
 
 
