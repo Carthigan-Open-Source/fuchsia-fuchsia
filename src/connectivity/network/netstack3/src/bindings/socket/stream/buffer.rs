@@ -381,7 +381,12 @@ pub(super) async fn receive_task<O: ReceiveTaskOps>(
                 match fut.await {
                     futures::future::Either::Left((res, _timer)) => {
                         // We got more data in the buffer, or the producer closed.
-                        assert_matches!(res, Ok(()) | Err(async_ringbuf::WaitError::Closed));
+                        match res {
+                            Ok(()) | Err(async_ringbuf::WaitError::Closed) => {}
+                            Err(async_ringbuf::WaitError::TooLarge { requested, capacity }) => {
+                                unreachable!("requested {requested} exceeds capacity {capacity}");
+                            }
+                        }
                     }
                     futures::future::Either::Right(((), _wait_occupied)) => {
                         // Timed out. Try to get rid of this buffer.
@@ -905,7 +910,12 @@ pub(super) async fn send_task<O: SendTaskOps>(
             // flushed to the network.
             let SendBufferWriter { producer } = buffer;
             let res = producer.wait_vacant(producer.capacity().into()).await;
-            assert_matches!(res, Ok(()) | Err(async_ringbuf::WaitError::Closed));
+            match res {
+                Ok(()) | Err(async_ringbuf::WaitError::Closed) => {}
+                Err(async_ringbuf::WaitError::TooLarge { requested, capacity }) => {
+                    unreachable!("requested {requested} exceeds capacity {capacity}");
+                }
+            }
             match ops.with_send_buffer(|b| b.apply_new_capacity()) {
                 Some(Ok(b)) => {
                     // We got a new buffer, loop through to start polling on it.
@@ -1032,7 +1042,12 @@ impl<'a, O: SendTaskOps> Future for DriveSendBufferFut<'a, O> {
                         // cheap enough to create a new future at every turn and
                         // poll once.
                         let res = futures::ready!(buffer.wait_vacant(1).poll_unpin(cx));
-                        assert_matches!(res, Ok(()) | Err(async_ringbuf::WaitError::Closed));
+                        match res {
+                            Ok(()) | Err(async_ringbuf::WaitError::Closed) => {}
+                            Err(async_ringbuf::WaitError::TooLarge { requested, capacity }) => {
+                                unreachable!("requested {requested} exceeds capacity {capacity}");
+                            }
+                        }
                         continue;
                     }
 
@@ -1111,7 +1126,12 @@ impl<'a, O: SendTaskOps> Future for DriveSendBufferFut<'a, O> {
             // NB: The wait vacant future holds no state, it is cheap enough
             // to create a new future at every turn and poll once.
             let res = futures::ready!(buffer.wait_vacant(buffer.capacity().get()).poll_unpin(cx));
-            assert_matches!(res, Ok(()) | Err(async_ringbuf::WaitError::Closed));
+            match res {
+                Ok(()) | Err(async_ringbuf::WaitError::Closed) => {}
+                Err(async_ringbuf::WaitError::TooLarge { requested, capacity }) => {
+                    unreachable!("requested {requested} exceeds capacity {capacity}");
+                }
+            }
             // We have access to the full capacity on the writer side, we
             // can deallocate the buffer.
             let result = match ops.with_send_buffer(|b| b.dealloc()) {
