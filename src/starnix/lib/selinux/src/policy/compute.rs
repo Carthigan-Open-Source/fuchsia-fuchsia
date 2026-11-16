@@ -204,12 +204,6 @@ impl Policy {
         // All contexts listed in the policy for the file system type.
         let fs_contexts = self.genfscon_find_all(fs_type.as_bytes());
 
-        #[derive(PartialEq)]
-        enum OrderType {
-            Alphabetic,
-            ByLength,
-            Unknown,
-        }
         // The correct match is the closest parent among the ones given in the policy file.
         // E.g. if in the policy we have
         //     genfscon foofs "/" label1
@@ -221,22 +215,7 @@ impl Policy {
         //
         // Partial paths are prefix-matched, so that "/abc/default" would also be assigned label3.
         let mut result: Option<&GenfsConPath> = None;
-        let mut order_type = OrderType::Unknown;
-        let mut prev_path_bytes: Option<&[u8]> = None;
         for fs_context in fs_contexts {
-            // Determine the order type based on the first entries.
-            let path = fs_context.partial_path();
-            if order_type == OrderType::Unknown {
-                if let Some(prev) = prev_path_bytes {
-                    if path.len() > prev.len() {
-                        order_type = OrderType::Alphabetic;
-                    } else if path < prev {
-                        order_type = OrderType::ByLength;
-                    }
-                }
-                prev_path_bytes = Some(path);
-            }
-
             // Check if the class matches.
             let class_matches = class.is_none()
                 || fs_context.class().map(|other| other == class.unwrap()).unwrap_or(true);
@@ -244,27 +223,13 @@ impl Policy {
                 continue;
             }
 
-            if order_type == OrderType::Alphabetic
-                && fs_context.partial_path() > node_path.as_bytes()
+            if result
+                .as_ref()
+                .is_none_or(|c| c.partial_path().len() < fs_context.partial_path().len())
+                && node_path.as_bytes().starts_with(fs_context.partial_path())
             {
-                // We know that:
-                // - We have alphabetic order,
-                // - The current path is lexicographically greater than our target path.
-                // We can infer that we have passed any potential prefixes in alphabetical order.
-                break;
-            }
-
-            if node_path.as_bytes().starts_with(fs_context.partial_path()) {
-                if result
-                    .as_ref()
-                    .map_or(true, |c| c.partial_path().len() < fs_context.partial_path().len())
-                {
-                    // The path matches, and it's the closest parent so far.
-                    result = Some(fs_context);
-                    if order_type == OrderType::ByLength {
-                        break;
-                    }
-                }
+                // The path matches, and it's the closest parent so far.
+                result = Some(fs_context);
             }
         }
 
