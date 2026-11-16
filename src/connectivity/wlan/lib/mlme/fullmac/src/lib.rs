@@ -94,6 +94,7 @@ enum FullmacDriverEvent {
     StopConf { resp: fidl_mlme::StopConfirm },
     EapolConf { resp: fidl_mlme::EapolConfirm },
     OnChannelSwitch { resp: fidl_internal::ChannelSwitchInfo },
+    OnMichaelMicFailure { ind: fidl_mlme::MichaelMicFailureIndication },
     SignalReport { ind: fidl_internal::SignalReportIndication },
     OnRssiThresholdBreached { cur_rssi_dbm: i8 },
     EapolInd { ind: fidl_mlme::EapolIndication },

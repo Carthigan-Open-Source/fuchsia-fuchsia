@@ -123,6 +123,8 @@ class SimInterface : public fidl::WireServer<fuchsia_wlan_fullmac::WlanFullmacIm
   void EapolConf(EapolConfRequestView request, EapolConfCompleter::Sync& completer) override;
   void OnChannelSwitch(OnChannelSwitchRequestView request,
                        OnChannelSwitchCompleter::Sync& completer) override;
+  void OnMichaelMicFailure(OnMichaelMicFailureRequestView request,
+                           OnMichaelMicFailureCompleter::Sync& completer) override;
   void SignalReport(SignalReportRequestView request,
                     SignalReportCompleter::Sync& completer) override;
   void EapolInd(EapolIndRequestView request, EapolIndCompleter::Sync& completer) override;

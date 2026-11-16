@@ -317,6 +317,11 @@ void SimInterface::OnChannelSwitch(OnChannelSwitchRequestView request,
   completer.Reply();
 }
 
+void SimInterface::OnMichaelMicFailure(OnMichaelMicFailureRequestView request,
+                                       OnMichaelMicFailureCompleter::Sync& completer) {
+  completer.Reply();
+}
+
 void SimInterface::SignalReport(SignalReportRequestView request,
                                 SignalReportCompleter::Sync& completer) {
   completer.Reply();

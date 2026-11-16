@@ -328,6 +328,16 @@ closed protocol WlanFullmacImplIfc {
     strict OnChannelSwitch(struct {
         ind WlanFullmacChannelSwitchInfo;
     }) -> ();
+    /// Reports a Michael MIC failure on a received TKIP frame
+    /// (IEEE 802.11-2020 6.3.21.1).
+    strict OnMichaelMicFailure(table {
+        /// MAC address of the peer. In client mode, the connected BSSID. Required.
+        1: peer_sta_address ieee80211.MacAddr;
+        /// Type of key the failure was detected on. Only
+        /// [`fuchsia.wlan.ieee80211/KeyType.PAIRWISE`] and
+        /// [`fuchsia.wlan.ieee80211/KeyType.GROUP`] are valid. Required.
+        2: key_type ieee80211.KeyType;
+    }) -> ();
 
     // MLME extensions
     strict SignalReport(struct {

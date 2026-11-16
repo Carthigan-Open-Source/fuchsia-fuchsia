@@ -212,6 +212,7 @@ fn mlme_event_name(event: &MlmeEvent) -> &str {
         MlmeEvent::StartConf { .. } => "StartConf",
         MlmeEvent::StopConf { .. } => "StopConf",
         MlmeEvent::EapolConf { .. } => "EapolConf",
+        MlmeEvent::OnMichaelMicFailure { .. } => "OnMichaelMicFailure",
         MlmeEvent::SignalReport { .. } => "SignalReport",
         MlmeEvent::OnRssiThresholdBreached { .. } => "OnRssiThresholdBreached",
         MlmeEvent::EapolInd { .. } => "EapolInd",

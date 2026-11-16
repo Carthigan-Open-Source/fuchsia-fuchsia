@@ -67,6 +67,8 @@ type DisconnectMlmeEventName = strict enum {
     ROAM_REQUEST = 6;
     // Roam confirmation reported failure (or was malformed), causing the disconnect.
     ROAM_CONFIRMATION = 7;
+    /// Two Michael MIC failures within 60 seconds triggered TKIP countermeasures.
+    MICHAEL_MIC_FAILURE_INDICATION = 8;
 };
 
 type DisconnectSource = strict union {

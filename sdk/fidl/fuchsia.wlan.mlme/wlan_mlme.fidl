@@ -476,6 +476,16 @@ type EapolConfirm = struct {
     dst_addr ieee80211.MacAddr;
 };
 
+/// Indicates a Michael MIC failure on a received TKIP frame
+/// (IEEE Std 802.11-2020 6.3.21.1).
+type MichaelMicFailureIndication = struct {
+    /// MAC address of the peer. In client mode, the connected BSSID.
+    peer_sta_address ieee80211.MacAddr;
+    /// Type of key the failure was detected on. Only [`KeyType.PAIRWISE`] and
+    /// [`KeyType.GROUP`] are valid.
+    key_type KeyType;
+};
+
 // Because these methods rely on an external entity to provide a response, events are used instead
 // of return values.
 closed protocol MLME {
@@ -637,6 +647,10 @@ closed protocol MLME {
     });
     strict -> EapolConf(struct {
         resp EapolConfirm;
+    });
+    /// Reports a Michael MIC failure detected on a received TKIP frame.
+    strict -> OnMichaelMicFailure(struct {
+        ind MichaelMicFailureIndication;
     });
 
     // The following are extensions to the 802.11 MLME SAP interface.

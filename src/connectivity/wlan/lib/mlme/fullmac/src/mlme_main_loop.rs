@@ -391,6 +391,9 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
             FullmacDriverEvent::OnChannelSwitch { resp } => {
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::OnChannelSwitched { info: resp });
             }
+            FullmacDriverEvent::OnMichaelMicFailure { ind } => {
+                self.mlme_event_sink.send(fidl_mlme::MlmeEvent::OnMichaelMicFailure { ind });
+            }
             FullmacDriverEvent::SignalReport { ind } => {
                 self.mlme_event_sink.send(fidl_mlme::MlmeEvent::SignalReport { ind });
             }
@@ -1879,6 +1882,65 @@ mod handle_driver_event_tests {
                 },
             }
         );
+    }
+
+    #[test_case(
+        fidl_ieee80211::KeyType::Pairwise,
+        fidl_mlme::KeyType::Pairwise;
+        "pairwise"
+    )]
+    #[test_case(
+        fidl_ieee80211::KeyType::Group,
+        fidl_mlme::KeyType::Group;
+        "group"
+    )]
+    #[fuchsia::test(add_test_attr = false)]
+    fn test_on_michael_mic_failure(
+        fullmac_key_type: fidl_ieee80211::KeyType,
+        expected_mlme_key_type: fidl_mlme::KeyType,
+    ) {
+        let (mut h, mut test_fut) = TestHelper::set_up();
+        assert_matches!(h.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+
+        let mic_failure = fidl_fullmac::WlanFullmacImplIfcOnMichaelMicFailureRequest {
+            peer_sta_address: Some([1u8; 6]),
+            key_type: Some(fullmac_key_type),
+            ..Default::default()
+        };
+        assert_matches!(
+            h.exec.run_until_stalled(&mut h.fullmac_ifc_proxy.on_michael_mic_failure(&mic_failure)),
+            Poll::Ready(Ok(()))
+        );
+        assert_matches!(h.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+
+        let event = assert_matches!(h.mlme_event_receiver.try_recv(), Ok(ev) => ev);
+        let ind = assert_matches!(event, fidl_mlme::MlmeEvent::OnMichaelMicFailure { ind } => ind);
+        assert_eq!(
+            ind,
+            fidl_mlme::MichaelMicFailureIndication {
+                peer_sta_address: [1u8; 6],
+                key_type: expected_mlme_key_type,
+            }
+        );
+    }
+
+    #[test]
+    fn test_on_michael_mic_failure_igtk_dropped() {
+        let (mut h, mut test_fut) = TestHelper::set_up();
+        assert_matches!(h.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+
+        let mic_failure = fidl_fullmac::WlanFullmacImplIfcOnMichaelMicFailureRequest {
+            peer_sta_address: Some([1u8; 6]),
+            key_type: Some(fidl_ieee80211::KeyType::Igtk),
+            ..Default::default()
+        };
+        assert_matches!(
+            h.exec.run_until_stalled(&mut h.fullmac_ifc_proxy.on_michael_mic_failure(&mic_failure)),
+            Poll::Ready(Ok(()))
+        );
+        assert_matches!(h.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+
+        assert_matches!(h.mlme_event_receiver.try_recv(), Err(_));
     }
 
     #[test]

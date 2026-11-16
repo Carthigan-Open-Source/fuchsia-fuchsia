@@ -142,6 +142,12 @@ fn handle_one_request(
                 resp: fullmac_to_mlme::convert_channel_switch_info(ind),
             });
         }
+        fidl_fullmac::WlanFullmacImplIfcRequest::OnMichaelMicFailure { payload, responder } => {
+            responder.send().context("Failed to respond to OnMichaelMicFailure")?;
+            driver_event_sink.0.send(FullmacDriverEvent::OnMichaelMicFailure {
+                ind: fullmac_to_mlme::convert_michael_mic_failure_indication(payload)?,
+            });
+        }
         fidl_fullmac::WlanFullmacImplIfcRequest::SignalReport { ind, responder } => {
             responder.send().context("Failed to respond to SignalReport")?;
             driver_event_sink.0.send(FullmacDriverEvent::SignalReport {

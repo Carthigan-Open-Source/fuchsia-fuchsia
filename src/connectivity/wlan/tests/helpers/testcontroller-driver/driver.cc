@@ -143,6 +143,12 @@ class WlanFullmacImplIfcBridgeServer
     bridge_client_->OnChannelSwitch(request).Then(
         ForwardResult<WlanFullmacImplIfc::OnChannelSwitch>(completer.ToAsync()));
   }
+  void OnMichaelMicFailure(OnMichaelMicFailureRequest& request,
+                           OnMichaelMicFailureCompleter::Sync& completer) override {
+    WLAN_TRACE_DURATION();
+    bridge_client_->OnMichaelMicFailure(request).Then(
+        ForwardResult<WlanFullmacImplIfc::OnMichaelMicFailure>(completer.ToAsync()));
+  }
   void SignalReport(SignalReportRequest& request, SignalReportCompleter::Sync& completer) override {
     WLAN_TRACE_DURATION();
     bridge_client_->SignalReport(request).Then(
