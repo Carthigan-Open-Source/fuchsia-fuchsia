@@ -633,7 +633,11 @@ def _build_pa_nodes_sql(
       NULL AS idle_dur,
       NULL AS waker_id,
       NULL AS prev_id
-    FROM bootstrap_utids b;
+    FROM bootstrap_utids b
+    -- Keep `id` sorted on the Perfetto table to match `_wakeup_graph`
+    -- (sched/thread_executing_span.sql;l=263). Without this sort, `bootstrap_utids`
+    -- appends smaller `first_id` rows at the tail and forces linear `id` scans.
+    ORDER BY id;
     """
 
 

@@ -22,6 +22,7 @@ from critical_path import (
     SliceIdEndpoint,
     SpineSegment,
     ThreadTimestampEndpoint,
+    _build_pa_nodes_sql,
     compute_critical_path,
     merge_spine_segments,
     parse_cli_endpoint,
@@ -1354,6 +1355,83 @@ class CriticalPathPluginEndToEndTest(unittest.TestCase):
                     for s in bd[0].top_slices
                 ),
                 msg=f"top_slices={bd[0].top_slices}",
+            )
+
+    def test_build_pa_nodes_preserves_ascending_id_order_with_bootstrap_threads(
+        self,
+    ) -> None:
+        """Verifies `_pa_nodes` keeps `id` physically sorted when `bootstrap_utids` is non-empty."""
+        ms = 1_000_000
+        b = fxt.Builder()
+        b.add_process(500, "boot_proc")
+        b.add_thread(500, 501, "boot_waker")
+        b.add_thread(500, 502, "woken_worker")
+        idle_tid = 9999
+
+        # `boot_waker` starts Running at 5 ms with no prior wakeup (`bootstrap_utids` row,
+        # early `thread_state.id`), then wakes `woken_worker` at 20 ms (`_wakeup_graph` row,
+        # larger `thread_state.id`).
+        b.add_context_switch(
+            5 * ms,
+            0,
+            THREAD_BLOCKED,
+            idle_tid,
+            501,
+            outgoing_priority=IDLE_WEIGHT,
+        )
+        b.add_context_switch(
+            8 * ms,
+            1,
+            THREAD_BLOCKED,
+            idle_tid,
+            502,
+            outgoing_priority=IDLE_WEIGHT,
+        )
+        b.add_context_switch(
+            10 * ms,
+            1,
+            THREAD_BLOCKED,
+            502,
+            idle_tid,
+            incoming_priority=IDLE_WEIGHT,
+        )
+        b.add_thread_wakeup(20 * ms, 1, 502, waker_tid=501)
+        b.add_context_switch(
+            21 * ms,
+            1,
+            THREAD_BLOCKED,
+            idle_tid,
+            502,
+            outgoing_priority=IDLE_WEIGHT,
+        )
+        b.add_context_switch(
+            30 * ms,
+            1,
+            THREAD_BLOCKED,
+            502,
+            idle_tid,
+            incoming_priority=IDLE_WEIGHT,
+        )
+
+        trace_path = _write_temp_trace(b)
+        self.addCleanup(self._remove_file_if_exists, trace_path)
+
+        with PerfettoTraceProcessor(trace_path) as tp:
+            ddl = _build_pa_nodes_sql([(5 * ms, 30 * ms)], 30 * ms)
+            rows = tp.run_query(f"{ddl}\nSELECT id FROM _pa_nodes;")
+            node_ids = [int(r["id"]) for r in rows]
+            self.assertGreaterEqual(
+                len(node_ids),
+                2,
+                msg=f"_build_pa_nodes_sql([(5ms, 30ms)], 30ms) produced {node_ids}",
+            )
+            self.assertEqual(
+                node_ids,
+                sorted(node_ids),
+                msg=(
+                    f"_pa_nodes physical `id` column is unsorted ({node_ids}); "
+                    "expected ascending order for Perfetto binary search"
+                ),
             )
 
 
