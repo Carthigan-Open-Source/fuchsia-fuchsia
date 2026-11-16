@@ -410,7 +410,7 @@ impl FileObject {
             // 1. File is not locked
             if flock_info.locked_exclusive.is_none() {
                 flock_info.locked_exclusive = Some(operation.is_lock_exclusive());
-                flock_info.locking_handles.push(self.weak_handle.clone());
+                flock_info.locking_handles.push(self.weak_handle().clone());
                 return Ok(());
             }
 
@@ -441,7 +441,7 @@ impl FileObject {
             // 3. File is locked, and fd doesn't have a lock.
             if !file_lock_is_exclusive && !operation.is_lock_exclusive() {
                 // The lock is not exclusive, let's grab it.
-                flock_info.locking_handles.push(self.weak_handle.clone());
+                flock_info.locking_handles.push(self.weak_handle().clone());
                 return Ok(());
             }
 

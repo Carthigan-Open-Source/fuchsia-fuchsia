@@ -30,6 +30,7 @@ use starnix_uapi::mount_flags::MountFlags;
 use starnix_uapi::user_address::ArchSpecific;
 
 use fidl::endpoints::ProtocolMarker as _;
+use fuchsia_rcu::rcu_drop;
 use linux_uapi::{FSCRYPT_MODE_AES_256_CTS, FSCRYPT_MODE_AES_256_XTS};
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_error, track_stub};
 use starnix_sync::{
@@ -1662,10 +1663,24 @@ impl std::ops::Deref for FileObject {
     }
 }
 
+/// Weak self-reference to the `Arc<FileReleaser>` allocation of a `FileObject`.
+///
+/// Besides letting a `FileObject` retrieve its `FileHandle`, this keeps the allocation alive
+/// (with strong count 0) until an RCU grace period after the `FileObject` is dropped. `FdTable`
+/// RCU readers may call `rcu_ptr_upgrade` on a raw pointer to this allocation after its fd slot
+/// has been cleared, and clearing a slot does not defer a weak reference of its own.
+struct RcuWeakFileHandle(WeakFileHandle);
+
+impl Drop for RcuWeakFileHandle {
+    fn drop(&mut self) {
+        rcu_drop(std::mem::take(&mut self.0));
+    }
+}
+
 pub struct FileObjectState {
     /// Weak reference to the `FileHandle` of this `FileObject`. This allows to retrieve the
-    /// `FileHandle` from a `FileObject`.
-    pub weak_handle: WeakFileHandle,
+    /// `FileHandle` from a `FileObject`. See `RcuWeakFileHandle`.
+    weak_handle: RcuWeakFileHandle,
 
     /// A unique identifier for this file object.
     pub id: FileObjectId,
@@ -1710,6 +1725,11 @@ pub type WeakFileHandle = Weak<FileReleaser>;
 pub type FileHandleKey = WeakKey<FileReleaser>;
 
 impl FileObjectState {
+    /// Weak reference to the `FileHandle` of this `FileObject`.
+    pub fn weak_handle(&self) -> &WeakFileHandle {
+        &self.weak_handle.0
+    }
+
     /// The FsNode from which this FileObject was created.
     pub fn node(&self) -> &FsNodeHandle {
         &self.name.entry.node
@@ -1793,7 +1813,7 @@ impl FileObject {
             Self {
                 ops,
                 state: FileObjectState {
-                    weak_handle: weak_handle.clone(),
+                    weak_handle: RcuWeakFileHandle(weak_handle.clone()),
                     id,
                     name: name.into_active(),
                     fs,
@@ -1808,6 +1828,9 @@ impl FileObject {
             }
             .into()
         });
+        // `FdTable` relies on `weak_handle` pointing at this allocation to keep it alive for
+        // concurrent RCU readers.
+        debug_assert!(std::ptr::eq(file.weak_handle().as_ptr(), Arc::as_ptr(&file)));
         file.notify(InotifyMask::OPEN);
 
         file.ops().open(&file, current_task)?;
@@ -2319,7 +2342,7 @@ impl FileObject {
     /// Upgrades the weak reference to return the strong [`FileHandle`] referencing this
     /// [`FileObject`].
     pub fn to_file_handle(&self) -> FileHandle {
-        self.weak_handle.upgrade().expect("FileObject is alive, so weak_handle must upgrade")
+        self.weak_handle().upgrade().expect("FileObject is alive, so weak_handle must upgrade")
     }
 
     /// Creates a [`FileMapping`] for this file, acquiring the specified write guard mode on the
@@ -2427,14 +2450,14 @@ impl FileObject {
     }
 
     pub fn extra_fdinfo(&self, current_task: &CurrentTask) -> Option<FsString> {
-        let file = self.weak_handle.upgrade()?;
+        let file = self.weak_handle().upgrade()?;
         self.ops().extra_fdinfo(&file, current_task)
     }
 
     /// Register the fd number of an `EpollFileObject` that listens to events from this
     /// `FileObject`.
     pub fn register_epfd(&self, file: &FileHandle) {
-        self.epoll_files.lock().insert(WeakKey::from(file), file.weak_handle.clone());
+        self.epoll_files.lock().insert(WeakKey::from(file), file.weak_handle().clone());
     }
 
     pub fn unregister_epfd(&self, file: &FileHandle) {
@@ -2468,6 +2491,7 @@ impl Releasable for FileObject {
         let event =
             if state.can_write() { InotifyMask::CLOSE_WRITE } else { InotifyMask::CLOSE_NOWRITE };
         state.notify(event);
+        // Dropping `state` defers dropping `weak_handle` to RCU. See `RcuWeakFileHandle`.
     }
 }
 
