@@ -113,7 +113,6 @@ template("sherlock_driver") {
       "//src/devices/bind/fuchsia.pwm:fuchsia.pwm_cpp",
       "//src/devices/bind/fuchsia.sdio:fuchsia.sdio_cpp",
       "//src/devices/bind/fuchsia.sony.platform:fuchsia.sony.platform_cpp",
-      "//src/devices/bind/fuchsia.thermal:fuchsia.thermal_cpp",
       "//src/devices/bind/fuchsia.ti.platform:fuchsia.ti.platform_cpp",
       "//src/devices/lib/amlogic",
       "//src/devices/lib/broadcom",
