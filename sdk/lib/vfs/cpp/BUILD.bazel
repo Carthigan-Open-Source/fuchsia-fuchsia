@@ -36,6 +36,7 @@ idk_cc_source_library(
         "//sdk/lib/sys/service/cpp:__pkg__",
         "//src/developer/build_info:__pkg__",
         "//src/lib/metrics_buffer:__pkg__",
+        "//src/lib/vulkan/vulkan-validation-pkg:__pkg__",
         "//src/storage/conformance/conformance_harness/sdkcpp:__pkg__",
         "//src/sys/early_boot_instrumentation:__pkg__",
         "//src/sys/early_boot_instrumentation/test:__pkg__",
