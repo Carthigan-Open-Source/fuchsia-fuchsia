@@ -2273,6 +2273,7 @@ def _bazel_pkg_has_target(dep_bz_txt, dep_target, dep_gn_path, _seen=None):
                     "bazel_fuchsia_package",
                     "bazel_host_tool",
                     "bazel_ffx_tool",
+                    "LINT.ThenChange(",
                 )
             ):
                 return False
