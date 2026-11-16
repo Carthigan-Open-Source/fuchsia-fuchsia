@@ -51,7 +51,7 @@ if (!is_host) {
       "//tools/devshell/python:install($host_toolchain)",
 
       # For `fx disable_ctf_tests`
-      "//scripts/disable_ctf_tests:install",
+      "//scripts/disable_ctf_tests",
 
       # For `fx debug`.
       "//scripts/debug:install",
