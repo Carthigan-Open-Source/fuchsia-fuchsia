@@ -20,6 +20,7 @@ test_suite(
     tests = [
         "//src/sys/pkg/tests/null-update-checker:tests",
         "//src/sys/pkg/tests/system-update-checker:tests",
+        "//src/sys/pkg/tests/system-update-committer:tests",
     ],
 )
 
