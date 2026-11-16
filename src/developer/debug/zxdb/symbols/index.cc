@@ -814,10 +814,9 @@ void Index::IndexCompileUnitSourceFiles(const DwarfUnit& unit, UnitIndex unit_in
   if (!line_table)
     return;  // No line table for this unit.
 
-  // This table is the size of the file name table (which confusingly counts from 0 up to the
-  // the "size"). Entries are set to 1 when we've added them to the index already.
-  std::vector<int> added_file;
-  added_file.resize(line_table->Prologue.FileNames.size() + 1, 0);
+  // This table is of the same size as the file name table (which confusingly counts from 0 up to
+  // the "size"). Entries are set to true when we've added them to the index already.
+  std::vector<bool> added_file(line_table->Prologue.FileNames.size() + 1, false);
 
   // We don't want to just add all the files from the line table to the index. The line table will
   // contain entries for every file referenced by the compilation unit, which includes declarations.
@@ -825,21 +824,19 @@ void Index::IndexCompileUnitSourceFiles(const DwarfUnit& unit, UnitIndex unit_in
   //
   // To get this, iterate through the unit's row table and collect all referenced file names.
   std::string file_name;
-  for (size_t i = 0; i < line_table->Rows.size(); i++) {
-    auto file_id = line_table->Rows[i].File;
-    if (file_id > added_file.size())
+  for (const auto& row : line_table->Rows) {
+    auto file_id = row.File;
+    if (file_id >= added_file.size() || added_file[file_id])
       continue;
+    added_file[file_id] = true;
 
-    if (!added_file[file_id]) {
-      added_file[file_id] = 1;
-      if (line_table->getFileNameByIndex(
-              file_id, "", llvm::DILineInfoSpecifier::FileLineInfoKind::RelativeFilePath,
-              file_name)) {
-        // The files here can contain relative components like "/foo/bar/../baz". This is OK because
-        // we want it to match other places in the symbol code that do a similar computation to get
-        // a file name.
-        files_[NormalizePath(file_name)].push_back(unit_index);
-      }
+    if (line_table->getFileNameByIndex(
+            file_id, "", llvm::DILineInfoSpecifier::FileLineInfoKind::RelativeFilePath,
+            file_name)) {
+      // The files here can contain relative components like "/foo/bar/../baz". This is OK because
+      // we want it to match other places in the symbol code that do a similar computation to get
+      // a file name.
+      files_[NormalizePath(file_name)].push_back(unit_index);
     }
   }
 }
