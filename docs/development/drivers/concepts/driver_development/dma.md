@@ -332,7 +332,7 @@ done with the memory transaction to unpin and revoke access to the memory pages 
 
 ## Advanced topics
 
-### Cache Coherency
+### Cache coherency {:#cache-coherency}
 
 On fully DMA-coherent architectures, hardware ensures the data in the CPU cache is the same
 as the data in main memory without software intervention. Not all architectures are

@@ -240,7 +240,7 @@ When testing drivers that use `MmioRegion`:
 [zircon-next-child]: /examples/drivers/transport/zircon/rust_next/child/
 [node-add-child]: /src/devices/bin/driver_manager_rust/node/src/add.rs
 [rust-logging]: https://docs.rs/log/latest/log/
-[logging-guidelines]: /docs/contribute/governance/rfcs/0003_logging.md#log_severity_levels
+[logging-guidelines]: /docs/contribute/governance/rfcs/0003_logging.md#log-severity-levels
 [interrupt-kind]: https://fuchsia-docs.firebaseapp.com/rust/fidl_next/fuchsia/zx/trait.InterruptKind.html
 [zircon-interrupt]: https://fuchsia-docs.firebaseapp.com/rust/fidl_next/fuchsia/zx/struct.Interrupt.html
 [zircon-interrupt-source]: /sdk/rust/zx/src/interrupt.rs

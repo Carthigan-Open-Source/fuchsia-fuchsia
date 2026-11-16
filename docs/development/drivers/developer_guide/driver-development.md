@@ -272,9 +272,9 @@ For detailed guidelines, see [Device power management][device-power-management].
 <!-- Reference links -->
 
 [driver-framework]: /docs/concepts/drivers/driver_framework.md
-[driver-manager]: /docs/concepts/drivers/driver_framework.md#driver_manager
-[driver-host]: /docs/concepts/drivers/driver_framework.md#driver_host
-[driver-runtime]: /docs/concepts/drivers/driver_framework.md#driver_runtime
+[driver-manager]: /docs/concepts/drivers/driver_framework.md#driver-manager
+[driver-host]: /docs/concepts/drivers/driver_framework.md#driver-host
+[driver-runtime]: /docs/concepts/drivers/driver_framework.md#driver-runtime
 [drivers-and-nodes]: /docs/concepts/drivers/drivers_and_nodes.md
 [driver-binding]: /docs/concepts/drivers/driver_binding.md
 [driver-communication]: /docs/concepts/drivers/driver_communication.md

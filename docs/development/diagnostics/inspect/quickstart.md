@@ -386,7 +386,8 @@ a value. The callback function is invoked when the property value is read.
 
 * {Rust}
 
-  Refer to [C++ Dynamic Value Support](#c++), as similar concepts apply in Rust.
+  Refer to [C++ Dynamic Value Support](#dynamic-values), as similar concepts
+  apply in Rust.
 
   Example:
 
