@@ -144,6 +144,31 @@ skill as well as
 [`docs/development/languages/python/python_style.md`](docs/development/languages/python/python_style.md)
 and [`docs/development/languages/python/testing.md`](docs/development/languages/python/testing.md).
 
+### Bazel Development
+
+When authoring or reviewing non-SDK Bazel (`BUILD.bazel`, `.bazel`, and `.bzl`)
+files, follow the
+[`fuchsia-bazel-guidelines`](build/bazel/.agents/skills/fuchsia-bazel-guidelines/SKILL.md)
+skill and the
+[Bazel style guide](docs/development/languages/bazel/style/README.md).
+
+*   **`.bzl` files, rules, and macros**: When authoring or modifying `.bzl`
+    files, also read and follow
+    [`fuchsia-bzl-file-guidelines`](build/bazel/.agents/skills/fuchsia-bzl-file-guidelines/SKILL.md),
+    [`fuchsia-bazel-rules-and-macros-guidelines`](build/bazel/rules/.agents/skills/fuchsia-bazel-rules-and-macros-guidelines/SKILL.md),
+    and
+    [`docs/development/languages/bazel/style/rules_macros.md`](docs/development/languages/bazel/style/rules_macros.md).
+    Keep changes to shared `.bzl` rules/macros in dedicated CLs separate from
+    target migrations.
+*   **Fuchsia Bazel SDK (`//build/bazel_sdk/*`)**: Files in the Fuchsia Bazel
+    SDK follow separate out-of-tree SDK conventions; read and follow
+    [`fuchsia-bazel-sdk-guidelines`](build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md)
+    instead of applying non-SDK platform restrictions.
+*   **Static checks and rule tests**: Run `fx format-code` and
+    `fx host-tool shac check` locally before committing, and run
+    `fx bazel test` directly on platform rule/analysis test targets (which do
+    not fail `fx build` or run under `fx test`).
+
 ## Finding or moving a FIDL method
 
 When trying to find FIDL methods, they are typically defined somewhere
