@@ -16,12 +16,11 @@ driver_bind_rules("tpm_bind") {
   bind_output = "tpm.bindbc"
   dml_label = ":tpm-dml"
   tests = "meta/bind_tests.json"
-  deps = [ "//src/devices/bind/fuchsia.tpm" ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 common_deps = [
   ":tpm_bind",
-  "//sdk/banjo/fuchsia.hardware.tpmimpl:fuchsia.hardware.tpmimpl_banjo_cpp",
   "//sdk/fidl/fuchsia.hardware.tpmimpl:fuchsia.hardware.tpmimpl_cpp",
   "//sdk/fidl/fuchsia.tpm:fuchsia.tpm_cpp",
   "//sdk/lib/async-loop:async-loop-cpp",
@@ -60,7 +59,9 @@ test("tpm-driver-test-bin") {
     "tpm.cc",
   ]
   deps = common_deps + [
+           "//sdk/lib/component/outgoing/cpp",
            "//src/devices/testing/mock-ddk",
+           "//zircon/system/ulib/sync",
            "//zircon/system/ulib/zxtest",
          ]
 
