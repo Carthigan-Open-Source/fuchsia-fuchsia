@@ -93,6 +93,7 @@ source_set("tests") {
     "tracepoint_capture_unittest.cc",
     "tracepoint_unittest.cc",
     "until_thread_controller_unittest.cc",
+    "zxdump_preparer_unittest.cc",
   ]
 
   data_deps = [
@@ -111,6 +112,7 @@ source_set("tests") {
     "//src/developer/debug/zxdb/expr:test_support",
     "//src/developer/debug/zxdb/symbols:test_support",
     "//third_party/googletest:gtest",
+    "//third_party/zstd",
 
     # Duplicate the crashpad dependency below to avoid making it into
     # public_deps of :client.
@@ -238,6 +240,8 @@ static_library("client") {
     "tracepoint_capture.cc",
     "until_process_controller.cc",
     "until_thread_controller.cc",
+    "zxdump_preparer.cc",
+    "zxdump_preparer.h",
   ]
   public = [
     "analytics.h",

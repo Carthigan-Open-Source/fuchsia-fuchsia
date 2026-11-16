@@ -99,6 +99,8 @@ fx_cc_library(
         "tracepoint_capture.cc",
         "until_process_controller.cc",
         "until_thread_controller.cc",
+        "zxdump_preparer.cc",
+        "zxdump_preparer.h",
     ],
     hdrs = [
         "analytics.h",
