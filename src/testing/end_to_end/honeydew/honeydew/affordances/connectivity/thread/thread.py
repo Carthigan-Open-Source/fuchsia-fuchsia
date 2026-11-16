@@ -5,8 +5,12 @@
 
 from __future__ import annotations
 
+import asyncio
+
+import fidl_fuchsia_factory_lowpan as f_factory_lowpan
 import fidl_fuchsia_lowpan_device as f_lowpan_device
 import fidl_fuchsia_lowpan_thread as f_lowpan_thread
+from fidl import AsyncSocket
 from fuchsia_controller_py import FcTransportStatus, ZxStatus
 from honeydew import affordances_capable, errors
 from honeydew.affordances.affordance import (
@@ -14,7 +18,10 @@ from honeydew.affordances.affordance import (
     AsyncLazyReady,
     ensure_ready,
 )
-from honeydew.affordances.connectivity.thread.errors import HoneydewThreadError
+from honeydew.affordances.connectivity.thread.errors import (
+    HoneydewThreadError,
+    ThreadDeviceNotFoundError,
+)
 from honeydew.affordances.connectivity.thread.types import ThreadRole
 from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.transports.ffx import types as ffx_types
@@ -31,7 +38,12 @@ _DATASET_CONNECTOR_CAPABILITY = "fuchsia.lowpan.thread.DatasetConnector"
 _REQUIRED_CAPABILITIES = [_FACTORY_LOOKUP_CAPABILITY]
 _DEFAULT_INTERFACE_NAME = "lowpan0"
 _DEFAULT_NETWORK_NAME = "OpenThread"
+_MAKE_READY_TIMEOUT = 15.0
+_MAKE_READY_RETRY_DELAY = 0.5
 
+_FACTORY_LOOKUP_ENDPOINT = FidlEndpoint(
+    _LOWPAN_MONIKER, _FACTORY_LOOKUP_CAPABILITY
+)
 _DEVICE_CONNECTOR_ENDPOINT = FidlEndpoint(
     _LOWPAN_MONIKER, _DEVICE_CONNECTOR_CAPABILITY
 )
@@ -41,7 +53,10 @@ _DATASET_CONNECTOR_ENDPOINT = FidlEndpoint(
 
 
 class Thread(Affordance, AsyncLazyReady):
-    """Thread affordance implemented with Fuchsia Controller via LoWPAN FIDLs."""
+    """Thread affordance implemented with Fuchsia Controller via LoWPAN FIDLs and `SetupOtCli`."""
+
+    # TODO(https://fxbug.dev/570921520): Replace `SetupOtCli` completely after
+    # the missing LoWPAN FIDLs are supported.
 
     def __init__(
         self,
@@ -59,8 +74,12 @@ class Thread(Affordance, AsyncLazyReady):
         self._reboot_affordance = reboot_affordance
         self._fuchsia_device_close = fuchsia_device_close
         self._interface_name: str = interface_name
+        self._factory_device_proxy: f_factory_lowpan.FactoryDeviceClient | None = (
+            None
+        )
         self._device_proxy: f_lowpan_device.DeviceClient | None = None
         self._dataset_proxy: f_lowpan_thread.DatasetClient | None = None
+        self._ot_cli_socket: AsyncSocket | None = None
 
         self.verify_supported()
 
@@ -79,8 +98,60 @@ class Thread(Affordance, AsyncLazyReady):
                     f"Capability '{capability}' not supported on {self._device_name}"
                 )
 
+    async def make_ready(self) -> None:
+        """Establishes `FactoryDevice` connection and persistent `SetupOtCli` socket."""
+        await super().make_ready()
+        last_err: Exception | None = None
+        try:
+            async with asyncio.timeout(_MAKE_READY_TIMEOUT):
+                while True:
+                    client_socket = None
+                    try:
+                        lookup_channel = (
+                            self._fc_transport.connect_device_proxy(
+                                _FACTORY_LOOKUP_ENDPOINT
+                            )
+                        )
+                        lookup_proxy = f_factory_lowpan.FactoryLookupClient(
+                            lookup_channel
+                        )
+                        client, server = self._fc_transport.channel_create()
+                        lookup_proxy.lookup(
+                            name=self._interface_name,
+                            device_factory=server.take(),
+                        )
+                        self._factory_device_proxy = (
+                            f_factory_lowpan.FactoryDeviceClient(client.take())
+                        )
+                        (
+                            client_socket,
+                            server_socket,
+                        ) = self._fc_transport.socket_create()
+                        await self._factory_device_proxy.setup_ot_cli(
+                            server_socket=server_socket.take()
+                        )
+                        self._ot_cli_socket = AsyncSocket(client_socket)
+                        return
+                    except (FcTransportStatus, ZxStatus) as err:
+                        last_err = err
+                        if client_socket is not None:
+                            client_socket.close()
+                        await asyncio.sleep(_MAKE_READY_RETRY_DELAY)
+        except Exception as err:
+            self._close()
+            cause = (
+                last_err if isinstance(err, TimeoutError) and last_err else err
+            )
+            raise ThreadDeviceNotFoundError(
+                f"Failed to connect to FactoryDevice '{self._interface_name}' via {_LOWPAN_MONIKER}"
+            ) from cause
+
     def _close(self) -> None:
-        """Releases all FIDL client connections."""
+        """Releases all FIDL client connections and the OT CLI socket."""
+        if self._ot_cli_socket is not None:
+            self._ot_cli_socket.socket.close()
+            self._ot_cli_socket = None
+        self._factory_device_proxy = None
         self._device_proxy = None
         self._dataset_proxy = None
         self._ready = False

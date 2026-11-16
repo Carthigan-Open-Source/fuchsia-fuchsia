@@ -14,7 +14,10 @@ from fidl import GlobalHandleWaker
 from fuchsia_controller_py import FcTransportStatus
 from honeydew import affordances_capable, errors
 from honeydew.affordances.connectivity.thread import thread as thread_affordance
-from honeydew.affordances.connectivity.thread.errors import HoneydewThreadError
+from honeydew.affordances.connectivity.thread.errors import (
+    HoneydewThreadError,
+    ThreadDeviceNotFoundError,
+)
 from honeydew.affordances.connectivity.thread.types import ThreadRole
 from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.transports.fuchsia_controller import (
@@ -63,6 +66,84 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
                 reboot_affordance=self.reboot_affordance_obj,
                 fuchsia_device_close=self.fuchsia_device_close_obj,
             )
+
+    @mock.patch(
+        "honeydew.affordances.connectivity.thread.thread.f_factory_lowpan",
+        autospec=True,
+    )
+    async def test_make_ready_success(
+        self, mock_f_factory_lowpan: mock.MagicMock
+    ) -> None:
+        mock_client_channel = mock.MagicMock()
+        mock_server_channel = mock.MagicMock()
+        self.fc_transport_obj.channel_create.return_value = (
+            mock_client_channel,
+            mock_server_channel,
+        )
+        mock_client_socket = mock.MagicMock()
+        mock_server_socket = mock.MagicMock()
+        self.fc_transport_obj.socket_create.return_value = (
+            mock_client_socket,
+            mock_server_socket,
+        )
+        mock_factory_device = mock.AsyncMock()
+        mock_f_factory_lowpan.FactoryDeviceClient.return_value = (
+            mock_factory_device
+        )
+
+        await self.thread.make_ready()
+
+        self.fc_transport_obj.connect_device_proxy.assert_called_once()
+        mock_f_factory_lowpan.FactoryLookupClient.return_value.lookup.assert_called_once_with(
+            name="lowpan0",
+            device_factory=mock_server_channel.take.return_value,
+        )
+        mock_factory_device.setup_ot_cli.assert_awaited_once_with(
+            server_socket=mock_server_socket.take.return_value
+        )
+        self.assertIsNotNone(self.thread._factory_device_proxy)
+        self.assertIsNotNone(self.thread._ot_cli_socket)
+
+    async def test_make_ready_failure(self) -> None:
+        self.fc_transport_obj.connect_device_proxy.side_effect = RuntimeError(
+            "connection failed"
+        )
+        with self.assertRaises(ThreadDeviceNotFoundError):
+            await self.thread.make_ready()
+
+    @mock.patch(
+        "honeydew.affordances.connectivity.thread.thread.asyncio.sleep",
+        new_callable=mock.AsyncMock,
+    )
+    @mock.patch(
+        "honeydew.affordances.connectivity.thread.thread.f_factory_lowpan",
+        autospec=True,
+    )
+    async def test_make_ready_retries_on_transient_peer_closed(
+        self,
+        mock_f_factory_lowpan: mock.MagicMock,
+        mock_sleep: mock.AsyncMock,
+    ) -> None:
+        self.fc_transport_obj.channel_create.return_value = (
+            mock.MagicMock(),
+            mock.MagicMock(),
+        )
+        self.fc_transport_obj.socket_create.return_value = (
+            mock.MagicMock(),
+            mock.MagicMock(),
+        )
+        mock_factory_device = mock.AsyncMock()
+        mock_factory_device.setup_ot_cli.side_effect = [
+            FcTransportStatus(FcTransportStatus.FC_ERR_CHANNEL_WRITE),
+            None,
+        ]
+        mock_f_factory_lowpan.FactoryDeviceClient.return_value = (
+            mock_factory_device
+        )
+
+        await self.thread.make_ready()
+        self.assertEqual(mock_factory_device.setup_ot_cli.await_count, 2)
+        mock_sleep.assert_awaited_once()
 
     async def test_get_role_via_device_fidl(self) -> None:
         self.thread._ready = True
