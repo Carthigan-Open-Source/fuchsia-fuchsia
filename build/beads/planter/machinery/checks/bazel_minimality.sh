@@ -6265,6 +6265,152 @@ for rel_path, full_path in bazel_files:
                         f"`# LINT.ThenChange({manifest_rel_pkg})` (or remove '{manifest_repo_rel}' if "
                         "no script or tool uses it anymore).")
 
+    # 5a. Enforce in-tree //build/bazel/rules/packages:resources.bzl wrapper macros and
+    #     GN-compatible sources + outputs = [".../{{source_file_part}}"] on resource().
+    def _check_in_tree_resource_rules(
+        st_tree, st_src, st_rel, p_dir, gn_base_txt, bz_base_flat
+    ):
+        if st_rel.startswith(("build/bazel/", "build/bazel_sdk/")):
+            return
+        in_tree_res_bzl = "build/bazel/rules/packages/resources.bzl"
+        if not os.path.isfile(os.path.join(workdir, in_tree_res_bzl)):
+            return
+        res_macros = {
+            "resource",
+            "fuchsia_package_resource",
+            "resource_group",
+            "fuchsia_package_resource_group",
+            "resource_tree",
+            "fuchsia_package_resource_collection",
+        }
+        gn_placeholder_outputs = {}
+        if gn_base_txt:
+            gn_clean = re.sub(r"#[^\n]*", "", gn_base_txt)
+            for gm in re.finditer(
+                r'\bresource\(\s*"([^"$]+)"\s*\)\s*\{([^}]*)\}', gn_clean
+            ):
+                r_name, r_body = gm.group(1), gm.group(2)
+                om = re.search(
+                    r'\boutputs\s*=\s*\[\s*"([^"]*\{\{source_(?:file|name)_part\}\}[^"]*)"\s*\]',
+                    r_body,
+                )
+                if om:
+                    gn_placeholder_outputs[r_name] = om.group(1)
+
+        for stmt in getattr(st_tree, "body", ()):
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+                continue
+            call = stmt.value
+            fn_name = call.func.id if isinstance(call.func, ast.Name) else ""
+            seg = ast.get_source_segment(st_src, stmt) or ""
+            is_preexisting_stmt = bool(
+                seg and re.sub(r"\s+", "", seg) in bz_base_flat
+            )
+            if is_preexisting_stmt:
+                continue
+            if (
+                fn_name == "load"
+                and call.args
+                and isinstance(call.args[0], ast.Constant)
+                and isinstance(call.args[0].value, str)
+            ):
+                mod_lbl = call.args[0].value.lstrip("@")
+                if mod_lbl == "fuchsia_rules_common//packages:resources.bzl":
+                    loaded_res = []
+                    for a in call.args[1:]:
+                        if (
+                            isinstance(a, ast.Constant)
+                            and isinstance(a.value, str)
+                            and a.value in res_macros
+                        ):
+                            loaded_res.append(a.value)
+                    for kw in call.keywords:
+                        if (
+                            kw.arg
+                            and isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)
+                            and kw.value.value in res_macros
+                        ):
+                            loaded_res.append(kw.value.value)
+                    if loaded_res:
+                        syms_str = ", ".join(f"`{s}`" for s in loaded_res)
+                        msg = (
+                            f"'{st_rel}' loads package resource macro(s) {syms_str} from "
+                            f"`{call.args[0].value}` instead of the in-tree "
+                            "`//build/bazel/rules/packages:resources.bzl` wrapper."
+                        )
+                        rem = (
+                            f"Replace `{call.args[0].value}` in '{st_rel}' with "
+                            "`//build/bazel/rules/packages:resources.bzl` (using `sources` and "
+                            "`outputs = [\".../{{source_file_part}}\"]` on `resource()` when "
+                            "matching GN `resource()` targets), then re-run "
+                            f"`fx bazel2gn -d {p_dir}` if dual-building."
+                        )
+                        _emit(
+                            findings,
+                            "unwrapped_external_language_rule",
+                            "error",
+                            st_rel,
+                            stmt.lineno,
+                            msg,
+                            rem,
+                        )
+            elif fn_name in ("resource", "fuchsia_package_resource"):
+                kws = {
+                    kw.arg: kw.value
+                    for kw in call.keywords
+                    if kw.arg is not None
+                }
+                t_name = (
+                    kws["name"].value
+                    if "name" in kws
+                    and isinstance(kws["name"], ast.Constant)
+                    and isinstance(kws["name"].value, str)
+                    else ""
+                )
+                src_val = (
+                    kws["src"].value
+                    if "src" in kws
+                    and isinstance(kws["src"], ast.Constant)
+                    and isinstance(kws["src"].value, str)
+                    else ""
+                )
+                dest_val = (
+                    kws["dest"].value
+                    if "dest" in kws
+                    and isinstance(kws["dest"], ast.Constant)
+                    and isinstance(kws["dest"].value, str)
+                    else ""
+                )
+                if t_name in gn_placeholder_outputs and src_val and dest_val:
+                    out_pat = gn_placeholder_outputs[t_name]
+                    msg = (
+                        f"Target '{t_name}' ({fn_name}) in '{st_rel}' uses `src` and explicit "
+                        f'`dest = "{dest_val}"` instead of the GN-compatible `sources` + '
+                        f'`outputs = ["{out_pat}"]` form from '
+                        "`//build/bazel/rules/packages:resources.bzl`, causing `bazel2gn` to "
+                        "replace `{{source_file_part}}` with a literal filename in `BUILD.gn`."
+                    )
+                    rem = (
+                        f"Load `{fn_name}` from `//build/bazel/rules/packages:resources.bzl`, "
+                        f'replace `src = "{src_val}"` and `dest = "{dest_val}"` on '
+                        f"'{t_name}' with `sources = [\"{src_val}\"]` and "
+                        f'`outputs = ["{out_pat}"]`, and re-run `fx bazel2gn -d {p_dir}`.'
+                    )
+                    _emit(
+                        findings,
+                        "unwrapped_external_language_rule",
+                        "error",
+                        st_rel,
+                        stmt.lineno,
+                        msg,
+                        rem,
+                    )
+
+    _check_in_tree_resource_rules(
+        tree, source, rel_path, pkg_dir, base_gn_text, base_bazel_flat
+    )
+
     # 7. @bazel2gn:path_overwrite hygiene: reject multi-label overwrites, reject real
     #    Bazel targets (including same-package fidl_library targets for missing
     #    _rust_next bindings) used as placeholder stand-ins for unmigrated GN-only deps,

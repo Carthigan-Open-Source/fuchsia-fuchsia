@@ -201,25 +201,25 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `fx_component`s; update `//tools/cmc/build/restricted_features` for `restricted_features`).
 
 ### 5. Fuchsia Packages (`fx_package`), `ffx_plugin` & `ffx_tool`
-- Rules: `fx_package`, `fx_packaged_binary` (`//build/bazel/rules/packages:*`), `fx_component`,
-  `fx_component_manifest` (`//build/bazel/rules/components:fx_component.bzl`), `resource`
-  (`@fuchsia_rules_common//packages:resources.bzl`).
+- Rules: `fx_package`, `fx_packaged_binary`, `resource`, `resource_group`, `resource_tree`,
+  `fuchsia_package_resource_collection` (`//build/bazel/rules/packages:*`; keep GN `sources` +
+  `outputs = [".../{{source_file_part}}"]` on `resource()`), `fx_component`, `fx_component_manifest`
+  (`//build/bazel/rules/components:fx_component.bzl`).
 - **Manifests & packaged binaries**: Set `component_name` on `fx_component_manifest` (or
   `fx_unittest_component`; never on `fx_component` or `fx_test_component`) matching GN (`<n>` for
   `fuchsia_component`, `package_name` for `fuchsia_package_with_single_component`) and list shards in
   `includes` (reuse the shard's existing `exports_files`/`cml_shard`, adding your package to its
   `visibility`; otherwise prefer a new `cml_shard`). Wrap binaries in
   `fx_packaged_binary(..., binary_name = "<elf>")` and pass to `fx_component(deps)` or
-  `fx_package(resources)` (`tools` is only for `fuchsia_driver_tool`). GN `resource()` targets
-  cannot be translated natively; leave them above the sentinel in `BUILD.gn` and wrap them with
-  `# @bazel2gn:skip` in `BUILD.bazel`. Never add `tags = ["manual"]` to `fx_cc_binary`, `fx_cc_test_binary` or
+  `fx_package(resources)` (`tools` is only for `fuchsia_driver_tool`). Never add `tags = ["manual"]`
+  to `fx_cc_binary`, `fx_cc_test_binary` or
   package targets; only set it on binaries (`rustc_binary`, `rust_binary`,
   `cc_binary`), an inner unpacked `rustc_test` wrapped in the same `BUILD.bazel`
   (`fx_unittest_{package,component}`, `fx_packaged_binary`), or Bazel-only packages (no
   `## BAZEL2GN SENTINEL` in `BUILD.gn`).
   Test helper components use `fx_component(testonly = True)`, never `fx_test_component`.
 - **`BUILD.gn`, assembly & size-creep fallback**: `bazel2gn` converts
-  `fx_component`/`fx_component_manifest`, not non-test `fx_package` or `resource`. Keep
+  `fx_component`/`fx_component_manifest` and resources, not non-test `fx_package`. Keep
   `fuchsia_package` above `## BAZEL2GN SENTINEL` in `BUILD.gn` (keeping its
   `//bundles/assembly/bazel_inputs/<dir>` bridge intact, omitting non-test `fx_package` and
   orphaned `fx_packaged_binary` from `BUILD.bazel` and `Bazel-Migration-Target:`, syncing
