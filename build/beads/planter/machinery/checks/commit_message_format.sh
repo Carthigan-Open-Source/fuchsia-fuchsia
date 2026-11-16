@@ -2131,7 +2131,21 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         mod = [l for l in mod if l]
         return bool(mod) and all(ifttt_only_re.match(l) for l in mod)
 
+    # Whole-file deletions of dead code (e.g. a reviewer asks to delete an unused
+    # library instead of migrating it) are explained with deletion wording, not
+    # with an edit reason such as bitrot.
+    source_delete_reason_re = re.compile(
+        r"\b(dead|unused|no\s+(?:other\s+)?(?:consumers|users|callers|dependents)"
+        r"|delete[sd]?|deleting|deletion|remove[sd]?|removing|removal)\b",
+        re.I,
+    )
+
+    def _deleted_files():
+        out = git("diff", "--name-only", "--diff-filter=D", base_rev) or ""
+        return {l.strip() for l in out.splitlines() if l.strip()}
+
     def check_source_bitrot_explanation():
+        deleted = _deleted_files()
         for f in changed:
             if not f.endswith(source_suffixes) or _is_ifttt_only_source_diff(f):
                 continue
@@ -2141,7 +2155,8 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 if f.startswith(d + "/"):
                     rel_names.append(f[len(d) + 1:])
             mentioned = any(n in body for n in rel_names)
-            has_reason = bool(source_edit_reason_re.search(body))
+            reason_re = source_delete_reason_re if f in deleted else source_edit_reason_re
+            has_reason = bool(reason_re.search(body))
             if not (mentioned and has_reason):
                 msg_text = (
                     f"The change modifies source file `{f}` (allowed by `build_only_scope` "
