@@ -2,17 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# TODO(https://fxbug.dev/570694755): Delete this group once GN users migrate.
-# It is kept for GN-only users to match codelab/rust/testing.
-group("testing") {
-  testonly = true
-  public_deps = [ ":inspect-cpp-codelab-testing" ]
-  visibility = [
-    "//examples/components/config/integration_test:*",
-    "//examples/diagnostics/inspect/codelab/cpp/*",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
