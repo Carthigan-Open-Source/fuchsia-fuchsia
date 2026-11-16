@@ -5,13 +5,13 @@
 #include "msd_vsi_device.h"
 
 #include <lib/fit/defer.h>
-#include <lib/magma/platform/platform_barriers.h>
 #include <lib/magma/platform/platform_logger.h>
 #include <lib/magma/platform/platform_mmio.h>
 #include <lib/magma/platform/platform_thread.h>
 #include <lib/magma/platform/platform_trace.h>
 #include <lib/magma/util/short_macros.h>
 #include <lib/magma_service/msd.h>
+#include <lib/memory_barriers/memory_barriers.h>
 
 #include <algorithm>
 #include <chrono>
@@ -1025,9 +1025,9 @@ void MsdVsiDevice::LinkRingbuffer(uint32_t wait_link_offset, uint32_t gpu_addr,
   // We will first modify the second dword which specifies the address,
   // as the hardware may be executing at the address of the current WAIT.
   ringbuffer_->Overwrite32(wait_link_offset + sizeof(uint32_t), gpu_addr);
-  magma::barriers::Barrier();
+  DataSynchronizationBarrier();
   ringbuffer_->Overwrite32(wait_link_offset, MiLink::kCommandType | dest_prefetch);
-  magma::barriers::Barrier();
+  DataSynchronizationBarrier();
 }
 
 bool MsdVsiDevice::WriteLinkCommand(magma::PlatformBuffer* buf, uint32_t write_offset,

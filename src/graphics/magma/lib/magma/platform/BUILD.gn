@@ -17,16 +17,6 @@ config("tracing") {
   }
 }
 
-source_set("barriers") {
-  public_configs = [ ":platform_include_config" ]
-
-  sources = [ "platform_barriers.h" ]
-
-  if (is_fuchsia) {
-    public_deps = [ "//src/lib/ddk:ddk-hw-headers" ]
-  }
-}
-
 source_set("buffer_header") {
   public_configs = [ ":platform_include_config" ]
   public_deps = [

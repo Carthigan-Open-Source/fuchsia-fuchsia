@@ -4,7 +4,6 @@
 
 #include "src/graphics/drivers/msd-arm-mali/src/msd_arm_connection.h"
 
-#include <lib/magma/platform/platform_barriers.h>
 #include <lib/magma/platform/platform_logger.h>
 #include <lib/magma/platform/platform_semaphore.h>
 #include <lib/magma/platform/platform_trace.h>
@@ -12,6 +11,7 @@
 #include <lib/magma/util/short_macros.h>
 #include <lib/magma_service/msd_defs.h>
 #include <lib/magma_service/util/simple_allocator.h>
+#include <lib/memory_barriers/memory_barriers.h>
 #include <zircon/compiler.h>
 
 #include <atomic>
@@ -543,7 +543,7 @@ bool MsdArmConnection::UpdateCommittedMemory(GpuMapping* mapping) {
 
     // Ensure mapping isn't put into the page table until the cache flush
     // above completed.
-    magma::barriers::WriteBarrier();
+    WriteDataSynchronizationBarrier();
 
     uint64_t offset_in_mapping = (region.start() - mapping->page_offset()) * page_size;
 
