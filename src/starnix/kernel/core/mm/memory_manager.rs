@@ -1353,46 +1353,90 @@ impl MemoryManagerState {
             return Ok(false);
         }
 
-        for start_addr in cow_addrs {
-            // Writable `LAZY_PRIVATE_FILE` mappings are backed directly by the file VMO, so move
-            // them onto a copy-on-write child first. This maps them `Eager`, so the loop over
-            // `ranges_to_update` below skips them.
-            self.promote_lazy_private_for_write(context, start_addr, released_mappings)?;
-            self.set_private_file_cow_modified(context, start_addr)?;
+        if !cow_addrs.is_empty() {
+            for start_addr in cow_addrs {
+                // Writable `LAZY_PRIVATE_FILE` mappings are backed directly by the file VMO, so
+                // move them onto a copy-on-write child first. This maps them `Eager`, so the loop
+                // over `ranges_to_update` below skips them.
+                self.promote_lazy_private_for_write(context, start_addr, released_mappings)?;
+                self.set_private_file_cow_modified(context, start_addr)?;
+            }
+            // Marking a mapping as CoW-modified will trigger RangeMap to merge it with a neighbour
+            // if its neighbour was also CoW-modified. The ranges we hold may now be stale, so we
+            // need to refresh with the now possibly merged mappings. We'll dedup them out in the
+            // next step.
+            for range in &mut ranges_to_update {
+                if let Some((actual_range, _)) = self.mappings.get(range.start) {
+                    *range = actual_range.clone();
+                }
+            }
         }
 
         if ranges_to_update.is_empty() {
             return Ok(true);
         }
 
+        // We're about to scan through these ranges looking for a contiguous run. We need the
+        // ranges deduped in ascending order.
         ranges_to_update.sort_unstable_by_key(|r| r.start);
+        ranges_to_update.dedup();
 
-        let flush_anon = |mappings: &mut Mappings,
-                          anon: (UserAddress, UserAddress, MappingFlags, Range<usize>),
-                          ranges_to_update: &[Range<UserAddress>]|
-         -> Result<(), Errno> {
-            let (anon_start, anon_end, anon_flags, indices) = anon;
-            context.map_in_user_vmar(
-                SelectedAddress::FixedOverwrite(anon_start),
-                &context.private_anonymous.backing,
-                anon_start.ptr() as u64,
-                anon_end - anon_start,
-                anon_flags,
-                /* populate = */ false,
-            )?;
-            for r in &ranges_to_update[indices] {
-                let updated = mappings
-                    .update_exact(r, |m| {
-                        m.set_mapping_mode(MappingMode::Eager);
-                        Ok::<(), Errno>(())
-                    })
-                    .expect("infallible update");
-                assert!(updated, "Expected to update exactly one mapping");
+        // RangeMap merges adjacent ranges together, but it has to be conservative to match Linux
+        // semantics and /proc/pid/maps output. For example, setting a mapping name, or madvise
+        // advice may differ between the ranges. Zircon doesn't care about these differences, so we
+        // can do additional coalescing to reduce the number of map syscalls we need to make.
+        struct PendingVmarBatch {
+            range: Range<UserAddress>,
+            memory: Arc<MemoryObject>,
+            memory_offset: u64,
+            flags: MappingFlags,
+            range_indices: Range<usize>,
+        }
+
+        impl PendingVmarBatch {
+            fn can_coalesce(
+                &self,
+                next_range: &Range<UserAddress>,
+                next_memory: &Arc<MemoryObject>,
+                next_offset: u64,
+                next_flags: MappingFlags,
+            ) -> bool {
+                self.memory.as_vmo().is_some()
+                    && self.range.end == next_range.start
+                    && &self.memory == next_memory
+                    && self.memory_offset.checked_add((self.range.end - self.range.start) as u64)
+                        == Some(next_offset)
+                    && self.flags.access_flags() == next_flags.access_flags()
             }
-            Ok(())
-        };
 
-        let mut pending_anon: Option<(UserAddress, UserAddress, MappingFlags, Range<usize>)> = None;
+            fn flush(
+                self,
+                context: &MappingContext,
+                mappings: &mut Mappings,
+                ranges_to_update: &[Range<UserAddress>],
+            ) -> Result<(), Errno> {
+                context.map_in_user_vmar(
+                    SelectedAddress::FixedOverwrite(self.range.start),
+                    &self.memory,
+                    self.memory_offset,
+                    self.range.end - self.range.start,
+                    self.flags,
+                    /* populate = */ false,
+                )?;
+                for r in &ranges_to_update[self.range_indices] {
+                    let updated = mappings
+                        .update_exact(r, |m| {
+                            m.set_mapping_mode(MappingMode::Eager);
+                            Ok::<(), Errno>(())
+                        })
+                        .expect("infallible update");
+                    assert!(updated, "Expected to update exactly one mapping");
+                }
+                Ok(())
+            }
+        }
+
+        let mut pending_batch: Option<PendingVmarBatch> = None;
         for (idx, range) in ranges_to_update.iter().enumerate() {
             let Some((_, mapping)) = self.mappings.get(range.start) else {
                 continue;
@@ -1401,65 +1445,32 @@ impl MemoryManagerState {
                 continue;
             }
             let flags = mapping.vmar_flags();
-            if matches!(mapping.get_backing_internal(), MappingBacking::PrivateAnonymous) {
-                match &mut pending_anon {
-                    Some((_, anon_end, anon_flags, indices))
-                        if *anon_end == range.start
-                            && anon_flags.access_flags() == flags.access_flags() =>
-                    {
-                        *anon_end = range.end;
-                        indices.end = idx + 1;
-                        continue;
-                    }
-                    None => {
-                        pending_anon = Some((range.start, range.end, flags, idx..idx + 1));
-                        continue;
-                    }
-                    Some(_) => {}
-                }
-            }
+            let memory_ref = Self::mapping_memory(context, mapping);
+            let memory_offset = mapping.address_to_offset(range.start);
 
-            if let Some(prev_anon) = pending_anon.take() {
-                flush_anon(&mut self.mappings, prev_anon, &ranges_to_update)?;
-            }
-
-            let Some((range, mapping)) = self.mappings.get(range.start) else {
-                continue;
-            };
-            if mapping.mapping_mode() != MappingMode::Lazy {
+            if let Some(batch) = &mut pending_batch
+                && batch.can_coalesce(range, memory_ref, memory_offset, flags)
+            {
+                batch.range.end = range.end;
+                batch.range_indices.end = idx + 1;
                 continue;
             }
-            let range = range.clone();
-            match mapping.get_backing_internal() {
-                MappingBacking::PrivateAnonymous => {
-                    pending_anon = Some((range.start, range.end, flags, idx..idx + 1));
-                }
-                MappingBacking::Memory(backing) => {
-                    let addr = SelectedAddress::FixedOverwrite(range.start);
-                    let backing_memory_offset = backing.address_to_offset(addr.addr());
-                    let mapping_length = range.end - range.start;
-                    context.map_in_user_vmar(
-                        addr,
-                        backing.memory(),
-                        backing_memory_offset,
-                        mapping_length,
-                        mapping.vmar_flags(),
-                        /* populate = */ false,
-                    )?;
-                    let updated = self
-                        .mappings
-                        .update_exact(&range, |m| {
-                            m.set_mapping_mode(MappingMode::Eager);
-                            Ok::<(), Errno>(())
-                        })
-                        .expect("infallible update");
-                    assert!(updated, "Expected to update exactly one mapping");
-                }
+
+            let memory = Arc::clone(memory_ref);
+            if let Some(prev_batch) = pending_batch.take() {
+                prev_batch.flush(context, &mut self.mappings, &ranges_to_update)?;
             }
+            pending_batch = Some(PendingVmarBatch {
+                range: range.clone(),
+                memory,
+                memory_offset,
+                flags,
+                range_indices: idx..idx + 1,
+            });
         }
 
-        if let Some(prev_anon) = pending_anon.take() {
-            flush_anon(&mut self.mappings, prev_anon, &ranges_to_update)?;
+        if let Some(prev_batch) = pending_batch.take() {
+            prev_batch.flush(context, &mut self.mappings, &ranges_to_update)?;
         }
 
         Ok(true)
@@ -3586,7 +3597,10 @@ impl MemoryManagerState {
     }
 
     /// Returns the memory backing `mapping`.
-    fn mapping_memory<'a>(context: &'a MappingContext, mapping: &'a Mapping) -> &'a MemoryObject {
+    fn mapping_memory<'a>(
+        context: &'a MappingContext,
+        mapping: &'a Mapping,
+    ) -> &'a Arc<MemoryObject> {
         match mapping.get_backing_internal() {
             MappingBacking::PrivateAnonymous => &context.private_anonymous.backing,
             MappingBacking::Memory(backing) => backing.memory(),
@@ -11004,6 +11018,245 @@ mod tests {
             },
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
         )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_lazy_memory_mapping_coalescing() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+
+            let memory1 = create_anonymous_mapping_memory(4 * *PAGE_SIZE).unwrap();
+            memory1.write(&[0x11; 4], 0).unwrap();
+            memory1.write(&[0x22; 4], page_size as u64).unwrap();
+            memory1.write(&[0x33; 4], 2 * page_size as u64).unwrap();
+            memory1.write(&[0x44; 4], 3 * page_size as u64).unwrap();
+
+            let rw_flags = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::SHARED,
+            );
+            let r_flags = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ,
+                MappingOptions::SHARED,
+            );
+
+            let base = (mm.base_addr + 4 * page_size).unwrap();
+            let insert_lazy_memory = |addr: UserAddress,
+                                      memory: Arc<MemoryObject>,
+                                      offset: u64,
+                                      flags: MappingFlags,
+                                      name: &'static str| {
+                let mapping = Mapping::with_name(
+                    MappingBacking::Memory(MappingBackingMemory::new(addr, memory, offset)),
+                    flags,
+                    MappingName::Vma(name.into()),
+                    MappingMode::Lazy,
+                );
+                let mut state = mm.state.write();
+                state.mappings.insert(addr..(addr + page_size).unwrap(), mapping);
+            };
+            let vmar_mappings_in =
+                |target_mm: &MemoryManager, range: Range<UserAddress>| -> Vec<_> {
+                    target_mm
+                        .mapping_context
+                        .user_vmar
+                        .maps_vec()
+                        .unwrap()
+                        .into_iter()
+                        .filter(|info| {
+                            info.details().as_mapping().is_some()
+                                && info.base < range.end.ptr()
+                                && info.base + info.size > range.start.ptr()
+                        })
+                        .collect()
+                };
+
+            // 1. Insert 3 contiguous lazy MappingBacking::Memory entries sharing `memory1` with
+            // contiguous offsets and matching access flags, separated in RangeMap only by name.
+            insert_lazy_memory(base, Arc::clone(&memory1), 0, rw_flags, "vma_a");
+            insert_lazy_memory(
+                (base + page_size).unwrap(),
+                Arc::clone(&memory1),
+                page_size as u64,
+                rw_flags,
+                "vma_b",
+            );
+            insert_lazy_memory(
+                (base + 2 * page_size).unwrap(),
+                Arc::clone(&memory1),
+                2 * page_size as u64,
+                rw_flags,
+                "vma_c",
+            );
+
+            let end3 = (base + 3 * page_size).unwrap();
+            assert_eq!(mm.state.read().mappings.range(base..end3).count(), 3);
+            assert!(vmar_mappings_in(&mm, base..end3).is_empty());
+
+            // Faulting on `base` batch-materializes all 3 lazy entries into a single Zircon VMAR
+            // mapping covering `[base, base + 3 * page_size)`.
+            assert_eq!(current_task.read_memory_to_array::<4>(base).unwrap(), [0x11; 4]);
+            assert_eq!(
+                current_task.read_memory_to_array::<4>((base + page_size).unwrap()).unwrap(),
+                [0x22; 4]
+            );
+            assert_eq!(
+                current_task.read_memory_to_array::<4>((base + 2 * page_size).unwrap()).unwrap(),
+                [0x33; 4]
+            );
+
+            {
+                let state = mm.state.read();
+                let entries: Vec<_> = state.mappings.range(base..end3).collect();
+                assert_eq!(entries.len(), 3);
+                for (_, m) in entries {
+                    assert_eq!(m.mapping_mode(), MappingMode::Eager);
+                }
+            }
+
+            let maps_after = vmar_mappings_in(&mm, base..end3);
+            assert_eq!(maps_after.len(), 1);
+            assert_eq!(maps_after[0].base, base.ptr());
+            assert_eq!(maps_after[0].size, 3 * page_size);
+            let map_details = maps_after[0].details();
+            let details = map_details.as_mapping().unwrap();
+            assert_eq!(details.vmo_koid, memory1.get_koid());
+            assert_eq!(details.vmo_offset, 0);
+
+            // 2. Insert a 4th contiguous lazy entry matching the 3rd entry's backing, flags, and
+            // name ("vma_c"). Once faulted in to MappingMode::Eager, RangeMap merges the 3rd and
+            // 4th entries into a single RangeMap entry covering `[base + 2 * page_size, base + 4 * page_size)`.
+            let end4 = (base + 4 * page_size).unwrap();
+            insert_lazy_memory(end3, Arc::clone(&memory1), 3 * page_size as u64, rw_flags, "vma_c");
+            assert_eq!(mm.state.read().mappings.range(base..end4).count(), 4);
+
+            assert_eq!(current_task.read_memory_to_array::<4>(end3).unwrap(), [0x44; 4]);
+            {
+                let state = mm.state.read();
+                let entries: Vec<_> = state.mappings.range(base..end4).collect();
+                assert_eq!(entries.len(), 3);
+                assert_eq!(entries[2].0, &((base + 2 * page_size).unwrap()..end4));
+                assert_eq!(entries[2].1.mapping_mode(), MappingMode::Eager);
+            }
+
+            // 3. Verify that adjacent lazy MappingBacking::Memory entries with non-contiguous VMO
+            // offsets, different access flags, or different MemoryObjects do NOT coalesce into a
+            // single Zircon VMAR mapping.
+            let memory2 = create_anonymous_mapping_memory(*PAGE_SIZE).unwrap();
+            memory2.write(&[0x55; 4], 0).unwrap();
+
+            let base2 = (mm.base_addr + 16 * page_size).unwrap();
+            let end2 = (base2 + 4 * page_size).unwrap();
+            insert_lazy_memory(base2, Arc::clone(&memory1), 0, rw_flags, "nc_0");
+            insert_lazy_memory(
+                (base2 + page_size).unwrap(),
+                Arc::clone(&memory1),
+                2 * page_size as u64,
+                rw_flags,
+                "nc_1",
+            );
+            insert_lazy_memory(
+                (base2 + 2 * page_size).unwrap(),
+                Arc::clone(&memory1),
+                3 * page_size as u64,
+                r_flags,
+                "nc_2",
+            );
+            insert_lazy_memory(
+                (base2 + 3 * page_size).unwrap(),
+                Arc::clone(&memory2),
+                0,
+                r_flags,
+                "nc_3",
+            );
+
+            assert_eq!(current_task.read_memory_to_array::<4>(base2).unwrap(), [0x11; 4]);
+            assert_eq!(
+                current_task.read_memory_to_array::<4>((base2 + page_size).unwrap()).unwrap(),
+                [0x33; 4]
+            );
+            assert_eq!(
+                current_task.read_memory_to_array::<4>((base2 + 2 * page_size).unwrap()).unwrap(),
+                [0x44; 4]
+            );
+            assert_eq!(
+                current_task.read_memory_to_array::<4>((base2 + 3 * page_size).unwrap()).unwrap(),
+                [0x55; 4]
+            );
+
+            let nc_maps = vmar_mappings_in(&mm, base2..end2);
+            assert_eq!(nc_maps.len(), 4);
+            assert_eq!(nc_maps[0].details().as_mapping().unwrap().vmo_offset, 0);
+            assert_eq!(nc_maps[1].details().as_mapping().unwrap().vmo_offset, 2 * page_size as u64);
+            assert_eq!(nc_maps[2].details().as_mapping().unwrap().vmo_offset, 3 * page_size as u64);
+            assert_eq!(nc_maps[3].details().as_mapping().unwrap().vmo_koid, memory2.get_koid());
+
+            // 4. Fork via `clone_task_for_test` (`snapshot_of`) and verify:
+            //    (a) Forked `MappingMode::Lazy` `MappingBacking::Memory` entries coalesce into a
+            //        single Zircon VMAR mapping in the child on fault-in.
+            //    (b) Write-faulting across two adjacent `MappingMode::Lazy` private file mappings
+            //        where `set_private_file_cow_modified` merges them while still `Lazy` refreshes
+            //        and deduplicates `ranges_to_update` cleanly.
+            let file =
+                new_memfd(&current_task, b"test_memfd".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .unwrap();
+            let file_mapping = file.to_mapping(None).expect("to_mapping");
+            let private_mem = create_anonymous_mapping_memory(2 * *PAGE_SIZE).unwrap();
+            let private_file_flags = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::empty(),
+            );
+            let base3 = (mm.base_addr + 24 * page_size).unwrap();
+            let end3_priv = (base3 + 2 * page_size).unwrap();
+            {
+                let mut state = mm.state.write();
+                let backing0 = MappingBackingMemory::new(base3, Arc::clone(&private_mem), 0);
+                state.mappings.insert(
+                    base3..(base3 + page_size).unwrap(),
+                    Mapping::with_name(
+                        MappingBacking::Memory(backing0),
+                        private_file_flags,
+                        MappingName::File(Arc::clone(&file_mapping)),
+                        MappingMode::Lazy,
+                    ),
+                );
+                let mut backing1 = MappingBackingMemory::new(
+                    (base3 + page_size).unwrap(),
+                    Arc::clone(&private_mem),
+                    page_size as u64,
+                );
+                backing1.set_cow_modified();
+                state.mappings.insert(
+                    (base3 + page_size).unwrap()..end3_priv,
+                    Mapping::with_name(
+                        MappingBacking::Memory(backing1),
+                        private_file_flags,
+                        MappingName::File(file_mapping),
+                        MappingMode::Lazy,
+                    ),
+                );
+            }
+
+            let child_task = current_task.clone_task_for_test(0, None);
+            let child_mm = child_task.mm().unwrap();
+            assert_eq!(child_mm.state.read().mappings.range(base..end4).count(), 3);
+            assert_eq!(child_mm.state.read().mappings.range(base3..end3_priv).count(), 2);
+
+            assert_eq!(child_mm.ensure_range_mapped_in_user_vmar(base, None), Ok(true));
+            let child_maps = vmar_mappings_in(&child_mm, base..end4);
+            assert_eq!(child_maps.len(), 1);
+            assert_eq!(child_maps[0].base, base.ptr());
+            assert_eq!(child_maps[0].size, 4 * page_size);
+
+            current_task.write_memory((base3 + (page_size - 2)).unwrap(), &[0x77u8; 4]).unwrap();
+            assert_eq!(mm.state.read().mappings.range(base3..end3_priv).count(), 1);
+            let priv_maps = vmar_mappings_in(&mm, base3..end3_priv);
+            assert_eq!(priv_maps.len(), 1);
+            assert_eq!(priv_maps[0].base, base3.ptr());
+            assert_eq!(priv_maps[0].size, 2 * page_size);
+        })
         .await;
     }
 }
