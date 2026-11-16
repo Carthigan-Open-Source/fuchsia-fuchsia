@@ -21,6 +21,7 @@ test_suite(
     tests = [
         "//src/testing/catapult_converter:host_tests",
         "//src/testing/end_to_end/libs/tests:host_tests",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_async_extension/tests:host_tests",
         "//src/testing/end_to_end/mobly_base_tests/mobly_logger_extension:host_tests",
         "//src/testing/end_to_end/mobly_controller/attenuator/tests:host_tests",
         "//src/testing/end_to_end/mobly_controller/iperf/tests:host_tests",
