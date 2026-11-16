@@ -26,7 +26,6 @@ driver_bind_rules("imx227_bind") {
   tests = "meta/bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.camera",
     "//src/devices/bind/fuchsia.clock",
     "//src/devices/bind/fuchsia.gpio",
     "//src/devices/bind/fuchsia.platform",
@@ -52,9 +51,9 @@ source_set("lib") {
 
   public_deps = [
     "//sdk/banjo/fuchsia.hardware.camera.sensor:fuchsia.hardware.camera.sensor_banjo_cpp",
-    "//sdk/banjo/fuchsia.hardware.mipicsi:fuchsia.hardware.mipicsi_banjo_cpp",
     "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
     "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+    "//sdk/fidl/fuchsia.hardware.mipicsi:fuchsia.hardware.mipicsi_cpp",
     "//sdk/lib/fit-promise",
     "//src/devices/i2c/lib/i2c-channel-legacy",
     "//src/devices/testing/driver-unit-test",
@@ -96,7 +95,6 @@ cc_test_executable("imx227_unittest_bin") {
   sources = [ "imx227_unittest.cc" ]
   deps = [
     ":lib",
-    "//sdk/banjo/fuchsia.hardware.mipicsi:fuchsia.hardware.mipicsi_banjo_cpp_mock",
     "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
     "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
     "//sdk/lib/async:async-cpp",

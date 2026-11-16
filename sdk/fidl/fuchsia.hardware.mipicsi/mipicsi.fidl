@@ -3,8 +3,13 @@
 // found in the LICENSE file.
 @available(added=HEAD)
 library fuchsia.hardware.mipicsi;
-using fuchsia.hardware.camera;
+
 using zx;
+
+type Dimensions = struct {
+    x float32;
+    y float32;
+};
 
 type MipiInfo = struct {
     // Number of channels used.
@@ -43,22 +48,20 @@ type MipiPath = strict enum : uint32 {
 };
 
 type MipiAdapInfo = struct {
-    resolution fuchsia.hardware.camera.Dimensions;
+    resolution Dimensions;
     format MipiImageFormat;
     mode MipiModes;
     path MipiPath;
 };
 
-@transport("Banjo")
-@banjo_layout("ddk-protocol")
-closed protocol MipiCsi {
+closed protocol Device {
     strict Init(struct {
         mipi_info MipiInfo;
         adap_info MipiAdapInfo;
-    }) -> (struct {
-        s zx.Result;
-    });
-    strict DeInit() -> (struct {
-        s zx.Result;
-    });
+    }) -> () error zx.Status;
+    strict DeInit() -> () error zx.Status;
+};
+
+service Service {
+    device client_end:Device;
 };

@@ -8,15 +8,11 @@ package(default_applicable_licenses = ["//:license"])
 
 fidl_library(
     name = "fuchsia.hardware.mipicsi",
-    srcs = ["mipicsi.fidl"],
-    enable_banjo = True,
-    enable_rust_next = False,
-    visibility = [
-        "//src/camera/drivers/bus/aml_mipicsi:__pkg__",
-        "//src/camera/drivers/sensors/imx227:__pkg__",
+    srcs = [
+        "mipicsi.fidl",
     ],
+    visibility = ["//visibility:public"],
     deps = [
-        "//sdk/banjo/fuchsia.hardware.camera",
         "//zircon/vdso/zx",
     ],
 )

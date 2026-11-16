@@ -1,4 +1,4 @@
-# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
@@ -29,15 +29,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 fidl("fuchsia.hardware.mipicsi") {
   sources = [ "mipicsi.fidl" ]
-  enable_banjo = true
-  enable_rust_next = false
-  visibility = [
-    ":*",
-    "//src/camera/drivers/bus/aml_mipicsi:*",
-    "//src/camera/drivers/sensors/imx227:*",
-  ]
-  public_deps = [
-    "//sdk/banjo/fuchsia.hardware.camera",
-    "//zircon/vdso/zx",
-  ]
+  visibility = [ "*" ]
+  public_deps = [ "//zircon/vdso/zx" ]
 }
