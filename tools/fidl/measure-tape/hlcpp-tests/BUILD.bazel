@@ -17,7 +17,6 @@ test_suite(
 fx_cc_test_binary(
     name = "hlcpp-tests",
     srcs = ["hlcpp_test.cc"],
-    visibility = ["//tools/fidl/measure-tape:__pkg__"],
     deps = [
         ":measure_tape_for_toplevelunion",
         "//src/lib/fxl/test:gtest_main",
