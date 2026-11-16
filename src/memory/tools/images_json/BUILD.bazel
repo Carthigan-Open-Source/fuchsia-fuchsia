@@ -8,8 +8,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# TODO(b/366268742): Enable MyPy type checking
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 # Note: Host-only target matching platform-only deps via target_compatible_with.
 py_library(
     name = "images_json",
@@ -18,17 +16,14 @@ py_library(
         "images_json.py",
     ],
     imports = [".."],
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//src/memory/tools/snapshots:__pkg__"],
     deps = ["//src/memory/tools/dataclasses_json_lite"],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "images_json_test",
     srcs = ["images_json_test.py"],
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//src/memory/tools:__pkg__"],
     deps = [":images_json"],
