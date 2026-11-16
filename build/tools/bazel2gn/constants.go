@@ -125,6 +125,12 @@ var bazelRuleToGNTemplate = map[string]string{
 	"measure_tape":        "measure_tape",
 	"zither_fidl_library": "fidl",
 
+	// AIDL
+	"aidl":      "aidl",
+	"aidl_cpp":  "aidl_cpp",
+	"aidl_ndk":  "aidl_ndk",
+	"aidl_rust": "aidl_rust",
+
 	// Drivers
 	"bind_library": "bind_library",
 
@@ -316,6 +322,13 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// GN discovers includes via depfiles instead, and `dtb()` does not accept
 	// `public`.
 	"dtb": {"hdrs": true},
+	// AIDL GN templates automatically read `<base>/.hash` when `version` is
+	// defined and do not accept `hash_files`, whereas Bazel requires explicit
+	// input file declarations.
+	"aidl":      {"hash_files": true},
+	"aidl_cpp":  {"hash_files": true},
+	"aidl_ndk":  {"hash_files": true},
+	"aidl_rust": {"hash_files": true},
 }
 
 // unsupportedAttrsByRules lists attributes that bazel2gn can't translate yet.
@@ -340,6 +353,33 @@ var unsupportedAttrsByRules = map[string]map[string]bool{
 	// `additional_linker_inputs` has no GN `devicetree_visitor()` equivalent,
 	// and GN `devicetree_visitor()` only accepts `defines` (not `local_defines`).
 	"devicetree_visitor": {"additional_linker_inputs": true, "local_defines": true},
+	"aidl": {
+		"aidl_gen":                true,
+		"aidl_wrapper":            true,
+		"aidl_rust_glue":          true,
+		"persistable_bundle_aidl": true,
+		"cc_runtime_deps":         true,
+		"rust_runtime_deps":       true,
+	},
+	"aidl_cpp": {
+		"aidl_gen":                true,
+		"aidl_wrapper":            true,
+		"persistable_bundle_aidl": true,
+		"runtime_deps":            true,
+	},
+	"aidl_ndk": {
+		"aidl_gen":                true,
+		"aidl_wrapper":            true,
+		"persistable_bundle_aidl": true,
+		"runtime_deps":            true,
+	},
+	"aidl_rust": {
+		"aidl_gen":                true,
+		"aidl_wrapper":            true,
+		"aidl_rust_glue":          true,
+		"persistable_bundle_aidl": true,
+		"runtime_deps":            true,
+	},
 }
 
 // implicitConditionsByRules maps Bazel rules that are only compatible with

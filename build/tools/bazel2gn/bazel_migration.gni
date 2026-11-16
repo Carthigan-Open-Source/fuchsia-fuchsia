@@ -51,6 +51,7 @@ import("//build/toolchain/ifs_shared_library.gni")
 import("//build/zircon/zx_library.gni")
 import("//sdk/ctf/build/ctf_fuchsia_package.gni")
 import("//src/developer/ffx/build/ffx_plugin.gni")
+import("//src/lib/android/aidl/aidl.gni")
 import("//src/lib/dso/fuchsia_dso.gni")
 import("//src/lib/fostr/build/fostr_fidl.gni")
 import(

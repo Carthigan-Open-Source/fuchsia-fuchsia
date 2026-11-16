@@ -2845,6 +2845,157 @@ fostr_fidl(
 	}
 }
 
+func TestAidlConversion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		bazel  string
+		wantGN string
+	}{
+		{
+			name: "aidl with backends, stability, version, hash_files, interfaces, parcelables, and deps",
+			bazel: `load("//build/bazel/rules/aidl:aidl.bzl", "aidl")
+
+aidl(
+    name = "my_service",
+    testonly = True,
+    backends = [
+        "cpp",
+        "ndk",
+        "rust",
+    ],
+    base = "aidl",
+    hash_files = ["aidl/.hash"],
+    interfaces = [":aidl/example/pkg/IMyService.aidl"],
+    parcelables = ["aidl/example/pkg/MyData.aidl"],
+    rust_crate_name = "my_service_rs",
+    stability = "vintf",
+    version = "2",
+    visibility = ["//src/example:__subpackages__"],
+    deps = ["//src/other:base_aidl"],
+)
+`,
+			wantGN: `aidl("my_service") {
+	testonly = true
+	backends = [
+		"cpp",
+		"ndk",
+		"rust",
+	]
+	base = "aidl"
+	interfaces = [
+		"aidl/example/pkg/IMyService.aidl",
+	]
+	parcelables = [
+		"aidl/example/pkg/MyData.aidl",
+	]
+	rust_crate_name = "my_service_rs"
+	stability = "vintf"
+	version = "2"
+	visibility = [
+		":*",
+		"//src/example/*",
+	]
+	deps = [
+		"//src/other:base_aidl",
+	]
+}`,
+		},
+		{
+			name: "aidl_cpp with bases, is_bootstrap, and structured = False",
+			bazel: `load("//build/bazel/rules/aidl:aidl.bzl", "aidl_cpp")
+
+aidl_cpp(
+    name = "my_cpp_lib",
+    bases = [
+        "//other/pkg/aidl",
+        "aidl",
+    ],
+    interfaces = ["//other/pkg:aidl/other/IFoo.aidl"],
+    is_bootstrap = True,
+    structured = False,
+)
+`,
+			wantGN: `aidl_cpp("my_cpp_lib") {
+	bases = [
+		"//other/pkg/aidl",
+		"aidl",
+	]
+	interfaces = [
+		"//other/pkg/aidl/other/IFoo.aidl",
+	]
+	is_bootstrap = true
+	structured = false
+}`,
+		},
+		{
+			name: "aidl_ndk with bases and deps",
+			bazel: `load("//build/bazel/rules/aidl:aidl.bzl", "aidl_ndk")
+
+aidl_ndk(
+    name = "my_ndk_lib",
+    bases = [
+        "aidl",
+        "//third_party/aidl/shared",
+    ],
+    hash_files = ["aidl/.hash"],
+    parcelables = ["aidl/example/Data.aidl"],
+    stability = "vintf",
+    version = "1",
+    deps = [":base_ndk"],
+)
+`,
+			wantGN: `aidl_ndk("my_ndk_lib") {
+	bases = [
+		"aidl",
+		"//third_party/aidl/shared",
+	]
+	parcelables = [
+		"aidl/example/Data.aidl",
+	]
+	stability = "vintf"
+	version = "1"
+	deps = [
+		":base_ndk",
+	]
+}`,
+		},
+		{
+			name: "aidl_rust with explicit rust_crate_name",
+			bazel: `load("//build/bazel/rules/aidl:aidl.bzl", "aidl_rust")
+
+aidl_rust(
+    name = "my_rust_lib",
+    base = "aidl",
+    interfaces = ["aidl/example/IMyService.aidl"],
+    rust_crate_name = "my_rust_crate",
+    deps = [":base_rust"],
+)
+`,
+			wantGN: `aidl_rust("my_rust_lib") {
+	base = "aidl"
+	interfaces = [
+		"aidl/example/IMyService.aidl",
+	]
+	rust_crate_name = "my_rust_crate"
+	deps = [
+		":base_rust",
+	]
+}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := toSyntaxFile(t, tc.bazel)
+			gotGN, err := bazelToGN(f)
+			if err != nil {
+				t.Fatalf("Unexpected failure converting Bazel build targets: %v", err)
+			}
+			if diff := cmp.Diff(gotGN, tc.wantGN); diff != "" {
+				t.Errorf("Diff found after GN conversion (-got +want):\n%s\nBazel source:\n%s", diff, tc.bazel)
+			}
+		})
+	}
+}
+
 func TestUnsupportedTestAttributes(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -4230,6 +4381,33 @@ fx_cc_binary(
 	name = "foo_test",
 	srcs = ["foo_test.cc"],
 	gn_output_name = "foo" + "_test",
+)`,
+		},
+		{
+			name: "aidl with unsupported aidl_gen override",
+			bazel: `aidl(
+	name = "foo_aidl",
+	base = "aidl",
+	parcelables = ["aidl/Foo.aidl"],
+	aidl_gen = ":mock_aidl_gen",
+)`,
+		},
+		{
+			name: "aidl_cpp with unsupported runtime_deps override",
+			bazel: `aidl_cpp(
+	name = "foo_cpp",
+	base = "aidl",
+	parcelables = ["aidl/Foo.aidl"],
+	runtime_deps = [":stub_binder_cc"],
+)`,
+		},
+		{
+			name: "aidl_rust with unsupported aidl_rust_glue override",
+			bazel: `aidl_rust(
+	name = "foo_rust",
+	base = "aidl",
+	parcelables = ["aidl/Foo.aidl"],
+	aidl_rust_glue = ":mock_rust_glue",
 )`,
 		},
 	} {

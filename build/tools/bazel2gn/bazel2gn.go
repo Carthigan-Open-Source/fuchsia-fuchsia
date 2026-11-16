@@ -1172,6 +1172,11 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 			if bazelRule == "fostr_fidl" {
 				transformers = append(transformers, bazelFilePathsToGN)
 			}
+		case "parcelables", "interfaces":
+			// AIDL rules take `.aidl` file labels in Bazel and file paths in GN.
+			if bazelRule == "aidl" || bazelRule == "aidl_cpp" || bazelRule == "aidl_ndk" || bazelRule == "aidl_rust" {
+				transformers = append(transformers, bazelFilePathsToGN)
+			}
 		case "ldflags":
 			transformers = append(transformers, bazelLdflagsToGN)
 		}
