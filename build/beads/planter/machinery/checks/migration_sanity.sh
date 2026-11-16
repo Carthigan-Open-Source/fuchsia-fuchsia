@@ -8923,6 +8923,29 @@ for pkg_dir in sorted(candidate_dirs):
             if local_target_name(str_val(ckws.get("binary"))):
                 packaged_rust_tests.add(local_target_name(str_val(ckws.get("binary"))))
 
+    # Check that packaged test binaries carry tags = ["manual"].
+    # `fx_cc_test_binary` builds a plain binary (not a Bazel test rule), so a wildcard
+    # `bazel test` never runs it bare and it must not carry the tag.
+    for tname, (rule, kws, line) in calls.items():
+        if rule == "fx_cc_test_binary":
+            continue
+        if tname in packaged_rust_tests and (rule.endswith("_test") or "test" in rule):
+            if "manual" not in all_str_vals(kws.get("tags")):
+                _emit(
+                    findings,
+                    "missing_manual_tag_on_packaged_test",
+                    "error",
+                    bazel_rel,
+                    line,
+                    f'`{rule}(name = "{tname}")` in \'{bazel_rel}\' is packaged for Fuchsia but does not set `tags = ["manual"]`.',
+                    (
+                        f'Add `tags = ["manual"]` to `{rule}(name = "{tname}")` '
+                        f'in \'{bazel_rel}\' so that wildcard builds (like `bazel test //...`) '
+                        f'do not attempt to execute the unpackaged bare binary.'
+                    ),
+                )
+
+
     # Check that rustc_test targets do not duplicate crate deps.
     crate_of_test = {}
     for tname, (rule, kws, line) in calls.items():

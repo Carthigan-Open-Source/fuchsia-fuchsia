@@ -557,6 +557,48 @@ class MigrationSanityIncludecodeAndEmptyBazelTest(unittest.TestCase):
                 "unnecessary_bazel2gn_on_package_only_bazel", cats, findings
             )
 
+    def test_missing_manual_tag_on_packaged_test(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(tmpdir, {"src/foo/BUILD.gn": HEADER})
+            bz_rel = "src/foo/BUILD.bazel"
+            _write_file(
+                tmpdir,
+                bz_rel,
+                HEADER
+                + """
+package(default_applicable_licenses = ["//:license"])
+
+fx_unittest_package(
+    name = "pkg",
+    unit_tests = [":rust_test", ":rust_test_manual", ":cc_test"],
+)
+
+rustc_test(
+    name = "rust_test",
+    srcs = ["test.rs"],
+)
+
+rustc_test(
+    name = "rust_test_manual",
+    srcs = ["test.rs"],
+    tags = ["manual"],
+)
+
+fx_cc_test_binary(
+    name = "cc_test",
+    srcs = ["test.cc"],
+)
+""",
+            )
+            findings = _run_migration_sanity(tmpdir, base, "src/foo", [bz_rel])
+            cats = [
+                (f["category"], f.get("message", ""))
+                for f in findings
+                if f["category"] == "missing_manual_tag_on_packaged_test"
+            ]
+            self.assertEqual(len(cats), 1, cats)
+            self.assertIn("rust_test", cats[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()
