@@ -667,7 +667,12 @@ func TestDualTestedOwnLibrary(t *testing.T) {
 }
 `,
 		"app/BUILD.gn": `executable("app") {
-  deps = [ "//lib/a" ]
+  deps = [
+    "//lib/a",
+    "//lib/fidl",
+    "//lib/fwd",
+    "//zircon/system/ulib/insp",
+  ]
 }
 `,
 		// Has its own library: not BLOCKED_DUAL_TESTED.
@@ -787,6 +792,77 @@ go_test("fuzzer_smoke_test") {
   deps = [ "//lib/a" ]
 }
 `,
+		// Above-sentinel forwarding group in an ancestor sentinel directory
+		// (like //src/ui/input/lib/injector) used by GN (//app): its tests
+		// stay BLOCKED_DUAL_TESTED.
+		"lib/fwd/BUILD.gn": `group("fwd") {
+  public_deps = [ ":lib" ]
+}
+
+` + sentinel + `source_set("lib") {
+}
+`,
+		"lib/fwd/tests/BUILD.gn": sentinel + `go_test("fwd_test") {
+  deps = [ "//lib/fwd" ]
+}
+`,
+		// An above-sentinel forwarding group that nothing outside the test's
+		// own synced section uses does not make the synced library GN-built.
+		"lib/deadfwd/BUILD.gn": `group("deadfwd") {
+  public_deps = [ ":lib" ]
+}
+
+` + sentinel + `source_set("lib") {
+}
+`,
+		"lib/deadfwd/tests/BUILD.gn": sentinel + `go_test("deadfwd_test") {
+  deps = [ "//lib/deadfwd" ]
+}
+`,
+		// An above-sentinel forwarding group reaching a non-private
+		// hand-written library above the sentinel is unconditionally GN-built.
+		"lib/fwdhw/BUILD.gn": `group("fwdhw") {
+  public_deps = [ ":hw_lib" ]
+}
+
+source_set("hw_lib") {
+}
+
+` + sentinel + `go_library("unused") {
+}
+`,
+		"lib/fwdhw/tests/BUILD.gn": sentinel + `go_test("fwdhw_test") {
+  deps = [ "//lib/fwdhw" ]
+}
+`,
+		// Zircon utest/<name> pairs with ulib/<name> (like
+		// //zircon/system/utest/inspector -> //zircon/system/ulib/inspector).
+		"zircon/system/ulib/insp/BUILD.gn": sentinel + `source_set("insp") {
+}
+`,
+		"zircon/system/utest/insp/BUILD.gn": sentinel + `go_test("insp_test") {
+  deps = [ "//zircon/system/ulib/insp" ]
+}
+`,
+		// File-scope dependency variable list below the sentinel (like
+		// handle_test_deps in //src/lib/fidl/rust/handle_tests): bare
+		// directory labels inside it resolve as target deps.
+		"lib/fidl/BUILD.gn": sentinel + `rustc_library("fidl") {
+}
+`,
+		"lib/handle_tests/BUILD.gn": sentinel + `handle_test_deps = [
+  "//lib/fidl",
+  "//lib/hw:hw_cpp",
+]
+
+rustc_test("fidl_rust_handle_tests_bin") {
+  deps = handle_test_deps + [ "//third_party:extra" ]
+}
+
+rustc_library("fidl_handle_tests") {
+  deps = handle_test_deps
+}
+`,
 	})
 	idx := load(t, root)
 	got := map[string]State{}
@@ -794,23 +870,36 @@ go_test("fuzzer_smoke_test") {
 		got[r.Dir] = r.State
 	}
 	want := map[string]State{
-		"lib/a":           StateBlocked,
-		"lib/a-tests":     StateBlockedDualTested,
-		"lib/a/fuzzer":    StateBlockedDualTested,
-		"lib/a/staticlib": StateReady,
-		"lib/a/sub":       StateReady,
-		"lib/a/tests":     StateBlockedDualTested,
-		"lib/anc":         StateReady,
-		"lib/anc/test":    StateBlockedDualTested,
-		"lib/hw/test":     StateBlockedDualTested,
-		"lib/mock":        StateBlockedDualTested,
-		"lib/pm-tests":    StateBlockedDualTested,
-		"lib/privabove":   StateReady,
-		"lib/a/withbin":   StateBlockedDualTested,
-		"lib/a/wrapper":   StateBlockedDualTested,
+		"lib/a":                    StateBlocked,
+		"lib/a-tests":              StateBlockedDualTested,
+		"lib/a/fuzzer":             StateBlockedDualTested,
+		"lib/a/staticlib":          StateReady,
+		"lib/a/sub":                StateReady,
+		"lib/a/tests":              StateBlockedDualTested,
+		"lib/anc":                  StateReady,
+		"lib/anc/test":             StateBlockedDualTested,
+		"lib/deadfwd":              StateBlocked,
+		"lib/deadfwd/tests":        StateReady,
+		"lib/fidl":                 StateBlocked,
+		"lib/fwd":                  StateBlocked,
+		"lib/fwd/tests":            StateBlockedDualTested,
+		"lib/fwdhw":                StateReady,
+		"lib/fwdhw/tests":          StateBlockedDualTested,
+		"lib/handle_tests":         StateBlockedDualTested,
+		"lib/hw/test":              StateBlockedDualTested,
+		"lib/mock":                 StateBlockedDualTested,
+		"lib/pm-tests":             StateBlockedDualTested,
+		"lib/privabove":            StateReady,
+		"lib/a/withbin":            StateBlockedDualTested,
+		"lib/a/wrapper":            StateBlockedDualTested,
+		"zircon/system/ulib/insp":  StateBlocked,
+		"zircon/system/utest/insp": StateBlockedDualTested,
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("states diff (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"//lib/fidl:fidl", "//lib/hw:hw"}, idx.Scan("lib/handle_tests").UnderTest); diff != "" {
+		t.Errorf("handle_tests UnderTest diff (-want +got):\n%s", diff)
 	}
 }
 
