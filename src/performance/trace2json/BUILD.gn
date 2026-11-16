@@ -2,55 +2,37 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/host.gni")
+import("//build/bazel/bazel_host_tool.gni")
 import("//build/sdk/sdk_host_tool.gni")
-import("//build/test.gni")
 import("//build/testing/host_test_data.gni")
 
-executable("bin") {
-  output_name = "trace2json"
-
-  sources = [ "main.cc" ]
-
-  deps = [
-    ":lib",
-    "//src/lib/fxl:fxl_cli",
-  ]
+if (is_host) {
+  bazel_host_tool("bin") {
+    bazel_target = ":bin"
+    bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/bin"
+    output_name = "trace2json"
+    install_host_tool = true
+  }
 }
 
-source_set("lib") {
-  sources = [
-    "convert.cc",
-    "convert.h",
-    "trace_parser.cc",
-    "trace_parser.h",
-  ]
-
-  deps = [
-    "//src/lib/fxl",
-    "//third_party/re2",
-  ]
-
-  public_deps = [
-    "//sdk/lib/syslog/cpp",
-    "//src/performance/lib/trace_converters:chromium",
-    "//third_party/rapidjson",
-    "//third_party/zlib:zfstream",
-    "//zircon/system/ulib/trace-reader",
-  ]
-}
-
+# TODO(https://fxbug.dev/438572714): Remove once trace2json has a Bazel IDK
+# atom and the IDK uses it.
 sdk_host_tool("bin_sdk") {
   category = "partner"
   output_name = "trace2json"
   deps = [ ":bin" ]
 }
 
-install_host_tools("trace2json") {
-  deps = [ ":bin" ]
-  outputs = [ "trace2json" ]
+group("trace2json") {
+  if (is_host) {
+    public_deps = [ ":bin" ]
+  } else {
+    public_deps = [ ":bin($host_toolchain)" ]
+  }
 }
 
+# Keep test data file list in sync with BUILD.bazel.
+# LINT.IfChange
 if (is_host) {
   host_test_data("test_data") {
     sources = [
@@ -74,23 +56,5 @@ if (is_host) {
 
     outputs = [ "$root_out_dir/test_data/trace2json/{{source_file_part}}" ]
   }
-
-  test("trace2json_tests") {
-    output_name = "trace2json_tests"
-
-    sources = [
-      "convert_test.cc",
-      "trace_parser_test.cc",
-    ]
-
-    deps = [
-      ":lib",
-      "//src/lib/files",
-      "//src/lib/fxl/test:gtest_main",
-      "//third_party/googletest:gtest",
-      "//third_party/re2",
-    ]
-
-    data_deps = [ ":test_data" ]
-  }
 }
+# LINT.ThenChange(BUILD.bazel)

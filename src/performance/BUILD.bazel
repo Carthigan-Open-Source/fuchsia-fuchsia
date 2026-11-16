@@ -11,6 +11,7 @@ test_suite(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//src/performance/lib/fxt/rust/tests/goldens:host_tests",
+        "//src/performance/trace2json:host_tests",
     ],
 )
 
