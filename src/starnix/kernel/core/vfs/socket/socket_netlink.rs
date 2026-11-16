@@ -983,7 +983,7 @@ impl DeviceListener for Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerL
     fn on_device_event(&self, action: UEventAction, device: Device, context: UEventContext) {
         let path = device.path_from_depth(0);
 
-        let mut props = device.get_uevent_properties_list();
+        let mut props = device.get_netlink_uevent_properties_list();
 
         // Prepend ACTION and SEQNUM to maintain existing order
         props.insert(0, (b"ACTION".into(), action.to_string().into()));

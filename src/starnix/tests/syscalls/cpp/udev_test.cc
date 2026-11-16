@@ -193,9 +193,9 @@ TEST(UdevTest, AddInput) {
 
   ASSERT_TRUE(!params.contains("ACTION"));
   ASSERT_TRUE(!params.contains("SEQNUM"));
-  ASSERT_EQ(params["DEVPATH"], devpath);
-  ASSERT_EQ(params["SUBSYSTEM"], "input");
-  ASSERT_EQ(params["SYNTH_UUID"], "0");
+  ASSERT_TRUE(!params.contains("DEVPATH"));
+  ASSERT_TRUE(!params.contains("SUBSYSTEM"));
+  ASSERT_TRUE(!params.contains("SYNTH_UUID"));
   ASSERT_EQ(params["MAJOR"], "13");
   ASSERT_EQ(params["MINOR"], minor_str);
   ASSERT_EQ(params["DEVNAME"], ("input/" + event_node));
@@ -212,6 +212,22 @@ TEST(UdevTest, UeventPreadPastEof) {
   ASSERT_THAT(initial, SyscallSucceeds());
   ASSERT_GT(initial, 1);
   ASSERT_LT(static_cast<size_t>(initial), sizeof(buf));
+
+  std::map<std::string, std::string> params;
+  for (const auto& line : fxl::SplitString(std::string_view(buf, initial), "\n",
+                                           fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty)) {
+    auto param = ParseUeventParam(line);
+    ASSERT_FALSE(param.first.empty()) << line;
+    params.insert(param);
+  }
+  EXPECT_FALSE(params.contains("ACTION"));
+  EXPECT_FALSE(params.contains("SEQNUM"));
+  EXPECT_FALSE(params.contains("DEVPATH"));
+  EXPECT_FALSE(params.contains("SUBSYSTEM"));
+  EXPECT_FALSE(params.contains("SYNTH_UUID"));
+  EXPECT_EQ(params["MAJOR"], "1");
+  EXPECT_EQ(params["MINOR"], "3");
+  EXPECT_EQ(params["DEVNAME"], "null");
 
   char tail_buf[256] = {};
   ASSERT_THAT(pread(uevent_fd.get(), tail_buf, sizeof(tail_buf), 1),

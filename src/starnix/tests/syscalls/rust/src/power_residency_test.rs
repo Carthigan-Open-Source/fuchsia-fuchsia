@@ -61,7 +61,6 @@ fn devices_are_on_platform_bus() {
         let linked =
             std::fs::canonicalize(bus_device_link(device)).expect("failed to resolve bus link");
         assert_eq!(linked, dir);
-        assert!(read(device, "uevent").contains("SUBSYSTEM=platform\n"));
     }
 }
 

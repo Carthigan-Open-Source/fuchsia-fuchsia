@@ -8,15 +8,6 @@
             "starnix_expected": 23,
             "bug_url": "https://fxbug.dev/583190446",
             "reason": "Starnix USBDEVFS_GET_CAPABILITIES reports CAP_ZERO_PACKET | CAP_BULK_CONTINUATION | CAP_NO_PACKET_SIZE_LIM | CAP_REAP_AFTER_DISCONNECT (23 / 0x17), whereas Linux 6.6.13 dummy_hcd also advertises optional CAP_BULK_SCATTER_GATHER | CAP_MMAP | CAP_DROP_PRIVILEGES | CAP_CONNINFO_EX | CAP_SUSPEND (511 / 0x1ff)"
-        },
-        {
-            "scenario_glob": "*",
-            "step_op": "read_sysfs",
-            "field": "result.value",
-            "linux_expected": "MAJOR=189\nMINOR=$MINOR\nDEVNAME=bus/usb/001/$DEVNUM\nDEVTYPE=usb_device\nPRODUCT=1234/5678/543\nTYPE=0/0/0\nBUSNUM=001\nDEVNUM=$DEVNUM\n",
-            "starnix_expected": "DEVPATH=/devices/1-$DEVNUM\nSUBSYSTEM=usb\nDEVNAME=bus/usb/001/$DEVNUM\nSYNTH_UUID=0\nMAJOR=189\nMINOR=$MINOR\nDEVTYPE=usb_device\nPRODUCT=1234/5678/543\nTYPE=0/0/0\nBUSNUM=001\nDEVNUM=$DEVNUM\n",
-            "bug_url": "https://fxbug.dev/579597237",
-            "reason": "Starnix sysfs uevent file includes DEVPATH, SUBSYSTEM, and SYNTH_UUID=0 headers before MAJOR=189"
         }
     ]
 }

@@ -1699,7 +1699,7 @@ mod tests {
             let registered = manager.add_device(kernel, usb_dev).unwrap();
 
             let props: HashMap<FsString, FsString> =
-                registered.get_uevent_properties_list().into_iter().collect();
+                registered.get_netlink_uevent_properties_list().into_iter().collect();
             assert_eq!(props.get(&FsString::from(b"SUBSYSTEM")).unwrap().as_slice(), b"usb");
             assert_eq!(props.get(&FsString::from(b"DEVTYPE")).unwrap().as_slice(), b"usb_device");
             assert_eq!(props.get(&FsString::from(b"BUSNUM")).unwrap().as_slice(), b"001");

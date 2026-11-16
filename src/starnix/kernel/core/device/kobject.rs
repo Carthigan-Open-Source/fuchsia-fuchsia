@@ -193,12 +193,37 @@ impl Device {
         builder.build_relative()
     }
 
-    pub fn uevent_properties(&self, separator: char) -> FsString {
-        let props = self.get_uevent_properties_list();
-        flatten_uevent_properties(props, separator)
+    // Linux uses the name "uevent" for two distinct interfaces:
+    // 1. Live event broadcasts on `NETLINK_KOBJECT_UEVENT` sockets
+    //    (`get_netlink_uevent_properties_list`), which wrap the device's properties in a routing
+    //    envelope (`ACTION`, `SEQNUM`, `DEVPATH`, `SUBSYSTEM`, and `SYNTH_UUID`) so socket
+    //    listeners can identify which device and subsystem the event applies to.
+    // 2. The per-device `/sys/.../uevent` file (`get_sysfs_uevent_properties_list`): writing an
+    //    action name to it triggers a synthetic netlink broadcast, whereas reading from it returns
+    //    only the device's own static metadata (`MAJOR`, `MINOR`, `DEVNAME`, `DEVTYPE`, and
+    //    subsystem-provided properties) without the netlink routing headers.
+
+    /// Returns the device's own static `KEY=VALUE` metadata exposed when reading `/sys/.../uevent`
+    /// (omitting netlink broadcast headers such as `DEVPATH`, `SUBSYSTEM`, and `SYNTH_UUID`).
+    fn get_sysfs_uevent_properties_list(&self) -> UEventProperties {
+        let mut props = vec![];
+
+        if let Some(metadata) = &self.metadata {
+            props.push((b"MAJOR".into(), metadata.devt.major().to_string().into()));
+            props.push((b"MINOR".into(), metadata.devt.minor().to_string().into()));
+            props.push((b"DEVNAME".into(), metadata.devname.clone()));
+            let scope = RcuReadScope::new();
+            for (key, value) in metadata.properties.iter(&scope) {
+                props.push((key.clone(), value.clone()));
+            }
+        }
+
+        props
     }
 
-    pub fn get_uevent_properties_list(&self) -> UEventProperties {
+    /// Returns the `KEY=VALUE` properties for a `NETLINK_KOBJECT_UEVENT` broadcast message
+    /// (excluding per-dispatch `ACTION` and `SEQNUM`, which the netlink listener prepends).
+    pub fn get_netlink_uevent_properties_list(&self) -> UEventProperties {
         let mut props = vec![];
 
         // TODO(https://fxbug.dev/42078277): Pass the synthetic UUID when available.
@@ -213,15 +238,9 @@ impl Device {
             props.push((b"SUBSYSTEM".into(), subsystem.name().to_owned()));
         }
 
-        if let Some(metadata) = &self.metadata {
-            props.push((b"DEVNAME".into(), metadata.devname.clone()));
+        if self.metadata.is_some() {
             props.push((b"SYNTH_UUID".into(), b"0".into()));
-            props.push((b"MAJOR".into(), metadata.devt.major().to_string().into()));
-            props.push((b"MINOR".into(), metadata.devt.minor().to_string().into()));
-            let scope = RcuReadScope::new();
-            for (key, value) in metadata.properties.iter(&scope) {
-                props.push((key.clone(), value.clone()));
-            }
+            props.extend(self.get_sysfs_uevent_properties_list());
         }
 
         props
@@ -310,7 +329,8 @@ impl FileOps for UEventFile {
         offset: usize,
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
-        let content = self.device.uevent_properties('\n');
+        let content =
+            flatten_uevent_properties(self.device.get_sysfs_uevent_properties_list(), '\n');
         data.write_tail(content.as_ref(), offset)
     }
 
@@ -426,13 +446,20 @@ mod tests {
         );
 
         assert_eq!(
-            device.uevent_properties('\n'),
+            flatten_uevent_properties(device.get_netlink_uevent_properties_list(), '\n'),
             b"DEVPATH=/devices/bus_dev/class/device\n\
              SUBSYSTEM=class\n\
-             DEVNAME=devname\n\
              SYNTH_UUID=0\n\
              MAJOR=1\n\
              MINOR=2\n\
+             DEVNAME=devname\n\
+             DEVTYPE=disk\n"
+        );
+        assert_eq!(
+            flatten_uevent_properties(device.get_sysfs_uevent_properties_list(), '\n'),
+            b"MAJOR=1\n\
+             MINOR=2\n\
+             DEVNAME=devname\n\
              DEVTYPE=disk\n"
         );
     }
@@ -459,13 +486,19 @@ mod tests {
         );
 
         assert_eq!(
-            device.uevent_properties('\n'),
+            flatten_uevent_properties(device.get_netlink_uevent_properties_list(), '\n'),
             b"DEVPATH=/devices/bus_dev/class/device\n\
              SUBSYSTEM=class\n\
-             DEVNAME=devname\n\
              SYNTH_UUID=0\n\
              MAJOR=1\n\
-             MINOR=2\n"
+             MINOR=2\n\
+             DEVNAME=devname\n"
+        );
+        assert_eq!(
+            flatten_uevent_properties(device.get_sysfs_uevent_properties_list(), '\n'),
+            b"MAJOR=1\n\
+             MINOR=2\n\
+             DEVNAME=devname\n"
         );
     }
 
@@ -480,7 +513,14 @@ mod tests {
             dir.clone(),
         );
         assert_eq!(root_device.path_from_depth(0), b"devices/platform");
-        assert_eq!(root_device.uevent_properties('\n'), b"DEVPATH=/devices/platform\n");
+        assert_eq!(
+            flatten_uevent_properties(root_device.get_netlink_uevent_properties_list(), '\n'),
+            b"DEVPATH=/devices/platform\n"
+        );
+        assert_eq!(
+            flatten_uevent_properties(root_device.get_sysfs_uevent_properties_list(), '\n'),
+            b""
+        );
 
         let platform_bus = Bus::new("platform".into(), SimpleDirectory::new());
         let soc_device = Device::new(
@@ -493,9 +533,13 @@ mod tests {
         assert_eq!(soc_device.path_from_depth(0), b"devices/platform/soc");
         assert_eq!(soc_device.path_from_depth(3), b"../../../devices/platform/soc");
         assert_eq!(
-            soc_device.uevent_properties('\n'),
+            flatten_uevent_properties(soc_device.get_netlink_uevent_properties_list(), '\n'),
             b"DEVPATH=/devices/platform/soc\n\
              SUBSYSTEM=platform\n"
+        );
+        assert_eq!(
+            flatten_uevent_properties(soc_device.get_sysfs_uevent_properties_list(), '\n'),
+            b""
         );
 
         let drm_class = Class::new("drm".into(), SimpleDirectory::new());
@@ -520,9 +564,13 @@ mod tests {
             b"devices/platform/soc/drm/card0/sde-conn-0-DSI-1"
         );
         assert_eq!(
-            connector.uevent_properties('\n'),
+            flatten_uevent_properties(connector.get_netlink_uevent_properties_list(), '\n'),
             b"DEVPATH=/devices/platform/soc/drm/card0/sde-conn-0-DSI-1\n\
              SUBSYSTEM=drm\n"
+        );
+        assert_eq!(
+            flatten_uevent_properties(connector.get_sysfs_uevent_properties_list(), '\n'),
+            b""
         );
 
         // Bus device parented under a class device does not insert a glue directory,
@@ -551,7 +599,7 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    fn test_get_uevent_properties_list() {
+    fn test_get_netlink_uevent_properties_list() {
         let virtual_device = Device::new(
             "virtual".into(),
             /* parent = */ None,
@@ -570,11 +618,11 @@ mod tests {
             SimpleDirectory::new(),
         );
 
-        let props = device.get_uevent_properties_list();
+        let props = device.get_netlink_uevent_properties_list();
 
-        // Now we have metadata, so we expect more properties (DEVNAME, SYNTH_UUID, MAJOR, MINOR).
+        // Now we have metadata, so we expect more properties (SYNTH_UUID, MAJOR, MINOR, DEVNAME).
         // Original count was 2 (DEVPATH, SUBSYSTEM).
-        // Now we add: DEVNAME, SYNTH_UUID, MAJOR, MINOR. Total 6.
+        // Now we add: SYNTH_UUID, MAJOR, MINOR, DEVNAME. Total 6.
         assert_eq!(props.len(), 6);
         assert_eq!(props[0], ("DEVPATH".into(), "/devices/virtual/android_usb/android0".into()));
         assert_eq!(props[1], ("SUBSYSTEM".into(), "android_usb".into()));
@@ -584,7 +632,7 @@ mod tests {
         properties.insert("ABC".into(), "XYZ".into());
         properties.insert("FOO".into(), "BAR".into());
 
-        let mut props = device.get_uevent_properties_list();
+        let mut props = device.get_netlink_uevent_properties_list();
 
         assert_eq!(props.len(), 9);
         // The properties from the metadata HashMap are in non-deterministic order.
