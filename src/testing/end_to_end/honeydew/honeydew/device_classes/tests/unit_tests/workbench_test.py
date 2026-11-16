@@ -65,7 +65,6 @@ class WorkbenchTests(unittest.TestCase):
                     subtools_search_path=None,
                     proxy_timeout_secs=None,
                     ssh_keepalive_timeout=None,
-                    emu_instance_dir=None,
                     ssh_private_keys=None,
                     ssh_public_keys=None,
                     shared_data="/tmp/shared_data",

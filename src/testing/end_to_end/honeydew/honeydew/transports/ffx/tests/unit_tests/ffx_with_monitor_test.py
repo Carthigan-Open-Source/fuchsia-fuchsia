@@ -62,7 +62,6 @@ _INPUT_ARGS: dict[str, Any] = {
         subtools_search_path=_SUBTOOLS_SEARCH_PATH,
         proxy_timeout_secs=_PROXY_TIMEOUT_SECS,
         ssh_keepalive_timeout=_SSH_KEEPALIVE_TIMEOUT,
-        emu_instance_dir=None,
         ssh_private_keys=None,
         ssh_public_keys=None,
         shared_data=_SHARED_DATA,

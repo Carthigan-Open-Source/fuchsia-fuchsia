@@ -70,6 +70,14 @@ async def create(
             if os.path.exists(default_priv_key):
                 ssh_private_keys.append(default_priv_key)
 
+    # Emulator instances live under shared_data, so Honeydew no longer
+    # passes an emulator-specific instance directory to ffx.
+    if ffx_config_dict.get("emu_instance_dir"):
+        _LOGGER.warning(
+            "Ignoring ffx 'emu_instance_dir' in the testbed config; ffx "
+            "finds emulators under 'shared_data'."
+        )
+
     # Call `FfxConfig.setup` before calling `create_device` as
     # `create_device` results in calling an FFX command and we
     # don't want to miss those FFX logs
@@ -98,7 +106,6 @@ async def create(
         usb_socket_path=ffx_config_dict.get("usb_socket_path"),
         usb_driver_autostart=ffx_config_dict.get("usb_driver_autostart")
         or False,
-        emu_instance_dir=ffx_config_dict.get("emu_instance_dir"),
         ssh_private_keys=ssh_private_keys if ssh_private_keys else None,
         ssh_auth_sock=ffx_config_dict.get("ssh_auth_sock"),
         identities_only=ffx_config_dict.get("identities_only"),

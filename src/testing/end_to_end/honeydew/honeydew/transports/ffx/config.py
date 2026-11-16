@@ -44,7 +44,6 @@ class FfxConfigData:
             protocol driver.
         usb_driver_autostart: Whether to start the USB protocol driver if it
             isn't running.
-        emu_instance_dir: Directory where emulators are stored.
         ssh_private_keys: List of SSH private keys for connection.
         ssh_public_keys: List of SSH public keys for connection.
         ssh_auth_sock: Path to SSH authentication socket for connection.
@@ -61,12 +60,15 @@ class FfxConfigData:
     enable_usb: bool
     usb_socket_path: str | None
     usb_driver_autostart: bool
-    emu_instance_dir: str | None
     ssh_private_keys: list[str] | None
     ssh_public_keys: list[str] | None
     ssh_auth_sock: str | None = None
     identities_only: bool | None = None
     shared_data: str | None = None
+    # Unused: ffx finds emulators under shared_data. Kept with a default only
+    # so callers that still pass it (vendor/google ghoneydew tests) keep
+    # working until they stop.
+    emu_instance_dir: str | None = None
 
     def __str__(self) -> str:
         return (
@@ -79,7 +81,6 @@ class FfxConfigData:
             f"enable_usb={self.enable_usb}, "
             f"usb_socket_path={self.usb_socket_path}, "
             f"usb_driver_autostart={self.usb_driver_autostart}, "
-            f"emu_instance_dir={self.emu_instance_dir}, "
             f"ssh_private_keys={self.ssh_private_keys}, "
             f"ssh_public_keys={self.ssh_public_keys}, "
             f"ssh_auth_sock={self.ssh_auth_sock}, "
@@ -120,7 +121,6 @@ class FfxConfigData:
             "connectivity.enable_usb": self.enable_usb,
             "connectivity.usb_driver_autostart": self.usb_driver_autostart,
             "connectivity.usb_socket_path": self.usb_socket_path,
-            "emu.instance_dir": self.emu_instance_dir,
             "ssh.priv": self.ssh_private_keys,
             "ssh.pub": self.ssh_public_keys,
             "ssh.auth-sock": self.ssh_auth_sock,
@@ -152,7 +152,6 @@ class FfxConfig:
         ssh_keepalive_timeout: int | None = None,
         usb_socket_path: str | None = None,
         usb_driver_autostart: bool = True,
-        emu_instance_dir: str | None = None,
         ssh_private_keys: list[str] | None = None,
         ssh_public_keys: list[str] | None = None,
         ssh_auth_sock: str | None = None,
@@ -178,8 +177,6 @@ class FfxConfig:
             ssh_keepalive_timeout: SSH keep-alive timeout in secs.
                 Default value is None which means, it will not update
                 ssh_keepalive_timeout.
-            emu_instance_dir: Directory where emulators are stored.
-                If None, FFX uses <shared_data>/emu/instances.
             usb_socket_path: Path to socket used to communicate with the USB
                 protocol driver.
             usb_driver_autostart: Whether to start the USB protocol driver if it
@@ -218,7 +215,6 @@ class FfxConfig:
         self._shared_data: str = self._resolve_shared_data(
             shared_data, logs_dir
         )
-        self._emu_instance_dir: str | None = emu_instance_dir or None
 
         self._ssh_auth_sock: str | None = (
             ssh_auth_sock
@@ -349,7 +345,6 @@ class FfxConfig:
             enable_usb=self._enable_usb,
             usb_socket_path=self._usb_socket_path,
             usb_driver_autostart=self._usb_driver_autostart,
-            emu_instance_dir=self._emu_instance_dir,
             ssh_private_keys=self._ssh_private_keys,
             ssh_public_keys=self._ssh_public_keys,
             ssh_auth_sock=self._ssh_auth_sock,

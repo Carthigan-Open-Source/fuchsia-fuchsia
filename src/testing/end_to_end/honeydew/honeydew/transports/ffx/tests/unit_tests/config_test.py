@@ -39,7 +39,6 @@ _INPUT_ARGS: dict[str, Any] = {
         subtools_search_path=_SUBTOOLS_SEARCH_PATH,
         proxy_timeout_secs=_PROXY_TIMEOUT_SECS,
         ssh_keepalive_timeout=_SSH_KEEPALIVE_TIMEOUT,
-        emu_instance_dir=None,
         ssh_private_keys=[],
         ssh_public_keys=[],
         ssh_auth_sock=None,
@@ -279,7 +278,6 @@ class FfxConfigTests(unittest.TestCase):
             subtools_search_path=_SUBTOOLS_SEARCH_PATH,
             proxy_timeout_secs=_PROXY_TIMEOUT_SECS,
             ssh_keepalive_timeout=_SSH_KEEPALIVE_TIMEOUT,
-            emu_instance_dir=None,
             ssh_private_keys=[],
             ssh_public_keys=[],
             ssh_auth_sock="/tmp/ssh_auth_sock",
@@ -415,31 +413,3 @@ class FfxConfigTests(unittest.TestCase):
         )
         config = ffx_config_obj.get_config()
         self.assertEqual(config.shared_data, _LOGS_DIR)
-
-    def test_setup_emu_instance_dir_explicit(self) -> None:
-        """Test case for FfxConfig.setup(emu_instance_dir=...) explicit override"""
-        ffx_config_obj = ffx_config.FfxConfig()
-        ffx_config_obj.setup(
-            binary_path=_BINARY_PATH,
-            logs_dir=_LOGS_DIR,
-            logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
-            enable_usb=_ENABLE_USB,
-            emu_instance_dir="/explicit/emu/instances",
-        )
-        config = ffx_config_obj.get_config()
-        self.assertEqual(config.emu_instance_dir, "/explicit/emu/instances")
-
-    @mock.patch("honeydew.transports.ffx.config.os.environ", {}, autospec=False)
-    def test_setup_emu_instance_dir_default(self) -> None:
-        """Test case for FfxConfig.setup() leaving emu_instance_dir unset by default"""
-        ffx_config_obj = ffx_config.FfxConfig()
-        ffx_config_obj.setup(
-            binary_path=_BINARY_PATH,
-            logs_dir=_LOGS_DIR,
-            logs_level=_LOGS_LEVEL,
-            enable_mdns=_MDNS_ENABLED,
-            enable_usb=_ENABLE_USB,
-            shared_data="/botanist/out/shared",
-        )
-        self.assertIsNone(ffx_config_obj.get_config().emu_instance_dir)
