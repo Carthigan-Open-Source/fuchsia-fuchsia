@@ -190,6 +190,75 @@ configs: {
 }
 
 configs: {
+  id: "fuchsia-bazel-guidelines"
+  display_name: "Fuchsia Bazel Guidelines"
+  description: "Fuchsia platform BUILD.bazel, target visibility, wrapper rules, host constraints, and test_suite() conventions."
+  tags: "code-review-agent"
+  skills: "build/bazel/.agents/skills/fuchsia-bazel-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    # TODO(https://fxbug.dev/585597432): Cover "vendor/google" after tuning for
+    # Fuchsia Bazel SDK-using files.
+    path_regex: ".*\\.(bazel|bzl)"
+  }
+  exclude_filters: {
+    path_regex: "build/bazel_sdk/.*"
+    path_regex: "(.*/)?third_party/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-bzl-file-guidelines"
+  display_name: "Fuchsia .bzl File Guidelines"
+  description: "Fuchsia Starlark .bzl load visibility, private symbol naming, and file naming conventions."
+  tags: "code-review-agent"
+  skills: "build/bazel/.agents/skills/fuchsia-bzl-file-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    # TODO(https://fxbug.dev/585597432): Cover "vendor/google" after tuning for
+    # Fuchsia Bazel SDK-using files.
+    path_regex: ".*\\.bzl"
+  }
+  exclude_filters: {
+    path_regex: "build/bazel_sdk/.*"
+    path_regex: "(.*/)?third_party/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-bazel-rules-and-macros-guidelines"
+  display_name: "Fuchsia Bazel Rules & Macros Guidelines"
+  description: "Starlark rules, symbolic and legacy macros, configurable select() attributes, depset/args performance, and .bzl conventions."
+  tags: "code-review-agent"
+  skills: "build/bazel/rules/.agents/skills/fuchsia-bazel-rules-and-macros-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    # TODO(https://fxbug.dev/585597432): Cover "vendor/google" after tuning for
+    # Fuchsia Bazel SDK-using files.
+    path_regex: ".*\\.bzl"
+  }
+  exclude_filters: {
+    path_regex: "build/bazel_sdk/(bazel_rules_fuchsia|tests|e2e)/.*"
+    path_regex: "(.*/)?third_party/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-bazel-sdk-guidelines"
+  display_name: "Fuchsia Bazel SDK Guidelines"
+  description: "Fuchsia Bazel SDK repository boundaries, @fuchsia_rules_common layering, and intentional SDK style exceptions."
+  tags: "code-review-agent"
+  skills: "build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "build/bazel_sdk/.*\\.(bazel|bzl|BUILD\\.template)"
+  }
+  exclude_filters: {
+    path_regex: "(.*/)?third_party/.*"
+  }
+}
+
+configs: {
   id: "fuchsia-bazel-build-flags"
   display_name: "Fuchsia Bazel Build Flags"
   description: "Porting GN config() and compiler_config() targets to Bazel build_flags()."

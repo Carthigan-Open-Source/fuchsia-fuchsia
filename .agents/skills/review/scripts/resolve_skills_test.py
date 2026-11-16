@@ -338,6 +338,85 @@ configs: {
         self.assertNotIn(
             ".agents/skills/code-simplification/SKILL.md", rs_resolved
         )
+        bazel_files = [
+            "BUILD.bazel",
+            "src/connectivity/bluetooth/BUILD.bazel",
+            "build/bazel/rules/cc/fx_cc_library.bzl",
+            "build/bazel/bazel_sdk/rules.bzl",
+            "src/foo/helper.bzl",
+            "build/bazel_sdk/fuchsia_rules_common/bind/providers.bzl",
+            "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/defs.bzl",
+            "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/workspace/"
+            "sdk_templates/package.BUILD.template",
+            "third_party/foo/BUILD.bazel",
+            "third_party/foo/defs.bzl",
+        ]
+        bazel_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, bazel_files, root, project="fuchsia"
+            )
+        }
+        self.assertEqual(
+            bazel_resolved.get(
+                "build/bazel/.agents/skills/fuchsia-bazel-guidelines/SKILL.md"
+            ),
+            [
+                "BUILD.bazel",
+                "build/bazel/bazel_sdk/rules.bzl",
+                "build/bazel/rules/cc/fx_cc_library.bzl",
+                "src/connectivity/bluetooth/BUILD.bazel",
+                "src/foo/helper.bzl",
+            ],
+        )
+        self.assertEqual(
+            bazel_resolved.get(
+                "build/bazel/.agents/skills/"
+                "fuchsia-bzl-file-guidelines/SKILL.md"
+            ),
+            [
+                "build/bazel/bazel_sdk/rules.bzl",
+                "build/bazel/rules/cc/fx_cc_library.bzl",
+                "src/foo/helper.bzl",
+            ],
+        )
+        self.assertEqual(
+            bazel_resolved.get(
+                "build/bazel/rules/.agents/skills/"
+                "fuchsia-bazel-rules-and-macros-guidelines/SKILL.md"
+            ),
+            [
+                "build/bazel/bazel_sdk/rules.bzl",
+                "build/bazel/rules/cc/fx_cc_library.bzl",
+                "build/bazel_sdk/fuchsia_rules_common/bind/providers.bzl",
+                "src/foo/helper.bzl",
+            ],
+        )
+        self.assertEqual(
+            bazel_resolved.get(
+                "build/bazel_sdk/.agents/skills/"
+                "fuchsia-bazel-sdk-guidelines/SKILL.md"
+            ),
+            [
+                "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/defs.bzl",
+                "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/workspace/"
+                "sdk_templates/package.BUILD.template",
+                "build/bazel_sdk/fuchsia_rules_common/bind/providers.bzl",
+            ],
+        )
+        for rel_skill in bazel_resolved:
+            self.assertFalse(
+                os.path.islink(os.path.join(root, rel_skill)),
+                msg=f"CRACS skill path must not be a symlink: {rel_skill}",
+            )
+            self.assertTrue(
+                os.path.isfile(os.path.join(root, rel_skill)),
+                msg=f"missing resolved skill: {rel_skill}",
+            )
+        vendor_bazel_resolved = resolve_skills.resolve(
+            text, bazel_files, root, project="vendor/google"
+        )
+        self.assertEqual(vendor_bazel_resolved, [])
 
     def test_filter_skipped_files_defaults_and_custom(self):
         retained, skipped = resolve_skills.filter_skipped_files(
