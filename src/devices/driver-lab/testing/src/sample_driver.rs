@@ -18,7 +18,8 @@ use fuchsia_async as fasync;
 use fuchsia_component::server::ServiceFs;
 use futures::StreamExt;
 use log::{info, warn};
-use std::sync::{Arc, Mutex};
+use std::cell::Cell;
+use std::sync::Arc;
 
 /// Read-only device identification register (`0x00`).
 pub const REG_DEVICE_ID: u64 = 0x00;
@@ -61,7 +62,7 @@ struct LabSampleDriver {
     _scope: fasync::Scope,
     _mapping: Arc<mapped_vmo::Mapping>,
     _lab: EmbeddedLabServer,
-    irq_canceller: Mutex<Option<zx::Interrupt>>,
+    irq_canceller: Cell<Option<zx::Interrupt>>,
 }
 
 driver_register!(LabSampleDriver);
@@ -224,15 +225,13 @@ impl Driver for LabSampleDriver {
             _scope: scope,
             _mapping: mapping,
             _lab: lab,
-            irq_canceller: Mutex::new(irq_canceller),
+            irq_canceller: Cell::new(irq_canceller),
         })
     }
 
     async fn stop(&self) {
-        if let Ok(mut guard) = self.irq_canceller.lock() {
-            if let Some(irq) = guard.take() {
-                let _ = irq.destroy();
-            }
+        if let Some(irq) = self.irq_canceller.take() {
+            let _ = irq.destroy();
         }
     }
 }
