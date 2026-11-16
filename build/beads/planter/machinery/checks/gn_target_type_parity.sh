@@ -180,6 +180,7 @@ GN_CONVERTIBLE_SYMMETRY_TEMPLATES = {
     "go_library",
     "python_library",
     "fidl",
+    "fostr_fidl",
     "bind_library",
     "ffx_plugin",
     "ffx_tool",

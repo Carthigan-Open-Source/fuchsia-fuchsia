@@ -83,6 +83,7 @@ TEST_OR_BENCH_CALLER_SUFFIXES = (
 )
 
 CONVERTIBLE_GN_TEMPLATES = {
+    "fostr_fidl",
     "static_library",
     "source_set",
     "shared_library",

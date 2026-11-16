@@ -215,6 +215,7 @@ def _extract_known_bazel2gn_rules(go_src):
 KNOWN_BAZEL2GN_RULES = _extract_known_bazel2gn_rules(BAZEL2GN_GO_SOURCES)
 
 CONVERTIBLE_BAZEL_RULES = {
+    "fostr_fidl",
     "fx_cc_library",
     "cc_library",
     "fx_cc_library_headers",
@@ -259,6 +260,7 @@ CONVERTIBLE_BAZEL_RULES = {
 # only to `sdk_shared_library` / `zx_library`), so a plain `shared_library()` in a
 # dual-build package has no bazel2gn equivalent and stays above `## BAZEL2GN SENTINEL`.
 CONVERTIBLE_GN_TEMPLATES = {
+    "fostr_fidl",
     "static_library",
     "source_set",
     "executable",
@@ -4022,6 +4024,7 @@ for pkg_dir in sorted(candidate_dirs):
             "//third_party/cobalt/metrics_registry.gni": ("metrics_registry",),
             "//tools/fidl/measure-tape/measure_tape.gni": ("measure_tape",),
             "//tools/protobuf/rust_proto_library.gni": ("rust_proto_library",),
+            "//src/lib/fostr/build/fostr_fidl.gni": ("fostr_fidl",),
         }
         # .gni files not imported by bazel_migration.gni: check the entire BUILD.gn.
         file_wide_gni_syms = {
