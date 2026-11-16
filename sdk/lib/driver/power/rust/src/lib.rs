@@ -58,13 +58,13 @@ const STALLED_FAST_DRIVER_HEALTH_CHECK_TIMEOUT: MonotonicDuration =
 pub trait SuspendableDriver: Driver {
     /// Called prior the system entering suspend. The system is not guaranteed to enter suspend,
     /// but `resume` will be called regardless before a subsequent suspension attempt occurs.
-    fn suspend(&self) -> impl Future<Output = ()> + Send;
+    fn suspend(&self) -> impl Future<Output = ()>;
 
     /// Called after `suspend` to indicate the system is no longer in suspend. The system may not
     /// have actually entered suspension in between `suspend` and `resume` invocations. NOTE: there
     /// is no initial call to `resume`; drivers are expected to start in a non-suspended state and
     /// `resume` will only be called after `suspend`.
-    fn resume(&self) -> impl Future<Output = ()> + Send;
+    fn resume(&self) -> impl Future<Output = ()>;
 
     /// Returns whether or not suspend is enabled. If false is returned, suspend and resume methods
     /// will never be called.
@@ -176,6 +176,9 @@ impl TransitionWatchdog {
 pub struct Suspendable<T: Driver> {
     #[expect(unused)]
     scope: Option<fasync::Scope>,
+    /// Shared with the suspend tasks. They are spawned with `spawn_local` on the driver's
+    /// single-threaded executor, so `T` does not need to be `Send` or `Sync`. This is an `Arc`
+    /// rather than an `Rc` so that `Suspendable<T>` is still `Send` and `Sync` when `T` is.
     driver: Arc<T>,
     health_latch: HealthAlertLatch,
     stalled: Arc<AtomicBool>,
@@ -247,7 +250,7 @@ async fn run_element_runner<T: SuspendableDriver>(
     }
 }
 
-impl<T: SuspendableDriver + Send + Sync> Driver for Suspendable<T> {
+impl<T: SuspendableDriver> Driver for Suspendable<T> {
     const NAME: &str = T::NAME;
 
     async fn start(mut context: DriverContext) -> Result<Self, DriverError> {
@@ -288,7 +291,7 @@ impl<T: SuspendableDriver + Send + Sync> Driver for Suspendable<T> {
                 let runner = fidl::endpoints::ServerEnd::<fpower_broker::ElementRunnerMarker>::new(
                     runner.into_untyped(),
                 );
-                scope.spawn(async move {
+                scope.spawn_local(async move {
                     run_element_runner(weak_driver, watchdog, runner.into_stream()).await
                 });
             } else {
@@ -318,7 +321,7 @@ impl<T: SuspendableDriver + Send + Sync> Driver for Suspendable<T> {
                         Status::INTERNAL
                     })?;
 
-                scope.spawn(async move {
+                scope.spawn_local(async move {
                     run_suspend_blocker(weak_driver, watchdog, server.into_stream()).await
                 });
             }
@@ -557,6 +560,62 @@ mod tests {
         fn power_transition_stall_timeout(&self) -> Option<MonotonicDuration> {
             *self.stall_timeout.lock()
         }
+    }
+
+    /// A suspendable driver that is neither `Send` nor `Sync`.
+    struct LocalDriver {
+        transitions: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl Driver for LocalDriver {
+        const NAME: &str = "local_driver";
+
+        async fn start(_context: DriverContext) -> Result<Self, DriverError> {
+            Ok(Self { transitions: Default::default() })
+        }
+
+        async fn stop(&self) {}
+    }
+
+    impl SuspendableDriver for LocalDriver {
+        async fn suspend(&self) {
+            self.transitions.set(self.transitions.get() + 1);
+        }
+
+        async fn resume(&self) {
+            self.transitions.set(self.transitions.get() + 1);
+        }
+
+        fn suspend_enabled(&self) -> bool {
+            true
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_suspendable_does_not_require_send_or_sync() {
+        let (runner_client, runner_server) =
+            fidl::endpoints::create_endpoints::<fpower_broker::ElementRunnerMarker>();
+        let mut harness = TestHarness::<Suspendable<LocalDriver>>::new().set_power_element_args(
+            fdf::PowerElementArgs {
+                runner_server: Some(fidl_next::ServerEnd::from_untyped(
+                    runner_server.into_channel(),
+                )),
+                ..Default::default()
+            },
+        );
+        let driver_under_test = harness.start_driver().await.expect("Failed to start driver");
+
+        let runner = runner_client.into_proxy();
+        runner
+            .set_level(fhw_power::FrameworkElementLevels::On.into_primitive() as u8)
+            .await
+            .unwrap();
+        runner
+            .set_level(fhw_power::FrameworkElementLevels::Off.into_primitive() as u8)
+            .await
+            .unwrap();
+
+        driver_under_test.stop_driver().await;
     }
 
     #[fuchsia::test]
