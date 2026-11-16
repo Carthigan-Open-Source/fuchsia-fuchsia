@@ -33,6 +33,9 @@ group("fuchsia") {
     # are not being run by another bot (i.e., during bringup of a new CPU
     # architecture).
     ":additional_build_targets",
+
+    # All the host tests
+    "//bundles/buildbot/host($host_toolchain)",
   ]
   if (target_cpu == "arm64") {
     deps += [
