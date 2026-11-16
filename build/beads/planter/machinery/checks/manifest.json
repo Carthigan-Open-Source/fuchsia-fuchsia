@@ -70,7 +70,7 @@
         },
         {
             "name": "bazel_minimality",
-            "description": "Audits Starlark wrapper rules, symbolic macro attrs, IDK atom allowlists, default attrs, host constraints, and buildifier (unwrapped_external_language_rule, unsupported_fx_component_attribute, missing_idk_atom_allowlist, transitive_legacy_host_constraints, buildifier_lint).",
+            "description": "Audits Starlark wrapper rules, symbolic macro attrs, IDK atom allowlists, default attrs, host constraints, and buildifier (unwrapped_external_language_rule, unsupported_fx_component_attribute, missing_idk_atom_allowlist, transitive_legacy_host_constraints, buildifier_lint, invalid_todo_format, cc_binary_raw_output_name_annotation, rustc_test_raw_output_name_annotation).",
             "script_file": "bazel_minimality.sh",
             "enabled": true
         },
