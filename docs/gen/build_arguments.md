@@ -6157,16 +6157,6 @@ From //build/dart/dart.gni:8
 
 From //build/images/tools/fastboot.gni:6
 
-### prebuilt_go_dir
-
-  prebuilt_go_dir
-    [string] points to the directory containing the prebuilt host go
-    binary. By default, this points to the //prebuilts directory.
-
-**Current value (from the default):** `"//prebuilt/third_party/go/linux-x64"`
-
-From //build/go/go_build.gni:23
-
 ### product_assembly_overrides
 
 This GN arg enables developer overrides for the given assembly targets
