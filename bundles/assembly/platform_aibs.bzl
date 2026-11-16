@@ -194,6 +194,7 @@ platform_aib_names = bringup_platform_aib_names + [
     "network_tun",
     "thread_lowpan",
     "mdns",
+    "mdns_wired_only",
 
     # The minimal feature-set-level
     "common_standard",

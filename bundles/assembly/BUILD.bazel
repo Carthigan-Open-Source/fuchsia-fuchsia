@@ -2123,6 +2123,22 @@ assembly_input_bundle(
 
 # buildifier: leave-alone
 assembly_input_bundle(
+    name = "mdns_wired_only",
+    config_data = [
+        {
+            "package_name": "mdns",
+            "files": [
+                {
+                    "source": "//src/connectivity/network/mdns/service/config:wired_only.config",
+                    "destination": "wired_only.config",
+                },
+            ],
+        },
+    ],
+)
+
+# buildifier: leave-alone
+assembly_input_bundle(
     name = "core_realm_development_access_rcs_usb",
     allowed_in = [
         "userdebug",

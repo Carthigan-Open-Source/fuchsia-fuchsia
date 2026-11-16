@@ -791,6 +791,10 @@ group("mdns_fuchsia_device_wired_service") {
   deps = []
 }
 
+group("mdns_wired_only") {
+  deps = []
+}
+
 group("core_realm_development_access_rcs_usb") {
   deps = [ "//bundles/assembly/bazel_inputs/src/developer/remote-control/usb:usb-vsock-package" ]
 }
