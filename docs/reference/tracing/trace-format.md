@@ -95,7 +95,7 @@ All records include a header word that contains the following basic
 information:
 
 - **Record type**: A 4-bit field that identifies the type of the record
-  and the information it contains. See [Record Types](#record_types).
+  and the information it contains. See [Record types](#record-types).
 - **Record size**: Typically, a 12-bit field that indicates the number of words
   (multiples of 8 byte units) within the record _including the record
   header itself_.  The maximum possible size of a record is 4095 words
@@ -236,7 +236,7 @@ private extensions.
   information can be detected by examining the record's size and payload).
 - Defining new argument types.
 
-## Record Types
+## Record types {#record-types}
 
 There are the following record types:
 
@@ -1614,7 +1614,7 @@ _argument value word_
 
 - `[0 .. 63]`: the pointer value
 
-### Kernel object id argument (argument type = 8) {#kernerl-object-id-argument}
+### Kernel object id argument (argument type = 8) {#kernel-object-id-argument}
 
 Represents a koid (kernel object id). Additional information about the
 referent can be provided by a **kernel object record** associated with the

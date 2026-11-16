@@ -415,7 +415,7 @@ anonymous [`Name`](#name)s.
 
 <!-- xrefs -->
 [internal]: ///sdk/lib/fidl_base/include/lib/fidl/internal.h
-[layout-attr]: /docs/reference/fidl/language/attributes.md#layout_layout
+[layout-attr]: /docs/reference/fidl/language/attributes.md
 [fidlgen_hlcpp]: /tools/fidl/fidlgen_hlcpp
 [fidlgen_cpp]: /tools/fidl/fidlgen_cpp
 [fidlgen_rust]: /tools/fidl/fidlgen_rust
