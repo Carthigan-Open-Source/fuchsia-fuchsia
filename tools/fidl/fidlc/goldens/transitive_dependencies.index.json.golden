@@ -40,8 +40,8 @@
         "is_virtual": false,
         "file": "../../tools/fidl/fidlc/testdata/transitive_dependencies/middle.test.fidl",
         "data": "Bar",
-        "start_offset": 47,
-        "end_offset": 50
+        "start_offset": 195,
+        "end_offset": 198
       }
     }
   ],
@@ -57,8 +57,8 @@
         "is_virtual": false,
         "file": "../../tools/fidl/fidlc/testdata/transitive_dependencies/top.test.fidl",
         "data": "Baz",
-        "start_offset": 63,
-        "end_offset": 66
+        "start_offset": 211,
+        "end_offset": 214
       },
       "members": [
         {
@@ -67,8 +67,8 @@
             "is_virtual": false,
             "file": "../../tools/fidl/fidlc/testdata/transitive_dependencies/top.test.fidl",
             "data": "g",
-            "start_offset": 82,
-            "end_offset": 83
+            "start_offset": 230,
+            "end_offset": 231
           },
           "type": {
             "kind": "identifier",
@@ -78,8 +78,8 @@
               "is_virtual": false,
               "file": "../../tools/fidl/fidlc/testdata/transitive_dependencies/top.test.fidl",
               "data": "test.middle.Bar",
-              "start_offset": 84,
-              "end_offset": 99
+              "start_offset": 232,
+              "end_offset": 247
             }
           }
         }

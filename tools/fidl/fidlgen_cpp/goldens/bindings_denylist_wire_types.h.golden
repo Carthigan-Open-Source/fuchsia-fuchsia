@@ -52,7 +52,7 @@ struct MemberOnlyAppearsInImportingLibrary;
 
 struct OnlyAppearsInImportingLibrary;
 
-class OnlyCpp;
+class OnlyLlcpp;
 
 class DenyEachBindingOnlyDenyDartResult;
 
@@ -104,14 +104,14 @@ struct OnlyAppearsInImportingLibrary {
   ::test_bindingsdenylist::wire::MemberOnlyAppearsInImportingLibrary member_only_appears_in_importing_library = {};
 };
 
-class OnlyCpp {
+class OnlyLlcpp {
  public:
-  OnlyCpp();
+  OnlyLlcpp();
 
-  OnlyCpp(const OnlyCpp&) = default;
-  OnlyCpp& operator=(const OnlyCpp&) = default;
-  OnlyCpp(OnlyCpp&&) = default;
-  OnlyCpp& operator=(OnlyCpp&&) = default;
+  OnlyLlcpp(const OnlyLlcpp&) = default;
+  OnlyLlcpp& operator=(const OnlyLlcpp&) = default;
+  OnlyLlcpp(OnlyLlcpp&&) = default;
+  OnlyLlcpp& operator=(OnlyLlcpp&&) = default;
 
   enum class Tag : fidl_xunion_tag_t {
     kX = 1,  // 0x1
@@ -121,13 +121,13 @@ class OnlyCpp {
 
   bool is_x() const;
 
-  static OnlyCpp WithX(uint32_t val);
+  static OnlyLlcpp WithX(uint32_t val);
 
   uint32_t& x();
 
   const uint32_t& x() const;
 
-  ::test_bindingsdenylist::wire::OnlyCpp::Tag Which() const;
+  ::test_bindingsdenylist::wire::OnlyLlcpp::Tag Which() const;
 
  private:
   enum class Ordinal : fidl_xunion_tag_t {
@@ -136,7 +136,7 @@ class OnlyCpp {
   };
 
   static void SizeAndOffsetAssertionHelper();
-  ::test_bindingsdenylist::wire::OnlyCpp::Ordinal ordinal_;
+  ::test_bindingsdenylist::wire::OnlyLlcpp::Ordinal ordinal_;
   FIDL_ALIGNDECL
   ::fidl::UntypedEnvelope envelope_;
 };
@@ -664,7 +664,7 @@ struct ::fidl::internal::WireCodingTraits<::test_bindingsdenylist::wire::OnlyApp
 };
 
 template <>
-struct TypeTraits<::test_bindingsdenylist::wire::OnlyCpp> {
+struct TypeTraits<::test_bindingsdenylist::wire::OnlyLlcpp> {
   static constexpr uint32_t kMaxNumHandles = 0;
   static constexpr uint32_t kMaxDepth = 1;
   static constexpr uint32_t kPrimarySize = 16;
@@ -675,26 +675,26 @@ struct TypeTraits<::test_bindingsdenylist::wire::OnlyCpp> {
 };
 
 template <>
-struct IsFidlType<::test_bindingsdenylist::wire::OnlyCpp> : public std::true_type {};
+struct IsFidlType<::test_bindingsdenylist::wire::OnlyLlcpp> : public std::true_type {};
 template <>
-struct IsWire<::test_bindingsdenylist::wire::OnlyCpp> : public std::true_type {};
+struct IsWire<::test_bindingsdenylist::wire::OnlyLlcpp> : public std::true_type {};
 template <>
-struct IsUnion<::test_bindingsdenylist::wire::OnlyCpp> : public std::true_type {};
+struct IsUnion<::test_bindingsdenylist::wire::OnlyLlcpp> : public std::true_type {};
 
 template <typename Constraint, bool IsRecursive>
-struct ::fidl::internal::WireCodingTraits<::test_bindingsdenylist::wire::OnlyCpp, Constraint, IsRecursive> {
+struct ::fidl::internal::WireCodingTraits<::test_bindingsdenylist::wire::OnlyLlcpp, Constraint, IsRecursive> {
   static constexpr size_t kInlineSize = 16;
   static constexpr bool kIsMemcpyCompatible = false;
 
-  static void Encode(internal::WireEncoder* encoder, ::test_bindingsdenylist::wire::OnlyCpp* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Encode(internal::WireEncoder* encoder, ::test_bindingsdenylist::wire::OnlyLlcpp* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
 
   static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
 };
 
 // Top-level union.
 template <bool IsRecursive>
-struct ::fidl::internal::WireCodingTraits<::test_bindingsdenylist::wire::OnlyCpp, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
-    : public ::fidl::internal::WireCodingTraits<::test_bindingsdenylist::wire::OnlyCpp, ::fidl::internal::WireCodingConstraintUnion<false>, IsRecursive> {};
+struct ::fidl::internal::WireCodingTraits<::test_bindingsdenylist::wire::OnlyLlcpp, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public ::fidl::internal::WireCodingTraits<::test_bindingsdenylist::wire::OnlyLlcpp, ::fidl::internal::WireCodingConstraintUnion<false>, IsRecursive> {};
 
 template <>
 struct TypeTraits<::test_bindingsdenylist::wire::DenyEachBindingOnlyDenyDartResult> {

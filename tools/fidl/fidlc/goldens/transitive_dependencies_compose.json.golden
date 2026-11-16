@@ -65,18 +65,51 @@
       "name": "test.transitivedependenciescompose/Top",
       "location": {
         "filename": "../../tools/fidl/fidlc/testdata/transitive_dependencies_compose/top.test.fidl",
-        "line": 5,
+        "line": 8,
         "column": 17,
         "length": 3
       },
       "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "bindings_denylist",
+          "arguments": [
+            {
+              "name": "value",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "cpp",
+                "expression": "\"cpp\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "cpp",
+                  "expression": "\"cpp\""
+                }
+              },
+              "location": {
+                "filename": "../../tools/fidl/fidlc/testdata/transitive_dependencies_compose/top.test.fidl",
+                "line": 7,
+                "column": 20,
+                "length": 5
+              }
+            }
+          ],
+          "location": {
+            "filename": "../../tools/fidl/fidlc/testdata/transitive_dependencies_compose/top.test.fidl",
+            "line": 7,
+            "column": 1,
+            "length": 25
+          }
+        }
+      ],
       "openness": "closed",
       "composed_protocols": [
         {
           "name": "test.middle/Middle",
           "location": {
             "filename": "../../tools/fidl/fidlc/testdata/transitive_dependencies_compose/top.test.fidl",
-            "line": 6,
+            "line": 9,
             "column": 13,
             "length": 18
           },
@@ -91,7 +124,7 @@
           "strict": true,
           "location": {
             "filename": "../../tools/fidl/fidlc/testdata/transitive_dependencies_compose/bottom.test.fidl",
-            "line": 8,
+            "line": 14,
             "column": 12,
             "length": 6
           },
@@ -130,11 +163,44 @@
       ],
       "location": {
         "filename": "../../tools/fidl/fidlc/testdata/transitive_dependencies_compose/bottom.test.fidl",
-        "line": 8,
-        "column": 25,
+        "line": 17,
+        "column": 39,
         "length": 31
       },
       "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "bindings_denylist",
+          "arguments": [
+            {
+              "name": "value",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "cpp",
+                "expression": "\"cpp\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "cpp",
+                  "expression": "\"cpp\""
+                }
+              },
+              "location": {
+                "filename": "../../tools/fidl/fidlc/testdata/transitive_dependencies_compose/bottom.test.fidl",
+                "line": 17,
+                "column": 32,
+                "length": 5
+              }
+            }
+          ],
+          "location": {
+            "filename": "../../tools/fidl/fidlc/testdata/transitive_dependencies_compose/bottom.test.fidl",
+            "line": 17,
+            "column": 13,
+            "length": 25
+          }
+        }
+      ],
       "members": [
         {
           "type": {
@@ -154,7 +220,7 @@
           "name": "foo",
           "location": {
             "filename": "../../tools/fidl/fidlc/testdata/transitive_dependencies_compose/bottom.test.fidl",
-            "line": 9,
+            "line": 18,
             "column": 9,
             "length": 3
           },
