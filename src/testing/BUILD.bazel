@@ -24,6 +24,7 @@ test_suite(
         "//src/testing/end_to_end/mobly_base_tests/mobly_logger_extension:host_tests",
         "//src/testing/end_to_end/mobly_controller/attenuator/tests:host_tests",
         "//src/testing/end_to_end/mobly_controller/iperf/tests:host_tests",
+        "//src/testing/end_to_end/mobly_driver/tests/unit_tests/driver:host_tests",
         "//src/testing/perfcompare:host_tests",
     ],
 )

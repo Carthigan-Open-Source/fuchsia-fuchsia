@@ -30,6 +30,5 @@ group("tests") {
     ":driver_factory_test($host_toolchain)",
     ":init_test($host_toolchain)",
     "api:tests",
-    "driver:tests",
   ]
 }
