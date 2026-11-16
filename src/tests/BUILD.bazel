@@ -21,5 +21,8 @@ test_suite(
 test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    tests = ["//src/tests/fidl/dynsuite/channel_util:host_tests"],
+    tests = [
+        "//src/tests/end_to_end/usb/lib/testusb:host_tests",
+        "//src/tests/fidl/dynsuite/channel_util:host_tests",
+    ],
 )
