@@ -926,6 +926,7 @@ def wired_ancestor_test_suites(td, param):
                 sp
                 and sp[0] in anc_set
                 and sp[1] in bazel_suites_of(sp[0])
+                and is_cross_pkg_bazel_suite(sp[0], sp[1])
                 and sp not in seen
             ):
                 seen.add(sp)
@@ -1119,8 +1120,11 @@ def preferred_ancestor_area_suite(td, param, has_both_kinds=False):
             return (anc, _matching_area_suite_name(anc, param))
         anc_gn_rel = os.path.join(anc, "BUILD.gn")
         code = read_gn(anc_gn_rel)
-        if has_non_rules_bazel_suite(anc) and code and re.search(
-            r'\bgroup\(\s*"tests(?:_no_e2e)?"\s*\)\s*\{', code
+        if (
+            has_non_rules_bazel_suite(anc)
+            and any(is_cross_pkg_bazel_suite(anc, s) for s in bazel_suites_of(anc))
+            and code
+            and re.search(r'\bgroup\(\s*"tests(?:_no_e2e)?"\s*\)\s*\{', code)
         ):
             return (anc, _matching_area_suite_name(anc, param))
     ext_t_refs, ext_h_refs = external_package_suite_refs(td)
@@ -5750,6 +5754,32 @@ for td in effective_target_dirs:
                     out[idx] = " "
         return "".join(out)
 
+    # Blank bazel_test_suite blocks, GN target/template declaration headers
+    # (e.g. `group("tests") {`), non-dep allowlists, and scalar artifact-name
+    # attributes so relative subdirectory checks only match real GN dependencies.
+    def gn_dep_code(code):
+        if not code:
+            return ""
+        cleaned = strip_bazel_test_suites(code)
+        cleaned = re.sub(
+            r'(\b[A-Za-z_]\w*\s*\(\s*")([^"]*)("\s*\)\s*\{)',
+            lambda m: m.group(1) + re.sub(r"[^\n]", " ", m.group(2)) + m.group(3),
+            cleaned,
+        )
+        cleaned = re.sub(
+            r"\b(?:visibility|assert_no_deps|_?excluded_[A-Za-z0-9_]*)\s*\+?=\s*\[[^\]]*\]",
+            lambda m: re.sub(r"[^\n]", " ", m.group(0)),
+            cleaned,
+            flags=re.DOTALL,
+        )
+        cleaned = re.sub(
+            r'(\b(?:output_name|package_name|component_name|crate_name|'
+            r'binary_name|library_name|test_component_name|sdk_name)\s*=\s*")([^"]*)(")',
+            lambda m: m.group(1) + re.sub(r"[^\n]", " ", m.group(2)) + m.group(3),
+            cleaned,
+        )
+        return cleaned
+
     # Return sorted ancestor GN package directories whose BUILD.gn references pkg_dir:target_name
     # directly outside bazel_test_suite(...).
     # Visibility a test wired into an ancestor test_suite needs: only the package of that
@@ -5765,7 +5795,7 @@ for td in effective_target_dirs:
         anc = os.path.dirname(pkg_dir)
         while True:
             anc_rel = os.path.join(anc, "BUILD.gn") if anc else "BUILD.gn"
-            anc_code = strip_bazel_test_suites(read_gn(anc_rel))
+            anc_code = gn_dep_code(read_gn(anc_rel))
             if anc_code:
                 rel_from_anc = os.path.relpath(pkg_dir, anc) if anc else pkg_dir
                 label_re = (
@@ -5813,7 +5843,7 @@ for td in effective_target_dirs:
         for cand_rel in _gn_files_mentioning(pkg_dir):
             if os.path.dirname(cand_rel).strip("/") == pkg_dir:
                 continue
-            if abs_tests_re.search(read_gn(cand_rel)):
+            if abs_tests_re.search(gn_dep_code(read_gn(cand_rel))):
                 return True
         return False
 
@@ -6148,12 +6178,81 @@ for td in effective_target_dirs:
             and not gn_tests_group_is_referenced(td)
             and all(direct_gn_test_callers(td, gn_tn) for gn_tn in top_gn_test_names)
         )
+        # Collect runnable Bazel test targets that belong in `test_suite()`, excluding
+        # inner test binaries packaged into a local `fx_test`/`fx_unittest_package` or
+        # wrapped by `wrap_host_rust_test`/`host_test`.
+        has_device_runner = any(r in DEVICE_TEST_RULES for _, r, _, _ in test_targets)
+        host_wrapper_targets = []
+        wrapped_inner_bins = set()
+        for call_n in ast.walk(tree):
+            if not isinstance(call_n, ast.Call):
+                continue
+            c_rule = (
+                call_n.func.id
+                if isinstance(call_n.func, ast.Name)
+                else (call_n.func.attr if isinstance(call_n.func, ast.Attribute) else "")
+            )
+            c_kws = {kw.arg: kw.value for kw in call_n.keywords if kw.arg}
+            c_nm_v = c_kws.get("name")
+            c_nm = (
+                c_nm_v.value
+                if isinstance(c_nm_v, ast.Constant) and isinstance(c_nm_v.value, str)
+                else ""
+            )
+            if (
+                c_nm
+                and c_rule in HOST_TEST_RULES
+                and "manual" not in bazel_strings(c_kws.get("tags"))
+            ):
+                host_wrapper_targets.append(c_nm)
+            if c_rule in ("wrap_host_rust_test", "host_test") and c_nm:
+                for b_attr in ("binary_name", "binary", "unstripped_binary"):
+                    bv = c_kws.get(b_attr)
+                    if isinstance(bv, ast.Constant) and isinstance(bv.value, str):
+                        bn = (
+                            local_name(bv.value, td)
+                            if (":" in bv.value or bv.value.startswith("//"))
+                            else bv.value
+                        )
+                        if bn:
+                            wrapped_inner_bins.add(bn)
+            if has_device_runner and c_rule in (
+                "fx_packaged_binary",
+                "fx_unittest_package",
+                "fx_unittest_component",
+                "fx_test_component",
+                "fx_component",
+            ):
+                for b_attr in ("binary", "unit_tests", "deps"):
+                    bv = c_kws.get(b_attr)
+                    if isinstance(bv, ast.Constant) and isinstance(bv.value, str):
+                        bn = local_name(bv.value, td)
+                        if bn:
+                            wrapped_inner_bins.add(bn)
+                    elif bv is not None:
+                        for s_lbl in list_strings(bv):
+                            bn = local_name(s_lbl, td)
+                            if bn:
+                                wrapped_inner_bins.add(bn)
+        suite_target_names = list(
+            dict.fromkeys(
+                [
+                    tn
+                    for tn, r, _, _ in test_targets
+                    if not (
+                        r in ("fx_cc_test_binary", "cc_test", "rustc_test", "go_test")
+                        and tn in wrapped_inner_bins
+                    )
+                ]
+                + host_wrapper_targets
+            )
+        )
         # Bazel-only tests (no GN test target left in BUILD.gn) reached through a wired
         # bazel_test_suite keep CI coverage, provided nothing still depends on `//td:tests`.
         all_tests_wired_via_bazel_suite = bool(
-            test_targets
+            suite_target_names
             and not gn_tests_group_is_referenced(td)
-            and all(wired_via_bazel_test_suite(td, tn) for tn, _, _, _ in test_targets)
+            and all(wired_via_bazel_test_suite(td, tn) for tn in suite_target_names)
         )
         has_todo_omitted_test = bool(re.search(r"#\s*TODO\b", bazel_src))
         if (
@@ -6624,7 +6723,7 @@ for td in effective_target_dirs:
             anc = os.path.dirname(td)
             while True:
                 anc_rel = os.path.join(anc, "BUILD.gn") if anc else "BUILD.gn"
-                anc_code = strip_bazel_test_suites(read_gn(anc_rel))
+                anc_code = gn_dep_code(read_gn(anc_rel))
                 if anc_code:
                     rel_from_anc = os.path.relpath(td, anc) if anc else td
                     label_re = (

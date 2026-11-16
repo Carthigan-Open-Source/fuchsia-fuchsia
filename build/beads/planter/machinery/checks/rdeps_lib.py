@@ -221,6 +221,15 @@ _SUITE_LIST_RE = re.compile(
 _BAZEL_TEST_SUITE_OPEN_RE = re.compile(
     r'\bbazel_test_suite\s*\(\s*"[^"]*"\s*\)\s*\{'
 )
+# GN target declaration headers (`group("tests") {`) and scalar artifact-name attributes,
+# whose string literals name a local target/output rather than a dependency label.
+_GN_TARGET_DECL_HEADER_RE = re.compile(
+    r'(\b(?!template\b)[A-Za-z_]\w*\s*\(\s*")([^"]*)("\s*\)\s*\{)'
+)
+_GN_SCALAR_NAME_ATTR_RE = re.compile(
+    r"(\b(?:output_name|package_name|component_name|crate_name|binary_name|"
+    r'library_name|test_component_name|sdk_name)\s*=\s*")([^"]*)(")'
+)
 
 
 def get_pkg_area(p):
@@ -1737,11 +1746,17 @@ def _extract_excluded_gn_labels(no_comments):
     return frozenset(excluded)
 
 
+def _blank_inner_group(m):
+    return m.group(1) + re.sub(r"[^\n]", " ", m.group(2)) + m.group(3)
+
+
 def strip_non_dep_lists(no_comments, is_gn):
     """Replaces non-dependency attributes/constructs with spaces while preserving offsets."""
     stripped = _NON_DEP_LIST_RE.sub(_blank_match, no_comments)
     if not is_gn:
         return stripped
+    stripped = _GN_TARGET_DECL_HEADER_RE.sub(_blank_inner_group, stripped)
+    stripped = _GN_SCALAR_NAME_ATTR_RE.sub(_blank_inner_group, stripped)
     stripped = _GN_NON_DEP_VAR_RE.sub(_blank_match, stripped)
     stripped = _GN_MEMBERSHIP_CHECK_RE.sub(_blank_match, stripped)
     for _ in range(3):
@@ -3082,21 +3097,28 @@ def compute_package_rdeps(
         if caller_pkg == pkg_norm:
             continue
 
+        # Only GN/GNI files resolve cross-package labels via directory-relative paths
+        # (e.g. "tests" or "../sub:target"); Bazel cross-package labels always start
+        # with "//" (matched by `abs_label_re`), whereas bare strings in BUILD.bazel
+        # name local targets/files or attributes such as `name = "tests"`.
         rel_sub = None
-        if rel.endswith((".gn", ".gni")) and caller_pkg and pkg_norm:
-            try:
-                if os.path.commonpath([pkg_norm, caller_pkg]):
-                    cand_rel = os.path.relpath(pkg_norm, caller_pkg)
-                    if not cand_rel.startswith("../../.."):
-                        rel_sub = cand_rel
-            except ValueError:
-                pass
-        elif pkg_norm.startswith(caller_pkg + "/"):
-            rel_sub = pkg_norm[len(caller_pkg) + 1 :]
-        elif rel.endswith((".gn", ".gni")) and caller_pkg:
-            cand_rel = os.path.relpath(pkg_norm, caller_pkg)
-            if cand_rel and cand_rel != ".":
-                rel_sub = cand_rel
+        if rel.endswith((".gn", ".gni")) and pkg_norm:
+            if not caller_pkg:
+                rel_sub = pkg_norm
+            elif pkg_norm.startswith(caller_pkg + "/"):
+                rel_sub = pkg_norm[len(caller_pkg) + 1 :]
+            else:
+                try:
+                    if os.path.commonpath([pkg_norm, caller_pkg]):
+                        cand_rel = os.path.relpath(pkg_norm, caller_pkg)
+                        if (
+                            cand_rel
+                            and cand_rel != "."
+                            and not cand_rel.startswith("../../..")
+                        ):
+                            rel_sub = cand_rel
+                except ValueError:
+                    pass
         if (
             f"//{pkg_norm}" not in no_comments
             and (not rel_sub or rel_sub not in no_comments)
