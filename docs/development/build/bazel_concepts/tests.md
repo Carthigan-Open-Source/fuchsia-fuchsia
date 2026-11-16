@@ -110,7 +110,7 @@ Hence, to define a Fuchsia-compatible host test in Bazel:
   with the current configuration. See
   [Bazel test compatibility](#bazel-test-compatibility) for more details.
 
-## Exporting Bazel host tests to `fx test` and infra builders
+## Exporting Bazel host tests to fx test and infra builders {#exporting-bazel-host-tests-to-fx-test-and-infra-builders}
 
 Defining the `host_xxx_test()` target alone will **NOT** make it visible to
 `fx test` and, more importantly, to infra builders.
@@ -764,7 +764,7 @@ and `llvm-profdata` then resolves these binaries via `.symbol-index.json`.
 
 ### FAQ
 
-#### Bazel test compatibility
+#### Bazel test compatibility {#bazel-test-compatibility}
 
 If any test in a `test_suite()` (or any of its dependencies) is incompatible
 with the current configuration (e.g., using `target_compatible_with`), that test

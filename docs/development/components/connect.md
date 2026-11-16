@@ -866,13 +866,13 @@ troubleshoot the cause:
 [cml-program]: https://fuchsia.dev/reference/cml#program
 [cml-use]: https://fuchsia.dev/reference/cml#use
 [doc-capabilities]: /docs/concepts/components/v2/capabilities/README.md
-[doc-epitaphs]: /docs/reference/fidl/language/wire-format/README.md#epitaph_control_message_ordinal_0xffffffff
+[doc-epitaphs]: /docs/reference/fidl/language/wire-format/README.md#epitaph
 [doc-fidlcat]: /docs/development/monitoring/fidlcat/README.md
 [doc-lifecycle]: /docs/concepts/components/v2/lifecycle.md
 [doc-logs]: /docs/concepts/components/diagnostics/README.md#logs
 [doc-manifests]: /docs/concepts/components/v2/component_manifests.md
 [doc-packages]: /docs/concepts/packages/package.md
-[doc-package-set]: /docs/concepts/packages/package.md#types_of_packages
+[doc-package-set]: /docs/concepts/packages/package.md#types-of-packages
 [doc-protocol]: /docs/concepts/components/v2/capabilities/protocol.md
 [doc-realms]: /docs/concepts/components/v2/realms.md
 [doc-resolvers]: /docs/concepts/components/v2/capabilities/resolver.md

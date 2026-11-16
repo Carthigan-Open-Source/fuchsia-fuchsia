@@ -199,7 +199,7 @@ the `known_variants` variable in `//build/config/BUILDCONFIG.gn`, and
 
 - **`tags`**: An optional list of free-form strings describing properties
   of the variant (see
-  [toolchain and variant tags](#toolchain_and_variant_tags]).
+  [toolchain and variant tags](#toolchain-and-variant-tags).
 
 - **`toolchain_args`**: An optional scope, where each variable defined
   in this scope overrides a build argument in the toolchain context
@@ -562,7 +562,7 @@ The order of selectors in the `select_variant` list is important: the first sele
 that matches the current target wins and determines how said target will be built.
 
 
-### Variant shortcuts
+### Variant shortcuts {:#variant-shortcuts}
 
 In addition to variant descriptors, the build sets up a number of "shortcuts", which
 are named aliases for a few hard-coded variant selector scope values. The build adds

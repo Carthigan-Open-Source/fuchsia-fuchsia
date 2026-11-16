@@ -17,7 +17,7 @@ are rebased periodically to make them easy to send as GitHub pull requests
 to the upstream project, as described in the
 [Strategy section of the RFC][rfc-strategy].
 
-## Feature: Status of running commands
+## Feature: Status of running commands {:#feature-status-of-running-commands}
 
 Set `NINJA_STATUS_MAX_COMMANDS` in your environment to a strictly positive
 integer to let Ninja print, when run in a smart terminal, a table of the

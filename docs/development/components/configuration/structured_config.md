@@ -256,7 +256,7 @@ Each configuration field is specified as `KEY=VALUE` where `KEY` is the `key` of
 capability declared in the component's manifest and `VALUE` is a string matching the type of the
 field.
 
-### Testing with Realm Builder
+### Testing with Realm Builder {#testing-with-realm-builder}
 
 You can use [Realm Builder][rb-feature-matrix] to define and route configuration capabilities to a
 component in integration tests.
