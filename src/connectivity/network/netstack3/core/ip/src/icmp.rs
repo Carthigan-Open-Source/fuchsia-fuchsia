@@ -40,11 +40,11 @@ use packet_formats::icmp::ndp::{
 };
 use packet_formats::icmp::{
     IcmpDestUnreachable, IcmpEchoRequest, IcmpMessage, IcmpMessageType, IcmpPacket,
-    IcmpPacketBuilder, IcmpPacketRaw, IcmpParseArgs, IcmpTimeExceeded, IcmpZeroCode,
-    Icmpv4DestUnreachableCode, Icmpv4Packet, Icmpv4ParameterProblem, Icmpv4ParameterProblemCode,
-    Icmpv4TimeExceededCode, Icmpv6DestUnreachableCode, Icmpv6Packet, Icmpv6PacketTooBig,
-    Icmpv6ParameterProblem, Icmpv6ParameterProblemCode, Icmpv6TimeExceededCode, OriginalPacket,
-    peek_message_type,
+    IcmpPacketBuilder, IcmpPacketRaw, IcmpParseArgs, IcmpSimpleErrorPacketBuilder,
+    IcmpTimeExceeded, IcmpZeroCode, Icmpv4DestUnreachableCode, Icmpv4Packet,
+    Icmpv4ParameterProblem, Icmpv4ParameterProblemCode, Icmpv4TimeExceededCode,
+    Icmpv6DestUnreachableCode, Icmpv6Packet, Icmpv6PacketTooBig, Icmpv6ParameterProblem,
+    Icmpv6ParameterProblemCode, Icmpv6TimeExceededCode, OriginalPacket, peek_message_type,
 };
 use packet_formats::ip::{DscpAndEcn, Ipv4Proto, Ipv6Proto};
 use packet_formats::ipv4::Ipv4Header;
@@ -2391,42 +2391,39 @@ fn send_icmpv4_error_message<BC, CC>(
 
     let tx_metadata: BC::TxMetadata = Default::default();
 
-    macro_rules! send {
-        ($message:expr, $code:expr) => {{
-            // TODO(https://fxbug.dev/42177877): Improve source address selection for ICMP
-            // errors sent from unnumbered/router interfaces.
-            let _ = try_send_error!(
-                core_ctx,
-                bindings_ctx,
-                core_ctx.send_oneshot_ip_packet_with_dyn_serializer(
-                    bindings_ctx,
-                    IpSocketArgs {
-                        device: device.map(EitherDeviceId::Strong),
-                        local_ip: None,
-                        remote_ip: original_src_ip,
-                        proto: Ipv4Proto::Icmp,
-                        options: &WithMarks(marks),
-                    },
-                    tx_metadata,
-                    |local_ip| {
-                        IcmpPacketBuilder::<Ipv4, _>::new(
-                            local_ip.addr(),
-                            original_src_ip.addr(),
-                            $code,
-                            $message,
-                        )
-                        .wrap_body(original_packet)
-                    },
-                )
-            );
-        }};
-    }
-
-    match message {
-        Icmpv4ErrorMessage::TimeExceeded { message, code } => send!(message, code),
-        Icmpv4ErrorMessage::ParameterProblem { message, code } => send!(message, code),
-        Icmpv4ErrorMessage::DestUnreachable { message, code } => send!(message, code),
-    }
+    // TODO(https://fxbug.dev/42177877): Improve source address selection for
+    // ICMP errors sent from unnumbered/router interfaces.
+    let _ = try_send_error!(
+        core_ctx,
+        bindings_ctx,
+        core_ctx.send_oneshot_ip_packet_with_dyn_serializer(
+            bindings_ctx,
+            IpSocketArgs {
+                device: device.map(EitherDeviceId::Strong),
+                local_ip: None,
+                remote_ip: original_src_ip,
+                proto: Ipv4Proto::Icmp,
+                options: &WithMarks(marks),
+            },
+            tx_metadata,
+            |local_ip| {
+                let src_ip = local_ip.addr();
+                let dst_ip = original_src_ip.addr();
+                let icmp_builder = match message {
+                    Icmpv4ErrorMessage::TimeExceeded { message, code } => {
+                        IcmpSimpleErrorPacketBuilder::new_from_msg(src_ip, dst_ip, message, code)
+                    }
+                    Icmpv4ErrorMessage::ParameterProblem { message, code } => {
+                        IcmpSimpleErrorPacketBuilder::new_from_msg(src_ip, dst_ip, message, code)
+                    }
+                    Icmpv4ErrorMessage::DestUnreachable { message, code } => {
+                        IcmpSimpleErrorPacketBuilder::new_from_msg(src_ip, dst_ip, message, code)
+                    }
+                };
+                icmp_builder.wrap_body(original_packet)
+            },
+        )
+    );
 }
 
 // NB: Use a concrete `Buf<&mut [u8]>` instead of being generic over `B:
@@ -2475,49 +2472,48 @@ fn send_icmpv6_error_message<BC, CC>(
 
     let tx_metadata: BC::TxMetadata = Default::default();
 
-    macro_rules! send {
-        ($message:expr, $code:expr) => {{
-            // TODO(https://fxbug.dev/42177877): Improve source address selection for ICMP
-            // errors sent from unnumbered/router interfaces.
-            let _ = try_send_error!(
-                core_ctx,
-                bindings_ctx,
-                core_ctx.send_oneshot_ip_packet_with_dyn_serializer(
-                    bindings_ctx,
-                    IpSocketArgs {
-                        device: device.map(EitherDeviceId::Strong),
-                        local_ip: None,
-                        remote_ip: original_src_ip,
-                        proto: Ipv6Proto::Icmpv6,
-                        options: &Icmpv6ErrorOptions(marks),
-                    },
-                    tx_metadata,
-                    |local_ip| {
-                        let icmp_builder = IcmpPacketBuilder::<Ipv6, _>::new(
-                            local_ip.addr(),
-                            original_src_ip.addr(),
-                            $code,
-                            $message,
-                        );
+    // TODO(https://fxbug.dev/42177877): Improve source address selection for
+    // ICMP errors sent from unnumbered/router interfaces.
+    let _ = try_send_error!(
+        core_ctx,
+        bindings_ctx,
+        core_ctx.send_oneshot_ip_packet_with_dyn_serializer(
+            bindings_ctx,
+            IpSocketArgs {
+                device: device.map(EitherDeviceId::Strong),
+                local_ip: None,
+                remote_ip: original_src_ip,
+                proto: Ipv6Proto::Icmpv6,
+                options: &Icmpv6ErrorOptions(marks),
+            },
+            tx_metadata,
+            |local_ip| {
+                let src_ip = local_ip.addr();
+                let dst_ip = original_src_ip.addr();
+                let icmp_builder = match message {
+                    Icmpv6ErrorMessage::TimeExceeded { message, code } => {
+                        IcmpSimpleErrorPacketBuilder::new_from_msg(src_ip, dst_ip, message, code)
+                    }
+                    Icmpv6ErrorMessage::PacketTooBig { message, code } => {
+                        IcmpSimpleErrorPacketBuilder::new_from_msg(src_ip, dst_ip, message, code)
+                    }
+                    Icmpv6ErrorMessage::ParameterProblem { message, code } => {
+                        IcmpSimpleErrorPacketBuilder::new_from_msg(src_ip, dst_ip, message, code)
+                    }
+                    Icmpv6ErrorMessage::DestUnreachable { message, code } => {
+                        IcmpSimpleErrorPacketBuilder::new_from_msg(src_ip, dst_ip, message, code)
+                    }
+                };
 
-                        // Per RFC 4443, body contains as much of the original body as
-                        // possible without exceeding IPv6 minimum MTU.
-                        icmp_builder.wrap_body(TruncatingSerializer::new(
-                            original_packet,
-                            TruncateDirection::DiscardBack,
-                        ))
-                    },
-                )
-            );
-        }};
-    }
-
-    match message {
-        Icmpv6ErrorMessage::TimeExceeded { message, code } => send!(message, code),
-        Icmpv6ErrorMessage::PacketTooBig { message, code } => send!(message, code),
-        Icmpv6ErrorMessage::ParameterProblem { message, code } => send!(message, code),
-        Icmpv6ErrorMessage::DestUnreachable { message, code } => send!(message, code),
-    }
+                // Per RFC 4443, body contains as much of the original body as
+                // possible without exceeding IPv6 minimum MTU.
+                icmp_builder.wrap_body(TruncatingSerializer::new(
+                    original_packet,
+                    TruncateDirection::DiscardBack,
+                ))
+            },
+        )
+    );
 }
 
 /// Should we send an ICMP(v4) response?

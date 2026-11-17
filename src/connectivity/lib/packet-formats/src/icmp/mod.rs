@@ -64,12 +64,6 @@ struct HeaderPrefix {
      * messages rather than the header. */
 }
 
-impl HeaderPrefix {
-    fn set_msg_type<T: Into<u8>>(&mut self, msg_type: T) {
-        self.msg_type = msg_type.into();
-    }
-}
-
 /// Peek at an ICMP header to see what message type is present.
 ///
 /// Since `IcmpPacket` is statically typed with the message type expected, this
@@ -866,41 +860,55 @@ impl<I: IcmpIpExt, M: IcmpMessage<I>> IcmpPacketBuilder<I, M> {
 
     fn serialize_header(
         &self,
-        mut header: &mut [u8],
+        header: &mut [u8],
         message_body: Option<FragmentedBytesMut<'_, '_>>,
     ) {
-        use packet::BufferViewMut;
+        serialize_icmp_header_inner::<I>(
+            header,
+            M::TYPE.into(),
+            self.code.into(),
+            self.msg.as_bytes(),
+            M::EXPECTS_BODY,
+            self.src_ip,
+            self.dst_ip,
+            message_body,
+        );
+    }
+}
 
-        // Implements BufferViewMut, giving us take_obj_xxx_zero methods.
-        let mut prefix = &mut header;
+fn serialize_icmp_header_inner<I: IcmpIpExt>(
+    header: &mut [u8],
+    msg_type: u8,
+    code: u8,
+    msg_bytes: &[u8],
+    expects_body: bool,
+    src_ip: I::Addr,
+    dst_ip: I::Addr,
+    message_body: Option<FragmentedBytesMut<'_, '_>>,
+) {
+    let hdr_len = mem::size_of::<HeaderPrefix>() + msg_bytes.len();
+    let hdr = header.get_mut(..hdr_len).expect("too few bytes for ICMP message");
+    let (prefix, rest) =
+        HeaderPrefix::mut_from_prefix(hdr).expect("too few bytes for ICMP message");
+    // Write every byte of `hdr` so no previously stored buffer contents leak.
+    *prefix = HeaderPrefix { msg_type, code, checksum: [0; 2] };
+    rest.copy_from_slice(msg_bytes);
 
-        // SECURITY: Use _zero constructors to ensure we zero memory to prevent
-        // leaking information from packets previously stored in this buffer.
-        let mut header =
-            prefix.take_obj_front_zero::<Header<M>>().expect("too few bytes for ICMP message");
-        header.prefix.set_msg_type(M::TYPE);
-        header.prefix.code = self.code.into();
-        header.message = self.msg;
-
-        if let Some(message_body) = message_body {
-            assert!(
-                M::EXPECTS_BODY || message_body.is_empty(),
-                "body provided for message that doesn't take a body"
-            );
-            let checksum = compute_checksum_fragmented::<I, _>(
-                Ref::bytes(&header),
-                &message_body,
-                self.src_ip,
-                self.dst_ip,
-            )
+    if let Some(message_body) = message_body {
+        assert!(
+            expects_body || message_body.is_empty(),
+            "body provided for message that doesn't take a body"
+        );
+        let checksum = compute_checksum_fragmented::<I, _>(hdr, &message_body, src_ip, dst_ip)
             .unwrap_or_else(|| {
                 panic!(
                     "total ICMP packet length of {} overflows 32-bit length field of pseudo-header",
-                    Ref::bytes(&header).len() + message_body.len(),
+                    hdr.len() + message_body.len(),
                 )
             });
-            header.prefix.checksum = checksum;
-        }
+        let (prefix, _rest) =
+            HeaderPrefix::mut_from_prefix(hdr).expect("too few bytes for ICMP message");
+        prefix.checksum = checksum;
     }
 }
 
@@ -947,6 +955,122 @@ impl<I: IcmpIpExt, M: IcmpMessage<I>, C: IcmpSerializationContext> PartialPacket
 {
     fn partial_serialize(&self, _context: &mut C, _body_len: usize, buffer: &mut [u8]) {
         self.serialize_header(buffer, None);
+    }
+}
+
+/// Marker trait for ICMP error and redirect messages with a 4-byte
+/// rest-of-header field and a quoted IP packet body.
+pub trait IcmpErrorMessage<I: IcmpIpExt>:
+    IcmpMessage<I, Body<&'static [u8]> = OriginalPacket<&'static [u8]>> + crate::private::Sealed
+{
+}
+
+macro_rules! impl_icmp_error_message {
+    ($msg:ty, $($ip:ty),+) => {
+        impl crate::private::Sealed for $msg {}
+        $(impl IcmpErrorMessage<$ip> for $msg {})+
+    };
+}
+
+impl_icmp_error_message!(IcmpDestUnreachable, Ipv4, Ipv6);
+impl_icmp_error_message!(IcmpTimeExceeded, Ipv4, Ipv6);
+impl_icmp_error_message!(Icmpv4ParameterProblem, Ipv4);
+impl_icmp_error_message!(Icmpv4Redirect, Ipv4);
+impl_icmp_error_message!(Icmpv6PacketTooBig, Ipv6);
+impl_icmp_error_message!(Icmpv6ParameterProblem, Ipv6);
+
+/// The length in bytes of the message (rest-of-header) field of the ICMP error
+/// messages built by [`IcmpSimpleErrorPacketBuilder`].
+const ICMP_ERROR_MESSAGE_BODY: usize = 4;
+
+/// A type-erased builder for ICMP error packets with a 4-byte rest-of-header
+/// field and a quoted IP packet body.
+#[derive(Debug, PartialEq, Clone)]
+pub struct IcmpSimpleErrorPacketBuilder<I: IcmpIpExt> {
+    src_ip: I::Addr,
+    dst_ip: I::Addr,
+    msg_type: u8,
+    code: u8,
+    msg_bytes: [u8; ICMP_ERROR_MESSAGE_BODY],
+}
+
+impl<I: IcmpIpExt> IcmpSimpleErrorPacketBuilder<I> {
+    /// Constructs a new `IcmpSimpleErrorPacketBuilder` from a typed ICMP error
+    /// message.
+    pub fn new_from_msg<M: IcmpErrorMessage<I>>(
+        src_ip: I::Addr,
+        dst_ip: I::Addr,
+        msg: M,
+        code: M::Code,
+    ) -> Self {
+        const { assert!(mem::size_of::<M>() == ICMP_ERROR_MESSAGE_BODY && M::EXPECTS_BODY) };
+        let mut msg_bytes = [0u8; ICMP_ERROR_MESSAGE_BODY];
+        msg_bytes.copy_from_slice(msg.as_bytes());
+        Self { src_ip, dst_ip, msg_type: M::TYPE.into(), code: code.into(), msg_bytes }
+    }
+
+    /// Sets the source IP address of the ICMP packet.
+    pub fn set_src_ip(&mut self, addr: I::Addr) {
+        self.src_ip = addr;
+    }
+
+    /// Sets the destination IP address of the ICMP packet.
+    pub fn set_dst_ip(&mut self, addr: I::Addr) {
+        self.dst_ip = addr;
+    }
+}
+
+impl<I: IcmpIpExt> NestablePacketBuilder for IcmpSimpleErrorPacketBuilder<I> {
+    fn constraints(&self) -> PacketConstraints {
+        PacketConstraints::new(
+            mem::size_of::<HeaderPrefix>() + ICMP_ERROR_MESSAGE_BODY,
+            0,
+            0,
+            u32::MAX as usize,
+        )
+    }
+}
+
+impl<I: IcmpIpExt, C: IcmpSerializationContext> PacketBuilder<C>
+    for IcmpSimpleErrorPacketBuilder<I>
+{
+    fn context_state(&self) -> C::ContextState {
+        C::envelope_to_state(IcmpEnvelope)
+    }
+
+    fn serialize(
+        &self,
+        _context: &mut C,
+        target: &mut SerializeTarget<'_>,
+        message_body: FragmentedBytesMut<'_, '_>,
+    ) {
+        serialize_icmp_header_inner::<I>(
+            target.header,
+            self.msg_type,
+            self.code,
+            &self.msg_bytes,
+            true,
+            self.src_ip,
+            self.dst_ip,
+            Some(message_body),
+        );
+    }
+}
+
+impl<I: IcmpIpExt, C: IcmpSerializationContext> PartialPacketBuilder<C>
+    for IcmpSimpleErrorPacketBuilder<I>
+{
+    fn partial_serialize(&self, _context: &mut C, _body_len: usize, buffer: &mut [u8]) {
+        serialize_icmp_header_inner::<I>(
+            buffer,
+            self.msg_type,
+            self.code,
+            &self.msg_bytes,
+            true,
+            self.src_ip,
+            self.dst_ip,
+            None,
+        );
     }
 }
 
@@ -1213,6 +1337,98 @@ mod tests {
                 dst_ip,
             ),
             expected,
+        );
+    }
+
+    fn assert_simple_error_matches_typed<I: IcmpIpExt, M: IcmpErrorMessage<I>>(
+        src_ip: I::Addr,
+        dst_ip: I::Addr,
+        updated_src_ip: I::Addr,
+        updated_dst_ip: I::Addr,
+        code: M::Code,
+        msg: M,
+    ) {
+        let body = [1u8, 2, 3, 4, 5, 6, 7, 8, 9];
+
+        let typed = IcmpPacketBuilder::<I, M>::new(src_ip, dst_ip, code, msg)
+            .wrap_body(packet::Buf::new(body.to_vec(), ..))
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .map_err(|(err, _)| err)
+            .unwrap();
+        let raw = IcmpSimpleErrorPacketBuilder::<I>::new_from_msg(src_ip, dst_ip, msg, code)
+            .wrap_body(packet::Buf::new(body.to_vec(), ..))
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .map_err(|(err, _)| err)
+            .unwrap();
+        assert_eq!(raw.as_ref(), typed.as_ref());
+
+        // Verify updating addresses updates the IPv6 pseudo-header checksum
+        // identically.
+        let mut typed_builder = IcmpPacketBuilder::<I, M>::new(src_ip, dst_ip, code, msg);
+        typed_builder.set_src_ip(updated_src_ip);
+        typed_builder.set_dst_ip(updated_dst_ip);
+        let mut raw_builder =
+            IcmpSimpleErrorPacketBuilder::<I>::new_from_msg(src_ip, dst_ip, msg, code);
+        raw_builder.set_src_ip(updated_src_ip);
+        raw_builder.set_dst_ip(updated_dst_ip);
+
+        // Verify partial serialization writes every header byte and leaves a
+        // zeroed checksum.
+        let mut typed_partial = [0xFFu8; 8];
+        let mut raw_partial = [0xAAu8; 8];
+        PartialPacketBuilder::partial_serialize(
+            &typed_builder,
+            &mut NoOpSerializationContext,
+            body.len(),
+            &mut typed_partial,
+        );
+        PartialPacketBuilder::partial_serialize(
+            &raw_builder,
+            &mut NoOpSerializationContext,
+            body.len(),
+            &mut raw_partial,
+        );
+        assert_eq!(raw_partial, typed_partial);
+        assert_eq!(&raw_partial[2..4], &[0, 0]);
+
+        let typed_updated = typed_builder
+            .wrap_body(packet::Buf::new(body.to_vec(), ..))
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .map_err(|(err, _)| err)
+            .unwrap();
+        let raw_updated = raw_builder
+            .wrap_body(packet::Buf::new(body.to_vec(), ..))
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .map_err(|(err, _)| err)
+            .unwrap();
+        assert_eq!(raw_updated.as_ref(), typed_updated.as_ref());
+    }
+
+    #[test]
+    fn test_simple_error_packet_builder_matches_typed_builder() {
+        assert_simple_error_matches_typed::<Ipv4, _>(
+            Ipv4Addr::new([192, 0, 2, 1]),
+            Ipv4Addr::new([192, 0, 2, 2]),
+            Ipv4Addr::new([198, 51, 100, 1]),
+            Ipv4Addr::new([198, 51, 100, 2]),
+            Icmpv4DestUnreachableCode::DestPortUnreachable,
+            IcmpDestUnreachable::default(),
+        );
+        assert_simple_error_matches_typed::<Ipv4, _>(
+            Ipv4Addr::new([192, 0, 2, 1]),
+            Ipv4Addr::new([192, 0, 2, 2]),
+            Ipv4Addr::new([198, 51, 100, 1]),
+            Ipv4Addr::new([198, 51, 100, 2]),
+            Icmpv4ParameterProblemCode::PointerIndicatesError,
+            Icmpv4ParameterProblem::new(12),
+        );
+        assert_simple_error_matches_typed::<Ipv6, _>(
+            Ipv6Addr::from_bytes([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            Ipv6Addr::from_bytes([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+            Ipv6Addr::from_bytes([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]),
+            Ipv6Addr::from_bytes([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
+            IcmpZeroCode,
+            Icmpv6PacketTooBig::new(1280),
         );
     }
 }
