@@ -12,8 +12,9 @@ use futures::channel::mpsc;
 use futures::future::join;
 use futures::{FutureExt, SinkExt, StreamExt, TryStreamExt};
 use log::{debug, error, info, warn};
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
 use zerocopy::{FromBytes as _, little_endian};
 use zx::Status;
 
@@ -118,8 +119,9 @@ impl TryFrom<u8> for TestMode {
 struct UsbZeroFunction {
     // Stored to keep the driver node handle alive per Fuchsia component driver lifecycle rules.
     _node: Node,
-    // Stored to keep the driver execution scope and spawned background tasks alive per Fuchsia component driver lifecycle rules.
-    _scope: Arc<fasync::Scope>,
+    // Stored to keep the driver execution scope and spawned background tasks alive per Fuchsia
+    // component driver lifecycle rules.
+    _scope: fasync::Scope,
 }
 
 struct UsbZeroFunctionDevice {
@@ -137,7 +139,7 @@ struct UsbZeroFunctionDevice {
     speed: Option<fusb_descriptor::UsbSpeed>,
     stalled_endpoints: Vec<u8>,
     control_loopback_buf: Vec<u8>,
-    sg_config: Arc<Mutex<ScatterGatherConfig>>,
+    sg_config: Rc<RefCell<ScatterGatherConfig>>,
 }
 
 const BIND_USB_PROTOCOL_KEY: &str = "fuchsia.BIND_USB_PROTOCOL";
@@ -159,7 +161,7 @@ impl Driver for UsbZeroFunction {
 
     async fn start(mut context: DriverContext) -> Result<Self, DriverError> {
         let node = context.take_node()?;
-        let scope = Arc::new(fasync::Scope::new_with_name("driver"));
+        let scope = fasync::Scope::new_with_name("driver");
 
         info!("Starting usb-zero-function");
 
@@ -360,7 +362,7 @@ impl UsbZeroFunctionDevice {
             speed: None,
             stalled_endpoints: Vec::new(),
             control_loopback_buf: Vec::new(),
-            sg_config: Arc::new(Mutex::new(ScatterGatherConfig::default())),
+            sg_config: Rc::new(RefCell::new(ScatterGatherConfig::default())),
         }
     }
 
@@ -455,7 +457,8 @@ impl UsbZeroFunctionDevice {
                 while let Some(Some(Ok(_))) = events.next().now_or_never() {}
             }
         }
-        if let Ok(mut sg) = self.sg_config.lock() {
+        {
+            let mut sg = self.sg_config.borrow_mut();
             sg.in_flight_out = 0;
             sg.requeue_on_cancel = false;
         }
@@ -779,7 +782,7 @@ impl UsbZeroFunctionDevice {
 
                 if self.is_configured && self.mode == TestMode::Loopback {
                     let expected_requeued = {
-                        let mut sg = self.sg_config.lock().unwrap();
+                        let mut sg = self.sg_config.borrow_mut();
                         let in_flight = sg.in_flight_out;
                         new_config.in_flight_out = in_flight;
                         new_config.requeue_on_cancel = in_flight > 0;
@@ -800,9 +803,9 @@ impl UsbZeroFunctionDevice {
                             requeued += n;
                         }
                     }
-                    self.sg_config.lock().unwrap().requeue_on_cancel = false;
+                    self.sg_config.borrow_mut().requeue_on_cancel = false;
                 } else {
-                    *self.sg_config.lock().unwrap() = new_config;
+                    *self.sg_config.borrow_mut() = new_config;
                 }
                 Ok(Vec::new())
             }
@@ -1071,7 +1074,7 @@ fn spawn_endpoint_pump_ring(
     transfer_size: u64,
     queue_depth: usize,
 ) -> fasync::Task<()> {
-    fasync::Task::spawn(async move {
+    fasync::Task::local(async move {
         let mut event_stream = ep.take_event_stream();
         let make_req = |vmo_id, size| make_bulk_request(vmo_id, 0, size);
         let reqs: Vec<_> =
@@ -1301,7 +1304,7 @@ async fn run_loopback(
     ep_out: fusb_endpoint::EndpointProxy,
     vmos_registered: &mut bool,
     transfer_size: u64,
-    sg_config: Arc<Mutex<ScatterGatherConfig>>,
+    sg_config: Rc<RefCell<ScatterGatherConfig>>,
 ) -> Result<(fasync::Task<()>, fasync::Task<()>, mpsc::UnboundedReceiver<usize>), Status> {
     if transfer_size > DEFAULT_VMO_SIZE {
         return Err(Status::INVALID_ARGS);
@@ -1420,7 +1423,7 @@ fn spawn_loopback_pair(
     base_in_id: u64,
     base_out_id: u64,
     buffer_size: u64,
-    sg_config: Arc<Mutex<ScatterGatherConfig>>,
+    sg_config: Rc<RefCell<ScatterGatherConfig>>,
     requeue_tx: mpsc::UnboundedSender<usize>,
 ) -> (fasync::Task<()>, fasync::Task<()>) {
     let (mut tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE_DEPTH);
@@ -1434,7 +1437,7 @@ fn spawn_loopback_pair(
     // Queue initial ring of OUT requests synchronously so in_flight_out is
     // tracked immediately.
     {
-        let mut initial_sg = sg_config_read.lock().unwrap();
+        let mut initial_sg = sg_config_read.borrow_mut();
         let mut initial_reqs = Vec::with_capacity(count_out);
         for (i, mapped) in mapped_out.iter().enumerate() {
             let vmo_id = base_out_id + (i as u64);
@@ -1446,7 +1449,7 @@ fn spawn_loopback_pair(
         debug!("read_task queued initial {} OUT requests of size {}", count_out, buffer_size);
     }
 
-    let read_task = fasync::Task::spawn(async move {
+    let read_task = fasync::Task::local(async move {
         let mut recycled_bufs: Vec<Vec<u8>> = Vec::with_capacity(QUEUE_DEPTH);
 
         while let Ok(Some(event)) = event_stream.try_next().await {
@@ -1540,7 +1543,7 @@ fn spawn_loopback_pair(
                         }
                     }
                     {
-                        let mut sg = sg_config_read.lock().unwrap();
+                        let mut sg = sg_config_read.borrow_mut();
                         sg.in_flight_out = sg.in_flight_out.saturating_sub(completed_count);
                         if sg.requeue_on_cancel {
                             requeue_slots.extend(canceled_slots);
@@ -1566,7 +1569,7 @@ fn spawn_loopback_pair(
     let ep_in_clone = ep_in.clone();
     let count_in = mapped_in.len();
     let sg_config_write = sg_config;
-    let write_task = fasync::Task::spawn(async move {
+    let write_task = fasync::Task::local(async move {
         let mut event_stream = ep_in_clone.take_event_stream();
         let mut free_slots: VecDeque<usize> = (0..count_in).collect();
         let mut zlp_slots: VecDeque<usize> = VecDeque::new();
@@ -1591,7 +1594,7 @@ fn spawn_loopback_pair(
                     let slot = free_slots.pop_front().expect("free_slots not empty");
                     let mapped = &mapped_in[slot];
                     let vmo_id = base_in_id + slot as u64;
-                    let sg = sg_config_write.lock().unwrap().clone();
+                    let sg = sg_config_write.borrow();
 
                     let is_zlp = data.is_empty();
                     let req = if is_zlp {

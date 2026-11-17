@@ -177,7 +177,7 @@ async fn test_loopback() {
         ep_out_proxy,
         &mut vmos_registered,
         u64::from(USB_MAX_PACKET_SIZE_HIGH_SPEED),
-        Arc::new(Mutex::new(ScatterGatherConfig::default())),
+        Rc::new(RefCell::new(ScatterGatherConfig::default())),
     )
     .await
     .unwrap();
@@ -1310,7 +1310,7 @@ async fn test_loopback_cancellation() {
         ep_out_proxy,
         &mut vmos_registered,
         u64::from(USB_MAX_PACKET_SIZE_HIGH_SPEED),
-        Arc::new(Mutex::new(ScatterGatherConfig::default())),
+        Rc::new(RefCell::new(ScatterGatherConfig::default())),
     )
     .await
     .unwrap();
@@ -1409,7 +1409,7 @@ async fn test_transfer_size_exceeds_vmo_size() {
         ep_out_client.into_proxy(),
         &mut vmos_registered,
         DEFAULT_VMO_SIZE + 1,
-        Arc::new(Mutex::new(ScatterGatherConfig::default())),
+        Rc::new(RefCell::new(ScatterGatherConfig::default())),
     )
     .await;
     assert_eq!(res.err(), Some(Status::INVALID_ARGS));
