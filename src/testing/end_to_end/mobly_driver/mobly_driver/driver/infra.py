@@ -6,7 +6,7 @@
 import logging
 import os
 from datetime import timedelta
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import yaml
 from mobly_driver.api import api_infra, api_mobly
@@ -116,7 +116,7 @@ class InfraDriver(base.BaseDriver):
                 botanist_honeydew_map=botanist_honeydew_translation_map,
                 ssh_path=self._ssh_path,
             )
-            return yaml.dump(config)
+            return cast(str, yaml.dump(config))
         except (IOError, OSError) as e:
             raise common.DriverException(f"Failed to open file: {e}")
 
