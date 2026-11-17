@@ -982,7 +982,7 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
         self.assertEqual(alias_result["stack_usage_expression"], "208")
         self.assertFalse(alias_result["is_lower_bound"])
 
-    def test_algebraic_dominance(self) -> None:
+    def test_algebraic_dominance_and_text_report(self) -> None:
         # When the deepest known path also ends in an uninstrumented leaf,
         # the constant path is dominated by the algebraic term. (aarch64: no
         # call frame overhead, and no red zone to add to zero_leaf.)
@@ -1011,12 +1011,19 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
         self.assertEqual(
             entry["stack_usage_expression"], "88 + calls(<external>)"
         )
+        text = stack_estimator.format_text_report(res)
+        self.assertIn("_start (0x1000):", text)
+        self.assertIn("stack usage: 88 + calls(<external>)", text)
+        self.assertIn("uninstrumented callee: <external> (2 caller(s))", text)
+        # The path gives each function's address as symbolizer markup.
+        self.assertIn("deep {{{pc:0x1100}}}", text)
 
     def test_indirect_call_expression(self) -> None:
         # The targets of an indirect call are unknown when no function has
         # its type ID. The call graph section has no call site information,
         # so the term names the calling function; all such calls of a
-        # function are one unknown.
+        # function are one unknown. The text report locates the function
+        # with symbolizer markup.
         data: dict[str, Any] = {
             "FileSummary": {"Arch": "aarch64"},
             "ElfHeader": {"Entry": 0x1000},
@@ -1035,8 +1042,16 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
         self.assertEqual(
             entry["stack_usage_expression"], "48 + indirect(dispatch)"
         )
+        text = stack_estimator.format_text_report(res)
+        self.assertIn(
+            "indirect call of a type that no function has, from: dispatch "
+            "{{{pc:0x1100}}} (dead code unless the call graph is incomplete)",
+            text,
+        )
+        self.assertEqual(text.count("from: dispatch"), 1)
 
-        # A call of unknown type is an unknown of the function as well.
+        # A call of unknown type is reported apart, and a frame without a
+        # size is marked in the path.
         data["CallGraph"][1] = _func(0x1100, "dispatch", indirect=[0])
         del data["StackSizes"][1]
         res = stack_estimator.estimate(None, data)
@@ -1045,6 +1060,63 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
             entry["stack_usage_expression"],
             "16 + frame(dispatch) + indirect(dispatch)",
         )
+        text = stack_estimator.format_text_report(res)
+        self.assertIn(
+            "indirect call of unknown type from: dispatch {{{pc:0x1100}}}",
+            text,
+        )
+        self.assertIn(
+            "max stack path (at least; a frame size is unknown):", text
+        )
+        self.assertIn("unknown  dispatch {{{pc:0x1100}}}", text)
+
+    def test_symbolizer_markup_context(self) -> None:
+        # With the build ID and program headers in the readelf output, the
+        # text report starts with the markup that lets a filter resolve the
+        # pc elements: the module and its load segments, unrelocated.
+        def segment(vaddr: int, size: int, flags: list[str]) -> Any:
+            return {
+                "ProgramHeader": {
+                    "Type": {"Name": "PT_LOAD"},
+                    "VirtualAddress": vaddr,
+                    "MemSize": size,
+                    "Flags": {"Flags": [{"Name": f} for f in flags]},
+                }
+            }
+
+        data = {
+            "FileSummary": {"File": "out/libfoo.so", "Arch": "aarch64"},
+            "NoteSections": [
+                {
+                    "NoteSection": {
+                        "Name": ".note.gnu.build-id",
+                        "Notes": [{"Owner": "GNU", "Build ID": "0123abcd"}],
+                    }
+                }
+            ],
+            "ProgramHeaders": [
+                {"ProgramHeader": {"Type": {"Name": "PT_PHDR"}}},
+                segment(0x0, 0x1000, ["PF_R"]),
+                segment(0x1000, 0x2000, ["PF_X", "PF_R"]),
+                segment(0x3000, 0x100, ["PF_W", "PF_R"]),
+            ],
+        }
+        self.assertEqual(
+            call_graph.symbolizer_markup_context(data),
+            [
+                "{{{reset}}}",
+                "{{{module:0:libfoo.so:elf:0123abcd}}}",
+                "{{{mmap:0x0:0x1000:load:0:r:0x0}}}",
+                "{{{mmap:0x1000:0x2000:load:0:rx:0x1000}}}",
+                "{{{mmap:0x3000:0x100:load:0:rw:0x3000}}}",
+            ],
+        )
+        # Without them there is no context, and the report has none.
+        self.assertEqual(call_graph.symbolizer_markup_context({}), [])
+        text = stack_estimator.format_text_report(
+            {"entry_functions": []}, call_graph.symbolizer_markup_context(data)
+        )
+        self.assertTrue(text.startswith("{{{reset}}}\n{{{module:0:libfoo.so"))
 
 
 def _func(

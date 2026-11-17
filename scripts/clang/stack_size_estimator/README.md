@@ -6,11 +6,13 @@ The `stack_estimator.py` tool estimates the maximum stack usage of a program by 
 
 ## Usage
 
-The script accepts an optional path to the configuration JSON, and the path to the call graph JSON. The call graph JSON is the output of `llvm-readelf --file-headers --dyn-symbols --call-graph-info --stack-sizes --elf-output-style=JSON` for a single linked ELF file (`--file-headers` and `--dyn-symbols` are only needed when the configuration doesn't list `entry_functions`). A relocatable object file is currently not supported by the analysis.
+The script accepts an optional `--text` flag (to print a human-readable summary instead of JSON), an optional path to the configuration JSON, and the path to the call graph JSON. The call graph JSON is the output of `llvm-readelf --file-headers --dyn-symbols --notes --program-headers --call-graph-info --stack-sizes --elf-output-style=JSON` for a single linked ELF file (`--file-headers` and `--dyn-symbols` are only needed when the configuration doesn't list `entry_functions`; `--notes` and `--program-headers` only for the symbolizer markup of `--text`). A relocatable object file is currently not supported by the analysis.
 
 ```bash
-python3 scripts/clang/stack_size_estimator/stack_estimator.py [config.json] callgraph.json
+python3 scripts/clang/stack_size_estimator/stack_estimator.py [--text] [config.json] callgraph.json
 ```
+
+The `--text` report names functions and gives their addresses as [symbolizer markup](https://llvm.org/docs/SymbolizerMarkupFormat.html) (`{{{pc:0x...}}}`), preceded by the module's build ID and load segments. Pipe it through a markup filter, such as `ffx debug symbolize` in a Fuchsia checkout or `llvm-symbolizer --filter-markup`, to get source locations with full detail, including inlined frames.
 
 Other tools can run the analysis without writing files: `stack_estimator.estimate(config, data)` takes the parsed configuration (or `None` for defaults) and `llvm-readelf` JSON, and returns the same dictionary that the script outputs as JSON. It raises `ValueError` for unsupported input, such as the call graph of a relocatable object file.
 

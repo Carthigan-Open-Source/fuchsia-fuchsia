@@ -144,6 +144,11 @@ def _parse_arguments() -> argparse.Namespace:
         description="Estimate max stack usage from call graph and stack sizes."
     )
     parser.add_argument(
+        "--text",
+        action="store_true",
+        help="Print a human-readable summary instead of JSON",
+    )
+    parser.add_argument(
         "config",
         type=Path,
         nargs="?",
@@ -183,7 +188,8 @@ def _indirect_call_site(addr: int, func_info: FunctionInfoByAddr) -> str:
     Names the function that makes an indirect call with unknown targets. The
     call graph
     section has no call site information, only target type IDs, which mean
-    nothing to a reader, so the function is the most useful identification.
+    nothing to a reader, so the function is the most useful identification;
+    the text report gives its address as symbolizer markup for the location.
     """
     return func_info.get(addr, {}).get("label", hex(addr))
 
@@ -609,6 +615,105 @@ def estimate(
     )
 
 
+def format_text_report(
+    output: dict[str, Any], markup_context: list[str] | None = None
+) -> str:
+    """
+    Formats the stack estimation output as human-readable text.
+
+    Functions are given by name and, as symbolizer markup, by address, so
+    that a markup filter can add source locations with full detail.
+    markup_context is call_graph.symbolizer_markup_context(data), which the
+    filter needs to resolve them; it is printed first.
+    """
+    nodes = output.get("nodes", {})
+    cycles = {c["id"]: c for c in output.get("cycles", [])}
+    overhead = output.get("call_frame_overhead", 0)
+    lines: list[str] = list(markup_context or [])
+
+    def node_name(addr: int) -> str:
+        node = nodes.get(addr) or nodes.get(str(addr)) or {}
+        return node.get("name", hex(addr))
+
+    for entry in output.get("entry_functions", []):
+        name = entry.get("entry_function")
+        addr = entry.get("address")
+        addr_str = f" ({addr:#x})" if isinstance(addr, int) else ""
+        if "error" in entry:
+            lines.append(f"{name}{addr_str}: {entry['error']}")
+            continue
+
+        lines.append(f"{name}{addr_str}:")
+        lines.append(f"  stack usage: {entry['stack_usage_expression']}")
+        if entry.get("is_lower_bound"):
+            lines.append(
+                f"  known stack usage: {entry['max_stack_usage']} bytes "
+                "(lower bound)"
+            )
+        if entry.get("unknown_stack_sizes"):
+            unknown_names = ", ".join(
+                node_name(a) for a in entry["unknown_stack_sizes"]
+            )
+            lines.append(f"  unknown frame sizes: {unknown_names}")
+        if entry.get("cycles"):
+            for scc_id in entry["cycles"]:
+                members = ", ".join(
+                    sorted(node_name(a) for a in cycles[scc_id]["nodes"])
+                )
+                lines.append(f"  recursion: {members}")
+        for callee in entry.get("uninstrumented_callees", []):
+            callee_addr = callee["address"]
+            callee_label = callee.get(
+                "name", "<external>" if callee_addr == 0 else hex(callee_addr)
+            )
+            callers = [node_name(a) for a in callee.get("callers", [])]
+            lines.append(
+                f"  uninstrumented callee: {callee_label} "
+                f"({len(callers)} caller(s))"
+            )
+        # The type IDs of unmatched indirect calls mean nothing to a reader;
+        # the calling function and its location are what's useful.
+        for caller in sorted(
+            {
+                call["caller"]
+                for call in entry.get("unmatched_indirect_calls", [])
+            }
+        ):
+            lines.append(
+                "  indirect call of a type that no function has, from: "
+                f"{node_name(caller)} {call_graph.markup_pc(caller)} "
+                "(dead code unless the call graph is incomplete)"
+            )
+        for caller in entry.get("untyped_indirect_calls", []):
+            lines.append(
+                "  indirect call of unknown type from: "
+                f"{node_name(caller)} {call_graph.markup_pc(caller)}"
+            )
+        if entry.get("unknown_type_indirect_targets"):
+            targets = ", ".join(
+                sorted(
+                    node_name(a) for a in entry["unknown_type_indirect_targets"]
+                )
+            )
+            lines.append(f"  indirect targets of unknown type: {targets}")
+
+        # A frame without a size, such as one with a dynamically sized array,
+        # counts as 0, so the path is at least this deep.
+        path = entry.get("max_stack_path", [])
+        overhead_note = f" (+ {overhead} bytes per call)" if overhead else ""
+        bound_note = (
+            " (at least; a frame size is unknown)"
+            if any(frame["stack"] is None for frame in path)
+            else ""
+        )
+        lines.append(f"  max stack path{overhead_note}{bound_note}:")
+        for frame in path:
+            pc = call_graph.markup_pc(frame["address"])
+            size = "unknown" if frame["stack"] is None else frame["stack"]
+            lines.append(f"    {size!s:>7}  {frame['name']} {pc}")
+    return "\n".join(lines)
+
+
 def main() -> int:
     """Main entry point for stack estimator tool."""
     args = _parse_arguments()
@@ -619,7 +724,14 @@ def main() -> int:
     except (OSError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
-    print(json.dumps(output, indent=2))
+    if args.text:
+        print(
+            format_text_report(
+                output, call_graph.symbolizer_markup_context(data)
+            )
+        )
+    else:
+        print(json.dumps(output, indent=2))
     return 0
 
 

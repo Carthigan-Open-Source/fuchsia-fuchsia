@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 """Call graph and stack size parsing module."""
 
+import os
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -76,6 +77,19 @@ _FILE_SHAPE: dict[str, Any] = {
     ],
     "DynamicSymbols": [_SYMBOL_SHAPE],
     "Symbols": [_SYMBOL_SHAPE],
+    "NoteSections": [
+        {"NoteSection": {"Notes": [{"Owner": str, "Build ID": str}]}}
+    ],
+    "ProgramHeaders": [
+        {
+            "ProgramHeader": {
+                "Type": {"Name": str},
+                "VirtualAddress": int,
+                "MemSize": int,
+                "Flags": {"Flags": [{"Name": str}]},
+            }
+        }
+    ],
 }
 
 
@@ -251,6 +265,62 @@ def get_dynamic_function_symbols(data: JsonData) -> set[Address]:
     symbol table, e.g. the functions that a shared library exports.
     """
     return set(function_symbols(data.get("DynamicSymbols", [])))
+
+
+def markup(element: str) -> str:
+    """Wraps an element in symbolizer markup, e.g. markup("pc:0x1000")."""
+    return "{{{" + element + "}}}"
+
+
+def markup_pc(addr: Address) -> str:
+    """Returns the symbolizer markup for a code address."""
+    return markup(f"pc:{addr:#x}")
+
+
+def symbolizer_markup_context(data: JsonData) -> list[str]:
+    """
+    Returns the symbolizer markup lines that let a markup filter (such as
+    `ffx debug symbolize` or `llvm-symbolizer --filter-markup`) resolve the
+    markup_pc() elements of a report: the module, by build ID, and its load
+    segments at their link-time addresses.
+
+    This needs the output of llvm-readelf --notes --program-headers in the
+    data; without it the list is empty, and the elements stay unresolved.
+    """
+    build_id = None
+    for section in data.get("NoteSections", []):
+        for note in section.get("NoteSection", {}).get("Notes", []):
+            if note.get("Owner") == "GNU" and "Build ID" in note:
+                build_id = note["Build ID"]
+    segments = [
+        header["ProgramHeader"]
+        for header in data.get("ProgramHeaders", [])
+        if header.get("ProgramHeader", {}).get("Type", {}).get("Name")
+        == "PT_LOAD"
+    ]
+    if build_id is None or not segments:
+        return []
+    name = os.path.basename(data.get("FileSummary", {}).get("File", ""))
+    lines = [markup("reset"), markup(f"module:0:{name}:elf:{build_id}")]
+    for segment in segments:
+        flags = {
+            flag["Name"] for flag in segment.get("Flags", {}).get("Flags", [])
+        }
+        perms = "".join(
+            letter
+            for flag, letter in (
+                ("PF_R", "r"),
+                ("PF_W", "w"),
+                ("PF_X", "x"),
+            )
+            if flag in flags
+        )
+        vaddr = segment["VirtualAddress"]
+        size = segment["MemSize"]
+        lines.append(
+            markup(f"mmap:{vaddr:#x}:{size:#x}:load:0:{perms}:{vaddr:#x}")
+        )
+    return lines
 
 
 def get_display_names(data: JsonData) -> dict[Address, list[str]]:
