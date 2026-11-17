@@ -11,7 +11,7 @@ use fidl_fuchsia_io as fio;
 use fxfs::errors::FxfsError;
 use fxfs::lsm_tree::Query;
 use fxfs::lsm_tree::types::{ItemRef, LayerIterator};
-use fxfs::object_handle::{ObjectHandle, ObjectProperties};
+use fxfs::object_handle::ObjectProperties;
 use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
 use fxfs::object_store::{
     AttributeId, AttributeKey, DirType, FSCRYPT_KEY_ID, HandleOptions, ObjectAttributes,

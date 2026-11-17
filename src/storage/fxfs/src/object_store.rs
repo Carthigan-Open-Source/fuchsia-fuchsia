@@ -604,6 +604,18 @@ impl Drop for ReservedId<'_> {
 
 #[async_trait]
 pub trait ObjectStoreTrait: Send + Sync + 'static {
+    /// Returns the object ID of this store within its parent store.
+    fn store_object_id(&self) -> u64;
+
+    /// Returns true if the store is encrypted.
+    fn is_encrypted(&self) -> bool;
+
+    /// Called when an encrypted `StoreObjectHandle` is dropped.
+    fn on_encrypted_handle_drop(&self, _object_id: u64) {}
+
+    /// Retrieves or unwraps the fscrypt key for `object_id`.
+    async fn get_fscrypt_key(&self, object_id: u64) -> Result<CipherHolder, Error>;
+
     /// Purges an object that is in the graveyard.
     async fn purge(
         &self,
@@ -3121,6 +3133,25 @@ impl ObjectStore {
 
 #[async_trait]
 impl ObjectStoreTrait for ObjectStore {
+    fn store_object_id(&self) -> u64 {
+        self.store_object_id()
+    }
+
+    fn is_encrypted(&self) -> bool {
+        self.is_encrypted()
+    }
+
+    fn on_encrypted_handle_drop(&self, object_id: u64) {
+        let _ = self.key_manager.remove(object_id);
+    }
+
+    async fn get_fscrypt_key(&self, object_id: u64) -> Result<CipherHolder, Error> {
+        let crypt = self.crypt().ok_or(FxfsError::NoKey)?;
+        self.key_manager
+            .get_fscrypt_key(object_id, crypt.as_ref(), async || self.get_keys(object_id).await)
+            .await
+    }
+
     async fn purge(
         &self,
         object_id: u64,

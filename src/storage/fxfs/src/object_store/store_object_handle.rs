@@ -24,8 +24,8 @@ use crate::object_store::transaction::{
     TRANSACTION_MAX_JOURNAL_USAGE, Transaction, lock_keys,
 };
 use crate::object_store::{
-    AttributeId, Extent, FSCRYPT_KEY_ID, FileExtent, HandleOptions, LocalHandleOwner, ObjectStore,
-    TrimMode, TrimResult, VOLUME_DATA_KEY_ID,
+    AttributeId, Extent, FSCRYPT_KEY_ID, FileExtent, HandleOptions, HandleOwner, LocalHandleOwner,
+    ObjectStoreTrait, TrimMode, TrimResult, VOLUME_DATA_KEY_ID,
 };
 use crate::range::RangeExt;
 use anyhow::{Context, Error, anyhow, bail, ensure};
@@ -133,6 +133,7 @@ impl From<fio::SetExtendedAttributeMode> for SetExtendedAttributeMode {
     }
 }
 
+#[derive(Debug)]
 enum Encryption {
     /// The object doesn't use encryption.
     None,
@@ -281,12 +282,22 @@ impl ChecksumRangeChunk {
 ///
 /// For directory-like objects, Directory knows how to add and remove child objects and enumerate
 /// its children.
-pub struct StoreObjectHandle<S: LocalHandleOwner> {
+pub struct StoreObjectHandle<S: HandleOwner> {
     owner: Arc<S>,
     object_id: u64,
     options: HandleOptions,
     trace: AtomicBool,
     encryption: Encryption,
+}
+
+impl<S: HandleOwner> std::fmt::Debug for StoreObjectHandle<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreObjectHandle")
+            .field("store_id", &self.store().store_object_id())
+            .field("object_id", &self.object_id)
+            .field("encryption", &self.encryption)
+            .finish()
+    }
 }
 
 impl<S: LocalHandleOwner> ObjectHandle for StoreObjectHandle<S> {
@@ -372,7 +383,7 @@ impl Watchdog {
     }
 }
 
-impl<S: LocalHandleOwner> StoreObjectHandle<S> {
+impl<S: HandleOwner> StoreObjectHandle<S> {
     /// Make a new StoreObjectHandle for the object with id [`object_id`] in store [`owner`].
     pub fn new(
         owner: Arc<S>,
@@ -395,8 +406,12 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         &self.owner
     }
 
-    pub fn store(&self) -> &ObjectStore {
+    pub fn store(&self) -> &S::Store {
         self.owner.store()
+    }
+
+    pub fn object_id(&self) -> u64 {
+        self.object_id
     }
 
     pub fn trace(&self) -> bool {
@@ -406,7 +421,9 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
     pub fn is_encrypted(&self) -> bool {
         !matches!(self.encryption, Encryption::None)
     }
+}
 
+impl<S: LocalHandleOwner> StoreObjectHandle<S> {
     /// Get the default set of transaction options for this object. This is mostly the overall
     /// default, modified by any [`HandleOptions`] held by this handle.
     pub fn default_transaction_options<'b>(&self) -> Options<'b> {
@@ -2447,10 +2464,10 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
     }
 }
 
-impl<S: LocalHandleOwner> Drop for StoreObjectHandle<S> {
+impl<S: HandleOwner> Drop for StoreObjectHandle<S> {
     fn drop(&mut self) {
         if self.is_encrypted() {
-            let _ = self.store().key_manager.remove(self.object_id);
+            self.store().on_encrypted_handle_drop(self.object_id);
         }
     }
 }

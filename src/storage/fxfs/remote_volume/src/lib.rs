@@ -26,7 +26,8 @@ use fxfs::object_store::allocator::Reservation;
 use fxfs::object_store::transaction::{
     self, LockKeys, LockManager, Transaction, TransactionConcurrencyLimiter, TransactionSink,
 };
-use fxfs::object_store::{ObjectKey, ObjectStoreTrait, ObjectValue};
+use fxfs::object_store::{HandleOwner, ObjectKey, ObjectStoreTrait, ObjectValue};
+use fxfs_crypto::CipherHolder;
 use fxfs_platform::fuchsia::layer_pager::VmoLayerObject;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -34,14 +35,45 @@ use storage_units::BlockSize;
 use sync_io_client::{
     AllocateMode, Factory, SyncIo, SyncIoDirectory, XattrSetMode, zxio_fsverity_descriptor_t,
 };
+use vfs::path::Path;
+use vfs::{CreationMode, ProtocolsExt};
 
+mod directory;
+mod file;
 #[cfg(test)]
 mod testing;
+
+use crate::directory::RemoteDirectory;
+use crate::file::RemoteFile;
+
+/// `open` flags that create or truncate a node, or that ask for the right to modify it. They all
+/// return `zx::Status::NOT_SUPPORTED` because remote volumes are read-only for now.
+const MUTATING_OPEN_FLAGS: fio::Flags = fio::Flags::FLAG_MAYBE_CREATE
+    .union(fio::Flags::FLAG_MUST_CREATE)
+    .union(fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY)
+    .union(fio::Flags::FILE_TRUNCATE)
+    .union(fio::Flags::PERM_WRITE_BYTES)
+    .union(fio::Flags::PERM_MODIFY_DIRECTORY)
+    .union(fio::Flags::PERM_UPDATE_ATTRIBUTES);
+
+/// Converts an error from Fxfs into the status that `SyncIo` returns, like the platform's
+/// `map_to_status`.
+fn map_to_status(err: Error) -> zx::Status {
+    let root_cause = err.root_cause();
+    if let Some(status) = root_cause.downcast_ref::<zx::Status>() {
+        *status
+    } else if let Some(fxfs_error) = root_cause.downcast_ref::<FxfsError>() {
+        fxfs_error.clone().into()
+    } else {
+        log::warn!("Internal error: {err:?}");
+        zx::Status::INTERNAL
+    }
+}
 
 /// An Fxfs volume mounted in-process, exposing nodes via `SyncIo`.
 pub struct Volume {
     store: Arc<RemoteObjectStore>,
-    root_directory_object_id: u64,
+    root_directory: Arc<RemoteDirectory>,
 }
 
 impl Volume {
@@ -49,30 +81,36 @@ impl Volume {
     ///
     /// # Errors
     ///
-    /// Returns an error if `info.block_size` is invalid or if any of the layer VMOs in
-    /// `initial_layers` cannot be mapped and opened.
+    /// Returns an error if `info.block_size` is invalid, if any of the layer VMOs in
+    /// `initial_layers` cannot be mapped and opened, or if the root directory cannot be opened.
     pub fn new(
         info: ffxfs::VolumeInfo,
         initial_layers: ffxfs::LayerSet,
-        _remote_volume: ClientEnd<ffxfs::RemoteVolumeMarker>,
+        remote_volume: ClientEnd<ffxfs::RemoteVolumeMarker>,
     ) -> Result<Self, Error> {
         let block_size = BlockSize::new(info.block_size)
             .ok_or_else(|| anyhow!("invalid block size: {}", info.block_size))?;
         let filesystem = RemoteFilesystem::new(block_size);
-        let store = RemoteObjectStore::new(filesystem, info.store_object_id, initial_layers)?;
-        Ok(Self { store, root_directory_object_id: info.root_directory_object_id })
+        let store = RemoteObjectStore::new(
+            filesystem,
+            info.store_object_id,
+            initial_layers,
+            remote_volume,
+        )?;
+        let root_directory = RemoteDirectory::open(&store, info.root_directory_object_id)?;
+        Ok(Self { store, root_directory })
     }
 
     /// Returns a `SyncIo` handle to the root directory.
     pub fn root(&self) -> LocalFxIo {
-        LocalFxIo { kind: NodeKind::Directory(self.root_directory_object_id) }
+        LocalFxIo { kind: NodeKind::Directory(self.root_directory.clone()) }
     }
 }
 
 impl std::fmt::Debug for Volume {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Volume")
-            .field("root_directory_object_id", &self.root_directory_object_id)
+            .field("root_directory", &self.root_directory)
             .field("store", &self.store)
             .finish_non_exhaustive()
     }
@@ -195,6 +233,8 @@ struct RemoteObjectStore {
     filesystem: Arc<RemoteFilesystem>,
     store_object_id: u64,
     tree: LSMTree<ObjectKey, ObjectValue>,
+    // Keeps the server-side mount alive for as long as the store or any node handle exists.
+    _remote_volume: ClientEnd<ffxfs::RemoteVolumeMarker>,
 }
 
 impl RemoteObjectStore {
@@ -202,6 +242,7 @@ impl RemoteObjectStore {
         filesystem: Arc<RemoteFilesystem>,
         store_object_id: u64,
         initial_layers: ffxfs::LayerSet,
+        remote_volume: ClientEnd<ffxfs::RemoteVolumeMarker>,
     ) -> Result<Arc<Self>, Error> {
         let block_size = filesystem.block_size();
         let mut layers: Vec<Arc<dyn Layer<ObjectKey, ObjectValue>>> =
@@ -214,7 +255,7 @@ impl RemoteObjectStore {
         }
         let tree = LSMTree::new(fxfs::object_store::merge::merge, None);
         tree.set_layers(layers);
-        Ok(Arc::new(Self { filesystem, store_object_id, tree }))
+        Ok(Arc::new(Self { filesystem, store_object_id, tree, _remote_volume: remote_volume }))
     }
 }
 
@@ -229,6 +270,20 @@ impl std::fmt::Debug for RemoteObjectStore {
 
 #[async_trait]
 impl ObjectStoreTrait for RemoteObjectStore {
+    fn store_object_id(&self) -> u64 {
+        self.store_object_id
+    }
+
+    fn is_encrypted(&self) -> bool {
+        // TODO(https://fxbug.dev/570053552): Support encrypted remote volumes.
+        false
+    }
+
+    async fn get_fscrypt_key(&self, _object_id: u64) -> Result<CipherHolder, Error> {
+        // TODO(https://fxbug.dev/570053552): Support encrypted remote volumes.
+        Err(FxfsError::NotSupported.into())
+    }
+
     async fn purge(
         &self,
         object_id: u64,
@@ -250,10 +305,110 @@ impl ObjectStoreTrait for RemoteObjectStore {
     }
 }
 
-#[derive(Debug)]
+impl HandleOwner for RemoteObjectStore {
+    type Store = Self;
+
+    fn store(&self) -> &Self::Store {
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
 enum NodeKind {
-    Directory(u64),
-    // TODO(https://fxbug.dev/570053552): Add files and symlinks.
+    Directory(Arc<RemoteDirectory>),
+    File(Arc<RemoteFile>),
+    // TODO(https://fxbug.dev/570053552): Add symlinks.
+}
+
+impl NodeKind {
+    fn get_attributes(
+        &self,
+        query: fio::NodeAttributesQuery,
+    ) -> Result<fio::NodeAttributes2, Error> {
+        if query.is_empty() {
+            return Ok(fio::NodeAttributes2 {
+                mutable_attributes: fio::MutableNodeAttributes::default(),
+                immutable_attributes: fio::ImmutableNodeAttributes::default(),
+            });
+        }
+        match self {
+            Self::Directory(dir) => dir.get_attributes(query),
+            Self::File(file) => file.get_attributes(query),
+        }
+    }
+
+    fn dirent_type(&self) -> fio::DirentType {
+        match self {
+            Self::Directory(_) => fio::DirentType::Directory,
+            Self::File(_) => fio::DirentType::File,
+        }
+    }
+}
+
+/// Opens `path` relative to `directory`, making the checks fuchsia.io's `Directory.Open` makes.
+/// Returns the node, and its attributes if `query` asks for any.
+fn open_node(
+    directory: &NodeKind,
+    path: &str,
+    flags: fio::Flags,
+    query: fio::NodeAttributesQuery,
+) -> Result<(NodeKind, Option<fio::NodeAttributes2>), zx::Status> {
+    if flags.intersects(MUTATING_OPEN_FLAGS) {
+        return Err(zx::Status::NOT_SUPPORTED);
+    }
+    let path = Path::validate_and_split(path)?;
+    let NodeKind::Directory(directory) = directory else {
+        return Err(zx::Status::NOT_DIR);
+    };
+    let must_be_directory = path.is_dir();
+    let kind = directory.walk(path).map_err(map_to_status)?;
+    if must_be_directory && !matches!(kind, NodeKind::Directory(_)) {
+        return Err(zx::Status::NOT_DIR);
+    }
+    let protocols: &dyn ProtocolsExt = &flags;
+    if protocols.is_node() {
+        protocols.to_node_options(kind.dirent_type())?;
+    } else {
+        match &kind {
+            NodeKind::Directory(_) => {
+                protocols.to_directory_options()?;
+            }
+            NodeKind::File(_) => {
+                if !protocols.is_file_allowed() && protocols.is_dir_allowed() {
+                    return Err(zx::Status::NOT_DIR);
+                }
+                protocols.to_file_options()?;
+            }
+        }
+    }
+    let attributes = if query.is_empty() {
+        None
+    } else {
+        Some(kind.get_attributes(query).map_err(map_to_status)?)
+    };
+    Ok((kind, attributes))
+}
+
+/// Hands `kind` to `factory` as the kind of object it is (or as a node reference when
+/// `flags.is_node()` is set).
+fn create_with_factory<F: Factory<LocalFxIo>>(
+    factory: F,
+    kind: NodeKind,
+    flags: fio::Flags,
+    attributes: Option<fio::NodeAttributes2>,
+) -> F::Result {
+    if flags.is_node() {
+        return factory
+            .create_node(LocalFxIo { kind }, fio::NodeInfo { attributes, ..Default::default() });
+    }
+    match &kind {
+        NodeKind::Directory(_) => factory.create_directory(
+            LocalFxIo { kind },
+            fio::DirectoryInfo { attributes, ..Default::default() },
+        ),
+        NodeKind::File(_) => factory
+            .create_file(LocalFxIo { kind }, fio::FileInfo { attributes, ..Default::default() }),
+    }
 }
 
 /// A handle to a node in a `Volume`. Implements `SyncIo`.
@@ -267,12 +422,10 @@ impl SyncIo for LocalFxIo {
 
     fn attr_get(
         &self,
-        _query: fio::NodeAttributesQuery,
+        query: fio::NodeAttributesQuery,
     ) -> Result<(fio::MutableNodeAttributes, fio::ImmutableNodeAttributes), zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Implement attr_get.
-        match &self.kind {
-            NodeKind::Directory(_object_id) => Err(zx::Status::NOT_SUPPORTED),
-        }
+        let attributes = self.kind.get_attributes(query).map_err(map_to_status)?;
+        Ok((attributes.mutable_attributes, attributes.immutable_attributes))
     }
 
     fn attr_set(&self, _attributes: fio::MutableNodeAttributes) -> Result<(), zx::Status> {
@@ -282,32 +435,61 @@ impl SyncIo for LocalFxIo {
 
     fn query_filesystem(&self) -> Result<fio::FilesystemInfo, zx::Status> {
         // TODO(https://fxbug.dev/570053552): Implement query_filesystem for remote volumes.
-        match &self.kind {
-            NodeKind::Directory(_object_id) => Err(zx::Status::NOT_SUPPORTED),
-        }
+        Err(zx::Status::NOT_SUPPORTED)
     }
 
     fn open<F: Factory<Self>>(
         &self,
-        _path: &str,
-        _flags: fio::Flags,
-        _create_attributes: Option<fio::MutableNodeAttributes>,
-        _query: fio::NodeAttributesQuery,
-        _factory: F,
+        path: &str,
+        flags: fio::Flags,
+        create_attributes: Option<fio::MutableNodeAttributes>,
+        query: fio::NodeAttributesQuery,
+        factory: F,
     ) -> Result<F::Result, zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Implement open.
-        Err(zx::Status::NOT_SUPPORTED)
+        if create_attributes.is_some() && flags.creation_mode() == CreationMode::Never {
+            return Err(zx::Status::INVALID_ARGS);
+        }
+        let (kind, attributes) = open_node(&self.kind, path, flags, query)?;
+        Ok(create_with_factory(factory, kind, flags, attributes))
     }
 
     fn open_pipelined<F: Factory<Self>>(
         &self,
-        _paths: &[&str],
-        _flags: fio::Flags,
-        _query: fio::NodeAttributesQuery,
-        _factory_fn: impl FnMut() -> F,
+        paths: &[&str],
+        flags: fio::Flags,
+        query: fio::NodeAttributesQuery,
+        mut factory_fn: impl FnMut() -> F,
     ) -> impl Iterator<Item = Result<F::Result, zx::Status>> {
-        // TODO(https://fxbug.dev/570053552): Implement open_pipelined.
-        std::iter::once(Err(zx::Status::NOT_SUPPORTED))
+        if paths.is_empty() {
+            return Vec::new().into_iter();
+        }
+        if !fio::MASK_KNOWN_PERMISSIONS.contains(flags) {
+            return vec![Err(zx::Status::INVALID_ARGS)].into_iter();
+        }
+        let mut results = Vec::with_capacity(paths.len());
+        let mut kind = self.kind.clone();
+        for (index, path) in paths.iter().enumerate() {
+            let mut flags = flags;
+            if index + 1 < paths.len() {
+                flags |= fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PROTOCOL_SYMLINK;
+            }
+            match open_node(&kind, path, flags, query) {
+                Ok((child, attributes)) => {
+                    results.push(Ok(create_with_factory(
+                        factory_fn(),
+                        child.clone(),
+                        flags,
+                        attributes,
+                    )));
+                    kind = child;
+                }
+                Err(status) => {
+                    results.push(Err(status));
+                    break;
+                }
+            }
+        }
+        results.into_iter()
     }
 
     fn link_into(&self, _target_dir: &Self, _name: &str) -> Result<(), zx::Status> {
@@ -453,14 +635,148 @@ impl SyncIoDirectory for LocalFxIoDirectory {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::TestVolume;
+    use super::LocalFxIo;
+    use crate::testing::{
+        EMPTY_FILE_PATH, FILE_CONTENTS, FILE_GID, FILE_MODE, FILE_PATH, FILE_RDEV, FILE_UID,
+        NESTED_FILE_PATH, SUBDIR_GID, SUBDIR_MODE, SUBDIR_PATH, SUBDIR_UID, SYMLINK_PATH,
+        TestVolume,
+    };
     use fidl_fuchsia_io as fio;
     use futures::executor::block_on;
     use fxfs::errors::FxfsError;
     use fxfs::filesystem::{Filesystem, SyncOptions};
     use fxfs::object_store::transaction::{self, LockKeys, TransactionSink};
-    use fxfs::object_store::{ObjectKey, ObjectKind, ObjectStoreTrait, ObjectValue};
-    use sync_io_client::SyncIo;
+    use fxfs::object_store::{
+        ObjectKey, ObjectKind, ObjectStoreTrait, ObjectValue, PosixAttributes,
+    };
+    use sync_io_client::{AllocateMode, Factory, SyncIo, XattrSetMode, zxio_fsverity_descriptor_t};
+
+    const BASIC_ATTRIBUTES: fio::NodeAttributesQuery = fio::NodeAttributesQuery::ID
+        .union(fio::NodeAttributesQuery::PROTOCOLS)
+        .union(fio::NodeAttributesQuery::ABILITIES)
+        .union(fio::NodeAttributesQuery::MODE)
+        .union(fio::NodeAttributesQuery::UID)
+        .union(fio::NodeAttributesQuery::GID)
+        .union(fio::NodeAttributesQuery::CONTENT_SIZE)
+        .union(fio::NodeAttributesQuery::LINK_COUNT);
+
+    #[derive(Debug)]
+    enum Opened {
+        Node(LocalFxIo, Option<fio::NodeAttributes2>),
+        Directory(LocalFxIo, Option<fio::NodeAttributes2>),
+        File(LocalFxIo, Option<fio::NodeAttributes2>),
+    }
+
+    impl Opened {
+        fn io(&self) -> &LocalFxIo {
+            match self {
+                Self::Node(io, _) | Self::Directory(io, _) | Self::File(io, _) => io,
+            }
+        }
+
+        fn attributes(&self) -> Option<&fio::NodeAttributes2> {
+            match self {
+                Self::Node(_, attributes)
+                | Self::Directory(_, attributes)
+                | Self::File(_, attributes) => attributes.as_ref(),
+            }
+        }
+
+        fn expect_node(self) -> Self {
+            assert!(matches!(self, Self::Node(..)), "expected a node, got {self:?}");
+            self
+        }
+
+        fn expect_directory(self) -> Self {
+            assert!(matches!(self, Self::Directory(..)), "expected a directory, got {self:?}");
+            self
+        }
+
+        fn expect_file(self) -> Self {
+            assert!(matches!(self, Self::File(..)), "expected a file, got {self:?}");
+            self
+        }
+    }
+
+    struct TestFactory;
+
+    impl Factory<LocalFxIo> for TestFactory {
+        type Result = Opened;
+
+        fn create_node(self, io: LocalFxIo, info: fio::NodeInfo) -> Opened {
+            Opened::Node(io, info.attributes)
+        }
+
+        fn create_directory(self, io: LocalFxIo, info: fio::DirectoryInfo) -> Opened {
+            Opened::Directory(io, info.attributes)
+        }
+
+        fn create_file(self, io: LocalFxIo, info: fio::FileInfo) -> Opened {
+            Opened::File(io, info.attributes)
+        }
+
+        fn create_symlink(self, _io: LocalFxIo, info: fio::SymlinkInfo) -> Opened {
+            panic!("unexpected symlink: {info:?}");
+        }
+    }
+
+    fn open(io: &LocalFxIo, path: &str) -> Result<Opened, zx::Status> {
+        open_with_flags(io, path, fio::PERM_READABLE)
+    }
+
+    fn open_with_flags(
+        io: &LocalFxIo,
+        path: &str,
+        flags: fio::Flags,
+    ) -> Result<Opened, zx::Status> {
+        io.open(path, flags, None, BASIC_ATTRIBUTES, TestFactory)
+    }
+
+    fn file_attributes(id: u64, posix_attributes: Option<PosixAttributes>) -> fio::NodeAttributes2 {
+        fio::NodeAttributes2 {
+            mutable_attributes: fio::MutableNodeAttributes {
+                mode: posix_attributes.map(|a| a.mode),
+                uid: posix_attributes.map(|a| a.uid),
+                gid: posix_attributes.map(|a| a.gid),
+                ..Default::default()
+            },
+            immutable_attributes: fio::ImmutableNodeAttributes {
+                protocols: Some(fio::NodeProtocolKinds::FILE),
+                abilities: Some(fio::Operations::GET_ATTRIBUTES | fio::Operations::READ_BYTES),
+                content_size: Some(0),
+                link_count: Some(1),
+                id: Some(id),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn directory_attributes(
+        id: u64,
+        link_count: u64,
+        posix_attributes: Option<PosixAttributes>,
+    ) -> fio::NodeAttributes2 {
+        fio::NodeAttributes2 {
+            mutable_attributes: fio::MutableNodeAttributes {
+                mode: posix_attributes.map(|a| a.mode),
+                uid: posix_attributes.map(|a| a.uid),
+                gid: posix_attributes.map(|a| a.gid),
+                ..Default::default()
+            },
+            immutable_attributes: fio::ImmutableNodeAttributes {
+                protocols: Some(fio::NodeProtocolKinds::DIRECTORY),
+                abilities: Some(
+                    fio::Operations::GET_ATTRIBUTES
+                        | fio::Operations::ENUMERATE
+                        | fio::Operations::TRAVERSE,
+                ),
+                content_size: Some(0),
+                link_count: Some(link_count),
+                id: Some(id),
+                ..Default::default()
+            },
+        }
+    }
 
     #[fuchsia::test]
     fn create_and_teardown() {
@@ -517,17 +833,556 @@ mod tests {
 
         let err = block_on(store.purge(root_id, None)).expect_err("purge should fail");
         assert!(FxfsError::NotSupported.matches(&err));
+
+        assert!(!store.is_encrypted());
+        let err =
+            block_on(store.get_fscrypt_key(root_id)).err().expect("get_fscrypt_key should fail");
+        assert!(FxfsError::NotSupported.matches(&err));
     }
 
     #[fuchsia::test]
     fn unimplemented_op_returns_not_supported() {
         let test_volume = TestVolume::new();
         let root = test_volume.volume().root();
-        assert_eq!(
-            root.attr_get(fio::NodeAttributesQuery::ID).err(),
-            Some(zx::Status::NOT_SUPPORTED)
-        );
         assert_eq!(root.query_filesystem().err(), Some(zx::Status::NOT_SUPPORTED));
         assert_eq!(root.open_directory().err(), Some(zx::Status::NOT_SUPPORTED));
+    }
+
+    #[fuchsia::test]
+    fn mutating_ops_return_not_supported() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let file = open(&root, FILE_PATH).expect("open failed");
+        let file = file.io();
+        assert_eq!(
+            root.attr_set(fio::MutableNodeAttributes::default()),
+            Err(zx::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(file.link_into(&root, "link"), Err(zx::Status::NOT_SUPPORTED));
+        assert_eq!(
+            root.unlink(FILE_PATH, fio::UnlinkFlags::empty()),
+            Err(zx::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(root.rename(FILE_PATH, &root, "renamed"), Err(zx::Status::NOT_SUPPORTED));
+        assert_eq!(root.create_symlink("link", b"target").err(), Some(zx::Status::NOT_SUPPORTED));
+        assert_eq!(file.write(0, b"data"), Err(zx::Status::NOT_SUPPORTED));
+        assert_eq!(file.writev(0, &[]), Err(zx::Status::NOT_SUPPORTED));
+        assert_eq!(file.truncate(0), Err(zx::Status::NOT_SUPPORTED));
+        assert_eq!(
+            file.enable_verity(&zxio_fsverity_descriptor_t::default()),
+            Err(zx::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(file.allocate(0, 1, AllocateMode::empty()), Err(zx::Status::NOT_SUPPORTED));
+        assert_eq!(
+            file.xattr_set(b"name", b"value", XattrSetMode::Set),
+            Err(zx::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(file.xattr_remove(b"name"), Err(zx::Status::NOT_SUPPORTED));
+    }
+
+    #[fuchsia::test]
+    fn open_file() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let opened = open(&root, FILE_PATH).expect("open failed").expect_file();
+        assert_eq!(
+            opened.attributes(),
+            Some(&file_attributes(
+                test_volume.file_object_id(),
+                Some(PosixAttributes {
+                    mode: FILE_MODE,
+                    uid: FILE_UID,
+                    gid: FILE_GID,
+                    rdev: FILE_RDEV,
+                }),
+            ))
+        );
+    }
+
+    #[fuchsia::test]
+    fn open_file_without_posix_attributes() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let opened = open(&root, EMPTY_FILE_PATH).expect("open failed").expect_file();
+        assert_eq!(
+            opened.attributes(),
+            Some(&file_attributes(test_volume.empty_file_object_id(), None))
+        );
+    }
+
+    #[fuchsia::test]
+    fn open_directory() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let opened = open(&root, SUBDIR_PATH).expect("open failed").expect_directory();
+        // The directory has no subdirectories, so its links are its entry and its own `.`.
+        assert_eq!(
+            opened.attributes(),
+            Some(&directory_attributes(
+                test_volume.subdir_object_id(),
+                2,
+                Some(PosixAttributes {
+                    mode: SUBDIR_MODE,
+                    uid: SUBDIR_UID,
+                    gid: SUBDIR_GID,
+                    rdev: 0,
+                }),
+            ))
+        );
+    }
+
+    #[fuchsia::test]
+    fn open_nested_file() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let expected = file_attributes(test_volume.nested_file_object_id(), None);
+        for path in
+            [NESTED_FILE_PATH.to_string(), format!("/{NESTED_FILE_PATH}"), "dir/NESTED".to_string()]
+        {
+            let opened = open(&root, &path).expect("open failed").expect_file();
+            assert_eq!(opened.attributes(), Some(&expected), "{path}");
+        }
+
+        let directory = open(&root, SUBDIR_PATH).expect("open failed");
+        let nested_name = NESTED_FILE_PATH.strip_prefix("dir/").expect("nested file path");
+        for name in [nested_name, &nested_name.to_uppercase()] {
+            let opened = open(directory.io(), name).expect("open failed").expect_file();
+            assert_eq!(opened.attributes(), Some(&expected), "{name}");
+        }
+    }
+
+    #[fuchsia::test]
+    fn open_dot_returns_directory_itself() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let flags = fio::Flags::PROTOCOL_DIRECTORY
+            | fio::PERM_READABLE
+            | fio::Flags::PERM_INHERIT_WRITE
+            | fio::Flags::PERM_INHERIT_EXECUTE;
+        // The root's links are its entry, its own `.`, and the `..` of its one subdirectory.
+        let expected = directory_attributes(test_volume.root_directory_object_id(), 3, None);
+        for path in [".", "/"] {
+            let opened = open_with_flags(&root, path, flags).expect("open failed");
+            assert_eq!(opened.expect_directory().attributes(), Some(&expected), "{path}");
+        }
+
+        let directory = open(&root, SUBDIR_PATH).expect("open failed");
+        let opened = open(directory.io(), ".").expect("open failed").expect_directory();
+        assert_eq!(
+            opened.attributes().and_then(|a| a.immutable_attributes.id),
+            Some(test_volume.subdir_object_id())
+        );
+    }
+
+    #[fuchsia::test]
+    fn open_with_trailing_slash_requires_directory() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        open(&root, &format!("{SUBDIR_PATH}/")).expect("open failed").expect_directory();
+        assert_eq!(open(&root, &format!("{FILE_PATH}/")).err(), Some(zx::Status::NOT_DIR));
+    }
+
+    #[fuchsia::test]
+    fn open_missing_returns_not_found() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        for path in ["missing", "dir/missing", "missing/file"] {
+            assert_eq!(open(&root, path).err(), Some(zx::Status::NOT_FOUND), "{path}");
+        }
+    }
+
+    #[fuchsia::test]
+    fn open_through_file_returns_not_dir() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        assert_eq!(open(&root, &format!("{FILE_PATH}/x")).err(), Some(zx::Status::NOT_DIR));
+        let file = open(&root, FILE_PATH).expect("open failed");
+        for path in [".", "x"] {
+            assert_eq!(open(file.io(), path).err(), Some(zx::Status::NOT_DIR), "{path}");
+        }
+    }
+
+    #[fuchsia::test]
+    fn open_invalid_path() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        for path in ["", "//", "dir//nested", "./file", "dir/.", "..", "dir/..", "dir\0"] {
+            assert_eq!(open(&root, path).err(), Some(zx::Status::INVALID_ARGS), "{path:?}");
+        }
+        let long_name = "a".repeat(fio::MAX_NAME_LENGTH as usize + 1);
+        assert_eq!(open(&root, &long_name).err(), Some(zx::Status::BAD_PATH));
+        let long_path = "a/".repeat(fio::MAX_PATH_LENGTH as usize / 2 + 1);
+        assert_eq!(open(&root, &long_path).err(), Some(zx::Status::BAD_PATH));
+    }
+
+    #[fuchsia::test]
+    fn open_checks_protocol() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let open_file = |flags| open_with_flags(&root, FILE_PATH, fio::PERM_READABLE | flags);
+        let open_dir = |flags| open_with_flags(&root, SUBDIR_PATH, fio::PERM_READABLE | flags);
+
+        open_file(fio::Flags::PROTOCOL_FILE).expect("open failed").expect_file();
+        open_file(fio::Flags::FILE_APPEND).expect("open failed").expect_file();
+        open_dir(fio::Flags::PROTOCOL_DIRECTORY).expect("open failed").expect_directory();
+        open_dir(fio::Flags::PROTOCOL_FILE | fio::Flags::PROTOCOL_DIRECTORY)
+            .expect("open failed")
+            .expect_directory();
+
+        assert_eq!(open_file(fio::Flags::PROTOCOL_DIRECTORY).err(), Some(zx::Status::NOT_DIR));
+        assert_eq!(open_dir(fio::Flags::PROTOCOL_FILE).err(), Some(zx::Status::NOT_FILE));
+        assert_eq!(
+            open_file(fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PROTOCOL_SYMLINK).err(),
+            Some(zx::Status::NOT_DIR)
+        );
+        assert_eq!(open_file(fio::Flags::PROTOCOL_SYMLINK).err(), Some(zx::Status::WRONG_TYPE));
+        assert_eq!(open_dir(fio::Flags::PROTOCOL_SERVICE).err(), Some(zx::Status::WRONG_TYPE));
+        assert_eq!(open_dir(fio::Flags::FILE_APPEND).err(), Some(zx::Status::INVALID_ARGS));
+
+        open_with_flags(&root, FILE_PATH, fio::Flags::PROTOCOL_NODE)
+            .expect("open failed")
+            .expect_node();
+        open_with_flags(&root, SUBDIR_PATH, fio::Flags::PROTOCOL_NODE)
+            .expect("open failed")
+            .expect_node();
+        assert_eq!(
+            open_with_flags(
+                &root,
+                FILE_PATH,
+                fio::Flags::PROTOCOL_NODE | fio::Flags::PROTOCOL_DIRECTORY,
+            )
+            .err(),
+            Some(zx::Status::NOT_DIR)
+        );
+        assert_eq!(
+            open_with_flags(
+                &root,
+                SUBDIR_PATH,
+                fio::Flags::PROTOCOL_NODE | fio::Flags::PROTOCOL_FILE,
+            )
+            .err(),
+            Some(zx::Status::NOT_FILE)
+        );
+    }
+
+    #[fuchsia::test]
+    fn open_mutating_flags_return_not_supported() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        for flags in [
+            fio::Flags::FLAG_MAYBE_CREATE,
+            fio::Flags::FLAG_MUST_CREATE,
+            fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
+            fio::Flags::FILE_TRUNCATE,
+            fio::PERM_WRITABLE,
+            fio::Flags::PERM_WRITE_BYTES,
+            fio::Flags::PERM_MODIFY_DIRECTORY,
+            fio::Flags::PERM_UPDATE_ATTRIBUTES,
+        ] {
+            for path in [FILE_PATH, "missing", "."] {
+                assert_eq!(
+                    open_with_flags(&root, path, fio::PERM_READABLE | flags).err(),
+                    Some(zx::Status::NOT_SUPPORTED),
+                    "{path}: {flags:?}"
+                );
+            }
+        }
+
+        let create_attributes =
+            fio::MutableNodeAttributes { mode: Some(0o100644), ..Default::default() };
+        assert_eq!(
+            root.open(
+                "missing",
+                fio::PERM_READABLE | fio::Flags::FLAG_MUST_CREATE,
+                Some(create_attributes.clone()),
+                BASIC_ATTRIBUTES,
+                TestFactory,
+            )
+            .err(),
+            Some(zx::Status::NOT_SUPPORTED)
+        );
+        // Without a create flag there is nothing to apply the attributes to.
+        assert_eq!(
+            root.open(
+                FILE_PATH,
+                fio::PERM_READABLE,
+                Some(create_attributes),
+                BASIC_ATTRIBUTES,
+                TestFactory,
+            )
+            .err(),
+            Some(zx::Status::INVALID_ARGS)
+        );
+    }
+
+    // TODO(https://fxbug.dev/570053552): Flip this once symlink nodes exist.
+    #[fuchsia::test]
+    fn open_symlink_not_supported() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        assert_eq!(open(&root, SYMLINK_PATH).err(), Some(zx::Status::NOT_SUPPORTED));
+    }
+
+    #[fuchsia::test]
+    fn open_returns_requested_attributes_only() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let opened = root
+            .open(
+                FILE_PATH,
+                fio::PERM_READABLE,
+                None,
+                fio::NodeAttributesQuery::empty(),
+                TestFactory,
+            )
+            .expect("open failed");
+        assert_eq!(opened.attributes(), None);
+
+        let opened = root
+            .open(
+                FILE_PATH,
+                fio::PERM_READABLE,
+                None,
+                fio::NodeAttributesQuery::ID | fio::NodeAttributesQuery::LINK_COUNT,
+                TestFactory,
+            )
+            .expect("open failed");
+        assert_eq!(
+            opened.attributes(),
+            Some(&fio::NodeAttributes2 {
+                mutable_attributes: Default::default(),
+                immutable_attributes: fio::ImmutableNodeAttributes {
+                    id: Some(test_volume.file_object_id()),
+                    link_count: Some(1),
+                    ..Default::default()
+                },
+            })
+        );
+    }
+
+    #[fuchsia::test]
+    fn attr_get_file() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let file = open(&root, FILE_PATH).expect("open failed");
+        assert_eq!(
+            file.io().attr_get(fio::NodeAttributesQuery::empty()),
+            Ok((fio::MutableNodeAttributes::default(), fio::ImmutableNodeAttributes::default()))
+        );
+        let expected = file_attributes(
+            test_volume.file_object_id(),
+            Some(PosixAttributes {
+                mode: FILE_MODE,
+                uid: FILE_UID,
+                gid: FILE_GID,
+                rdev: FILE_RDEV,
+            }),
+        );
+        assert_eq!(
+            file.io().attr_get(BASIC_ATTRIBUTES),
+            Ok((expected.mutable_attributes, expected.immutable_attributes))
+        );
+        let extended_query = fio::NodeAttributesQuery::RDEV
+            | fio::NodeAttributesQuery::STORAGE_SIZE
+            | fio::NodeAttributesQuery::CREATION_TIME
+            | fio::NodeAttributesQuery::MODIFICATION_TIME
+            | fio::NodeAttributesQuery::ACCESS_TIME
+            | fio::NodeAttributesQuery::CHANGE_TIME;
+        let (mutable, immutable) = file.io().attr_get(extended_query).expect("attr_get failed");
+        assert_eq!(mutable.rdev, Some(FILE_RDEV));
+        assert!(immutable.storage_size.unwrap() >= FILE_CONTENTS.len() as u64);
+        assert!(mutable.creation_time.unwrap() > 0);
+        assert!(mutable.modification_time.unwrap() > 0);
+        assert!(mutable.access_time.unwrap() > 0);
+        assert!(immutable.change_time.unwrap() > 0);
+    }
+
+    #[fuchsia::test]
+    fn attr_get_directory() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        assert_eq!(
+            root.attr_get(fio::NodeAttributesQuery::empty()),
+            Ok((fio::MutableNodeAttributes::default(), fio::ImmutableNodeAttributes::default()))
+        );
+        let expected = directory_attributes(test_volume.root_directory_object_id(), 3, None);
+        assert_eq!(
+            root.attr_get(BASIC_ATTRIBUTES),
+            Ok((expected.mutable_attributes, expected.immutable_attributes))
+        );
+        let (root_mutable, _) = root.attr_get(fio::NodeAttributesQuery::CASEFOLD).unwrap();
+        assert_eq!(root_mutable.casefold, Some(false));
+
+        let directory = open(&root, SUBDIR_PATH).expect("open failed");
+        let expected = directory_attributes(
+            test_volume.subdir_object_id(),
+            2,
+            Some(PosixAttributes { mode: SUBDIR_MODE, uid: SUBDIR_UID, gid: SUBDIR_GID, rdev: 0 }),
+        );
+        assert_eq!(
+            directory.io().attr_get(BASIC_ATTRIBUTES),
+            Ok((expected.mutable_attributes, expected.immutable_attributes))
+        );
+        let extended_query = fio::NodeAttributesQuery::CASEFOLD
+            | fio::NodeAttributesQuery::RDEV
+            | fio::NodeAttributesQuery::STORAGE_SIZE
+            | fio::NodeAttributesQuery::CREATION_TIME
+            | fio::NodeAttributesQuery::MODIFICATION_TIME
+            | fio::NodeAttributesQuery::ACCESS_TIME
+            | fio::NodeAttributesQuery::CHANGE_TIME;
+        let (mutable, immutable) =
+            directory.io().attr_get(extended_query).expect("attr_get failed");
+        assert_eq!(mutable.casefold, Some(true));
+        assert_eq!(mutable.rdev, Some(0));
+        assert_eq!(immutable.storage_size, Some(0));
+        assert!(mutable.creation_time.unwrap() > 0);
+        assert!(mutable.modification_time.unwrap() > 0);
+        assert!(mutable.access_time.unwrap() > 0);
+        assert!(immutable.change_time.unwrap() > 0);
+    }
+
+    #[fuchsia::test]
+    fn open_pipelined() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let open_pipelined_with_flags =
+            |paths: &[&str], flags: fio::Flags| -> Vec<Result<Opened, zx::Status>> {
+                root.open_pipelined(paths, flags, BASIC_ATTRIBUTES, || TestFactory).collect()
+            };
+        let open_pipelined = |paths: &[&str]| -> Vec<Result<Opened, zx::Status>> {
+            open_pipelined_with_flags(paths, fio::PERM_READABLE)
+        };
+
+        let (dir_name, nested_name) = NESTED_FILE_PATH.split_once('/').expect("nested file path");
+        for flags in [
+            fio::Flags::empty(),
+            fio::PERM_READABLE,
+            fio::PERM_READABLE | fio::Flags::PERM_INHERIT_WRITE | fio::Flags::PERM_INHERIT_EXECUTE,
+        ] {
+            let results = open_pipelined_with_flags(&[dir_name, nested_name], flags);
+            let [Ok(Opened::Directory(dir_io, directory)), Ok(Opened::File(file_io, file))] =
+                &results[..]
+            else {
+                panic!("unexpected results for {flags:?}: {results:?}");
+            };
+            assert_eq!(
+                directory.as_ref().and_then(|a| a.immutable_attributes.id),
+                Some(test_volume.subdir_object_id())
+            );
+            assert_eq!(
+                dir_io.attr_get(fio::NodeAttributesQuery::ID).unwrap().1.id,
+                Some(test_volume.subdir_object_id())
+            );
+            assert_eq!(
+                file.as_ref().and_then(|a| a.immutable_attributes.id),
+                Some(test_volume.nested_file_object_id())
+            );
+            assert_eq!(
+                file_io.attr_get(fio::NodeAttributesQuery::ID).unwrap().1.id,
+                Some(test_volume.nested_file_object_id())
+            );
+        }
+
+        // Empty and single-component paths.
+        assert!(open_pipelined(&[]).is_empty());
+        let results = open_pipelined(&[FILE_PATH]);
+        assert!(matches!(&results[..], [Ok(Opened::File(..))]), "unexpected results: {results:?}");
+        let results = open_pipelined(&[SUBDIR_PATH]);
+        assert!(
+            matches!(&results[..], [Ok(Opened::Directory(..))]),
+            "unexpected results: {results:?}"
+        );
+
+        // A file in the middle fails with NOT_DIR and stops before subsequent components.
+        for paths in [&[FILE_PATH, "x", "y"][..], &[NESTED_FILE_PATH, "x"][..]] {
+            let results = open_pipelined(paths);
+            assert!(
+                matches!(&results[..], [Err(zx::Status::NOT_DIR)]),
+                "unexpected results for {paths:?}: {results:?}"
+            );
+        }
+
+        let results = open_pipelined(&[dir_name, "missing", "x"]);
+        assert!(
+            matches!(&results[..], [Ok(Opened::Directory(..)), Err(zx::Status::NOT_FOUND)]),
+            "unexpected results: {results:?}"
+        );
+
+        let results = open_pipelined(&[dir_name, "", "x"]);
+        assert!(
+            matches!(&results[..], [Ok(Opened::Directory(..)), Err(zx::Status::INVALID_ARGS)]),
+            "unexpected results: {results:?}"
+        );
+
+        // TODO(https://fxbug.dev/570053552): Update once symlinks are supported.
+        let results = open_pipelined(&[SYMLINK_PATH, "x"]);
+        assert!(
+            matches!(&results[..], [Err(zx::Status::NOT_SUPPORTED)]),
+            "unexpected results: {results:?}"
+        );
+
+        // Calling open_pipelined on a file handle fails with NOT_DIR.
+        let file = open(&root, FILE_PATH).expect("open file failed");
+        let results: Vec<_> = file
+            .io()
+            .open_pipelined(&["x"], fio::PERM_READABLE, BASIC_ATTRIBUTES, || TestFactory)
+            .collect();
+        assert!(
+            matches!(&results[..], [Err(zx::Status::NOT_DIR)]),
+            "unexpected results: {results:?}"
+        );
+    }
+
+    #[fuchsia::test]
+    fn open_pipelined_invalid_flags() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let (dir_name, nested_name) = NESTED_FILE_PATH.split_once('/').expect("nested file path");
+
+        // Any flag outside MASK_KNOWN_PERMISSIONS is rejected upfront.
+        for bad_flag in [
+            fio::Flags::PROTOCOL_NODE,
+            fio::Flags::PROTOCOL_FILE,
+            fio::Flags::PROTOCOL_DIRECTORY,
+            fio::Flags::PROTOCOL_SYMLINK,
+            fio::Flags::PROTOCOL_SERVICE,
+            fio::Flags::PROTOCOL_NODE | fio::Flags::PROTOCOL_DIRECTORY,
+            fio::Flags::PROTOCOL_NODE | fio::Flags::PROTOCOL_FILE,
+            fio::Flags::FILE_APPEND,
+            fio::Flags::FILE_TRUNCATE,
+            fio::Flags::FLAG_MAYBE_CREATE,
+            fio::Flags::FLAG_MUST_CREATE,
+            fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
+            fio::Flags::FLAG_SEND_REPRESENTATION,
+            fio::Flags::from_bits_retain(1 << 63),
+        ] {
+            for flags in [bad_flag, fio::PERM_READABLE | bad_flag] {
+                for paths in [&[dir_name, nested_name][..], &[FILE_PATH][..]] {
+                    let results: Vec<_> = root
+                        .open_pipelined(paths, flags, BASIC_ATTRIBUTES, || TestFactory)
+                        .collect();
+                    assert!(
+                        matches!(&results[..], [Err(zx::Status::INVALID_ARGS)]),
+                        "expected INVALID_ARGS for {flags:?} on {paths:?}, got {results:?}"
+                    );
+                }
+            }
+        }
+
+        // Mutating permission flags pass validation and fail with NOT_SUPPORTED (read-only).
+        for flags in [
+            fio::PERM_WRITABLE,
+            fio::Flags::PERM_WRITE_BYTES,
+            fio::Flags::PERM_MODIFY_DIRECTORY,
+            fio::Flags::PERM_UPDATE_ATTRIBUTES,
+        ] {
+            let results: Vec<_> = root
+                .open_pipelined(&[dir_name, nested_name], flags, BASIC_ATTRIBUTES, || TestFactory)
+                .collect();
+            assert!(
+                matches!(&results[..], [Err(zx::Status::NOT_SUPPORTED)]),
+                "expected NOT_SUPPORTED for {flags:?}, got {results:?}"
+            );
+        }
     }
 }

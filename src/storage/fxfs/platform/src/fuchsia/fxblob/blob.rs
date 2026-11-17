@@ -13,7 +13,6 @@ use fuchsia_merkle::Hash;
 use futures::{StreamExt, TryStreamExt};
 use fxfs::blob_metadata::{BlobMetadata, FxfsBlobMetadataExt};
 use fxfs::errors::FxfsError;
-use fxfs::object_handle::ObjectHandle;
 use fxfs::object_store::{AttributeId, ObjectDescriptor, StoreObjectHandle};
 use fxfs_macros::ToWeakNode;
 use mapping::Extent as MappingExtent;
@@ -188,7 +187,7 @@ mod tests {
     use delivery_blob::compression::CompressionAlgorithm;
     use delivery_blob::{CompressionMode, Type1Blob};
     use fxfs::blob_metadata::BlobFormat;
-    use fxfs::object_handle::WriteObjectHandle;
+    use fxfs::object_handle::{ObjectHandle, WriteObjectHandle};
     use fxfs::object_store::{HandleOptions, ObjectStore};
     use fxfs_make_blob_image::FxBlobBuilder;
     use storage_device::DeviceHolder;

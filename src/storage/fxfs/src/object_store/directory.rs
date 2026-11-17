@@ -16,8 +16,9 @@ use crate::object_store::transaction::{
     LockKey, LockKeys, Mutation, Options, ReservationOptions, Transaction, lock_keys,
 };
 use crate::object_store::{
-    AttributeId, DataObjectHandle, HandleOptions, LocalHandleOwner, ObjectStore,
-    SetExtendedAttributeMode, StoreObjectHandle, TombstoneMode, TrimMode, TrimResult,
+    AttributeId, DataObjectHandle, HandleOptions, HandleOwner, LocalHandleOwner, ObjectStore,
+    ObjectStoreTrait, SetExtendedAttributeMode, StoreObjectHandle, TombstoneMode, TrimMode,
+    TrimResult,
 };
 use anyhow::{Error, anyhow, bail, ensure};
 use fidl_fuchsia_io as fio;
@@ -60,7 +61,7 @@ pub struct LookupEntry {
 }
 
 /// A directory stores name to child object mappings.
-pub struct Directory<S: LocalHandleOwner> {
+pub struct Directory<S: HandleOwner> {
     handle: StoreObjectHandle<S>,
     /// True if the directory has been deleted and is no longer accessible.
     is_deleted: AtomicBool,
@@ -110,7 +111,7 @@ pub(crate) fn decrypt_filename(
 }
 
 #[fxfs_trace::trace]
-impl<S: LocalHandleOwner> Directory<S> {
+impl<S: HandleOwner> Directory<S> {
     fn new(owner: Arc<S>, object_id: u64, dir_type: DirType) -> Self {
         Directory {
             handle: StoreObjectHandle::new(
@@ -172,21 +173,14 @@ impl<S: LocalHandleOwner> Directory<S> {
     /// record.  Returns None if the key is currently unavailable due to the wrapping key being
     /// unavailable.
     pub async fn get_fscrypt_key(&self) -> Result<CipherHolder, Error> {
-        let object_id = self.object_id();
-        let store = self.store();
-        store
-            .key_manager()
-            .get_fscrypt_key(object_id, store.crypt().unwrap().as_ref(), async || {
-                store.get_keys(object_id).await
-            })
-            .await
+        self.store().get_fscrypt_key(self.object_id()).await
     }
 
     pub fn owner(&self) -> &Arc<S> {
         self.handle.owner()
     }
 
-    pub fn store(&self) -> &ObjectStore {
+    pub fn store(&self) -> &S::Store {
         self.handle.store()
     }
 
@@ -207,6 +201,295 @@ impl<S: LocalHandleOwner> Directory<S> {
         *self.dir_type.lock()
     }
 
+    #[trace]
+    pub async fn open(owner: &Arc<S>, object_id: u64) -> Result<Directory<S>, Error> {
+        let store = owner.store();
+        let dir_type = store
+            .tree()
+            .find_map(&ObjectKey::object(object_id), |item| match item.value {
+                ObjectValue::Object { kind: ObjectKind::Directory { dir_type, .. }, .. } => {
+                    Ok(*dir_type)
+                }
+                _ => bail!(FxfsError::NotDir),
+            })
+            .await?
+            .ok_or(FxfsError::NotFound)??;
+        Ok(Directory::new(owner.clone(), object_id, dir_type))
+    }
+
+    /// Opens a directory. The caller is responsible for ensuring that the object exists and is a
+    /// directory.
+    pub fn open_unchecked(owner: Arc<S>, object_id: u64, dir_type: DirType) -> Self {
+        Self::new(owner, object_id, dir_type)
+    }
+
+    /// Returns the object ID and descriptor for the given child, or None if not found. If found,
+    /// also returns a boolean indicating whether or not the parent directory was locked during the
+    /// lookup.
+    #[trace]
+    pub async fn lookup(&self, name: &str) -> Result<Option<(u64, ObjectDescriptor, bool)>, Error> {
+        Ok(self
+            .lookup_ext(name)
+            .await?
+            .map(|entry| (entry.object_id, entry.descriptor, entry.locked)))
+    }
+
+    /// Like lookup, but also returns the key that was found.
+    #[trace]
+    pub async fn lookup_ext(&self, name: &str) -> Result<Option<LookupEntry>, Error> {
+        let _measure =
+            crate::metrics::DurationMeasureScope::new(&crate::metrics::directory_metrics().lookup);
+        if self.is_deleted() {
+            return Ok(None);
+        }
+        let cipher;
+        let proxy_name;
+        // In some cases, we need to iterate over directory entries to find a match.  The code below
+        // finds a starting key and an optional predicate that is used to find a matching entry.
+        // If there is no predicate, we can look for an exact match.
+        let (key, predicate, locked): (_, Option<BoxPredicate<'_>>, _) = if self
+            .dir_type()
+            .is_encrypted()
+        {
+            cipher = self.get_fscrypt_key().await?;
+            match &cipher {
+                CipherHolder::Cipher(cipher) => {
+                    if self.dir_type().is_casefold() {
+                        // We must iterate over all directory entries that have a matching hash code
+                        // until we find a match.
+                        let target_hash_code = cipher.hash_code_casefold(name);
+                        let key = ObjectKey::encrypted_child(
+                            self.object_id(),
+                            vec![],
+                            Some(target_hash_code),
+                        );
+                        (
+                            key,
+                            Some(Box::new(encrypted_casefold_predicate(
+                                cipher.as_ref(),
+                                self.object_id(),
+                                target_hash_code,
+                                name,
+                            ))),
+                            false,
+                        )
+                    } else {
+                        let encrypted_name =
+                            encrypt_filename(cipher.as_ref(), self.object_id(), name)?;
+                        let hash_code = cipher.hash_code(encrypted_name.as_bytes(), name);
+                        (
+                            ObjectKey::encrypted_child(self.object_id(), encrypted_name, hash_code),
+                            None,
+                            false,
+                        )
+                    }
+                }
+                CipherHolder::Unavailable => {
+                    proxy_name = match ProxyFilename::try_from(name) {
+                        Ok(name) => name,
+                        Err(_) => return Ok(None),
+                    };
+                    let (key, predicate) =
+                        self.get_key_and_predicate_for_unavailable_cipher(&proxy_name);
+                    (key, predicate, true)
+                }
+            }
+        } else {
+            match self.dir_type() {
+                DirType::Casefold => {
+                    let target_key = ObjectKey::child(self.object_id(), name, DirType::Casefold);
+                    let target_hash_code = match &target_key.data {
+                        ObjectKeyData::CasefoldChild { hash_code, .. } => *hash_code,
+                        _ => unreachable!(),
+                    };
+                    (
+                        ObjectKey {
+                            object_id: self.object_id(),
+                            data: ObjectKeyData::CasefoldChild {
+                                hash_code: target_hash_code,
+                                name: "".to_string(),
+                            },
+                        },
+                        Some(Box::new(casefold_predicate(
+                            self.object_id(),
+                            target_hash_code,
+                            name,
+                        ))),
+                        false,
+                    )
+                }
+                DirType::LegacyCasefold | DirType::Normal => {
+                    (ObjectKey::child(self.object_id(), name, self.dir_type()), None, false)
+                }
+                DirType::Encrypted(_) | DirType::EncryptedCasefold(_) => {
+                    unreachable!("is_encrypted() was already checked")
+                }
+            }
+        };
+
+        // If the directory is locked, we don't want to use `LMSTree::find` because it caches
+        // results, and if the directory later becomes unlocked, we don't want the cache to yield
+        // entries from when it was locked.
+        if locked || predicate.is_some() {
+            let layer_set = self.store().tree().layer_set();
+            let mut merger = layer_set.merger();
+            let mut iter = merger.query(Query::FullRange(&key)).await?;
+            if let Some(predicate) = predicate {
+                if !self.advance_until(&mut iter, predicate).await? {
+                    return Ok(None);
+                }
+            } else if iter
+                .get()
+                .is_none_or(|item| item.key != &key || matches!(item.value, ObjectValue::None))
+            {
+                return Ok(None);
+            }
+            let item = iter.get().unwrap();
+            match item.value {
+                ObjectValue::Child(ChildValue { object_id, object_descriptor }) => {
+                    Ok(Some(LookupEntry {
+                        object_id: *object_id,
+                        descriptor: object_descriptor.clone(),
+                        key: item.key.clone(),
+                        locked,
+                    }))
+                }
+                _ => Err(anyhow!(FxfsError::Inconsistent)
+                    .context(format!("Unexpected item in lookup: {item:?}"))),
+            }
+        } else {
+            self.store()
+                .tree()
+                .find_map(&key, |item| match item.value {
+                    ObjectValue::Child(ChildValue { object_id, object_descriptor }) => {
+                        Ok(LookupEntry {
+                            object_id: *object_id,
+                            descriptor: *object_descriptor,
+                            key: item.key.clone(),
+                            locked: false,
+                        })
+                    }
+                    _ => Err(anyhow!(FxfsError::Inconsistent)
+                        .context(format!("Unexpected item in lookup: {item:?}",))),
+                })
+                .await?
+                .transpose()
+        }
+    }
+
+    pub async fn get_properties(&self) -> Result<ObjectProperties, Error> {
+        if self.is_deleted() {
+            return Ok(ObjectProperties {
+                refs: 0,
+                allocated_size: 0,
+                data_attribute_size: 0,
+                creation_time: Timestamp::zero(),
+                modification_time: Timestamp::zero(),
+                access_time: Timestamp::zero(),
+                change_time: Timestamp::zero(),
+                sub_dirs: 0,
+                posix_attributes: None,
+                dir_type: DirType::Normal,
+            });
+        }
+
+        let value = self
+            .store()
+            .tree()
+            .find_value(&ObjectKey::object(self.object_id()))
+            .await?
+            .ok_or(FxfsError::NotFound)?;
+        match value {
+            ObjectValue::Object {
+                kind: ObjectKind::Directory { sub_dirs, dir_type },
+                attributes:
+                    ObjectAttributes {
+                        creation_time,
+                        modification_time,
+                        posix_attributes,
+                        access_time,
+                        change_time,
+                        ..
+                    },
+            } => Ok(ObjectProperties {
+                refs: 1,
+                allocated_size: 0,
+                data_attribute_size: 0,
+                creation_time,
+                modification_time,
+                access_time,
+                change_time,
+                sub_dirs,
+                posix_attributes,
+                dir_type,
+            }),
+            _ => bail!(
+                anyhow!(FxfsError::Inconsistent).context("get_properties: Expected object value")
+            ),
+        }
+    }
+
+    /// Skips over directory entries for this directory until `predicate` returns a match.  Returns
+    /// `false` if there is no match.
+    async fn advance_until(
+        &self,
+        iter: &mut MergerIterator<'_, '_, ObjectKey, ObjectValue>,
+        predicate: impl Fn(&ObjectKey) -> ControlFlow<bool>,
+    ) -> Result<bool, Error> {
+        while let Some(item) = iter.get()
+            && matches!(
+                item,
+                ItemRef { key: ObjectKey { object_id, .. }, .. }
+                    if *object_id == self.object_id()
+            )
+        {
+            match item {
+                // Skip deleted items.
+                ItemRef { value: ObjectValue::None, .. } => {}
+                ItemRef { key, .. } => match predicate(key) {
+                    ControlFlow::Continue(()) => {}
+                    ControlFlow::Break(result) => return Ok(result),
+                },
+            }
+            iter.advance().await?
+        }
+        Ok(false)
+    }
+
+    /// Returns the starting key and an optional predicate (where an iteration is required) to be
+    /// used when the cipher is unavailable.
+    fn get_key_and_predicate_for_unavailable_cipher<'a>(
+        &self,
+        proxy_name: &'a ProxyFilename,
+    ) -> (ObjectKey, Option<BoxPredicate<'a>>) {
+        if self.dir_type().is_casefold() {
+            (
+                ObjectKey::encrypted_child(
+                    self.object_id(),
+                    proxy_name.raw_filename().to_vec(),
+                    Some(proxy_name.hash_code as u32),
+                ),
+                proxy_name
+                    .is_truncated()
+                    .then(|| Box::new(long_proxy_prefix_casefold_predicate(&proxy_name)) as Box<_>),
+            )
+        } else {
+            (
+                ObjectKey::encrypted_child(
+                    self.object_id(),
+                    proxy_name.raw_filename().to_vec(),
+                    None,
+                ),
+                proxy_name
+                    .is_truncated()
+                    .then(|| Box::new(long_proxy_prefix_predicate(&proxy_name)) as Box<_>),
+            )
+        }
+    }
+}
+
+#[fxfs_trace::trace]
+impl<S: LocalHandleOwner> Directory<S> {
     /// Enables/disables casefolding. This can only be done on an empty directory.
     pub async fn set_casefold(&self, val: bool) -> Result<(), Error> {
         let dir_type = self.dir_type().with_casefold(val);
@@ -393,28 +676,6 @@ impl<S: LocalHandleOwner> Directory<S> {
         }
     }
 
-    #[trace]
-    pub async fn open(owner: &Arc<S>, object_id: u64) -> Result<Directory<S>, Error> {
-        let store = owner.store();
-        let dir_type = store
-            .tree
-            .find_map(&ObjectKey::object(object_id), |item| match item.value {
-                ObjectValue::Object { kind: ObjectKind::Directory { dir_type, .. }, .. } => {
-                    Ok(*dir_type)
-                }
-                _ => bail!(FxfsError::NotDir),
-            })
-            .await?
-            .ok_or(FxfsError::NotFound)??;
-        Ok(Directory::new(owner.clone(), object_id, dir_type))
-    }
-
-    /// Opens a directory. The caller is responsible for ensuring that the object exists and is a
-    /// directory.
-    pub fn open_unchecked(owner: Arc<S>, object_id: u64, dir_type: DirType) -> Self {
-        Self::new(owner, object_id, dir_type)
-    }
-
     /// Acquires the transaction with the appropriate locks to replace |dst| with |src.0|/|src.1|.
     /// |src| can be None in the case of unlinking |dst| from |self|.
     /// Returns the transaction, as well as the ID and type of the child and the src. If the child
@@ -563,160 +824,6 @@ impl<S: LocalHandleOwner> Directory<S> {
         let layer_set = self.store().tree().layer_set();
         let mut merger = layer_set.merger();
         Ok(self.iter(&mut merger).await?.get().is_some())
-    }
-
-    /// Returns the object ID and descriptor for the given child, or None if not found. If found,
-    /// also returns a boolean indicating whether or not the parent directory was locked during the
-    /// lookup.
-    #[trace]
-    pub async fn lookup(&self, name: &str) -> Result<Option<(u64, ObjectDescriptor, bool)>, Error> {
-        Ok(self
-            .lookup_ext(name)
-            .await?
-            .map(|entry| (entry.object_id, entry.descriptor, entry.locked)))
-    }
-
-    /// Like lookup, but also returns the key that was found.
-    #[trace]
-    pub async fn lookup_ext(&self, name: &str) -> Result<Option<LookupEntry>, Error> {
-        let _measure =
-            crate::metrics::DurationMeasureScope::new(&crate::metrics::directory_metrics().lookup);
-        if self.is_deleted() {
-            return Ok(None);
-        }
-        let cipher;
-        let proxy_name;
-        // In some cases, we need to iterate over directory entries to find a match.  The code below
-        // finds a starting key and an optional predicate that is used to find a matching entry.
-        // If there is no predicate, we can look for an exact match.
-        let (key, predicate, locked): (_, Option<BoxPredicate<'_>>, _) = if self
-            .dir_type()
-            .is_encrypted()
-        {
-            cipher = self.get_fscrypt_key().await?;
-            match &cipher {
-                CipherHolder::Cipher(cipher) => {
-                    if self.dir_type().is_casefold() {
-                        // We must iterate over all directory entries that have a matching hash code
-                        // until we find a match.
-                        let target_hash_code = cipher.hash_code_casefold(name);
-                        let key = ObjectKey::encrypted_child(
-                            self.object_id(),
-                            vec![],
-                            Some(target_hash_code),
-                        );
-                        (
-                            key,
-                            Some(Box::new(encrypted_casefold_predicate(
-                                cipher.as_ref(),
-                                self.object_id(),
-                                target_hash_code,
-                                name,
-                            ))),
-                            false,
-                        )
-                    } else {
-                        let encrypted_name =
-                            encrypt_filename(cipher.as_ref(), self.object_id(), name)?;
-                        let hash_code = cipher.hash_code(encrypted_name.as_bytes(), name);
-                        (
-                            ObjectKey::encrypted_child(self.object_id(), encrypted_name, hash_code),
-                            None,
-                            false,
-                        )
-                    }
-                }
-                CipherHolder::Unavailable => {
-                    proxy_name = match ProxyFilename::try_from(name) {
-                        Ok(name) => name,
-                        Err(_) => return Ok(None),
-                    };
-                    let (key, predicate) =
-                        self.get_key_and_predicate_for_unavailable_cipher(&proxy_name);
-                    (key, predicate, true)
-                }
-            }
-        } else {
-            match self.dir_type() {
-                DirType::Casefold => {
-                    let target_key = ObjectKey::child(self.object_id(), name, DirType::Casefold);
-                    let target_hash_code = match &target_key.data {
-                        ObjectKeyData::CasefoldChild { hash_code, .. } => *hash_code,
-                        _ => unreachable!(),
-                    };
-                    (
-                        ObjectKey {
-                            object_id: self.object_id(),
-                            data: ObjectKeyData::CasefoldChild {
-                                hash_code: target_hash_code,
-                                name: "".to_string(),
-                            },
-                        },
-                        Some(Box::new(casefold_predicate(
-                            self.object_id(),
-                            target_hash_code,
-                            name,
-                        ))),
-                        false,
-                    )
-                }
-                DirType::LegacyCasefold | DirType::Normal => {
-                    (ObjectKey::child(self.object_id(), name, self.dir_type()), None, false)
-                }
-                DirType::Encrypted(_) | DirType::EncryptedCasefold(_) => {
-                    unreachable!("is_encrypted() was already checked")
-                }
-            }
-        };
-
-        // If the directory is locked, we don't want to use `LMSTree::find` because it caches
-        // results, and if the directory later becomes unlocked, we don't want the cache to yield
-        // entries from when it was locked.
-        if locked || predicate.is_some() {
-            let layer_set = self.store().tree().layer_set();
-            let mut merger = layer_set.merger();
-            let mut iter = merger.query(Query::FullRange(&key)).await?;
-            if let Some(predicate) = predicate {
-                if !self.advance_until(&mut iter, predicate).await? {
-                    return Ok(None);
-                }
-            } else if iter
-                .get()
-                .is_none_or(|item| item.key != &key || matches!(item.value, ObjectValue::None))
-            {
-                return Ok(None);
-            }
-            let item = iter.get().unwrap();
-            match item.value {
-                ObjectValue::Child(ChildValue { object_id, object_descriptor }) => {
-                    Ok(Some(LookupEntry {
-                        object_id: *object_id,
-                        descriptor: object_descriptor.clone(),
-                        key: item.key.clone(),
-                        locked,
-                    }))
-                }
-                _ => Err(anyhow!(FxfsError::Inconsistent)
-                    .context(format!("Unexpected item in lookup: {item:?}"))),
-            }
-        } else {
-            self.store()
-                .tree()
-                .find_map(&key, |item| match item.value {
-                    ObjectValue::Child(ChildValue { object_id, object_descriptor }) => {
-                        Ok(LookupEntry {
-                            object_id: *object_id,
-                            descriptor: *object_descriptor,
-                            key: item.key.clone(),
-                            locked: false,
-                        })
-                    }
-                    _ => Err(anyhow!(FxfsError::Inconsistent)
-                        .context(format!("Unexpected item in lookup: {item:?}",))),
-                })
-                .await?
-                .transpose()
-        }
     }
 
     pub async fn create_child_dir(
@@ -1303,61 +1410,6 @@ impl<S: LocalHandleOwner> Directory<S> {
         Ok(())
     }
 
-    pub async fn get_properties(&self) -> Result<ObjectProperties, Error> {
-        if self.is_deleted() {
-            return Ok(ObjectProperties {
-                refs: 0,
-                allocated_size: 0,
-                data_attribute_size: 0,
-                creation_time: Timestamp::zero(),
-                modification_time: Timestamp::zero(),
-                access_time: Timestamp::zero(),
-                change_time: Timestamp::zero(),
-                sub_dirs: 0,
-                posix_attributes: None,
-                dir_type: DirType::Normal,
-            });
-        }
-
-        let value = self
-            .store()
-            .tree()
-            .find_value(&ObjectKey::object(self.object_id()))
-            .await?
-            .ok_or(FxfsError::NotFound)?;
-        match value {
-            ObjectValue::Object {
-                kind: ObjectKind::Directory { sub_dirs, dir_type },
-                attributes:
-                    ObjectAttributes {
-                        creation_time,
-                        modification_time,
-                        posix_attributes,
-                        access_time,
-                        change_time,
-                        ..
-                    },
-            } => Ok(ObjectProperties {
-                refs: 1,
-                allocated_size: 0,
-                data_attribute_size: 0,
-                creation_time,
-                modification_time,
-                access_time,
-                change_time,
-                sub_dirs,
-                posix_attributes,
-                dir_type,
-            }),
-            _ => {
-                bail!(
-                    anyhow!(FxfsError::Inconsistent)
-                        .context("get_properties: Expected object value")
-                )
-            }
-        }
-    }
-
     pub async fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, Error> {
         ensure!(!self.is_deleted(), FxfsError::Deleted);
         self.handle.list_extended_attributes().await
@@ -1464,64 +1516,6 @@ impl<S: LocalHandleOwner> Directory<S> {
 
         self.iter_from_key(merger, &bincode::deserialize(&from).unwrap()).await
     }
-
-    /// Skips over directory entries for this directory until `predicate` returns a match.  Returns
-    /// `false` if there is no match.
-    async fn advance_until(
-        &self,
-        iter: &mut MergerIterator<'_, '_, ObjectKey, ObjectValue>,
-        predicate: impl Fn(&ObjectKey) -> ControlFlow<bool>,
-    ) -> Result<bool, Error> {
-        while let Some(item) = iter.get()
-            && matches!(
-                item,
-                ItemRef { key: ObjectKey { object_id, .. }, .. }
-                    if *object_id == self.object_id()
-            )
-        {
-            match item {
-                // Skip deleted items.
-                ItemRef { value: ObjectValue::None, .. } => {}
-                ItemRef { key, .. } => match predicate(key) {
-                    ControlFlow::Continue(()) => {}
-                    ControlFlow::Break(result) => return Ok(result),
-                },
-            }
-            iter.advance().await?
-        }
-        Ok(false)
-    }
-
-    /// Returns the starting key and an optional predicate (where an iteration is required) to be
-    /// used when the cipher is unavailable.
-    fn get_key_and_predicate_for_unavailable_cipher<'a>(
-        &self,
-        proxy_name: &'a ProxyFilename,
-    ) -> (ObjectKey, Option<BoxPredicate<'a>>) {
-        if self.dir_type().is_casefold() {
-            (
-                ObjectKey::encrypted_child(
-                    self.object_id(),
-                    proxy_name.raw_filename().to_vec(),
-                    Some(proxy_name.hash_code as u32),
-                ),
-                proxy_name
-                    .is_truncated()
-                    .then(|| Box::new(long_proxy_prefix_casefold_predicate(&proxy_name)) as Box<_>),
-            )
-        } else {
-            (
-                ObjectKey::encrypted_child(
-                    self.object_id(),
-                    proxy_name.raw_filename().to_vec(),
-                    None,
-                ),
-                proxy_name
-                    .is_truncated()
-                    .then(|| Box::new(long_proxy_prefix_predicate(&proxy_name)) as Box<_>),
-            )
-        }
-    }
 }
 
 /// Used to find an encrypted casefold entry when the cipher is available.
@@ -1619,7 +1613,7 @@ fn long_proxy_prefix_predicate(
     }
 }
 
-impl<S: LocalHandleOwner> fmt::Debug for Directory<S> {
+impl<S: HandleOwner> fmt::Debug for Directory<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Directory")
             .field("store_id", &self.store().store_object_id())
