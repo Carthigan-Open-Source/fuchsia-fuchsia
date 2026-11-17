@@ -58,6 +58,13 @@
             ]
         },
         {
+            "bug": "https://fxbug.dev/560343570",
+            "path": "src/developer/ffx/lib/uefi_disk/BUILD.bazel",
+            "targets": [
+                "lib"
+            ]
+        },
+        {
             "bug": "https://fxbug.dev/584854611",
             "path": "src/developer/ffx/plugins/assembly/BUILD.bazel",
             "targets": [
