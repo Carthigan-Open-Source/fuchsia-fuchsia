@@ -78,6 +78,7 @@ group("tests") {
     "//src/developer/ffx/plugins/test",
     "//src/developer/ffx/plugins/trace",
     "//src/developer/ffx/plugins/wlan",
+    "agent",
     "driver",
     "echo",
     "efi",
