@@ -3,7 +3,11 @@
 // found in the LICENSE file.
 
 use super::DwSpiDriver;
-use super::spi_device::{DwSpiDevice, INTERRUPT_TIMEOUT, registers};
+use super::spi_device::{
+    DIAG_POWER_DOWN_COUNT, DIAG_POWER_DOWN_FAILURES, DIAG_POWER_UP_COUNT, DIAG_POWER_UP_FAILURES,
+    DIAG_POWERED, DIAG_REASON, DwSpiDevice, INTERRUPT_TIMEOUT, REASON_POWER_RELEASE_FAILED,
+    REASON_POWER_UP_FAILED, registers,
+};
 use fake_clock::FakeClock;
 use fake_gpio::FakeGpio;
 use fake_pdev::FakePDev;
@@ -11,7 +15,10 @@ use fake_pin::FakePinStates;
 use fake_powerdomain::FakePowerDomain;
 use fake_reset::FakeReset;
 use fdf_component::testing::harness::{DriverUnderTest, TestHarness};
-use fdf_component::{Driver, ServiceInstance};
+use fdf_component::{
+    Driver, HealthAlert, HealthCheckError, HealthCheckRequest, HealthCheckResponse,
+    HealthCondition, HealthDiagnosticItem, HealthDiagnosticValue, HealthStatus, ServiceInstance,
+};
 use fdf_fidl;
 use fidl::Serializable;
 use fidl_fuchsia_driver_framework as fdf;
@@ -1809,13 +1816,88 @@ async fn test_transfer_rejected_while_system_suspended() {
     drv.stop().await;
 }
 
+fn find_condition<'a>(
+    conditions: &'a Option<Vec<HealthCondition>>,
+    reason_code: &str,
+) -> Option<&'a HealthCondition> {
+    conditions.as_deref()?.iter().find(|c| c.reason_code.as_deref() == Some(reason_code))
+}
+
+async fn expect_health(
+    started_driver: &DriverUnderTest<'_, DwSpiDriver>,
+    request: HealthCheckRequest,
+    expected_status: HealthStatus,
+    expected_reasons: &[&str],
+) -> HealthCheckResponse {
+    let resp = started_driver.health_check(request).await.expect("health_check failed");
+    let conditions = resp.conditions.as_deref().unwrap_or(&[]);
+    if expected_reasons.is_empty() {
+        assert_eq!(expected_status, HealthStatus::Ok);
+        assert!(conditions.is_empty(), "Unexpected conditions: {conditions:?}");
+    } else {
+        for reason in expected_reasons {
+            let cond = find_condition(&resp.conditions, reason)
+                .unwrap_or_else(|| panic!("Missing condition {reason} in {conditions:?}"));
+            assert_eq!(cond.status, Some(expected_status));
+        }
+        assert_eq!(conditions.len(), expected_reasons.len(), "Conditions: {conditions:?}");
+    }
+    resp
+}
+
+#[track_caller]
+fn expect_condition(
+    resp: &HealthCheckResponse,
+    reason_code: &str,
+    expected_count: u64,
+    expected_reason: &str,
+) {
+    let cond = find_condition(&resp.conditions, reason_code)
+        .unwrap_or_else(|| panic!("Missing condition {reason_code}"));
+    assert_eq!(cond.occurrence_count, Some(expected_count));
+    expect_diag_str(&cond.diagnostics, DIAG_REASON, expected_reason);
+}
+
+#[track_caller]
+fn expect_diag_uint(resp: &HealthCheckResponse, key: &str, expected: u64) {
+    let actual = resp.diagnostics.as_deref().and_then(|items| {
+        items.iter().find_map(|item| match (&*item.key, &item.value) {
+            (k, HealthDiagnosticValue::UintValue(v)) if k == key => Some(*v),
+            _ => None,
+        })
+    });
+    assert_eq!(actual, Some(expected), "diagnostic {key}");
+}
+
+#[track_caller]
+fn expect_diag_bool(resp: &HealthCheckResponse, key: &str, expected: bool) {
+    let actual = resp.diagnostics.as_deref().and_then(|items| {
+        items.iter().find_map(|item| match (&*item.key, &item.value) {
+            (k, HealthDiagnosticValue::BoolValue(v)) if k == key => Some(*v),
+            _ => None,
+        })
+    });
+    assert_eq!(actual, Some(expected), "diagnostic {key}");
+}
+
+#[track_caller]
+fn expect_diag_str(diagnostics: &Option<Vec<HealthDiagnosticItem>>, key: &str, expected: &str) {
+    let actual = diagnostics.as_deref().and_then(|items| {
+        items.iter().find_map(|item| match (&*item.key, &item.value) {
+            (k, HealthDiagnosticValue::StringValue(v)) if k == key => Some(v.as_str()),
+            _ => None,
+        })
+    });
+    assert_eq!(actual, Some(expected), "diagnostic {key}");
+}
+
 #[fuchsia::test]
-async fn test_power_down_failure_forgets_vote_and_skips_mmio() {
+async fn test_power_down_failure_forgets_vote_skips_mmio_and_latches_health() {
     let mut env = RuntimePmEnv::new(InterruptControllerParent::Served);
-    let drv = env.start().await;
+    let mut drv = env.start().await;
 
     // Make power domain Disable fail: the provider keeps the vote, and the driver treats the
-    // controller as unpowered and never retries Disable.
+    // controller as unpowered, never retries Disable, and latches SPI_POWER_RELEASE_FAILED.
     drv.powerdomain.set_disable_error(Some(zx::Status::TIMED_OUT));
     take_log(&drv.log);
 
@@ -1837,7 +1919,36 @@ async fn test_power_down_failure_forgets_vote_and_skips_mmio() {
         write_reg(&drv.mapping, offset, sentinel);
     }
 
-    // Neither system_suspend nor a failed power-up retries Disable or touches MMIO.
+    let alert = drv
+        .started_driver
+        .next_health_alert()
+        .on_timeout(zx::MonotonicDuration::from_seconds(5), || {
+            panic!("Timed out waiting for SelfFault health alert")
+        })
+        .await
+        .expect("Expected SelfFault health alert");
+    match alert {
+        HealthAlert::SelfFault(resp) => {
+            let cond = find_condition(&resp.conditions, REASON_POWER_RELEASE_FAILED)
+                .expect("Missing SPI_POWER_RELEASE_FAILED in alert");
+            assert_eq!(cond.status, Some(HealthStatus::Unhealthy));
+            expect_diag_str(&cond.diagnostics, DIAG_REASON, "disable power domain");
+        }
+        other => panic!("Unexpected health alert: {other:?}"),
+    }
+
+    let resp = expect_health(
+        &drv.started_driver,
+        HealthCheckRequest::Ping,
+        HealthStatus::Unhealthy,
+        &[REASON_POWER_RELEASE_FAILED],
+    )
+    .await;
+    expect_condition(&resp, REASON_POWER_RELEASE_FAILED, 1, "disable power domain");
+    expect_diag_bool(&resp, DIAG_POWERED, false);
+    expect_diag_uint(&resp, DIAG_POWER_DOWN_FAILURES, 1);
+
+    // Neither system_suspend, a failed power-up, nor health_check retries Disable or touches MMIO.
     drv.driver().system_suspend().await.expect("system_suspend failed");
     drv.driver().system_resume(None).await.expect("system_resume failed");
     assert_eq!(drv.powerdomain.disable_calls(), 1);
@@ -1864,10 +1975,17 @@ async fn test_power_down_failure_forgets_vote_and_skips_mmio() {
     assert_eq!(drv.clock_bus.ref_count(), 1);
 
     // Subsequent clean runtime suspend and stop release only the new vote; the leaked vote stays at
-    // 1.
+    // 1 and SPI_POWER_RELEASE_FAILED remains latched while SPI_POWER_UP_FAILED was cleared.
     force_runtime_suspend(drv.device()).await;
     assert_eq!(drv.powerdomain.ref_count(), 1);
     assert_eq!(drv.powerdomain.disable_calls(), 3);
+    expect_health(
+        &drv.started_driver,
+        HealthCheckRequest::Ping,
+        HealthStatus::Unhealthy,
+        &[REASON_POWER_RELEASE_FAILED],
+    )
+    .await;
 
     drv.stop().await;
     assert_eq!(env.powerdomain.ref_count(), 1);
@@ -1914,6 +2032,16 @@ async fn test_system_suspend_release_failure_is_not_fatal() {
     assert!(take_log(&drv.log).is_empty());
     assert!(!drv.clock_bus.enabled());
     assert!(drv.clock_regs.enabled()); // The provider kept the vote.
+
+    let resp = expect_health(
+        &drv.started_driver,
+        HealthCheckRequest::Ping,
+        HealthStatus::Unhealthy,
+        &[REASON_POWER_RELEASE_FAILED],
+    )
+    .await;
+    expect_condition(&resp, REASON_POWER_RELEASE_FAILED, 1, "disable registers clock");
+    expect_diag_uint(&resp, DIAG_POWER_DOWN_FAILURES, 1);
 
     // The next transfer after resume takes fresh votes without retrying the failed Disable.
     drv.clock_regs.set_disable_error(None);
@@ -2018,7 +2146,7 @@ async fn test_clock_disable_failure_keeps_power_domain_and_never_retries() {
     assert_eq!(drv.powerdomain.disable_calls(), 0);
 
     // Case 2: next transfer takes fresh votes, then bus clock Disable fails on runtime suspend,
-    // which also skips PowerDomain::Disable.
+    // which also skips PowerDomain::Disable and updates SPI_POWER_RELEASE_FAILED.
     drv.transfer().await;
     // The leaked registers-clock vote is still counted by the provider (along with the kept domain
     // vote).
@@ -2037,10 +2165,153 @@ async fn test_clock_disable_failure_keeps_power_domain_and_never_retries() {
     assert!(take_log(&drv.log).is_empty());
     drv.clock_bus.set_disable_error(None);
 
+    let resp = expect_health(
+        &drv.started_driver,
+        HealthCheckRequest::Ping,
+        HealthStatus::Unhealthy,
+        &[REASON_POWER_RELEASE_FAILED],
+    )
+    .await;
+    expect_condition(&resp, REASON_POWER_RELEASE_FAILED, 2, "disable bus clock");
+
     // Stopping while unpowered does not retry any leaked vote, and clocks were never disabled
     // without the power domain enabled.
     drv.stop().await;
     assert_eq!(env.powerdomain.disable_calls(), 0);
     assert_eq!(env.clock_regs.disables_without_domain(), 0);
     assert_eq!(env.clock_bus.disables_without_domain(), 0);
+}
+
+#[fuchsia::test]
+async fn test_health_check_power_up_rollback_reset_and_pin_state_failures() {
+    let mut env = RuntimePmEnv::new(InterruptControllerParent::Served);
+    let drv = env.start().await;
+
+    // 1. Healthy Ping at start; non-Ping requests report NotSupported.
+    let resp =
+        expect_health(&drv.started_driver, HealthCheckRequest::Ping, HealthStatus::Ok, &[]).await;
+    expect_diag_bool(&resp, DIAG_POWERED, true);
+    expect_diag_uint(&resp, DIAG_POWER_UP_COUNT, 1);
+    expect_diag_uint(&resp, DIAG_POWER_DOWN_COUNT, 0);
+    expect_diag_uint(&resp, DIAG_POWER_UP_FAILURES, 0);
+    expect_diag_uint(&resp, DIAG_POWER_DOWN_FAILURES, 0);
+    assert_eq!(
+        drv.started_driver.health_check(HealthCheckRequest::Deep).await,
+        Err(HealthCheckError::NotSupported)
+    );
+
+    force_runtime_suspend(drv.device()).await;
+
+    // 2. Power-up failure on registers clock Enable with clean rollback latches only
+    // SPI_POWER_UP_FAILED.
+    drv.clock_regs.set_enable_error(Some(zx::Status::IO));
+    let res = drv.client.exchange_vector(0, vec![1u8]).await.expect("FIDL call failed");
+    assert_eq!(res.unwrap_err(), zx::Status::IO);
+    drv.clock_regs.set_enable_error(None);
+    assert_eq!(drv.powerdomain.ref_count(), 0);
+    assert_eq!(drv.clock_bus.ref_count(), 0);
+
+    let resp = expect_health(
+        &drv.started_driver,
+        HealthCheckRequest::Ping,
+        HealthStatus::Unhealthy,
+        &[REASON_POWER_UP_FAILED],
+    )
+    .await;
+    expect_condition(&resp, REASON_POWER_UP_FAILED, 1, "enable registers clock");
+    expect_diag_uint(&resp, DIAG_POWER_UP_FAILURES, 1);
+
+    // 3. Reset toggle failure also rolls back votes and increments SPI_POWER_UP_FAILED.
+    drv.reset.set_toggle_error(Some(zx::Status::BAD_STATE));
+    let res = drv.client.exchange_vector(0, vec![1u8]).await.expect("FIDL call failed");
+    assert_eq!(res.unwrap_err(), zx::Status::BAD_STATE);
+    drv.reset.set_toggle_error(None);
+    assert_eq!(drv.powerdomain.ref_count(), 0);
+    assert_eq!(drv.clock_regs.ref_count(), 0);
+    let resp = expect_health(
+        &drv.started_driver,
+        HealthCheckRequest::Ping,
+        HealthStatus::Unhealthy,
+        &[REASON_POWER_UP_FAILED],
+    )
+    .await;
+    expect_condition(&resp, REASON_POWER_UP_FAILED, 2, "toggle reset");
+    expect_diag_uint(&resp, DIAG_POWER_UP_FAILURES, 2);
+
+    // 4. Default pin-state failure combined with a rollback Disable failure latches both
+    // SPI_POWER_UP_FAILED and SPI_POWER_RELEASE_FAILED.
+    drv.pin_states_no_sleep.set_state_error("default", Some(zx::Status::IO));
+    drv.powerdomain.set_disable_error(Some(zx::Status::TIMED_OUT));
+    let res = drv.client.exchange_vector(0, vec![1u8]).await.expect("FIDL call failed");
+    assert_eq!(res.unwrap_err(), zx::Status::IO);
+    drv.pin_states_no_sleep.set_state_error("default", None);
+    drv.powerdomain.set_disable_error(None);
+    assert_eq!(drv.powerdomain.ref_count(), 1);
+
+    let resp = expect_health(
+        &drv.started_driver,
+        HealthCheckRequest::Ping,
+        HealthStatus::Unhealthy,
+        &[REASON_POWER_UP_FAILED, REASON_POWER_RELEASE_FAILED],
+    )
+    .await;
+    expect_condition(&resp, REASON_POWER_UP_FAILED, 3, "select default pin state");
+    expect_condition(&resp, REASON_POWER_RELEASE_FAILED, 1, "disable power domain");
+    expect_diag_uint(&resp, DIAG_POWER_UP_FAILURES, 3);
+    expect_diag_uint(&resp, DIAG_POWER_DOWN_FAILURES, 1);
+
+    // 5. A successful transfer clears SPI_POWER_UP_FAILED while keeping SPI_POWER_RELEASE_FAILED.
+    drv.transfer().await;
+    expect_health(
+        &drv.started_driver,
+        HealthCheckRequest::Ping,
+        HealthStatus::Unhealthy,
+        &[REASON_POWER_RELEASE_FAILED],
+    )
+    .await;
+
+    // 6. Failing to release the interrupt controller power domain vote on power-down also updates
+    // SPI_POWER_RELEASE_FAILED while still disabling the controller's own power domain.
+    drv.interrupt_controller.set_disable_error(Some(zx::Status::IO));
+    force_runtime_suspend(drv.device()).await;
+    drv.interrupt_controller.set_disable_error(None);
+    let resp = expect_health(
+        &drv.started_driver,
+        HealthCheckRequest::Ping,
+        HealthStatus::Unhealthy,
+        &[REASON_POWER_RELEASE_FAILED],
+    )
+    .await;
+    expect_condition(
+        &resp,
+        REASON_POWER_RELEASE_FAILED,
+        2,
+        "disable interrupt controller power domain",
+    );
+    expect_diag_uint(&resp, DIAG_POWER_DOWN_FAILURES, 2);
+
+    drv.stop().await;
+}
+
+#[fuchsia::test]
+async fn test_sleep_pin_state_error_latches_power_release_failed() {
+    let mut env = RuntimePmEnv::new(InterruptControllerParent::Absent);
+    env.pin_states_no_sleep.set_state_error("sleep", Some(zx::Status::IO));
+    let drv = env.start().await;
+
+    force_runtime_suspend(drv.device()).await;
+    // Votes were still released despite the sleep pin-state failure.
+    drv.assert_votes_released();
+
+    let resp = expect_health(
+        &drv.started_driver,
+        HealthCheckRequest::Ping,
+        HealthStatus::Unhealthy,
+        &[REASON_POWER_RELEASE_FAILED],
+    )
+    .await;
+    expect_condition(&resp, REASON_POWER_RELEASE_FAILED, 1, "select sleep pin state");
+    expect_diag_uint(&resp, DIAG_POWER_DOWN_FAILURES, 1);
+
+    drv.stop().await;
 }

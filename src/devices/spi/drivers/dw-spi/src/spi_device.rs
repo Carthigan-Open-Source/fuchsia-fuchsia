@@ -2,7 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fdf_component::DriverError;
+use fdf_component::{
+    DriverError, HealthAlertLatch, HealthCheckError, HealthCheckRequest, HealthCheckResponse,
+    HealthCheckResult, HealthCondition, HealthDiagnosticItem, HealthStatus, diag_bool, diag_str,
+    diag_uint,
+};
 use fidl_next::{Request, Responder};
 use fidl_next_fuchsia_hardware_clock as fclock;
 use fidl_next_fuchsia_hardware_gpio as fgpio;
@@ -27,7 +31,7 @@ use mmio::vmo::VmoMemory;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use zx::Status;
@@ -49,6 +53,19 @@ const AUTOSUSPEND_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_mil
 /// that they are not timing sensitive, and enable it explicitly with `set_autosuspend_delay()`.
 const DEFAULT_AUTOSUSPEND_DELAY: Option<zx::MonotonicDuration> =
     if cfg!(test) { None } else { Some(AUTOSUSPEND_DELAY) };
+
+/// Health condition reason code latched when powering up the controller fails.
+pub const REASON_POWER_UP_FAILED: &str = "SPI_POWER_UP_FAILED";
+/// Health condition reason code latched when releasing a power resource fails.
+pub const REASON_POWER_RELEASE_FAILED: &str = "SPI_POWER_RELEASE_FAILED";
+
+/// Health diagnostic keys.
+pub const DIAG_POWERED: &str = "powered";
+pub const DIAG_POWER_UP_COUNT: &str = "power_up_count";
+pub const DIAG_POWER_DOWN_COUNT: &str = "power_down_count";
+pub const DIAG_POWER_UP_FAILURES: &str = "power_up_failures";
+pub const DIAG_POWER_DOWN_FAILURES: &str = "power_down_failures";
+pub const DIAG_REASON: &str = "reason";
 
 /// Pin states selected on power-up and power-down.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,6 +105,37 @@ pub struct DwSpiResources {
 pub struct DwSpiTiming {
     pub max_bus_clock_hz: u64,
     pub rx_sample_delay_ns: u64,
+}
+
+/// Runtime PM state and transition counters, read by `health_check()` without waiting for a
+/// transfer or a power transition (see the invariant on `DwSpiDevice::inner`). It is only
+/// modified with the device mutex held, and `powered` uses release/acquire ordering so lock-free
+/// readers observe updated transition counters (and any latched fault) once a transition finishes.
+#[derive(Default)]
+struct RuntimePmState {
+    powered: AtomicBool,
+    irq_controller_vote: AtomicBool,
+    power_up_count: AtomicU64,
+    power_down_count: AtomicU64,
+    power_up_failures: AtomicU64,
+    power_down_failures: AtomicU64,
+}
+
+impl RuntimePmState {
+    fn increment(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn diagnostics(&self) -> Vec<HealthDiagnosticItem> {
+        let powered = self.powered.load(Ordering::Acquire);
+        vec![
+            diag_bool(DIAG_POWERED, powered),
+            diag_uint(DIAG_POWER_UP_COUNT, self.power_up_count.load(Ordering::Relaxed)),
+            diag_uint(DIAG_POWER_DOWN_COUNT, self.power_down_count.load(Ordering::Relaxed)),
+            diag_uint(DIAG_POWER_UP_FAILURES, self.power_up_failures.load(Ordering::Relaxed)),
+            diag_uint(DIAG_POWER_DOWN_FAILURES, self.power_down_failures.load(Ordering::Relaxed)),
+        ]
+    }
 }
 
 /// The resources acquired so far by a power-up, in power-up order.
@@ -142,10 +190,10 @@ struct DwSpiDeviceInner {
     resources: DwSpiResources,
     registered_vmos: HashMap<u32, RegisteredVmo>,
     loopback_registered_vmos: HashMap<u32, RegisteredVmo>,
-    // Whether the power domain, clock and interrupt controller votes are held (`powered()`).
-    powered: Arc<AtomicBool>,
-    // Whether the interrupt controller vote is held.
-    irq_controller_vote: bool,
+    // Whether the power domain, clock and interrupt controller votes are held (`powered()`),
+    // whether the interrupt controller vote is held, and the power transition counters.
+    runtime_pm: Arc<RuntimePmState>,
+    health_latch: HealthAlertLatch,
     // Set between system suspend and resume. Transfers are rejected rather than powering the
     // controller up while the system suspends.
     system_suspended: bool,
@@ -175,8 +223,9 @@ pub struct DwSpiDevice {
     inner: Arc<Mutex<DwSpiDeviceInner>>,
     // The driver's scope on the fuchsia-async executor, which runs the autosuspend timer.
     scope: fasync::ScopeHandle,
-    #[cfg_attr(not(test), expect(dead_code))]
-    powered: Arc<AtomicBool>,
+    // Shared with `inner`, read by `health_check()` without taking the mutex.
+    runtime_pm: Arc<RuntimePmState>,
+    health_latch: HealthAlertLatch,
 }
 
 /// Access to a powered controller for the duration of a transfer. Arms the autosuspend timer when
@@ -212,18 +261,35 @@ impl DwSpiDevice {
         interrupt: zx::Interrupt,
         resources: DwSpiResources,
         scope: fasync::ScopeHandle,
+        health_latch: HealthAlertLatch,
     ) -> Self {
-        let powered = Arc::new(AtomicBool::new(false));
+        let runtime_pm = Arc::new(RuntimePmState::default());
         Self {
             inner: Arc::new(Mutex::new(DwSpiDeviceInner::new(
                 mmio,
                 cs_gpio,
                 interrupt,
                 resources,
-                powered.clone(),
+                runtime_pm.clone(),
+                health_latch.clone(),
             ))),
             scope,
-            powered,
+            runtime_pm,
+            health_latch,
+        }
+    }
+
+    pub fn health_check(&self, request: HealthCheckRequest) -> HealthCheckResult {
+        match request {
+            HealthCheckRequest::Ping => {
+                let mut response = HealthCheckResponse {
+                    diagnostics: Some(self.runtime_pm.diagnostics()),
+                    conditions: None,
+                };
+                self.health_latch.merge_into(&mut response);
+                Ok(response)
+            }
+            _ => Err(HealthCheckError::NotSupported),
         }
     }
 
@@ -253,8 +319,9 @@ impl DwSpiDevice {
     }
 
     /// Powers the controller down for system suspend. This never fails: even on failure the
-    /// controller is no longer considered powered. Failing suspend would make the driver host stop
-    /// the driver for no benefit, so the failure is only logged.
+    /// controller is no longer considered powered, and any failed release is surfaced in
+    /// `health_check` as `SPI_POWER_RELEASE_FAILED`. Failing suspend would make the driver host
+    /// stop the driver for no benefit, so the failure is only logged.
     pub async fn suspend(&self) {
         let mut inner = self.inner.lock().await;
         inner.system_suspended = true;
@@ -284,7 +351,7 @@ impl DwSpiDevice {
 
     #[cfg(test)]
     pub fn is_powered(&self) -> bool {
-        self.powered.load(Ordering::Acquire)
+        self.runtime_pm.powered.load(Ordering::Acquire)
     }
 
     /// Locks the device and makes sure that the controller is powered, cancelling any pending
@@ -349,7 +416,8 @@ impl DwSpiDeviceInner {
         cs_gpio: Option<fidl_next::Client<fgpio::Gpio>>,
         interrupt: zx::Interrupt,
         resources: DwSpiResources,
-        powered: Arc<AtomicBool>,
+        runtime_pm: Arc<RuntimePmState>,
+        health_latch: HealthAlertLatch,
     ) -> Self {
         let pin_states_without_sleep = vec![false; resources.pin_states.len()];
         Self {
@@ -361,8 +429,8 @@ impl DwSpiDeviceInner {
             resources,
             registered_vmos: HashMap::new(),
             loopback_registered_vmos: HashMap::new(),
-            powered,
-            irq_controller_vote: false,
+            runtime_pm,
+            health_latch,
             system_suspended: false,
             stopped: false,
             pin_states_without_sleep,
@@ -385,24 +453,46 @@ impl DwSpiDeviceInner {
         if self.powered() { self.power_down().await } else { Ok(()) }
     }
 
+    fn record_power_up_failure(&self, reason: &'static str) {
+        RuntimePmState::increment(&self.runtime_pm.power_up_failures);
+        self.health_latch.raise(HealthCondition {
+            status: Some(HealthStatus::Unhealthy),
+            reason_code: Some(REASON_POWER_UP_FAILED.to_string()),
+            message: Some("Failed to power up SPI controller".to_string()),
+            diagnostics: Some(vec![diag_str(DIAG_REASON, reason)]),
+            ..Default::default()
+        });
+    }
+
+    fn record_power_release_failure(&self, reason: &'static str) {
+        RuntimePmState::increment(&self.runtime_pm.power_down_failures);
+        self.health_latch.raise(HealthCondition {
+            status: Some(HealthStatus::Unhealthy),
+            reason_code: Some(REASON_POWER_RELEASE_FAILED.to_string()),
+            message: Some("Failed to release SPI controller power resource".to_string()),
+            diagnostics: Some(vec![diag_str(DIAG_REASON, reason)]),
+            ..Default::default()
+        });
+    }
+
     /// Whether the power domain, clock and interrupt controller votes are held. The provider keeps
     /// a single reference count per resource, so votes are only taken or released when this
     /// changes. The controller registers must not be accessed while this is false.
     fn powered(&self) -> bool {
-        self.powered.load(Ordering::Relaxed)
+        self.runtime_pm.powered.load(Ordering::Relaxed)
     }
 
     fn set_powered(&self, powered: bool) {
-        self.powered.store(powered, Ordering::Release);
+        self.runtime_pm.powered.store(powered, Ordering::Release);
     }
 
     /// Whether the interrupt controller vote is currently held.
     fn interrupt_controller_voted(&self) -> bool {
-        self.irq_controller_vote
+        self.runtime_pm.irq_controller_vote.load(Ordering::Relaxed)
     }
 
-    fn set_interrupt_controller_voted(&mut self, voted: bool) {
-        self.irq_controller_vote = voted;
+    fn set_interrupt_controller_voted(&self, voted: bool) {
+        self.runtime_pm.irq_controller_vote.store(voted, Ordering::Relaxed);
     }
 
     /// Selects `state` on every pin controller, continuing past failures. Returns the first error.
@@ -481,42 +571,42 @@ impl DwSpiDeviceInner {
         Ok(())
     }
 
-    /// Takes the power resources and selects the default pin state, returning the stage reached on
-    /// failure so that acquired votes can be rolled back.
-    async fn acquire_resources(&mut self) -> Result<(), (Status, PowerStage)> {
+    /// Takes the power resources and selects the default pin state, returning the failed action
+    /// and the stage reached on failure so that acquired votes can be rolled back.
+    async fn acquire_resources(&mut self) -> Result<(), (Status, &'static str, PowerStage)> {
         check_fidl(self.resources.powerdomain.enable().await, "enable power domain")
-            .map_err(|s| (s, PowerStage::Off))?;
+            .map_err(|s| (s, "enable power domain", PowerStage::Off))?;
 
         if let Some(interrupt_controller) = &self.resources.interrupt_controller {
             check_fidl(
                 interrupt_controller.enable().await,
                 "enable interrupt controller power domain",
             )
-            .map_err(|s| (s, PowerStage::Domain))?;
+            .map_err(|s| (s, "enable interrupt controller power domain", PowerStage::Domain))?;
             self.set_interrupt_controller_voted(true);
         }
 
         // Enable the SPI functional clock ("bus") before the APB registers clock ("registers").
         check_fidl(self.resources.clock_bus.enable().await, "enable bus clock")
-            .map_err(|s| (s, PowerStage::InterruptController))?;
+            .map_err(|s| (s, "enable bus clock", PowerStage::InterruptController))?;
 
         check_fidl(self.resources.clock_regs.enable().await, "enable registers clock")
-            .map_err(|s| (s, PowerStage::BusClock))?;
+            .map_err(|s| (s, "enable registers clock", PowerStage::BusClock))?;
 
         check_fidl(self.resources.reset.toggle().await, "toggle reset")
-            .map_err(|s| (s, PowerStage::RegistersClock))?;
+            .map_err(|s| (s, "toggle reset", PowerStage::RegistersClock))?;
 
         self.select_pin_states(PinState::Default)
             .await
-            .map_err(|s| (s, PowerStage::RegistersClock))?;
+            .map_err(|s| (s, "select default pin state", PowerStage::RegistersClock))?;
         Ok(())
     }
 
     /// Releases the resources up to and including `stage`, in reverse power-up order, without
     /// retries. Every resource is released even if releasing another one fails, except that the
     /// power domain is not disabled if disabling a clock failed (so the domain never powers off
-    /// under a still-prepared clock). Returns the first error.
-    async fn release_resources(&mut self, stage: PowerStage) -> Result<(), Status> {
+    /// under a still-prepared clock). Returns the first error and its action description.
+    async fn release_resources(&mut self, stage: PowerStage) -> Result<(), (Status, &'static str)> {
         let mut result = Ok(());
         let mut clock_disable_failed = false;
         if stage >= PowerStage::RegistersClock
@@ -524,14 +614,14 @@ impl DwSpiDeviceInner {
                 check_fidl(self.resources.clock_regs.disable().await, "disable registers clock")
         {
             clock_disable_failed = true;
-            result = result.and(Err(s));
+            result = result.and(Err((s, "disable registers clock")));
         }
         if stage >= PowerStage::BusClock
             && let Err(s) =
                 check_fidl(self.resources.clock_bus.disable().await, "disable bus clock")
         {
             clock_disable_failed = true;
-            result = result.and(Err(s));
+            result = result.and(Err((s, "disable bus clock")));
         }
         if stage >= PowerStage::InterruptController && self.interrupt_controller_voted() {
             self.set_interrupt_controller_voted(false);
@@ -541,7 +631,7 @@ impl DwSpiDeviceInner {
                     "disable interrupt controller power domain",
                 )
             {
-                result = result.and(Err(s));
+                result = result.and(Err((s, "disable interrupt controller power domain")));
             }
         }
         // Never disable the power domain while a clock vote is still held.
@@ -550,7 +640,7 @@ impl DwSpiDeviceInner {
             && let Err(s) =
                 check_fidl(self.resources.powerdomain.disable().await, "disable power domain")
         {
-            result = result.and(Err(s));
+            result = result.and(Err((s, "disable power domain")));
         }
         result
     }
@@ -562,15 +652,19 @@ impl DwSpiDeviceInner {
         if self.powered() {
             return Ok(());
         }
-        if let Err((status, stage)) = self.acquire_resources().await {
-            if let Err(rollback_err) = self.release_resources(stage).await {
+        if let Err((status, failed_action, stage)) = self.acquire_resources().await {
+            self.record_power_up_failure(failed_action);
+            if let Err((rollback_err, rollback_action)) = self.release_resources(stage).await {
                 warn!("Failed to roll back power-up: {rollback_err}");
+                self.record_power_release_failure(rollback_action);
             }
             return Err(status);
         }
 
         // Register state is lost while the power domain is off, so always reinitialize.
         self.init_registers();
+        RuntimePmState::increment(&self.runtime_pm.power_up_count);
+        self.health_latch.clear(REASON_POWER_UP_FAILED);
         self.set_powered(true);
         Ok(())
     }
@@ -585,7 +679,10 @@ impl DwSpiDeviceInner {
             return Ok(());
         }
 
-        let pin_result = self.select_pin_states(PinState::Sleep).await;
+        let pin_result = self
+            .select_pin_states(PinState::Sleep)
+            .await
+            .map_err(|s| (s, "select sleep pin state"));
 
         // Mask all interrupts, disable the SPI peripheral and stop the serial clock so that nothing
         // is left asserted towards the interrupt controller while power is removed.
@@ -593,10 +690,17 @@ impl DwSpiDeviceInner {
         self.mmio.ssi_enr_mut().write(registers::SsiEnr::from_raw(0));
         self.mmio.baudr_mut().write(registers::Baudr::from_raw(0));
 
-        // From here on the registers must not be touched.
+        // From here on the registers must not be touched. Update counters and latch any release
+        // fault before clearing `powered` so lock-free `health_check()` never observes
+        // `powered == false` with stale counters or before the fault is latched.
         let release_result = self.release_resources(PowerStage::RegistersClock).await;
+        let result = pin_result.and(release_result);
+        RuntimePmState::increment(&self.runtime_pm.power_down_count);
+        if let Err((_, failed_action)) = result {
+            self.record_power_release_failure(failed_action);
+        }
         self.set_powered(false);
-        pin_result.and(release_result)
+        result.map_err(|(status, _)| status)
     }
 
     fn get_sckdv_rsd(timing: DwSpiTiming, parent_clock_hz: u64) -> Result<(u32, u32), Status> {

@@ -54,6 +54,7 @@ fuchsia_rust_driver("dw-spi-driver") {
     "//sdk/lib/driver/resource/rust:fdf_resource",
     "//sdk/lib/driver/runtime/rust",
     "//sdk/rust/zx",
+    "//src/lib/diagnostics/inspect/rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fidl/rust_next/fidl_next",
     "//src/lib/fuchsia-async",

@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 
 use fdf_component::{
-    Driver, DriverContext, DriverError, Node, NodeBuilder, ServiceOffer, driver_register,
+    Driver, DriverContext, DriverError, HealthCheckInspect, HealthCheckRequest, HealthCheckResult,
+    Node, NodeBuilder, ServiceOffer, driver_register,
 };
 use fdf_metadata::MetadataServer;
 use fdf_power::PowerExt;
@@ -19,10 +20,12 @@ use fidl_next_fuchsia_hardware_spiimpl as fspi_impl;
 use fspi_businfo::SpiBusMetadata;
 use fuchsia_async as fasync;
 use fuchsia_component::server::ServiceFs;
+use fuchsia_inspect::Inspector;
 use futures::StreamExt;
 use log::{error, info, warn};
 use pdev::{PdevExt, PlatformDevice};
 use serde::Deserialize;
+use std::sync::Arc;
 use zx::Status;
 
 mod spi_device;
@@ -47,6 +50,10 @@ struct DwSpiDriver {
     _node: Node,
     _scope: fasync::Scope,
     _businfo_server: Option<MetadataServer>,
+    /// Held to keep the Inspect data published.
+    #[expect(dead_code)]
+    inspector: Inspector,
+    health_inspect: Arc<HealthCheckInspect>,
     device: DwSpiDevice,
 }
 
@@ -153,6 +160,14 @@ impl Driver for DwSpiDriver {
 
         let scope = fasync::Scope::new_with_name(Self::NAME);
 
+        let inspector = Inspector::default();
+        if let Err(e) = context.publish_inspect(&inspector, scope.to_handle()) {
+            warn!("Failed to publish inspect: {e}");
+        }
+        let health_inspect = Arc::new(HealthCheckInspect::new(inspector.root()));
+        let health_latch = context.health_alert_latch();
+        health_latch.set_inspect(health_inspect.clone());
+
         let device = DwSpiDevice::new(
             pdev.map_mmio_by_id(0).await?,
             cs_gpio,
@@ -166,6 +181,7 @@ impl Driver for DwSpiDriver {
                 pin_states,
             },
             scope.to_handle(),
+            health_latch,
         );
 
         let timing =
@@ -188,7 +204,14 @@ impl Driver for DwSpiDriver {
 
         info!("dw-spi driver initialized successfully");
 
-        Ok(Self { _node: node, _scope: scope, _businfo_server: businfo_server, device })
+        Ok(Self {
+            _node: node,
+            _scope: scope,
+            _businfo_server: businfo_server,
+            inspector,
+            health_inspect,
+            device,
+        })
     }
 
     async fn stop(&self) {
@@ -205,6 +228,12 @@ impl Driver for DwSpiDriver {
     async fn system_resume(&self, _lease: Option<zx::EventPair>) -> Result<(), DriverError> {
         self.device.resume().await;
         Ok(())
+    }
+
+    async fn health_check(&self, request: HealthCheckRequest) -> HealthCheckResult {
+        let result = self.device.health_check(request);
+        self.health_inspect.record(request, &result);
+        result
     }
 }
 
