@@ -4,10 +4,50 @@
 
 #include <lib/trace/event.h>
 
+#include <algorithm>
+#include <bit>
+
 #include "src/devices/usb/drivers/dwc3/dwc3-regs.h"
 #include "src/devices/usb/drivers/dwc3/dwc3.h"
 
 namespace dwc3 {
+
+namespace {
+
+// The valid range of `DEPCFG.bInterval_m1` is 0..13: the core's microframe counter (`DSTS.SOFFN`)
+// is 14 bits wide, so periodic intervals of 2^14 or 2^15 microframes cannot be tracked.
+constexpr uint8_t kMaxDepcfgIntervalM1 = 13;
+
+// Converts a USB endpoint descriptor's `bInterval` value into the 0-based `bInterval_m1` exponent
+// expected by DWC3 `DEPCFG` Parameter 1 bits [23:16] ($2^{\text{bInterval\_m1}}$ frames or
+// microframes).
+uint8_t ComputeDepcfgInterval(fuchsia_hardware_usb_descriptor::EndpointType ep_type,
+                              uint8_t interval, fuchsia_hardware_usb_descriptor::UsbSpeed speed) {
+  using fuchsia_hardware_usb_descriptor::EndpointType;
+  using fuchsia_hardware_usb_descriptor::UsbSpeed;
+
+  switch (ep_type) {
+    case EndpointType::kIsochronous:
+      return interval > 0 ? std::min<uint8_t>(interval - 1, kMaxDepcfgIntervalM1) : 0;
+    case EndpointType::kInterrupt:
+      if (interval == 0) {
+        return 0;
+      }
+      if (speed == UsbSpeed::kFull || speed == UsbSpeed::kLow) {
+        // Full/Low-speed interrupt `bInterval` is specified in linear 1 ms frames (1..255).
+        // Pick the largest power-of-two frame interval <= `interval`.
+        return static_cast<uint8_t>(std::bit_width(interval) - 1);
+      }
+      // High/Super/EnhancedSuper interrupt `bInterval` is 1-based exponent (1..16).
+      return std::min<uint8_t>(interval - 1, kMaxDepcfgIntervalM1);
+    case EndpointType::kControl:
+    case EndpointType::kBulk:
+    default:
+      return 0;
+  }
+}
+
+}  // namespace
 
 static constexpr uint32_t kEarlyLoopExitCount = 100000;
 
@@ -78,7 +118,7 @@ void Dwc3::CmdEpSetConfig(const Endpoint& ep, bool modify) {
   DEPCFG_DEPCMDPAR1::Get(ep_num)
       .FromValue(0)
       .set_EP_NUMBER(ep_num)
-      .set_INTERVAL(ep.interval)
+      .set_INTERVAL(ComputeDepcfgInterval(ep.type, ep.interval, connection_speed_))
       .set_XFER_NOT_READY_EN(1)
       .set_XFER_COMPLETE_EN(1)
       // Only pertinent if we're allowing multiple TRBs per transfer.

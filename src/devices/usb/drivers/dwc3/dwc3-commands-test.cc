@@ -97,6 +97,78 @@ TEST_F(Dwc3CommandsTest, CmdEpSetConfig) {
   EXPECT_EQ(depcfg1_val_.load(), expected_par1);
 }
 
+TEST_F(Dwc3CommandsTest, CmdEpSetConfigInterval) {
+  MockDepCmd(2);
+
+  dut_.RunInEnvironmentTypeContext([&](Environment& env) {
+    auto& depcfg1 = env.reg_region()[DEPCFG_DEPCMDPAR1::Get(2).addr()];
+    depcfg1.SetWriteCallback(
+        [this](uint64_t val_raw) { depcfg1_val_.store(static_cast<uint32_t>(val_raw)); });
+  });
+
+  struct IntervalCase {
+    fdescriptor::UsbSpeed speed;
+    fdescriptor::EndpointType type;
+    uint16_t max_packet_size;
+    uint8_t interval;
+    uint32_t expected_interval_m1;
+  };
+  constexpr IntervalCase kCases[] = {
+      // High-Speed / SuperSpeed interrupt: 1-based exponent, so bInterval_m1 = bInterval - 1.
+      // bInterval = 0 must not underflow, and bInterval >= 15 (2^14+ microframes) exceeds the
+      // 14-bit microframe counter and clamps to 13.
+      {fdescriptor::UsbSpeed::kSuper, fdescriptor::EndpointType::kInterrupt, 512, 0, 0},
+      {fdescriptor::UsbSpeed::kSuper, fdescriptor::EndpointType::kInterrupt, 512, 1, 0},
+      {fdescriptor::UsbSpeed::kHigh, fdescriptor::EndpointType::kInterrupt, 512, 4, 3},
+      {fdescriptor::UsbSpeed::kSuper, fdescriptor::EndpointType::kInterrupt, 512, 14, 13},
+      {fdescriptor::UsbSpeed::kSuper, fdescriptor::EndpointType::kInterrupt, 512, 15, 13},
+      {fdescriptor::UsbSpeed::kSuper, fdescriptor::EndpointType::kInterrupt, 512, 16, 13},
+      {fdescriptor::UsbSpeed::kSuper, fdescriptor::EndpointType::kInterrupt, 512, 255, 13},
+
+      // Full-Speed / Low-Speed interrupt: linear 1 ms frame count, so bInterval_m1 =
+      // floor(log2(bInterval)), e.g. 10 -> 3 (8 frames) and 255 -> 7 (128 frames).
+      {fdescriptor::UsbSpeed::kFull, fdescriptor::EndpointType::kInterrupt, 64, 0, 0},
+      {fdescriptor::UsbSpeed::kFull, fdescriptor::EndpointType::kInterrupt, 64, 1, 0},
+      {fdescriptor::UsbSpeed::kFull, fdescriptor::EndpointType::kInterrupt, 64, 10, 3},
+      {fdescriptor::UsbSpeed::kFull, fdescriptor::EndpointType::kInterrupt, 64, 255, 7},
+      {fdescriptor::UsbSpeed::kLow, fdescriptor::EndpointType::kInterrupt, 8, 255, 7},
+
+      // Isochronous: 1-based exponent at every speed, clamped to 13.
+      {fdescriptor::UsbSpeed::kHigh, fdescriptor::EndpointType::kIsochronous, 1024, 0, 0},
+      {fdescriptor::UsbSpeed::kHigh, fdescriptor::EndpointType::kIsochronous, 1024, 1, 0},
+      {fdescriptor::UsbSpeed::kFull, fdescriptor::EndpointType::kIsochronous, 1023, 4, 3},
+      {fdescriptor::UsbSpeed::kSuper, fdescriptor::EndpointType::kIsochronous, 1024, 14, 13},
+      {fdescriptor::UsbSpeed::kSuper, fdescriptor::EndpointType::kIsochronous, 1024, 16, 13},
+      {fdescriptor::UsbSpeed::kSuper, fdescriptor::EndpointType::kIsochronous, 1024, 255, 13},
+
+      // Bulk with a non-zero bInterval (e.g. a High-Speed NAK rate) must still program 0.
+      {fdescriptor::UsbSpeed::kHigh, fdescriptor::EndpointType::kBulk, 512, 4, 0},
+      {fdescriptor::UsbSpeed::kHigh, fdescriptor::EndpointType::kBulk, 512, 255, 0},
+  };
+
+  for (const IntervalCase& test_case : kCases) {
+    SCOPED_TRACE(testing::Message() << "speed=" << fidl::ToUnderlying(test_case.speed)
+                                    << " type=" << +fidl::ToUnderlying(test_case.type)
+                                    << " bInterval=" << +test_case.interval);
+    depcfg1_val_.store(0xFFFFFFFFu);
+    dut_.RunInDriverContext([&](Dwc3& drv) {
+      Dwc3TestHelper::SetConnectionSpeed(drv, test_case.speed);
+      auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, 2);
+      ASSERT_NE(uep, nullptr);
+      auto& ep = uep->ep;
+      ep.type = test_case.type;
+      ep.max_packet_size = test_case.max_packet_size;
+      ep.interval = test_case.interval;
+      Dwc3TestHelper::CmdEpSetConfig(drv, ep, false);
+    });
+    const auto depcfg1 = DEPCFG_DEPCMDPAR1::Get(2).FromValue(depcfg1_val_.load());
+    EXPECT_EQ(depcfg1.INTERVAL(), test_case.expected_interval_m1);
+    if (test_case.type == fdescriptor::EndpointType::kInterrupt) {
+      EXPECT_EQ(depcfg1.XFER_IN_PROGRESS_EN(), 0u);
+    }
+  }
+}
+
 TEST_F(Dwc3CommandsTest, CmdEpStartTransfer) {
   MockDepCmd(2);
 
