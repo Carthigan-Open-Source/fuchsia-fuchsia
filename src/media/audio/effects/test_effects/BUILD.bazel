@@ -7,7 +7,17 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# TODO(https://fxbug.dev/570694755): Verify whether test_effects_v1 should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_library(
+    name = "test_effects_v1_headers",
+    hdrs = ["test_effects_v1.h"],
+    # Uses Fuchsia-only Zircon headers (<zircon/compiler.h>, <zircon/types.h>).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/media/audio/lib/effects_loader/testing:__pkg__",
+    ],
+    deps = ["//sdk/lib/media/audio/effects"],
+)
+
 fx_cc_binary(
     name = "test_effects_v1",
     srcs = [

@@ -17,6 +17,7 @@ test_suite(
         "//src/media/audio/drivers/lib/audio-proto-utils:audio-proto-utils-tests",
         "//src/media/audio/lib/analysis:tests",
         "//src/media/audio/lib/clock:tests",
+        "//src/media/audio/lib/effects_loader:tests",
         "//src/media/audio/lib/format:tests",
         "//src/media/audio/lib/format2:tests",
         "//src/media/audio/lib/processing:tests",

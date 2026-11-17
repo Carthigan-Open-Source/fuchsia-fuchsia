@@ -35,6 +35,16 @@ group("test_effects") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_fuchsia) {
+  static_library("test_effects_v1_headers") {
+    public = [ "test_effects_v1.h" ]
+    visibility = [
+      ":*",
+      "//src/media/audio/lib/effects_loader/testing:*",
+    ]
+    public_deps = [ "//sdk/lib/media/audio/effects" ]
+  }
+}
+if (is_fuchsia) {
   loadable_module("test_effects_v1") {
     sources = [
       "test_effects_v1.cc",
