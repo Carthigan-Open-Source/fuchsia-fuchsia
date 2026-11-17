@@ -41,6 +41,7 @@ idk_ffx_tool(
     edition = "2024",
     idk_name = "ffx-repository",
     visibility = [
+        "//build/bazel/rules/host_tests:__pkg__",
         "//src/developer/ffx/build/tests:__pkg__",
         "//src/sys/pkg/tests/system-tests:__pkg__",
     ],

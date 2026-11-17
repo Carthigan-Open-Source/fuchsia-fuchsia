@@ -43,7 +43,14 @@ py_binary(
     name = "mobly_driver_binary_target",
     testonly = True,
     srcs = ["main.py"],
+    # Do not create an `__init__.py` file in this directory: since
+    # //src/testing/end_to_end/libs adds its parent directory to `sys.path`,
+    # it would shadow the `mobly_driver` package below.
+    # @bazel2gn:skip
+    legacy_create_init = False,
     main = "main.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    # Used by python_mobly_test() targets, in any package.
+    visibility = ["//:__subpackages__"],
     deps = [":mobly_driver"],
 )

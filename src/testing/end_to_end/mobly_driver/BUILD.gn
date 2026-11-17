@@ -83,6 +83,7 @@ if (is_host) {
     testonly = true
     sources = [ "main.py" ]
     main_source = "main.py"
+    visibility = [ "//*" ]
     deps = [ ":mobly_driver" ]
     enable_mypy = false
     output_name = "mobly_driver.pyz"

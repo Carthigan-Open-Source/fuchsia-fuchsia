@@ -36,6 +36,8 @@ go_binary_host_tool(
     name = "mobly_test_parser",
     srcs = ["cmd/main.go"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    # Used by python_mobly_test() targets, in any package.
+    visibility = ["//:__subpackages__"],
     deps = [
         ":mobly_test_parser_lib",
         "//tools/lib/jsonutil",

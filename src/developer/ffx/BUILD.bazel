@@ -42,7 +42,10 @@ gn_ffx_test_data(
     testonly = False,
     expected_files = ["ffx"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/developer/ffx/build/tests:__pkg__"],
+    visibility = [
+        "//build/bazel/rules/host_tests:__pkg__",
+        "//src/developer/ffx/build/tests:__pkg__",
+    ],
 )
 
 test_suite(

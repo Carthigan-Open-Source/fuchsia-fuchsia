@@ -48,3 +48,10 @@ cipd_prebuilt_file(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//:__subpackages__"],
 )
+
+cipd_prebuilt_file(
+    name = "ssh",
+    path = "//prebuilt/third_party/openssh-portable/%s/bin/ssh" % build_config.host_tag,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//:__subpackages__"],
+)
