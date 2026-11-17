@@ -4089,24 +4089,6 @@ From //build/config/lto/config.gni:16
 
 From //src/media/lib/ffmpeg/ffmpeg_args.gni:37
 
-### ffx_build_dual_mode_plugins_as_subtools
-
-Build any ffx plugins that can be built either as built-in or as separate
-subtools as subtools.
-
-Note that if you change this and don't `fx clean` you may wind up with stale
-copies of either the main `ffx` binary (with all the plugins built in) or
-the separately compiled ones, and that might produce confusing `ffx help`
-or `ffx commands` output.
-
-When all subtools that will be migrated to the SDK have been migrated,
-this config flag will be set to true by default, deprecated, and eventually
-removed: TODO(b/287779902)
-
-**Current value (from the default):** `true`
-
-From //src/developer/ffx/config.gni:19
-
 ### fidl_api_coverage
 
 If true, generates API coverage comments inside FIDL bindings.
@@ -9265,11 +9247,14 @@ From //src/lib/vulkan/build/config.gni:27
 
 When enabled, changes tests.json entries for fuchsia_test_package tests so
 that botanist will use test-pilot to execute them. The tests.json changes
-include adding a "path" entry for the test and setting "os" to "linux".
+include adding a "path" entry for the test and setting "os" to "linux". This
+is true by default, because we want to use test-pilot for
+fuchsia_test_package in all cases.
+TODO(https://fxbug.dev/555387345): remove this gn arg once it is no longer referenced.
 
-**Current value (from the default):** `false`
+**Current value (from the default):** `true`
 
-From //build/components/fuchsia_test_package.gni:16
+From //build/components/fuchsia_test_package.gni:19
 
 ### use_vbmeta
 
