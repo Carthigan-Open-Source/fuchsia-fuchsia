@@ -42,6 +42,7 @@ The standard output will be a JSON object containing the global graph nodes, det
       "max_stack_usage": 1024,
       "is_lower_bound": false,
       "has_cycles": false,
+      "cycles": [],
       "unknown_stack_sizes": [],
       "uninstrumented_callees": []
     }
@@ -69,6 +70,7 @@ The standard output will be a JSON object containing the global graph nodes, det
 
 `is_lower_bound` is true if the stack usage could be higher than `max_stack_usage` because a function reachable from the entry function:
 
+*   is recursive (`cycles`, `has_cycles`). Each function of a recursive cycle is counted once.
 *   has no stack size entry (`unknown_stack_sizes`), and is counted as 0. Clang omits stack sizes for functions with dynamically sized stack objects. A function's entry is the one at its address.
 *   calls a function that has no call graph information (`uninstrumented_callees`). Calls to functions in other modules have callee address 0.
 
@@ -98,7 +100,7 @@ The estimator calculates stack usage by handling recursion conservatively via St
 
 1.  **SCC Identification**: Uses Tarjan's algorithm to identify all Strongly Connected Components (SCCs) in the call graph.
 2.  **Condensation Graph**: Builds a DAG where each node is an SCC.
-3.  **Local Max**: For each SCC, calculates the sum of stack usages of all functions within it (conservative maximum, except if SCC has cycles i.e. recurses, then the worst-case usage can't be bounded).
+3.  **Local Max**: For each SCC, calculates the sum of stack usages of all functions within it (conservative maximum, except if SCC has cycles i.e. recurses, then the worst-case usage can't be bounded and the result is a lower bound).
 4.  **Path Calculation**: Performs a bottom-up traversal (reverse topological sort) of the Condensation DAG.
     *   `MaxStack(SCC) = LocalStack(SCC) + Max(MaxStack(SuccessorSCCs))`
 5.  **Result**: The path logic dictates the max stack usage reachable from the entry point's SCC.

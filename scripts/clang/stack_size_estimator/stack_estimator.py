@@ -117,7 +117,8 @@ def calculate_max_stack_usage(
     Algorithm:
     1. Builds a Condensation Graph (a DAG) by treating each SCC as a single node.
     2. Computes the conservative local stack usage for each SCC by summing up the
-       stack sizes of all functions within it.
+       stack sizes of all functions within it. For a recursive SCC this is
+       only a lower bound.
     3. Performs a bottom-up traversal (reverse topological sort) of the Condensation
        DAG to calculate the maximum cumulative stack usage:
        `MaxStack(SCC) = LocalStack(SCC) + Max(MaxStack(SuccessorSCCs))`
@@ -162,6 +163,7 @@ def _generate_output_json(
     addr_to_scc_id: dict[int, int],
     adj_list: dict[int, dict[str, Any]],
     entry_functions: list[str | dict[str, Any]],
+    cyclic_scc_ids: set[int],
     display_names: dict[int, list[str]],
 ) -> dict[str, Any]:
     all_nodes = {}
@@ -192,15 +194,16 @@ def _generate_output_json(
 
         all_nodes[u] = node_data
 
+    # Recursive SCCs: those with more than one function, or a function that
+    # calls itself.
     all_cycles = []
     for scc_id, res in results.items():
-        funcs = res["functions"]
-        if len(funcs) > 1:
+        if scc_id in cyclic_scc_ids:
             all_cycles.append(
                 {
                     "id": scc_id,
                     "max_stack": res["max_stack_usage"],
-                    "nodes": [f["address"] for f in funcs],
+                    "nodes": [f["address"] for f in res["functions"]],
                 }
             )
 
@@ -249,11 +252,10 @@ def _generate_output_json(
         if entry_scc_id is not None and entry_scc_id in results:
             max_stack = results[entry_scc_id]["max_stack_usage"]
 
-        has_cycles = any(cycle["id"] == entry_scc_id for cycle in all_cycles)
-
         # Find everything reachable from this entry point that makes
         # max_stack only a lower bound.
         reachable = set()
+        reachable_cycles: set[int] = set()
         unknown_stack_sizes = []
         uninstrumented_by_addr: dict[int, dict[str, Any]] = {}
         queue = deque([entry_addr])
@@ -262,6 +264,8 @@ def _generate_output_json(
             if curr in reachable:
                 continue
             reachable.add(curr)
+            if addr_to_scc_id.get(curr) in cyclic_scc_ids:
+                reachable_cycles.add(addr_to_scc_id[curr])
             if func_info.get(curr, {}).get("stack_usage") is None:
                 unknown_stack_sizes.append(curr)
             curr_adj = adj_list.get(curr, {})
@@ -288,9 +292,12 @@ def _generate_output_json(
                 "scc_id": entry_scc_id,
                 "max_stack_usage": max_stack,
                 "is_lower_bound": bool(
-                    unknown_stack_sizes or uninstrumented_list
+                    reachable_cycles
+                    or unknown_stack_sizes
+                    or uninstrumented_list
                 ),
-                "has_cycles": has_cycles,
+                "has_cycles": bool(reachable_cycles),
+                "cycles": sorted(reachable_cycles),
                 "unknown_stack_sizes": unknown_stack_sizes,
                 "uninstrumented_callees": uninstrumented_list,
             }
@@ -328,6 +335,7 @@ def estimate(
     for i, scc in enumerate(sccs):
         for addr in scc:
             addr_to_scc_id[addr] = i
+    cyclic_scc_ids = {i for i, scc in enumerate(sccs) if cg.is_cycle(scc)}
 
     results = calculate_max_stack_usage(cg, func_info, sccs)
 
@@ -337,6 +345,7 @@ def estimate(
         addr_to_scc_id,
         adj_list,
         entry_functions,
+        cyclic_scc_ids,
         call_graph.get_display_names(data),
     )
 

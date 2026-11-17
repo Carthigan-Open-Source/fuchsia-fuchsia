@@ -57,6 +57,13 @@ class TestGraphHelper(unittest.TestCase):
         # 1 and 2 can be in any order in between
         self.assertSetEqual(set(order[1:3]), {1, 2})
 
+    def test_self_loop_is_cycle(self) -> None:
+        g = graph.Graph()
+        g.add_edge(0, 0)
+        g.add_edge(0, 1)
+        self.assertTrue(g.is_cycle([0]))
+        self.assertFalse(g.is_cycle([1]))
+
     def test_deep_chain(self) -> None:
         # Deeper than Python's default recursion limit.
         g = graph.Graph()
@@ -441,6 +448,29 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
                 )
             )
             return stack_estimator.estimate(config_path, cg_path)
+
+    def test_recursion_below_entry(self) -> None:
+        # main -> a <-> b -> c, and main -> rec -> rec.
+        res = self.estimate(
+            {"entry_functions": ["main", "c"]},
+            [
+                _func(1, "main", [2, 5]),
+                _func(2, "a", [3]),
+                _func(3, "b", [2, 4]),
+                _func(4, "c"),
+                _func(5, "rec", [5]),
+            ],
+            [("main", 5), ("a", 10), ("b", 20), ("c", 30), ("rec", 8)],
+        )
+        main, c = res["entry_functions"]
+        self.assertEqual(main["max_stack_usage"], 65)
+        self.assertTrue(main["has_cycles"])
+        self.assertTrue(main["is_lower_bound"])
+        self.assertEqual(len(main["cycles"]), 2)
+        self.assertFalse(c["has_cycles"])
+        self.assertFalse(c["is_lower_bound"])
+        cycle_nodes = sorted(sorted(c["nodes"]) for c in res["cycles"])
+        self.assertEqual(cycle_nodes, [[2, 3], [5]])
 
     def test_unknown_stack_size_is_lower_bound(self) -> None:
         res = self.estimate(
