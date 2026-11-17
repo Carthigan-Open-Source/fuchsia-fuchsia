@@ -65,10 +65,6 @@ class FfxConfigData:
     ssh_auth_sock: str | None = None
     identities_only: bool | None = None
     shared_data: str | None = None
-    # Unused: ffx finds emulators under shared_data. Kept with a default only
-    # so callers that still pass it (vendor/google ghoneydew tests) keep
-    # working until they stop.
-    emu_instance_dir: str | None = None
 
     def __str__(self) -> str:
         return (
