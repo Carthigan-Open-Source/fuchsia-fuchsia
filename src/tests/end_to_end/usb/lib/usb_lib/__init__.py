@@ -64,10 +64,18 @@ from .usb_config import (
 )
 from .usb_power_hub_base_test import UsbPowerHubBaseTest
 from .usb_reset import UsbResetCapable, reset_usb_link
+from .usb_traffic import (
+    DEFAULT_COMMAND_TIMEOUT_SEC,
+    DEFAULT_TRANSFER_SIZE_BYTES,
+    check_adb_traffic,
+    check_cdc_traffic,
+)
 
 __all__ = [
     "DEFAULT_BUS_ID_LOOKUP_ATTEMPTS",
     "DEFAULT_BUS_ID_LOOKUP_TIMEOUT_SEC",
+    "DEFAULT_COMMAND_TIMEOUT_SEC",
+    "DEFAULT_TRANSFER_SIZE_BYTES",
     "DIAG_TIMEOUT_SEC",
     "DispatcherSnapshot",
     "DmcVirtualUsbPowerHub",
@@ -88,6 +96,8 @@ __all__ = [
     "assert_no_dwc3_unhandled_irq_storm",
     "assert_no_irq_storm",
     "build_config_matrix",
+    "check_adb_traffic",
+    "check_cdc_traffic",
     "collect_dwc3_irq_metrics",
     "find_diag_problems",
     "find_dut_diag_problems",
