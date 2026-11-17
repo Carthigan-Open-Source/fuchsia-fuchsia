@@ -244,8 +244,12 @@ var bazelRuleToGNTemplate = map[string]string{
 	"ffx_tool":     noGNEquivalent,
 	"idk_ffx_tool": noGNEquivalent,
 
+	// `py_data_package` stages Python `importlib.resources` packages in Bazel;
+	// dual-built GN `python_library()` targets set `data_package_name` and
+	// `data_sources` via `# @bazel2gn:raw_attribute:`.
 	// `py_zipapp_binary` targets are Bazel-only and reach GN via handwritten
 	// `bazel_py_host_tool()` wrappers.
+	"py_data_package":  noGNEquivalent,
 	"py_zipapp_binary": noGNEquivalent,
 }
 

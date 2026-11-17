@@ -140,6 +140,7 @@ if (is_host) {
       "bazel/rules/host_tests/tests/py/test_with_unittests.py",
       "bazel/rules/python/build_py_zipapp.py",
       "bazel/rules/python/tests/lib/zipapp_test_lib.py",
+      "bazel/rules/python/tests/py_data_package_zipapp_main.py",
       "bazel/rules/python/tests/py_zipapp_binary_test.py",
       "bazel/rules/python/tests/verify_py_zipapp_binary.py",
       "bazel/rules/python/tests/zipapp_test_async_main.py",

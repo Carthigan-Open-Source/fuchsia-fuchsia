@@ -235,13 +235,22 @@ python_binary("generate_version_history_bin") {
 }`,
 		},
 		{
-			name: "Python zipapp binary is Bazel-only",
+			name: "Python zipapp binary and py_data_package are Bazel-only",
 			bazel: `load("@rules_python//python:defs.bzl", "py_library")
+load("//build/bazel/rules/python:py_data_package.bzl", "py_data_package")
 load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")
 
+py_data_package(
+	name = "data",
+	srcs = ["data.txt"],
+)
+
+# @bazel2gn:raw_attribute:data_package_name = "data"
+# @bazel2gn:raw_attribute:data_sources = [ "data.txt" ]
 py_library(
 	name = "lib",
 	srcs = ["lib.py"],
+	deps = [":data"],  # @bazel2gn:skip
 )
 
 py_zipapp_binary(
@@ -254,6 +263,8 @@ py_zipapp_binary(
 		"lib.py",
 	]
 	enable_mypy = false
+	data_package_name = "data"
+	data_sources = [ "data.txt" ]
 }`,
 		},
 		{

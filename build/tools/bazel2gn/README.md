@@ -658,6 +658,12 @@ python_library("yaml") {
 and both builds import it with `import yaml`. GN `python_binary()` doesn't
 support `imports`, so `imports` on `py_binary()` is an error.
 
+`py_data_package()` (from `//build/bazel/rules/python:py_data_package.bzl`)
+stages `importlib.resources` data packages for Bazel Python targets and is
+ignored by `bazel2gn`; while a `py_library()` still has GN consumers, skip its
+`py_data_package()` `deps` entry and set `data_package_name` and `data_sources`
+with `# @bazel2gn:raw_attribute:`.
+
 ### Starlark vs GN
 
 [Starlark][starlark] is the language of Bazel for defining build targets, while

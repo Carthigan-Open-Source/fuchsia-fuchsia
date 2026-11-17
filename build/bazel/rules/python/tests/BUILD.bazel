@@ -2,17 +2,60 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/host:defs.bzl", "cc_binary_host_tool")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/python:py_data_package.bzl", "py_data_package")
 load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")
+load("//build/bazel/rules/testing:defs.bzl", "analysis_failure_test")
+load(
+    ":py_data_package_analysis_test.bzl",
+    "py_data_package_providers_test",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
+# --- Test suites ---
+
 test_suite(
     name = "host_tests",
-    tests = [":py_zipapp_binary_test"],
+    tests = [
+        ":py_data_package_test",
+        ":py_zipapp_binary_test",
+    ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":dotted_package_providers_test",
+        ":invalid_default_name_ident_test",
+        ":invalid_duplicate_dest_test",
+        ":invalid_empty_inputs_test",
+        ":invalid_imports_escape_test",
+        ":invalid_init_dest_test",
+        ":invalid_package_dir_dotdot_test",
+        ":invalid_package_dir_ident_test",
+        ":invalid_slash_dest_test",
+        ":subpackage_providers_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# --- py_zipapp_binary tests ---
+
+host_py_test(
+    name = "py_zipapp_binary_test",
+    srcs = ["py_zipapp_binary_test.py"],
+    test_data = [
+        ":zipapp_test_async_bin",
+        ":zipapp_test_bin",
+    ],
+    deps = ["@rules_python//python/runfiles"],
 )
 
 py_library(
@@ -42,12 +85,260 @@ py_zipapp_binary(
     deps = [":zipapp_test_lib"],
 )
 
+# --- py_data_package end-to-end runtime tests ---
+
 host_py_test(
-    name = "py_zipapp_binary_test",
-    srcs = ["py_zipapp_binary_test.py"],
-    test_data = [
-        ":zipapp_test_async_bin",
-        ":zipapp_test_bin",
+    name = "py_data_package_test",
+    testonly = True,
+    srcs = ["py_data_package_test.py"],
+    test_data = [":py_data_package_zipapp_bin"],
+    deps = [
+        ":dotted_data",
+        ":host_test_isolated_data",
+        ":pkg_with_data_lib",
+        ":runfiles_carrier_pkg",
+        "@rules_python//python/runfiles",
     ],
-    deps = ["@rules_python//python/runfiles"],
+)
+
+py_zipapp_binary(
+    name = "py_data_package_zipapp_bin",
+    testonly = True,
+    main = "py_data_package_zipapp_main.py",
+    deps = [
+        ":dotted_data",
+        ":pkg_with_data_lib",
+        ":zipapp_isolated_data",
+    ],
+)
+
+# --- py_data_package fixtures & provider analysis tests ---
+
+# 1. Subpackage attached to an existing py_library, staging source files, an
+#    untyped generated `.py` data file (skipped by `"no-pyrefly"`), and a
+#    renamed C++ host binary.
+cc_binary_host_tool(
+    name = "echo_tool_bin",
+    testonly = True,
+    srcs = ["echo_tool.cc"],
+)
+
+write_file(
+    name = "untyped_py_data",
+    testonly = True,
+    out = "gen_bad_data.py",
+    content = ["x: int = 'bad'\n"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+py_data_package(
+    name = "pkg_data",
+    testonly = True,
+    srcs = [
+        "data/greeting.txt",
+        ":untyped_py_data",
+    ],
+    package_dir = "lib/pkg_with_data/data",
+    srcs_map = {
+        "renamed_echo_tool": ":echo_tool_bin",
+    },
+)
+
+py_data_package_providers_test(
+    name = "subpackage_providers_test",
+    expected_data_short_paths = [
+        "build/bazel/rules/python/tests/lib/pkg_with_data/data/gen_bad_data.py",
+        "build/bazel/rules/python/tests/lib/pkg_with_data/data/greeting.txt",
+        "build/bazel/rules/python/tests/lib/pkg_with_data/data/renamed_echo_tool",
+    ],
+    expected_transitive_source_short_paths = [
+        "build/bazel/rules/python/tests/lib/pkg_with_data/data/__init__.py",
+    ],
+    target_under_test = ":pkg_data",
+)
+
+py_library(
+    name = "pkg_with_data_lib",
+    testonly = True,
+    srcs = [
+        "lib/pkg_with_data/__init__.py",
+        "lib/pkg_with_data/reader.py",
+    ],
+    imports = ["lib"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":pkg_data"],
+)
+
+# 2. Multiple standalone `test_data` packages in one BUILD.bazel isolated under
+#    distinct `package_dir` / `imports` prefixes (plus predeclared OutputFile
+#    labels in `srcs` and `srcs_map`).
+py_data_package(
+    name = "host_test_isolated_data",
+    testonly = True,
+    srcs = [":gen_bad_data.py"],
+    imports = ["host_test_isolated_data"],
+    package_dir = "host_test_isolated_data/test_data",
+    srcs_map = {
+        "isolated.txt": "data/greeting.txt",
+        "predeclared.py": ":gen_bad_data.py",
+    },
+)
+
+py_data_package(
+    name = "zipapp_isolated_data",
+    testonly = True,
+    srcs = ["data/extra.txt"],
+    imports = ["zipapp_isolated_data"],
+    package_dir = "zipapp_isolated_data/test_data",
+)
+
+# 3. Nested package path (`dotted_pkg.nested`) under a custom `imports` root.
+py_data_package(
+    name = "dotted_data",
+    testonly = True,
+    imports = ["dotted_data"],
+    package_dir = "dotted_data/dotted_pkg/nested",
+    srcs_map = {
+        "custom.txt": "data/greeting.txt",
+    },
+)
+
+py_data_package_providers_test(
+    name = "dotted_package_providers_test",
+    expected_data_short_paths = [
+        "build/bazel/rules/python/tests/dotted_data/dotted_pkg/nested/custom.txt",
+    ],
+    expected_imports = [
+        "_main/build/bazel/rules/python/tests/dotted_data",
+    ],
+    expected_transitive_source_short_paths = [
+        "build/bazel/rules/python/tests/dotted_data/dotted_pkg/nested/__init__.py",
+    ],
+    target_under_test = ":dotted_data",
+)
+
+# 4. Default `package_dir` (`name`), `imports = ["."]`, and transitive
+#    `default_runfiles` propagation from an executable target.
+fx_cc_binary(
+    name = "carrier_cc_bin",
+    testonly = True,
+    srcs = ["echo_tool.cc"],
+    data = ["data/extra.txt"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+py_data_package(
+    name = "runfiles_carrier_pkg",
+    testonly = True,
+    srcs = [":carrier_cc_bin"],
+    imports = ["."],
+)
+
+# --- py_data_package negative analysis tests ---
+
+py_data_package(
+    name = "invalid_empty_inputs",
+    testonly = True,
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_empty_inputs_test",
+    expected_message = "At least one of `srcs` or `srcs_map` must be non-empty.",
+    target_under_test = ":invalid_empty_inputs",
+)
+
+py_data_package(
+    name = "invalid_package_dir_dotdot",
+    testonly = True,
+    srcs = ["data/greeting.txt"],
+    package_dir = "../escape",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_package_dir_dotdot_test",
+    expected_message = "`package_dir` must not contain empty, '.', or '..' segments",
+    target_under_test = ":invalid_package_dir_dotdot",
+)
+
+py_data_package(
+    name = "invalid_package_dir_ident",
+    testonly = True,
+    srcs = ["data/greeting.txt"],
+    package_dir = "sub/bad-name",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_package_dir_ident_test",
+    expected_message = "Leaf directory of `package_dir` must be a valid Python identifier",
+    target_under_test = ":invalid_package_dir_ident",
+)
+
+py_data_package(
+    name = "invalid-default-name",
+    testonly = True,
+    srcs = ["data/greeting.txt"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_default_name_ident_test",
+    expected_message = "Leaf directory of `package_dir` must be a valid Python identifier",
+    target_under_test = ":invalid-default-name",
+)
+
+py_data_package(
+    name = "invalid_imports_escape",
+    testonly = True,
+    srcs = ["data/greeting.txt"],
+    imports = ["../../../../../../escape"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_imports_escape_test",
+    expected_message = "escapes the repository root",
+    target_under_test = ":invalid_imports_escape",
+)
+
+py_data_package(
+    name = "invalid_init_dest",
+    testonly = True,
+    srcs_map = {"__init__.py": "data/greeting.txt"},
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_init_dest_test",
+    expected_message = "Data resource filename cannot be '__init__.py'",
+    target_under_test = ":invalid_init_dest",
+)
+
+py_data_package(
+    name = "invalid_slash_dest",
+    testonly = True,
+    srcs_map = {"sub/file.txt": "data/greeting.txt"},
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_slash_dest_test",
+    expected_message = "Data resource filename must be a plain filename without '/'",
+    target_under_test = ":invalid_slash_dest",
+)
+
+py_data_package(
+    name = "invalid_duplicate_dest",
+    testonly = True,
+    srcs = ["data/greeting.txt"],
+    srcs_map = {"greeting.txt": "data/extra.txt"},
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "invalid_duplicate_dest_test",
+    expected_message = "Duplicate data resource filename",
+    target_under_test = ":invalid_duplicate_dest",
 )

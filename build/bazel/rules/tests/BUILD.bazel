@@ -151,6 +151,7 @@ filegroup(
         "//build/bazel/rules/bind/tests:analysis_tests",
         "//build/bazel/rules/components/tests",
         "//build/bazel/rules/devicetree/tests:analysis_tests",
+        "//build/bazel/rules/python/tests:analysis_tests",
         "//build/bazel/rules/rust/tests",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,

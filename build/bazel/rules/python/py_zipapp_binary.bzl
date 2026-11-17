@@ -6,6 +6,11 @@
 
 load("@rules_python//python:py_info.bzl", "PyInfo")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load(
+    ":py_data_package.bzl",
+    "CollectedPyDataPackageInfo",
+    "collect_py_data_package_aspect",
+)
 load(":py_toolchain.bzl", "PY_TOOLCHAIN_ATTRS", "generate_python_build_action")
 
 visibility(["//..."])
@@ -40,10 +45,16 @@ def _py_zipapp_binary_impl(ctx):
 
     # Like `py_binary()`, the binary's own sources are also importable through
     # the import roots that cover them (e.g. the repository root), in addition
-    # to being placed at the archive root.
+    # to being placed at the archive root. Data files staged by transitive
+    # `py_data_package()` dependencies are placed under their import roots too.
+    data_package_files = [
+        dep[CollectedPyDataPackageInfo].files
+        for dep in ctx.attr.deps
+        if CollectedPyDataPackageInfo in dep
+    ]
     all_sources = depset(
         direct = binary_sources,
-        transitive = [dep[PyInfo].transitive_sources for dep in ctx.attr.deps],
+        transitive = [dep[PyInfo].transitive_sources for dep in ctx.attr.deps] + data_package_files,
     )
     imports = depset(transitive = [dep[PyInfo].imports for dep in ctx.attr.deps])
 
@@ -99,8 +110,9 @@ _py_zipapp_binary = rule(
             allow_files = [".py"],
         ),
         "deps": attr.label_list(
-            doc = "Python libraries the binary depends on.",
+            doc = "Python libraries and `py_data_package()` targets the binary depends on.",
             providers = [PyInfo],
+            aspects = [collect_py_data_package_aspect],
         ),
         "main_callable": attr.string(
             doc = "Name of the callable in `main` to run.",
@@ -153,12 +165,14 @@ Archive layout:
     import root that contains it, like `py_binary()` puts each root on
     `sys.path`: the root of the file's repository (so imports like
     `from build.foo import bar` work) and each `PyInfo.imports` entry.
-  * `data_sources` in the `data_package_name` package.
+  * `data_sources` in the `data_package_name` package, plus data files staged
+    by transitive `py_data_package()` dependencies under their import roots.
   * A generated `__main__.py` that runs `main_callable` from `main` (with
     `asyncio.run()` if it is a coroutine function).
 
-Only Python sources are packaged: `data` of dependencies and native extension
-modules (which can't be loaded from a zip file) are not.
+Only Python sources and `py_data_package()` resources are packaged: plain
+`data` of dependencies and native extension modules (unless explicitly staged
+and extracted with `importlib.resources.as_file()`) are not.
 
 The archive starts with `#!/usr/bin/env fuchsia-vendored-python`, so it can be
 executed directly in the Fuchsia build and developer environments.
