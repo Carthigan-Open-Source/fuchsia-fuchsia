@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use crate::bpf::attachments::{SockAddrOp, SockAddrProgramResult, SockOp, SockProgramResult};
+use crate::bpf::fs::get_bpf_object;
 use crate::fs::fuchsia::zxio::{zxio_query_events, zxio_wait_async};
 use crate::mm::{MemoryAccessorExt, PAGE_SIZE};
 use crate::security;
@@ -13,11 +14,12 @@ use crate::vfs::socket::{
     SockOptValue, Socket, SocketAddress, SocketDomain, SocketHandle, SocketMessageFlags, SocketOps,
     SocketPeer, SocketProtocol, SocketShutdownFlags, SocketType,
 };
-use crate::vfs::{AncillaryData, FileObject, InputBuffer, MessageReadInfo, OutputBuffer};
+use crate::vfs::{AncillaryData, FdNumber, FileObject, InputBuffer, MessageReadInfo, OutputBuffer};
 use byteorder::ByteOrder;
 use ebpf::convert_and_verify_cbpf;
-use ebpf_api::SOCKET_FILTER_CBPF_CONFIG;
+use ebpf_api::{ProgramType, SOCKET_FILTER_CBPF_CONFIG};
 use fidl::endpoints::DiscoverableProtocolMarker as _;
+use fidl_fuchsia_ebpf as febpf;
 use fidl_fuchsia_net_resources as fnet_resources;
 use fidl_fuchsia_posix_socket as fposix_socket;
 use fidl_fuchsia_posix_socket_packet as fposix_socket_packet;
@@ -30,7 +32,7 @@ use starnix_uapi::errors::{ENOTSUP, Errno, ErrnoCode};
 use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
-    AF_PACKET, BPF_MAXINSNS, FIONREAD, MSG_DONTWAIT, MSG_WAITALL, SO_ATTACH_FILTER,
+    AF_PACKET, BPF_MAXINSNS, FIONREAD, MSG_DONTWAIT, MSG_WAITALL, SO_ATTACH_BPF, SO_ATTACH_FILTER,
     SO_BINDTODEVICE, SO_BINDTOIFINDEX, SO_COOKIE, c_int, errno, errno_from_zxio_code, error,
     from_status_like_fdio, sock_filter, uapi, ucred, uid_t,
 };
@@ -326,8 +328,7 @@ impl ZxioBackedSocket {
         Ok(info)
     }
 
-    fn attach_cbpf_filter(&self, _task: &Task, code: Vec<sock_filter>) -> Result<(), Errno> {
-        // SO_ATTACH_FILTER is supported only for packet sockets.
+    fn check_packet_socket(&self) -> Result<(), Errno> {
         let domain = self
             .zxio
             .getsockopt(SOL_SOCKET, SO_DOMAIN, size_of::<u32>() as u32)
@@ -337,21 +338,20 @@ impl ZxioBackedSocket {
         if domain != u32::from(AF_PACKET) {
             return error!(ENOTSUP);
         }
+        Ok(())
+    }
 
-        let program = convert_and_verify_cbpf(
-            &code,
-            ebpf_api::SOCKET_FILTER_SK_BUF_TYPE.clone(),
-            &SOCKET_FILTER_CBPF_CONFIG,
-        )
-        .map_err(|_| errno!(EINVAL))?;
+    fn attach_bpf_program_to_packet_socket(
+        &self,
+        program: febpf::VerifiedProgram,
+    ) -> Result<(), Errno> {
+        self.check_packet_socket()?;
 
         // TODO(https://fxbug.dev/377332291) Use `zxio_borrow()` to avoid cloning the handle.
         let packet_socket = fidl::endpoints::ClientEnd::<fposix_socket_packet::SocketMarker>::new(
             self.zxio.clone_handle().map_err(|_| errno!(EIO))?.into(),
         )
         .into_sync_proxy();
-        let program =
-            crate::bpf::program::new_verified_program_fidl(_task.kernel(), Arc::new(program));
         let result = packet_socket.attach_bpf_filter(program, zx::MonotonicInstant::INFINITE);
         result.map_err(|_: fidl::Error| errno!(EIO))?.map_err(|e| {
             Errno::with_context(
@@ -359,6 +359,30 @@ impl ZxioBackedSocket {
                 "AttachBpfFilter",
             )
         })
+    }
+
+    fn attach_cbpf_filter(&self, _task: &Task, code: Vec<sock_filter>) -> Result<(), Errno> {
+        let program = convert_and_verify_cbpf(
+            &code,
+            ebpf_api::SOCKET_FILTER_SK_BUF_TYPE.clone(),
+            &SOCKET_FILTER_CBPF_CONFIG,
+        )
+        .map_err(|_| errno!(EINVAL))?;
+
+        let program =
+            crate::bpf::program::new_verified_program_fidl(_task.kernel(), Arc::new(program));
+        self.attach_bpf_program_to_packet_socket(program)
+    }
+
+    fn attach_ebpf_filter(&self, current_task: &CurrentTask, fd: FdNumber) -> Result<(), Errno> {
+        let object = get_bpf_object(current_task, fd)?;
+        let program = object.as_program()?;
+        let program: &crate::bpf::program::Program = program;
+        if program.info.program_type != ProgramType::SocketFilter {
+            return error!(EINVAL);
+        }
+        let fidl_program = febpf::VerifiedProgram::try_from(program)?;
+        self.attach_bpf_program_to_packet_socket(fidl_program)
     }
 
     fn run_sockaddr_ebpf(
@@ -716,6 +740,10 @@ impl SocketOps for ZxioBackedSocket {
                 let code: Vec<sock_filter> = current_task
                     .read_multi_arch_objects_to_vec(fprog.filter, fprog.len as usize)?;
                 return self.attach_cbpf_filter(current_task, code);
+            }
+            (SOL_SOCKET, SO_ATTACH_BPF) => {
+                let fd: FdNumber = optval.read(current_task)?;
+                return self.attach_ebpf_filter(current_task, fd);
             }
             (SOL_IP, IP_RECVERR) => {
                 track_stub!(TODO("https://fxbug.dev/333060595"), "SOL_IP.IP_RECVERR");

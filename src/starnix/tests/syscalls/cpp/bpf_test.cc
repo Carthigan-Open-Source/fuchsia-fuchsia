@@ -2773,6 +2773,56 @@ TEST(BpfTest, SocketFilterDiamondBranchingBounded) {
   EXPECT_TRUE(verified_on_at_least_one_socket);
 }
 
+TEST_F(BpfTestBase, SocketFilterSoAttachBpf) {
+  bpf_insn program[] = {
+      {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0xffff},
+      {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+  };
+  fbl::unique_fd prog_fd = LoadProgram(program, std::size(program), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  ASSERT_TRUE(prog_fd.is_valid());
+
+  bool verified_on_at_least_one_socket = false;
+
+  fbl::unique_fd udp_sock(socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_TRUE(udp_sock.is_valid()) << strerror(errno);
+  int fd = prog_fd.get();
+  if (setsockopt(udp_sock.get(), SOL_SOCKET, SO_ATTACH_BPF, &fd, sizeof(fd)) == 0) {
+    verified_on_at_least_one_socket = true;
+  } else {
+    EXPECT_THAT(errno, testing::AnyOf(testing::Eq(ENOTSUP), testing::Eq(EOPNOTSUPP)))
+        << "Unexpected errno: " << strerror(errno);
+  }
+
+  fbl::unique_fd packet_sock(socket(AF_PACKET, SOCK_RAW, 0));
+  if (packet_sock.is_valid()) {
+    EXPECT_THAT(setsockopt(packet_sock.get(), SOL_SOCKET, SO_ATTACH_BPF, &fd, sizeof(fd)),
+                SyscallSucceeds());
+    verified_on_at_least_one_socket = true;
+
+    // Reject attaching a program of wrong type (e.g. CGROUP_SKB).
+    bpf_insn cgroup_program[] = {
+        {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 1},
+        {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+    };
+    fbl::unique_fd cgroup_prog_fd =
+        LoadProgram(cgroup_program, std::size(cgroup_program), BPF_PROG_TYPE_CGROUP_SKB, 0);
+    if (cgroup_prog_fd.is_valid()) {
+      int invalid_fd = cgroup_prog_fd.get();
+      EXPECT_THAT(
+          setsockopt(packet_sock.get(), SOL_SOCKET, SO_ATTACH_BPF, &invalid_fd, sizeof(invalid_fd)),
+          SyscallFailsWithErrno(EINVAL));
+    }
+  } else {
+    EXPECT_TRUE(errno == EPERM || errno == EACCES || errno == EAFNOSUPPORT)
+        << "Unexpected errno: " << strerror(errno);
+    if (!verified_on_at_least_one_socket) {
+      GTEST_SKIP() << "CAP_NET_RAW required for AF_PACKET socket";
+    }
+  }
+
+  EXPECT_TRUE(verified_on_at_least_one_socket);
+}
+
 TEST_F(BpfTestBase, VerifierRejectsUnboundedBackwardLoop) {
   // Backward jump loop: r0 = 0; loop: r0 += 1; if r0 != 2000000 goto loop; exit
   // In Starnix, this exceeds MAX_JMP_SEQ (8,192) after 8,193 jumps (16,385 instructions, well
