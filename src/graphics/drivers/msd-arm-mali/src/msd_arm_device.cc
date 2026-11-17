@@ -851,7 +851,7 @@ static bool IsHardwareResultCode(uint32_t result) {
 
 magma::Status MsdArmDevice::ProcessJobInterrupt(uint64_t time) {
   TRACE_DURATION("magma", "MsdArmDevice::ProcessJobInterrupt");
-  job_interrupt_time_ = time;
+  job_interrupt_time_.store(time, std::memory_order_relaxed);
 
   while (true) {
     auto irq_status = registers::JobIrqFlags::GetRawStat().ReadFrom(register_io_.get());
@@ -1153,7 +1153,7 @@ void MsdArmDevice::Dump(DumpState* dump_state, bool on_device_thread) {
   dump_state->mmu_interrupt_delay = mmu_interrupt_delay_;
   dump_state->gpu_interrupt_time = gpu_interrupt_time_;
   dump_state->mmu_interrupt_time = mmu_interrupt_time_;
-  dump_state->job_interrupt_time = job_interrupt_time_;
+  dump_state->job_interrupt_time = job_interrupt_time_.load(std::memory_order_relaxed);
 
   if (on_device_thread) {
     std::chrono::steady_clock::duration total_time;
