@@ -200,8 +200,10 @@ closed protocol PairingDelegate {
     /// pairing when entering a passkey.
     ///
     /// This should only be sent after an OnPairingRequest has been received
-    /// with a PASSKEY_ENTRY method, and before the reponse for that pairing
+    /// with a PASSKEY_ENTRY method, and before the response for that pairing
     /// request.
+    ///
+    /// Note: local keypress events are not guaranteed to be propagated to the peer.
     ///
     /// * request `id` id of a peer with a pairing request active
     /// * request `keypress` the type of notification which should be sent
@@ -257,6 +259,8 @@ closed protocol PairingRequest {
     /// Used to communicate local keypresses to update the remote peer on
     /// the progress of the pairing. The responses to this method should
     /// be used for flow control.
+    ///
+    /// Note: local keypresses are not guaranteed to be propagated to the peer.
     strict Keypress(struct {
         keypress PairingKeypress;
     }) -> ();
