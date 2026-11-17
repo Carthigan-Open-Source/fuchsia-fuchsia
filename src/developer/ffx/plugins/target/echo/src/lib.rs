@@ -151,12 +151,13 @@ async fn echo_impl(
 mod test {
     use super::*;
     use anyhow::Result;
+    use ffx_target::DirectConnector;
     use ffx_writer::{Format, TestBuffers};
     use fho::{FhoEnvironment, TryFromEnv};
     use fidl::endpoints::DiscoverableProtocolMarker;
     use serde_json::json;
     use std::sync::Arc;
-    use target_behavior::DirectConnector;
+    use target_holders::target_interface;
 
     fn setup_fake_client(
         rcs_handler: impl Fn(fidl_fuchsia_developer_remotecontrol::RemoteControlRequest)
@@ -216,7 +217,7 @@ mod test {
             )?,
             &["some", "test"],
         );
-        let target_env = target_behavior::target_interface(&env);
+        let target_env = target_interface(&env);
         target_env.set_connector_for_test(DirectConnector::fake_with_fdomain_client(client).await);
 
         let connector = Connector::try_from_env(&env).await.expect("Could not make test connector");
@@ -266,7 +267,7 @@ mod test {
             )?,
             &["some", "test"],
         );
-        let target_env = target_behavior::target_interface(&env);
+        let target_env = target_interface(&env);
         target_env.set_connector_for_test(DirectConnector::fake_with_fdomain_client(client).await);
         let connector = Connector::try_from_env(&env).await.expect("Could not make test connector");
         let cmd = EchoCommand { text: Some("test".to_string()), repeat: false };
@@ -303,7 +304,7 @@ mod test {
             )?,
             &["some", "test"],
         );
-        let target_env = target_behavior::target_interface(&env);
+        let target_env = target_interface(&env);
         target_env.set_connector_for_test(DirectConnector::fake_with_fdomain_client(client).await);
 
         let connector = Connector::try_from_env(&env).await.expect("Could not make test connector");
@@ -343,7 +344,7 @@ mod test {
             )?,
             &["some", "test"],
         );
-        let target_env = target_behavior::target_interface(&env);
+        let target_env = target_interface(&env);
         target_env.set_connector_for_test(DirectConnector::fake_with_fdomain_client(client).await);
 
         let connector = Connector::try_from_env(&env).await.expect("Could not make test connector");

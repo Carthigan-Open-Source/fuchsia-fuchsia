@@ -2,10 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::target_interface;
 use fho::{FhoEnvironment, TryFromEnv};
 use std::net::SocketAddr;
 use std::ops::Deref;
-use target_behavior::target_interface;
 
 /// Holder struct for the target's SshAddr.
 #[derive(Debug, Clone)]

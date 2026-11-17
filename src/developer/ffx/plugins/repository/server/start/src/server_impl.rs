@@ -761,6 +761,7 @@ mod test {
     use ffx_command_error::bug;
     use ffx_config::TestEnv;
     use ffx_config::keys::TARGET_DEFAULT_KEY;
+    use ffx_target::DirectConnector;
     use ffx_target_net_testutil::FakeNetstack;
     use ffx_writer::{Format, TestBuffers, VerifiedMachineWriter};
     use fho::{FfxMain, FhoEnvironment, TryFromEnv, user_error};
@@ -776,8 +777,8 @@ mod test {
     use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time;
-    use target_behavior::{DirectConnector, target_interface};
     use target_connector::Connector;
+    use target_holders::target_interface;
     use test_case::test_case;
     use timeout::timeout;
     use tuf::crypto::Ed25519PrivateKey;

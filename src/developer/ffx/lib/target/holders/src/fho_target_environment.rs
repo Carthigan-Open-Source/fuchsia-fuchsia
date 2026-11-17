@@ -3,9 +3,7 @@
 // found in the LICENSE file.
 
 use ffx_config::EnvironmentContext;
-pub use ffx_target::{
-    DirectConnectError, DirectConnector, TargetResolutionError, setup_fake_resolution,
-};
+use ffx_target::DirectConnector;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 

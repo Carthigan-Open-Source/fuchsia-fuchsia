@@ -8,7 +8,7 @@ use fdomain_fuchsia_feedback::{DeviceIdProviderProxy, LastRebootInfoProviderProx
 use fdomain_fuchsia_hwinfo::{Architecture, BoardProxy, DeviceProxy, ProductProxy};
 use fdomain_fuchsia_update_channel as fupdate_channel;
 use fdomain_fuchsia_update_channelcontrol::ChannelControlProxy;
-use ffx_target;
+use ffx_target::DirectConnector;
 use ffx_target_show_args as args;
 use ffx_writer::{ToolIO, VerifiedMachineWriter};
 use fho::{Deferred, FfxMain, FfxTool, FhoEnvironment, deferred};
@@ -16,8 +16,7 @@ use netext::ScopedSocketAddr;
 use show::{
     AddressData, BoardData, BuildData, DeviceData, ProductData, TargetShowInfo, UpdateData,
 };
-use target_behavior::DirectConnector;
-use target_holders::{RemoteControlProxyHolder, moniker};
+use target_holders::{RemoteControlProxyHolder, moniker, target_interface};
 
 mod show;
 
@@ -77,7 +76,7 @@ pub enum ShowError {
 
     #[exit_with_code(1)]
     #[error("Failed to resolve target connection resolution: {0}")]
-    TargetResolution(#[source] target_behavior::TargetResolutionError),
+    TargetResolution(#[source] ffx_target::TargetResolutionError),
 
     #[exit_with_code(1)]
     #[error("Failed to establish target connection: {0}")]
@@ -105,7 +104,7 @@ impl ShowTool {
         self,
         writer: &mut VerifiedMachineWriter<TargetShowInfo>,
     ) -> Result<(), ShowError> {
-        let target_env = target_behavior::target_interface(&self.fho_env);
+        let target_env = target_interface(&self.fho_env);
         let connector = target_env.init(self.fho_env.environment_context());
         // To add more show information, add a gather_*_show(*) call to this list
         // and add the result to the TargetShowInfo struct below.
@@ -352,6 +351,7 @@ mod tests {
     };
     use fdomain_fuchsia_intl::RegulatoryDomain;
     use fdomain_fuchsia_update_channelcontrol::ChannelControlRequest;
+    use ffx_target::setup_fake_resolution;
     use ffx_writer::{Format, TestBuffers};
     use serde_json::Value;
     use std::sync::Arc;
@@ -463,9 +463,9 @@ mod tests {
         let buffers = TestBuffers::default();
         let output = VerifiedMachineWriter::<TargetShowInfo>::new_test(None, &buffers);
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
-        let target_env = target_behavior::target_interface(&fho_env);
+        let target_env = target_interface(&fho_env);
         target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(
-            target_behavior::setup_fake_resolution(None).await,
+            setup_fake_resolution(None).await,
         ));
         let tool = ShowTool {
             cmd: args::TargetShow { ..Default::default() },
@@ -643,9 +643,9 @@ mod tests {
         let mut output =
             VerifiedMachineWriter::<TargetShowInfo>::new_test(Some(Format::JsonPretty), &buffers);
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
-        let target_env = target_behavior::target_interface(&fho_env);
+        let target_env = target_interface(&fho_env);
         target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(
-            target_behavior::setup_fake_resolution(None).await,
+            setup_fake_resolution(None).await,
         ));
         let tool = ShowTool {
             cmd: args::TargetShow { ..Default::default() },
@@ -695,9 +695,9 @@ mod tests {
         let buffers = TestBuffers::default();
         let output = VerifiedMachineWriter::<TargetShowInfo>::new_test(None, &buffers);
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
-        let target_env = target_behavior::target_interface(&fho_env);
+        let target_env = target_interface(&fho_env);
         target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(
-            target_behavior::setup_fake_resolution(None).await,
+            setup_fake_resolution(None).await,
         ));
         let tool = ShowTool {
             cmd: args::TargetShow { ..Default::default() },
@@ -755,9 +755,9 @@ mod tests {
         let buffers = TestBuffers::default();
         let output = VerifiedMachineWriter::<TargetShowInfo>::new_test(None, &buffers);
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
-        let target_env = target_behavior::target_interface(&fho_env);
+        let target_env = target_interface(&fho_env);
         target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(
-            target_behavior::setup_fake_resolution(None).await,
+            setup_fake_resolution(None).await,
         ));
 
         let rcs_proxy = testing_lib::setup_fake_rcs(
@@ -817,9 +817,9 @@ mod tests {
         let buffers = TestBuffers::default();
         let output = VerifiedMachineWriter::<TargetShowInfo>::new_test(None, &buffers);
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
-        let target_env = target_behavior::target_interface(&fho_env);
+        let target_env = target_interface(&fho_env);
         target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(
-            target_behavior::setup_fake_resolution(None).await,
+            setup_fake_resolution(None).await,
         ));
         let tool = ShowTool {
             cmd: args::TargetShow::default(),
@@ -861,9 +861,9 @@ mod tests {
         let buffers = TestBuffers::default();
         let output = VerifiedMachineWriter::<TargetShowInfo>::new_test(None, &buffers);
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
-        let target_env = target_behavior::target_interface(&fho_env);
+        let target_env = target_interface(&fho_env);
         target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(
-            target_behavior::setup_fake_resolution(None).await,
+            setup_fake_resolution(None).await,
         ));
         let tool = ShowTool {
             cmd: args::TargetShow::default(),

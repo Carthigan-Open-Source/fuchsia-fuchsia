@@ -3,12 +3,10 @@
 // found in the LICENSE file.
 
 use ffx_command_error::{Error, Result};
+use ffx_target::{DirectConnectError, DirectConnector, TargetResolutionError};
 use fho::{FhoEnvironment, TryFromEnv};
 use std::time::Duration;
-use target_behavior::{
-    DirectConnectError, DirectConnector, FhoTargetEnvironment, TargetResolutionError,
-    target_interface,
-};
+use target_holders::{FhoTargetEnvironment, target_interface};
 
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(50);
 const MAX_RETRY_DELAY: Duration = Duration::from_millis(500);
@@ -210,7 +208,7 @@ mod tests {
     async fn test_connector_try_connect_and_try_connect_indefinitely() {
         let env = test_env().build().unwrap();
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
-        let target_env = target_behavior::target_interface(&fho_env);
+        let target_env = target_interface(&fho_env);
 
         let resolution = ffx_target::Resolution::mock(|| unreachable!());
         let conn = ffx_target::Connection::new(PlaceholderConnector).await.unwrap();
@@ -279,7 +277,7 @@ mod tests {
     async fn test_connector_try_connect_mock_connection_fatal_error_fails_immediately() {
         let env = test_env().build().unwrap();
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
-        let target_env = target_behavior::target_interface(&fho_env);
+        let target_env = target_interface(&fho_env);
 
         let resolution = ffx_target::Resolution::mock(|| {
             Err(target_errors::FfxTargetError::OpenTargetError {
@@ -314,7 +312,7 @@ mod tests {
     {
         let env = test_env().build().unwrap();
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "test"]);
-        let target_env = target_behavior::target_interface(&fho_env);
+        let target_env = target_interface(&fho_env);
 
         let resolution = ffx_target::Resolution::mock(|| {
             Err(target_errors::FfxTargetError::OpenTargetError {

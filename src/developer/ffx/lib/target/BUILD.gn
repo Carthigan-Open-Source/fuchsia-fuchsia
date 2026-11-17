@@ -8,7 +8,6 @@ group("tests") {
   testonly = true
   deps = [
     ":lib_test",
-    "behavior:lib_test",
     "connector:tests",
     "holders:tests",
   ]

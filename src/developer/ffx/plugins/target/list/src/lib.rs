@@ -10,8 +10,8 @@ use ffx_target::{TargetInfo, TargetInfoQuery};
 use ffx_writer::{ToolIO as _, VerifiedMachineWriter};
 use fho::{FfxError, FfxMain, FfxTool};
 use fuchsia_async::TimeoutExt as _;
-use target_behavior::target_interface;
 use target_formatter::{JsonTarget, JsonTargetFormatter, TargetFormatter};
+use target_holders::target_interface;
 use thiserror::Error;
 
 #[derive(FfxError, thiserror::Error, Debug)]
@@ -57,7 +57,7 @@ pub enum ListError {
 
     #[user]
     #[error("Failed to resolve target address: {0}")]
-    TargetResolution(#[from] target_behavior::TargetResolutionError),
+    TargetResolution(#[from] ffx_target::TargetResolutionError),
 
     #[user]
     #[error("Failed to list targets: {0}")]
@@ -307,9 +307,9 @@ mod test {
     use ffx_command::FfxCommandLine;
     use ffx_config::environment::ExecutableKind;
     use ffx_list_args::AddressTypes;
+    use ffx_target::DirectConnector;
     use ffx_target::info::{RemoteControlState, TargetState};
     use ffx_writer::TestBuffers;
-    use target_behavior::DirectConnector;
 
     #[test]
     fn test_address_types_from_cmd() -> Result<()> {

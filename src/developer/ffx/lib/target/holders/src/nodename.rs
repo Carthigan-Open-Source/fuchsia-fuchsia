@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::target_interface;
 use safe_string::{ControlCharError, TermSafe};
 use std::ops::Deref;
-use target_behavior::target_interface;
 
 use fho::{FhoEnvironment, TryFromEnv};
 

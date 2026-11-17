@@ -20,8 +20,8 @@ use std::sync::Mutex;
 use tempfile::TempDir;
 
 use discovery;
-use ffx_target::{Resolution, TargetInfoQuery};
-use target_behavior::{DirectConnector, target_interface};
+use ffx_target::{DirectConnector, Resolution, TargetInfoQuery};
+use target_holders::target_interface;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IsolatedEmulatorError {

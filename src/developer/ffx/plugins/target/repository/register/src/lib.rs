@@ -272,8 +272,8 @@ mod test {
     use super::*;
     use camino::Utf8PathBuf;
 
-    use target_behavior::{DirectConnector, setup_fake_resolution, target_interface};
-    use target_holders::fake_proxy;
+    use ffx_target::{DirectConnector, setup_fake_resolution};
+    use target_holders::{fake_proxy, target_interface};
     use tempfile::TempDir;
 
     use fdomain_fuchsia_pkg::{MirrorConfig, RepositoryConfig, RepositoryManagerRequest};

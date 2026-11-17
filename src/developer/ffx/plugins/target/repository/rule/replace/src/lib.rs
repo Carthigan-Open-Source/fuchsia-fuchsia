@@ -145,14 +145,14 @@ mod test {
     };
 
     use ffx_config::keys::TARGET_DEFAULT_KEY;
+    use ffx_target::{DirectConnector, setup_fake_resolution};
     use ffx_writer::TestBuffers;
 
     use futures::TryStreamExt;
     use std::path::PathBuf;
     use std::str::FromStr;
     use std::sync::Arc;
-    use target_behavior::{DirectConnector, setup_fake_resolution, target_interface};
-    use target_holders::fake_proxy;
+    use target_holders::{fake_proxy, target_interface};
 
     const TARGET_NAME: &str = "some-target";
     const VALID_TEST_RULE: &str = r#"{

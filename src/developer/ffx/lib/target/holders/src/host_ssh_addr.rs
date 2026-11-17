@@ -4,9 +4,9 @@
 
 use std::ops::Deref;
 
+use crate::target_interface;
 use ffx_ssh::parse::HostAddr;
 use fho::{FhoEnvironment, TryFromEnv};
-use target_behavior::target_interface;
 
 #[derive(Clone, Debug)]
 pub struct HostAddrHolder(Option<HostAddr>);
