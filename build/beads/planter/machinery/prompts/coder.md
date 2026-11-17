@@ -124,7 +124,7 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   dual builds). `public_configs` on `fx_cc_*` is `bazel2gn`-only; document any needed `build_flags()`
   in `summary` (always set `testonly = True` on `build_flags` targets mirroring a test-specific GN config).
 
-### 2. Rust (`rustc_*`), Go (`go_*`), FIDL & `.gni` Build Args
+### 2. Rust (`rustc_*`), Go (`go_*`), Python (`py_*`), FIDL & `.gni` Build Args
 - **Rust**: Load `rustc_{library,binary,staticlib,proc_macro,test}` from
   `//build/bazel/rules/rust:rustc_<rule>.bzl`. Omit default `crate_name == name` (modulo `-`/`_`),
   `version = "0.1.0"`, default `crate_root`, and default `lint_config` (`testonly`/test targets
@@ -159,6 +159,28 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 - **Go**: Load `go_{library,binary,test}` (`@io_bazel_rules_go//go:def.bzl`) and `host_go_test`
   (`//build/bazel/rules/host_tests:host_go_test.bzl`). Move `*_test.go` into `host_go_test`/`go_test`
   `srcs` with `embed = [":<lib>"]`.
+- **Python**: Load `py_library` (`@rules_python//python:py_library.bzl`), `py_zipapp_binary`
+  (`//build/bazel/rules/python:py_zipapp_binary.bzl`), and `host_py_test`
+  (`//build/bazel/rules/host_tests:host_py_test.bzl`).
+  - `python_library` -> `py_library` (synced by `fx bazel2gn`; `library_deps` -> `deps`; for
+    `data_package_name`/`data_sources`, stage `<pkg>/__init__.py` via `write_file` in `srcs` and
+    files via `copy_file` in `data`; for `source_root`/`library_name`, use package-relative `srcs`
+    and `imports = ["."]` without `path_overwrite`/`raw_attribute`; omit `enable_mypy`).
+  - `python_binary` -> `py_zipapp_binary` (`main_source` -> `main` and included in `srcs`,
+    `unbuffered_output`, `data_sources`, `data_package_name`; omit default `output_name =
+    "<name>.pyz"`, `main_callable = "main"`, and `target_compatible_with`, and do NOT add
+    `# @bazel2gn:skip` since `bazel2gn` ignores `py_zipapp_binary`). In `BUILD.gn` inside
+    `if (is_host)` (omit `## BAZEL2GN SENTINEL` when only host tools/tests remain), replace
+    `python_binary` and any `install_python_tool` with `bazel_py_host_tool("<name>")`
+    (`//build/bazel/bazel_py_host_tool.gni`, `bazel_target = ":<name>"`, and `host_tool_name =
+    "<tool>"` when `install_python_tool` installed it).
+  - `python_host_test` -> `host_py_test` (`main_source` -> `main` and included in `srcs`,
+    `libraries` -> `deps`, `test_data_deps` -> `test_data`, `extra_args` -> `test_args`,
+    `main_callable`; omit default `main = "<name>.py"`, `main_callable = "unittest.main"`, and
+    `target_compatible_with`, and do NOT add `# @bazel2gn:skip` since `bazel2gn` ignores
+    `host_py_test`), wired into `test_suite(name = "host_tests", target_compatible_with =
+    HOST_OS_CONSTRAINTS, tests = [...])` and the area aggregation `test_suite()` (e.g.
+    `//scripts:host_tests`).
 - **FIDL & structured config**: Use `fidl_library` (exposes
   `:<lib>_rust{,_flex,_fdomain,_fdomain_flex,_next}` at the same labels as GN),
   `zither_fidl_library`, and `fuchsia_structured_config_rust_lib`.

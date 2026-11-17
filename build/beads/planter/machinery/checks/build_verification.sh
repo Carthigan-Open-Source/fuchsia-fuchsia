@@ -1050,6 +1050,7 @@ def dependent_labels():
                     "ffx_tool",
                     "bazel_ffx_tool",
                     "bazel_host_tool",
+                    "bazel_py_host_tool",
                     "sdk_atom",
                     "host_test",
                     "host_test_data",

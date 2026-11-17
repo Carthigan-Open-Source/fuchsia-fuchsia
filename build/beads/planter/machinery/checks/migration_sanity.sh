@@ -1679,6 +1679,7 @@ def is_bazel_only_private_test_dep(
                 not in (
                     "bazel_test_suite",
                     "bazel_host_tool",
+                    "bazel_py_host_tool",
                     "bazel_ffx_tool",
                     "bazel_fuchsia_package",
                 )
@@ -2272,6 +2273,7 @@ def _bazel_pkg_has_target(dep_bz_txt, dep_target, dep_gn_path, _seen=None):
                     "bazel_test_suite",
                     "bazel_fuchsia_package",
                     "bazel_host_tool",
+                    "bazel_py_host_tool",
                     "bazel_ffx_tool",
                     "LINT.ThenChange(",
                 )
@@ -3743,7 +3745,7 @@ for pkg_dir in sorted(candidate_dirs):
     # wrapper uses a different GN target name.
     if gn_info:
         for hname, (htmpl, _, hbody) in gn_info["pre_targets"].items():
-            if htmpl in ("bazel_host_tool", "bazel_ffx_tool"):
+            if htmpl in ("bazel_host_tool", "bazel_py_host_tool", "bazel_ffx_tool"):
                 packaged_binaries.add(hname)
                 m_bt = re.search(r'\bbazel_target\s*=\s*"([^"]+)"', hbody)
                 if m_bt:
@@ -3956,6 +3958,7 @@ for pkg_dir in sorted(candidate_dirs):
             & {
                 "bazel_test_suite",
                 "bazel_host_tool",
+                "bazel_py_host_tool",
                 "bazel_ffx_tool",
                 "bazel_fuchsia_package",
             }
@@ -4042,10 +4045,12 @@ for pkg_dir in sorted(candidate_dirs):
             "//build/python/python_library.gni": (r"\bpython_library\s*\(",),
             "//build/python/python_binary.gni": (r"\bpython_binary\s*\(",),
             "//build/python/python_host_test.gni": (r"\bpython_host_test\s*\(",),
+            "//build/python/host.gni": (r"\binstall_python_tool\s*\(",),
             "//build/host.gni": (r"\binstall_host_tools\s*\(",),
             "//build/dist/resource.gni": (r"\bresource\s*\(",),
             "//build/bazel/bazel_test_suite.gni": (r"\bbazel_test_(?:suite|package)\s*\(",),
             "//build/bazel/bazel_host_tool.gni": (r"\bbazel_host_tool\s*\(",),
+            "//build/bazel/bazel_py_host_tool.gni": (r"\bbazel_py_host_tool\s*\(",),
             "//build/bazel/bazel_fuchsia_package.gni": (r"\bbazel_fuchsia_package\s*\(",),
             "//src/developer/ffx/build/ffx_tool.gni": (
                 r"\b(?:ffx_tool|bazel_ffx_tool)\s*\(",
@@ -4632,6 +4637,7 @@ for pkg_dir in sorted(candidate_dirs):
                 not in (
                     "bazel_test_suite",
                     "bazel_host_tool",
+                    "bazel_py_host_tool",
                     "bazel_ffx_tool",
                     "bazel_fuchsia_package",
                 )
@@ -7727,6 +7733,7 @@ for pkg_dir in sorted(candidate_dirs):
                         not in (
                             "bazel_fuchsia_package",
                             "bazel_host_tool",
+                            "bazel_py_host_tool",
                             "bazel_ffx_tool",
                             "bazel_test_suite",
                         )
@@ -8036,7 +8043,13 @@ for pkg_dir in sorted(candidate_dirs):
         ):
             return
         bridge_only_pre = bool(g_info) and all(
-            pt in ("bazel_fuchsia_package", "bazel_host_tool", "bazel_ffx_tool")
+            pt
+            in (
+                "bazel_fuchsia_package",
+                "bazel_host_tool",
+                "bazel_py_host_tool",
+                "bazel_ffx_tool",
+            )
             for pt, _, _ in g_info["pre_targets"].values()
         )
         if g_info and g_info["has_sentinel"] and (
@@ -8074,7 +8087,12 @@ for pkg_dir in sorted(candidate_dirs):
                     g_info
                     and t["name"] in g_info["pre_targets"]
                     and g_info["pre_targets"][t["name"]][0]
-                    in ("bazel_host_tool", "bazel_ffx_tool", "bazel_fuchsia_package")
+                    in (
+                        "bazel_host_tool",
+                        "bazel_py_host_tool",
+                        "bazel_ffx_tool",
+                        "bazel_fuchsia_package",
+                    )
                 )
                 for t in b_targets
             )

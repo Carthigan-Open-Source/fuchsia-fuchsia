@@ -2847,6 +2847,7 @@ def extract_gn_decomposed_attr_items(base_gn, tname, gn_attr):
         "group",
         "host_test_data",
         "install_host_tools",
+        "install_python_tool",
     }
     gn_ctrl_calls = {
         "if",

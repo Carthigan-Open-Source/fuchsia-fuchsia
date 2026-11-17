@@ -181,6 +181,12 @@
             "description": "On a GN-to-Bazel package cutover, flags edits outside the package's logical group (INFO cutover_scope_outside_group).",
             "script_file": "cutover_scope.sh",
             "enabled": true
+        },
+        {
+            "name": "py_library_data_package",
+            "description": "Verifies py_library, py_binary, and py_binary_host_tool targets migrated from GN python_library/python_binary with data_package_name/data_sources stage <data_package_name>/__init__.py (via write_file in srcs) and data files (via copy_file in data, with is_executable = True for executable targets) and retain GN raw_attribute parity in dual builds, and verifies py_zipapp_binary retains native data_package_name/data_sources parity (py_library_missing_data_package_init, py_library_missing_data_source, py_library_data_copy_not_executable, py_library_gn_data_package_dropped, py_zipapp_missing_data_package, py_zipapp_missing_data_source).",
+            "script_file": "py_library_data_package.sh",
+            "enabled": true
         }
     ]
 }

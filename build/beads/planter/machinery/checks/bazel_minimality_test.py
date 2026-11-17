@@ -5462,5 +5462,381 @@ class MigrationSanityBlockerAndTestChecksTest(unittest.TestCase):
             )
 
 
+class PythonRulesAndDataPackageTest(unittest.TestCase):
+    def _run_check(
+        self,
+        script_name: str,
+        repo: str,
+        base_sha: str,
+        target_dir: str,
+        changed_files: list[str],
+    ) -> list[dict]:
+        script_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), script_name
+        )
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")
+        }
+        env.update(
+            {
+                "PLANTER_WORKDIR": repo,
+                "PLANTER_TARGET_DIR": target_dir,
+                "PLANTER_TARGET_DIRS": target_dir,
+                "PLANTER_CHANGE_BASE": base_sha,
+                "PLANTER_RESOLVED_CHANGE_BASE": base_sha,
+                "PLANTER_CHANGED_FILES": "\n".join(changed_files),
+            }
+        )
+        out = subprocess.run(
+            ["bash", script_path],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(out.stdout)
+
+    def test_py_zipapp_binary_and_py_binary_host_tool_host_constraints(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "tools/pytool/BUILD.gn": (
+                        "if (is_host) {\n"
+                        '  python_binary("my_zipapp") {\n'
+                        '    main_source = "main.py"\n'
+                        "  }\n"
+                        '  python_binary("my_legacy_tool") {\n'
+                        '    main_source = "legacy.py"\n'
+                        "  }\n"
+                        '  python_binary("skip_zipapp") {\n'
+                        '    main_source = "skip.py"\n'
+                        "  }\n"
+                        "}\n"
+                        'python_binary("unguarded_zipapp") {\n'
+                        '  main_source = "unguarded.py"\n'
+                        "}\n"
+                    ),
+                    "tools/pytool/main.py": "def main():\n  return 0\n",
+                    "tools/pytool/legacy.py": "def main():\n  return 0\n",
+                    "tools/pytool/skip.py": "def main():\n  return 0\n",
+                    "tools/pytool/unguarded.py": "def main():\n  return 0\n",
+                },
+            )
+            # Keep a dual-build BUILD.gn: convertible Python rules there are only
+            # host-only in GN when guarded, but py_zipapp_binary never syncs to GN.
+            with open(
+                os.path.join(tmpdir, "tools/pytool/BUILD.gn"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'import("//build/bazel/bazel_py_host_tool.gni")\n\n'
+                    "if (is_host) {\n"
+                    '  bazel_py_host_tool("my_zipapp") {\n'
+                    '    bazel_target = ":my_zipapp"\n'
+                    "  }\n"
+                    "}\n\n"
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                )
+            bz_rel = "tools/pytool/BUILD.bazel"
+            # Valid py_zipapp_binary (omits target_compatible_with because rule defaults it)
+            # and py_binary_host_tool omitting required target_compatible_with.
+            with open(os.path.join(tmpdir, bz_rel), "w", encoding="utf-8") as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/rules/host:defs.bzl", "py_binary_host_tool")\n'
+                    + 'load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")\n\n'
+                    + "py_zipapp_binary(\n"
+                    + '    name = "my_zipapp",\n'
+                    + '    srcs = ["main.py"],\n'
+                    + '    main = "main.py",\n'
+                    + ")\n\n"
+                    + "py_binary_host_tool(\n"
+                    + '    name = "my_legacy_tool",\n'
+                    + '    srcs = ["legacy.py"],\n'
+                    + '    main = "legacy.py",\n'
+                    + ")\n"
+                )
+            missing_findings = _run_minimality(
+                tmpdir, base, "tools/pytool", [bz_rel]
+            )
+            missing = [
+                f
+                for f in missing_findings
+                if f["category"] == "missing_host_os_constraints"
+            ]
+            self.assertEqual(len(missing), 1, missing_findings)
+            self.assertIn("my_legacy_tool", missing[0]["message"])
+
+            # Stale TODOs on py_zipapp_binary and py_binary_host_tool are flagged
+            # without bazel2gn advice, including for an unguarded GN target in a
+            # dual-build package, while `# @bazel2gn:skip` alone is not flagged.
+            with open(os.path.join(tmpdir, bz_rel), "w", encoding="utf-8") as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")\n'
+                    + 'load("//build/bazel/rules/host:defs.bzl", "py_binary_host_tool")\n'
+                    + 'load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")\n\n'
+                    + "# TODO: Verify whether my_zipapp should use target_compatible_with\n"
+                    + "py_zipapp_binary(\n"
+                    + '    name = "my_zipapp",\n'
+                    + '    srcs = ["main.py"],\n'
+                    + '    main = "main.py",\n'
+                    + "    target_compatible_with = HOST_OS_CONSTRAINTS,\n"
+                    + ")\n\n"
+                    + "# TODO: Verify whether my_legacy_tool should use target_compatible_with\n"
+                    + "py_binary_host_tool(\n"
+                    + '    name = "my_legacy_tool",\n'
+                    + '    srcs = ["legacy.py"],\n'
+                    + '    main = "legacy.py",\n'
+                    + "    target_compatible_with = HOST_OS_CONSTRAINTS,\n"
+                    + ")\n\n"
+                    + "# TODO: Verify whether unguarded_zipapp should use target_compatible_with\n"
+                    + "py_zipapp_binary(\n"
+                    + '    name = "unguarded_zipapp",\n'
+                    + '    srcs = ["unguarded.py"],\n'
+                    + '    main = "unguarded.py",\n'
+                    + "    target_compatible_with = HOST_OS_CONSTRAINTS,\n"
+                    + ")\n\n"
+                    + "py_zipapp_binary(\n"
+                    + '    name = "skip_zipapp",\n'
+                    + '    srcs = ["skip.py"],\n'
+                    + '    main = "skip.py",\n'
+                    + "    target_compatible_with = HOST_OS_CONSTRAINTS,  # @bazel2gn:skip\n"
+                    + ")\n"
+                )
+            stale_todo_findings = _run_minimality(
+                tmpdir, base, "tools/pytool", [bz_rel]
+            )
+            skipped = {
+                f["message"].split("'")[1]: f
+                for f in stale_todo_findings
+                if f["category"] == "skipped_host_os_constraints"
+            }
+            self.assertEqual(
+                sorted(skipped),
+                ["my_legacy_tool", "my_zipapp", "unguarded_zipapp"],
+                stale_todo_findings,
+            )
+            for name in ("my_zipapp", "unguarded_zipapp"):
+                self.assertIn(
+                    "`py_zipapp_binary` defaults", skipped[name]["message"]
+                )
+            self.assertIn(
+                "`py_binary_host_tool` targets are always host-only",
+                skipped["my_legacy_tool"]["message"],
+            )
+            for finding in skipped.values():
+                self.assertNotIn("bazel2gn", finding["remediation"])
+
+    def test_py_library_data_package_rules_and_zipapp(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "tools/pydata/BUILD.gn": (
+                        'python_library("lib") {\n'
+                        '  sources = [ "pkg/__init__.py", "pkg/mod.py" ]\n'
+                        '  data_package_name = "data"\n'
+                        '  data_sources = [ "files/item.txt" ]\n'
+                        "}\n"
+                        'python_binary("tool_ok") {\n'
+                        '  main_source = "tool.py"\n'
+                        '  data_package_name = "tool_data"\n'
+                        '  data_sources = [ "files/item.txt" ]\n'
+                        "}\n"
+                        'python_binary("tool_bad") {\n'
+                        '  main_source = "tool.py"\n'
+                        '  data_package_name = "tool_data"\n'
+                        '  data_sources = [ "files/item.txt" ]\n'
+                        "}\n"
+                        'python_binary("host_bin") {\n'
+                        '  main_source = "tool.py"\n'
+                        '  data_package_name = "host_data"\n'
+                        '  data_sources = [ "files/item.txt" ]\n'
+                        "}\n"
+                        'python_binary("host_bad") {\n'
+                        '  main_source = "tool.py"\n'
+                        '  data_package_name = "bad_data"\n'
+                        '  data_sources = [ "files/item.txt" ]\n'
+                        "}\n"
+                    ),
+                    "tools/pydata/pkg/__init__.py": "",
+                    "tools/pydata/pkg/mod.py": "",
+                    "tools/pydata/tool.py": "def main():\n  return 0\n",
+                    "tools/pydata/files/item.txt": "hi\n",
+                },
+            )
+            os.remove(os.path.join(tmpdir, "tools/pydata/BUILD.gn"))
+            bz_rel = "tools/pydata/BUILD.bazel"
+            with open(os.path.join(tmpdir, bz_rel), "w", encoding="utf-8") as f:
+                f.write(
+                    HEADER
+                    + 'load("@bazel_skylib//rules:copy_file.bzl", "copy_file")\n'
+                    + 'load("@bazel_skylib//rules:write_file.bzl", "write_file")\n'
+                    + 'load("@rules_python//python:py_library.bzl", "py_library")\n'
+                    + 'load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")\n'
+                    + 'load("//build/bazel/rules/host:defs.bzl", "py_binary_host_tool")\n'
+                    + 'load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")\n\n'
+                    + "py_library(\n"
+                    + '    name = "lib",\n'
+                    + '    srcs = ["pkg/__init__.py", "pkg/mod.py"],\n'
+                    + "    target_compatible_with = HOST_OS_CONSTRAINTS,\n"
+                    + ")\n\n"
+                    + "py_zipapp_binary(\n"
+                    + '    name = "tool_ok",\n'
+                    + '    srcs = ["tool.py"],\n'
+                    + '    data_package_name = "tool_data",\n'
+                    + '    data_sources = ["files/item.txt"],\n'
+                    + '    main = "tool.py",\n'
+                    + ")\n\n"
+                    + "py_zipapp_binary(\n"
+                    + '    name = "tool_bad",\n'
+                    + '    srcs = ["tool.py"],\n'
+                    + '    main = "tool.py",\n'
+                    + ")\n\n"
+                    + "write_file(\n"
+                    + '    name = "host_data_init",\n'
+                    + '    out = "host_data/__init__.py",\n'
+                    + '    content = [""],\n'
+                    + ")\n\n"
+                    + "copy_file(\n"
+                    + '    name = "host_data_item",\n'
+                    + '    src = "files/item.txt",\n'
+                    + '    out = "host_data/item.txt",\n'
+                    + ")\n\n"
+                    + "py_binary_host_tool(\n"
+                    + '    name = "host_bin",\n'
+                    + '    srcs = ["pkg/__init__.py", "tool.py", ":host_data_init"],\n'
+                    + '    data = [":host_data_item"],\n'
+                    + '    main = "tool.py",\n'
+                    + "    target_compatible_with = HOST_OS_CONSTRAINTS,\n"
+                    + ")\n\n"
+                    + "py_binary_host_tool(\n"
+                    + '    name = "host_bad",\n'
+                    + '    srcs = ["tool.py"],\n'
+                    + '    main = "tool.py",\n'
+                    + "    target_compatible_with = HOST_OS_CONSTRAINTS,\n"
+                    + ")\n"
+                )
+            findings = self._run_check(
+                "py_library_data_package.sh",
+                tmpdir,
+                base,
+                "tools/pydata",
+                [bz_rel],
+            )
+            got = sorted(
+                (f["category"], f["message"].split(")", 1)[0] + ")")
+                for f in findings
+            )
+            self.assertEqual(
+                got,
+                [
+                    (
+                        "py_library_missing_data_package_init",
+                        'py_binary_host_tool(name = "host_bad")',
+                    ),
+                    (
+                        "py_library_missing_data_package_init",
+                        'py_library(name = "lib")',
+                    ),
+                    (
+                        "py_library_missing_data_source",
+                        'py_binary_host_tool(name = "host_bad")',
+                    ),
+                    (
+                        "py_library_missing_data_source",
+                        'py_library(name = "lib")',
+                    ),
+                    (
+                        "py_zipapp_missing_data_package",
+                        'py_zipapp_binary(name = "tool_bad")',
+                    ),
+                    (
+                        "py_zipapp_missing_data_source",
+                        'py_zipapp_binary(name = "tool_bad")',
+                    ),
+                ],
+                findings,
+            )
+            lib_src_err = next(
+                f
+                for f in findings
+                if f["category"] == "py_library_missing_data_source"
+                and f["message"].startswith('py_library(name = "lib")')
+            )
+            self.assertIn(
+                'importlib.resources.files("data")', lib_src_err["message"]
+            )
+
+    def test_py_zipapp_binary_data_sources_label_forms(self):
+        gn_binaries = (
+            ("by_colon_label", '"files/item.txt"'),
+            ("by_full_label", '"files/item.txt"'),
+            ("by_custom_rule", '"$target_gen_dir/gen.json"'),
+            ("by_partial_list", '"files/item.txt", "files/other.txt"'),
+            ("missing_one", '"files/item.txt", "files/other.txt"'),
+        )
+        bazel_data_sources = (
+            ("by_colon_label", '[":files/item.txt"]'),
+            ("by_full_label", '["//tools/pyzip:files/item.txt"]'),
+            ("by_custom_rule", '[":gen"]'),
+            ("by_partial_list", '["files/item.txt"] + EXTRA_DATA'),
+            ("missing_one", '[":files/item.txt"]'),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "tools/pyzip/BUILD.gn": "".join(
+                        f'python_binary("{name}") {{\n'
+                        '  main_source = "tool.py"\n'
+                        '  data_package_name = "tool_data"\n'
+                        f"  data_sources = [ {sources} ]\n"
+                        "}\n"
+                        for name, sources in gn_binaries
+                    ),
+                    "tools/pyzip/tool.py": "def main():\n  return 0\n",
+                    "tools/pyzip/files/item.txt": "hi\n",
+                    "tools/pyzip/files/other.txt": "hi\n",
+                },
+            )
+            os.remove(os.path.join(tmpdir, "tools/pyzip/BUILD.gn"))
+            bz_rel = "tools/pyzip/BUILD.bazel"
+            with open(os.path.join(tmpdir, bz_rel), "w", encoding="utf-8") as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")\n'
+                    + 'load("//tools/pyzip:defs.bzl", "EXTRA_DATA", "gen_json")\n\n'
+                    + 'gen_json(name = "gen")\n\n'
+                    + "".join(
+                        "py_zipapp_binary(\n"
+                        f'    name = "{name}",\n'
+                        '    srcs = ["tool.py"],\n'
+                        '    data_package_name = "tool_data",\n'
+                        f"    data_sources = {sources},\n"
+                        '    main = "tool.py",\n'
+                        ")\n\n"
+                        for name, sources in bazel_data_sources
+                    )
+                )
+            findings = self._run_check(
+                "py_library_data_package.sh",
+                tmpdir,
+                base,
+                "tools/pyzip",
+                [bz_rel],
+            )
+            self.assertEqual(
+                [(f["category"], f["message"].split('"')[1]) for f in findings],
+                [("py_zipapp_missing_data_source", "missing_one")],
+                findings,
+            )
+            self.assertIn("`other.txt`", findings[0]["message"])
+            self.assertNotIn("`item.txt`", findings[0]["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -406,11 +406,17 @@ def _is_dep_restricted_to_platform(dep_pkg, dep_name, cond):
                 if cond == "is_host" and dep_conds[dep_name].get("tmpl") in (
                     "bazel_ffx_tool",
                     "bazel_host_tool",
+                    "bazel_py_host_tool",
                     "ffx_plugin",
                     "ffx_tool",
                     "go_test",
                     "host_test",
                     "host_test_data",
+                    "python_binary",
+                    "python_host_test",
+                    "python_library",
+                    "python_mobly_test",
+                    "python_perf_test",
                 ):
                     return True
     bz_path = (
@@ -444,7 +450,10 @@ def _is_dep_restricted_to_platform(dep_pkg, dep_name, cond):
                 "idk_ffx_tool",
                 "idk_go_binary_host_tool",
                 "idk_rustc_binary_host_tool",
+                "py_binary",
                 "py_binary_host_tool",
+                "py_library",
+                "py_zipapp_binary",
                 "rustc_binary_host_tool",
                 "wrap_host_rust_test",
             }
@@ -624,8 +633,10 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
             re.I,
         )
         false_not_gated_note_re = re.compile(
-            r"#\s*(?:TODO|Note|Needs reviewer attention)\b[^\n]*target_compatible_with"
-            r"[^\n]*(?:\bnot\s+(?:gated|wrapped|guarded)\b|\b(?:unguarded|no\s+explicit)\b)",
+            r"#\s*(?:TODO|Note|Needs reviewer attention)\b[^\n]*(?:"
+            r"Verify\s+whether\b[^\n]*target_compatible_with"
+            r"|target_compatible_with[^\n]*(?:\bnot\s+(?:gated|wrapped|guarded)\b|\b(?:unguarded|no\s+explicit)\b)"
+            r")",
             re.I,
         )
 
@@ -748,6 +759,35 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                                 f"target_compatible_with ...` comment on `{tname}` in "
                                 f"`{bz_rel}` while keeping `target_compatible_with` synced "
                                 "(do not add `# @bazel2gn:skip`)."
+                            ),
+                        )
+                        break
+                    continue
+                # Python is not supported on Fuchsia, so `py_library` and `py_binary`
+                # always require `target_compatible_with = HOST_OS_CONSTRAINTS` (generating
+                # `if (is_host)` in `BUILD.gn`) even when `python_library` or
+                # `python_binary` was not wrapped in `if (is_host)` at the change base.
+                if cond == "is_host" and new_info["tmpl"].startswith("python_"):
+                    if has_false_not_gated_note:
+                        _emit(
+                            out_findings,
+                            "redundant_target_compatible_with_todo",
+                            "error",
+                            bz_rel,
+                            bz_note_line or rep_ln,
+                            (
+                                f"Python target `{tname}` in `{bz_rel}` has a redundant "
+                                "comment/TODO questioning `target_compatible_with`. Python is "
+                                "not supported on Fuchsia, so `py_library` and `py_binary` "
+                                "targets always require `target_compatible_with = "
+                                "HOST_OS_CONSTRAINTS` even when not wrapped in `if (is_host)` "
+                                f"in `{gn_rel}`."
+                            ),
+                            (
+                                f"Remove the `# TODO: Verify whether {tname} should use "
+                                f"target_compatible_with ...` comment on `{tname}` in "
+                                f"`{bz_rel}` while keeping `target_compatible_with = "
+                                "HOST_OS_CONSTRAINTS` synced (do not add `# @bazel2gn:skip`)."
                             ),
                         )
                         break
@@ -2227,10 +2267,12 @@ def check_test_args_parity(
 HOST_BIN_GN_TEMPLATES = {
     "rustc_binary",
     "go_binary",
+    "python_binary",
     "executable",
     "cc_binary",
     "ffx_tool",
     "install_host_tools",
+    "install_python_tool",
     "sdk_executable_host_tool",
     "sdk_go_binary_host_tool",
     "sdk_rustc_binary_host_tool",
@@ -2240,6 +2282,7 @@ BAZEL_HOST_TOOL_BINARY_RULES = {
     "cc_binary_host_tool",
     "go_binary_host_tool",
     "py_binary_host_tool",
+    "py_zipapp_binary",
     "idk_rustc_binary_host_tool",
     "idk_cc_binary_host_tool",
     "idk_go_binary_host_tool",
@@ -2311,7 +2354,7 @@ def check_gn_conditions_with_host_tools(gn_rel, pkg, before, after):
     above_after = after.split("## BAZEL2GN SENTINEL", 1)[0]
     above_code = re.sub(r"#[^\n]*", "", above_after)
     before_code = re.sub(r"#[^\n]*", "", before)
-    bht_pat = r'\b(?:bazel_host_tool|bazel_ffx_tool)\(\s*"([^"$]+)"\s*\)'
+    bht_pat = r'\b(?:bazel_host_tool|bazel_py_host_tool|bazel_ffx_tool)\(\s*"([^"$]+)"\s*\)'
     bht_names_after = set(re.findall(bht_pat, above_code))
     if not bht_names_after:
         return check_unrequested_gn_conditions(gn_rel, pkg, before, after)
@@ -2399,7 +2442,7 @@ def check_redundant_gn_host_tool_testonly_false(gn_rel, before, after):
     out_findings = []
     for m in GN_TARGET.finditer(above_after):
         tmpl, tname = m.group(1), m.group(2)
-        if tmpl not in ("bazel_ffx_tool", "bazel_host_tool"):
+        if tmpl not in ("bazel_ffx_tool", "bazel_host_tool", "bazel_py_host_tool"):
             continue
         depth, i = 1, m.end()
         while i < len(above_after) and depth:
@@ -2503,6 +2546,7 @@ def is_host_tool_exclude_tags_exempt(
         or cur[0]
         in (
             "bazel_host_tool",
+            "bazel_py_host_tool",
             "bazel_ffx_tool",
             "group",
             "bazel_test_suite",
@@ -2514,7 +2558,10 @@ def is_host_tool_exclude_tags_exempt(
     after_code = re.sub(r"#[^\n]*", "", after) if after is not None else ""
     has_gn_bht = bool(
         after_code
-        and re.search(r'\b(?:bazel_host_tool|bazel_ffx_tool)\(\s*"[^"$]+"\s*\)', after_code)
+        and re.search(
+            r'\b(?:bazel_host_tool|bazel_py_host_tool|bazel_ffx_tool)\(\s*"[^"$]+"\s*\)',
+            after_code,
+        )
     )
     is_host_bin_migration = tmpl in HOST_BIN_GN_TEMPLATES and (
         bt_rule in BAZEL_HOST_TOOL_BINARY_RULES
@@ -2524,7 +2571,12 @@ def is_host_tool_exclude_tags_exempt(
         return False
     if after is not None:
         if not carried_in_bazel:
-            if cur is not None and cur[0] not in ("bazel_host_tool", "bazel_ffx_tool", "group"):
+            if cur is not None and cur[0] not in (
+                "bazel_host_tool",
+                "bazel_py_host_tool",
+                "bazel_ffx_tool",
+                "group",
+            ):
                 return False
             if cur is not None and not has_gn_bht:
                 return False

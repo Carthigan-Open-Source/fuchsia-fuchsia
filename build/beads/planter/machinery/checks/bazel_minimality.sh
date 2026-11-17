@@ -3268,6 +3268,7 @@ def check_cross_compiled_host_tool_deps():
         "idk_host_tool",
         "idk_rustc_binary_host_tool",
         "py_binary_host_tool",
+        "py_zipapp_binary",
         "rustc_binary",
         "rustc_binary_host_tool",
     }
@@ -3749,7 +3750,7 @@ def check_cross_compiled_host_tool_deps():
         bridged_by_bt: dict[str, tuple[str, str]] = {}
         if pkg_is_cross and gn_clean:
             for m_br in re.finditer(
-                r'\b(bazel_ffx_tool|bazel_host_tool)\(\s*"([^"]+)"\s*\)\s*\{([^}]*)\}',
+                r'\b(bazel_ffx_tool|bazel_host_tool|bazel_py_host_tool)\(\s*"([^"]+)"\s*\)\s*\{([^}]*)\}',
                 gn_clean,
             ):
                 tmpl_name, gn_tname, body_txt = (
@@ -3814,7 +3815,7 @@ def check_cross_compiled_host_tool_deps():
             bridge_was_at_base = bool(
                 bridged_gn_tname
                 and re.search(
-                    rf'\b(?:bazel_ffx_tool|bazel_host_tool)\s*\(\s*"{re.escape(bridged_gn_tname)}"\s*\)',
+                    rf'\b(?:bazel_ffx_tool|bazel_host_tool|bazel_py_host_tool)\s*\(\s*"{re.escape(bridged_gn_tname)}"\s*\)',
                     base_gn_clean,
                 )
             )
@@ -4958,7 +4959,9 @@ for rel_path, full_path in bazel_files:
             "cc_binary_host_tool",
             "ffx_tool",
             "go_binary_host_tool",
+            "host_py_test",
             "py_binary_host_tool",
+            "py_zipapp_binary",
             "rustc_binary_host_tool",
         }
         forbid_tcw_macros = (
@@ -5048,6 +5051,12 @@ for rel_path, full_path in bazel_files:
             "py_library",
             "py_binary",
         }
+        # py_zipapp_binary and py_binary_host_tool are not converted by bazel2gn,
+        # so they are checked only for stale target_compatible_with TODOs/comments.
+        non_convertible_python_host_rules = {
+            "py_zipapp_binary",
+            "py_binary_host_tool",
+        }
         false_not_wrapped_re = re.compile(
             r"(?:did\s+not|does\s+not|was\s+not|not)\s+"
             r"(?:wrap\w*|gat\w*|guard\w*)[^\n]*\bis_host\b"
@@ -5059,11 +5068,13 @@ for rel_path, full_path in bazel_files:
                 isinstance(stmt_node, ast.Expr)
                 and isinstance(stmt_node.value, ast.Call)
                 and isinstance(stmt_node.value.func, ast.Name)
-                and stmt_node.value.func.id in convertible_host_tcw_rules
+                and stmt_node.value.func.id
+                in (convertible_host_tcw_rules | non_convertible_python_host_rules)
             ):
                 continue
             call_n = stmt_node.value
             r_id = call_n.func.id
+            is_convertible_rule = r_id in convertible_host_tcw_rules
             call_seg = ast.get_source_segment(source, stmt_node) or ""
             if "@platforms//os:fuchsia" in call_seg:
                 continue
@@ -5120,7 +5131,17 @@ for rel_path, full_path in bazel_files:
             unwrapped_kw_comments = " ".join(
                 txt.lstrip("#").strip() for _, txt in ordered_kw_comments
             )
-            is_host_in_gn = file_is_host_only or (t_name in host_guarded_names)
+            is_python_rule = r_id in (
+                "py_library",
+                "py_binary",
+                "py_zipapp_binary",
+                "py_binary_host_tool",
+            )
+            is_host_in_gn = (
+                file_is_host_only
+                or (t_name in host_guarded_names)
+                or (is_python_rule and (not is_convertible_rule or not is_dual_build_pkg))
+            )
             has_false_tgt_comment = is_host_in_gn and bool(
                 false_not_wrapped_re.search(unwrapped_tgt_comments)
             )
@@ -5128,7 +5149,7 @@ for rel_path, full_path in bazel_files:
                 false_not_wrapped_re.search(unwrapped_kw_comments)
             )
             has_false_comment = has_false_tgt_comment or has_false_kw_comment
-            if has_attr_skip:
+            if is_convertible_rule and has_attr_skip:
                 _emit(
                     findings,
                     "skipped_host_os_constraints",
@@ -5169,27 +5190,61 @@ for rel_path, full_path in bazel_files:
                     rep_line = ordered_kw_comments[0][0]
                 else:
                     rep_line = kw_start
+                if r_id == "py_zipapp_binary":
+                    false_comment_msg = (
+                        f"Python target '{t_name}' ({r_id}) in '{rel_path}' has a redundant "
+                        "comment/TODO questioning `target_compatible_with`; Python is not "
+                        "supported on Fuchsia, and `py_zipapp_binary` defaults "
+                        "`target_compatible_with` to `HOST_OS_CONSTRAINTS`."
+                    )
+                    false_comment_rem = (
+                        f"Remove the stale `target_compatible_with` TODO/comment (and "
+                        f"redundant `target_compatible_with = HOST_OS_CONSTRAINTS`) on "
+                        f"'{t_name}' in '{rel_path}'."
+                    )
+                elif r_id == "py_binary_host_tool":
+                    false_comment_msg = (
+                        f"Python target '{t_name}' ({r_id}) in '{rel_path}' has a redundant "
+                        "comment/TODO questioning `target_compatible_with`; Python is not "
+                        f"supported on Fuchsia, so `{r_id}` targets are always host-only "
+                        "(`target_compatible_with = HOST_OS_CONSTRAINTS`)."
+                    )
+                    false_comment_rem = (
+                        f"Remove the stale `target_compatible_with` TODO/comment on "
+                        f"'{t_name}' in '{rel_path}' while keeping "
+                        "`target_compatible_with = HOST_OS_CONSTRAINTS`."
+                    )
+                else:
+                    false_comment_msg = (
+                        f"Python target '{t_name}' ({r_id}) in '{rel_path}' has a redundant "
+                        f"comment/TODO questioning `target_compatible_with`; Python is not "
+                        f"supported on Fuchsia, so `{r_id}` targets are always host-only "
+                        "(`target_compatible_with = HOST_OS_CONSTRAINTS`)."
+                        if is_python_rule and not (file_is_host_only or t_name in host_guarded_names)
+                        else f"Target '{t_name}' ({r_id}) in '{rel_path}' has a comment/TODO "
+                        f"claiming `{t_name}` was not gated by `is_host` in GN, whereas "
+                        f"`{pkg_dir}/BUILD.gn` already restricted it to host (`assert(is_host)` "
+                        "or `if (is_host)`)."
+                    )
+                    false_comment_rem = (
+                        f"Remove the stale `target_compatible_with` TODO/comment on '{t_name}' "
+                        f"in '{rel_path}' while keeping `target_compatible_with = "
+                        "HOST_OS_CONSTRAINTS` synced without `# @bazel2gn:skip`."
+                    )
                 _emit(
                     findings,
                     "skipped_host_os_constraints",
                     "error",
                     rel_path,
                     rep_line,
-                    (
-                        f"Target '{t_name}' ({r_id}) in '{rel_path}' has a comment/TODO "
-                        f"claiming `{t_name}` was not gated by `is_host` in GN, whereas "
-                        f"`{pkg_dir}/BUILD.gn` already restricted it to host (`assert(is_host)` "
-                        "or `if (is_host)`)."
-                    ),
-                    (
-                        f"Remove the stale `target_compatible_with` TODO/comment on '{t_name}' "
-                        f"in '{rel_path}' while keeping `target_compatible_with = "
-                        "HOST_OS_CONSTRAINTS` synced without `# @bazel2gn:skip`."
-                    ),
+                    false_comment_msg,
+                    false_comment_rem,
                 )
 
         if not host_guarded_names:
             return
+        # Omit py_zipapp_binary and host_py_test: both default target_compatible_with
+        # to HOST_OS_CONSTRAINTS internally.
         host_lib_bin_rules = {
             "rustc_library",
             "rustc_binary",
@@ -5208,8 +5263,6 @@ for rel_path, full_path in bazel_files:
             "py_binary",
             "py_binary_host_tool",
         }
-        if "host_py_test" not in forbid_tcw_macros:
-            host_lib_bin_rules.add("host_py_test")
         if is_dual_build_pkg:
             host_lib_bin_rules.add("idk_go_binary_host_tool")
         for stmt_node in tree_node.body:
@@ -6580,6 +6633,7 @@ for rel_path, full_path in bazel_files:
         "host_py_test",
         "host_shac_test",
         "host_test",
+        "py_zipapp_binary",
         "test_suite",
         "wrap_host_rust_test",
     }

@@ -75,10 +75,12 @@ emit findings to re-litigate rules owned by passing checks:
   flag non-crate package/component/resource entries dropped instead of packaged with a device test
   (`fx_unittest_component` + `fx_package` + `fx_test`; never accept "unused" for those), or host
   tool binaries actually invoked at runtime by unit tests without `test_data` staging.
-- **Host-tool `exclude_toolchain_tags` parity** (`gn_attr_parity`): When `gn_attr_parity` passes, do
-  not flag missing `exclude_toolchain_tags` on a host binary or `ffx` tool migrated to
-  `*_binary_host_tool`, `ffx_tool`, or `idk_ffx_tool` (bridged via `bazel_host_tool` /
-  `bazel_ffx_tool` in `BUILD.gn`, which builds in `toolchain_variant.base`).
+- **Host-tool `exclude_toolchain_tags` & Python `py_zipapp_binary` parity** (`gn_attr_parity`): When
+  `gn_attr_parity` passes, do not flag missing `exclude_toolchain_tags` on a host binary or `ffx`
+  tool migrated to `*_binary_host_tool`, `py_zipapp_binary`, `ffx_tool`, or `idk_ffx_tool` (bridged
+  via `bazel_host_tool` / `bazel_py_host_tool` / `bazel_ffx_tool` in `BUILD.gn`, which builds in
+  `toolchain_variant.base`; `bazel_py_host_tool` also absorbs `install_python_tool` via
+  `host_tool_name`).
 - **Formatting, Starlark style & non-build file scope** (`bazel_minimality`, `bazel_shac_lint`,
   `macro_api_parity`, `gn_format`, `confidentiality_check`, `build_only_scope`,
   `lint_config_parity`): Do not nitpick buildifier formatting, load paths, copyright years, or valid
@@ -93,13 +95,13 @@ emit findings to re-litigate rules owned by passing checks:
    - All non-dead targets and tests in `BUILD.gn` must be migrated together. Reject (`passed=false`)
      any `bazel2gn`-convertible target (`fx_cc_library`, `cc_library`, `fx_cc_library_headers`,
      `fx_cc_binary`, `fx_cc_test_binary`, `cc_binary`, `rustc_library`, `rustc_binary`,
-     `rustc_proc_macro`, `go_library`, `go_binary`, `py_library`, `py_binary`, `fidl_library`,
-     `zither_fidl_library`, `fuchsia_structured_config_rust_lib`, `fx_component_manifest`,
-     `fx_compiled_manifest`, `fx_component`, `ffx_plugin`, `idk_cc_*`), test binary, or test package
-     left hand-written above `## BAZEL2GN SENTINEL` in `BUILD.gn` or annotated with `# @bazel2gn:skip`
-     in `BUILD.bazel` (including partial migrations that leave targets or tests above the sentinel
-     due to unmigrated external dependencies; when out-of-scope upstream deps block any target or
-     test, the entire directory must remain unmigrated).
+     `rustc_proc_macro`, `go_library`, `go_binary`, `py_library`, `py_zipapp_binary`, `py_binary`,
+     `fidl_library`, `zither_fidl_library`, `fuchsia_structured_config_rust_lib`,
+     `fx_component_manifest`, `fx_compiled_manifest`, `fx_component`, `ffx_plugin`, `idk_cc_*`),
+     test binary, or test package left hand-written above `## BAZEL2GN SENTINEL` in `BUILD.gn` or
+     annotated with `# @bazel2gn:skip` in `BUILD.bazel` (including partial migrations that leave
+     targets or tests above the sentinel due to unmigrated external dependencies; when out-of-scope
+     upstream deps block any target or test, the entire directory must remain unmigrated).
    - Do **NOT** flag `unmatched_target` when a pre-migration GN target removed from `BUILD.gn` and
      omitted from `BUILD.bazel` is dead code with zero callers across the tree (verify with
      `find_rdeps`), especially when its `sources` and `public` headers are already compiled and
@@ -137,10 +139,11 @@ emit findings to re-litigate rules owned by passing checks:
      drift below the sentinel.
    - **Sentinel-Free GN Bridge / Package-Only Exception**: `bazel2gn` does not translate non-test
      `fx_package`, `fx_unittest_component` outside a test `fx_package`, `ffx_tool`, `idk_ffx_tool`,
-     `*_binary_host_tool`, or `resource`. When convertible targets in `BUILD.bazel` have no
-     remaining GN consumers and `BUILD.gn` retains only GN-only bridge, aggregation, or blocked
-     targets (`bazel_ffx_tool`, `bazel_host_tool`, `bazel_fuchsia_package`, `bazel_test_suite`,
-     `sdk_atom`, `host_test_data`, forwarding `group`s such as `group("tests")`, or a GN-blocked
+     `*_binary_host_tool`, `py_zipapp_binary`, `host_py_test`, or `resource`. When convertible
+     targets in `BUILD.bazel` have no remaining GN consumers and `BUILD.gn` retains only GN-only
+     bridge, aggregation, or blocked targets (`bazel_ffx_tool`, `bazel_host_tool`,
+     `bazel_py_host_tool`, `bazel_fuchsia_package`, `bazel_test_suite`, `sdk_atom`,
+     `host_test_data`, forwarding `group`s such as `group("tests")`, or a GN-blocked
      test/library), `BUILD.gn` has nothing to generate below a sentinel and must NOT have
      `## BAZEL2GN SENTINEL`. (When a package defines both `"tests"` and `"host_tests"`, verify they
      are referenced in the same aggregation package / `BUILD.bazel` file; never require or suggest
@@ -172,6 +175,13 @@ emit findings to re-litigate rules owned by passing checks:
      `go_library` compiles all `srcs` into the library archive. Moving `*_test.go` from GN
      `go_library.sources` into `srcs` of `host_go_test`/`go_test` with `embed = [":<lib>"]` is
      required and is NOT a missing-source error.
+   - For Python targets, GN `python_library` with `source_root = "<subdir>"` or `library_name`
+     maps to `py_library` with package-relative `<subdir>/...` paths in `srcs` and `imports = ["."]`
+     (synced directly to `python_library(imports = [...])` by `bazel2gn` without `source_root` or
+     `# @bazel2gn:path_overwrite`), `python_binary` maps to `py_zipapp_binary` (`main_source` in
+     both `main` and `srcs`, bridged in `BUILD.gn` via `bazel_py_host_tool`, which absorbs
+     `install_python_tool` via `host_tool_name`), and `python_host_test` maps to `host_py_test`
+     (`libraries` -> `deps`, `test_data_deps` -> `test_data`, `extra_args` -> `test_args`).
 2. **Compiler Flags, Defines, Features & Platform Constraints**:
    - Verify `copts`, `defines`, `local_defines`, `rustc_flags`, `crate_features`, `edition`, and
      `linkopts` match GN `cflags*`, `defines`, `rustflags`, `features`, `edition`, and `ldflags`.

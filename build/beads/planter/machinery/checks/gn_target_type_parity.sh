@@ -160,6 +160,7 @@ GN_HOST_TOOL_TEMPLATES = {
     "sdk_host_tool",
     "executable",
     "install_host_tools",
+    "install_python_tool",
     "ffx_tool",
 }
 GN_BAZEL_INPUT_TEMPLATES = {
@@ -299,7 +300,11 @@ def find_folded_forwarding_groups(gn_text, old_map, new_map, bazel_names, pkg):
 
 
 BAZEL2GN_SENTINEL_RE = re.compile(r"(?m)^\s*## BAZEL2GN SENTINEL\b")
-BAZEL_HOST_WRAPPER_TEMPLATES = {"bazel_host_tool", "bazel_ffx_tool"}
+BAZEL_HOST_WRAPPER_TEMPLATES = {
+    "bazel_host_tool",
+    "bazel_py_host_tool",
+    "bazel_ffx_tool",
+}
 
 
 # Resolve a same-package GN label (`:foo`, `//<pkg>:foo`, or `//<pkg>`) to its target name.
@@ -1000,7 +1005,8 @@ for pkg in sorted(candidate_dirs):
     cc_libs = bazel_cc_libraries(bazel_text) if bazel_text else {}
     old_cc_libs = bazel_cc_libraries(old_bazel_text) if old_bazel_text else {}
     has_bazel_host_tool = any(
-        bool(t & {"bazel_host_tool", "bazel_ffx_tool"}) for t, _ in new.values()
+        bool(t & {"bazel_host_tool", "bazel_py_host_tool", "bazel_ffx_tool"})
+        for t, _ in new.values()
     )
     had_bazel_input = any(t & GN_BAZEL_INPUT_TEMPLATES for t, _ in old.values())
     valid_dual_inputs, active_gn_target_names = active_dual_build_bazel_inputs(
@@ -1076,7 +1082,8 @@ for pkg in sorted(candidate_dirs):
             )
             is_host_tool_conversion = (
                 has_bazel_host_tool
-                and new_types <= {"bazel_host_tool", "bazel_ffx_tool", "group"}
+                and new_types
+                <= {"bazel_host_tool", "bazel_py_host_tool", "bazel_ffx_tool", "group"}
                 and old_types <= GN_HOST_TOOL_TEMPLATES | GN_BAZEL_INPUT_TEMPLATES | {"group"}
             )
             is_bazel_input_transition = (

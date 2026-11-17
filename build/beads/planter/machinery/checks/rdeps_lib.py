@@ -156,6 +156,7 @@ BAZEL_NON_GN_SYNCED_RULES = {
     "cc_binary_host_tool",
     "go_binary_host_tool",
     "py_binary_host_tool",
+    "py_zipapp_binary",
     "rustc_binary_host_tool",
     "idk_cc_binary_host_tool",
     "idk_go_binary_host_tool",

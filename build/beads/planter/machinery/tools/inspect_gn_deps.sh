@@ -64,6 +64,7 @@ IMPLICIT_HOST_RULES = {
     "idk_go_binary_host_tool",
     "idk_rustc_binary_host_tool",
     "py_binary_host_tool",
+    "py_zipapp_binary",
     "rustc_binary_host_tool",
     "wrap_host_rust_test",
 }

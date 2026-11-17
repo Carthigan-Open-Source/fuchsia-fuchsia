@@ -1507,9 +1507,12 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         "config",
         "bazel_test_suite",
         "bazel_host_tool",
+        "bazel_py_host_tool",
         "bazel_ffx_tool",
         "bazel_fuchsia_package",
         "host_test_data",
+        "install_host_tools",
+        "install_python_tool",
         "sdk_atom",
         "declare_args",
         "import",
@@ -1646,7 +1649,13 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             gname
             for grule, gname, _ in iter_gn_targets(gtxt)
             if grule
-            in ("bazel_test_suite", "bazel_host_tool", "bazel_ffx_tool", "bazel_fuchsia_package")
+            in (
+                "bazel_test_suite",
+                "bazel_host_tool",
+                "bazel_py_host_tool",
+                "bazel_ffx_tool",
+                "bazel_fuchsia_package",
+            )
         }
         kept_pre_gn = {}
         for grule, gname, _ in iter_gn_targets(pre_gtxt):
@@ -2685,7 +2694,13 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             gname
             for grule, gname, _ in iter_gn_targets(cur_gtxt)
             if grule
-            in ("bazel_test_suite", "bazel_host_tool", "bazel_ffx_tool", "bazel_fuchsia_package")
+            in (
+                "bazel_test_suite",
+                "bazel_host_tool",
+                "bazel_py_host_tool",
+                "bazel_ffx_tool",
+                "bazel_fuchsia_package",
+            )
         }
         kept_gn_targets = {}
         for grule, gname, _ in iter_gn_targets(pre_gtxt):
@@ -3711,9 +3726,12 @@ elif head:
             "config",
             "bazel_test_suite",
             "bazel_host_tool",
+            "bazel_py_host_tool",
             "bazel_ffx_tool",
             "bazel_fuchsia_package",
             "host_test_data",
+            "install_host_tools",
+            "install_python_tool",
             "sdk_atom",
             "declare_args",
             "import",
@@ -3822,6 +3840,7 @@ elif head:
                 in (
                     "bazel_test_suite",
                     "bazel_host_tool",
+                    "bazel_py_host_tool",
                     "bazel_ffx_tool",
                     "bazel_fuchsia_package",
                 )

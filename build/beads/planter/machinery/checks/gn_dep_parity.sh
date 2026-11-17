@@ -2028,7 +2028,13 @@ for pkg in sorted(candidate_dirs):
         if (
             name not in new_targets
             or new_targets[name]["tmpl"]
-            in ("bazel_host_tool", "bazel_ffx_tool", "bazel_test_suite", "bazel_fuchsia_package")
+            in (
+                "bazel_host_tool",
+                "bazel_py_host_tool",
+                "bazel_ffx_tool",
+                "bazel_test_suite",
+                "bazel_fuchsia_package",
+            )
             or (
                 has_bazel_test_suite
                 and new_targets[name]["tmpl"] == "group"
