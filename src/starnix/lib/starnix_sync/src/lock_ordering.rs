@@ -55,7 +55,6 @@ lock_ordering! {
     DirEntryChildrenLevel => FileSystemPermanentLock,
     DirEntryChildrenLevel => FsNodeCanonicalDirEntryLock,
     DirEntryChildrenLevel => InotifyStateLock,
-    DirEntryChildrenLevel => MmDumpable,
     DirEntryChildrenLevel => NetstackDevicesLock,
     DirEntryChildrenLevel => NmfsNetworkManagerLock,
     DirEntryChildrenLevel => ProcPidDirectoryCacheLock,
