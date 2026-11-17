@@ -335,3 +335,6 @@ lcov.info
 
 # Jetski CLI workspace directory
 /.jetskicli/
+
+# Benchmarking outputs
+nohup.out
