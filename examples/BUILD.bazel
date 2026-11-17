@@ -22,6 +22,7 @@ test_suite(
         "//examples/components/storage:unittest_package_test",
         "//examples/cpp/synchronization_checker:cpp-examples-synchronization-checker-test",
         "//examples/diagnostics/inspect/codelab/rust:tests",
+        "//examples/diagnostics/inspect/rust:tests",
         "//examples/diagnostics/inspect/rust-ergonomic:ergonomic-inspect-tests",
         "//examples/diagnostics/logs/rust:tests",
         "//examples/drivers/transport/zircon/v2/tests",
