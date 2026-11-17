@@ -40,16 +40,20 @@ async fn build_power_broker_realm() -> Result<RealmInstance, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::{Context as _, anyhow, ensure};
     use fidl_fuchsia_power_broker::StatusProxy;
     use fpb::{
-        ElementControlMarker, ElementRunnerMarker, ElementRunnerRequestStream, LessorMarker,
+        ElementControlMarker, ElementControlProxy, ElementRunnerMarker, ElementRunnerRequest,
+        ElementRunnerRequestStream, LeaseDependency, LeaseSchema, LessorMarker,
     };
     use fuchsia_async::TimeoutExt;
     use futures_util::stream::TryNext;
+    use std::sync::mpsc;
     use test_case::test_case;
 
     const CRASH_REPORT_TIMEOUT_SECONDS: i64 = 20;
     const REBOOT_TIMEOUT_SECONDS: i64 = 20;
+    const WATCH_LEVEL_TIMEOUT_SECONDS: i64 = 20;
 
     async fn handle_set_level(
         next: TryNext<'_, ElementRunnerRequestStream>,
@@ -3784,6 +3788,188 @@ mod tests {
                 .await?;
             assert!(add_res.is_ok());
         }
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_drop_lease_non_monotonic_dependencies() -> Result<()> {
+        fn level_dependency(
+            dependent_level: u8,
+            token: &zx::Event,
+            required_level: u8,
+        ) -> Result<LevelDependency> {
+            Ok(LevelDependency {
+                dependent_level: Some(dependent_level),
+                requires_token: Some(
+                    token.duplicate_handle(zx::Rights::SAME_RIGHTS).context("duplicate token")?,
+                ),
+                requires_level_by_preference: Some(vec![required_level]),
+                ..Default::default()
+            })
+        }
+
+        async fn add_element_with_immediate_runner(
+            topology: &TopologyProxy,
+            name: &str,
+            valid_levels: Vec<u8>,
+            dependencies: Vec<LevelDependency>,
+        ) -> Result<(
+            ElementControlProxy,
+            zx::Event,
+            StatusProxy,
+            mpsc::Receiver<u8>,
+            fasync::Task<()>,
+        )> {
+            let (runner_client, runner_server) = create_endpoints::<ElementRunnerMarker>();
+            let (control, control_server) = create_proxy::<ElementControlMarker>();
+            let (status, status_server) = create_proxy::<StatusMarker>();
+            let (level_tx, level_rx) = mpsc::channel();
+            let token = zx::Event::create();
+
+            topology
+                .add_element(ElementSchema {
+                    element_name: Some(name.into()),
+                    initial_current_level: Some(0),
+                    valid_levels: Some(valid_levels),
+                    dependencies: Some(dependencies),
+                    element_control: Some(control_server),
+                    element_runner: Some(runner_client),
+                    ..Default::default()
+                })
+                .await
+                .with_context(|| format!("AddElement({name}) FIDL failed"))?
+                .map_err(|err| anyhow!("AddElement({name}) failed: {err:?}"))?;
+
+            control
+                .register_dependency_token(
+                    token.duplicate_handle(zx::Rights::SAME_RIGHTS).context("duplicate token")?,
+                )
+                .await
+                .with_context(|| format!("RegisterDependencyToken({name}) FIDL failed"))?
+                .map_err(|err| anyhow!("RegisterDependencyToken({name}) failed: {err:?}"))?;
+
+            control
+                .open_status_channel(status_server)
+                .with_context(|| format!("OpenStatusChannel({name}) failed"))?;
+            let mut stream = runner_server.into_stream();
+            let runner_task = fasync::Task::spawn(async move {
+                while let Ok(Some(request)) = stream.try_next().await {
+                    if let ElementRunnerRequest::SetLevel { level, responder } = request {
+                        let _ = level_tx.send(level);
+                        let _ = responder.send();
+                    }
+                }
+            });
+            let initial_level = status
+                .watch_power_level()
+                .await
+                .with_context(|| format!("initial WatchPowerLevel({name}) FIDL failed"))?
+                .map_err(|err| anyhow!("initial WatchPowerLevel({name}) failed: {err:?}"))?;
+            ensure!(initial_level == 0, "{name} initial level = {initial_level}, want 0");
+
+            Ok((control, token, status, level_rx, runner_task))
+        }
+
+        async fn acquire_lease(
+            topology: &TopologyProxy,
+            token: &zx::Event,
+            level: u8,
+            name: &str,
+        ) -> Result<zx::EventPair> {
+            let (lease_client, lease_server) = zx::EventPair::create();
+            topology
+                .lease(LeaseSchema {
+                    lease_token: Some(lease_server),
+                    lease_name: Some(name.into()),
+                    dependencies: Some(vec![LeaseDependency {
+                        requires_token: Some(
+                            token
+                                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                                .context("duplicate token")?,
+                        ),
+                        requires_level: Some(level),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                })
+                .await
+                .with_context(|| format!("Topology.Lease({name}) FIDL failed"))?
+                .map_err(|err| anyhow!("Topology.Lease({name}) failed: {err:?}"))?;
+            Ok(lease_client)
+        }
+
+        async fn watch_power_level_bounded(status: &StatusProxy, label: &str) -> Result<u8> {
+            status
+                .watch_power_level()
+                .map(Some)
+                .on_timeout(
+                    fasync::MonotonicDuration::from_seconds(WATCH_LEVEL_TIMEOUT_SECONDS),
+                    || None,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "WatchPowerLevel({label}) timed out after {WATCH_LEVEL_TIMEOUT_SECONDS}s"
+                    )
+                })?
+                .with_context(|| format!("WatchPowerLevel({label}) FIDL failed"))?
+                .map_err(|err| anyhow!("WatchPowerLevel({label}) failed: {err:?}"))
+        }
+
+        let realm = build_power_broker_realm().await?;
+        let topology: TopologyProxy =
+            realm.root.connect_to_protocol_at_exposed_dir().context("connect Topology")?;
+
+        let (_c_control, token_c, c_status, c_levels, _c_runner) =
+            add_element_with_immediate_runner(&topology, "C", vec![0, 1, 2], vec![]).await?;
+        let (_b_control, token_b, b_status, b_levels, _b_runner) =
+            add_element_with_immediate_runner(
+                &topology,
+                "B",
+                vec![0, 1, 2, 3],
+                vec![
+                    level_dependency(1, &token_c, 2)?,
+                    level_dependency(2, &token_c, 1)?,
+                    level_dependency(3, &token_c, 2)?,
+                ],
+            )
+            .await?;
+        let (_a_control, token_a, a_status, _a_levels, _a_runner) =
+            add_element_with_immediate_runner(
+                &topology,
+                "A",
+                vec![0, 1],
+                vec![level_dependency(1, &token_b, 2)?],
+            )
+            .await?;
+
+        // Acquire `lease_2` (`B@3`) first and wait for `C=2, B=3` before acquiring `lease_1`
+        // (`A@1`) so `B` transitions `0 -> 3` in a single step without an intermediate `B=2`
+        // (following each element's initial `SetLevel(0)` on registration).
+        let lease_2 = acquire_lease(&topology, &token_b, 3, "lease_b").await?;
+        assert_eq!(watch_power_level_bounded(&c_status, "C(2)").await?, 2);
+        assert_eq!(watch_power_level_bounded(&b_status, "B(3)").await?, 3);
+        assert_eq!(c_levels.try_iter().collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(b_levels.try_iter().collect::<Vec<_>>(), vec![0, 3]);
+
+        let lease_1 = acquire_lease(&topology, &token_a, 1, "lease_a").await?;
+        assert_eq!(watch_power_level_bounded(&a_status, "A(1)").await?, 1);
+
+        // Dropping `lease_1` while `lease_2` holds `B` at `3` must lower `A` to `0` without
+        // hanging Power Broker or sending any `SetLevel` requests to `B` or `C`.
+        drop(lease_1);
+        assert_eq!(watch_power_level_bounded(&a_status, "A(0)").await?, 0);
+        assert_eq!(b_levels.try_iter().collect::<Vec<_>>(), Vec::<u8>::new());
+        assert_eq!(c_levels.try_iter().collect::<Vec<_>>(), Vec::<u8>::new());
+
+        // Dropping `lease_2` then powers `B` and `C` cleanly down to `0` (also confirming no
+        // late `SetLevel` arrived between `A(0)` and `B(0)`/`C(0)`).
+        drop(lease_2);
+        assert_eq!(watch_power_level_bounded(&b_status, "B(0)").await?, 0);
+        assert_eq!(watch_power_level_bounded(&c_status, "C(0)").await?, 0);
+        assert_eq!(b_levels.try_iter().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(c_levels.try_iter().collect::<Vec<_>>(), vec![0]);
 
         Ok(())
     }
