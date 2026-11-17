@@ -5102,7 +5102,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "factory_reset",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/recovery/factory_reset:factory_reset_pkg",
+        "//src/recovery/factory_reset:factory_reset_pkg",
     ],
     core_shards = [
         "//src/recovery/factory_reset:meta/factory_reset.core_shard.cml",

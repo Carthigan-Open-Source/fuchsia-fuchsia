@@ -18,7 +18,6 @@ group("recovery_no_e2e") {
 
   deps = [
     ":tests_no_e2e",
-    "factory_reset",
     "system",
   ]
 }
@@ -29,7 +28,6 @@ group("tests_no_e2e") {
 
   deps = [
     ":bazel_tests",
-    "factory_reset:tests",
     "integration:tests",
     "lib:tests",
     "system:tests",

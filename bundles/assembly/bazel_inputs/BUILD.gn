@@ -1707,7 +1707,7 @@ group("zoneinfo") {
 }
 
 group("factory_reset") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/recovery/factory_reset:factory_reset_pkg" ]
+  deps = []
 }
 
 group("factory_reset_tee") {
