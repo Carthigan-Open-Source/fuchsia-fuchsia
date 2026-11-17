@@ -10,6 +10,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//src/devices/board/lib/dml-config:host_tests",
         "//src/devices/tests/fhcp:host_tests",
         "//src/devices/tools/fidlgen_banjo:fidlgen_banjo_lib_test",
     ],
@@ -24,6 +25,7 @@ test_suite(
         "//src/devices/block/bin/ufsutil:tests",
         "//src/devices/block/lib/common:tests",
         "//src/devices/block/tests/rpmb-integration-test:tests",
+        "//src/devices/board/lib/dml-config:tests",
         "//src/devices/clock/lib/clocktree/tests:clocktree_test",
         "//src/devices/gpio/bin/gpioutil:gpioutil-test",
         "//src/devices/i2c/lib/i2c-channel:i2c-channel-test",
