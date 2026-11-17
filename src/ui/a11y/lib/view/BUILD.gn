@@ -52,15 +52,8 @@ source_set("view") {
   deps = [
     "//sdk/fidl/fuchsia.ui.input:fuchsia.ui.input_hlcpp",
     "//sdk/lib/fit-promise",
-    "//sdk/lib/sys/cpp",
     "//sdk/lib/syslog/cpp",
     "//src/lib/fsl",
-    "//src/lib/fxl",
-    "//src/ui/a11y/lib/annotation",
-    "//src/ui/a11y/lib/input_injection",
-    "//src/ui/a11y/lib/semantics",
-    "//src/ui/a11y/lib/semantics/util",
-    "//src/ui/a11y/lib/virtual_keyboard",
     "//zircon/system/ulib/trace",
   ]
   visibility = [
@@ -76,9 +69,16 @@ source_set("view") {
     "//sdk/fidl/fuchsia.ui.observation.geometry:fuchsia.ui.observation.geometry_hlcpp",
     "//sdk/fidl/fuchsia.ui.observation.scope:fuchsia.ui.observation.scope_hlcpp",
     "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_hlcpp",
+    "//sdk/lib/sys/cpp",
     "//sdk/lib/ui/scenic/cpp",
+    "//src/lib/fxl",
+    "//src/ui/a11y/lib/annotation",
+    "//src/ui/a11y/lib/input_injection",
     "//src/ui/a11y/lib/magnifier",
+    "//src/ui/a11y/lib/semantics",
+    "//src/ui/a11y/lib/semantics/util",
     "//src/ui/a11y/lib/util",
+    "//src/ui/a11y/lib/virtual_keyboard",
     "//src/ui/input/lib/injector",
   ]
 }
