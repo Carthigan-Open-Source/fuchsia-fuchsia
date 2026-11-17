@@ -9,6 +9,7 @@ in-memory trace model using PerfettoTraceProcessor.
 """
 
 import functools
+import gc
 import sys
 import types
 from collections import defaultdict
@@ -142,19 +143,28 @@ def create_model_from_tp_session(
         A Model object.
     """
 
-    importer = _FxtImporter(session, patterns, categories)
-    processes = importer.get_pid_to_name()
-    threads = importer.get_threads()
-    events = importer.get_events()
-    scheduling = importer.get_scheduling_records()
+    # Import allocates millions of long-lived objects and creates no garbage
+    # cycles worth collecting, so the cyclic GC would repeatedly traverse an
+    # ever-growing heap for no benefit. Pause it for the duration of import.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        importer = _FxtImporter(session, patterns, categories)
+        processes = importer.get_pid_to_name()
+        threads = importer.get_threads()
+        events = importer.get_events()
+        scheduling = importer.get_scheduling_records()
 
-    return construct_model(
-        processes.pid_to_name,
-        threads.tid_to_name,
-        threads.tid_to_pid,
-        events.events,
-        scheduling.records,
-    )
+        return construct_model(
+            processes.pid_to_name,
+            threads.tid_to_name,
+            threads.tid_to_pid,
+            events.events,
+            scheduling.records,
+        )
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 def create_model_from_fxt_path_directly(

@@ -333,6 +333,22 @@ class TpShellTest(unittest.TestCase):
                 self.assertIsInstance(first_row[2], str)
                 self.assertIsNone(first_row[3])
 
+    def test_query_rows_matches_run_query_for_many_rows(self) -> None:
+        """Tests that query_rows yields the same rows, in order, as run_query."""
+        source = importlib.resources.files("test_data").joinpath(
+            "perfetto_golden.fxt"
+        )
+        sql = "SELECT id, ts, dur, name, parent_id FROM slice ORDER BY id"
+        with importlib.resources.as_file(source) as trace_path:
+            with PerfettoTraceProcessor(str(trace_path)) as tp:
+                cols, rows = tp.query_rows(sql)
+                expected = [
+                    tuple(r[col] for col in cols) for r in tp.run_query(sql)
+                ]
+                self.assertGreater(len(expected), 1)
+                self.assertEqual(list(rows), expected)
+                self.assertEqual(list(tp.query_rows(f"{sql} LIMIT 0")[1]), [])
+
     @unittest.mock.patch("urllib.request.urlopen")
     def test_http_uri_resolver_timeout(
         self, mock_urlopen: unittest.mock.MagicMock

@@ -5,6 +5,7 @@
 """Unit tests for trace_importing_fxt.py."""
 
 import contextlib
+import gc
 import json
 import pathlib
 import sys
@@ -1140,6 +1141,43 @@ class QueriesTest(unittest.TestCase):
         # After context manager exits, querying closed session raises RuntimeError
         with self.assertRaises(RuntimeError):
             session.run_query("SELECT count(*) FROM slice")
+
+    def test_create_model_pauses_gc_and_restores_it(self) -> None:
+        self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
+        for initially_enabled in (True, False):
+            for fails in (False, True):
+                with self.subTest(
+                    initially_enabled=initially_enabled, fails=fails
+                ):
+                    gc_enabled_during_import: list[bool] = []
+
+                    def spy(*args: Any) -> mock.Mock:
+                        gc_enabled_during_import.append(gc.isenabled())
+                        if fails:
+                            raise RuntimeError("boom")
+                        return mock.Mock()
+
+                    if initially_enabled:
+                        gc.enable()
+                    else:
+                        gc.disable()
+                    with (
+                        mock.patch.object(
+                            trace_importing_fxt,
+                            "construct_model",
+                            side_effect=spy,
+                        ),
+                        (
+                            self.assertRaises(RuntimeError)
+                            if fails
+                            else contextlib.nullcontext()
+                        ),
+                    ):
+                        trace_importing_fxt.create_model_from_tp_session(
+                            self.session
+                        )
+                    self.assertEqual(gc_enabled_during_import, [False])
+                    self.assertEqual(gc.isenabled(), initially_enabled)
 
 
 class ParseCounterTrackTest(unittest.TestCase):
