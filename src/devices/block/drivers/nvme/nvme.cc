@@ -37,30 +37,32 @@ constexpr size_t kMaxNamespacesToBind = 4;
 // c.f. NVMe Base Specification 2.0, section 3.1.3.8 "AQA - Admin Queue Attributes"
 constexpr size_t kAdminQueueMaxEntries = 4096;
 
-// TODO(https://fxbug.dev/42053036): Consider using interrupt vector - dedicated interrupt (and IO
-// thread) per namespace/queue.
+// TODO(https://fxbug.dev/42053036): Consider using dedicated interrupt (and IO thread) per
+// namespace/queue.
 int Nvme::IrqLoop() {
   while (true) {
     zx_status_t status = irq_.wait(nullptr);
     if (status != ZX_OK) {
       if (status == ZX_ERR_CANCELED) {
-        fdf::debug("Interrupt cancelled. Exiting IRQ loop.");
+        fdf::info("Interrupt cancelled. Exiting IRQ loop.");
       } else {
         fdf::error("Failed to wait for interrupt: {}", zx_status_get_string(status));
       }
       break;
     }
 
+    interrupt_count_property_.Add(1);
+
     // The interrupt mask register should only be used when not using MSI-X.
     if (irq_mode_ != fuchsia_hardware_pci::InterruptMode::kMsiX) {
-      InterruptReg::MaskSet().FromValue(1).WriteTo(&*mmio_);
+      InterruptReg::MaskSet().FromValue(uint32_t{1} << io_irq_vector_).WriteTo(&*mmio_);
     }
 
     sync_completion_signal(&io_signal_);
 
     if (irq_mode_ != fuchsia_hardware_pci::InterruptMode::kMsiX) {
       // Unmask the interrupt.
-      InterruptReg::MaskClear().FromValue(1).WriteTo(&*mmio_);
+      InterruptReg::MaskClear().FromValue(uint32_t{1} << io_irq_vector_).WriteTo(&*mmio_);
     }
   }
   return thrd_success;
@@ -462,6 +464,9 @@ zx_status_t Nvme::Init() {
 
   if (component_inspector_) {
     inspect_node_ = component_inspector_->root().CreateChild("nvme");
+    interrupt_count_property_ = inspect_node_.CreateUint("interrupt_count", 0);
+    inspect_node_.RecordUint("interrupt_mode", static_cast<uint8_t>(irq_mode_));
+    inspect_node_.RecordUint("io_irq_vector", io_irq_vector_);
     PopulateVersionInspect(version_reg, &inspect_node_, &component_inspector_->inspector());
     PopulateCapabilitiesInspect(caps_reg, version_reg, &inspect_node_,
                                 &component_inspector_->inspector());
@@ -629,9 +634,11 @@ zx_status_t Nvme::Init() {
     }
   }
 
-  PopulateControllerInspect(*identify, max_data_transfer_bytes_, atomic_write_unit_normal_,
-                            atomic_write_unit_power_fail_, volatile_write_cache_present,
-                            volatile_write_cache_enabled_, &inspect_node_, &inspect());
+  if (component_inspector_) {
+    PopulateControllerInspect(*identify, max_data_transfer_bytes_, atomic_write_unit_normal_,
+                              atomic_write_unit_power_fail_, volatile_write_cache_present,
+                              volatile_write_cache_enabled_, &inspect_node_, &inspect());
+  }
 
   // Set feature (number of queues) to 1 IO submission queue and 1 IO completion queue.
   SetIoQueueCountSubmission set_queue_count;
@@ -657,7 +664,7 @@ zx_status_t Nvme::Init() {
       .set_queue_size(io_queue_->completion().entry_count() - 1)
       .set_contiguous(true)
       .set_interrupt_en(true)
-      .set_interrupt_vector(0);
+      .set_interrupt_vector(static_cast<uint16_t>(io_irq_vector_));
   create_iocq.data_pointer[0] = io_queue_->completion().GetDeviceAddress();
   completion = DoAdminCommandSync(create_iocq);
   if (completion.is_error()) {
@@ -706,6 +713,60 @@ zx_status_t Nvme::Init() {
   return ZX_OK;
 }
 
+zx_status_t Nvme::SetInterruptMode(fuchsia_hardware_pci::InterruptMode mode,
+                                   uint32_t requested_irq_count) {
+  return pci_.SetInterruptMode(mode, requested_irq_count);
+}
+
+zx::result<fuchsia_hardware_pci::InterruptMode> Nvme::ConfigureInterruptMode(uint32_t irq_count) {
+  fuchsia_hardware_pci::InterruptMode mode = fuchsia_hardware_pci::InterruptMode::kDisabled;
+  zx_status_t status = pci_.ConfigureInterruptMode(irq_count, &mode);
+  if (status != ZX_OK) {
+    return zx::error(status);
+  }
+  return zx::ok(mode);
+}
+
+zx::result<zx::interrupt> Nvme::MapInterrupt(uint32_t which_irq) {
+  zx::interrupt interrupt;
+  zx_status_t status = pci_.MapInterrupt(which_irq, &interrupt);
+  if (status != ZX_OK) {
+    return zx::error(status);
+  }
+  return zx::ok(std::move(interrupt));
+}
+
+zx_status_t Nvme::ConfigureInterrupt() {
+  // Explicitly request 2 MSI-X vectors first so Admin CQ (queue 0, vector 0) and IO CQ (queue 1,
+  // vector 1) do not share vector 0 (avoiding shared-vector hazards and virtualized NVMe
+  // live-migration vector-0 filtering), without letting ConfigureInterruptMode(2) downgrade a
+  // 1-vector MSI-X device to 2-vector MSI. Fall back to 1 shared vector (MSI-X, MSI, or legacy)
+  // when 2 MSI-X vectors are unavailable.
+  zx_status_t status = SetInterruptMode(fuchsia_hardware_pci::InterruptMode::kMsiX, 2);
+  if (status == ZX_OK) {
+    irq_mode_ = fuchsia_hardware_pci::InterruptMode::kMsiX;
+    io_irq_vector_ = 1;
+  } else {
+    zx::result<fuchsia_hardware_pci::InterruptMode> mode = ConfigureInterruptMode(1);
+    if (mode.is_error()) {
+      fdf::error("Failed to configure interrupt: {}", mode.status_string());
+      return mode.status_value();
+    }
+    irq_mode_ = *mode;
+    io_irq_vector_ = 0;
+  }
+  fdf::info("Configured interrupt mode {} with IO IRQ vector {}.", static_cast<uint8_t>(irq_mode_),
+            io_irq_vector_);
+
+  zx::result<zx::interrupt> irq = MapInterrupt(io_irq_vector_);
+  if (irq.is_error()) {
+    fdf::error("Failed to map interrupt vector {}: {}", io_irq_vector_, irq.status_string());
+    return irq.status_value();
+  }
+  irq_ = std::move(*irq);
+  return ZX_OK;
+}
+
 zx::result<fit::function<void()>> Nvme::InitResources() {
   zx::result<fdf::Pci> pci = fdf::Pci::Connect(incoming_, fdf::Pci::kFragmentName);
   if (pci.is_error()) {
@@ -723,16 +784,8 @@ zx::result<fit::function<void()>> Nvme::InitResources() {
   }
   mmio_ = std::move(mmio);
 
-  status = pci_.ConfigureInterruptMode(1, &irq_mode_);
+  status = ConfigureInterrupt();
   if (status != ZX_OK) {
-    fdf::error("Failed to configure interrupt: {}", zx_status_get_string(status));
-    return zx::error(status);
-  }
-  fdf::debug("Interrupt mode: {}", static_cast<uint8_t>(irq_mode_));
-
-  status = pci_.MapInterrupt(0, &irq_);
-  if (status != ZX_OK) {
-    fdf::error("Failed to map interrupt: {}", zx_status_get_string(status));
     return zx::error(status);
   }
 

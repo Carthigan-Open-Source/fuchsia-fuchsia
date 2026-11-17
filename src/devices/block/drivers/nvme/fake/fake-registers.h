@@ -12,6 +12,7 @@
 
 #include <functional>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "src/devices/block/drivers/nvme/registers.h"
@@ -29,6 +30,7 @@ struct NvmeRegisterCallbacks {
 class FakeRegisters {
  public:
   FakeRegisters();
+  void Reset();
 
   fdf::MmioBuffer GetBuffer() {
     return fdf_testing::CreateMmioBuffer(nvme::NVME_REG_DOORBELL_BASE + 0x100,
@@ -39,12 +41,12 @@ class FakeRegisters {
 
   void SetUpCompletionDoorbell(size_t index) {
     std::lock_guard<std::mutex> lock(doorbells_lock_);
-    completion_doorbells_.emplace(index, nvme::DoorbellReg{});
+    completion_doorbells_.insert_or_assign(index, nvme::DoorbellReg{});
   }
 
   void SetUpSubmissionDoorbell(size_t index) {
     std::lock_guard<std::mutex> lock(doorbells_lock_);
-    submission_doorbells_.emplace(index, nvme::DoorbellReg{});
+    submission_doorbells_.insert_or_assign(index, nvme::DoorbellReg{});
   }
 
   nvme::ControllerStatusReg& csts() { return csts_; }

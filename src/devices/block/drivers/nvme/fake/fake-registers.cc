@@ -10,7 +10,19 @@
 
 namespace fake_nvme {
 
-FakeRegisters::FakeRegisters() {
+FakeRegisters::FakeRegisters() { Reset(); }
+
+void FakeRegisters::Reset() {
+  vers_ = nvme::VersionReg{};
+  caps_ = nvme::CapabilityReg{};
+  interrupt_mask_set_ = nvme::InterruptReg{};
+  interrupt_mask_clear_ = nvme::InterruptReg{};
+  ccfg_ = nvme::ControllerConfigReg{};
+  csts_ = nvme::ControllerStatusReg{};
+  admin_queue_attrs_ = nvme::AdminQueueAttributesReg{};
+  admin_submission_queue_ = nvme::AdminQueueAddressReg{};
+  admin_completion_queue_ = nvme::AdminQueueAddressReg{};
+
   // Pretend to be version 1.4.0.
   vers_.set_major(1).set_minor(4).set_tertiary(0);
   // We emulate a very minimal set of capabilities.
@@ -35,6 +47,8 @@ FakeRegisters::FakeRegisters() {
       .set_max_queue_entries_raw(65535);
   // Admin queue doorbells.
   std::lock_guard<std::mutex> lock(doorbells_lock_);
+  completion_doorbells_.clear();
+  submission_doorbells_.clear();
   completion_doorbells_.emplace(0, nvme::DoorbellReg{});
   submission_doorbells_.emplace(0, nvme::DoorbellReg{});
 }

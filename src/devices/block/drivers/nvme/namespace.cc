@@ -171,10 +171,12 @@ zx::result<std::unique_ptr<Namespace>> Namespace::Bind(Nvme* controller, uint32_
   // Convert to block units.
   const uint32_t max_transfer_blocks = max_transfer_bytes / block_info.block_size;
 
-  PopulateNamespaceInspect(
-      *ns_identify, NamespaceName(namespace_id), controller->atomic_write_unit_normal(),
-      controller->atomic_write_unit_power_fail(), max_transfer_bytes, block_info.block_size,
-      &controller->inspect_node(), &controller->inspect());
+  if (controller->has_inspector()) {
+    PopulateNamespaceInspect(
+        *ns_identify, NamespaceName(namespace_id), controller->atomic_write_unit_normal(),
+        controller->atomic_write_unit_power_fail(), max_transfer_bytes, block_info.block_size,
+        &controller->inspect_node(), &controller->inspect());
+  }
 
   fbl::AllocChecker ac;
   auto ns = fbl::make_unique_checked<Namespace>(&ac, controller, namespace_id, block_info,

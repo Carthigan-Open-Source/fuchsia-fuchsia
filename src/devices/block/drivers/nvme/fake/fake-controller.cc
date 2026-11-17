@@ -14,6 +14,26 @@ namespace fake_nvme {
 
 FakeController::FakeController() { regs_.SetCallbacks(&callbacks_); }
 
+void FakeController::Reset() {
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    completion_queues_.clear();
+    submission_queues_.clear();
+    irqs_.clear();
+    admin_commands_.clear();
+    io_commands_.clear();
+    namespaces_.clear();
+    io_cq_interrupt_vector_ = std::nullopt;
+  }
+  nvme_ = nullptr;
+  regs_.Reset();
+  regs_.SetCallbacks(&callbacks_);
+  max_irqs_ = 2;
+  supported_irq_mode_ = fuchsia_hardware_pci::InterruptMode::kMsiX;
+  configured_irq_count_ = 0;
+  mapped_irq_vector_ = std::nullopt;
+}
+
 void FakeController::HandleSubmission(size_t queue_id, size_t index, nvme::Submission& submission) {
   // Fill in the completion with data we know will be returned.
   nvme::Completion completion{};
@@ -55,8 +75,11 @@ FakeController::QueueState& FakeController::GetQueueState(
 }
 
 void FakeController::SubmitCompletion(nvme::Completion& completion) {
-  // Find queue.
-  QueueState& queue = GetQueueState(completion.sq_id(), &completion_queues_);
+  std::lock_guard<std::mutex> lock(lock_);
+  auto iter = completion_queues_.find(completion.sq_id());
+  ZX_ASSERT(iter != completion_queues_.end());
+  QueueState& queue = iter->second;
+  ZX_ASSERT(queue.queue);
 
   // Check there's space.
   ZX_ASSERT((queue.producer_location + 1) % queue.queue->entry_count() != queue.consumer_location);
@@ -75,12 +98,14 @@ void FakeController::SubmitCompletion(nvme::Completion& completion) {
     queue.phase ^= 1;
   }
 
-  std::lock_guard<std::mutex> lock(lock_);
-  irqs_.find(0)->second.Trigger();
+  if (queue.interrupt_enabled) {
+    if (auto irq_it = irqs_.find(queue.interrupt_vector); irq_it != irqs_.end()) {
+      irq_it->second.Trigger();
+    }
+  }
 }
 
-zx::result<zx::interrupt> FakeController::GetOrCreateInterrupt(size_t index) {
-  std::lock_guard<std::mutex> lock(lock_);
+zx::result<zx::interrupt> FakeController::GetOrCreateInterruptLocked(size_t index) {
   auto value = irqs_.find(index);
   zx::unowned_interrupt to_clone;
   if (value != irqs_.end()) {
@@ -100,6 +125,48 @@ zx::result<zx::interrupt> FakeController::GetOrCreateInterrupt(size_t index) {
     return zx::error(status);
   }
   return zx::ok(std::move(out));
+}
+
+zx::result<zx::interrupt> FakeController::GetOrCreateInterrupt(size_t index) {
+  std::lock_guard<std::mutex> lock(lock_);
+  return GetOrCreateInterruptLocked(index);
+}
+
+zx_status_t FakeController::SetInterruptMode(fuchsia_hardware_pci::InterruptMode mode,
+                                             uint32_t requested_irq_count) {
+  if (mode != supported_irq_mode_ || requested_irq_count == 0 || requested_irq_count > max_irqs_) {
+    return ZX_ERR_NOT_SUPPORTED;
+  }
+  configured_irq_count_ = requested_irq_count;
+  std::lock_guard<std::mutex> lock(lock_);
+  for (uint32_t i = 0; i < requested_irq_count; ++i) {
+    auto irq = GetOrCreateInterruptLocked(i);
+    if (irq.is_error()) {
+      return irq.status_value();
+    }
+  }
+  return ZX_OK;
+}
+
+zx::result<fuchsia_hardware_pci::InterruptMode> FakeController::ConfigureInterruptMode(
+    uint32_t requested_irq_count) {
+  zx_status_t status = SetInterruptMode(supported_irq_mode_, requested_irq_count);
+  if (status != ZX_OK) {
+    return zx::error(status);
+  }
+  return zx::ok(supported_irq_mode_);
+}
+
+zx::result<zx::interrupt> FakeController::MapInterrupt(uint32_t which_irq) {
+  if (which_irq >= configured_irq_count_) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  auto irq = GetOrCreateInterrupt(which_irq);
+  if (irq.is_error()) {
+    return irq.take_error();
+  }
+  mapped_irq_vector_ = which_irq;
+  return irq;
 }
 
 void FakeController::SetConfig(nvme::ControllerConfigReg& cfg) {

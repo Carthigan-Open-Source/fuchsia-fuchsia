@@ -24,22 +24,22 @@ using nvme::GenericStatus;
 using nvme::StatusCodeType;
 
 FakeAdminCommands::FakeAdminCommands(FakeController& controller) : controller_(controller) {
-  controller.AddAdminCommand(nvme::AdminCommandOpcode::kIdentify,
-                             fit::bind_member(this, &FakeAdminCommands::Identify));
-  controller.AddAdminCommand(
+  controller.AddDefaultAdminCommand(nvme::AdminCommandOpcode::kIdentify,
+                                    fit::bind_member(this, &FakeAdminCommands::Identify));
+  controller.AddDefaultAdminCommand(
       nvme::AdminCommandOpcode::kCreateIoCompletionQueue,
       fit::bind_member(this, &FakeAdminCommands::ConfigureIoCompletionQueue));
-  controller.AddAdminCommand(
+  controller.AddDefaultAdminCommand(
       nvme::AdminCommandOpcode::kCreateIoSubmissionQueue,
       fit::bind_member(this, &FakeAdminCommands::ConfigureIoSubmissionQueue));
-  controller.AddAdminCommand(nvme::AdminCommandOpcode::kDeleteIoCompletionQueue,
-                             fit::bind_member(this, &FakeAdminCommands::DeleteIoQueue));
-  controller.AddAdminCommand(nvme::AdminCommandOpcode::kDeleteIoSubmissionQueue,
-                             fit::bind_member(this, &FakeAdminCommands::DeleteIoQueue));
-  controller.AddAdminCommand(nvme::AdminCommandOpcode::kSetFeatures,
-                             fit::bind_member(this, &FakeAdminCommands::SetFeatures));
-  controller.AddAdminCommand(nvme::AdminCommandOpcode::kGetFeatures,
-                             fit::bind_member(this, &FakeAdminCommands::GetFeatures));
+  controller.AddDefaultAdminCommand(nvme::AdminCommandOpcode::kDeleteIoCompletionQueue,
+                                    fit::bind_member(this, &FakeAdminCommands::DeleteIoQueue));
+  controller.AddDefaultAdminCommand(nvme::AdminCommandOpcode::kDeleteIoSubmissionQueue,
+                                    fit::bind_member(this, &FakeAdminCommands::DeleteIoQueue));
+  controller.AddDefaultAdminCommand(nvme::AdminCommandOpcode::kSetFeatures,
+                                    fit::bind_member(this, &FakeAdminCommands::SetFeatures));
+  controller.AddDefaultAdminCommand(nvme::AdminCommandOpcode::kGetFeatures,
+                                    fit::bind_member(this, &FakeAdminCommands::GetFeatures));
 }
 
 namespace {
@@ -129,9 +129,10 @@ void FakeAdminCommands::ConfigureIoCompletionQueue(nvme::Submission& submission,
                                                    const nvme::TransactionData& data,
                                                    nvme::Completion& completion) {
   ZX_ASSERT(submission.data_pointer[0] == FAKE_BTI_PHYS_ADDR);
-  auto id = submission.GetSubmission<nvme::CreateIoCompletionQueueSubmission>().queue_id();
-  controller_.AddQueuePair(id, &controller_.nvme()->io_queue()->completion(), nullptr);
-  controller_.registers().SetUpCompletionDoorbell(id);
+  auto& cmd = submission.GetSubmission<nvme::CreateIoCompletionQueueSubmission>();
+  controller_.AddQueuePair(cmd.queue_id(), &controller_.nvme()->io_queue()->completion(), nullptr,
+                           static_cast<uint16_t>(cmd.interrupt_vector()), cmd.interrupt_en());
+  controller_.registers().SetUpCompletionDoorbell(cmd.queue_id());
   completion.set_status_code_type(StatusCodeType::kGeneric)
       .set_status_code(GenericStatus::kSuccess);
 }

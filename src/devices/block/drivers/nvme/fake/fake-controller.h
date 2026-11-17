@@ -5,13 +5,16 @@
 #ifndef SRC_DEVICES_BLOCK_DRIVERS_NVME_FAKE_FAKE_CONTROLLER_H_
 #define SRC_DEVICES_BLOCK_DRIVERS_NVME_FAKE_FAKE_CONTROLLER_H_
 
+#include <fidl/fuchsia.hardware.pci/cpp/common_types.h>
 #include <lib/fit/function.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/interrupt.h>
 #include <lib/zx/result.h>
 
+#include <map>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -31,6 +34,8 @@ class FakeController {
   using CommandHandler = std::function<void(
       nvme::Submission& submission, const nvme::TransactionData& data, nvme::Completion& status)>;
   FakeController();
+  void Reset();
+
   // Called when a write to the submission queue doorbell register occurs.
   // queue_id - queue this submission is from
   // index - index of this submission in the queue
@@ -39,15 +44,20 @@ class FakeController {
   // Called when a submission is finished.
   void SubmitCompletion(nvme::Completion& completion);
 
-  // Add a command handler for the given admin opcode.
+  // Add a default command handler (does not overwrite an existing test override).
+  void AddDefaultAdminCommand(uint8_t opcode, CommandHandler handler) {
+    std::lock_guard<std::mutex> lock(lock_);
+    admin_commands_.try_emplace(opcode, std::move(handler));
+  }
+  // Add or override a command handler for the given admin opcode.
   void AddAdminCommand(uint8_t opcode, CommandHandler handler) {
     std::lock_guard<std::mutex> lock(lock_);
-    admin_commands_.emplace(opcode, std::move(handler));
+    admin_commands_.insert_or_assign(opcode, std::move(handler));
   }
-  // Add a command handler for the given I/O opcode.
+  // Add or override a command handler for the given I/O opcode.
   void AddIoCommand(uint8_t opcode, CommandHandler handler) {
     std::lock_guard<std::mutex> lock(lock_);
-    io_commands_.emplace(opcode, std::move(handler));
+    io_commands_.insert_or_assign(opcode, std::move(handler));
   }
 
   // Called when one of the Admin Queue address registers is written to.
@@ -56,6 +66,7 @@ class FakeController {
   // Add a namespace to this controller.
   void AddNamespace(uint32_t nsid, FakeNamespace& ns) {
     std::lock_guard<std::mutex> lock(lock_);
+    namespaces_.erase(nsid);
     namespaces_.emplace(nsid, ns);
   }
 
@@ -65,23 +76,29 @@ class FakeController {
   void SetNvme(nvme::Nvme* nvme) { nvme_ = nvme; }
 
   void AddQueuePair(size_t queue_id, const nvme::Queue* completion_queue,
-                    const nvme::Queue* submission_queue) {
+                    const nvme::Queue* submission_queue, uint16_t interrupt_vector = 0,
+                    bool interrupt_enabled = true) {
     std::lock_guard<std::mutex> lock(lock_);
     if (completion_queue) {
-      completion_queues_.emplace(
+      completion_queues_.insert_or_assign(
           queue_id,
           QueueState{
               .queue = completion_queue,
               .consumer_location = static_cast<uint16_t>(completion_queue->entry_count() - 1),
               .producer_location = 0,
+              .interrupt_vector = interrupt_vector,
+              .interrupt_enabled = interrupt_enabled,
           });
+      if (queue_id != kAdminQueueId) {
+        io_cq_interrupt_vector_ = interrupt_vector;
+      }
     }
     if (submission_queue) {
-      submission_queues_.emplace(queue_id, QueueState{
-                                               .queue = submission_queue,
-                                               .consumer_location = 0,
-                                               .producer_location = 0,
-                                           });
+      submission_queues_.insert_or_assign(queue_id, QueueState{
+                                                        .queue = submission_queue,
+                                                        .consumer_location = 0,
+                                                        .producer_location = 0,
+                                                    });
     }
   }
 
@@ -90,6 +107,21 @@ class FakeController {
   const std::map<uint32_t, FakeNamespace&>& namespaces() const {
     std::lock_guard<std::mutex> lock(lock_);
     return namespaces_;
+  }
+
+  void SetMaxIrqs(uint32_t max_irqs) { max_irqs_ = max_irqs; }
+  void SetSupportedIrqMode(fuchsia_hardware_pci::InterruptMode mode) { supported_irq_mode_ = mode; }
+  zx_status_t SetInterruptMode(fuchsia_hardware_pci::InterruptMode mode,
+                               uint32_t requested_irq_count);
+  zx::result<fuchsia_hardware_pci::InterruptMode> ConfigureInterruptMode(
+      uint32_t requested_irq_count);
+  zx::result<zx::interrupt> MapInterrupt(uint32_t which_irq);
+
+  uint32_t configured_irq_count() const { return configured_irq_count_; }
+  std::optional<uint32_t> mapped_irq_vector() const { return mapped_irq_vector_; }
+  std::optional<uint16_t> io_cq_interrupt_vector() const {
+    std::lock_guard<std::mutex> lock(lock_);
+    return io_cq_interrupt_vector_;
   }
 
   // Returns IRQ number |index|, and creates it if it doesn't yet exist.
@@ -110,6 +142,8 @@ class FakeController {
     // Only used by completion queues. Phase bit that should be sit
     // in completion queue entries so that the NVME driver consumes them.
     uint8_t phase = 1;
+    uint16_t interrupt_vector = 0;
+    bool interrupt_enabled = true;
   };
   // Controller-side information about an interrupt.
   class IrqState {
@@ -148,6 +182,7 @@ class FakeController {
   void UpdateIrqMask(bool enable, nvme::InterruptReg& state);
   void RingDoorbell(bool is_submit, size_t queue_id, nvme::DoorbellReg& reg);
 
+  zx::result<zx::interrupt> GetOrCreateInterruptLocked(size_t index) TA_REQ(lock_);
   QueueState& GetQueueState(size_t queue_id, std::unordered_map<size_t, QueueState>* queues);
 
   // Used to maintain integrity of the map containers rather than their contents, which are used to
@@ -161,7 +196,14 @@ class FakeController {
   std::unordered_map<uint8_t, CommandHandler> io_commands_ TA_GUARDED(lock_);
   // This is ordered because "Get Active Namespaces" returns an ordered list of namespaces.
   std::map<uint32_t, FakeNamespace&> namespaces_ TA_GUARDED(lock_);
+  std::optional<uint16_t> io_cq_interrupt_vector_ TA_GUARDED(lock_);
   nvme::Nvme* nvme_ = nullptr;
+
+  uint32_t max_irqs_ = 2;
+  fuchsia_hardware_pci::InterruptMode supported_irq_mode_ =
+      fuchsia_hardware_pci::InterruptMode::kMsiX;
+  uint32_t configured_irq_count_ = 0;
+  std::optional<uint32_t> mapped_irq_vector_;
 
   FakeRegisters regs_;
   NvmeRegisterCallbacks callbacks_{

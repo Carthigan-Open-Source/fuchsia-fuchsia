@@ -13,6 +13,7 @@
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/sync/completion.h>
 #include <lib/zircon-internal/thread_annotations.h>
+#include <lib/zx/result.h>
 #include <threads.h>
 #include <zircon/listnode.h>
 #include <zircon/types.h>
@@ -50,6 +51,7 @@ class Nvme : public fdf::DriverBase2 {
   // Queue an IO command to be performed asynchronously.
   void QueueIoCommand(IoCommand* io_cmd);
 
+  bool has_inspector() const { return component_inspector_.has_value(); }
   inspect::Inspector& inspect() { return component_inspector_->inspector(); }
   inspect::Node& inspect_node() { return inspect_node_; }
 
@@ -58,6 +60,8 @@ class Nvme : public fdf::DriverBase2 {
   bool volatile_write_cache_enabled() const { return volatile_write_cache_enabled_; }
   uint16_t atomic_write_unit_normal() const { return atomic_write_unit_normal_; }
   uint16_t atomic_write_unit_power_fail() const { return atomic_write_unit_power_fail_; }
+  fuchsia_hardware_pci::InterruptMode irq_mode() const { return irq_mode_; }
+  uint32_t io_irq_vector() const { return io_irq_vector_; }
 
   std::vector<std::unique_ptr<nvme::Namespace>>& namespaces() { return namespaces_; }
 
@@ -81,10 +85,17 @@ class Nvme : public fdf::DriverBase2 {
   // Returns a function for releasing the initialized resources. Override to inject dependency for
   // unit testing.
   virtual zx::result<fit::function<void()>> InitResources();
+  virtual zx_status_t SetInterruptMode(fuchsia_hardware_pci::InterruptMode mode,
+                                       uint32_t requested_irq_count);
+  virtual zx::result<fuchsia_hardware_pci::InterruptMode> ConfigureInterruptMode(
+      uint32_t irq_count);
+  virtual zx::result<zx::interrupt> MapInterrupt(uint32_t which_irq);
+  zx_status_t ConfigureInterrupt();
 
   fdf::Pci pci_;
   std::optional<fdf::MmioBuffer> mmio_;
-  fuchsia_hardware_pci::InterruptMode irq_mode_;
+  fuchsia_hardware_pci::InterruptMode irq_mode_ = fuchsia_hardware_pci::InterruptMode::kDisabled;
+  uint32_t io_irq_vector_ = 0;
   zx::interrupt irq_;
   zx::bti bti_;
 
@@ -108,6 +119,7 @@ class Nvme : public fdf::DriverBase2 {
   std::optional<std::string> node_name_;
   zx::event node_token_;
   inspect::Node inspect_node_;
+  inspect::UintProperty interrupt_count_property_;
 
   std::mutex commands_lock_;
   // The pending list consists of commands that have been received via QueueIoCommand() and are

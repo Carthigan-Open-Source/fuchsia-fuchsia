@@ -47,14 +47,27 @@ class TestNvme : public Nvme {
     ZX_ASSERT(fake_bti_create(fake_bti.reset_and_get_address()) == ZX_OK);
     bti_ = std::move(fake_bti);
 
-    // Set up an interrupt.
-    irq_mode_ = fuchsia_hardware_pci::InterruptMode::kMsiX;
-    auto irq = controller_.GetOrCreateInterrupt(0);
-    ZX_ASSERT(irq.is_ok());
-    irq_ = std::move(*irq);
+    zx_status_t status = ConfigureInterrupt();
+    if (status != ZX_OK) {
+      return zx::error(status);
+    }
 
     controller_.SetNvme(this);
     return zx::ok([] {});
+  }
+
+  zx_status_t SetInterruptMode(fuchsia_hardware_pci::InterruptMode mode,
+                               uint32_t requested_irq_count) override {
+    return controller_.SetInterruptMode(mode, requested_irq_count);
+  }
+
+  zx::result<fuchsia_hardware_pci::InterruptMode> ConfigureInterruptMode(
+      uint32_t irq_count) override {
+    return controller_.ConfigureInterruptMode(irq_count);
+  }
+
+  zx::result<zx::interrupt> MapInterrupt(uint32_t which_irq) override {
+    return controller_.MapInterrupt(which_irq);
   }
 
   fake_nvme::FakeAdminCommands admin_commands_{controller_};
@@ -70,19 +83,28 @@ class TestConfig final {
 
 class NvmeTest : public ::testing::Test {
  public:
-  void StartDriver() {
-    ASSERT_OK(zx::event::create(0, &node_token_));
+  void SetUp() override { TestNvme::controller_.Reset(); }
+
+  zx::result<> StartDriverResult() {
+    ZX_ASSERT(zx::event::create(0, &node_token_) == ZX_OK);
     zx::event token_copy;
-    ASSERT_OK(node_token_.duplicate(ZX_RIGHT_SAME_RIGHTS, &token_copy));
+    ZX_ASSERT(node_token_.duplicate(ZX_RIGHT_SAME_RIGHTS, &token_copy) == ZX_OK);
 
     zx::result<> result = driver_test().StartDriverWithCustomStartArgs(
         [&](fdf::DriverStartArgs& args) { args.node_token(std::move(token_copy)); });
-    ASSERT_OK(result);
+    if (result.is_ok()) {
+      driver_started_ = true;
+    }
+    return result;
   }
 
+  void StartDriver() { ASSERT_OK(StartDriverResult()); }
+
   void TearDown() override {
-    zx::result<> result = driver_test().StopDriver();
-    ASSERT_OK(result);
+    if (driver_started_) {
+      zx::result<> result = driver_test().StopDriver();
+      ASSERT_OK(result);
+    }
   }
 
   fdf_testing::BackgroundDriverTest<TestConfig>& driver_test() { return driver_test_; }
@@ -107,13 +129,26 @@ class NvmeTest : public ::testing::Test {
     EXPECT_EQ(actual->value(), expected);
   }
 
+  void CheckUintProperty(const inspect::NodeValue& node, const std::string& property,
+                         uint64_t expected) {
+    const auto* actual = node.get_property<inspect::UintPropertyValue>(property);
+    EXPECT_TRUE(actual);
+    if (!actual) {
+      return;
+    }
+    EXPECT_EQ(actual->value(), expected);
+  }
+
  protected:
   fdf_testing::BackgroundDriverTest<TestConfig> driver_test_;
   zx::event node_token_;
+  bool driver_started_ = false;
 };
 
 class NvmeTeardownTest : public ::testing::Test {
  public:
+  void SetUp() override { TestNvme::controller_.Reset(); }
+
   void StartDriver() {
     ASSERT_OK(zx::event::create(0, &node_token_));
     zx::event token_copy;
@@ -583,13 +618,159 @@ TEST_F(NvmeTest, InitFailureCleansUpThreads) {
             .set_status_code(GenericStatus::kInvalidField);
       });
 
-  ASSERT_OK(zx::event::create(0, &node_token_));
-  zx::event token_copy;
-  ASSERT_OK(node_token_.duplicate(ZX_RIGHT_SAME_RIGHTS, &token_copy));
-
-  zx::result<> result = driver_test().StartDriverWithCustomStartArgs(
-      [&](fdf::DriverStartArgs& args) { args.node_token(std::move(token_copy)); });
+  zx::result<> result = StartDriverResult();
   EXPECT_TRUE(result.is_error());
+}
+
+TEST_F(NvmeTest, TwoVectorMsixUsesDedicatedIoVector) {
+  fake_nvme::FakeNamespace fake_ns;
+  TestNvme::controller_.AddNamespace(1, fake_ns);
+  TestNvme::controller_.AddIoCommand(
+      IoCommandOpcode::kRead,
+      [](Submission& submission, const TransactionData& data, Completion& completion) {
+        completion.set_status_code_type(StatusCodeType::kGeneric)
+            .set_status_code(GenericStatus::kSuccess);
+      });
+  driver_test().runtime().StartBackgroundDispatcher();
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  EXPECT_EQ(2u, TestNvme::controller_.configured_irq_count());
+  EXPECT_EQ(1u, TestNvme::controller_.mapped_irq_vector());
+  EXPECT_EQ(1u, TestNvme::controller_.io_cq_interrupt_vector());
+
+  auto [volume_client, volume_server] = fidl::Endpoints<fuchsia_storage_block::Block>::Create();
+  driver_test().RunInDriverContext([&volume_server](TestNvme& driver) mutable {
+    EXPECT_EQ(1u, driver.io_irq_vector());
+    EXPECT_EQ(fuchsia_hardware_pci::InterruptMode::kMsiX, driver.irq_mode());
+    driver.namespaces()[0]->ServeRequests(std::move(volume_server));
+  });
+
+  zx::result<std::unique_ptr<block_client::RemoteBlockDevice>> client =
+      block_client::RemoteBlockDevice::Create(std::move(volume_client));
+  ASSERT_OK(client);
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+  ::storage::Vmoid vmoid;
+  ASSERT_OK(client.value()->BlockAttachVmo(vmo, &vmoid));
+
+  BlockFifoRequest request = {
+      .command = {.opcode = BLOCK_OPCODE_READ, .flags = 0},
+      .vmoid = vmoid.get(),
+      .length = 1,
+      .vmo_offset = 0,
+      .dev_offset = 0,
+  };
+  ASSERT_OK(client.value()->FifoTransaction(&request, 1));
+  ASSERT_OK(client.value()->BlockDetachVmo(std::move(vmoid)));
+  client.value().reset();
+
+  inspect::Inspector inspector = driver_test().RunInDriverContext<inspect::Inspector>(
+      [](TestNvme& driver) { return driver.inspect(); });
+  fpromise::result<inspect::Hierarchy> hierarchy =
+      fpromise::run_single_threaded(inspect::ReadFromInspector(inspector));
+  ASSERT_TRUE(hierarchy.is_ok());
+  const auto* nvme = hierarchy.value().GetByPath({"nvme"});
+  ASSERT_NE(nullptr, nvme);
+  CheckUintProperty(nvme->node(), "io_irq_vector", 1);
+  const auto* irq_count = nvme->node().get_property<inspect::UintPropertyValue>("interrupt_count");
+  ASSERT_NE(nullptr, irq_count);
+  EXPECT_GE(irq_count->value(), 1u);
+}
+
+TEST_F(NvmeTest, SingleVectorMsixFallbackUsesVectorZero) {
+  TestNvme::controller_.SetMaxIrqs(1);
+  fake_nvme::FakeNamespace fake_ns;
+  TestNvme::controller_.AddNamespace(1, fake_ns);
+  TestNvme::controller_.AddIoCommand(
+      IoCommandOpcode::kRead,
+      [](Submission& submission, const TransactionData& data, Completion& completion) {
+        completion.set_status_code_type(StatusCodeType::kGeneric)
+            .set_status_code(GenericStatus::kSuccess);
+      });
+  driver_test().runtime().StartBackgroundDispatcher();
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  EXPECT_EQ(1u, TestNvme::controller_.configured_irq_count());
+  EXPECT_EQ(0u, TestNvme::controller_.mapped_irq_vector());
+  EXPECT_EQ(0u, TestNvme::controller_.io_cq_interrupt_vector());
+
+  auto [volume_client, volume_server] = fidl::Endpoints<fuchsia_storage_block::Block>::Create();
+  driver_test().RunInDriverContext([&volume_server](TestNvme& driver) mutable {
+    EXPECT_EQ(0u, driver.io_irq_vector());
+    driver.namespaces()[0]->ServeRequests(std::move(volume_server));
+  });
+
+  zx::result<std::unique_ptr<block_client::RemoteBlockDevice>> client =
+      block_client::RemoteBlockDevice::Create(std::move(volume_client));
+  ASSERT_OK(client);
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+  ::storage::Vmoid vmoid;
+  ASSERT_OK(client.value()->BlockAttachVmo(vmo, &vmoid));
+
+  BlockFifoRequest request = {
+      .command = {.opcode = BLOCK_OPCODE_READ, .flags = 0},
+      .vmoid = vmoid.get(),
+      .length = 1,
+      .vmo_offset = 0,
+      .dev_offset = 0,
+  };
+  ASSERT_OK(client.value()->FifoTransaction(&request, 1));
+  ASSERT_OK(client.value()->BlockDetachVmo(std::move(vmoid)));
+  client.value().reset();
+}
+
+TEST_F(NvmeTest, MultiVectorMsiFallsBackToSingleSharedVectorZero) {
+  // A device without 2 MSI-X vectors that exposes multiple MSI vectors must fall back to 1 shared
+  // vector 0 rather than configuring 2 MSI vectors with vector 0 unmapped.
+  TestNvme::controller_.SetMaxIrqs(2);
+  TestNvme::controller_.SetSupportedIrqMode(fuchsia_hardware_pci::InterruptMode::kMsi);
+  fake_nvme::FakeNamespace fake_ns;
+  TestNvme::controller_.AddNamespace(1, fake_ns);
+  TestNvme::controller_.AddIoCommand(
+      IoCommandOpcode::kRead,
+      [](Submission& submission, const TransactionData& data, Completion& completion) {
+        completion.set_status_code_type(StatusCodeType::kGeneric)
+            .set_status_code(GenericStatus::kSuccess);
+      });
+  driver_test().runtime().StartBackgroundDispatcher();
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  EXPECT_EQ(1u, TestNvme::controller_.configured_irq_count());
+  EXPECT_EQ(0u, TestNvme::controller_.mapped_irq_vector());
+  EXPECT_EQ(0u, TestNvme::controller_.io_cq_interrupt_vector());
+
+  auto [volume_client, volume_server] = fidl::Endpoints<fuchsia_storage_block::Block>::Create();
+  driver_test().RunInDriverContext([&volume_server](TestNvme& driver) mutable {
+    EXPECT_EQ(fuchsia_hardware_pci::InterruptMode::kMsi, driver.irq_mode());
+    EXPECT_EQ(0u, driver.io_irq_vector());
+    driver.namespaces()[0]->ServeRequests(std::move(volume_server));
+  });
+
+  zx::result<std::unique_ptr<block_client::RemoteBlockDevice>> client =
+      block_client::RemoteBlockDevice::Create(std::move(volume_client));
+  ASSERT_OK(client);
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+  ::storage::Vmoid vmoid;
+  ASSERT_OK(client.value()->BlockAttachVmo(vmo, &vmoid));
+
+  BlockFifoRequest request = {
+      .command = {.opcode = BLOCK_OPCODE_READ, .flags = 0},
+      .vmoid = vmoid.get(),
+      .length = 1,
+      .vmo_offset = 0,
+      .dev_offset = 0,
+  };
+  ASSERT_OK(client.value()->FifoTransaction(&request, 1));
+  ASSERT_OK(client.value()->BlockDetachVmo(std::move(vmoid)));
+  client.value().reset();
 }
 
 }  // namespace nvme
