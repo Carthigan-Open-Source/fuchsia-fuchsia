@@ -437,14 +437,20 @@ async fn bootstrap_generic_sme<D: DeviceOps>(
     );
     let mut usme_bootstrap_stream = server.into_stream();
 
-    let (generic_sme_server, legacy_privacy_support, responder) =
+    let (generic_sme_server, legacy_privacy_support, network_identifier_redaction, responder) =
         match usme_bootstrap_stream.next().await {
             Some(Ok(fidl_sme::UsmeBootstrapRequest::Start {
                 generic_sme_server,
                 legacy_privacy_support,
+                network_identifier_redaction,
                 responder,
                 ..
-            })) => (generic_sme_server, legacy_privacy_support, responder),
+            })) => (
+                generic_sme_server,
+                legacy_privacy_support,
+                network_identifier_redaction,
+                responder,
+            ),
             Some(Err(e)) => {
                 error!("Received an error on USME bootstrap request stream: {}", e);
                 return Err(zx::Status::BAD_STATE);
@@ -456,6 +462,9 @@ async fn bootstrap_generic_sme<D: DeviceOps>(
                 return Err(zx::Status::BAD_STATE);
             }
         };
+
+    // Install the redactor before the SME or MLME can format any network identifiers.
+    wlan_sme::install_network_identifier_redaction(network_identifier_redaction.as_deref());
 
     let inspector =
         Inspector::new(fuchsia_inspect::InspectorConfig::default().size(INSPECT_VMO_SIZE_BYTES));

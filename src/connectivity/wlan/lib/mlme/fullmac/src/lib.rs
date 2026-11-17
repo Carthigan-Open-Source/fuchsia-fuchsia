@@ -301,6 +301,7 @@ async fn start<D: DeviceOps + Send + 'static>(
     let fidl_sme::UsmeBootstrapRequest::Start {
         generic_sme_server,
         legacy_privacy_support,
+        network_identifier_redaction,
         responder,
         ..
     } = usme_bootstrap_stream
@@ -308,6 +309,9 @@ async fn start<D: DeviceOps + Send + 'static>(
         .await
         .ok_or(FullmacMlmeError::UsmeBootstrapStreamTerminated)?
         .map_err(FullmacMlmeError::UsmeBootstrapStreamFailed)?;
+
+    // Install the redactor before the SME can format any network identifiers.
+    wlan_sme::install_network_identifier_redaction(network_identifier_redaction.as_deref());
 
     let inspect_vmo =
         inspector.duplicate_vmo().ok_or(FullmacMlmeError::FailedToDuplicateInspectVmo)?;
