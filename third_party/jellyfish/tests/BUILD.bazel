@@ -14,12 +14,10 @@ test_suite(
     visibility = ["//third_party/jellyfish:__pkg__"],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "jellyfish_test",
     srcs = ["test_jellyfish.py"],
     main = "test_jellyfish.py",
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         "//build/python/tests/lib",
