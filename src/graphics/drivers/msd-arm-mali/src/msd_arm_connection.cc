@@ -107,8 +107,7 @@ bool MsdArmConnection::ExecuteAtom(
                   allocate_info->trim_level);
         return false;
       }
-      const uint64_t kMaxPagesAllowed =
-          (1ul << AddressSpace::kVirtualAddressSize) / magma::page_size();
+      const uint64_t kMaxPagesAllowed = max_jit_pages();
       if (kMaxPagesAllowed < allocate_info->va_page_count) {
         MAGMA_LOG(WARNING, "Client %" PRIu64 ": Set invalid VA page count %ld, max %ld", client_id_,
                   allocate_info->va_page_count, kMaxPagesAllowed);
@@ -143,10 +142,20 @@ bool MsdArmConnection::ExecuteAtom(
       }
       std::vector<magma_arm_jit_memory_allocate_info> infos(
           jit_info, jit_info + trailer->jit_memory_info_count);
+      const uint64_t kMaxJitPages = max_jit_pages();
       for (auto& info : infos) {
         if (info.version_number != 0) {
           MAGMA_LOG(WARNING, "Client %" PRIu64 ": Invalid JIT memory allocate version %d",
                     client_id_, info.version_number);
+          return false;
+        }
+        if (info.va_page_count > kMaxJitPages || info.committed_page_count > kMaxJitPages ||
+            info.extend_page_count > kMaxJitPages) {
+          MAGMA_LOG(WARNING,
+                    "Client %" PRIu64 ": Invalid JIT memory page counts (va %" PRIu64
+                    ", committed %" PRIu64 ", extend %" PRIu64 ", max %" PRIu64 ")",
+                    client_id_, info.va_page_count, info.committed_page_count,
+                    info.extend_page_count, kMaxJitPages);
           return false;
         }
       }
