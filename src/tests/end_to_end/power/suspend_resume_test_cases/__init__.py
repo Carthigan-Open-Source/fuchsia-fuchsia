@@ -169,7 +169,7 @@ class SuspendResumeTestCases(fuchsia_base_test.FuchsiaTestCases):
         # manual USB suspend/resume flows into SystemPowerStateController
         # implementations so this test can uniformly call
         # `self.dut.system_power_state_controller`.
-        if self.dut.usb_power_hub is None:
+        if self.dut.usb.power_hub is None:
             try:
                 controller = self.dut.system_power_state_controller
             except errors.NotSupportedError:
@@ -179,7 +179,7 @@ class SuspendResumeTestCases(fuchsia_base_test.FuchsiaTestCases):
                     "unplug/replug.",
                     self.dut.device_name,
                 )
-                self.dut.set_usb_power_hub(
+                self.dut.usb.set_power_hub(
                     _ManualUsbPowerHub(self.dut.device_name)
                 )
             else:
@@ -197,7 +197,7 @@ class SuspendResumeTestCases(fuchsia_base_test.FuchsiaTestCases):
                 )
                 return
 
-        is_manual_usb = isinstance(self.dut.usb_power_hub, _ManualUsbPowerHub)
+        is_manual_usb = isinstance(self.dut.usb.power_hub, _ManualUsbPowerHub)
         timeout = (
             self._manual_suspend_resume_timeout
             if is_manual_usb

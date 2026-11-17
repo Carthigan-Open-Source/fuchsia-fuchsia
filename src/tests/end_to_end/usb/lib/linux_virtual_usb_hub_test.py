@@ -457,15 +457,15 @@ class UsbPowerHubBaseTestTests(unittest.IsolatedAsyncioTestCase):
         )
 
         mock_dut = mock.MagicMock()
-        mock_dut.usb_power_hub = mock_hub
-        mock_dut.usb_power_hub_port = 2
+        mock_dut.usb.power_hub = mock_hub
+        mock_dut.usb.power_hub_port = 2
 
         async def _wait_for_online() -> None:
             events.append("wait_for_online")
 
         mock_dut.wait_for_online = mock.AsyncMock(side_effect=_wait_for_online)
-        mock_dut.fuchsia_controller.after_usb_reconnect.side_effect = (
-            lambda: events.append("after_usb_reconnect")
+        mock_dut.usb.after_connect.side_effect = lambda: events.append(
+            "after_connect"
         )
         type(mock_dut).board = mock.PropertyMock(
             side_effect=lambda: events.append("board")
@@ -486,7 +486,7 @@ class UsbPowerHubBaseTestTests(unittest.IsolatedAsyncioTestCase):
             [
                 "power_on:2",
                 "wait_for_online",
-                "after_usb_reconnect",
+                "after_connect",
                 "board",
                 "product",
             ],
@@ -502,15 +502,15 @@ class UsbPowerHubBaseTestTests(unittest.IsolatedAsyncioTestCase):
 
         mock_dut = mock.MagicMock()
         mock_dut.device_name = "fuchsia-dut"
-        mock_dut.usb_power_hub = None
-        mock_dut.usb_power_hub_port = None
+        mock_dut.usb.power_hub = None
+        mock_dut.usb.power_hub_port = None
 
         async def _wait_for_online() -> None:
             events.append("wait_for_online")
 
         mock_dut.wait_for_online = mock.AsyncMock(side_effect=_wait_for_online)
-        mock_dut.fuchsia_controller.after_usb_reconnect.side_effect = (
-            lambda: events.append("after_usb_reconnect")
+        mock_dut.usb.after_connect.side_effect = lambda: events.append(
+            "after_connect"
         )
         type(mock_dut).board = mock.PropertyMock(
             side_effect=lambda: events.append("board")
@@ -532,7 +532,7 @@ class UsbPowerHubBaseTestTests(unittest.IsolatedAsyncioTestCase):
             events,
             [
                 "wait_for_online",
-                "after_usb_reconnect",
+                "after_connect",
                 "board",
                 "product",
             ],

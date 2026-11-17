@@ -136,8 +136,8 @@ class UsbPowerHubBaseTest(fuchsia_base_test.FuchsiaBaseTest):
     async def setup_class(self) -> None:
         """setup_class is called once before running tests."""
         await super().setup_class()
-        hub: usb_power_hub.UsbPowerHub | None = self.dut.usb_power_hub
-        port: int | None = self.dut.usb_power_hub_port
+        hub: usb_power_hub.UsbPowerHub | None = self.dut.usb.power_hub
+        port: int | None = self.dut.usb.power_hub_port
         if hub is None:
             if self.USB_POWER_HUB_REQUIRED:
                 raise signals.TestAbortClass(
@@ -159,7 +159,7 @@ class UsbPowerHubBaseTest(fuchsia_base_test.FuchsiaBaseTest):
             )
 
         await self.dut.wait_for_online()
-        self.dut.fuchsia_controller.after_usb_reconnect()
+        self.dut.usb.after_connect()
 
         # Pre-cache PersistentProperty values (board, product) while the device is online
         # in Fuchsia OS. Because they are lazily evaluated, if left un-evaluated and the test

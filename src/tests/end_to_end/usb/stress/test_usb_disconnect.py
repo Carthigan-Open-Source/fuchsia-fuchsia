@@ -169,9 +169,8 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
                 self.dut
             )
             pre_disconnect_dwc3_metrics = collect_dwc3_irq_metrics(self.dut)
-        self.dut.fuchsia_controller.before_usb_disconnect()
         try:
-            self.dut.ffx.notify_intentional_disconnect()
+            self.dut.usb.before_disconnect()
             if disconnect_method == _DISCONNECT_METHOD_RESET:
                 _LOGGER.info("Resetting the USB link...")
                 await asyncio.to_thread(
@@ -207,7 +206,7 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
                     f"Device {self.dut.device_name} failed to reconnect over USB "
                     f"network within {reconnect_timeout}s after USB power-on."
                 ) from e
-            self.dut.fuchsia_controller.after_usb_reconnect()
+            self.dut.usb.after_connect()
             post_reconnect_boot_id = await self.dut.boot_id()
             _LOGGER.info("Post-reconnect Boot ID: %s", post_reconnect_boot_id)
             if pre_disconnect_boot_id != post_reconnect_boot_id:

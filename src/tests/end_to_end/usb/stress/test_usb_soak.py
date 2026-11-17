@@ -285,8 +285,7 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
         reconnect.
         """
         pre_boot_id = await self.dut.boot_id()
-        self.dut.fuchsia_controller.before_usb_disconnect()
-        self.dut.ffx.notify_intentional_disconnect()
+        self.dut.usb.before_disconnect()
         power_hub = self.require_usb_power_hub()
         await asyncio.to_thread(power_hub.power_off, port=self._usb_port)
         _LOGGER.info("Waiting for DUT to go offline...")
@@ -311,7 +310,7 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
                     f"USB within {reconnect_timeout}s after USB power-on."
                 ) from e
 
-        self.dut.fuchsia_controller.after_usb_reconnect()
+        self.dut.usb.after_connect()
         # Re-initialize the Netstack affordance FIDL proxy so it connects to
         # the new Fuchsia Controller context created after reconnect.
         if hasattr(self.dut, "netstack") and hasattr(

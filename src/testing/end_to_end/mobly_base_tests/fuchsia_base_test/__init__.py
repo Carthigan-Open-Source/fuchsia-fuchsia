@@ -197,7 +197,7 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
 
             hub, port = self._lookup_usb_power_hub(device)
             if hub is not None:
-                device.set_usb_power_hub(usb_power_hub=hub, port=port)
+                device.usb.set_power_hub(power_hub=hub, port=port)
         if (
             self.tracing_on == TracingOn.TEARDOWN_CLASS
             or self.tracing_on == TracingOn.TEARDOWN_CLASS_ON_FAIL

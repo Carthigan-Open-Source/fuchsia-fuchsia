@@ -1194,12 +1194,28 @@ class FfxTests(unittest.TestCase):
         mock_ffx_run.assert_called_once_with(
             self.ffx_obj_with_ip,
             cmd=["target", "wait", "--down", "--timeout", "0"],
+            timeout=None,
             disable_controlmaster=True,
             config_overrides={
                 "ssh.connect_timeout": 2,
                 "ssh.connection_attempts": 1,
             },
         )
+
+    @mock.patch.object(ffx_impl.FfxImpl, "run", return_value="", autospec=True)
+    def test_wait_for_rcs_disconnection_with_timeout(
+        self, mock_ffx_run: mock.Mock
+    ) -> None:
+        """Test case for ffx.wait_for_rcs_disconnection() with a timeout passes
+        the timeout to `ffx target wait --down` and bounds the host-side process.
+        """
+        self.ffx_obj_with_ip.wait_for_rcs_disconnection(timeout=10)
+        mock_ffx_run.assert_called_once()
+        _, kwargs = mock_ffx_run.call_args
+        self.assertEqual(
+            kwargs["cmd"], ["target", "wait", "--down", "--timeout", "10"]
+        )
+        self.assertGreater(kwargs["timeout"], 10)
 
     @mock.patch.object(
         host_shell,

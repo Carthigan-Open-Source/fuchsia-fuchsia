@@ -412,9 +412,8 @@ def _send_serial_command(
 
 
 def _notify_intentional_disconnect(dut: fuchsia_device.FuchsiaDevice) -> None:
-    """Combines multiple transport disconnect notifications."""
-    dut.fuchsia_controller.before_usb_disconnect()
-    dut.ffx.notify_intentional_disconnect()
+    """Notifies USB affordance of an intentional USB disconnect."""
+    dut.usb.before_disconnect()
 
 
 def set_usb_config(

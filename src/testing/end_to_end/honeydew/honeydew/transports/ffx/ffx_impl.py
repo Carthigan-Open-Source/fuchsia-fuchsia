@@ -35,7 +35,7 @@ _FFX_CMDS: dict[str, list[str]] = {
     ],
     "TARGET_LIST": ["target", "list"],
     "TARGET_WAIT": ["target", "wait", "--timeout"],
-    "TARGET_WAIT_DOWN": ["target", "wait", "--down", "--timeout", "0"],
+    "TARGET_WAIT_DOWN": ["target", "wait", "--down", "--timeout"],
     "TEST_RUN": ["test", "run"],
     "TARGET_SSH": ["target", "ssh"],
     "TARGET_STATUS": ["target", "status"],
@@ -815,19 +815,35 @@ class FfxImpl(ffx_interface.FFX):
         _LOGGER.info("%s is connected to host", self._target_name)
         return
 
-    def wait_for_rcs_disconnection(self) -> None:
+    def wait_for_rcs_disconnection(
+        self,
+        timeout: float | None = None,
+    ) -> None:
         """Wait until FFX observes that the RCS connection to the target has been disconnected.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the RCS disconnection.
+                If None (default), waits indefinitely.
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If the target does not disconnect within the
+                timeout.
             FfxCommandError: In case of other FFX command failure.
         """
         _LOGGER.info(
             "Waiting for %s to disconnect from host...",
             self._target_name,
         )
+        cmd = _FFX_CMDS["TARGET_WAIT_DOWN"] + [
+            "0" if timeout is None else str(math.ceil(timeout))
+        ]
+        host_timeout: float | None = (
+            None if timeout is None else timeout + _TARGET_WAIT_HOST_SLACK_SEC
+        )
         self.run(
-            cmd=_FFX_CMDS["TARGET_WAIT_DOWN"],
+            cmd=cmd,
+            timeout=host_timeout,
             disable_controlmaster=True,
             config_overrides={
                 "ssh.connect_timeout": 2,

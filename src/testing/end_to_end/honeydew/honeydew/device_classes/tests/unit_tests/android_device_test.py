@@ -37,6 +37,8 @@ from honeydew.affordances.ui.user_input import (
 from honeydew.affordances.ui_navigation import (
     ui_navigation as ui_navigation_affordance,
 )
+from honeydew.affordances.usb import errors as usb_errors
+from honeydew.affordances.usb import usb as usb_affordance
 from honeydew.device_classes import android_device
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.adb import adb as adb_transport
@@ -643,6 +645,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                 vendor_keys_path=None,
                 ffx_transport=self.ad_obj.ffx,
                 attempts=adb_transport._DEFAULT_RUN_ATTEMPTS,
+                usb=self.ad_obj.usb,
             )
         finally:
             self.ad_obj.__dict__.pop("adb", None)
@@ -672,6 +675,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                 vendor_keys_path=None,
                 ffx_transport=self.ad_obj.ffx,
                 attempts=adb_transport._DEFAULT_RUN_ATTEMPTS,
+                usb=self.ad_obj.usb,
             )
         finally:
             self.ad_obj.__dict__.pop("adb", None)
@@ -707,6 +711,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                 vendor_keys_path=None,
                 ffx_transport=self.ad_obj.ffx,
                 attempts=adb_transport._DEFAULT_RUN_ATTEMPTS,
+                usb=self.ad_obj.usb,
             )
         finally:
             self.ad_obj.__dict__.pop("adb", None)
@@ -736,6 +741,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                 vendor_keys_path=None,
                 ffx_transport=self.ad_obj.ffx,
                 attempts=adb_transport._DEFAULT_RUN_ATTEMPTS,
+                usb=self.ad_obj.usb,
             )
         finally:
             self.ad_obj.__dict__.pop("adb", None)
@@ -760,6 +766,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                 vendor_keys_path=None,
                 ffx_transport=self.ad_obj.ffx,
                 attempts=1,
+                usb=self.ad_obj.usb,
             )
         finally:
             self.ad_obj.__dict__.pop("adb", None)
@@ -1379,8 +1386,8 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.ad_obj.__dict__.pop("adb", None)
 
     @mock.patch.object(
-        fuchsia_device.FuchsiaDevice,
-        "_collect_usb_health_over_serial",
+        usb_affordance.USB,
+        "get_diagnostic_info",
         autospec=True,
     )
     @mock.patch.object(
@@ -1406,7 +1413,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_fc_check_connection: mock.Mock,
         mock_adb_verify_supported: mock.Mock,
         mock_adb_check_connection: mock.Mock,
-        mock_collect_usb_health: mock.Mock,
+        mock_get_diagnostic_info: mock.Mock,
     ) -> None:
         """Testcase for AndroidDevice.health_check() raising HealthCheckError on ADB failure."""
         with self.assertRaises(errors.HealthCheckError) as context:
@@ -1423,8 +1430,50 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
             r"\[leg=adb \| ffx=ok\(\d+\.\ds\) fc=ok\(\d+\.\ds\) adb=FAIL\(\d+\.\ds\)\] AdbConnectionError: ADB connection error$",
         )
         mock_adb_check_connection.assert_called_once()
-        mock_collect_usb_health.assert_called_once_with(self.ad_obj)
+        mock_get_diagnostic_info.assert_called_once_with(self.ad_obj.usb)
         self.ad_obj.__dict__.pop("adb", None)
+
+    @mock.patch.object(
+        adb_transport.Adb,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "verify_supported",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    def test_health_check_skips_adb_leg_while_adb_is_recovering(
+        self,
+        mock_ffx_check_connection: mock.Mock,
+        mock_fc_check_connection: mock.Mock,
+        mock_adb_verify_supported: mock.Mock,
+        mock_adb_check_connection: mock.Mock,
+    ) -> None:
+        """Testcase for AndroidDevice.health_check() skipping the adb leg while adb._is_recovering is True."""
+        adb_inst = self.ad_obj.adb
+        mock_adb_check_connection.reset_mock()
+        adb_inst._is_recovering = True
+        try:
+            self.ad_obj.health_check()
+            mock_ffx_check_connection.assert_called_once_with(
+                self.ad_obj.ffx,
+                timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+            )
+            mock_fc_check_connection.assert_called_once_with(
+                self.ad_obj.fuchsia_controller,
+                timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+            )
+            mock_adb_check_connection.assert_not_called()
+        finally:
+            adb_inst._is_recovering = False
+            self.ad_obj.__dict__.pop("adb", None)
 
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
@@ -1463,7 +1512,9 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
             timeout=android_device._WAIT_FOR_DISCONNECT_TIMEOUT_SECS,
             attempts=1,
         )
-        mock_super_wait_for_offline.assert_called_once_with(self.ad_obj)
+        mock_super_wait_for_offline.assert_called_once_with(
+            self.ad_obj, timeout=None
+        )
         self.ad_obj.__dict__.pop("adb", None)
 
     @mock.patch.object(
@@ -1492,7 +1543,9 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
                 mock_super_wait_for_offline.reset_mock()
                 self.ad_obj.wait_for_offline()
                 mock_adb.assert_called_once_with()
-                mock_super_wait_for_offline.assert_called_once_with(self.ad_obj)
+                mock_super_wait_for_offline.assert_called_once_with(
+                    self.ad_obj, timeout=None
+                )
 
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
@@ -1532,7 +1585,9 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
             timeout=android_device._WAIT_FOR_DISCONNECT_TIMEOUT_SECS,
             attempts=1,
         )
-        mock_super_wait_for_offline.assert_called_once_with(self.ad_obj)
+        mock_super_wait_for_offline.assert_called_once_with(
+            self.ad_obj, timeout=None
+        )
         self.ad_obj.__dict__.pop("adb", None)
 
     @mock.patch("time.time", return_value=0.0, autospec=True)
@@ -1932,8 +1987,8 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.ad_obj.__dict__.pop("adb", None)
 
     @mock.patch.object(
-        fuchsia_device.FuchsiaDevice,
-        "_collect_usb_health_over_serial",
+        usb_affordance.USB,
+        "get_diagnostic_info",
         autospec=True,
     )
     @mock.patch.object(
@@ -1963,14 +2018,86 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_adb_check_connection: mock.Mock,
         mock_adb_on_device_boot: mock.Mock,
         mock_super_on_device_boot: mock.Mock,
-        mock_collect_usb_health: mock.Mock,
+        mock_get_diagnostic_info: mock.Mock,
     ) -> None:
         """Testcase for AndroidDevice.on_device_boot() collecting USB health on ADB failure."""
         with self.assertRaises(adb_errors.AdbConnectionError):
             await self.ad_obj.on_device_boot()
         mock_adb_on_device_boot.assert_called_once()
-        mock_collect_usb_health.assert_called_once_with(self.ad_obj)
+        mock_get_diagnostic_info.assert_called_once_with(self.ad_obj.usb)
         mock_super_on_device_boot.assert_not_called()
+        self.ad_obj.__dict__.pop("adb", None)
+
+    @mock.patch.object(
+        usb_affordance.USB,
+        "get_diagnostic_info",
+        side_effect=errors.NotSupportedError("serial not supported"),
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "on_device_boot",
+        side_effect=adb_errors.AdbConnectionError("ADB boot check failed"),
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "verify_supported",
+        autospec=True,
+    )
+    async def test_on_device_boot_adb_connection_error_diagnostic_not_supported(
+        self,
+        mock_adb_verify_supported: mock.Mock,
+        mock_adb_check_connection: mock.Mock,
+        mock_adb_on_device_boot: mock.Mock,
+        mock_get_diagnostic_info: mock.Mock,
+    ) -> None:
+        """Testcase for AndroidDevice.on_device_boot() ignoring NotSupportedError from get_diagnostic_info()."""
+        with self.assertRaises(adb_errors.AdbConnectionError):
+            await self.ad_obj.on_device_boot()
+        mock_adb_on_device_boot.assert_called_once()
+        mock_get_diagnostic_info.assert_called_once_with(self.ad_obj.usb)
+        self.ad_obj.__dict__.pop("adb", None)
+
+    @mock.patch.object(
+        usb_affordance.USB,
+        "get_diagnostic_info",
+        side_effect=usb_errors.UsbError("serial failed"),
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "on_device_boot",
+        side_effect=adb_errors.AdbConnectionError("ADB boot check failed"),
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "verify_supported",
+        autospec=True,
+    )
+    async def test_on_device_boot_adb_connection_error_diagnostic_usb_error(
+        self,
+        mock_adb_verify_supported: mock.Mock,
+        mock_adb_check_connection: mock.Mock,
+        mock_adb_on_device_boot: mock.Mock,
+        mock_get_diagnostic_info: mock.Mock,
+    ) -> None:
+        """Testcase for AndroidDevice.on_device_boot() logging UsbError from get_diagnostic_info()."""
+        with self.assertRaises(adb_errors.AdbConnectionError):
+            await self.ad_obj.on_device_boot()
+        mock_adb_on_device_boot.assert_called_once()
+        mock_get_diagnostic_info.assert_called_once_with(self.ad_obj.usb)
         self.ad_obj.__dict__.pop("adb", None)
 
 

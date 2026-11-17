@@ -5,7 +5,7 @@
 
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Any
 
 from honeydew import affordances_capable, errors
@@ -45,10 +45,12 @@ _REGISTERED_PRODUCT_TO_DEVICE_CLASS_DICT: dict[
 class _NoOpDeviceAddressChange(affordances_capable.FuchsiaDeviceAddressChange):
     """No-op FuchsiaDeviceAddressChange used for short-lived FFX queries prior to device creation."""
 
+    def resolve_device_address(self) -> None:
+        pass
+
     def register_for_on_device_address_change(
         self,
-        fn: Callable[[custom_types.TargetAddr], None]
-        | Callable[[custom_types.TargetAddr], Awaitable[None]],
+        fn: Callable[[custom_types.TargetAddr], None],
     ) -> None:
         pass
 

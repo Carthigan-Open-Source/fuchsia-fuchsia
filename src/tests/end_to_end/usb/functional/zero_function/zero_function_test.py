@@ -410,7 +410,7 @@ class ZeroFunctionTest(zero_function.ZeroFunctionBaseTest):
             )
             return
 
-        power_hub = self.dut.usb_power_hub
+        power_hub = self.dut.usb.power_hub
         if power_hub is None:
             asserts.skip(
                 "Positive USB_DEVICE_TEST_MODE check requires a configured "
@@ -425,7 +425,7 @@ class ZeroFunctionTest(zero_function.ZeroFunctionBaseTest):
                 "usb_test_mode_selector", UsbTestModeSelector.TEST_SE0_NAK
             )
         )
-        power_port = self.dut.usb_power_hub_port
+        power_port = self.dut.usb.power_hub_port
 
         def _power_cycle_port() -> None:
             power_hub.power_off(port=power_port)

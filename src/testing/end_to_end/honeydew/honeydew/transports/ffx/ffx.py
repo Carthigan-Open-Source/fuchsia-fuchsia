@@ -294,11 +294,20 @@ class FFX(transport.Transport):
         """
 
     @abc.abstractmethod
-    def wait_for_rcs_disconnection(self) -> None:
-        """Wait until FFX is able to disconnect RCS connection to the target.
+    def wait_for_rcs_disconnection(
+        self,
+        timeout: float | None = None,
+    ) -> None:
+        """Wait until FFX observes that the RCS connection to the target has been disconnected.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the RCS disconnection.
+                If None (default), waits indefinitely.
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If the target does not disconnect within the
+                timeout.
             FfxCommandError: In case of other FFX command failure.
         """
 

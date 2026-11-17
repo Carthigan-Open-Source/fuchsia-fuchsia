@@ -209,7 +209,10 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
                 )
             time.sleep(_MONITOR_CONNECTION_POLL_INTERVAL_SECS)
 
-    def wait_for_rcs_disconnection(self) -> None:
+    def wait_for_rcs_disconnection(
+        self,
+        timeout: float | None = None,
+    ) -> None:
         """Wait until FFX observes that the RCS connection to the target has been disconnected.
 
         In addition to confirming the disconnection by querying the target
@@ -219,20 +222,40 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
         e.g. while the target is still rebooting.
 
         If the monitor does not observe the disconnection within
-        `_MONITOR_DISCONNECTION_TIMEOUT_SECS`, a warning is logged and this
-        method returns.
+        `_MONITOR_DISCONNECTION_TIMEOUT_SECS` (or the remaining `timeout`), a
+        warning is logged and this method returns.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the RCS disconnection.
+                If None (default), waits indefinitely for the target to
+                disconnect and up to `_MONITOR_DISCONNECTION_TIMEOUT_SECS` for
+                `ffx monitor` to observe it.
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If the target does not disconnect within the
+                timeout.
             FfxCommandError: In case of other FFX command failure.
         """
-        super().wait_for_rcs_disconnection()
+        caller_deadline: float | None = (
+            time.monotonic() + timeout if timeout is not None else None
+        )
+        super().wait_for_rcs_disconnection(timeout=timeout)
 
         _LOGGER.info(
             "Waiting for ffx monitor to observe that %s disconnected...",
             self._target_name,
         )
-        deadline: float = time.monotonic() + _MONITOR_DISCONNECTION_TIMEOUT_SECS
+        now: float = time.monotonic()
+        monitor_timeout: float = (
+            _MONITOR_DISCONNECTION_TIMEOUT_SECS
+            if caller_deadline is None
+            else min(
+                _MONITOR_DISCONNECTION_TIMEOUT_SECS,
+                max(0.0, caller_deadline - now),
+            )
+        )
+        deadline: float = now + monitor_timeout
         while True:
             target = self._get_target_status()
             if not (
@@ -248,7 +271,7 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
                     "ffx monitor did not observe that %s disconnected within "
                     "%s seconds.",
                     self._target_name,
-                    _MONITOR_DISCONNECTION_TIMEOUT_SECS,
+                    monitor_timeout,
                 )
                 return
             time.sleep(_MONITOR_CONNECTION_POLL_INTERVAL_SECS)

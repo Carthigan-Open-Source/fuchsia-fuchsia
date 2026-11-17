@@ -198,7 +198,7 @@ async def suspend_and_resume(
         dut.adb.run(["shell", "dumpsys", "battery", "unplug"])
         dut.adb.run(["shell", "input", "keyevent", "KEYCODE_SLEEP"])
         await control_flows.sleep_for_duration(_SCREEN_OFF_SETTLE_DURATION)
-        if dut.usb_power_hub is not None:
+        if dut.usb.power_hub is not None:
             dut.ffx.run(
                 ["session", "drop-power-lease", "--allow-missing"],
                 timeout=ODPM_CLI_TIMEOUT.total_seconds(),
@@ -214,7 +214,7 @@ async def suspend_and_resume(
         controller = usb_cli_controller.SystemPowerStateControllerUsingUsbCli(
             device_name=dut.device_name,
             ffx=dut.ffx,
-            fuchsia_controller=dut.fuchsia_controller,
+            usb=dut.usb,
             device_logger=dut,
             inspect=dut,
             reboot_affordance=dut,

@@ -43,6 +43,8 @@ from honeydew.affordances.tracing import tracing as tracing_affordance
 from honeydew.affordances.tracing import types as tracing_types
 from honeydew.affordances.ui.screenshot import screenshot
 from honeydew.affordances.ui.user_input import user_input
+from honeydew.affordances.usb import errors as usb_errors
+from honeydew.affordances.usb import usb as usb_affordance
 from honeydew.affordances.virtual_audio import audio
 from honeydew.auxiliary_devices.power_switch import (
     power_switch as power_switch_interface,
@@ -1027,6 +1029,35 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             suspend_resume_affordance=self.fd_fc_obj,
         )
 
+    def test_usb(self) -> None:
+        """Test case to make sure fuchsia_device supports usb affordance."""
+        self.assertIsInstance(self.fd_fc_obj.usb, usb_affordance.USB)
+        self.assertIs(self.fd_fc_obj.usb._ffx, self.fd_fc_obj.ffx)
+        self.assertIs(
+            self.fd_fc_obj.usb._fuchsia_controller,
+            self.fd_fc_obj.fuchsia_controller,
+        )
+        self.assertIs(self.fd_fc_obj.usb._reboot_affordance, self.fd_fc_obj)
+        self.assertIs(self.fd_fc_obj.usb._device_address_change, self.fd_fc_obj)
+        self.assertIs(self.fd_fc_obj.usb._health_check, self.fd_fc_obj)
+        self.assertIs(self.fd_fc_obj.usb._serial, self.fd_fc_obj.serial)
+
+    def test_usb_without_serial_socket(self) -> None:
+        """Test case for FuchsiaDevice.usb without serial_socket."""
+        orig_device_info = self.fd_fc_obj._device_info
+        self.fd_fc_obj._device_info = custom_types.DeviceInfo(
+            name=_INPUT_ARGS["device_name"],
+            serial_number=None,
+            address=_INPUT_ARGS["device_ip"],
+            serial_socket=None,
+        )
+        try:
+            self.assertIsInstance(self.fd_fc_obj.usb, usb_affordance.USB)
+            self.assertIsNone(self.fd_fc_obj.usb._serial)
+        finally:
+            self.fd_fc_obj.__dict__.pop("usb", None)
+            self.fd_fc_obj._device_info = orig_device_info
+
     # List all the tests related to static properties
     @mock.patch.object(
         ffx_impl.FfxImpl,
@@ -1148,6 +1179,12 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         """Test case to make sure fuchsia device is suspend resume capable"""
         self.assertIsInstance(
             self.fd_fc_obj, affordances_capable.SuspendResumeCapableDevice
+        )
+
+    def test_fuchsia_device_is_health_check_capable(self) -> None:
+        """Test case to make sure fuchsia device is health check capable"""
+        self.assertIsInstance(
+            self.fd_fc_obj, affordances_capable.HealthCheckCapable
         )
 
     # List all the tests related to public methods
@@ -1276,8 +1313,8 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_serial_send_and_recv.assert_called_once_with(
             self.fd_fc_obj.serial,
             cmd="usb-cli health",
-            stop_tokens=fuchsia_device._USB_CLI_STOP_TOKENS,
-            timeout_sec=fuchsia_device._USB_CLI_HEALTH_TIMEOUT_SECS,
+            stop_tokens=usb_affordance._USB_CLI_STOP_TOKENS,
+            timeout_sec=usb_affordance._USB_CLI_HEALTH_TIMEOUT_SECS,
         )
 
     @mock.patch.object(
@@ -1305,34 +1342,57 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_serial_send_and_recv.assert_called_once_with(
             self.fd_fc_obj.serial,
             cmd="usb-cli health",
-            stop_tokens=fuchsia_device._USB_CLI_STOP_TOKENS,
-            timeout_sec=fuchsia_device._USB_CLI_HEALTH_TIMEOUT_SECS,
+            stop_tokens=usb_affordance._USB_CLI_STOP_TOKENS,
+            timeout_sec=usb_affordance._USB_CLI_HEALTH_TIMEOUT_SECS,
         )
-
-    def test_collect_usb_health_over_serial_no_socket(self) -> None:
-        """Testcase for _collect_usb_health_over_serial() when serial_socket is None."""
-        orig_device_info = self.fd_fc_obj._device_info
-        self.fd_fc_obj._device_info = dataclasses.replace(
-            orig_device_info, serial_socket=None
-        )
-        try:
-            self.assertIsNone(self.fd_fc_obj._collect_usb_health_over_serial())
-        finally:
-            self.fd_fc_obj._device_info = orig_device_info
 
     @mock.patch.object(
-        serial_transport.Serial,
-        "send_and_recv",
-        side_effect=errors.HoneydewError("serial failed"),
+        usb_affordance.USB,
+        "get_diagnostic_info",
+        side_effect=errors.NotSupportedError("serial not supported"),
         autospec=True,
     )
-    def test_collect_usb_health_over_serial_error(
+    @mock.patch.object(
+        common,
+        "time_limit",
+        side_effect=errors.HoneydewTimeoutError("health check timed out"),
+        autospec=True,
+    )
+    def test_health_check_diagnostic_info_not_supported(
         self,
-        mock_serial_send_and_recv: mock.Mock,
+        mock_time_limit: mock.Mock,
+        mock_get_diagnostic_info: mock.Mock,
     ) -> None:
-        """Testcase for _collect_usb_health_over_serial() catching HoneydewError."""
-        self.assertIsNone(self.fd_fc_obj._collect_usb_health_over_serial())
-        mock_serial_send_and_recv.assert_called_once()
+        """Testcase for FuchsiaDevice.health_check() ignoring NotSupportedError from get_diagnostic_info()."""
+        with self.assertRaises(errors.HealthCheckError):
+            self.fd_fc_obj.health_check()
+
+        mock_time_limit.assert_called_once()
+        mock_get_diagnostic_info.assert_called_once_with(self.fd_fc_obj.usb)
+
+    @mock.patch.object(
+        usb_affordance.USB,
+        "get_diagnostic_info",
+        side_effect=usb_errors.UsbError("serial failed"),
+        autospec=True,
+    )
+    @mock.patch.object(
+        common,
+        "time_limit",
+        side_effect=errors.HoneydewTimeoutError("health check timed out"),
+        autospec=True,
+    )
+    def test_health_check_diagnostic_info_usb_error(
+        self,
+        mock_time_limit: mock.Mock,
+        mock_get_diagnostic_info: mock.Mock,
+    ) -> None:
+        """Testcase for FuchsiaDevice.health_check() logging UsbError from get_diagnostic_info()."""
+        with self.assertRaises(errors.HealthCheckError):
+            self.fd_fc_obj.health_check()
+
+        mock_time_limit.assert_called_once()
+        mock_get_diagnostic_info.assert_called_once_with(self.fd_fc_obj.usb)
 
     @mock.patch.object(
         fc_transport.FuchsiaController,
@@ -1374,6 +1434,52 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.fd_fc_obj.fuchsia_controller,
             timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
         )
+
+    @mock.patch.object(
+        usb_affordance.USB,
+        "get_diagnostic_info",
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "check_connection",
+        autospec=True,
+    )
+    def test_health_check_nested_preserves_outer_leg_state(
+        self,
+        mock_ffx_check_connection: mock.Mock,
+        mock_get_diagnostic_info: mock.Mock,
+    ) -> None:
+        """Testcase for nested FuchsiaDevice.health_check() preserving outer leg state."""
+        nested_called = False
+
+        def _fc_side_effect(*_args: Any, **_kwargs: Any) -> None:
+            nonlocal nested_called
+            if not nested_called:
+                nested_called = True
+                # Simulate a nested health_check() (e.g. from recovery) and
+                # then fail the outer fc leg to verify outer leg attribution.
+                self.fd_fc_obj.health_check()
+                raise fc_errors.FuchsiaControllerConnectionError(
+                    "fc connection error after nested health_check"
+                )
+
+        with mock.patch.object(
+            fc_transport.FuchsiaController,
+            "check_connection",
+            side_effect=_fc_side_effect,
+            autospec=True,
+        ):
+            with self.assertRaises(errors.HealthCheckError) as context:
+                self.fd_fc_obj.health_check()
+
+        self.assertRegex(
+            str(context.exception),
+            r"\[leg=fc \| ffx=ok\(\d+\.\ds\) fc=FAIL\(\d+\.\ds\)\] "
+            r"FuchsiaControllerConnectionError: fc connection error after nested health_check$",
+        )
+        self.assertEqual(mock_ffx_check_connection.call_count, 2)
+        mock_get_diagnostic_info.assert_called_once_with(self.fd_fc_obj.usb)
 
     @parameterized.expand(
         [
@@ -1824,14 +1930,23 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_wait_for_online.assert_called()
         mock_on_device_boot.assert_called()
 
-    async def test_suspend_error(self) -> None:
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "boot_id",
+        autospec=True,
+        return_value="1",
+    )
+    async def test_suspend_error(
+        self,
+        unused_mock_boot_id: mock.Mock,
+    ) -> None:
         """Testcase for FuchsiaDevice.suspend() raising NotSupportedError."""
         with self.assertRaises(errors.NotSupportedError):
             await self.fd_fc_obj.suspend()
 
     @mock.patch.object(
-        ffx_impl.FfxImpl,
-        "notify_intentional_disconnect",
+        usb_affordance.USB,
+        "disconnect",
         autospec=True,
     )
     @mock.patch.object(
@@ -1840,37 +1955,20 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         autospec=True,
         return_value="1",
     )
-    @mock.patch.object(
-        fc_transport.FuchsiaController,
-        "before_usb_disconnect",
-        autospec=True,
-    )
-    @mock.patch.object(
-        fuchsia_device.FuchsiaDevice,
-        "wait_for_offline",
-        autospec=True,
-    )
     async def test_suspend(
         self,
-        mock_wait_for_offline: mock.Mock,
-        mock_before_usb_disconnect: mock.Mock,
         mock_boot_id: mock.Mock,
-        mock_ffx_notify_intentional_disconnect: mock.Mock,
+        mock_usb_disconnect: mock.Mock,
     ) -> None:
         """Testcase for FuchsiaDevice.suspend()"""
         mock_usb_power_hub = mock.MagicMock(
             spec=usb_power_hub_interface.UsbPowerHub
         )
-        self.fd_fc_obj.set_usb_power_hub(
-            usb_power_hub=mock_usb_power_hub, port=1
-        )
+        self.fd_fc_obj.usb.set_power_hub(power_hub=mock_usb_power_hub, port=1)
         await self.fd_fc_obj.suspend()
 
         mock_boot_id.assert_called()
-        mock_before_usb_disconnect.assert_called()
-        mock_ffx_notify_intentional_disconnect.assert_called()
-        mock_usb_power_hub.power_off.assert_called_with(1)
-        mock_wait_for_offline.assert_called()
+        mock_usb_disconnect.assert_called_once_with(self.fd_fc_obj.usb)
 
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
@@ -1879,35 +1977,25 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         side_effect=["1", "1"],
     )
     @mock.patch.object(
-        fc_transport.FuchsiaController,
-        "after_usb_reconnect",
-        autospec=True,
-    )
-    @mock.patch.object(
-        fuchsia_device.FuchsiaDevice,
-        "wait_for_online",
+        usb_affordance.USB,
+        "connect",
         autospec=True,
     )
     async def test_resume(
         self,
-        mock_wait_for_online: mock.Mock,
-        mock_after_usb_reconnect: mock.Mock,
+        mock_usb_connect: mock.Mock,
         mock_boot_id: mock.Mock,
     ) -> None:
         """Testcase for FuchsiaDevice.resume()"""
         mock_usb_power_hub = mock.MagicMock(
             spec=usb_power_hub_interface.UsbPowerHub
         )
-        self.fd_fc_obj.set_usb_power_hub(
-            usb_power_hub=mock_usb_power_hub, port=1
-        )
+        self.fd_fc_obj.usb.set_power_hub(power_hub=mock_usb_power_hub, port=1)
         self.fd_fc_obj._pre_suspend_boot_id = "1"
         await self.fd_fc_obj.resume()
 
+        mock_usb_connect.assert_called_once_with(self.fd_fc_obj.usb)
         mock_boot_id.assert_called()
-        mock_after_usb_reconnect.assert_called()
-        mock_usb_power_hub.power_on.assert_called_with(1)
-        mock_wait_for_online.assert_called()
 
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
@@ -1916,28 +2004,20 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         return_value="2",
     )
     @mock.patch.object(
-        fc_transport.FuchsiaController,
-        "after_usb_reconnect",
-        autospec=True,
-    )
-    @mock.patch.object(
-        fuchsia_device.FuchsiaDevice,
-        "wait_for_online",
+        usb_affordance.USB,
+        "connect",
         autospec=True,
     )
     async def test_resume_error(
         self,
-        unused_mock_wait_for_online: mock.Mock,
-        unused_mock_after_usb_reconnect: mock.Mock,
+        unused_mock_usb_connect: mock.Mock,
         unused_mock_boot_id: mock.Mock,
     ) -> None:
         """Testcase for FuchsiaDevice.resume() raising FuchsiaDeviceError."""
         mock_usb_power_hub = mock.MagicMock(
             spec=usb_power_hub_interface.UsbPowerHub
         )
-        self.fd_fc_obj.set_usb_power_hub(
-            usb_power_hub=mock_usb_power_hub, port=1
-        )
+        self.fd_fc_obj.usb.set_power_hub(power_hub=mock_usb_power_hub, port=1)
         self.fd_fc_obj._pre_suspend_boot_id = "1"
         with self.assertRaises(errors.FuchsiaDeviceError):
             await self.fd_fc_obj.resume()
@@ -3003,14 +3083,14 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         return_value=_MOCK_ARGS["ffx_target_ssh_address_output"],
         autospec=True,
     )
-    async def test_resolve_device_address(
+    def test_resolve_device_address(
         self,
         mock_ffx_run: mock.Mock,
         mock_fuchsia_device_health_check: mock.Mock,
     ) -> None:
         """Testcase for FuchsiaDevice.resolve_device_address()"""
         with mock.patch.object(self.fd_fc_obj, "_on_device_address_change_fns"):
-            await self.fd_fc_obj.resolve_device_address()
+            self.fd_fc_obj.resolve_device_address()
         mock_ffx_run.assert_called_once_with(
             self.fd_fc_obj.ffx,
             cmd=ffx_impl._FFX_CMDS["TARGET_ADDRESS"]
@@ -3060,7 +3140,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         ),
         autospec=True,
     )
-    async def test_resolve_device_address_usb(
+    def test_resolve_device_address_usb(
         self,
         mock_ffx_run: mock.Mock,
         mock_fc_create_context: mock.Mock,
@@ -3077,7 +3157,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
         assert isinstance(self.fd_fc_obj.ffx, ffx_impl.FfxImpl)
         self.fd_fc_obj.ffx._target_addr = custom_types.UsbAddress(target_id=3)
-        await self.fd_fc_obj.resolve_device_address()
+        self.fd_fc_obj.resolve_device_address()
         mock_ffx_run.assert_called_once_with(
             self.fd_fc_obj.ffx,
             cmd=ffx_impl._FFX_CMDS["TARGET_ADDRESS"]
@@ -3109,14 +3189,14 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         return_value="not a json",
         autospec=True,
     )
-    async def test_resolve_device_address_raises_on_malformed_output(
+    def test_resolve_device_address_raises_on_malformed_output(
         self,
         mock_ffx_run: mock.Mock,
         mock_fuchsia_device_health_check: mock.Mock,
     ) -> None:
         """Test resolve_device_address() wraps errors parsing malformed ffx output"""
         with self.assertRaises(errors.FuchsiaDeviceError):
-            await self.fd_fc_obj.resolve_device_address()
+            self.fd_fc_obj.resolve_device_address()
 
         mock_ffx_run.assert_called_once()
         mock_fuchsia_device_health_check.assert_not_called()
@@ -3132,14 +3212,14 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         side_effect=signals.TestAbortAll("abort"),
         autospec=True,
     )
-    async def test_resolve_device_address_propagates_unexpected_exceptions(
+    def test_resolve_device_address_propagates_unexpected_exceptions(
         self,
         mock_ffx_run: mock.Mock,
         mock_fuchsia_device_health_check: mock.Mock,
     ) -> None:
         """Test resolve_device_address() propagates unexpected exceptions as-is."""
         with self.assertRaises(signals.TestAbortAll):
-            await self.fd_fc_obj.resolve_device_address()
+            self.fd_fc_obj.resolve_device_address()
 
         mock_ffx_run.assert_called_once()
         mock_fuchsia_device_health_check.assert_not_called()

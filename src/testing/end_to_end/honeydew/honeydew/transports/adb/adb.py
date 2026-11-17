@@ -22,6 +22,7 @@ from importlib import resources
 from pathlib import Path
 
 from honeydew import errors
+from honeydew.affordances.usb import usb as usb_affordance
 from honeydew.transports import transport
 from honeydew.transports.adb import errors as adb_errors
 from honeydew.transports.adb.adb_server import AdbServer
@@ -348,6 +349,9 @@ class Adb(transport.Transport):
         vendor_keys_path: Path to custom vendor keys.
         attempts: Default maximum number of attempts for ADB commands.
             Defaults to 3.
+        usb: Optional USB affordance object to notify before and after USB
+            disconnects triggered by ADB operations (such as `adb root`,
+            `adb unroot`, and `_recover_adb_server()`).
 
     Raises:
         NotSupportedError: If ADB transport is not supported on the device.
@@ -364,10 +368,12 @@ class Adb(transport.Transport):
         output_dir: Path | str | None = None,
         vendor_keys_path: str | None = None,
         attempts: int = _DEFAULT_RUN_ATTEMPTS,
+        usb: usb_affordance.USB | None = None,
     ) -> None:
         self._device_name: str = device_name
         self._serial_number: str = serial_number
         self._ffx: ffx.FFX = ffx_transport
+        self._usb: usb_affordance.USB | None = usb
         self._run_isolated_server: bool = run_isolated_server
         self._output_dir: Path | None = Path(output_dir) if output_dir else None
         if self._run_isolated_server and self._output_dir is None:
@@ -388,6 +394,11 @@ class Adb(transport.Transport):
         self._root_lock: threading.Lock = threading.Lock()
         self._root_ref_count: int = 0
         self._rooted_by_context: bool = False
+        # Tracks whether `_recover_adb_server()` is currently running so that
+        # `check_connection()` (invoked via `self._usb.after_connect()` ->
+        # `AndroidDevice.health_check()`) only makes a single `wait-for-device`
+        # attempt instead of recursively re-entering `_recover_adb_server()`.
+        self._is_recovering: bool = False
 
         try:
             self.verify_supported()
@@ -744,48 +755,90 @@ class Adb(transport.Transport):
             )
 
     def _recover_adb_server(self) -> None:
-        """Restarts remote adbd (if cached) and isolated host ADB server, restoring root if needed."""
+        """Restarts remote adbd (if cached) and isolated host ADB server, restoring root if needed.
+
+        Killing the remote adbd closes its FunctionFS endpoints, which makes the
+        device re-enumerate on the host. The USB affordance is notified before
+        and after so that FFX treats the drop as intentional and
+        Fuchsia-Controller is re-opened on the re-created USB interface.
+        """
         assert self._adb_server is not None
-        self._restart_adbd()
-        self._adb_server.restart()
-        time.sleep(10)
-        if is_tcp_serial(self._serial_number):
-            self._connect_tcp(timeout=_TCP_RECONNECT_TIMEOUT_SECS)
-        if self._is_root:
-            _LOGGER.info(
-                "Restoring root privileges on %s after ADB recovery...",
-                self._device_name,
-            )
-            try:
-                host_shell.run(
-                    cmd=self._build_adb_cmd(["root"], include_serial=True),
-                    capture_output=True,
-                    capture_error_in_output=True,
-                    timeout=30.0,
-                    env=self._get_command_env(),
-                )
-                if is_tcp_serial(self._serial_number):
-                    self._connect_tcp(timeout=_TCP_RECONNECT_TIMEOUT_SECS)
-                host_shell.run(
-                    cmd=self._build_adb_cmd(
-                        ["wait-for-device"], include_serial=True
-                    ),
-                    capture_output=True,
-                    capture_error_in_output=True,
-                    timeout=30.0,
-                    env=self._get_command_env(),
-                )
-            except adb_errors.AdbUnauthorizedError:
-                raise
-            except errors.HoneydewError as err:
-                _LOGGER.warning(
-                    "Failed to restore root privileges on %s after ADB recovery: %s",
+        # Mark recovery in progress because `self._usb.after_connect()` below
+        # calls `AndroidDevice.health_check()` -> `self.check_connection()`,
+        # which by default runs `wait-for-device` with `attempts=3`. If
+        # `wait-for-device` failed on attempt 1 during recovery, `self.run()`
+        # would otherwise call `_recover_adb_server()` recursively.
+        self._is_recovering = True
+        try:
+            # Killing on-device `adbd` (in `_restart_adbd()`) or running
+            # `adb root` below closes `adbd`'s FunctionFS endpoints (`ep0`),
+            # causing the composite USB gadget to unbind and re-enumerate on the
+            # host with a new Linux network interface index (`ifindex` / IPv6
+            # `scope_id`). Notify the USB affordance before and after so FFX
+            # treats the drop as intentional and FFX / FuchsiaController refresh
+            # their target address / context on the new USB interface.
+            if self._usb is not None:
+                self._usb.before_disconnect()
+            self._restart_adbd()
+            self._adb_server.restart()
+            time.sleep(10)
+            if is_tcp_serial(self._serial_number):
+                self._connect_tcp(timeout=_TCP_RECONNECT_TIMEOUT_SECS)
+            if self._is_root:
+                _LOGGER.info(
+                    "Restoring root privileges on %s after ADB recovery...",
                     self._device_name,
-                    err,
                 )
-        # Cache the newly spawned remote adbd PID after killing the old adbd
-        # process and/or restarting adbd as root.
-        self._cache_adbd_pid()
+                try:
+                    host_shell.run(
+                        cmd=self._build_adb_cmd(["root"], include_serial=True),
+                        capture_output=True,
+                        capture_error_in_output=True,
+                        timeout=30.0,
+                        env=self._get_command_env(),
+                    )
+                    if is_tcp_serial(self._serial_number):
+                        self._connect_tcp(timeout=_TCP_RECONNECT_TIMEOUT_SECS)
+                    host_shell.run(
+                        cmd=self._build_adb_cmd(
+                            ["wait-for-device"], include_serial=True
+                        ),
+                        capture_output=True,
+                        capture_error_in_output=True,
+                        timeout=30.0,
+                        env=self._get_command_env(),
+                    )
+                except adb_errors.AdbUnauthorizedError:
+                    raise
+                except errors.HoneydewError as err:
+                    _LOGGER.warning(
+                        "Failed to restore root privileges on %s after ADB recovery: %s",
+                        self._device_name,
+                        err,
+                    )
+            if self._usb is not None:
+                try:
+                    self._usb.after_connect()
+                except errors.HoneydewError as err:
+                    # `_recover_adb_server()` is a best-effort recovery step
+                    # inside `Adb.run()`'s retry loop (similar to the `adb root`
+                    # restoration block above). Catch `HoneydewError` and log a
+                    # warning so that if the device fails to come back online
+                    # during recovery, `Adb.run()` proceeds to its final retry
+                    # attempt and raises the expected `AdbError` /
+                    # `AdbCommandError` to the caller rather than aborting inside
+                    # `_recover_adb_server()` with a `FuchsiaDeviceError` or
+                    # `HealthCheckError`.
+                    _LOGGER.warning(
+                        "Failed to re-establish USB connection on %s after ADB recovery: %s",
+                        self._device_name,
+                        err,
+                    )
+            # Cache the newly spawned remote adbd PID after killing the old adbd
+            # process and/or restarting adbd as root.
+            self._cache_adbd_pid()
+        finally:
+            self._is_recovering = False
 
     def _verify_adb_tcp_support(self) -> None:
         """Verifies that the ADB TCP serial host can be resolved locally.
@@ -892,7 +945,14 @@ class Adb(transport.Transport):
             AdbUnauthorizedError: If the device is unauthorized for ADB connections.
             AdbConnectionError: If ADB fails to connect to the device.
         """
-        attempts = self._attempts if attempts is None else attempts
+        # When called from inside `_recover_adb_server()` (via
+        # `self._usb.after_connect()` -> `health_check()` -> `check_connection()`),
+        # force a single attempt so a failed `wait-for-device` does not
+        # recursively re-trigger `_recover_adb_server()`.
+        if self._is_recovering:
+            attempts = 1
+        elif attempts is None:
+            attempts = self._attempts
         try:
             _LOGGER.info(
                 "Checking ADB connection from host to %s...",
@@ -1103,6 +1163,11 @@ class Adb(transport.Transport):
         attempts = self._attempts if attempts is None else attempts
         _LOGGER.info("Enabling root-privileges on %s.", self._device_name)
         start_time: float = time.time()
+        # `adb root` restarts the on-device adbd, which closes its FunctionFS
+        # endpoints and makes the device re-enumerate on the host. Notify the
+        # USB affordance so FFX treats the drop as intentional.
+        if self._usb is not None:
+            self._usb.before_disconnect()
         self.run(
             ["root"],
             timeout=timeout / attempts if timeout is not None else None,
@@ -1132,6 +1197,10 @@ class Adb(transport.Transport):
         # `adb root` terminates the running adbd process and spawns a new adbd
         # process as root (UID 0) with a new PID; update the cached PID.
         self._cache_adbd_pid()
+        # Re-open the other host transports on the re-enumerated device. Only
+        # done on success so a failure here never masks the `adb root` error.
+        if self._usb is not None:
+            self._usb.after_connect()
 
     def unroot(
         self,
@@ -1153,6 +1222,11 @@ class Adb(transport.Transport):
         attempts = self._attempts if attempts is None else attempts
         _LOGGER.info("Disabling root-privileges on %s.", self._device_name)
         start_time: float = time.time()
+        # `adb unroot` restarts the on-device adbd, which closes its FunctionFS
+        # endpoints and makes the device re-enumerate on the host. Notify the
+        # USB affordance so FFX treats the drop as intentional.
+        if self._usb is not None:
+            self._usb.before_disconnect()
         self.run(
             ["unroot"],
             timeout=timeout / attempts if timeout is not None else None,
@@ -1183,6 +1257,10 @@ class Adb(transport.Transport):
         # `adb unroot` terminates the running adbd process and spawns a new adbd
         # process as shell (UID 2000) with a new PID; update the cached PID.
         self._cache_adbd_pid()
+        # Re-open the other host transports on the re-enumerated device. Only
+        # done on success so a failure here never masks the `adb unroot` error.
+        if self._usb is not None:
+            self._usb.after_connect()
 
     def use_adb_root(
         self,

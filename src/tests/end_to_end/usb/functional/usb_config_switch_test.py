@@ -228,7 +228,7 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
                     log_status_on_failure=False,
                     disable_controlmaster=True,
                 )
-                self.dut.fuchsia_controller.after_usb_reconnect()
+                self.dut.usb.after_connect()
             if "adb" in config:
                 self.dut.adb.check_connection(
                     timeout=_RECONNECT_TIMEOUT_SEC, attempts=1

@@ -646,11 +646,11 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
         # Only this test case needs a hub, so fail just this case rather than
         # aborting the class. We fail instead of skipping because a skipped test
         # still shows up as passing in CI/CQ, hiding the missing hub.
-        hub: usb_power_hub.UsbPowerHub | None = self.dut.usb_power_hub
+        hub: usb_power_hub.UsbPowerHub | None = self.dut.usb.power_hub
         assert (
             hub is not None
         ), f"USB power hub is not configured for {self.dut.device_name}."
-        port: int | None = self.dut.usb_power_hub_port
+        port: int | None = self.dut.usb.power_hub_port
 
         num_iterations = int(self.user_params.get("power_iterations", 3))
         disconnect_duration = int(

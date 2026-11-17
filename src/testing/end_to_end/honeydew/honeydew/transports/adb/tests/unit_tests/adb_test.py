@@ -22,6 +22,7 @@ from typing import Any
 from unittest import mock
 
 from honeydew import errors
+from honeydew.affordances.usb import usb as usb_affordance
 from honeydew.transports.adb import adb, adb_server
 from honeydew.transports.adb import errors as adb_errors
 from honeydew.utils import host_shell
@@ -66,12 +67,14 @@ class AdbTests(unittest.TestCase):
         self._env_patcher.start()
 
         self.mock_ffx = mock.Mock()
+        self.mock_usb = mock.MagicMock(spec=usb_affordance.USB)
         with mock.patch.object(adb.Adb, "_cache_adbd_pid"):
             self.adb_obj = adb.Adb(
                 device_name=_DEVICE_NAME,
                 serial_number=_SERIAL_NUMBER,
                 ffx_transport=self.mock_ffx,
                 run_isolated_server=False,
+                usb=self.mock_usb,
             )
 
     def tearDown(self) -> None:
@@ -1212,6 +1215,28 @@ class AdbTests(unittest.TestCase):
         mock_server.restart.assert_called_once()
         self.assertTrue(self.adb_obj.is_root)
         self.assertEqual(self.adb_obj._cached_adbd_pid, "8765")
+        self.mock_usb.before_disconnect.assert_called_once_with()
+        self.mock_usb.after_connect.assert_called_once_with()
+
+    @mock.patch.object(host_shell, "run", autospec=True)
+    @mock.patch("time.sleep", autospec=True)
+    def test_recover_adb_server_logs_warning_when_usb_after_connect_fails(
+        self, mock_sleep: mock.Mock, mock_host_shell_run: mock.Mock
+    ) -> None:
+        """Test _recover_adb_server catches HoneydewError from usb.after_connect()."""
+        mock_server = mock.Mock()
+        self.adb_obj._adb_server = mock_server
+        self.mock_usb.after_connect.side_effect = errors.FuchsiaDeviceError(
+            "USB reconnect failed"
+        )
+        mock_host_shell_run.return_value = "8765\n"
+
+        self.adb_obj._recover_adb_server()
+
+        self.mock_usb.before_disconnect.assert_called_once_with()
+        self.mock_usb.after_connect.assert_called_once_with()
+        self.assertEqual(self.adb_obj._cached_adbd_pid, "8765")
+        self.assertFalse(self.adb_obj._is_recovering)
 
     @mock.patch.object(host_shell, "run", autospec=True)
     @mock.patch("time.sleep", autospec=True)
@@ -1453,6 +1478,25 @@ class AdbTests(unittest.TestCase):
             ]
         )
         self.assertTrue(self.adb_obj.is_root)
+        self.mock_usb.before_disconnect.assert_called_once_with()
+        self.mock_usb.after_connect.assert_called_once_with()
+
+    @mock.patch(
+        "time.time", side_effect=[100.0, 103.0, 200.0, 204.0], autospec=True
+    )
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_root_without_usb(
+        self, mock_run: mock.Mock, mock_time: mock.Mock
+    ) -> None:
+        """Test root and unroot succeed when usb is None."""
+        self.adb_obj._usb = None
+        self.adb_obj.root(timeout=10.0)
+        self.assertTrue(self.adb_obj.is_root)
+
+        self.adb_obj.unroot(timeout=10.0)
+        self.assertFalse(self.adb_obj.is_root)
+        self.mock_usb.before_disconnect.assert_not_called()
+        self.mock_usb.after_connect.assert_not_called()
 
     @mock.patch("time.time", side_effect=[100.0, 110.0], autospec=True)
     @mock.patch.object(adb.Adb, "run", autospec=True)
@@ -1470,6 +1514,10 @@ class AdbTests(unittest.TestCase):
             attempts=adb._DEFAULT_RUN_ATTEMPTS,
         )
         self.assertFalse(self.adb_obj.is_root)
+        self.mock_usb.before_disconnect.assert_called_once_with()
+        # The reconnect hook only runs on success, so it cannot mask the
+        # original `adb root` failure.
+        self.mock_usb.after_connect.assert_not_called()
 
     @mock.patch("time.time", side_effect=[100.0, 104.0], autospec=True)
     @mock.patch.object(adb.Adb, "run", autospec=True)
@@ -1496,6 +1544,8 @@ class AdbTests(unittest.TestCase):
             ]
         )
         self.assertFalse(self.adb_obj.is_root)
+        self.mock_usb.before_disconnect.assert_called_once_with()
+        self.mock_usb.after_connect.assert_called_once_with()
 
     @mock.patch("time.time", side_effect=[100.0, 110.0], autospec=True)
     @mock.patch.object(adb.Adb, "run", autospec=True)
@@ -1515,6 +1565,10 @@ class AdbTests(unittest.TestCase):
             attempts=adb._DEFAULT_RUN_ATTEMPTS,
         )
         self.assertTrue(self.adb_obj.is_root)
+        self.mock_usb.before_disconnect.assert_called_once_with()
+        # The reconnect hook only runs on success, so it cannot mask the
+        # original `adb unroot` failure.
+        self.mock_usb.after_connect.assert_not_called()
 
     @mock.patch.object(adb.Adb, "unroot", autospec=True)
     @mock.patch.object(adb.Adb, "root", autospec=True)

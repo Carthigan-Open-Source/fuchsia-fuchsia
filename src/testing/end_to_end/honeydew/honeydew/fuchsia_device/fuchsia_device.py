@@ -66,12 +66,11 @@ from honeydew.affordances.ui.screenshot import (
 from honeydew.affordances.ui.user_input import (
     user_input as user_input_affordance,
 )
+from honeydew.affordances.usb import errors as usb_errors
+from honeydew.affordances.usb import usb as usb_affordance
 from honeydew.affordances.virtual_audio import audio
 from honeydew.auxiliary_devices.power_switch import (
     power_switch as power_switch_interface,
-)
-from honeydew.auxiliary_devices.usb_power_hub import (
-    usb_power_hub as usb_power_hub_interface,
 )
 from honeydew.transports.fastboot import fastboot
 from honeydew.transports.ffx import errors as ffx_errors
@@ -116,12 +115,6 @@ _LOG_SEVERITIES: dict[custom_types.LEVEL, f_diagnostics_types.Severity] = {
     custom_types.LEVEL.ERROR: f_diagnostics_types.Severity.ERROR,
 }
 
-_USB_CLI_STOP_TOKENS: tuple[str, ...] = (
-    "[usb-cli:DONE]",
-    "usb-cli error:",
-    "not found",
-)
-_USB_CLI_HEALTH_TIMEOUT_SECS: float = 5.0
 _CHECK_CONNECTIONS_TIMEOUT_SECS: int = 30
 # 30s (ffx) + 30s (fc) + 3 * 30s (adb retries) + 10s buffer.
 _HEALTH_CHECK_TIMEOUT_SECS: int = 160
@@ -137,6 +130,7 @@ class FuchsiaDevice(
     affordances_capable.FuchsiaDeviceClose,
     affordances_capable.InspectCapableDevice,
     affordances_capable.FuchsiaDeviceAddressChange,
+    affordances_capable.HealthCheckCapable,
 ):
     """Class that provides access to an assortment of capabilities available
     on a Fuchsia device.
@@ -203,7 +197,6 @@ class FuchsiaDevice(
         ] = []
         self._on_device_address_change_fns: list[
             Callable[[custom_types.TargetAddr], None]
-            | Callable[[custom_types.TargetAddr], Awaitable[None]]
         ] = []
         self._on_device_suspend_fns: list[
             Callable[[], None] | Callable[[], Awaitable[None]]
@@ -218,9 +211,6 @@ class FuchsiaDevice(
 
         self._power_switch: power_switch_interface.PowerSwitch | None = None
         self._power_switch_outlet: int | None = None
-
-        self._usb_power_hub: usb_power_hub_interface.UsbPowerHub | None = None
-        self._usb_power_hub_port: int | None = None
 
         self._health_check_leg_statuses: list[str] = []
         self._current_health_check_leg: str | None = None
@@ -771,6 +761,26 @@ class FuchsiaDevice(
             fuchsia_controller=self.fuchsia_controller,
         )
 
+    @properties.Affordance
+    def usb(self) -> usb_affordance.USB:
+        """Returns a USB affordance object.
+
+        Returns:
+            usb.USB object
+        """
+        serial: serial_transport.Serial | None = (
+            self.serial if self._device_info.serial_socket is not None else None
+        )
+        return usb_affordance.USB(
+            device_name=self.device_name,
+            ffx=self.ffx,
+            fuchsia_controller=self.fuchsia_controller,
+            reboot_affordance=self,
+            device_address_change=self,
+            health_check=self,
+            serial=serial,
+        )
+
     # List all the public methods
     async def close(self) -> None:
         """Clean up method."""
@@ -786,6 +796,15 @@ class FuchsiaDevice(
         Raises:
             errors.HealthCheckError
         """
+        # `health_check()` can be re-entered when an outer health check leg
+        # triggers recovery (for example: `health_check()` ->
+        # `adb.check_connection()` -> `adb.run()` -> `_recover_adb_server()` ->
+        # `usb.after_connect()` -> `health_check()`). Save any in-progress outer
+        # leg state on the call stack and restore it in `finally` so the nested
+        # `health_check()` does not overwrite the outer call's leg tracking or
+        # error attribution.
+        prev_leg_statuses: list[str] = self._health_check_leg_statuses
+        prev_current_leg: str | None = self._current_health_check_leg
         self._health_check_leg_statuses = []
         self._current_health_check_leg = None
         try:
@@ -810,34 +829,19 @@ class FuchsiaDevice(
             errors.HoneydewTimeoutError,
             errors.TransportConnectionError,
         ) as err:
-            self._collect_usb_health_over_serial()
+            try:
+                self.usb.get_diagnostic_info()
+            except errors.NotSupportedError:
+                pass
+            except usb_errors.UsbError as usb_err:
+                _LOGGER.warning("%s", usb_err)
             err_msg: str = self._format_health_check_error(err)
             _LOGGER.warning("%s", err_msg)
             raise errors.HealthCheckError(err_msg) from err
-
-    def _collect_usb_health_over_serial(self) -> str | None:
-        """Runs `usb-cli health` over serial out-of-band on failure."""
-        if self._device_info.serial_socket is None:
-            return None
-        try:
-            output: str = self.serial.send_and_recv(
-                cmd="usb-cli health",
-                stop_tokens=_USB_CLI_STOP_TOKENS,
-                timeout_sec=_USB_CLI_HEALTH_TIMEOUT_SECS,
-            )
-            _LOGGER.info(
-                "Out-of-band `usb-cli health` over serial for %s:\n%s",
-                self.device_name,
-                output,
-            )
-            return output
-        except errors.HoneydewError as err:
-            _LOGGER.warning(
-                "Failed to collect `usb-cli health` over serial for %s: %s",
-                self.device_name,
-                err,
-            )
-            return None
+        finally:
+            if prev_current_leg is not None:
+                self._health_check_leg_statuses = prev_leg_statuses
+                self._current_health_check_leg = prev_current_leg
 
     def _format_health_check_error(self, err: Exception) -> str:
         """Formats the error message for a failed health check."""
@@ -1055,6 +1059,9 @@ class FuchsiaDevice(
             level=custom_types.LEVEL.INFO,
         )
 
+    # TODO(b/582408121): Move to system_power_state_controller affordance and
+    # create system_power_state_controller_using_usb for current suspend-resume
+    # implementation in FuchsiaDevice.
     def register_on_device_suspend_fn(
         self,
         fn: Callable[[], None] | Callable[[], Awaitable[None]],
@@ -1066,6 +1073,9 @@ class FuchsiaDevice(
         """
         self._on_device_suspend_fns.append(fn)
 
+    # TODO(b/582408121): Move to system_power_state_controller affordance and
+    # create system_power_state_controller_using_usb for current suspend-resume
+    # implementation in FuchsiaDevice.
     def register_on_device_resume_fn(
         self,
         fn: Callable[[], None] | Callable[[], Awaitable[None]],
@@ -1077,83 +1087,43 @@ class FuchsiaDevice(
         """
         self._on_device_resume_fns.append(fn)
 
-    @property
-    def usb_power_hub(self) -> usb_power_hub_interface.UsbPowerHub | None:
-        """USB power hub controlling this device, if one has been set."""
-        return self._usb_power_hub
-
-    @property
-    def usb_power_hub_port(self) -> int | None:
-        """Port on the USB power hub where this device is connected, if any."""
-        return self._usb_power_hub_port
-
-    def set_usb_power_hub(
-        self,
-        usb_power_hub: usb_power_hub_interface.UsbPowerHub,
-        port: int | None = None,
-    ) -> None:
-        """Set USB power hub for device.
-
-        Args:
-            usb_power_hub: Implementation of UsbPowerHub interface.
-            port (int | None): If required by USB power hub hardware, port on
-                USB power hub hardware where this fuchsia device is connected.
-        """
-        self._usb_power_hub = usb_power_hub
-        self._usb_power_hub_port = port
-
+    # TODO(b/582408121): Move to system_power_state_controller affordance and
+    # create system_power_state_controller_using_usb for current suspend-resume
+    # implementation in FuchsiaDevice.
     async def suspend(self) -> None:
         """Suspend the device by disconnecting USB power.
 
-        Requires USB power hub to be set using set_usb_power_hub. This will
-        run all registered on_device_suspend_fns before disconnecting USB
+        Requires USB power hub to be set using `usb.set_power_hub()`. This
+        will run all registered on_device_suspend_fns before disconnecting USB
         power. Note that this does not guarantee the device actually
         suspends, just that it will have the opportunity to.
 
         Raises:
             NotSupportedError: If USB power hub not set.
         """
-        if self._usb_power_hub is None:
-            raise errors.NotSupportedError(
-                f"Cannot suspend '{self.device_name}': USB power hub is not configured. "
-                "Either call `set_usb_power_hub()` or ensure USB power hub details are provided in the testbed config."
-            )
-
         for fn in self._on_device_suspend_fns:
             res = fn()
             if inspect.isawaitable(res):
                 await res
 
-        _LOGGER.info("Disconnecting USB from %s...", self.device_name)
         self._pre_suspend_boot_id = await self.boot_id()
+        self.usb.disconnect()
 
-        self.fuchsia_controller.before_usb_disconnect()
-
-        self.ffx.notify_intentional_disconnect()
-        self._usb_power_hub.power_off(self._usb_power_hub_port)
-        self.wait_for_offline()
-
+    # TODO(b/582408121): Move to system_power_state_controller affordance and
+    # create system_power_state_controller_using_usb for current suspend-resume
+    # implementation in FuchsiaDevice.
     async def resume(self) -> None:
         """Resume the device by reconnecting USB power.
 
-        Requires USB power hub to be set using set_usb_power_hub. This will
-        run all registered on_device_resume_fns after reconnecting USB power.
+        Requires USB power hub to be set using `usb.set_power_hub()`. This
+        will run all registered on_device_resume_fns after reconnecting USB
+        power.
 
         Raises:
             NotSupportedError: If USB power hub not set.
             FuchsiaDeviceError: If unexpected reboot detected.
         """
-        if self._usb_power_hub is None:
-            raise errors.NotSupportedError(
-                f"Cannot resume '{self.device_name}': USB power hub is not configured. "
-                "Either call `set_usb_power_hub()` or ensure USB power hub details are provided in the testbed config."
-            )
-
-        _LOGGER.info("Connecting USB to %s...", self.device_name)
-        self._usb_power_hub.power_on(self._usb_power_hub_port)
-        await self.wait_for_online()
-
-        self.fuchsia_controller.after_usb_reconnect()
+        self.usb.connect()
 
         post_resume_boot_id = await self.boot_id()
         if self._pre_suspend_boot_id != post_resume_boot_id:
@@ -1210,7 +1180,14 @@ class FuchsiaDevice(
         """
         self._on_device_close_fns.append(fn)
 
-    async def resolve_device_address(self) -> None:
+    # TODO(b/582408121): Kept synchronous so `USB.after_connect()` can call
+    # `resolve_device_address()` synchronously (required while `Adb` is
+    # synchronous and calls `USB` methods from `Adb.__init__()`). All registered
+    # callbacks (`FFX.update_target_address` and
+    # `FuchsiaController.update_target_address`) are synchronous. If `Adb` and
+    # `USB` are later converted to async, revisit whether this should also
+    # support async callbacks.
+    def resolve_device_address(self) -> None:
         """Resolves the target address of Fuchsia device."""
         # Step #1 - Get the target address of the Fuchsia device.
         if self._device_info.address is not None:
@@ -1241,9 +1218,7 @@ class FuchsiaDevice(
                     fn.__qualname__,
                     target_addr,
                 )
-                res = fn(target_addr)
-                if inspect.isawaitable(res):
-                    await res
+                fn(target_addr)
         except (errors.HoneydewError, ValueError) as err:
             raise errors.FuchsiaDeviceError(
                 f"Failed to resolve address for '{self.device_name}'"
@@ -1254,10 +1229,7 @@ class FuchsiaDevice(
 
     def register_for_on_device_address_change(
         self,
-        fn: (
-            Callable[[custom_types.TargetAddr], None]
-            | Callable[[custom_types.TargetAddr], Awaitable[None]]
-        ),
+        fn: Callable[[custom_types.TargetAddr], None],
     ) -> None:
         """Register a function that will be called when a device address is changed.
 
@@ -1310,19 +1282,24 @@ class FuchsiaDevice(
         _LOGGER.info("Snapshot file has been saved @ '%s'", snapshot_file_path)
         return snapshot_file_path
 
-    def wait_for_offline(self) -> None:
+    def wait_for_offline(self, timeout: float | None = None) -> None:
         """Wait for Fuchsia device to go offline.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the device to go
+                offline. If None (default), waits indefinitely.
 
         Raises:
             errors.FuchsiaDeviceError: If device is not offline.
         """
         _LOGGER.info("Waiting for %s to go offline...", self.device_name)
         try:
-            self.ffx.wait_for_rcs_disconnection()
+            self.ffx.wait_for_rcs_disconnection(timeout=timeout)
             _LOGGER.info("%s is offline.", self.device_name)
         except (
             errors.DeviceNotConnectedError,
             ffx_errors.FfxCommandError,
+            ffx_errors.FfxTimeoutError,
         ) as err:
             raise errors.FuchsiaDeviceError(
                 f"'{self.device_name}' failed to go offline."
@@ -1362,7 +1339,7 @@ class FuchsiaDevice(
                 for attempt in range(1, max_attempts + 1):
                     self.ffx.wait_for_rcs_connection(include_target_name=True)
                     try:
-                        await self.resolve_device_address()
+                        self.resolve_device_address()
                         break
                     except errors.FuchsiaDeviceError as err:
                         if attempt == max_attempts:
