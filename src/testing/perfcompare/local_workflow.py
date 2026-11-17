@@ -187,7 +187,7 @@ def _download_metrics(
 
 
 def _download_baseline(
-    bb_tool: str,
+    bb_tool: pathlib.Path,
     builder_name: str,
     count: int,
     out_dir: str,

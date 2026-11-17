@@ -16,10 +16,6 @@ test_suite(
     visibility = ["//src/testing:__pkg__"],
 )
 
-# TODO(https://fxbug.dev/496596903): Add type declarations to this
-# code and make it pass MyPy's type checks.
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
-
 host_py_test(
     name = "local_workflow_test",
     srcs = [
@@ -30,7 +26,6 @@ host_py_test(
     ],
     imports = ["."],
     main = "local_workflow_test.py",
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
@@ -45,7 +40,6 @@ host_py_test(
     imports = ["."],
     main = "perfcompare_test.py",
     main_callable = "TestMain",
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_data = ["perfcompare_test_output.txt"],
 )

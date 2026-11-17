@@ -653,6 +653,7 @@ class PerfCompareTest(TempDirTestCase):
         # software-under-test.
         interval_test = Interval(10, 20)
         interval_real = perfcompare.Stats([1, 2, 3], "some_unit").interval
+        assert interval_real is not None
         self.assertEqual(type(interval_test[0]), type(interval_real[0]))
         self.assertEqual(type(interval_test[1]), type(interval_real[1]))
 

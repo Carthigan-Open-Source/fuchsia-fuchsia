@@ -211,7 +211,10 @@ class SingleBootDataset(object):
                     tar.getmembers(), key=lambda member: member.name
                 ):
                     if IsResultsFilename(member.name):
-                        yield json.load(tar.extractfile(member))
+                        member_file = tar.extractfile(member)
+                        # extractfile() returns None for non-regular files.
+                        assert member_file is not None, member.name
+                        yield json.load(member_file)
         else:
             # Read from directory.
             for dir_path, _, file_names in sorted(os.walk(self._filename)):
