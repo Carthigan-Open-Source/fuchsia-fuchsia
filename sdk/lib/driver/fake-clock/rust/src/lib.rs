@@ -2,6 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+//! A fake `fuchsia.hardware.clock/Clock` server.
+//!
+//! Enable and disable requests are tracked as per-connection votes, like a real clock provider
+//! (see `fdf_resource_vote`): every connection owns its own counted vote (each `Enable` increments
+//! it, each `Disable` decrements it, saturating at zero), attributed to the service instance name
+//! passed to [`FakeClock::serve`]. The clock is enabled while any vote is held. When a connection
+//! closes while holding a vote, the vote is kept as an orphan and is reclaimed by the next
+//! `Enable` on a new connection to the same instance.
+
+use fdf_resource_vote::{BoolVoteSet, CloseBehavior, Vote};
 use fidl_fuchsia_driver_framework as fdf;
 use fidl_next::{Request, Responder};
 use fidl_next_fuchsia_hardware_clock::{self as fclock, ClockServerHandler};
@@ -39,9 +49,8 @@ impl InjectedError {
     }
 }
 
-#[derive(Default)]
 struct FakeClockState {
-    ref_count: u32,
+    votes: BoolVoteSet,
     enable_calls: u32,
     disable_calls: u32,
     rate: u64,
@@ -51,23 +60,46 @@ struct FakeClockState {
     get_rate_error: InjectedError,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct FakeClock {
     state: Arc<Mutex<FakeClockState>>,
 }
 
+impl Default for FakeClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FakeClock {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            state: Arc::new(Mutex::new(FakeClockState {
+                votes: BoolVoteSet::new_bool("fake-clock"),
+                enable_calls: 0,
+                disable_calls: 0,
+                rate: 0,
+                rate_locked: false,
+                enable_error: InjectedError::None,
+                disable_error: InjectedError::None,
+                get_rate_error: InjectedError::None,
+            })),
+        }
     }
 
-    /// Returns whether at least one reference is held (`ref_count() > 0`), matching `IsEnabled`.
+    /// Whether the clock is enabled, i.e. whether any vote (live or orphaned) is held.
     pub fn enabled(&self) -> bool {
-        self.state.lock().ref_count > 0
+        self.state.lock().votes.enabled()
     }
 
+    /// Returns the total active vote count across all connections (including orphaned votes).
     pub fn ref_count(&self) -> u32 {
-        self.state.lock().ref_count
+        self.state.lock().votes.entries().filter(|e| e.request).map(|e| e.count).sum()
+    }
+
+    /// The number of orphaned votes, i.e. votes held by connections that have closed.
+    pub fn orphan_count(&self) -> usize {
+        self.state.lock().votes.orphan_count()
     }
 
     pub fn enable_calls(&self) -> u32 {
@@ -102,12 +134,12 @@ impl FakeClock {
     }
 
     /// Sets a sticky `Disable` error (`None` also clears any pending [`Self::fail_next_disable`]).
-    /// A failed `Disable` keeps the reference count unchanged, matching the provider contract.
+    /// A failed `Disable` keeps the connection's vote unchanged, matching the provider contract.
     pub fn set_disable_error(&self, error: Option<zx::Status>) {
         self.state.lock().disable_error = InjectedError::from_option(error);
     }
 
-    /// Fails the next `Disable` call with `status`, keeping the reference count unchanged
+    /// Fails the next `Disable` call with `status`, keeping the connection's vote unchanged
     /// (sharing a slot with [`Self::set_disable_error`]).
     pub fn fail_next_disable(&self, status: zx::Status) {
         self.state.lock().disable_error = InjectedError::Once(status);
@@ -126,7 +158,13 @@ impl FakeClock {
 
     pub fn connect(&self, scope: &fasync::ScopeHandle) -> fidl_next::Client<fclock::Clock> {
         let (client_end, server_end) = fidl_next::fuchsia::create_channel();
-        server_end.spawn_on(FakeClockServer { state: self.state.clone() }, scope);
+        server_end.spawn_on(
+            FakeClockServer {
+                state: self.state.clone(),
+                vote: Vote::new("default", CloseBehavior::OrphanOnClose),
+            },
+            scope,
+        );
         client_end.spawn_on(scope)
     }
 
@@ -140,7 +178,11 @@ impl FakeClock {
             .add_default_named_next(
                 service_fs,
                 instance_name,
-                FakeClockService { state: self.state.clone(), scope },
+                FakeClockService {
+                    state: self.state.clone(),
+                    scope,
+                    node_key: instance_name.to_string(),
+                },
             )
             .build_zircon_offer_next()
     }
@@ -149,16 +191,34 @@ impl FakeClock {
 struct FakeClockService {
     state: Arc<Mutex<FakeClockState>>,
     scope: fasync::ScopeHandle,
+    node_key: String,
 }
 
 impl fclock::ServiceHandler for FakeClockService {
     fn clock(&self, server_end: fidl_next::ServerEnd<fclock::Clock>) {
-        server_end.spawn_on(FakeClockServer { state: self.state.clone() }, &self.scope);
+        server_end.spawn_on(
+            FakeClockServer {
+                state: self.state.clone(),
+                vote: Vote::new(self.node_key.clone(), CloseBehavior::OrphanOnClose),
+            },
+            &self.scope,
+        );
     }
 }
 
+/// Serves one connection and owns its vote.
 struct FakeClockServer {
     state: Arc<Mutex<FakeClockState>>,
+    vote: Vote,
+}
+
+impl Drop for FakeClockServer {
+    fn drop(&mut self) {
+        // The connection closed. Closing an orphan-on-close vote never changes the aggregate.
+        let mut state = self.state.lock();
+        let plan = state.votes.prepare_close(&self.vote);
+        state.votes.commit(plan);
+    }
 }
 
 impl ClockServerHandler for FakeClockServer {
@@ -169,7 +229,8 @@ impl ClockServerHandler for FakeClockServer {
             match state.enable_error.take() {
                 Some(status) => Err(status),
                 None => {
-                    state.ref_count += 1;
+                    let plan = state.votes.prepare_enable(&self.vote);
+                    state.votes.commit(plan);
                     Ok(())
                 }
             }
@@ -183,20 +244,18 @@ impl ClockServerHandler for FakeClockServer {
             state.disable_calls += 1;
             match state.disable_error.take() {
                 Some(status) => Err(status),
-                None => match state.ref_count.checked_sub(1) {
-                    Some(new_count) => {
-                        state.ref_count = new_count;
-                        Ok(())
-                    }
-                    None => Err(zx::Status::BAD_STATE),
-                },
+                None => {
+                    let plan = state.votes.prepare_disable(&self.vote);
+                    state.votes.commit(plan);
+                    Ok(())
+                }
             }
         };
         let _ = responder.respond_with(result).await;
     }
 
     async fn is_enabled(&mut self, responder: Responder<fclock::clock::IsEnabled>) {
-        let enabled = self.state.lock().ref_count > 0;
+        let enabled = self.state.lock().votes.enabled();
         let _ = responder.respond(enabled).await;
     }
 
@@ -262,6 +321,29 @@ impl ClockServerHandler for FakeClockServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fidl_next::fuchsia::create_channel;
+
+    /// Connects to `fake` the same way `serve` does, on a dedicated scope that ends once the
+    /// connection has been torn down.
+    fn connect(fake: &FakeClock) -> (fidl_next::Client<fclock::Clock>, fasync::Scope) {
+        let scope = fasync::Scope::new_with_name("fake-clock-connection");
+        let service = FakeClockService {
+            state: fake.state.clone(),
+            scope: scope.to_handle(),
+            node_key: "default".to_string(),
+        };
+        let (client_end, server_end) = create_channel::<fclock::Clock>();
+        fclock::ServiceHandler::clock(&service, server_end);
+        (client_end.spawn(), scope)
+    }
+
+    async fn enable(client: &fidl_next::Client<fclock::Clock>) {
+        assert!(client.enable().await.expect("FIDL error").is_ok());
+    }
+
+    async fn disable(client: &fidl_next::Client<fclock::Clock>) {
+        assert!(client.disable().await.expect("FIDL error").is_ok());
+    }
 
     #[fuchsia::test]
     async fn ref_counting_and_counters() {
@@ -290,7 +372,7 @@ mod tests {
         assert_eq!(clock.ref_count(), 0);
         assert_eq!(clock.disable_calls(), 2);
 
-        assert_eq!(client.disable().await.unwrap(), Err(zx::Status::BAD_STATE));
+        client.disable().await.unwrap().unwrap();
         assert!(!clock.enabled());
         assert_eq!(clock.ref_count(), 0);
         assert_eq!(clock.disable_calls(), 3);
@@ -357,5 +439,55 @@ mod tests {
         assert_eq!(client.get_rate().await.unwrap(), Err(zx::Status::UNAVAILABLE));
         clock.set_get_rate_error(None);
         assert_eq!(client.get_rate().await.unwrap().unwrap().hz, 100_000_000);
+    }
+
+    #[fuchsia::test]
+    async fn votes_are_counted_per_connection() {
+        let fake = FakeClock::new();
+        let (client, _scope) = connect(&fake);
+        assert!(!fake.enabled());
+
+        enable(&client).await;
+        enable(&client).await;
+        disable(&client).await;
+        assert!(fake.enabled());
+
+        disable(&client).await;
+        assert!(!fake.enabled());
+
+        // Disabling without a vote is a no-op.
+        disable(&client).await;
+        assert!(!fake.enabled());
+    }
+
+    #[fuchsia::test]
+    async fn connections_vote_independently() {
+        let fake = FakeClock::new();
+        let (client1, _scope1) = connect(&fake);
+        let (client2, _scope2) = connect(&fake);
+
+        enable(&client1).await;
+        disable(&client2).await;
+        assert!(fake.enabled());
+
+        disable(&client1).await;
+        assert!(!fake.enabled());
+    }
+
+    #[fuchsia::test]
+    async fn closed_connection_orphans_vote_until_reclaimed() {
+        let fake = FakeClock::new();
+        let (client, scope) = connect(&fake);
+        enable(&client).await;
+        drop(client);
+        scope.join().await;
+        assert!(fake.enabled());
+        assert_eq!(fake.orphan_count(), 1);
+
+        let (client, _scope) = connect(&fake);
+        enable(&client).await;
+        assert_eq!(fake.orphan_count(), 0);
+        disable(&client).await;
+        assert!(!fake.enabled());
     }
 }

@@ -18,6 +18,7 @@ rustc_library(
         "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
         "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_rust_next",
         "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/resource-vote/rust",
         "//sdk/rust/zx",
         "//src/lib/fidl/rust_next/fidl_next",
         "//src/lib/fuchsia-async",
