@@ -16,6 +16,21 @@ automatically recognizes the reverts and approves them with `Bot-Commit +1` /
   Gerrit's `/revert` REST endpoint. The change must be `MERGED`; its
   `Depends-on` footers are reported but related changes are not reverted
   automatically.
+- **Local Jiri Workspace Mapping**: Maps each Gerrit project and host to its
+  local repository in the Jiri checkout (including `fx-worktree` checkouts),
+  rejecting projects from mismatched hosts and paths outside the checkout.
+- **State-Invisible Remote Fetching**: Queries the current tip of the change's
+  branch on `origin` and fetches any missing objects by SHA without a refmap,
+  so no refs, reflogs, `FETCH_HEAD`, or other user-visible repository state is
+  modified. Falls back to the local copy of the change's branch when the
+  remote is unreachable.
+- **In-Memory Conflict Simulation**: Simulates the planned revert in-memory
+  using `git merge-tree` (no working-tree, index, or ref modifications) on top
+  of the up-to-date branch tip to verify conflict-free execution before making
+  any API calls. Reverts that conflict with later changes are rejected.
+- **Topological Wave Graphs**: Builds a dependency graph of the planned reverts
+  from intra-repo git ancestry and `Depends-on` footers, and partitions it into
+  topological waves of submission clusters that are printed with the plan.
 - **Rubber Stamper & Auto-Submit Integration**: Adds Rubber Stamper as a
   reviewer and optionally applies `Fuchsia-Auto-Submit +1` for hands-off tree
   unblocking.
@@ -42,23 +57,47 @@ fx bazel build --config=host //tools/revert:fx_revert
 
 ## Repository Impact & Requirements
 
-`fx revert` operates entirely through Gerrit's REST API (`gob-curl` or plain
-`curl`). It does not read or modify any local Git repository:
+`fx revert` reads local Git repositories to plan and simulate reverts, while
+the reverts themselves are created through Gerrit's REST API. It never
+modifies any user-visible repository state:
 
-- **Checkout freshness and branch**: You do **not** need an up-to-date
-  checkout, and you do **not** need to be on `origin/main`. A checkout that
-  lags behind `origin` has no effect on the result, because the change
-  metadata and the revert itself come directly from Gerrit.
-- **Working tree, branches, and local commits**: The tool is completely
-  unaffected by uncommitted or staged edits, local branches, a detached
-  `HEAD`, or local commits, and never touches any of them.
+- **Running from a Fuchsia checkout**: `fx revert` must be run from within a
+  Fuchsia checkout or `fx-worktree`. It locates the checkout via
+  `$FUCHSIA_DIR` (or by searching upward from the current directory for
+  `.jiri_manifest` / `.jiri_root`) and uses `jiri project` to locate the local
+  Git repository for each Gerrit project.
+- **Branch, working tree, and local commits**: You do **not** need to be on
+  `origin/main`, and uncommitted edits, staged changes, local branches, a
+  detached `HEAD`, or local commits have no effect on the tool. All
+  simulations run in memory against the target branch tip using
+  `git merge-tree --write-tree`.
+- **Up-to-date vs. lagging checkouts**: You do **not** need to run
+  `jiri update` or `git fetch` beforehand. `fx revert` queries `origin`
+  (`git ls-remote`) for the current tip of the change's target branch and
+  fetches any missing commit objects directly by SHA with an empty refmap
+  (`--refmap=` and `--no-write-fetch-head`). If `origin` cannot be reached
+  (e.g. offline), it prints a warning and falls back to the local copy of the
+  change's branch: `origin/main`, `jiri/head`, or `HEAD` for `main`, and
+  `origin/<branch>` or the local `<branch>` for any other branch (e.g.
+  `releases/f30`). If the branch is not available locally, the tool fails
+  instead of simulating against `main`. In that case, `jiri update` is only
+  required if the reverted commit itself is missing from local history (or
+  is newer than the local branch). When offline, the conflict simulation only
+  sees commits present in the local fallback ref.
+- **Root commits and shallow clones**: Reverting an initial (root) commit, or
+  a commit whose parent is missing from a shallow clone, is rejected. Run
+  `git fetch --unshallow` or `jiri update` to fetch the missing history.
 - **Gerrit credentials**: Gerrit requests are authenticated with `gob-curl`
   when it is installed. Otherwise `fx revert` prints a warning and falls back
   to plain `curl` with `~/.netrc` and `~/.gitcookies`; requests to internal
   hosts or authenticated endpoints may fail without valid cookies.
-- **Repository state after running**: Your local repositories are 100%
-  unchanged. Revert CLs are created only on Gerrit; to work on one locally,
-  fetch it from Gerrit like any other CL.
+- **Repository state after running**: User-visible repository state is
+  completely untouched. Fetching by SHA with `--refmap=`,
+  `--no-write-fetch-head`, and automatic maintenance disabled never modifies
+  `HEAD`, `FETCH_HEAD`, local or remote-tracking refs (`refs/heads/*`,
+  `refs/remotes/*`, `refs/tags/*`), reflogs, `packed-refs`, the Git index, or
+  the working tree, and never triggers `jj` colocation imports. Only
+  content-addressed Git objects are added under `.git/objects/`.
 
 ---
 
@@ -114,7 +153,8 @@ fx revert <gerrit_url> \
 - `-m, --reason`: Custom reason for the revert in the commit message.
 - `-f, --failure-link`: Link to builder failure, log, or test failure (e.g.
   `go/bbid/...` or `https://ci.chromium.org/...`).
-- `-b, --bug`: Associated Buganizer issue tracker ID (e.g. `12345` or `b/12345`).
+- `-b, --bug`: Associated Buganizer issue tracker ID (e.g. `12345` or
+  `b/12345`).
 - `--upload`: Create and upload the revert CL via Gerrit REST API with Rubber
   Stamper reviewer. Without this flag, the tool runs in dry-run mode.
 - `--dry-run`: Preview the planned revert without executing API calls.

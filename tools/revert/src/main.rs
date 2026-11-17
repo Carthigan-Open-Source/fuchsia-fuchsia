@@ -3,6 +3,9 @@
 // found in the LICENSE file.
 
 mod gerrit;
+mod git;
+mod graph;
+mod jiri;
 mod message;
 mod revert;
 
@@ -54,6 +57,7 @@ fn main() -> Result<()> {
         upload: args.upload,
         dry_run: args.dry_run,
         auto_submit: args.auto_submit,
+        fuchsia_dir: None,
     };
     engine.run(opts)
 }

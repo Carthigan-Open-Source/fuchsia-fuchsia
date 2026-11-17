@@ -624,13 +624,13 @@ mod tests {
 
     #[fuchsia::test]
     fn test_run_curl_cmd_pipes_payload_over_stdin() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::git::test_util::{wait_until_executable, write_executable};
 
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("fake-gob-curl.sh");
         // Mimic gob-curl: reject if any non-final argument contains the target hostname, and
         // echo stdin followed by the HTTP status code.
-        std::fs::write(
+        write_executable(
             &script,
             "#!/bin/sh\n\
              while [ \"$#\" -gt 1 ]; do\n\
@@ -644,9 +644,8 @@ mod tests {
              done\n\
              cat\n\
              printf '\\n200'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
+        wait_until_executable(&script);
 
         let payload = r#"{"message":"Reviewed-on: https://fuchsia-review.googlesource.com/c/fuchsia/+/1885744"}"#;
         let resp = CurlGerritFetcher::run_curl_cmd(
