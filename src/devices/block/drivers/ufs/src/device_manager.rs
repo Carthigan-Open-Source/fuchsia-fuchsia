@@ -6,49 +6,52 @@
 //! device features.
 
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 
 use fidl_fuchsia_hardware_ufs as fufs;
 use fidl_fuchsia_hardware_ufs_phy as fufs_phy;
 use fuchsia_async as fasync;
 use fuchsia_inspect::Property;
-use log::{error, info, warn};
+use log::{Level, error, info, log, warn};
 use mmio::Mmio;
 
 use crate::UfsError;
 use crate::constants::{
-    DEVICE_INIT_POLL_INTERVAL, DEVICE_INIT_TIMEOUT, DL_AFC0_REQ_TIMEOUT_VAL,
-    DL_FC0_PROTECTION_TIMEOUT_VAL, DL_TC0_REPLAY_TIMEOUT_VAL, DME_LOCAL_AFC0_REQ_TIMEOUT_VAL,
-    DME_LOCAL_FC0_PROTECTION_TIMEOUT_VAL, DME_LOCAL_TC0_REPLAY_TIMEOUT_VAL,
-    EXTENDED_FEATURE_WRITE_BOOSTER, FAST_PWR_MODE, GEOMETRY_SIZE_UNIT, HIGHEST_ACTIVE_ICC_LEVEL,
-    HS_GEAR_ADAPT_MIN, HS_SERIES_B, INTEL_PEER_T_ACTIVATE_INCREMENT, INTEL_POST_POWER_MODE_DELAY,
-    LINK_STARTUP_ATTEMPTS, LINK_STARTUP_RETRY_DELAY, LU_ENABLED, LUN_SCAN_COUNT_8,
-    LUN_SCAN_COUNT_32, MAX_NUMBER_LU_8, MAX_NUMBER_LU_32, MIN_LOGICAL_BLOCK_SIZE,
-    PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES, PA_AVAILRXDATALANES, PA_AVAILTXDATALANES,
-    PA_GRANULARITY, PA_HSSERIES, PA_INITIAL_ADAPT, PA_LOCALVERINFO, PA_MAXRXHSGEAR,
-    PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1, PA_PWRMODEUSERDATA2, PA_PWRMODEUSERDATA3,
-    PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5, PA_REMOTEVERINFO, PA_RXGEAR, PA_RXTERMINATION,
-    PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE, PA_TXTERMINATION, POWER_MODE_CHANGE_TIMEOUT,
-    SEGMENT_SIZE_UNIT, TERMINATION_ON, WRITE_BOOSTER_LIFETIME_EXCEEDED,
+    AUTO_HIBERNATE_TIMER_US, COMMAND_TIMEOUT, DEVICE_INIT_POLL_INTERVAL, DEVICE_INIT_TIMEOUT,
+    DL_AFC0_REQ_TIMEOUT_VAL, DL_FC0_PROTECTION_TIMEOUT_VAL, DL_TC0_REPLAY_TIMEOUT_VAL,
+    DME_LOCAL_AFC0_REQ_TIMEOUT_VAL, DME_LOCAL_FC0_PROTECTION_TIMEOUT_VAL,
+    DME_LOCAL_TC0_REPLAY_TIMEOUT_VAL, DRAIN_INFLIGHT_MARGIN, EXTENDED_FEATURE_WRITE_BOOSTER,
+    FAST_PWR_MODE, GEOMETRY_SIZE_UNIT, HIGHEST_ACTIVE_ICC_LEVEL, HS_GEAR_ADAPT_MIN, HS_SERIES_B,
+    INTEL_PEER_T_ACTIVATE_INCREMENT, INTEL_POST_POWER_MODE_DELAY, LINK_STARTUP_ATTEMPTS,
+    LINK_STARTUP_RETRY_DELAY, LU_ENABLED, LUN_SCAN_COUNT_8, LUN_SCAN_COUNT_32, MAX_NUMBER_LU_8,
+    MAX_NUMBER_LU_32, MIN_LOGICAL_BLOCK_SIZE, PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES,
+    PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_GRANULARITY, PA_HSSERIES, PA_INITIAL_ADAPT,
+    PA_LOCALVERINFO, PA_MAXRXHSGEAR, PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1, PA_PWRMODEUSERDATA2,
+    PA_PWRMODEUSERDATA3, PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5, PA_REMOTEVERINFO, PA_RXGEAR,
+    PA_RXTERMINATION, PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE, PA_TXTERMINATION,
+    POWER_MODE_CHANGE_TIMEOUT, SEGMENT_SIZE_UNIT, TERMINATION_ON, WRITE_BOOSTER_LIFETIME_EXCEEDED,
 };
 use crate::controller::UfsController;
 use crate::descriptors::{
     Descriptor, DeviceDescriptor, GeometryDescriptor, UnitDescriptor, WriteBoosterBufferType,
 };
 use crate::inspect::{DeviceFlags, DeviceInspect, LinkState};
+use crate::power::PowerStep;
 use crate::query::{Attribute, Flag, QueryUpiu, RefClkFreq};
 use crate::quirks::HostQuirks;
 use crate::scsi::StartStopPowerCondition;
 use crate::transfer_request_processor::TransferRequestProcessor;
-
 /// UFS device power mode (`bCurrentPowerMode`, UFS 3.1/4.0 sections 13.4 and 14.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum UfsPowerMode {
     /// Normal operational state serving commands and background operations (`0x11`).
     Active = 0x11,
-    /// Low-power `UFS-Sleep` state with logic retention (`0x21`).
-    #[cfg(test)]
-    Sleep = 0x21,
+    /// Low-power `UFS-Sleep` state with logic retention (`0x22`).
+    Sleep = 0x22,
+    /// Deepest `UFS-PowerDown` state prepared for rail shutoff (`0x33`).
+    PowerDown = 0x33,
 }
 
 /// A Unit Descriptor read by [`DeviceManager::discover_unit_descriptors`] together with the LUN
@@ -71,7 +74,7 @@ fn lun_scan_count(max_number_lu: u8) -> Option<u8> {
     }
 }
 
-/// Host and device lane counts and maximum high-speed gears.
+/// Host and device lane counts and maximum high-speed gears, cached across `PowerDown` resumes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LinkCaps {
     /// Host available TX data lanes (`PA_AvailTxDataLanes`).
@@ -84,27 +87,58 @@ struct LinkCaps {
     peer_rx_gear: u32,
 }
 
-/// UFS device state: quirks and cached Device and Geometry Descriptors.
-#[derive(Debug, Default)]
+/// UFS device state: quirks, cached descriptors, and power management state.
+#[derive(Debug)]
 pub struct DeviceManager {
-    quirks: HostQuirks,
+    pub quirks: HostQuirks,
+    /// Hardware auto-hibernate idle timer in microseconds (`0` disables it); restored on return
+    /// to `Active`.
+    pub auto_hibernate_timer_us: u32,
+    /// Time allotted to drain in-flight client IO before entering system low power.
+    pub drain_inflight_timeout: zx::MonotonicDuration,
     /// Cached Device Descriptor (`IDN = 0x00`).
     device_descriptor: DeviceDescriptor,
     /// Cached Geometry Descriptor (`IDN = 0x07`).
     geometry_descriptor: GeometryDescriptor,
     /// Number of LUNs to scan, derived from Geometry `bMaxNumberLU`.
     lun_scan_count: u8,
-    /// LUN index of the active WriteBooster buffer (`0` for shared buffers).
-    write_booster_buffer_lun: u8,
+    pub power_down_supported: bool,
     /// Shared with [`crate::server::UfsServer`], which records client flag mutations here.
-    flags: Arc<DeviceFlags>,
+    pub flags: Arc<DeviceFlags>,
+    /// LUN index of the active WriteBooster buffer (`0` for shared buffers).
+    ///
+    /// Per UFS 4.0 section 14.2, Table 14.26, `fWriteBoosterEn`, `fWriteBoosterBufferFlushEn`,
+    /// and `fWriteBoosterBufferFlushDuringHibernate` take `Index = 00h` for shared buffers and
+    /// `Index = dedicated_lun` for LU-dedicated buffers.
+    pub write_booster_buffer_lun: u8,
+    /// Bound LUNs (including well-known LUNs such as RPMB) whose Unit Attention state is cleared
+    /// after a `PowerDown` resume.
+    pub bound_luns: Vec<u8>,
+    link_caps: Option<LinkCaps>,
     inspect: DeviceInspect,
+    #[cfg(test)]
+    pub power_step_stall_warning_count: Arc<AtomicU64>,
 }
 
 impl DeviceManager {
     /// Creates a `DeviceManager` for a host with `quirks`.
     pub fn new(quirks: HostQuirks) -> Self {
-        Self { quirks, ..Default::default() }
+        Self {
+            quirks,
+            auto_hibernate_timer_us: AUTO_HIBERNATE_TIMER_US,
+            drain_inflight_timeout: COMMAND_TIMEOUT + DRAIN_INFLIGHT_MARGIN,
+            device_descriptor: DeviceDescriptor::default(),
+            geometry_descriptor: GeometryDescriptor::default(),
+            lun_scan_count: 0,
+            power_down_supported: false,
+            flags: Arc::new(DeviceFlags::new()),
+            write_booster_buffer_lun: 0,
+            bound_luns: Vec::new(),
+            link_caps: None,
+            inspect: DeviceInspect::default(),
+            #[cfg(test)]
+            power_step_stall_warning_count: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// Returns the feature flag cache shared with [`crate::server::UfsServer`].
@@ -401,6 +435,18 @@ impl DeviceManager {
         Ok(LinkCaps { tx_lanes, rx_lanes, rx_gear, peer_rx_gear })
     }
 
+    /// Returns cached host and device link capabilities, querying them over DME on the first call.
+    async fn link_caps<M: Mmio>(
+        &mut self,
+        controller: &UfsController<M>,
+    ) -> Result<LinkCaps, UfsError> {
+        if let Some(caps) = self.link_caps {
+            return Ok(caps);
+        }
+        let caps = Self::query_link_caps(controller).await?;
+        Ok(*self.link_caps.insert(caps))
+    }
+
     /// Programs active lane counts, high-speed gear, termination, Series B, and data-link timeout
     /// attributes before switching to high-speed mode (enabling initial adaptation at Gear 4+).
     async fn set_power_mode_attributes<M: Mmio>(
@@ -442,10 +488,10 @@ impl DeviceManager {
     /// 1. Hold auto-hibernate off so the link cannot sleep between back-to-back DME commands.
     /// 2. Run `PrePowerModeChange` on the PHY, if attached, so it prepares for high-speed
     ///    signaling.
-    /// 3. Query host and device lane/gear capabilities and program the target attributes.
+    /// 3. Query/cache host and device lane/gear capabilities and program the attributes.
     /// 4. Commit `Fast_Mode` (`PA_PWRMode`), retrying up to [`LINK_STARTUP_ATTEMPTS`] times.
     pub async fn init_uic_power_mode<M: Mmio>(
-        &self,
+        &mut self,
         processor: &TransferRequestProcessor<M>,
         phy: Option<&fufs_phy::UfsPhyProxy>,
     ) -> Result<(), UfsError> {
@@ -453,7 +499,10 @@ impl DeviceManager {
         let _auto_hibernate_hold =
             controller.hold_auto_hibernate(POWER_MODE_CHANGE_TIMEOUT).await?;
         if let Some(phy) = phy {
-            match phy.pre_power_mode_change().await {
+            match self
+                .run_power_step(PowerStep::PhyPrePowerModeChange, phy.pre_power_mode_change())
+                .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(status)) => {
                     warn!(
@@ -469,7 +518,8 @@ impl DeviceManager {
             }
         }
 
-        let caps = Self::query_link_caps(controller).await?;
+        let first_switch = self.link_caps.is_none();
+        let caps = self.link_caps(controller).await?;
         let hs_gear = caps.rx_gear.min(caps.peer_rx_gear);
         Self::set_power_mode_attributes(controller, caps, hs_gear).await?;
 
@@ -506,7 +556,8 @@ impl DeviceManager {
         self.inspect.rx_termination.set(true);
         self.inspect.pa_hs_series.set(u64::from(HS_SERIES_B));
         self.inspect.power_mode.set(u64::from(FAST_PWR_MODE));
-        info!(
+        log!(
+            if first_switch { Level::Info } else { Level::Debug },
             gear = hs_gear,
             tx_lanes = caps.tx_lanes,
             rx_lanes = caps.rx_lanes,
@@ -575,6 +626,7 @@ impl DeviceManager {
         self.flags.set(fufs::FlagType::WriteBoosterEn, false);
         self.flags.set(fufs::FlagType::WriteBoosterBufferFlushHibernate, false);
         self.flags.set(fufs::FlagType::WriteBoosterBufferFlushEn, false);
+        self.write_booster_buffer_lun = 0;
         self.inspect.write_booster_dedicated_lu.set(0);
         self.inspect.write_booster_buffer_size_in_bytes.set(0);
         match self.set_flag(processor, Flag::BackgroundOpsEn).await {
@@ -686,7 +738,7 @@ mod tests {
 
     use super::*;
     use crate::UfsError;
-    use crate::constants::PA_PWRMODE;
+    use crate::constants::{PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_MAXRXHSGEAR, PA_PWRMODE};
     use crate::descriptors::DescriptorType;
     use crate::query::{QueryOpcode, QueryUpiu};
     use crate::registers::PowerModeStatus;
@@ -744,7 +796,7 @@ mod tests {
             POWER_MODE_CHANGE_UIC_COMMANDS_G4,
             link_capabilities(4, 4),
         );
-        let device_manager = DeviceManager::new(HostQuirks::default());
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
         assert_eq!(device_manager.init_uic_power_mode(&processor, None).await, Ok(()));
         let records = hardware.join().unwrap();
         assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_TXGEAR), Some(4));
@@ -768,7 +820,7 @@ mod tests {
             POWER_MODE_CHANGE_UIC_COMMANDS_G4,
             link_capabilities(5, 4),
         );
-        let device_manager = DeviceManager::new(HostQuirks::default());
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
         assert_eq!(device_manager.init_uic_power_mode(&processor, None).await, Ok(()));
         let records = hardware.join().unwrap();
         assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_TXGEAR), Some(4));
@@ -786,7 +838,7 @@ mod tests {
             POWER_MODE_CHANGE_UIC_COMMANDS_G3,
             link_capabilities(3, 5),
         );
-        let device_manager = DeviceManager::new(HostQuirks::default());
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
         assert_eq!(device_manager.init_uic_power_mode(&processor, None).await, Ok(()));
         let records = hardware.join().unwrap();
         assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_TXGEAR), Some(3));
@@ -804,12 +856,234 @@ mod tests {
             POWER_MODE_CHANGE_UIC_COMMANDS_G4 + (LINK_STARTUP_ATTEMPTS as usize - 1),
             link_capabilities(4, 4),
         );
-        let device_manager = DeviceManager::new(HostQuirks::default());
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
         assert!(matches!(
             device_manager.init_uic_power_mode(&processor, None).await,
             Err(UfsError::UicError { .. })
         ));
         hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_init_uic_power_mode_reuses_peer_gear_on_resume() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+        // Boot: 21 commands (HS-G3 peer, so no PA_TxHsAdaptType) including the 4 capability
+        // reads (`PA_AvailTxDataLanes`, `PA_AvailRxDataLanes`, `PA_MaxRxHSGear`, and peer
+        // `PA_MaxRxHSGear`). Resume: 17, all 4 capabilities are reused from `link_caps`.
+        let hardware = fake_uic_device(
+            &mmio_vmo,
+            hcs,
+            POWER_MODE_CHANGE_UIC_COMMANDS_G3 + (POWER_MODE_CHANGE_UIC_COMMANDS_G3 - 4),
+            link_capabilities(4, 3),
+        );
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
+        assert_eq!(device_manager.init_uic_power_mode(&processor, None).await, Ok(()));
+        assert_eq!(
+            device_manager.link_caps,
+            Some(LinkCaps { tx_lanes: 2, rx_lanes: 2, rx_gear: 4, peer_rx_gear: 3 })
+        );
+        assert_eq!(device_manager.init_uic_power_mode(&processor, None).await, Ok(()));
+        let records = hardware.join().unwrap();
+        let cap_reads: Vec<(usize, u32, u16)> = records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.opcode == UicCommandOpcode::DmeGet as u32
+                    || r.opcode == UicCommandOpcode::DmePeerGet as u32
+            })
+            .map(|(i, r)| (i, r.opcode, r.attribute))
+            .collect();
+        assert_eq!(
+            cap_reads,
+            vec![
+                (0, UicCommandOpcode::DmeGet as u32, PA_AVAILTXDATALANES),
+                (1, UicCommandOpcode::DmeGet as u32, PA_AVAILRXDATALANES),
+                (2, UicCommandOpcode::DmeGet as u32, PA_MAXRXHSGEAR),
+                (3, UicCommandOpcode::DmePeerGet as u32, PA_MAXRXHSGEAR),
+            ],
+            "local and peer capability attributes must be read once at boot and reused on resume"
+        );
+        // Both power mode changes negotiate symmetric TX and RX gears capped to min(local, peer).
+        let tx_gears: Vec<u32> = records
+            .iter()
+            .filter(|r| r.opcode == UicCommandOpcode::DmeSet as u32 && r.attribute == PA_TXGEAR)
+            .map(|r| r.arg3)
+            .collect();
+        let rx_gears: Vec<u32> = records
+            .iter()
+            .filter(|r| r.opcode == UicCommandOpcode::DmeSet as u32 && r.attribute == PA_RXGEAR)
+            .map(|r| r.arg3)
+            .collect();
+        assert_eq!(tx_gears, vec![3, 3]);
+        assert_eq!(rx_gears, vec![3, 3]);
+    }
+
+    #[fuchsia::test]
+    async fn test_restore_config_skips_unipro_attributes() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+        // bRefClkFreq read + write, bActiveICCLevel write, plus WriteBoosterEn and
+        // WbBufferFlushDuringHibernate (fWBBufferFlushEn is intentionally left cleared).
+        let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 5, |_| {});
+        // Only the power mode change (22 commands): on a non-Intel host the UniPro attribute
+        // reads (`PA_RemoteVerInfo`, `PA_TActivate`, `PA_Granularity`) are not repeated.
+        let hardware = fake_uic_device(
+            &mmio_vmo,
+            hcs,
+            POWER_MODE_CHANGE_UIC_COMMANDS_G4,
+            link_capabilities(4, 4),
+        );
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
+        device_manager.flags.set(fufs::FlagType::WriteBoosterEn, true);
+        device_manager.flags.set(fufs::FlagType::WriteBoosterBufferFlushHibernate, true);
+        device_manager.write_booster_buffer_lun = 1;
+        let power =
+            crate::power::PowerControl::new(device_manager, Arc::clone(&processor), None, ());
+        let mut guard = power.lock().await;
+        assert_eq!(guard.restore_config().await, Ok(()));
+        assert!(!guard.flags.wb_flush_enabled());
+        let records = hardware.join().unwrap();
+        assert_eq!(records.len(), POWER_MODE_CHANGE_UIC_COMMANDS_G4);
+        for attribute in [PA_REMOTEVERINFO, PA_TACTIVATE, PA_GRANULARITY] {
+            assert!(
+                records.iter().all(|r| r.attribute != attribute),
+                "UniPro attribute {attribute:#x} re-read"
+            );
+        }
+        let requests = queries.join().unwrap();
+        assert_eq!(
+            requests.iter().map(|q| (q.opcode, q.idn)).collect::<Vec<_>>(),
+            vec![
+                (QueryOpcode::ReadAttribute as u8, Attribute::RefClkFreq as u8),
+                (QueryOpcode::WriteAttribute as u8, Attribute::RefClkFreq as u8),
+                (QueryOpcode::WriteAttribute as u8, Attribute::ActiveIccLevel as u8),
+                (QueryOpcode::SetFlag as u8, Flag::WriteBoosterEn as u8),
+                (QueryOpcode::SetFlag as u8, Flag::WbBufferFlushDuringHibernate as u8),
+            ]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_restore_config_restores_power_on_wp_when_cleared() {
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+
+        // 1. Cleared after power-down (`ReadFlag = 0`): restores `fPowerOnWPEn` first.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 5, |_| {});
+            let hardware = fake_uic_device(
+                &mmio_vmo,
+                hcs,
+                POWER_MODE_CHANGE_UIC_COMMANDS_G4,
+                link_capabilities(4, 4),
+            );
+            let device_manager = DeviceManager::new(HostQuirks::default());
+            device_manager.flags.set(fufs::FlagType::PowerOnWpEn, true);
+            device_manager.flags.clear_volatile_for_power_down();
+            assert!(device_manager.flags.power_on_wp_enabled());
+            let power =
+                crate::power::PowerControl::new(device_manager, Arc::clone(&processor), None, ());
+            let mut guard = power.lock().await;
+            assert_eq!(guard.restore_config().await, Ok(()));
+            hardware.join().unwrap();
+            let requests = queries.join().unwrap();
+            assert_eq!(
+                requests.iter().map(|q| (q.opcode, q.idn)).collect::<Vec<_>>(),
+                vec![
+                    (QueryOpcode::ReadFlag as u8, Flag::PowerOnWpEn as u8),
+                    (QueryOpcode::SetFlag as u8, Flag::PowerOnWpEn as u8),
+                    (QueryOpcode::ReadAttribute as u8, Attribute::RefClkFreq as u8),
+                    (QueryOpcode::WriteAttribute as u8, Attribute::RefClkFreq as u8),
+                    (QueryOpcode::WriteAttribute as u8, Attribute::ActiveIccLevel as u8),
+                ]
+            );
+        }
+
+        // 2. Still set (`ReadFlag = 1`): must not issue `SetFlag`.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 4, |resp| {
+                if resp.opcode == QueryOpcode::ReadFlag as u8 && resp.idn == Flag::PowerOnWpEn as u8
+                {
+                    resp.value = U32::new(1);
+                }
+            });
+            let hardware = fake_uic_device(
+                &mmio_vmo,
+                hcs,
+                POWER_MODE_CHANGE_UIC_COMMANDS_G4,
+                link_capabilities(4, 4),
+            );
+            let device_manager = DeviceManager::new(HostQuirks::default());
+            device_manager.flags.set(fufs::FlagType::PowerOnWpEn, true);
+            let power =
+                crate::power::PowerControl::new(device_manager, Arc::clone(&processor), None, ());
+            let mut guard = power.lock().await;
+            assert_eq!(guard.restore_config().await, Ok(()));
+            hardware.join().unwrap();
+            let requests = queries.join().unwrap();
+            assert_eq!(
+                requests.iter().map(|q| (q.opcode, q.idn)).collect::<Vec<_>>(),
+                vec![
+                    (QueryOpcode::ReadFlag as u8, Flag::PowerOnWpEn as u8),
+                    (QueryOpcode::ReadAttribute as u8, Attribute::RefClkFreq as u8),
+                    (QueryOpcode::WriteAttribute as u8, Attribute::RefClkFreq as u8),
+                    (QueryOpcode::WriteAttribute as u8, Attribute::ActiveIccLevel as u8),
+                ]
+            );
+        }
+
+        // 3. Refused `SetFlag` fails `restore_config`.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 2, |resp| {
+                if resp.opcode == QueryOpcode::SetFlag as u8 && resp.idn == Flag::PowerOnWpEn as u8
+                {
+                    resp.header.response = 0xFF;
+                }
+            });
+            let device_manager = DeviceManager::new(HostQuirks::default());
+            device_manager.flags.set(fufs::FlagType::PowerOnWpEn, true);
+            let power =
+                crate::power::PowerControl::new(device_manager, Arc::clone(&processor), None, ());
+            let mut guard = power.lock().await;
+            assert!(guard.restore_config().await.is_err());
+            queries.join().unwrap();
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_restore_config_continues_in_pwm_when_power_mode_fails() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerOk);
+        // bRefClkFreq read + write before the gear switch, then bActiveICCLevel and
+        // WriteBoosterEn after the failed PA_PWRMode change.
+        let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 4, |_| {});
+        let hardware = fake_uic_device(
+            &mmio_vmo,
+            hcs,
+            POWER_MODE_CHANGE_UIC_COMMANDS_G4 + (LINK_STARTUP_ATTEMPTS as usize - 1),
+            link_capabilities(4, 4),
+        );
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
+        device_manager.flags.set(fufs::FlagType::WriteBoosterEn, true);
+        device_manager.write_booster_buffer_lun = 1;
+        let power =
+            crate::power::PowerControl::new(device_manager, Arc::clone(&processor), None, ());
+        let mut guard = power.lock().await;
+        assert_eq!(guard.restore_config().await, Ok(()));
+        hardware.join().unwrap();
+        let requests = queries.join().unwrap();
+        assert_eq!(
+            requests.iter().map(|q| (q.opcode, q.idn)).collect::<Vec<_>>(),
+            vec![
+                (QueryOpcode::ReadAttribute as u8, Attribute::RefClkFreq as u8),
+                (QueryOpcode::WriteAttribute as u8, Attribute::RefClkFreq as u8),
+                (QueryOpcode::WriteAttribute as u8, Attribute::ActiveIccLevel as u8),
+                (QueryOpcode::SetFlag as u8, Flag::WriteBoosterEn as u8),
+            ]
+        );
     }
 
     #[fuchsia::test]

@@ -15,6 +15,7 @@
             "fuchsia.devices.storage.ufs.irq",
             "fuchsia.devices.storage.ufs.worker",
         ],
+        suspend_enabled: "true",
     },
     capabilities: [
         { service: "fuchsia.hardware.block.volume.Service" },
@@ -23,6 +24,24 @@
     ],
     use: [
         { protocol: "fuchsia.scheduler.RoleManager" },
+        {
+            protocol: "fuchsia.power.system.CpuElementManager",
+            availability: "optional",
+        },
+        {
+            config: "fuchsia.power.SuspendEnabled",
+            key: "suspend_enabled",
+            type: "bool",
+            availability: "optional",
+            default: false,
+        },
+        {
+            config: "fuchsia.power.StoragePowerManagementEnabled",
+            key: "storage_power_management_enabled",
+            type: "bool",
+            availability: "optional",
+            default: false,
+        },
         {
             config: "fuchsia.storage.ufs.EnableAutoHibernate",
             key: "enable_auto_hibernate",

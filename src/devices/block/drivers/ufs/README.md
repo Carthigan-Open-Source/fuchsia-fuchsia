@@ -7,8 +7,11 @@ rules, do not include both packages for the same bus in a product image.
 
 This document covers the Rust driver. For the JEDEC UFS and UFSHCI protocol,
 packet formats, and command sets, see [UFS_SPECIFICATION.md][ufs-spec].
+For the driver's module layout, locking rules, and power/DMA safety design,
+see the module comment in `src/lib.rs`.
 
 * [Architecture](#architecture)
+* [Power states](#power-states)
 * [Configuration](#configuration)
 * [Building and testing](#building-and-testing)
 
@@ -80,6 +83,8 @@ deadlock without extra dispatcher threads.
 | `src/controller.rs` | Controller reset (`HCE`), `IS`, auto-hibernate, UIC. |
 | `src/uic.rs` | UniPro DME command builders and register polling helpers. |
 | `src/device_manager.rs` | `fDeviceInit`, gear switch, descriptors, features. |
+| `src/power.rs` | `PowerControl`, `PowerGuard`, and `PowerState` transitions. |
+| `src/power_worker.rs` | Serialized `PowerWorker` for system suspend and resume. |
 | `src/inspect.rs` | Inspect tree (`DeviceInspect`, `DeviceFlags`, I/O stats). |
 | `src/transfer_request_processor.rs` | 32-slot UTP engine, BTI pin, and ISR. |
 | `src/request_list.rs` | UTRD ring (`RequestList`), UCD slots, `SlotState`. |
@@ -126,7 +131,7 @@ For the reverse teardown order, see `Driver::stop` in `src/lib.rs`.
 ```none
 +-----------------------------------------------------------------------------+
 | Control plane (fuchsia_async executor on UfsDriver::scope)                  |
-| - Bring-up, Ufshci PHY callbacks, fuchsia.hardware.ufs/Ufs, and RPMB        |
+| - Bring-up, Ufshci callbacks, power transitions, Ufs, and RPMB              |
 | - Async UPIUs (admin and SCSI) and timeout task (run_io_timeout_task)       |
 +-----------------------------------------------------------------------------+
 | Data plane (block worker threads + dedicated interrupt thread)              |
@@ -155,11 +160,36 @@ DMA (otherwise leaving pages in Zircon's BTI quarantine).
   power-mode setup, and auto-hibernate because the emulated controller does not
   implement them.
 
+## Power states {:#power-states}
+
+When power management is enabled, a serialized worker coordinates three
+mutually exclusive states across the device, UniPro link, PHY, and host
+controller:
+
+* `Active`: Device, high-speed link, PHY, and controller are active with full
+  interconnect bandwidth and open client IO.
+* `SystemSleep`: System-suspend fallback where the device enters sleep, the
+  link hibernates, and interconnect bandwidth votes drop to zero while parking
+  client IO.
+* `PowerDown`: Deep system suspend where the device enters power-down, the link
+  hibernates, and the controller is disabled, parking client IO.
+
+Because `PowerDown` clears volatile controller state, waking resets and
+re-enables the controller, re-initializes the PHY, UniPro link, and pre-pinned
+transfer ring, and clears logical unit attention before reopening client IO.
+
+If a suspend step fails, the driver does not undo earlier steps. It keeps client
+IO parked and resets the hardware on the next resume. If a hardware reset during
+resume fails, the driver panics rather than hanging client IO.
+
 ## Configuration {:#configuration}
 
 `meta/ufs-rust.shard.cml` defines the structured configuration shared by
 `ufs-rust-pdev` and `ufs-rust-pci`:
 
+* `suspend_enabled` and `storage_power_management_enabled`: `suspend_enabled`
+  creates the Power Broker element; both must be true for CPU dependency
+  registration and hardware suspend.
 * `enable_auto_hibernate` and `auto_hibernate_timer_us`: Enable hardware
   auto-hibernate and set its idle delay in microseconds.
 * `command_timeout_sec`: Timeout in seconds for admin commands and diagnostic

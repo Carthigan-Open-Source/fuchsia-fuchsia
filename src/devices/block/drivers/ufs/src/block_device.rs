@@ -374,7 +374,7 @@ mod tests {
     };
     use crate::upiu::CommandUpiu;
     use block_protocol::{BlockFifoCommand, BlockFifoRequest, BlockFifoResponse};
-    use diagnostics_assertions::assert_data_tree;
+    use diagnostics_assertions::{AnyProperty, assert_data_tree};
     use fidl::endpoints::{create_proxy, create_proxy_and_stream};
     use fidl_fuchsia_storage_block as fblock;
     use fuchsia_async as fasync;
@@ -592,7 +592,13 @@ mod tests {
                 "block.write.kib": 4u64,
                 "block.flush.kib": 0u64,
                 "block.trim.kib": 16u64,
+                "client_io_gated": false,
+                "blocked_reservers": 0u64,
+                "blocked_on_admission": 0u64,
+                "inflight_io": 0u64,
+                "free_mask": AnyProperty,
                 "timeout_mask": 0u64,
+                "request_gap_us": AnyProperty,
             }
         });
 

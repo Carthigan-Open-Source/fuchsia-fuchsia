@@ -189,24 +189,41 @@ pub fn clear_interrupt_status<M: Mmio>(mmio: &mut M, select: impl FnOnce(&mut In
     clear.write(mmio);
 }
 
-/// Checks that the host controller reports a locally initiated power-mode change (`PowerLocal`).
+/// Checks the host controller's power-mode-change status (`HCS.UPMCRS`) after a UIC command.
+///
+/// Hibernate enter and exit accept any successful status, because auto-hibernate may already have
+/// parked the link. Every other command must report a locally initiated change (`PowerLocal`).
 pub fn check_power_mode_status<M: Mmio>(
     mmio: &M,
     opcode: UicCommandOpcode,
 ) -> Result<(), UfsError> {
-    let hcs = HostControllerStatusReg::read(mmio);
-    match hcs.power_mode_status() {
-        Some(PowerModeStatus::PowerLocal) => Ok(()),
-        Some(
-            PowerModeStatus::PowerOk
-            | PowerModeStatus::PowerRemote
-            | PowerModeStatus::PowerBusy
-            | PowerModeStatus::PowerErrorCap
-            | PowerModeStatus::PowerFatalError,
-        )
-        | None => Err(UfsError::UicError {
-            opcode: opcode as u8,
-            code: hcs.uic_power_mode_change_request_status(),
-        }),
+    let controller_status = HostControllerStatusReg::read(mmio);
+    if let Some(power_mode_status) = controller_status.power_mode_status() {
+        match opcode {
+            UicCommandOpcode::DmeHibernateEnter | UicCommandOpcode::DmeHibernateExit => {
+                if power_mode_status.is_success() {
+                    return Ok(());
+                }
+            }
+            UicCommandOpcode::DmeGet
+            | UicCommandOpcode::DmeSet
+            | UicCommandOpcode::DmePeerGet
+            | UicCommandOpcode::DmePeerSet
+            | UicCommandOpcode::DmePowerOn
+            | UicCommandOpcode::DmePowerOff
+            | UicCommandOpcode::DmeEnable
+            | UicCommandOpcode::DmeReset
+            | UicCommandOpcode::DmeEndpointReset
+            | UicCommandOpcode::DmeLinkStartup
+            | UicCommandOpcode::DmeTestMode => {
+                if power_mode_status == PowerModeStatus::PowerLocal {
+                    return Ok(());
+                }
+            }
+        };
     }
+    Err(UfsError::UicError {
+        opcode: opcode as u8,
+        code: controller_status.uic_power_mode_change_request_status(),
+    })
 }

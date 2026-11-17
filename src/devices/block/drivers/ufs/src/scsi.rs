@@ -14,8 +14,8 @@
 
 use crate::constants::{
     CDB_FUA_BIT, MAX_LUN_INDEX, RPMB_SECURITY_PROTOCOL_SPECIFIC, SCSI_WELL_KNOWN_LUN_ID,
-    SCSI_WELL_KNOWN_LUN_MASK, SERVICE_ACTION_READ_CAPACITY_16, UFS_SECURITY_PROTOCOL,
-    UFS_WELL_KNOWN_LUN_ID,
+    SCSI_WELL_KNOWN_LUN_MASK, SERVICE_ACTION_READ_CAPACITY_16, START_STOP_POWER_CONDITION_SHIFT,
+    UFS_SECURITY_PROTOCOL, UFS_WELL_KNOWN_LUN_ID,
 };
 use crate::request_list::DataDirection;
 use static_assertions::const_assert_eq;
@@ -81,11 +81,16 @@ impl SenseKey {
     }
 }
 
-/// 4-bit `POWER CONDITION` field of the `START STOP UNIT` CDB (UFS 4.0 section 11.3.10).
+/// 4-bit `POWER CONDITIONS` field of the `START STOP UNIT` CDB (UFS 4.0 section 7.4.2,
+/// Table 7.9, and section 11.3.10).
+///
+/// Not the `bCurrentPowerMode` attribute values (`UfsPowerMode`) or the driver's `PowerState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum StartStopPowerCondition {
     Active = 0x1,
+    Sleep = 0x2,
+    PowerDown = 0x3,
 }
 
 /// Whether a `WRITE` sets Force Unit Access (`FUA`): the data must reach the medium before the
@@ -357,6 +362,14 @@ impl ScsiOpcode {
     pub fn build_test_unit_ready_cdb() -> [u8; 16] {
         let mut cdb = [0u8; 16];
         cdb[0] = ScsiOpcode::TestUnitReady as u8;
+        cdb
+    }
+
+    /// Builds a 16-byte padded `START STOP UNIT` CDB with `power_condition` in bits 7:4 of byte 4.
+    pub fn build_start_stop_unit_cdb(power_condition: StartStopPowerCondition) -> [u8; 16] {
+        let mut cdb = [0u8; 16];
+        cdb[0] = ScsiOpcode::StartStopUnit as u8;
+        cdb[4] = (power_condition as u8) << START_STOP_POWER_CONDITION_SHIFT;
         cdb
     }
 

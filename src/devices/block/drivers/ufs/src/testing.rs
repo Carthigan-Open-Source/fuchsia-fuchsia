@@ -7,31 +7,46 @@
 
 pub mod fake_ufs;
 
+use crate::DriverMmio;
 /// The admin command slot.
 pub use crate::constants::ADMIN_SLOT;
-use crate::constants::{PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_MAXRXHSGEAR, PA_PWRMODE};
+use crate::constants::{
+    PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_MAXRXHSGEAR, PA_PWRMODE,
+    START_STOP_POWER_CONDITION_SHIFT, UFS_DEVICE_WLUN,
+};
 use crate::controller::UfsController;
 use crate::device_manager::DeviceManager;
-use crate::query::QueryUpiu;
+use crate::power::PowerControl;
+use crate::query::{Attribute, Flag, QueryOpcode, QueryUpiu, RefClkFreq};
 use crate::quirks::HostQuirks;
-use crate::registers::{HostControllerStatusReg, UicCommandArgument1Reg, UicCommandArgument3Reg};
+use crate::registers::{
+    HostControllerStatusReg, InterruptStatusReg, UicCommandArgument1Reg, UicCommandArgument3Reg,
+};
 use crate::request_list::{OverallCommandStatus, SlotState};
-use crate::scsi::ScsiStatus;
+use crate::scsi::{ScsiOpcode, ScsiStatus, StartStopPowerCondition};
 use crate::transfer_request_processor::{IoCompletion, ScsiOutcome, TransferRequestProcessor};
 use crate::uic::UicCommandOpcode;
-use crate::upiu::{NopInUpiu, NopOutUpiu, ResponseUpiu, UpiuHeader, UpiuTransactionCode};
+use crate::upiu::{
+    CommandUpiu, NopInUpiu, NopOutUpiu, ResponseUpiu, UpiuHeader, UpiuTransactionCode,
+};
 use fake_bti::FakeBti;
 use fake_ufs::{
     FakeMmio, FakeUfs, FakeUtp, HCS_ACTIVE_LINK, complete_uic_command, uic_hardware, uic_opcode,
     wait_until,
 };
+use fidl::endpoints::create_proxy_and_stream;
+use fidl_fuchsia_hardware_ufs_phy as fufs_phy;
 use fuchsia_async as fasync;
+use fuchsia_inspect::reader::{ArrayContent, DiagnosticsHierarchy, Property};
+use fuchsia_sync::Mutex;
+use futures::TryStreamExt;
 use futures::channel::oneshot;
 use mmio::{ReadableRegister, Register};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use zerocopy::IntoBytes;
-use zerocopy::byteorder::big_endian::U16;
+use zerocopy::byteorder::big_endian::{U16, U32};
 
 /// A processor over the fake register block.
 pub type TestProcessor = TransferRequestProcessor<FakeMmio>;
@@ -45,10 +60,33 @@ pub const OCS_SUCCESS: u8 = OverallCommandStatus::Success as u8;
 
 /// Creates an initialized 32-slot processor and the VMO backing its registers.
 pub fn create_test_processor() -> (zx::Vmo, Arc<TestProcessor>) {
+    create_test_processor_inner(None)
+}
+
+/// Creates a [`PowerControl`] backed by `processor` with default test quirks and no PHY/hooks, so
+/// unit tests can acquire real [`crate::power::PowerHeld`] proofs via [`PowerControl::lock`].
+pub fn test_power(processor: &Arc<TestProcessor>) -> PowerControl<FakeMmio, ()> {
+    PowerControl::new(DeviceManager::new(HostQuirks::default()), Arc::clone(processor), None, ())
+}
+
+/// Creates an initialized 32-slot processor backed by a power-domain-gated [`FakeMmio`].
+pub fn create_test_processor_with_power_domain(
+    power_domain: Arc<AtomicBool>,
+) -> (zx::Vmo, Arc<TestProcessor>) {
+    create_test_processor_inner(Some(power_domain))
+}
+
+fn create_test_processor_inner(
+    power_domain: Option<Arc<AtomicBool>>,
+) -> (zx::Vmo, Arc<TestProcessor>) {
     let bti = FakeBti::create().expect("Failed to create fake bti");
     let vmo = zx::Vmo::create(MMIO_SIZE as u64).unwrap();
     vmo.write(&HCS_ACTIVE_LINK.to_le_bytes(), HostControllerStatusReg::OFFSET as u64).unwrap();
-    let controller = Arc::new(UfsController::new(FakeMmio::new(&vmo, MMIO_SIZE)));
+    let mmio = match power_domain {
+        Some(power_domain) => FakeMmio::new(&vmo, MMIO_SIZE).with_power_domain(power_domain),
+        None => FakeMmio::new(&vmo, MMIO_SIZE),
+    };
+    let controller = Arc::new(UfsController::new(mmio));
     let processor = Arc::new(TransferRequestProcessor::new(&bti, controller).unwrap());
     processor.init().unwrap();
     (vmo, processor)
@@ -223,4 +261,177 @@ pub fn answer_queries(
         }
         requests
     })
+}
+/// Fake `UfsPhy` handle: proxy, recorded `SetPowerState` transitions, and server task.
+pub type FakePhy = (fufs_phy::UfsPhyProxy, Arc<Mutex<Vec<fufs_phy::PowerState>>>, fasync::Task<()>);
+
+/// Spawns a fake `UfsPhy` that records every `SetPowerState` and fails the first `fail_active`
+/// requests for `PowerState::Active` with `ZX_ERR_IO`. `Init` and `PrePowerModeChange` always
+/// succeed.
+pub fn fake_phy(fail_active: usize) -> FakePhy {
+    let (phy_proxy, mut phy_stream) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
+    let phy_calls = Arc::new(Mutex::new(Vec::<fufs_phy::PowerState>::new()));
+    let phy_calls_clone = Arc::clone(&phy_calls);
+    let phy_task = fasync::Task::spawn(async move {
+        let mut active_failures_left = fail_active;
+        while let Some(req) = phy_stream.try_next().await.unwrap() {
+            match req {
+                fufs_phy::UfsPhyRequest::SetPowerState { state, responder } => {
+                    phy_calls_clone.lock().push(state);
+                    let fail = state == fufs_phy::PowerState::Active && active_failures_left > 0;
+                    if fail {
+                        active_failures_left -= 1;
+                    }
+                    let result = if fail { Err(zx::Status::IO.into_raw()) } else { Ok(()) };
+                    responder.send(result).unwrap();
+                }
+                fufs_phy::UfsPhyRequest::Init { responder, .. } => {
+                    responder.send(Ok(())).unwrap();
+                }
+                fufs_phy::UfsPhyRequest::PrePowerModeChange { responder } => {
+                    responder.send(Ok(())).unwrap();
+                }
+                other => panic!("Unexpected UfsPhy request: {other:?}"),
+            }
+        }
+    });
+    (phy_proxy, phy_calls, phy_task)
+}
+
+/// Returns the total sample count in exponential histogram `name` under `/ufs` in `hierarchy`.
+pub fn ufs_histogram_samples(hierarchy: &DiagnosticsHierarchy, name: &str) -> u64 {
+    match hierarchy.get_child("ufs").and_then(|n| n.get_property(name)) {
+        Some(Property::UintArray(_, ArrayContent::ExponentialHistogram(hist))) => {
+            hist.counts.iter().sum()
+        }
+        other => panic!("unexpected `{name}` property: {other:?}"),
+    }
+}
+
+/// Answers the admin-slot query rung on `utp` with `value`, checking `opcode` and `idn`.
+pub fn answer_admin_query_val(utp: &mut FakeUtp, opcode: QueryOpcode, idn: u8, value: u32) {
+    assert!(utp.wait_for_doorbell(ADMIN_SLOT), "admin query ({opcode:?}, {idn:#x}) not issued");
+    let mut q: QueryUpiu = utp.request(ADMIN_SLOT);
+    assert_eq!(q.opcode, opcode as u8);
+    assert_eq!(q.idn, idn);
+    q.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
+    q.value = U32::new(value);
+    utp.complete(ADMIN_SLOT, q.as_bytes(), OCS_SUCCESS);
+}
+
+/// Rejects the admin-slot query rung on `utp` with a non-zero Query Response, checking `opcode`
+/// and `idn`.
+pub fn reject_admin_query(utp: &mut FakeUtp, opcode: QueryOpcode, idn: u8) {
+    // Query Response "General failure" (UFS 4.0 section 10.7.9, Table 10.47).
+    const QUERY_RESPONSE_GENERAL_FAILURE: u8 = 0xFF;
+    assert!(utp.wait_for_doorbell(ADMIN_SLOT), "admin query ({opcode:?}, {idn:#x}) not issued");
+    let mut q: QueryUpiu = utp.request(ADMIN_SLOT);
+    assert_eq!(q.opcode, opcode as u8);
+    assert_eq!(q.idn, idn);
+    q.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
+    q.header.response = QUERY_RESPONSE_GENERAL_FAILURE;
+    utp.complete(ADMIN_SLOT, q.as_bytes(), OCS_SUCCESS);
+}
+
+/// Answers the admin-slot query rung on `utp` with `0`, checking `opcode` and `idn`.
+pub fn answer_admin_query(utp: &mut FakeUtp, opcode: QueryOpcode, idn: u8) {
+    answer_admin_query_val(utp, opcode, idn, 0);
+}
+
+/// Answers the `START STOP UNIT` (`condition`) rung on the admin slot of `utp` for the Device
+/// W-LUN.
+pub fn answer_start_stop_unit(utp: &mut FakeUtp, condition: StartStopPowerCondition) {
+    assert!(
+        utp.wait_for_doorbell(ADMIN_SLOT),
+        "START STOP UNIT ({condition:?}) not issued on ADMIN_SLOT"
+    );
+    let cmd: CommandUpiu = utp.request(ADMIN_SLOT);
+    assert_eq!(cmd.header.lun, UFS_DEVICE_WLUN);
+    assert_eq!(cmd.cdb[0], ScsiOpcode::StartStopUnit as u8);
+    assert_eq!(cmd.cdb[4] >> START_STOP_POWER_CONDITION_SHIFT, condition as u8);
+    utp.complete(ADMIN_SLOT, scsi_response(ADMIN_SLOT, 0).as_bytes(), OCS_SUCCESS);
+}
+
+/// Answers the `TEST UNIT READY` rung on the admin slot of `utp` for `expected_lun`.
+pub fn answer_tur(utp: &mut FakeUtp, expected_lun: u8) {
+    assert!(
+        utp.wait_for_doorbell(ADMIN_SLOT),
+        "TEST UNIT READY (lun {expected_lun:#x}) not issued on ADMIN_SLOT"
+    );
+    let cmd: CommandUpiu = utp.request(ADMIN_SLOT);
+    assert_eq!(cmd.header.lun, expected_lun);
+    assert_eq!(cmd.cdb[0], ScsiOpcode::TestUnitReady as u8);
+    utp.complete(ADMIN_SLOT, scsi_response(ADMIN_SLOT, 0).as_bytes(), OCS_SUCCESS);
+}
+
+/// Answers the UIC command `opcode` once issued, setting `extra` in `IS`.
+pub fn answer_uic(
+    uic_regs: &mut DriverMmio,
+    opcode: UicCommandOpcode,
+    extra: fn(&mut InterruptStatusReg),
+) {
+    assert!(wait_until(|| uic_opcode(uic_regs) == opcode as u32), "{opcode:?} not issued");
+    complete_uic_command(uic_regs, 0, 0, extra);
+}
+
+/// Answers a system suspend sequence (`ClearFlag(BackgroundOpsEn)`, `START STOP UNIT(condition)`,
+/// `DME_HIBERNATE_ENTER`).
+pub fn answer_system_suspend(
+    utp: &mut FakeUtp,
+    uic_regs: &mut DriverMmio,
+    condition: StartStopPowerCondition,
+) {
+    answer_admin_query(utp, QueryOpcode::ClearFlag, Flag::BackgroundOpsEn as u8);
+    answer_start_stop_unit(utp, condition);
+    answer_uic(uic_regs, UicCommandOpcode::DmeHibernateEnter, |is| {
+        is.set_uic_hibernate_enter_status(true);
+    });
+}
+
+/// Completes one full `PowerDown` controller, link, and device re-initialization sequence.
+pub fn complete_power_down_reinit(utp: &mut FakeUtp, uic_regs: &mut DriverMmio) {
+    answer_link_startup_and_nop_out(utp, uic_regs);
+    complete_reinit_after_nop_out(utp, uic_regs);
+}
+
+/// Answers the `DME_LINKSTARTUP` and `NOP OUT` that open a re-initialization sequence.
+pub fn answer_link_startup_and_nop_out(utp: &mut FakeUtp, uic_regs: &mut DriverMmio) {
+    answer_uic(uic_regs, UicCommandOpcode::DmeLinkStartup, |_| {});
+    assert!(utp.wait_for_doorbell(ADMIN_SLOT), "NOP OUT not issued");
+    utp.complete(ADMIN_SLOT, nop_in(ADMIN_SLOT).as_bytes(), OCS_SUCCESS);
+}
+
+/// Answers the rest of a re-initialization sequence after [`answer_link_startup_and_nop_out`].
+pub fn complete_reinit_after_nop_out(utp: &mut FakeUtp, uic_regs: &mut DriverMmio) {
+    answer_admin_query(utp, QueryOpcode::SetFlag, Flag::DeviceInit as u8);
+    answer_admin_query(utp, QueryOpcode::ReadFlag, Flag::DeviceInit as u8);
+    answer_start_stop_unit(utp, StartStopPowerCondition::Active);
+    answer_admin_query_val(
+        utp,
+        QueryOpcode::ReadAttribute,
+        Attribute::RefClkFreq as u8,
+        RefClkFreq::Freq38_4MHz as u32,
+    );
+    loop {
+        assert!(wait_until(|| uic_opcode(uic_regs) != 0), "UIC power-mode command not issued");
+        let opcode = uic_opcode(uic_regs);
+        let attr = UicCommandArgument1Reg::read(uic_regs).mib_attribute() as u16;
+        let value = match attr {
+            PA_AVAILTXDATALANES | PA_AVAILRXDATALANES => 2,
+            PA_MAXRXHSGEAR => 4,
+            _ => 0,
+        };
+        let is_pwr_mode = opcode == UicCommandOpcode::DmeSet as u32 && attr == PA_PWRMODE;
+        complete_uic_command(uic_regs, 0, value, |is| {
+            if is_pwr_mode {
+                is.set_uic_power_mode_status(true);
+            }
+        });
+        if is_pwr_mode {
+            break;
+        }
+    }
+    answer_admin_query(utp, QueryOpcode::WriteAttribute, Attribute::ActiveIccLevel as u8);
+    answer_tur(utp, UFS_DEVICE_WLUN);
+    answer_admin_query(utp, QueryOpcode::SetFlag, Flag::BackgroundOpsEn as u8);
 }

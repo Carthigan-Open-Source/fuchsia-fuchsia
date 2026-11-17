@@ -12,13 +12,14 @@ use fidl::endpoints::ClientEnd;
 use fidl_fuchsia_hardware_ufs as fufs;
 use fidl_fuchsia_inspect as finspect;
 use fuchsia_async as fasync;
-use fuchsia_inspect::{self as inspect, Inspector, Property};
+use fuchsia_inspect::{self as inspect, HistogramProperty, Inspector, Property};
 use inspect_runtime::PublishOptions;
 use log::error;
 use mmio::Mmio;
 
-use crate::constants::{HIGHEST_ACTIVE_ICC_LEVEL, MAX_TRANSFER_BYTES};
+use crate::constants::{HIGHEST_ACTIVE_ICC_LEVEL, MAX_TRANSFER_BYTES, REQUEST_GAP_BUCKETS};
 use crate::device_manager::{DeviceManager, UfsPowerMode};
+use crate::power::{POWER_STEP_IDLE, PowerState};
 use crate::scsi::StartStopPowerCondition;
 use crate::transfer_request_processor::TransferRequestProcessor;
 
@@ -26,7 +27,9 @@ use crate::transfer_request_processor::TransferRequestProcessor;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum LinkState {
+    Off = 0,
     Active = 1,
+    Hibernate = 2,
 }
 
 /// Inspect tree name (`[name=ufs]root/ufs:*`) expected by Sampler and diagnostics selectors.
@@ -76,8 +79,12 @@ pub enum BlockIoOp {
     Trim(u64),
 }
 
-/// Lock-free block I/O operation and byte counters exported on `root/ufs` via lazy Inspect.
-#[derive(Debug, Default)]
+/// Sentinel stored in [`BlockIoStats::last_doorbell_ns`] before the first submission.
+const NO_DOORBELL_NS: u64 = u64::MAX;
+
+/// Lock-free block I/O operation, byte, and inter-request gap counters exported on `root/ufs`
+/// via lazy Inspect.
+#[derive(Debug)]
 pub struct BlockIoStats {
     pub read_ops: AtomicU64,
     pub write_ops: AtomicU64,
@@ -86,6 +93,31 @@ pub struct BlockIoStats {
     pub read_bytes: AtomicU64,
     pub write_bytes: AtomicU64,
     pub trim_bytes: AtomicU64,
+    /// Monotonic timestamp (ns) of the most recent doorbell, or [`NO_DOORBELL_NS`] before the
+    /// first.
+    last_doorbell_ns: AtomicU64,
+    /// Counts of gaps between consecutive doorbells.
+    ///
+    /// Bucket 0 counts gaps under 1 us, and bucket `i` counts gaps of `2^(i - 1)` to `2^i - 1`
+    /// us; the last bucket also counts longer gaps. Every doorbell wakes the link, so short gaps
+    /// show requests arriving faster than the low-power timers.
+    request_gap_buckets: [AtomicU64; REQUEST_GAP_BUCKETS],
+}
+
+impl Default for BlockIoStats {
+    fn default() -> Self {
+        Self {
+            read_ops: AtomicU64::new(0),
+            write_ops: AtomicU64::new(0),
+            flush_ops: AtomicU64::new(0),
+            trim_ops: AtomicU64::new(0),
+            read_bytes: AtomicU64::new(0),
+            write_bytes: AtomicU64::new(0),
+            trim_bytes: AtomicU64::new(0),
+            last_doorbell_ns: AtomicU64::new(NO_DOORBELL_NS),
+            request_gap_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
 }
 
 impl BlockIoStats {
@@ -110,6 +142,20 @@ impl BlockIoStats {
         }
     }
 
+    /// Records inter-request timing in `request_gap_buckets` when a command is submitted.
+    pub fn on_request_submitted(&self, now: zx::MonotonicInstant) {
+        let now_ns = u64::try_from(now.into_nanos()).unwrap_or(0);
+        // ORDERING: Approximate inter-doorbell telemetry histogram; no state synchronization.
+        let prev_ns = self.last_doorbell_ns.swap(now_ns, Ordering::Relaxed);
+        if prev_ns != NO_DOORBELL_NS {
+            let gap_us = now_ns.saturating_sub(prev_ns) / 1000;
+            let bucket = (u64::BITS - gap_us.leading_zeros()) as usize;
+            // ORDERING: Approximate per-bucket telemetry counter.
+            self.request_gap_buckets[bucket.min(REQUEST_GAP_BUCKETS - 1)]
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn record_inspect(&self, node: &inspect::Node) {
         node.record_uint("block.read.count", self.read_ops.load(Ordering::Relaxed));
         node.record_uint("block.write.count", self.write_ops.load(Ordering::Relaxed));
@@ -119,6 +165,26 @@ impl BlockIoStats {
         node.record_uint("block.write.kib", self.write_bytes.load(Ordering::Relaxed) / 1024);
         node.record_uint("block.flush.kib", 0);
         node.record_uint("block.trim.kib", self.trim_bytes.load(Ordering::Relaxed) / 1024);
+        let request_gap_us = node.create_uint_exponential_histogram(
+            "request_gap_us",
+            inspect::ExponentialHistogramParams {
+                floor: 0,
+                initial_step: 1,
+                step_multiplier: 2,
+                buckets: REQUEST_GAP_BUCKETS - 1,
+            },
+        );
+        for (bucket, count) in self.request_gap_buckets.iter().enumerate() {
+            // ORDERING: Approximate per-bucket telemetry counter read for Inspect.
+            let count = count.load(Ordering::Relaxed);
+            if count > 0 {
+                // Bucket 0 is `[0, 1)` us, bucket `i` (`1..27`) starts at `2^(i - 1)` us, and
+                // bucket 27 (`>= 2^26` us) lands in the Inspect histogram overflow bucket.
+                let gap_us = if bucket == 0 { 0 } else { 1 << (bucket - 1) };
+                request_gap_us.insert_multiple(gap_us, count as usize);
+            }
+        }
+        node.record(request_gap_us);
     }
 }
 
@@ -178,11 +244,24 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 if let Some(processor) = this.upgrade() {
                     let root = inspector.root();
                     processor.io_stats().record_inspect(root);
-                    root.record_uint("timeout_mask", processor.timeout_mask());
+                    processor.record_admission_inspect(root);
                 }
                 Ok(inspector)
             })
         });
+    }
+
+    /// Records client IO admission and slot states.
+    ///
+    /// Helps distinguish slot exhaustion from stalling in the wrong power state.
+    fn record_admission_inspect(&self, node: &inspect::Node) {
+        let reqs = self.requests();
+        node.record_bool("client_io_gated", !reqs.power().allows_client_io());
+        node.record_uint("blocked_reservers", reqs.blocked_reservers() as u64);
+        node.record_uint("blocked_on_admission", reqs.blocked_on_admission() as u64);
+        node.record_uint("inflight_io", u64::from(reqs.inflight_io()));
+        node.record_uint("free_mask", reqs.free_mask());
+        node.record_uint("timeout_mask", reqs.timeout_mask());
     }
 }
 
@@ -190,8 +269,9 @@ impl<M: Mmio> TransferRequestProcessor<M> {
 /// cached for power transitions and Inspect, plus `bBootLunEn` so `UfsServer` can update its
 /// Inspect property without locking `DeviceManager`.
 ///
-/// Shared between `DeviceManager` and `UfsServer`. `DeviceManager` writes during single-threaded
-/// bring-up, before `UfsServer` serves requests, and `UfsServer` serializes its own writes.
+/// Shared between `DeviceManager` and `UfsServer`. Client writes hold an active transaction guard,
+/// and power transitions run only after in-flight client transactions drain and before IO
+/// admission reopens, so `PowerWorker` and `UfsServer` never access this cache concurrently.
 /// [`Self::attach_inspect`] runs once during bring-up before concurrent mutations begin.
 #[derive(Debug)]
 pub struct DeviceFlags {
@@ -199,6 +279,7 @@ pub struct DeviceFlags {
     wb_enabled: AtomicBool,
     wb_flush_enabled: AtomicBool,
     wb_flush_hibernate_requested: AtomicBool,
+    power_on_wp_enabled: AtomicBool,
     wb_dedicated_lun: AtomicU8,
     boot_lun_en: AtomicU32,
     inspect: OnceLock<DeviceFlagsInspect>,
@@ -216,6 +297,7 @@ struct DeviceFlagsInspect {
     is_write_booster_enabled: inspect::BoolProperty,
     writebooster_buffer_flush_enabled: inspect::BoolProperty,
     writebooster_buffer_flush_during_hibernate: inspect::BoolProperty,
+    is_power_on_write_protect_enabled: inspect::BoolProperty,
     b_boot_lun_en: inspect::UintProperty,
 }
 
@@ -226,26 +308,29 @@ impl DeviceFlags {
             wb_enabled: AtomicBool::new(false),
             wb_flush_enabled: AtomicBool::new(false),
             wb_flush_hibernate_requested: AtomicBool::new(false),
+            power_on_wp_enabled: AtomicBool::new(false),
             wb_dedicated_lun: AtomicU8::new(NO_DEDICATED_WB_LUN),
             boot_lun_en: AtomicU32::new(0),
             inspect: OnceLock::new(),
         }
     }
 
-    /// Creates the flag properties under `controller/background_operations` and
-    /// `controller/writebooster`, and `bBootLunEn` under `controller/attributes`, seeded from the
-    /// current cached states.
+    /// Creates the flag properties under `controller/background_operations`,
+    /// `controller/writebooster`, and `controller/write_protect`, and `bBootLunEn` under
+    /// `controller/attributes`, seeded from the current cached states.
     fn attach_inspect(
         &self,
         background_op: &inspect::Node,
         writebooster: &inspect::Node,
         attributes: &inspect::Node,
+        write_protect: &inspect::Node,
     ) {
         assert!(self.inspect.get().is_none(), "DeviceFlags::attach_inspect called twice");
         let bg = self.background_ops_enabled.load(Ordering::Acquire);
         let wb = self.wb_enabled.load(Ordering::Acquire);
         let wb_flush = self.wb_flush_enabled.load(Ordering::Acquire);
         let wb_hib = self.wb_flush_hibernate_requested.load(Ordering::Acquire);
+        let wp = self.power_on_wp_enabled.load(Ordering::Acquire);
         let boot_lun_en = self.boot_lun_en.load(Ordering::Acquire);
         let _ = self.inspect.set(DeviceFlagsInspect {
             is_background_op_enabled: background_op.create_bool("is_background_op_enabled", bg),
@@ -254,11 +339,13 @@ impl DeviceFlags {
                 .create_bool("writebooster_buffer_flush_enabled", wb_flush),
             writebooster_buffer_flush_during_hibernate: writebooster
                 .create_bool("writebooster_buffer_flush_during_hibernate", wb_hib),
+            is_power_on_write_protect_enabled: write_protect
+                .create_bool("is_power_on_write_protect_enabled", wp),
             b_boot_lun_en: attributes.create_uint("bBootLunEn", u64::from(boot_lun_en)),
         });
     }
 
-    /// Records that the `bBootLunEn` attribute now reads `value`.
+    /// Records the `bBootLunEn` attribute value (`0x00`..`0x02`) and updates its Inspect property.
     pub fn set_boot_lun_en(&self, value: u32) {
         self.boot_lun_en.store(value, Ordering::Release);
         if let Some(i) = self.inspect.get() {
@@ -317,7 +404,28 @@ impl DeviceFlags {
                     i.writebooster_buffer_flush_during_hibernate.set(enabled);
                 }
             }
+            fufs::FlagType::PowerOnWpEn => {
+                self.power_on_wp_enabled.store(enabled, Ordering::Release);
+                if let Some(i) = inspect {
+                    i.is_power_on_write_protect_enabled.set(enabled);
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// Clears volatile device flags reset by `PowerDown` while preserving `wb_enabled` and
+    /// `wb_flush_hibernate_requested` so `restore_config` re-applies the active configuration
+    /// without overwriting a prior client `ClearFlag(WriteBoosterBufferFlushHibernate)` request.
+    pub fn clear_volatile_for_power_down(&self) {
+        // Leave `power_on_wp_enabled` untouched: it records what to restore, not what the device
+        // currently holds.
+        self.background_ops_enabled.store(false, Ordering::Release);
+        self.wb_flush_enabled.store(false, Ordering::Release);
+        if let Some(i) = self.inspect.get() {
+            i.is_background_op_enabled.set(false);
+            i.writebooster_buffer_flush_enabled.set(false);
+            i.writebooster_buffer_flush_during_hibernate.set(false);
         }
     }
 
@@ -326,18 +434,50 @@ impl DeviceFlags {
         self.background_ops_enabled.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
     pub fn wb_enabled(&self) -> bool {
         self.wb_enabled.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    pub fn power_on_wp_enabled(&self) -> bool {
+        self.power_on_wp_enabled.load(Ordering::Acquire)
+    }
+
     pub fn wb_flush_enabled(&self) -> bool {
         self.wb_flush_enabled.load(Ordering::Acquire)
     }
+
+    pub fn wb_flush_hibernate_requested(&self) -> bool {
+        self.wb_flush_hibernate_requested.load(Ordering::Acquire)
+    }
 }
 
-/// Inspect nodes and properties owned by [`DeviceManager`] under `root/ufs/controller`.
+/// Creates an exponential microsecond latency histogram (`floor = 1 us`, `step_multiplier = 2`)
+/// on `node`.
+pub fn make_exp_hist(
+    node: &inspect::Node,
+    name: &str,
+    buckets: usize,
+) -> inspect::UintExponentialHistogramProperty {
+    node.create_uint_exponential_histogram(
+        name,
+        inspect::ExponentialHistogramParams {
+            floor: 1,
+            initial_step: 1,
+            step_multiplier: 2,
+            buckets,
+        },
+    )
+}
+
+pub fn record_elapsed_us(
+    hist: &inspect::UintExponentialHistogramProperty,
+    start: zx::MonotonicInstant,
+) {
+    let elapsed_us = (zx::MonotonicInstant::get() - start).into_micros().max(0) as u64;
+    hist.insert(elapsed_us);
+}
+
+/// Inspect nodes and properties owned by [`DeviceManager`] under `root/ufs`.
 #[derive(Debug, Default)]
 pub struct DeviceInspect {
     _controller_node: inspect::Node,
@@ -345,6 +485,13 @@ pub struct DeviceInspect {
     _unipro_node: inspect::Node,
     _background_op_node: inspect::Node,
     _writebooster_node: inspect::Node,
+    _write_protect_node: inspect::Node,
+    pub power_suspended: inspect::BoolProperty,
+    pub power_step: inspect::StringProperty,
+    pub suspend_failures: inspect::UintProperty,
+    pub link_vote_error_count: inspect::UintProperty,
+    pub suspend_latency_us: inspect::UintExponentialHistogramProperty,
+    pub wake_latency_us: inspect::UintExponentialHistogramProperty,
     _max_transfer_bytes: inspect::UintProperty,
     pub logical_unit_count: inspect::UintProperty,
     pub reference_clock: inspect::StringProperty,
@@ -380,8 +527,20 @@ impl DeviceInspect {
         let unipro_node = controller_node.create_child("unipro");
         let background_op_node = controller_node.create_child("background_operations");
         let writebooster_node = controller_node.create_child("writebooster");
-        flags.attach_inspect(&background_op_node, &writebooster_node, &attributes_node);
+        let write_protect_node = controller_node.create_child("write_protect");
+        flags.attach_inspect(
+            &background_op_node,
+            &writebooster_node,
+            &attributes_node,
+            &write_protect_node,
+        );
         Self {
+            power_suspended: ufs_node.create_bool("power_suspended", false),
+            power_step: ufs_node.create_string("power_step", POWER_STEP_IDLE),
+            suspend_failures: ufs_node.create_uint("suspend_failures", 0),
+            link_vote_error_count: ufs_node.create_uint("link_vote_error_count", 0),
+            suspend_latency_us: make_exp_hist(ufs_node, "suspend_latency_us", 20),
+            wake_latency_us: make_exp_hist(ufs_node, "wake_latency_us", 20),
             _max_transfer_bytes: controller_node
                 .create_uint("max_transfer_bytes", MAX_TRANSFER_BYTES),
             logical_unit_count: controller_node.create_uint("logical_unit_count", 0),
@@ -421,6 +580,7 @@ impl DeviceInspect {
             _unipro_node: unipro_node,
             _background_op_node: background_op_node,
             _writebooster_node: writebooster_node,
+            _write_protect_node: write_protect_node,
         }
     }
 }
@@ -435,11 +595,20 @@ impl DeviceManager {
     pub fn record_logical_unit_count(&self, count: usize) {
         self.inspect().logical_unit_count.set(count as u64);
     }
+
+    pub fn sync_power_inspect(&self, state: PowerState) {
+        let (mode, cond, link) = state.device_and_link_states();
+        let inspect = self.inspect();
+        inspect.power_condition.set(cond as u64);
+        inspect.link_state.set(link as u64);
+        inspect.b_current_power_mode.set(mode as u64);
+        inspect.power_suspended.set(state != PowerState::Active);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use diagnostics_assertions::assert_data_tree;
+    use diagnostics_assertions::{AnyProperty, assert_data_tree};
     use fidl::endpoints::create_endpoints;
     use fuchsia_inspect as inspect;
     use futures::StreamExt;
@@ -452,7 +621,7 @@ mod tests {
     use crate::testing::fake_ufs::{CAP_AUTO_HIBERNATE_SUPPORT, hcs_power_mode_status};
     use crate::testing::{
         POWER_MODE_CHANGE_UIC_COMMANDS_G4, create_test_processor, fake_uic_device,
-        link_capabilities,
+        link_capabilities, ufs_histogram_samples,
     };
 
     #[fuchsia::test]
@@ -519,6 +688,55 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn test_request_gap_histogram_records_gaps_between_doorbells() {
+        use fuchsia_inspect::reader::{ArrayContent, Property};
+
+        let (_mmio_vmo, processor) = create_test_processor();
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        processor.record_inspect(&ufs_node);
+        // The first doorbell has no earlier doorbell; the next three record gaps of 0 us, 3 us,
+        // and 2^26 us (overflow).
+        let start = zx::MonotonicInstant::get();
+        for offset_us in [0, 0, 3, 3 + (1 << 26)] {
+            let now = start + zx::MonotonicDuration::from_micros(offset_us);
+            processor.io_stats().on_request_submitted(now);
+        }
+        inspector.root().record(ufs_node);
+        let hierarchy = inspect::reader::read(&inspector).await.unwrap();
+        assert_eq!(ufs_histogram_samples(&hierarchy, "request_gap_us"), 3);
+        match hierarchy.get_child("ufs").and_then(|n| n.get_property("request_gap_us")) {
+            Some(Property::UintArray(_, ArrayContent::ExponentialHistogram(hist))) => {
+                assert_eq!(hist.floor, 0);
+                assert_eq!(hist.initial_step, 1);
+                assert_eq!(hist.step_multiplier, 2);
+                assert_eq!(hist.size, REQUEST_GAP_BUCKETS + 1);
+                let non_zero: Vec<(usize, u64)> = match &hist.indexes {
+                    Some(idxs) => idxs.iter().copied().zip(hist.counts.iter().copied()).collect(),
+                    None => hist
+                        .counts
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|&(_, count)| count > 0)
+                        .collect(),
+                };
+                // Index 0 is underflow (< 0), index 1 is [0, 1), index 3 is [2, 4), and index 28
+                // (`REQUEST_GAP_BUCKETS`) is overflow ([2^26, u64::MAX)).
+                assert_eq!(non_zero, vec![(1, 1), (3, 1), (REQUEST_GAP_BUCKETS, 1)]);
+            }
+            other => panic!("unexpected request_gap_us property: {other:?}"),
+        }
+
+        // Verify a 0 ns timestamp is distinct from `NO_DOORBELL_NS` (`u64::MAX`).
+        let zero_stats = BlockIoStats::default();
+        zero_stats.on_request_submitted(zx::MonotonicInstant::from_nanos(0));
+        zero_stats.on_request_submitted(zx::MonotonicInstant::from_nanos(0));
+        // ORDERING: single-threaded unit test.
+        assert_eq!(zero_stats.request_gap_buckets[0].load(Ordering::Relaxed), 1);
+    }
+
+    #[fuchsia::test]
     async fn test_inspect_hierarchy_recording() {
         let (mmio_vmo, processor) = create_test_processor();
         processor.controller().with_mmio(|mmio| {
@@ -554,6 +772,13 @@ mod tests {
 
         assert_data_tree!(inspector, root: {
             ufs: {
+                power_suspended: false,
+                power_step: "idle",
+                suspend_failures: 0u64,
+                link_vote_error_count: 0u64,
+                suspend_latency_us: AnyProperty,
+                wake_latency_us: AnyProperty,
+                request_gap_us: AnyProperty,
                 version: {
                     major_version_number: 4u64,
                     minor_version_number: 0u64,
@@ -572,6 +797,7 @@ mod tests {
                 uic_error_count: 0u64,
                 fatal_error_count: 0u64,
                 auto_hibern8_error_count: 0u64,
+                missed_interrupt_count: 0u64,
                 "block.read.count": 1u64,
                 "block.write.count": 1u64,
                 "block.flush.count": 1u64,
@@ -580,6 +806,11 @@ mod tests {
                 "block.write.kib": 4u64,
                 "block.flush.kib": 0u64,
                 "block.trim.kib": 16u64,
+                client_io_gated: false,
+                blocked_reservers: 0u64,
+                blocked_on_admission: 0u64,
+                inflight_io: 0u64,
+                free_mask: AnyProperty,
                 timeout_mask: 0u64,
                 controller: {
                     max_transfer_bytes: MAX_TRANSFER_BYTES,
@@ -620,6 +851,9 @@ mod tests {
                         user_space_configuration_option: 0u64,
                         write_booster_dedicated_lu: 0u64,
                         write_booster_buffer_size_in_bytes: 0u64,
+                    },
+                    write_protect: {
+                        is_power_on_write_protect_enabled: false,
                     },
                 },
             }

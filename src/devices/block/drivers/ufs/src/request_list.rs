@@ -2,8 +2,32 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! UTP Transfer Request Descriptor (UTRD) layout, the UTRL, and per-slot request state (UFSHCI
-//! 3.0/4.0 section 6.1.1).
+//! UTP transfer request slots: the descriptor layout, their DMA buffers, and the state that
+//! submitters, the interrupt thread, the timeout task, and power transitions share.
+//!
+//! This module holds data and its invariants. It takes no lock and touches no register.
+//! [`TransferRequestProcessor`](crate::transfer_request_processor::TransferRequestProcessor)
+//! owns the one [`RequestList`] behind its `request_list` mutex (lock 3 in the order at the top
+//! of `lib.rs`). It makes every slot, mask, and deadline change, and it programs the list
+//! registers and the doorbell through [`UfsController`](crate::controller::UfsController).
+//! [`PowerGuard`](crate::power::PowerGuard) records the power state through
+//! [`Requests`](crate::transfer_request_processor::Requests), the locked view of this list.
+//!
+//! Contents:
+//!
+//! - The UTP Transfer Request Descriptor ([`TransferRequestDescriptor`], UFSHCI 4.0 section
+//!   6.1.1) and the DMA buffers the host controller reads and writes: the UTP Transfer Request
+//!   List (UTRL) and one UTP Command Descriptor (UCD) per slot. Dropping the list never unpins
+//!   them. Only [`RequestList::unpin_all_descriptors`] does, once the controller has stopped.
+//! - Per-slot state ([`RequestSlot`]): the [`SlotState`] lifecycle, where the completion goes,
+//!   the pinned client pages (`zx::Pmt`), and the deadline that the timeout task watches.
+//! - Summary masks (free, scheduled, timeout) that mirror the slot states, so idle checks,
+//!   completion scans, and Inspect read one word instead of walking every slot.
+//! - List-wide state that must change in the same critical section as a slot reservation:
+//!   whether submissions are closing or stopped, the wakers of async tasks waiting for a slot or
+//!   admission, and the driver's power state ([`DevicePowerState`]). A submitter checks admission
+//!   and registers as a waiter under the lock that a power transition takes to close admission,
+//!   so neither can miss the other.
 
 use crate::UfsError;
 use crate::constants::{
@@ -13,6 +37,7 @@ use crate::constants::{
 };
 use crate::dma_buffer::ContiguousDmaBuffer;
 use crate::inspect::BlockIoOp;
+use crate::power::{DevicePowerState, PowerHeld};
 use crate::transfer_request_processor::{IoCompletion, ReadBack};
 use static_assertions::const_assert_eq;
 use std::mem::size_of;
@@ -275,9 +300,11 @@ pub struct RequestList {
     armed_deadline: Option<zx::MonotonicInstant>,
     /// Tasks to wake when any slot is released (async I/O and admin reservations).
     slot_wakers: Vec<Waker>,
-    /// Threads blocked in a synchronous I/O slot reservation due to slot exhaustion; the
-    /// condition variable is signalled on slot release while this is non-zero.
-    blocked_reservers: usize,
+    /// The driver's power state, which decides client IO admission.
+    ///
+    /// Kept under this lock so submitters check admission and register as waiters atomically;
+    /// only `PowerGuard` changes it.
+    power: DevicePowerState,
 }
 
 impl RequestList {
@@ -317,7 +344,7 @@ impl RequestList {
             stopped: false,
             armed_deadline: None,
             slot_wakers: Vec::new(),
-            blocked_reservers: 0,
+            power: DevicePowerState::ACTIVE,
         })
     }
 
@@ -358,6 +385,11 @@ impl RequestList {
         self.scheduled_mask | self.timeout_mask
     }
 
+    /// Returns whether new reservations have been closed by `close_submissions`.
+    pub fn is_closing(&self) -> bool {
+        self.closing
+    }
+
     /// Marks new reservations closed.
     pub fn begin_closing(&mut self) {
         self.closing = true;
@@ -390,19 +422,14 @@ impl RequestList {
         self.armed_deadline = deadline;
     }
 
-    /// Returns the number of synchronous submitters currently blocked waiting for a free I/O slot.
-    pub fn blocked_reservers(&self) -> usize {
-        self.blocked_reservers
+    /// Returns the driver's power state.
+    pub fn power(&self) -> DevicePowerState {
+        self.power
     }
 
-    /// Increments the count of synchronous submitters blocked on I/O slot exhaustion.
-    pub fn inc_blocked_reservers(&mut self) {
-        self.blocked_reservers += 1;
-    }
-
-    /// Decrements the count of synchronous submitters blocked on I/O slot exhaustion.
-    pub fn dec_blocked_reservers(&mut self) {
-        self.blocked_reservers -= 1;
+    /// Records the driver's power state.
+    pub fn set_power(&mut self, _held: &mut PowerHeld, power: DevicePowerState) {
+        self.power = power;
     }
 
     /// Registers `waker` to be woken when a slot is released, unless an equivalent waker is

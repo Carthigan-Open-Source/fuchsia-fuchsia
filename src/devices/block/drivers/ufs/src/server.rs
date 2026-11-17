@@ -111,8 +111,8 @@ impl<M: Mmio> UfsServer<M> {
     }
 
     /// Issues a flag query; write opcodes on protected flags are rejected locally, and allowed
-    /// flag mutations serialize on `write_lock` so concurrent clients cannot clobber cached
-    /// [`DeviceFlags`] state.
+    /// flag mutations serialize on `write_lock` while holding a client transaction guard so
+    /// concurrent clients and suspend transitions cannot clobber cached [`DeviceFlags`] state.
     async fn handle_flag_query(
         &self,
         flag: fufs::Flag,
@@ -125,6 +125,11 @@ impl<M: Mmio> UfsServer<M> {
         }
         let (index, selector) = Self::index_and_selector(flag.identifier.as_ref());
         let req = QueryUpiu::new(opcode, flag_type.into_primitive(), index, selector);
+        let _tx_guard = self
+            .processor
+            .begin_client_transaction()
+            .await
+            .map_err(|_| fufs::QueryErrorCode::GeneralFailure)?;
         if opcode == QueryOpcode::ReadFlag {
             let resp = self.send_query(&req).await?;
             return Ok(resp.flag_value() as u8);
@@ -157,6 +162,11 @@ impl<M: Mmio> UfsServer<M> {
         let length = descriptor.length.unwrap_or(MAX_DESCRIPTOR_LENGTH);
         let req =
             QueryUpiu::read_descriptor_raw(desc_type.into_primitive(), index, selector, length);
+        let _tx_guard = self
+            .processor
+            .begin_client_transaction()
+            .await
+            .map_err(|_| fufs::QueryErrorCode::GeneralFailure)?;
         let resp = self.send_query(&req).await?;
         let actual_length = resp.length.get().min(length) as usize;
         Ok(resp.command_data[..actual_length].to_vec())
@@ -167,6 +177,11 @@ impl<M: Mmio> UfsServer<M> {
         let (index, selector) = Self::index_and_selector(attr.identifier.as_ref());
         let req =
             QueryUpiu::new(QueryOpcode::ReadAttribute, attr_type.into_primitive(), index, selector);
+        let _tx_guard = self
+            .processor
+            .begin_client_transaction()
+            .await
+            .map_err(|_| fufs::QueryErrorCode::GeneralFailure)?;
         self.send_query(&req).await.map(|resp| resp.value())
     }
 
@@ -185,6 +200,11 @@ impl<M: Mmio> UfsServer<M> {
         let (index, selector) = Self::index_and_selector(attr.identifier.as_ref());
         let req =
             QueryUpiu::write_attribute_raw(attr_type.into_primitive(), index, selector, value);
+        let _tx_guard = self
+            .processor
+            .begin_client_transaction()
+            .await
+            .map_err(|_| fufs::QueryErrorCode::GeneralFailure)?;
         let _write = self.write_lock.lock().await;
         self.send_query(&req).await?;
         self.flags.set_boot_lun_en(value);
@@ -236,6 +256,8 @@ impl<M: Mmio> UfsServer<M> {
                 DataTransfer::read(data, 0, length)
             }
         };
+        let _tx_guard =
+            self.processor.begin_client_transaction().await.map_err(zx::Status::from)?;
         self.processor.send_scsi_command(lun, cdb, Some(transfer)).await.map_err(|e| {
             warn!(lun, mode, buffer_id, length, err:% = e; "transfer_buffer SCSI command failed");
             zx::Status::from(e)
@@ -341,12 +363,18 @@ impl<M: Mmio> UfsServer<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controller::RegisterAccess;
     use crate::device_manager::DeviceManager;
+    use crate::power::{PowerControl, PowerState};
+    use crate::query::{Attribute, RefClkFreq};
     use crate::quirks::HostQuirks;
+    use crate::registers::PowerModeStatus;
     use crate::scsi::ScsiStatus;
+    use crate::testing::fake_ufs::hcs_power_mode_status;
     use crate::testing::{
-        OCS_SUCCESS, PAGE_SIZE, TestProcessor, answer_queries, create_test_processor, fake_utp,
-        scsi_response, wait_for_any_doorbell,
+        OCS_SUCCESS, PAGE_SIZE, POWER_MODE_CHANGE_UIC_COMMANDS_G4, TestProcessor, answer_queries,
+        create_test_processor, fake_uic_device, fake_utp, link_capabilities, scsi_response,
+        wait_async, wait_for_any_doorbell,
     };
     use crate::upiu::{CommandUpiu, UpiuTransactionCode};
     use diagnostics_assertions::assert_data_tree;
@@ -593,7 +621,7 @@ mod tests {
         let flags = Arc::clone(device_manager.flags());
         let (client, _server_task) = serve_ufs_with_flags(processor, Arc::clone(&flags));
 
-        let hardware = answer_queries(utp, 5, |response| {
+        let hardware = answer_queries(utp, 7, |response| {
             response.value = U32::new(u32::from(response.opcode == QueryOpcode::SetFlag as u8));
         });
         let flag =
@@ -617,6 +645,13 @@ mod tests {
                 },
             },
         });
+
+        let wb_flag =
+            fufs::Flag { type_: Some(fufs::FlagType::WriteBoosterEn), ..Default::default() };
+        assert_eq!(client.set_flag(&wb_flag).await.unwrap(), Ok(1));
+        assert!(flags.wb_enabled());
+        assert_eq!(client.clear_flag(&wb_flag).await.unwrap(), Ok(0));
+        assert!(!flags.wb_enabled());
 
         // With LU-dedicated WriteBooster on LUN 1, client WriteBooster flag writes targeting LUN 0
         // do not clobber the cached/Inspect state for LUN 1, whereas writes targeting LUN 1 update
@@ -659,6 +694,113 @@ mod tests {
                 },
             },
         });
+        hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_ufs_server_queues_queries_and_buffers_across_sleep_and_power_down() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let utp = fake_utp(&mmio_vmo, &processor);
+        let mgr = DeviceManager::new(HostQuirks::default());
+        let (client, _server_task) =
+            serve_ufs_with_flags(Arc::clone(&processor), Arc::clone(mgr.flags()));
+        let power = PowerControl::new(mgr, Arc::clone(&processor), None, ());
+        let mut guard = power.lock().await;
+
+        let hardware = thread::spawn(move || {
+            let mut utp = utp;
+            // Phase 1 (SystemSleep): ReadDescriptor + SetFlag(BackgroundOpsEn) + ReadBuffer.
+            let slot = wait_for_any_doorbell(&utp);
+            let mut resp: QueryUpiu = utp.request(slot);
+            resp.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
+            resp.length = U16::new(4);
+            resp.command_data[..4].copy_from_slice(&[4, 0, 0x11, 0x22]);
+            utp.complete(slot, resp.as_bytes(), OCS_SUCCESS);
+
+            let slot = wait_for_any_doorbell(&utp);
+            let mut resp: QueryUpiu = utp.request(slot);
+            resp.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
+            resp.value = U32::new(1);
+            utp.complete(slot, resp.as_bytes(), OCS_SUCCESS);
+
+            let slot = wait_for_any_doorbell(&utp);
+            let cmd: CommandUpiu = utp.request(slot);
+            assert_eq!(cmd.cdb[0], ScsiOpcode::ReadBuffer as u8);
+            utp.complete(
+                slot,
+                scsi_response(slot, ScsiStatus::Good.as_u8()).as_bytes(),
+                OCS_SUCCESS,
+            );
+
+            // Phase 2 (PowerDown): ReadFlag + ReadAttribute + WriteAttribute(BootLunEn) +
+            // WriteBuffer.
+            for val in [1u32, 0x55, 2] {
+                let slot = wait_for_any_doorbell(&utp);
+                let mut resp: QueryUpiu = utp.request(slot);
+                resp.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
+                resp.value = U32::new(val);
+                utp.complete(slot, resp.as_bytes(), OCS_SUCCESS);
+            }
+            let slot = wait_for_any_doorbell(&utp);
+            let cmd: CommandUpiu = utp.request(slot);
+            assert_eq!(cmd.cdb[0], ScsiOpcode::WriteBuffer as u8);
+            utp.complete(
+                slot,
+                scsi_response(slot, ScsiStatus::Good.as_u8()).as_bytes(),
+                OCS_SUCCESS,
+            );
+        });
+
+        // 1. SystemSleep: client requests wait on client IO admission, then complete once the
+        //    device returns to Active.
+        guard.set_state(PowerState::SystemSleep, false);
+        let desc = fufs::Descriptor {
+            type_: Some(fufs::DescriptorType::Device),
+            length: Some(4),
+            ..Default::default()
+        };
+        let bkop_flag =
+            fufs::Flag { type_: Some(fufs::FlagType::BackgroundOpsEn), ..Default::default() };
+        let vmo = || zx::Vmo::create(PAGE_SIZE).unwrap();
+        let mut sleep_fut = Box::pin(async {
+            assert_eq!(client.read_descriptor(&desc).await.unwrap(), Ok(vec![4, 0, 0x11, 0x22]));
+            assert_eq!(client.set_flag(&bkop_flag).await.unwrap(), Ok(1));
+            assert_eq!(
+                client.read_buffer(0, fscsi::ReadBufferMode::Data, 0, 0, 4, vmo()).await.unwrap(),
+                Ok(())
+            );
+        });
+        assert!(poll!(sleep_fut.as_mut()).is_pending());
+        assert!(wait_async(|| processor.requests().blocked_on_admission() == 1).await);
+
+        guard.set_state(PowerState::Active, false);
+        sleep_fut.await;
+
+        // 2. PowerDown: client queries and WriteBuffer wait on client IO admission while the
+        //    controller is powered off rather than failing immediately.
+        guard.set_state(PowerState::PowerDown, false);
+        assert_eq!(processor.stop_for_power_down(guard.held_mut()).await, Ok(()));
+        assert_eq!(guard.register_access(), RegisterAccess::Off);
+
+        let boot_attr =
+            fufs::Attribute { type_: Some(fufs::AttributeType::BootLunEn), ..Default::default() };
+        let mut pd_fut = Box::pin(async {
+            assert_eq!(client.read_flag(&bkop_flag).await.unwrap(), Ok(1));
+            assert_eq!(client.read_attribute(&boot_attr).await.unwrap(), Ok(0x55));
+            assert_eq!(client.write_attribute(&boot_attr, 2).await.unwrap(), Ok(()));
+            assert_eq!(
+                client.write_buffer(0, fscsi::WriteBufferMode::Data, 0, 0, 4, vmo()).await.unwrap(),
+                Ok(())
+            );
+        });
+        assert!(poll!(pd_fut.as_mut()).is_pending());
+        assert!(wait_async(|| processor.requests().blocked_on_admission() == 1).await);
+
+        assert_eq!(processor.controller().reset_and_enable().await, Ok(()));
+        assert_eq!(processor.reinit_after_power_down(guard.held_mut()), Ok(()));
+        guard.set_state(PowerState::Active, false);
+        pd_fut.await;
+
         hardware.join().unwrap();
     }
 
@@ -713,10 +855,18 @@ mod tests {
         let hold = held_server.write_lock.lock().await;
         let mut clear_fut = Box::pin(client1.clear_flag(&flag));
         assert!(poll!(clear_fut.as_mut()).is_pending());
+        assert!(wait_async(|| processor.requests().has_inflight_work()).await);
+        // The in-flight client write holds a transaction guard even while waiting on `write_lock`,
+        // so `drain_inflight` waits until both the query and cache update finish.
+        let mut drain_fut =
+            Box::pin(processor.drain_inflight(zx::MonotonicDuration::from_seconds(5)));
+        assert!(poll!(drain_fut.as_mut()).is_pending());
         assert_eq!(client2.read_flag(&flag).await.unwrap(), Ok(1));
         assert!(poll!(clear_fut.as_mut()).is_pending());
+        assert!(poll!(drain_fut.as_mut()).is_pending());
         drop(hold);
         assert_eq!(clear_fut.await.unwrap(), Ok(0));
+        assert_eq!(drain_fut.await, Ok(()));
 
         let boot_attr =
             fufs::Attribute { type_: Some(fufs::AttributeType::BootLunEn), ..Default::default() };
@@ -725,6 +875,81 @@ mod tests {
             controller: contains {
                 attributes: contains {
                     bBootLunEn: 2u64,
+                },
+            },
+        });
+        hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_ufs_server_preserves_cleared_wb_hibernate_flush_across_power_down() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let utp = fake_utp(&mmio_vmo, &processor);
+        let inspector = Inspector::default();
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.init_inspect(inspector.root());
+        mgr.flags().set(fufs::FlagType::WriteBoosterEn, true);
+        mgr.flags().set(fufs::FlagType::WriteBoosterBufferFlushHibernate, true);
+        let (client, _server_task) =
+            serve_ufs_with_flags(Arc::clone(&processor), Arc::clone(mgr.flags()));
+        let power = PowerControl::new(mgr, Arc::clone(&processor), None, ());
+        let mut guard = power.lock().await;
+
+        let hardware = thread::spawn(move || {
+            let mut utp = utp;
+            let slot = wait_for_any_doorbell(&utp);
+            let mut resp: QueryUpiu = utp.request(slot);
+            assert_eq!(resp.opcode, QueryOpcode::ClearFlag as u8);
+            resp.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
+            resp.value = U32::new(0);
+            utp.complete(slot, resp.as_bytes(), OCS_SUCCESS);
+
+            // PowerDown restore_config: ReadAttribute(RefClkFreq = 38.4MHz),
+            // WriteAttribute(ActiveIccLevel), then SetFlag(WriteBoosterEn) ONLY (must NOT
+            // re-set WbBufferFlushDuringHibernate).
+            let slot = wait_for_any_doorbell(&utp);
+            let mut resp: QueryUpiu = utp.request(slot);
+            assert_eq!(resp.opcode, QueryOpcode::ReadAttribute as u8);
+            resp.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
+            resp.value = U32::new(RefClkFreq::Freq38_4MHz as u32);
+            utp.complete(slot, resp.as_bytes(), OCS_SUCCESS);
+
+            let slot = wait_for_any_doorbell(&utp);
+            let mut resp: QueryUpiu = utp.request(slot);
+            assert_eq!(resp.opcode, QueryOpcode::WriteAttribute as u8);
+            assert_eq!(resp.idn, Attribute::ActiveIccLevel as u8);
+            resp.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
+            utp.complete(slot, resp.as_bytes(), OCS_SUCCESS);
+
+            let slot = wait_for_any_doorbell(&utp);
+            let mut resp: QueryUpiu = utp.request(slot);
+            assert_eq!(resp.opcode, QueryOpcode::SetFlag as u8);
+            resp.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
+            resp.value = U32::new(1);
+            utp.complete(slot, resp.as_bytes(), OCS_SUCCESS);
+        });
+
+        let wb_hib = fufs::Flag {
+            type_: Some(fufs::FlagType::WriteBoosterBufferFlushHibernate),
+            ..Default::default()
+        };
+        assert_eq!(client.clear_flag(&wb_hib).await.unwrap(), Ok(0));
+
+        let uic = fake_uic_device(
+            &mmio_vmo,
+            hcs_power_mode_status(PowerModeStatus::PowerLocal),
+            POWER_MODE_CHANGE_UIC_COMMANDS_G4,
+            link_capabilities(4, 4),
+        );
+        guard.set_state(PowerState::PowerDown, false);
+        assert_eq!(guard.restore_config().await, Ok(()));
+        uic.join().unwrap();
+        guard.set_state(PowerState::Active, false);
+        assert_data_tree!(inspector, root: contains {
+            controller: contains {
+                writebooster: contains {
+                    is_write_booster_enabled: true,
+                    writebooster_buffer_flush_during_hibernate: false,
                 },
             },
         });

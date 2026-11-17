@@ -11,6 +11,8 @@
 pub const AUTO_HIBERNATE_TIMER_US: u32 = 2000;
 /// Tag identifying the UFS bandwidth vote on the `fuchsia.hardware.interconnect` path.
 pub const INTERCONNECT_TAG_UFS: u32 = u32::from_be_bytes(*b"UFS ");
+// TODO(https://fxbug.dev/578184694): Scale the active interconnect bandwidth vote from the
+// negotiated UniPro gear/lane rate instead of voting a fixed static ceiling.
 /// Average bandwidth voted on the interconnect path while the device is `Active`.
 pub const INTERCONNECT_AVG_BANDWIDTH_BPS: u64 = 2_000_000_000;
 /// Peak bandwidth voted on the interconnect path while the device is `Active`: two lanes at
@@ -31,6 +33,9 @@ pub const PCI_INSTANCE: &str = "pci";
 /// Number of `TEST UNIT READY` attempts per LU during bring-up. The first command after a reset
 /// or power-on fails with `UNIT ATTENTION`, which the retry clears (UFS 3.1/4.0 section 11.3.1).
 pub const TEST_UNIT_READY_ATTEMPTS: u32 = 3;
+/// Power level of the framework-managed UFS power element that keeps the device fully on;
+/// registered with `CpuElementManager` so the CPU execution state depends on it.
+pub const POWER_LEVEL_ON: u8 = 1;
 /// Scheduler role applied to the driver executor and block session threads.
 pub const WORKER_SCHEDULER_ROLE: &str = "fuchsia.devices.storage.ufs.worker";
 /// Dedicated scheduler role applied to the interrupt worker threads so completion notifications
@@ -48,11 +53,13 @@ pub const HOST_CONTROLLER_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration
 /// Minimum interval between ISR error log/register-dump bursts so a noisy or stuck UniPro link
 /// cannot saturate the interrupt worker thread while atomic Inspect counters continue counting.
 pub const ISR_ERROR_LOG_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
-/// Number of `DME_LINKSTARTUP` attempts before bring-up or recovery gives up (UFSHCI 3.0/4.0
-/// section 7.1.1 allows the first attempt to fail while the device is still booting).
+/// Number of `DME_LINKSTARTUP` attempts before bring-up or `PowerDown` resume gives up (UFSHCI
+/// 4.0 section 7.1.1 allows the first attempt to fail while the device is still booting).
 pub const LINK_STARTUP_ATTEMPTS: u32 = 3;
 /// Delay between [`LINK_STARTUP_ATTEMPTS`] so the device can finish its own link startup.
 pub const LINK_STARTUP_RETRY_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(10);
+/// `AHIT` value that disables auto-hibernate (timer value 0, UFSHCI 4.0 section 5.2.7).
+pub const AUTO_HIBERNATE_DISABLED: u32 = 0;
 /// Largest `AHIT.AH8ITV` (10-bit idle timer value, UFSHCI 3.0 section 5.2.5).
 pub const AUTO_HIBERNATE_MAX_TIMER_VALUE: u32 = 0x3FF;
 /// Largest `AHIT.TS` timer scale (`5` selects 100 ms steps, UFSHCI 3.0 section 5.2.5).
@@ -69,6 +76,11 @@ pub const UIC_DATA_LINK_LAYER_PA_INIT_ERROR: u32 = 1 << 13;
 pub const MAX_REQUEST_LIST_SIZE: u8 = 64;
 /// Transfer slots in single-doorbell mode: one per `UTRLDBR` bit (UFSHCI 3.0/4.0 section 5.4.3).
 pub const SDB_SLOTS: usize = 32;
+
+/// Power-of-two buckets in the `request_gap_us` Inspect histogram.
+///
+/// Bucket 27 starts at `2^26` us (about 67 s), well above every low-power timer.
+pub const REQUEST_GAP_BUCKETS: usize = 28;
 /// Slot reserved for Admin/Query UPIUs so block I/O cannot starve control commands.
 pub const ADMIN_SLOT: u8 = (SDB_SLOTS - 1) as u8;
 /// `UTRD.CT` command type for UFS storage commands (UFSHCI 3.0/4.0 section 6.1.1).
@@ -283,6 +295,18 @@ pub const DEVICE_INIT_POLL_INTERVAL: zx::MonotonicDuration =
 /// Time allowed for `HCS.UPMCRS` to report the outcome of a `PA_PWRMode` change (UFSHCI 3.0/4.0
 /// sections 5.3.1, 5.3.2, and 5.3.3).
 pub const POWER_MODE_CHANGE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
+/// Time limit for each wait in a link hibernate transition: for the controller to accept a UIC
+/// command (`HCS.UCRDY`, UFSHCI 4.0 section 5.3.4), and for `DME_HIBERNATE_ENTER` or
+/// `DME_HIBERNATE_EXIT` to complete (`IS.UHES` / `IS.UHXS`, section 5.3.1).
+pub const HIBERNATE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
+/// Time the suspend drain waits beyond the command timeout, so that a stuck command times out
+/// before the drain gives up.
+pub const DRAIN_INFLIGHT_MARGIN: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);
+/// Wait before the first warning that an external power step is stalled. Normal calls finish in
+/// well under one second.
+pub const POWER_STEP_STALL_WARN: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
+/// Interval between later stall warnings for the same step.
+pub const POWER_STEP_STALL_REPEAT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(30);
 /// Settle time after a power mode change on Intel hosts before the link is probed to clear
 /// pending DME errors.
 pub const INTEL_POST_POWER_MODE_DELAY: zx::MonotonicDuration =
@@ -319,6 +343,12 @@ pub const LUN_SCAN_COUNT_32: u8 = 32;
 
 // --- SCSI command set, sense, and RPMB constants (SPC-4 / SBC-3 / UFS 3.1/4.0 sec 11 - 12) ---
 
+/// UPIU LUN of the UFS Device well-known LU, the target of `START STOP UNIT` power transitions
+/// (UFS 4.0 section 10.8.5, Table 10.64).
+pub const UFS_DEVICE_WLUN: u8 = 0xD0;
+/// Bit position of `POWER CONDITION` in `START STOP UNIT` CDB byte 4 (UFS 4.0 section
+/// 11.3.10).
+pub const START_STOP_POWER_CONDITION_SHIFT: u8 = 4;
 /// Mask of the sense data `RESPONSE CODE` in byte 0; bit 7 is `VALID` (SPC-4 section 4.5).
 pub const SENSE_RESPONSE_CODE_MASK: u8 = 0x7F;
 /// Sense `RESPONSE CODE` for fixed-format current errors (SPC-4 section 4.5.3).

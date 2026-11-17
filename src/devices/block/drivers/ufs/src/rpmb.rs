@@ -233,6 +233,11 @@ impl<M: Mmio> UfsRpmbServer<M> {
         }
 
         let staging_vmo = self.staging_vmo.lock().await;
+        // Hold one transaction guard across the entire SECURITY PROTOCOL OUT + IN sequence: UFS
+        // 4.0 section 12.4 stages the response to OUT in volatile RPMB state until IN reads it
+        // back, so suspend/PowerDown must wait for IN to finish rather than splitting the pair.
+        let _tx_guard =
+            self.processor.begin_client_transaction().await.map_err(zx::Status::from)?;
 
         // 1. Transmit tx_frames via SCSI SECURITY PROTOCOL OUT (0xB5) in chunks of up to
         //    max_frames_per_transfer frames (2 frames = 1 KiB).
@@ -297,17 +302,20 @@ impl<M: Mmio> UfsRpmbServer<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::power::{PowerControl, PowerState};
     use crate::query::QueryUpiu;
     use crate::scsi::ScsiStatus;
     use crate::testing::fake_ufs::{FakeMmio, FakeUfs};
     use crate::testing::{
         OCS_SUCCESS, PAGE_SIZE, create_test_device_manager, create_test_processor, fake_utp,
-        scsi_response, wait_for_any_doorbell,
+        scsi_response, wait_async, wait_for_any_doorbell,
     };
     use crate::upiu::{CommandUpiu, UpiuTransactionCode};
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_mem::Range;
     use fuchsia_async as fasync;
+    use futures::poll;
+    use std::sync::mpsc as sync_mpsc;
     use std::thread;
     use zerocopy::IntoBytes;
 
@@ -429,5 +437,122 @@ mod tests {
         assert_eq!(in_len, 2 * RPMB_FRAME_SIZE as u32);
         drop(proxy);
         server_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_rpmb_paired_out_in_parks_on_resume_and_drains_atomically_before_suspend() {
+        let mut fake_ufs = FakeUfs::new();
+        fake_ufs.geometry_desc.rpmb_read_write_size = 4;
+        let (mmio_vmo, processor) = create_test_processor();
+        let device_manager = create_test_device_manager(&fake_ufs);
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+
+        let (out1_seen_tx, out1_seen_rx) = sync_mpsc::channel();
+        let (allow_in_tx, allow_in_rx) = sync_mpsc::channel();
+
+        let hardware = thread::spawn(move || {
+            // 1. Answer the initial RPMB Unit Descriptor query.
+            let slot = wait_for_any_doorbell(&utp);
+            let mut query_resp: QueryUpiu = utp.request(slot);
+            query_resp.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
+            query_resp.header.response = 1;
+            utp.complete(slot, query_resp.as_bytes(), OCS_SUCCESS);
+
+            // 2. Request A waits for client IO admission to open before issuing OUT + IN.
+            for expected_op in [ScsiOpcode::SecurityProtocolOut, ScsiOpcode::SecurityProtocolIn] {
+                let slot = wait_for_any_doorbell(&utp);
+                let cmd: CommandUpiu = utp.request(slot);
+                assert_eq!(cmd.header.lun, RPMB_LUN);
+                assert_eq!(cmd.cdb[0], expected_op as u8);
+                utp.complete(
+                    slot,
+                    scsi_response(slot, ScsiStatus::Good.as_u8()).as_bytes(),
+                    OCS_SUCCESS,
+                );
+            }
+
+            // 3. Request B starts while Active; suspend begins between OUT and IN, so IN must
+            //    bypass paused client IO rather than deadlocking the in-flight drain.
+            let slot = wait_for_any_doorbell(&utp);
+            let cmd: CommandUpiu = utp.request(slot);
+            assert_eq!(cmd.cdb[0], ScsiOpcode::SecurityProtocolOut as u8);
+            utp.complete(
+                slot,
+                scsi_response(slot, ScsiStatus::Good.as_u8()).as_bytes(),
+                OCS_SUCCESS,
+            );
+            out1_seen_tx.send(()).unwrap();
+
+            let slot = wait_for_any_doorbell(&utp);
+            let cmd: CommandUpiu = utp.request(slot);
+            assert_eq!(cmd.cdb[0], ScsiOpcode::SecurityProtocolIn as u8);
+            allow_in_rx.recv().unwrap();
+            utp.complete(
+                slot,
+                scsi_response(slot, ScsiStatus::Good.as_u8()).as_bytes(),
+                OCS_SUCCESS,
+            );
+        });
+
+        let server =
+            Arc::new(UfsRpmbServer::new(&device_manager, Arc::clone(&processor)).await.unwrap());
+        let power = PowerControl::new(device_manager, Arc::clone(&processor), None, ());
+        let mut guard = power.lock().await;
+        let (proxy, stream) = create_proxy_and_stream::<frpmb::RpmbMarker>();
+        let server_task = fasync::Task::local(server.serve(stream));
+
+        // Part A: A request arriving during system sleep waits on client IO admission without
+        // reserving a transfer slot.
+        guard.set_state(PowerState::SystemSleep, false);
+        let req_a = frpmb::Request {
+            tx_frames: Range {
+                vmo: zx::Vmo::create(PAGE_SIZE).unwrap(),
+                offset: 0,
+                size: RPMB_FRAME_SIZE,
+            },
+            rx_frames: Some(Box::new(Range {
+                vmo: zx::Vmo::create(PAGE_SIZE).unwrap(),
+                offset: 0,
+                size: RPMB_FRAME_SIZE,
+            })),
+        };
+        let mut fut_a = Box::pin(proxy.request(req_a));
+        assert!(poll!(fut_a.as_mut()).is_pending());
+        assert!(wait_async(|| processor.requests().blocked_on_admission() == 1).await);
+        assert_eq!(processor.busy_slot_count(), 0);
+        assert!(!processor.requests().has_inflight_work());
+
+        guard.set_state(PowerState::Active, false);
+        assert_eq!(fut_a.await.unwrap(), Ok(()));
+
+        // Part B: If system sleep begins after OUT completes, in-flight draining waits for the
+        // paired IN command to finish so the RPMB request/response pair is not split.
+        let req_b = frpmb::Request {
+            tx_frames: Range {
+                vmo: zx::Vmo::create(PAGE_SIZE).unwrap(),
+                offset: 0,
+                size: RPMB_FRAME_SIZE,
+            },
+            rx_frames: Some(Box::new(Range {
+                vmo: zx::Vmo::create(PAGE_SIZE).unwrap(),
+                offset: 0,
+                size: RPMB_FRAME_SIZE,
+            })),
+        };
+        let req_b_task = fasync::Task::local(async move { proxy.request(req_b).await.unwrap() });
+        fasync::unblock(move || out1_seen_rx.recv().unwrap()).await;
+
+        guard.set_state(PowerState::SystemSleep, false);
+        assert!(processor.requests().has_inflight_work());
+        let mut drain_fut =
+            Box::pin(processor.drain_inflight(zx::MonotonicDuration::from_seconds(2)));
+        assert!(poll!(drain_fut.as_mut()).is_pending());
+
+        allow_in_tx.send(()).unwrap();
+        assert_eq!(req_b_task.await, Ok(()));
+        assert_eq!(drain_fut.await, Ok(()));
+
+        server_task.await;
+        hardware.join().unwrap();
     }
 }

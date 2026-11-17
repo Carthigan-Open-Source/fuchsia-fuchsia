@@ -22,7 +22,7 @@ use mmio::vmo::{VmoMapping, VmoMemory};
 use mmio::{Mmio, MmioError, ReadableRegister, Register, WritableRegister};
 use std::mem::size_of;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use zerocopy::byteorder::big_endian::{U16, U32, U64};
@@ -146,6 +146,8 @@ static SHARED_REGISTER_LOCK: Mutex<()> = Mutex::new(());
 pub struct FakeMmio {
     inner: MmioRegion<VmoMemory>,
     clear_inner: Mutex<MmioRegion<VmoMemory>>,
+    power_domain: Option<Arc<AtomicBool>>,
+    unpowered_accesses: AtomicU32,
     hce_stuck: bool,
     utrlclr_writes: AtomicU32,
     uic_error_reads: AtomicU32,
@@ -159,9 +161,30 @@ impl FakeMmio {
         Self {
             inner: VmoMapping::map(0, size, mapped_vmo).unwrap(),
             clear_inner: Mutex::new(VmoMapping::map(0, size, clear_vmo).unwrap()),
+            power_domain: None,
+            unpowered_accesses: AtomicU32::new(0),
             hce_stuck: false,
             utrlclr_writes: AtomicU32::new(0),
             uic_error_reads: AtomicU32::new(0),
+        }
+    }
+
+    /// Tracks 32-bit MMIO reads/writes issued while `powered` is `false`.
+    pub fn with_power_domain(mut self, powered: Arc<AtomicBool>) -> Self {
+        self.power_domain = Some(powered);
+        self
+    }
+
+    /// Number of 32-bit MMIO accesses issued while the attached power domain was off.
+    pub fn unpowered_accesses(&self) -> u32 {
+        self.unpowered_accesses.load(Ordering::Acquire)
+    }
+
+    fn check_powered(&self) {
+        if let Some(ref powered) = self.power_domain
+            && !powered.load(Ordering::Acquire)
+        {
+            self.unpowered_accesses.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -201,6 +224,7 @@ impl Mmio for FakeMmio {
     }
 
     fn try_load32(&self, offset: usize) -> Result<u32, MmioError> {
+        self.check_powered();
         let val = self.inner.try_load32(offset)?;
         if matches!(
             offset,
@@ -232,6 +256,7 @@ impl Mmio for FakeMmio {
     }
 
     fn try_store32(&mut self, offset: usize, value: u32) -> Result<(), MmioError> {
+        self.check_powered();
         let _guard = SHARED_REGISTER_LOCK.lock();
         let value = match offset {
             HostControllerEnableReg::OFFSET if self.hce_stuck && (value & 1) == 0 => {
