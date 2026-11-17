@@ -14,11 +14,17 @@ exports_files(
     visibility = ["//:__pkg__"],
 )
 
+exports_files(
+    ["debug/zxdb_cli/schema.json"],
+    visibility = ["//scripts/debug/zxdb_cli/shared:__pkg__"],
+)
+
 test_suite(
     name = "host_tests",
     testonly = True,
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//scripts/debug/zxdb_cli/shared:host_tests",
         "//scripts/disable_ctf_tests:host_tests",
         "//scripts/fxtest/python/dataparse:host_tests",
         "//scripts/shac/tests:host_tests",
