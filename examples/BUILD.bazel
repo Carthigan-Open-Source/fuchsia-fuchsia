@@ -33,6 +33,7 @@ test_suite(
         "//examples/power/suspend_config/rust:tests",
         "//examples/rust:rust-examples_test",
         "//examples/rust/cdylib:tests",
+        "//examples/rust/dylib:tests",
         "//examples/rust/rust_static_linking:static_linking_tests",
         "//examples/rust/staticlib:tests",
         "//examples/testing/tools:stdout-test",
