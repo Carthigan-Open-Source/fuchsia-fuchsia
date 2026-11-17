@@ -442,6 +442,10 @@ type CpuEnergyModelOpp = struct {
 
     /// Operating voltage in millivolts (mV).
     voltage_mv uint32;
+
+    /// Static leakage power while clock-gated at this OPP, in microwatts (uW).
+    /// Zero when uncharacterized.
+    static_power_uw uint32;
 };
 
 /// Performance / Power Domain definition for CPU Energy Model.

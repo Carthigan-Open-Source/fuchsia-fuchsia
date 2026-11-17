@@ -464,6 +464,10 @@ typedef struct {
 
   // Operating voltage in millivolts (mV).
   uint32_t voltage_mv;
+
+  // Static leakage power while clock-gated at this OPP, in microwatts (uW).
+  // Zero when uncharacterized.
+  uint32_t static_power_uw;
 } zbi_cpu_energy_model_opp_t;
 
 // Performance / Power Domain definition for CPU Energy Model.
