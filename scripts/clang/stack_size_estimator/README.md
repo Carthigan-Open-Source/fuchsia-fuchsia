@@ -44,7 +44,9 @@ The standard output will be a JSON object containing the global graph nodes, det
       "has_cycles": false,
       "cycles": [],
       "unknown_stack_sizes": [],
-      "uninstrumented_callees": []
+      "uninstrumented_callees": [],
+      "unmatched_indirect_calls": [],
+      "untyped_indirect_calls": []
     }
   ],
   "nodes": {
@@ -55,7 +57,9 @@ The standard output will be a JSON object containing the global graph nodes, det
       "sccId": 0,
       "direct": [12350, 12400],
       "indirect": [],
-      "uninstrumented": []
+      "uninstrumented": [],
+      "unmatched_indirect": [],
+      "untyped_indirect": 0
     }
   },
   "cycles": [
@@ -73,6 +77,8 @@ The standard output will be a JSON object containing the global graph nodes, det
 *   is recursive (`cycles`, `has_cycles`). Each function of a recursive cycle is counted once.
 *   has no stack size entry (`unknown_stack_sizes`), and is counted as 0. Clang omits stack sizes for functions with dynamically sized stack objects. A function's entry is the one at its address.
 *   calls a function that has no call graph information (`uninstrumented_callees`). Calls to functions in other modules have callee address 0.
+*   makes an indirect call of a type that no function in the file has (`unmatched_indirect_calls`, each with the `caller` and the `type_id`). Unless the call graph is incomplete, such a call is dead code that the compiler could not fold away, for example a call through a function pointer that is always null behind a runtime check. `dead_unmatched_indirect_calls` in the configuration declares such calls dead, so that they count as no call: `true` for the whole file, or a list of functions in the form of `exclude_functions` for the unmatched indirect calls of those functions only.
+*   makes an indirect call of unknown type (`untyped_indirect_calls`, the callers), or makes an indirect call while there are potential indirect call targets of unknown type (`unknown_type_indirect_targets`), which any indirect call might reach.
 
 ## Architecture & Core Concepts
 

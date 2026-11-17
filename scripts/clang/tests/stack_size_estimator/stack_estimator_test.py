@@ -240,6 +240,58 @@ class TestCallGraph(unittest.TestCase):
             with self.assertRaises(ValueError):
                 call_graph.single_file(output)
 
+    def test_unmatched_and_untyped_indirect_calls(self) -> None:
+        data = {
+            "CallGraph": [
+                _func(0x10, "f", indirect=[0x1111, 0]),
+                _func(0x20, "g", indirect=[0x2222], type_id=0x2222),
+            ]
+        }
+        _, _, _, adj_list = call_graph.build_call_graph(data, {})
+        # No function has type 0x1111, and type ID 0 is unknown.
+        self.assertEqual(adj_list[0x10]["unmatched_indirect"], [0x1111])
+        self.assertEqual(adj_list[0x10]["untyped_indirect"], 1)
+        self.assertEqual(adj_list[0x20]["unmatched_indirect"], [])
+        self.assertEqual(adj_list[0x20]["untyped_indirect"], 0)
+        self.assertEqual(
+            adj_list[0x20]["indirect"], [{"typeId": 0x2222, "targets": [0x20]}]
+        )
+
+    def test_dead_unmatched_indirect_calls(self) -> None:
+        # An unmatched indirect call that the configuration declares dead
+        # counts as no call; an untyped one is unknown regardless.
+        data = {
+            "CallGraph": [
+                _func(0x10, "f", indirect=[0x1111, 0]),
+                _func(0x20, "g", indirect=[0x1111]),
+            ]
+        }
+        for config, dead in (
+            ({"dead_unmatched_indirect_calls": True}, {0x10, 0x20}),
+            ({"dead_unmatched_indirect_calls": ["g"]}, {0x20}),
+            ({"dead_unmatched_indirect_calls": [{"address": 0x10}]}, {0x10}),
+            ({"dead_unmatched_indirect_calls": []}, set()),
+            ({}, set()),
+        ):
+            _, _, _, adj_list = call_graph.build_call_graph(data, {}, config)
+            for addr in (0x10, 0x20):
+                self.assertEqual(
+                    adj_list[addr]["unmatched_indirect"],
+                    [] if addr in dead else [0x1111],
+                    config,
+                )
+            self.assertEqual(adj_list[0x10]["untyped_indirect"], 1)
+
+    def test_find_unknown_type_targets(self) -> None:
+        data = {
+            "CallGraph": [
+                _func(0x10, "typed", type_id=0x1111, indirect_target=True),
+                _func(0x20, "untyped", indirect_target=True),
+                _func(0x30, "local"),
+            ]
+        }
+        self.assertEqual(call_graph.find_unknown_type_targets(data), [0x20])
+
 
 class TestStackEstimator(unittest.TestCase):
     """Tests for stack_estimator.py."""
@@ -483,6 +535,62 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
         self.assertTrue(main["is_lower_bound"])
         self.assertEqual(main["unknown_stack_sizes"], [2])
         self.assertIsNone(res["nodes"][2]["stack"])
+
+    def test_unmatched_indirect_call_is_lower_bound(self) -> None:
+        res = self.estimate(
+            {"entry_functions": ["main"]},
+            [_func(1, "main", indirect=[0x1111])],
+            [("main", 16)],
+        )
+        (main,) = res["entry_functions"]
+        self.assertTrue(main["is_lower_bound"])
+        self.assertEqual(
+            main["unmatched_indirect_calls"], [{"caller": 1, "type_id": 0x1111}]
+        )
+        self.assertEqual(main["untyped_indirect_calls"], [])
+
+        # Declared dead, the call makes no difference.
+        res = self.estimate(
+            {
+                "entry_functions": ["main"],
+                "dead_unmatched_indirect_calls": True,
+            },
+            [_func(1, "main", indirect=[0x1111])],
+            [("main", 16)],
+        )
+        (main,) = res["entry_functions"]
+        self.assertFalse(main["is_lower_bound"])
+        self.assertEqual(main["unmatched_indirect_calls"], [])
+
+    def test_untyped_indirect_call_is_lower_bound(self) -> None:
+        res = self.estimate(
+            {
+                "entry_functions": ["main"],
+                "dead_unmatched_indirect_calls": True,
+            },
+            [_func(1, "main", [2]), _func(2, "f", indirect=[0])],
+            [("main", 16), ("f", 8)],
+        )
+        (main,) = res["entry_functions"]
+        self.assertTrue(main["is_lower_bound"])
+        self.assertEqual(main["unmatched_indirect_calls"], [])
+        self.assertEqual(main["untyped_indirect_calls"], [2])
+        self.assertEqual(res["nodes"][2]["untyped_indirect"], 1)
+
+    def test_unknown_type_targets_are_lower_bound(self) -> None:
+        res = self.estimate(
+            {"entry_functions": ["main"]},
+            [
+                _func(1, "main", indirect=[0x1111]),
+                _func(2, "t", type_id=0x1111, indirect_target=True),
+                _func(3, "untyped", indirect_target=True),
+            ],
+            [("main", 8), ("t", 8), ("untyped", 8)],
+        )
+        (main,) = res["entry_functions"]
+        self.assertEqual(main["max_stack_usage"], 16)
+        self.assertTrue(main["is_lower_bound"])
+        self.assertEqual(main["unknown_type_indirect_targets"], [3])
 
     def test_ambiguous_entry_function(self) -> None:
         res = self.estimate(

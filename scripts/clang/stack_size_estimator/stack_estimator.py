@@ -165,6 +165,7 @@ def _generate_output_json(
     entry_functions: list[str | dict[str, Any]],
     cyclic_scc_ids: set[int],
     display_names: dict[int, list[str]],
+    unknown_type_targets: list[int],
 ) -> dict[str, Any]:
     all_nodes = {}
 
@@ -182,6 +183,8 @@ def _generate_output_json(
             "direct": [],
             "indirect": [],
             "uninstrumented": [],
+            "unmatched_indirect": [],
+            "untyped_indirect": 0,
         }
 
         adj = adj_list.get(u, {})
@@ -191,6 +194,9 @@ def _generate_output_json(
             node_data["indirect"].append(ind_group)
         for uninst in adj.get("uninstrumented", []):
             node_data["uninstrumented"].append(uninst)
+        for type_id in adj.get("unmatched_indirect", []):
+            node_data["unmatched_indirect"].append(type_id)
+        node_data["untyped_indirect"] = adj.get("untyped_indirect", 0)
 
         all_nodes[u] = node_data
 
@@ -258,6 +264,9 @@ def _generate_output_json(
         reachable_cycles: set[int] = set()
         unknown_stack_sizes = []
         uninstrumented_by_addr: dict[int, dict[str, Any]] = {}
+        unmatched_indirect_calls = []
+        untyped_indirect_calls = []
+        has_indirect_calls = False
         queue = deque([entry_addr])
         while queue:
             curr = queue.popleft()
@@ -281,27 +290,46 @@ def _generate_output_json(
                             "name"
                         ] = display_names[uninst_addr][0]
                 uninstrumented_by_addr[uninst_addr]["callers"].append(curr)
+            for type_id in curr_adj.get("unmatched_indirect", []):
+                unmatched_indirect_calls.append(
+                    {"caller": curr, "type_id": type_id}
+                )
+            if curr_adj.get("untyped_indirect"):
+                untyped_indirect_calls.append(curr)
+            if (
+                curr_adj.get("indirect")
+                or curr_adj.get("unmatched_indirect")
+                or curr_adj.get("untyped_indirect")
+            ):
+                has_indirect_calls = True
 
             queue.extend(call_graph.callees(curr_adj))
 
         uninstrumented_list = list(uninstrumented_by_addr.values())
-        entry_funcs_output.append(
-            {
-                "entry_function": entry_function,
-                "address": entry_addr,
-                "scc_id": entry_scc_id,
-                "max_stack_usage": max_stack,
-                "is_lower_bound": bool(
-                    reachable_cycles
-                    or unknown_stack_sizes
-                    or uninstrumented_list
-                ),
-                "has_cycles": bool(reachable_cycles),
-                "cycles": sorted(reachable_cycles),
-                "unknown_stack_sizes": unknown_stack_sizes,
-                "uninstrumented_callees": uninstrumented_list,
-            }
-        )
+        entry_output: dict[str, Any] = {
+            "entry_function": entry_function,
+            "address": entry_addr,
+            "scc_id": entry_scc_id,
+            "max_stack_usage": max_stack,
+            "is_lower_bound": bool(
+                reachable_cycles
+                or unknown_stack_sizes
+                or uninstrumented_list
+                or unmatched_indirect_calls
+                or untyped_indirect_calls
+            ),
+            "has_cycles": bool(reachable_cycles),
+            "cycles": sorted(reachable_cycles),
+            "unknown_stack_sizes": unknown_stack_sizes,
+            "uninstrumented_callees": uninstrumented_list,
+            "unmatched_indirect_calls": unmatched_indirect_calls,
+            "untyped_indirect_calls": untyped_indirect_calls,
+        }
+        # Functions whose type is unknown could be called by any indirect call.
+        if has_indirect_calls and unknown_type_targets:
+            entry_output["unknown_type_indirect_targets"] = unknown_type_targets
+            entry_output["is_lower_bound"] = True
+        entry_funcs_output.append(entry_output)
 
     return {
         "nodes": all_nodes,
@@ -339,6 +367,7 @@ def estimate(
 
     results = calculate_max_stack_usage(cg, func_info, sccs)
 
+    excluded = call_graph.get_exclusions(config)
     return _generate_output_json(
         func_info,
         results,
@@ -347,6 +376,7 @@ def estimate(
         entry_functions,
         cyclic_scc_ids,
         call_graph.get_display_names(data),
+        call_graph.find_unknown_type_targets(data, excluded),
     )
 
 

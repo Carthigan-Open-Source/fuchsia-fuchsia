@@ -44,16 +44,25 @@ class FunctionSet:
 
     names: frozenset[FuncName] = frozenset()
     addresses: frozenset[Address] = frozenset()
+    # Every function, for a setting that applies to the whole file.
+    all_functions: bool = False
 
     def contains(self, addr: Address, names: Iterable[FuncName]) -> bool:
-        return addr in self.addresses or not self.names.isdisjoint(names)
+        return (
+            self.all_functions
+            or addr in self.addresses
+            or not self.names.isdisjoint(names)
+        )
 
 
 def function_set(items: Any) -> FunctionSet:
     """
     Parses a configuration value that names functions: a list of function
-    names and dictionaries with an address (and a name, for the reader).
+    names and dictionaries with an address (and a name, for the reader), or
+    true for every function.
     """
+    if items is True:
+        return FunctionSet(all_functions=True)
     names: set[FuncName] = set()
     addresses: set[Address] = set()
     for item in items or []:
@@ -69,6 +78,18 @@ def function_set(items: Any) -> FunctionSet:
 def get_exclusions(config: dict[str, Any] | None) -> FunctionSet:
     """Parses exclude_functions, the functions left out of the analysis."""
     return function_set((config or {}).get("exclude_functions"))
+
+
+def get_dead_unmatched_indirect_calls(
+    config: dict[str, Any] | None,
+) -> FunctionSet:
+    """
+    Parses dead_unmatched_indirect_calls: the functions whose indirect calls
+    of a type that no function in the file has are dead code, so that such a
+    call counts as no call rather than as a call to unknown targets. It is
+    true for every function, or a list of functions.
+    """
+    return function_set((config or {}).get("dead_unmatched_indirect_calls"))
 
 
 def extract_type_id_mapping(
@@ -89,6 +110,26 @@ def extract_type_id_mapping(
         if type_id:
             type_id_to_targets[type_id].append(addr)
     return type_id_to_targets
+
+
+def find_unknown_type_targets(
+    data: JsonData, excluded: FunctionSet = FunctionSet()
+) -> list[Address]:
+    """
+    Returns the potential indirect call targets whose type ID is unknown (0).
+    Any indirect call might call these functions.
+    """
+    targets = []
+    for entry in data.get("CallGraph", []):
+        func = entry.get("Function", {})
+        addr = func.get("Address")
+        if addr is None or not func.get("IsIndirectTarget"):
+            continue
+        if excluded.contains(addr, func.get("Names", [])):
+            continue
+        if not func.get("TypeID"):
+            targets.append(addr)
+    return targets
 
 
 def get_display_names(data: JsonData) -> dict[Address, list[str]]:
@@ -161,11 +202,13 @@ def _add_edges(
     function_info_map: FunctionInfoByAddr,
     adj_list: dict[Address, dict[str, Any]],
     excluded_addrs: set[Address],
+    dead_unmatched: FunctionSet,
 ) -> None:
     """Resolves direct/indirect calls into graph edges and adjacency list."""
     for entry in data.get("CallGraph", []):
         func = entry.get("Function", {})
         caller_addr = func.get("Address")
+        names = func.get("Names", [])
 
         if caller_addr is None or caller_addr in excluded_addrs:
             continue
@@ -175,6 +218,8 @@ def _add_edges(
                 "direct": [],
                 "indirect": [],
                 "uninstrumented": [],
+                "unmatched_indirect": [],
+                "untyped_indirect": 0,
             }
 
         for callee in func.get("DirectCallees", []):
@@ -193,6 +238,8 @@ def _add_edges(
 
         for indirect_type_id in func.get("IndirectTypeIDs", []):
             if not indirect_type_id:
+                # Type ID 0 is unknown, so the call may reach any function.
+                adj_list[caller_addr]["untyped_indirect"] += 1
                 continue
             targets = []
             for target_addr in type_id_to_targets.get(indirect_type_id, []):
@@ -202,6 +249,15 @@ def _add_edges(
             if targets:
                 adj_list[caller_addr]["indirect"].append(
                     {"typeId": indirect_type_id, "targets": targets}
+                )
+            elif not dead_unmatched.contains(caller_addr, names):
+                # No function in the file has the type of the call. Unless
+                # the call graph is incomplete, the call is dead code that
+                # the compiler could not fold away, such as a call through a
+                # function pointer that is always null behind a runtime
+                # check; the configuration says which.
+                adj_list[caller_addr]["unmatched_indirect"].append(
+                    indirect_type_id
                 )
 
 
@@ -232,7 +288,9 @@ def build_call_graph(
     - Nodes (vertices) are strictly unique integer addresses.
     - An edge is added only if both the caller and the callee exist in the
       first pass of vertex registration. Other direct callees are recorded
-      as "uninstrumented".
+      as "uninstrumented", indirect calls of a type that no function has as
+      "unmatched_indirect" unless the configuration declares them dead, and
+      indirect calls of unknown type are counted in "untyped_indirect".
     - Excluded functions are skipped entirely, generating no vertices or edges.
       Calls to them are ignored.
     """
@@ -266,6 +324,7 @@ def build_call_graph(
         function_info_map,
         adj_list,
         excluded_addrs,
+        get_dead_unmatched_indirect_calls(config),
     )
 
     return call_graph, fn_name_to_addr, function_info_map, adj_list
