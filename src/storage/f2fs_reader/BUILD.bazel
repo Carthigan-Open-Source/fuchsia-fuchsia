@@ -50,7 +50,6 @@ rustc_library(
         "//third_party/rust_crates/vendor:aes",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:bitflags",
-        "//third_party/rust_crates/vendor:cbc",
         "//third_party/rust_crates/vendor:hex",
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:lru",

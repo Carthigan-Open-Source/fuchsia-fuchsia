@@ -29,8 +29,10 @@ rustc_library(
     with_unit_tests = True,
     deps = [
         "//src/storage/fxfs/unicode",
+        "//third_party/rust_crates/vendor:aes",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:base64",
+        "//third_party/rust_crates/vendor:cbc",
         "//third_party/rust_crates/vendor:hmac",
         "//third_party/rust_crates/vendor:sha2",
         "//third_party/rust_crates/vendor:siphasher",
