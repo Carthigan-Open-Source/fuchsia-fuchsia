@@ -363,8 +363,9 @@ template("fuchsia_board_dml") {
 #
 # This template runs a host DML parser dumper on the compiled
 # `board-config.fidl` produced by `dml_label` to generate a text-based
-# `.dml.parsed` representation (platform bus nodes, composite node specs, and
-# IOMMUs in publish order), and compares that output against `golden`.
+# `.dml.parsed` representation (`platform_bus_nodes` and
+# `composite_node_specs` sorted by name, and `iommus` sorted by ID), and
+# compares that output against `golden`.
 #
 # Parameters
 #
