@@ -354,6 +354,13 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
+            "path": "src/sysmem/format_costs/powervr/BUILD.bazel",
+            "targets": [
+                "powervr"
+            ]
+        },
+        {
+            "bug": "https://fxbug.dev/584376026",
             "path": "src/testing/end_to_end/honeydew/honeydew/affordances/ui/screenshot/tests/unit_tests/resources/BUILD.bazel",
             "targets": [
                 "resources"
