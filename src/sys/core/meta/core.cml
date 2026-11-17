@@ -112,12 +112,17 @@
     ],
     offer: [
         {
+            config: "fuchsia.pkgresolver.DeliveryBlobType",
+            from: "parent",
+            to: "#pkg-resolver",
+            availability: "optional",
+        },
+        {
             config: [
                 "fuchsia.pkgresolver.BlobDownloadConcurrencyLimit",
                 "fuchsia.pkgresolver.BlobDownloadResumptionAttemptsLimit",
                 "fuchsia.pkgresolver.BlobNetworkBodyTimeoutSeconds",
                 "fuchsia.pkgresolver.BlobNetworkHeaderTimeoutSeconds",
-                "fuchsia.pkgresolver.DeliveryBlobType",
                 "fuchsia.pkgresolver.TufMetadataTimeoutSeconds",
                 "fuchsia.pkgresolver.TufNetworkHeaderTimeoutSeconds",
             ],

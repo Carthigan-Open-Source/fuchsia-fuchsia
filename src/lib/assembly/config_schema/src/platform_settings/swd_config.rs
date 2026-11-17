@@ -7,6 +7,9 @@ use camino::Utf8PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Default delivery blob type used by pkg-resolver and package publishing when unspecified.
+pub const DEFAULT_DELIVERY_BLOB_TYPE: u32 = 1;
+
 /// A representative struct of all the configurable details of the software delivery system made
 /// available to a product owner
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, JsonSchema, WalkPaths)]
@@ -56,6 +59,11 @@ pub struct SwdConfig {
     /// device reboots before it runs. If unset, post-commit garbage collection is disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_commit_gc_earliest_boot_seconds: Option<u16>,
+
+    /// The type of delivery blob to generate when publishing packages and fetch in pkg-resolver.
+    /// Defaults to 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_blob_type: Option<u32>,
 }
 
 /// The trust store to use for SWD.
@@ -197,6 +205,7 @@ mod tests {
               "tuf_config_paths": ["/path/to/tuf_config.json"],
               "excessive_update_duration_seconds": 3600,
               "post_commit_gc_earliest_boot_seconds": 300,
+              "delivery_blob_type": 1,
             }
         "#;
 
@@ -221,6 +230,7 @@ mod tests {
                 tuf_config_paths: vec!["/path/to/tuf_config.json".into()],
                 excessive_update_duration_seconds: Some(3600),
                 post_commit_gc_earliest_boot_seconds: Some(300),
+                delivery_blob_type: Some(1),
                 ..Default::default()
             }
         );

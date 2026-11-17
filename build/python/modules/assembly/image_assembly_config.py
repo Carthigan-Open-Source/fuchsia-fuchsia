@@ -87,6 +87,7 @@ class ImageAssemblyConfig:
     system_release_info: SystemReleaseInfo | None = None
     partitions_config: FilePath | None = None
     build_type: str | None = None
+    delivery_blob_type: int | None = None
 
     # TODO:  Flesh out the images_config with the actual types, if it's needed.
     images_config: dict[str, list[str]] = field(default_factory=dict)

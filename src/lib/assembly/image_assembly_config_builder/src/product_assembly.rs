@@ -7,6 +7,7 @@ use assembly_cli_args::{AssemblyMode, ValidationMode};
 
 use anyhow::{Context, Result, bail};
 use assembly_config_schema::developer_overrides::{DeveloperOnlyOptions, DeveloperOverrides};
+use assembly_config_schema::platform_settings::swd_config::DEFAULT_DELIVERY_BLOB_TYPE;
 use assembly_config_schema::{
     BoardConfig, BoardInputBundle, BuildType, FeatureSetLevel, ProductConfig,
 };
@@ -369,6 +370,10 @@ impl ProductAssembly {
                 .context("Constructing images config")?,
             )
             .context("Setting images configuration.")?;
+
+        builder.set_delivery_blob_type(
+            platform.software_delivery.delivery_blob_type.unwrap_or(DEFAULT_DELIVERY_BLOB_TYPE),
+        );
 
         if let Some(builder_forensics_file_path) = &self.builder_forensics_file_path {
             if let Some(parent_dir) = builder_forensics_file_path.parent() {

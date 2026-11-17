@@ -119,6 +119,7 @@
                 "fuchsia.omaha.RetryDelaySeconds",
                 "fuchsia.omaha.StartupDelaySeconds",
                 "fuchsia.pkgcache.UseDriverBlobPaging",
+                "fuchsia.pkgresolver.DeliveryBlobType",
                 "fuchsia.power.cpu.BoostEnabled",
                 "fuchsia.power.SuspendEnabled",
                 "fuchsia.recovery.android.TopMargin",

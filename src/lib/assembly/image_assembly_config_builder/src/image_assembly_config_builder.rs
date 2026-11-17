@@ -135,6 +135,9 @@ pub struct ImageAssemblyConfigBuilder {
     /// Optional ImagesConfig to add to the constructed ImageAssembly config
     images_config: Option<ImagesConfig>,
 
+    /// Delivery blob type to generate when publishing packages for this system.
+    delivery_blob_type: Option<u32>,
+
     /// Optional version information for all input artifacts.
     /// TODO(https://fxbug.dev/416239346): Make this a required field.
     system_release_info: SystemReleaseInfo,
@@ -179,6 +182,7 @@ impl ImageAssemblyConfigBuilder {
             devicetree_overlay: None,
             developer_only_options: None,
             images_config: None,
+            delivery_blob_type: None,
             system_release_info,
         }
     }
@@ -904,6 +908,10 @@ impl ImageAssemblyConfigBuilder {
         self.memory_buckets.add_buckets(buckets)
     }
 
+    pub fn set_delivery_blob_type(&mut self, delivery_blob_type: u32) {
+        self.delivery_blob_type = Some(delivery_blob_type);
+    }
+
     /// Construct an ImageAssembly ImageAssemblyConfig from the collected items in the
     /// builder, and report any validation issues.
     ///
@@ -983,6 +991,7 @@ impl ImageAssemblyConfigBuilder {
             devicetree_overlay,
             developer_only_options: _,
             images_config,
+            delivery_blob_type,
             system_release_info,
         } = self;
 
@@ -1233,6 +1242,7 @@ impl ImageAssemblyConfigBuilder {
             system_release_info,
             image_mode,
             build_type: self.build_type,
+            delivery_blob_type,
         };
 
         if mode.is_test_kernel() {
@@ -2945,6 +2955,7 @@ mod tests {
             system_release_info: Default::default(),
             image_mode: FilesystemImageMode::default(),
             build_type: BuildType::Eng,
+            delivery_blob_type: None,
         };
 
         let result = validate_cache_package_environments(&product_failing);
@@ -2998,6 +3009,7 @@ mod tests {
             system_release_info: Default::default(),
             image_mode: FilesystemImageMode::default(),
             build_type: BuildType::Eng,
+            delivery_blob_type: None,
         };
 
         assert!(validate_cache_package_environments(&product_passing).is_ok());

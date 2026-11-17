@@ -105,6 +105,10 @@ pub struct ImageAssemblyConfig {
 
     /// The platform build type being assembled for.
     pub build_type: BuildType,
+
+    /// The delivery blob type to generate when publishing packages for this system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_blob_type: Option<u32>,
 }
 
 impl ImageAssemblyConfig {
@@ -133,6 +137,7 @@ impl ImageAssemblyConfig {
             image_mode: Default::default(),
             system_release_info: SystemReleaseInfo::new_for_testing(),
             build_type: BuildType::Eng,
+            delivery_blob_type: None,
         }
     }
 }
