@@ -590,6 +590,17 @@ pub enum ComponentCapability {
     Config(Name),
 }
 
+// `ComponentCapability` is retained across capability sources in component sandboxes; `Config`
+// stores only `Name` so `ComponentCapability` stays bounded by `OfferDecl`'s size.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<ComponentCapability>() <= 88);
+};
+#[cfg(all(target_pointer_width = "64", fuchsia_api_level_at_least = "HEAD"))]
+const _: () = {
+    assert!(std::mem::size_of::<ComponentCapability>() == 88);
+};
+
 #[cfg(feature = "serde")]
 mod serde_config_name {
     use cm_types::Name;
