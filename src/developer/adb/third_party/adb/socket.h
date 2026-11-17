@@ -22,6 +22,7 @@
 #include <atomic>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -50,7 +51,7 @@ struct asocket {
   /* flag: set when the socket's peer has closed
    * but packets are still queued for delivery
    */
-  int closing = 0;
+  std::atomic<bool> closing = false;
 
   // flag: set when the socket failed to write, so the socket will not wait to
   // write packets and close directly.
@@ -118,13 +119,15 @@ struct asocket {
   std::string smart_socket_data;
 
   std::thread outgoing_thrd;
-  std::atomic<bool> destroy_outgoing = true;
   std::string name;
 };
+
+extern std::recursive_mutex& local_socket_list_lock;
 
 asocket* find_local_socket(unsigned local_id, unsigned remote_id);
 void install_local_socket(asocket* s);
 void remove_socket(asocket* s);
+void reap_closed_sockets();
 void close_all_sockets(atransport* t);
 
 void local_socket_ack(asocket* s, std::optional<int32_t> acked_bytes);

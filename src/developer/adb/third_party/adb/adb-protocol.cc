@@ -142,7 +142,7 @@ void handle_offline(atransport* t) {
 
   // This is necessary to avoid a race condition that occurred when a transport closes
   // while a client socket is still active.
-  //    close_all_sockets(t);
+  close_all_sockets(t);
 
   t->RunDisconnects();
 }
@@ -388,6 +388,7 @@ void handle_packet(apacket* p, atransport* t) {
                  << ((char*)(&(p->msg.command)))[1] << ((char*)(&(p->msg.command)))[2]
                  << ((char*)(&(p->msg.command)))[3];
   ZX_ASSERT(p->payload.size() == p->msg.data_length);
+  reap_closed_sockets();
 
   switch (p->msg.command) {
     case A_CNXN:  // CONNECT(version, maxdata, "system-id-string")
@@ -464,58 +465,74 @@ void handle_packet(apacket* p, atransport* t) {
         break;
       }
 
-      s->peer = create_remote_socket(p->msg.arg0, t);
-      s->peer->peer = s;
+      {
+        std::unique_lock<std::recursive_mutex> lock(local_socket_list_lock);
+        if (s->closing.load(std::memory_order_acquire) || !t->online) {
+          lock.unlock();
+          s->close(s);
+          send_close(0, p->msg.arg0, t);
+          break;
+        }
+        s->peer = create_remote_socket(p->msg.arg0, t);
+        s->peer->peer = s;
 
-      if (t->SupportsDelayedAck()) {
-        FX_LOGS(DEBUG) << "delayed ack available: send buffer = " << send_bytes;
-        s->available_send_bytes = send_bytes;
+        if (t->SupportsDelayedAck()) {
+          FX_LOGS(DEBUG) << "delayed ack available: send buffer = " << send_bytes;
+          s->available_send_bytes = send_bytes;
 
-        // TODO: Make this adjustable at connection time?
-        send_ready(s->id, s->peer->id, t, INITIAL_DELAYED_ACK_BYTES);
-      } else {
-        FX_LOGS(DEBUG) << "delayed ack unavailable";
-        send_ready(s->id, s->peer->id, t, 0);
+          // TODO: Make this adjustable at connection time?
+          send_ready(s->id, s->peer->id, t, INITIAL_DELAYED_ACK_BYTES);
+        } else {
+          FX_LOGS(DEBUG) << "delayed ack unavailable";
+          send_ready(s->id, s->peer->id, t, 0);
+        }
+
+        s->ready(s);
       }
-
-      s->ready(s);
       break;
     }
 
     case A_OKAY: /* READY(local-id, remote-id, "") */
       if (t->online && p->msg.arg0 != 0 && p->msg.arg1 != 0) {
-        asocket* s = find_local_socket(p->msg.arg1, 0);
-        if (s) {
-          std::optional<int32_t> acked_bytes;
-          if (p->payload.size() == sizeof(int32_t)) {
-            int32_t value;
-            memcpy(&value, p->payload.data(), sizeof(value));
-            // acked_bytes can be negative!
-            //
-            // In the future, we can use this to preemptively supply backpressure, instead
-            // of waiting for the writer to hit its limit.
-            acked_bytes = value;
-          } else if (p->payload.size() != 0) {
-            FX_LOGS(ERROR) << "invalid A_OKAY payload size: " << p->payload.size();
-            return;
-          }
+        std::optional<int32_t> acked_bytes;
+        if (p->payload.size() == sizeof(int32_t)) {
+          int32_t value;
+          memcpy(&value, p->payload.data(), sizeof(value));
+          // acked_bytes can be negative!
+          //
+          // In the future, we can use this to preemptively supply backpressure, instead
+          // of waiting for the writer to hit its limit.
+          acked_bytes = value;
+        } else if (p->payload.size() != 0) {
+          FX_LOGS(ERROR) << "invalid A_OKAY payload size: " << p->payload.size();
+          break;
+        }
 
-          if (s->peer == nullptr) {
-            /* On first READY message, create the connection. */
-            s->peer = create_remote_socket(p->msg.arg0, t);
-            s->peer->peer = s;
+        bool closed = false;
+        {
+          std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
+          asocket* s = find_local_socket(p->msg.arg1, 0);
+          if (s) {
+            if (s->peer == nullptr) {
+              /* On first READY message, create the connection. */
+              s->peer = create_remote_socket(p->msg.arg0, t);
+              s->peer->peer = s;
 
-            local_socket_ack(s, acked_bytes);
-            s->ready(s);
-          } else if (s->peer->id == p->msg.arg0) {
-            /* Other READY messages must use the same local-id */
-            local_socket_ack(s, acked_bytes);
+              local_socket_ack(s, acked_bytes);
+              s->ready(s);
+            } else if (s->peer->id == p->msg.arg0) {
+              /* Other READY messages must use the same local-id */
+              local_socket_ack(s, acked_bytes);
+            } else {
+              FX_LOGS(ERROR) << "Invalid A_OKAY(" << p->msg.arg0 << "," << p->msg.arg1
+                             << "), expected A_OKAY(" << s->peer->id << "," << p->msg.arg1
+                             << ") on transport " << t->serial.c_str();
+            }
           } else {
-            FX_LOGS(ERROR) << "Invalid A_OKAY(" << p->msg.arg0 << "," << p->msg.arg1
-                           << "), expected A_OKAY(" << s->peer->id << "," << p->msg.arg1
-                           << ") on transport " << t->serial.c_str();
+            closed = true;
           }
-        } else {
+        }
+        if (closed) {
           // When receiving A_OKAY from device for A_OPEN request, the host server may
           // have closed the local socket because of client disconnection. Then we need
           // to send A_CLSE back to device to close the service on device.
@@ -527,25 +544,32 @@ void handle_packet(apacket* p, atransport* t) {
 
     case A_CLSE: /* CLOSE(local-id, remote-id, "") or CLOSE(0, remote-id, "") */
       if (t->online && p->msg.arg1 != 0) {
-        asocket* s = find_local_socket(p->msg.arg1, p->msg.arg0);
-        if (s) {
-          /* According to protocol.txt, p->msg.arg0 might be 0 to indicate
-           * a failed OPEN only. However, due to a bug in previous ADB
-           * versions, CLOSE(0, remote-id, "") was also used for normal
-           * CLOSE() operations.
-           *
-           * This is bad because it means a compromised adbd could
-           * send packets to close connections between the host and
-           * other devices. To avoid this, only allow this if the local
-           * socket has a peer on the same transport.
-           */
-          if (p->msg.arg0 == 0 && s->peer && s->peer->transport != t) {
-            FX_LOGS(ERROR) << "Invalid A_CLSE(0, " << p->msg.arg1 << ") from transport "
-                           << t->serial.c_str() << ", expected transport "
-                           << s->peer->transport->serial.c_str();
-          } else {
-            s->close(s);
+        asocket* to_close = nullptr;
+        {
+          std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
+          asocket* s = find_local_socket(p->msg.arg1, p->msg.arg0);
+          if (s) {
+            /* According to protocol.txt, p->msg.arg0 might be 0 to indicate
+             * a failed OPEN only. However, due to a bug in previous ADB
+             * versions, CLOSE(0, remote-id, "") was also used for normal
+             * CLOSE() operations.
+             *
+             * This is bad because it means a compromised adbd could
+             * send packets to close connections between the host and
+             * other devices. To avoid this, only allow this if the local
+             * socket has a peer on the same transport.
+             */
+            if (p->msg.arg0 == 0 && s->peer && s->peer->transport != t) {
+              FX_LOGS(ERROR) << "Invalid A_CLSE(0, " << p->msg.arg1 << ") from transport "
+                             << t->serial.c_str() << ", expected transport "
+                             << s->peer->transport->serial.c_str();
+            } else {
+              to_close = s;
+            }
           }
+        }
+        if (to_close) {
+          to_close->close(to_close);
         }
       }
       break;

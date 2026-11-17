@@ -126,6 +126,19 @@ class FakeAdbDriver {
                          .payload = {data.begin(), data.end()}});
   }
 
+  void SendClose() {
+    impl_.ExpectReceive({.msg =
+                             {
+                                 .command = A_CLSE,
+                                 .arg0 = 1,  // local-id:1
+                                 .arg1 = 1,  // remote-id: 1
+                                 .data_length = 0,
+                                 .data_check = 0,
+                                 .magic = A_CLSE ^ 0xffffffff,
+                             },
+                         .payload = {}});
+  }
+
   void TearDown() {
     impl_.Close();
     impl_.loop_.Shutdown();
@@ -818,6 +831,7 @@ TEST_F(AdbRealmTest, ServiceOpenCloseTest) {
                                 });
   service_provider_ptr_->socket().reset();
   fake_driver_.WaitForExpectations();
+  SendConnect();
 }
 
 TEST_F(AdbRealmTest, ServiceReadWriteTest) {
@@ -922,6 +936,54 @@ TEST_F(AdbRealmTest, ServiceReadWriteTest) {
                                 });
   service_provider_ptr_->socket().reset();
   fake_driver_.WaitForExpectations();
+}
+
+TEST_F(AdbRealmTest, ServiceRemoteCloseTest) {
+  auto provider = realm_->component().Connect<fuchsia::hardware::adb::Provider>();
+  zx::socket server, client;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+
+  provider->ConnectToService(std::move(server), "",
+                             [&](fuchsia::hardware::adb::Provider_ConnectToService_Result result) {
+                               EXPECT_FALSE(result.is_err());
+                               QuitLoop();
+                             });
+  RunLoop();
+  dev_ptr_->SetServiceSocket(std::move(client));
+
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg =
+                                        {
+                                            .command = A_OKAY,
+                                            .arg0 = 1,
+                                            .arg1 = 1,
+                                            .data_length = 0,
+                                            .data_check = 0,
+                                            .magic = A_OKAY ^ 0xffffffff,
+                                        },
+                                    .payload = {},
+                                });
+  fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', '\0'});
+  fake_driver_.WaitForExpectations();
+
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg =
+                                        {
+                                            .command = A_CLSE,
+                                            .arg0 = 1,
+                                            .arg1 = 1,
+                                            .data_length = 0,
+                                            .data_check = 0,
+                                            .magic = A_CLSE ^ 0xffffffff,
+                                        },
+                                    .payload = {},
+                                });
+  fake_driver_.SendClose();
+  fake_driver_.WaitForExpectations();
+  zx_signals_t observed = 0;
+  EXPECT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite(),
+                                                     &observed),
+            ZX_OK);
 }
 
 namespace {

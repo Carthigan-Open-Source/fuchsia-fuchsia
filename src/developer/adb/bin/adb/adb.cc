@@ -13,6 +13,7 @@
 #include <atomic>
 
 #include "src/developer/adb/third_party/adb/adb-protocol.h"
+#include "src/developer/adb/third_party/adb/socket.h"
 
 namespace adb {
 
@@ -275,6 +276,7 @@ void Adb::StopUsbAdbImpl() {
     teardown->Wait();
   }
   handle_offline(&transport_);
+  close_all_sockets(&transport_);
   if (auto connection = transport_.connection()) {
     connection->Stop();
     transport_.SetConnection(nullptr);
