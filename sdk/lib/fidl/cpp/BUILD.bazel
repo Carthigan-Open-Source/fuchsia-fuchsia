@@ -88,6 +88,7 @@ idk_cc_source_library(
         "//sdk/lib/fidl/cpp/tests/integration:__pkg__",
         "//sdk/lib/fidl_driver:__pkg__",
         "//sdk/lib/inspect/component/cpp:__pkg__",
+        "//src/connectivity/openthread/tests/ot-rcp-fuchsia:__subpackages__",
         "//src/developer/forensics/utils:__pkg__",
         "//src/lib/fidl/contrib/connection:__pkg__",
         "//src/lib/fidl/contrib/fpromise:__pkg__",
