@@ -106,6 +106,7 @@ static void local_socket_destroy(asocket* s) {
   FX_LOGS(DEBUG) << "LS(" << s->id << "): destroying fde.";  // fd=" << s->fd;
   // deferred_close(fdevent_release(s->fde));
 
+  s->incoming_wait.reset();
   if (s->outgoing_thrd.joinable()) {
     s->outgoing_thrd.join();
   }
@@ -118,9 +119,10 @@ static void local_socket_destroy(asocket* s) {
   }
 }
 
-// Sockets closed on their own outgoing read thread cannot join themselves and are queued on
-// |local_socket_closing_list|. Only the single-threaded ADB packet dispatcher (or
-// close_all_sockets() after dispatcher teardown) joins |outgoing_thrd| and deletes |asocket|.
+// Sockets closed on their own outgoing read thread or while queued incoming writes are still
+// flushing are parked on |local_socket_closing_list|. Only the single-threaded ADB packet
+// dispatcher (or close_all_sockets() after dispatcher teardown) joins |outgoing_thrd| and deletes
+// |asocket|.
 // TODO: Consider replacing outgoing_thrd with async::Wait on dispatcher_ to drop
 // ZX_USER_SIGNAL_0, reap_closed_sockets(), and cross-thread socket locking.
 void reap_closed_sockets() {
@@ -130,7 +132,8 @@ void reap_closed_sockets() {
     auto it = local_socket_closing_list.begin();
     while (it != local_socket_closing_list.end()) {
       asocket* s = *it;
-      if (std::this_thread::get_id() != s->outgoing_thrd.get_id()) {
+      if (std::this_thread::get_id() != s->outgoing_thrd.get_id() &&
+          (s->has_write_error || s->packet_queue.empty())) {
         it = local_socket_closing_list.erase(it);
         reaped.push_back(s);
       } else {
@@ -141,6 +144,21 @@ void reap_closed_sockets() {
 
   for (asocket* s : reaped) {
     local_socket_destroy(s);
+  }
+}
+
+void begin_transport_socket_teardown(atransport* t) {
+  std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
+  auto matches_transport = [t](const asocket* s) {
+    return s->transport == t || (s->peer && s->peer->transport == t);
+  };
+  for (auto* list : {&local_socket_list, &local_socket_closing_list}) {
+    for (asocket* s : *list) {
+      if (matches_transport(s)) {
+        s->closing.store(true, std::memory_order_release);
+        s->incoming_wait.reset();
+      }
+    }
   }
 }
 
@@ -198,63 +216,92 @@ static SocketFlushResult local_socket_flush_incoming(asocket* s) {
   FX_LOGS(DEBUG) << "LS(" << s->id << ") " << __func__ << ": " << s->packet_queue.size()
                  << " bytes in queue";
   uint32_t bytes_flushed = 0;
-  if (!s->packet_queue.empty()) {
+  while (!s->packet_queue.empty()) {
     size_t rc = 0;
     auto status = local_socket_write(s, s->packet_queue.data(), s->packet_queue.size(), &rc);
     FX_LOGS(DEBUG) << "LS(" << s->id << ") " << __func__ << ": rc = " << rc;
     // write_test_data(s);
     if (rc > 0) {
-      bytes_flushed += rc;
-      if (static_cast<size_t>(rc) == s->packet_queue.size()) {
+      bytes_flushed += static_cast<uint32_t>(rc);
+      if (rc == s->packet_queue.size()) {
         s->packet_queue.clear();
       } else {
         auto begin = s->packet_queue.begin();
         s->packet_queue.erase(begin, begin + rc);
       }
     } else if (status == ZX_ERR_SHOULD_WAIT) {
-      // fd is full.
+      // Socket buffer is full; resume once ZX_SOCKET_WRITABLE, ZX_SOCKET_WRITE_DISABLED, or
+      // ZX_SOCKET_PEER_CLOSED asserts.
+      break;
     } else {
-      // rc == 0, probably.
-      // The other side closed its read side of the fd, but it's possible that we can still
+      // The other side closed its read side of the socket, but it's possible that we can still
       // read from the socket. Give that a try before giving up.
+      s->packet_queue.clear();
       s->has_write_error = true;
+      break;
     }
   }
 
   bool fd_full = !s->packet_queue.empty() && !s->has_write_error;
-  if (s->transport && s->peer) {
+  if (s->transport && s->peer && bytes_flushed > 0) {
     if (s->available_send_bytes.has_value()) {
       // Deferred acks are available. In this mode, packet_queue can contain any number of
       // A_WRTE payloads. But A_OKAY is used to communicate back the "send window" size. If
       // no bytes were flushed, the window did not change and there is no need to send A_OKAY.
       // The sender will keep on sending even without receiving an A_OKAY.
-      if (bytes_flushed > 0) {
-        send_ready(s->id, s->peer->id, s->transport, bytes_flushed);
-      }
-    } else {
+      send_ready(s->id, s->peer->id, s->transport, bytes_flushed);
+    } else if (s->packet_queue.empty() && !s->has_write_error) {
       // Legacy mode (deferred acks aren't available): The legacy protocol relies on
       // a strict 1-to-1 A_WRTE to A_OKAY ratio. In this mode, the `packet_queue` holds
       // the incoming A_WRTE payload (and only one). By waiting for the queue to fully
       // empty before sending the A_OKAY, we prevent spamming multiple acks for partial
       // writes of a single packet.
-      if (bytes_flushed > 0 && s->packet_queue.empty()) {
-        send_ready(s->id, s->peer->id, s->transport, 0);
-      }
+      send_ready(s->id, s->peer->id, s->transport, 0);
     }
   }
 
   // If we sent the last packet of a closing socket, we can now destroy it.
   if (s->closing.load(std::memory_order_acquire) && !fd_full) {
+    if (s->incoming_wait.has_value()) {
+      s->incoming_wait->Cancel();
+    }
     return SocketFlushResult::Destroyed;
   }
 
   if (fd_full) {
-    // fdevent_add(s->fde, FDE_WRITE);
+    async_dispatcher_t* dispatcher =
+        s->adb ? static_cast<adb::AdbBase*>(s->adb)->dispatcher() : nullptr;
+    if (!s->incoming_wait.has_value() && s->zx_socket.is_valid()) {
+      s->incoming_wait.emplace(
+          s, s->zx_socket.get(),
+          ZX_SOCKET_WRITABLE | ZX_SOCKET_WRITE_DISABLED | ZX_SOCKET_PEER_CLOSED);
+    }
+    if (!dispatcher || !s->incoming_wait.has_value()) {
+      FX_LOGS(ERROR) << "LS(" << s->id << "): dropping " << s->packet_queue.size()
+                     << " queued bytes without an active write wait";
+      s->packet_queue.clear();
+      s->has_write_error = true;
+      return s->closing.load(std::memory_order_acquire) ? SocketFlushResult::Destroyed
+                                                        : SocketFlushResult::Completed;
+    }
+    if (!s->incoming_wait->is_pending()) {
+      zx_status_t wait_status = s->incoming_wait->Begin(dispatcher);
+      if (wait_status != ZX_OK) {
+        FX_LOGS(ERROR) << "LS(" << s->id << "): failed to wait for writable socket (" << wait_status
+                       << "), dropping " << s->packet_queue.size() << " queued bytes";
+        s->packet_queue.clear();
+        s->has_write_error = true;
+        return s->closing.load(std::memory_order_acquire) ? SocketFlushResult::Destroyed
+                                                          : SocketFlushResult::Completed;
+      }
+    }
     return SocketFlushResult::TryAgain;
-  } else {
-    // fdevent_del(s->fde, FDE_WRITE);
-    return SocketFlushResult::Completed;
   }
+
+  if (s->incoming_wait.has_value()) {
+    s->incoming_wait->Cancel();
+  }
+  return SocketFlushResult::Completed;
 }
 
 zx_status_t local_socket_read(asocket* s, void* buffer, size_t len, size_t* actual) {
@@ -369,7 +416,26 @@ static bool local_socket_flush_outgoing(asocket* s) {
   return true;
 }
 
+void asocket::OnIncomingSocketWritable(async_dispatcher_t* dispatcher, async::WaitBase* wait,
+                                       zx_status_t status, const zx_packet_signal_t* signal) {
+  if (status != ZX_OK) {
+    return;
+  }
+  std::unique_lock<std::recursive_mutex> lock(local_socket_list_lock);
+  if (closing.load(std::memory_order_acquire) && (has_write_error || packet_queue.empty())) {
+    return;
+  }
+  if (local_socket_flush_incoming(this) == SocketFlushResult::Destroyed) {
+    lock.unlock();
+    close(this);
+  }
+}
+
 static int local_socket_enqueue(asocket* s, apacket::payload_type data) {
+  std::unique_lock<std::recursive_mutex> lock(local_socket_list_lock);
+  if (s->closing.load(std::memory_order_acquire) || (s->transport && !s->transport->online)) {
+    return -1;
+  }
   FX_LOGS(DEBUG) << "LS(" << s->id << "): enqueue " << data.size();
 
   // replace carriage return with new line
@@ -381,19 +447,16 @@ static int local_socket_enqueue(asocket* s, apacket::payload_type data) {
   s->packet_queue.insert(end, data.data(), data.data() + data.size());
   FX_LOGS(DEBUG) << "packet size after " << s->packet_queue.size();
 
-  while (true) {
-    auto result = local_socket_flush_incoming(s);
-    if (result == SocketFlushResult::Destroyed) {
+  switch (local_socket_flush_incoming(s)) {
+    case SocketFlushResult::Destroyed:
+      lock.unlock();
       s->close(s);
       return -1;
-    }
-
-    if (result == SocketFlushResult::Completed) {
+    case SocketFlushResult::TryAgain:
+      return 1;
+    case SocketFlushResult::Completed:
       return 0;
-    }
   }
-
-  return !s->packet_queue.empty();
 }
 
 static void local_socket_ready(asocket* s) {
@@ -482,7 +545,9 @@ static void local_socket_close(asocket* s) {
       s->zx_socket.signal(0, ZX_USER_SIGNAL_0);
     }
 
-    if (std::this_thread::get_id() == s->outgoing_thrd.get_id()) {
+    const bool pending_flush = !s->has_write_error && !s->packet_queue.empty() &&
+                               s->incoming_wait.has_value() && s->incoming_wait->is_pending();
+    if (std::this_thread::get_id() == s->outgoing_thrd.get_id() || pending_flush) {
       if (std::erase(local_socket_list, s) > 0) {
         FX_LOGS(DEBUG) << "LS(" << s->id << "): put on socket_closing_list";
         local_socket_closing_list.push_back(s);
@@ -678,6 +743,9 @@ asocket* create_local_service_socket(std::string_view name, atransport* transpor
   s->adb = static_cast<adb::AdbBase*>(adb_ctxt);
   s->name = name;
   s->zx_socket = std::move(service_socket.value());
+  s->incoming_wait.emplace(
+      s, s->zx_socket.get(),
+      ZX_SOCKET_WRITABLE | ZX_SOCKET_WRITE_DISABLED | ZX_SOCKET_PEER_CLOSED);
   s->newline_replace = newline_replace(name);
 
   install_local_socket_locked(s);

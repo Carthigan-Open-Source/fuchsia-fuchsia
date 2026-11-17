@@ -15,7 +15,6 @@
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/clock.h>
-#include <sched.h>
 
 #include <algorithm>
 #include <cstring>
@@ -79,8 +78,25 @@ class FakeAdbDriver {
                                                 reinterpret_cast<uint8_t*>(&packet) +
                                                     sizeof(packet.msg) + packet.payload.size()));
   }
+  void ExpectDelayedAckOkay(uint32_t local_id, uint32_t remote_id, uint32_t ack_bytes) {
+    ExpectQueueTx(0, {
+                         .msg =
+                             {
+                                 .command = A_OKAY,
+                                 .arg0 = local_id,
+                                 .arg1 = remote_id,
+                                 .data_length = sizeof(ack_bytes),
+                                 .data_check = 0,
+                                 .magic = static_cast<uint32_t>(A_OKAY) ^ 0xffffffffu,
+                             },
+                         .payload = {},
+                     });
+    std::vector<uint8_t> payload(sizeof(ack_bytes));
+    memcpy(payload.data(), &ack_bytes, sizeof(ack_bytes));
+    ExpectQueueTx(0, std::move(payload));
+  }
 
-  void SendConnect() {
+  void SendConnect(bool delayed_ack = false) {
     apacket packet{
         .msg =
             {
@@ -94,18 +110,20 @@ class FakeAdbDriver {
         .payload = {},
     };
     impl_.ExpectReceive(std::move(packet));
-    std::string connection_string = "host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_pu";
+    std::string connection_string =
+        delayed_ack ? "host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_pu,delayed_ack;"
+                    : "host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_pu";
     std::vector<uint8_t> data = {connection_string.begin(), connection_string.end()};
     data.resize(234);
     impl_.ExpectReceive(std::move(data));
   }
 
-  void SendOpen(std::vector<uint8_t> data) {
+  void SendOpen(std::vector<uint8_t> data, uint32_t arg1 = 0) {
     impl_.ExpectReceive({.msg =
                              {
                                  .command = A_OPEN,
                                  .arg0 = 1,  // local-id:1
-                                 .arg1 = 0,
+                                 .arg1 = arg1,
                                  .data_length = static_cast<uint32_t>(data.size()),
                                  .data_check = 0,
                                  .magic = A_OPEN ^ 0xffffffff,
@@ -429,7 +447,7 @@ class AdbTest : public testing::Test {
   }
   void QueueTransportPacket(apacket* packet) { send_packet(packet, &dev_->transport_); }
 
-  void SendConnect(std::string_view system_type = "device") {
+  void SendConnect(std::string_view system_type = "device", bool delayed_ack = false) {
     std::string connection_string = std::string(system_type) +
                                     "::ro.product.name=zircon;ro.product.model=zircon;"
                                     "ro.product.device=zircon;";
@@ -448,7 +466,7 @@ class AdbTest : public testing::Test {
            });
     fake_driver_.ExpectQueueTx(
         0, std::vector<uint8_t>(connection_string.begin(), connection_string.end()));
-    fake_driver_.SendConnect();
+    fake_driver_.SendConnect(delayed_ack);
     fake_driver_.WaitForExpectations();
   }
 
@@ -986,7 +1004,307 @@ TEST_F(AdbRealmTest, ServiceRemoteCloseTest) {
             ZX_OK);
 }
 
+TEST_F(AdbRealmTest, BidirectionalLargeWriteDoesNotDeadlockTest) {
+  auto provider = realm_->component().Connect<fuchsia::hardware::adb::Provider>();
+  zx::socket server, client;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+
+  zx_info_socket_t info{};
+  ASSERT_EQ(client.get_info(ZX_INFO_SOCKET, &info, sizeof(info), nullptr, nullptr), ZX_OK);
+  ASSERT_GT(info.tx_buf_max, 4u);
+  ASSERT_EQ(
+      server.set_property(ZX_PROP_SOCKET_RX_THRESHOLD, &info.tx_buf_max, sizeof(info.tx_buf_max)),
+      ZX_OK);
+
+  // Leave 4 bytes of free space in |client| so a 16-byte A_WRTE fills the socket and arms an async
+  // wait on |dispatcher_| until the service drains it.
+  const std::vector<uint8_t> prefill(info.tx_buf_max - 4, 0xaa);
+  size_t actual = 0;
+  ASSERT_EQ(client.write(0, prefill.data(), prefill.size(), &actual), ZX_OK);
+  ASSERT_EQ(actual, prefill.size());
+
+  provider->ConnectToService(std::move(server), "",
+                             [&](fuchsia::hardware::adb::Provider_ConnectToService_Result result) {
+                               EXPECT_FALSE(result.is_err());
+                               QuitLoop();
+                             });
+  RunLoop();
+  dev_ptr_->SetServiceSocket(std::move(client));
+
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg =
+                                        {
+                                            .command = A_OKAY,
+                                            .arg0 = 1,
+                                            .arg1 = 1,
+                                            .data_length = 0,
+                                            .data_check = 0,
+                                            .magic = A_OKAY ^ 0xffffffff,
+                                        },
+                                    .payload = {},
+                                });
+  fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', 'c', 'a', 't', '\0'});
+  fake_driver_.WaitForExpectations();
+
+  const std::vector<uint8_t> write_data = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                           '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
+  const std::vector<uint8_t> reply_data = {'p', 'o', 'n', 'g'};
+
+  // First 4 bytes fill the socket without emitting A_OKAY while 12 bytes remain queued.
+  fake_driver_.SendWrite(write_data);
+  zx_signals_t signals = 0;
+  ASSERT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_READ_THRESHOLD,
+                                                     zx::deadline_after(zx::sec(5)), &signals),
+            ZX_OK);
+
+  // Write "pong" before draining any input, proving local_socket_enqueue() returned without
+  // holding local_socket_list_lock or emitting an early A_OKAY.
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg =
+                                        {
+                                            .command = A_WRTE,
+                                            .arg0 = 1,
+                                            .arg1 = 1,
+                                            .data_length = static_cast<uint32_t>(reply_data.size()),
+                                            .data_check = 0,
+                                            .magic = A_WRTE ^ 0xffffffff,
+                                        },
+                                    .payload = {},
+                                });
+  fake_driver_.ExpectQueueTx(0, reply_data);
+  size_t written = 0;
+  ASSERT_EQ(
+      service_provider_ptr_->socket().write(0, reply_data.data(), reply_data.size(), &written),
+      ZX_OK);
+  ASSERT_EQ(written, reply_data.size());
+  fake_driver_.WaitForExpectations();
+
+  // Drain the full socket buffer so the async wait handler flushes the remaining 12 bytes and
+  // emits the single A_OKAY for the completed A_WRTE.
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg =
+                                        {
+                                            .command = A_OKAY,
+                                            .arg0 = 1,
+                                            .arg1 = 1,
+                                            .data_length = 0,
+                                            .data_check = 0,
+                                            .magic = A_OKAY ^ 0xffffffff,
+                                        },
+                                    .payload = {},
+                                });
+  std::vector<uint8_t> received(prefill.size() + write_data.size());
+  size_t first_read = 0;
+  ASSERT_EQ(service_provider_ptr_->socket().read(0, received.data(), info.tx_buf_max, &first_read),
+            ZX_OK);
+  ASSERT_EQ(first_read, info.tx_buf_max);
+  fake_driver_.WaitForExpectations();
+
+  size_t tail_read = 0;
+  ASSERT_EQ(service_provider_ptr_->socket().read(0, received.data() + first_read,
+                                                 received.size() - first_read, &tail_read),
+            ZX_OK);
+  ASSERT_EQ(first_read + tail_read, received.size());
+  EXPECT_TRUE(std::equal(write_data.begin(), write_data.end(), received.begin() + prefill.size()));
+
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg =
+                                        {
+                                            .command = A_CLSE,
+                                            .arg0 = 1,
+                                            .arg1 = 1,
+                                            .data_length = 0,
+                                            .data_check = 0,
+                                            .magic = A_CLSE ^ 0xffffffff,
+                                        },
+                                    .payload = {},
+                                });
+  service_provider_ptr_->socket().reset();
+  fake_driver_.WaitForExpectations();
+}
+
+TEST_F(AdbRealmTest, ResetClosesOpenServiceSocketsTest) {
+  auto provider = realm_->component().Connect<fuchsia::hardware::adb::Provider>();
+  zx::socket server, client;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+
+  zx_info_socket_t info{};
+  ASSERT_EQ(client.get_info(ZX_INFO_SOCKET, &info, sizeof(info), nullptr, nullptr), ZX_OK);
+  ASSERT_GT(info.tx_buf_max, 4u);
+  ASSERT_EQ(
+      server.set_property(ZX_PROP_SOCKET_RX_THRESHOLD, &info.tx_buf_max, sizeof(info.tx_buf_max)),
+      ZX_OK);
+  const std::vector<uint8_t> prefill(info.tx_buf_max - 4, 0xaa);
+  size_t prefilled = 0;
+  ASSERT_EQ(client.write(0, prefill.data(), prefill.size(), &prefilled), ZX_OK);
+  ASSERT_EQ(prefilled, prefill.size());
+
+  provider->ConnectToService(std::move(server), "",
+                             [&](fuchsia::hardware::adb::Provider_ConnectToService_Result result) {
+                               EXPECT_FALSE(result.is_err());
+                               QuitLoop();
+                             });
+  RunLoop();
+  dev_ptr_->SetServiceSocket(std::move(client));
+
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg =
+                                        {
+                                            .command = A_OKAY,
+                                            .arg0 = 1,
+                                            .arg1 = 1,
+                                            .data_length = 0,
+                                            .data_check = 0,
+                                            .magic = A_OKAY ^ 0xffffffff,
+                                        },
+                                    .payload = {},
+                                });
+  fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', '\0'});
+  fake_driver_.WaitForExpectations();
+
+  // Flush 4 bytes to fill the socket and leave 4 bytes queued so |incoming_wait| is pending on
+  // |dispatcher_| when Reset() runs.
+  fake_driver_.SendWrite({'0', '1', '2', '3', '4', '5', '6', '7'});
+  zx_signals_t signals = 0;
+  ASSERT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_READ_THRESHOLD,
+                                                     zx::deadline_after(zx::sec(5)), &signals),
+            ZX_OK);
+
+  // Resetting adb while a service socket has a pending write wait must cancel the wait on
+  // |dispatcher_|, close adb's end of the socket, and join its outgoing read thread so no stale
+  // A_WRTE/A_CLSE packets leak into the next session.
+  fake_driver_.ExpectStart();
+  EXPECT_EQ(dev_ptr_->Reset(), ZX_OK);
+
+  zx_signals_t observed = 0;
+  EXPECT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_PEER_CLOSED,
+                                                     zx::time::infinite_past(), &observed),
+            ZX_OK);
+  SendConnect();
+}
+
+TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
+  SendConnect("device", /*delayed_ack=*/true);
+
+  ASSERT_TRUE(realm_.has_value());
+  auto provider = realm_->component().Connect<fuchsia::hardware::adb::Provider>();
+  zx::socket server, client;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+
+  zx_info_socket_t info{};
+  ASSERT_EQ(client.get_info(ZX_INFO_SOCKET, &info, sizeof(info), nullptr, nullptr), ZX_OK);
+  ASSERT_GT(info.tx_buf_max, 20u);
+
+  // Leave 4 bytes of free space in |client| so a 16-byte A_WRTE flushes 4 bytes immediately and
+  // leaves 12 bytes queued behind |incoming_wait|.
+  const std::vector<uint8_t> prefill(info.tx_buf_max - 4, 0xaa);
+  size_t prefilled = 0;
+  ASSERT_EQ(client.write(0, prefill.data(), prefill.size(), &prefilled), ZX_OK);
+  ASSERT_EQ(prefilled, prefill.size());
+
+  provider->ConnectToService(std::move(server), "",
+                             [&](fuchsia::hardware::adb::Provider_ConnectToService_Result result) {
+                               EXPECT_FALSE(result.is_err());
+                               QuitLoop();
+                             });
+  RunLoop();
+  dev_ptr_->SetServiceSocket(std::move(client));
+
+  constexpr uint32_t kInitialAck = static_cast<uint32_t>(INITIAL_DELAYED_ACK_BYTES);
+  fake_driver_.ExpectDelayedAckOkay(1, 1, kInitialAck);
+  fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', 'c', 'a', 't', '\0'}, kInitialAck);
+  fake_driver_.WaitForExpectations();
+
+  const std::vector<uint8_t> first_write = {
+      '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+  };
+  const std::vector<uint8_t> second_write = {
+      'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+  };
+  std::vector<uint8_t> received(prefill.size() + first_write.size() + second_write.size());
+
+  // With delayed_ack enabled, flushing the first 4 bytes immediately emits A_OKAY(4) while the
+  // remaining 12 bytes stay queued.
+  fake_driver_.ExpectDelayedAckOkay(1, 1, 4);
+  fake_driver_.SendWrite(first_write);
+  fake_driver_.WaitForExpectations();
+
+  // Draining 16 prefill bytes frees room for the 12 queued bytes, emitting A_OKAY(12) and leaving
+  // 4 bytes of free space in the socket buffer again.
+  fake_driver_.ExpectDelayedAckOkay(1, 1, 12);
+  size_t total_read = 0;
+  size_t chunk_read = 0;
+  ASSERT_EQ(service_provider_ptr_->socket().read(0, received.data(), 16, &chunk_read), ZX_OK);
+  ASSERT_EQ(chunk_read, 16u);
+  total_read += chunk_read;
+  fake_driver_.WaitForExpectations();
+
+  // Fill the 4 remaining bytes with a second 16-byte A_WRTE (leaving 12 bytes queued), then send
+  // A_CLSE before the service drains the socket.
+  fake_driver_.ExpectDelayedAckOkay(1, 1, 4);
+  fake_driver_.SendWrite(second_write);
+  fake_driver_.WaitForExpectations();
+
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg =
+                                        {
+                                            .command = A_CLSE,
+                                            .arg0 = 1,
+                                            .arg1 = 1,
+                                            .data_length = 0,
+                                            .data_check = 0,
+                                            .magic = static_cast<uint32_t>(A_CLSE) ^ 0xffffffffu,
+                                        },
+                                    .payload = {},
+                                });
+  fake_driver_.SendClose();
+  fake_driver_.WaitForExpectations();
+
+  libsync::Completion close_processed;
+  ASSERT_EQ(async::PostTask(fidl_loop_.dispatcher(), [&] { close_processed.Signal(); }), ZX_OK);
+  ASSERT_EQ(close_processed.Wait(zx::sec(5)), ZX_OK);
+
+  // local_socket_close() must keep adb's socket open on |local_socket_closing_list| until the
+  // queued tail finishes flushing.
+  zx_signals_t observed = 0;
+  EXPECT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_PEER_CLOSED,
+                                                     zx::time::infinite_past(), &observed),
+            ZX_ERR_TIMED_OUT);
+
+  while (total_read < received.size()) {
+    zx_signals_t signals = 0;
+    ASSERT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_READABLE | ZX_SOCKET_PEER_CLOSED,
+                                                       zx::deadline_after(zx::sec(5)), &signals),
+              ZX_OK);
+    ASSERT_NE(signals & ZX_SOCKET_READABLE, 0u);
+    chunk_read = 0;
+    ASSERT_EQ(service_provider_ptr_->socket().read(0, received.data() + total_read,
+                                                   received.size() - total_read, &chunk_read),
+              ZX_OK);
+    total_read += chunk_read;
+  }
+
+  EXPECT_TRUE(
+      std::equal(first_write.begin(), first_write.end(), received.begin() + prefill.size()));
+  EXPECT_TRUE(std::equal(second_write.begin(), second_write.end(),
+                         received.begin() + prefill.size() + first_write.size()));
+  EXPECT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_PEER_CLOSED,
+                                                     zx::deadline_after(zx::sec(5)), &observed),
+            ZX_OK);
+}
+
 namespace {
+
+struct FakeSocketAdb : public AdbBase {
+  explicit FakeSocketAdb(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
+  async_dispatcher_t* dispatcher() const override { return dispatcher_; }
+  bool SendUsbPacket(uint8_t* buf, size_t len) override { return true; }
+  zx::result<zx::socket> GetServiceSocket(std::string_view service,
+                                          std::string_view args) override {
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
+  async_dispatcher_t* dispatcher_;
+};
 
 struct RecordingConnection : public Connection {
   bool Write(std::unique_ptr<apacket> packet) override {
@@ -1041,17 +1359,15 @@ void CloseAndWaitLocalSocket(asocket* local) {
   local->zx_socket.reset();
   const unsigned local_id = local->id;
   local->close(local);
-  while (find_local_socket(local_id, 0) != nullptr) {
-    sched_yield();
-  }
+  EXPECT_EQ(find_local_socket(local_id, 0), nullptr);
 }
 
 void DrainSocketBytes(const zx::socket& server, size_t remaining) {
   std::vector<uint8_t> read_buf(4096);
   while (remaining > 0) {
     zx_signals_t pending = 0;
-    zx_status_t status =
-        server.wait_one(ZX_SOCKET_READABLE | ZX_SOCKET_PEER_CLOSED, zx::time::infinite(), &pending);
+    zx_status_t status = server.wait_one(ZX_SOCKET_READABLE | ZX_SOCKET_PEER_CLOSED,
+                                         zx::deadline_after(zx::sec(5)), &pending);
     EXPECT_EQ(status, ZX_OK);
     if (status != ZX_OK) {
       return;
@@ -1074,6 +1390,9 @@ void DrainSocketBytes(const zx::socket& server, size_t remaining) {
 }  // namespace
 
 TEST(AdbSocketFlowControlTest, LegacyModeSendsSingleOkayAfterPartialWritesComplete) {
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  FakeSocketAdb fake_adb(loop.dispatcher());
+
   atransport t(kCsDevice);
   t.online = true;
   t.SetDelayedAck(false);
@@ -1081,6 +1400,7 @@ TEST(AdbSocketFlowControlTest, LegacyModeSendsSingleOkayAfterPartialWritesComple
   t.SetConnection(conn);
 
   asocket* local = create_local_socket();
+  local->adb = &fake_adb;
   local->transport = &t;
   local->available_send_bytes = std::nullopt;
   asocket* remote = create_remote_socket(10, &t);
@@ -1102,52 +1422,21 @@ TEST(AdbSocketFlowControlTest, LegacyModeSendsSingleOkayAfterPartialWritesComple
 
   local->zx_socket = std::move(client);
 
-  std::thread reader(
-      [&](zx::socket server_end) {
-        // Own `server_end` inside the lambda body so any early return closes the read end
-        // immediately, unblocking `local->enqueue()` via ZX_ERR_PEER_CLOSED instead of deadlocking.
-        zx::socket reader_server = std::move(server_end);
-
-        // Wait until local_socket_flush_incoming writes the first 100 bytes and fills the socket.
-        while (true) {
-          zx_info_socket_t info{};
-          zx_status_t status =
-              reader_server.get_info(ZX_INFO_SOCKET, &info, sizeof(info), nullptr, nullptr);
-          EXPECT_EQ(status, ZX_OK);
-          if (status != ZX_OK) {
-            return;
-          }
-          if (info.rx_buf_available == capacity) {
-            break;
-          }
-          zx_signals_t observed = 0;
-          if (reader_server.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), &observed) ==
-              ZX_OK) {
-            status = reader_server.get_info(ZX_INFO_SOCKET, &info, sizeof(info), nullptr, nullptr);
-            EXPECT_EQ(status, ZX_OK);
-            EXPECT_EQ(info.rx_buf_available, capacity);
-            if (status != ZX_OK || info.rx_buf_available != capacity) {
-              return;
-            }
-            break;
-          }
-          sched_yield();
-        }
-        // No A_OKAY should have been sent after only a partial write of the packet.
-        EXPECT_EQ(conn->okay_count(), 0u);
-
-        // Drain the socket so the remaining 150 bytes can be flushed.
-        DrainSocketBytes(reader_server, (capacity - kInitialFreeSpace) + kPayloadSize);
-      },
-      std::move(server));
-
   apacket::payload_type payload(kPayloadSize);
   memset(payload.data(), 'A', payload.size());
-  EXPECT_EQ(local->enqueue(local, std::move(payload)), 0);
-  // Reset `zx_socket` before joining `reader` so `ZX_SOCKET_PEER_CLOSED` wakes `reader`
-  // immediately if `enqueue()` returns without writing all expected bytes.
-  local->zx_socket.reset();
-  reader.join();
+  EXPECT_EQ(local->enqueue(local, std::move(payload)), 1);
+
+  zx_info_socket_t info{};
+  ASSERT_EQ(server.get_info(ZX_INFO_SOCKET, &info, sizeof(info), nullptr, nullptr), ZX_OK);
+  EXPECT_EQ(info.rx_buf_available, capacity);
+  loop.RunUntilIdle();
+  // No A_OKAY should have been sent after only a partial write of the packet.
+  EXPECT_EQ(conn->okay_count(), 0u);
+
+  // Drain the full buffer so the async wait flushes the remaining 150 bytes and emits A_OKAY.
+  DrainSocketBytes(server, capacity);
+  loop.RunUntilIdle();
+  DrainSocketBytes(server, kPayloadSize - kInitialFreeSpace);
 
   ASSERT_EQ(conn->okay_packets.size(), 1u);
   EXPECT_EQ(conn->okay_packets[0]->msg.command, static_cast<uint32_t>(A_OKAY));
@@ -1159,6 +1448,9 @@ TEST(AdbSocketFlowControlTest, LegacyModeSendsSingleOkayAfterPartialWritesComple
 }
 
 TEST(AdbSocketFlowControlTest, DelayedAckModeSkipsZeroByteOkayAndReportsExactFlushedBytes) {
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  FakeSocketAdb fake_adb(loop.dispatcher());
+
   atransport t(kCsDevice);
   t.online = true;
   t.SetDelayedAck(true);
@@ -1166,6 +1458,7 @@ TEST(AdbSocketFlowControlTest, DelayedAckModeSkipsZeroByteOkayAndReportsExactFlu
   t.SetConnection(conn);
 
   asocket* local = create_local_socket();
+  local->adb = &fake_adb;
   local->transport = &t;
   local->available_send_bytes = INITIAL_DELAYED_ACK_BYTES;
   asocket* remote = create_remote_socket(20, &t);
@@ -1176,7 +1469,9 @@ TEST(AdbSocketFlowControlTest, DelayedAckModeSkipsZeroByteOkayAndReportsExactFlu
   ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
 
   constexpr size_t kInitialFreeSpace = 100;
-  constexpr size_t kPayloadSize = 250;
+  constexpr size_t kFirstPayloadSize = 200;
+  constexpr size_t kSecondPayloadSize = 50;
+  constexpr size_t kTotalPayloadSize = kFirstPayloadSize + kSecondPayloadSize;
   const size_t capacity = FillSocketToCapacity(client);
   ASSERT_GT(capacity, kInitialFreeSpace);
 
@@ -1187,37 +1482,22 @@ TEST(AdbSocketFlowControlTest, DelayedAckModeSkipsZeroByteOkayAndReportsExactFlu
 
   local->zx_socket = std::move(client);
 
-  std::thread reader(
-      [&](zx::socket server_end) {
-        zx::socket reader_server = std::move(server_end);
+  apacket::payload_type first_payload(kFirstPayloadSize);
+  memset(first_payload.data(), 'B', first_payload.size());
+  EXPECT_EQ(local->enqueue(local, std::move(first_payload)), 1);
+  EXPECT_EQ(conn->okay_count(), 1u);
 
-        // Wait until the first 100-byte flush emits its A_OKAY and fills the socket.
-        while (conn->okay_count() == 0) {
-          zx_signals_t observed = 0;
-          if (reader_server.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), &observed) ==
-                  ZX_OK &&
-              conn->okay_count() == 0) {
-            ADD_FAILURE() << "Socket peer closed before initial A_OKAY was sent";
-            return;
-          }
-          sched_yield();
-        }
-        // Give the enqueue loop a chance to hit ZX_ERR_SHOULD_WAIT while the socket is full.
-        for (int i = 0; i < 10; ++i) {
-          sched_yield();
-        }
-        // Verify no 0-byte A_OKAY packets were spammed while the socket was full.
-        EXPECT_EQ(conn->okay_count(), 1u);
+  // Enqueue another packet while the socket buffer is completely full (bytes_flushed == 0) and
+  // verify no 0-byte A_OKAY packet is emitted.
+  apacket::payload_type second_payload(kSecondPayloadSize);
+  memset(second_payload.data(), 'B', second_payload.size());
+  EXPECT_EQ(local->enqueue(local, std::move(second_payload)), 1);
+  loop.RunUntilIdle();
+  EXPECT_EQ(conn->okay_count(), 1u);
 
-        DrainSocketBytes(reader_server, (capacity - kInitialFreeSpace) + kPayloadSize);
-      },
-      std::move(server));
-
-  apacket::payload_type payload(kPayloadSize);
-  memset(payload.data(), 'B', payload.size());
-  EXPECT_EQ(local->enqueue(local, std::move(payload)), 0);
-  local->zx_socket.reset();
-  reader.join();
+  DrainSocketBytes(server, capacity);
+  loop.RunUntilIdle();
+  DrainSocketBytes(server, kTotalPayloadSize - kInitialFreeSpace);
 
   ASSERT_EQ(conn->okay_packets.size(), 2u);
   uint32_t total_acked = 0;
@@ -1229,12 +1509,15 @@ TEST(AdbSocketFlowControlTest, DelayedAckModeSkipsZeroByteOkayAndReportsExactFlu
     EXPECT_GT(acked, 0u);
     total_acked += acked;
   }
-  EXPECT_EQ(total_acked, kPayloadSize);
+  EXPECT_EQ(total_acked, kTotalPayloadSize);
 
   CloseAndWaitLocalSocket(local);
 }
 
 TEST(AdbSocketFlowControlTest, DelayedAckModeDoesNotSendZeroByteOkayOnClosedPeer) {
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  FakeSocketAdb fake_adb(loop.dispatcher());
+
   atransport t(kCsDevice);
   t.online = true;
   t.SetDelayedAck(true);
@@ -1242,6 +1525,7 @@ TEST(AdbSocketFlowControlTest, DelayedAckModeDoesNotSendZeroByteOkayOnClosedPeer
   t.SetConnection(conn);
 
   asocket* local = create_local_socket();
+  local->adb = &fake_adb;
   local->transport = &t;
   local->available_send_bytes = INITIAL_DELAYED_ACK_BYTES;
   asocket* remote = create_remote_socket(30, &t);

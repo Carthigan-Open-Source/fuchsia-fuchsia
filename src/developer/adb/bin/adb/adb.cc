@@ -275,6 +275,16 @@ void Adb::StopUsbAdbImpl() {
   if (teardown) {
     teardown->Wait();
   }
+  // Mark matching sockets as closing and destroy their async::WaitMethod objects on |dispatcher_|
+  // before closing sockets on this thread, because async::WaitBase is single-threaded on
+  // |dispatcher_|.
+  libsync::Completion waits_canceled;
+  if (async::PostTask(dispatcher_, [this, &waits_canceled] {
+        begin_transport_socket_teardown(&transport_);
+        waits_canceled.Signal();
+      }) == ZX_OK) {
+    waits_canceled.Wait();
+  }
   handle_offline(&transport_);
   close_all_sockets(&transport_);
   if (auto connection = transport_.connection()) {

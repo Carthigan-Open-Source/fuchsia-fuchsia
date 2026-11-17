@@ -48,6 +48,7 @@ class Adb : public AdbBase {
   zx_status_t Reset();
 
   // AdbDaemonBase functions
+  async_dispatcher_t* dispatcher() const override { return dispatcher_; }
   bool SendUsbPacket(uint8_t* buf, size_t len) override;
   zx::result<zx::socket> GetServiceSocket(std::string_view service_name,
                                           std::string_view args) override;

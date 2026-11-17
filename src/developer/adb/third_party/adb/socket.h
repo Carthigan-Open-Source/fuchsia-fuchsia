@@ -32,6 +32,7 @@
 #include "fdevent/fdevent.h"
 #endif
 
+#include <lib/async/cpp/wait.h>
 #include <lib/zx/channel.h>
 #include <lib/zx/socket.h>
 
@@ -103,8 +104,11 @@ struct asocket {
   // fdevent* fde = nullptr;
   // int fd = -1;
   zx::socket zx_socket;
+  void OnIncomingSocketWritable(async_dispatcher_t* dispatcher, async::WaitBase* wait,
+                                zx_status_t status, const zx_packet_signal_t* signal);
+  std::optional<async::WaitMethod<asocket, &asocket::OnIncomingSocketWritable>> incoming_wait;
 
-  void* adb;
+  void* adb = nullptr;
 
   // Queue of data that we've received from our peer, and are waiting to write into fd.
   // IOVector packet_queue;
@@ -128,6 +132,8 @@ asocket* find_local_socket(unsigned local_id, unsigned remote_id);
 void install_local_socket(asocket* s);
 void remove_socket(asocket* s);
 void reap_closed_sockets();
+// Marks matching sockets as closing and destroys their dispatcher-bound waits.
+void begin_transport_socket_teardown(atransport* t);
 void close_all_sockets(atransport* t);
 
 void local_socket_ack(asocket* s, std::optional<int32_t> acked_bytes);

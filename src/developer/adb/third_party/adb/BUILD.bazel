@@ -32,6 +32,8 @@ fx_cc_library(
     ],
     deps = [
         "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
         "//sdk/lib/syslog/cpp",
         "//zircon/system/ulib/zx",
     ],
