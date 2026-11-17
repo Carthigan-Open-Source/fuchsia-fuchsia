@@ -12,6 +12,7 @@ use fidl_fuchsia_storage_mapping as fmapping;
 use fuchsia_component::client::{connect_to_protocol_at_dir_root, connect_to_protocol_at_dir_svc};
 use fuchsia_merkle::Hash;
 use std::path::Path;
+use std::sync::Arc;
 use storage_benchmarks::{
     BlockDeviceConfig, BlockDeviceFactory, CacheClearableFilesystem, Filesystem, FilesystemConfig,
 };
@@ -51,7 +52,8 @@ impl FilesystemConfig for Fxblob {
         let blob_creator =
             connect_to_protocol_at_dir_svc::<BlobCreatorMarker>(fxblob.exposed_dir())
                 .expect("failed to connect to the BlobCreator protocol");
-        let pager_and_verifier = Some(FxblobInstance::create_pager_and_verifier(&fxblob).await);
+        let pager_and_verifier =
+            Some(Arc::new(FxblobInstance::create_pager_and_verifier(&fxblob).await));
         FxblobInstance { blob_creator, pager_and_verifier, fxblob }
     }
 
@@ -62,7 +64,7 @@ impl FilesystemConfig for Fxblob {
 
 pub struct FxblobInstance {
     blob_creator: BlobCreatorProxy,
-    pager_and_verifier: Option<BlobPagerAndVerifier>,
+    pager_and_verifier: Option<Arc<BlobPagerAndVerifier>>,
     fxblob: FsManagementFilesystemInstance,
 }
 
@@ -92,6 +94,16 @@ impl FxblobInstance {
             pager.clear_cache();
         }
     }
+
+    pub fn get_file_mapper_handler(
+        &self,
+        scope: vfs::execution_scope::ExecutionScope,
+    ) -> Arc<vfs::service::Service> {
+        self.pager_and_verifier
+            .as_ref()
+            .expect("driver blob paging is not enabled")
+            .get_file_mapper_handler(scope)
+    }
 }
 
 #[async_trait]
@@ -114,7 +126,8 @@ impl CacheClearableFilesystem for FxblobInstance {
         self.blob_creator =
             connect_to_protocol_at_dir_svc::<BlobCreatorMarker>(self.fxblob.exposed_dir())
                 .expect("failed to connect to the BlobCreator protocol");
-        self.pager_and_verifier = Some(Self::create_pager_and_verifier(&self.fxblob).await);
+        self.pager_and_verifier =
+            Some(Arc::new(Self::create_pager_and_verifier(&self.fxblob).await));
     }
 }
 

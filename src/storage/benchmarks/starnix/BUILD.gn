@@ -50,6 +50,7 @@ rustc_binary("test_fxblob_bin") {
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-runtime",
     "//src/storage/benchmarks:framework",
     "//src/storage/benchmarks/fuchsia:framework",
     "//src/storage/erofs/serializer",
@@ -134,7 +135,6 @@ fuchsia_test_package("storage-starnix-benchmarks") {
   subpackages = [
     "//src/starnix/kernel:starnix_kernel_package",
     "//src/starnix/containers/debian:debian_package",
-    "//src/storage/erofs/component:erofs",
   ]
   test_specs = {
     build_only = true
