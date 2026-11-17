@@ -12,7 +12,10 @@ rustc_binary(
     srcs = ["src/main.rs"],
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib/assembly/product_bundle:__pkg__"],
+    visibility = [
+        "//build/bazel/rules/assembly:__pkg__",
+        "//src/lib/assembly/product_bundle:__pkg__",
+    ],
     deps = [
         "//src/lib/fuchsia",
         "//src/storage/fxfs/make-blob-image",
