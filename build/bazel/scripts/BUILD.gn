@@ -261,6 +261,15 @@ if (is_host) {
     deps = [ ":fetch_cipd_prebuilt" ]
   }
 
+  python_library("export_rules_fuchsia") {
+    sources = [ "export_rules_fuchsia.py" ]
+  }
+
+  python_build_time_tests("export_rules_fuchsia_test") {
+    tests = [ "export_rules_fuchsia_test.py" ]
+    deps = [ ":export_rules_fuchsia" ]
+  }
+
   # trim_visibility.py is a developer tool, not a build-time script, so its
   # tests are regular host tests. To run them:
   #   fx test //build/bazel/scripts:trim_visibility_test
@@ -320,6 +329,7 @@ group("tests") {
     ":bazel_tests_utils_test($host_toolchain)",
     ":build_utils_test($host_toolchain)",
     ":compute_content_hash_test($host_toolchain)",
+    ":export_rules_fuchsia_test($host_toolchain)",
     ":fetch_cipd_prebuilt_test($host_toolchain)",
     ":generate_fx_host_tool_test($host_toolchain)",
     ":generate_host_test_wrapper_test($host_toolchain)",
@@ -355,7 +365,6 @@ if (is_host) {
       "copy_bazel_build_group_outputs.py",
       "copy_bazel_debug_symbols.py",
       "create_gn_targets_dir.py",
-      "export_rules_fuchsia.py",
       "generate-bazel-install.py",
       "git-clone-then-apply-bundle.py",
       "hardlink-directory.py",
