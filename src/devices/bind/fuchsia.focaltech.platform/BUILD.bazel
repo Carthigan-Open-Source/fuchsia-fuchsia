@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.focaltech.platform",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.focaltech.platform.bind",
+    src = "fuchsia.focaltech.platform.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//src/ui/input/drivers/focaltech:__pkg__",

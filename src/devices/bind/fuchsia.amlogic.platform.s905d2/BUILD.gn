@@ -28,11 +28,11 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.amlogic.platform.s905d2") {
-  public_deps = [ "//src/devices/bind/fuchsia" ]
-  sdk_category = "partner"
   source = "fuchsia.amlogic.platform.s905d2.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/devices/board/drivers/astro/*",
   ]
+  public_deps = [ "//src/devices/bind/fuchsia" ]
 }

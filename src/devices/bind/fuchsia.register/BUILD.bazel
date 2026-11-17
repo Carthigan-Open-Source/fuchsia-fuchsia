@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.register",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.register.bind",
+    src = "fuchsia.register.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = ["//sdk:__pkg__"],
 )

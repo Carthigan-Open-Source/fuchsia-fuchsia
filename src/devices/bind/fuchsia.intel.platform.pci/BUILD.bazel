@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.intel.platform.pci",
-    sdk_category = "partner",
-    source = "fuchsia.intel.platform.pci.bind",
+    src = "fuchsia.intel.platform.pci.bind",
+    category = "partner",
     visibility = [
         "//src/devices/i2c/drivers/intel-i2c:__pkg__",
         "//src/devices/nand/drivers/intel-spi-flash:__pkg__",

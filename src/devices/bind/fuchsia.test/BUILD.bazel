@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.test",
-    sdk_area = "Unknown",
-    sdk_category = "partner",
-    source = "fuchsia.test.bind",
+    src = "fuchsia.test.bind",
+    api_area = "Unknown",
+    category = "partner",
     visibility = [
         "//examples/drivers:__subpackages__",
         "//sdk:__pkg__",

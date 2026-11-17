@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.platform",
-    sdk_area = "Unknown",
-    sdk_category = "partner",
-    source = "fuchsia.platform.bind",
+    src = "fuchsia.platform.bind",
+    api_area = "Unknown",
+    category = "partner",
     visibility = ["//:__subpackages__"],
 )

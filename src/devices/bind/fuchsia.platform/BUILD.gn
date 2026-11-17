@@ -28,8 +28,8 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.platform") {
+  source = "fuchsia.platform.bind"
   sdk_area = "Unknown"
   sdk_category = "partner"
-  source = "fuchsia.platform.bind"
   visibility = [ "//*" ]
 }

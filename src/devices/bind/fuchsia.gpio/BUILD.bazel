@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.gpio",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.gpio.bind",
+    src = "fuchsia.gpio.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//examples/drivers/interrupt_handling/rust:__pkg__",
         "//sdk:__pkg__",

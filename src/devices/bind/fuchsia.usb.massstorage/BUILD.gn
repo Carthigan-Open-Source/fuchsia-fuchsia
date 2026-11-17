@@ -28,8 +28,8 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.usb.massstorage") {
-  sdk_category = "partner"
   source = "fuchsia.usb.massstorage.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/devices/block/drivers/ums-function:*",

@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.sysmem",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.sysmem.bind",
+    src = "fuchsia.sysmem.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = ["//sdk:__pkg__"],
 )

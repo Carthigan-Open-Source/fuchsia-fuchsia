@@ -28,8 +28,8 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.bluetooth") {
-  sdk_category = "partner"
   source = "fuchsia.bluetooth.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/connectivity/bluetooth/hci/*",

@@ -8,13 +8,13 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.amlogic.platform.s905d3",
-    public_deps = ["//src/devices/bind/fuchsia"],
-    sdk_category = "partner",
-    source = "fuchsia.amlogic.platform.s905d3.bind",
+    src = "fuchsia.amlogic.platform.s905d3.bind",
+    category = "partner",
     visibility = [
         "//src/devices/board/drivers/nelson:__subpackages__",
         "//src/devices/power/drivers/nelson-brownout-protection:__pkg__",
         "//src/ui/input/drivers/goodix-gt6853:__pkg__",
         "//vendor/google:__subpackages__",
     ],
+    deps = ["//src/devices/bind/fuchsia"],
 )

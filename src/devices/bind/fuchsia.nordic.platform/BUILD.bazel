@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.nordic.platform",
-    sdk_category = "partner",
-    source = "fuchsia.nordic.platform.bind",
+    src = "fuchsia.nordic.platform.bind",
+    category = "partner",
     visibility = [
         "//src/connectivity/openthread/drivers/ot-radio:__pkg__",
         "//src/devices/board/drivers/nelson:__pkg__",

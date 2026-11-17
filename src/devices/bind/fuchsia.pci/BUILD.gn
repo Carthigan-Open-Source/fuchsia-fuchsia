@@ -28,9 +28,9 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.pci") {
+  source = "fuchsia.pci.bind"
   sdk_area = "Driver SDK"
   sdk_category = "partner"
-  source = "fuchsia.pci.bind"
   visibility = [
     ":*",
     "//examples/drivers/bind/bindlib_codegen:*",
@@ -46,8 +46,8 @@ bind_library("fuchsia.pci") {
 }
 
 bind_library("fuchsia.pci.serial") {
-  sdk_category = "partner"
   source = "fuchsia.pci.serial.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/devices/usb/drivers/xhci:*",
@@ -55,8 +55,8 @@ bind_library("fuchsia.pci.serial") {
 }
 
 bind_library("fuchsia.pci.serial.usb") {
-  sdk_category = "partner"
   source = "fuchsia.pci.serial.usb.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/devices/usb/drivers/xhci:*",

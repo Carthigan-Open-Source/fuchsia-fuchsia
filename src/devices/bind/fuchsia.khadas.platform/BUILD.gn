@@ -28,9 +28,9 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.khadas.platform") {
+  source = "fuchsia.khadas.platform.bind"
   sdk_area = "Driver SDK"
   sdk_category = "partner"
-  source = "fuchsia.khadas.platform.bind"
   visibility = [
     ":*",
     "//sdk:*",

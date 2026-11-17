@@ -8,6 +8,6 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.usb.hid.test",
-    source = "fuchsia.usb.hid.bind.bind",
+    src = "fuchsia.usb.hid.bind.bind",
     visibility = ["//src/ui/input/drivers/usb-hid:__pkg__"],
 )

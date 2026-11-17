@@ -8,6 +8,6 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.sierra.platform.usb",
-    sdk_category = "partner",
-    source = "fuchsia.sierra.platform.usb.bind",
+    src = "fuchsia.sierra.platform.usb.bind",
+    category = "partner",
 )

@@ -8,7 +8,7 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.spi",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.spi.bind",
+    src = "fuchsia.spi.bind",
+    api_area = "Driver SDK",
+    category = "partner",
 )

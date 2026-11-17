@@ -8,7 +8,7 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.rawnand",
-    sdk_category = "partner",
-    source = "fuchsia.rawnand.bind",
+    src = "fuchsia.rawnand.bind",
+    category = "partner",
     visibility = ["//src/devices/nand/drivers/nand:__pkg__"],
 )

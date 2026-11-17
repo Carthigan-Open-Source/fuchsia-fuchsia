@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.hid",
-    sdk_category = "partner",
-    source = "fuchsia.hid.bind",
+    src = "fuchsia.hid.bind",
+    category = "partner",
     visibility = [
         "//src/ui/input/drivers/hid:__pkg__",
         "//src/ui/input/drivers/hid-input-report:__pkg__",

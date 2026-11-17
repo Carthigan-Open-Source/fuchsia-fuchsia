@@ -28,8 +28,8 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.hid") {
-  sdk_category = "partner"
   source = "fuchsia.hid.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/ui/input/drivers/hid:*",

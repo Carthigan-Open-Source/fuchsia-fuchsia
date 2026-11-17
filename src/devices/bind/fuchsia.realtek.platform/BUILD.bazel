@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.realtek.platform",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.realtek.platform.bind",
+    src = "fuchsia.realtek.platform.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = ["//sdk:__pkg__"],
 )

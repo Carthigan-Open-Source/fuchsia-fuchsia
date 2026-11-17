@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.amlogic.platform.meson",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.amlogic.platform.meson.bind",
+    src = "fuchsia.amlogic.platform.meson.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//src/devices/board/drivers/astro:__pkg__",

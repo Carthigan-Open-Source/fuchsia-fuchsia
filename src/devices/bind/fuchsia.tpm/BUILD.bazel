@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.tpm",
-    sdk_category = "partner",
-    source = "fuchsia.tpm.bind",
+    src = "fuchsia.tpm.bind",
+    category = "partner",
     visibility = [
         "//src/devices/tpm/drivers/tpm:__pkg__",
     ],

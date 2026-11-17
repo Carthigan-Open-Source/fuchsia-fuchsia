@@ -80,8 +80,9 @@ filegroup(
     name = "quick_build_only_tests",
     testonly = True,
     srcs = [
+        # TODO(https://fxbug.dev/580033745): Run these with `fx bazel test` instead.
+        ":analysis_tests",
         ":quick_build_only_tests_in_host_configuration",
-        "//build/bazel/bazel_idk/tests:analysis_tests",
         "//build/bazel/bazel_idk/tests:api_level_and_cpu_combinations_build_only_tests",
         "//build/bazel/bazel_idk/tests:build_only_tests",
         "//build/bazel/rules/fidl/tests:api_level_and_cpu_combinations_build_only_tests",
@@ -145,7 +146,6 @@ filegroup(
         # Aspect and component rule tests
         "//build/bazel/aspects/tests",
         "//build/bazel/aspects/tests:build_only_tests",
-        "//build/bazel/rules/bind/tests:analysis_tests",
         "//build/bazel/rules/components/tests",
         "//build/bazel/rules/devicetree/tests:analysis_tests",
         "//build/bazel/rules/python/tests:analysis_tests",
@@ -274,4 +274,20 @@ test_suite(
         "//src/lib/fostr/build/tests:host_tests",
     ],
     visibility = ["//build/tools:__pkg__"],
+)
+
+# A `test_suite()` containing all analysis tests for rules and macros to be run
+# in the Fuchsia configuration.
+#
+# Although this will output errors when built with `bazel build`, it will not
+# fail the build. It must be run with `bazel test` in order for test failures to
+# cause Bazel to fail.
+# TODO(https://fxbug.dev/580033745): Run this target with `fx bazel test`.
+test_suite(
+    name = "analysis_tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tests = [
+        "//build/bazel/bazel_idk/tests:analysis_tests",
+        "//build/bazel/rules/bind/tests:analysis_tests",
+    ],
 )

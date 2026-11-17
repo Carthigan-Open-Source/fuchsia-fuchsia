@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Defines `bind_library()`, the Bazel equivalent of GN `bind_library()`."""
+"""Defines `bind_library()`, a macro for declaring a bind library."""
 
 load("@fuchsia_rules_common//bind:bindc.bzl", "bindc_generate")
 load("@fuchsia_rules_common//bind:providers.bzl", "FuchsiaBindLibraryInfo")
@@ -20,11 +20,11 @@ visibility([
 
 def _bind_library_rule_impl(ctx):
     return [
-        DefaultInfo(files = depset([ctx.file.source])),
+        DefaultInfo(files = depset([ctx.file.src])),
         FuchsiaBindLibraryInfo(
             name = ctx.label.name,
             transitive_sources = depset(
-                [ctx.file.source],
+                [ctx.file.src],
                 transitive = [dep[FuchsiaBindLibraryInfo].transitive_sources for dep in ctx.attr.deps],
             ),
         ),
@@ -34,7 +34,7 @@ _bind_library_rule = rule(
     doc = "Provides the sources of a bind library and of the libraries it includes.",
     implementation = _bind_library_rule_impl,
     attrs = {
-        "source": attr.label(
+        "src": attr.label(
             doc = "The `.bind` source file of the library.",
             mandatory = True,
             allow_single_file = [".bind"],
@@ -52,7 +52,7 @@ def _bindc_generate_impl(ctx):
         bindc = ctx.executable._bindc,
         language = ctx.attr.language,
         library_name = ctx.attr.library_name,
-        source = ctx.file.source,
+        src = ctx.file.src,
         mnemonic = "BindcGenerate",
     )
     return [DefaultInfo(files = depset([out]))]
@@ -61,7 +61,7 @@ _bindc_generate = rule(
     doc = "Generates the C++ header or Rust source for a bind library with `bindc`.",
     implementation = _bindc_generate_impl,
     attrs = {
-        "source": attr.label(
+        "src": attr.label(
             doc = "The `.bind` source file of the library.",
             mandatory = True,
             allow_single_file = [".bind"],
@@ -85,20 +85,43 @@ _bindc_generate = rule(
 
 def _bind_library_impl(
         name,
+        src,
+        deps,
+        # TODO(https://fxbug.dev/507577175): Define an `idk_atom()` when `category` is set.
+        category,
+        api_area,
         source,
         public_deps,
-        sdk_category,  # buildifier: disable=unused-variable - For GN conversion only.
-        sdk_area,  # buildifier: disable=unused-variable - For GN conversion only.
+        sdk_category,
+        sdk_area,
         testonly,
         visibility):
+    if src != None and source != None:
+        fail("Specify `src`, not both `src` and `source`.")
+    resolved_src = src if src != None else source
+    if resolved_src == None:
+        fail("Missing required attribute `src`.")
+
+    if deps and public_deps:
+        fail("Specify `deps`, not both `deps` and `public_deps`.")
+    resolved_deps = deps or public_deps
+
+    if category and sdk_category:
+        fail("Specify `category`, not both `category` and `sdk_category`.")
+    _resolved_category = category or sdk_category  # buildifier: disable=unused-variable
+
+    if api_area and sdk_area:
+        fail("Specify `api_area`, not both `api_area` and `sdk_area`.")
+    _resolved_api_area = api_area or sdk_area  # buildifier: disable=unused-variable
+
     # Keep the target names, include path and crate name in sync with
     # `_bind_library_cpp()` and `_bind_library_rust()` in
     # //build/bind/bind.gni, so that labels resolve to the same targets in both
     # build systems.
     _bind_library_rule(
         name = name,
-        source = source,
-        deps = public_deps,
+        src = resolved_src,
+        deps = resolved_deps,
         testonly = testonly,
         visibility = visibility,
     )
@@ -106,7 +129,7 @@ def _bind_library_impl(
     cpp_gen_name = name + "_cpp_header_gen"
     _bindc_generate(
         name = cpp_gen_name,
-        source = source,
+        src = resolved_src,
         library_name = name,
         language = "cpp",
         testonly = testonly,
@@ -118,7 +141,7 @@ def _bind_library_impl(
         name = name + "_cpp",
         hdrs = [":" + cpp_gen_name],
         strip_include_prefix = cpp_gen_name,
-        deps = [dep.same_package_label(dep.name + "_cpp") for dep in public_deps],
+        deps = [dep.same_package_label(dep.name + "_cpp") for dep in resolved_deps],
         testonly = testonly,
         visibility = visibility,
     )
@@ -126,7 +149,7 @@ def _bind_library_impl(
     rust_gen_name = name + "_rust_file_gen"
     _bindc_generate(
         name = rust_gen_name,
-        source = source,
+        src = resolved_src,
         library_name = name,
         language = "rust",
         testonly = testonly,
@@ -137,7 +160,7 @@ def _bind_library_impl(
         name = name + "_rust",
         crate_name = "bind_" + name.replace(".", "_"),
         srcs = [":" + rust_gen_name],
-        deps = [dep.same_package_label(dep.name + "_rust") for dep in public_deps],
+        deps = [dep.same_package_label(dep.name + "_rust") for dep in resolved_deps],
         edition = "2024",
         build_flags = ["//build/config/rust/lints:deny_unused_results"],
         # The code is generated.
@@ -149,12 +172,11 @@ def _bind_library_impl(
 bind_library = macro(
     doc = """Declares a bind library and its C++ and Rust bindings.
 
-    Equivalent to GN `bind_library()` in //build/bind/bind.gni, which bazel2gn
-    converts it to. For a library named `fuchsia.example`, it defines:
+    For a library named `fuchsia.example`, it defines:
 
-    * `:fuchsia.example`: The library itself, which provides the same
-      `FuchsiaBindLibraryInfo` as `fuchsia_bind_library()`. Use it in the
-      `public_deps` of other bind libraries and in the `deps` of bind rules.
+    * `:fuchsia.example`: The bind library itself, providing
+      `FuchsiaBindLibraryInfo`. Use it in the `deps` of other bind libraries
+      and bind rules.
     * `:fuchsia.example_cpp`: The C++ bindings. Include them with
       `#include <bind/fuchsia/example/cpp/bind.h>`.
     * `:fuchsia.example_rust`: The Rust bindings, in the `bind_fuchsia_example`
@@ -164,27 +186,53 @@ bind_library = macro(
     """,
     implementation = _bind_library_impl,
     attrs = {
+        "src": attr.label(
+            doc = """The `.bind` source file of the library.
+GN equivalent: `source`""",
+            mandatory = False,
+            allow_single_file = [".bind"],
+            configurable = False,
+        ),
+        "deps": attr.label_list(
+            doc = """Other `bind_library()` targets that the library includes.
+GN equivalent: `public_deps`""",
+            default = [],
+            configurable = False,
+        ),
+        "category": attr.string(
+            doc = """Publication level of the library in the IDK.
+TODO(https://fxbug.dev/507577175): Define an `idk_atom()` in Bazel when set.
+GN equivalent: `sdk_category`""",
+            values = ["partner", ""],
+            mandatory = False,
+            configurable = False,
+        ),
+        "api_area": attr.string(
+            doc = """The API area responsible for maintaining this library.
+GN equivalent: `sdk_area`""",
+            mandatory = False,
+            configurable = False,
+        ),
         "source": attr.label(
-            doc = "The `.bind` source file of the library.",
-            mandatory = True,
+            doc = "Deprecated alias for `src`. Do not use.",
+            mandatory = False,
             allow_single_file = [".bind"],
             configurable = False,
         ),
         "public_deps": attr.label_list(
-            doc = "Other `bind_library()` targets that the library includes.",
+            doc = "Deprecated alias for `deps`. Do not use.",
             default = [],
             configurable = False,
         ),
         "sdk_category": attr.string(
-            doc = """Unused in Bazel, for GN conversion only.
-
-Publication level of the library in the IDK. Bazel does not define IDK atoms
-for bind libraries yet, so the GN `bind_library()` that bazel2gn generates
-still adds the library to the IDK.""",
+            doc = "Deprecated alias for `category`. Do not use.",
+            values = ["partner", ""],
+            mandatory = False,
             configurable = False,
         ),
         "sdk_area": attr.string(
-            doc = "Unused in Bazel, for GN conversion only. See `sdk_category`.",
+            doc = "Deprecated alias for `api_area`. Do not use.",
+            mandatory = False,
             configurable = False,
         ),
         "testonly": attr.bool(

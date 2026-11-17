@@ -28,8 +28,8 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.audio.intelhda") {
-  sdk_category = "partner"
   source = "fuchsia.audio.intelhda.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/media/audio/drivers/intel-hda/codecs/hdmi:*",

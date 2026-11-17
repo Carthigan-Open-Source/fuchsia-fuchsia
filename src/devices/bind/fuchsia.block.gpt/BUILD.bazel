@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.block.gpt",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.block.gpt.bind",
+    src = "fuchsia.block.gpt.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//sdk/lib/driver/devicetree/visitors/drivers/gpt:__pkg__",

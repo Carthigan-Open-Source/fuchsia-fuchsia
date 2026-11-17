@@ -28,8 +28,8 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.nand") {
-  sdk_category = "partner"
   source = "fuchsia.nand.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/devices/block/drivers/ftl:*",

@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.broadcom.platform.sdio",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.broadcom.platform.sdio.bind",
+    src = "fuchsia.broadcom.platform.sdio.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//src/devices/board/drivers/astro:__pkg__",

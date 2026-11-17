@@ -4,6 +4,8 @@
 
 library test.bindlib.child;
 
+using test.bindlib.parent;
+
 bool enabled;
 
 extend uint test.bindlib.parent.Size {

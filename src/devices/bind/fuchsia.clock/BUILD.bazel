@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.clock",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.clock.bind",
+    src = "fuchsia.clock.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//sdk/lib/driver/devicetree/visitors/drivers/clock-controllers/clockimpl-visitor:__pkg__",

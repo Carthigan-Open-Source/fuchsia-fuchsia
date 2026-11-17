@@ -28,9 +28,9 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.i2c") {
+  source = "fuchsia.i2c.bind"
   sdk_area = "Driver SDK"
   sdk_category = "partner"
-  source = "fuchsia.i2c.bind"
   visibility = [
     ":*",
     "//sdk:*",

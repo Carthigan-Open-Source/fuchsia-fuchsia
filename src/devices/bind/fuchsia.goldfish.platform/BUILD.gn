@@ -28,8 +28,8 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.goldfish.platform") {
-  sdk_category = "partner"
   source = "fuchsia.goldfish.platform.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/devices/board/drivers/x86:*",

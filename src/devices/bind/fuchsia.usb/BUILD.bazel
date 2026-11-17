@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.usb",
-    sdk_area = "Unknown",
-    sdk_category = "partner",
-    source = "fuchsia.usb.bind",
+    src = "fuchsia.usb.bind",
+    api_area = "Unknown",
+    category = "partner",
     visibility = [
         "//src/camera:__subpackages__",
         "//src/connectivity:__subpackages__",

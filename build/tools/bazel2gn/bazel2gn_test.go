@@ -2719,16 +2719,16 @@ func TestBindLibraryConversion(t *testing.T) {
 
 bind_library(
     name = "fuchsia.example",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.example.bind",
+    src = "fuchsia.example.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = ["//src/devices:__subpackages__"],
 )
 `,
 			wantGN: `bind_library("fuchsia.example") {
+	source = "fuchsia.example.bind"
 	sdk_area = "Driver SDK"
 	sdk_category = "partner"
-	source = "fuchsia.example.bind"
 	visibility = [
 		":*",
 		"//src/devices/*",
@@ -2736,14 +2736,14 @@ bind_library(
 }`,
 		},
 		{
-			name: "bind_library with source label and public_deps",
+			name: "bind_library with src label and deps",
 			bazel: `load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
 
 bind_library(
     name = "fuchsia.example.child",
     testonly = True,
-    source = ":fuchsia.example.child.bind",
-    public_deps = [
+    src = ":fuchsia.example.child.bind",
+    deps = [
         ":fuchsia.example",
         "//src/devices/bind/fuchsia.platform",
     ],
@@ -2759,12 +2759,12 @@ bind_library(
 }`,
 		},
 		{
-			name: "bind_library with source in another package",
+			name: "bind_library with src in another package",
 			bazel: `load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
 
 bind_library(
     name = "fuchsia.example",
-    source = "//src/devices/bind/sources:fuchsia.example.bind",
+    src = "//src/devices/bind/sources:fuchsia.example.bind",
 )
 `,
 			wantGN: `bind_library("fuchsia.example") {

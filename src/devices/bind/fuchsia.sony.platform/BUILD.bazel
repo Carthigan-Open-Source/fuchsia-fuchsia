@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.sony.platform",
-    sdk_category = "partner",
-    source = "fuchsia.sony.platform.bind",
+    src = "fuchsia.sony.platform.bind",
+    category = "partner",
     visibility = [
         "//src/camera/drivers/sensors/imx227:__pkg__",
         "//src/devices/board/drivers/sherlock:__pkg__",

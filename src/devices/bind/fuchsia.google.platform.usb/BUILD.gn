@@ -28,8 +28,8 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.google.platform.usb") {
-  sdk_category = "partner"
   source = "fuchsia.google.platform.usb.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/developer/adb/drivers/usb-adb-function:*",

@@ -28,8 +28,8 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.usb.video") {
-  sdk_category = "partner"
   source = "fuchsia.usb.video.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/camera/drivers/usb_video:*",

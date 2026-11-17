@@ -1163,7 +1163,7 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 				transformers = append(transformers, bazelFilePathsToGN)
 			}
 		case "source":
-			// `bind_library()` and `intl_strings()` take a file label in Bazel and a file path in GN.
+			// `bind_library()` `src` (mapped to GN `source`) and `intl_strings()` take a file label in Bazel and a file path in GN.
 			if bazelRule == "bind_library" || bazelRule == "intl_strings" {
 				transformers = append(transformers, bazelFilePathsToGN)
 			}

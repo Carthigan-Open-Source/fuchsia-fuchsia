@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.spmi",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.spmi.bind",
+    src = "fuchsia.spmi.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//sdk/lib/driver/devicetree/visitors/drivers/spmi-controllers/spmi:__pkg__",

@@ -13,4 +13,8 @@ fn parent_constants() {
 fn child_constants() {
     assert_eq!(bind_test_bindlib_child::ENABLED, "test.bindlib.child.enabled");
     assert_eq!(bind_test_bindlib_child::SIZE_MEDIUM, 3);
+    assert_eq!(
+        bind_test_bindlib_child::bind_test_bindlib_parent::FLAVOR,
+        "test.bindlib.parent.Flavor"
+    );
 }

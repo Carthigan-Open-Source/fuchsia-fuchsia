@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.google.platform.usb",
-    sdk_category = "partner",
-    source = "fuchsia.google.platform.usb.bind",
+    src = "fuchsia.google.platform.usb.bind",
+    category = "partner",
     visibility = [
         "//src/developer/adb/drivers/usb-adb-function:__pkg__",
         "//src/developer/ffx/lib/usb_vsock_host:__pkg__",

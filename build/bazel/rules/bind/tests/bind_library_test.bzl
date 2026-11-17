@@ -21,8 +21,6 @@ def _bind_library_info_test_impl(ctx):
         sorted([f.short_path for f in info.transitive_sources.to_list()]),
     )
 
-    if env.failures:
-        fail("\n".join(env.failures))
     return analysistest.end(env)
 
 bind_library_info_test = analysistest.make(

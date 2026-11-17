@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.intel.platform.gpucore",
-    sdk_category = "partner",
-    source = "fuchsia.intel.platform.gpucore.bind",
+    src = "fuchsia.intel.platform.gpucore.bind",
+    category = "partner",
     visibility = [
         "//src/graphics/display/drivers/intel-display:__pkg__",
         "//src/graphics/drivers/msd-intel-gen:__pkg__",

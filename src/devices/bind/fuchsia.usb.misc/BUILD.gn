@@ -28,8 +28,8 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.usb.misc") {
-  sdk_category = "partner"
   source = "fuchsia.usb.misc.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/connectivity/ethernet/drivers/rndis-function:*",

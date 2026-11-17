@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.broadcom.platform",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.broadcom.platform.bind",
+    src = "fuchsia.broadcom.platform.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:__subpackages__",

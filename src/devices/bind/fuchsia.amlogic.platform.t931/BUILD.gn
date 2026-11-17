@@ -28,11 +28,11 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.amlogic.platform.t931") {
-  public_deps = [ "//src/devices/bind/fuchsia" ]
-  sdk_category = "partner"
   source = "fuchsia.amlogic.platform.t931.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/devices/board/drivers/sherlock/*",
   ]
+  public_deps = [ "//src/devices/bind/fuchsia" ]
 }

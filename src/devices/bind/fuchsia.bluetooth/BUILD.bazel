@@ -8,7 +8,7 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.bluetooth",
-    sdk_category = "partner",
-    source = "fuchsia.bluetooth.bind",
+    src = "fuchsia.bluetooth.bind",
+    category = "partner",
     visibility = ["//src/connectivity/bluetooth/hci:__subpackages__"],
 )

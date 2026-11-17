@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.sdmmc",
-    sdk_area = "Drivers",
-    sdk_category = "partner",
-    source = "fuchsia.sdmmc.bind",
+    src = "fuchsia.sdmmc.bind",
+    api_area = "Drivers",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//src/devices/block/drivers/cqhci:__pkg__",

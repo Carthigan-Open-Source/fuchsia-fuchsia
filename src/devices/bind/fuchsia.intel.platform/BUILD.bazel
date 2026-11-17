@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.intel.platform",
-    sdk_category = "partner",
-    source = "fuchsia.intel.platform.bind",
+    src = "fuchsia.intel.platform.bind",
+    category = "partner",
     visibility = [
         "//src/devices/board/drivers/x86:__pkg__",
         "//src/devices/i2c/drivers/intel-i2c:__pkg__",

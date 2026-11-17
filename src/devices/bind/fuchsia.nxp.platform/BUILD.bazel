@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.nxp.platform",
-    sdk_area = "Unknown",
-    sdk_category = "partner",
-    source = "fuchsia.nxp.platform.bind",
+    src = "fuchsia.nxp.platform.bind",
+    api_area = "Unknown",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//vendor/google:__subpackages__",

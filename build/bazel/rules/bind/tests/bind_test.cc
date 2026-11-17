@@ -4,8 +4,9 @@
 
 #include <string_view>
 
+// `<bind/test/bindlib/child/cpp/bind.h>` includes
+// `<bind/test/bindlib/parent/cpp/bind.h>` via `using test.bindlib.parent;`.
 #include <bind/test/bindlib/child/cpp/bind.h>
-#include <bind/test/bindlib/parent/cpp/bind.h>
 
 static_assert(bind_test_bindlib_parent::SIZE_LARGE == 2);
 static_assert(bind_test_bindlib_child::SIZE_MEDIUM == 3);

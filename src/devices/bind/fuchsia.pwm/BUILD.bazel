@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.pwm",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.pwm.bind",
+    src = "fuchsia.pwm.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//sdk/lib/driver/devicetree/visitors/drivers/pwm-controllers/pwm-init:__pkg__",

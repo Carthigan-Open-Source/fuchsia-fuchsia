@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.ti.platform",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.ti.platform.bind",
+    src = "fuchsia.ti.platform.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//src/devices/board/drivers:__subpackages__",

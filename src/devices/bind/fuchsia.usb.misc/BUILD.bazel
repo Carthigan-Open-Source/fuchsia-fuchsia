@@ -8,7 +8,7 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.usb.misc",
-    sdk_category = "partner",
-    source = "fuchsia.usb.misc.bind",
+    src = "fuchsia.usb.misc.bind",
+    category = "partner",
     visibility = ["//src/connectivity/ethernet/drivers/rndis-function:__pkg__"],
 )

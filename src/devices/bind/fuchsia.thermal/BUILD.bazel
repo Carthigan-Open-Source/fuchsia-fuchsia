@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.thermal",
-    sdk_category = "partner",
-    source = "fuchsia.thermal.bind",
+    src = "fuchsia.thermal.bind",
+    category = "partner",
     visibility = [
         "//src/devices/board/drivers/sherlock:__pkg__",
         "//src/devices/cpu/drivers/aml-cpu-legacy:__pkg__",

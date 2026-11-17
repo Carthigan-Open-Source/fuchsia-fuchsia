@@ -8,7 +8,7 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.maxim.platform",
-    sdk_category = "partner",
-    source = "fuchsia.maxim.platform.bind",
+    src = "fuchsia.maxim.platform.bind",
+    category = "partner",
     visibility = ["//src/media/audio/drivers/codecs/max98373:__pkg__"],
 )

@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.khadas.platform",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.khadas.platform.bind",
+    src = "fuchsia.khadas.platform.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//src/devices/board/drivers/vim3-devicetree:__pkg__",

@@ -28,9 +28,9 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.sdmmc") {
+  source = "fuchsia.sdmmc.bind"
   sdk_area = "Drivers"
   sdk_category = "partner"
-  source = "fuchsia.sdmmc.bind"
   visibility = [
     ":*",
     "//sdk:*",

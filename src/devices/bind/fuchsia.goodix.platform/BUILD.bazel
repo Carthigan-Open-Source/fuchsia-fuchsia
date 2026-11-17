@@ -8,7 +8,7 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.goodix.platform",
-    sdk_category = "partner",
-    source = "fuchsia.goodix.platform.bind",
+    src = "fuchsia.goodix.platform.bind",
+    category = "partner",
     visibility = ["//src/ui/input/drivers/goodix-gt6853:__pkg__"],
 )

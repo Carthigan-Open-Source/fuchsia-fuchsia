@@ -8,7 +8,7 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.network",
-    sdk_category = "partner",
-    source = "fuchsia.network.bind",
+    src = "fuchsia.network.bind",
+    category = "partner",
     visibility = ["//src/connectivity/network/drivers/network-device:__pkg__"],
 )

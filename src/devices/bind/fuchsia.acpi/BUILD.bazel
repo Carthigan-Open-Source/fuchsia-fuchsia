@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.acpi",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.acpi.bind",
+    src = "fuchsia.acpi.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//src/connectivity:__subpackages__",

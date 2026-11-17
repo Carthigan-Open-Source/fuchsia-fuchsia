@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.usb.massstorage",
-    sdk_category = "partner",
-    source = "fuchsia.usb.massstorage.bind",
+    src = "fuchsia.usb.massstorage.bind",
+    category = "partner",
     visibility = [
         "//src/devices/block/drivers/ums-function:__pkg__",
         "//src/devices/block/drivers/usb-mass-storage:__pkg__",

@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.usb.video",
-    sdk_category = "partner",
-    source = "fuchsia.usb.video.bind",
+    src = "fuchsia.usb.video.bind",
+    category = "partner",
     visibility = [
         "//src/camera/drivers/usb_video:__pkg__",
     ],

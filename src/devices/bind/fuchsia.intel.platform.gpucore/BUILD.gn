@@ -28,8 +28,8 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.intel.platform.gpucore") {
-  sdk_category = "partner"
   source = "fuchsia.intel.platform.gpucore.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/graphics/display/drivers/intel-display:*",

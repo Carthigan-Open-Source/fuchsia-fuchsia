@@ -28,9 +28,9 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.gpio") {
+  source = "fuchsia.gpio.bind"
   sdk_area = "Driver SDK"
   sdk_category = "partner"
-  source = "fuchsia.gpio.bind"
   visibility = [
     ":*",
     "//examples/drivers/interrupt_handling/rust:*",

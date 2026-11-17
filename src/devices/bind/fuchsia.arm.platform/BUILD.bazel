@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.arm.platform",
-    sdk_area = "Unknown",
-    sdk_category = "partner",
-    source = "fuchsia.arm.platform.bind",
+    src = "fuchsia.arm.platform.bind",
+    api_area = "Unknown",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//src/camera/drivers/hw_accel/gdc:__pkg__",

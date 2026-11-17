@@ -17,26 +17,23 @@ package(default_applicable_licenses = ["//:license"])
 bind_library(
     name = "test.bindlib.parent",
     testonly = True,
-    source = "test.bindlib.parent.bind",
+    src = "test.bindlib.parent.bind",
 )
 
-# Depends on another library to test that `public_deps` propagate to the
+# Depends on another library to test that `deps` propagate to the
 # bindings and to `FuchsiaBindLibraryInfo`.
 bind_library(
     name = "test.bindlib.child",
     testonly = True,
-    public_deps = [":test.bindlib.parent"],
-    source = "test.bindlib.child.bind",
+    src = "test.bindlib.child.bind",
+    deps = [":test.bindlib.parent"],
 )
 
 # Check the include path, crate name and values of the bindings.
 fx_cc_test_binary(
     name = "bind_cpp_test",
     srcs = ["bind_test.cc"],
-    deps = [
-        ":test.bindlib.child_cpp",
-        ":test.bindlib.parent_cpp",
-    ],
+    deps = [":test.bindlib.child_cpp"],
 )
 
 host_test(
@@ -79,10 +76,9 @@ bind_library_info_test(
     target_under_test = ":test.bindlib.child",
 )
 
-# The analysis tests fail analysis on failure, so building them runs them. They
-# are built in the host configuration by
-# //build/bazel/rules/tests:quick_tests, like other analysis tests, because
-# `host_tests` may only contain host_test() targets.
+# Although this will output errors when built with `bazel build`, it will not
+# fail the build. It must be run with `bazel test` in order for test failures to
+# cause Bazel to fail. See https://fxbug.dev/580033745.
 test_suite(
     name = "analysis_tests",
     tests = [

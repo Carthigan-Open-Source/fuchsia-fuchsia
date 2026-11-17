@@ -8,13 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.amlogic.platform",
-    public_deps = [
-        "//src/devices/bind/fuchsia",
-        "//src/devices/bind/fuchsia.power",
-    ],
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.amlogic.platform.bind",
+    src = "fuchsia.amlogic.platform.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//src/camera:__subpackages__",
@@ -24,5 +20,9 @@ bind_library(
         "//src/media:__subpackages__",
         "//src/ui:__subpackages__",
         "//vendor:__subpackages__",
+    ],
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.power",
     ],
 )

@@ -14,9 +14,9 @@ exports_files(
 
 bind_library(
     name = "fuchsia",
-    sdk_area = "Unknown",
-    sdk_category = "partner",
-    source = "fuchsia.bind",
+    src = "fuchsia.bind",
+    api_area = "Unknown",
+    category = "partner",
     visibility = ["//:__subpackages__"],
 )
 

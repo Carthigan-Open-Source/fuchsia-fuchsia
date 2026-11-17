@@ -538,6 +538,16 @@ var fidlAttrMap = map[string]string{
 	"library_name": "name",
 }
 
+// bindLibraryAttrMap maps from attribute names in Bazel `bind_library()` to GN
+// `bind_library()` parameter names. This map only includes attributes that have
+// different names in Bazel and GN.
+var bindLibraryAttrMap = map[string]string{
+	"api_area": "sdk_area",
+	"category": "sdk_category",
+	"deps":     "public_deps",
+	"src":      "source",
+}
+
 // idkAttrMap maps from attribute name in Bazel IDK rules to GN parameter names.
 // This map only includes attributes that have different names in Bazel and GN.
 var idkAttrMap = map[string]string{
@@ -709,6 +719,9 @@ var attrMapsByRules = map[string]map[string]string{
 	// FIDL
 	"fidl_library":        idkFIDLAttrMap,
 	"zither_fidl_library": fidlAttrMap,
+
+	// Drivers
+	"bind_library": bindLibraryAttrMap,
 
 	// IDK
 	"idk_cc_shared_library":      idkCcSharedAttrMap,

@@ -8,13 +8,13 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.amlogic.platform.a311d",
-    public_deps = ["//src/devices/bind/fuchsia"],
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.amlogic.platform.a311d.bind",
+    src = "fuchsia.amlogic.platform.a311d.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//sdk:__pkg__",
         "//src/devices/power/drivers/aml-meson-power:__pkg__",
         "//src/media/audio/drivers/aml-g12-tdm:__pkg__",
     ],
+    deps = ["//src/devices/bind/fuchsia"],
 )

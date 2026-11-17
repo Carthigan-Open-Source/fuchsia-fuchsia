@@ -28,8 +28,8 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.usb.audio") {
-  sdk_category = "partner"
   source = "fuchsia.usb.audio.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/media/audio/drivers/usb-audio:*",

@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.wlan",
-    sdk_category = "partner",
-    source = "fuchsia.wlan.bind",
+    src = "fuchsia.wlan.bind",
+    category = "partner",
     visibility = [
         "//src/connectivity/wlan/drivers/wlanif:__pkg__",
         "//src/connectivity/wlan/drivers/wlansoftmac:__pkg__",

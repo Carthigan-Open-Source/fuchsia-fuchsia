@@ -28,8 +28,8 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.sony.platform") {
-  sdk_category = "partner"
   source = "fuchsia.sony.platform.bind"
+  sdk_category = "partner"
   visibility = [
     ":*",
     "//src/camera/drivers/sensors/imx227:*",

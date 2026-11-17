@@ -527,9 +527,9 @@ class MigrationSanityIncludecodeAndEmptyBazelTest(unittest.TestCase):
                 + 'package(default_applicable_licenses = ["//:license"])\n\n'
                 + "bind_library(\n"
                 + '    name = "fuchsia.sample",\n'
-                + '    sdk_area = "Driver SDK",\n'
-                + '    sdk_category = "partner",\n'
-                + '    source = "fuchsia.sample.bind",\n'
+                + '    src = "fuchsia.sample.bind",\n'
+                + '    api_area = "Driver SDK",\n'
+                + '    category = "partner",\n'
                 + '    visibility = ["//sdk:__pkg__"],\n'
                 + ")\n",
             )

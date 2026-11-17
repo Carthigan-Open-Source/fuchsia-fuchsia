@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.usb.wireless",
-    sdk_category = "partner",
-    source = "fuchsia.usb.wireless.bind",
+    src = "fuchsia.usb.wireless.bind",
+    category = "partner",
     visibility = [
         "//src/connectivity/bluetooth/hci/transport/usb:__pkg__",
         "//src/connectivity/ethernet/drivers/rndis-host:__pkg__",

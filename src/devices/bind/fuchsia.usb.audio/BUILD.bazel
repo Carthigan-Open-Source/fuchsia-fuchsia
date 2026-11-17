@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.usb.audio",
-    sdk_category = "partner",
-    source = "fuchsia.usb.audio.bind",
+    src = "fuchsia.usb.audio.bind",
+    category = "partner",
     visibility = [
         "//src/media/audio/drivers/usb-audio:__pkg__",
     ],

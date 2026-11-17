@@ -28,9 +28,9 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.resource") {
+  source = "fuchsia.resource.bind"
   sdk_area = "Unknown"
   sdk_category = "partner"
-  source = "fuchsia.resource.bind"
   visibility = [
     ":*",
     "//src/devices/bus/drivers/platform/*",

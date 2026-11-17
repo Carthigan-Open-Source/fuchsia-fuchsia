@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.audio.intelhda",
-    sdk_category = "partner",
-    source = "fuchsia.audio.intelhda.bind",
+    src = "fuchsia.audio.intelhda.bind",
+    category = "partner",
     visibility = [
         "//src/media/audio/drivers/intel-hda/codecs/hdmi:__pkg__",
         "//src/media/audio/drivers/intel-hda/codecs/qemu:__pkg__",

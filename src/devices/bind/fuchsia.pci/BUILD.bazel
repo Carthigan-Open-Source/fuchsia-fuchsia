@@ -8,9 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.pci",
-    sdk_area = "Driver SDK",
-    sdk_category = "partner",
-    source = "fuchsia.pci.bind",
+    src = "fuchsia.pci.bind",
+    api_area = "Driver SDK",
+    category = "partner",
     visibility = [
         "//examples/drivers/bind/bindlib_codegen:__pkg__",
         "//sdk:__pkg__",
@@ -26,14 +26,14 @@ bind_library(
 
 bind_library(
     name = "fuchsia.pci.serial",
-    sdk_category = "partner",
-    source = "fuchsia.pci.serial.bind",
+    src = "fuchsia.pci.serial.bind",
+    category = "partner",
     visibility = ["//src/devices/usb/drivers/xhci:__pkg__"],
 )
 
 bind_library(
     name = "fuchsia.pci.serial.usb",
-    sdk_category = "partner",
-    source = "fuchsia.pci.serial.usb.bind",
+    src = "fuchsia.pci.serial.usb.bind",
+    category = "partner",
     visibility = ["//src/devices/usb/drivers/xhci:__pkg__"],
 )

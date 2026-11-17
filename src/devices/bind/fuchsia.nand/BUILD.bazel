@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.nand",
-    sdk_category = "partner",
-    source = "fuchsia.nand.bind",
+    src = "fuchsia.nand.bind",
+    category = "partner",
     visibility = [
         "//src/devices/block/drivers/ftl:__pkg__",
         "//src/devices/nand/drivers/nand:__pkg__",

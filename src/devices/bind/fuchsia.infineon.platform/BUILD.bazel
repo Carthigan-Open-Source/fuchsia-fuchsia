@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.infineon.platform",
-    sdk_category = "partner",
-    source = "fuchsia.infineon.platform.bind",
+    src = "fuchsia.infineon.platform.bind",
+    category = "partner",
     visibility = [
         "//src/devices/board/drivers/nelson/post-init:__pkg__",
         "//vendor/google:__subpackages__",

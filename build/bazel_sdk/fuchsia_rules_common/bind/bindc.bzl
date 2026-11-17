@@ -2,21 +2,22 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Common implementation for generating bind library bindings with bindc."""
+"""Rule implementation helper for generating bind library bindings with bindc."""
 
-def bindc_generate(ctx, *, bindc, language, library_name, source, mnemonic, toolchain = None):
-    """Runs `bindc generate-cpp` or `bindc generate-rust` for a bind library.
+def bindc_generate(ctx, *, bindc, language, library_name, src, mnemonic, toolchain = None):
+    """Declares a rule action that runs `bindc generate-cpp` or `bindc generate-rust`.
 
-    The output is `<target name>/bind/<library/name>/cpp/bind.h` for C++, so
-    that it can be included as `<bind/<library/name>/cpp/bind.h>`, and
-    `<target name>/rust/<library_name>_lib.rs` for Rust.
+    The output is `{target_name}/bind/{library/name/with/slashes}/cpp/bind.h`
+    for C++, so that it can be included as
+    `<bind/{library/name/with/slashes}/cpp/bind.h>`, and
+    `{target_name}/rust/{library_name_with_underscores}_lib.rs` for Rust.
 
     Args:
       ctx: The rule context.
       bindc: The bindc executable.
       language: "cpp" or "rust".
       library_name: Name of the bind library, e.g. `fuchsia.example`.
-      source: The `.bind` source file of the library.
+      src: The `.bind` source file of the library.
       mnemonic: The mnemonic of the action.
       toolchain: The toolchain type that provides `bindc`, if any.
 
@@ -37,9 +38,9 @@ def bindc_generate(ctx, *, bindc, language, library_name, source, mnemonic, tool
             "--lint",
             "--output",
             out.path,
-            source.path,
+            src.path,
         ],
-        inputs = [source],
+        inputs = [src],
         outputs = [out],
         mnemonic = mnemonic,
         toolchain = toolchain,

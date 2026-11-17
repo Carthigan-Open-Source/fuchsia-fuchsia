@@ -8,8 +8,8 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.amlogic.platform.t931",
-    public_deps = ["//src/devices/bind/fuchsia"],
-    sdk_category = "partner",
-    source = "fuchsia.amlogic.platform.t931.bind",
+    src = "fuchsia.amlogic.platform.t931.bind",
+    category = "partner",
     visibility = ["//src/devices/board/drivers/sherlock:__subpackages__"],
+    deps = ["//src/devices/bind/fuchsia"],
 )

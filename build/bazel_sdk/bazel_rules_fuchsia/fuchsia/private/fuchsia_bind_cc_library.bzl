@@ -16,7 +16,7 @@ def _codegen_impl(ctx):
         bindc = get_fuchsia_sdk_toolchain(ctx).bindc,
         language = "cpp",
         library_name = ctx.attr.library[FuchsiaBindLibraryInfo].name.replace("_bindlib", ""),
-        source = ctx.attr.library[DefaultInfo].files.to_list()[0],
+        src = ctx.attr.library[DefaultInfo].files.to_list()[0],
         mnemonic = "BindcGenCc",
         toolchain = FUCHSIA_TOOLCHAIN_DEFINITION,
     )

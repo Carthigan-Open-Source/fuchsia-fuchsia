@@ -8,7 +8,7 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.sensirion.platform",
-    sdk_category = "partner",
-    source = "fuchsia.sensirion.platform.bind",
+    src = "fuchsia.sensirion.platform.bind",
+    category = "partner",
     visibility = ["//src/devices/temperature/drivers/shtv3:__pkg__"],
 )

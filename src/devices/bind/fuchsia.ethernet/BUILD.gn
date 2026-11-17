@@ -28,9 +28,9 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 bind_library("fuchsia.ethernet") {
+  source = "fuchsia.ethernet.bind"
   sdk_area = "Driver SDK"
   sdk_category = "partner"
-  source = "fuchsia.ethernet.bind"
   visibility = [
     ":*",
     "//sdk:*",
