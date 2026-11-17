@@ -19,12 +19,14 @@ The `stack_estimator.py` expects a configuration JSON file. The schema of `confi
 ```json
 {
   "entry_functions": ["main", {"name": "task_entry", "address": 4096}],
-  "exclude_functions": ["panic"]
+  "exclude_functions": ["panic"],
+  "call_frame_overhead": 8
 }
 ```
 
 *   `entry_functions`: (Optional) A list of entry point functions to analyze. Defaults to `["main"]` if not specified. Each is a function name, or a dictionary with a `name` and an `address`. Local functions in different translation units can have the same name; such functions must be given by address.
 *   `exclude_functions`: (Optional) A list of functions to leave out of the analysis, each a function name, or a dictionary with an `address` (and a `name`, for the reader), as for `entry_functions`; a local function whose name is not unique is given by address. An excluded function is treated as using no stack, and calls to it are ignored, so excluding a function asserts that it is never reached in this configuration, for example a panic handler that never returns.
+*   `call_frame_overhead`: (Optional) The number of bytes that a call instruction pushes onto the stack, which is not included in the `.stack_sizes` frame size. Defaults to 8 for x86_64, 4 for i386, and 0 for other architectures, which pass the return address in a register.
 
 ## Output
 
@@ -68,11 +70,12 @@ The standard output will be a JSON object containing the global graph nodes, det
       "max_stack": 128,
       "nodes": [12350, 12360]
     }
-  ]
+  ],
+  "call_frame_overhead": 8
 }
 ```
 
-`is_lower_bound` is true if the stack usage could be higher than `max_stack_usage` because a function reachable from the entry function:
+`max_stack_usage` includes `call_frame_overhead` for each function on the path. `is_lower_bound` is true if the stack usage could be higher than `max_stack_usage` because a function reachable from the entry function:
 
 *   is recursive (`cycles`, `has_cycles`). Each function of a recursive cycle is counted once.
 *   has no stack size entry (`unknown_stack_sizes`), and is counted as 0. Clang omits stack sizes for functions with dynamically sized stack objects. A function's entry is the one at its address.

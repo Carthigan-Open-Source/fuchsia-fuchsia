@@ -18,6 +18,24 @@ FuncName = str
 StackSizeMap = dict[Address, int]
 FunctionInfoByAddr = dict[Address, dict[str, Any]]
 
+# Bytes pushed onto the stack by a call instruction, which is not included in
+# the .stack_sizes frame size. On other architectures the return address is
+# passed in a register, and saving it is part of the callee's frame.
+_CALL_FRAME_OVERHEAD = {
+    "x86_64": 8,
+    "i386": 4,
+}
+
+
+def get_arch(data: JsonData) -> str:
+    """Returns the architecture name that llvm-readelf printed, or ""."""
+    return data.get("FileSummary", {}).get("Arch", "")
+
+
+def default_call_frame_overhead(data: JsonData) -> int:
+    """Returns the bytes a call pushes on the file's architecture."""
+    return _CALL_FRAME_OVERHEAD.get(get_arch(data), 0)
+
 
 def single_file(readelf_output: Any) -> JsonData:
     """

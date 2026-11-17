@@ -483,7 +483,11 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
             self.assertEqual(res["nodes"][0x1000]["uninstrumented"], [0x9000])
 
     def estimate(
-        self, config: dict[str, Any], records: list[Any], stack_sizes: Any
+        self,
+        config: dict[str, Any],
+        records: list[Any],
+        stack_sizes: Any,
+        arch: str = "",
     ) -> dict[str, Any]:
         with tempfile.TemporaryDirectory() as tmp_dir:
             config_path = Path(tmp_dir) / "config.json"
@@ -493,6 +497,7 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
                 json.dumps(
                     [
                         {
+                            "FileSummary": {"Arch": arch},
                             "CallGraph": records,
                             "StackSizes": _stack_sizes(records, stack_sizes),
                         }
@@ -591,6 +596,22 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
         self.assertEqual(main["max_stack_usage"], 16)
         self.assertTrue(main["is_lower_bound"])
         self.assertEqual(main["unknown_type_indirect_targets"], [3])
+
+    def test_call_frame_overhead(self) -> None:
+        records = [_func(1, "main", [2]), _func(2, "f")]
+        sizes = [("main", 16), ("f", 32)]
+        res = self.estimate(
+            {"entry_functions": ["main"]}, records, sizes, "x86_64"
+        )
+        self.assertEqual(res["call_frame_overhead"], 8)
+        self.assertEqual(res["entry_functions"][0]["max_stack_usage"], 64)
+        res = self.estimate(
+            {"entry_functions": ["main"], "call_frame_overhead": 0},
+            records,
+            sizes,
+            "x86_64",
+        )
+        self.assertEqual(res["entry_functions"][0]["max_stack_usage"], 48)
 
     def test_ambiguous_entry_function(self) -> None:
         res = self.estimate(

@@ -39,13 +39,16 @@ def _build_condensation_graph(
 
 
 def _compute_local_scc_stack_usage(
-    function_info_map: FunctionInfoByAddr, sccs: list[list[int]]
+    function_info_map: FunctionInfoByAddr,
+    sccs: list[list[int]],
+    call_frame_overhead: int = 0,
 ) -> dict[int, int]:
     # Functions with unknown stack usage (None) count as 0, which makes the
     # result a lower bound. _generate_output_json reports them.
     return {
         i: sum(
             (function_info_map.get(func_addr, {}).get("stack_usage") or 0)
+            + call_frame_overhead
             for func_addr in scc
         )
         for i, scc in enumerate(sccs)
@@ -110,6 +113,7 @@ def calculate_max_stack_usage(
     cg: Graph,
     function_info_map: FunctionInfoByAddr,
     sccs: list[list[int]],
+    call_frame_overhead: int = 0,
 ) -> SccResults:
     """
     Calculates max stack usage and tracks the path for each Strongly Connected Component (SCC).
@@ -117,14 +121,16 @@ def calculate_max_stack_usage(
     Algorithm:
     1. Builds a Condensation Graph (a DAG) by treating each SCC as a single node.
     2. Computes the conservative local stack usage for each SCC by summing up the
-       stack sizes of all functions within it. For a recursive SCC this is
-       only a lower bound.
+       stack sizes of all functions within it, plus call_frame_overhead bytes
+       for each function. For a recursive SCC this is only a lower bound.
     3. Performs a bottom-up traversal (reverse topological sort) of the Condensation
        DAG to calculate the maximum cumulative stack usage:
        `MaxStack(SCC) = LocalStack(SCC) + Max(MaxStack(SuccessorSCCs))`
     """
     scc_dag, _ = _build_condensation_graph(cg, sccs)
-    scc_local_usage = _compute_local_scc_stack_usage(function_info_map, sccs)
+    scc_local_usage = _compute_local_scc_stack_usage(
+        function_info_map, sccs, call_frame_overhead
+    )
     max_stack_per_scc, scc_next_hop = _calculate_max_paths(
         scc_dag, scc_local_usage
     )
@@ -166,6 +172,7 @@ def _generate_output_json(
     cyclic_scc_ids: set[int],
     display_names: dict[int, list[str]],
     unknown_type_targets: list[int],
+    call_frame_overhead: int,
 ) -> dict[str, Any]:
     all_nodes = {}
 
@@ -335,6 +342,7 @@ def _generate_output_json(
         "nodes": all_nodes,
         "cycles": all_cycles,
         "entry_functions": entry_funcs_output,
+        "call_frame_overhead": call_frame_overhead,
     }
 
 
@@ -356,6 +364,10 @@ def estimate(
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
+    call_frame_overhead = config.get("call_frame_overhead")
+    if call_frame_overhead is None:
+        call_frame_overhead = call_graph.default_call_frame_overhead(data)
+
     # --- Analysis Logic ---
     addr_to_scc_id = {}
 
@@ -365,7 +377,9 @@ def estimate(
             addr_to_scc_id[addr] = i
     cyclic_scc_ids = {i for i, scc in enumerate(sccs) if cg.is_cycle(scc)}
 
-    results = calculate_max_stack_usage(cg, func_info, sccs)
+    results = calculate_max_stack_usage(
+        cg, func_info, sccs, call_frame_overhead
+    )
 
     excluded = call_graph.get_exclusions(config)
     return _generate_output_json(
@@ -377,6 +391,7 @@ def estimate(
         cyclic_scc_ids,
         call_graph.get_display_names(data),
         call_graph.find_unknown_type_targets(data, excluded),
+        call_frame_overhead,
     )
 
 
