@@ -469,5 +469,6 @@ lock_ordering! {
     Terminal(VmspliceSegmentsLock),
     Terminal(WakeSourcesLock),
     Terminal(WakeWatchersLock),
+    Terminal(WakeupTestStateLock),
     // keep-sorted end
 }

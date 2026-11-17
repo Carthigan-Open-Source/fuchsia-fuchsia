@@ -41,6 +41,7 @@ group("tests") {
     "thermal:tests",
     "tracefs:tests",
     "usbfs:tests",
+    "wakeup_test:tests",
   ]
 }
 
