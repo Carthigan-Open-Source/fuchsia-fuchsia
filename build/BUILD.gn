@@ -50,6 +50,7 @@ group("tests") {
     "rust:tests",
     "scripts:tests",
     "sdk:tests",
+    "toolchain:tests",
     "tools:tests",
     "tracer:tests",
     "tui:tests",
