@@ -4,14 +4,6 @@
 
 import("//build/python/python_library.gni")
 
-# The test target was migrated to Bazel in
-# //src/testing/end_to_end/mobly_controller/attenuator/tests:host_tests and
-# aggregated via //src/testing:host_tests. Keep this empty group while
-# //src/testing/end_to_end/mobly_controller:tests still references it.
-group("tests") {
-  testonly = true
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
