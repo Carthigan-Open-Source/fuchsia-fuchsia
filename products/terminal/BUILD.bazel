@@ -125,6 +125,21 @@ _PRODUCT_CACHE_PACKAGES = [
     # subpackages.
     "//src/ui/testing/test_ui_stack:flatland-scene-manager-test-ui-stack",
     "//src/ui/testing/test_ui_stack:test-ui-stack",
+    # Add FIDL compatibility test harneses for SDK customers to use until these
+    # are in the SDK for subpackaging
+    #
+    # TODO(https://fxbug.dev/42077782): Remove once we support packages in the
+    # SDK and we want to put this in the SDK.
+    "//src/tests/fidl/compatibility:fidl-compatibility-array-harness_pkg",
+    "//src/tests/fidl/compatibility:fidl-compatibility-minimal-harness_pkg",
+    "//src/tests/fidl/compatibility:fidl-compatibility-struct-harness_pkg",
+    "//src/tests/fidl/compatibility:fidl-compatibility-table-harness_pkg",
+    "//src/tests/fidl/compatibility:fidl-compatibility-union-harness_pkg",
+    "//src/tests/fidl/compatibility:fidl-compatibility-vector-harness_pkg",
+    "//src/tests/fidl/compatibility/cpp",
+    "//src/tests/fidl/compatibility/hlcpp",
+    "//src/tests/fidl/compatibility/llcpp",
+    "//src/tests/fidl/compatibility/rust",
 ]
 
 fuchsia_product_configuration(

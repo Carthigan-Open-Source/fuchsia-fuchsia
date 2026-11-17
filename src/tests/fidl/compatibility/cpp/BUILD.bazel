@@ -2,13 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
     "fx_component_manifest",
 )
-load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -16,10 +16,13 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
+# GN puts the binary in `target_out_dir` rather than `root_out_dir`.
+# @bazel2gn:raw_attribute:output_dir = target_out_dir
 fx_cc_binary(
     name = "bin",
     testonly = True,
     srcs = ["main.cc"],
+    gn_output_name = "cpp-impl",
     deps = [
         "//sdk/lib/async-default",
         "//sdk/lib/async-loop",
@@ -53,12 +56,11 @@ fx_component(
     deps = [":bin_packaged"],
 )
 
-fx_package(
+# `fuchsia_prebuilt_package` wraps the GN-built package for Bazel product
+# assembly while `fuchsia_package("cpp")` remains in `BUILD.gn`.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
     name = "cpp",
-    package_name = "fidl-compatibility-test-cpp",
-    testonly = True,
-    components = [":impl"],
-    visibility = [
-        "//src/tests/fidl/compatibility:__pkg__",
-    ],
+    archive = "@gn_targets//src/tests/fidl/compatibility/cpp",
+    visibility = ["//products/terminal:__pkg__"],
 )

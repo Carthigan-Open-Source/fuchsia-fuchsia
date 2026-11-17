@@ -2,69 +2,18 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@bazel_skylib//rules:write_file.bzl", "write_file")
-load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
-load(
-    "//build/bazel/rules/components:fx_component.bzl",
-    "fx_component",
-    "fx_component_manifest",
-    "fx_test_component",
-)
-load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
-load(
-    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
-    "fx_packaged_binary",
-)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
-load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
-
-# Categories of behaviors to be tested for compatibility.
-_CATEGORIES = [
-    "minimal",
-    "struct",
-    "array",
-    "vector",
-    "table",
-    "union",
-]
-
-# Binding implementations under test.
-# LINT.IfChange
-_IMPLS = [
-    "cpp",
-    "hlcpp",
-    "llcpp",
-    "rust",
-]
-# LINT.ThenChange(test_driver.rs)
 
 cml_shard(
     name = "meta/impl.shard",
     includes = ["//sdk/lib/syslog:client.shard"],
     shard = "meta/impl.shard.cml",
     visibility = ["//src/tests/fidl/compatibility:__subpackages__"],
-)
-
-cml_shard(
-    name = "meta/harness.shard",
-    includes = [
-        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
-        "//sdk/lib/syslog:client.shard",
-    ],
-    shard = "meta/harness.shard.cml",
-)
-
-cml_shard(
-    name = "meta/test.shard",
-    includes = [
-        "//sdk/lib/sys/component:realm_builder.shard",
-        "//sdk/lib/syslog:client.shard",
-    ],
-    shard = "meta/test.shard.cml",
 )
 
 # Shared between the hlcpp test server and the test harness.
@@ -97,154 +46,21 @@ rustc_binary(
     ],
 )
 
-fx_packaged_binary(
-    name = "test_driver_bin_packaged",
-    testonly = True,
-    binary = ":test_driver_bin",
-    binary_name = "test_driver",
-)
-
+# `fuchsia_prebuilt_package` wraps GN-built harness packages for Bazel product
+# assembly while the harness packages remain defined in `BUILD.gn`.
+# @bazel2gn:skip
 [
-    (
-        fx_cc_binary(
-            name = "{}_harness_executable".format(test),
-            testonly = True,
-            srcs = [
-                "{}_test.cc".format(test),
-                "helpers.cc",
-                "helpers.h",
-            ],
-            deps = [
-                ":hlcpp_client_app",
-                "//sdk/lib/async-default",
-                "//sdk/lib/async-loop:async-loop-cpp",
-                "//sdk/lib/async-loop:async-loop-default",
-                "//sdk/lib/component/incoming/cpp",
-                "//sdk/lib/sys/component/cpp/testing:cpp_library",
-                "//sdk/lib/sys/cpp",
-                "//src/lib/files",
-                "//src/lib/fxl",
-                "//src/lib/fxl/test:test_settings",
-                "//src/tests/fidl/compatibility/fidl:fidl_service_cpp",
-                "//src/tests/fidl/compatibility/fidl:fidl_service_hlcpp",
-                "@com_google_googletest//:gtest",
-                "@re2",
-            ],
-        ),
-        fx_packaged_binary(
-            name = "{}_harness_executable_packaged".format(test),
-            testonly = True,
-            binary = ":{}_harness_executable".format(test),
-            binary_name = "{}_harness_output".format(test),
-        ),
-        write_file(
-            name = "generate_{}_harness".format(test),
-            testonly = True,
-            out = "{}_harness.cml".format(test),
-            content = [
-                json.encode_indent(
-                    {
-                        "include": ["//src/tests/fidl/compatibility/meta/harness.shard.cml"],
-                        "program": {
-                            "binary": "bin/{}_harness_output".format(test),
-                            # TODO(https://fxbug.dev/42077626): do not hardcode this here. These
-                            # args must come from structured config and will look different in-tree
-                            # and OOT. For now, we hardcode it given that there's no support for
-                            # structured config values for components using a test runner.
-                            "args": _IMPLS,
-                        },
-                    },
-                    indent = "    ",
-                ),
-                "",
-            ],
-        ),
-        fx_component_manifest(
-            name = "generate_{}_harness_compile".format(test),
-            testonly = True,
-            component_name = "harness",
-            includes = [":meta/harness.shard"],
-            manifest = ":generate_{}_harness".format(test),
-        ),
-        fx_component(
-            name = "{}_harness_component".format(test),
-            testonly = True,
-            # We need to disable this. The realm builder server and collection are
-            # created in the test root. The reasoning for this is to be able to resolve
-            # the subpackages which are part of the test package, but not part of the
-            # harness package.
-            check_includes = False,
-            compiled_manifest = ":generate_{}_harness_compile".format(test),
-            deps = [":{}_harness_executable_packaged".format(test)],
-        ),
-        fx_package(
-            name = "fidl-compatibility-{}-harness_pkg".format(test),
-            package_name = "fidl-compatibility-{}-harness".format(test),
-            testonly = True,
-            components = [":{}_harness_component".format(test)],
-            visibility = [":__pkg__"],
-        ),
-        write_file(
-            name = "generate_{}".format(test),
-            testonly = True,
-            out = "{}_test.cml".format(test),
-            content = [
-                json.encode_indent(
-                    {
-                        "include": ["//src/tests/fidl/compatibility/meta/test.shard.cml"],
-                        "children": [
-                            {
-                                "name": "harness",
-                                "url": "fidl-compatibility-{}-harness#meta/harness.cm".format(test),
-                            },
-                        ],
-                    },
-                    indent = "    ",
-                ),
-                "",
-            ],
-        ),
-        fx_component_manifest(
-            name = "fidl_compatibility_test_{}_manifest".format(test),
-            testonly = True,
-            component_name = "fidl_compatibility_test_{}".format(test),
-            includes = [":meta/test.shard"],
-            manifest = ":generate_{}".format(test),
-        ),
-        fx_test_component(
-            name = "fidl_compatibility_test_{}_component".format(test),
-            compiled_manifest = ":fidl_compatibility_test_{}_manifest".format(test),
-            deps = [":test_driver_bin_packaged"],
-        ),
+    fuchsia_prebuilt_package(
+        name = "fidl-compatibility-{}-harness_pkg".format(test),
+        archive = "@gn_targets//src/tests/fidl/compatibility:fidl-compatibility-{}-harness_pkg".format(test),
+        visibility = ["//products/terminal:__pkg__"],
     )
-    for test in _CATEGORIES
+    for test in [
+        "minimal",
+        "struct",
+        "array",
+        "vector",
+        "table",
+        "union",
+    ]
 ]
-
-fx_package(
-    name = "fidl_compatibility_test_package",
-    package_name = "fidl-compatibility-test",
-    components = [
-        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
-    ],
-    subpackages = [
-        "//src/tests/fidl/compatibility/{}".format(impl)
-        for impl in _IMPLS
-    ] + [
-        ":fidl-compatibility-{}-harness_pkg".format(test)
-        for test in _CATEGORIES
-    ],
-    test_components = [
-        ":fidl_compatibility_test_{}_component".format(test)
-        for test in _CATEGORIES
-    ],
-)
-
-fx_test(
-    name = "fidl-compatibility-test",
-    package = ":fidl_compatibility_test_package",
-)
-
-test_suite(
-    name = "compatibility",
-    tests = [":fidl-compatibility-test"],
-)

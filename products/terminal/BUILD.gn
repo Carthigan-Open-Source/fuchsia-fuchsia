@@ -26,6 +26,16 @@ common_bazel_inputs = [
   "//src/media/codec:codec_factory_for_test.bazel_input",
   "//src/ui/testing/test_ui_stack:flatland-scene-manager-test-ui-stack.bazel_input",
   "//src/ui/testing/test_ui_stack:test-ui-stack.bazel_input",
+  "//src/tests/fidl/compatibility:fidl-compatibility-array-harness_pkg.bazel_input",
+  "//src/tests/fidl/compatibility:fidl-compatibility-minimal-harness_pkg.bazel_input",
+  "//src/tests/fidl/compatibility:fidl-compatibility-struct-harness_pkg.bazel_input",
+  "//src/tests/fidl/compatibility:fidl-compatibility-table-harness_pkg.bazel_input",
+  "//src/tests/fidl/compatibility:fidl-compatibility-union-harness_pkg.bazel_input",
+  "//src/tests/fidl/compatibility:fidl-compatibility-vector-harness_pkg.bazel_input",
+  "//src/tests/fidl/compatibility/cpp:cpp.bazel_input",
+  "//src/tests/fidl/compatibility/hlcpp:hlcpp.bazel_input",
+  "//src/tests/fidl/compatibility/llcpp:llcpp.bazel_input",
+  "//src/tests/fidl/compatibility/rust:rust.bazel_input",
 ]
 if (target_cpu == "riscv64") {
   not_needed([ "common_bazel_inputs" ])

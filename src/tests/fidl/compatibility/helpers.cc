@@ -2,12 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "src/tests/fidl/compatibility/helpers.h"
-
 #include <fidl/fidl.test.compatibility/cpp/fidl.h>
 #include <lib/component/incoming/cpp/protocol.h>
 
 #include <utility>
+
+#include <src/tests/fidl/compatibility/helpers.h>
 
 using namespace component_testing;
 
@@ -35,7 +35,8 @@ std::string ExtractShortName(const std::string& pkg_url) {
 }
 
 void ForAllImpls(const Impls& impls, const TestBody& body) {
-  ForSomeImpls(impls, [](const std::string& p, const std::string& s) { return true; }, body);
+  ForSomeImpls(
+      impls, [](const std::string& p, const std::string& s) { return true; }, body);
 }
 
 void ForSomeImpls(const Impls& impls, const AllowImplPair& allow, const TestBody& body) {
