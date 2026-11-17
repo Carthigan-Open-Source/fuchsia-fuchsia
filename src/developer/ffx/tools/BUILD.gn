@@ -87,6 +87,7 @@ group("tests") {
     "triage",
     "uart",
     "uart_driver",
+    "usb_driver",
     "verify-ssh-keys",
   ]
   foreach(tool, _tools - _bazel_tested_tools) {

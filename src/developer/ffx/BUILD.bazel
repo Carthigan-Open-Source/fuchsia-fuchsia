@@ -264,6 +264,7 @@ test_suite(
         "//src/developer/ffx/tools/uart_driver:host_tests",
         "//src/developer/ffx/tools/uart_driver/impl:host_tests",
         "//src/developer/ffx/tools/usb:lib_test",
+        "//src/developer/ffx/tools/usb_driver:host_tests",
         "//src/developer/ffx/tools/usb_driver/impl:host_tests",
         "//src/developer/ffx/tools/verify-ssh-keys:host_tests",
         "//src/developer/ffx/tools/wm/cycle:ffx_wm_cycle_test",
