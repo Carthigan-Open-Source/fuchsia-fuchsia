@@ -6,7 +6,6 @@ group("fidl") {
   public_deps = [
     ":fidl-lint",
     ":fidlfmt",
-    "compat_audit($host_toolchain)",
     "fidlc:host",
     "fidlgen_cpp($host_toolchain)",
     "fidlgen_hlcpp($host_toolchain)",
