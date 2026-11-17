@@ -6,9 +6,6 @@ load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN puts the binary in a per-target directory so the `server_bin` outputs
-# of the sibling key_value_store examples do not collide.
-# @bazel2gn:raw_attribute:output_dir = target_out_dir + "/cpp_natural"
 fx_cc_binary(
     name = "bin",
     srcs = ["main.cc"],

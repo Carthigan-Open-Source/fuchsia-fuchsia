@@ -6,14 +6,10 @@ load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-# TODO(https://fxbug.dev/570694755): GN puts the binary in a per-target directory so the `server_bin` outputs
-# of the sibling key_value_store examples don't collide.
-# @bazel2gn:raw_attribute:output_dir = target_out_dir + "/rust"
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
-    # Preserve the GN output_name expected by the parent component.
-    binary_name = "server_bin",
+    crate_name = "server_bin",
     edition = "2024",
     visibility = ["//examples/fidl/new/key_value_store/support_trees/rust:__pkg__"],
     deps = [

@@ -20,13 +20,7 @@ if (is_fuchsia) {
 
   group("hermetic_tests") {
     testonly = true
-    deps = [
-      ":bazel_target_tests",
-
-      # These examples are full of "do not remove" comments, but only contain
-      # hermetic tests.
-      "new:tests",
-    ]
+    deps = [ ":bazel_target_tests" ]
   }
 
   # The Bazel device tests, from the //examples/fidl:target_tests Bazel

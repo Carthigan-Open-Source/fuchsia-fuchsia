@@ -10,14 +10,36 @@ load(
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
-    ["meta/client.cml"],
+    [
+        "meta/client.cml",
+        "meta/server.cml",
+    ],
     visibility = ["//examples/fidl/new/key_value_store/support_trees:__subpackages__"],
 )
 
-# Generate the manifest for the client component.
 fx_component_manifest(
     name = "client_manifest",
     component_name = "keyvaluestore_supporttrees_client",
     includes = ["//sdk/lib/syslog:client.shard"],
     manifest = "meta/client.cml",
+)
+
+filegroup(
+    name = "all",
+    testonly = True,
+    srcs = [
+        ":client_manifest",
+        "//examples/fidl/new/key_value_store/support_trees/rust:examples_fidl_keyvaluestore_supporttrees_rust",
+        "//examples/fidl/new/key_value_store/support_trees/rust_next:examples_fidl_keyvaluestore_supporttrees_rust_next",
+    ],
+    visibility = ["//examples/fidl/new/key_value_store:__pkg__"],
+)
+
+test_suite(
+    name = "hermetic_tests",
+    tests = [
+        "//examples/fidl/new/key_value_store/support_trees/rust:tests",
+        "//examples/fidl/new/key_value_store/support_trees/rust_next:tests",
+    ],
+    visibility = ["//examples/fidl/new/key_value_store:__pkg__"],
 )

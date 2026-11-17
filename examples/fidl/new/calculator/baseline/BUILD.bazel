@@ -14,7 +14,7 @@ exports_files(
         "meta/client.cml",
         "meta/server.cml",
     ],
-    visibility = ["//examples/fidl/new/calculator/baseline:__subpackages__"],
+    visibility = ["//examples/fidl/new:__subpackages__"],
 )
 
 # Generate the manifest for the client component.
@@ -23,4 +23,5 @@ fx_component_manifest(
     component_name = "calculator_baseline_client",
     includes = ["//sdk/lib/syslog:client.shard"],
     manifest = "meta/client.cml",
+    visibility = ["//examples/fidl/new:__subpackages__"],
 )

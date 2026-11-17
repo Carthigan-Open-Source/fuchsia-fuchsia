@@ -14,10 +14,14 @@ filegroup(
         "//examples/fidl/calculator:all",
         "//examples/fidl/cpp:all",
         "//examples/fidl/fuchsia.examples.docs:all",
+        "//examples/fidl/new:all",
         "//examples/fidl/rust:all",
         "//examples/fidl/rust_next:all",
     ],
-    visibility = ["//examples:__subpackages__"],
+    visibility = [
+        "//bundles/packages/examples:__pkg__",
+        "//examples:__subpackages__",
+    ],
 )
 
 test_suite(
@@ -27,6 +31,7 @@ test_suite(
         "//examples/fidl/calculator:hermetic_tests",
         "//examples/fidl/cpp:hermetic_tests",
         "//examples/fidl/echo-realm:hermetic_tests",
+        "//examples/fidl/new:hermetic_tests",
         "//examples/fidl/rust_next:hermetic_tests",
     ],
     visibility = ["//examples:__subpackages__"],
