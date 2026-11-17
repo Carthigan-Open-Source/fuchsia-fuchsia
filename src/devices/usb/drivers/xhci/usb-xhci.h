@@ -227,6 +227,11 @@ class UsbXhci : public fdf::DriverBase2,
   // Returns true if the device_id is within valid bounds for device_state_.
   bool IsValidDeviceId(uint32_t device_id) const { return device_id < max_slots_; }
 
+  // Returns true if the 1-based slot_id is within valid bounds for device_state_.
+  bool IsValidSlotId(uint32_t slot_id) const {
+    return slot_id != 0 && IsValidDeviceId(slot_id - 1);
+  }
+
   // Returns true if ep_address maps to a valid endpoint index.
   // EP0 (ep_address == 0) maps to index 0 (DCI 1).
   // Non-EP0 must map to an index in [1, 30] (DCI 2..31).

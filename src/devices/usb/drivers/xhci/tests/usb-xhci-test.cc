@@ -2957,6 +2957,156 @@ TEST_F(XhciMmioHarness, HighBandwidthAndSuperSpeedInterruptEsitPayload) {
   }
 }
 
+TEST_F(XhciMmioHarness, InitializesInputControlContextForAddressDeviceAndSetMaxPacketSize) {
+  UsbXhci* xhci = driver_test().driver();
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(0, 1)), ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(33, 1)), ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(255, 1)), ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(1, 1)), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(32, 1)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(0, 1, std::nullopt, false)),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(33, 1, std::nullopt, false)),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(255, 1, std::nullopt, false)),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(1, 1, std::nullopt, false)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(32, 1, std::nullopt, false)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(0, 64)),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(33, 64)),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(255, 64)),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(1, 64)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(32, 64)),
+                ZX_ERR_IO_NOT_PRESENT);
+
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+  uint32_t cmd_count = 0;
+  uint32_t last_cmd_type = 0;
+  zx_paddr_t last_cmd_ptr = 0;
+  uint32_t last_cmd_slot = 0;
+  uint32_t last_cmd_bsr = 1;
+  uint32_t last_cmd_control = 0;
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t target) {
+    if (doorbell == 0) {
+      auto pending = xhci->GetCommandRing()->TakePendingTRBs();
+      for (auto& cmd : pending) {
+        ++cmd_count;
+        if (cmd.trb) {
+          last_cmd_type = Control::FromTRB(cmd.trb).Type();
+          last_cmd_ptr = cmd.trb->ptr;
+          last_cmd_control = cmd.trb->control;
+          AddressDeviceStruct addr_cmd;
+          static_cast<TRB&>(addr_cmd) = *cmd.trb;
+          last_cmd_slot = addr_cmd.SlotID();
+          if (last_cmd_type == Control::AddressDeviceCommand) {
+            last_cmd_bsr = addr_cmd.BSR();
+          }
+        }
+        if (cmd.completer.has_value()) {
+          cmd.completer->complete_ok(&success_event);
+        }
+      }
+    }
+  });
+
+  FakeUsbDevice dev = ConnectDevice(1, USB_SPEED_FULL);
+  const uint8_t slot = static_cast<uint8_t>(dev.device_id + 1);
+  fbl::RefPtr<DeviceState> state = xhci->GetDeviceState()[dev.device_id];
+  ASSERT_TRUE(state);
+
+  // Verify the !state->GetInputContext() guard on a registered slot that has not run 4-arg
+  // AddressDeviceCommand yet.
+  const uint8_t unaddressed_slot = static_cast<uint8_t>((slot % 32) + 1);
+  xhci->SetDeviceInformation(unaddressed_slot, 2, std::nullopt);
+  cmd_count = 0;
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(unaddressed_slot, 2)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(unaddressed_slot, 64)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(cmd_count, 0u);
+
+  zx_paddr_t expected_input_phys = 0;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    expected_input_phys = state->GetInputContext()->phys()[0];
+    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    control[0] = 0xdeadbeefu;
+    control[1] = 0xffffffffu;
+    auto* ep0_ctx = reinterpret_cast<EndpointContext*>(reinterpret_cast<unsigned char*>(control) +
+                                                       (xhci->slot_size_bytes() * 2));
+    ep0_ctx->Deinit();
+    ep0_ctx->set_MAX_PACKET_SIZE(16);
+  }
+
+  cmd_count = 0;
+  last_cmd_type = 0;
+  last_cmd_ptr = 0;
+  last_cmd_slot = 0;
+  last_cmd_bsr = 1;
+  last_cmd_control = 0;
+  ASSERT_OK(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(slot, 1)));
+  EXPECT_EQ(cmd_count, 1u);
+  EXPECT_EQ(last_cmd_type, static_cast<uint32_t>(Control::AddressDeviceCommand));
+  EXPECT_EQ(last_cmd_ptr, expected_input_phys);
+  EXPECT_EQ(last_cmd_slot, slot);
+  EXPECT_EQ(last_cmd_bsr, 0u);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    EXPECT_EQ(control[0], 0u);
+    EXPECT_EQ(control[1], 0x3u);
+    auto* ep0_ctx = reinterpret_cast<EndpointContext*>(reinterpret_cast<unsigned char*>(control) +
+                                                       (xhci->slot_size_bytes() * 2));
+    EXPECT_EQ(ep0_ctx->EP_TYPE(), EndpointContext::Control);
+    EXPECT_EQ(ep0_ctx->MAX_PACKET_SIZE(), 16u);
+    EXPECT_EQ(ep0_ctx->CErr(), 3u);
+    EXPECT_EQ(ep0_ctx->AVG_TRB_LENGTH(), 8u);
+    EXPECT_EQ(ep0_ctx->DCS(), 1u);
+    EXPECT_EQ(ep0_ctx->dequeue_pointer_a, static_cast<uint32_t>(kPeekPtr) | 1u);
+    EXPECT_EQ(ep0_ctx->dequeue_pointer_b,
+              static_cast<uint32_t>(static_cast<uint64_t>(kPeekPtr) >> 32u));
+    control[0] = 0xfeedfaceu;
+    control[1] = 0xffffffffu;
+  }
+
+  cmd_count = 0;
+  last_cmd_type = 0;
+  last_cmd_ptr = 0;
+  last_cmd_slot = 0;
+  last_cmd_control = 0;
+  ASSERT_OK(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(slot, 64)));
+  EXPECT_EQ(cmd_count, 1u);
+  EXPECT_EQ(last_cmd_type, static_cast<uint32_t>(Control::EvaluateContextCommand));
+  EXPECT_EQ(last_cmd_ptr, expected_input_phys);
+  EXPECT_EQ(last_cmd_slot, slot);
+  EXPECT_EQ((last_cmd_control >> 9u) & 1u, 0u);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    EXPECT_EQ(control[0], 0u);
+    EXPECT_EQ(control[1], 0x2u);
+    auto* ep0_ctx = reinterpret_cast<EndpointContext*>(reinterpret_cast<unsigned char*>(control) +
+                                                       (xhci->slot_size_bytes() * 2));
+    EXPECT_EQ(ep0_ctx->MAX_PACKET_SIZE(), 64u);
+    // Verify the state->IsDisconnecting() guard when InputContext is still present.
+    state->Disconnect();
+  }
+
+  cmd_count = 0;
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(slot, 1)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(slot, 64)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(cmd_count, 0u);
+}
 }  // namespace
 
 }  // namespace usb_xhci

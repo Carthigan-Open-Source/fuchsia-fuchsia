@@ -296,7 +296,41 @@ fpromise::promise<OwnedRequest, void> UsbXhci::UsbHciRequestQueue(OwnedRequest u
 }
 
 TRBPromise UsbXhci::AddressDeviceCommand(uint8_t slot_id, uint8_t port_id) {
+  if (!IsValidSlotId(slot_id)) {
+    return fpromise::make_error_promise(ZX_ERR_INVALID_ARGS);
+  }
+  fbl::RefPtr<DeviceState> state = device_state_[SlotIdToDeviceId(slot_id)];
+  if (!state) {
+    fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
+    return fpromise::make_error_promise(ZX_ERR_IO_NOT_PRESENT);
+  }
   usb_xhci::AddressDeviceStruct cmd;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    if (state->IsDisconnecting() || !state->GetInputContext()) {
+      return fpromise::make_error_promise(ZX_ERR_IO_NOT_PRESENT);
+    }
+    // Per Intel xHCI 1.2 Specification Sections 4.3.4, 4.6.5, 6.2.5.1, and 6.4.3.4
+    // (https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf),
+    // Address Device requires Drop Context Flags (control[0]) = 0 and Add Context Flags
+    // (control[1]) = 0x3 (Slot Context A0 and Endpoint 0 Context A1). Because BSR=1 enumeration
+    // already ran control transfers on EP0 while in the Default state, resynchronize EP0's TR
+    // Dequeue Pointer/DCS to the current software transfer ring position while preserving
+    // MAX_PACKET_SIZE.
+    zx::result<CRCR> trb_phys =
+        state->GetEndpoint().transfer_ring().PeekCommandRingControlRegister(cap_length_);
+    if (trb_phys.is_error()) {
+      return fpromise::make_error_promise(trb_phys.error_value());
+    }
+    uint32_t* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    control[0] = 0;
+    control[1] = 0x3;
+    auto* endpoint_context = reinterpret_cast<EndpointContext*>(
+        reinterpret_cast<unsigned char*>(control) + (slot_size_bytes_ * 2));
+    endpoint_context->Init(EndpointContext::Control, trb_phys.value(),
+                           static_cast<uint16_t>(endpoint_context->MAX_PACKET_SIZE()));
+    cmd.ptr = state->GetInputContext()->phys()[0];
+  }
   cmd.set_BSR(0);
   cmd.set_SlotID(slot_id);
   auto slot_context = command_ring_.AllocateContext();
@@ -337,7 +371,10 @@ usb_speed_t UsbXhci::GetPortSpeed(uint8_t port_id) const {
 
 TRBPromise UsbXhci::AddressDeviceCommand(uint8_t slot_id, uint8_t port_id,
                                          std::optional<HubInfo> hub_info, bool bsr) {
-  auto state = device_state_[slot_id - 1];
+  if (!IsValidSlotId(slot_id)) {
+    return fpromise::make_error_promise(ZX_ERR_INVALID_ARGS);
+  }
+  fbl::RefPtr<DeviceState> state = device_state_[SlotIdToDeviceId(slot_id)];
   if (!state) {
     fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
     return fpromise::make_error_promise(ZX_ERR_IO_NOT_PRESENT);
@@ -365,7 +402,10 @@ void UsbXhci::SetDeviceInformation(uint8_t slot, uint8_t port, const std::option
 }
 
 TRBPromise UsbXhci::SetMaxPacketSizeCommand(uint8_t slot_id, uint8_t bMaxPacketSize0) {
-  auto state = device_state_[slot_id - 1];
+  if (!IsValidSlotId(slot_id)) {
+    return fpromise::make_error_promise(ZX_ERR_INVALID_ARGS);
+  }
+  fbl::RefPtr<DeviceState> state = device_state_[SlotIdToDeviceId(slot_id)];
   if (!state) {
     fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
     return fpromise::make_error_promise(ZX_ERR_IO_NOT_PRESENT);
@@ -373,10 +413,17 @@ TRBPromise UsbXhci::SetMaxPacketSizeCommand(uint8_t slot_id, uint8_t bMaxPacketS
   usb_xhci::AddressDeviceStruct cmd;
   {
     fbl::AutoLock _(&state->transaction_lock());
-    if (state->IsDisconnecting()) {
+    if (state->IsDisconnecting() || !state->GetInputContext()) {
       return fpromise::make_error_promise(ZX_ERR_IO_NOT_PRESENT);
     }
-    auto control = reinterpret_cast<uint32_t*>(state->GetInputContext()->virt());
+    // Per Intel xHCI 1.2 Specification Sections 4.6.7, 6.2.3.3, 6.2.5.1, and 6.4.3.6
+    // (https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf),
+    // Evaluate Context requires all Drop Context Flags (control[0]) = 0 and Add Context Flag A1
+    // (control[1] = 0x2) set so the xHC re-evaluates only Endpoint 0's Max Packet Size without
+    // picking up stale flags from prior InputContext commands.
+    uint32_t* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
+    control[0] = 0;
+    control[1] = 0x2;
     auto endpoint_context = reinterpret_cast<EndpointContext*>(
         reinterpret_cast<unsigned char*>(control) + (slot_size_bytes_ * 2));
     endpoint_context->set_MAX_PACKET_SIZE(bMaxPacketSize0);
