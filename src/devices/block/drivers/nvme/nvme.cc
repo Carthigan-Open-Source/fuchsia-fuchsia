@@ -81,7 +81,7 @@ zx::result<Completion> Nvme::DoAdminCommandSync(Submission& submission,
       return zx::error(status);
     }
   }
-  status = admin_queue_->Submit(submission, admin_data, 0, data_size, nullptr);
+  status = admin_queue_->Submit(submission, admin_data, 0, data_size).status_value();
   if (status != ZX_OK) {
     fdf::error("Failed to submit admin command: {}", zx_status_get_string(status));
     return zx::error(status);
@@ -141,7 +141,7 @@ void Nvme::ProcessIoSubmissions() {
       case block_server::Operation::Tag::Flush: {
         NvmIoFlushSubmission submission;
         submission.namespace_id = io_cmd->namespace_id;
-        status = io_queue_->Submit(submission, std::nullopt, 0, 0, io_cmd);
+        status = io_queue_->Submit(submission, std::nullopt, 0, 0, io_cmd).status_value();
         break;
       }
       case block_server::Operation::Tag::Read:
@@ -161,8 +161,10 @@ void Nvme::ProcessIoSubmissions() {
           submission.set_force_unit_access(true);
         }
 
-        status = io_queue_->Submit(submission, zx::unowned_vmo(io_cmd->vmo->get()), vmo_offset,
-                                   block_count * io_cmd->block_size_bytes, io_cmd);
+        status = io_queue_
+                     ->Submit(submission, zx::unowned_vmo(io_cmd->vmo->get()), vmo_offset,
+                              block_count * io_cmd->block_size_bytes, io_cmd)
+                     .status_value();
         break;
       }
       default:
@@ -184,7 +186,7 @@ void Nvme::ProcessIoSubmissions() {
       default:
         fdf::error("Failed to submit transaction (command {}): {}",
                    static_cast<const void*>(io_cmd), zx_status_get_string(status));
-        io_cmd->Complete(ZX_ERR_INTERNAL);
+        io_cmd->Complete(status == ZX_ERR_INVALID_ARGS ? ZX_ERR_INVALID_ARGS : ZX_ERR_INTERNAL);
         break;
     }
   }

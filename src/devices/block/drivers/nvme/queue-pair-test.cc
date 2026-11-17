@@ -10,6 +10,9 @@
 #include <lib/mmio-ptr/fake.h>
 #include <lib/sync/completion.h>
 #include <lib/zx/bti.h>
+#include <lib/zx/vmo.h>
+
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -27,6 +30,22 @@ class QueuePairTest : public ::testing::Test {
  protected:
   TransactionData& txn(QueuePair* pair, size_t id) __TA_NO_THREAD_SAFETY_ANALYSIS {
     return pair->txns_[id];
+  }
+
+  // Returns the size in bytes of each VMO range currently pinned through |fake_bti_|, in the order
+  // in which they were pinned. This includes the buffers that back the queues themselves.
+  std::vector<uint64_t> PinnedSizes() {
+    size_t count = 0;
+    EXPECT_OK(fake_bti_get_pinned_vmos(fake_bti_.get(), nullptr, 0, &count));
+    std::vector<fake_bti_pinned_vmo_info_t> infos(count);
+    EXPECT_OK(fake_bti_get_pinned_vmos(fake_bti_.get(), infos.data(), infos.size(), &count));
+    std::vector<uint64_t> sizes;
+    for (const fake_bti_pinned_vmo_info_t& info : infos) {
+      // Close the duplicated VMO handle.
+      zx::vmo vmo(info.vmo);
+      sizes.push_back(info.size);
+    }
+    return sizes;
   }
 
   zx::bti fake_bti_;
@@ -392,6 +411,254 @@ TEST_F(QueuePairTest, TestSubmitWithDataTwoPages) {
   TransactionData& txn_data = txn(pair.value().get(), 0);
   ASSERT_FALSE(txn_data.prp_buffer);
   ASSERT_TRUE(txn_data.active);
+}
+
+TEST_F(QueuePairTest, TestSubmitReportsCommandId) {
+  auto pair = QueuePair::Create(fake_bti_.borrow(), 0, 100, caps_, mmio_, /*prealloc_prp=*/false);
+  ASSERT_OK(pair.status_value());
+
+  doorbell_ring_ = [](bool, size_t, uint16_t) {};
+
+  Submission s(0);
+  zx::result<uint16_t> cid = pair->Submit(s, std::nullopt, 0, 0);
+  ASSERT_OK(cid);
+  EXPECT_EQ(cid.value(), 0u);
+  cid = pair->Submit(s, std::nullopt, 0, 0);
+  ASSERT_OK(cid);
+  EXPECT_EQ(cid.value(), 1u);
+
+  Submission* submissions = static_cast<Submission*>(pair->submission().head());
+  EXPECT_EQ(submissions[1].cid(), cid.value());
+  EXPECT_EQ(pair->in_flight_count(), 2u);
+}
+
+TEST_F(QueuePairTest, TestSubmitWithMisalignedDataOffset) {
+  auto pair = QueuePair::Create(fake_bti_.borrow(), 0, 100, caps_, mmio_, /*prealloc_prp=*/false);
+  ASSERT_OK(pair.status_value());
+
+  doorbell_ring_ = [](bool, size_t, uint16_t) {
+    ZX_ASSERT_MSG(false, "Doorbell should not have been rung");
+  };
+  zx::vmo data_vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &data_vmo));
+  const size_t pinned_count = PinnedSizes().size();
+
+  // The offset portion of PRP1 must be dword aligned.
+  Submission s(0xa9);
+  for (zx_off_t vmo_offset : {1, 2, 3, 513}) {
+    EXPECT_STATUS(pair->Submit(s, data_vmo.borrow(), vmo_offset, 512), ZX_ERR_INVALID_ARGS)
+        << "vmo_offset=" << vmo_offset;
+  }
+  // The failed submissions must not have had any effect.
+  EXPECT_EQ(pair->submission().NextIndex(), 0u);
+  EXPECT_EQ(pair->in_flight_count(), 0u);
+  EXPECT_FALSE(txn(pair.value().get(), 0).active);
+  EXPECT_EQ(PinnedSizes().size(), pinned_count);
+
+  // An offset that is dword aligned, but not page aligned, is accepted and passed on in PRP1.
+  doorbell_ring_ = [](bool, size_t, uint16_t) {};
+  ASSERT_OK(pair->Submit(s, data_vmo.borrow(), 516, 512));
+  Submission* submitted = static_cast<Submission*>(pair->submission().head());
+  EXPECT_EQ(submitted->data_pointer[0], uint64_t{FAKE_BTI_PHYS_ADDR} + 516);
+  EXPECT_EQ(submitted->data_pointer[1], 0u);
+  EXPECT_EQ(pair->in_flight_count(), 1u);
+}
+
+TEST_F(QueuePairTest, TestSubmitWithInvalidTransferSize) {
+  auto pair = QueuePair::Create(fake_bti_.borrow(), 1, 100, caps_, mmio_, /*prealloc_prp=*/true);
+  ASSERT_OK(pair.status_value());
+
+  doorbell_ring_ = [](bool, size_t, uint16_t) {
+    ZX_ASSERT_MSG(false, "Doorbell should not have been rung");
+  };
+
+  const size_t page_size = zx_system_get_page_size();
+  const size_t max_transfer_bytes = QueuePair::kMaxTransferPages * page_size;
+  zx::vmo data_vmo;
+  ASSERT_OK(zx::vmo::create(max_transfer_bytes, 0, &data_vmo));
+  const size_t pinned_count = PinnedSizes().size();
+
+  struct TestCase {
+    zx_off_t vmo_offset;
+    size_t bytes;
+  };
+  const TestCase kTestCases[] = {
+      // An empty transfer, which must not pin the page that a non-zero offset falls in.
+      {.vmo_offset = 0, .bytes = 0},
+      {.vmo_offset = 512, .bytes = 0},
+      // Transfers that are larger than the maximum, including a page-aligned transfer that would
+      // fit in kMaxPinnedPages pages.
+      {.vmo_offset = 0, .bytes = max_transfer_bytes + 512},
+      {.vmo_offset = 0, .bytes = max_transfer_bytes + page_size},
+      {.vmo_offset = 512, .bytes = max_transfer_bytes + page_size},
+      // Transfer sizes for which calculating the number of pages touched would overflow.
+      {.vmo_offset = 0, .bytes = SIZE_MAX},
+      {.vmo_offset = 512, .bytes = SIZE_MAX - 511},
+  };
+
+  IoCommand cmd;
+  Submission s(0xa9);
+  for (const TestCase& test_case : kTestCases) {
+    EXPECT_STATUS(pair->Submit(s, data_vmo.borrow(), test_case.vmo_offset, test_case.bytes, &cmd),
+                  ZX_ERR_INVALID_ARGS)
+        << "vmo_offset=" << test_case.vmo_offset << " bytes=" << test_case.bytes;
+  }
+  // The failed submissions must not have had any effect.
+  EXPECT_EQ(pair->submission().NextIndex(), 0u);
+  EXPECT_EQ(pair->in_flight_count(), 0u);
+  EXPECT_FALSE(txn(pair.value().get(), 0).active);
+  EXPECT_EQ(PinnedSizes().size(), pinned_count);
+
+  // A page-aligned transfer of exactly the maximum size is accepted.
+  doorbell_ring_ = [](bool, size_t, uint16_t) {};
+  ASSERT_OK(pair->Submit(s, data_vmo.borrow(), 0, max_transfer_bytes, &cmd));
+  EXPECT_EQ(pair->in_flight_count(), 1u);
+  EXPECT_EQ(PinnedSizes().back(), max_transfer_bytes);
+}
+
+TEST_F(QueuePairTest, TestSubmitMaxTransferWithPageOffset) {
+  auto pair = QueuePair::Create(fake_bti_.borrow(), 1, 100, caps_, mmio_, /*prealloc_prp=*/true);
+  ASSERT_OK(pair.status_value());
+
+  doorbell_ring_ = [](bool, size_t, uint16_t) {};
+
+  const size_t page_size = zx_system_get_page_size();
+  const size_t max_transfer_bytes = QueuePair::kMaxTransferPages * page_size;
+  constexpr zx_off_t kVmoOffset = 512;
+  zx::vmo data_vmo;
+  ASSERT_OK(zx::vmo::create(max_transfer_bytes + page_size, 0, &data_vmo));
+
+  IoCommand cmd;
+  Submission s(0xa9);
+
+  // A transfer of the maximum size that does not start on a page boundary touches one more page
+  // than kMaxTransferPages, and must be accepted.
+  ASSERT_OK(pair->Submit(s, data_vmo.borrow(), kVmoOffset, max_transfer_bytes, &cmd));
+  EXPECT_EQ(pair->in_flight_count(), 1u);
+  EXPECT_EQ(PinnedSizes().back(), QueuePair::kMaxPinnedPages * page_size);
+
+  Submission* submitted = static_cast<Submission*>(pair->submission().head());
+  TransactionData& txn_data = txn(pair.value().get(), 0);
+  ASSERT_TRUE(txn_data.active);
+  ASSERT_TRUE(txn_data.prp_buffer);
+  // PRP1 is the first page plus the offset into it. PRP2 points at the list of the remaining pages,
+  // which follows the first page's address in the PRP buffer.
+  EXPECT_EQ(submitted->data_pointer[0], uint64_t{FAKE_BTI_PHYS_ADDR} + kVmoOffset);
+  EXPECT_EQ(submitted->data_pointer[1], txn_data.prp_buffer->phys() + sizeof(uint64_t));
+  uint64_t* prps = static_cast<uint64_t*>(txn_data.prp_buffer->virt());
+  for (size_t i = 1; i < QueuePair::kMaxPinnedPages; ++i) {
+    ASSERT_EQ(prps[i], uint64_t{FAKE_BTI_PHYS_ADDR}) << "PRP " << i << " had wrong value";
+  }
+}
+
+TEST_F(QueuePairTest, TestCheckCompletionsReleasesTransaction) {
+  auto pair = QueuePair::Create(fake_bti_.borrow(), 1, 100, caps_, mmio_, /*prealloc_prp=*/true);
+  ASSERT_OK(pair.status_value());
+
+  doorbell_ring_ = [](bool, size_t, uint16_t) {};
+
+  zx::vmo data_vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &data_vmo));
+  const size_t pinned_count = PinnedSizes().size();
+
+  IoCommand cmd;
+  Submission s(0xa9);
+  ASSERT_OK(pair->Submit(s, data_vmo.borrow(), 0, zx_system_get_page_size(), &cmd));
+
+  TransactionData& txn_data = txn(pair.value().get(), 0);
+  EXPECT_TRUE(txn_data.active);
+  EXPECT_TRUE(txn_data.pmt.is_valid());
+  EXPECT_EQ(pair->in_flight_count(), 1u);
+  EXPECT_EQ(PinnedSizes().size(), pinned_count + 1);
+
+  Completion* completions = static_cast<Completion*>(pair->completion().head());
+  memset(completions, 0, sizeof(*completions) * pair->completion().entry_count());
+  completions[0].set_command_id(0);
+  completions[0].set_phase(1);
+  completions[0].set_sq_head(0);
+
+  Completion* completion = nullptr;
+  IoCommand* io_cmd = nullptr;
+  ASSERT_OK(pair->CheckForNewCompletion(&completion, &io_cmd));
+  EXPECT_EQ(completion, &completions[0]);
+  EXPECT_EQ(io_cmd, &cmd);
+
+  // The data must have been unpinned and the transaction must be available for reuse, with its
+  // preallocated PRP buffer intact.
+  EXPECT_FALSE(txn_data.active);
+  EXPECT_FALSE(txn_data.pmt.is_valid());
+  EXPECT_EQ(txn_data.io_cmd, nullptr);
+  EXPECT_TRUE(txn_data.prp_buffer);
+  EXPECT_EQ(pair->in_flight_count(), 0u);
+  EXPECT_EQ(PinnedSizes().size(), pinned_count);
+}
+
+TEST_F(QueuePairTest, TestCancelAll) {
+  auto pair = QueuePair::Create(fake_bti_.borrow(), 1, 100, caps_, mmio_, /*prealloc_prp=*/true);
+  ASSERT_OK(pair.status_value());
+
+  doorbell_ring_ = [](bool, size_t, uint16_t) {};
+
+  zx::vmo data_vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &data_vmo));
+  const size_t pinned_count = PinnedSizes().size();
+
+  // Submit a command with data, a command without data, and a command with data that is not
+  // associated with an IoCommand (like an admin command).
+  IoCommand data_cmd;
+  IoCommand no_data_cmd;
+  Submission s(0xa9);
+  ASSERT_OK(pair->Submit(s, data_vmo.borrow(), 0, zx_system_get_page_size(), &data_cmd));
+  ASSERT_OK(pair->Submit(s, std::nullopt, 0, 0, &no_data_cmd));
+  ASSERT_OK(pair->Submit(s, data_vmo.borrow(), 0, zx_system_get_page_size()));
+  EXPECT_EQ(pair->in_flight_count(), 3u);
+  EXPECT_EQ(PinnedSizes().size(), pinned_count + 2);
+
+  std::vector<IoCommand*> cancelled;
+  pair->CancelAll([&cancelled](IoCommand* io_cmd) { cancelled.push_back(io_cmd); });
+
+  // Only transactions with an IoCommand are reported.
+  EXPECT_EQ(cancelled, (std::vector<IoCommand*>{&data_cmd, &no_data_cmd}));
+  EXPECT_EQ(pair->in_flight_count(), 0u);
+  EXPECT_EQ(PinnedSizes().size(), pinned_count);
+  for (size_t i = 0; i < 3; ++i) {
+    TransactionData& txn_data = txn(pair.value().get(), i);
+    EXPECT_FALSE(txn_data.active) << "transaction " << i;
+    EXPECT_FALSE(txn_data.pmt.is_valid()) << "transaction " << i;
+    EXPECT_EQ(txn_data.io_cmd, nullptr) << "transaction " << i;
+  }
+
+  // Nothing is in flight any more, so cancelling again reports nothing.
+  pair->CancelAll([](IoCommand*) { ADD_FAILURE() << "Unexpected cancellation"; });
+
+  // A completion for a cancelled transaction is not matched to a command.
+  Completion* completions = static_cast<Completion*>(pair->completion().head());
+  memset(completions, 0, sizeof(*completions) * pair->completion().entry_count());
+  completions[0].set_command_id(0);
+  completions[0].set_phase(1);
+  completions[0].set_sq_head(0);
+
+  Completion* completion = nullptr;
+  IoCommand* io_cmd = &data_cmd;
+  EXPECT_EQ(pair->CheckForNewCompletion(&completion, &io_cmd), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(io_cmd, nullptr);
+  EXPECT_EQ(pair->in_flight_count(), 0u);
+}
+
+TEST_F(QueuePairTest, TestCancelAllWithoutCallback) {
+  auto pair = QueuePair::Create(fake_bti_.borrow(), 1, 100, caps_, mmio_, /*prealloc_prp=*/true);
+  ASSERT_OK(pair.status_value());
+
+  doorbell_ring_ = [](bool, size_t, uint16_t) {};
+
+  IoCommand cmd;
+  Submission s(0);
+  ASSERT_OK(pair->Submit(s, std::nullopt, 0, 0, &cmd));
+  EXPECT_EQ(pair->in_flight_count(), 1u);
+
+  pair->CancelAll(nullptr);
+  EXPECT_EQ(pair->in_flight_count(), 0u);
+  EXPECT_FALSE(txn(pair.value().get(), 0).active);
 }
 
 // Not using QueuePair::PreparePrpList() for now. See QueuePair::kMaxTransferPages.
