@@ -20,8 +20,10 @@ mod fscrypt_test {
     use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
     use zerocopy::{FromBytes, IntoBytes};
 
     fn add_encryption_key(root_dir: &std::fs::File) -> (i32, Vec<u8>) {
@@ -1917,5 +1919,161 @@ mod fscrypt_test {
         );
 
         drop(no_key_fd);
+    }
+
+    #[test]
+    #[serial]
+    fn rename_nokey_name_and_concurrent_unlock() {
+        let Some(root_path) = get_root_path() else { return };
+
+        let root_dir = std::fs::File::open(&root_path).expect("open root_path failed");
+        let unenc_dir = PathBuf::from(&root_path).join("nokey_rename_unenc");
+        let enc_dir = PathBuf::from(&root_path).join("nokey_rename_enc");
+        let _ = std::fs::remove_dir_all(&unenc_dir);
+        let _ = std::fs::remove_dir_all(&enc_dir);
+        std::fs::create_dir_all(&unenc_dir).expect("create unenc_dir failed");
+        std::fs::create_dir_all(&enc_dir).expect("create enc_dir failed");
+
+        let unenc_src = unenc_dir.join("src");
+        std::fs::write(&unenc_src, "unenc").expect("write unenc_src failed");
+
+        let (ret, arg_vec) = add_encryption_key(&root_dir);
+        assert_eq!(ret, 0, "add encryption key failed: {:?}", std::io::Error::last_os_error());
+        let (arg_struct, raw_key) = fscrypt_add_key_arg::read_from_prefix(&arg_vec).unwrap();
+        // SAFETY: `add_encryption_key` sets `key_spec.type_` to `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`.
+        let identifier = unsafe { arg_struct.key_spec.u.identifier.value };
+
+        let dir = std::fs::File::open(&enc_dir).expect("open enc_dir failed");
+        assert_eq!(set_encryption_policy(&dir, identifier), 0);
+        drop(dir);
+
+        let plain_a = enc_dir.join("a");
+        let plain_b = enc_dir.join("b");
+        std::fs::write(&plain_a, "file_a").expect("write plain_a failed");
+        std::fs::write(&plain_b, "file_b").expect("write plain_b failed");
+        let ino_a = std::fs::metadata(&plain_a).expect("stat plain_a failed").ino();
+        let ino_b = std::fs::metadata(&plain_b).expect("stat plain_b failed").ino();
+
+        // Lock `enc_dir` and map each file's inode number to its ciphertext no-key path.
+        assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
+        std::fs::write("/proc/sys/vm/drop_caches", "2").expect("drop_caches failed");
+
+        let mut nokey_a = None;
+        let mut nokey_b = None;
+        for entry in std::fs::read_dir(&enc_dir).expect("read_dir while locked failed") {
+            let entry = entry.expect("dir entry failed");
+            let path = entry.path();
+            let ino = std::fs::metadata(&path).expect("stat nokey entry failed").ino();
+            if ino == ino_a {
+                nokey_a = Some(path);
+            } else if ino == ino_b {
+                nokey_b = Some(path);
+            }
+        }
+        let nokey_a = nokey_a.expect("missing ciphertext entry for a");
+        let nokey_b = nokey_b.expect("missing ciphertext entry for b");
+
+        // While locked, renames involving ciphertext no-key names fail with `ENOKEY`.
+        assert_eq!(
+            std::fs::rename(&nokey_a, enc_dir.join("new_name")).unwrap_err().raw_os_error(),
+            Some(libc::ENOKEY),
+        );
+        assert_eq!(
+            std::fs::rename(&nokey_a, &nokey_b).unwrap_err().raw_os_error(),
+            Some(libc::ENOKEY)
+        );
+        assert_eq!(
+            std::fs::rename(&unenc_src, &nokey_b).unwrap_err().raw_os_error(),
+            Some(libc::ENOKEY),
+        );
+
+        // Once unlocked before lookup, stale ciphertext source/unlink paths fail with `ENOENT`,
+        // while renaming an unencrypted file to a ciphertext name in the unlocked directory treats
+        // the destination as a missing plaintext name and fails with `EXDEV`.
+        assert_eq!(add_encryption_key_with_key_bytes(&root_dir, raw_key).0, 0);
+        assert_eq!(std::fs::remove_file(&nokey_a).unwrap_err().raw_os_error(), Some(libc::ENOENT));
+        assert_eq!(
+            std::fs::rename(&nokey_a, enc_dir.join("new_name")).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT),
+        );
+        assert_eq!(
+            std::fs::rename(&nokey_a, &nokey_b).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        assert_eq!(
+            std::fs::rename(&unenc_src, &nokey_b).unwrap_err().raw_os_error(),
+            Some(libc::EXDEV),
+        );
+        assert!(plain_a.exists() && plain_b.exists());
+
+        struct SetOnDrop<'a>(&'a AtomicBool);
+        impl Drop for SetOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        // Race `rename(&unenc_src, &nokey_b)` (into an existing file in `enc_dir`) against a
+        // concurrent `FS_IOC_ADD_ENCRYPTION_KEY`: if `nokey_b` is looked up while `enc_dir` is
+        // locked, the rename must fail with `ENOKEY` (never `ENOENT`), transitioning to `EXDEV`
+        // once `enc_dir` is unlocked before target lookup.
+        for round in 0..32usize {
+            assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
+            std::fs::write("/proc/sys/vm/drop_caches", "2").expect("drop_caches failed");
+
+            let renamer_hot = AtomicBool::new(false);
+            let unlocked = AtomicBool::new(false);
+            let stop = AtomicBool::new(false);
+            let unlocker_done = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _done_on_drop = SetOnDrop(&unlocker_done);
+                    while !renamer_hot.load(Ordering::Acquire) {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        std::thread::yield_now();
+                    }
+                    let delay = Duration::from_micros((round as u64 % 16) * 20);
+                    let start = Instant::now();
+                    while start.elapsed() < delay && !stop.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                    assert_eq!(add_encryption_key_with_key_bytes(&root_dir, raw_key).0, 0);
+                    unlocked.store(true, Ordering::Release);
+                });
+
+                let _stop_on_drop = SetOnDrop(&stop);
+                let warmup_calls = (round % 4) + 1;
+                let mut calls = 0usize;
+                loop {
+                    let was_unlocked = unlocked.load(Ordering::Acquire);
+                    let done_without_unlock =
+                        unlocker_done.load(Ordering::Acquire) && !unlocked.load(Ordering::Acquire);
+                    let err = std::fs::rename(&unenc_src, &nokey_b)
+                        .expect_err("cross-policy rename must fail");
+                    let code = err.raw_os_error();
+                    assert!(
+                        code == Some(libc::ENOKEY) || code == Some(libc::EXDEV),
+                        "round {round}: expected ENOKEY or EXDEV during concurrent unlock, got {err:?}",
+                    );
+                    calls += 1;
+                    if calls == warmup_calls {
+                        renamer_hot.store(true, Ordering::Release);
+                    }
+                    if (was_unlocked && code == Some(libc::EXDEV)) || done_without_unlock {
+                        break;
+                    }
+                }
+            });
+        }
+
+        assert_eq!(std::fs::read_to_string(&plain_a).unwrap(), "file_a");
+        assert_eq!(std::fs::read_to_string(&plain_b).unwrap(), "file_b");
+        assert_eq!(std::fs::read_to_string(&unenc_src).unwrap(), "unenc");
+
+        std::fs::remove_dir_all(&unenc_dir).expect("remove unenc_dir failed");
+        std::fs::remove_dir_all(&enc_dir).expect("remove enc_dir failed");
+        assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
     }
 }
