@@ -109,10 +109,6 @@ fuchsia_cc_test(
     srcs = [
         "aml-gpio-test.cc",
     ],
-    # TODO(b/322398374) Remove this copts
-    copts = [
-        "-Wno-vla-cxx-extension",
-    ],
     deps = [
         ":common",
         "//src/lib/testing/predicates",
