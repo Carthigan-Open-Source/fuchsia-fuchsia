@@ -16,12 +16,16 @@ use fidl_next_fuchsia_hardware_spiimpl::{
     SpiImplUnregisterVmoResponse, spi_impl as fspi_impl,
 };
 use fidl_next_fuchsia_mem as fmem;
+use fuchsia_async as fasync;
+use fuchsia_async::TimeoutExt;
 use futures::lock::{Mutex, MutexGuard};
+use futures::{FutureExt, StreamExt};
 use log::{debug, error, warn};
 use mmio::Register;
 use mmio::region::MmioRegion;
 use mmio::vmo::VmoMemory;
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use zx::Status;
@@ -30,6 +34,10 @@ pub(crate) mod registers;
 use registers::DwSpiRegsBlock;
 
 const FIFO_SIZE: usize = 256;
+
+/// The longest a transfer waits for each FIFO threshold interrupt. A FIFO's worth of data takes far
+/// less than this at any supported bus clock.
+pub const INTERRUPT_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(1);
 
 pub struct RegisteredVmo {
     pub vmo: fmem::natural::Range,
@@ -53,7 +61,13 @@ pub struct DwSpiTiming {
 struct DwSpiDeviceInner {
     mmio: DwSpiRegsBlock<MmioRegion<VmoMemory>>,
     cs_gpio: Option<fidl_next::Client<fgpio::Gpio>>,
-    interrupt: zx::Interrupt,
+    /// The controller interrupt. Waited on without blocking the executor.
+    irq: Pin<Box<fasync::OnInterrupt>>,
+    /// Whether the last interrupt has not been acknowledged yet. Like `zx_interrupt_wait()`, the
+    /// previous interrupt is acknowledged right before waiting for the next one.
+    irq_needs_ack: bool,
+    /// The longest a transfer waits for each interrupt.
+    interrupt_timeout: zx::MonotonicDuration,
     resources: DwSpiResources,
     registered_vmos: HashMap<u32, RegisteredVmo>,
     loopback_registered_vmos: HashMap<u32, RegisteredVmo>,
@@ -94,6 +108,11 @@ impl DwSpiDevice {
         self.inner.lock().await.resume().await
     }
 
+    #[cfg(test)]
+    pub fn set_interrupt_timeout(&self, timeout: zx::MonotonicDuration) {
+        futures::executor::block_on(self.inner.lock()).interrupt_timeout = timeout;
+    }
+
     async fn get_if_resumed(&self) -> MutexGuard<'_, DwSpiDeviceInner> {
         let inner = self.inner.lock().await;
         // It shouldn't be possible to get here since our dispatcher will be paused in suspend.
@@ -112,7 +131,9 @@ impl DwSpiDeviceInner {
         Self {
             mmio: DwSpiRegsBlock { mmio },
             cs_gpio,
-            interrupt,
+            irq: Box::pin(fasync::OnInterrupt::new(interrupt)),
+            irq_needs_ack: false,
+            interrupt_timeout: INTERRUPT_TIMEOUT,
             resources,
             registered_vmos: HashMap::new(),
             loopback_registered_vmos: HashMap::new(),
@@ -350,7 +371,7 @@ impl DwSpiDeviceInner {
         });
     }
 
-    fn exchange_pio_loop(
+    async fn exchange_pio_loop(
         &mut self,
         mut txdata: &[u8],
         rx: bool,
@@ -448,8 +469,19 @@ impl DwSpiDeviceInner {
                 break;
             }
 
-            // TODO(https://fxbug.dev/529838127): Switch to OnInterrupt.
-            self.interrupt.wait()?;
+            if let Err(status) = self.wait_for_interrupt().await {
+                self.mmio.imr_mut().write(registers::Imr::from_raw(0));
+                // Flush both FIFOs so stale data does not leak into the next transfer, and drop
+                // any interrupt that arrives late.
+                self.mmio.ssi_enr_mut().write(registers::SsiEnr::from_raw(0));
+                self.mmio.ssi_enr_mut().write({
+                    let mut ssi_enr = registers::SsiEnr::from_raw(0);
+                    ssi_enr.set_ssi_en(true);
+                    ssi_enr
+                });
+                self.drain_interrupts();
+                return Err(status);
+            }
         }
 
         self.mmio.imr_mut().write(registers::Imr::from_raw(0));
@@ -457,7 +489,53 @@ impl DwSpiDeviceInner {
         Ok(rxdata)
     }
 
-    async fn set_cs_state(&self, chip_select: u32, assert: bool) -> Result<(), Status> {
+    fn ack_interrupt(&self) -> Result<(), Status> {
+        let interrupt: &zx::Interrupt = (*self.irq).as_ref();
+        interrupt.ack()
+    }
+
+    /// Waits for the next controller interrupt, acknowledging the previous one first, without
+    /// blocking the executor. Fails with `TIMED_OUT` rather than waiting forever if no interrupt
+    /// arrives, e.g. because the interrupt controller masked the line.
+    async fn wait_for_interrupt(&mut self) -> Result<(), Status> {
+        if self.irq_needs_ack {
+            self.ack_interrupt()?;
+            self.irq_needs_ack = false;
+        }
+        let deadline = fasync::MonotonicInstant::after(self.interrupt_timeout);
+        match self.irq.next().on_timeout(deadline, || None).await {
+            Some(Ok(_)) => {
+                self.irq_needs_ack = true;
+                Ok(())
+            }
+            Some(Err(status)) => {
+                error!("Failed to wait for interrupt: {status}");
+                Err(status)
+            }
+            None => {
+                error!("Timed out waiting for interrupt");
+                Err(Status::TIMED_OUT)
+            }
+        }
+    }
+
+    /// Acknowledges the pending interrupt and any that already arrived.
+    fn drain_interrupts(&mut self) {
+        if self.irq_needs_ack {
+            // A failure is logged; there is nothing else to do about it here.
+            let _: Result<(), Status> =
+                self.ack_interrupt().inspect_err(|s| warn!("Failed to ack interrupt: {s}"));
+            self.irq_needs_ack = false;
+        }
+        while let Some(Some(Ok(_))) = self.irq.next().now_or_never() {
+            let _: Result<(), Status> =
+                self.ack_interrupt().inspect_err(|s| warn!("Failed to ack interrupt: {s}"));
+        }
+    }
+
+    // Takes `&mut self` so that the returned future is `Send`: the interrupt stream makes
+    // `DwSpiDeviceInner` `Send` but not `Sync`.
+    async fn set_cs_state(&mut self, chip_select: u32, assert: bool) -> Result<(), Status> {
         if chip_select == 0 {
             if let Some(cs_gpio) = &self.cs_gpio {
                 let mode = if assert {
@@ -527,7 +605,7 @@ impl DwSpiDeviceInner {
             ser
         });
 
-        let rxdata = self.exchange_pio_loop(txdata, rx, size);
+        let rxdata = self.exchange_pio_loop(txdata, rx, size).await;
 
         self.mmio.ser_mut().write(registers::Ser::from_raw(0));
 

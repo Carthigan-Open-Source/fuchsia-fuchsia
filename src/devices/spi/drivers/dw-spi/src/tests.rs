@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use super::DwSpiDriver;
-use super::spi_device::registers;
+use super::spi_device::{INTERRUPT_TIMEOUT, registers};
 use fake_clock::FakeClock;
 use fake_gpio::FakeGpio;
 use fake_pdev::FakePDev;
@@ -193,7 +193,7 @@ async fn test_exchange_vector() {
     write_u32(0x20, 0x0);
     write_u32(0x30, 0x01);
 
-    irq_dup.trigger(zx::BootInstant::ZERO).expect("Failed to trigger interrupt");
+    irq_dup.trigger(zx::BootInstant::from_nanos(1)).expect("Failed to trigger interrupt");
 
     // Call exchange_vector(), but don't await on it yet.
     let txdata = vec![1u8, 2, 3, 4, 5];
@@ -232,7 +232,7 @@ async fn test_exchange_vector() {
     write_u32(0x24, 0x5);
     write_u32(0x30, 0x10);
 
-    irq_dup.trigger(zx::BootInstant::ZERO).expect("Failed to trigger interrupt");
+    irq_dup.trigger(zx::BootInstant::from_nanos(1)).expect("Failed to trigger interrupt");
 
     // The driver should be able to complete the request now.
     let response = exchange_future.await;
@@ -512,7 +512,7 @@ async fn test_transmit_vmo() {
     // Set TXFLR and ISR.TXEIS to indicate TX FIFO empty, then trigger the interrupt.
     write_u32(0x20, 0x0);
     write_u32(0x30, 0x01);
-    irq_dup.trigger(zx::BootInstant::ZERO).expect("Failed to trigger interrupt");
+    irq_dup.trigger(zx::BootInstant::from_nanos(1)).expect("Failed to trigger interrupt");
 
     let buffer = fsharedmemory::natural::SharedVmoBuffer { vmo_id: 1, offset: 0, size: 5 };
     let transmit_future = client.transmit_vmo(0, buffer);
@@ -536,7 +536,7 @@ async fn test_transmit_vmo() {
     // the interrupt again.
     write_u32(0x24, 0x5);
     write_u32(0x30, 0x10);
-    irq_dup.trigger(zx::BootInstant::ZERO).expect("Failed to trigger interrupt");
+    irq_dup.trigger(zx::BootInstant::from_nanos(1)).expect("Failed to trigger interrupt");
 
     let response = transmit_future.await;
     assert!(response.is_ok());
@@ -616,7 +616,7 @@ async fn test_receive_vmo() {
     // Set TXFLR and ISR.TXEIS to indicate TX FIFO empty, then trigger the interrupt.
     write_u32(0x20, 0x0);
     write_u32(0x30, 0x01);
-    irq_dup.trigger(zx::BootInstant::ZERO).expect("Failed to trigger interrupt");
+    irq_dup.trigger(zx::BootInstant::from_nanos(1)).expect("Failed to trigger interrupt");
 
     let buffer = fsharedmemory::natural::SharedVmoBuffer { vmo_id: 1, offset: 0, size: 5 };
     let receive_future = client.receive_vmo(0, buffer);
@@ -640,7 +640,7 @@ async fn test_receive_vmo() {
     // the interrupt again.
     write_u32(0x24, 0x5);
     write_u32(0x30, 0x10);
-    irq_dup.trigger(zx::BootInstant::ZERO).expect("Failed to trigger interrupt");
+    irq_dup.trigger(zx::BootInstant::from_nanos(1)).expect("Failed to trigger interrupt");
 
     let response = receive_future.await;
     assert!(response.is_ok());
@@ -725,7 +725,7 @@ async fn test_exchange_vmo() {
     // Set TXFLR and ISR.TXEIS to indicate TX FIFO empty, then trigger the interrupt.
     write_u32(0x20, 0x0);
     write_u32(0x30, 0x01);
-    irq_dup.trigger(zx::BootInstant::ZERO).expect("Failed to trigger interrupt");
+    irq_dup.trigger(zx::BootInstant::from_nanos(1)).expect("Failed to trigger interrupt");
 
     let tx_buffer = fsharedmemory::natural::SharedVmoBuffer { vmo_id: 1, offset: 0, size: 5 };
     let rx_buffer = fsharedmemory::natural::SharedVmoBuffer { vmo_id: 2, offset: 0, size: 5 };
@@ -750,7 +750,7 @@ async fn test_exchange_vmo() {
     // the interrupt again.
     write_u32(0x24, 0x5);
     write_u32(0x30, 0x10);
-    irq_dup.trigger(zx::BootInstant::ZERO).expect("Failed to trigger interrupt");
+    irq_dup.trigger(zx::BootInstant::from_nanos(1)).expect("Failed to trigger interrupt");
 
     let response = exchange_future.await;
     assert!(response.is_ok());
@@ -1095,6 +1095,90 @@ async fn test_suspend_and_resume() {
     spi_service.device(server_end).unwrap();
     let client = client_end.spawn_on(&dispatcher);
 
+    perform_transfer(&client, &irq_dup, &gpio, &mapping, 0).await;
+
+    started_driver.stop_driver().await;
+}
+
+fn read_reg(mapping: &mapped_vmo::Mapping, offset: usize) -> u32 {
+    let mut bytes = [0u8; 4];
+    mapping.read_at(offset, &mut bytes);
+    u32::from_le_bytes(bytes)
+}
+
+fn write_reg(mapping: &mapped_vmo::Mapping, offset: usize, value: u32) {
+    mapping.write_at(offset, &value.to_le_bytes());
+}
+
+#[fuchsia::test]
+async fn test_interrupt_timeout_aborts_transfer() {
+    let mut service_fs = ServiceFs::new();
+    let scope = fasync::Scope::new_with_name("test");
+
+    let pdev = FakePDev::new();
+
+    let vmo = Vmo::create(0x100).expect("Failed to create VMO");
+    vmo.set_cache_policy(zx::CachePolicy::UnCachedDevice).expect("Failed to set cache policy");
+    let mapping = mapped_vmo::Mapping::create_from_vmo(
+        &vmo,
+        0x100,
+        zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE,
+    )
+    .expect("Failed to map VMO");
+
+    let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("Failed to duplicate VMO");
+    let irq = zx::VirtualInterrupt::create_virtual().expect("Failed to create virtual interrupt");
+    let irq_dup =
+        irq.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("Failed to duplicate interrupt");
+
+    let mut pdev_config: fake_pdev::Config = Default::default();
+    let mmio = fdevice::natural::Mmio { offset: Some(0), size: Some(0x100), vmo: Some(dup) };
+    pdev_config.mmios.insert(0, mmio);
+    pdev_config.irqs.insert(0, zx::Interrupt::from(irq.into_handle()));
+    pdev.set_config(pdev_config);
+
+    let powerdomain = FakePowerDomain::new();
+    let clock_bus = FakeClock::new();
+    let clock_regs = FakeClock::new();
+    let reset = FakeReset::new();
+    let gpio = FakeGpio::default();
+
+    let mut harness = TestHarness::<DwSpiDriver>::new()
+        .add_offer(pdev.serve(&mut service_fs, scope.to_handle(), "pdev"))
+        .add_offer(powerdomain.serve(&mut service_fs, scope.to_handle(), "power-domain"))
+        .add_offer(clock_bus.serve(&mut service_fs, scope.to_handle(), "bus"))
+        .add_offer(clock_regs.serve(&mut service_fs, scope.to_handle(), "registers"))
+        .add_offer(reset.serve(&mut service_fs, scope.to_handle(), "reset"))
+        .add_offer(gpio.serve(&mut service_fs, scope.to_handle(), "cs-0"))
+        .set_driver_incoming(service_fs);
+
+    let dispatcher = fdf_fidl::FidlExecutor::from(harness.dispatcher().clone());
+    let started_driver = harness.start_driver().await.expect("Failed to start driver");
+    let device = &started_driver.get_driver().expect("Failed to get driver instance").device;
+    device.set_interrupt_timeout(zx::MonotonicDuration::from_millis(10));
+
+    let spi_service: fdf_component::ServiceInstance<fspiimpl::Service> =
+        started_driver.driver_outgoing().service().connect_next().unwrap();
+    let (client_end, server_end) = fdf_fidl::create_channel();
+    spi_service.device(server_end).unwrap();
+    let client = client_end.spawn_on(&dispatcher);
+
+    // The interrupt never fires (for example because the interrupt controller lost its state),
+    // so the transfer fails instead of waiting forever.
+    write_reg(&mapping, 0x20, 0x0); // TXFLR
+    write_reg(&mapping, 0x24, 0x0); // RXFLR
+    let result = client.exchange_vector(0, vec![1u8, 2, 3]).await.expect("FIDL call failed");
+    assert_eq!(result.unwrap_err(), zx::Status::TIMED_OUT);
+
+    // Interrupts are masked, the controller was re-enabled (flushing the FIFOs), the target is
+    // deselected and chip select is deasserted.
+    assert_eq!(read_reg(&mapping, 0x2c), 0x0); // IMR
+    assert_eq!(read_reg(&mapping, 0x08), 0x1); // SSIENR
+    assert_eq!(read_reg(&mapping, 0x10), 0x0); // SER
+    assert_eq!(gpio.buffer_mode(), fgpio::BufferMode::OutputHigh);
+
+    // The next transfer works.
+    device.set_interrupt_timeout(INTERRUPT_TIMEOUT);
     perform_transfer(&client, &irq_dup, &gpio, &mapping, 0).await;
 
     started_driver.stop_driver().await;
