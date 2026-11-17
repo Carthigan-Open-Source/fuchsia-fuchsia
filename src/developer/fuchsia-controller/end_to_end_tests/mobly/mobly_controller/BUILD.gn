@@ -39,5 +39,6 @@ python_library("mobly_controller") {
     ":*",
     "//src/developer/fuchsia-controller/end_to_end_tests/mobly:*",
   ]
+  deps = [ "//third_party/mobly" ]
   enable_mypy = false
 }
