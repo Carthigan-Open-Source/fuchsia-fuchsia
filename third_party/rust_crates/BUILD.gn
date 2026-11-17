@@ -150,11 +150,11 @@ if (!(current_os == "fuchsia")) {
 }
 
 group("async-lock") {
-  public_deps = [ ":async-lock-v3_4_2" ]
+  public_deps = [ ":async-lock-v3_5_0" ]
 }
 
-group("async-lock-3.4.2") {
-  public_deps = [ ":async-lock-v3_4_2" ]
+group("async-lock-3.5.0") {
+  public_deps = [ ":async-lock-v3_5_0" ]
 }
 
 group("async-ringbuf") {
@@ -3988,7 +3988,7 @@ rustc_library("async-fs-v2_2_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":async-lock-v3_4_2" ]
+  deps += [ ":async-lock-v3_5_0" ]
   deps += [ ":blocking-v1_7_0" ]
   deps += [ ":futures-lite-v2_6_1" ]
 
@@ -4005,18 +4005,18 @@ rustc_library("async-fs-v2_2_0") {
   applicable_licenses = [ ":async-fs-v2_2_0.license" ]
 }
 
-license("async-lock-v3_4_2.license") {
+license("async-lock-v3_5_0.license") {
   public_package_name = "async_lock"
   license_files = [
-    "//third_party/rust_crates/vendor/async-lock-3.4.2/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/async-lock-3.4.2/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/async-lock-3.5.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/async-lock-3.5.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("async-lock-v3_4_2") {
+rustc_library("async-lock-v3_5_0") {
   crate_name = "async_lock"
-  source_root = "//third_party/rust_crates/vendor/async-lock-3.4.2/src/lib.rs"
-  output_name = "async_lock-a24cf3fb5555d399"
+  source_root = "//third_party/rust_crates/vendor/async-lock-3.5.0/src/lib.rs"
+  output_name = "async_lock-ce9915c8502b7186"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -4031,15 +4031,15 @@ rustc_library("async-lock-v3_4_2") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=a24cf3fb5555d399",
-    "-Cextra-filename=-a24cf3fb5555d399",
+    "-Cmetadata=ce9915c8502b7186",
+    "-Cextra-filename=-ce9915c8502b7186",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":async-lock-v3_4_2.license" ]
+  applicable_licenses = [ ":async-lock-v3_5_0.license" ]
 }
 
 license("async-notify-v0_3_4.license") {

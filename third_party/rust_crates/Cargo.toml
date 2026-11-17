@@ -40,7 +40,7 @@ arrayvec = "0.7.8"
 ash = { version = "0.38.0", features = ["linked"], default-features = false }
 assert_matches = "1.5.0"
 async-channel = "2.5.0"
-async-lock = "3.4.2"
+async-lock = "3.5.0"
 async-ringbuf = "0.4.0"
 async-stream = "0.3.6"
 async-trait = "0.1.92"

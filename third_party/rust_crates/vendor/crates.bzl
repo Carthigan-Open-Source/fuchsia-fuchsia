@@ -331,7 +331,7 @@ _NORMAL_DEPENDENCIES = {
             "ash": Label("//third_party/rust_crates/vendor/ash-0.38.0+1.3.281:ash"),
             "assert_matches": Label("//third_party/rust_crates/vendor/assert_matches-1.5.0:assert_matches"),
             "async-channel": Label("//third_party/rust_crates/vendor/async-channel-2.5.0:async_channel"),
-            "async-lock": Label("//third_party/rust_crates/vendor/async-lock-3.4.2:async_lock"),
+            "async-lock": Label("//third_party/rust_crates/vendor/async-lock-3.5.0:async_lock"),
             "async-ringbuf": Label("//third_party/rust_crates/vendor/async-ringbuf-0.4.0:async_ringbuf"),
             "async-stream": Label("//third_party/rust_crates/vendor/async-stream-0.3.6:async_stream"),
             "base64": Label("//third_party/rust_crates/vendor/base64-0.23.1:base64"),
