@@ -951,6 +951,11 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
         self.assertEqual(entry_result["address"], entry)
         self.assertEqual(entry_result["max_stack_usage"], 432)
         self.assertEqual(
+            entry_result["stack_usage_expression"],
+            "max(432, 400 + cycle(rec_a, rec_b), "
+            "176 + calls(<external>) + frame(vla))",
+        )
+        self.assertEqual(
             entry_result["max_stack_path"],
             [
                 {"address": entry, "name": "entry", "stack": 152},
@@ -974,7 +979,72 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
         # An alias resolves to the same function: helper 48 -> leaf 160.
         self.assertEqual(alias_result["address"], helper)
         self.assertEqual(alias_result["max_stack_usage"], 208)
+        self.assertEqual(alias_result["stack_usage_expression"], "208")
         self.assertFalse(alias_result["is_lower_bound"])
+
+    def test_algebraic_dominance(self) -> None:
+        # When the deepest known path also ends in an uninstrumented leaf,
+        # the constant path is dominated by the algebraic term. (aarch64: no
+        # call frame overhead, and no red zone to add to zero_leaf.)
+        data = {
+            "FileSummary": {"Arch": "aarch64"},
+            "ElfHeader": {"Entry": 0x1000},
+            "CallGraph": [
+                _func(0x1000, "_start", [0x1100, 0x1200]),
+                _func(0x1100, "deep", [0x1300, 0]),
+                _func(0x1200, "shallow", [0]),
+                _func(0x1300, "zero_leaf"),
+            ],
+            "StackSizes": [
+                _stack_size("_start", 24, addr=0x1000),
+                _stack_size("deep", 64, addr=0x1100),
+                _stack_size("shallow", 16, addr=0x1200),
+                _stack_size("zero_leaf", 0, addr=0x1300),
+            ],
+        }
+        res = stack_estimator.estimate(None, data)
+        (entry,) = res["entry_functions"]
+        # _start 24 -> deep 64 -> zero_leaf 0 is 88.
+        # _start 24 -> deep 64 -> <external> is 88 + calls(<external>), which
+        # dominates both 88 and 40 + calls(<external>).
+        self.assertEqual(entry["max_stack_usage"], 88)
+        self.assertEqual(
+            entry["stack_usage_expression"], "88 + calls(<external>)"
+        )
+
+    def test_indirect_call_expression(self) -> None:
+        # The targets of an indirect call are unknown when no function has
+        # its type ID. The call graph section has no call site information,
+        # so the term names the calling function; all such calls of a
+        # function are one unknown.
+        data: dict[str, Any] = {
+            "FileSummary": {"Arch": "aarch64"},
+            "ElfHeader": {"Entry": 0x1000},
+            "CallGraph": [
+                _func(0x1000, "_start", [0x1100]),
+                _func(0x1100, "dispatch", indirect=[0x1234, 0x5678]),
+            ],
+            "StackSizes": [
+                _stack_size("_start", 16, addr=0x1000),
+                _stack_size("dispatch", 32, addr=0x1100),
+            ],
+        }
+        res = stack_estimator.estimate(None, data)
+        (entry,) = res["entry_functions"]
+        self.assertEqual(entry["max_stack_usage"], 48)
+        self.assertEqual(
+            entry["stack_usage_expression"], "48 + indirect(dispatch)"
+        )
+
+        # A call of unknown type is an unknown of the function as well.
+        data["CallGraph"][1] = _func(0x1100, "dispatch", indirect=[0])
+        del data["StackSizes"][1]
+        res = stack_estimator.estimate(None, data)
+        (entry,) = res["entry_functions"]
+        self.assertEqual(
+            entry["stack_usage_expression"],
+            "16 + frame(dispatch) + indirect(dispatch)",
+        )
 
 
 def _func(

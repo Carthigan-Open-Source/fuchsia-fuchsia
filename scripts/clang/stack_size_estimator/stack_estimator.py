@@ -168,6 +168,144 @@ def _load_json_file(path: Path) -> Any:
         raise ValueError(f"{path}: {e}") from e
 
 
+def _uninstrumented_callee_name(
+    addr: int, display_names: dict[int, list[str]]
+) -> str:
+    if addr in display_names and display_names[addr]:
+        return display_names[addr][0]
+    if addr == 0:
+        return "<external>"
+    return hex(addr)
+
+
+def _indirect_call_site(addr: int, func_info: FunctionInfoByAddr) -> str:
+    """
+    Names the function that makes an indirect call with unknown targets. The
+    call graph
+    section has no call site information, only target type IDs, which mean
+    nothing to a reader, so the function is the most useful identification.
+    """
+    return func_info.get(addr, {}).get("label", hex(addr))
+
+
+def _calculate_algebraic_stack_usage(
+    cg: Graph,
+    sccs: list[list[int]],
+    func_info: FunctionInfoByAddr,
+    adj_list: dict[int, dict[str, Any]],
+    cyclic_scc_ids: set[int],
+    display_names: dict[int, list[str]],
+    has_unknown_type_targets: bool,
+    call_frame_overhead: int,
+) -> dict[int, str]:
+    """
+    Computes an algebraic stack usage expression for each SCC.
+
+    Each call path from an SCC contributes a linear symbolic term (c, U), where
+    c is the sum of known stack frame sizes and call_frame_overhead bytes along
+    the path, and U is the set of symbolic unknowns encountered:
+      - frame(<name>): a function in the call graph with no .stack_sizes entry
+        (e.g. a function with a VLA or alloca).
+      - calls(<name>): a call to an uninstrumented callee (with address 0
+        represented as <external>).
+      - cycle(<members>): additional recursive invocations of a cyclic SCC.
+      - indirect(<function>): an indirect call from <function> whose targets
+        are not all known, because no function has its type, its type is
+        unknown, or potential indirect targets of unknown type exist.
+
+    Because all stack usages are non-negative, term (c1, U1) dominates (c2, U2)
+    for all non-negative assignments iff c1 >= c2 and U2 is a subset of U1.
+    Dominated terms are pruned bottom-up on the condensation DAG.
+    """
+    scc_dag, _ = _build_condensation_graph(cg, sccs)
+    scc_local_usage = _compute_local_scc_stack_usage(
+        func_info, sccs, call_frame_overhead
+    )
+    scc_terms: dict[int, list[tuple[int, frozenset[str]]]] = {}
+
+    for scc_id in reversed(scc_dag.topological_sort()):
+        scc_nodes = sccs[scc_id]
+        local_const = scc_local_usage.get(scc_id, 0)
+        local_unknowns: set[str] = set()
+        for addr in scc_nodes:
+            info = func_info.get(addr, {})
+            if info.get("stack_usage") is None:
+                name = info.get("label", hex(addr))
+                local_unknowns.add(f"frame({name})")
+        if scc_id in cyclic_scc_ids:
+            members = ", ".join(
+                sorted(
+                    func_info.get(addr, {}).get("label", hex(addr))
+                    for addr in scc_nodes
+                )
+            )
+            local_unknowns.add(f"cycle({members})")
+
+        continuations: list[tuple[int, frozenset[str]]] = [(0, frozenset())]
+        for succ in scc_dag.graph.get(scc_id, []):
+            continuations.extend(scc_terms[succ])
+        for addr in scc_nodes:
+            adj = adj_list.get(addr, {})
+            for callee_addr in adj.get("uninstrumented", []):
+                callee_name = _uninstrumented_callee_name(
+                    callee_addr, display_names
+                )
+                continuations.append(
+                    (
+                        call_frame_overhead,
+                        frozenset([f"calls({callee_name})"]),
+                    )
+                )
+            # All the indirect calls of a function with unknown targets are
+            # one unknown: the most stack that any of them reaches.
+            if (
+                adj.get("unmatched_indirect")
+                or adj.get("untyped_indirect")
+                or (has_unknown_type_targets and adj.get("indirect"))
+            ):
+                call_site = _indirect_call_site(addr, func_info)
+                continuations.append(
+                    (
+                        call_frame_overhead,
+                        frozenset([f"indirect({call_site})"]),
+                    )
+                )
+
+        by_unknowns: dict[frozenset[str], int] = {}
+        for cont_const, cont_unknowns in continuations:
+            total_const = local_const + cont_const
+            total_unknowns = frozenset(local_unknowns | cont_unknowns)
+            if (
+                total_unknowns not in by_unknowns
+                or total_const > by_unknowns[total_unknowns]
+            ):
+                by_unknowns[total_unknowns] = total_const
+
+        items = list(by_unknowns.items())
+        undominated: list[tuple[int, frozenset[str]]] = []
+        for i, (u_i, c_i) in enumerate(items):
+            if not any(
+                i != j and c_j >= c_i and u_i.issubset(u_j)
+                for j, (u_j, c_j) in enumerate(items)
+            ):
+                undominated.append((c_i, u_i))
+        undominated.sort(key=lambda t: (-t[0], sorted(t[1])))
+        scc_terms[scc_id] = undominated
+
+    expressions: dict[int, str] = {}
+    for scc_id, terms in scc_terms.items():
+        formatted = []
+        for const_val, unk_set in terms:
+            parts = [str(const_val)] if const_val or not unk_set else []
+            parts.extend(sorted(unk_set))
+            formatted.append(" + ".join(parts))
+        if len(formatted) == 1:
+            expressions[scc_id] = formatted[0]
+        else:
+            expressions[scc_id] = f"max({', '.join(formatted)})"
+    return expressions
+
+
 def _max_stack_path(
     results: SccResults, scc_id: int | None
 ) -> list[dict[str, Any]]:
@@ -198,6 +336,7 @@ def _max_stack_path(
 def _generate_output_json(
     func_info: FunctionInfoByAddr,
     results: SccResults,
+    algebraic_by_scc: dict[int, str],
     addr_to_scc_id: dict[int, int],
     adj_list: dict[int, dict[str, Any]],
     entry_functions: list[str | dict[str, Any]],
@@ -350,11 +489,17 @@ def _generate_output_json(
             queue.extend(call_graph.callees(curr_adj))
 
         uninstrumented_list = list(uninstrumented_by_addr.values())
+        expr = (
+            algebraic_by_scc.get(entry_scc_id, str(max_stack))
+            if entry_scc_id is not None
+            else str(max_stack)
+        )
         entry_output: dict[str, Any] = {
             "entry_function": entry_function,
             "address": entry_addr,
             "scc_id": entry_scc_id,
             "max_stack_usage": max_stack,
+            "stack_usage_expression": expr,
             "max_stack_path": _max_stack_path(results, entry_scc_id),
             "is_lower_bound": bool(
                 reachable_cycles
@@ -438,15 +583,28 @@ def estimate(
     )
 
     excluded = call_graph.get_exclusions(config)
+    display_names = call_graph.get_display_names(data)
+    unknown_type_targets = call_graph.find_unknown_type_targets(data, excluded)
+    algebraic_by_scc = _calculate_algebraic_stack_usage(
+        cg,
+        sccs,
+        func_info,
+        adj_list,
+        cyclic_scc_ids,
+        display_names,
+        bool(unknown_type_targets),
+        call_frame_overhead,
+    )
     return _generate_output_json(
         func_info,
         results,
+        algebraic_by_scc,
         addr_to_scc_id,
         adj_list,
         entry_functions,
         cyclic_scc_ids,
-        call_graph.get_display_names(data),
-        call_graph.find_unknown_type_targets(data, excluded),
+        display_names,
+        unknown_type_targets,
         call_frame_overhead,
     )
 
