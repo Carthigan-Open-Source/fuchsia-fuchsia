@@ -339,6 +339,7 @@ cc_test_executable("previous_boot_inspect_unittest_exe") {
     "//src/lib/files",
     "//third_party/googletest:gmock",
     "//third_party/googletest:gtest",
+    "//third_party/zlib",
   ]
 }
 
