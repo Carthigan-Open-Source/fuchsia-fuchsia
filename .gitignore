@@ -283,6 +283,7 @@ tables_generator_tests_*.txt
 /third_party/Vulkan-ValidationLayers/src
 !/third_party/tink-cc
 /third_party/tink-cc/src
+!/third_party/PyMonsoon
 
 /tmp/
 /vendor/
