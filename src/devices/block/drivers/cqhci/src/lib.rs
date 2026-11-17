@@ -120,7 +120,7 @@ impl TaskStatusReceiver for PartitionServer {
 }
 
 struct CqhciDriver {
-    _node: Arc<Node>,
+    _node: Node,
     // This scope handles incoming FIDL requests.  Tasks in this scope may retain strong references
     // to [`Self::command_queue`].
     scope: Mutex<Option<Scope>>,
@@ -303,7 +303,7 @@ impl Driver for CqhciDriver {
 
         context.serve_outgoing(&mut fs)?;
 
-        let node = Arc::new(context.take_node()?);
+        let node = context.take_node()?;
         let node_token = context.take_node_token().map(Arc::new);
         let inline_crypto_clone = inline_crypto.clone();
         let driver = CqhciDriver {
