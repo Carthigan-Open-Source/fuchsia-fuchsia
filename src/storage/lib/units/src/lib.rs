@@ -55,10 +55,10 @@ pub struct BlockSize<T = UniversalBlockSizeTag> {
 
 impl<T: AnyBlockSizeTag> BlockSize<T> {
     /// Constructs a `BlockSize` from a byte count and tag if `block_size` is a power of 2 and at
-    /// most 4 GiB (`1 << 32`).
+    /// most 2 GiB (`1 << 31`).
     #[inline(always)]
     pub const fn new_with_tag(block_size: u64, tag: T) -> Option<Self> {
-        if block_size.is_power_of_two() && block_size <= (1 << 32) {
+        if block_size.is_power_of_two() && block_size <= (1 << 31) {
             let mask_shift = make_mask_shift(block_size);
             Some(Self { mask_shift, tag })
         } else {
@@ -77,8 +77,9 @@ impl<T: AnyBlockSizeTag> BlockSize<T> {
     pub const fn get(self) -> u64 {
         let x = self.mask() + 1;
         // SAFETY: `BlockSize` only stores `mask_shift` values produced by `make_mask_shift` for
-        // power-of-two block sizes in `1..=(1 << 32)`, so `self.mask() + 1` is always a power of
-        // two. This hint allows the compiler to optimize downstream arithmetic on the returned size.
+        // power-of-two block sizes in `1..=(1 << 31)`, so `self.mask() + 1` is always a power of
+        // two. This hint allows the compiler to optimize downstream arithmetic on the returned
+        // size.
         unsafe { std::hint::assert_unchecked(x.is_power_of_two()) };
         x
     }
@@ -86,13 +87,30 @@ impl<T: AnyBlockSizeTag> BlockSize<T> {
     /// Returns the alignment mask (`size - 1`).
     #[inline(always)]
     pub const fn mask(self) -> u64 {
-        self.mask_shift >> 32
+        let mask = self.mask_shift >> 32;
+        // SAFETY: `BlockSize` only stores `mask_shift` values produced by `make_mask_shift` for
+        // power-of-two block sizes in `1..=(1 << 31)`, so `mask` is always at most `i32::MAX`.
+        // This hint allows the compiler to prove `get()` fits in `u32` and is non-zero as `u32`.
+        unsafe { std::hint::assert_unchecked(mask <= i32::MAX as u64) };
+        mask
     }
 
     /// Returns the power-of-two bit shift (e.g. `12` for 4096-byte blocks).
     #[inline(always)]
     pub const fn shift(self) -> u32 {
-        self.mask_shift as u32
+        let shift = self.mask_shift as u32;
+        // SAFETY: `BlockSize` only stores `mask_shift` values produced by `make_mask_shift` for
+        // power-of-two block sizes in `1..=(1 << 31)`, so `shift` is in `0..=31` (and thus
+        // `<= 32`).
+        //
+        // Intentionally assert `<= 32` rather than `<= 31`: LLVM rewrites `<= 31` to a bitmask
+        // test that proves bit 5 is zero, causing it to narrow 64-bit shift masks from `& 63` to
+        // `& 31`. Because x86_64 and AArch64 64-bit shift instructions mask by 63 (not 31), the
+        // backend can no longer elide the `& 31` and emits an extra `and` instruction before every
+        // 64-bit shift. Asserting `<= 32` still lets LLVM eliminate overflow checks when
+        // multiplying a `u32` block count while preserving zero-instruction shift unpacking.
+        unsafe { std::hint::assert_unchecked(shift <= 32) };
+        shift
     }
 
     /// Returns `true` if `value` is aligned to this block size.
@@ -105,7 +123,14 @@ impl<T: AnyBlockSizeTag> BlockSize<T> {
     #[inline(always)]
     pub const fn align_up(self, bytes: u64) -> Option<u64> {
         match bytes.checked_add(self.mask()) {
-            Some(bytes) => Some(self.align_down(bytes)),
+            Some(sum) => {
+                let aligned = self.align_down(sum);
+                // SAFETY: When `bytes + mask` does not overflow, `(bytes + mask) & !mask` is
+                // `(bytes + mask) - ((bytes + mask) & mask) >= bytes`. This hint lets the compiler
+                // eliminate underflow checks in downstream calculations like `aligned - bytes`.
+                unsafe { std::hint::assert_unchecked(aligned >= bytes) };
+                Some(aligned)
+            }
             None => None,
         }
     }
@@ -140,6 +165,15 @@ impl<T: AnyBlockSizeTag> BlockSize<T> {
         if blocks.leading_zeros() >= shift { Some(blocks << shift) } else { None }
     }
 
+    /// Multiplies `blocks` by the block size, saturating at `u64::MAX` on overflow.
+    #[inline(always)]
+    pub const fn saturating_mul(self, blocks: u64) -> u64 {
+        match self.checked_mul(blocks) {
+            Some(bytes) => bytes,
+            None => u64::MAX,
+        }
+    }
+
     /// Returns the tag associated with this block size.
     #[inline(always)]
     pub const fn tag(self) -> T {
@@ -155,6 +189,15 @@ impl private::Sealed for UniversalBlockSizeTag {}
 impl AnyBlockSizeTag for UniversalBlockSizeTag {}
 
 impl BlockSize<UniversalBlockSizeTag> {
+    pub const SIZE_1B: Self = Self::new(1 << 0).unwrap();
+    pub const SIZE_2B: Self = Self::new(1 << 1).unwrap();
+    pub const SIZE_4B: Self = Self::new(1 << 2).unwrap();
+    pub const SIZE_8B: Self = Self::new(1 << 3).unwrap();
+    pub const SIZE_16B: Self = Self::new(1 << 4).unwrap();
+    pub const SIZE_32B: Self = Self::new(1 << 5).unwrap();
+    pub const SIZE_64B: Self = Self::new(1 << 6).unwrap();
+    pub const SIZE_128B: Self = Self::new(1 << 7).unwrap();
+    pub const SIZE_256B: Self = Self::new(1 << 8).unwrap();
     pub const SIZE_512B: Self = Self::new(1 << 9).unwrap();
     pub const SIZE_1KIB: Self = Self::new(1 << 10).unwrap();
     pub const SIZE_2KIB: Self = Self::new(1 << 11).unwrap();
@@ -169,7 +212,7 @@ impl BlockSize<UniversalBlockSizeTag> {
     pub const SIZE_1MIB: Self = Self::new(1 << 20).unwrap();
 
     /// Constructs a `BlockSize` from a byte count if `block_size` is a power of 2 and at most
-    /// 4 GiB (`1 << 32`).
+    /// 2 GiB (`1 << 31`).
     #[inline(always)]
     pub const fn new(block_size: u64) -> Option<Self> {
         Self::new_with_tag(block_size, UniversalBlockSizeTag)
@@ -374,7 +417,7 @@ impl<T: BlockSizeTag> From<BlockSize<T>> for BlockSize<UniversalBlockSizeTag> {
 /// 2. **The 6-Bit Shift Rule (Zero-Instruction Unpacking for Shifts):** Variable shift instructions
 ///    on both AArch64 (`lsr xd, xn, xm` / `lsl xd, xn, xm`) and x86_64 (`shrx r64, r64, r64`) only
 ///    inspect the lowest 6 bits of the register operand (`shift_amount mod 64`). Because `shift`
-///    (which is between 0 and 32) is placed in the low 32 bits (`[31..0]`), the lowest 6 bits of
+///    (which is between 0 and 31) is placed in the low 32 bits (`[31..0]`), the lowest 6 bits of
 ///    the raw `u64` are *literally* the shift amount. Consequently, compilers do not need to mask,
 ///    clear, or move `shift` into a temporary register before shifting. The raw 64-bit register can
 ///    be passed directly as the shift operand, executing in a **single instruction and single
@@ -402,7 +445,7 @@ impl<T: BlockSizeTag> From<BlockSize<T>> for BlockSize<UniversalBlockSizeTag> {
 ///      shift (`lsr ..., x0`). Separate fields force values into different registers and require
 ///      moving or zero-extending them.
 const fn make_mask_shift(block_size: u64) -> u64 {
-    assert!(block_size.is_power_of_two() && block_size <= (1 << 32));
+    assert!(block_size.is_power_of_two() && block_size <= (1 << 31));
     let mask = block_size - 1;
     let shift = mask.trailing_ones();
     (mask << 32) | (shift as u64)
@@ -419,9 +462,10 @@ mod tests {
         assert!(BlockSize::new(3).is_none());
         assert_eq!(BlockSize::new(512).unwrap().get(), 512);
         assert_eq!(BlockSize::new(4096).unwrap().get(), 4096);
+        assert_eq!(BlockSize::new(1 << 31).unwrap().get(), 1 << 31);
+        assert!(BlockSize::new((1 << 31) + 1).is_none());
         assert!(BlockSize::new(u32::MAX as u64).is_none());
-        assert_eq!(BlockSize::new(u32::MAX as u64 + 1).unwrap().get(), 1 << 32);
-        assert!(BlockSize::new((1 << 32) + 1).is_none());
+        assert!(BlockSize::new(1 << 32).is_none());
         assert!(BlockSize::new(1 << 33).is_none());
         assert!(BlockSize::new(u64::MAX).is_none());
     }
@@ -434,6 +478,15 @@ mod tests {
         assert_eq!(bs.shift(), 12);
         assert_eq!(bs.tag(), UniversalBlockSizeTag);
 
+        assert_eq!(BlockSize::SIZE_1B.get(), 1);
+        assert_eq!(BlockSize::SIZE_2B.get(), 2);
+        assert_eq!(BlockSize::SIZE_4B.get(), 4);
+        assert_eq!(BlockSize::SIZE_8B.get(), 8);
+        assert_eq!(BlockSize::SIZE_16B.get(), 16);
+        assert_eq!(BlockSize::SIZE_32B.get(), 32);
+        assert_eq!(BlockSize::SIZE_64B.get(), 64);
+        assert_eq!(BlockSize::SIZE_128B.get(), 128);
+        assert_eq!(BlockSize::SIZE_256B.get(), 256);
         assert_eq!(BlockSize::SIZE_512B.get(), 512);
         assert_eq!(BlockSize::SIZE_1KIB.get(), 1024);
         assert_eq!(BlockSize::SIZE_2KIB.get(), 2048);
@@ -534,6 +587,12 @@ mod tests {
         assert_eq!(bs.checked_mul((1 << 52) - 1), Some(u64::MAX - 4095));
         assert_eq!(bs.checked_mul(1 << 52), None);
         assert_eq!(bs.checked_mul(u64::MAX), None);
+
+        assert_eq!(bs.saturating_mul(0), 0);
+        assert_eq!(bs.saturating_mul(3), 12288);
+        assert_eq!(bs.saturating_mul((1 << 52) - 1), u64::MAX - 4095);
+        assert_eq!(bs.saturating_mul(1 << 52), u64::MAX);
+        assert_eq!(bs.saturating_mul(u64::MAX), u64::MAX);
 
         // Div
         assert_eq!(val / bs, 2);
@@ -687,6 +746,9 @@ mod tests {
         assert_eq!(block_size.checked_mul(0), Some(0));
         assert_eq!(block_size.checked_mul(20), Some(20));
         assert_eq!(block_size.checked_mul(u64::MAX), Some(u64::MAX));
+        assert_eq!(block_size.saturating_mul(0), 0);
+        assert_eq!(block_size.saturating_mul(20), 20);
+        assert_eq!(block_size.saturating_mul(u64::MAX), u64::MAX);
 
         assert_eq!(0 / block_size, 0);
         assert_eq!(20 / block_size, 20);
@@ -698,23 +760,26 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn test_block_size_max_4gib() {
-        let bs = BlockSize::new(1 << 32).unwrap();
-        assert_eq!(bs.get(), 1 << 32);
-        assert_eq!(bs.mask(), u32::MAX as u64);
-        assert_eq!(bs.shift(), 32);
+    fn test_block_size_max_2gib() {
+        let bs = BlockSize::new(1 << 31).unwrap();
+        assert_eq!(bs.get(), 1 << 31);
+        assert_eq!(bs.mask(), i32::MAX as u64);
+        assert_eq!(bs.shift(), 31);
 
         assert!(bs.is_aligned(0u64));
-        assert!(bs.is_aligned(1u64 << 32));
-        assert!(!bs.is_aligned((1u64 << 32) - 1));
+        assert!(bs.is_aligned(1u64 << 31));
+        assert!(!bs.is_aligned((1u64 << 31) - 1));
 
-        assert_eq!(bs.align_up(1), Some(1 << 32));
-        assert_eq!(bs.align_down((1 << 32) + 123), 1 << 32);
-        assert_eq!(bs * 3u64, 3 << 32);
-        assert_eq!(bs.checked_mul(3), Some(3 << 32));
-        assert_eq!(bs.checked_mul(u32::MAX as u64), Some((u32::MAX as u64) << 32));
-        assert_eq!(bs.checked_mul(1 << 32), None);
-        assert_eq!((3u64 << 32) / bs, 3);
-        assert_eq!(((3u64 << 32) + 55) % bs, 55);
+        assert_eq!(bs.align_up(1), Some(1 << 31));
+        assert_eq!(bs.align_down((1 << 31) + 123), 1 << 31);
+        assert_eq!(bs * 3u64, 3 << 31);
+        assert_eq!(bs.checked_mul(3), Some(3 << 31));
+        assert_eq!(bs.checked_mul((1 << 33) - 1), Some(((1u64 << 33) - 1) << 31));
+        assert_eq!(bs.checked_mul(1 << 33), None);
+        assert_eq!(bs.saturating_mul(3), 3 << 31);
+        assert_eq!(bs.saturating_mul((1 << 33) - 1), ((1u64 << 33) - 1) << 31);
+        assert_eq!(bs.saturating_mul(1 << 33), u64::MAX);
+        assert_eq!((3u64 << 31) / bs, 3);
+        assert_eq!(((3u64 << 31) + 55) % bs, 55);
     }
 }

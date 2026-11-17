@@ -25,12 +25,13 @@ bit shifts and masks while providing overflow-safe alignment helpers.
 ## Core Types
 
 * **[`BlockSize<T = UniversalBlockSizeTag>`](src/lib.rs)**: A power-of-two block
-  size (up to 4 GiB, `1 << 32`) backed by a packed mask-shift representation and
+  size (up to 2 GiB, `1 << 31`) backed by a packed mask-shift representation and
   parameterized by an [`AnyBlockSizeTag`](src/lib.rs).
-  * Predefined constants on `BlockSize<UniversalBlockSizeTag>`: `SIZE_512B`,
-    `SIZE_1KIB`, `SIZE_2KIB`, `SIZE_4KIB`, `SIZE_8KIB`, `SIZE_16KIB`,
-    `SIZE_32KIB`, `SIZE_64KIB`, `SIZE_128KIB`, `SIZE_256KIB`, `SIZE_512KIB`,
-    `SIZE_1MIB`.
+  * Predefined constants on `BlockSize<UniversalBlockSizeTag>`: `SIZE_1B`,
+    `SIZE_2B`, `SIZE_4B`, `SIZE_8B`, `SIZE_16B`, `SIZE_32B`, `SIZE_64B`,
+    `SIZE_128B`, `SIZE_256B`, `SIZE_512B`, `SIZE_1KIB`, `SIZE_2KIB`, `SIZE_4KIB`,
+    `SIZE_8KIB`, `SIZE_16KIB`, `SIZE_32KIB`, `SIZE_64KIB`, `SIZE_128KIB`,
+    `SIZE_256KIB`, `SIZE_512KIB`, `SIZE_1MIB`.
 * **[`BlockSizeTag`](src/lib.rs) and [`AnyBlockSizeTag`](src/lib.rs)**:
   Domain-specific tags implement [`BlockSizeTag`](src/lib.rs), which
   automatically implements the sealed [`AnyBlockSizeTag`](src/lib.rs) supertrait
@@ -82,6 +83,8 @@ converted into `BlockSize<UniversalBlockSizeTag>` via `From` / `Into`.
   down and `range.end` up to block boundaries.
 * `bs.checked_mul(blocks) -> Option<u64>`: Multiplies `blocks` by `bs`,
   returning `None` on `u64` overflow.
+* `bs.saturating_mul(blocks) -> u64`: Multiplies `blocks` by `bs`, saturating at
+  `u64::MAX` on overflow.
 
 ### Arithmetic & Comparisons
 
