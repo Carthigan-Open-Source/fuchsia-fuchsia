@@ -210,6 +210,10 @@ TEST_fx-normalize-build-dir() {
   _fx-normalize-build-dir result "${FUCHSIA_DIR}/out/custom//"
   BT_EXPECT_EQ "${result}" "${FUCHSIA_DIR}/out/custom"
 
+  # Duplicate interior slashes are collapsed.
+  _fx-normalize-build-dir result "out//custom///sub"
+  BT_EXPECT_EQ "${result}" "${FUCHSIA_DIR}/out/custom/sub"
+
   # Single-argument stdout form works without variable name.
   BT_EXPECT_EQ "$(_fx-normalize-build-dir "out/custom")" "${FUCHSIA_DIR}/out/custom"
 }

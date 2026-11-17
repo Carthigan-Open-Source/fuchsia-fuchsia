@@ -78,17 +78,10 @@ function _fx-normalize-build-dir {
   fi
 
   if [[ -n "${__fx_nbd_dir}" ]]; then
-    local extglob_set=0
-    if shopt -q extglob; then
-      extglob_set=1
-    else
-      shopt -s extglob
-    fi
-    __fx_nbd_dir="${__fx_nbd_dir//+(\/)/\/}"
+    while [[ "${__fx_nbd_dir}" == *//* ]]; do
+      __fx_nbd_dir="${__fx_nbd_dir//\/\///}"
+    done
     __fx_nbd_dir="${__fx_nbd_dir%"${__fx_nbd_dir##*[!/]}"}"
-    if [[ ${extglob_set} -eq 0 ]]; then
-      shopt -u extglob
-    fi
   fi
 
   if [[ ${__fx_nbd_has_out_var} -eq 1 ]]; then
