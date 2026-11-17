@@ -236,8 +236,7 @@ default. The examples in this file use `TrackedMutex`, which refers to:
     kernel `Mutex`). The other kernel raw locks (`TrackedCriticalMutex`,
     `TrackedSpinlock`, `TrackedMonitoredSpinlock`, `TrackedBrwLockPi`,
     `TrackedBrwLockNoPi`), the `KSpinlock` / `KMonitoredSpinlock` aliases, and
-    the `declare_singleton_mutex!`, `declare_singleton_critical_mutex!`,
-    `declare_singleton_spinlock!` and `declare_singleton_monitored_spinlock!`
+    the `declare_singleton_spinlock!` and `declare_singleton_monitored_spinlock!`
     macros are also in `crate::ksync_kernel`. These are defined in
     `//zircon/kernel/lib/ksync` (the mutexes are defined alongside the kernel
     `Mutex` in `//zircon/kernel/kernel/mutex.rs`, the spinlocks alongside the

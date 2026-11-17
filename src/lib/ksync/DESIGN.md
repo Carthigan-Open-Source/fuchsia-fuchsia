@@ -72,8 +72,7 @@ mixing.
 *   The kernel's raw locks (`TrackedMutex`, `TrackedCriticalMutex`,
     `TrackedSpinlock`, `TrackedMonitoredSpinlock`, `TrackedBrwLockPi`,
     `TrackedBrwLockNoPi`), their policies, the `KSpinlock` /
-    `KMonitoredSpinlock` aliases, and the `declare_singleton_mutex!`,
-    `declare_singleton_critical_mutex!`, `declare_singleton_spinlock!` and
+    `KMonitoredSpinlock` aliases, and the `declare_singleton_spinlock!` and
     `declare_singleton_monitored_spinlock!` macros live in
     `//zircon/kernel/lib/ksync`. This is a `kernel_rust_mod` that is compiled
     directly into the kernel crate and mounted at `crate::ksync_kernel`. The

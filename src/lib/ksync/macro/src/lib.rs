@@ -3486,7 +3486,7 @@ impl syn::parse::Parse for SingletonLockInput {
 /// `[, flags = <expr>] [,])`.
 ///
 /// `RawLockType` is required: `ksync` has no default raw lock type, since it cannot name the
-/// kernel's `TrackedMutex`. Passing an untracked storage type (such as `SpinLock`) omits
+/// kernel's `TrackedSpinlock`. Passing an untracked storage type (such as `SpinLock`) omits
 /// lockdep class registration and per-acquisition tracking state. The optional `placement`
 /// controls the singleton's static storage, mirroring the C++ kernel's `<align.h>`:
 ///
@@ -3513,7 +3513,7 @@ fn declare_singleton_lock_impl(input: proc_macro2::TokenStream) -> proc_macro2::
         return syn::Error::new(
             name.span(),
             "declare_singleton_lock! requires an explicit raw lock type, e.g. \
-             `declare_singleton_lock!(Name, TrackedMutex)` (kernel) or \
+             `declare_singleton_lock!(Name, TrackedSpinlock)` (kernel) or \
              `declare_singleton_lock!(Name, RawMutex)` (host)",
         )
         .to_compile_error();

@@ -25,17 +25,19 @@ mod ksync_tests {
     use crate::kernel::brwlock::{BrwLock, BrwLockEnablePi};
     use crate::kernel::mutex::Mutex;
     use crate::kernel::spin_tracing::{
-        IdStringRef, RWLOCK_NAME_TRACING_ENABLED, RwLockNameStorage,
+        IdStringRef, LockNameStorageOps, MUTEX_NAME_TRACING_ENABLED, MutexNameStorage,
+        RWLOCK_NAME_TRACING_ENABLED, RwLockNameStorage,
     };
     use crate::kernel::spinlock::{MonitoredSpinLock, SpinLock};
     use crate::ksync_kernel::{
         CriticalMutexOrderedPolicy, CriticalMutexPolicy, IrqSavePolicy, MutexSpinMaxDurationPolicy,
         NoIrqSavePolicy, TrackedBrwLockNoPi, TrackedBrwLockPi, TrackedCriticalMutex,
         TrackedMonitoredSpinlock, TrackedMutex, TrackedSpinlock, TryAcquireResult,
-        declare_singleton_critical_mutex, declare_singleton_monitored_spinlock,
-        declare_singleton_mutex, declare_singleton_spinlock,
+        declare_singleton_monitored_spinlock, declare_singleton_spinlock,
     };
+    use core::pin::Pin;
     use kprint::kprintln;
+    use lazy_init::{LazyInit, NoCheck};
     use pin_init::{pin_data, pin_init, stack_pin_init};
     use unittest::{assert_true, expect_eq, expect_true};
 
@@ -307,6 +309,7 @@ mod ksync_tests {
             value: 0.into(),
         })
         .unwrap();
+        expect_true!(verify_mutex_name::<GuardedMutexObjMuClass>(obj.mu.raw_mutex()));
         // SAFETY: `obj.mu` is an initialized `KMutex`.
         unsafe {
             assert_true!(cpp_verify_mutex_id(
@@ -323,6 +326,7 @@ mod ksync_tests {
             mu <- ksync::KMutex::init(),
             value: 0.into(),
         }));
+        expect_true!(verify_mutex_name::<GuardedCriticalMutexObjMuClass>(obj.mu.raw_mutex()));
         // SAFETY: `obj.mu` is an initialized `KMutex<_, TrackedCriticalMutex>`.
         unsafe {
             assert_true!(cpp_verify_critical_mutex_id(
@@ -539,13 +543,16 @@ mod ksync_tests {
         }
     }
 
-    /// Returns the lock class name that lock tracing records for a lock of the class `C`.
-    fn expected_class_name_ref<C: ksync::LockClass>() -> IdStringRef {
-        let mut name_storage = RwLockNameStorage::<RWLOCK_NAME_TRACING_ENABLED>::new();
+    /// Returns the lock class name that lock tracing records for a lock of the class `C` using
+    /// `S`.
+    fn expected_class_name_ref<C: ksync::LockClass, S: LockNameStorageOps + Default>() -> IdStringRef
+    {
+        let mut name_storage = S::default();
         // SAFETY: `C::ID` is either null or a valid static `LockClassId` (`*const LockClassState`),
         // whose `#[repr(C)]` first field at offset 0 is a null or `'static InternedString` pointer
-        // in `__fxt_interned_string_table`.
-        unsafe { name_storage.set_lock_class_id(C::ID) };
+        // in `__fxt_interned_string_table`, and all `rust_lock_classes` constructors have run
+        // before any test executes.
+        unsafe { name_storage.set_lock_class::<C>() };
         name_storage.class_name_ref()
     }
 
@@ -560,8 +567,15 @@ mod ksync_tests {
     /// Returns whether `lock` was assigned a lock ID and the lock class name of `C` for lock
     /// tracing (when enabled).
     fn verify_brwlock_name<C: ksync::LockClass, P: BrwLockEnablePi>(lock: &BrwLock<P>) -> bool {
-        lock.class_name_ref() == expected_class_name_ref::<C>()
+        lock.class_name_ref() == expected_class_name_ref::<C, RwLockNameStorage>()
             && (!RWLOCK_NAME_TRACING_ENABLED || lock.encoded_lock_id().id() != 0)
+    }
+
+    /// Returns whether `lock` was assigned a lock ID and the lock class name of `C` for lock
+    /// tracing (when enabled).
+    fn verify_mutex_name<C: ksync::LockClass>(lock: &Mutex) -> bool {
+        lock.class_name_ref() == expected_class_name_ref::<C, MutexNameStorage>()
+            && (!MUTEX_NAME_TRACING_ENABLED || lock.encoded_lock_id().id() != 0)
     }
 
     /// test Rust BrwLockPi with TrackedBrwLockPi and TrackedBrwLockNoPi IDs
@@ -1190,27 +1204,68 @@ mod ksync_tests {
         expect_eq!(*guard.seek(), 4096);
     }
 
-    declare_singleton_mutex!(TestKernelSingletonMutex);
-    declare_singleton_critical_mutex!(TestKernelSingletonCriticalMutex);
+    #[ksync::guarded]
+    struct TestKernelSingletonMutex {
+        #[mutex]
+        lock: ksync::KMutex<TrackedMutex>,
+    }
+
+    #[ksync::guarded]
+    struct TestKernelSingletonCriticalMutex {
+        #[mutex]
+        lock: ksync::KMutex<TrackedCriticalMutex>,
+    }
+
+    static TEST_KERNEL_SINGLETON_MUTEX: LazyInit<TestKernelSingletonMutex, NoCheck> =
+        LazyInit::uninit();
+    static TEST_KERNEL_SINGLETON_CRITICAL_MUTEX: LazyInit<
+        TestKernelSingletonCriticalMutex,
+        NoCheck,
+    > = LazyInit::uninit();
     declare_singleton_spinlock!(TestKernelSingletonSpinlock);
 
-    /// test Rust declare_singleton_mutex and declare_singleton_critical_mutex
+    fn ksync_tests_singleton_init(_level: init::LkInitLevel) {
+        // SAFETY: lk init hooks run once during single-threaded early boot before any test runs.
+        unsafe {
+            let Ok(()) = Pin::static_ref(&TEST_KERNEL_SINGLETON_MUTEX)
+                .init_pin(pin_init!(TestKernelSingletonMutex { lock <- ksync::KMutex::init() }));
+            let Ok(()) = Pin::static_ref(&TEST_KERNEL_SINGLETON_CRITICAL_MUTEX).init_pin(
+                pin_init!(TestKernelSingletonCriticalMutex { lock <- ksync::KMutex::init() }),
+            );
+        }
+    }
+    init::lk_init_hook!(
+        ksync_tests_singleton,
+        ksync_tests_singleton_init,
+        init::LK_INIT_LEVEL_EARLIEST
+    );
+
+    /// test Rust singleton mutex and critical mutex
     #[test]
     fn singleton_mutex() {
-        let lock1 = TestKernelSingletonMutex::Get();
-        let lock2 = TestKernelSingletonMutex::get();
-        expect_true!(core::ptr::eq(lock1, lock2));
+        // SAFETY: Initialized by `ksync_tests_singleton_init` at `LK_INIT_LEVEL_EARLIEST`.
+        let singleton_mutex = unsafe { TEST_KERNEL_SINGLETON_MUTEX.get_unchecked() };
+        // SAFETY: Initialized by `ksync_tests_singleton_init` at `LK_INIT_LEVEL_EARLIEST`.
+        let singleton_critical_mutex =
+            unsafe { TEST_KERNEL_SINGLETON_CRITICAL_MUTEX.get_unchecked() };
+
+        expect_true!(verify_mutex_name::<TestKernelSingletonMutexLockClass>(
+            singleton_mutex.lock.raw_mutex(),
+        ));
+        expect_true!(verify_mutex_name::<TestKernelSingletonCriticalMutexLockClass>(
+            singleton_critical_mutex.lock.raw_mutex(),
+        ));
 
         // SAFETY: All singleton locks and C++ test helper pointers/sizes are valid static objects.
         // The singleton locks are not acquired or released while their raw storage is compared.
         unsafe {
             expect_true!(cpp_verify_mutex_id(
-                (&raw const *lock1).cast::<core::ffi::c_void>(),
-                <TestKernelSingletonMutex as ksync::LockClass>::ID,
+                (&raw const singleton_mutex.lock).cast::<core::ffi::c_void>(),
+                <TestKernelSingletonMutexLockClass as ksync::LockClass>::ID,
             ));
             expect_true!(cpp_verify_critical_mutex_id(
-                (&raw const *TestKernelSingletonCriticalMutex::Get()).cast::<core::ffi::c_void>(),
-                <TestKernelSingletonCriticalMutex as ksync::LockClass>::ID,
+                (&raw const singleton_critical_mutex.lock).cast::<core::ffi::c_void>(),
+                <TestKernelSingletonCriticalMutexLockClass as ksync::LockClass>::ID,
             ));
             expect_true!(cpp_verify_spinlock_id(
                 (&raw const *TestKernelSingletonSpinlock::Get()).cast::<core::ffi::c_void>(),
@@ -1218,22 +1273,24 @@ mod ksync_tests {
             ));
 
             // Compare total sizes of Rust-declared singletons vs C++-declared singletons.
-            let rust_mutex_size = core::mem::size_of_val(lock1);
+            let rust_mutex_size = core::mem::size_of_val(&singleton_mutex.lock);
             let cpp_mutex_size = cpp_get_test_singleton_mutex_size();
             expect_eq!(rust_mutex_size, cpp_mutex_size);
 
-            let rust_critical_size =
-                core::mem::size_of_val(TestKernelSingletonCriticalMutex::Get());
+            let rust_critical_size = core::mem::size_of_val(&singleton_critical_mutex.lock);
             let cpp_critical_size = cpp_get_test_singleton_critical_mutex_size();
             expect_eq!(rust_critical_size, cpp_critical_size);
 
-            // Compare raw mutex storage byte-by-byte between Rust and C++.
+            // Compare raw mutex storage byte-by-byte between Rust and C++ (excluding
+            // `MutexNameStorage` at the start of `Mutex`, which holds a per-instance lock ID and
+            // class name ID when `MUTEX_NAME_TRACING_ENABLED` is enabled).
+            let name_storage_size = core::mem::size_of::<MutexNameStorage>();
             let cpp_raw_ptr = cpp_get_test_singleton_mutex_raw_lock_ptr();
             let cpp_raw_size = cpp_get_test_singleton_mutex_raw_lock_size();
             let cpp_raw_bytes = core::slice::from_raw_parts(cpp_raw_ptr as *const u8, cpp_raw_size);
 
-            let rust_raw_bytes = lock1.raw_mutex().raw_storage_slice();
-            expect_true!(rust_raw_bytes == cpp_raw_bytes);
+            let rust_raw_bytes = singleton_mutex.lock.raw_mutex().raw_storage_slice();
+            expect_true!(rust_raw_bytes[name_storage_size..] == cpp_raw_bytes[name_storage_size..]);
 
             // Compare CriticalMutex raw storage byte-by-byte between Rust and C++.
             let cpp_critical_raw_ptr = cpp_get_test_singleton_critical_mutex_raw_lock_ptr();
@@ -1244,20 +1301,23 @@ mod ksync_tests {
             );
 
             let rust_critical_raw_bytes =
-                TestKernelSingletonCriticalMutex::Get().raw_mutex().raw_storage_slice();
-            expect_true!(rust_critical_raw_bytes == cpp_critical_raw_bytes);
+                singleton_critical_mutex.lock.raw_mutex().raw_storage_slice();
+            expect_true!(
+                rust_critical_raw_bytes[name_storage_size..]
+                    == cpp_critical_raw_bytes[name_storage_size..]
+            );
         }
 
         {
-            ksync::lock!(let _guard = TestKernelSingletonMutex::Get().lock());
+            ksync::lock!(let _guard = singleton_mutex.lock.lock());
         }
 
         {
-            ksync::lock!(TestKernelSingletonMutex::lock());
+            ksync::lock!(singleton_mutex.lock_lock());
         }
 
         {
-            ksync::lock!(let _guard = TestKernelSingletonCriticalMutex::Get().lock());
+            ksync::lock!(let _guard = singleton_critical_mutex.lock_lock());
         }
 
         // Verify that a singleton spinlock registers LOCK_FLAGS_IRQ_SAFE so it can be acquired
@@ -1308,9 +1368,13 @@ mod ksync_tests {
     /// test KOnceCell lazy initialization and access
     #[test]
     fn konce_cell_test() {
-        static TEST_CELL: ksync::KOnceCell<u64, TestKernelSingletonMutex> = ksync::KOnceCell::new();
-        ksync::lock!(let mut guard = TestKernelSingletonMutex::lock());
-        // SAFETY: `guard` holds the singleton lock `TestKernelSingletonMutex` guarding `TEST_CELL`.
+        static TEST_CELL: ksync::KOnceCell<u64, TestKernelSingletonMutexLockClass> =
+            ksync::KOnceCell::new();
+        // SAFETY: Initialized by `ksync_tests_singleton_init` at `LK_INIT_LEVEL_EARLIEST`.
+        let singleton_mutex = unsafe { TEST_KERNEL_SINGLETON_MUTEX.get_unchecked() };
+        ksync::lock!(let mut guard = singleton_mutex.lock_lock());
+        // SAFETY: `guard` holds the singleton lock `TEST_KERNEL_SINGLETON_MUTEX` guarding
+        // `TEST_CELL`.
         unsafe {
             let token = guard.token();
             expect_true!(!TEST_CELL.is_initialized(token));
