@@ -2,14 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load(
-    "@fuchsia_rules_common//packages:resources.bzl",
-    "resource",
-)
 load("@rules_rust//rust:defs.bzl", "rust_lint_config")
 load(
     "//build/bazel/rules/packages:fx_package.bzl",
     "fx_package",
+)
+load(
+    "//build/bazel/rules/packages:resources.bzl",
+    "resource",
 )
 
 package(default_applicable_licenses = ["//:license"])
@@ -20,18 +20,23 @@ fx_package(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+# Named `starnix_profiles_resource` rather than `starnix.profiles` to avoid
+# colliding with the `starnix.profiles` source file in this package.
 resource(
     name = "starnix_profiles_resource",
     src = "starnix.profiles",
     dest = "config/profiles/starnix.profiles",
+    visibility = ["//src/starnix:__subpackages__"],
 )
 
 # Bazel `lint_config` replaces the default lint configs instead of appending to
 # them like GN does, so the defaults from //build/config/rust/lints are spelled
-# out here.
+# out here. Kept as handwritten `config()` targets above the bazel2gn sentinel
+# in BUILD.gn because bazel2gn does not convert `rust_lint_config()`.
 #
 # Lints applied to all Starnix code, including tests: clippy_warn_default plus
 # the Starnix-specific lints.
+# @bazel2gn:skip
 _STARNIX_CLIPPY_TEST = {
     "all": "allow",
     "await_holding_lock": "warn",
@@ -50,6 +55,7 @@ _STARNIX_CLIPPY_TEST = {
 }
 
 # Lints applied to non-test Starnix code: additionally clippy_warn_production.
+# @bazel2gn:skip
 _STARNIX_CLIPPY_COMMON = _STARNIX_CLIPPY_TEST | {
     "collection_is_never_read": "warn",
     "disallowed_types": "warn",
@@ -60,6 +66,7 @@ _STARNIX_CLIPPY_COMMON = _STARNIX_CLIPPY_TEST | {
     "unnecessary_lazy_evaluations": "warn",
 }
 
+# @bazel2gn:skip
 _STARNIX_RUSTC_LINTS = {
     "deref_nullptr": "deny",
     "invalid_value": "deny",
@@ -74,6 +81,7 @@ _STARNIX_RUSTC_LINTS = {
     "unused_must_use": "deny",
 }
 
+# @bazel2gn:skip
 rust_lint_config(
     name = "starnix_clippy_lints",
     clippy = select({
@@ -94,6 +102,7 @@ rust_lint_config(
 # the library's `lint_config` to its test target as well. Test targets that
 # trip production-only lints can instead be declared with an explicit
 # `rustc_test` that uses this config.
+# @bazel2gn:skip
 rust_lint_config(
     name = "starnix_clippy_lints_test",
     clippy = select({

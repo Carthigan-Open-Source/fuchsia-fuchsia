@@ -49,7 +49,7 @@ fuchsia_test_component("role_manager_test") {
   deps = [
     ":linux_scheduler_puppet",
     ":role_manager_integration_test_bin",
-    "//src/starnix/config:starnix.profiles",
+    "//src/starnix/config:starnix_profiles_resource",
   ]
   test_type = "starnix"
 }
