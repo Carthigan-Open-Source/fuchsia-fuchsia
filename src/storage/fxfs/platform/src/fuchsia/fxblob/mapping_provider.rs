@@ -5,32 +5,55 @@
 use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::fxblob::blob::FxBlob;
 use crate::fuchsia::fxblob::directory::BlobDirectory;
-use crate::fuchsia::node::OpenedNode;
-use anyhow::Error;
+use crate::fuchsia::node::{FxNode, OpenedNode};
+use anyhow::{Error, ensure};
 use fidl_fuchsia_storage_mapping as fmapping;
 use fuchsia_merkle::Hash;
+use fuchsia_sync::Mutex;
 use futures::TryStreamExt;
+use futures::future::join_all;
+use futures::lock::Mutex as AsyncMutex;
 use fxfs::errors::FxfsError;
 use log::{error, warn};
 use mapping::{
     Extents, MAPPING_VMO_SIZE, MappingCommand, PENDING_COMMANDS_CAPACITY, RawMappingCommand,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use vmo_fifo::AsyncSender;
 
-/// BlobMappingProvider services requests to open mapping sessions over a given BlobDirectory.
+/// `BlobMappingProvider` services requests to open mapping sessions over a `BlobDirectory` and
+/// tracks active sessions so they can be notified on blob overwrite.
 pub struct BlobMappingProvider {
-    blob_directory: Arc<BlobDirectory>,
+    sessions: Mutex<Vec<Weak<BlobMappingSession>>>,
 }
 
 impl BlobMappingProvider {
-    pub fn new(blob_directory: Arc<BlobDirectory>) -> Result<Self, Error> {
-        Ok(Self { blob_directory })
+    pub fn new() -> Self {
+        Self { sessions: Mutex::new(Vec::new()) }
+    }
+
+    fn register_session(&self, session: Weak<BlobMappingSession>) {
+        let mut sessions = self.sessions.lock();
+        sessions.retain(|s| s.strong_count() > 0);
+        sessions.push(session);
+    }
+
+    pub(crate) async fn on_blob_overwritten(&self, hash: Hash) {
+        let mut active_sessions = Vec::new();
+        self.sessions.lock().retain(|s| match s.upgrade() {
+            Some(session) => {
+                active_sessions.push(session);
+                true
+            }
+            None => false,
+        });
+        join_all(active_sessions.into_iter().map(|session| session.on_blob_overwritten(hash)))
+            .await;
     }
 
     pub async fn handle_mapping_provider_requests(
-        self: Arc<Self>,
+        blob_directory: Arc<BlobDirectory>,
         mut stream: fmapping::MappingProviderRequestStream,
     ) {
         while let Ok(Some(request)) = stream.try_next().await {
@@ -65,8 +88,8 @@ impl BlobMappingProvider {
                         error!(error:?; "Failed to send open session response");
                     } else {
                         let mapping_session =
-                            BlobMappingSession::new(self.blob_directory.clone(), sender);
-                        self.blob_directory.volume().scope().spawn(async move {
+                            BlobMappingSession::new(blob_directory.clone(), sender);
+                        blob_directory.volume().scope().spawn(async move {
                             mapping_session
                                 .handle_mapping_session_requests(session.into_stream())
                                 .await;
@@ -81,74 +104,183 @@ impl BlobMappingProvider {
     }
 }
 
-/// `BlobMappingSession` services requests to open or close blobs within a `BlobDirectory`.
-/// Upon opening a blob, the blob's underlying extents (data and merkle blocks) are retrieved and
-/// then forwarded to client asynchronously via `sender`. The client provides a session-unique
-/// `key` for each opened blob, which can also be referenced during a `Close` request.
-pub struct BlobMappingSession {
+/// Server for `MappingSession` FIDL requests on a `BlobDirectory`.
+///
+/// `MappingSession` lets a client (such as `BlobPagerAndVerifier`) register blobs by Merkle root
+/// so the block driver's `Mapper` can read their on-disk extents directly without routing reads
+/// through Fxfs. When a client opens a blob under a session-unique `key`, `BlobMappingSession`
+/// acquires an `OpenedNode<FxBlob>` (preventing Fxfs from purging its blocks until dropped),
+/// loads its data and merkle extents, and forwards them to `Mapper` over a VMO-backed FIFO.
+/// Subsequent `Close` requests and FIFO commands reference the blob by `key`.
+///
+/// Each session (`Arc<Self>`) is shared between its sequential FIDL request loop and
+/// `BlobMappingProvider::on_blob_overwritten` callbacks:
+/// - **Normal path**: `handle_mapping_session_requests` processes `Open` and `Close` requests
+///   sequentially, so `self.inner` is uncontended unless an open blob is overwritten.
+/// - **Overwrite path**: `on_blob_overwritten` holds `self.inner` while opening the replacement
+///   blob, sending updated `Mappings` commands, and swapping `opened_blobs`, then releases
+///   `self.inner` (and drops `Arc<Self>`) before awaiting `wait_until_popped` to drop the old
+///   `OpenedNode<FxBlob>` once `Mapper` has retired the FIFO slot.
+struct BlobMappingSession {
     blob_directory: Arc<BlobDirectory>,
+    // Uses an async mutex because the lock is held across `open_blob`, `get_mapping_info`, and
+    // `AsyncSender` FIFO operations to serialise FIFO commands with `opened_blobs` updates.
+    inner: AsyncMutex<SessionInner>,
+}
+
+struct SessionInner {
     sender: AsyncSender<RawMappingCommand>,
-    opened_blobs: HashMap<u64, OpenedNode<FxBlob>>,
+    opened_blobs: HashMap<u64, (Hash, OpenedNode<FxBlob>)>,
 }
 
 impl BlobMappingSession {
-    pub fn new(blob_directory: Arc<BlobDirectory>, sender: AsyncSender<RawMappingCommand>) -> Self {
-        Self { blob_directory, sender, opened_blobs: HashMap::new() }
+    fn new(
+        blob_directory: Arc<BlobDirectory>,
+        sender: AsyncSender<RawMappingCommand>,
+    ) -> Arc<Self> {
+        let session = Arc::new(Self {
+            blob_directory: blob_directory.clone(),
+            inner: AsyncMutex::new(SessionInner { sender, opened_blobs: HashMap::new() }),
+        });
+        blob_directory.mapping_provider().register_session(Arc::downgrade(&session));
+        session
     }
 
-    /// Retrieves the extent mappings for the blob and registers the blob in the mapping session.
-    /// Returns the uncompressed byte size of the blob.
-    async fn open_blob(&mut self, key: u64, hash: Hash) -> Result<u64, Error> {
-        let node = self.blob_directory.open_blob(hash).await?.ok_or(FxfsError::NotFound)?;
-
+    async fn send_mappings(
+        sender: &mut AsyncSender<RawMappingCommand>,
+        key: u64,
+        node: &FxBlob,
+        hash: Hash,
+    ) -> Result<(u64, Option<u64>), Error> {
         let info = node.get_mapping_info(hash).await?;
+        ensure!(info.uncompressed_size == 0 || !info.data.is_empty(), FxfsError::Inconsistent);
+        if info.uncompressed_size == 0 {
+            return Ok((0, None));
+        }
         let data_extents = Extents::try_new(&info.data, 0)?;
         let merkle_extents = Extents::try_new(&info.merkle, 0)?;
         let extent_count = data_extents.len() as u32;
         let metadata_count = merkle_extents.len() as u32;
-
         let allocation_size = (extent_count + metadata_count) as usize * std::mem::size_of::<u64>();
 
-        if allocation_size > 0 {
-            let mut payload = self.sender.reserve_payload(allocation_size).await?;
-            let offset_in_vmo = payload.offset();
+        let mut payload = sender.reserve_payload(allocation_size).await?;
+        let offset_in_vmo = payload.offset();
 
-            for (mut chunk, val_res) in payload.data().chunks_mut(std::mem::size_of::<u64>()).zip(
-                Extents::encode_extents(&data_extents)
-                    .chain(Extents::encode_extents(&merkle_extents)),
-            ) {
-                chunk.copy_from_slice(&val_res.to_le_bytes());
-            }
-
-            let command = MappingCommand::Mappings {
-                key,
-                offset: offset_in_vmo as u32,
-                stored_size: info.stored_size,
-                device_offset: 0,
-                metadata_count,
-                extent_count,
-                encrypted: false,
-            };
-
-            payload.commit(command.into()).await?;
+        for (mut chunk, val_res) in payload.data().chunks_mut(std::mem::size_of::<u64>()).zip(
+            Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&merkle_extents)),
+        ) {
+            chunk.copy_from_slice(&val_res.to_le_bytes());
         }
 
-        self.opened_blobs.insert(key, node);
+        let command = MappingCommand::Mappings {
+            key,
+            offset: offset_in_vmo as u32,
+            stored_size: info.stored_size,
+            device_offset: 0,
+            metadata_count,
+            extent_count,
+            encrypted: false,
+        };
 
-        Ok(info.uncompressed_size)
+        let slot = payload.commit(command.into()).await?;
+        Ok((info.uncompressed_size, Some(slot)))
+    }
+
+    /// Retrieves the extent mappings for the blob and registers the blob in the mapping session.
+    /// Returns the uncompressed byte size of the blob.
+    async fn open_blob(&self, key: u64, hash: Hash) -> Result<u64, Error> {
+        let mut inner = self.inner.lock().await;
+        ensure!(!inner.opened_blobs.contains_key(&key), FxfsError::AlreadyExists);
+        let node = self.blob_directory.open_blob(hash).await?.ok_or(FxfsError::NotFound)?;
+        let (uncompressed_size, _) =
+            Self::send_mappings(&mut inner.sender, key, &node, hash).await?;
+        inner.opened_blobs.insert(key, (hash, node));
+        Ok(uncompressed_size)
+    }
+
+    /// Updates any open mappings for `hash`, keeping each replaced blob handle alive until the
+    /// block driver pops the updated mappings command.
+    async fn on_blob_overwritten(self: Arc<Self>, hash: Hash) {
+        let pending_retirements = {
+            let mut inner = self.inner.lock().await;
+            let keys: Vec<u64> = inner
+                .opened_blobs
+                .iter()
+                .filter_map(|(&k, (h, _))| (*h == hash).then_some(k))
+                .collect();
+            if keys.is_empty() {
+                return;
+            }
+            // Re-open `hash` from `blob_directory` so we pin the new blob object (entries in
+            // `opened_blobs` still hold the old object) and pick up the latest version if another
+            // overwrite or unlink raced.
+            let new_node = match self.blob_directory.open_blob(hash).await {
+                Ok(Some(blob)) => blob,
+                Ok(None) => return,
+                Err(error) => {
+                    warn!(error:?, hash:%; "Failed to open new blob after overwrite");
+                    return;
+                }
+            };
+            let mut pending_retirements = Vec::with_capacity(keys.len());
+            for key in keys {
+                if inner
+                    .opened_blobs
+                    .get(&key)
+                    .is_some_and(|(_, node)| node.object_id() == new_node.object_id())
+                {
+                    continue;
+                }
+                match Self::send_mappings(&mut inner.sender, key, &new_node, hash).await {
+                    Ok((_, slot)) => {
+                        let popped = slot.map(|s| inner.sender.wait_until_popped(s));
+                        if let Some((_, old_node)) =
+                            inner.opened_blobs.insert(key, (hash, new_node.dup()))
+                        {
+                            pending_retirements.push((popped, old_node));
+                        }
+                    }
+                    Err(error) => {
+                        warn!(
+                            error:?,
+                            key,
+                            hash:%;
+                            "Failed to send updated mappings for overwritten blob"
+                        );
+                    }
+                }
+            }
+            pending_retirements
+        };
+
+        // Drop `self` before awaiting `popped` so we do not hold a strong reference to the
+        // session while waiting for the client to pop the FIFO command.
+        drop(self);
+
+        for (maybe_popped, old_node) in pending_retirements {
+            if let Some(popped) = maybe_popped {
+                let _ = popped.await;
+            }
+            drop(old_node);
+        }
     }
 
     /// Unregisters the blob mapping and signals the block driver to terminate tracking.
-    async fn close_blob(&mut self, key: u64) -> Result<(), Error> {
-        if self.opened_blobs.remove(&key).is_none() {
+    ///
+    /// This is only called by clients (e.g. `BlobPagerAndVerifier`) once all client VMO handles
+    /// are closed (`ZX_VMO_ZERO_CHILDREN`), so no reads are in flight and the `OpenedNode` can be
+    /// dropped immediately without waiting for the driver to pop `CloseBlob`.
+    async fn close_blob(&self, key: u64) -> Result<(), Error> {
+        let mut inner = self.inner.lock().await;
+        if inner.opened_blobs.remove(&key).is_none() {
             return Ok(());
         }
-        self.sender.push(MappingCommand::CloseBlob { key }.into()).await?;
+        inner.sender.push(MappingCommand::CloseBlob { key }.into()).await?;
         Ok(())
     }
 
-    pub async fn handle_mapping_session_requests(
-        mut self,
+    async fn handle_mapping_session_requests(
+        self: Arc<Self>,
         mut stream: fmapping::MappingSessionRequestStream,
     ) {
         while let Ok(Some(request)) = stream.try_next().await {
@@ -239,6 +371,7 @@ mod tests {
     use fxfs::object_store::{
         AttributeId, ExtentValue, HandleOptions, ObjectKey, ObjectStore, ObjectValue,
     };
+    use std::pin::pin;
     use vmo_fifo::Receiver;
 
     #[fuchsia::test]
@@ -275,7 +408,7 @@ mod tests {
         let sender =
             AsyncSender::<RawMappingCommand>::new(vmo, 8, PENDING_COMMANDS_CAPACITY).unwrap();
 
-        let mut session = BlobMappingSession::new(blob_dir, sender);
+        let session = BlobMappingSession::new(blob_dir, sender);
 
         let receiver_task = fasync::unblock(move || {
             let mut receiver = Receiver::<RawMappingCommand>::new(client_mapping, 256)
@@ -358,7 +491,7 @@ mod tests {
         let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).unwrap();
         let sender =
             AsyncSender::<RawMappingCommand>::new(vmo, 8, PENDING_COMMANDS_CAPACITY).unwrap();
-        let mut session = BlobMappingSession::new(blob_dir, sender);
+        let session = BlobMappingSession::new(blob_dir, sender);
         let hash = Hash::from([1u8; 32]);
         session
             .open_blob(1, hash)
@@ -384,7 +517,7 @@ mod tests {
         let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).unwrap();
         let sender =
             AsyncSender::<RawMappingCommand>::new(vmo, 8, PENDING_COMMANDS_CAPACITY).unwrap();
-        let mut session = BlobMappingSession::new(blob_dir, sender);
+        let session = BlobMappingSession::new(blob_dir, sender);
         session.close_blob(42).await.expect("close_blob should return Ok with invalid key");
         std::mem::drop(session);
 
@@ -414,7 +547,7 @@ mod tests {
         let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).unwrap();
         let sender =
             AsyncSender::<RawMappingCommand>::new(vmo, 8, PENDING_COMMANDS_CAPACITY).unwrap();
-        let mut session = BlobMappingSession::new(blob_dir, sender);
+        let session = BlobMappingSession::new(blob_dir, sender);
 
         let key = 1;
         session.open_blob(key, hash).await.expect("open_blob failed");
@@ -466,6 +599,447 @@ mod tests {
         fixture.close().await;
     }
 
+    // Verifies that overwriting an open blob sends an updated `MappingCommand::Mappings` with the
+    // new blob's extents and keeps the old blob's extents alive until the receiver pops the
+    // updated mapping command.
+    #[fuchsia::test]
+    async fn test_overwrite_open_blob() {
+        let fixture = new_blob_fixture().await;
+        let data = vec![88u8; 8192];
+        let hash = fixture.write_blob(&data, CompressionMode::Never).await;
+        let hash_string = format!("{hash}");
+
+        let old_object_id = fixture.get_blob_handle(&hash_string).await.object_id();
+
+        let blob_dir = fixture
+            .volume()
+            .root()
+            .clone()
+            .as_node()
+            .into_any()
+            .downcast::<BlobDirectory>()
+            .expect("Failed to downcast root directory to BlobDirectory");
+
+        let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).expect("create vmo failed");
+        let client_vmo =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate vmo failed");
+        let sender = AsyncSender::<RawMappingCommand>::new(vmo, 8, PENDING_COMMANDS_CAPACITY)
+            .expect("create sender failed");
+        let mut receiver =
+            Receiver::<RawMappingCommand>::new(client_vmo, PENDING_COMMANDS_CAPACITY)
+                .expect("create receiver failed");
+        let session = BlobMappingSession::new(blob_dir, sender);
+
+        let key = 7;
+        session.open_blob(key, hash).await.expect("open_blob failed");
+
+        let initial_offset = {
+            let msg = receiver.peek().expect("peek initial Mappings failed");
+            let cmd = MappingCommand::try_from(*msg).expect("try_from failed");
+            let offset = match cmd {
+                MappingCommand::Mappings { key: k, offset, extent_count, .. } => {
+                    assert_eq!(k, key);
+                    assert_eq!(extent_count, 1);
+                    offset
+                }
+                _ => panic!("Expected Mappings command"),
+            };
+            let raw_extent = u64::from_le_bytes(
+                msg.payload_slice(offset, 8).to_vec().as_slice().try_into().expect("8-byte slice"),
+            );
+            msg.pop().expect("pop initial Mappings failed");
+            raw_extent
+        };
+
+        let delivery_data = Type1Blob::generate(&data, CompressionMode::Always);
+        let writer =
+            fixture.create_blob(&hash.into(), true).await.expect("create_blob overwrite failed");
+        let mut blob_writer = BlobWriter::create(writer, delivery_data.len() as u64)
+            .await
+            .expect("BlobWriter::create failed");
+
+        let write_fut = blob_writer.write(&delivery_data);
+        let inspect_and_pop = async {
+            let (mut receiver, new_raw_extent) = fasync::unblock(move || {
+                let msg = receiver.peek().expect("peek overwrite Mappings failed");
+                let cmd = MappingCommand::try_from(*msg).expect("try_from failed");
+                let offset = match cmd {
+                    MappingCommand::Mappings { key: k, offset, extent_count, .. } => {
+                        assert_eq!(k, key);
+                        assert_eq!(extent_count, 1);
+                        offset
+                    }
+                    _ => panic!("Expected updated Mappings command on overwrite"),
+                };
+                let raw_extent = u64::from_le_bytes(
+                    msg.payload_slice(offset, 8)
+                        .to_vec()
+                        .as_slice()
+                        .try_into()
+                        .expect("8-byte slice"),
+                );
+                drop(msg);
+                (receiver, raw_extent)
+            })
+            .await;
+            assert_ne!(
+                new_raw_extent, initial_offset,
+                "Overwritten blob should have different disk extents"
+            );
+
+            // While the updated Mappings command is still unpopped in the FIFO, the old blob must
+            // not be purged even if the graveyard is flushed.
+            fixture.fs().graveyard().flush().await;
+            assert!(
+                ObjectStore::open_object(
+                    fixture.volume().volume(),
+                    old_object_id,
+                    HandleOptions::default(),
+                    None
+                )
+                .await
+                .is_ok(),
+                "Old blob was purged before receiver popped updated Mappings command"
+            );
+
+            // Pop the updated Mappings command so `on_blob_overwritten` drops `old_node`.
+            fasync::unblock(move || {
+                receiver
+                    .peek()
+                    .expect("peek overwrite Mappings failed")
+                    .pop()
+                    .expect("pop overwrite Mappings failed");
+            })
+            .await;
+        };
+        let (write_res, ()) = futures::join!(write_fut, inspect_and_pop);
+        write_res.expect("blob_writer.write failed");
+        drop(blob_writer);
+
+        let new_object_id = fixture.get_blob_handle(&hash_string).await.object_id();
+        assert_ne!(new_object_id, old_object_id);
+
+        fixture.fs().graveyard().flush().await;
+        assert!(
+            ObjectStore::open_object(
+                fixture.volume().volume(),
+                old_object_id,
+                HandleOptions::default(),
+                None
+            )
+            .await
+            .is_err(),
+            "Old blob should have been purged after updated Mappings command was popped"
+        );
+        assert!(
+            ObjectStore::open_object(
+                fixture.volume().volume(),
+                new_object_id,
+                HandleOptions::default(),
+                None
+            )
+            .await
+            .is_ok(),
+            "New blob should remain in store while open in session"
+        );
+
+        session.close_blob(key).await.expect("close_blob failed");
+        drop(session);
+        fixture.close().await;
+    }
+
+    // Verifies that back-to-back overwrites while `session.inner` is busy pick up the latest
+    // committed blob object and purge unreferenced intermediate versions immediately.
+    #[fuchsia::test]
+    async fn test_back_to_back_overwrite_open_blob() {
+        let fixture = new_blob_fixture().await;
+        let data = vec![0x55u8; 8192];
+        let hash = fixture.write_blob(&data, CompressionMode::Never).await;
+        let hash_string = format!("{hash}");
+        let obj_id_1 = fixture.get_blob_handle(&hash_string).await.object_id();
+
+        let blocker1 = fixture.write_blob(&vec![0xA1u8; 4096], CompressionMode::Never).await;
+        let blocker2 = fixture.write_blob(&vec![0xA2u8; 4096], CompressionMode::Never).await;
+        let blocker3 = fixture.write_blob(&vec![0xA3u8; 4096], CompressionMode::Never).await;
+
+        let blob_dir = fixture
+            .volume()
+            .root()
+            .clone()
+            .as_node()
+            .into_any()
+            .downcast::<BlobDirectory>()
+            .expect("downcast to BlobDirectory failed");
+
+        // Use a 2-slot FIFO so `open_blob(12)` holds `session.inner` while two overwrites commit.
+        let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).expect("create vmo failed");
+        let client_vmo =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate vmo failed");
+        let sender = AsyncSender::<RawMappingCommand>::new(vmo, 8, 2).expect("sender new failed");
+        let mut receiver =
+            Receiver::<RawMappingCommand>::new(client_vmo, 2).expect("receiver new failed");
+        let session = BlobMappingSession::new(blob_dir, sender);
+
+        session.open_blob(1, hash).await.expect("open_blob 1 failed");
+        receiver.peek().expect("peek open 1 failed").pop().expect("pop open 1 failed");
+
+        session.open_blob(10, blocker1).await.expect("open_blob 10 failed");
+        session.open_blob(11, blocker2).await.expect("open_blob 11 failed");
+        let mut open_12_fut = Box::pin(session.open_blob(12, blocker3));
+        for _ in 0..5 {
+            assert!(futures::poll!(&mut open_12_fut).is_pending());
+            fasync::Task::local(async {}).await;
+        }
+
+        let delivery_2 = Type1Blob::generate(&data, CompressionMode::Always);
+        let writer1_proxy =
+            fixture.create_blob(&hash.into(), true).await.expect("create_blob 1 failed");
+        let mut blob_writer1 = BlobWriter::create(writer1_proxy, delivery_2.len() as u64)
+            .await
+            .expect("BlobWriter::create 1 failed");
+        let mut write1_fut = pin!(blob_writer1.write(&delivery_2));
+
+        let obj_id_2 = loop {
+            assert!(futures::poll!(&mut write1_fut).is_pending());
+            let current_id = fixture.get_blob_handle(&hash_string).await.object_id();
+            if current_id != obj_id_1 {
+                break current_id;
+            }
+            fasync::Task::local(async {}).await;
+        };
+
+        let delivery_3 = Type1Blob::generate(&data, CompressionMode::Never);
+        let writer2_proxy =
+            fixture.create_blob(&hash.into(), true).await.expect("create_blob 2 failed");
+        let mut blob_writer2 = BlobWriter::create(writer2_proxy, delivery_3.len() as u64)
+            .await
+            .expect("BlobWriter::create 2 failed");
+        blob_writer2.write(&delivery_3).await.expect("blob_writer2.write failed");
+        drop(blob_writer2);
+
+        let obj_id_3 = fixture.get_blob_handle(&hash_string).await.object_id();
+        assert_ne!(obj_id_3, obj_id_2);
+
+        fixture.fs().graveyard().flush().await;
+        assert!(
+            ObjectStore::open_object(
+                fixture.volume().volume(),
+                obj_id_2,
+                HandleOptions::default(),
+                None
+            )
+            .await
+            .is_err(),
+            "Unopened intermediate blob obj_id_2 should already be purged"
+        );
+
+        let expected_extent_3 = {
+            let info = fixture
+                .get_opened_blob(hash)
+                .await
+                .expect("get_opened_blob 3 failed")
+                .get_mapping_info(hash)
+                .await
+                .expect("get_mapping_info 3 failed");
+            let extents = Extents::try_new(&info.data, 0).expect("Extents::try_new failed");
+            Extents::encode_extents(&extents).next().expect("missing encoded extent")
+        };
+
+        let drain_fut = fasync::unblock(move || {
+            let mut latest_key1_extent = None;
+            for _ in 0..4 {
+                let msg = receiver.peek().expect("peek failed");
+                let cmd = MappingCommand::try_from(*msg).expect("decode failed");
+                if let MappingCommand::Mappings { key: 1, offset, extent_count, .. } = cmd {
+                    assert_eq!(extent_count, 1);
+                    let raw = u64::from_le_bytes(
+                        msg.payload_slice(offset, 8)
+                            .to_vec()
+                            .as_slice()
+                            .try_into()
+                            .expect("8-byte extent"),
+                    );
+                    latest_key1_extent = Some(raw);
+                }
+                msg.pop().expect("pop failed");
+            }
+            (receiver, latest_key1_extent.expect("missing updated Mappings for key 1"))
+        });
+
+        let (open_12_res, write1_res, (mut receiver, mapped_extent)) =
+            futures::join!(open_12_fut, write1_fut, drain_fut);
+        open_12_res.expect("open_blob 12 failed");
+        write1_res.expect("blob_writer1.write failed");
+        assert_eq!(mapped_extent, expected_extent_3);
+
+        fixture.fs().graveyard().flush().await;
+        assert!(
+            ObjectStore::open_object(
+                fixture.volume().volume(),
+                obj_id_1,
+                HandleOptions::default(),
+                None
+            )
+            .await
+            .is_err(),
+            "Original blob obj_id_1 should be purged after updated Mappings was popped"
+        );
+        assert!(
+            ObjectStore::open_object(
+                fixture.volume().volume(),
+                obj_id_3,
+                HandleOptions::default(),
+                None
+            )
+            .await
+            .is_ok(),
+            "Latest blob obj_id_3 must remain pinned while key 1 is open"
+        );
+
+        for k in [1, 10, 11, 12] {
+            let close_fut = session.close_blob(k);
+            let pop_fut = fasync::unblock(move || {
+                receiver.peek().expect("peek close failed").pop().expect("pop close failed");
+                receiver
+            });
+            let (res, recv) = futures::join!(close_fut, pop_fut);
+            res.expect("close_blob failed");
+            receiver = recv;
+        }
+        drop(session);
+        fixture.close().await;
+    }
+
+    // Verifies that if a blob is overwritten and then unlinked before `on_blob_overwritten` opens
+    // the replacement, `on_blob_overwritten` exits cleanly and keeps `obj_id_1` pinned until
+    // `close_blob`.
+    #[fuchsia::test]
+    async fn test_overwrite_followed_by_unlink_open_blob() {
+        let fixture = new_blob_fixture().await;
+        let data = vec![0x66u8; 8192];
+        let hash = fixture.write_blob(&data, CompressionMode::Never).await;
+        let hash_string = format!("{hash}");
+        let obj_id_1 = fixture.get_blob_handle(&hash_string).await.object_id();
+
+        let blocker1 = fixture.write_blob(&vec![0xB1u8; 4096], CompressionMode::Never).await;
+        let blocker2 = fixture.write_blob(&vec![0xB2u8; 4096], CompressionMode::Never).await;
+        let blocker3 = fixture.write_blob(&vec![0xB3u8; 4096], CompressionMode::Never).await;
+
+        let blob_dir = fixture
+            .volume()
+            .root()
+            .clone()
+            .as_node()
+            .into_any()
+            .downcast::<BlobDirectory>()
+            .expect("downcast to BlobDirectory failed");
+
+        let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).expect("create vmo failed");
+        let client_vmo =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate vmo failed");
+        let sender = AsyncSender::<RawMappingCommand>::new(vmo, 8, 2).expect("sender new failed");
+        let mut receiver =
+            Receiver::<RawMappingCommand>::new(client_vmo, 2).expect("receiver new failed");
+        let session = BlobMappingSession::new(blob_dir, sender);
+
+        session.open_blob(1, hash).await.expect("open_blob 1 failed");
+        receiver.peek().expect("peek open 1 failed").pop().expect("pop open 1 failed");
+
+        session.open_blob(10, blocker1).await.expect("open_blob 10 failed");
+        session.open_blob(11, blocker2).await.expect("open_blob 11 failed");
+        let mut open_12_fut = Box::pin(session.open_blob(12, blocker3));
+        for _ in 0..5 {
+            assert!(futures::poll!(&mut open_12_fut).is_pending());
+            fasync::Task::local(async {}).await;
+        }
+
+        let delivery_2 = Type1Blob::generate(&data, CompressionMode::Always);
+        let writer_proxy =
+            fixture.create_blob(&hash.into(), true).await.expect("create_blob failed");
+        let mut blob_writer = BlobWriter::create(writer_proxy, delivery_2.len() as u64)
+            .await
+            .expect("BlobWriter::create failed");
+        let mut write_fut = pin!(blob_writer.write(&delivery_2));
+
+        let obj_id_2 = loop {
+            assert!(futures::poll!(&mut write_fut).is_pending());
+            let current_id = fixture.get_blob_handle(&hash_string).await.object_id();
+            if current_id != obj_id_1 {
+                break current_id;
+            }
+            fasync::Task::local(async {}).await;
+        };
+
+        fixture
+            .root()
+            .unlink(&hash_string, &UnlinkOptions::default())
+            .await
+            .expect("unlink wire call failed")
+            .expect("unlink failed");
+        fixture.fs().graveyard().flush().await;
+        assert!(
+            ObjectStore::open_object(
+                fixture.volume().volume(),
+                obj_id_2,
+                HandleOptions::default(),
+                None
+            )
+            .await
+            .is_err(),
+            "Unlinked replacement obj_id_2 should be purged immediately"
+        );
+
+        let drain_blockers = fasync::unblock(move || {
+            for _ in 0..3 {
+                receiver.peek().expect("peek blocker failed").pop().expect("pop blocker failed");
+            }
+            receiver
+        });
+        let (open_12_res, write_res, mut receiver) =
+            futures::join!(open_12_fut, write_fut, drain_blockers);
+        open_12_res.expect("open_blob 12 failed");
+        write_res.expect("blob_writer.write failed");
+
+        fixture.fs().graveyard().flush().await;
+        assert!(
+            ObjectStore::open_object(
+                fixture.volume().volume(),
+                obj_id_1,
+                HandleOptions::default(),
+                None
+            )
+            .await
+            .is_ok(),
+            "obj_id_1 must remain alive while key 1 is still open in session"
+        );
+
+        for k in [1, 10, 11, 12] {
+            let close_fut = session.close_blob(k);
+            let pop_fut = fasync::unblock(move || {
+                receiver.peek().expect("peek close failed").pop().expect("pop close failed");
+                receiver
+            });
+            let (res, recv) = futures::join!(close_fut, pop_fut);
+            res.expect("close_blob failed");
+            receiver = recv;
+        }
+        fixture.fs().graveyard().flush().await;
+        assert!(
+            ObjectStore::open_object(
+                fixture.volume().volume(),
+                obj_id_1,
+                HandleOptions::default(),
+                None
+            )
+            .await
+            .is_err(),
+            "obj_id_1 must be purged after key 1 is closed"
+        );
+
+        drop(session);
+        fixture.close().await;
+    }
+
     #[fuchsia::test]
     async fn test_mapping_provider_and_mapping_session() {
         let fixture = new_blob_fixture().await;
@@ -482,15 +1056,16 @@ mod tests {
             .expect("Failed to downcast root directory to BlobDirectory");
 
         let scope = blob_dir.volume().scope().clone();
-        let server = Arc::new(
-            BlobMappingProvider::new(blob_dir).expect("Failed to create BlobMappingProvider"),
-        );
 
         // Spawn the mapping provider stream.
         let (provider_proxy, provider_server_end) =
             fidl::endpoints::create_proxy::<fmapping::MappingProviderMarker>();
         scope.spawn(async move {
-            server.handle_mapping_provider_requests(provider_server_end.into_stream()).await;
+            BlobMappingProvider::handle_mapping_provider_requests(
+                blob_dir,
+                provider_server_end.into_stream(),
+            )
+            .await;
         });
 
         // Open a mapping session from the mapping provider
@@ -640,14 +1215,15 @@ mod tests {
             .expect("Failed to downcast root directory to BlobDirectory");
 
         let scope = blob_dir.volume().scope().clone();
-        let server = Arc::new(
-            BlobMappingProvider::new(blob_dir).expect("Failed to create BlobMappingProvider"),
-        );
 
         let (provider_proxy, provider_server_end) =
             fidl::endpoints::create_proxy::<fmapping::MappingProviderMarker>();
         scope.spawn(async move {
-            server.handle_mapping_provider_requests(provider_server_end.into_stream()).await;
+            BlobMappingProvider::handle_mapping_provider_requests(
+                blob_dir,
+                provider_server_end.into_stream(),
+            )
+            .await;
         });
 
         let (session_proxy, session_server_end) =
@@ -904,7 +1480,7 @@ mod tests {
         let client_mapping = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
         let sender =
             AsyncSender::<RawMappingCommand>::new(vmo, 8, PENDING_COMMANDS_CAPACITY).unwrap();
-        let mut session = BlobMappingSession::new(blob_dir, sender);
+        let session = BlobMappingSession::new(blob_dir, sender);
 
         let merkle_extents = original_info.merkle;
         let receiver_task = fasync::unblock(move || {

@@ -534,6 +534,7 @@ impl DeliveryBlobWriter {
             _ => return Err(FxfsError::Inconsistent.into()),
         };
 
+        let mut replaced_open_blob = false;
         transaction
             .commit_with_callback(|_| {
                 self.stage.complete();
@@ -547,6 +548,7 @@ impl DeliveryBlobWriter {
                         Some(old_blob) => {
                             cache.remove(old_blob.as_ref());
                             old_blob.mark_to_be_purged();
+                            replaced_open_blob = true;
                         }
                         None => {
                             // If it isn't open now, it is no longer reachable to be opened, so just
@@ -566,6 +568,9 @@ impl DeliveryBlobWriter {
             })
             .await
             .context("Failed to commit transaction!")?;
+        if replaced_open_blob {
+            dir.mapping_provider().on_blob_overwritten(self.hash).await;
+        }
         Ok(())
     }
 

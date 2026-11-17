@@ -440,10 +440,13 @@ async fn check_blob_volume(
     blob_list: Vec<[u8; 32]>,
 ) -> Result<(), Error> {
     let dir = vol_and_dir.root().clone().into_any().downcast::<BlobDirectory>().unwrap();
-    let provider = Arc::new(BlobMappingProvider::new(dir)?);
     let (mapping_provider, provider_server_end) = create_proxy::<fmapping::MappingProviderMarker>();
     vol_and_dir.volume().scope().spawn(async move {
-        provider.handle_mapping_provider_requests(provider_server_end.into_stream()).await;
+        BlobMappingProvider::handle_mapping_provider_requests(
+            dir,
+            provider_server_end.into_stream(),
+        )
+        .await;
     });
 
     let (mapper_proxy, mapper_server_end) = create_proxy::<fblock::MapperMarker>();

@@ -50,6 +50,7 @@ use zx::Status;
 #[derive(ToWeakNode)]
 pub struct BlobDirectory {
     directory: Arc<FxDirectory>,
+    mapping_provider: BlobMappingProvider,
 }
 
 impl RootDir for BlobDirectory {
@@ -73,11 +74,11 @@ impl RootDir for BlobDirectory {
             vfs::service::host(move |r| this.clone().handle_blob_creator_requests(r)),
         )?;
 
-        let mapping_provider = Arc::new(BlobMappingProvider::new(self.clone())?);
+        let this = self.clone();
         svc_dir.add_entry(
             MappingProviderMarker::PROTOCOL_NAME,
             vfs::service::host(move |r| {
-                mapping_provider.clone().handle_mapping_provider_requests(r)
+                BlobMappingProvider::handle_mapping_provider_requests(this.clone(), r)
             }),
         )?;
 
@@ -101,7 +102,11 @@ impl RootDir for BlobDirectory {
 
 impl BlobDirectory {
     fn new(directory: FxDirectory) -> Self {
-        Self { directory: Arc::new(directory) }
+        Self { directory: Arc::new(directory), mapping_provider: BlobMappingProvider::new() }
+    }
+
+    pub fn mapping_provider(&self) -> &BlobMappingProvider {
+        &self.mapping_provider
     }
 
     pub fn directory(&self) -> &Arc<FxDirectory> {
