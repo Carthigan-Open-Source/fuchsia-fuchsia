@@ -15,6 +15,7 @@ visibility([
     "//src/performance/memory/pprof/...",
     "//src/starnix/modules/perfetto_consumer/lib/perfetto/...",
     "//src/sys/pkg/lib/update-package/...",
+    "//vendor/...",
 ])
 
 def _include_dir_to_exec_path(include_dir):
