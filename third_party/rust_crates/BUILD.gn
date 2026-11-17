@@ -3066,7 +3066,7 @@ rustc_library("aes-gcm-v0_11_1") {
   deps += [ ":aes-v0_9_3" ]
   deps += [ ":cipher-v0_5_2" ]
   deps += [ ":ctr-v0_10_1" ]
-  deps += [ ":ctutils-v0_4_7" ]
+  deps += [ ":ctutils-v0_4_8" ]
   deps += [ ":ghash-v0_6_0" ]
 
   rustenv = []
@@ -3108,7 +3108,7 @@ rustc_library("aes-gcm-siv-v0_12_1") {
   deps += [ ":aes-v0_9_3" ]
   deps += [ ":cipher-v0_5_2" ]
   deps += [ ":ctr-v0_10_1" ]
-  deps += [ ":ctutils-v0_4_7" ]
+  deps += [ ":ctutils-v0_4_8" ]
   deps += [ ":polyval-v0_7_3" ]
 
   rustenv = []
@@ -7120,7 +7120,7 @@ rustc_library("crypto-bigint-v0_7_10") {
   deps = []
   deps += [ ":zeroize-v1_9_0" ]
   deps += [ ":cpubits-v0_1_1" ]
-  deps += [ ":ctutils-v0_4_7" ]
+  deps += [ ":ctutils-v0_4_8" ]
   deps += [ ":getrandom-v0_4_3" ]
   deps += [ ":hybrid-array-v0_4_15" ]
   deps += [ ":num-traits-v0_2_19" ]
@@ -7316,18 +7316,18 @@ rustc_library("ctr-v0_10_1") {
   applicable_licenses = [ ":ctr-v0_10_1.license" ]
 }
 
-license("ctutils-v0_4_7.license") {
+license("ctutils-v0_4_8.license") {
   public_package_name = "ctutils"
   license_files = [
-    "//third_party/rust_crates/vendor/ctutils-0.4.7/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/ctutils-0.4.7/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/ctutils-0.4.8/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/ctutils-0.4.8/LICENSE-MIT",
   ]
 }
 
-rustc_library("ctutils-v0_4_7") {
+rustc_library("ctutils-v0_4_8") {
   crate_name = "ctutils"
-  source_root = "//third_party/rust_crates/vendor/ctutils-0.4.7/src/lib.rs"
-  output_name = "ctutils-e51a67c48de04c17"
+  source_root = "//third_party/rust_crates/vendor/ctutils-0.4.8/src/lib.rs"
+  output_name = "ctutils-59b2ba375fdae737"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -7341,14 +7341,14 @@ rustc_library("ctutils-v0_4_7") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=e51a67c48de04c17",
-    "-Cextra-filename=-e51a67c48de04c17",
+    "-Cmetadata=59b2ba375fdae737",
+    "-Cextra-filename=-59b2ba375fdae737",
     "--cfg=feature=\"subtle\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":ctutils-v0_4_7.license" ]
+  applicable_licenses = [ ":ctutils-v0_4_8.license" ]
 }
 
 license("darling-v0_20_11.license") {
@@ -8131,7 +8131,7 @@ rustc_library("digest-v0_11_3") {
   deps += [ ":block-buffer-v0_12_1" ]
   deps += [ ":const-oid-v0_10_2" ]
   deps += [ ":crypto-common-v0_2_2" ]
-  deps += [ ":ctutils-v0_4_7" ]
+  deps += [ ":ctutils-v0_4_8" ]
 
   rustenv = []
 
@@ -20600,7 +20600,7 @@ rustc_library("sec1-v0_8_1") {
   deps = []
   deps += [ ":zeroize-v1_9_0" ]
   deps += [ ":base16ct-v1_0_0" ]
-  deps += [ ":ctutils-v0_4_7" ]
+  deps += [ ":ctutils-v0_4_8" ]
   deps += [ ":der-v0_8_3" ]
   deps += [ ":hybrid-array-v0_4_15" ]
   deps += [ ":serdect-v0_4_3" ]
@@ -25038,7 +25038,7 @@ rustc_library("universal-hash-v0_6_1") {
 
   deps = []
   deps += [ ":crypto-common-v0_2_2" ]
-  deps += [ ":ctutils-v0_4_7" ]
+  deps += [ ":ctutils-v0_4_8" ]
 
   rustenv = []
 
