@@ -75,7 +75,7 @@ The standard output will be a JSON object containing the global graph nodes, det
 }
 ```
 
-`max_stack_usage` includes `call_frame_overhead` for each function on the path. `is_lower_bound` is true if the stack usage could be higher than `max_stack_usage` because a function reachable from the entry function:
+`max_stack_usage` includes `call_frame_overhead` for each function on the path. On x86_64, the stack size of a function that makes no calls includes the 128-byte red zone below the stack pointer, which such a function may use without moving the stack pointer, and which `.stack_sizes` leaves out; the file doesn't say whether the function does, so the worst case is assumed. `is_lower_bound` is true if the stack usage could be higher than `max_stack_usage` because a function reachable from the entry function:
 
 *   is recursive (`cycles`, `has_cycles`). Each function of a recursive cycle is counted once.
 *   has no stack size entry (`unknown_stack_sizes`), and is counted as 0. Clang omits stack sizes for functions with dynamically sized stack objects. A function's entry is the one at its address.
@@ -101,7 +101,7 @@ The tool operates in three main phases:
 *   **Graph Construction**:
     *   Nodes are created for each function address.
     *   Edges are added for direct calls and resolved indirect calls (using type ID mappings).
-    *   Stack sizes are associated with each node from the `llvm-readelf` data.
+    *   Stack sizes are associated with each node from the `llvm-readelf` data. On x86_64, a function that makes no calls gets the 128-byte red zone added, since `.stack_sizes` doesn't count it.
 
 ### 2. Analysis
 

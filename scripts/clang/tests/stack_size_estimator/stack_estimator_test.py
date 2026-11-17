@@ -604,13 +604,41 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
             {"entry_functions": ["main"]}, records, sizes, "x86_64"
         )
         self.assertEqual(res["call_frame_overhead"], 8)
-        self.assertEqual(res["entry_functions"][0]["max_stack_usage"], 64)
+        # main 16 + 8, f 32 + 8 + 128 for the red zone, as f makes no calls.
+        self.assertEqual(res["entry_functions"][0]["max_stack_usage"], 192)
         res = self.estimate(
             {"entry_functions": ["main"], "call_frame_overhead": 0},
             records,
             sizes,
             "x86_64",
         )
+        self.assertEqual(res["entry_functions"][0]["max_stack_usage"], 176)
+
+    def test_red_zone(self) -> None:
+        # On x86_64, a function that makes no calls may use the 128-byte red
+        # zone, which .stack_sizes leaves out. A function that calls anything,
+        # even an uninstrumented function (address 0) or through a pointer,
+        # can't, and other architectures have no red zone.
+        records = [
+            _func(1, "main", [2, 3, 4]),
+            _func(2, "leaf"),
+            _func(3, "calls_external", [0]),
+            _func(4, "calls_indirect", indirect=[0x1234]),
+        ]
+        sizes = [
+            ("main", 16),
+            ("leaf", 32),
+            ("calls_external", 32),
+            ("calls_indirect", 32),
+        ]
+        config = {"entry_functions": ["main"], "call_frame_overhead": 0}
+        res = self.estimate(config, records, sizes, "x86_64")
+        self.assertEqual(res["nodes"][2]["stack"], 160)
+        self.assertEqual(res["nodes"][3]["stack"], 32)
+        self.assertEqual(res["nodes"][4]["stack"], 32)
+        self.assertEqual(res["entry_functions"][0]["max_stack_usage"], 176)
+        res = self.estimate(config, records, sizes, "aarch64")
+        self.assertEqual(res["nodes"][2]["stack"], 32)
         self.assertEqual(res["entry_functions"][0]["max_stack_usage"], 48)
 
     def test_ambiguous_entry_function(self) -> None:

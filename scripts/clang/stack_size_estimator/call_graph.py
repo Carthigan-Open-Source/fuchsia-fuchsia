@@ -26,6 +26,14 @@ _CALL_FRAME_OVERHEAD = {
     "i386": 4,
 }
 
+# Bytes below the stack pointer that the ABI lets a function use without
+# moving the stack pointer. Only a function that makes no calls can use them
+# (a call would overwrite them), and the compiler leaves them out of the
+# frame size it reports in .stack_sizes for such a function.
+_RED_ZONE = {
+    "x86_64": 128,
+}
+
 
 def get_arch(data: JsonData) -> str:
     """Returns the architecture name that llvm-readelf printed, or ""."""
@@ -185,6 +193,7 @@ def _register_vertices(
     excluded_addrs: set[Address],
 ) -> None:
     """Registers function vertices and their stack sizes."""
+    red_zone = _RED_ZONE.get(get_arch(data), 0)
     for entry in data.get("CallGraph", []):
         func = entry.get("Function", {})
         addr = func.get("Address")
@@ -204,6 +213,15 @@ def _register_vertices(
         # Clang does not emit one for functions with dynamically sized
         # stack objects.
         stack_usage = stack_sizes.get(addr)
+        # A function that makes no calls at all may keep its frame in
+        # the red zone, below the stack pointer, where .stack_sizes
+        # doesn't count it. There is no way to tell from the file
+        # whether it does, so assume the worst case.
+        is_leaf = not func.get("DirectCallees") and not func.get(
+            "IndirectTypeIDs"
+        )
+        if stack_usage is not None and is_leaf:
+            stack_usage += red_zone
 
         call_graph.add_vertex(addr)
         function_info_map[addr] = {
