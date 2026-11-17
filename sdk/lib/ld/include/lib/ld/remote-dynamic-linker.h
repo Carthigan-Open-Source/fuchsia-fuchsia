@@ -5,6 +5,7 @@
 #ifndef LIB_LD_REMOTE_DYNAMIC_LINKER_H_
 #define LIB_LD_REMOTE_DYNAMIC_LINKER_H_
 
+#include <lib/elfldltl/init-fini.h>
 #include <lib/zx/vmar.h>
 
 #include <algorithm>
@@ -424,12 +425,10 @@ class RemoteDynamicLinker {
   // initial_modules list, each giving the iterator into `.modules()` for that
   // initial module's place in the load order.  The modules() list is complete,
   // remote_abi() has been initialized, and abi_stub_module() can be used.
-  template <class Diagnostics, typename GetDep>
+  template <class Diagnostics, elfldltl::InvocableAsR<GetDepResult(Soname)> GetDep>
   std::optional<InitResult> Init(Diagnostics& diag, InitModuleList initial_modules,
                                  GetDep&& get_dep,
                                  std::optional<elfldltl::ElfMachine> machine = Machine) {
-    static_assert(std::is_invocable_r_v<GetDepResult, GetDep, Soname>);
-
     assert(abi_stub_);
 
     assert(!initial_modules.empty());

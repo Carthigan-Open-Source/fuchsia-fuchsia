@@ -11,6 +11,7 @@
 #include <lib/fit/result.h>
 
 #include <algorithm>
+#include <concepts>
 #include <type_traits>
 #include <vector>
 
@@ -137,7 +138,7 @@ class RemoteLoadModule : public RemoteLoadModuleBase<Elf> {
       Zygote == RemoteLoadZygote::kYes,          //
       elfldltl::SegmentWithVmo::CopySegmentVmo,  //
       elfldltl::SegmentWithVmo::NoCopySegmentVmo>;
-  static_assert(std::is_base_of_v<SegmentVmo, Loader::SegmentVmo<LoadInfo>>);
+  static_assert(std::derived_from<Loader::SegmentVmo<LoadInfo>, SegmentVmo>);
 
   RemoteLoadModule() = default;
 

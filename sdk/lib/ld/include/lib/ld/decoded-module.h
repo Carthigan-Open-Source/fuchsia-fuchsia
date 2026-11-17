@@ -12,6 +12,7 @@
 
 #include <bit>
 #include <concepts>
+#include <ranges>
 #include <type_traits>
 
 #include "abi.h"
@@ -309,8 +310,8 @@ class DecodedModule : public DecodedModuleBase {
   // used in the initial DecodeDynamic that also discovers DT_STRTAB et al.
   // The offsets can later be converted using ReifyNeeded (see below).
   template <class Container>
+    requires std::same_as<typename Container::value_type, size_type>
   static constexpr auto MakeNeededObserver(Container& needed_offsets) {
-    static_assert(std::is_same_v<size_type, typename Container::value_type>);
     return NeededObserver<Container>{needed_offsets};
   }
 
@@ -345,10 +346,10 @@ class DecodedModule : public DecodedModuleBase {
   // a bad entry was diagnosed, or there was an allocation failure.  If the
   // Diagnostics object returned true for a bad entry, that entry is just
   // omitted from the container it's success even with an empty container.
-  template <template <typename> class Container, class Diagnostics, class Offsets>
+  template <template <typename> class Container, class Diagnostics,
+            std::ranges::sized_range Offsets>
+    requires std::same_as<std::ranges::range_value_t<Offsets>, size_type>
   constexpr std::optional<Container<Soname>> ReifyNeeded(Diagnostics& diag, Offsets&& offsets) {
-    using OffsetType = std::decay_t<Offsets>::value_type;
-    static_assert(std::is_same_v<size_type, OffsetType>);
     std::optional<Container<Soname>> needed{std::in_place};
     if (!needed->reserve(diag, kNeededFail, offsets.size())) [[unlikely]] {
       return std::nullopt;

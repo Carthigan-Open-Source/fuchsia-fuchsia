@@ -258,9 +258,8 @@ constexpr std::input_iterator auto FindModuleByVaddr(
 // all the writable segment data in the module, excluding the RELRO region.
 // This covers all the module's global (and static) variables (excluding TLS)
 // that could hold root pointers for GC or leak detection, for example.
-constexpr bool OnModuleWritableSegments(const auto& module,
-                                        std::invocable<std::span<std::byte>> auto&& callback) {
-  static_assert(std::is_invocable_r_v<bool, decltype(callback), std::span<std::byte>>);
+constexpr bool OnModuleWritableSegments(
+    const auto& module, elfldltl::InvocableAsR<bool(std::span<std::byte>)> auto&& callback) {
   auto on_segment = [load_bias = module.link_map.addr(), &callback](  //
                         uintptr_t start, size_t size) -> bool {
     std::byte* const data = reinterpret_cast<std::byte*>(start + load_bias);
