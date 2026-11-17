@@ -7,6 +7,7 @@
 #include <lib/async/cpp/task.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/component/incoming/cpp/service_member_watcher.h>
+#include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <lib/syslog/cpp/macros.h>
 
@@ -275,18 +276,23 @@ void Adb::StopUsbAdbImpl() {
   if (teardown) {
     teardown->Wait();
   }
-  // Mark matching sockets as closing and destroy their async::WaitMethod objects on |dispatcher_|
-  // before closing sockets on this thread, because async::WaitBase is single-threaded on
-  // |dispatcher_|.
-  libsync::Completion waits_canceled;
-  if (async::PostTask(dispatcher_, [this, &waits_canceled] {
-        begin_transport_socket_teardown(&transport_);
-        waits_canceled.Signal();
+  // Close transport sockets on |dispatcher_| because their async::WaitMethod objects and the
+  // socket lists are single-threaded on |dispatcher_|, falling back to the caller thread only if
+  // |dispatcher_| has already shut down.
+  libsync::Completion task_done;
+  bool closed_on_dispatcher = false;
+  if (async::PostTask(dispatcher_, [this, &closed_on_dispatcher,
+                                    signal_done = fit::defer([&] { task_done.Signal(); })] {
+        handle_offline(&transport_);
+        close_all_sockets(&transport_);
+        closed_on_dispatcher = true;
       }) == ZX_OK) {
-    waits_canceled.Wait();
+    task_done.Wait();
   }
-  handle_offline(&transport_);
-  close_all_sockets(&transport_);
+  if (!closed_on_dispatcher) {
+    handle_offline(&transport_);
+    close_all_sockets(&transport_);
+  }
   if (auto connection = transport_.connection()) {
     connection->Stop();
     transport_.SetConnection(nullptr);

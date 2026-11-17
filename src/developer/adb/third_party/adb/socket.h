@@ -19,13 +19,10 @@
 
 #include <stddef.h>
 
-#include <atomic>
 #include <deque>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 
 #if 0
 #include "adb_unique_fd.h"
@@ -52,7 +49,7 @@ struct asocket {
   /* flag: set when the socket's peer has closed
    * but packets are still queued for delivery
    */
-  std::atomic<bool> closing = false;
+  bool closing = false;
 
   // flag: set when the socket failed to write, so the socket will not wait to
   // write packets and close directly.
@@ -106,7 +103,14 @@ struct asocket {
   zx::socket zx_socket;
   void OnIncomingSocketWritable(async_dispatcher_t* dispatcher, async::WaitBase* wait,
                                 zx_status_t status, const zx_packet_signal_t* signal);
-  std::optional<async::WaitMethod<asocket, &asocket::OnIncomingSocketWritable>> incoming_wait;
+  void OnOutgoingSocketReadable(async_dispatcher_t* dispatcher, async::WaitBase* wait,
+                                zx_status_t status, const zx_packet_signal_t* signal);
+  async::WaitMethod<asocket, &asocket::OnIncomingSocketWritable> incoming_wait{
+      this, ZX_HANDLE_INVALID,
+      ZX_SOCKET_WRITABLE | ZX_SOCKET_WRITE_DISABLED | ZX_SOCKET_PEER_CLOSED};
+  async::WaitMethod<asocket, &asocket::OnOutgoingSocketReadable> outgoing_wait{
+      this, ZX_HANDLE_INVALID,
+      ZX_SOCKET_READABLE | ZX_SOCKET_PEER_WRITE_DISABLED | ZX_SOCKET_PEER_CLOSED};
 
   void* adb = nullptr;
 
@@ -122,18 +126,12 @@ struct asocket {
   // A temporary buffer used to hold a partially-read service string for smartsockets.
   std::string smart_socket_data;
 
-  std::thread outgoing_thrd;
   std::string name;
 };
-
-extern std::recursive_mutex& local_socket_list_lock;
 
 asocket* find_local_socket(unsigned local_id, unsigned remote_id);
 void install_local_socket(asocket* s);
 void remove_socket(asocket* s);
-void reap_closed_sockets();
-// Marks matching sockets as closing and destroys their dispatcher-bound waits.
-void begin_transport_socket_teardown(atransport* t);
 void close_all_sockets(atransport* t);
 
 void local_socket_ack(asocket* s, std::optional<int32_t> acked_bytes);

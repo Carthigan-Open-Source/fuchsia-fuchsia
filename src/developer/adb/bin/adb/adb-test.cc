@@ -1058,7 +1058,7 @@ TEST_F(AdbRealmTest, BidirectionalLargeWriteDoesNotDeadlockTest) {
             ZX_OK);
 
   // Write "pong" before draining any input, proving local_socket_enqueue() returned without
-  // holding local_socket_list_lock or emitting an early A_OKAY.
+  // blocking |dispatcher_| or emitting an early A_OKAY.
   fake_driver_.ExpectQueueTx(0, {
                                     .msg =
                                         {
@@ -1170,9 +1170,8 @@ TEST_F(AdbRealmTest, ResetClosesOpenServiceSocketsTest) {
                                                      zx::deadline_after(zx::sec(5)), &signals),
             ZX_OK);
 
-  // Resetting adb while a service socket has a pending write wait must cancel the wait on
-  // |dispatcher_|, close adb's end of the socket, and join its outgoing read thread so no stale
-  // A_WRTE/A_CLSE packets leak into the next session.
+  // Resetting adb while a service socket has pending waits must cancel the waits on |dispatcher_|
+  // and close adb's end of the socket so no stale A_WRTE/A_CLSE packets leak into the next session.
   fake_driver_.ExpectStart();
   EXPECT_EQ(dev_ptr_->Reset(), ZX_OK);
 
@@ -1291,6 +1290,70 @@ TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
   EXPECT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_PEER_CLOSED,
                                                      zx::deadline_after(zx::sec(5)), &observed),
             ZX_OK);
+}
+
+TEST_F(AdbRealmTest, ServiceOutputBeforeCloseTest) {
+  ASSERT_TRUE(realm_.has_value());
+  auto provider = realm_->component().Connect<fuchsia::hardware::adb::Provider>();
+  zx::socket server, client;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+
+  provider->ConnectToService(std::move(server), "",
+                             [&](fuchsia::hardware::adb::Provider_ConnectToService_Result result) {
+                               EXPECT_FALSE(result.is_err());
+                               QuitLoop();
+                             });
+
+  RunLoop();
+  dev_ptr_->SetServiceSocket(std::move(client));
+
+  // The service writes its output and closes its end before adb reads anything, like a shell
+  // command that exits right away. adb must forward the output before closing the stream.
+  uint8_t output[] = {'b', 'y', 'e', '\n'};
+  size_t actual = 0;
+  ASSERT_EQ(service_provider_ptr_->socket().write(0, output, sizeof(output), &actual), ZX_OK);
+  ASSERT_EQ(actual, sizeof(output));
+  service_provider_ptr_->socket().reset();
+
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg =
+                                        {
+                                            .command = A_OKAY,
+                                            .arg0 = 1,  // local-id
+                                            .arg1 = 1,  // remote-id
+                                            .data_length = 0,
+                                            .data_check = 0,
+                                            .magic = static_cast<uint32_t>(A_OKAY) ^ 0xffffffffu,
+                                        },
+                                    .payload = {},
+                                });
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg =
+                                        {
+                                            .command = A_WRTE,
+                                            .arg0 = 1,  // local-id
+                                            .arg1 = 1,  // remote-id
+                                            .data_length = sizeof(output),
+                                            .data_check = 0,
+                                            .magic = static_cast<uint32_t>(A_WRTE) ^ 0xffffffffu,
+                                        },
+                                    .payload = {},
+                                });
+  fake_driver_.ExpectQueueTx(0, std::vector<uint8_t>(output, output + sizeof(output)));
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg =
+                                        {
+                                            .command = A_CLSE,
+                                            .arg0 = 1,  // local-id
+                                            .arg1 = 1,  // remote-id
+                                            .data_length = 0,
+                                            .data_check = 0,
+                                            .magic = static_cast<uint32_t>(A_CLSE) ^ 0xffffffffu,
+                                        },
+                                    .payload = {},
+                                });
+  fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', '\0'});
+  fake_driver_.WaitForExpectations();
 }
 
 namespace {

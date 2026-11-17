@@ -30,7 +30,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <mutex>
 #include <regex>
 #include <string>
 #include <vector>
@@ -42,7 +41,6 @@
 
 using namespace std::chrono_literals;
 
-std::recursive_mutex& local_socket_list_lock = *new std::recursive_mutex();
 static unsigned local_socket_next_id = 1;
 
 static auto& local_socket_list = *new std::vector<asocket*>();
@@ -59,7 +57,6 @@ static auto& local_socket_closing_list = *new std::vector<asocket*>();
 asocket* find_local_socket(unsigned local_id, unsigned peer_id) {
   asocket* result = nullptr;
 
-  std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
   for (asocket* s : local_socket_list) {
     if (s->id != local_id) {
       continue;
@@ -73,7 +70,7 @@ asocket* find_local_socket(unsigned local_id, unsigned peer_id) {
   return result;
 }
 
-static void install_local_socket_locked(asocket* s) {
+void install_local_socket(asocket* s) {
   s->id = local_socket_next_id++;
 
   // Socket ids should never be 0.
@@ -85,31 +82,20 @@ static void install_local_socket_locked(asocket* s) {
   local_socket_list.push_back(s);
 }
 
-void install_local_socket(asocket* s) {
-  reap_closed_sockets();
-  std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
-  install_local_socket_locked(s);
-}
-
 void remove_socket(asocket* s) {
-  std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
   std::erase(local_socket_list, s);
   std::erase(local_socket_closing_list, s);
 }
 
-// Caller must have already removed |s| from the socket lists and must not hold
-// |local_socket_list_lock|, because joining |outgoing_thrd| may wait for an in-flight read to
-// acquire |local_socket_list_lock|.
+// Caller must have already removed |s| from the socket lists.
 static void local_socket_destroy(asocket* s) {
   int exit_on_close = s->exit_on_close;
 
   FX_LOGS(DEBUG) << "LS(" << s->id << "): destroying fde.";  // fd=" << s->fd;
   // deferred_close(fdevent_release(s->fde));
 
-  s->incoming_wait.reset();
-  if (s->outgoing_thrd.joinable()) {
-    s->outgoing_thrd.join();
-  }
+  s->incoming_wait.Cancel();
+  s->outgoing_wait.Cancel();
   release_service_socket(s);
   delete s;
 
@@ -119,76 +105,27 @@ static void local_socket_destroy(asocket* s) {
   }
 }
 
-// Sockets closed on their own outgoing read thread or while queued incoming writes are still
-// flushing are parked on |local_socket_closing_list|. Only the single-threaded ADB packet
-// dispatcher (or close_all_sockets() after dispatcher teardown) joins |outgoing_thrd| and deletes
-// |asocket|.
-// TODO: Consider replacing outgoing_thrd with async::Wait on dispatcher_ to drop
-// ZX_USER_SIGNAL_0, reap_closed_sockets(), and cross-thread socket locking.
-void reap_closed_sockets() {
-  std::vector<asocket*> reaped;
-  {
-    std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
-    auto it = local_socket_closing_list.begin();
-    while (it != local_socket_closing_list.end()) {
-      asocket* s = *it;
-      if (std::this_thread::get_id() != s->outgoing_thrd.get_id() &&
-          (s->has_write_error || s->packet_queue.empty())) {
-        it = local_socket_closing_list.erase(it);
-        reaped.push_back(s);
-      } else {
-        ++it;
-      }
-    }
-  }
-
-  for (asocket* s : reaped) {
-    local_socket_destroy(s);
-  }
-}
-
-void begin_transport_socket_teardown(atransport* t) {
-  std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
+void close_all_sockets(atransport* t) {
+  std::vector<asocket*> to_destroy;
   auto matches_transport = [t](const asocket* s) {
     return s->transport == t || (s->peer && s->peer->transport == t);
   };
   for (auto* list : {&local_socket_list, &local_socket_closing_list}) {
-    for (asocket* s : *list) {
+    auto it = list->begin();
+    while (it != list->end()) {
+      asocket* s = *it;
       if (matches_transport(s)) {
-        s->closing.store(true, std::memory_order_release);
-        s->incoming_wait.reset();
-      }
-    }
-  }
-}
-
-void close_all_sockets(atransport* t) {
-  std::vector<asocket*> to_destroy;
-  {
-    std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
-    auto matches_transport = [t](const asocket* s) {
-      return s->transport == t || (s->peer && s->peer->transport == t);
-    };
-    for (auto* list : {&local_socket_list, &local_socket_closing_list}) {
-      auto it = list->begin();
-      while (it != list->end()) {
-        asocket* s = *it;
-        if (matches_transport(s)) {
-          if (s->peer) {
-            s->peer->peer = nullptr;
-            s->peer->close(s->peer);
-            s->peer = nullptr;
-          }
-          s->closing.store(true, std::memory_order_release);
-          s->packet_queue.clear();
-          if (s->zx_socket.is_valid()) {
-            s->zx_socket.signal(0, ZX_USER_SIGNAL_0);
-          }
-          it = list->erase(it);
-          to_destroy.push_back(s);
-        } else {
-          ++it;
+        if (s->peer) {
+          s->peer->peer = nullptr;
+          s->peer->close(s->peer);
+          s->peer = nullptr;
         }
+        s->closing = true;
+        s->packet_queue.clear();
+        it = list->erase(it);
+        to_destroy.push_back(s);
+      } else {
+        ++it;
       }
     }
   }
@@ -261,76 +198,47 @@ static SocketFlushResult local_socket_flush_incoming(asocket* s) {
   }
 
   // If we sent the last packet of a closing socket, we can now destroy it.
-  if (s->closing.load(std::memory_order_acquire) && !fd_full) {
-    if (s->incoming_wait.has_value()) {
-      s->incoming_wait->Cancel();
-    }
+  if (s->closing && !fd_full) {
+    s->incoming_wait.Cancel();
     return SocketFlushResult::Destroyed;
   }
 
   if (fd_full) {
     async_dispatcher_t* dispatcher =
         s->adb ? static_cast<adb::AdbBase*>(s->adb)->dispatcher() : nullptr;
-    if (!s->incoming_wait.has_value() && s->zx_socket.is_valid()) {
-      s->incoming_wait.emplace(
-          s, s->zx_socket.get(),
-          ZX_SOCKET_WRITABLE | ZX_SOCKET_WRITE_DISABLED | ZX_SOCKET_PEER_CLOSED);
-    }
-    if (!dispatcher || !s->incoming_wait.has_value()) {
+    if (!dispatcher || !s->zx_socket.is_valid()) {
       FX_LOGS(ERROR) << "LS(" << s->id << "): dropping " << s->packet_queue.size()
-                     << " queued bytes without an active write wait";
+                     << " queued bytes without a dispatcher";
       s->packet_queue.clear();
       s->has_write_error = true;
-      return s->closing.load(std::memory_order_acquire) ? SocketFlushResult::Destroyed
-                                                        : SocketFlushResult::Completed;
+      return s->closing ? SocketFlushResult::Destroyed : SocketFlushResult::Completed;
     }
-    if (!s->incoming_wait->is_pending()) {
-      zx_status_t wait_status = s->incoming_wait->Begin(dispatcher);
+    if (!s->incoming_wait.is_pending()) {
+      if (s->incoming_wait.object() == ZX_HANDLE_INVALID) {
+        s->incoming_wait.set_object(s->zx_socket.get());
+      }
+      zx_status_t wait_status = s->incoming_wait.Begin(dispatcher);
       if (wait_status != ZX_OK) {
         FX_LOGS(ERROR) << "LS(" << s->id << "): failed to wait for writable socket (" << wait_status
                        << "), dropping " << s->packet_queue.size() << " queued bytes";
         s->packet_queue.clear();
         s->has_write_error = true;
-        return s->closing.load(std::memory_order_acquire) ? SocketFlushResult::Destroyed
-                                                          : SocketFlushResult::Completed;
+        return s->closing ? SocketFlushResult::Destroyed : SocketFlushResult::Completed;
       }
     }
     return SocketFlushResult::TryAgain;
   }
 
-  if (s->incoming_wait.has_value()) {
-    s->incoming_wait->Cancel();
-  }
+  s->incoming_wait.Cancel();
   return SocketFlushResult::Completed;
 }
 
 zx_status_t local_socket_read(asocket* s, void* buffer, size_t len, size_t* actual) {
   *actual = 0;
-  if (s->closing.load(std::memory_order_acquire)) {
+  if (s->closing) {
     return ZX_ERR_CANCELED;
   }
   if (s->zx_socket.is_valid()) {
-    zx_signals_t pending = 0;
-    zx_status_t status = s->zx_socket.wait_one(
-        ZX_SOCKET_READABLE | ZX_SOCKET_PEER_CLOSED | ZX_USER_SIGNAL_0,
-        zx::deadline_after(zx::sec(1)), &pending);
-    if (status != ZX_OK) {
-      if (status == ZX_ERR_TIMED_OUT) {
-        FX_LOGS(DEBUG) << "LS(" << s->id << "): read timed out";
-      } else {
-        FX_LOGS(ERROR) << "LS(" << s->id << "): read socket wait failed" << status;
-      }
-      return status;
-    }
-
-    if (s->closing.load(std::memory_order_acquire) || (pending & ZX_USER_SIGNAL_0)) {
-      return ZX_ERR_CANCELED;
-    }
-
-    if (pending & ZX_SOCKET_PEER_CLOSED) {
-      return ZX_ERR_PEER_CLOSED;
-    }
-
     return s->zx_socket.read(0u, buffer, len, actual);
   }
 
@@ -340,6 +248,10 @@ zx_status_t local_socket_read(asocket* s, void* buffer, size_t len, size_t* actu
 
 // Returns false if the socket has been closed and destroyed as a side-effect of this function.
 static bool local_socket_flush_outgoing(asocket* s) {
+  if (s->closing) {
+    return false;
+  }
+
   const size_t max_payload = 1024;  // s->get_max_payload();
   apacket::payload_type data;
   data.resize(max_payload);
@@ -353,56 +265,49 @@ static bool local_socket_flush_outgoing(asocket* s) {
     if (status == ZX_ERR_CANCELED) {
       return false;
     }
-    if (status == ZX_ERR_SHOULD_WAIT || status == ZX_ERR_TIMED_OUT) {
+    if (status == ZX_ERR_SHOULD_WAIT) {
       return true;
     }
   }
 
-  {
-    std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
-    if (s->closing.load(std::memory_order_acquire)) {
-      return false;
+  /* r = 0 or unhandled error */
+  if (r == 0) {
+    is_eof = 1;
+    FX_LOGS(WARNING) << "LS(" << s->id << "): socket read eof. status - " << status << ", r - "
+                     << r;
+  }
+  FX_LOGS(DEBUG) << "LS(" << s->id << "): " /* fd=" << s->fd */ << "post avail loop. r=" << r
+                 << " is_eof=" << is_eof;
+
+  if (r > 0 && s->peer) {
+    data.resize(r);
+
+    // s->peer->enqueue() may call s->close() and free s,
+    // so save variables for debug printing below.
+    unsigned saved_id = s->id;
+    // int saved_fd = s->fd;
+
+    if (s->available_send_bytes) {
+      *s->available_send_bytes -= data.size();
     }
 
-    /* r = 0 or unhandled error */
-    if (r == 0) {
-      is_eof = 1;
-      FX_LOGS(WARNING) << "LS(" << s->id << "): socket read eof. status - " << status << ", r - "
-                       << r;
-    }
-    FX_LOGS(DEBUG) << "LS(" << s->id << "): " /* fd=" << s->fd */ << "post avail loop. r=" << r
-                   << " is_eof=" << is_eof;
+    static uint32_t cnt = 0;
+    static size_t total = 0;
+    total += data.size();
+    FX_LOGS(DEBUG) << "[" << cnt++ << "]LS(" << saved_id << "): Send " << data.size() << "total "
+                   << total;
+    int enqueue_result = s->peer->enqueue(s->peer, std::move(data));
+    FX_LOGS(DEBUG) << "LS(" << saved_id
+                   << "): " /* fd=" << saved_fd*/ << "post peer->enqueue(). r=" << enqueue_result;
 
-    if (r > 0 && s->peer) {
-      data.resize(r);
-
-      // s->peer->enqueue() may call s->close() and free s,
-      // so save variables for debug printing below.
-      unsigned saved_id = s->id;
-      // int saved_fd = s->fd;
-
-      if (s->available_send_bytes) {
-        *s->available_send_bytes -= data.size();
+    if (s->available_send_bytes) {
+      if (*s->available_send_bytes <= 0) {
+        // zxlogf(INFO, "LS(%u): send buffer full (%" PRId64 ")", saved_id,
+        // *s->available_send_bytes); fdevent_del(s->fde, FDE_READ);
       }
-
-      static uint32_t cnt = 0;
-      static size_t total = 0;
-      total += data.size();
-      FX_LOGS(DEBUG) << "[" << cnt++ << "]LS(" << saved_id << "): Send " << data.size() << "total "
-                     << total;
-      int enqueue_result = s->peer->enqueue(s->peer, std::move(data));
-      FX_LOGS(DEBUG) << "LS(" << saved_id
-                     << "): " /* fd=" << saved_fd*/ << "post peer->enqueue(). r=" << enqueue_result;
-
-      if (s->available_send_bytes) {
-        if (*s->available_send_bytes <= 0) {
-          // zxlogf(INFO, "LS(%u): send buffer full (%" PRId64 ")", saved_id,
-          // *s->available_send_bytes); fdevent_del(s->fde, FDE_READ);
-        }
-      } else {
-        FX_LOGS(DEBUG) << "LS(" << saved_id << "): acks not deferred, blocking";
-        // fdevent_del(s->fde, FDE_READ);
-      }
+    } else {
+      FX_LOGS(DEBUG) << "LS(" << saved_id << "): acks not deferred, blocking";
+      // fdevent_del(s->fde, FDE_READ);
     }
   }
 
@@ -421,19 +326,31 @@ void asocket::OnIncomingSocketWritable(async_dispatcher_t* dispatcher, async::Wa
   if (status != ZX_OK) {
     return;
   }
-  std::unique_lock<std::recursive_mutex> lock(local_socket_list_lock);
-  if (closing.load(std::memory_order_acquire) && (has_write_error || packet_queue.empty())) {
+  if (closing && (has_write_error || packet_queue.empty())) {
     return;
   }
   if (local_socket_flush_incoming(this) == SocketFlushResult::Destroyed) {
-    lock.unlock();
     close(this);
   }
 }
 
+void asocket::OnOutgoingSocketReadable(async_dispatcher_t* dispatcher, async::WaitBase* wait,
+                                       zx_status_t status, const zx_packet_signal_t* signal) {
+  if (status != ZX_OK || closing) {
+    return;
+  }
+  if (!local_socket_flush_outgoing(this)) {
+    return;
+  }
+  if (!outgoing_wait.is_pending()) {
+    if (outgoing_wait.Begin(dispatcher) != ZX_OK) {
+      close(this);
+    }
+  }
+}
+
 static int local_socket_enqueue(asocket* s, apacket::payload_type data) {
-  std::unique_lock<std::recursive_mutex> lock(local_socket_list_lock);
-  if (s->closing.load(std::memory_order_acquire) || (s->transport && !s->transport->online)) {
+  if (s->closing || (s->transport && !s->transport->online)) {
     return -1;
   }
   FX_LOGS(DEBUG) << "LS(" << s->id << "): enqueue " << data.size();
@@ -449,7 +366,6 @@ static int local_socket_enqueue(asocket* s, apacket::payload_type data) {
 
   switch (local_socket_flush_incoming(s)) {
     case SocketFlushResult::Destroyed:
-      lock.unlock();
       s->close(s);
       return -1;
     case SocketFlushResult::TryAgain:
@@ -460,10 +376,17 @@ static int local_socket_enqueue(asocket* s, apacket::payload_type data) {
 }
 
 static void local_socket_ready(asocket* s) {
-  /* far side is ready for data, pay attention to
-     readable events */
-  FX_LOGS(DEBUG) << "This part is not implemented";
-  // fdevent_add(s->fde, FDE_READ);
+  if (s->closing || !s->zx_socket.is_valid() || s->outgoing_wait.is_pending()) {
+    return;
+  }
+  if (s->outgoing_wait.object() == ZX_HANDLE_INVALID) {
+    s->outgoing_wait.set_object(s->zx_socket.get());
+  }
+  async_dispatcher_t* dispatcher =
+      s->adb ? static_cast<adb::AdbBase*>(s->adb)->dispatcher() : nullptr;
+  if (!dispatcher || s->outgoing_wait.Begin(dispatcher) != ZX_OK) {
+    s->close(s);
+  }
 }
 
 struct ClosingSocket {
@@ -522,46 +445,35 @@ static void deferred_close(/*unique_fd fd*/) {
 
 static void local_socket_close(asocket* s) {
   FX_LOGS(DEBUG) << "entered local_socket_close. LS(" << s->id << ")";  // fd=" << s->fd;
-  bool destroy_now = false;
-  {
-    std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
-    if (s->peer) {
-      FX_LOGS(DEBUG) << "LS(" << s->id << "): closing peer. peer->id=" << s->peer->id;
-      // << " peer->fd=" << s->peer->fd;
-      /* Note: it's important to call shutdown before disconnecting from
-       * the peer, this ensures that remote sockets can still get the id
-       * of the local socket they're connected to, to send a CLOSE()
-       * protocol event. */
-      if (s->peer->shutdown) {
-        s->peer->shutdown(s->peer);
-      }
-      s->peer->peer = nullptr;
-      s->peer->close(s->peer);
-      s->peer = nullptr;
+  if (s->peer) {
+    FX_LOGS(DEBUG) << "LS(" << s->id << "): closing peer. peer->id=" << s->peer->id;
+    // << " peer->fd=" << s->peer->fd;
+    /* Note: it's important to call shutdown before disconnecting from
+     * the peer, this ensures that remote sockets can still get the id
+     * of the local socket they're connected to, to send a CLOSE()
+     * protocol event. */
+    if (s->peer->shutdown) {
+      s->peer->shutdown(s->peer);
     }
-
-    s->closing.store(true, std::memory_order_release);
-    if (s->zx_socket.is_valid()) {
-      s->zx_socket.signal(0, ZX_USER_SIGNAL_0);
-    }
-
-    const bool pending_flush = !s->has_write_error && !s->packet_queue.empty() &&
-                               s->incoming_wait.has_value() && s->incoming_wait->is_pending();
-    if (std::this_thread::get_id() == s->outgoing_thrd.get_id() || pending_flush) {
-      if (std::erase(local_socket_list, s) > 0) {
-        FX_LOGS(DEBUG) << "LS(" << s->id << "): put on socket_closing_list";
-        local_socket_closing_list.push_back(s);
-      }
-      return;
-    }
-
-    destroy_now = (std::erase(local_socket_list, s) > 0) ||
-                  (std::erase(local_socket_closing_list, s) > 0);
+    s->peer->peer = nullptr;
+    s->peer->close(s->peer);
+    s->peer = nullptr;
   }
 
-  if (destroy_now) {
+  s->outgoing_wait.Cancel();
+
+  if (s->closing || s->has_write_error || s->packet_queue.empty() ||
+      !s->incoming_wait.is_pending()) {
+    s->closing = true;
+    remove_socket(s);
     local_socket_destroy(s);
+    return;
   }
+
+  s->closing = true;
+  remove_socket(s);
+  FX_LOGS(DEBUG) << "LS(" << s->id << "): put on socket_closing_list";
+  local_socket_closing_list.push_back(s);
 }
 
 #if 0
@@ -629,17 +541,6 @@ void local_socket_ack(asocket* s, std::optional<int32_t> acked_bytes) {
     FX_LOGS(DEBUG) << "LS(" << s->id << ") received ack";
     s->ready(s);
   }
-}
-
-void local_outgoing_thread(asocket* s) {
-  const unsigned id = s->id;
-  FX_LOGS(DEBUG) << "LS(" << id << ") Starting outgoing thread";
-  while (!s->closing.load(std::memory_order_acquire)) {
-    if (!local_socket_flush_outgoing(s)) {
-      break;
-    }
-  }
-  FX_LOGS(DEBUG) << "LS(" << id << ") Exiting outgoing thread";
 }
 
 asocket* create_local_socket(/*unique_fd ufd*/) {
@@ -728,8 +629,6 @@ asocket* create_local_service_socket(std::string_view name, atransport* transpor
     return nullptr;
   }
 
-  reap_closed_sockets();
-  std::lock_guard<std::recursive_mutex> lock(local_socket_list_lock);
   if (!transport->online) {
     return nullptr;
   }
@@ -743,12 +642,11 @@ asocket* create_local_service_socket(std::string_view name, atransport* transpor
   s->adb = static_cast<adb::AdbBase*>(adb_ctxt);
   s->name = name;
   s->zx_socket = std::move(service_socket.value());
-  s->incoming_wait.emplace(
-      s, s->zx_socket.get(),
-      ZX_SOCKET_WRITABLE | ZX_SOCKET_WRITE_DISABLED | ZX_SOCKET_PEER_CLOSED);
+  s->incoming_wait.set_object(s->zx_socket.get());
+  s->outgoing_wait.set_object(s->zx_socket.get());
   s->newline_replace = newline_replace(name);
 
-  install_local_socket_locked(s);
+  install_local_socket(s);
   FX_LOGS(DEBUG) << "LS(" << s->id << "): bound to " << name;
 
   if (((name.rfind("root:", 0) == 0) && getuid() != 0) ||
@@ -758,7 +656,6 @@ asocket* create_local_service_socket(std::string_view name, atransport* transpor
     s->exit_on_close = 1;
   }
 
-  s->outgoing_thrd = std::thread([s]() { local_outgoing_thread(s); });
   return s;
 }
 
