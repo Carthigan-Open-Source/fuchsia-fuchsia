@@ -67,6 +67,7 @@ class FuseTest : public ::testing::Test {
 
   void TearDown() override {
     if (base_dir_) {
+      EXPECT_TRUE(fork_helper_.KillChildren());
       if (umount2(GetMountDir().c_str(), MNT_DETACH) != 0) {
         FAIL() << "Unable to umount: " << strerror(errno);
       }
@@ -83,7 +84,7 @@ class FuseTest : public ::testing::Test {
     }
   }
 
-  std::string GetMountDir() { return *base_dir_ + "/merge"; }
+  std::string GetMountDir() { return base_dir_->path() + "/merge"; }
 
   testing::AssertionResult MkDir(const std::string& directory) {
     if (mkdir(directory.c_str(), 0700) != 0) {
@@ -99,18 +100,18 @@ class FuseTest : public ::testing::Test {
              << "Unable to find fuse binary at: " << GetOverlayFsPath() << "(set OVERLAYFS_PATH)";
     }
 
-    std::string base_dir = "/tmp/fuse_base_dir_XXXXXX";
-    if (mkdtemp(const_cast<char*>(base_dir.c_str())) == nullptr) {
+    test_helper::ScopedTempDir base_dir;
+    if (base_dir.path().empty()) {
       return testing::AssertionFailure()
              << "Unable to create temporary directory: " << strerror(errno);
     }
-    std::string lowerdir = base_dir + "/lower";
+    std::string lowerdir = base_dir.path() + "/lower";
     OK_OR_RETURN(MkDir(lowerdir));
-    std::string upperdir = base_dir + "/upper";
+    std::string upperdir = base_dir.path() + "/upper";
     OK_OR_RETURN(MkDir(upperdir));
-    std::string workdir = base_dir + "/work";
+    std::string workdir = base_dir.path() + "/work";
     OK_OR_RETURN(MkDir(workdir));
-    std::string mergedir = base_dir + "/merge";
+    std::string mergedir = base_dir.path() + "/merge";
     OK_OR_RETURN(MkDir(mergedir));
     std::string witness_name = "witness";
     {
@@ -132,7 +133,7 @@ class FuseTest : public ::testing::Test {
     if (child_pid <= 0) {
       return testing::AssertionFailure() << "Unable to fork to start the fuse server process";
     }
-    base_dir_ = base_dir;
+    base_dir_ = std::move(base_dir);
 
     std::string witness = mergedir + "/" + witness_name;
     for (int i = 0; i < 100 && access(witness.c_str(), R_OK) != 0; ++i) {
@@ -145,7 +146,7 @@ class FuseTest : public ::testing::Test {
   }
 
   test_helper::ForkHelper fork_helper_;
-  std::optional<std::string> base_dir_;
+  std::optional<test_helper::ScopedTempDir> base_dir_;
 };
 
 class Node {
@@ -988,24 +989,24 @@ class FuseServerTest : public ::testing::Test {
     server_thread_.join();
 
     // Finally, we can gracefully unmount the FUSE server.
-    if (umount2(mount_dir_->c_str(), MNT_DETACH) != 0) {
+    if (umount2(mount_dir_->path().c_str(), MNT_DETACH) != 0) {
       FAIL() << "Unable to umount: " << strerror(errno);
     }
     mount_dir_.reset();
   }
 
  protected:
-  std::string GetMountDir() { return *mount_dir_; }
+  std::string GetMountDir() { return mount_dir_->path(); }
 
   testing::AssertionResult Mount(std::shared_ptr<FuseServer> server) {
-    std::string mount_dir = "/tmp/fuse_mount_dir_XXXXXX";
-    if (mkdtemp(const_cast<char*>(mount_dir.c_str())) == nullptr) {
+    test_helper::ScopedTempDir mount_dir;
+    if (mount_dir.path().empty()) {
       return testing::AssertionFailure()
              << "Unable to create temporary directory: " << strerror(errno);
     }
 
-    OK_OR_RETURN(server->Mount(mount_dir));
-    mount_dir_ = mount_dir;
+    OK_OR_RETURN(server->Mount(mount_dir.path()));
+    mount_dir_ = std::move(mount_dir);
     server_ = std::move(server);
 
     server_thread_ = std::thread([this] {
@@ -1017,7 +1018,7 @@ class FuseServerTest : public ::testing::Test {
   }
 
  private:
-  std::optional<std::string> mount_dir_;
+  std::optional<test_helper::ScopedTempDir> mount_dir_;
   std::shared_ptr<FuseServer> server_;
   std::thread server_thread_;
 };
@@ -1037,7 +1038,7 @@ TEST_F(FuseTest, Mount) { ASSERT_TRUE(Mount()); }
 TEST_F(FuseTest, Stats) {
   ASSERT_TRUE(Mount());
   std::string mounted_witness = GetMountDir() + "/witness";
-  std::string original_witness = *base_dir_ + "/lower/witness";
+  std::string original_witness = base_dir_->path() + "/lower/witness";
   fbl::unique_fd fd(open(mounted_witness.c_str(), O_RDONLY));
   ASSERT_TRUE(fd.is_valid());
   struct stat mounted_stats;

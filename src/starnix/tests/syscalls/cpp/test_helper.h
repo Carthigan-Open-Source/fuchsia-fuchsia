@@ -105,6 +105,11 @@ class ForkHelper {
   // the ForkHelper is destroyed.
   void KillChildrenOnDestroy();
 
+  // Sends SIGKILL to any remaining forked children, waits for all children, and returns
+  // testing::AssertionSuccess() if any already-exited children exited as expected and all
+  // remaining children were terminated by SIGKILL.
+  testing::AssertionResult KillChildren();
+
  private:
   std::vector<pid_t> child_pids_;
   bool wait_for_all_children_ = true;

@@ -284,6 +284,24 @@ TEST(TestHelperTest, KillChildrenOnDestroyHandlesExitedAndReapedChildren) {
   EXPECT_THAT(waitpid(running_child, &status, WNOHANG), SyscallFailsWithErrno(ECHILD));
 }
 
+TEST(TestHelperTest, KillChildrenExplicitlyKillsAndReapsChildren) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+
+  pid_t exited_child = helper.RunInForkedProcess([] { _exit(0); });
+  siginfo_t info = {};
+  ASSERT_THAT(HANDLE_EINTR(waitid(P_PID, exited_child, &info, WEXITED | WNOWAIT)),
+              SyscallSucceeds());
+
+  pid_t running_child = helper.RunInForkedProcess([] { pause(); });
+
+  EXPECT_TRUE(helper.KillChildren());
+
+  int status = 0;
+  EXPECT_THAT(waitpid(exited_child, &status, WNOHANG), SyscallFailsWithErrno(ECHILD));
+  EXPECT_THAT(waitpid(running_child, &status, WNOHANG), SyscallFailsWithErrno(ECHILD));
+}
+
 TEST(SyscallResultMatchersTest, SyscallResultIsOk) {
   fit::result<int> ok_result = fit::ok();
   EXPECT_THAT(ok_result, SyscallResultIsOk());

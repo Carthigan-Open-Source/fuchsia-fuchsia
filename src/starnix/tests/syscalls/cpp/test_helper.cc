@@ -128,11 +128,11 @@ std::vector<ForkResult> ForkHelper::WaitForChildrenInternal(bool no_hang) {
 
     if (WIFSTOPPED(wstatus)) {
       // A ptraced child reports stops to waitpid(..., 0) even without WUNTRACED. If
-      // KillChildrenOnDestroy is enabled, leave the still-living child in child_pids_ so
-      // ~ForkHelper() can kill and reap it; otherwise remove it so ~ForkHelper() does not block
-      // waiting for it again.
+      // KillChildrenOnDestroy is enabled or a non-blocking reap is running before killing
+      // children, leave the still-living child in child_pids_ so it can be killed and reaped;
+      // otherwise remove it so ~ForkHelper() does not block waiting for it again.
       if (it != child_pids_.end()) {
-        if (kill_children_on_destroy_) {
+        if (kill_children_on_destroy_ || no_hang) {
           ++it;
         } else {
           it = child_pids_.erase(it);
@@ -161,15 +161,30 @@ ForkHelper::ForkHelper() {
 }
 
 ForkHelper::~ForkHelper() {
-  auto reap_and_check = [this](bool no_hang) {
+  if (kill_children_on_destroy_) {
+    EXPECT_TRUE(KillChildren());
+  } else {
+    EXPECT_TRUE(WaitForChildren());
+  }
+}
+
+void ForkHelper::OnlyWaitForForkedChildren() { wait_for_all_children_ = false; }
+
+void ForkHelper::KillChildrenOnDestroy() { kill_children_on_destroy_ = true; }
+
+testing::AssertionResult ForkHelper::KillChildren() {
+  testing::AssertionResult final_result = testing::AssertionSuccess();
+  auto reap_and_check = [this, &final_result](bool no_hang) {
     for (const auto &result : WaitForChildrenInternal(no_hang)) {
-      // EXPECT_TRUE on the result directly will implicitly print failure details.
-      EXPECT_TRUE(result.determined_result);
+      if (result.determined_result != testing::AssertionSuccess()) {
+        final_result = result.determined_result;
+      }
     }
     return child_pids_.empty();
   };
 
-  if (kill_children_on_destroy_ && !reap_and_check(/*no_hang=*/true)) {
+  int previous_death_signum = death_signum_;
+  if (!reap_and_check(/*no_hang=*/true)) {
     for (pid_t pid : child_pids_) {
       EXPECT_THAT(kill(pid, SIGKILL), AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(ESRCH)));
     }
@@ -178,11 +193,9 @@ ForkHelper::~ForkHelper() {
 
   // Wait for all remaining children, and ensure none failed.
   reap_and_check(/*no_hang=*/false);
+  ExpectSignal(previous_death_signum);
+  return final_result;
 }
-
-void ForkHelper::OnlyWaitForForkedChildren() { wait_for_all_children_ = false; }
-
-void ForkHelper::KillChildrenOnDestroy() { kill_children_on_destroy_ = true; }
 
 void ForkHelper::ExpectSignal(int signum) { death_signum_ = signum; }
 
