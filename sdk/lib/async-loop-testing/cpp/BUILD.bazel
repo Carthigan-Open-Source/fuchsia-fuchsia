@@ -25,6 +25,7 @@ idk_cc_source_library(
     visibility = [
         "//sdk/lib/async_patterns/cpp/tests:__pkg__",
         "//src/lib/testing/loop_fixture:__pkg__",
+        "//src/media/audio/services/common:__pkg__",
         "//src/power/testing/system-integration/util:__pkg__",
         "//vendor/google:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]

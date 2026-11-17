@@ -165,6 +165,7 @@ idk_cc_source_library(
         "//src/lib/ddktl:__pkg__",
         "//src/lib/fidl/contrib/connection:__pkg__",
         "//src/lib/fidl/llcpp:__subpackages__",
+        "//src/media/audio/services/common:__subpackages__",
         "//src/performance/memory/thrasher:__pkg__",
         "//src/storage/memfs:__pkg__",
         "//src/sys/loopback_resolver:__pkg__",
