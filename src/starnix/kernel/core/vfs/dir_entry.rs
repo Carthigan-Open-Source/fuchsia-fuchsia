@@ -5,9 +5,9 @@
 use crate::security;
 use crate::task::CurrentTask;
 use crate::vfs::{
-    CheckAccessReason, DirectoryMode, FileHandle, FileObject, FsLockDepType, FsNodeHandle,
-    FsNodeLinkBehavior, FsStr, FsString, LookupVec, MountInfo, Mounts, NamespaceNode, PathBuilder,
-    UnlinkKind, inotify_hook, path,
+    CheckAccessReason, DirectoryMode, FileHandle, FileObject, FileSystemHandle,
+    FileSystemRenameToken, FsLockDepType, FsNodeHandle, FsNodeLinkBehavior, FsStr, FsString,
+    LookupVec, MountInfo, Mounts, NamespaceNode, PathBuilder, UnlinkKind, inotify_hook, path,
 };
 use atomic_bitflags::atomic_bitflags;
 use bitflags::bitflags;
@@ -19,7 +19,7 @@ use smallvec::SmallVec;
 use starnix_rcu::RcuString;
 use starnix_sync::{
     DirEntryChildrenLevel, DirEntryChildrenRecursiveLevel, DynamicLockDepRwLock,
-    FuseDirEntryChildrenLevel, LockDepWriteGuard, allow_subclass,
+    FuseDirEntryChildrenLevel, LockDepGuard, LockDepWriteGuard, allow_subclass,
 };
 use starnix_uapi::auth::FsCred;
 use starnix_uapi::errors::{ENOENT, Errno};
@@ -740,7 +740,7 @@ impl DirEntry {
             // new_parent. If there was another rename operation in flight with
             // old_parent and new_parent reversed, then we could deadlock while
             // trying to acquire these locks.
-            let _lock = fs.rename_mutex.lock();
+            let _lock = RenameLock::new(&fs, old_parent, new_parent);
 
             let same_parent_entry = Arc::ptr_eq(old_parent, new_parent);
             let same_parent_node = Arc::ptr_eq(&old_parent.node, &new_parent.node);
@@ -1002,7 +1002,8 @@ impl DirEntry {
             state.new_parent_children().children.insert(new_basename, Arc::downgrade(&renamed));
 
             // Lock ordering is enforced from parent-to-child, and therefore we need to
-            // reset the lock ordering constraints when we reorder the tree nodes.
+            // reset the lock ordering constraints when we reorder the tree nodes. `_lock` does
+            // the same for the parents when it is dropped.
             // SAFETY: We manually clear the dependency graph for these locks.
             // This is safe because `fs.rename_mutex` is held during this operation, which
             // prevents the tree topology from changing concurrently. This allows us to safely
@@ -1018,10 +1019,6 @@ impl DirEntry {
                 }
                 renamed.children.reset_dependencies();
                 renamed.node.info_lock().reset_dependencies();
-                old_parent.children.reset_dependencies();
-                old_parent.node.info_lock().reset_dependencies();
-                new_parent.children.reset_dependencies();
-                new_parent.node.info_lock().reset_dependencies();
             }
         };
 
@@ -1560,6 +1557,43 @@ impl fmt::Debug for DirEntry {
             .field("fs", &self.node.fs().name())
             .field("path", &path.build_absolute())
             .finish()
+    }
+}
+
+/// Holds a file system's `rename_mutex` for the duration of a rename.
+///
+/// `RenameGuard` locks unrelated parents, or two entries for the same node, in address order,
+/// which can contradict the parent-to-child lock order recorded elsewhere. When dropped, this
+/// clears the `tracing-mutex` dependencies of the parents' locks before releasing
+/// `rename_mutex`, so the address-order edge does not outlive the rename on any exit path,
+/// including errors.
+struct RenameLock<'a> {
+    old_parent: &'a DirEntryHandle,
+    new_parent: &'a DirEntryHandle,
+    _guard: LockDepGuard<'a, FileSystemRenameToken>,
+}
+
+impl<'a> RenameLock<'a> {
+    fn new(
+        fs: &'a FileSystemHandle,
+        old_parent: &'a DirEntryHandle,
+        new_parent: &'a DirEntryHandle,
+    ) -> Self {
+        Self { old_parent, new_parent, _guard: fs.rename_mutex.lock() }
+    }
+}
+
+impl Drop for RenameLock<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Address-order acquisitions of these locks only happen in `RenameGuard` while
+        // `rename_mutex` is held, and it is still held here (`_guard` is dropped after this
+        // body runs), so clearing their recorded order cannot mask a real deadlock.
+        unsafe {
+            for parent in [self.old_parent, self.new_parent] {
+                parent.children.reset_dependencies();
+                parent.node.info_lock().reset_dependencies();
+            }
+        }
     }
 }
 
@@ -2569,6 +2603,74 @@ mod tests {
                 &fresh.entry.node.canonical_dir_entry.lock().entry.upgrade().unwrap(),
                 &fresh.entry
             ));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_failed_rename_does_not_leave_lock_order_behind() {
+        spawn_kernel_and_run(async |current_task| {
+            let (fs, _lookup_count) = create_counting_fs(&current_task);
+            let root = Namespace::new(fs.clone()).root();
+
+            let create_dir = |dir: &NamespaceNode, name: &str| {
+                dir.create_node(&current_task, name.into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                    .expect("create dir")
+            };
+            let create_file = |dir: &NamespaceNode, name: &str| {
+                dir.create_node(&current_task, name.into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                    .expect("create file")
+            };
+            let rename = |old_dir: &NamespaceNode,
+                          old: &str,
+                          new_dir: &NamespaceNode,
+                          new: &str,
+                          flags: RenameFlags| {
+                NamespaceNode::rename(
+                    &current_task,
+                    old_dir,
+                    old.into(),
+                    new_dir,
+                    new.into(),
+                    flags,
+                )
+            };
+
+            // Renames lock unrelated parents in address order. Sort three directories by the
+            // address of one of their locks into `a < b < c`. Then move `a` under `c`, so that
+            // renames from `c` into `a` lock `c` before `a`.
+            let setup = |prefix: &str, lock_addr: fn(&DirEntry) -> usize| {
+                let mut dirs = [0, 1, 2].map(|i| {
+                    let name = format!("{prefix}{i}");
+                    let dir = create_dir(&root, &name);
+                    create_file(&dir, "file");
+                    (name, dir)
+                });
+                dirs.sort_by_key(|(_, dir)| lock_addr(&dir.entry));
+                let [(a_name, a), (_, b), (_, c)] = dirs;
+                rename(&root, &a_name, &c, &a_name, RenameFlags::empty()).expect("move a under c");
+                (a, b, c)
+            };
+            // If a failed rename left its lock order behind, this closes `a -> b -> c -> a`.
+            let rename_between = |a: &NamespaceNode, b: &NamespaceNode| {
+                rename(a, "file", b, "moved", RenameFlags::empty())
+                    .expect("rename between a and b");
+            };
+
+            // Renames that fail while holding the `children` locks.
+            let (a, b, c) = setup("children", |entry| std::ptr::from_ref(&entry.children).addr());
+            let flags = RenameFlags::empty();
+            assert_eq!(rename(&c, "missing", &a, "x", flags).unwrap_err(), errno!(ENOENT));
+            assert_eq!(rename(&b, "missing", &c, "x", flags).unwrap_err(), errno!(ENOENT));
+            rename_between(&a, &b);
+
+            // Renames that fail while also holding the `info` locks.
+            let (a, b, c) =
+                setup("info", |entry| std::ptr::from_ref(entry.node.info_lock()).addr());
+            let flags = RenameFlags::NOREPLACE;
+            assert_eq!(rename(&c, "file", &a, "file", flags).unwrap_err(), errno!(EEXIST));
+            assert_eq!(rename(&b, "file", &c, "file", flags).unwrap_err(), errno!(EEXIST));
+            rename_between(&a, &b);
         })
         .await;
     }
