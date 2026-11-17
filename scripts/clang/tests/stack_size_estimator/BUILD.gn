@@ -11,6 +11,7 @@ if (is_host) {
       "test_call_graph.json",
       "test_combined.json",
       "test_indirect.json",
+      "test_readelf_output.json",
       "test_stack_sizes.json",
     ]
     outputs = [ "$target_out_dir/test_data/{{source_file_part}}" ]

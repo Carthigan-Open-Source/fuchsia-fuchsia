@@ -6,7 +6,7 @@ The `stack_estimator.py` tool estimates the maximum stack usage of a program by 
 
 ## Usage
 
-The script accepts two positional arguments: the path to the configuration JSON, and the path to the call graph JSON. The call graph JSON is the output of `llvm-readelf --call-graph-info --stack-sizes --elf-output-style=JSON` for a single linked ELF file.
+The script accepts two positional arguments: the path to the configuration JSON, and the path to the call graph JSON. The call graph JSON is the output of `llvm-readelf --call-graph-info --stack-sizes --elf-output-style=JSON` for a single linked ELF file. A relocatable object file is currently not supported by the analysis.
 
 ```bash
 python3 scripts/clang/stack_size_estimator/stack_estimator.py config.json callgraph.json

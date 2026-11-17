@@ -292,6 +292,63 @@ class TestCallGraph(unittest.TestCase):
         }
         self.assertEqual(call_graph.find_unknown_type_targets(data), [0x20])
 
+    def test_relocatable_object_file(self) -> None:
+        # The ELF header says what the file is, when it is in the data.
+        for header, linked in (
+            ({"Type": "Relocatable (0x1)"}, False),
+            ({"Type": "Executable (0x2)"}, True),
+            ({"Type": "SharedObject (0x3)"}, True),
+            ({}, True),
+        ):
+            data = {"ElfHeader": header, "CallGraph": [_func(0x10, "f")]}
+            if linked:
+                call_graph.build_call_graph(data, {})
+            else:
+                with self.assertRaisesRegex(ValueError, "relocatable"):
+                    call_graph.build_call_graph(data, {})
+        self.assertEqual(
+            call_graph.elf_type({"ElfHeader": {"Type": "Core (0x4)"}}), 4
+        )
+        self.assertIsNone(call_graph.elf_type({}))
+
+        # Without the header: in a relocatable object file, llvm-readelf
+        # identifies a function by the relocation applied to its address
+        # field rather than an address.
+        relocation = {"SymbolIndex": 2, "SymbolName": "f"}
+        data = {
+            "CallGraph": [
+                {
+                    "Function": {
+                        "Names": ["f"],
+                        "Relocation": relocation,
+                        "Version": 0,
+                        "IsIndirectTarget": True,
+                        "TypeID": 0x1111,
+                        "DirectCallees": [],
+                        "IndirectTypeIDs": [],
+                    }
+                }
+            ]
+        }
+        with self.assertRaisesRegex(ValueError, "relocatable"):
+            call_graph.build_call_graph(data, {})
+        # A callee can be identified by a relocation while the function
+        # itself has an address, and older llvm-readelf printed a Name.
+        data = {
+            "CallGraph": [
+                _func(0x10, "f"),
+                {
+                    "Function": {
+                        "Names": ["g"],
+                        "Address": 0x20,
+                        "DirectCallees": [{"Name": "f"}],
+                    }
+                },
+            ]
+        }
+        with self.assertRaisesRegex(ValueError, "relocatable"):
+            call_graph.build_call_graph(data, {})
+
 
 class TestStackEstimator(unittest.TestCase):
     """Tests for stack_estimator.py."""
@@ -663,6 +720,76 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
         (main,) = res["entry_functions"]
         self.assertEqual(main["error"], "Entry function not found")
         self.assertEqual(main["address"], 0x999)
+
+    def test_readelf_output(self) -> None:
+        # Actual llvm-readelf output for the x86-64 file built from
+        # test_readelf_output.c: see the comments there.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config_path = Path(tmp_dir) / "config.json"
+            config_path.write_text(
+                json.dumps({"entry_functions": ["entry", "helper_alias"]})
+            )
+            res = stack_estimator.estimate(
+                config_path, TESTDATA_DIR / "test_readelf_output.json"
+            )
+        leaf, helper, rec_a, rec_b, vla, add, mul, call_through, entry = (
+            0x1600,
+            0x1650,
+            0x16A0,
+            0x16E0,
+            0x1720,
+            0x1760,
+            0x17B0,
+            0x1800,
+            0x1860,
+        )
+        self.assertEqual(res["call_frame_overhead"], 8)
+        nodes = res["nodes"]
+        # Frame sizes from .stack_sizes; vla has none. leaf, add and mul make
+        # no calls, so the 128-byte x86-64 red zone is added to theirs.
+        self.assertEqual(
+            {addr: nodes[addr]["stack"] for addr in nodes},
+            {
+                leaf: 24 + 128,
+                helper: 40,
+                rec_a: 24,
+                rec_b: 40,
+                vla: None,
+                add: 40 + 128,
+                mul: 72 + 128,
+                call_through: 56,
+                entry: 152,
+            },
+        )
+        self.assertEqual(nodes[helper]["name"], "helper")
+        self.assertEqual(nodes[vla]["uninstrumented"], [0])
+        self.assertEqual(
+            nodes[call_through]["indirect"],
+            [{"typeId": 0x6CF58E448911DFD5, "targets": [add, mul]}],
+        )
+
+        entry_result, alias_result = res["entry_functions"]
+        # entry 160 -> call_through 64 -> mul 208, with 8 bytes of return
+        # address per frame.
+        self.assertEqual(entry_result["address"], entry)
+        self.assertEqual(entry_result["max_stack_usage"], 432)
+        self.assertTrue(entry_result["is_lower_bound"])
+        self.assertTrue(entry_result["has_cycles"])
+        self.assertEqual(entry_result["unknown_stack_sizes"], [vla])
+        self.assertEqual(
+            entry_result["uninstrumented_callees"],
+            [{"address": 0, "callers": [vla]}],
+        )
+        self.assertEqual(entry_result["unmatched_indirect_calls"], [])
+        self.assertEqual(entry_result["untyped_indirect_calls"], [])
+        self.assertNotIn("unknown_type_indirect_targets", entry_result)
+        (cycle,) = res["cycles"]
+        self.assertEqual(sorted(cycle["nodes"]), [rec_a, rec_b])
+        self.assertEqual(entry_result["cycles"], [cycle["id"]])
+        # An alias resolves to the same function: helper 48 -> leaf 160.
+        self.assertEqual(alias_result["address"], helper)
+        self.assertEqual(alias_result["max_stack_usage"], 208)
+        self.assertFalse(alias_result["is_lower_bound"])
 
 
 def _func(

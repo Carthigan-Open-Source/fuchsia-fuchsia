@@ -297,6 +297,52 @@ def _add_edges(
                 )
 
 
+# The e_type of a relocatable object file.
+_ET_REL = 1
+
+
+def elf_type(data: JsonData) -> int | None:
+    """
+    Returns the e_type of the file from the ELF header, which llvm-readelf
+    prints with --file-headers as "Executable (0x2)" and so on, or None if
+    the header is not in the data.
+    """
+    type_field = data.get("ElfHeader", {}).get("Type")
+    if not isinstance(type_field, str):
+        return None
+    _, _, value = type_field.rpartition("(")
+    try:
+        return int(value.rstrip(")"), 0)
+    except ValueError:
+        return None
+
+
+def _check_linked(data: JsonData) -> None:
+    """
+    Raises ValueError for the call graph of a relocatable object file, whose
+    addresses are not final and so mean nothing to the analysis. The ELF
+    header says what the file is when the data has it. Otherwise the call
+    graph gives it away: in a relocatable object file the address fields of
+    the call graph section are placeholders, so llvm-readelf identifies a
+    function by the relocation that applies to the field instead, and prints
+    a Relocation object (a Name in older versions) rather than an Address.
+    """
+    message = (
+        "relocatable object files are not supported, the input must be a "
+        "linked ELF file"
+    )
+    if elf_type(data) == _ET_REL:
+        raise ValueError(message)
+    for entry in data.get("CallGraph", []):
+        func = entry.get("Function", {})
+        for item in [func] + func.get("DirectCallees", []):
+            if "Address" not in item:
+                raise ValueError(
+                    f"{message} (a function is identified by a relocation "
+                    "rather than an address)"
+                )
+
+
 def build_call_graph(
     data: JsonData,
     stack_sizes: StackSizeMap,
@@ -330,6 +376,8 @@ def build_call_graph(
     - Excluded functions are skipped entirely, generating no vertices or edges.
       Calls to them are ignored.
     """
+    _check_linked(data)
+
     call_graph = graph.Graph()
     fn_name_to_addr: dict[FuncName, Address] = {}
     function_info_map: FunctionInfoByAddr = {}
