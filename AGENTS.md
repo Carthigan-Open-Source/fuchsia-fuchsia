@@ -250,8 +250,12 @@ It need only be run as a final step before committing, prior to pushing your
 code, or before returning control to the user.
 
 **Always** run `fx format-code` from the specific **git repository root** of
-your changes (e.g., `vendor/google` or the main repository root). Running it
-from the project root only formats the main repository.
+your changes (e.g., `vendor/google` or the main repository root). Without
+explicit files it only formats modified files in the repository enclosing the
+current directory; pass `--all-repositories` to also cover every other active
+repository in the checkout. Do **not** use `--all` for routine formatting: it
+formats **all tracked files** in the repository, not just your modified files,
+and is slow. `fx lint` takes the same flags.
 
 ### Linting
 
