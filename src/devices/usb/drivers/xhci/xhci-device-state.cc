@@ -145,7 +145,7 @@ zx_status_t DeviceState::InitializeOutputContextBuffer(
     slot_id = static_cast<uint8_t>(slot_id);
   }
   hub_ = hub_info;
-  hw_mb();
+  DataMemoryBarrier();
   *out = std::move(output_context_buffer);
   return ZX_OK;
 }
@@ -211,7 +211,7 @@ TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot, uint8_t
         .box();
   }
   command_context->port_number = port;
-  hw_mb();
+  DataMemoryBarrier();
   input_context_ = std::move(slot_context_buffer);
   device_context_ = std::move(output_context_buffer);
   return hci->SubmitCommand(command, std::move(command_context));

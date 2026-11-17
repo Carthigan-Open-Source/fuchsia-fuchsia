@@ -5,7 +5,7 @@
 #ifndef SRC_DEVICES_USB_DRIVERS_XHCI_REGISTERS_H_
 #define SRC_DEVICES_USB_DRIVERS_XHCI_REGISTERS_H_
 
-#include <lib/ddk/hw/arch_ops.h>
+#include <lib/memory_barriers/memory_barriers.h>
 #include <zircon/types.h>
 
 #include <hwreg/bitfields.h>
@@ -142,7 +142,7 @@ class Control : public hwreg::RegisterBase<Control, uint32_t> {
   void ToTrb(TRB* trb) {
     hwreg::RegisterMmio io(&trb->control);
     WriteTo(&io);
-    hw_mb();
+    DataMemoryBarrier();
   }
 
   static auto FromTRB(TRB* trb) {

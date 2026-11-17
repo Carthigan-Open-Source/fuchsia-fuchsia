@@ -394,7 +394,7 @@ void Endpoint::ControlRequestSetupPhase(UsbRequestState* state) {
     trt = usb_request_is_in(setup.bm_request_type) ? Setup::IN : Setup::OUT;
   }
   setup_trb->set_INTERRUPTER(state->interrupter).set_length(8).set_IDT(1).set_TRT(trt);
-  hw_mb();
+  DataMemoryBarrier();
 }
 
 void Endpoint::ControlRequestCommit(UsbRequestState* state) {
@@ -690,7 +690,7 @@ zx_status_t Endpoint::ContinueNormalTransaction(UsbRequestState* state) {
 }
 
 void Endpoint::CommitNormalTransaction(UsbRequestState* state) {
-  hw_mb();
+  DataMemoryBarrier();
   // Start the transaction!
   if (!hci_->HasCoherentCache()) {
     if (std::holds_alternative<Request>(*state->context->request)) {
@@ -716,7 +716,7 @@ void Endpoint::CommitNormalTransaction(UsbRequestState* state) {
     }
     zx_cache_flush(state->info.trbs.data(), state->info.trbs.size_bytes(), ZX_CACHE_FLUSH_DATA);
   }
-  hw_mb();
+  DataMemoryBarrier();
   Control::FromTRB(state->first_trb).set_Cycle(state->first_cycle).ToTrb(state->first_trb);
 
   transfer_ring_.CommitTransaction(state->transaction);

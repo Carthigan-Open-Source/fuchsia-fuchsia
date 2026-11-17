@@ -72,7 +72,7 @@ zx_status_t EventRingSegmentTable::AddSegment(zx_paddr_t paddr) {
   entry.address_high = static_cast<uint32_t>(paddr >> 32);
   entry.size = static_cast<uint16_t>(page_size_ / kMinERSTEntries);
   entries_[offset_] = entry;
-  hw_mb();
+  DataMemoryBarrier();
   offset_++;
   erst_size_.set_TableSize(offset_).WriteTo(&mmio_.value());
   erst_pressure_++;
@@ -651,7 +651,7 @@ std::optional<Control> EventRing::CurrentErdp() {
       }
 
       // Barrier to ensure that the read of erdp_virt_ is ordered after the above validity check.
-      hw_rmb();
+      ReadDataMemoryBarrier();
       return Control::FromTRB(erdp_virt_);
     }
   }
@@ -663,7 +663,7 @@ std::optional<Control> EventRing::CurrentErdp() {
 
   // Barrier to ensure that all subsequent reads from erdp_virt_ are after the above cycle bit
   // check.
-  hw_rmb();
+  ReadDataMemoryBarrier();
 
   return control;
 }

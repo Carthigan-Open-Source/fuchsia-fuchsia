@@ -41,6 +41,7 @@ source_set("common") {
     "//sdk/lib/driver/platform-device/cpp",
     "//sdk/lib/driver/power/cpp",
     "//sdk/lib/fit-promise",
+    "//sdk/lib/memory_barriers",
     "//src/devices/lib/dma-buffer",
     "//src/devices/lib/synchronous-executor",
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",

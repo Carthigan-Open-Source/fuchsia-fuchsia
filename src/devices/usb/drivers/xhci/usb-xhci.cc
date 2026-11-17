@@ -5,7 +5,6 @@
 #include "src/devices/usb/drivers/xhci/usb-xhci.h"
 
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
-#include <lib/ddk/hw/arch_ops.h>
 #include <lib/ddk/metadata.h>
 #include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/driver_export.h>
@@ -14,6 +13,7 @@
 #include <lib/driver/pci/cpp/pci.h>
 #include <lib/fit/defer.h>
 #include <lib/fpromise/promise.h>
+#include <lib/memory_barriers/memory_barriers.h>
 #include <lib/trace/event.h>
 #include <lib/zx/bti.h>
 #include <lib/zx/clock.h>
@@ -341,7 +341,7 @@ TRBPromise UsbXhci::AddressDeviceCommand(uint8_t slot_id, uint8_t port_id) {
         .box();
   }
   slot_context->port_number = port_id;
-  hw_mb();
+  DataMemoryBarrier();
   return SubmitCommand(cmd, std::move(slot_context));
 }
 
@@ -698,7 +698,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_
     Control::Get().FromValue(0).set_Type(Control::ConfigureEndpointCommand).ToTrb(&cmd);
     cmd.set_SlotID(slot).set_BSR(0);
     cmd.ptr = state->GetInputContext()->phys()[0];
-    hw_mb();
+    DataMemoryBarrier();
     context = command_ring_.AllocateContext();
   }
   return SubmitCommand(cmd, std::move(context))
@@ -1134,7 +1134,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
         .ToTrb(&trb);
   }
   // TODO(https://fxbug.dev/42109415): Implement async support
-  hw_mb();
+  DataMemoryBarrier();
   return SubmitCommand(trb, std::move(context))
       .then(
           [=](fpromise::result<TRB*, zx_status_t>& result) -> fpromise::result<void, zx_status_t> {
@@ -1227,7 +1227,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
         .ToTrb(&trb);
   }
   // TODO(https://fxbug.dev/42109415): Implement async support
-  hw_mb();
+  DataMemoryBarrier();
   return SubmitCommand(trb, std::move(context))
       .then([=, this](fpromise::result<TRB*, zx_status_t>& result)
                 -> fpromise::result<void, zx_status_t> {
@@ -2038,7 +2038,7 @@ zx_status_t UsbXhci::HciFinalize() {
     fdf::error("fbl::MakeArray<PortState> allocation fails");
     return ZX_ERR_NO_MEMORY;
   }
-  hw_mb();
+  DataMemoryBarrier();
   DCBAAP::Get(cap_length_).FromValue(0).set_PTR(dcbaa_buffer_->phys()[0]).WriteTo(&mmio_.value());
   // Initialize command ring
   doorbell_offset_ = DoorbellOffset::Get().ReadFrom(&mmio_.value());
