@@ -49,8 +49,8 @@ import("//build/sdk/config.gni")
 # `shared_library()` template from //build/config/BUILDCONFIG.gn redirects to
 # the builder toolchain (or to another variant-specific toolchain) as usual.
 #
-# See `sdk_prebuilt_library_impl()` for an example of using these templates
-# through the `bazel_target` parameter.
+# `bazel_shared_library()` wraps these templates into a drop-in replacement for
+# `shared_library()` that accepts a `bazel_target` parameter.
 
 # The GN toolchain in which Bazel-built shared libraries replace GN-built ones.
 bazel_shared_library_builder_toolchain =
@@ -185,7 +185,8 @@ template("bazel_shared_library_copy_outputs") {
 #     Additional metadata. As for shared_library(), these values override the
 #     defaults for `distribution_entries` and `sdk_runtime_deps`.
 #
-#   public, public_configs, public_deps, data_deps, testonly, visibility
+#   public, public_configs, public_deps, data_deps, testonly, visibility,
+#   applicable_licenses
 #     Usual GN meaning.
 #
 template("bazel_shared_library_import") {
@@ -273,6 +274,7 @@ template("bazel_shared_library_import") {
   source_set(target_name) {
     forward_variables_from(invoker,
                            [
+                             "applicable_licenses",
                              "data_deps",
                              "public",
                              "public_configs",
@@ -280,6 +282,13 @@ template("bazel_shared_library_import") {
                              "testonly",
                              "visibility",
                            ])
+
+    # As in _fuchsia_shared_library() in //build/config/BUILDCONFIG.gn, allow
+    # the shared_library() redirect group in other toolchains (e.g. the
+    # default toolchain) to depend on this target.
+    if (defined(visibility)) {
+      visibility += [ ":${target_name}" ]
+    }
 
     # Link against the link stub, as GN does for its own shared libraries.
     libs = [ _link_stub_file ]
@@ -362,4 +371,111 @@ template("bazel_shared_library_import") {
 
     # LINT.ThenChange(//build/config/BUILDCONFIG.gn)
   }
+}
+
+# Defines a GN `shared_library()` that is replaced by a Bazel-built shared
+# library in `bazel_shared_library_builder_toolchain`, and built by GN in all
+# other toolchains (and in sub-builds).
+#
+# Parameters
+#
+#   bazel_target (required)
+#     A Bazel label to a `shared_library_gn_outputs()` target. See
+#     `bazel_shared_library_copy_outputs()`.
+#     Type: Bazel label string.
+#
+#   All other parameters are the same as `shared_library()`.
+#
+# NOTE: In the builder toolchain, this defines `${target_name}.build_id` with
+# `build_id_entry()`, which sets `hermetic_deps = false`. That target must be
+# added to the `//build:non_hermetic_deps` allowlist.
+#
+template("bazel_shared_library") {
+  assert(defined(invoker.bazel_target), "bazel_target must be defined.")
+
+  _main_target = target_name
+  if (defined(invoker.output_name)) {
+    _output_name = invoker.output_name
+  } else {
+    _output_name = target_name
+  }
+
+  # Remove any "lib" prefix, as shared_library() does (see
+  # _fuchsia_shared_library() in //build/config/BUILDCONFIG.gn).
+  _prefixless = string_replace("###${_output_name}", "###lib", "")
+  if (_prefixless != "###${_output_name}") {
+    _output_name = _prefixless
+  }
+
+  _copy_outputs_target = "${target_name}.bazel_shared_library"
+
+  if (bazel_shared_library_copies_enabled &&
+      current_toolchain == default_toolchain) {
+    bazel_shared_library_copy_outputs(_copy_outputs_target) {
+      forward_variables_from(invoker,
+                             [
+                               "bazel_target",
+                               "testonly",
+                             ])
+      output_name = _output_name
+      visibility = [
+        ":${_main_target}",
+        ":${_main_target}.build_id",
+      ]
+    }
+  } else {
+    not_needed([
+                 "_main_target",
+                 "_output_name",
+               ])
+  }
+
+  if (use_bazel_shared_libraries_in_current_toolchain) {
+    # Only the parameters that apply to the imported library are forwarded.
+    # The others (e.g. `sources`, `deps`, `configs`) only describe how GN
+    # would build the library, and forwarding them would make
+    # bazel_shared_library_import() fail with unused variable errors.
+    bazel_shared_library_import(target_name) {
+      forward_variables_from(invoker,
+                             [
+                               "applicable_licenses",
+                               "data_deps",
+                               "install_name",
+                               "metadata",
+                               "public",
+                               "public_configs",
+                               "public_deps",
+                               "testonly",
+                               "visibility",
+                             ])
+      copy_outputs_target = ":${_copy_outputs_target}"
+      output_name = _output_name
+    }
+    not_needed(invoker, "*")
+  } else {
+    not_needed([ "_copy_outputs_target" ])
+    not_needed(invoker, [ "bazel_target" ])
+
+    shared_library(target_name) {
+      # Explicitly forward variables that are commonly defined at file scope,
+      # which forward_variables_from(invoker, "*") would not pick up. See
+      # _fuchsia_shared_library() in //build/config/BUILDCONFIG.gn.
+      forward_variables_from(invoker,
+                             [
+                               "applicable_licenses",
+                               "visibility",
+                             ])
+      forward_variables_from(invoker,
+                             "*",
+                             [
+                               "applicable_licenses",
+                               "bazel_target",
+                               "visibility",
+                             ])
+    }
+  }
+}
+
+set_defaults("bazel_shared_library") {
+  configs = default_shared_library_configs
 }

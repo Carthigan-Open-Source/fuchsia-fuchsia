@@ -82,6 +82,13 @@ import("//build/sdk/sdk_atom_alias.gni")
 #
 #     See https://fxbug.dev/42068255 for more details about this field.
 #
+#   bazel_target (optional)
+#     A Bazel label to a `shared_library_gn_outputs()` target. When set, the
+#     library is a `bazel_shared_library()`, which uses the Bazel-built library
+#     in the toolchain that matches Bazel's build configuration. See
+#     //build/bazel/bazel_shared_library.gni.
+#     May only be specified when `prebuilt_library_type` is "shared".
+#
 # ==============================================================================
 #
 # TECHNICAL NOTE ON 'runtime_deps':
@@ -199,6 +206,9 @@ template("sdk_prebuilt_library_impl") {
   assert(defined(invoker.prebuilt_library_type),
          "The library type must be specified.")
   prebuilt_library_type = invoker.prebuilt_library_type
+
+  assert(!defined(invoker.bazel_target) || prebuilt_library_type == "shared",
+         "`bazel_target` is only supported for shared libraries.")
 
   assert(!defined(invoker.stable),
          "Libraries are always stable (except internal).")
@@ -349,7 +359,11 @@ template("sdk_prebuilt_library_impl") {
     all_allowlist_entries_group =
         "//build/sdk:partner_idk_versioned_static_libraries"
   } else if (prebuilt_library_type == "shared") {
-    underlying_target_type = "shared_library"
+    if (defined(invoker.bazel_target)) {
+      underlying_target_type = "bazel_shared_library"
+    } else {
+      underlying_target_type = "shared_library"
+    }
     prebuild_format = "shared"
     allowlist = "//build/sdk:partner_idk_shared_libraries_allowlist"
     all_allowlist_entries_group =
@@ -358,165 +372,90 @@ template("sdk_prebuilt_library_impl") {
     assert("Unrecognized `prebuilt_library_type` '${prebuilt_library_type}'.")
   }
 
-  # When `bazel_target` is set, the shared library is built by Bazel in the
-  # Bazel builder toolchain, and by GN in all other toolchains, as well as in
-  # sub-builds. See //build/bazel/bazel_shared_library.gni.
-  _use_bazel_library = false
-  if (defined(invoker.bazel_target)) {
-    assert(prebuilt_library_type == "shared",
-           "`bazel_target` is only supported for shared libraries.")
-    _use_bazel_library = bazel_shared_library_copies_enabled
-    not_needed(invoker, [ "bazel_target" ])
-  }
-  _bazel_copy_outputs_target = "${main_target_name}.bazel_shared_library"
-  not_needed([ "_bazel_copy_outputs_target" ])
+  target(underlying_target_type, main_target_name) {
+    forward_variables_from(invoker,
+                           "*",
+                           [
+                             "api",
+                             "category",
+                             "sdk_area",
+                             "include_base",
+                             "no_headers",
+                             "sdk_headers_for_internal_use",
+                             "runtime_deps",
+                             "sdk_name",
+                           ])
 
-  if (_use_bazel_library && current_toolchain == default_toolchain) {
-    bazel_shared_library_copy_outputs(_bazel_copy_outputs_target) {
-      forward_variables_from(invoker,
-                             [
-                               "bazel_target",
-                               "testonly",
-                             ])
-      output_name = output_name
-      visibility = [
-        ":${main_target_name}",
-        ":${main_target_name}.build_id",
+    if (defined(visibility)) {
+      visibility += [
+        ":${sdk_target_name}",
+
+        # All targets in the allowlist must be visible to the target that
+        # depends on that list.
+        all_allowlist_entries_group,
       ]
+    } else {
+      not_needed([ "all_allowlist_entries_group" ])
     }
-  }
 
-  if (_use_bazel_library && use_bazel_shared_libraries_in_current_toolchain) {
-    bazel_shared_library_import(main_target_name) {
-      forward_variables_from(invoker,
-                             [
-                               "data_deps",
-                               "public",
-                               "public_configs",
-                               "public_deps",
-                               "testonly",
-                               "visibility",
-                             ])
-      copy_outputs_target = ":${_bazel_copy_outputs_target}"
-      output_name = output_name
+    if (!defined(deps)) {
+      deps = []
+    }
 
-      if (defined(visibility)) {
-        visibility += [
-          ":${sdk_target_name}",
+    if (!defined(libcxx_linkage)) {
+      libcxx_linkage = "none"
+    }
+    assert(libcxx_linkage == "none" || libcxx_linkage == "static")
 
-          # All targets in the allowlist must be visible to the target that
-          # depends on that list.
-          all_allowlist_entries_group,
-        ]
-        if (generate_plasa_artifacts) {
-          visibility += [ ":${main_target_name}_cc_stub" ]
-        }
-      }
+    # Prebuilt shared libraries are eligible for inclusion in the SDK. We do not
+    # want to dynamically link against libc++.so because we let clients bring
+    # their own toolchain, which might have a different C++ Standard Library or
+    # a different C++ ABI entirely.
+    if (!defined(configs)) {
+      configs = []
+    }
+    if (libcxx_linkage == "static") {
+      configs += [ "//build/config/fuchsia:static_cpp_standard_library" ]
+    } else {
+      # Adding this linker flag keeps us honest about not committing to a
+      # specific C++ ABI. If this flag is causing your library to not
+      # compile, consider whether your library really ought to be in the SDK.
+      # If so, consider including your library in the SDK as source rather than
+      # precompiled. If you do require precompilation, you probably need to
+      # find a way not to depend on dynamically linking C++ symbols because C++
+      # does not have a sufficiently stable ABI for the purposes of our SDK.
+      configs += [ "//build/config/fuchsia:no_cpp_standard_library" ]
+    }
 
-      # Keep this in sync with the metadata for the GN-built library below.
+    if (prebuilt_library_type == "shared") {
+      assert(!defined(metadata))
       metadata = {
-        # Used by //build/cpp/verify_runtime_deps.py.
-        sdk_runtime_deps = [
-          {
-            sdk_id = sdk_id
-            label = get_label_info(":${target_name}", "label_with_toolchain")
-          },
-        ]
+        if (is_fuchsia) {
+          # Used by //build/cpp/verify_runtime_deps.py.
+          sdk_runtime_deps = [
+            {
+              sdk_id = sdk_id
+              label = get_label_info(":${target_name}", "label_with_toolchain")
+            },
+          ]
+        }
       }
     }
 
-    # The remaining parameters only apply to building the library with GN.
-    not_needed(invoker, "*")
-    not_needed([
-                 "allowlist",
-                 "all_allowlist_entries_group",
-                 "underlying_target_type",
-               ])
-  } else {
-    target(underlying_target_type, main_target_name) {
-      forward_variables_from(invoker,
-                             "*",
-                             [
-                               "api",
-                               "bazel_target",
-                               "category",
-                               "sdk_area",
-                               "include_base",
-                               "no_headers",
-                               "sdk_headers_for_internal_use",
-                               "runtime_deps",
-                               "sdk_name",
-                             ])
+    # Ensure that targets using this template are included in the allowlist.
+    # The allowlist target's `visibility` list ensures that the target using
+    # this template is in the allowlist.
+    if (!is_internal) {
+      assert(
+          invoker.category == "partner",
+          "Create a separate allowlist when adding support for other categories.")
+      deps += [ allowlist ]
+    } else {
+      not_needed([ "allowlist" ])
+    }
 
-      if (defined(visibility)) {
-        visibility += [
-          ":${sdk_target_name}",
-
-          # All targets in the allowlist must be visible to the target that
-          # depends on that list.
-          all_allowlist_entries_group,
-        ]
-      } else {
-        not_needed([ "all_allowlist_entries_group" ])
-      }
-
-      if (!defined(libcxx_linkage)) {
-        libcxx_linkage = "none"
-      }
-      assert(libcxx_linkage == "none" || libcxx_linkage == "static")
-
-      # Prebuilt shared libraries are eligible for inclusion in the SDK. We do
-      # not want to dynamically link against libc++.so because we let clients
-      # bring their own toolchain, which might have a different C++ Standard
-      # Library or a different C++ ABI entirely.
-      if (!defined(configs)) {
-        configs = []
-      }
-      if (libcxx_linkage == "static") {
-        configs += [ "//build/config/fuchsia:static_cpp_standard_library" ]
-      } else {
-        # Adding this linker flag keeps us honest about not committing to a
-        # specific C++ ABI. If this flag is causing your library to not compile,
-        # consider whether your library really ought to be in the SDK. If so,
-        # consider including your library in the SDK as source rather than
-        # precompiled. If you do require precompilation, you probably need to
-        # find a way not to depend on dynamically linking C++ symbols because
-        # C++ does not have a sufficiently stable ABI for the purposes of our
-        # SDK.
-        configs += [ "//build/config/fuchsia:no_cpp_standard_library" ]
-      }
-
-      if (prebuilt_library_type == "shared") {
-        assert(!defined(metadata))
-        metadata = {
-          if (is_fuchsia) {
-            # Used by //build/cpp/verify_runtime_deps.py.
-            sdk_runtime_deps = [
-              {
-                sdk_id = sdk_id
-                label =
-                    get_label_info(":${target_name}", "label_with_toolchain")
-              },
-            ]
-          }
-        }
-      }
-
-      # Ensure that targets using this template are included in the allowlist.
-      # The allowlist target's `visibility` list ensures that the target using
-      # this template is in the allowlist.
-      if (!is_internal) {
-        assert(
-            invoker.category == "partner",
-            "Create a separate allowlist when adding support for other categories.")
-        deps += [ allowlist ]
-      } else {
-        not_needed([ "allowlist" ])
-      }
-
-      if (defined(visibility) && generate_plasa_artifacts) {
-        visibility += [ ":${main_target_name}_cc_stub" ]
-      }
+    if (defined(visibility) && generate_plasa_artifacts) {
+      visibility += [ ":${main_target_name}_cc_stub" ]
     }
   }
 
