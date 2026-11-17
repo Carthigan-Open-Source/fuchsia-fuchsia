@@ -37,7 +37,6 @@ if (is_host) {
       "//tools/pkgstats:install",
       "//tools/power_config",
       "//tools/pretty_serial",
-      "//tools/revert:install",
       "//tools/rfc:install",
       "//tools/rust-unsafe-analyzer:host",
       "//tools/rust_extract",

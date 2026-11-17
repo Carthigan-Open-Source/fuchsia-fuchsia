@@ -27,17 +27,15 @@ automatically recognizes the reverts and approves them with `Bot-Commit +1` /
 
 ## Installation & Setup
 
-`//tools/revert:install` is part of the `//tools` group. If your build does
-not include it, add it explicitly:
+`fx revert` is a Bazel-only `fx` host tool: it is registered in
+`//tools/devshell/fx_host_tools.json` and built on demand the first time it is
+run (and whenever its sources change), so no `fx set` or `fx build` step is
+required.
+
+To build the tool explicitly:
 
 ```bash
-fx set ... --with-host //tools/revert:install
-```
-
-To build only the tool and its unit tests:
-
-```bash
-fx build --host //tools/revert:install //tools/revert:tests
+fx bazel build --config=host //tools/revert:fx_revert
 ```
 
 ---
@@ -128,8 +126,8 @@ fx revert <gerrit_url> \
 
 ## Running Unit Tests
 
-Run unit tests via `fx test`:
+Run unit tests via `fx bazel test`:
 
 ```bash
-fx test //tools/revert:tests --host
+fx bazel test --config=host //tools/revert:host_tests
 ```

@@ -4,6 +4,8 @@
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "rustc_binary_host_tool")
+load("//build/bazel/rules/host:fx_host_tool.bzl", "fx_host_tool")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
@@ -11,7 +13,10 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    tests = [":revert_bin_test"],
+    tests = [
+        ":fx_revert_test",
+        ":revert_bin_test",
+    ],
     visibility = ["//tools:__pkg__"],
 )
 
@@ -46,4 +51,21 @@ host_rustc_test(
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:tempfile",
     ],
+)
+
+# `fx revert` entry point; registered in //tools/devshell/fx_host_tools.json.
+fx_host_tool(
+    name = "fx_revert",
+    binary = ":revert_bin",
+    tool_name = "revert",
+    visibility = ["//visibility:private"],
+)
+
+host_py_test(
+    name = "fx_revert_test",
+    srcs = ["fx_revert_test.py"],
+    data = [":fx_revert"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools:__pkg__"],
 )

@@ -39,7 +39,6 @@ per-file mkinstaller-remote = file: /src/firmware/OWNERS
 per-file pprof = file: /tools/devshell/contrib/lib/OWNERS
 per-file refresh-bazel-compdb=chaselatta@google.com,jayzhuang@google.com,lijiaming@google.com
 per-file remove-update-source = file: /src/sys/pkg/OWNERS
-per-file revert.fx = file: /tools/revert/OWNERS
 per-file roll-compiler = file: /scripts/clang/OWNERS
 per-file roll-compiler = file: /scripts/rust/OWNERS
 per-file run-boot-test,run-boot-test.py = file: /build/testing/boot_tests/OWNERS
