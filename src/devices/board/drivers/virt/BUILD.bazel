@@ -6,13 +6,13 @@ load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 
 package(
     default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
 )
 
 fuchsia_prebuilt_package(
     name = "package",
-    archive = "@gn_targets//src/devices/board/drivers/qemu-arm64:package",
+    archive = "@gn_targets//src/devices/board/drivers/virt:package",
     drivers = [
-        "meta/qemu-arm64.cm",
+        "meta/virt.cm",
     ],
+    visibility = ["//build/images/guest:__pkg__"],
 )

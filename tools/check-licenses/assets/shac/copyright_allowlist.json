@@ -69,7 +69,6 @@
         "src/developer/ffx/lib/fastboot/transport/factory/src/usb.rs",
         "src/developer/ffx/lib/manual_targets/src/watcher.rs",
         "src/developer/ffx/plugins/repository/server/start/src/server_impl.rs",
-        "src/devices/board/drivers/qemu-arm64/qemu-virt.h",
         "src/diagnostics/archivist/tests/integration/test_cases/BUILD.gn",
         "src/firmware/gigaboot/include/printf.h",
         "src/firmware/gigaboot/lib/printf.c",

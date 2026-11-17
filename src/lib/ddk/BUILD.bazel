@@ -82,7 +82,6 @@ fx_cc_library_headers(
     visibility = [
         "//src/devices/board/drivers/astro:__pkg__",
         "//src/devices/board/drivers/nelson:__pkg__",
-        "//src/devices/board/drivers/qemu-arm64:__pkg__",
         "//src/devices/board/drivers/sherlock:__pkg__",
         "//src/devices/board/drivers/x86:__subpackages__",
         "//src/devices/board/lib/acpi:__subpackages__",

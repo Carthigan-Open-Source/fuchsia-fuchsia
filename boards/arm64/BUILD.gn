@@ -56,9 +56,9 @@ board_input_bundle("main_bundle") {
       driver_components = [ "meta/ahci.cm" ]
     },
     {
-      package_target = "//src/devices/board/drivers/qemu-arm64:package"
+      package_target = "//src/devices/board/drivers/virt:package"
       package_set = "bootfs"
-      driver_components = [ "meta/qemu-arm64.cm" ]
+      driver_components = [ "meta/virt.cm" ]
     },
     {
       package_target = "//src/devices/rtc/drivers/pl031-rtc:package"

@@ -128,7 +128,6 @@ inline constexpr std::string_view kCreateThreadSymbolsDriversAllowlist[] = {
     "#meta/ot-radio-sherlock.cm",
     "#meta/pc-ps2.cm",
     "#meta/platform-bus-x86.cm",
-    "#meta/qemu-arm64.cm",
     "#meta/qemu-audio-codec.cm",
     "#meta/qmi-fake-transport.cm",
     "#meta/ram-nand.cm",
