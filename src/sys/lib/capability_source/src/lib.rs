@@ -13,7 +13,7 @@ use cm_rust::{
     UseServiceDecl, UseSource, UseStorageDecl,
 };
 use cm_types::{Name, Path, RelativePath};
-use fidl_fuchsia_sys2 as fsys;
+use fidl_fuchsia_sys2_common as fsys;
 use from_enum::FromEnum;
 use moniker::{ChildName, ExtendedMoniker, Moniker};
 use std::fmt;
@@ -871,7 +871,7 @@ pub type BuiltinCapabilities = Vec<CapabilityDecl>;
 mod tests {
     use super::*;
     use cm_rust::StorageDirectorySource;
-    use fidl_fuchsia_component_decl as fdecl;
+    use fidl_fuchsia_component_decl_common as fdecl;
 
     #[test]
     fn capability_type_name() {
