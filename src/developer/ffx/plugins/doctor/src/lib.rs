@@ -40,7 +40,7 @@ use crate::environment::{
 };
 use crate::network::run_google_network_checks;
 use crate::record::doctor_record;
-use crate::target::check_targets_locally;
+use crate::target::{ShowTargetRunner, check_targets_locally};
 use crate::types::{
     DefaultDoctorStepHandler, DoctorRecorderParameters, DoctorResult, DoctorStepHandler, StepType,
 };
@@ -51,7 +51,7 @@ pub struct ShowToolWrapper {
     inner: Option<ShowTool>,
 }
 
-impl ShowToolWrapper {
+impl ShowTargetRunner for ShowToolWrapper {
     async fn allocate(&mut self, target_spec: Option<String>) -> fho::Result<()> {
         let mut context = self
             .env
@@ -99,29 +99,21 @@ impl FfxMain for DoctorTool {
     type Error = ::fho::Error;
 
     async fn main(self, mut writer: Self::Writer) -> fho::Result<()> {
-        // TODO(b/373723080): Add actual tests for the usage of `ffx target show` within `ffx
-        // doctor`.
         // This duplication avoids dynamic dispatch overhead from generic Write arguments
         // (std::io::Sink vs std::io::Stdout), which would result in different types.
         if writer.is_machine() {
             let ledger = Box::pin(doctor_cmd_impl(
                 self.context,
                 self.cmd,
-                Some(self.show_tool),
+                self.show_tool,
                 std::io::sink(),
                 std::io::sink(),
             ))
             .await?;
             writer.machine(&DoctorResult { steps: ledger.into_root_node() })?;
         } else {
-            Box::pin(doctor_cmd_impl(
-                self.context,
-                self.cmd,
-                Some(self.show_tool),
-                stdout(),
-                stdout(),
-            ))
-            .await?;
+            Box::pin(doctor_cmd_impl(self.context, self.cmd, self.show_tool, stdout(), stdout()))
+                .await?;
         }
         Ok(())
     }
@@ -134,7 +126,7 @@ pub async fn doctor_cmd_impl<
     context: EnvironmentContext,
 
     mut cmd: DoctorCommand,
-    show_tool: Option<ShowToolWrapper>,
+    show_tool: impl ShowTargetRunner,
     step_writer: StepWriter,
     ledger_writer: LedgerWriter,
 ) -> Result<DoctorLedger<LedgerWriter>> {
@@ -300,7 +292,7 @@ async fn doctor<W: Write>(
     record_params: DoctorRecorderParameters,
     usb_driver_finder: impl UsbDriverFinder,
     gchecker: impl gcheck::GChecker,
-    show_tool: Option<ShowToolWrapper>,
+    show_tool: impl ShowTargetRunner,
 ) -> Result<()> {
     doctor_summary(
         step_handler,
@@ -351,7 +343,7 @@ async fn doctor_summary<W: Write>(
     retry_delay: Duration,
     version_info: VersionInfo,
     env_context: &EnvironmentContext,
-    show_tool: Option<ShowToolWrapper>,
+    show_tool: impl ShowTargetRunner,
     usb_driver_finder: impl UsbDriverFinder,
     gchecker: impl gcheck::GChecker,
     ledger: &mut LedgerNodeGuard<'_, W>,
@@ -389,6 +381,7 @@ async fn doctor_summary<W: Write>(
 mod test {
     use super::*;
     use crate::record::collect_log_files;
+    use crate::target::MockShowTargetRunner;
     use crate::usb::{FindUsbDriverError, MockUsbDriverFinder, UsbDriverStatus};
     use doctor_utils::Recorder;
     use emulator_instance::{EmulatorInstanceData, EngineState};
@@ -517,6 +510,13 @@ mod test {
         mock
     }
 
+    fn unused_mock_show_target_runner() -> MockShowTargetRunner {
+        let mut mock = MockShowTargetRunner::new();
+        mock.expect_allocate().never();
+        mock.expect_run().never();
+        mock
+    }
+
     struct FakeRecorder {
         expected_sources: Vec<PathBuf>,
         expected_output_dir: PathBuf,
@@ -608,7 +608,7 @@ mod test {
                 params,
                 mock_driver_finder,
                 FakeGChecker,
-                None,
+                unused_mock_show_target_runner(),
             )
             .await
             .is_err()
@@ -712,7 +712,7 @@ mod test {
             record_params_no_record(),
             mock_driver_finder,
             FakeGChecker,
-            None,
+            unused_mock_show_target_runner(),
         )
         .await
         .unwrap();
@@ -874,7 +874,7 @@ mod test {
             record_params_no_record(),
             mock_driver_finder,
             FakeGChecker,
-            None,
+            unused_mock_show_target_runner(),
         )
         .await
         .unwrap();
@@ -927,7 +927,7 @@ mod test {
             record_params_no_record(),
             mock_driver_finder,
             FakeGChecker,
-            None,
+            unused_mock_show_target_runner(),
         )
         .await
         .unwrap();
@@ -979,7 +979,7 @@ mod test {
             record_params_no_record(),
             mock_driver_finder,
             FakeGChecker,
-            None,
+            unused_mock_show_target_runner(),
         )
         .await
         .unwrap();
@@ -1028,7 +1028,7 @@ mod test {
             record_params_no_record(),
             mock_driver_finder,
             FakeGChecker,
-            None,
+            unused_mock_show_target_runner(),
         )
         .await
         .unwrap();
