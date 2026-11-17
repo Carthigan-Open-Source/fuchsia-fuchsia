@@ -121,7 +121,7 @@ void put_apacket(apacket* p) { delete p; }
 
 void handle_online(atransport* t) {
   FX_LOGS(DEBUG) << "adb: online";
-  t->online = 1;
+  t->online = true;
   IncrementActiveConnections();
 }
 
@@ -138,7 +138,7 @@ void handle_offline(atransport* t) {
   t->SetConnectionState(kCsOffline);
 
   // Close the associated usb
-  t->online = 0;
+  t->online = false;
 
   // This is necessary to avoid a race condition that occurred when a transport closes
   // while a client socket is still active.

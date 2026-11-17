@@ -297,7 +297,7 @@ class atransport : public std::enable_shared_from_this<atransport> {
 
   const TransportId id;
 
-  bool online = false;
+  std::atomic<bool> online = false;
   TransportType type = kTransportAny;
 
   // Used to identify transports for clients.

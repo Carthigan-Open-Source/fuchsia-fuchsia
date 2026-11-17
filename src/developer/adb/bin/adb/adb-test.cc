@@ -18,6 +18,7 @@
 #include <sched.h>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -195,6 +196,14 @@ class FakeAdbDriver {
         queue_tx_failed_.Signal();
         return;
       }
+      if (ignore_okay_queue_tx_ && request.data().size() == sizeof(amessage)) {
+        amessage msg;
+        memcpy(&msg, request.data().data(), sizeof(amessage));
+        if (msg.command == A_OKAY) {
+          completer.Reply(fit::success());
+          return;
+        }
+      }
       std::vector<uint8_t> expect;
       {
         fbl::AutoLock _(&lock_);
@@ -259,6 +268,8 @@ class FakeAdbDriver {
 
     FakeAdbDriver* driver_;
     fbl::Mutex lock_;
+    // When set, QueueTx() accepts A_OKAY headers without checking |expect_queue_tx_|.
+    std::atomic_bool ignore_okay_queue_tx_ = false;
     // When not ZX_OK, the next QueueTx() replies with this error and signals |queue_tx_failed_|.
     std::atomic<zx_status_t> queue_tx_error_ = ZX_OK;
     libsync::Completion queue_tx_failed_;
@@ -394,7 +405,12 @@ class AdbTest : public testing::Test {
  private:
  protected:
   void WaitForImplTeardown() {
-    if (auto teardown = dev_->impl_teardown_) {
+    std::shared_ptr<libsync::Completion> teardown;
+    {
+      std::lock_guard lock(dev_->impl_lock_);
+      teardown = dev_->impl_teardown_;
+    }
+    if (teardown) {
       EXPECT_EQ(teardown->Wait(zx::sec(5)), ZX_OK);
     }
   }
@@ -626,6 +642,44 @@ TEST_F(AdbTest, WriteFailureDoesNotStopTransportTest) {
   ASSERT_EQ(fake_driver_.impl_.queue_tx_failed_.Wait(zx::sec(5)), ZX_OK);
 
   SendConnect();
+}
+
+TEST_F(AdbTest, ResetWhileSendingTest) {
+  // Outgoing packets sent via send_packet() on |transport_| race with StopAdb() closing UsbAdbImpl
+  // and Reset() replacing the client and connection. Sends during the switch may fail or land on a
+  // stopped connection, and the replacement connection must still transmit A_CNXN afterwards.
+  fake_driver_.device_.on_stop_ = [this]() { fake_driver_.impl_.Close(); };
+  fake_driver_.impl_.ignore_okay_queue_tx_ = true;
+  std::atomic_bool stop = false;
+  libsync::Completion sender_started;
+  std::thread sender([this, &stop, &sender_started]() {
+    while (!stop) {
+      apacket* p = get_apacket();
+      p->msg.command = A_OKAY;
+      QueueTransportPacket(p);
+      sender_started.Signal();
+      // Sends to a torn down client fail and log a warning, so avoid spinning.
+      zx::nanosleep(zx::deadline_after(zx::usec(10)));
+    }
+  });
+  auto join_sender = fit::defer([&stop, &sender]() {
+    stop = true;
+    if (sender.joinable()) {
+      sender.join();
+    }
+  });
+  sender_started.Wait();
+
+  constexpr uint32_t kResets = 20;
+  for (uint32_t i = 0; i < kResets; i++) {
+    fake_driver_.ExpectStart();
+    EXPECT_EQ(dev_->Reset(), ZX_OK) << "at reset " << i;
+  }
+  join_sender.call();
+
+  SendConnect();
+
+  EXPECT_EQ(fake_driver_.device_.stop_called_.load(), kResets);
 }
 
 // Integration tests
