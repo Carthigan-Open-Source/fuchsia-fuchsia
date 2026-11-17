@@ -34,6 +34,15 @@ FormattedContent JsonFormattedContent(std::string_view json) {
       fuchsia_mem::Buffer{{.vmo = std::move(vmo.vmo()), .size = vmo.size()}});
 }
 
+zx::vmo BuildFxtVmoFromBuffer(fuchsia_logging::LogBuffer& buffer) {
+  auto span = buffer.EndRecord();
+  zx::vmo vmo;
+  FX_CHECK(zx::vmo::create(span.size(), 0, &vmo) == ZX_OK);
+  FX_CHECK(vmo.write(span.data(), 0, span.size()) == ZX_OK);
+  FX_CHECK(vmo.set_prop_content_size(span.size()) == ZX_OK);
+  return vmo;
+}
+
 // Test compatibility shim: routes ConvertFormattedContentToLogMessages through
 // ConvertFormattedContentForTest which transcodes JSON payloads to FXT and decodes
 // them through the diagnostics hierarchy.
@@ -1196,6 +1205,93 @@ TEST(LogMessage, DecodeFxtVmo) {
   ASSERT_EQ(2u, log.tags().size());
   EXPECT_EQ("tag1", log.tags()[0]);
   EXPECT_EQ("tag2", log.tags()[1]);
+}
+
+// Validates https://fxbug.dev/586102325 (parent https://fxbug.dev/306199648):
+// production FXT decoding preserves wire insertion order for structured KVPs
+// (including non-alphabetical keys, mixed types, and duplicate keys).
+TEST(LogMessage, FxtPreservesKvpOrdering) {
+  constexpr zx::duration kTimestamp = zx::sec(1234);
+  auto make_vmo = [&]() {
+    fuchsia_logging::LogBuffer buffer;
+    buffer.BeginRecord(zx::basic_time<ZX_CLOCK_BOOT>(kTimestamp.get()), FUCHSIA_LOG_INFO,
+                       std::nullopt, 0, "ordered fxt", 0, 123, 456);
+    buffer.WriteKeyValue("zebra", "last");
+    buffer.WriteKeyValue("alpha", int64_t{-42});
+    buffer.WriteKeyValue("middle", uint64_t{7});
+    buffer.WriteKeyValue("beta", true);
+    buffer.WriteKeyValue("alpha", int64_t{99});
+    return BuildFxtVmoFromBuffer(buffer);
+  };
+  constexpr std::string_view kExpectedMsg =
+      "ordered fxt zebra=\"last\" alpha=-42 middle=7 beta=true alpha=99";
+
+  // Verify production ConvertFormattedContentToLogMessages directly (bypassing the test shim).
+  auto direct_messages = diagnostics::fidl_log_message_parser::ConvertFormattedContentToLogMessages(
+      FormattedContent::WithFxt(make_vmo()));
+  ASSERT_TRUE(direct_messages.is_ok());
+  ASSERT_EQ(1u, direct_messages.value().size());
+  ASSERT_TRUE(direct_messages.value()[0].is_ok());
+  EXPECT_EQ(kExpectedMsg, direct_messages.value()[0].value().msg());
+
+  // Also verify through LogBatchIterator (Format::kFxt).
+  LogBatchIteratorTestHelper helper;
+  std::vector<FormattedContent> batch;
+  batch.push_back(FormattedContent::WithFxt(make_vmo()));
+  helper.SetBatch(std::move(batch));
+  auto batch_messages = helper.GetNext();
+  ASSERT_TRUE(batch_messages.is_ok());
+  ASSERT_EQ(1u, batch_messages.value().size());
+  ASSERT_TRUE(batch_messages.value()[0].is_ok());
+  EXPECT_EQ(kExpectedMsg, batch_messages.value()[0].value().msg());
+}
+
+// Validates https://fxbug.dev/586102325 (parent https://fxbug.dev/306199648):
+// legacy JSON test transcoding preserves JSON member order for structured KVPs,
+// while production ConvertFormattedContentToLogMessages is FXT-only.
+TEST(LogMessage, JsonKvpOrdering) {
+  constexpr std::string_view kOrderedJson = R"JSON(
+[
+  {
+    "metadata": {
+      "timestamp": 1000,
+      "severity": "INFO",
+      "pid": 200,
+      "tid": 300,
+      "tags": ["a"]
+    },
+    "payload": {
+      "root": {
+        "message": {
+          "value": "ordered json"
+        },
+        "keys": {
+          "zebra": "last",
+          "alpha": -42,
+          "middle": 7,
+          "beta": 3.5
+        }
+      }
+    }
+  }
+]
+)JSON";
+
+  // Legacy JSON path via ConvertFormattedContentForTest preserves JSON member order.
+  // Note: test_support.cc supports int64, uint64, double, and string JSON KVP values
+  // (booleans format as <unknown>), so we exercise string, int, uint, and double here.
+  auto test_messages = ConvertFormattedContentToLogMessages(JsonFormattedContent(kOrderedJson));
+  ASSERT_TRUE(test_messages.is_ok());
+  ASSERT_EQ(1u, test_messages.value().size());
+  ASSERT_TRUE(test_messages.value()[0].is_ok());
+  EXPECT_EQ("ordered json zebra=\"last\" alpha=-42 middle=7 beta=3.5",
+            test_messages.value()[0].value().msg());
+
+  // Production fidl_log_message_parser no longer accepts JSON FormattedContent.
+  auto prod_messages = diagnostics::fidl_log_message_parser::ConvertFormattedContentToLogMessages(
+      JsonFormattedContent(kOrderedJson));
+  ASSERT_TRUE(prod_messages.is_error());
+  EXPECT_EQ("Expected FXT content", prod_messages.error());
 }
 
 }  // namespace
