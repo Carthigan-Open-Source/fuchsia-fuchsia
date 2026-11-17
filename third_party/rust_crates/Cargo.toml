@@ -936,7 +936,7 @@ group_visibility = { import = "//third_party/rust_crates/visibility.gni", variab
 rustflags = ["--cfg=boringssl"]
 configs = ["//third_party/boringssl/rust:osslconf"]
 
-[gn.package.openssl-sys."0.9.117"]
+[gn.package.openssl-sys."0.9.118"]
 rustflags = ["--cfg=boringssl"]
 configs = ["//third_party/boringssl/rust:osslconf"]
 

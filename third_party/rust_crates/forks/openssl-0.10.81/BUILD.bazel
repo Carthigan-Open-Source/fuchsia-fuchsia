@@ -39,7 +39,7 @@ rust_library(
         allow_empty = False,
     ),
     aliases = {
-        "//third_party/rust_crates/vendor/openssl-sys-0.9.117:openssl_sys": "ffi",
+        "//third_party/rust_crates/vendor/openssl-sys-0.9.118:openssl_sys": "ffi",
     },
     compile_data = glob(
         include = ["**"],
@@ -88,7 +88,7 @@ rust_library(
         "//third_party/rust_crates/vendor/bitflags-2.13.2:bitflags",
         "//third_party/rust_crates/vendor/cfg-if-1.0.5:cfg_if",
         "//third_party/rust_crates/vendor/foreign-types-0.3.2:foreign_types",
-        "//third_party/rust_crates/vendor/openssl-sys-0.9.117:openssl_sys",
+        "//third_party/rust_crates/vendor/openssl-sys-0.9.118:openssl_sys",
     ],
 )
 
@@ -132,7 +132,7 @@ cargo_build_script(
     edition = "2021",
     emit_warnings = False,
     link_deps = [
-        "//third_party/rust_crates/vendor/openssl-sys-0.9.117:openssl_sys",
+        "//third_party/rust_crates/vendor/openssl-sys-0.9.118:openssl_sys",
     ],
     pkg_name = "openssl",
     rustc_flags = [

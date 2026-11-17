@@ -15062,7 +15062,7 @@ rustc_library("openssl-v0_10_81") {
   deps += [ ":cfg-if-v1_0_5" ]
   deps += [ ":foreign-types-v0_3_2" ]
   deps += [ ":openssl-macros-v0_1_1($host_toolchain)" ]
-  deps += [ ":openssl-sys-v0_9_117" ]
+  deps += [ ":openssl-sys-v0_9_118" ]
 
   rustenv = []
 
@@ -15076,7 +15076,7 @@ rustc_library("openssl-v0_10_81") {
   ]
 
   aliased_deps = {
-    ffi = ":openssl-sys-v0_9_117.actual"
+    ffi = ":openssl-sys-v0_9_118.actual"
   }
   visibility = [ ":*" ]
 
@@ -15152,17 +15152,17 @@ rustc_library("openssl-probe-v0_2_2") {
   applicable_licenses = [ ":openssl-probe-v0_2_2.license" ]
 }
 
-license("openssl-sys-v0_9_117.license") {
+license("openssl-sys-v0_9_118.license") {
   public_package_name = "openssl_sys"
   license_files =
-      [ "//third_party/rust_crates/vendor/openssl-sys-0.9.117/LICENSE-MIT" ]
+      [ "//third_party/rust_crates/vendor/openssl-sys-0.9.118/LICENSE-MIT" ]
 }
 
-rustc_library("openssl-sys-v0_9_117") {
+rustc_library("openssl-sys-v0_9_118") {
   crate_name = "openssl_sys"
   source_root =
-      "//third_party/rust_crates/vendor/openssl-sys-0.9.117/src/lib.rs"
-  output_name = "openssl_sys-9f531f4d95fe1cc5"
+      "//third_party/rust_crates/vendor/openssl-sys-0.9.118/src/lib.rs"
+  output_name = "openssl_sys-7dabe5cb1d06e24b"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -15177,8 +15177,8 @@ rustc_library("openssl-sys-v0_9_117") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=9f531f4d95fe1cc5",
-    "-Cextra-filename=-9f531f4d95fe1cc5",
+    "-Cmetadata=7dabe5cb1d06e24b",
+    "-Cextra-filename=-7dabe5cb1d06e24b",
     "--cfg=feature=\"bssl-sys\"",
     "--cfg=feature=\"unstable_boringssl\"",
     "--cfg=boringssl",
@@ -15186,7 +15186,7 @@ rustc_library("openssl-sys-v0_9_117") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":openssl-sys-v0_9_117.license" ]
+  applicable_licenses = [ ":openssl-sys-v0_9_118.license" ]
 }
 
 license("p256-v0_14_0.license") {

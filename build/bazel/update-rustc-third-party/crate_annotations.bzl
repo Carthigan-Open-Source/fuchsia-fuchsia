@@ -308,7 +308,7 @@ CRATE_ANNOTATIONS = {
     ],
     "openssl-sys": [
         crate.annotation(
-            version = "0.9.117",
+            version = "0.9.118",
             rustc_flags = [
                 "--cfg=boringssl",
             ],
