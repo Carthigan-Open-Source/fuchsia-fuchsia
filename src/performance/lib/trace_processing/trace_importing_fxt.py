@@ -20,6 +20,8 @@ from trace_processing import trace_model, trace_time
 from trace_processing.trace_importing import construct_model
 
 _T = TypeVar("_T", bound=tuple[Any, ...])
+_SCALAR_ARG_TYPES = frozenset((int, float, str, bool, type(None)))
+_MAX_SINGLE_ARG_CACHE_SIZE = 4096
 
 
 class _CpuRow(NamedTuple):
@@ -220,6 +222,31 @@ class _FxtImporter:
         self._args_map: (
             Mapping[int, types.MappingProxyType[str, Any]] | None
         ) = None
+        # Bounded cache of read-only views for repeated single-entry scalar args
+        # (such as kernel:power "Rate" counter events).
+        self._single_arg_cache: dict[
+            tuple[str, type, Any], types.MappingProxyType[str, Any]
+        ] = {}
+
+    def _wrap_args(
+        self, arg_dict: Mapping[str, Any]
+    ) -> types.MappingProxyType[str, Any]:
+        """Wraps `arg_dict` in a read-only view, deduplicating single scalar args."""
+        if len(arg_dict) != 1:
+            return types.MappingProxyType(arg_dict)
+        k, v = next(iter(arg_dict.items()))
+        v_type = type(v)
+        if v_type not in _SCALAR_ARG_TYPES:
+            return types.MappingProxyType(arg_dict)
+        cache_key = (k, v_type, v)
+        cached = self._single_arg_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if len(self._single_arg_cache) < _MAX_SINGLE_ARG_CACHE_SIZE:
+            proxy = types.MappingProxyType({sys.intern(k): v})
+            self._single_arg_cache[cache_key] = proxy
+            return proxy
+        return types.MappingProxyType(arg_dict)
 
     def _query_as(self, row_type: type[_T], sql: str) -> Iterator[_T]:
         """Executes a SQL query and yields rows as instances of row_type.
@@ -514,7 +541,7 @@ class _FxtImporter:
                         start=start,
                         pid=pid,
                         tid=tid,
-                        args=args,
+                        args=self._wrap_args(args),
                     )
                 )
             window_groups.clear()

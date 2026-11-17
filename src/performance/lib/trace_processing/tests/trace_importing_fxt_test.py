@@ -280,8 +280,8 @@ class QueriesTest(unittest.TestCase):
                 event.args, unfiltered_events_by_key[event_key].args
             )
         # Slices reuse pre-wrapped MappingProxyType instances from the args map.
-        # Counter events construct distinct mutable arg dicts to hold their
-        # counter metric values, so they do not share these views.
+        # Counter events merge metric values from `counter.value` into separate
+        # mappings rather than reusing `_args_map` entries directly.
         for slice_event in filtered_slices:
             if slice_event.args:
                 self.assertTrue(
@@ -344,6 +344,11 @@ class QueriesTest(unittest.TestCase):
             trace_importing_fxt._CounterRow(
                 2000, 0.5, "cpu_load", 0, 0, None, 105
             ),
+            # ts=3000: repeated single-entry scalar value reuses the cached
+            # MappingProxyType instance from ts=1000.
+            trace_importing_fxt._CounterRow(
+                3000, 0.75, "cpu_load", 0, 0, None, 106
+            ),
         )
         with mock.patch.object(
             fresh_importer, "_query_as", return_value=iter(mock_rows)
@@ -401,8 +406,62 @@ class QueriesTest(unittest.TestCase):
                 tid=0,
                 args={"value": 0.5},
             ),
+            trace_model.CounterEvent(
+                0,
+                category="",
+                name="cpu_load",
+                start=trace_time.TimePoint(3000),
+                pid=0,
+                tid=0,
+                args={"value": 0.75},
+            ),
         ]
         test_utils.assertEventListsEqual(self, events, expected)
+        self.assertIs(events[2].args, events[5].args)
+        self.assertIsNot(events[2].args, events[4].args)
+
+    def test_wrap_args_type_discrimination_and_cache_limit(self) -> None:
+        fresh_importer = trace_importing_fxt._FxtImporter(self.session)
+
+        # 1. Numerically equal values of distinct scalar types (int, float, bool)
+        # must not collide in `_single_arg_cache`.
+        proxy_int = fresh_importer._wrap_args({"v": 0})
+        proxy_float = fresh_importer._wrap_args({"v": 0.0})
+        proxy_bool = fresh_importer._wrap_args({"v": False})
+
+        self.assertIs(proxy_int, fresh_importer._wrap_args({"v": 0}))
+        self.assertIs(proxy_float, fresh_importer._wrap_args({"v": 0.0}))
+        self.assertIs(proxy_bool, fresh_importer._wrap_args({"v": False}))
+        self.assertIsNot(proxy_int, proxy_float)
+        self.assertIsNot(proxy_int, proxy_bool)
+        self.assertIsNot(proxy_float, proxy_bool)
+        self.assertIs(type(proxy_int["v"]), int)
+        self.assertIs(type(proxy_float["v"]), float)
+        self.assertIs(type(proxy_bool["v"]), bool)
+
+        # 2. Once `_single_arg_cache` reaches `_MAX_SINGLE_ARG_CACHE_SIZE`,
+        # `_wrap_args` still returns a read-only `MappingProxyType` without
+        # growing the cache past the limit.
+        fresh_importer._single_arg_cache.clear()
+        for i in range(trace_importing_fxt._MAX_SINGLE_ARG_CACHE_SIZE):
+            fresh_importer._wrap_args({"k": i})
+        self.assertEqual(
+            len(fresh_importer._single_arg_cache),
+            trace_importing_fxt._MAX_SINGLE_ARG_CACHE_SIZE,
+        )
+
+        overflow_proxy = fresh_importer._wrap_args(
+            {"k": trace_importing_fxt._MAX_SINGLE_ARG_CACHE_SIZE}
+        )
+        self.assertIsInstance(overflow_proxy, types.MappingProxyType)
+        self.assertEqual(
+            overflow_proxy,
+            {"k": trace_importing_fxt._MAX_SINGLE_ARG_CACHE_SIZE},
+        )
+        self.assertEqual(
+            len(fresh_importer._single_arg_cache),
+            trace_importing_fxt._MAX_SINGLE_ARG_CACHE_SIZE,
+        )
 
     def test_get_counter_events_preserves_track_id(self) -> None:
         fresh_importer = trace_importing_fxt._FxtImporter(self.session)
