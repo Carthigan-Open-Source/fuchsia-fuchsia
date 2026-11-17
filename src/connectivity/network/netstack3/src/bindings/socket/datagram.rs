@@ -32,7 +32,7 @@ use net_types::{
 use netstack3_core::device::{DeviceId, WeakDeviceId};
 use netstack3_core::error::{LocalAddressError, NotSupportedError, SocketError};
 use netstack3_core::icmp::ReceiveIcmpEchoError;
-use netstack3_core::ip::{IpSockCreateAndSendError, IpSockSendError, Mark, MarkDomain};
+use netstack3_core::ip::{IpSockCreateAndSendError, Mark, MarkDomain};
 use netstack3_core::routes::{RoutableIpAddr, RouteResolveOptions};
 use netstack3_core::socket::{
     self as core_socket, ConnInfo, ConnectError, ExpectedConnError, ExpectedUnboundError,
@@ -1179,20 +1179,9 @@ where
             core_socket::SendToError::NotWriteable => fposix::Errno::Epipe,
             core_socket::SendToError::LocalAddress(err) => err.to_errno(),
             core_socket::SendToError::Zone(err) => err.to_errno(),
-            // NB: Mapping MTU to EMSGSIZE is different from the impl on
-            // `IpSockSendError` which maps to EINVAL instead.
-            core_socket::SendToError::CreateAndSend(IpSockCreateAndSendError::Send(
-                IpSockSendError::Mtu,
-            )) => fposix::Errno::Emsgsize,
-            core_socket::SendToError::CreateAndSend(IpSockCreateAndSendError::Send(
-                IpSockSendError::IllegalLoopbackAddress,
-            )) => fposix::Errno::Einval,
-            core_socket::SendToError::CreateAndSend(IpSockCreateAndSendError::Send(
-                IpSockSendError::BroadcastNotAllowed,
-            )) => fposix::Errno::Eacces,
-            core_socket::SendToError::CreateAndSend(IpSockCreateAndSendError::Send(
-                IpSockSendError::Unroutable(err),
-            )) => err.to_errno(),
+            core_socket::SendToError::CreateAndSend(IpSockCreateAndSendError::Send(err)) => {
+                err.to_errno()
+            }
             core_socket::SendToError::CreateAndSend(IpSockCreateAndSendError::Create(err)) => {
                 err.to_errno()
             }
@@ -2972,6 +2961,7 @@ mod tests {
     use fuchsia_async as fasync;
     use futures::StreamExt;
     use netstack3_core::NetworkSerializationContext;
+    use netstack3_core::ip::IpSockSendError;
     use packet::{NestablePacketBuilder as _, Serializer as _};
     use packet_formats::icmp::IcmpIpExt;
 
@@ -4762,4 +4752,20 @@ mod tests {
         // this option for ICMP sockets, we should write a dedicated test for
         // ICMP.
     );
+
+    #[test]
+    fn core_send_error_mtu_to_errno() {
+        assert_eq!(
+            IcmpSendError::CoreSend(core_socket::SendError::IpSock(IpSockSendError::Mtu))
+                .to_errno(),
+            fposix::Errno::Emsgsize,
+        );
+        assert_eq!(
+            IcmpSendError::CoreSendTo(core_socket::SendToError::CreateAndSend(
+                IpSockCreateAndSendError::Send(IpSockSendError::Mtu),
+            ))
+            .to_errno(),
+            fposix::Errno::Emsgsize,
+        );
+    }
 }
