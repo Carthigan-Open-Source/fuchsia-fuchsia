@@ -225,7 +225,7 @@ impl MemoryRegularNode {
         &self,
         _guard: &AppendLockWriteGuard<'_>,
         node: &FsNode,
-        _current_task: &CurrentTask,
+        current_task: &CurrentTask,
         mode: FallocMode,
         offset: u64,
         length: u64,
@@ -261,8 +261,10 @@ impl MemoryRegularNode {
             }
 
             FallocMode::Allocate { keep_size } => {
+                let end = offset.checked_add(length).ok_or_else(|| errno!(EFBIG))?;
+                // Linux tmpfs enforces `RLIMIT_FSIZE` even when `FALLOC_FL_KEEP_SIZE` is set.
+                let new_size = node.check_size_limit(current_task, end)?;
                 node.update_info(|info| {
-                    let new_size = (offset + length) as usize;
                     if new_size > info.size {
                         // Check GROW seal (even with `keep_size=true`). Hold the lock to ensure
                         // seals don't change.

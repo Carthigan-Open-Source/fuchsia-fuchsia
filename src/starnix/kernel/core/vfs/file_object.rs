@@ -350,7 +350,8 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     /// Manipulates allocated disk space for this open file.
     ///
     /// Callers should use [`FileObject::fallocate`], which validates the byte range, acquires the
-    /// append lock, clears SUID/SGID bits, and updates timestamps.
+    /// append lock, clears SUID/SGID bits, and updates timestamps. Implementations must call
+    /// [`FsNode::check_size_limit`] after validating `mode` when `RLIMIT_FSIZE` applies.
     fn fallocate(
         &self,
         _guard: &AppendLockWriteGuard<'_>,
@@ -2292,22 +2293,15 @@ impl FileObject {
             return error!(EBADF);
         }
 
+        // Only check `MAX_LFS_FILESIZE` bounds here; the filesystem enforces `RLIMIT_FSIZE` after
+        // validating `mode`.
+        checked_add_offset_and_length(offset as usize, length as usize)
+            .map_err(|_| errno!(EFBIG))?;
+
         security::file_permission(current_task, self, security::PermissionFlags::WRITE)?;
 
         let node = self.node();
         let guard = node.ops().append_lock_write(node, current_task)?;
-        let allocate_size = checked_add_offset_and_length(offset as usize, length as usize)
-            .map_err(|_| errno!(EFBIG))? as u64;
-        if allocate_size
-            > current_task.thread_group().get_rlimit(starnix_uapi::resource_limits::Resource::FSIZE)
-        {
-            crate::signals::send_standard_signal(
-                current_task,
-                crate::signals::SignalInfo::kernel(starnix_uapi::signals::SIGXFSZ),
-            );
-            return error!(EFBIG);
-        }
-
         self.ops().fallocate(&guard, self, current_task, mode, offset, length)?;
         node.clear_privilege_bits(current_task)?;
         node.update_ctime_mtime();

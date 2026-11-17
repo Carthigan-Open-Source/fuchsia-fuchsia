@@ -1734,6 +1734,10 @@ impl FsNode {
         if self.is_dir() {
             return error!(EISDIR);
         }
+        // Reject other non-regular files before `truncate_locked` checks `RLIMIT_FSIZE`.
+        if !self.is_reg() {
+            return error!(EINVAL);
+        }
         self.check_access(
             current_task,
             mount,
@@ -1770,9 +1774,9 @@ impl FsNode {
         file: &FileObject,
         length: u64,
     ) -> Result<(), Errno> {
-        if self.is_dir() {
-            // When truncating a file descriptor, if the descriptor references a directory,
-            // return EINVAL. This is different from the truncate() syscall which returns EISDIR.
+        if !self.is_reg() {
+            // Only regular files can be truncated. When truncating via a file descriptor,
+            // directories also return `EINVAL` rather than `EISDIR`.
             //
             // See https://man7.org/linux/man-pages/man2/ftruncate.2.html#ERRORS
             return error!(EINVAL);
@@ -1808,15 +1812,33 @@ impl FsNode {
         if length > MAX_LFS_FILESIZE as u64 {
             return error!(EINVAL);
         }
-        if length > current_task.thread_group().get_rlimit(Resource::FSIZE) {
-            send_standard_signal(current_task, SignalInfo::kernel(SIGXFSZ));
-            return error!(EFBIG);
-        }
+        self.check_size_limit(current_task, length)?;
         self.clear_privilege_bits(current_task)?;
 
         self.ops().truncate(guard, self, current_task, file, length)?;
         self.update_ctime_mtime();
         Ok(())
+    }
+
+    /// Enforces `RLIMIT_FSIZE` for an operation whose target end offset is `new_size`.
+    ///
+    /// Sends `SIGXFSZ` and returns `EFBIG` only when `new_size` exceeds both `RLIMIT_FSIZE` and
+    /// the current file size, allowing files already above the limit to shrink. `fallocate`
+    /// implementations call this after validating `mode` so unsupported modes do not raise
+    /// `SIGXFSZ`. On success, returns `new_size` as a `usize`.
+    pub fn check_size_limit(
+        &self,
+        current_task: &CurrentTask,
+        new_size: u64,
+    ) -> Result<usize, Errno> {
+        // Read the current size last because it may require a filesystem round trip.
+        if new_size > current_task.thread_group().get_rlimit(Resource::FSIZE)
+            && new_size > self.get_size(current_task)? as u64
+        {
+            send_standard_signal(current_task, SignalInfo::kernel(SIGXFSZ));
+            return error!(EFBIG);
+        }
+        usize::try_from(new_size).map_err(|_| errno!(EFBIG))
     }
 
     fn update_metadata_for_child(
@@ -3089,6 +3111,146 @@ mod tests {
                 .entry;
             assert_eq!(dir_entry.set_casefold(&current_task, true), error!(ENOTSUP));
             assert_eq!(dir_entry.set_casefold(&current_task, false), Ok(()));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_fallocate_rlimit_fsize() {
+        spawn_kernel_and_run(async |current_task| {
+            current_task
+                .fs()
+                .root()
+                .create_node(
+                    &current_task,
+                    "rlimit_file".into(),
+                    mode!(IFREG, 0o666),
+                    DeviceId::NONE,
+                )
+                .expect("create_node");
+            let file = current_task
+                .open_file("rlimit_file".into(), OpenFlags::RDWR)
+                .expect("open rlimit_file");
+            file.fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 0, 4096)
+                .expect("fallocate before setting the limit");
+            current_task
+                .thread_group()
+                .limits
+                .lock()
+                .set(Resource::FSIZE, starnix_uapi::rlimit { rlim_cur: 1024, rlim_max: 1024 });
+            let take_sigxfsz = || {
+                current_task
+                    .write()
+                    .signals_mut()
+                    .take_next_where(|sig| sig.signal == SIGXFSZ)
+                    .is_some()
+            };
+
+            // A range past the limit is allowed if it does not grow the file.
+            assert_eq!(
+                file.fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 0, 2048),
+                Ok(())
+            );
+            // Modes the filesystem does not support fail with its error rather than `EFBIG`,
+            // even if they would extend the file past `RLIMIT_FSIZE`.
+            assert_eq!(
+                file.fallocate(&current_task, FallocMode::Zero { keep_size: false }, 4096, 4096),
+                error!(EOPNOTSUPP)
+            );
+            assert!(!take_sigxfsz());
+
+            // Linux tmpfs enforces `RLIMIT_FSIZE` even when `keep_size` leaves `st_size` unchanged.
+            for keep_size in [false, true] {
+                assert_eq!(
+                    file.fallocate(&current_task, FallocMode::Allocate { keep_size }, 4096, 4096),
+                    error!(EFBIG)
+                );
+                assert!(take_sigxfsz());
+            }
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_truncate_rlimit_fsize() {
+        spawn_kernel_and_run(async |current_task| {
+            let node = current_task
+                .fs()
+                .root()
+                .create_node(
+                    &current_task,
+                    "truncate_rlimit".into(),
+                    mode!(IFREG, 0o666),
+                    DeviceId::NONE,
+                )
+                .expect("create_node");
+            let file = current_task
+                .open_file("truncate_rlimit".into(), OpenFlags::RDWR)
+                .expect("open truncate_rlimit");
+            file.ftruncate(&current_task, 4096).expect("ftruncate before setting the limit");
+            current_task
+                .thread_group()
+                .limits
+                .lock()
+                .set(Resource::FSIZE, starnix_uapi::rlimit { rlim_cur: 1024, rlim_max: 1024 });
+            let take_sigxfsz = || {
+                current_task
+                    .write()
+                    .signals_mut()
+                    .take_next_where(|sig| sig.signal == SIGXFSZ)
+                    .is_some()
+            };
+
+            // Shrinking a file already larger than `RLIMIT_FSIZE` succeeds, even if the new length
+            // remains above the limit.
+            assert_eq!(file.ftruncate(&current_task, 2048), Ok(()));
+            assert_eq!(node.truncate(&current_task, 1536), Ok(()));
+            assert_eq!(node.entry.node.info().size, 1536);
+            assert!(!take_sigxfsz());
+
+            // Growing past `RLIMIT_FSIZE` raises `SIGXFSZ` and fails with `EFBIG`.
+            assert_eq!(file.ftruncate(&current_task, 2048), error!(EFBIG));
+            assert!(take_sigxfsz());
+            assert_eq!(node.truncate(&current_task, 2048), error!(EFBIG));
+            assert!(take_sigxfsz());
+            assert_eq!(node.entry.node.info().size, 1536);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_truncate_non_regular_file_ignores_rlimit_fsize() {
+        spawn_kernel_and_run(async |current_task| {
+            let node = current_task
+                .fs()
+                .root()
+                .create_node(
+                    &current_task,
+                    "truncate_fifo".into(),
+                    mode!(IFIFO, 0o666),
+                    DeviceId::NONE,
+                )
+                .expect("create_node");
+            current_task
+                .thread_group()
+                .limits
+                .lock()
+                .set(Resource::FSIZE, starnix_uapi::rlimit { rlim_cur: 1024, rlim_max: 1024 });
+
+            // Truncating a FIFO past `RLIMIT_FSIZE` fails with `EINVAL`, not `EFBIG`, and does not
+            // raise `SIGXFSZ`.
+            assert_eq!(node.truncate(&current_task, 4096), error!(EINVAL));
+            let file = current_task
+                .open_file("truncate_fifo".into(), OpenFlags::RDWR | OpenFlags::NONBLOCK)
+                .expect("open truncate_fifo");
+            assert_eq!(file.ftruncate(&current_task, 4096), error!(EINVAL));
+            assert!(
+                current_task
+                    .write()
+                    .signals_mut()
+                    .take_next_where(|sig| sig.signal == SIGXFSZ)
+                    .is_none()
+            );
         })
         .await;
     }

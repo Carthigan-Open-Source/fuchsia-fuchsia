@@ -702,6 +702,13 @@ impl<I: SyncIo> RemoteNode<I> {
         match mode {
             FallocMode::Allocate { keep_size } => {
                 node.fail_if_locked(current_task, &node.info())?;
+                // Disk filesystems on Linux exempt `FALLOC_FL_KEEP_SIZE` from `RLIMIT_FSIZE`.
+                let new_size = if !keep_size {
+                    let end = offset.checked_add(length).ok_or_else(|| errno!(EFBIG))?;
+                    Some(node.check_size_limit(current_task, end)?)
+                } else {
+                    None
+                };
 
                 let allocate_mode =
                     if keep_size { AllocateMode::KEEP_SIZE } else { AllocateMode::empty() };
@@ -712,8 +719,7 @@ impl<I: SyncIo> RemoteNode<I> {
                         .allocate(offset, length, allocate_mode)
                         .map_err(|status| from_status_like_fdio!(status))?;
                     // Keep `FsNodeInfo::size` accurate for `get_size`, matching `write`.
-                    if !keep_size {
-                        let new_size = (offset + length) as usize;
+                    if let Some(new_size) = new_size {
                         node.update_info(|info| {
                             if new_size > info.size {
                                 info.size = new_size;
@@ -3516,6 +3522,82 @@ mod test {
             let file = reg_node.open(&current_task, OpenFlags::RDWR).expect("open failed");
             file.fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 1, u64::MAX)
                 .expect_err("fallocate unexpectedly passed");
+        })
+        .await;
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_allocate_rlimit_fsize() {
+        let fixture = TestFixture::new().await;
+        let (server, client) = zx::Channel::create();
+        fixture.root().clone(server.into()).expect("clone failed");
+
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let rights = fio::PERM_READABLE | fio::PERM_WRITABLE;
+            let fs = RemoteFs::new_fs(
+                &kernel,
+                client,
+                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                rights,
+            )
+            .expect("new_fs failed");
+            let ns = Namespace::new(fs);
+            current_task.fs().set_umask(FileMode::from_bits(0));
+            let root = ns.root();
+
+            const REG_MODE: FileMode = FileMode::from_bits(FileMode::IFREG.bits());
+            root.create_node(&current_task, "file".into(), REG_MODE, DeviceId::NONE)
+                .expect("create_node failed");
+            let mut context = LookupContext::new(SymlinkMode::NoFollow);
+            let reg_node = root
+                .lookup_child(&current_task, &mut context, "file".into())
+                .expect("lookup_child failed");
+
+            let file = reg_node.open(&current_task, OpenFlags::RDWR).expect("open failed");
+            file.fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 0, 4096)
+                .expect("fallocate before setting the limit");
+            current_task.thread_group().limits.lock().set(
+                starnix_uapi::resource_limits::Resource::FSIZE,
+                starnix_uapi::rlimit { rlim_cur: 1024, rlim_max: 1024 },
+            );
+            let take_sigxfsz = || {
+                current_task
+                    .write()
+                    .signals_mut()
+                    .take_next_where(|sig| sig.signal == starnix_uapi::signals::SIGXFSZ)
+                    .is_some()
+            };
+
+            // Ranges within the current size and unsupported modes do not trigger `SIGXFSZ`.
+            assert_eq!(
+                file.fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 0, 2048),
+                Ok(())
+            );
+            assert_eq!(
+                file.fallocate(&current_task, FallocMode::Zero { keep_size: false }, 4096, 4096),
+                error!(EOPNOTSUPP)
+            );
+            assert!(!take_sigxfsz());
+
+            // Growing past `RLIMIT_FSIZE` raises `SIGXFSZ` and fails with `EFBIG`, whereas
+            // `keep_size: true` is exempt.
+            assert_eq!(
+                file.fallocate(
+                    &current_task,
+                    FallocMode::Allocate { keep_size: false },
+                    4096,
+                    4096,
+                ),
+                error!(EFBIG)
+            );
+            assert!(take_sigxfsz());
+            assert_eq!(
+                file.fallocate(&current_task, FallocMode::Allocate { keep_size: true }, 4096, 4096),
+                Ok(())
+            );
+            assert!(!take_sigxfsz());
         })
         .await;
         fixture.close().await;
