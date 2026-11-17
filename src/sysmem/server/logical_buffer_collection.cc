@@ -2913,7 +2913,29 @@ bool LogicalBufferCollection::CheckSanitizeBufferCollectionConstraints(
     ZX_DEBUG_ASSERT(constraints.usage().has_value());
     if (!CheckSanitizeImageFormatConstraints(stage, *constraints.usage(),
                                              image_format_constraints[i])) {
-      return false;
+      if (stage != CheckSanitizeStage::kAggregated) {
+        return false;
+      }
+      const auto format = PixelFormatAndModifierFromConstraints(image_format_constraints[i]);
+      LogInfo(FROM_HERE,
+              "removing incompatible aggregated format: pixel_format: %u "
+              "pixel_format_modifier: 0x%" PRIx64,
+              fidl::ToUnderlying(format.pixel_format),
+              fidl::ToUnderlying(format.pixel_format_modifier));
+
+      if (i != image_format_constraints.size() - 1) {
+        image_format_constraints[i] =
+            std::move(image_format_constraints[image_format_constraints.size() - 1]);
+      }
+      image_format_constraints.resize(image_format_constraints.size() - 1);
+      --i;
+
+      // 1 -> 0 is an error (in contrast to initially 0 which is not an error)
+      if (image_format_constraints.empty()) {
+        LogError(FROM_HERE,
+                 "after removing incompatible aggregated format(s), zero formats remaining");
+        return false;
+      }
     }
   }
 

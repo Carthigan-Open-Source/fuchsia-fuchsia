@@ -8963,6 +8963,80 @@ TEST(Sysmem, TiledAndTeImageSizeOverflowFailsCleanly) {
   ASSERT_TRUE(alive_token->Sync().is_ok());
 }
 
+TEST(Sysmem, AggregatedIncompatibleImageFormatPrunedFallsBack) {
+  struct Case {
+    std::vector<fuchsia_images2::PixelFormat> formats;
+    uint32_t consumer_max_bytes_per_row;
+    bool expect_ok;
+  };
+  const Case kCases[] = {
+      // At width 100, kR8G8B8A8 needs 400 bytes/row (> 300) and is pruned in kAggregated, while
+      // kB8G8R8 needs 300 bytes/row (<= 300) and succeeds.
+      {{fuchsia_images2::PixelFormat::kR8G8B8A8, fuchsia_images2::PixelFormat::kB8G8R8}, 300, true},
+      // Reversed order exercises pruning at final index 1 after index 0 already succeeded.
+      {{fuchsia_images2::PixelFormat::kB8G8R8, fuchsia_images2::PixelFormat::kR8G8B8A8}, 300, true},
+      // Both formats eliminated (2 -> 0) fails allocation cleanly.
+      {{fuchsia_images2::PixelFormat::kR8G8B8A8, fuchsia_images2::PixelFormat::kB8G8R8},
+       299,
+       false},
+  };
+
+  for (size_t i = 0; i < std::size(kCases); ++i) {
+    const auto& test_case = kCases[i];
+    auto parent_token = create_initial_token_v2();
+    auto child_token = create_token_under_token_v2(parent_token);
+    auto producer = convert_token_to_collection_v2(std::move(parent_token));
+    auto consumer = convert_token_to_collection_v2(std::move(child_token));
+
+    {
+      fuchsia_sysmem2::BufferCollectionSetConstraintsRequest set_constraints;
+      auto& constraints = set_constraints.constraints().emplace();
+      constraints.usage().emplace().cpu() = fuchsia_sysmem2::kCpuUsageWriteOften;
+      constraints.min_buffer_count() = 1;
+      auto& ifc_list = constraints.image_format_constraints().emplace();
+      for (const auto pixel_format : test_case.formats) {
+        auto& ifc = ifc_list.emplace_back();
+        ifc.pixel_format() = pixel_format;
+        ifc.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kLinear;
+        ifc.min_size() = {100, 64};
+        ifc.color_spaces() = {fuchsia_images2::ColorSpace::kSrgb};
+      }
+      ASSERT_TRUE(producer->SetConstraints(std::move(set_constraints)).is_ok());
+    }
+
+    {
+      fuchsia_sysmem2::BufferCollectionSetConstraintsRequest set_constraints;
+      auto& constraints = set_constraints.constraints().emplace();
+      constraints.usage().emplace().cpu() = fuchsia_sysmem2::kCpuUsageReadOften;
+      constraints.min_buffer_count() = 1;
+      auto& ifc_list = constraints.image_format_constraints().emplace();
+      for (const auto pixel_format : test_case.formats) {
+        auto& ifc = ifc_list.emplace_back();
+        ifc.pixel_format() = pixel_format;
+        ifc.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kLinear;
+        ifc.max_bytes_per_row() = test_case.consumer_max_bytes_per_row;
+        ifc.color_spaces() = {fuchsia_images2::ColorSpace::kSrgb};
+      }
+      ASSERT_TRUE(consumer->SetConstraints(std::move(set_constraints)).is_ok());
+    }
+
+    auto producer_wait = producer->WaitForAllBuffersAllocated();
+    auto consumer_wait = consumer->WaitForAllBuffersAllocated();
+    ASSERT_EQ(test_case.expect_ok, producer_wait.is_ok(), "case %zu", i);
+    ASSERT_EQ(test_case.expect_ok, consumer_wait.is_ok(), "case %zu", i);
+    if (test_case.expect_ok) {
+      ASSERT_TRUE(producer_wait->buffer_collection_info().has_value());
+      ASSERT_TRUE(producer_wait->buffer_collection_info()->settings().has_value());
+      const auto& settings = *producer_wait->buffer_collection_info()->settings();
+      ASSERT_TRUE(settings.image_format_constraints().has_value());
+      const auto& allocated_ifc = *settings.image_format_constraints();
+      ASSERT_TRUE(allocated_ifc.pixel_format().has_value());
+      ASSERT_EQ(fuchsia_images2::PixelFormat::kB8G8R8, *allocated_ifc.pixel_format(), "case %zu",
+                i);
+    }
+  }
+}
+
 // This test is too likely to cause an OOM which would be treated as a flake. For now we can enable
 // and run this manually.
 #if 0
