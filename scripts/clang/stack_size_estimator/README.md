@@ -42,6 +42,7 @@ The standard output will be a JSON object containing the global graph nodes, det
       "max_stack_usage": 1024,
       "is_lower_bound": false,
       "has_cycles": false,
+      "unknown_stack_sizes": [],
       "uninstrumented_callees": []
     }
   ],
@@ -68,6 +69,7 @@ The standard output will be a JSON object containing the global graph nodes, det
 
 `is_lower_bound` is true if the stack usage could be higher than `max_stack_usage` because a function reachable from the entry function:
 
+*   has no stack size entry (`unknown_stack_sizes`), and is counted as 0. Clang omits stack sizes for functions with dynamically sized stack objects. A function's entry is the one at its address.
 *   calls a function that has no call graph information (`uninstrumented_callees`). Calls to functions in other modules have callee address 0.
 
 ## Architecture & Core Concepts

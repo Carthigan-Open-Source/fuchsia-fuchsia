@@ -41,9 +41,11 @@ def _build_condensation_graph(
 def _compute_local_scc_stack_usage(
     function_info_map: FunctionInfoByAddr, sccs: list[list[int]]
 ) -> dict[int, int]:
+    # Functions with unknown stack usage (None) count as 0, which makes the
+    # result a lower bound. _generate_output_json reports them.
     return {
         i: sum(
-            function_info_map.get(func_addr, {}).get("stack_usage", 0)
+            (function_info_map.get(func_addr, {}).get("stack_usage") or 0)
             for func_addr in scc
         )
         for i, scc in enumerate(sccs)
@@ -91,7 +93,7 @@ def _format_scc_results(
                 ),
                 "address": addr,
                 "stack_usage": function_info_map.get(addr, {}).get(
-                    "stack_usage", 0
+                    "stack_usage"
                 ),
             }
             for addr in scc_nodes
@@ -172,7 +174,7 @@ def _generate_output_json(
 
         node_data = {
             "name": info.get("label", f"@{hex(u)}"),
-            "stack": info.get("stack_usage", 0),
+            "stack": info.get("stack_usage"),
             "max_cumulative_stack": cumulative_stack,
             "sccId": scc_id,
             "direct": [],
@@ -249,8 +251,10 @@ def _generate_output_json(
 
         has_cycles = any(cycle["id"] == entry_scc_id for cycle in all_cycles)
 
-        # Collect reachable uninstrumented callees from this entry point
+        # Find everything reachable from this entry point that makes
+        # max_stack only a lower bound.
         reachable = set()
+        unknown_stack_sizes = []
         uninstrumented_by_addr: dict[int, dict[str, Any]] = {}
         queue = deque([entry_addr])
         while queue:
@@ -258,6 +262,8 @@ def _generate_output_json(
             if curr in reachable:
                 continue
             reachable.add(curr)
+            if func_info.get(curr, {}).get("stack_usage") is None:
+                unknown_stack_sizes.append(curr)
             curr_adj = adj_list.get(curr, {})
             for uninst_addr in curr_adj.get("uninstrumented", []):
                 if uninst_addr not in uninstrumented_by_addr:
@@ -275,16 +281,17 @@ def _generate_output_json(
             queue.extend(call_graph.callees(curr_adj))
 
         uninstrumented_list = list(uninstrumented_by_addr.values())
-        is_lower_bound = bool(uninstrumented_list)
-
         entry_funcs_output.append(
             {
                 "entry_function": entry_function,
                 "address": entry_addr,
                 "scc_id": entry_scc_id,
                 "max_stack_usage": max_stack,
-                "is_lower_bound": is_lower_bound,
+                "is_lower_bound": bool(
+                    unknown_stack_sizes or uninstrumented_list
+                ),
                 "has_cycles": has_cycles,
+                "unknown_stack_sizes": unknown_stack_sizes,
                 "uninstrumented_callees": uninstrumented_list,
             }
         )

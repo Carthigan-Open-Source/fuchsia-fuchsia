@@ -13,9 +13,9 @@ import graph
 # Type aliases
 # One file of llvm-readelf --elf-output-style=JSON output.
 JsonData = dict[str, Any]
-StackSizeMap = dict[str, int]
 Address = int
 FuncName = str
+StackSizeMap = dict[Address, int]
 FunctionInfoByAddr = dict[Address, dict[str, Any]]
 
 
@@ -141,9 +141,10 @@ def _register_vertices(
             continue
 
         fn_name_to_addr.update(dict.fromkeys(names, addr))
-        stack_usage = next(
-            (stack_sizes[n] for n in names if n in stack_sizes), 0
-        )
+        # None if the function has no stack size entry. For example,
+        # Clang does not emit one for functions with dynamically sized
+        # stack objects.
+        stack_usage = stack_sizes.get(addr)
 
         call_graph.add_vertex(addr)
         function_info_map[addr] = {
@@ -271,16 +272,22 @@ def build_call_graph(
 
 
 def parse_stack_sizes(data: JsonData) -> StackSizeMap:
-    """
-    Parses the stack size JSON data into a simple dictionary.
-    """
+    """Parses the stack size entries of llvm-readelf JSON output by address."""
     sizes: StackSizeMap = {}
     # llvm-readelf --stack-sizes --elf-output-style=JSON output has a
     # "StackSizes" list in the file's object:
-    # { "StackSizes": [ { "Entry": { "Functions": [...], "Size": 10 } } ] }
+    # { "StackSizes": [ { "Entry": { "Functions": [...], "Address": 4096,
+    #                                 "Size": 10 } } ] }
     for entry_item in data.get("StackSizes", []):
         entry = entry_item.get("Entry", {})
-        size = entry.get("Size", 0)
-        for func_name in entry.get("Functions", []):
-            sizes[func_name] = size
+        addr = entry.get("Address")
+        if addr is None:
+            raise ValueError(
+                f"stack size entry of {entry.get('Functions')} has no "
+                "address, which only a linked file has"
+            )
+        # Identical code folding can leave several entries at one
+        # address; they describe identical functions, but take the
+        # largest size to be safe.
+        sizes[addr] = max(entry.get("Size", 0), sizes.get(addr, 0))
     return sizes

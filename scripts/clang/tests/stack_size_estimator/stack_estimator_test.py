@@ -76,9 +76,13 @@ class TestCallGraph(unittest.TestCase):
         with open(TESTDATA_DIR / "test_stack_sizes.json", "r") as f:
             data = call_graph.single_file(json.load(f))
         sizes = call_graph.parse_stack_sizes(data)
-        self.assertEqual(sizes["foo"], 16)
-        self.assertEqual(sizes["bar"], 32)
-        self.assertEqual(sizes["main"], 64)
+        self.assertEqual(sizes, {6032: 16, 6048: 32, 6064: 8, 6080: 64})
+
+    def test_stack_size_without_address(self) -> None:
+        # Only a linked file has an address for each entry.
+        data = {"StackSizes": [{"Entry": {"Functions": ["f"], "Size": 8}}]}
+        with self.assertRaisesRegex(ValueError, "no address"):
+            call_graph.parse_stack_sizes(data)
 
     def test_extract_type_id_mapping(self) -> None:
         with open(TESTDATA_DIR / "test_indirect.json", "r") as f:
@@ -132,8 +136,62 @@ class TestCallGraph(unittest.TestCase):
                 }
             ]
         }
-        _, _, _, adj_list = call_graph.build_call_graph(data, {"caller": 32})
+        _, _, _, adj_list = call_graph.build_call_graph(data, {0x1000: 32})
         self.assertEqual(adj_list[0x1000]["uninstrumented"], [0x9000])
+
+    def test_stack_sizes_by_address(self) -> None:
+        # The address of an entry tells functions with the same name apart.
+        data = {
+            "CallGraph": [
+                _func(0x10, "helper"),
+                _func(0x20, "helper"),
+                # Clang omits the stack size of functions with
+                # dynamically sized stack objects.
+                _func(0x30, "vla"),
+            ],
+            "StackSizes": [
+                _stack_size("helper", 72, addr=0x10),
+                _stack_size("helper", 24, addr=0x20),
+            ],
+        }
+        _, _, func_info, _ = call_graph.build_call_graph(
+            data, call_graph.parse_stack_sizes(data)
+        )
+        self.assertEqual(func_info[0x10]["stack_usage"], 72)
+        self.assertEqual(func_info[0x20]["stack_usage"], 24)
+        self.assertIsNone(func_info[0x30]["stack_usage"])
+
+    def test_stack_sizes_by_address_ignores_names(self) -> None:
+        data = {
+            "CallGraph": [_func(0x10, "f"), _func(0x20, "g")],
+            "StackSizes": [
+                _stack_size("f", 8, addr=0x10),
+                # An entry named for g, but at another address: the
+                # address is authoritative.
+                _stack_size("g", 64, addr=0x30),
+            ],
+        }
+        _, _, func_info, _ = call_graph.build_call_graph(
+            data, call_graph.parse_stack_sizes(data)
+        )
+        self.assertEqual(func_info[0x10]["stack_usage"], 8)
+        self.assertIsNone(func_info[0x20]["stack_usage"])
+
+    def test_stack_sizes_folded_functions(self) -> None:
+        # Identical code folding leaves the entries of the folded functions
+        # at one address. They describe identical code, so the sizes should
+        # agree; the largest is used in any case.
+        data = {
+            "CallGraph": [_func(0x10, "f")],
+            "StackSizes": [
+                _stack_size("f", 16, addr=0x10),
+                _stack_size("f_copy", 16, addr=0x10),
+            ],
+        }
+        _, _, func_info, _ = call_graph.build_call_graph(
+            data, call_graph.parse_stack_sizes(data)
+        )
+        self.assertEqual(func_info[0x10]["stack_usage"], 16)
 
     def test_excluded_callee_is_not_uninstrumented(self) -> None:
         data = {"CallGraph": [_func(0x10, "f", [0x20]), _func(0x20, "panic")]}
@@ -328,9 +386,7 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
             }
             cg_data = [
                 {
-                    "StackSizes": [
-                        {"Entry": {"Functions": ["caller"], "Size": 48}}
-                    ],
+                    "StackSizes": [_stack_size("caller", 48, addr=0x1000)],
                     "CallGraph": [
                         {
                             "Function": {
@@ -379,14 +435,24 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
                     [
                         {
                             "CallGraph": records,
-                            "StackSizes": [
-                                _stack_size(n, size) for n, size in stack_sizes
-                            ],
+                            "StackSizes": _stack_sizes(records, stack_sizes),
                         }
                     ]
                 )
             )
             return stack_estimator.estimate(config_path, cg_path)
+
+    def test_unknown_stack_size_is_lower_bound(self) -> None:
+        res = self.estimate(
+            {"entry_functions": ["main"]},
+            [_func(1, "main", [2]), _func(2, "vla")],
+            [("main", 16)],
+        )
+        (main,) = res["entry_functions"]
+        self.assertEqual(main["max_stack_usage"], 16)
+        self.assertTrue(main["is_lower_bound"])
+        self.assertEqual(main["unknown_stack_sizes"], [2])
+        self.assertIsNone(res["nodes"][2]["stack"])
 
     def test_ambiguous_entry_function(self) -> None:
         res = self.estimate(
@@ -434,9 +500,24 @@ def _func(
     }
 
 
-def _stack_size(name: str, size: int) -> dict[str, Any]:
+def _stack_size(name: str, size: int, addr: int) -> dict[str, Any]:
     """Returns a StackSizes entry in llvm-readelf JSON format."""
-    return {"Entry": {"Functions": [name], "Size": size}}
+    return {"Entry": {"Functions": [name], "Address": addr, "Size": size}}
+
+
+def _stack_sizes(
+    records: list[Any], sizes: Sequence[tuple[str, int]]
+) -> list[dict[str, Any]]:
+    """
+    Returns StackSizes entries for the given (name, size) pairs, one at the
+    address of each function in records with that name.
+    """
+    return [
+        _stack_size(name, size, record["Function"]["Address"])
+        for name, size in sizes
+        for record in records
+        if name in record["Function"]["Names"]
+    ]
 
 
 def main() -> None:
