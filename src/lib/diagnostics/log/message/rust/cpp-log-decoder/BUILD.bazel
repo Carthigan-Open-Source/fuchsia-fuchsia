@@ -48,9 +48,6 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# `rustc_staticlib` does not have a `hdrs` attribute in Bazel; pass `public`
-# through to GN for C++ consumers; TODO(https://fxbug.dev/570694755).
-# @bazel2gn:raw_attribute:public = [ "log_decoder.h" ]
 rustc_staticlib(
     name = "staticlib",
     srcs = ["src/lib.rs"],
@@ -58,10 +55,6 @@ rustc_staticlib(
         "//build/config:optimize_size",
         "//build/config/lto:thinlto-if-compatible",
     ],
-    # Track C FFI header in Bazel target inputs while `public` is emitted via
-    # `@bazel2gn:raw_attribute` in GN.
-    # @bazel2gn:skip
-    compile_data = ["log_decoder.h"],
     crate_name = "log_decoder_c_bindings",
     edition = "2024",
     deps = [

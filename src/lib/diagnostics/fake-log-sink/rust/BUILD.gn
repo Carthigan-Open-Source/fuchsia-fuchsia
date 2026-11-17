@@ -71,7 +71,6 @@ rustc_staticlib("rust_ffi") {
   edition = "2024"
   visibility = [
     ":*",
-    "//src/lib/diagnostics/fake-log-sink/cpp:*",
     "//src/lib/diagnostics/log/message/rust/cpp-log-decoder:*",
   ]
   deps = [
@@ -86,7 +85,16 @@ rustc_staticlib("rust_ffi") {
     "//src/lib/fuchsia-sync",
     "//third_party/rust_crates:futures",
   ]
+}
+
+source_set("rust_ffi_headers") {
+  testonly = true
   public = [ "fake_log_sink.h" ]
+  visibility = [
+    ":*",
+    "//src/lib/diagnostics/fake-log-sink/cpp:*",
+  ]
+  public_deps = [ ":rust_ffi" ]
 }
 
 rustc_test("fake_log_sink_lib_test") {

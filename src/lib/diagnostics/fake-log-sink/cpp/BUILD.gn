@@ -32,7 +32,7 @@ source_set("cpp") {
   sources = [ "fake_log_sink.cc" ]
   public = [ "fake_log_sink.h" ]
   deps = [
-    "//src/lib/diagnostics/fake-log-sink/rust:rust_ffi",
+    "//src/lib/diagnostics/fake-log-sink/rust:rust_ffi_headers",
     "//src/lib/diagnostics/log/message/rust/cpp-log-decoder:headers",
   ]
   deps += [ ":shard" ]

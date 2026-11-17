@@ -73,7 +73,6 @@ rustc_staticlib("staticlib") {
     "//third_party/rust_crates:bumpalo",
     "//third_party/rust_crates:thiserror",
   ]
-  public = [ "log_decoder.h" ]
 }
 if (is_fuchsia) {
   source_set("log_decoder_api_cpp") {

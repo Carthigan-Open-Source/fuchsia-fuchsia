@@ -13,7 +13,7 @@ icu_source_set(
         "lookup.cc",
         "lookup.h",
     ],
-    icu_public_deps = ["//src/lib/intl/lookup/rust:lib"],
+    icu_public_deps = ["//src/lib/intl/lookup/rust:lib_headers"],
     visibility = ["//:__subpackages__"],
     deps = [
         "//sdk/lib/fit-promise",

@@ -14,16 +14,24 @@ rustc_staticlib("rust-cpp-test-lib") {
   edition = "2024"
   testonly = true
 
+  # C++ consumers use the header through ":rust-cpp-test-lib_headers".
+  visibility = [ ":*" ]
+
   deps = [
     ":trace",
     ":trace-observer",
     "//src/lib/fuchsia-async",
   ]
 
-  public = [ "test/lib.h" ]
-
   source_root = "test/lib.rs"
   sources = [ "test/lib.rs" ]
+}
+
+source_set("rust-cpp-test-lib_headers") {
+  testonly = true
+  visibility = [ ":*" ]
+  public = [ "test/lib.h" ]
+  public_deps = [ ":rust-cpp-test-lib" ]
 }
 
 source_set("cpp-test-runner") {
@@ -31,7 +39,7 @@ source_set("cpp-test-runner") {
   visibility = [ ":*" ]
   sources = [ "test/test_runner.cc" ]
   deps = [
-    ":rust-cpp-test-lib",
+    ":rust-cpp-test-lib_headers",
     "//sdk/lib/async",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-default",

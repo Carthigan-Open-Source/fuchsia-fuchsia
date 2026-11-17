@@ -13,18 +13,11 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_library(
     name = "cpp",
     testonly = True,
-    srcs = [
-        "fake_log_sink.cc",
-        # `rustc_staticlib` does not propagate C headers in `CcInfo`; stage the
-        # FFI header in Bazel compile inputs while `:rust_ffi` exports `public`
-        # in GN; TODO(https://fxbug.dev/570694755).
-        # @bazel2gn:skip
-        "//src/lib/diagnostics/fake-log-sink/rust:fake_log_sink.h",
-    ],
+    srcs = ["fake_log_sink.cc"],
     hdrs = ["fake_log_sink.h"],
     aspect_hints = [":shard"],
     implementation_deps = [
-        "//src/lib/diagnostics/fake-log-sink/rust:rust_ffi",
+        "//src/lib/diagnostics/fake-log-sink/rust:rust_ffi_headers",
         "//src/lib/diagnostics/log/message/rust/cpp-log-decoder:headers",
     ],
     visibility = [
