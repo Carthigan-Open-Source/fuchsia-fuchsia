@@ -276,6 +276,7 @@ Adb::~Adb() {
   StopUsbAdbImpl();
   if (auto connection = transport_.connection()) {
     connection->Stop();
+    transport_.SetConnection(nullptr);
   }
 }
 

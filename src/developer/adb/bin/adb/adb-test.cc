@@ -190,6 +190,11 @@ class FakeAdbDriver {
 
     // fuchsia_hardware_adb::UsbAdbImpl functions
     void QueueTx(QueueTxRequest& request, QueueTxCompleter::Sync& completer) override {
+      if (zx_status_t err = queue_tx_error_.exchange(ZX_OK); err != ZX_OK) {
+        completer.Reply(fit::error(err));
+        queue_tx_failed_.Signal();
+        return;
+      }
       std::vector<uint8_t> expect;
       {
         fbl::AutoLock _(&lock_);
@@ -254,6 +259,9 @@ class FakeAdbDriver {
 
     FakeAdbDriver* driver_;
     fbl::Mutex lock_;
+    // When not ZX_OK, the next QueueTx() replies with this error and signals |queue_tx_failed_|.
+    std::atomic<zx_status_t> queue_tx_error_ = ZX_OK;
+    libsync::Completion queue_tx_failed_;
     libsync::Completion receive_armed_;
     std::shared_ptr<libsync::Completion> unbound_ __TA_GUARDED(lock_);
     std::optional<fidl::ServerBindingRef<fuchsia_hardware_adb::UsbAdbImpl>> binding_
@@ -390,6 +398,7 @@ class AdbTest : public testing::Test {
       EXPECT_EQ(teardown->Wait(zx::sec(5)), ZX_OK);
     }
   }
+  void QueueTransportPacket(apacket* packet) { send_packet(packet, &dev_->transport_); }
 
   void SendConnect(std::string_view system_type = "device") {
     std::string connection_string = std::string(system_type) +
@@ -607,6 +616,16 @@ TEST(StateControllerTest, SetSystemTypeHandlesResetError) {
   EXPECT_EQ(reset_count.load(), 2u);
 
   loop.Shutdown();
+}
+
+TEST_F(AdbTest, WriteFailureDoesNotStopTransportTest) {
+  fake_driver_.impl_.queue_tx_error_ = ZX_ERR_CANCELED;
+  apacket* p = get_apacket();
+  p->msg.command = A_OKAY;
+  QueueTransportPacket(p);
+  ASSERT_EQ(fake_driver_.impl_.queue_tx_failed_.Wait(zx::sec(5)), ZX_OK);
+
+  SendConnect();
 }
 
 // Integration tests
