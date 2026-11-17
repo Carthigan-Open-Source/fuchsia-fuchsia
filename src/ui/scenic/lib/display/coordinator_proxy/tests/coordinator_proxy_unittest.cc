@@ -2327,4 +2327,44 @@ TEST_F(CoordinatorProxyTest, ChannelHandleAndOnFidlErrorCallback) {
   }
 }
 
+TEST_F(CoordinatorProxyTest, NotifyExpectedPresentForwardsImmediatelyAndPreservesCheckConfigCache) {
+  std::optional<WireDisplayId> captured_display_id;
+  std::optional<zx::time_monotonic> captured_present_time;
+  std::optional<zx::duration> captured_frame_interval;
+  mock_coordinator_->set_notify_expected_present_fn([&](WireDisplayId display_id,
+                                                        zx::time_monotonic expected_present_time,
+                                                        zx::duration frame_interval) {
+    captured_display_id = display_id;
+    captured_present_time = expected_present_time;
+    captured_frame_interval = frame_interval;
+  });
+
+  const DisplayId kDisplayId(1);
+  const LayerId layer_id = coordinator_proxy_->CreateLayer();
+  coordinator_proxy_->SetLayerColorConfig(
+      layer_id,
+      WireColor{.format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8, .bytes = {1, 2, 3, 4}},
+      Rectangle({.x = 0, .y = 0, .width = 100, .height = 100}));
+  coordinator_proxy_->SetDisplayLayers(kDisplayId, std::span<const LayerId>(&layer_id, 1));
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 1}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 1u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), 0u);
+
+  coordinator_proxy_->NotifyExpectedPresent(kDisplayId, zx::time_monotonic(500'000'000),
+                                            zx::nsec(8'333'333));
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->notify_expected_present_count(), 1u);
+  ASSERT_TRUE(captured_display_id.has_value());
+  EXPECT_EQ(captured_display_id->value, kDisplayId.value());
+  EXPECT_EQ(captured_present_time, zx::time_monotonic(500'000'000));
+  EXPECT_EQ(captured_frame_interval, zx::nsec(8'333'333));
+
+  // Re-applying the same configuration must still hit `check_config_cache_`.
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 2}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 1u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), 1u);
+}
+
 }  // namespace display::test

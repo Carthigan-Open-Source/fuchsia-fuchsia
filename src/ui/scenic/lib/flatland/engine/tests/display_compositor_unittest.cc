@@ -158,6 +158,8 @@ class FakeFrameScheduler : public scheduling::FrameScheduler {
   void ScheduleUpdateForSession(zx::time requested_presentation_time,
                                 scheduling::SchedulingIdPair id_pair, bool squashable,
                                 bool schedule_asap) override {}
+  void NotifyExpectedPresent(scheduling::SessionId session_id, zx::time expected_present_time,
+                             zx::duration frame_interval, bool schedule_asap) override {}
   std::vector<scheduling::FuturePresentationInfo> GetFuturePresentationInfos(
       zx::duration requested_prediction_span) override {
     return {};

@@ -54,13 +54,33 @@ void DefaultFrameScheduler::Initialize(std::shared_ptr<const VsyncTiming> vsync_
                                        UpdateSessions update_sessions,
                                        OnCpuWorkDone on_cpu_work_done,
                                        OnFramePresented on_frame_presented,
-                                       RenderScheduledFrame render_scheduled_frame) {
+                                       RenderScheduledFrame render_scheduled_frame,
+                                       NotifyExpectedPresentCallback notify_expected_present) {
   FX_CHECK(vsync_timing_ == nullptr) << "Tried to initialize twice";
   vsync_timing_ = vsync_timing;
   update_sessions_ = std::move(update_sessions);
   on_cpu_work_done_ = std::move(on_cpu_work_done);
   on_frame_presented_ = std::move(on_frame_presented);
   render_scheduled_frame_ = std::move(render_scheduled_frame);
+  notify_expected_present_ = std::move(notify_expected_present);
+}
+
+void DefaultFrameScheduler::NotifyExpectedPresent(SessionId session_id,
+                                                  zx::time expected_present_time,
+                                                  zx::duration frame_interval, bool schedule_asap) {
+  TRACE_DURATION("gfx", "DefaultFrameScheduler::NotifyExpectedPresent", "session_id", session_id,
+                 "expected_present_time", expected_present_time.get(), "frame_interval",
+                 frame_interval.get(), "schedule_asap", schedule_asap);
+  // TODO(https://fxbug.dev/582304167): Arbitrate per-session VRR cadence hints across concurrent
+  // sessions. Until multi-session aggregation is implemented, only forward hints from
+  // `schedule_asap` sessions so background or child views cannot override the primary composer's
+  // cadence.
+  if (!schedule_asap) {
+    return;
+  }
+  if (notify_expected_present_) {
+    notify_expected_present_(expected_present_time, frame_interval);
+  }
 }
 
 void DefaultFrameScheduler::SetRenderContinuously(bool render_continuously) {

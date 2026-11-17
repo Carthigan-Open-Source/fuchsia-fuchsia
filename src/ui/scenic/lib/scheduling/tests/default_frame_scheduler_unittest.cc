@@ -1167,5 +1167,32 @@ TEST_F(FrameSchedulerTest, VrrIdleGap_PreservesPeakTeGrid) {
   EXPECT_EQ(scheduled_presentation_time, idle_exit_vsync + kPeakTePeriod);
 }
 
+TEST_F(FrameSchedulerTest, NotifyExpectedPresentGatesOnScheduleAsap) {
+  std::vector<std::pair<zx::time, zx::duration>> forwarded_hints;
+  DefaultFrameScheduler hint_scheduler(
+      std::make_unique<WindowedFramePredictor>(DefaultFrameScheduler::kMinPredictedFrameDuration,
+                                               DefaultFrameScheduler::kInitialRenderDuration,
+                                               DefaultFrameScheduler::kInitialUpdateDuration));
+  hint_scheduler.Initialize(
+      vsync_timing_,
+      /*update_sessions=*/[](auto&, auto) {},
+      /*on_cpu_work_done=*/[]() {},
+      /*on_frame_presented=*/[](auto, auto) {},
+      /*render_scheduled_frame=*/[](auto, auto, auto) {},
+      /*notify_expected_present=*/
+      [&forwarded_hints](zx::time expected_present_time, zx::duration frame_interval) {
+        forwarded_hints.emplace_back(expected_present_time, frame_interval);
+      });
+
+  hint_scheduler.NotifyExpectedPresent(/*session_id=*/1, zx::time(100'000'000), zx::nsec(8'333'333),
+                                       /*schedule_asap=*/false);
+  EXPECT_TRUE(forwarded_hints.empty());
+
+  hint_scheduler.NotifyExpectedPresent(/*session_id=*/2, zx::time(200'000'000),
+                                       zx::nsec(16'666'666), /*schedule_asap=*/true);
+  ASSERT_EQ(forwarded_hints.size(), 1u);
+  EXPECT_EQ(forwarded_hints[0], std::make_pair(zx::time(200'000'000), zx::nsec(16'666'666)));
+}
+
 }  // namespace
 }  // namespace scheduling::test

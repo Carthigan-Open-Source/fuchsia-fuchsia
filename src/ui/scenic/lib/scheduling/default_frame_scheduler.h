@@ -32,6 +32,8 @@ using OnFramePresented = fit::function<void(
     PresentTimestamps present_times)>;
 using RenderScheduledFrame =
     fit::function<void(uint64_t frame_number, zx::time presentation_time, FramePresentedCallback)>;
+using NotifyExpectedPresentCallback =
+    fit::function<void(zx::time expected_present_time, zx::duration frame_interval)>;
 
 // TODOs can be found in the frame scheduler epic: https://fxbug.dev/42098599. Any new bugs filed
 // concerning the frame scheduler should be added to it as well.
@@ -54,7 +56,8 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // `session_updaters` will be called in this order for every event.
   void Initialize(std::shared_ptr<const VsyncTiming> vsync_timing, UpdateSessions update_sessions,
                   OnCpuWorkDone on_cpu_work_done, OnFramePresented on_frame_presented,
-                  RenderScheduledFrame render_scheduled_frame);
+                  RenderScheduledFrame render_scheduled_frame,
+                  NotifyExpectedPresentCallback notify_expected_present = nullptr);
 
   // `FrameScheduler`
   void SetRenderContinuously(bool render_continuously) override;
@@ -67,6 +70,10 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // `FrameScheduler`
   void ScheduleUpdateForSession(zx::time presentation_time, SchedulingIdPair id_pair,
                                 bool squashable, bool schedule_asap) override;
+
+  // `FrameScheduler`
+  void NotifyExpectedPresent(SessionId session_id, zx::time expected_present_time,
+                             zx::duration frame_interval, bool schedule_asap) override;
 
   // `FrameScheduler`
   std::vector<FuturePresentationInfo> GetFuturePresentationInfos(
@@ -171,6 +178,7 @@ class DefaultFrameScheduler final : public FrameScheduler {
   OnCpuWorkDone on_cpu_work_done_;
   OnFramePresented on_frame_presented_;
   RenderScheduledFrame render_scheduled_frame_;
+  NotifyExpectedPresentCallback notify_expected_present_;
 
   // State.
   // Frame number is 1-based so that `last_presented_frame_number_` can remain unsigned.

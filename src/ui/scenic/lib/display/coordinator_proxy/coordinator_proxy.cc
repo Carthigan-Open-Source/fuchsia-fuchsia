@@ -537,6 +537,24 @@ void CoordinatorProxy::SetLayerColorConfig(const LayerId& layer_id, const WireCo
   GetLayer(layer_id).SetColorConfig(color, display_destination);
 }
 
+void CoordinatorProxy::NotifyExpectedPresent(const DisplayId& display_id,
+                                             zx::time_monotonic expected_present_time,
+                                             zx::duration frame_interval) {
+  CP_VERBOSE_LOG << "CoordinatorProxy::NotifyExpectedPresent(display_id=" << display_id.value()
+                 << " expected_present_time=" << expected_present_time.get()
+                 << " frame_interval=" << frame_interval.get() << ")";
+  CheckDisplayId(display_id);
+  IncrementApiCallsReceived();
+  IncrementApiCallsSent();
+
+  const fidl::OneWayStatus status = coordinator_->NotifyExpectedPresent(
+      display_id.ToFidl(), expected_present_time, frame_interval.get());
+  if (!status.ok()) {
+    FX_LOGS(WARNING) << "Failed to call FIDL NotifyExpectedPresent method: "
+                     << status.status_string();
+  }
+}
+
 zx::result<> CoordinatorProxy::ValidateDraftLayout() {
   CP_VERBOSE_LOG << "CoordinatorProxy::ValidateDraftLayout()";
   // `cache_hit` is attached at the end of the slice because it is known only after the lookup. It

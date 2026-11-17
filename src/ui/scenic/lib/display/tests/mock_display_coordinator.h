@@ -56,6 +56,8 @@ class MockDisplayCoordinator
   using SetMinimumRgbFn = std::function<void(uint8_t)>;
   using SetDisplayPowerModeFn =
       std::function<void(fuchsia_hardware_display::wire::CoordinatorSetDisplayPowerModeRequest*)>;
+  using NotifyExpectedPresentFn =
+      std::function<void(WireDisplayId, zx::time_monotonic, zx::duration)>;
 
   explicit MockDisplayCoordinator(WireDisplayInfo display_info);
   ~MockDisplayCoordinator() override;
@@ -116,6 +118,9 @@ class MockDisplayCoordinator
       SetDisplayPowerModeCompleter::Sync& completer) override;
   void GetLatestCommittedConfigStamp(
       GetLatestCommittedConfigStampCompleter::Sync& completer) override;
+  void NotifyExpectedPresent(
+      fuchsia_hardware_display::wire::CoordinatorNotifyExpectedPresentRequest* request,
+      NotifyExpectedPresentCompleter::Sync& completer) override;
 
   // `listener_client` is allowed to be null.
   void Bind(fidl::ServerEnd<fuchsia_hardware_display::Coordinator> coordinator_server,
@@ -195,6 +200,9 @@ class MockDisplayCoordinator
   void set_set_display_power_mode_result(zx_status_t result) {
     set_display_power_mode_result_ = result;
   }
+  void set_notify_expected_present_fn(NotifyExpectedPresentFn fn) {
+    notify_expected_present_fn_ = std::move(fn);
+  }
   bool display_power_on() const { return display_power_on_; }
 
   // Number of times each function has been called.
@@ -225,6 +233,7 @@ class MockDisplayCoordinator
   }
   uint32_t set_minimum_rgb_count() const { return set_minimum_rgb_count_; }
   uint32_t set_display_power_count() const { return set_display_power_count_; }
+  uint32_t notify_expected_present_count() const { return notify_expected_present_count_; }
   uint32_t illegal_action_count() const { return illegal_action_count_; }
 
  private:
@@ -252,6 +261,7 @@ class MockDisplayCoordinator
   SetBufferCollectionConstraintsFn set_buffer_collection_constraints_fn_;
   SetMinimumRgbFn set_minimum_rgb_fn_;
   SetDisplayPowerModeFn set_display_power_mode_fn_;
+  NotifyExpectedPresentFn notify_expected_present_fn_;
 
   struct LayerState {
     bool draft_is_primary = false;
@@ -294,6 +304,7 @@ class MockDisplayCoordinator
   uint32_t set_buffer_collection_constraints_count_ = 0;
   uint32_t set_minimum_rgb_count_ = 0;
   uint32_t set_display_power_count_ = 0;
+  uint32_t notify_expected_present_count_ = 0;
 
   zx_status_t import_image_result_ = ZX_OK;
   zx_status_t import_buffer_collection_result_ = ZX_OK;

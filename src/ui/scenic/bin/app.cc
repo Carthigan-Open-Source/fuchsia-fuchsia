@@ -876,6 +876,22 @@ void App::InitializeHeartbeat(display::Display& display) {
             frame_number, presentation_time,
             flatland_manager_->GetPrimaryFlatlandDisplayForRendering().get(),
             std::move(frame_presented_callback));
+      },
+      /*notify_expected_present*/
+      [this](zx::time expected_present_time, zx::duration frame_interval) {
+        TRACE_DURATION("gfx", "App notify_expected_present");
+        if (!display_manager_) {
+          return;
+        }
+        const display::Display* default_display = display_manager_->default_display();
+        const auto& coordinator_proxy = display_manager_->coordinator_proxy();
+        if (!default_display || !coordinator_proxy ||
+            (flatland_compositor_ &&
+             flatland_compositor_->IsDisplayDark(default_display->display_id()))) {
+          return;
+        }
+        coordinator_proxy->NotifyExpectedPresent(default_display->display_id(),
+                                                 expected_present_time, frame_interval);
       });
 }
 

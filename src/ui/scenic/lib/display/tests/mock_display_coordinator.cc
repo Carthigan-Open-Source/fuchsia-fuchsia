@@ -418,6 +418,16 @@ void MockDisplayCoordinator::GetLatestCommittedConfigStamp(
   completer.Reply({.value = 0});
 }
 
+void MockDisplayCoordinator::NotifyExpectedPresent(
+    fuchsia_hardware_display::wire::CoordinatorNotifyExpectedPresentRequest* request,
+    NotifyExpectedPresentCompleter::Sync& completer) {
+  ++notify_expected_present_count_;
+  if (notify_expected_present_fn_) {
+    notify_expected_present_fn_(request->display_id, request->expected_present_time,
+                                zx::duration(request->frame_interval));
+  }
+}
+
 void MockDisplayCoordinator::SendOnDisplayChangedRequest() {
   FX_CHECK(binding_.has_value());
 

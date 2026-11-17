@@ -251,6 +251,12 @@ class CoordinatorProxy {
   void SetLayerColorConfig(const LayerId& layer_id, const WireColor& color,
                            const Rectangle& display_destination);
 
+  // Corresponds to `fuchsia.hardware.display.Coordinator/NotifyExpectedPresent`.
+  // One-way FIDL call is sent immediately without modifying draft/applied configuration state
+  // or `CheckConfig()` equivalence caching.
+  void NotifyExpectedPresent(const DisplayId& display_id, zx::time_monotonic expected_present_time,
+                             zx::duration frame_interval);
+
   // Validates the draft layout without requiring or sending layer images, so callers can check
   // whether direct-to-display is viable before waiting for display image imports. Repeating
   // `ValidateDraftLayout()` while already validated is a safe no-op. A cached `CheckConfig()`
@@ -263,13 +269,13 @@ class CoordinatorProxy {
   // `SetLayerPrimaryConfig()`, `SetLayerPrimaryPosition()`, `SetLayerPrimaryAlpha()`,
   // `SetLayerColorConfig()`) is a fatal `FX_CHECK` error; resource calls (`ImportImage()`,
   // `ImportBufferCollection()`, `SetBufferCollectionConstraints()`, `ReleaseBufferCollection()`,
-  // `ImportEvent()`, `ReleaseEvent()`, `CreateLayer()`), destroying an undisplayed layer
-  // (`DestroyLayer()`, where the layer must be absent from both the committed and the draft
-  // display lists, so a layer just removed from the draft list cannot be destroyed until after
-  // `CommitValidatedConfig()`), and `SetLayerImage()` (with `image_id != kInvalidImageId` naming
-  // an image whose `ImportImage()` has already succeeded) are allowed, and calling `ReleaseImage()`
-  // on an image bound to a displayed layer must be followed by a replacement `SetLayerImage()` for
-  // that layer before `CommitValidatedConfig()`.
+  // `ImportEvent()`, `ReleaseEvent()`, `CreateLayer()`), `NotifyExpectedPresent()`, destroying an
+  // undisplayed layer (`DestroyLayer()`, where the layer must be absent from both the committed
+  // and the draft display lists, so a layer just removed from the draft list cannot be destroyed
+  // until after `CommitValidatedConfig()`), and `SetLayerImage()` (with
+  // `image_id != kInvalidImageId` naming an image whose `ImportImage()` has already succeeded) are
+  // allowed, and calling `ReleaseImage()` on an image bound to a displayed layer must be followed
+  // by a replacement `SetLayerImage()` for that layer before `CommitValidatedConfig()`.
   zx::result<> ValidateDraftLayout();
 
   // Discards layout diffs sent by a successful `ValidateDraftLayout()` and resets draft state when
