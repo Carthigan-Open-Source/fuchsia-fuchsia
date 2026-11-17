@@ -70,7 +70,7 @@ zx_status_t UsbHubDevice::GetPortStatus() {
       return result.error_value();
     }
     fbl::AutoLock l(&async_execution_context_);
-    ZX_ASSERT(index <= port_status_.size());
+    ZX_ASSERT(index < port_status_.size());
     port_status_[index].status = result.value();
     index++;
   }
