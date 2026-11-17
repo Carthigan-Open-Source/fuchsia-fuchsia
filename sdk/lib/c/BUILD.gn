@@ -13,6 +13,7 @@ import("//build/test.gni")
 import("//build/toolchain/ifs_shared_library.gni")
 import("//build/zircon/c_utils.gni")
 import("//build/zircon/migrated_targets.gni")
+import("experimental.gni")
 import("libc.gni")
 import("libc_toolchain.gni")
 
@@ -799,6 +800,21 @@ group("tests") {
     "dlfcn:tests",
     "skills:tests",
     "test:tests",
+  ]
+  if (experimental_libc_opt_in) {
+    deps += [ ":experimental-libc-opt-in-tests" ]
+  }
+}
+
+# TODO(https://fxbug.dev/492249787): Packages that opt into :new-libc via
+# //sdk/lib/c/experimental.gni.  When `experimental_libc_opt_in = true` (as on
+# the core.arm64-experimental_libc builder), these are built and tested via
+# :tests.  Every opted-in package must be listed here.
+group("experimental-libc-opt-in-tests") {
+  testonly = true
+  deps = [
+    "//src/lib/ffl:ffl-rust-test-pkg",
+    "//src/lib/trivial-allocator:stub-delete-tests",
   ]
 }
 

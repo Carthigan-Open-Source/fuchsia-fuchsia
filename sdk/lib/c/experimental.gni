@@ -8,9 +8,15 @@ declare_args() {
   experimental_libc_opt_in = false
 }
 
-# Linking targets in opted-in packages add:
+# Packages that want to use the new libc can opt in by simply adding
+# `experimental_libc_deps` to their deps like so:
+#
 #   deps += experimental_libc_deps
 #
+# Additionally, we have an experimental builder that exercises tests using the
+# new libc at `core.arm64-experimental_libc`. Users who want their tests
+# exercised on that builder can add their package to the deps of
+# `//sdk/lib/c:experimental-libc-opt-in-tests`.
 experimental_libc_deps = []
 
 # `fuchsia_package` / `fuchsia_test_package` / `fuchsia_unittest_package`
