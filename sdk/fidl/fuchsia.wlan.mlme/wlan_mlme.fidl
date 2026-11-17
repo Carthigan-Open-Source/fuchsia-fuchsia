@@ -4,6 +4,7 @@
 @available(added=HEAD)
 library fuchsia.wlan.mlme;
 
+using fuchsia.power.system;
 using fuchsia.wlan.common as common;
 using fuchsia.wlan.ieee80211 as ieee80211;
 using fuchsia.wlan.internal as internal;
@@ -543,8 +544,10 @@ closed protocol MLME {
 
     /// Indicates that an individual scan within the scheduled scan plan has been completed
     /// and all results have been sent for that individual scan.
-    strict -> OnScheduledScanMatchesAvailable(struct {
+    strict -> OnScheduledScanMatchesAvailable(resource struct {
         txn_id uint64;
+        /// Optional wake lease to prevent system suspension while the platform processes the event.
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
 
     /// Indicates that scheduled scanning has been stopped by the firmware.
@@ -573,13 +576,17 @@ closed protocol MLME {
     });
 
     /// Receive notification that a fullmac-initiated roam attempt is in-progress.
-    strict -> RoamStartInd(struct {
+    strict -> RoamStartInd(resource struct {
         ind RoamStartIndication;
+        /// Optional wake lease to prevent system suspension while the platform processes the event.
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
 
     /// Receive the result of a fullmac-initiated roam attempt.
-    strict -> RoamResultInd(struct {
+    strict -> RoamResultInd(resource struct {
         ind RoamResultIndication;
+        /// Optional wake lease to prevent system suspension while the platform processes the event.
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
 
     strict -> AuthenticateInd(struct {
@@ -596,8 +603,10 @@ closed protocol MLME {
         resp DeauthenticateConfirm;
     });
 
-    strict -> DeauthenticateInd(struct {
+    strict -> DeauthenticateInd(resource struct {
         ind DeauthenticateIndication;
+        /// Optional wake lease to prevent system suspension while the platform processes the event.
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
 
     strict -> AssociateInd(struct {
@@ -614,8 +623,10 @@ closed protocol MLME {
         resp DisassociateConfirm;
     });
 
-    strict -> DisassociateInd(struct {
+    strict -> DisassociateInd(resource struct {
         ind DisassociateIndication;
+        /// Optional wake lease to prevent system suspension while the platform processes the event.
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
 
     strict ResetReq(struct {
@@ -664,12 +675,16 @@ closed protocol MLME {
         ind internal.SignalReportIndication;
     });
 
-    strict -> OnRssiThresholdBreached(struct {
+    strict -> OnRssiThresholdBreached(resource struct {
         cur_rssi_dbm int8;
+        /// Optional wake lease to prevent system suspension while the platform processes the event.
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
 
-    strict -> EapolInd(struct {
+    strict -> EapolInd(resource struct {
         ind EapolIndication;
+        /// Optional wake lease to prevent system suspension while the platform processes the event.
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
     strict SetControlledPort(struct {
         req SetControlledPortRequest;

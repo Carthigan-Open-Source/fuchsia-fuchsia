@@ -350,7 +350,7 @@ impl super::Station for ApSme {
                 match event {
                     MlmeEvent::OnChannelSwitched { info } => bss.handle_channel_switch(info),
                     MlmeEvent::AuthenticateInd { ind } => bss.handle_auth_ind(ind),
-                    MlmeEvent::DeauthenticateInd { ind } => {
+                    MlmeEvent::DeauthenticateInd { ind, .. } => {
                         bss.handle_deauth(&ind.peer_sta_address.into())
                     }
                     // TODO(https://fxbug.dev/42113580): This path should never be taken, as the MLME will never send
@@ -359,8 +359,8 @@ impl super::Station for ApSme {
                         bss.handle_deauth(&resp.peer_sta_address.into())
                     }
                     MlmeEvent::AssociateInd { ind } => bss.handle_assoc_ind(ind),
-                    MlmeEvent::DisassociateInd { ind } => bss.handle_disassoc_ind(ind),
-                    MlmeEvent::EapolInd { ind } => bss.handle_eapol_ind(ind),
+                    MlmeEvent::DisassociateInd { ind, .. } => bss.handle_disassoc_ind(ind),
+                    MlmeEvent::EapolInd { ind, .. } => bss.handle_eapol_ind(ind),
                     MlmeEvent::EapolConf { resp } => bss.handle_eapol_conf(resp),
                     _ => {
                         warn!("unsupported MlmeEvent type {:?}; ignoring", mlme_event_name(&event))
