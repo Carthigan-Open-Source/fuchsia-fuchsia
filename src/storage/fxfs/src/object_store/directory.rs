@@ -486,6 +486,11 @@ impl<S: HandleOwner> Directory<S> {
             )
         }
     }
+
+    pub async fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, Error> {
+        ensure!(!self.is_deleted(), FxfsError::Deleted);
+        self.handle.list_extended_attributes().await
+    }
 }
 
 #[fxfs_trace::trace]
@@ -1408,11 +1413,6 @@ impl<S: LocalHandleOwner> Directory<S> {
         };
         transaction.add(self.store().store_object_id(), Mutation::ObjectStore(mutation));
         Ok(())
-    }
-
-    pub async fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, Error> {
-        ensure!(!self.is_deleted(), FxfsError::Deleted);
-        self.handle.list_extended_attributes().await
     }
 
     pub async fn get_extended_attribute(&self, name: Vec<u8>) -> Result<Vec<u8>, Error> {
