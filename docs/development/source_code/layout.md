@@ -176,7 +176,7 @@ additionally depend on the `testing` directory in that area and ancestors:
 
  * `(../)+testing/` (testonly=true targets only)
 
-### Canonical targets
+### Canonical targets {:#canonical-targets}
 
 Each area and subarea must define the following canonical target in their
 top-level BUILD.gn file:

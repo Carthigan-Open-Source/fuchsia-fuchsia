@@ -20,7 +20,7 @@ the generated test.
 
 See the list of [examples](#examples) below for additional help.
 
-## Test topology
+## Test topology {#test-topology}
 
 Rather than directly using RealmBuilder, tests should use FIDL to call a test
 realm factory component which creates the test realm. The realm factory
@@ -40,7 +40,7 @@ single package.
 
 ![trf_ctf_packages.png](images/trf_ctf_packages.png)
 
-### RealmFactory SDK requirements
+### RealmFactory SDK requirements {#realmfactory-sdk-requirements}
 
 If a RealmFactory FIDL protocol will be used by CTF tests, it should have
 [FIDL availability] annotations. The protocol must also be added to the
@@ -103,7 +103,7 @@ test realm run in different processes. Instead, consider creating a
 [puppet](#puppets) component that the test suite can use to send stub requests
 or responses to the component under test.
 
-## Examples
+## Examples {#examples}
 
 Below are some examples of test suites and test realm factory components.
 
