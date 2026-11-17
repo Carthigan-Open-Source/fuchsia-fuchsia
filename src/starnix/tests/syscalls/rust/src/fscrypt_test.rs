@@ -19,6 +19,7 @@ mod fscrypt_test {
     use std::ffi::OsString;
     use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use zerocopy::{FromBytes, IntoBytes};
@@ -1781,5 +1782,140 @@ mod fscrypt_test {
         drop((plain_sub_dir, nokey_sub_dir));
         std::fs::remove_dir_all(&dir_path).expect("remove_dir_all failed");
         assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
+    }
+
+    /// Regression test for b/577058351: when a directory is opened or bind-mounted via its
+    /// fscrypt no-key name before the wrapping key is added, unlocking and accessing the
+    /// directory via its plaintext name must splice onto the existing `DirEntry` rather than
+    /// creating a disconnected second `DirEntry` tree.
+    #[test]
+    #[serial]
+    fn bind_mount_locked_dir_and_unlock_single_tree() {
+        let Some(root_path) = get_root_path() else { return };
+        let root_dir = std::fs::File::open(&root_path).expect("open root failed");
+        let base_dir = std::path::Path::new(&root_path).join("bind_splice_test");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let enc_dir_path = base_dir.join("enc");
+        let mount_target = base_dir.join("bind_target");
+        std::fs::create_dir_all(&enc_dir_path).unwrap();
+        std::fs::create_dir_all(&mount_target).unwrap();
+
+        let dst_c = std::ffi::CString::new(mount_target.as_os_str().as_bytes()).unwrap();
+        struct Cleanup {
+            root_dir: std::fs::File,
+            key_identifier: Option<[u8; 16]>,
+            mounted: bool,
+            mount_target: std::ffi::CString,
+            base_dir: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if self.mounted {
+                    // SAFETY: `self.mount_target` is a valid NUL-terminated CString.
+                    unsafe { libc::umount2(self.mount_target.as_ptr(), libc::MNT_DETACH) };
+                }
+                let _ = std::fs::remove_dir_all(&self.base_dir);
+                if let Some(identifier) = self.key_identifier {
+                    let _ = remove_encryption_key(&self.root_dir, identifier);
+                }
+            }
+        }
+        let mut cleanup = Cleanup {
+            root_dir: root_dir.try_clone().expect("clone root_dir"),
+            key_identifier: None,
+            mounted: false,
+            mount_target: dst_c.clone(),
+            base_dir: base_dir.clone(),
+        };
+
+        let enc_dir = std::fs::File::open(&enc_dir_path).unwrap();
+        let (ret, arg_vec) = add_encryption_key(&root_dir);
+        assert_eq!(ret, 0, "add encryption key failed: {:?}", std::io::Error::last_os_error());
+        let (arg_struct_bytes, arg_struct_raw_key) =
+            arg_vec.split_at(std::mem::size_of::<fscrypt_add_key_arg>());
+        let arg_struct = fscrypt_add_key_arg::read_from_bytes(arg_struct_bytes).unwrap();
+        // SAFETY: `add_encryption_key` initializes `key_spec.type_` to
+        // `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`, which populates the `identifier` union variant.
+        let identifier = unsafe { arg_struct.key_spec.u.identifier.value };
+        cleanup.key_identifier = Some(identifier);
+        assert_eq!(set_encryption_policy(&enc_dir, identifier), 0);
+
+        let plaintext_subdir = enc_dir_path.join("com.example.app");
+        std::fs::create_dir(&plaintext_subdir).expect("create com.example.app");
+        drop(enc_dir);
+
+        // Lock the encrypted directory by removing the wrapping key and dropping caches so the
+        // subsequent lookup resolves the directory via its fscrypt no-key name.
+        assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
+        cleanup.key_identifier = None;
+        std::fs::write("/proc/sys/vm/drop_caches", b"2").expect("drop_caches");
+
+        // Locate the no-key directory entry, pin it via an open fd, and bind-mount it (matching
+        // Direct Boot app data isolation) so the NO_KEY DirEntry outlives unlock.
+        let mut no_key_name = None;
+        for entry in std::fs::read_dir(&enc_dir_path).expect("readdir locked enc dir") {
+            let entry = entry.expect("entry");
+            if entry.file_type().expect("file_type").is_dir() {
+                no_key_name = Some(entry.file_name());
+                break;
+            }
+        }
+        let no_key_name = no_key_name.expect("missing encrypted subdir");
+        assert_ne!(no_key_name, OsString::from("com.example.app"));
+        let no_key_path = enc_dir_path.join(&no_key_name);
+        let no_key_fd = std::fs::File::open(&no_key_path).expect("open no-key subdir");
+
+        let src_c = std::ffi::CString::new(no_key_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `src_c` and `dst_c` are valid NUL-terminated CStrings and `MS_BIND` ignores
+        // `filesystemtype` and `data` (both passed as null).
+        let mount_ret = unsafe {
+            libc::mount(
+                src_c.as_ptr(),
+                dst_c.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(mount_ret, 0, "bind mount failed: {:?}", std::io::Error::last_os_error());
+        cleanup.mounted = true;
+
+        // Re-add the wrapping key (unlock).
+        let (ret, _) = add_encryption_key_with_key_bytes(&root_dir, arg_struct_raw_key);
+        assert_eq!(ret, 0, "unlock failed: {:?}", std::io::Error::last_os_error());
+        cleanup.key_identifier = Some(identifier);
+
+        // Operations through the plaintext tree and the Direct-Boot bind mount must share one
+        // directory cache and serialization: create via plaintext, unlink via bind mount, then
+        // re-create with O_CREAT|O_EXCL via plaintext (which would fail with stale EEXIST across
+        // split DirEntry trees), and vice versa.
+        let via_plaintext = plaintext_subdir.join("shared.xml");
+        let via_bind = mount_target.join("shared.xml");
+        std::fs::write(&via_plaintext, b"v1").expect("create via plaintext");
+        assert_eq!(std::fs::read(&via_bind).expect("read via bind"), b"v1");
+        std::fs::remove_file(&via_bind).expect("unlink via bind mount");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&via_plaintext)
+            .expect("create_new via plaintext after unlink via bind mount should succeed");
+        std::fs::remove_file(&via_plaintext).expect("unlink via plaintext");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&via_bind)
+            .expect("create_new via bind mount after unlink via plaintext should succeed");
+        std::fs::remove_file(&via_bind).expect("cleanup shared.xml");
+
+        // After unlock + plaintext access, /proc/self/fd/<no_key_fd> reflects the plaintext
+        // directory name rather than remaining stuck on the no-key name.
+        let fd_link = std::fs::read_link(format!("/proc/self/fd/{}", no_key_fd.as_raw_fd()))
+            .expect("readlink /proc/self/fd");
+        assert!(
+            fd_link.ends_with("com.example.app"),
+            "expected fd path to resolve to com.example.app, got {fd_link:?}"
+        );
+
+        drop(no_key_fd);
     }
 }

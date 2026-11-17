@@ -1820,9 +1820,11 @@ mod tests {
     use crate::vfs::pseudo::simple_directory::SimpleDirectory;
     use crate::vfs::{
         CacheConfig, CacheMode, FileOps, FileSystem, FileSystemHandle, FileSystemOps,
-        FileSystemOptions, FsNode, FsNodeInfo, FsNodeOps, LookupContext, MemoryDirectoryFile,
-        Namespace, SymlinkNode, WhatToMount, fs_node_impl_not_dir,
+        FileSystemOptions, FsNode, FsNodeInfo, FsNodeOps, FscryptNodePolicy, FscryptPolicyFlags,
+        LookupContext, MemoryDirectoryFile, Namespace, SymlinkNode, WhatToMount,
+        fs_node_impl_not_dir,
     };
+    use starnix_crypt::CryptService;
     use starnix_sync::Mutex;
     use starnix_types::vfs::default_statfs;
     use starnix_uapi::device_id::DeviceId;
@@ -1936,6 +1938,9 @@ mod tests {
 
         /// The number of times `FileSystemOps::rename` was invoked.
         rename_count: AtomicUsize,
+
+        /// Optional crypt service for simulating locked/unlocked fscrypt directories.
+        crypt_service: Option<Arc<CryptService>>,
     }
 
     impl FileSystemOps for CountingTestFs {
@@ -1945,6 +1950,10 @@ mod tests {
 
         fn name(&self) -> &'static FsStr {
             "counting_test_fs".into()
+        }
+
+        fn crypt_service(&self) -> Option<Arc<CryptService>> {
+            self.crypt_service.clone()
         }
 
         fn has_casefold_support(&self) -> bool {
@@ -2148,11 +2157,18 @@ mod tests {
     }
 
     fn create_counting_fs(current_task: &CurrentTask) -> (FileSystemHandle, Arc<AtomicUsize>) {
+        create_counting_fs_with_crypt(current_task, None)
+    }
+
+    fn create_counting_fs_with_crypt(
+        current_task: &CurrentTask,
+        crypt_service: Option<Arc<CryptService>>,
+    ) -> (FileSystemHandle, Arc<AtomicUsize>) {
         let lookup_count = Arc::new(AtomicUsize::new(0));
         let fs = FileSystem::new(
             current_task.kernel(),
             CacheMode::Cached(CacheConfig { capacity: 16 }),
-            CountingTestFs::default(),
+            CountingTestFs { crypt_service, ..Default::default() },
             FileSystemOptions::default(),
         )
         .expect("create filesystem");
@@ -2397,6 +2413,162 @@ mod tests {
 
             rename(&cf2, "Foo", &cf1, "foo").expect("case-only rename across alias handles");
             assert_eq!(counting_fs(&fs).rename_count.load(Ordering::SeqCst), renames_before + 1);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_splice_no_key_dir_entry_on_unlock() {
+        spawn_kernel_and_run(async |current_task| {
+            let crypt = Arc::new(CryptService::new(&[1; 32], &[2; 32], None));
+            let key = [3u8; 64];
+            let key_id = crypt.add_wrapping_key(&key, 0).expect("add wrapping key");
+            let (fs, lookup_count) =
+                create_counting_fs_with_crypt(&current_task, Some(crypt.clone()));
+            let ns = Namespace::new(fs.clone());
+            let root = ns.root();
+
+            let locked_dir = root
+                .create_node(&current_task, "locked".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create locked dir");
+            let bind_mountpoint = root
+                .create_node(&current_task, "mnt".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create bind mountpoint");
+            locked_dir.entry.node.update_info(|info| {
+                info.encryption_policy = Some(FscryptNodePolicy {
+                    key_identifier: key_id,
+                    flags: FscryptPolicyFlags::empty(),
+                });
+            });
+
+            let app_node = fs.create_node_and_allocate_node_id(
+                CountingDirNode { lookup_count: lookup_count.clone(), entries: Default::default() },
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            {
+                let mut existing = counting_fs(&fs).existing_nodes.lock();
+                existing.insert("_nokey_app".into(), app_node.clone());
+                existing.insert("com.example.app".into(), app_node);
+            }
+
+            // Lock the directory and look up the child via its no-key name.
+            crypt.forget_wrapping_key(key_id, 0).expect("forget wrapping key");
+            let no_key_1 = locked_dir
+                .lookup_child(&current_task, &mut LookupContext::default(), "_nokey_app".into())
+                .expect("no-key lookup 1");
+            assert!(no_key_1.entry.flags().contains(DirEntryFlags::NO_KEY));
+            assert!(locked_dir.entry.copy_child_names().is_empty());
+
+            // A second locked lookup while the NO_KEY entry is live reuses the canonical entry.
+            let no_key_2 = locked_dir
+                .lookup_child(&current_task, &mut LookupContext::default(), "_nokey_app".into())
+                .expect("no-key lookup 2");
+            assert!(Arc::ptr_eq(&no_key_1.entry, &no_key_2.entry));
+            drop(no_key_2);
+
+            // Bind-mount the NO_KEY entry onto /mnt.
+            bind_mountpoint
+                .mount(WhatToMount::Bind(no_key_1.clone()), MountpointFlags::empty())
+                .expect("bind mount no_key_1");
+
+            // Unlock and look up by the plaintext name: the live NO_KEY entry is spliced in place.
+            crypt.add_wrapping_key(&key, 0).expect("re-add wrapping key");
+            let plaintext = locked_dir
+                .lookup_child(
+                    &current_task,
+                    &mut LookupContext::default(),
+                    "com.example.app".into(),
+                )
+                .expect("plaintext lookup");
+            assert!(Arc::ptr_eq(&plaintext.entry, &no_key_1.entry));
+            assert!(!plaintext.entry.flags().contains(DirEntryFlags::NO_KEY));
+            {
+                let scope = RcuReadScope::new();
+                assert_eq!(plaintext.entry.local_name(&scope), "com.example.app");
+            }
+            assert_eq!(
+                locked_dir.entry.copy_child_names(),
+                vec![FsString::from("com.example.app")]
+            );
+
+            // Verify that the bind mount at /mnt resolves to the spliced DirEntry and that `..`
+            // from the bind mount root traverses to / (the mountpoint's parent), not /locked.
+            let mnt_resolved = root
+                .lookup_child(&current_task, &mut LookupContext::default(), "mnt".into())
+                .expect("lookup mnt");
+            assert!(Arc::ptr_eq(&mnt_resolved.entry, &plaintext.entry));
+            let mnt_parent = mnt_resolved
+                .lookup_child(&current_task, &mut LookupContext::default(), "..".into())
+                .expect("lookup .. from mnt");
+            assert!(Arc::ptr_eq(&mnt_parent.entry, &root.entry));
+
+            // Subsequent plaintext lookup hits the dcache without calling lookup.
+            let lookups_before = lookup_count.load(Ordering::SeqCst);
+            let cached = locked_dir
+                .lookup_child(
+                    &current_task,
+                    &mut LookupContext::default(),
+                    "com.example.app".into(),
+                )
+                .expect("cached lookup");
+            assert!(Arc::ptr_eq(&cached.entry, &plaintext.entry));
+            assert_eq!(lookup_count.load(Ordering::SeqCst), lookups_before);
+
+            // Re-locking the directory and looking up via the no-key name splices the canonical
+            // DirEntry back to NO_KEY and evicts the plaintext name from `children`.
+            crypt.forget_wrapping_key(key_id, 0).expect("forget wrapping key again");
+            let relocked = locked_dir
+                .lookup_child(&current_task, &mut LookupContext::default(), "_nokey_app".into())
+                .expect("relocked no-key lookup");
+            assert!(Arc::ptr_eq(&relocked.entry, &plaintext.entry));
+            assert!(relocked.entry.flags().contains(DirEntryFlags::NO_KEY));
+            assert!(locked_dir.entry.copy_child_names().is_empty());
+
+            // Dead NO_KEY canonical entries must not be spliced on unlock, and canonical_dir_entry
+            // must be updated to point to the fresh entry.
+            let locked_dir2 = root
+                .create_node(&current_task, "locked2".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create locked2");
+            locked_dir2.entry.node.update_info(|info| {
+                info.encryption_policy = Some(FscryptNodePolicy {
+                    key_identifier: key_id,
+                    flags: FscryptPolicyFlags::empty(),
+                });
+            });
+            // Looking up `app_node` under a different parent (`locked_dir2`) must not splice
+            // `locked_dir`'s canonical entry across parents, and updates `canonical_dir_entry`.
+            let cross_parent = locked_dir2
+                .lookup_child(&current_task, &mut LookupContext::default(), "_nokey_app".into())
+                .expect("lookup app_node under locked_dir2");
+            assert!(!Arc::ptr_eq(&cross_parent.entry, &relocked.entry));
+            assert!(Arc::ptr_eq(
+                &cross_parent.entry.node.canonical_dir_entry.lock().entry.upgrade().unwrap(),
+                &cross_parent.entry
+            ));
+
+            let dead_target = fs.create_node_and_allocate_node_id(
+                CountingDirNode { lookup_count, entries: Default::default() },
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            {
+                let mut existing = counting_fs(&fs).existing_nodes.lock();
+                existing.insert("_nokey_dead".into(), dead_target.clone());
+                existing.insert("dead.app".into(), dead_target);
+            }
+            let dead_entry = locked_dir2
+                .lookup_child(&current_task, &mut LookupContext::default(), "_nokey_dead".into())
+                .expect("lookup dead no-key");
+            dead_entry.entry.raise_flags(DirEntryFlags::IS_DEAD);
+            crypt.add_wrapping_key(&key, 0).expect("re-add key");
+            let fresh = locked_dir2
+                .lookup_child(&current_task, &mut LookupContext::default(), "dead.app".into())
+                .expect("lookup plaintext after dead no-key");
+            assert!(!Arc::ptr_eq(&fresh.entry, &dead_entry.entry));
+            assert!(!fresh.entry.is_dead());
+            assert!(Arc::ptr_eq(
+                &fresh.entry.node.canonical_dir_entry.lock().entry.upgrade().unwrap(),
+                &fresh.entry
+            ));
         })
         .await;
     }
