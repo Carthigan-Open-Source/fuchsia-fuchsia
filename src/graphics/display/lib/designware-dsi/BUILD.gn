@@ -64,6 +64,7 @@ cc_test_executable("dsi-host-controller-tests-bin") {
     "dpi-interface-config-test.cc",
     "dpi-video-timing-test.cc",
     "dsi-host-controller-config-test.cc",
+    "dsi-host-controller-test.cc",
     "dsi-packet-handler-config-test.cc",
   ]
   output_name = "dsi-host-controller-tests"

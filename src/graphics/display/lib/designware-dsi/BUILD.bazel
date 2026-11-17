@@ -46,6 +46,7 @@ fx_cc_test_binary(
         "dpi-interface-config-test.cc",
         "dpi-video-timing-test.cc",
         "dsi-host-controller-config-test.cc",
+        "dsi-host-controller-test.cc",
         "dsi-packet-handler-config-test.cc",
     ],
     gn_output_name = "dsi-host-controller-tests",
