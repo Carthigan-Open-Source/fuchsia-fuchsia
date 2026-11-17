@@ -89,7 +89,7 @@ project_dir = os.path.realpath(
 
 SOURCE = vtp.SOURCE
 # Bump when the cached baseline format or test normalization changes.
-BASELINE_VERSION = "5"
+BASELINE_VERSION = "6"
 # A change touching more files than this is not a migration on top of
 # $PLANTER_CHANGE_BASE (e.g. a stale base); reverting it would be slow and risky.
 MAX_REVERTED_PATHS = 2000

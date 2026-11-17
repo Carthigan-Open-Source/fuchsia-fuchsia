@@ -1744,6 +1744,106 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
             [],
         )
 
+    def test_17_test_pilot_os_linux_component_url_parity(self) -> None:
+        # Under `use_test_pilot = true`, GN `fuchsia_test_package` and
+        # `fuchsia_unittest_package` emit `os = "linux"` alongside a
+        # `fuchsia-pkg://` URL and device environments, while Bazel `fx_test`
+        # emits `os = "fuchsia"` for the same component URL.
+        def _pilot_gn_device_entry(
+            pkg: str,
+            label: str = "//src/foo:foo-tests(//build/toolchain/fuchsia:x64)",
+            source_label: str = "//src/foo:foo-tests",
+            max_severity: str = "WARN",
+        ) -> dict[str, Any]:
+            rec = _device_entry(
+                pkg,
+                label=label,
+                source_label=source_label,
+                max_severity=max_severity,
+            )
+            rec["test"]["os"] = "linux"
+            rec["test"]["path"] = f"{pkg}_foo_test.cm_test.sh"
+            return rec
+
+        # 1. Untouched `-gn` dual-build device package + untouched co-located
+        #    host unit test + GN device test package must never collide in the
+        #    host pool or report false `test_dropped_from_tests_json` /
+        #    `test_environments_lost` findings.
+        untouched_gn_dual = _pilot_gn_device_entry(
+            "other-tests-gn",
+            label="//src/other:other-tests(//build/toolchain/fuchsia:x64)",
+            source_label="//src/other:other-tests",
+        )
+        untouched_bz_dev = _device_entry(
+            "other-tests",
+            label="@@//src/other:other-tests",
+            source_label="//src/other:other-tests",
+        )
+        co_gn_dev = _pilot_gn_device_entry(
+            "mixed-tests",
+            label="//src/mixed:mixed-tests(//build/toolchain/fuchsia:x64)",
+            source_label="//src/mixed:mixed-tests",
+        )
+        co_bz_host = _host_entry(
+            "//src/mixed:mixed_host_test",
+            label="@@//src/mixed:mixed_host_test",
+            source_label="//src/mixed:mixed_host_test",
+        )
+        untouched_pool = [
+            untouched_gn_dual,
+            untouched_bz_dev,
+            co_gn_dev,
+            co_bz_host,
+        ]
+        self.assertEqual(vtp.verify_parity(untouched_pool, untouched_pool), [])
+
+        # 2. Case 2 dual-build migration of a `use_test_pilot` GN test package
+        #    (`os = "linux"`) to Bazel `fx_unittest_package` (`os = "fuchsia"`)
+        #    plus `-gn` GN copy (`os = "linux"`) passes cleanly and still
+        #    enforces `max_severity` parity.
+        before_mig = [_pilot_gn_device_entry("foo-tests", max_severity="ERROR")]
+        after_bz = _device_entry(
+            "foo-tests",
+            label="@@//src/foo:foo-tests",
+            source_label="//src/foo:foo-tests",
+            max_severity="ERROR",
+        )
+        after_gn_dual = _pilot_gn_device_entry(
+            "foo-tests-gn",
+            max_severity="ERROR",
+        )
+        dual_states = {
+            "//src/foo": vtp.PackageState(
+                pkg_dir="src/foo",
+                before_gn='fuchsia_unittest_package("foo-tests") {}',
+                after_gn=(
+                    'group("tests") { deps = [ ":foo-tests" ] }\n'
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'fuchsia_unittest_package("foo-tests") {\n'
+                    '  package_name = "foo-tests-gn"\n'
+                    "}\n"
+                ),
+                after_bazel='fx_unittest_package(name = "foo-tests")',
+            )
+        }
+        self.assertEqual(
+            vtp.verify_parity(
+                before_mig, [after_bz, after_gn_dual], dual_states
+            ),
+            [],
+        )
+        after_bz_bad_sev = _device_entry(
+            "foo-tests",
+            label="@@//src/foo:foo-tests",
+            source_label="//src/foo:foo-tests",
+            max_severity="WARN",
+        )
+        sev_errs = vtp.verify_parity(
+            before_mig, [after_bz_bad_sev, after_gn_dual], dual_states
+        )
+        self.assertEqual(len(sev_errs), 1)
+        self.assertEqual(sev_errs[0]["category"], "test_max_severity_changed")
+
 
 def main() -> None:
     global _CHECKS_DIR

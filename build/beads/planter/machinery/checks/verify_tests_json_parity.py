@@ -44,6 +44,7 @@ SENTINEL_RE = re.compile(
     r"^##\s*BAZEL2GN SENTINEL|#LOCAL_BAZEL_BUILD_SENTINEL", re.M
 )
 PKG_URL_RE = re.compile(r"^fuchsia-pkg://([^/]+)/([^#]+)#(.+)$")
+COMPONENT_URL_PREFIXES = ("fuchsia-pkg://", "fuchsia-boot:///")
 
 PRODUCT_TARGET_ROOT = "//bundles/buildbot/core"
 PRODUCT_HOST_ROOT = "//bundles/buildbot/host"
@@ -199,13 +200,33 @@ def format_env_set(envs: Sequence[str]) -> str:
     return "[" + ", ".join(rendered) + "]"
 
 
+# Check whether a test name or `package_url` identifies a Fuchsia component test.
+# Under `use_test_pilot = true` in `fuchsia_test_package.gni`, GN component test
+# specs emit `os = "linux"` (for the host `test-pilot` wrapper) alongside a
+# `fuchsia-pkg://` `package_url` and Fuchsia device environments, whereas Bazel
+# `fx_test` emits `os = "fuchsia"` for the same component URL.
+def _is_fuchsia_component_url(value: str | None) -> bool:
+    """Returns True when `value` is a Fuchsia package or bootfs component URL."""
+    cleaned = (value or "").strip()
+    return cleaned.startswith(COMPONENT_URL_PREFIXES)
+
+
 def normalize_test_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
     """Normalizes a single `<build dir>/tests.json` entry."""
     test_obj = entry.get("test") or {}
     raw_label = (test_obj.get("label") or "").strip()
     is_bazel = raw_label.startswith("@")
-    name = (test_obj.get("name") or test_obj.get("package_url") or "").strip()
-    os_name = (test_obj.get("os") or "").strip()
+    pkg_url = (test_obj.get("package_url") or "").strip()
+    name = (test_obj.get("name") or pkg_url).strip()
+    raw_os = (test_obj.get("os") or "").strip()
+    os_name = (
+        "fuchsia"
+        if (
+            _is_fuchsia_component_url(pkg_url)
+            or _is_fuchsia_component_url(name)
+        )
+        else raw_os
+    )
     cpu = (test_obj.get("cpu") or "").strip()
     norm_label = normalize_label(raw_label)
     norm_source = normalize_label(test_obj.get("source_label")) or norm_label
@@ -1074,11 +1095,16 @@ def find_uncovered_gn_test_targets(
     covered_labels: set[str] = set()
     covered_pkgs_with_device_tests: set[str] = set()
     for rec in baseline_tests:
+        is_device_rec = (
+            rec.get("os") == "fuchsia"
+            or _is_fuchsia_component_url(rec.get("name"))
+            or _is_fuchsia_component_url(rec.get("canonical_id"))
+        )
         for field in ("label", "source_label"):
             val = rec.get(field) or ""
             if val:
                 covered_labels.add(val)
-                if rec.get("os") == "fuchsia":
+                if is_device_rec:
                     covered_pkgs_with_device_tests.add(package_of(val))
 
     uncovered: list[dict[str, Any]] = []
@@ -1593,6 +1619,24 @@ def _check_attribute_parity(
     return errs
 
 
+# Canonicalize pre-normalized test dicts (e.g. from cached baselines or unit
+# tests) so Fuchsia component URL records always carry `os = "fuchsia"`.
+def _ensure_normalized_record(
+    rec_or_entry: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Normalizes a raw `tests.json` entry or canonicalizes a normalized dict."""
+    if "canonical_id" not in rec_or_entry:
+        return normalize_test_entry(rec_or_entry)
+    rec = dict(rec_or_entry)
+    if _is_fuchsia_component_url(rec.get("name")) or _is_fuchsia_component_url(
+        rec.get("canonical_id")
+    ):
+        rec["os"] = "fuchsia"
+        if not rec.get("max_severity"):
+            rec["max_severity"] = "WARN"
+    return rec
+
+
 def verify_parity(
     before_tests: Sequence[Mapping[str, Any]],
     after_tests: Sequence[Mapping[str, Any]],
@@ -1602,14 +1646,8 @@ def verify_parity(
     workdir: str = "",
 ) -> list[dict[str, Any]]:
     """Compares normalized baseline and post-change `tests.json` records."""
-    before = [
-        normalize_test_entry(t) if "canonical_id" not in t else dict(t)
-        for t in before_tests
-    ]
-    after = [
-        normalize_test_entry(t) if "canonical_id" not in t else dict(t)
-        for t in after_tests
-    ]
+    before = [_ensure_normalized_record(t) for t in before_tests]
+    after = [_ensure_normalized_record(t) for t in after_tests]
     pkg_states = dict(package_states or {})
     footers = parse_commit_footers(commit_msg)
 
