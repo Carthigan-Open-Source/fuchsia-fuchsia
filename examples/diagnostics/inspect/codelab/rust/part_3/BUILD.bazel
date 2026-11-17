@@ -29,7 +29,7 @@ test_suite(
         ":part_3_integration_test",
         ":part_3_unittest",
     ],
-    visibility = ["//examples:__pkg__"],
+    visibility = ["//examples/diagnostics/inspect/codelab/rust:__pkg__"],
 )
 
 rustc_binary(
