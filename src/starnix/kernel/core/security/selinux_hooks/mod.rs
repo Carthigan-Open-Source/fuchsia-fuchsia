@@ -30,7 +30,7 @@ use indexmap::IndexSet;
 use selinux::permission_check::PermissionCheck;
 use selinux::policy::{FsUseType, XpermsKind};
 use selinux::{
-    ClassPermission, CommonFilePermission, CommonFilePermissionSet, CommonFsNodePermission,
+    CommonFilePermission, CommonFilePermissionSet, CommonFsNodePermission,
     CommonFsNodePermissionSet, DirPermission, DirPermissionSet, FdPermission, FileClass,
     FileSystemLabel, FileSystemLabelingScheme, FileSystemMountOptions, ForClass, FsNodeClass,
     InitialSid, KernelPermission, KernelPermissionSet, PolicyCap, ProcessPermission, SecurityId,
@@ -333,7 +333,7 @@ fn check_permission(
     current_task: &CurrentTask,
     source_sid: SecurityId,
     target_sid: SecurityId,
-    permission: impl ClassPermission,
+    permission: impl Into<KernelPermission>,
     audit_context: Auditable<'_>,
 ) -> Result<(), Errno> {
     check_permissions(
@@ -341,7 +341,7 @@ fn check_permission(
         current_task,
         source_sid,
         target_sid,
-        permission,
+        permission.into(),
         audit_context,
     )
 }
@@ -386,7 +386,7 @@ fn check_self_permission(
     permission_check: &PermissionCheck<'_>,
     current_task: &CurrentTask,
     subject_sid: SecurityId,
-    permission: impl ClassPermission,
+    permission: impl Into<KernelPermission>,
     audit_context: Auditable<'_>,
 ) -> Result<(), Errno> {
     check_permission(

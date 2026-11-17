@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::kernel::{ClassPermission, KernelAccessDecision, KernelClass, KernelPermission};
+use crate::kernel::{KernelAccessDecision, KernelClass, KernelPermission};
 use crate::permission_check::PermissionCheckResult;
 use crate::policy::{AccessVector, XpermsKind};
 use crate::{PolicySeqNo, SecurityId};
@@ -559,7 +559,7 @@ mod tests {
         let cache = PerThreadCache::default();
         let sid1 = SecurityId(1.try_into().unwrap());
         let sid2 = SecurityId(2.try_into().unwrap());
-        let permission = KernelPermission::File(FilePermission::Ioctl);
+        let permission: KernelPermission = FilePermission::Ioctl.into();
 
         let mut compute_called = false;
         let result = cache.check_xperm(
@@ -639,7 +639,7 @@ mod tests {
         let cache = PerThreadCache::default();
         let sid1 = SecurityId(1.try_into().unwrap());
         let sid2 = SecurityId(2.try_into().unwrap());
-        let permission = KernelPermission::File(FilePermission::Ioctl);
+        let permission: KernelPermission = FilePermission::Ioctl.into();
 
         cache.check_xperm(
             PolicySeqNo::INITIAL,
@@ -738,7 +738,7 @@ mod tests {
         let parent = PerThreadCache::default();
         let sid1 = SecurityId(1.try_into().unwrap());
         let sid2 = SecurityId(2.try_into().unwrap());
-        let permission = KernelPermission::File(FilePermission::Ioctl);
+        let permission: KernelPermission = FilePermission::Ioctl.into();
 
         parent.check_xperm(
             PolicySeqNo::INITIAL,
@@ -779,7 +779,7 @@ mod tests {
         let sid1 = SecurityId(1.try_into().unwrap());
         let sid2 = SecurityId(2.try_into().unwrap());
         let class = KernelClass::File;
-        let permission = KernelPermission::File(FilePermission::Ioctl);
+        let permission: KernelPermission = FilePermission::Ioctl.into();
 
         parent.lookup_fd_use(PolicySeqNo::INITIAL, sid1, sid2, || SIMPLE_ALLOW);
         parent.lookup_access_decision(PolicySeqNo::INITIAL, sid1, sid2, class, || {
@@ -879,7 +879,7 @@ mod tests {
         let sid1 = SecurityId(1.try_into().unwrap());
         let sid2 = SecurityId(2.try_into().unwrap());
         let class = KernelClass::File;
-        let permission = KernelPermission::File(FilePermission::Ioctl);
+        let permission: KernelPermission = FilePermission::Ioctl.into();
 
         parent.lookup_fd_use(PolicySeqNo::INITIAL, sid1, sid2, || SIMPLE_ALLOW);
         parent.lookup_access_decision(PolicySeqNo::INITIAL, sid1, sid2, class, || {

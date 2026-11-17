@@ -296,10 +296,12 @@ fn concurrent_access_cache_get_bench(group: &mut criterion::BenchmarkGroup<'_, W
     };
 
     let keys: Vec<_> = (1..=1000)
-        .map(|index| AccessQueryArgs {
-            source_sid: SecurityId(NonZeroU32::new(index).unwrap()),
-            target_sid: SecurityId(NonZeroU32::new(index + 1).unwrap()),
-            target_class: KernelClass::Process,
+        .map(|index| {
+            AccessQueryArgs::new(
+                SecurityId(NonZeroU32::new(index).unwrap()),
+                SecurityId(NonZeroU32::new(index + 1).unwrap()),
+                KernelClass::Process,
+            )
         })
         .collect();
 

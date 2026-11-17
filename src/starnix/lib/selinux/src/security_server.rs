@@ -16,9 +16,9 @@ use crate::policy::{
 use crate::sid_table::{PortableSidTable, SidTable};
 use crate::sync::{LockDepMutex, SeLinuxSecurityServerStateLock, SeLinuxStatusLock};
 use crate::{
-    ClassPermission, FileSystemLabel, FileSystemLabelingScheme, FileSystemMountOptions,
-    FileSystemMountSids, HashStats, InitialSid, KernelClass, KernelPermission, NullessByteStr,
-    ObjectClass, PerThreadCache, PolicyCap, SeLinuxStatus, SeLinuxStatusPublisher, SecurityId,
+    FileSystemLabel, FileSystemLabelingScheme, FileSystemMountOptions, FileSystemMountSids,
+    HashStats, InitialSid, KernelClass, KernelPermission, NullessByteStr, ObjectClass,
+    PerThreadCache, PolicyCap, SeLinuxStatus, SeLinuxStatusPublisher, SecurityId,
 };
 use anyhow::Context as _;
 use fuchsia_rcu::{RcuDroppable, RcuOptionArc, RcuReadScope};

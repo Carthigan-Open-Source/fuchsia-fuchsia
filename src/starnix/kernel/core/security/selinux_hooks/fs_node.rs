@@ -17,9 +17,9 @@ use crate::vfs::{DirEntry, FsStr, FsString, PathBuilder, UnlinkKind, ValueOrSize
 use fuchsia_rcu::RcuReadScope;
 use selinux::policy::{AccessVector, FsUseType};
 use selinux::{
-    ClassPermission, CommonFilePermission, CommonFsNodePermission, DirPermission, FileClass,
-    FileSystemLabel, FileSystemLabelingScheme, FileSystemPermission, ForClass, FsNodeClass,
-    InitialSid, PolicyCap, SecurityId, SecurityServer, TaskAttrs,
+    CommonFilePermission, CommonFsNodePermission, DirPermission, FileClass, FileSystemLabel,
+    FileSystemLabelingScheme, FileSystemPermission, ForClass, FsNodeClass, InitialSid, PolicyCap,
+    SecurityId, SecurityServer, TaskAttrs,
 };
 use starnix_logging::{CATEGORY_STARNIX_SECURITY, log_debug, log_warn, track_stub};
 use starnix_uapi::arc_key::WeakKey;
