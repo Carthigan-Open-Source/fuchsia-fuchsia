@@ -26,6 +26,12 @@
 #include "src/lib/fxl/strings/string_printf.h"
 
 namespace debug_agent {
+
+// DebugAgent uses FRIEND_TEST for tests that inspect private state, which forward-declares those
+// test classes in namespace debug_agent. Keep DebugAgentTests here so both friend and anonymous
+// tests share the same fixture.
+class DebugAgentTests : public debug::TestWithLoop {};  // NOLINT(misc-use-internal-linkage)
+
 namespace {
 
 bool HasAttachedProcessWithKoid(DebugAgent* debug_agent, zx_koid_t koid) {
@@ -44,7 +50,7 @@ class DebugAgentMockProcess : public MockProcess {
   DebugAgentMockProcess(DebugAgent* debug_agent, zx_koid_t koid, std::string name)
       : MockProcess(debug_agent, koid, std::move(name)) {}
 
-  ~DebugAgentMockProcess() = default;
+  ~DebugAgentMockProcess() override = default;
 
   void SuspendAndSendModules() override {
     // Send the modules over to the ipc.
@@ -57,11 +63,7 @@ class DebugAgentMockProcess : public MockProcess {
   debug_ipc::NotifyModules modules_to_send_;
 };
 
-}  // namespace
-
 // Tests -------------------------------------------------------------------------------------------
-
-class DebugAgentTests : public debug::TestWithLoop {};
 
 TEST_F(DebugAgentTests, OnGlobalStatus) {
   MockDebugAgentHarness harness;
@@ -337,132 +339,6 @@ TEST_F(DebugAgentTests, DetachFromLimbo) {
     ASSERT_TRUE(reply.status.has_error());
     ASSERT_EQ(harness.system_interface()->mock_limbo_provider().release_calls().size(), 1u);
     EXPECT_EQ(harness.system_interface()->mock_limbo_provider().release_calls()[0], kProcKoid1);
-  }
-}
-
-TEST_F(DebugAgentTests, Kill) {
-  MockDebugAgentHarness harness;
-  RemoteAPI* remote_api = harness.debug_agent();
-
-  constexpr zx_koid_t kProcKoid = 14;  // MockJobTree job11-p1
-
-  // Attempt to kill a process that's not there should fail.
-  {
-    debug_ipc::KillRequest kill_request = {};
-    kill_request.process_koid = kProcKoid;
-
-    debug_ipc::KillReply kill_reply = {};
-    remote_api->OnKill(kill_request, &kill_reply);
-    ASSERT_TRUE(kill_reply.status.has_error());
-  }
-
-  // Attach to a process so that the debugger knows about it.
-  {
-    debug_ipc::AttachRequest attach_request = {};
-    attach_request.koid = kProcKoid;
-
-    debug_ipc::AttachReply attach_reply;
-    remote_api->OnAttach(attach_request, &attach_reply);
-
-    // There should be a process.
-    ASSERT_EQ(harness.debug_agent()->procs_.size(), 1u);
-    // Should not come from limbo.
-    EXPECT_FALSE(harness.debug_agent()->procs_.begin()->second->from_limbo());
-  }
-
-  // Killing now should work.
-  {
-    debug_ipc::KillRequest kill_request = {};
-    kill_request.process_koid = kProcKoid;
-
-    debug_ipc::KillReply kill_reply = {};
-    remote_api->OnKill(kill_request, &kill_reply);
-
-    // There should be no more processes.
-    ASSERT_EQ(harness.debug_agent()->procs_.size(), 0u);
-
-    // Killing again should fail.
-    remote_api->OnKill(kill_request, &kill_reply);
-    ASSERT_TRUE(kill_reply.status.has_error());
-  }
-
-  // Add the process to the limbo.
-  constexpr zx_koid_t kLimboProcKoid = 100;
-  constexpr zx_koid_t kLimboThreadKoid = 101;
-  MockProcessHandle mock_process(kLimboProcKoid, "proc");
-  // This is a limbo process so we can not kill it.
-  mock_process.set_kill_status(debug::Status("Access denied"));
-  MockThreadHandle mock_thread(kLimboThreadKoid, "thread");
-  MockExceptionHandle mock_exception(kLimboThreadKoid);
-  mock_process.set_threads({mock_thread});
-  harness.system_interface()->mock_limbo_provider().AppendException(mock_process, mock_thread,
-                                                                    mock_exception);
-
-  // There should be no more processes.
-  ASSERT_EQ(harness.debug_agent()->procs_.size(), 0u);
-
-  // Killing now should release it.
-  {
-    debug_ipc::KillRequest kill_request = {};
-    kill_request.process_koid = kLimboProcKoid;
-
-    debug_ipc::KillReply kill_reply = {};
-    remote_api->OnKill(kill_request, &kill_reply);
-    ASSERT_TRUE(kill_reply.status.ok());
-
-    ASSERT_EQ(harness.system_interface()->mock_limbo_provider().release_calls().size(), 1u);
-    EXPECT_EQ(harness.system_interface()->mock_limbo_provider().release_calls()[0], kLimboProcKoid);
-
-    // Killing again should not find it.
-    remote_api->OnKill(kill_request, &kill_reply);
-    ASSERT_TRUE(kill_reply.status.has_error());
-  }
-
-  harness.system_interface()->mock_limbo_provider().AppendException(mock_process, mock_thread,
-                                                                    mock_exception);
-
-  debug_ipc::AttachRequest attach_request = {};
-  attach_request.koid = kLimboProcKoid;
-
-  debug_ipc::AttachReply attach_reply;
-  remote_api->OnAttach(attach_request, &attach_reply);
-
-  // There should be a process.
-  ASSERT_EQ(harness.debug_agent()->procs_.size(), 1u);
-
-  {
-    auto it = harness.debug_agent()->procs_.find(kLimboProcKoid);
-    ASSERT_NE(it, harness.debug_agent()->procs_.end());
-    EXPECT_TRUE(harness.debug_agent()->procs_.begin()->second->from_limbo());
-
-    // Killing it should free the process.
-    debug_ipc::KillRequest kill_request = {};
-    kill_request.process_koid = kLimboProcKoid;
-
-    debug_ipc::KillReply kill_reply = {};
-    remote_api->OnKill(kill_request, &kill_reply);
-    ASSERT_TRUE(kill_reply.status.ok());
-
-    ASSERT_EQ(harness.debug_agent()->procs_.size(), 0u);
-
-    // There should be a limbo process to be killed.
-    ASSERT_EQ(harness.debug_agent()->killed_limbo_procs_.size(), 1u);
-    EXPECT_EQ(harness.debug_agent()->killed_limbo_procs_.count(kLimboProcKoid), 1u);
-
-    // There should've have been more release calls (yet).
-    ASSERT_EQ(harness.system_interface()->mock_limbo_provider().release_calls().size(), 1u);
-
-    // When the process "re-enters" the limbo, it should be removed.
-    harness.system_interface()->mock_limbo_provider().AppendException(mock_process, mock_thread,
-                                                                      mock_exception);
-    harness.system_interface()->mock_limbo_provider().CallOnEnterLimbo();
-
-    // There should not be an additional proc in the agent.
-    ASSERT_EQ(harness.debug_agent()->procs_.size(), 0u);
-
-    // There should've been a release call.
-    ASSERT_EQ(harness.system_interface()->mock_limbo_provider().release_calls().size(), 2u);
-    EXPECT_EQ(harness.system_interface()->mock_limbo_provider().release_calls()[1], kLimboProcKoid);
   }
 }
 
@@ -985,8 +861,10 @@ TEST_F(DebugAgentTests, RecursiveJobOnlyFilterDoesNotCannibalizeChildComponents)
   MockJobHandle child_job(kChildJobKoid, "child-job");
   child_job.set_child_processes({std::move(child_job_process)});
 
-  debug_ipc::ComponentInfo child_info = {.moniker = kChildComponentMoniker,
-                                         .url = "fuchsia-pkg://some/other/url"};
+  debug_ipc::ComponentInfo child_info = {
+      .moniker = kChildComponentMoniker,
+      .url = "fuchsia-pkg://some/other/url",
+  };
 
   // The job is now inserted into the job tree along with the component info, so the entire tree
   // looks like this now:
@@ -1167,6 +1045,136 @@ TEST_F(DebugAgentTests, OnThreadsUpdatesThreadsForProcess) {
   EXPECT_EQ(reply.threads[2].id.thread, kThread3Koid);
 }
 
+}  // namespace
+
+// DebugAgent declares FRIEND_TEST for Kill and MonitorRootJobOption in namespace debug_agent, so
+// these tests can't be placed in the anonymous namespace.
+TEST_F(DebugAgentTests, Kill) {
+  MockDebugAgentHarness harness;
+  RemoteAPI* remote_api = harness.debug_agent();
+
+  constexpr zx_koid_t kProcKoid = 14;  // MockJobTree job11-p1
+
+  // Attempt to kill a process that's not there should fail.
+  {
+    debug_ipc::KillRequest kill_request = {};
+    kill_request.process_koid = kProcKoid;
+
+    debug_ipc::KillReply kill_reply = {};
+    remote_api->OnKill(kill_request, &kill_reply);
+    ASSERT_TRUE(kill_reply.status.has_error());
+  }
+
+  // Attach to a process so that the debugger knows about it.
+  {
+    debug_ipc::AttachRequest attach_request = {};
+    attach_request.koid = kProcKoid;
+
+    debug_ipc::AttachReply attach_reply;
+    remote_api->OnAttach(attach_request, &attach_reply);
+
+    // There should be a process.
+    ASSERT_EQ(harness.debug_agent()->procs_.size(), 1u);
+    // Should not come from limbo.
+    EXPECT_FALSE(harness.debug_agent()->procs_.begin()->second->from_limbo());
+  }
+
+  // Killing now should work.
+  {
+    debug_ipc::KillRequest kill_request = {};
+    kill_request.process_koid = kProcKoid;
+
+    debug_ipc::KillReply kill_reply = {};
+    remote_api->OnKill(kill_request, &kill_reply);
+
+    // There should be no more processes.
+    ASSERT_EQ(harness.debug_agent()->procs_.size(), 0u);
+
+    // Killing again should fail.
+    remote_api->OnKill(kill_request, &kill_reply);
+    ASSERT_TRUE(kill_reply.status.has_error());
+  }
+
+  // Add the process to the limbo.
+  constexpr zx_koid_t kLimboProcKoid = 100;
+  constexpr zx_koid_t kLimboThreadKoid = 101;
+  MockProcessHandle mock_process(kLimboProcKoid, "proc");
+  // This is a limbo process so we can not kill it.
+  mock_process.set_kill_status(debug::Status("Access denied"));
+  MockThreadHandle mock_thread(kLimboThreadKoid, "thread");
+  MockExceptionHandle mock_exception(kLimboThreadKoid);
+  mock_process.set_threads({mock_thread});
+  harness.system_interface()->mock_limbo_provider().AppendException(mock_process, mock_thread,
+                                                                    mock_exception);
+
+  // There should be no more processes.
+  ASSERT_EQ(harness.debug_agent()->procs_.size(), 0u);
+
+  // Killing now should release it.
+  {
+    debug_ipc::KillRequest kill_request = {};
+    kill_request.process_koid = kLimboProcKoid;
+
+    debug_ipc::KillReply kill_reply = {};
+    remote_api->OnKill(kill_request, &kill_reply);
+    ASSERT_TRUE(kill_reply.status.ok());
+
+    ASSERT_EQ(harness.system_interface()->mock_limbo_provider().release_calls().size(), 1u);
+    EXPECT_EQ(harness.system_interface()->mock_limbo_provider().release_calls()[0], kLimboProcKoid);
+
+    // Killing again should not find it.
+    remote_api->OnKill(kill_request, &kill_reply);
+    ASSERT_TRUE(kill_reply.status.has_error());
+  }
+
+  harness.system_interface()->mock_limbo_provider().AppendException(mock_process, mock_thread,
+                                                                    mock_exception);
+
+  debug_ipc::AttachRequest attach_request = {};
+  attach_request.koid = kLimboProcKoid;
+
+  debug_ipc::AttachReply attach_reply;
+  remote_api->OnAttach(attach_request, &attach_reply);
+
+  // There should be a process.
+  ASSERT_EQ(harness.debug_agent()->procs_.size(), 1u);
+
+  {
+    auto it = harness.debug_agent()->procs_.find(kLimboProcKoid);
+    ASSERT_NE(it, harness.debug_agent()->procs_.end());
+    EXPECT_TRUE(harness.debug_agent()->procs_.begin()->second->from_limbo());
+
+    // Killing it should free the process.
+    debug_ipc::KillRequest kill_request = {};
+    kill_request.process_koid = kLimboProcKoid;
+
+    debug_ipc::KillReply kill_reply = {};
+    remote_api->OnKill(kill_request, &kill_reply);
+    ASSERT_TRUE(kill_reply.status.ok());
+
+    ASSERT_EQ(harness.debug_agent()->procs_.size(), 0u);
+
+    // There should be a limbo process to be killed.
+    ASSERT_EQ(harness.debug_agent()->killed_limbo_procs_.size(), 1u);
+    EXPECT_EQ(harness.debug_agent()->killed_limbo_procs_.count(kLimboProcKoid), 1u);
+
+    // There should've have been more release calls (yet).
+    ASSERT_EQ(harness.system_interface()->mock_limbo_provider().release_calls().size(), 1u);
+
+    // When the process "re-enters" the limbo, it should be removed.
+    harness.system_interface()->mock_limbo_provider().AppendException(mock_process, mock_thread,
+                                                                      mock_exception);
+    harness.system_interface()->mock_limbo_provider().CallOnEnterLimbo();
+
+    // There should not be an additional proc in the agent.
+    ASSERT_EQ(harness.debug_agent()->procs_.size(), 0u);
+
+    // There should've been a release call.
+    ASSERT_EQ(harness.system_interface()->mock_limbo_provider().release_calls().size(), 2u);
+    EXPECT_EQ(harness.system_interface()->mock_limbo_provider().release_calls()[1], kLimboProcKoid);
+  }
+}
+
 TEST_F(DebugAgentTests, MonitorRootJobOption) {
   {
     DebugAgentOptions options;
@@ -1189,4 +1197,5 @@ TEST_F(DebugAgentTests, MonitorRootJobOption) {
     EXPECT_EQ(job->type(), JobExceptionChannelType::kDebugger);
   }
 }
+
 }  // namespace debug_agent

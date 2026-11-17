@@ -53,10 +53,10 @@ debug_ipc::AddressRegion MapToAddressRegion(const zx_info_maps& map) {
   region.vmo_offset = map.u.mapping.vmo_offset;
   region.committed_bytes = map.u.mapping.committed_bytes;
 
-  region.read = map.u.mapping.mmu_flags & ZX_VM_PERM_READ;
-  region.write = map.u.mapping.mmu_flags & ZX_VM_PERM_WRITE;
-  region.execute = map.u.mapping.mmu_flags & ZX_VM_PERM_EXECUTE;
-  region.shared = false;  // Unused on Fuchsia.
+  region.read = map.u.mapping.mmu_flags & ZX_VM_PERM_READ;        // NOLINT(bugprone-signed-bitwise)
+  region.write = map.u.mapping.mmu_flags & ZX_VM_PERM_WRITE;      // NOLINT(bugprone-signed-bitwise)
+  region.execute = map.u.mapping.mmu_flags & ZX_VM_PERM_EXECUTE;  // NOLINT(bugprone-signed-bitwise)
+  region.shared = false;                                          // Unused on Fuchsia.
 
   return region;
 }
@@ -89,7 +89,8 @@ debug::Status ZirconProcessHandle::Kill() { return debug::ZxStatus(process_.kill
 
 int64_t ZirconProcessHandle::GetReturnCode() const {
   zx_info_process_t info = {};
-  if (process_.get_info(ZX_INFO_PROCESS, &info, sizeof(info), nullptr, nullptr) == ZX_OK)
+  if (process_.get_info(ZX_INFO_PROCESS,  // NOLINT(bugprone-signed-bitwise)
+                        &info, sizeof(info), nullptr, nullptr) == ZX_OK)
     return info.return_code;
   return 0;
 }
@@ -235,16 +236,17 @@ fit::result<debug::Status, std::vector<debug_ipc::InfoHandle>> ZirconProcessHand
   size_t vmo_actual = 0;
   size_t vmo_avail = 0;
   if (zx_status_t status =
-          process_.get_info(ZX_INFO_PROCESS_VMOS, nullptr, 0, &vmo_actual, &vmo_avail);
+          process_.get_info(ZX_INFO_PROCESS_VMOS,  // NOLINT(bugprone-signed-bitwise)
+                            nullptr, 0, &vmo_actual, &vmo_avail);
       status != ZX_OK)
     return fit::error(debug::ZxStatus(status));
   vmo_avail += 64;  // Try to prevent races as above.
 
   // Read the VMO table.
   std::vector<zx_info_vmo_t> vmos(vmo_avail);
-  if (zx_status_t status =
-          process_.get_info(ZX_INFO_PROCESS_VMOS, vmos.data(), vmo_avail * sizeof(zx_info_vmo_t),
-                            &vmo_actual, &vmo_avail);
+  if (zx_status_t status = process_.get_info(
+          ZX_INFO_PROCESS_VMOS,  // NOLINT(bugprone-signed-bitwise)
+          vmos.data(), vmo_avail * sizeof(zx_info_vmo_t), &vmo_actual, &vmo_avail);
       status != ZX_OK)
     return fit::error(debug::ZxStatus(status));
   vmos.resize(vmo_actual);
@@ -324,7 +326,7 @@ std::vector<debug_ipc::MemoryBlock> ZirconProcessHandle::ReadMemoryBlocks(uint64
       boundaries.push_back(end);
   }
   boundaries.push_back(address + size);
-  std::sort(boundaries.begin(), boundaries.end());
+  std::ranges::sort(boundaries);
 
   std::vector<debug_ipc::MemoryBlock> blocks;
 
@@ -361,8 +363,8 @@ debug::Status ZirconProcessHandle::SaveMinidump(const std::vector<DebuggedThread
     if (thread->in_exception()) {
       zx_exception_report_t exception_report;
       zx_status_t status = thread->thread_handle().GetNativeHandle().get_info(
-          ZX_INFO_THREAD_EXCEPTION_REPORT, &exception_report, sizeof(exception_report), nullptr,
-          nullptr);
+          ZX_INFO_THREAD_EXCEPTION_REPORT,  // NOLINT(bugprone-signed-bitwise)
+          &exception_report, sizeof(exception_report), nullptr, nullptr);
       if (status != ZX_OK) {
         DEBUG_LOG(Process) << "Failed to get ZX_INFO_THREAD_EXCEPTION_REPORT for thread "
                            << thread->koid();
@@ -384,7 +386,7 @@ debug::Status ZirconProcessHandle::SaveMinidump(const std::vector<DebuggedThread
   // Copy data out of in memory file to the IPC format.
   const std::string& s = file.string();
   core_data->reserve(s.size());
-  std::copy(s.begin(), s.end(), std::back_inserter(*core_data));
+  std::ranges::copy(s, std::back_inserter(*core_data));
 
   return status;
 }
@@ -421,13 +423,15 @@ std::vector<zx_info_maps_t> ZirconProcessHandle::GetMaps() const {
   while (true) {
     map.resize(count_guess);
 
-    zx_status_t status = process_.get_info(ZX_INFO_PROCESS_MAPS, map.data(),
-                                           sizeof(zx_info_maps) * map.size(), &actual, &avail);
+    zx_status_t status =
+        process_.get_info(ZX_INFO_PROCESS_MAPS,  // NOLINT(bugprone-signed-bitwise)
+                          map.data(), sizeof(zx_info_maps) * map.size(), &actual, &avail);
 
     if (status != ZX_OK) {
       actual = 0;
       break;
-    } else if (actual == avail) {
+    }
+    if (actual == avail) {
       break;
     }
 
@@ -462,8 +466,8 @@ void ZirconProcessHandle::OnException(zx::exception exception, zx_exception_info
   zx::thread thread;
   if (exception.get_thread(&thread) == ZX_OK) {
     zx_exception_report_t stack_report;
-    if (thread.get_info(ZX_INFO_THREAD_EXCEPTION_REPORT, &stack_report, sizeof(stack_report),
-                        nullptr, nullptr) == ZX_OK) {
+    if (thread.get_info(ZX_INFO_THREAD_EXCEPTION_REPORT,  // NOLINT(bugprone-signed-bitwise)
+                        &stack_report, sizeof(stack_report), nullptr, nullptr) == ZX_OK) {
       report = stack_report;
     }
   }

@@ -12,7 +12,7 @@
 
 namespace debug_agent {
 
-class ZirconProcessHandle final : public ProcessHandle, public debug::ZirconExceptionWatcher {
+class ZirconProcessHandle final : public ProcessHandle, private debug::ZirconExceptionWatcher {
  public:
   explicit ZirconProcessHandle(zx::process p);
 
