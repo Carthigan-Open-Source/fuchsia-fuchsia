@@ -43,13 +43,13 @@ FakeAdminCommands::FakeAdminCommands(FakeController& controller) : controller_(c
 }
 
 namespace {
-void MakeIdentifyController(nvme::IdentifyController* out) {
+void MakeIdentifyController(uint8_t max_data_transfer, nvme::IdentifyController* out) {
   out->set_cqes_max_log2(__builtin_ctzl(sizeof(nvme::Completion)));
   out->set_cqes_min_log2(__builtin_ctzl(sizeof(nvme::Completion)));
   out->set_sqes_max_log2(__builtin_ctzl(sizeof(nvme::Submission)));
   out->set_sqes_min_log2(__builtin_ctzl(sizeof(nvme::Submission)));
   out->num_namespaces = 256;
-  out->max_data_transfer = 2;
+  out->max_data_transfer = max_data_transfer;
   out->vwc = 1;
 
   memset(out->serial_number, ' ', sizeof(out->serial_number));
@@ -83,7 +83,8 @@ void FakeAdminCommands::Identify(nvme::Submission& default_submission,
 
   switch (submission.structure()) {
     case IdentifySubmission::IdentifyCns::kIdentifyController: {
-      MakeIdentifyController(static_cast<nvme::IdentifyController*>(buffer));
+      MakeIdentifyController(controller_.max_data_transfer(),
+                             static_cast<nvme::IdentifyController*>(buffer));
       break;
     }
     case IdentifySubmission::IdentifyCns::kActiveNamespaceList: {

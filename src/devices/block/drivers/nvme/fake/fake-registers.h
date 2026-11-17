@@ -10,10 +10,10 @@
 #include <lib/mmio-ptr/fake.h>
 #include <lib/zircon-internal/thread_annotations.h>
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <unordered_map>
-#include <vector>
 
 #include "src/devices/block/drivers/nvme/registers.h"
 
@@ -49,7 +49,10 @@ class FakeRegisters {
     submission_doorbells_.insert_or_assign(index, nvme::DoorbellReg{});
   }
 
+  nvme::CapabilityReg& caps() { return caps_; }
+  nvme::ControllerConfigReg& ccfg() { return ccfg_; }
   nvme::ControllerStatusReg& csts() { return csts_; }
+  size_t admin_queue_addr_reads() const { return admin_queue_addr_reads_.load(); }
 
  private:
   nvme::CapabilityReg caps_;
@@ -65,6 +68,7 @@ class FakeRegisters {
   std::mutex doorbells_lock_;
   std::unordered_map<size_t, nvme::DoorbellReg> completion_doorbells_ TA_GUARDED(doorbells_lock_);
   std::unordered_map<size_t, nvme::DoorbellReg> submission_doorbells_ TA_GUARDED(doorbells_lock_);
+  std::atomic<size_t> admin_queue_addr_reads_ = 0;
 
   // Define read/write for |bits| that just crashes.
 #define STUB_IO_OP(bits)                                                                          \

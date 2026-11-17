@@ -14,11 +14,13 @@
 #include <lib/inspect/testing/cpp/inspect.h>
 
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <thread>
 
 #include <gtest/gtest.h>
 
+#include "src/devices/block/drivers/nvme/commands/features.h"
 #include "src/devices/block/drivers/nvme/commands/nvme-io.h"
 #include "src/devices/block/drivers/nvme/fake/fake-admin-commands.h"
 #include "src/devices/block/drivers/nvme/fake/fake-controller.h"
@@ -34,26 +36,23 @@ class TestNvme : public Nvme {
  public:
   // Modify to configure the behaviour of this test driver.
   static fake_nvme::FakeController controller_;
+  static zx::bti last_bti_;
 
   TestNvme() = default;
 
  protected:
-  zx::result<fit::function<void()>> InitResources() override {
+  zx::result<> InitResources() override {
     pci_ = fdf::Pci{};
     mmio_ = controller_.registers().GetBuffer();
 
     // Create a fake BTI.
     zx::bti fake_bti;
     ZX_ASSERT(fake_bti_create(fake_bti.reset_and_get_address()) == ZX_OK);
+    ZX_ASSERT(fake_bti.duplicate(ZX_RIGHT_SAME_RIGHTS, &last_bti_) == ZX_OK);
     bti_ = std::move(fake_bti);
 
-    zx_status_t status = ConfigureInterrupt();
-    if (status != ZX_OK) {
-      return zx::error(status);
-    }
-
     controller_.SetNvme(this);
-    return zx::ok([] {});
+    return zx::ok();
   }
 
   zx_status_t SetInterruptMode(fuchsia_hardware_pci::InterruptMode mode,
@@ -70,10 +69,15 @@ class TestNvme : public Nvme {
     return controller_.MapInterrupt(which_irq);
   }
 
+  zx_status_t SetBusMastering(bool enabled) override {
+    return controller_.SetBusMastering(enabled);
+  }
+
   fake_nvme::FakeAdminCommands admin_commands_{controller_};
 };
 
 fake_nvme::FakeController TestNvme::controller_;
+zx::bti TestNvme::last_bti_;
 
 class TestConfig final {
  public:
@@ -83,7 +87,10 @@ class TestConfig final {
 
 class NvmeTest : public ::testing::Test {
  public:
-  void SetUp() override { TestNvme::controller_.Reset(); }
+  void SetUp() override {
+    TestNvme::controller_.Reset();
+    TestNvme::last_bti_.reset();
+  }
 
   zx::result<> StartDriverResult() {
     ZX_ASSERT(zx::event::create(0, &node_token_) == ZX_OK);
@@ -147,7 +154,10 @@ class NvmeTest : public ::testing::Test {
 
 class NvmeTeardownTest : public ::testing::Test {
  public:
-  void SetUp() override { TestNvme::controller_.Reset(); }
+  void SetUp() override {
+    TestNvme::controller_.Reset();
+    TestNvme::last_bti_.reset();
+  }
 
   void StartDriver() {
     ASSERT_OK(zx::event::create(0, &node_token_));
@@ -390,9 +400,7 @@ TEST_F(NvmeTest, InvalidIoRequestFreesCommandAndRepliesWithoutDeadlock) {
   client.value().reset();
 }
 
-// TODO(https://fxbug.dev/510806838): Re-enable this test once nvme properly handles submitted
-// requests during teardown.
-TEST_F(NvmeTeardownTest, DISABLED_TeardownWithActiveClient) {
+TEST_F(NvmeTeardownTest, TeardownWithActiveClient) {
   fake_nvme::FakeNamespace fake_ns;
   TestNvme::controller_.AddNamespace(1, fake_ns);
   TestNvme::controller_.AddIoCommand(
@@ -620,9 +628,10 @@ TEST_F(NvmeTest, InitFailureCleansUpThreads) {
 
   zx::result<> result = StartDriverResult();
   EXPECT_TRUE(result.is_error());
+  EXPECT_FALSE(TestNvme::controller_.bus_master_enabled());
 }
 
-TEST_F(NvmeTest, TwoVectorMsixUsesDedicatedIoVector) {
+TEST_F(NvmeTest, TwoVectorMsixUsesDedicatedIoVectorAndAvoidsAdminAddrReads) {
   fake_nvme::FakeNamespace fake_ns;
   TestNvme::controller_.AddNamespace(1, fake_ns);
   TestNvme::controller_.AddIoCommand(
@@ -638,6 +647,7 @@ TEST_F(NvmeTest, TwoVectorMsixUsesDedicatedIoVector) {
   EXPECT_EQ(2u, TestNvme::controller_.configured_irq_count());
   EXPECT_EQ(1u, TestNvme::controller_.mapped_irq_vector());
   EXPECT_EQ(1u, TestNvme::controller_.io_cq_interrupt_vector());
+  EXPECT_EQ(0u, TestNvme::controller_.registers().admin_queue_addr_reads());
 
   auto [volume_client, volume_server] = fidl::Endpoints<fuchsia_storage_block::Block>::Create();
   driver_test().RunInDriverContext([&volume_server](TestNvme& driver) mutable {
@@ -771,6 +781,174 @@ TEST_F(NvmeTest, MultiVectorMsiFallsBackToSingleSharedVectorZero) {
   ASSERT_OK(client.value()->FifoTransaction(&request, 1));
   ASSERT_OK(client.value()->BlockDetachVmo(std::move(vmoid)));
   client.value().reset();
+}
+
+TEST_F(NvmeTest, InitResetsActiveControllerBeforeEnablingBusMasteringAndInterrupts) {
+  // Simulate UEFI/firmware leaving the controller enabled, ready, and faulted (CSTS.CFS=1) at
+  // driver bind time; WaitForReset(false) must still let CC.EN=0 clear RDY and CFS cleanly.
+  TestNvme::controller_.registers().ccfg().set_enabled(1);
+  TestNvme::controller_.registers().csts().set_ready(true);
+  TestNvme::controller_.registers().csts().set_controller_fatal_status(true);
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  EXPECT_FALSE(TestNvme::controller_.irq_configured_while_controller_ready());
+  EXPECT_FALSE(TestNvme::controller_.irq_mapped_while_controller_ready());
+  EXPECT_FALSE(TestNvme::controller_.bme_enabled_while_controller_ready());
+  EXPECT_TRUE(TestNvme::controller_.bus_master_enabled());
+  EXPECT_FALSE(TestNvme::controller_.registers().csts().controller_fatal_status());
+}
+
+TEST_F(NvmeTest, MaxDataTransferLargeShiftClampsWithoutOverflowOrUb) {
+  // MDTS = 31 would invoke signed shift UB (`1 << 31`) and overflow uint32_t if unguarded.
+  TestNvme::controller_.SetMaxDataTransfer(31);
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  driver_test().RunInDriverContext([](TestNvme& driver) {
+    EXPECT_EQ(std::numeric_limits<uint32_t>::max(), driver.max_data_transfer_bytes());
+  });
+}
+
+TEST_F(NvmeTest, UnsupportedNvmCommandSetFailsInit) {
+  TestNvme::controller_.registers().caps().set_nvm_command_set_support(false);
+  zx::result<> result = StartDriverResult();
+  EXPECT_STATUS(result.status_value(), ZX_ERR_NOT_SUPPORTED);
+}
+
+TEST_F(NvmeTest, ControllerFatalStatusFailsResetImmediately) {
+  TestNvme::controller_.registers().csts().set_controller_fatal_status(true);
+  zx::result<> result = StartDriverResult();
+  EXPECT_STATUS(result.status_value(), ZX_ERR_IO);
+  // ConfigureInterrupt() enabled MSI-X bus mastering in the PCI bus driver before CC.EN=1 failed;
+  // PerformTeardown() must still disable PCI bus mastering.
+  EXPECT_FALSE(TestNvme::controller_.bus_master_enabled());
+}
+
+TEST_F(NvmeTest, AdminCommandMatchesCidAndSkipsInvalidCompletions) {
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  // 1. Inject a CQE for an inactive CID ahead of the real CQE and verify DoAdminCommandSync skips
+  // the ZX_ERR_BAD_STATE completion.
+  TestNvme::controller_.AddAsyncAdminCommand(
+      nvme::AdminCommandOpcode::kGetFeatures, [](Submission& submission, const TransactionData&) {
+        Completion stale{};
+        stale.set_command_id(static_cast<uint16_t>((submission.cid() + 5) % 16))
+            .set_sq_id(0)
+            .set_sq_head(0)
+            .set_status_code_type(StatusCodeType::kGeneric)
+            .set_status_code(GenericStatus::kInvalidField);
+        TestNvme::controller_.SubmitCompletion(stale);
+
+        Completion valid{};
+        valid.set_command_id(static_cast<uint16_t>(submission.cid())).set_sq_id(0).set_sq_head(0);
+        auto& vwc = valid.GetCompletion<GetVolatileWriteCacheCompletion>();
+        vwc.set_volatile_write_cache_enabled(true);
+        vwc.set_status_code_type(StatusCodeType::kGeneric);
+        vwc.set_status_code(GenericStatus::kSuccess);
+        TestNvme::controller_.SubmitCompletion(valid);
+      });
+
+  driver_test().RunInDriverContext([](TestNvme& driver) {
+    GetVolatileWriteCacheSubmission cmd;
+    zx::result<Completion> res = driver.DoAdminCommandSync(cmd);
+    ASSERT_OK(res);
+    EXPECT_TRUE(
+        res->GetCompletion<GetVolatileWriteCacheCompletion>().get_volatile_write_cache_enabled());
+  });
+
+  // 2. Leave an active admin submission in flight, then issue DoAdminCommandSync() whose handler
+  // posts a CQE for that other active CID ahead of DoAdminCommandSync()'s own CQE, exercising the
+  // status == ZX_OK && cqe.command_id() != cid path and verifying zero slots remain in flight.
+  TestNvme::controller_.AddAsyncAdminCommand(nvme::AdminCommandOpcode::kGetFeatures,
+                                             [](Submission&, const TransactionData&) {});
+  GetVolatileWriteCacheSubmission dummy_cmd;
+  zx::result<uint16_t> dummy_cid = TestNvme::controller_.SubmitDummyAdminSubmission(dummy_cmd);
+  ASSERT_OK(dummy_cid);
+  EXPECT_EQ(1u, TestNvme::controller_.admin_in_flight_count());
+
+  TestNvme::controller_.AddAsyncAdminCommand(
+      nvme::AdminCommandOpcode::kGetFeatures, [&](Submission& submission, const TransactionData&) {
+        Completion other{};
+        other.set_command_id(dummy_cid.value())
+            .set_sq_id(0)
+            .set_sq_head(0)
+            .set_status_code_type(StatusCodeType::kGeneric)
+            .set_status_code(GenericStatus::kInvalidField);
+        TestNvme::controller_.SubmitCompletion(other);
+
+        Completion valid{};
+        valid.set_command_id(static_cast<uint16_t>(submission.cid())).set_sq_id(0).set_sq_head(0);
+        auto& vwc = valid.GetCompletion<GetVolatileWriteCacheCompletion>();
+        vwc.set_volatile_write_cache_enabled(false);
+        vwc.set_status_code_type(StatusCodeType::kGeneric);
+        vwc.set_status_code(GenericStatus::kSuccess);
+        TestNvme::controller_.SubmitCompletion(valid);
+      });
+
+  driver_test().RunInDriverContext([](TestNvme& driver) {
+    GetVolatileWriteCacheSubmission cmd;
+    zx::result<Completion> res = driver.DoAdminCommandSync(cmd);
+    ASSERT_OK(res);
+    EXPECT_FALSE(
+        res->GetCompletion<GetVolatileWriteCacheCompletion>().get_volatile_write_cache_enabled());
+    EXPECT_EQ(0u, TestNvme::controller_.admin_in_flight_count());
+  });
+}
+
+TEST_F(NvmeTeardownTest, TeardownPerformsNormalShutdownAndCancelsSubmittedInFlightIo) {
+  fake_nvme::FakeNamespace fake_ns;
+  TestNvme::controller_.AddNamespace(1, fake_ns);
+
+  libsync::Completion in_flight;
+  // Accept the Read into hardware SQ 1 without ever posting a CQE (simulating a wedged controller).
+  TestNvme::controller_.AddAsyncIoCommand(
+      IoCommandOpcode::kRead, [&](Submission&, const TransactionData&) { in_flight.Signal(); });
+  driver_test().runtime().StartBackgroundDispatcher();
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  auto [volume_client, volume_server] = fidl::Endpoints<fuchsia_storage_block::Block>::Create();
+  driver_test().RunInDriverContext([&volume_server](TestNvme& driver) mutable {
+    driver.namespaces()[0]->ServeRequests(std::move(volume_server));
+  });
+
+  zx::result<std::unique_ptr<block_client::RemoteBlockDevice>> device =
+      block_client::RemoteBlockDevice::Create(std::move(volume_client));
+  ASSERT_OK(device);
+
+  block_client::ReaderWriter client(*device.value());
+  zx_status_t read_status = ZX_OK;
+  std::thread t([&]() {
+    uint8_t buffer[512];
+    read_status = client.Read(0, sizeof(buffer), buffer);
+  });
+
+  in_flight.Wait();
+
+  size_t pinned_before = 0;
+  ASSERT_OK(fake_bti_get_pinned_vmos(TestNvme::last_bti_.get(), nullptr, 0, &pinned_before));
+  EXPECT_GE(pinned_before, 1u);
+
+  EXPECT_OK(driver_test().StopDriver());
+  t.join();
+
+  // Verify DoAdminCommandSync() rejects calls after PerformTeardown() sets driver_shutdown_.
+  driver_test().RunInDriverContext([](TestNvme& driver) {
+    GetVolatileWriteCacheSubmission cmd;
+    EXPECT_STATUS(driver.DoAdminCommandSync(cmd).status_value(), ZX_ERR_CANCELED);
+  });
+
+  size_t pinned_after = 0;
+  ASSERT_OK(fake_bti_get_pinned_vmos(TestNvme::last_bti_.get(), nullptr, 0, &pinned_after));
+  EXPECT_EQ(pinned_before - 1, pinned_after);
+  EXPECT_STATUS(read_status, ZX_ERR_PEER_CLOSED);
+  EXPECT_TRUE(TestNvme::controller_.saw_normal_shutdown());
+  EXPECT_FALSE(TestNvme::controller_.registers().ccfg().enabled());
+  EXPECT_FALSE(TestNvme::controller_.registers().csts().ready());
+  EXPECT_TRUE(TestNvme::controller_.bme_disabled_after_normal_shutdown());
+  EXPECT_TRUE(TestNvme::controller_.bme_disabled_after_controller_disabled());
+  EXPECT_FALSE(TestNvme::controller_.bus_master_enabled());
 }
 
 }  // namespace nvme

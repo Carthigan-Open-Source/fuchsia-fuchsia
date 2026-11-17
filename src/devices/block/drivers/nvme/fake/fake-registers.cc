@@ -22,6 +22,7 @@ void FakeRegisters::Reset() {
   admin_queue_attrs_ = nvme::AdminQueueAttributesReg{};
   admin_submission_queue_ = nvme::AdminQueueAddressReg{};
   admin_completion_queue_ = nvme::AdminQueueAddressReg{};
+  admin_queue_addr_reads_.store(0);
 
   // Pretend to be version 1.4.0.
   vers_.set_major(1).set_minor(4).set_tertiary(0);
@@ -46,11 +47,13 @@ void FakeRegisters::Reset() {
       .set_contiguous_queues_required(true)
       .set_max_queue_entries_raw(65535);
   // Admin queue doorbells.
-  std::lock_guard<std::mutex> lock(doorbells_lock_);
-  completion_doorbells_.clear();
-  submission_doorbells_.clear();
-  completion_doorbells_.emplace(0, nvme::DoorbellReg{});
-  submission_doorbells_.emplace(0, nvme::DoorbellReg{});
+  {
+    std::lock_guard<std::mutex> lock(doorbells_lock_);
+    completion_doorbells_.clear();
+    submission_doorbells_.clear();
+    completion_doorbells_.emplace(0, nvme::DoorbellReg{});
+    submission_doorbells_.emplace(0, nvme::DoorbellReg{});
+  }
 }
 
 uint64_t FakeRegisters::Read64(zx_off_t offs) {
@@ -58,8 +61,10 @@ uint64_t FakeRegisters::Read64(zx_off_t offs) {
     case nvme::NVME_REG_CAP:
       return caps_.reg_value();
     case nvme::NVME_REG_ASQ:
+      admin_queue_addr_reads_.fetch_add(1);
       return admin_submission_queue_.reg_value();
     case nvme::NVME_REG_ACQ:
+      admin_queue_addr_reads_.fetch_add(1);
       return admin_completion_queue_.reg_value();
   }
   // Could be an unsupported register, or just a 32-bit one.

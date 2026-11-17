@@ -12,6 +12,7 @@
 #include <lib/zx/interrupt.h>
 #include <lib/zx/result.h>
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -33,35 +34,54 @@ class FakeController {
  public:
   using CommandHandler = std::function<void(
       nvme::Submission& submission, const nvme::TransactionData& data, nvme::Completion& status)>;
+  using AsyncCommandHandler =
+      std::function<void(nvme::Submission& submission, const nvme::TransactionData& data)>;
+
   FakeController();
   void Reset();
 
   // Called when a write to the submission queue doorbell register occurs.
-  // queue_id - queue this submission is from
-  // index - index of this submission in the queue
-  // submission - contents of the submission.
-  void HandleSubmission(size_t queue_id, size_t index, nvme::Submission& submission);
+  // Invoked synchronously via MMIO callbacks while Nvme holds admin_lock_ (or on io_thread_).
+  void HandleSubmission(size_t queue_id, size_t index,
+                        nvme::Submission& submission) TA_NO_THREAD_SAFETY_ANALYSIS;
   // Called when a submission is finished.
   void SubmitCompletion(nvme::Completion& completion);
 
   // Add a default command handler (does not overwrite an existing test override).
   void AddDefaultAdminCommand(uint8_t opcode, CommandHandler handler) {
     std::lock_guard<std::mutex> lock(lock_);
-    admin_commands_.try_emplace(opcode, std::move(handler));
+    if (!async_admin_commands_.contains(opcode)) {
+      admin_commands_.try_emplace(opcode, std::move(handler));
+    }
   }
   // Add or override a command handler for the given admin opcode.
   void AddAdminCommand(uint8_t opcode, CommandHandler handler) {
     std::lock_guard<std::mutex> lock(lock_);
+    async_admin_commands_.erase(opcode);
     admin_commands_.insert_or_assign(opcode, std::move(handler));
+  }
+  // Add an async admin command handler that does not automatically post a completion.
+  void AddAsyncAdminCommand(uint8_t opcode, AsyncCommandHandler handler) {
+    std::lock_guard<std::mutex> lock(lock_);
+    admin_commands_.erase(opcode);
+    async_admin_commands_.insert_or_assign(opcode, std::move(handler));
   }
   // Add or override a command handler for the given I/O opcode.
   void AddIoCommand(uint8_t opcode, CommandHandler handler) {
     std::lock_guard<std::mutex> lock(lock_);
+    async_io_commands_.erase(opcode);
     io_commands_.insert_or_assign(opcode, std::move(handler));
   }
+  // Add an async I/O command handler that does not automatically post a completion.
+  void AddAsyncIoCommand(uint8_t opcode, AsyncCommandHandler handler) {
+    std::lock_guard<std::mutex> lock(lock_);
+    io_commands_.erase(opcode);
+    async_io_commands_.insert_or_assign(opcode, std::move(handler));
+  }
 
-  // Called when one of the Admin Queue address registers is written to.
-  void UpdateAdminQueue();
+  // Called when one of the Admin Queue address registers is written to (while Nvme::Init() holds
+  // admin_lock_).
+  void UpdateAdminQueue() TA_NO_THREAD_SAFETY_ANALYSIS;
 
   // Add a namespace to this controller.
   void AddNamespace(uint32_t nsid, FakeNamespace& ns) {
@@ -109,20 +129,41 @@ class FakeController {
     return namespaces_;
   }
 
+  // PCI & controller configuration knobs for testing.
   void SetMaxIrqs(uint32_t max_irqs) { max_irqs_ = max_irqs; }
   void SetSupportedIrqMode(fuchsia_hardware_pci::InterruptMode mode) { supported_irq_mode_ = mode; }
+  void SetMaxDataTransfer(uint8_t mdts) { max_data_transfer_ = mdts; }
+  uint8_t max_data_transfer() const { return max_data_transfer_; }
+
   zx_status_t SetInterruptMode(fuchsia_hardware_pci::InterruptMode mode,
                                uint32_t requested_irq_count);
   zx::result<fuchsia_hardware_pci::InterruptMode> ConfigureInterruptMode(
       uint32_t requested_irq_count);
   zx::result<zx::interrupt> MapInterrupt(uint32_t which_irq);
+  zx_status_t SetBusMastering(bool enabled);
 
+  // Test helpers for inspecting/exercising admin queue state under admin_lock_.
+  zx::result<uint16_t> SubmitDummyAdminSubmission(nvme::Submission& submission);
+  size_t admin_in_flight_count() const;
+
+  // Inspection getters for unit tests.
   uint32_t configured_irq_count() const { return configured_irq_count_; }
   std::optional<uint32_t> mapped_irq_vector() const { return mapped_irq_vector_; }
   std::optional<uint16_t> io_cq_interrupt_vector() const {
     std::lock_guard<std::mutex> lock(lock_);
     return io_cq_interrupt_vector_;
   }
+  bool bus_master_enabled() const { return bus_master_enabled_; }
+  bool irq_configured_while_controller_ready() const {
+    return irq_configured_while_controller_ready_;
+  }
+  bool irq_mapped_while_controller_ready() const { return irq_mapped_while_controller_ready_; }
+  bool bme_enabled_while_controller_ready() const { return bme_enabled_while_controller_ready_; }
+  bool bme_disabled_after_controller_disabled() const {
+    return bme_disabled_after_controller_disabled_;
+  }
+  bool bme_disabled_after_normal_shutdown() const { return bme_disabled_after_normal_shutdown_; }
+  bool saw_normal_shutdown() const { return saw_normal_shutdown_.load(); }
 
   // Returns IRQ number |index|, and creates it if it doesn't yet exist.
   zx::result<zx::interrupt> GetOrCreateInterrupt(size_t index);
@@ -193,7 +234,9 @@ class FakeController {
   std::unordered_map<size_t, QueueState> submission_queues_ TA_GUARDED(lock_);
   std::unordered_map<size_t, IrqState> irqs_ TA_GUARDED(lock_);
   std::unordered_map<uint8_t, CommandHandler> admin_commands_ TA_GUARDED(lock_);
+  std::unordered_map<uint8_t, AsyncCommandHandler> async_admin_commands_ TA_GUARDED(lock_);
   std::unordered_map<uint8_t, CommandHandler> io_commands_ TA_GUARDED(lock_);
+  std::unordered_map<uint8_t, AsyncCommandHandler> async_io_commands_ TA_GUARDED(lock_);
   // This is ordered because "Get Active Namespaces" returns an ordered list of namespaces.
   std::map<uint32_t, FakeNamespace&> namespaces_ TA_GUARDED(lock_);
   std::optional<uint16_t> io_cq_interrupt_vector_ TA_GUARDED(lock_);
@@ -204,6 +247,14 @@ class FakeController {
       fuchsia_hardware_pci::InterruptMode::kMsiX;
   uint32_t configured_irq_count_ = 0;
   std::optional<uint32_t> mapped_irq_vector_;
+  uint8_t max_data_transfer_ = 2;
+  std::atomic<bool> saw_normal_shutdown_ = false;
+  bool bus_master_enabled_ = false;
+  bool irq_configured_while_controller_ready_ = false;
+  bool irq_mapped_while_controller_ready_ = false;
+  bool bme_enabled_while_controller_ready_ = false;
+  bool bme_disabled_after_controller_disabled_ = false;
+  bool bme_disabled_after_normal_shutdown_ = false;
 
   FakeRegisters regs_;
   NvmeRegisterCallbacks callbacks_{
