@@ -13,22 +13,6 @@ fuchsia_component_manifest("manifest") {
   manifest = "meta/receiver.cml"
 }
 
-fuchsia_test_component("test_component") {
-  manifest = "meta/test.cml"
-  deps = [ ":rust_sc_client_test_bin" ]
-}
-
-fuchsia_test_package("rust") {
-  package_name = "sc_rust_client_integration_test"
-  test_components = [ ":test_component" ]
-  deps = [
-    ":component",
-
-    # https://fxbug.dev/42052321: Dep included for affected tests presubmit
-    "//src/sys/component_manager:component-manager-realm-builder-cmp",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -81,13 +65,34 @@ fuchsia_component("component") {
   cm_label = ":manifest"
   deps = [ ":bin" ]
 }
+if (is_fuchsia) {
+  rustc_test("rust_sc_client_test_bin") {
+    sources = [ "src/test.rs" ]
+    source_root = "src/test.rs"
+    edition = "2024"
+    deps = [
+      "//src/lib/fuchsia",
+      "//src/sys/component_manager/tests/structured_config/client_integration:sc_client_integration_support",
+    ]
+  }
+}
 
-rustc_test("rust_sc_client_test_bin") {
-  sources = [ "src/test.rs" ]
-  source_root = "src/test.rs"
-  edition = "2024"
+fuchsia_component_manifest("test_component_manifest") {
+  testonly = true
+  component_name = "test_component"
+  manifest = "meta/test.cml"
+}
+
+fuchsia_test_component("test_component") {
+  cm_label = ":test_component_manifest"
+  deps = [ ":rust_sc_client_test_bin" ]
+}
+
+fuchsia_test_package("rust") {
+  package_name = "sc_rust_client_integration_test-gn"
+  test_components = [ ":test_component" ]
   deps = [
-    "//src/lib/fuchsia",
-    "//src/sys/component_manager/tests/structured_config/client_integration:sc_client_integration_support",
+    ":component",
+    "//src/sys/component_manager:component-manager-realm-builder-cmp",
   ]
 }
