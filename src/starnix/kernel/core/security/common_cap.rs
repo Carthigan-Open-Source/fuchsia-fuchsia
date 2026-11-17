@@ -2,11 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! This module provides a subset of LSM hook implementations that check access based on the
+//! This module provides LSM hook implementations that check access based on the
 //! Linux capability bits held by the caller.
-//!
-//! See https://fxbug.dev/440048727 for the full set of hooks that we expect the common capabilities
-//! LSM to need to implement.
 //!
 //! The LSM hooks layer calls these hooks from the appropriate `security::` entrypoint, and the
 //! SELinux LSM may also delegate to them.  They should never be called into directly.
@@ -204,11 +201,8 @@ fn read_file_capabilities(
     Ok(Some(caps))
 }
 
-/// Corresponds to the `capable()` LSM hook.
-pub(super) fn capable(current_task: &CurrentTask, capability: Capabilities) -> Result<(), Errno> {
-    creds_capable(&current_task.current_creds(), capability)
-}
-
+/// Checks whether `creds` holds `capability` in its effective set without invoking external LSM
+/// hooks.
 pub(super) fn creds_capable(creds: &Credentials, capability: Capabilities) -> Result<(), Errno> {
     creds.cap_effective.contains(capability).then_some(()).ok_or_else(|| errno!(EPERM))
 }
@@ -516,7 +510,7 @@ pub(super) fn fs_node_setxattr(
     //   security.capability.  Writing to this extended attribute requires the
     //   CAP_SETFCAP capability.
     if name == XATTR_NAME_CAPS.to_bytes() {
-        return capable(current_task, CAP_SETFCAP);
+        return security::check_task_capable(current_task, CAP_SETFCAP);
     }
     Ok(())
 }
@@ -586,7 +580,7 @@ pub(super) fn fs_node_removexattr(
     name: &FsStr,
 ) -> Result<(), Errno> {
     if name == XATTR_NAME_CAPS.to_bytes() {
-        return capable(current_task, CAP_SETFCAP);
+        return security::check_task_capable(current_task, CAP_SETFCAP);
     }
     Ok(())
 }

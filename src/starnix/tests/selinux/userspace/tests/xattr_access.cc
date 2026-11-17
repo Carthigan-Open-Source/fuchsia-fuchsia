@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <endian.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -405,6 +406,71 @@ TEST(XattrTest, PrePolicySecuritySelinuxSkipsCapSysAdmin) {
   ASSERT_TRUE(g_pre_policy_skipcap_passed.has_value());
   EXPECT_TRUE(*g_pre_policy_skipcap_passed);
 }
+
+vfs_cap_data MakeV2FileCaps(uint64_t permitted, bool effective) {
+  uint32_t magic = VFS_CAP_REVISION_2;
+  if (effective) {
+    magic |= VFS_CAP_FLAGS_EFFECTIVE;
+  }
+  vfs_cap_data cap_data{};
+  cap_data.magic_etc = htole32(magic);
+  cap_data.data[0].permitted = htole32(static_cast<uint32_t>(permitted));
+  cap_data.data[1].permitted = htole32(static_cast<uint32_t>(permitted >> 32u));
+  return cap_data;
+}
+
+class CapabilityXattrTest : public ::testing::TestWithParam<bool> {};
+
+/// Setting `security.capability` succeeds when `capability { setfcap }` is allowed and fails with
+/// `EPERM` when denied, without requiring `capability { sys_admin }`.
+TEST_P(CapabilityXattrTest, Set) {
+  bool allowed = GetParam();
+  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
+  test_helper::ScopedTempFD file;
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+  vfs_cap_data cap_data = MakeV2FileCaps(1ULL << CAP_NET_RAW, /*effective=*/true);
+
+  EXPECT_TRUE(RunSubprocessAs(allowed ? "test_u:test_r:test_xattr_capsetfcap_t:s0"
+                                      : "test_u:test_r:test_xattr_nocapsetfcap_t:s0",
+                              [&]() {
+                                int result = setxattr(file.name().c_str(), "security.capability",
+                                                      &cap_data, sizeof(cap_data), 0);
+                                if (allowed) {
+                                  EXPECT_THAT(result, SyscallSucceeds());
+                                } else {
+                                  EXPECT_THAT(result, SyscallFailsWithErrno(EPERM));
+                                }
+                              }));
+}
+
+/// Removing `security.capability` succeeds when `capability { setfcap }` is allowed and fails with
+/// `EPERM` when denied, without requiring `capability { sys_admin }`.
+TEST_P(CapabilityXattrTest, Remove) {
+  bool allowed = GetParam();
+  auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
+  test_helper::ScopedTempFD file;
+  vfs_cap_data cap_data = MakeV2FileCaps(1ULL << CAP_NET_RAW, /*effective=*/true);
+  ASSERT_THAT(setxattr(file.name().c_str(), "security.capability", &cap_data, sizeof(cap_data), 0),
+              SyscallSucceeds());
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+  EXPECT_TRUE(RunSubprocessAs(allowed ? "test_u:test_r:test_xattr_capsetfcap_t:s0"
+                                      : "test_u:test_r:test_xattr_nocapsetfcap_t:s0",
+                              [&]() {
+                                int result =
+                                    removexattr(file.name().c_str(), "security.capability");
+                                if (allowed) {
+                                  EXPECT_THAT(result, SyscallSucceeds());
+                                } else {
+                                  EXPECT_THAT(result, SyscallFailsWithErrno(EPERM));
+                                }
+                              }));
+}
+
+INSTANTIATE_TEST_SUITE_P(XattrTest, CapabilityXattrTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Allowed" : "Denied";
+                         });
 
 }  // namespace
 
