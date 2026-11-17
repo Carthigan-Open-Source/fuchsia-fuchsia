@@ -43,6 +43,20 @@ DEFAULT_TIMEOUT = 5 * 60
 _DEVICE_PROBE_TIMEOUT_SECONDS: float = 30.0
 
 
+def _format_target_address(address: str, port: str) -> str:
+    """Format a device address and port as an ffx --target TargetAddr string."""
+    stripped_address = address.strip()
+    stripped_port = port.strip()
+    if not stripped_address or not stripped_port:
+        return stripped_address
+    # Bracket unbracketed IPv6 addresses (which contain at least two colons),
+    # while leaving single-colon prefixes like "usb:cid" and "vsock:cid"
+    # unbracketed.
+    if not stripped_address.startswith("[") and stripped_address.count(":") > 1:
+        return f"[{stripped_address}]:{stripped_port}"
+    return f"{stripped_address}:{stripped_port}"
+
+
 class TestExecutionError(Exception):
     """Base error type for test failures."""
 
@@ -497,7 +511,9 @@ class TestExecution:
                 # TODO(https://fxbug.dev/550548948): don't assume x64 host
                 env.update(
                     {
-                        "FUCHSIA_DEVICE_ADDR": self._device_env.address,
+                        "FUCHSIA_DEVICE_ADDR": _format_target_address(
+                            self._device_env.address, self._device_env.port
+                        ),
                         "FUCHSIA_SSH_KEY": self._device_env.private_key_path,
                         "FUCHSIA_HOST_TOOLS": "./host_x64",
                     }

@@ -470,6 +470,151 @@ class TestExecution(unittest.IsolatedAsyncioTestCase):
         }
         self.assertTrue(expected_env_subset.items() <= env.items())
 
+    @parameterized.expand(
+        (
+            ("ipv4_with_port", "127.0.0.1", "39259", "127.0.0.1:39259"),
+            ("ipv4_without_port", "127.0.0.1", "", "127.0.0.1"),
+            (
+                "bracketed_ipv6_with_scope_and_port",
+                "[fe80::1%eth0]",
+                "8022",
+                "[fe80::1%eth0]:8022",
+            ),
+            (
+                "bracketed_ipv6_without_port",
+                "[fe80::1%eth0]",
+                "",
+                "[fe80::1%eth0]",
+            ),
+            (
+                "unbracketed_ipv6_with_port",
+                "fe80::1",
+                "8022",
+                "[fe80::1]:8022",
+            ),
+            (
+                "unbracketed_ipv6_with_scope_and_port",
+                "fe80::1%eth0",
+                "8022",
+                "[fe80::1%eth0]:8022",
+            ),
+            ("unbracketed_ipv6_without_port", "fe80::1", "", "fe80::1"),
+            (
+                "unbracketed_ipv6_with_scope_without_port",
+                "fe80::1%eth0",
+                "",
+                "fe80::1%eth0",
+            ),
+            ("hostname_with_port", "localhost", "8022", "localhost:8022"),
+            ("hostname_without_port", "localhost", "", "localhost"),
+            ("usb_cid", "usb:cid", "3", "usb:cid:3"),
+            ("usb_cid_22", "usb:cid", "22", "usb:cid:22"),
+            ("vsock_cid", "vsock:cid", "4", "vsock:cid:4"),
+        )
+    )
+    def test_test_pilot_environment_device_addr(
+        self,
+        _name: str,
+        address: str,
+        port: str,
+        expected_target_addr: str,
+    ) -> None:
+        """Test that test-pilot sets FUCHSIA_DEVICE_ADDR to a complete TargetAddr."""
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        device_env = environment.DeviceEnvironment(
+            address=address,
+            port=port,
+            name="fuchsia-target",
+            private_key_path="/path/to/fuchsia_ed25519",
+        )
+        test = execution.TestExecution(
+            test_list_file.Test(
+                tests_json_file.TestEntry(
+                    tests_json_file.TestSection(
+                        "foo",
+                        "//foo",
+                        "fuchsia",
+                        package_url="fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                        new_path="bin/test_component_wrapper.sh",
+                    )
+                ),
+                test_list_file.TestListEntry(
+                    "foo",
+                    [],
+                    test_list_file.TestListExecutionEntry(
+                        "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                    ),
+                ),
+            ),
+            exec_env,
+            args.parse_args([]),
+            device_env=device_env,
+        )
+
+        env = test.environment()
+        assert env is not None
+        self.assertDictEqual(
+            env,
+            {
+                "CWD": "/out/fuchsia",
+                "FUCHSIA_DEVICE_ADDR": expected_target_addr,
+                "FUCHSIA_SSH_KEY": "/path/to/fuchsia_ed25519",
+                "FUCHSIA_HOST_TOOLS": "./host_x64",
+            },
+        )
+
+    def test_test_pilot_and_e2e_environment_preserves_split_addr_and_port(
+        self,
+    ) -> None:
+        """Test that E2E tests with new_path preserve split address and port env vars."""
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        device_env = environment.DeviceEnvironment(
+            address="127.0.0.1",
+            port="39259",
+            name="fuchsia-emulator",
+            private_key_path="/path/to/fuchsia_ed25519",
+        )
+        test = execution.TestExecution(
+            test_list_file.Test(
+                tests_json_file.TestEntry(
+                    tests_json_file.TestSection(
+                        "foo",
+                        "//foo",
+                        "linux",
+                        path="host_x64/foo_e2e",
+                        new_path="bin/foo_e2e_wrapper.sh",
+                    ),
+                    environments=[
+                        tests_json_file.EnvironmentEntry(
+                            dimensions=tests_json_file.DimensionsEntry(
+                                device_type="AEMU"
+                            )
+                        )
+                    ],
+                ),
+                test_list_file.TestListEntry("foo", [], execution=None),
+            ),
+            exec_env,
+            args.parse_args([]),
+            device_env=device_env,
+        )
+
+        self.assertTrue(test._use_test_pilot())
+        self.assertTrue(test._test.is_e2e_test())
+        env = test.environment()
+        assert env is not None
+        self.assertDictEqual(
+            env,
+            {
+                "CWD": "/out/fuchsia",
+                "FUCHSIA_DEVICE_ADDR": "127.0.0.1",
+                "FUCHSIA_SSH_PORT": "39259",
+                "FUCHSIA_SSH_KEY": "/path/to/fuchsia_ed25519",
+                "FUCHSIA_HOST_TOOLS": "./host_x64",
+                "FUCHSIA_NODENAME": "fuchsia-emulator",
+            },
+        )
+
     # TODO(b/444203259): Failing on debian 12 Linux. Re-enable once a fix is implemented.
     # async def test_test_execution_host(self) -> None:
     #     """Test the usage of the TestExecution wrapper on a host test, and actually run it"""
@@ -1379,6 +1524,37 @@ class TestExecutionUtils(unittest.IsolatedAsyncioTestCase):
         ip, port = execution._parse_device_address(target_line)
         self.assertEqual(ip, expected_ip)
         self.assertEqual(port, expected_port)
+
+    @parameterized.expand(
+        (
+            ("slirp_ipv4", "127.0.0.1:39259", "127.0.0.1:39259"),
+            (
+                "bracketed_ipv6_with_scope_and_port",
+                "[fe80::1%eth0]:8022",
+                "[fe80::1%eth0]:8022",
+            ),
+            (
+                "unbracketed_ipv6_with_scope",
+                "fe80::1%eth0",
+                "[fe80::1%eth0]:22",
+            ),
+            ("unbracketed_ipv6", "fe80::1", "[fe80::1]:22"),
+            ("hostname_with_port", "localhost:8022", "localhost:8022"),
+            ("usb_cid", "usb:cid:3", "usb:cid:3"),
+            ("vsock_cid", "vsock:cid:4", "vsock:cid:4"),
+        )
+    )
+    def test_parse_and_format_target_address_roundtrip(
+        self,
+        _name: str,
+        target_line: str,
+        expected_formatted: str,
+    ) -> None:
+        """Test parsed device addresses format back into valid ffx target addresses."""
+        ip, port = execution._parse_device_address(target_line)
+        self.assertEqual(
+            execution._format_target_address(ip, port), expected_formatted
+        )
 
     @parameterized.expand(
         [
