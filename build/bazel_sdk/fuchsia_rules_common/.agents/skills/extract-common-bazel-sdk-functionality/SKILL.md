@@ -32,7 +32,7 @@ repository) instead of prebuilt binaries from the Fuchsia SDK.
 
 ---
 
-## The 5-Step Recipe
+## The 6-Step Recipe
 
 Creating an in-tree, non-SDK version of an existing SDK rule involves the
 following phases:
@@ -198,6 +198,35 @@ rules should be done on a case-by-case basis by the user:
     `@rules_fuchsia//fuchsia:...`).
 2.  Change the `load` statements to import the new non-SDK rule (loaded from
     `//build/bazel/rules/...`).
+
+### Step 6: Format, Lint, Build, and Test
+
+Before committing changes across `.bzl`, `BUILD.bazel`, and `BUILD.gn` files,
+run the build, lint, and test checks:
+
+1.  Format modified files from the Fuchsia repository root:
+
+    ```posix-terminal
+    fx format-code
+    ```
+
+2.  Run static checks and linters:
+
+    ```posix-terminal
+    fx lint
+    ```
+
+3.  Verify the exported `@rules_fuchsia` rules, platform rules, and any updated
+    targets:
+
+    ```posix-terminal
+    fx build //:rules_fuchsia.export //build/bazel/rules/tests:quick_tests
+    fx bazel test --config=host //build/bazel/rules/...
+    fx build bazel_sdk_tests
+    ```
+
+    Also build and test any specific GN or Bazel targets whose `load` statements
+    or `bazel_input_*` targets were updated (`fx build`, `fx test`).
 
 ---
 
