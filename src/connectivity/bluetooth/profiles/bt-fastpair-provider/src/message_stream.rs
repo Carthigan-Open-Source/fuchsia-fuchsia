@@ -212,14 +212,12 @@ mod tests {
 
     use crate::types::ModelId;
     use assert_matches::assert_matches;
-    use bt_channel_test_support::{Transport, create_test_channels};
-    use fidl_fuchsia_bluetooth_bredr::{
-        ConnectionReceiver2ConnectedRequest, ConnectionReceiver2Proxy, DataElement,
-        ProfileAdvertiseResponder, ProfileMarker,
-    };
+    use bt_channel_test_support::Transport;
+    use fidl_fuchsia_bluetooth_bredr::DataElement;
     use fuchsia_bluetooth::types::Address;
     use futures::FutureExt;
     use test_case::test_case;
+    use test_profile_server::TestProfileServer;
 
     async fn expect_data(remote: &mut Channel, expected_data: Vec<u8>) {
         let read = match remote.next().await {
@@ -234,40 +232,16 @@ mod tests {
     #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
     async fn message_stream_receives_data(transport: Transport) {
-        let (profile, mut profile_server) =
-            fidl::endpoints::create_proxy_and_stream::<ProfileMarker>();
+        let (profile, mut profile_server) = TestProfileServer::create_endpoints();
         let mut message_stream = MessageStream::new(profile);
 
         // Expect the RFCOMM advertisement.
-        let profile_event = profile_server.select_next_some().await.expect("FIDL response");
-        let (request, _responder) = profile_event.into_advertise().expect("Advertise request");
-        let connect_proxy = request.connection_receiver.unwrap().into_proxy();
+        profile_server.expect_advertise().await;
 
         // Remote peer connection.
         let id = PeerId(123);
-        let (local, mut remote) = create_test_channels(transport);
-        let protocol = vec![
-            ProtocolDescriptor {
-                protocol: Some(ProtocolIdentifier::L2Cap),
-                params: Some(vec![]),
-
-                ..Default::default()
-            },
-            ProtocolDescriptor {
-                protocol: Some(ProtocolIdentifier::Rfcomm),
-                params: Some(vec![DataElement::Uint8(1)]),
-                ..Default::default()
-            },
-        ];
-        let _ = connect_proxy
-            .connected(ConnectionReceiver2ConnectedRequest {
-                peer_id: Some(id.into()),
-                channel: Some(local.try_into().unwrap()),
-                protocol: Some(protocol),
-                ..Default::default()
-            })
-            .check()
-            .unwrap();
+        let mut remote =
+            profile_server.send_connected_with_transport(id, rfcomm_protocol(), transport);
 
         // Expect the MessageStream to produce the connected event. The connection is not used
         // until it is accepted.
@@ -302,8 +276,7 @@ mod tests {
 
         // If the upstream Profile Server closes the advertisement, then the message stream will
         // terminate.
-        drop(connect_proxy);
-        drop(_responder);
+        drop(profile_server);
         assert_matches!(message_stream.next().await, None);
         assert!(message_stream.is_terminated());
     }
@@ -323,39 +296,22 @@ mod tests {
         ]
     }
 
-    /// Simulates an incoming RFCOMM connection from the peer `id` over the `local` channel.
-    fn connect_rfcomm(connect_proxy: &ConnectionReceiver2Proxy, id: PeerId, local: Channel) {
-        let _ = connect_proxy
-            .connected(ConnectionReceiver2ConnectedRequest {
-                peer_id: Some(id.into()),
-                channel: Some(local.try_into().unwrap()),
-                protocol: Some(rfcomm_protocol()),
-                ..Default::default()
-            })
-            .check()
-            .unwrap();
-    }
-
-    /// Returns a new MessageStream, the client end of its RFCOMM advertisement, and the
-    /// advertisement responder, which must be kept alive for the advertisement to stay active.
-    async fn setup_message_stream()
-    -> (MessageStream, ConnectionReceiver2Proxy, ProfileAdvertiseResponder) {
-        let (profile, mut profile_server) =
-            fidl::endpoints::create_proxy_and_stream::<ProfileMarker>();
+    /// Returns a new MessageStream and the TestProfileServer managing its RFCOMM advertisement,
+    /// which must be kept alive for the advertisement to stay active.
+    async fn setup_message_stream() -> (MessageStream, TestProfileServer) {
+        let (profile, mut profile_server) = TestProfileServer::create_endpoints();
         let message_stream = MessageStream::new(profile);
-        let profile_event = profile_server.select_next_some().await.expect("FIDL response");
-        let (request, responder) = profile_event.into_advertise().expect("Advertise request");
-        (message_stream, request.connection_receiver.unwrap().into_proxy(), responder)
+        profile_server.expect_advertise().await;
+        (message_stream, profile_server)
     }
 
     /// Connects an RFCOMM channel from the peer `id` and accepts it. Returns the remote end.
     async fn connect_and_accept(
         message_stream: &mut MessageStream,
-        connect_proxy: &ConnectionReceiver2Proxy,
+        profile_server: &mut TestProfileServer,
         id: PeerId,
     ) -> Channel {
-        let (local, remote) = create_test_channels(Transport::Socket);
-        connect_rfcomm(connect_proxy, id, local);
+        let remote = profile_server.send_connected(id, rfcomm_protocol());
         let (connected_id, channel) = message_stream.select_next_some().await;
         assert_eq!(connected_id, id);
         message_stream.accept(id, channel);
@@ -364,16 +320,15 @@ mod tests {
 
     #[fuchsia::test]
     async fn connections_from_multiple_peers_are_isolated() {
-        let (mut message_stream, connect_proxy, _responder) = setup_message_stream().await;
+        let (mut message_stream, mut profile_server) = setup_message_stream().await;
 
         // First peer connects and is accepted.
         let id1 = PeerId(1);
-        let mut remote1 = connect_and_accept(&mut message_stream, &connect_proxy, id1).await;
+        let mut remote1 = connect_and_accept(&mut message_stream, &mut profile_server, id1).await;
 
         // Second peer connects but is not accepted - the first connection is unaffected.
         let id2 = PeerId(2);
-        let (local2, mut remote2) = create_test_channels(Transport::Socket);
-        connect_rfcomm(&connect_proxy, id2, local2);
+        let mut remote2 = profile_server.send_connected(id2, rfcomm_protocol());
         let (connected_id, channel) = message_stream.select_next_some().await;
         assert_eq!(connected_id, id2);
         drop(channel);
@@ -400,12 +355,12 @@ mod tests {
 
     #[fuchsia::test]
     async fn reconnection_replaces_existing_connection() {
-        let (mut message_stream, connect_proxy, _responder) = setup_message_stream().await;
+        let (mut message_stream, mut profile_server) = setup_message_stream().await;
         let id = PeerId(1);
-        let mut remote1 = connect_and_accept(&mut message_stream, &connect_proxy, id).await;
+        let mut remote1 = connect_and_accept(&mut message_stream, &mut profile_server, id).await;
 
         // The same peer reconnects - the new connection replaces the old one.
-        let mut remote2 = connect_and_accept(&mut message_stream, &connect_proxy, id).await;
+        let mut remote2 = connect_and_accept(&mut message_stream, &mut profile_server, id).await;
         assert_matches!(remote1.next().await, None | Some(Err(_)));
         assert!(message_stream.rfcomm_connected(&id));
 
@@ -417,14 +372,13 @@ mod tests {
 
     #[fuchsia::test]
     async fn accepted_connections_closed_when_advertisement_terminates() {
-        let (mut message_stream, connect_proxy, responder) = setup_message_stream().await;
+        let (mut message_stream, mut profile_server) = setup_message_stream().await;
         let id = PeerId(1);
-        let mut remote = connect_and_accept(&mut message_stream, &connect_proxy, id).await;
+        let mut remote = connect_and_accept(&mut message_stream, &mut profile_server, id).await;
 
         // The upstream Profile server closes the advertisement - the stream terminates and the
         // accepted connection is closed, since it will no longer be polled.
-        drop(connect_proxy);
-        drop(responder);
+        drop(profile_server);
         assert_matches!(message_stream.next().await, None);
         assert!(message_stream.is_terminated());
         assert!(!message_stream.rfcomm_connected(&id));

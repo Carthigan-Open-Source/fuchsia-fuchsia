@@ -997,22 +997,36 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use diagnostics_assertions::assert_data_tree;
-    use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth::ErrorCode;
-    use fidl_fuchsia_bluetooth_bredr::{
-        ConnectParameters, L2capParameters, ProfileMarker, ProfileRequest, ProfileRequestStream,
-    };
+    use fidl_fuchsia_bluetooth_bredr::{ConnectParameters, L2capParameters};
     use fuchsia_async::{self as fasync, DurationExt};
     use fuchsia_inspect_derive::WithInspect;
+    use test_profile_server::{ConnectChannel, ConnectRequest, TestProfileServer};
 
-    fn setup_remote_peer(
-        id: PeerId,
-    ) -> (RemotePeerHandle, Arc<TargetDelegate>, ProfileRequestStream) {
-        let (profile_proxy, profile_requests) = create_proxy_and_stream::<ProfileMarker>();
+    fn setup_remote_peer(id: PeerId) -> (RemotePeerHandle, Arc<TargetDelegate>, TestProfileServer) {
+        let (profile_proxy, profile_server) = TestProfileServer::create_endpoints();
         let target_delegate = Arc::new(TargetDelegate::new());
         let peer_handle = RemotePeerHandle::spawn_peer(id, target_delegate.clone(), profile_proxy);
 
-        (peer_handle, target_delegate, profile_requests)
+        (peer_handle, target_delegate, profile_server)
+    }
+
+    #[track_caller]
+    fn expect_connect_request(
+        exec: &mut fasync::TestExecutor,
+        profile_server: &mut TestProfileServer,
+    ) -> ConnectRequest {
+        let mut connect_fut = pin!(profile_server.expect_connect_request());
+        match exec.run_until_stalled(&mut connect_fut) {
+            Poll::Ready(request) => request,
+            Poll::Pending => panic!("Expected connect request to be ready, but was pending"),
+        }
+    }
+
+    #[track_caller]
+    fn expect_no_connect(exec: &mut fasync::TestExecutor, profile_server: &mut TestProfileServer) {
+        let mut next_request_fut = pin!(profile_server.next());
+        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
     }
 
     #[track_caller]
@@ -1070,7 +1084,7 @@ pub(crate) mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
 
         let id = PeerId(1);
-        let (peer_handle, _target_delegate, mut profile_requests) = setup_remote_peer(id);
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(id);
 
         // Set the descriptor to simulate service found for peer - while unusual, this peer
         // advertises a non-standard PSM.
@@ -1084,9 +1098,7 @@ pub(crate) mod tests {
 
         assert!(!peer_handle.is_control_connected());
 
-        let next_request_fut = profile_requests.next();
-        let mut next_request_fut = pin!(next_request_fut);
-        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+        expect_no_connect(&mut exec, &mut profile_server);
 
         // Advance time by the maximum amount of time it would take to establish
         // a connection.
@@ -1094,21 +1106,9 @@ pub(crate) mod tests {
         let _ = exec.wake_expired_timers();
 
         // We should have requested a connection for control.
-        let (channel, _remote) = create_test_channels(transport);
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { responder, connection, .. }))) => {
-                let channel = channel.try_into().unwrap();
-                responder.send(Ok(channel)).expect("FIDL response should work");
-                // The connect request should be for the PSM advertised by the remote peer.
-                match connection {
-                    ConnectParameters::L2cap(L2capParameters { psm: Some(v), .. }) => {
-                        assert_eq!(v, u16::from(peer_psm));
-                    }
-                    x => panic!("Expected L2CAP parameters but got: {:?}", x),
-                }
-            }
-            x => panic!("Expected Profile connection request to be ready, got {:?} instead.", x),
-        };
+        let _remote = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(peer_psm.into()))
+            .accept_with_transport(transport);
 
         // run until stalled, the connection should be put in place.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
@@ -1121,9 +1121,7 @@ pub(crate) mod tests {
 
         // Since peer does not support browsing, verify that outgoing
         // browsing connection was not initiated.
-        let next_request_fut = profile_requests.next();
-        let mut next_request_fut = pin!(next_request_fut);
-        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+        expect_no_connect(&mut exec, &mut profile_server);
         assert!(!peer_handle.is_browse_connected());
     }
 
@@ -1137,7 +1135,7 @@ pub(crate) mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
 
         let id = PeerId(1);
-        let (peer_handle, _target_delegate, mut profile_requests) = setup_remote_peer(id);
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(id);
 
         // Set the descriptor to simulate service found for peer - while unusual, this peer
         // advertises a non-standard PSM.
@@ -1151,9 +1149,7 @@ pub(crate) mod tests {
 
         assert!(!peer_handle.is_control_connected());
 
-        let next_request_fut = profile_requests.next();
-        let mut next_request_fut = pin!(next_request_fut);
-        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+        expect_no_connect(&mut exec, &mut profile_server);
 
         // Advance time by the maximum amount of time it would take to establish
         // a connection.
@@ -1161,14 +1157,8 @@ pub(crate) mod tests {
         let _ = exec.wake_expired_timers();
 
         // We should have requested a connection for control.
-        let (channel, _remote) = create_test_channels(transport);
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { responder, .. }))) => {
-                let channel = channel.try_into().unwrap();
-                responder.send(Ok(channel)).expect("FIDL response should work");
-            }
-            x => panic!("Expected Profile connection request to be ready, got {:?} instead.", x),
-        };
+        let _remote =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
 
         // run until stalled, the connection should be put in place.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
@@ -1180,31 +1170,19 @@ pub(crate) mod tests {
         let _ = exec.wake_expired_timers();
 
         // We should have requested a connection for browse.
-        let (channel2, _remote2) = create_test_channels(transport);
-        let next_request_fut = profile_requests.next();
-        let mut next_request_fut = pin!(next_request_fut);
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { responder, connection, .. }))) => {
-                let channel = channel2.try_into().unwrap();
-                responder.send(Ok(channel)).expect("FIDL response should work");
-                // The connect request should be for the PSM advertised by the remote peer.
-                match connection {
-                    ConnectParameters::L2cap(L2capParameters {
-                        psm: Some(v),
-                        parameters: Some(params),
-                        ..
-                    }) => {
-                        assert_eq!(v, u16::from(Psm::new(27))); // AVCTP_BROWSE
-                        assert_eq!(
-                            params.channel_mode.expect("channel mode should not be None"),
-                            fidl_bt::ChannelMode::EnhancedRetransmission
-                        );
-                    }
-                    x => panic!("Expected L2CAP parameters but got: {:?}", x),
-                }
+        let req = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(u16::from(Psm::new(27)))); // AVCTP_BROWSE
+        // The connect request should use ERTM for the browse channel.
+        match &req.connection {
+            ConnectParameters::L2cap(L2capParameters { parameters: Some(params), .. }) => {
+                assert_eq!(
+                    params.channel_mode.expect("channel mode should not be None"),
+                    fidl_bt::ChannelMode::EnhancedRetransmission
+                );
             }
-            x => panic!("Expected Profile connection request to be ready, got {:?} instead.", x),
+            x => panic!("Expected L2CAP parameters but got: {:?}", x),
         };
+        let _remote2 = req.accept_with_transport(transport);
 
         // run until stalled, the connection should be put in place.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
@@ -1222,7 +1200,7 @@ pub(crate) mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
 
         let id = PeerId(123);
-        let (peer_handle, _target_delegate, mut profile_requests) = setup_remote_peer(id);
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(id);
 
         // Set the descriptor to simulate service found for peer.
         let peer_psm = Psm::new(bredr::PSM_AVCTP);
@@ -1235,9 +1213,7 @@ pub(crate) mod tests {
 
         assert!(!peer_handle.is_control_connected());
 
-        let next_request_fut = profile_requests.next();
-        let mut next_request_fut = pin!(next_request_fut);
-        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+        expect_no_connect(&mut exec, &mut profile_server);
 
         // Advance time by the maximum amount of time it would take to establish
         // a connection.
@@ -1245,20 +1221,9 @@ pub(crate) mod tests {
         let _ = exec.wake_expired_timers();
 
         // Peer should have requested a connection.
-        let (channel, mut remote) = create_test_channels(transport);
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { responder, connection, .. }))) => {
-                let channel = channel.try_into().unwrap();
-                responder.send(Ok(channel)).expect("FIDL response should work");
-                match connection {
-                    ConnectParameters::L2cap(L2capParameters { psm: Some(v), .. }) => {
-                        assert_eq!(v, u16::from(peer_psm));
-                    }
-                    x => panic!("Expected L2CAP parameters but got: {:?}", x),
-                }
-            }
-            x => panic!("Expected Profile connection request to be ready, got {:?} instead.", x),
-        };
+        let mut remote = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(peer_psm.into()))
+            .accept_with_transport(transport);
 
         // Peer should be connected.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
@@ -1295,7 +1260,7 @@ pub(crate) mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
 
         let id = PeerId(123);
-        let (peer_handle, _target_delegate, mut profile_requests) = setup_remote_peer(id);
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(id);
 
         // Set the descriptor to simulate service found for peer.
         peer_handle.set_target_descriptor(AvrcpService::Target {
@@ -1307,23 +1272,15 @@ pub(crate) mod tests {
 
         assert!(!peer_handle.is_control_connected());
 
-        let next_request_fut = profile_requests.next();
-        let mut next_request_fut = pin!(next_request_fut);
-        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+        expect_no_connect(&mut exec, &mut profile_server);
 
         // Advance time by the maximum amount of time it would take to establish a connection.
         exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
         let _ = exec.wake_expired_timers();
 
         // We expect to initiate an outbound connection through the profile server.
-        let (channel, mut remote) = create_test_channels(transport);
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { responder, .. }))) => {
-                let channel = channel.try_into().unwrap();
-                responder.send(Ok(channel)).expect("FIDL response should work");
-            }
-            x => panic!("Expected Profile connection request to be ready, got {:?} instead.", x),
-        };
+        let mut remote =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
 
         // The inbound connection is accepted (since there were no previous connections).
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
@@ -1353,16 +1310,8 @@ pub(crate) mod tests {
         exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
         let _ = exec.wake_expired_timers();
 
-        let (channel3, mut _remote3) = create_test_channels(transport);
-        let next_request_fut = profile_requests.next();
-        let mut next_request_fut = pin!(next_request_fut);
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { responder, .. }))) => {
-                let channel = channel3.try_into().unwrap();
-                responder.send(Ok(channel)).expect("FIDL response should work");
-            }
-            x => panic!("Expected Profile connection request to be ready, got {:?} instead.", x),
-        };
+        let mut _remote3 =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
 
         // Run to update watcher state.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
@@ -1381,7 +1330,7 @@ pub(crate) mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
 
         let id = PeerId(123);
-        let (peer_handle, _target_delegate, mut profile_requests) = setup_remote_peer(id);
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(id);
 
         // Set the descriptor to simulate service found for peer.
         peer_handle.set_target_descriptor(AvrcpService::Target {
@@ -1393,9 +1342,7 @@ pub(crate) mod tests {
 
         assert!(!peer_handle.is_control_connected());
 
-        let next_request_fut = profile_requests.next();
-        let mut next_request_fut = pin!(next_request_fut);
-        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+        expect_no_connect(&mut exec, &mut profile_server);
 
         // Advance time by the maximum amount of time it would take to establish
         // a connection.
@@ -1403,15 +1350,8 @@ pub(crate) mod tests {
         let _ = exec.wake_expired_timers();
 
         // We should have requested a connection for control.
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { responder, .. }))) => {
-                // Trigger connection failure.
-                responder
-                    .send(Err(fidl_fuchsia_bluetooth::ErrorCode::Failed))
-                    .expect("FIDL response should work");
-            }
-            x => panic!("Expected Profile connection request to be ready, got {:?} instead.", x),
-        };
+        expect_connect_request(&mut exec, &mut profile_server)
+            .reject(fidl_fuchsia_bluetooth::ErrorCode::Failed);
 
         // run until stalled, the connection should have failed.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
@@ -1423,9 +1363,7 @@ pub(crate) mod tests {
         let _ = exec.wake_expired_timers();
 
         // We shouldn't have requested retry.
-        let next_request_fut = profile_requests.next();
-        let mut next_request_fut = pin!(next_request_fut);
-        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+        expect_no_connect(&mut exec, &mut profile_server);
 
         // Set control channel manually to test browse channel connection retry
         let _remote = set_incoming_control_connection(&peer_handle, transport);
@@ -1441,31 +1379,19 @@ pub(crate) mod tests {
         let _ = exec.wake_expired_timers();
 
         // We should have requested a connection for browse.
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { connection, responder, .. }))) => {
-                // Trigger failure.
-                responder
-                    .send(Err(fidl_fuchsia_bluetooth::ErrorCode::Failed))
-                    .expect("FIDL response should work");
-
-                // Verify that request is for browse.
-                match connection {
-                    ConnectParameters::L2cap(L2capParameters {
-                        psm: Some(v),
-                        parameters: Some(params),
-                        ..
-                    }) => {
-                        assert_eq!(v, u16::from(Psm::new(27))); // AVCTP_BROWSE
-                        assert_eq!(
-                            params.channel_mode.expect("channel mode should not be None"),
-                            fidl_bt::ChannelMode::EnhancedRetransmission
-                        );
-                    }
-                    x => panic!("Expected L2CAP parameters but got: {:?}", x),
-                }
+        let req = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(u16::from(Psm::new(27)))); // AVCTP_BROWSE
+        // Verify that request uses ERTM for browse.
+        match &req.connection {
+            ConnectParameters::L2cap(L2capParameters { parameters: Some(params), .. }) => {
+                assert_eq!(
+                    params.channel_mode.expect("channel mode should not be None"),
+                    fidl_bt::ChannelMode::EnhancedRetransmission
+                );
             }
-            x => panic!("Expected Profile connection request to be ready, got {:?} instead.", x),
-        };
+            x => panic!("Expected L2CAP parameters but got: {:?}", x),
+        }
+        req.reject(fidl_fuchsia_bluetooth::ErrorCode::Failed);
 
         // run until stalled, the connection should have failed.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
@@ -1476,9 +1402,7 @@ pub(crate) mod tests {
         exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
         let _ = exec.wake_expired_timers();
 
-        let next_request_fut = profile_requests.next();
-        let mut next_request_fut = pin!(next_request_fut);
-        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+        expect_no_connect(&mut exec, &mut profile_server);
     }
 
     /// Tests that when inbound and outbound browse connections are
@@ -1492,7 +1416,7 @@ pub(crate) mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
 
         let id = PeerId(123);
-        let (peer_handle, _target_delegate, mut profile_requests) = setup_remote_peer(id);
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(id);
 
         // Set the descriptor to simulate service found for peer.
         peer_handle.set_target_descriptor(AvrcpService::Target {
@@ -1504,9 +1428,7 @@ pub(crate) mod tests {
 
         assert!(!peer_handle.is_control_connected());
 
-        let next_request_fut = profile_requests.next();
-        let mut next_request_fut = pin!(next_request_fut);
-        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+        expect_no_connect(&mut exec, &mut profile_server);
 
         // Advance time by the maximum amount of time it would take to establish
         // a connection.
@@ -1514,14 +1436,8 @@ pub(crate) mod tests {
         let _ = exec.wake_expired_timers();
 
         // We should have requested a connection for control.
-        let (channel, _remote) = create_test_channels(transport);
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { responder, .. }))) => {
-                let channel = channel.try_into().unwrap();
-                responder.send(Ok(channel)).expect("FIDL response should work");
-            }
-            x => panic!("Expected Profile connection request to be ready, got {:?} instead.", x),
-        };
+        let _remote =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
 
         // Run until stalled, the connection should be put in place.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
@@ -1533,15 +1449,8 @@ pub(crate) mod tests {
         let _ = exec.wake_expired_timers();
 
         // We should have requested a connection for browse.
-        let (channel2, mut remote2) = create_test_channels(transport);
-        let mut next_request_fut = profile_requests.next();
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { responder, .. }))) => {
-                let channel = channel2.try_into().unwrap();
-                responder.send(Ok(channel)).expect("FIDL response should work");
-            }
-            x => panic!("Expected Profile connection request to be ready, got {:?} instead.", x),
-        };
+        let mut remote2 =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
 
         // Run until stalled, the connection should be put in place.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
@@ -1574,15 +1483,8 @@ pub(crate) mod tests {
         exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
         let _ = exec.wake_expired_timers();
 
-        let (channel4, mut remote4) = create_test_channels(transport);
-        let mut next_request_fut = profile_requests.next();
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { responder, .. }))) => {
-                let channel = channel4.try_into().unwrap();
-                responder.send(Ok(channel)).expect("FIDL response should work");
-            }
-            x => panic!("Expected Profile connection request to be ready, got {:?} instead.", x),
-        };
+        let mut remote4 =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
 
         // Run to update watcher state.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
@@ -1602,7 +1504,7 @@ pub(crate) mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
 
         let id = PeerId(1);
-        let (peer_handle, _target_delegate, mut profile_requests) = setup_remote_peer(id);
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(id);
 
         // Set the descriptor to simulate service found for peer - while unusual, this peer
         // advertises a non-standard PSM.
@@ -1615,9 +1517,7 @@ pub(crate) mod tests {
 
         assert!(!peer_handle.is_control_connected());
 
-        let next_request_fut = profile_requests.next();
-        let mut next_request_fut = pin!(next_request_fut);
-        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+        expect_no_connect(&mut exec, &mut profile_server);
 
         // Advance time by the maximum amount of time it would take to establish
         // a connection.
@@ -1625,14 +1525,8 @@ pub(crate) mod tests {
         let _ = exec.wake_expired_timers();
 
         // We should have requested a connection for control.
-        let (channel, mut remote) = create_test_channels(transport);
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { responder, .. }))) => {
-                let channel = channel.try_into().unwrap();
-                responder.send(Ok(channel)).expect("FIDL response should work");
-            }
-            x => panic!("Expected Profile connection request to be ready, got {:?} instead.", x),
-        };
+        let mut remote =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
 
         // run until stalled, the connection should be put in place.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
@@ -1644,15 +1538,8 @@ pub(crate) mod tests {
         let _ = exec.wake_expired_timers();
 
         // We should have requested a connection for browse.
-        let (channel2, mut remote2) = create_test_channels(transport);
-        let mut next_request_fut = profile_requests.next();
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { responder, .. }))) => {
-                let channel = channel2.try_into().unwrap();
-                responder.send(Ok(channel)).expect("FIDL response should work");
-            }
-            x => panic!("Expected Profile connection request to be ready, got {:?} instead.", x),
-        };
+        let mut remote2 =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
 
         // run until stalled, the connection should be put in place.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
@@ -1692,7 +1579,7 @@ pub(crate) mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
 
         let id = PeerId(1);
-        let (peer_handle, _target_delegate, mut _profile_requests) = setup_remote_peer(id);
+        let (peer_handle, _target_delegate, mut _profile_server) = setup_remote_peer(id);
 
         // Set the descriptor to simulate service found for peer - while unusual, this peer
         // advertises a non-standard PSM.
@@ -1807,7 +1694,7 @@ pub(crate) mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
 
         let id = PeerId(30789);
-        let (mut peer_handle, _target_delegate, mut profile_requests) = setup_remote_peer(id);
+        let (mut peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(id);
         let (inspect, _metrics_node) = attach_inspect_with_metrics(&mut peer_handle);
 
         // Set the descriptor to simulate service found for peer.
@@ -1818,20 +1705,14 @@ pub(crate) mod tests {
         });
         peer_handle.request_control_connection();
 
-        let mut next_request_fut = Box::pin(profile_requests.next());
-        assert!(exec.run_until_stalled(&mut next_request_fut).is_pending());
+        expect_no_connect(&mut exec, &mut profile_server);
 
         // Advance time by the maximum amount of time it would take to establish a connection.
         exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
         let _ = exec.wake_expired_timers();
 
         // We expect to initiate an outbound connection through the profile server. Simulate error.
-        match exec.run_until_stalled(&mut next_request_fut) {
-            Poll::Ready(Some(Ok(ProfileRequest::Connect { responder, .. }))) => {
-                responder.send(Err(ErrorCode::Failed)).expect("Fidl response should be ok");
-            }
-            x => panic!("Expected ready profile connection, but got: {:?}", x),
-        };
+        expect_connect_request(&mut exec, &mut profile_server).reject(ErrorCode::Failed);
 
         // Run to update watcher state.
         let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());

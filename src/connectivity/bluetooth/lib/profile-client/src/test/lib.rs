@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use bt_channel_test_support::{Transport, create_test_channels};
 use fidl::endpoints::ServerEnd;
 use fidl_fuchsia_bluetooth as fidl_bt;
 use fidl_fuchsia_bluetooth_bredr as bredr;
@@ -11,23 +12,133 @@ use profile_client::ProfileClient;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+/// Endpoints returned by [`TestProfileServer::new`] when creating a [`ProfileClient`] alongside a
+/// [`TestProfileServer`].
 pub struct TestProfileServerEndpoints {
     pub proxy: bredr::ProfileProxy,
     pub client: ProfileClient,
     pub test_server: TestProfileServer,
 }
 
-/// Used to specify the channel to expect on an incoming Connect message
+/// Specifies the L2CAP PSM or RFCOMM channel number to assert on an incoming `Profile.Connect`
+/// request.
 #[derive(Debug)]
 pub enum ConnectChannel {
     L2CapPsm(u16),
     RfcommChannel(u8), // Valid channels are 1-30
 }
 
-/// Holds all the server side resources associated with a `Profile`'s connection to
-/// fuchsia.bluetooth.bredr.Profile. Provides helper methods for common test related tasks.
-/// Some fields are optional because they are not populated until the Profile has completed
-/// registration.
+/// An incoming `fuchsia.bluetooth.bredr.Profile/Connect` request received by
+/// [`TestProfileServer::expect_connect_request`].
+///
+/// Provides chainable assertions for verifying the target peer and channel parameters before
+/// responding with a connected test channel or error.
+#[derive(Debug)]
+#[must_use]
+pub struct ConnectRequest {
+    pub peer_id: PeerId,
+    pub connection: bredr::ConnectParameters,
+    pub responder: bredr::ProfileConnectResponder,
+}
+
+impl ConnectRequest {
+    /// Asserts that the request targets `expected_peer`.
+    #[track_caller]
+    pub fn assert_peer(self, expected_peer: PeerId) -> Self {
+        assert_eq!(expected_peer, self.peer_id);
+        self
+    }
+
+    /// Asserts that the request targets `expected_channel`.
+    #[track_caller]
+    pub fn assert_channel(self, expected_channel: ConnectChannel) -> Self {
+        match (expected_channel, &self.connection) {
+            (
+                ConnectChannel::L2CapPsm(expected_psm),
+                bredr::ConnectParameters::L2cap(bredr::L2capParameters { psm: psm_option, .. }),
+            ) => assert_eq!(Some(expected_psm), *psm_option),
+            (
+                ConnectChannel::RfcommChannel(expected_channel),
+                bredr::ConnectParameters::Rfcomm(bredr::RfcommParameters {
+                    channel: channel_option,
+                    ..
+                }),
+            ) => assert_eq!(Some(expected_channel), *channel_option),
+            (expected_channel, connection) => {
+                panic!("On connect, expected {expected_channel:?}, got {connection:?}")
+            }
+        }
+        self
+    }
+
+    /// Accepts the request, returning the remote end of a new `Transport::Socket` test channel.
+    #[track_caller]
+    pub fn accept(self) -> bt::Channel {
+        self.accept_with_transport(Transport::Socket)
+    }
+
+    /// Accepts the request, returning the remote end of a new test channel backed by `transport`.
+    #[track_caller]
+    pub fn accept_with_transport(self, transport: Transport) -> bt::Channel {
+        let (far_bt_channel, near_bt_channel) = create_test_channels(transport);
+        let far_bredr_channel: bredr::Channel =
+            far_bt_channel.try_into().expect("BT Channel into FIDL BREDR Channel");
+        self.responder.send(Ok(far_bredr_channel)).expect("Send channel");
+        near_bt_channel
+    }
+
+    /// Rejects the request with the given FIDL `error`.
+    #[track_caller]
+    pub fn reject(self, error: fidl_bt::ErrorCode) {
+        self.responder.send(Err(error)).expect("Send error");
+    }
+}
+
+/// A mock server for `fuchsia.bluetooth.bredr.Profile` used in unit tests of Bluetooth profiles and
+/// libraries.
+///
+/// `TestProfileServer` wraps the server-side [`bredr::ProfileRequestStream`] along with the
+/// client-side proxies (`SearchResultsProxy`, `ConnectionReceiver2Proxy`) and responder
+/// (`ProfileAdvertiseResponder`) registered by the component under test. Use it in unit tests for
+/// components that interact with `bredr.Profile` (directly via [`bredr::ProfileProxy`] or through
+/// [`ProfileClient`]) to drive service discovery, incoming connections, and outbound connection
+/// requests without manual FIDL request stream matching.
+///
+/// For components that require custom multi-peer or stateful `bredr.Profile` routing beyond single
+/// request/response assertions, use a dedicated mock server or inspect the underlying stream
+/// directly via `TestProfileServer`'s [`Stream`] implementation.
+///
+/// Keep the `TestProfileServer` instance alive for as long as the profile connection or
+/// advertisement should remain active; dropping it completes any pending `Advertise` responder and
+/// closes the request stream.
+///
+/// # Examples
+///
+/// ```ignore
+/// use test_profile_server::{ConnectChannel, TestProfileServer};
+///
+/// // Create endpoints (or use `TestProfileServer::new(...)` when passing a `ProfileClient`).
+/// let (proxy, mut server) = TestProfileServer::create_endpoints();
+/// let _profile_task = spawn_component_under_test(proxy);
+///
+/// // Wait for registration (`expect_advertise`, `expect_search`, or `expect_search_and_advertise`).
+/// server.expect_search_and_advertise().await;
+///
+/// // Simulate a discovered peer and handle the resulting outbound connection.
+/// server.send_service_found(PeerId(1), Some(protocol), vec![]).await.unwrap();
+/// let mut remote_chan = server
+///     .expect_connect_request()
+///     .await
+///     .assert_peer(PeerId(1))
+///     .assert_channel(ConnectChannel::RfcommChannel(1))
+///     .accept();
+///
+/// // Or simulate an incoming connection from a remote peer.
+/// let mut incoming_chan = server.send_connected(PeerId(2), protocol);
+///
+/// // Drop `server` to terminate the advertisement and close `Profile`.
+/// drop(server);
+/// ```
 // TODO(b/333456020): Clean up `advertise_responder`
 pub struct TestProfileServer {
     profile_request_stream: bredr::ProfileRequestStream,
@@ -48,6 +159,12 @@ impl From<bredr::ProfileRequestStream> for TestProfileServer {
 }
 
 impl TestProfileServer {
+    /// Create a new Profile proxy and test server wrapping the stream.
+    pub fn create_endpoints() -> (bredr::ProfileProxy, TestProfileServer) {
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<bredr::ProfileMarker>();
+        (proxy, TestProfileServer::from(stream))
+    }
+
     /// Create a new Profile proxy and stream, and create a profile client that wraps the proxy and a
     /// test server that wraps the stream.
     ///
@@ -80,6 +197,52 @@ impl TestProfileServer {
         TestProfileServerEndpoints { proxy, client, test_server }
     }
 
+    pub fn results(&self) -> Option<&bredr::SearchResultsProxy> {
+        self.search_results_proxy.as_ref()
+    }
+
+    pub fn receiver(&self) -> Option<&bredr::ConnectionReceiver2Proxy> {
+        self.connection_receiver_proxy.as_ref()
+    }
+
+    /// Waits for both an `Advertise` and a `Search` request in arbitrary order.
+    ///
+    /// Prefer [`Self::expect_advertise`] or [`Self::expect_search`] directly for profiles that only
+    /// register one of the two.
+    pub async fn expect_search_and_advertise(&mut self) {
+        let mut receiver = None;
+        let mut results = None;
+        while let Some(request) = self.profile_request_stream.next().await {
+            match request {
+                Ok(bredr::ProfileRequest::Advertise { payload, responder, .. }) => {
+                    if receiver.is_some() {
+                        panic!("unexpected second advertise request");
+                    }
+                    receiver = Some(payload.connection_receiver.unwrap().into_proxy());
+                    let _ = responder.send(Ok(&bredr::ProfileAdvertiseResponse {
+                        services: payload.services.clone(),
+                        ..Default::default()
+                    }));
+                    if receiver.is_some() && results.is_some() {
+                        break;
+                    }
+                }
+                Ok(bredr::ProfileRequest::Search { payload, .. }) => {
+                    if results.is_some() {
+                        panic!("unexpected second search request");
+                    }
+                    results = Some(payload.results.unwrap().into_proxy());
+                    if receiver.is_some() && results.is_some() {
+                        break;
+                    }
+                }
+                _ => panic!("unexpected result on profile request stream: {:?}", request),
+            }
+        }
+        self.connection_receiver_proxy = receiver;
+        self.search_results_proxy = results;
+    }
+
     pub async fn expect_search(&mut self) {
         let request = self.profile_request_stream.next().await;
         match request {
@@ -108,39 +271,13 @@ impl TestProfileServer {
         }
     }
 
-    pub async fn expect_connect(
-        &mut self,
-        expected_channel: Option<ConnectChannel>,
-    ) -> bt::Channel {
+    /// Waits for an incoming `Profile.Connect` request and returns a [`ConnectRequest`] for
+    /// asserting parameters and responding.
+    pub async fn expect_connect_request(&mut self) -> ConnectRequest {
         let request = self.profile_request_stream.next().await;
         match request {
-            Some(Ok(bredr::ProfileRequest::Connect { connection, responder, .. })) => {
-                match (expected_channel, connection) {
-                    (None, _) => {}
-                    (
-                        Some(ConnectChannel::L2CapPsm(expected_psm)),
-                        bredr::ConnectParameters::L2cap(bredr::L2capParameters {
-                            psm: psm_option,
-                            ..
-                        }),
-                    ) => assert_eq!(Some(expected_psm), psm_option),
-                    (
-                        Some(ConnectChannel::RfcommChannel(expected_channel)),
-                        bredr::ConnectParameters::Rfcomm(bredr::RfcommParameters {
-                            channel: channel_option,
-                            ..
-                        }),
-                    ) => assert_eq!(Some(expected_channel), channel_option),
-                    (expected_channel, connection) => {
-                        panic!("On connect, expected {expected_channel:?}, got {connection:?}")
-                    }
-                }
-
-                let (near_bt_channel, far_bt_channel) = bt::Channel::create_socket_pair();
-                let far_bredr_channel: bredr::Channel =
-                    far_bt_channel.try_into().expect("BT Channel into FIDL BREDR Channel");
-                responder.send(Ok(far_bredr_channel)).expect("Send channel");
-                near_bt_channel
+            Some(Ok(bredr::ProfileRequest::Connect { peer_id, connection, responder, .. })) => {
+                ConnectRequest { peer_id: peer_id.into(), connection, responder }
             }
             _ => panic!(
                 "Unexpected result on profile request stream expecting connection: {request:?}",
@@ -184,12 +321,13 @@ impl TestProfileServer {
         search_results_proxy.service_found(&peer_id.into(), protocol_list.as_deref(), &attributes)
     }
 
-    pub fn send_connected(
+    pub fn send_connected_with_transport(
         &mut self,
         peer_id: PeerId,
         protocol_list: Vec<bredr::ProtocolDescriptor>,
+        transport: Transport,
     ) -> bt::Channel {
-        let (near_bt_channel, far_bt_channel) = bt::Channel::create_socket_pair();
+        let (far_bt_channel, near_bt_channel) = create_test_channels(transport);
         let far_bredr_channel: bredr::Channel =
             far_bt_channel.try_into().expect("BT Channel into FIDL BREDR Channel");
 
@@ -206,6 +344,14 @@ impl TestProfileServer {
             .expect("Connected");
 
         near_bt_channel
+    }
+
+    pub fn send_connected(
+        &mut self,
+        peer_id: PeerId,
+        protocol_list: Vec<bredr::ProtocolDescriptor>,
+    ) -> bt::Channel {
+        self.send_connected_with_transport(peer_id, protocol_list, Transport::Socket)
     }
 }
 

@@ -54,6 +54,7 @@ rustc_test(
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
+        "//src/connectivity/bluetooth/lib/profile-client:test-profile-server",
         "//src/connectivity/bluetooth/testing/bt-channel-test-support",
         "//src/lib/async-utils",
         "//src/lib/fuchsia",
