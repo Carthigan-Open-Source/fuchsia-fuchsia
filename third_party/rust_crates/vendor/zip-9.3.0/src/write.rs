@@ -816,9 +816,7 @@ impl<W: Write + Seek> ZipWriter<W> {
                 .set(ZipFlags::LanguageEncoding, language_encoding);
         }
         if (!self.seek_possible || matches!(options.encrypt_with, Some(EncryptWith::ZipCrypto(..))))
-            && file
-                .unix_mode()
-                .is_some_and(|p| p & ffi::S_IFDIR != ffi::S_IFDIR)
+            && file.is_non_dir_based_on_unix_mode()
         {
             file.flags |= ZipFlags::UsingDataDescriptor.as_u16();
         }
@@ -904,13 +902,18 @@ impl<W: Write + Seek> ZipWriter<W> {
         Ok(())
     }
 
-    fn insert_file_data(&mut self, file_name_raw: &[u8], file: ZipFileData) -> ZipResult<usize> {
+    fn insert_file_data(
+        &mut self,
+        file_name_raw: &[u8],
+        mut file: ZipFileData,
+    ) -> ZipResult<usize> {
         if self.files.contains_key(file_name_raw) {
             return Err(invalid!(
                 "Duplicate filename: {:?}",
                 file_name_raw.escape_ascii()
             ));
         }
+        file.overridden_header_name = None;
         let (index, _) = self.files.insert_full(file_name_raw.into(), file);
         Ok(index)
     }
@@ -2836,6 +2839,18 @@ impl PreparedZipFile {
     #[must_use]
     pub const fn compressed_size(&self) -> u64 {
         self.compressed_size
+    }
+}
+
+impl TryFrom<ZipFileBuilder> for PreparedZipFile {
+    type Error = ZipError;
+
+    /// Converts a [`ZipFileBuilder`] into a [`PreparedZipFile`] by finishing compression.
+    ///
+    /// This is equivalent to calling [`ZipFileBuilder::finish`].
+    #[inline]
+    fn try_from(builder: ZipFileBuilder) -> Result<Self, Self::Error> {
+        builder.finish()
     }
 }
 
@@ -5516,8 +5531,8 @@ mod tests {
     fn test_max_len_extra_field() {
         use crate::format::blocks::ZipLocalEntryBlock;
         use crate::format::magic::Magic;
-        assert_eq!(std::mem::size_of::<Magic>(), 4);
-        assert_eq!(std::mem::size_of::<ZipLocalEntryBlock>(), 26);
+        assert_eq!(core::mem::size_of::<Magic>(), 4);
+        assert_eq!(core::mem::size_of::<ZipLocalEntryBlock>(), 26);
     }
 
     #[test]
@@ -5759,6 +5774,31 @@ mod tests {
                 .matching(crate::format::flags::ZipFlags::LanguageEncoding);
             assert_eq!(flagged, language_encoding, "{name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_try_from_zip_file_builder() -> ZipResult<()> {
+        use super::{PreparedZipFile, ZipFileBuilder};
+
+        let mut builder = ZipFileBuilder::new(
+            "test_try_from.txt",
+            SimpleFileOptions::default().compression_method(Stored),
+        )?;
+        builder.write_all(b"Hello TryFrom")?;
+
+        let prepared: PreparedZipFile = builder.try_into()?;
+        assert_eq!(prepared.file_name_raw(), b"test_try_from.txt");
+        assert_eq!(prepared.uncompressed_size(), 13);
+        assert_eq!(prepared.compressed_size(), 13);
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer.add_prepared_file(prepared)?;
+        let mut archive = ZipArchive::new(Cursor::new(writer.finish()?.into_inner()))?;
+        let mut file = archive.by_name("test_try_from.txt")?;
+        let mut content = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut content)?;
+        assert_eq!(content, b"Hello TryFrom");
         Ok(())
     }
 }

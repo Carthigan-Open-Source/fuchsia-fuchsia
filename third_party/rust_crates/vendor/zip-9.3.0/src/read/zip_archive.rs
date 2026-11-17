@@ -19,11 +19,11 @@ use crate::read::{
 use crate::result::{ZipError, ZipResult};
 use crate::types::ZipFileData;
 use crate::unstable::path_to_string;
+use core::mem;
 use core::ops::Range;
 use indexmap::IndexMap;
 use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom};
-use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -129,12 +129,19 @@ pub struct ZipArchive<R> {
 
 impl<R> ZipArchive<R> {
     pub(crate) fn from_finalized_writer(
-        files: IndexMap<Box<[u8]>, ZipFileData>,
+        mut files: IndexMap<Box<[u8]>, ZipFileData>,
         comment: Box<[u8]>,
         zip64_extensible_data_sector: Option<Box<[u8]>>,
         reader: R,
         central_start: u64,
     ) -> Self {
+        for (name, file) in &mut files {
+            file.overridden_header_name = None;
+            file.header_language_encoding = crate::format::flags::ZipFlags::matching(
+                file.flags(name),
+                crate::format::flags::ZipFlags::LanguageEncoding,
+            );
+        }
         let initial_offset = match files.first() {
             Some((_, file)) => file.header_start,
             None => central_start,
@@ -1017,6 +1024,8 @@ mod tests {
     use crate::format::{MagicPositionCache, find_central_directory_end};
     use crate::read::ArchiveOffset;
     use crate::read::magic_finder::{Backwards, MagicFinder};
+    use crate::write::SimpleFileOptions;
+    use crate::{ZipArchive, ZipWriter};
     use std::io::{Cursor, Write};
 
     #[test]
@@ -1417,5 +1426,121 @@ mod tests {
         let info = result.unwrap();
         assert_eq!(info.archive_offset, archive_start);
         assert!(info.eocd64.is_none());
+    }
+
+    #[test]
+    fn test_unicode_path_components_and_ascii_extension_are_consistent() {
+        fn assert_unicode_path_consistency(main_name: &str, unicode_path: &str, expected: bool) {
+            let mut unicode_path_data = Vec::with_capacity(5 + unicode_path.len());
+            unicode_path_data.push(1u8);
+            unicode_path_data
+                .extend_from_slice(&crc32fast::hash(main_name.as_bytes()).to_le_bytes());
+            unicode_path_data.extend_from_slice(unicode_path.as_bytes());
+
+            let mut payload = Cursor::new(Vec::new());
+            let mut writer = ZipWriter::new(&mut payload);
+            let mut options = SimpleFileOptions::default().into_full_options();
+            options
+                .add_extra_field(0x7075, unicode_path_data, false)
+                .unwrap();
+            #[cfg(all(feature = "deflate-zopfli", not(feature = "deflate-flate2")))]
+            {
+                options = options.compression_method(crate::CompressionMethod::Stored);
+            }
+            writer.start_file(main_name, options).unwrap();
+            writer.write_all(b"payload").unwrap();
+            writer.finish().unwrap();
+            let archive_bytes = payload.into_inner();
+
+            let mut archive = ZipArchive::new(Cursor::new(&archive_bytes)).unwrap();
+            assert_eq!(
+                archive.validate_header_consistency().is_ok(),
+                expected,
+                "ZipArchive result for {main_name:?} -> {unicode_path:?}"
+            );
+
+            #[cfg(not(miri))]
+            {
+                use crate::read::stream::ZipStreamReader;
+                use tempfile::tempdir;
+                let destination = tempdir().unwrap();
+                let stream = ZipStreamReader::new(Cursor::new(&archive_bytes))
+                    .enforce_header_consistency(true);
+                let result = stream.extract(destination.path());
+                assert_eq!(
+                    result.is_ok(),
+                    expected,
+                    "ZipStreamReader result for {main_name:?} -> {unicode_path:?}: {result:?}"
+                );
+            }
+        }
+        assert_unicode_path_consistency("fallback.txt", "other.txt", false);
+        assert_unicode_path_consistency("a/../b.txt", "a/b.txt", false);
+        assert_unicode_path_consistency("café.bin", "café.txt", false);
+        assert_unicode_path_consistency("café.txt", "café", false);
+        assert_unicode_path_consistency("café.zip.gz", "café.tar.gz", false);
+        assert_unicode_path_consistency("cafe.zip.gz", "cafe.tar.gz", false);
+
+        // Non-ASCII names remain valid overrides when path structure and ASCII extension agree.
+        assert_unicode_path_consistency("cafe.txt", "café.txt", true);
+        assert_unicode_path_consistency("cafe.tar.gz", "café.tar.gz", true);
+        assert_unicode_path_consistency("cafe", "café", true);
+        assert_unicode_path_consistency("café.txt", "café.txt", true);
+        // A filename encoded as UTF-8 by EFS cannot be overridden by a different path.
+        assert_unicode_path_consistency("é/foo.txt", "e/foo.txt", false);
+
+        // Positive examples (German ß / ss transliteration and case insensitivity)
+        assert_unicode_path_consistency("strasse.txt", "straße.txt", true);
+        assert_unicode_path_consistency("STRASSE.TXT", "straße.txt", true);
+        assert_unicode_path_consistency("README.TXT", "readme.txt", true);
+
+        // Turkish I / İ / ı case conversions and Turkish diacritics
+        assert_unicode_path_consistency("ISTANBUL.TXT", "İstanbul.txt", true);
+        assert_unicode_path_consistency("istanbul.txt", "İstanbul.txt", true);
+        assert_unicode_path_consistency("DIYARBAKIR.TXT", "Diyarbakır.txt", true);
+        assert_unicode_path_consistency("ATATURK.TXT", "Atatürk.txt", true);
+        assert_unicode_path_consistency("ataturk.txt", "Atatürk.txt", true);
+        assert_unicode_path_consistency("TURKIYE.TXT", "Türkiye.txt", true);
+        assert_unicode_path_consistency("CANAKKALE.TXT", "Çanakkale.txt", true);
+
+        // DOS 8.3 aliases with tilde (LFN compatibility for 1990s tools)
+        assert_unicode_path_consistency("LONGFI~1.TXT", "LongFileName.txt", true);
+        assert_unicode_path_consistency("DOCUME~2.PDF", "DocumentSpecialReport.pdf", true);
+        assert_unicode_path_consistency("ISTANB~1.DOC", "İstanbulReport.doc", true);
+        assert_unicode_path_consistency("LONGFI~1.TXT", "malware.txt", false);
+        assert_unicode_path_consistency("LONGFI~1.EXE", "LongFileName.pdf", false);
+
+        // Non-ASCII extension with ASCII fallback
+        assert_unicode_path_consistency("document.doc", "document.дос", true);
+        assert_unicode_path_consistency("report.pdf", "report.рdf", true);
+
+        // Latin and Non-Latin alphabets
+        assert_unicode_path_consistency("arxeio.txt", "αρχείο.txt", true);
+        assert_unicode_path_consistency("document.txt", "документ.txt", true);
+
+        // Adversarial Cloaking Bypasses (Must be blocked):
+        assert_unicode_path_consistency("readme.txt", "malwaré.txt", false);
+        assert_unicode_path_consistency("readme.txt", "malware.ехе", false);
+        assert_unicode_path_consistency("cache/file.txt", "startup_é/file.txt", false);
+        assert_unicode_path_consistency("updater.exe", "trojan_é.exe", false);
+
+        // Valid multi-dot versioned archive:
+        assert_unicode_path_consistency(
+            "my.package.version.tar.gz",
+            "my.päckage.version.tar.gz",
+            true,
+        );
+
+        // Edge case bypasses:
+        // 1. Right-to-Left Override (RLO) spoofing:
+        assert_unicode_path_consistency("file.txt", "file\u{202E}txt.exe", false);
+        // 2. Fullwidth dot homoglyph:
+        assert_unicode_path_consistency("malware", "malware\u{FF0E}exe", false);
+        // 3. Trailing dot / space divergence (Windows Win32 stripping evasion):
+        assert_unicode_path_consistency("file.txt", "file.txt.", false);
+        assert_unicode_path_consistency("file.txt", "file.txt ", false);
+        // 4. Directory trailing slash mismatch:
+        assert_unicode_path_consistency("folder/", "folder", false);
+        assert_unicode_path_consistency("folder", "folder/", false);
     }
 }
