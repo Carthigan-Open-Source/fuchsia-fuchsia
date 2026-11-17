@@ -970,6 +970,84 @@ TEST_F(FrameSchedulerTest, ScheduleAsapWithZeroTime_ShouldScheduleASAP) {
   EXPECT_TRUE(frame_presented_callback_.has_value());
 }
 
+TEST_F(FrameSchedulerTest,
+       ScheduleAsap_FutureTargetAt60FpsOn120HzDisplay_WakesAfterPrecedingVsyncWithoutEarlyPresent) {
+  class TrackingFramePredictor : public FramePredictor {
+   public:
+    TrackingFramePredictor(uint64_t* prediction_count, uint64_t* update_count,
+                           uint64_t* render_count)
+        : prediction_count_(prediction_count),
+          update_count_(update_count),
+          render_count_(render_count) {}
+    PredictedTimes GetPrediction(PredictionRequest request) const override {
+      ++(*prediction_count_);
+      const zx::time next_vsync =
+          ComputeNextVsyncTime(request.last_vsync_time, request.vsync_interval,
+                               std::max(request.now, request.requested_presentation_time));
+      // Simulate an unseeded 9ms frame duration (> 8.489ms 120Hz interval) that would otherwise
+      // wake before V_1 and cause an Early Present.
+      return {.latch_point_time = next_vsync - zx::msec(9), .presentation_time = next_vsync};
+    }
+    void ReportRenderDuration(zx::duration) override { ++(*render_count_); }
+    void ReportUpdateDuration(zx::duration) override { ++(*update_count_); }
+
+   private:
+    uint64_t* prediction_count_;
+    uint64_t* update_count_;
+    uint64_t* render_count_;
+  };
+
+  constexpr zx::duration k120HzInterval = zx::nsec(8'489'396);
+  auto vsync_timing = std::make_shared<VsyncTiming>();
+  vsync_timing->set_last_vsync_time(zx::time(0));
+  vsync_timing->set_vsync_interval(k120HzInterval);
+
+  uint64_t prediction_calls = 0;
+  uint64_t update_duration_reports = 0;
+  uint64_t render_duration_reports = 0;
+  DefaultFrameScheduler local_scheduler(std::make_unique<TrackingFramePredictor>(
+      &prediction_calls, &update_duration_reports, &render_duration_reports));
+
+  zx::time captured_presentation_time = zx::time(0);
+  zx::time captured_render_time = zx::time(0);
+  FramePresentedCallback presented_callback;
+  local_scheduler.Initialize(
+      vsync_timing, /*update_sessions*/ [](auto&, auto) {}, /*on_cpu_work_done*/ []() {},
+      /*on_frame_presented*/ [](auto, auto) {},
+      /*render_scheduled_frame*/
+      [&](auto, auto presentation_time, auto callback) {
+        captured_presentation_time = presentation_time;
+        captured_render_time = Now();
+        presented_callback = std::move(callback);
+      });
+
+  // At 60 fps on a 120 Hz TE display, no frame is in flight during [V_0, V_1], and the client
+  // submits the frame for V_2 at `now = 4ms` (before V_1).
+  RunLoopUntil(zx::time(0) + zx::msec(4));
+  const zx::time vsync_1 = zx::time(0) + k120HzInterval;
+  const zx::time vsync_2 = zx::time(0) + k120HzInterval * 2;
+  local_scheduler.ScheduleUpdateForSession(vsync_2, {1, 1}, /*squashable=*/true,
+                                           /*schedule_asap=*/true);
+
+  // Must NOT consult `FramePredictor` or wake before V_1 (which would Early Present on V_1).
+  EXPECT_EQ(prediction_calls, 0u);
+  RunLoopUntil(vsync_1);
+  EXPECT_FALSE(presented_callback);
+
+  // Should wake 1ms after V_1 (`V_1 + 1ms`), leaving full headroom for V_2.
+  const zx::time expected_wakeup = vsync_1 + zx::msec(1);
+  EXPECT_EQ(local_scheduler.next_wakeup(), expected_wakeup);
+  RunLoopUntil(expected_wakeup);
+  ASSERT_TRUE(presented_callback);
+  EXPECT_EQ(captured_presentation_time, vsync_2);
+  EXPECT_EQ(captured_render_time, expected_wakeup);
+
+  // Duration reports still seed `FramePredictor` for `GetFuturePresentationInfos()` / non-ASAP.
+  presented_callback(CreateTimestamps());
+  EXPECT_EQ(update_duration_reports, 1u);
+  EXPECT_EQ(render_duration_reports, 1u);
+}
+
 TEST_F(FrameSchedulerTest, NextWakeupReflectsPendingFrameRenderTask) {
   EXPECT_FALSE(scheduler_.next_wakeup().has_value());
 

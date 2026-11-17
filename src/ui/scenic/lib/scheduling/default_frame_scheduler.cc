@@ -97,6 +97,17 @@ std::pair<zx::time, zx::time> DefaultFrameScheduler::ComputePresentationAndWakeu
       // time to avoid violating the `DCHECK` invariant in `ApplyUpdates()`.
       return std::make_pair(next_vsync_time, std::min(now, next_vsync_time));
     }
+
+    // For a future `schedule_asap` target (e.g., 60 fps / VRR pacing on a 120 Hz TE display),
+    // wake 1ms after the preceding VSync boundary instead of consulting `FramePredictor`.
+    // That avoids presenting early on the preceding VSync (if `FramePredictor`'s predicted
+    // duration exceeds `vsync_interval`) while maximizing render headroom for `target_vsync_time`.
+    constexpr zx::duration kPostVsyncMargin = zx::msec(1);
+    const zx::time target_vsync_time = FramePredictor::ComputeNextVsyncTime(
+        last_vsync_time, vsync_interval, requested_presentation_time);
+    const zx::time wakeup_time =
+        std::clamp(target_vsync_time - vsync_interval + kPostVsyncMargin, now, target_vsync_time);
+    return std::make_pair(target_vsync_time, wakeup_time);
   }
 
   const PredictedTimes& times =
