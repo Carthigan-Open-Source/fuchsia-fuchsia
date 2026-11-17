@@ -57,12 +57,16 @@ const (
 
 	// TestExonerated represents an exonerated test.
 	TestExonerated TestStatus = "EXONERATED"
+
+	// TestPrecluded represents a test whose execution was precluded by a
+	// higher-level failure (e.g. fixture setup failure or shard timeout).
+	TestPrecluded TestStatus = "PRECLUDED"
 )
 
 // IsFailure returns whether a test result corresponds to any failure condition
 // (failure, timeout, etc.).
 func IsFailure(tr TestStatus) bool {
-	return tr != TestSuccess && tr != TestSkipped
+	return tr != TestSuccess && tr != TestSkipped && tr != TestPrecluded
 }
 
 // FailureCategory classifies who owns investigating a shard-level failure mode

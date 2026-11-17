@@ -207,7 +207,7 @@ func testToResultSink(test *runtests.TestDetails, tags []*resultpb.StringPair, r
 		}
 	}
 	// TODO(b/527958852): Report test cases blocked by a fixture setup failure as
-	// PRECLUDED once runtests.TestStatus has a dedicated not-run status.
+	// PRECLUDED.
 	// This must run after the test case and top-level results are collected so
 	// that the *fixture is not reported twice under the same fine_name.
 	r, ts = appendFixtureResult(r, ts, test)
@@ -618,6 +618,8 @@ func testCaseToResultSink(testCases []runtests.TestCaseResult, tags []*resultpb.
 			r.FailureReason = toResultDBFailureReason(testCase.FailureReason, testCaseFailureReasonKind)
 		} else if testCaseStatus == resultpb.TestResult_SKIPPED {
 			r.SkippedReason = &resultpb.SkippedReason{Kind: resultpb.SkippedReason_DISABLED_AT_DECLARATION}
+		} else if testCaseStatus == resultpb.TestResult_PRECLUDED {
+			r.SummaryHtml = "<p>Precluded: not run due to a higher-level failure.</p>"
 		} else if testStatus == resultpb.TestResult_PASSED {
 			testCaseStatus = testStatus
 		}
@@ -804,6 +806,8 @@ func testDetailsToResultSink(tags []*resultpb.StringPair, testDetail *runtests.T
 		r.FailureReason = toResultDBFailureReason(testDetail.FailureReason, failureReasonKind)
 	} else if testStatus == resultpb.TestResult_SKIPPED {
 		r.SkippedReason = &resultpb.SkippedReason{Kind: resultpb.SkippedReason_OTHER, ReasonMessage: "skipped because unaffected"}
+	} else if testStatus == resultpb.TestResult_PRECLUDED {
+		r.SummaryHtml = "<p>Precluded: not run due to a higher-level failure.</p>"
 	}
 
 	r.StartTime = timestamppb.New(testDetail.StartTime)
@@ -1003,6 +1007,8 @@ func resultDBStatus(result runtests.TestStatus) (resultpb.TestResult_Status, res
 		return resultpb.TestResult_FAILED, resultpb.FailureReason_CRASH, nil
 	case runtests.TestExonerated:
 		return resultpb.TestResult_FAILED, resultpb.FailureReason_ORDINARY, nil
+	case runtests.TestPrecluded:
+		return resultpb.TestResult_PRECLUDED, resultpb.FailureReason_KIND_UNSPECIFIED, nil
 	}
 	return resultpb.TestResult_STATUS_UNSPECIFIED, resultpb.FailureReason_KIND_UNSPECIFIED, fmt.Errorf("cannot map Result: %s to result_sink test_result status", result)
 }

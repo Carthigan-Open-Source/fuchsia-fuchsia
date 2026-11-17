@@ -233,3 +233,68 @@ func jsonContainsField(jsonStr, field string) bool {
 	_, ok := m[field]
 	return ok
 }
+
+func TestIsFailure(t *testing.T) {
+	testCases := []struct {
+		status TestStatus
+		want   bool
+	}{
+		{TestSuccess, false},
+		{TestSkipped, false},
+		{TestPrecluded, false},
+		{TestFailure, true},
+		{TestAborted, true},
+		{TestInfraFailure, true},
+		{TestExonerated, true},
+	}
+	for _, tc := range testCases {
+		if got := IsFailure(tc.status); got != tc.want {
+			t.Errorf("IsFailure(%q) = %v, want %v", tc.status, got, tc.want)
+		}
+	}
+}
+
+func TestTestPrecludedSerialization(t *testing.T) {
+	summary := TestSummary{
+		Tests: []TestDetails{
+			{
+				Name:   "fuchsia-pkg://fuchsia.com/my-test#meta/my-test.cm",
+				Status: TestPrecluded,
+				TestResult: TestResult{
+					Cases: []TestCaseResult{
+						{
+							CaseName: "TestPrecludedCase",
+							Status:   TestPrecluded,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	data, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+
+	var parsed TestSummary
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+
+	if len(parsed.Tests) != 1 {
+		t.Fatalf("expected 1 test, got %d", len(parsed.Tests))
+	}
+	if parsed.Tests[0].Status != TestPrecluded {
+		t.Errorf("test.Status = %q, want %q", parsed.Tests[0].Status, TestPrecluded)
+	}
+	if parsed.Tests[0].Passed() {
+		t.Errorf("test.Passed() = true, want false for precluded test")
+	}
+	if len(parsed.Tests[0].Cases) != 1 {
+		t.Fatalf("expected 1 test case, got %d", len(parsed.Tests[0].Cases))
+	}
+	if parsed.Tests[0].Cases[0].Status != TestPrecluded {
+		t.Errorf("case.Status = %q, want %q", parsed.Tests[0].Cases[0].Status, TestPrecluded)
+	}
+}

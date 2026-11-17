@@ -2665,3 +2665,102 @@ func TestCasePropertyCacheWithTags(t *testing.T) {
 		t.Errorf("case 18 should not hit cache after maxCachedPropsEntries overflow at case 8")
 	}
 }
+
+func TestResultDBStatus(t *testing.T) {
+	testCases := []struct {
+		status         runtests.TestStatus
+		wantStatus     resultpb.TestResult_Status
+		wantReasonKind resultpb.FailureReason_Kind
+		wantErr        bool
+	}{
+		{runtests.TestSuccess, resultpb.TestResult_PASSED, resultpb.FailureReason_KIND_UNSPECIFIED, false},
+		{runtests.TestFailure, resultpb.TestResult_FAILED, resultpb.FailureReason_ORDINARY, false},
+		{runtests.TestSkipped, resultpb.TestResult_SKIPPED, resultpb.FailureReason_KIND_UNSPECIFIED, false},
+		{runtests.TestAborted, resultpb.TestResult_FAILED, resultpb.FailureReason_TIMEOUT, false},
+		{runtests.TestInfraFailure, resultpb.TestResult_FAILED, resultpb.FailureReason_CRASH, false},
+		{runtests.TestExonerated, resultpb.TestResult_FAILED, resultpb.FailureReason_ORDINARY, false},
+		{runtests.TestPrecluded, resultpb.TestResult_PRECLUDED, resultpb.FailureReason_KIND_UNSPECIFIED, false},
+		{runtests.TestStatus("UNKNOWN"), resultpb.TestResult_STATUS_UNSPECIFIED, resultpb.FailureReason_KIND_UNSPECIFIED, true},
+	}
+	for _, tc := range testCases {
+		t.Run(string(tc.status), func(t *testing.T) {
+			gotStatus, gotReasonKind, err := resultDBStatus(tc.status)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("resultDBStatus(%q) err = %v, wantErr %v", tc.status, err, tc.wantErr)
+			}
+			if gotStatus != tc.wantStatus {
+				t.Errorf("resultDBStatus(%q) status = %v, want %v", tc.status, gotStatus, tc.wantStatus)
+			}
+			if gotReasonKind != tc.wantReasonKind {
+				t.Errorf("resultDBStatus(%q) reasonKind = %v, want %v", tc.status, gotReasonKind, tc.wantReasonKind)
+			}
+		})
+	}
+}
+
+func TestPrecludedResults(t *testing.T) {
+	const wantSummary = "<p>Precluded: not run due to a higher-level failure.</p>"
+	testCases := []struct {
+		name            string
+		summary         *runtests.TestSummary
+		wantTestID      string
+		wantStatus      resultpb.TestResult_Status
+		wantSummaryHTML string
+	}{
+		{
+			name: "precluded test target",
+			summary: &runtests.TestSummary{
+				Tests: []runtests.TestDetails{
+					{
+						Name:   "fuchsia-pkg://fuchsia.com/my-test#meta/my-test.cm",
+						Status: runtests.TestPrecluded,
+					},
+				},
+			},
+			wantTestID:      "fuchsia-pkg://fuchsia.com/my-test#meta/my-test.cm",
+			wantStatus:      resultpb.TestResult_PRECLUDED,
+			wantSummaryHTML: wantSummary,
+		},
+		{
+			name: "precluded test case within passing suite preserves PRECLUDED status",
+			summary: &runtests.TestSummary{
+				Tests: []runtests.TestDetails{
+					{
+						Name:   "fuchsia-pkg://fuchsia.com/my-test#meta/my-test.cm",
+						Status: runtests.TestSuccess,
+						TestResult: runtests.TestResult{
+							Cases: []runtests.TestCaseResult{
+								{
+									SuiteName: "MySuite",
+									CaseName:  "TestPrecludedCase",
+									Status:    runtests.TestPrecluded,
+									Format:    "gtest",
+								},
+							},
+						},
+					},
+				},
+			},
+			wantTestID:      "fuchsia-pkg://fuchsia.com/my-test#meta/my-test.cm/MySuite:TestPrecludedCase",
+			wantStatus:      resultpb.TestResult_PRECLUDED,
+			wantSummaryHTML: wantSummary,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			results, _, _ := SummaryToResultSink(tc.summary, nil, t.TempDir())
+			for _, r := range results {
+				if r.TestId == tc.wantTestID {
+					if r.StatusV2 != tc.wantStatus {
+						t.Errorf("result %q StatusV2 = %v, want %v", r.TestId, r.StatusV2, tc.wantStatus)
+					}
+					if r.SummaryHtml != tc.wantSummaryHTML {
+						t.Errorf("result %q SummaryHtml = %q, want %q", r.TestId, r.SummaryHtml, tc.wantSummaryHTML)
+					}
+					return
+				}
+			}
+			t.Fatalf("did not find result for %q in mapped results", tc.wantTestID)
+		})
+	}
+}
