@@ -58,7 +58,7 @@
         "OnlySyzkaller"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 13,
         "column": 6,
         "length": 13
@@ -82,7 +82,7 @@
                 }
               },
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 12,
                 "column": 20,
                 "length": 39
@@ -90,7 +90,7 @@
             }
           ],
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 12,
             "column": 1,
             "length": 59
@@ -115,7 +115,7 @@
         {
           "name": "A",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 14,
             "column": 5,
             "length": 1
@@ -140,7 +140,7 @@
     {
       "name": "test.bindingsdenylist/AllBindings",
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 10,
         "column": 7,
         "length": 11
@@ -164,7 +164,7 @@
                 }
               },
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 9,
                 "column": 21,
                 "length": 38
@@ -172,7 +172,7 @@
             }
           ],
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 9,
             "column": 1,
             "length": 59
@@ -211,7 +211,7 @@
         "OnlyDart"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 18,
         "column": 6,
         "length": 8
@@ -235,7 +235,7 @@
                 }
               },
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 17,
                 "column": 20,
                 "length": 44
@@ -243,7 +243,7 @@
             }
           ],
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 17,
             "column": 1,
             "length": 64
@@ -255,7 +255,7 @@
         {
           "name": "A",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 19,
             "column": 5,
             "length": 1
@@ -281,7 +281,7 @@
     {
       "name": "test.bindingsdenylist/Allowed",
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 98,
         "column": 17,
         "length": 7
@@ -296,7 +296,7 @@
           "name": "Denied",
           "strict": true,
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 100,
             "column": 12,
             "length": 6
@@ -321,7 +321,7 @@
                     }
                   },
                   "location": {
-                    "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                    "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                     "line": 99,
                     "column": 24,
                     "length": 50
@@ -329,7 +329,7 @@
                 }
               ],
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 99,
                 "column": 5,
                 "length": 70
@@ -386,7 +386,7 @@
     {
       "name": "test.bindingsdenylist/ContainsAllowed",
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 130,
         "column": 17,
         "length": 15
@@ -410,7 +410,7 @@
                 }
               },
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 129,
                 "column": 20,
                 "length": 50
@@ -418,7 +418,7 @@
             }
           ],
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 129,
             "column": 1,
             "length": 70
@@ -432,7 +432,7 @@
     {
       "name": "test.bindingsdenylist/Denied",
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 84,
         "column": 17,
         "length": 6
@@ -456,7 +456,7 @@
                 }
               },
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 83,
                 "column": 20,
                 "length": 50
@@ -464,7 +464,7 @@
             }
           ],
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 83,
             "column": 1,
             "length": 70
@@ -480,7 +480,7 @@
           "name": "ShouldNeverAppearInAnyBinding",
           "strict": true,
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 85,
             "column": 12,
             "length": 29
@@ -510,7 +510,7 @@
     {
       "name": "test.bindingsdenylist/DenyEachBinding",
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 44,
         "column": 17,
         "length": 15
@@ -525,7 +525,7 @@
           "name": "OnlyDenyCpp",
           "strict": true,
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 46,
             "column": 12,
             "length": 11
@@ -550,7 +550,7 @@
                     }
                   },
                   "location": {
-                    "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                    "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                     "line": 45,
                     "column": 24,
                     "length": 19
@@ -558,7 +558,7 @@
                 }
               ],
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 45,
                 "column": 5,
                 "length": 39
@@ -630,7 +630,7 @@
           "name": "OnlyDenyDart",
           "strict": true,
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 53,
             "column": 12,
             "length": 12
@@ -655,7 +655,7 @@
                     }
                   },
                   "location": {
-                    "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                    "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                     "line": 52,
                     "column": 24,
                     "length": 6
@@ -663,7 +663,7 @@
                 }
               ],
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 52,
                 "column": 5,
                 "length": 26
@@ -735,7 +735,7 @@
           "name": "OnlyDenyPython",
           "strict": true,
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 60,
             "column": 12,
             "length": 14
@@ -760,7 +760,7 @@
                     }
                   },
                   "location": {
-                    "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                    "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                     "line": 59,
                     "column": 24,
                     "length": 8
@@ -768,7 +768,7 @@
                 }
               ],
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 59,
                 "column": 5,
                 "length": 28
@@ -840,7 +840,7 @@
           "name": "OnlyDenyRust",
           "strict": true,
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 67,
             "column": 12,
             "length": 12
@@ -865,7 +865,7 @@
                     }
                   },
                   "location": {
-                    "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                    "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                     "line": 66,
                     "column": 24,
                     "length": 6
@@ -873,7 +873,7 @@
                 }
               ],
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 66,
                 "column": 5,
                 "length": 26
@@ -945,7 +945,7 @@
           "name": "OnlyDenySyzkaller",
           "strict": true,
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 74,
             "column": 12,
             "length": 17
@@ -970,7 +970,7 @@
                     }
                   },
                   "location": {
-                    "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                    "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                     "line": 73,
                     "column": 24,
                     "length": 11
@@ -978,7 +978,7 @@
                 }
               ],
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 73,
                 "column": 5,
                 "length": 31
@@ -1049,7 +1049,7 @@
     {
       "name": "test.bindingsdenylist/ImportsSameNameContext",
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 141,
         "column": 17,
         "length": 22
@@ -1060,7 +1060,7 @@
         {
           "name": "test.dependent/ContainsDenied",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 142,
             "column": 13,
             "length": 29
@@ -1070,7 +1070,7 @@
         {
           "name": "test.dependent/ContainsAllowed",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 143,
             "column": 13,
             "length": 30
@@ -1085,7 +1085,7 @@
           "name": "AlwaysDenied",
           "strict": true,
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
             "line": 12,
             "column": 12,
             "length": 12
@@ -1110,7 +1110,7 @@
                     }
                   },
                   "location": {
-                    "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+                    "filename": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
                     "line": 11,
                     "column": 24,
                     "length": 50
@@ -1118,7 +1118,7 @@
                 }
               ],
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
                 "line": 11,
                 "column": 5,
                 "length": 70
@@ -1149,7 +1149,7 @@
           "name": "Unattributed",
           "strict": true,
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
             "line": 15,
             "column": 12,
             "length": 12
@@ -1166,7 +1166,7 @@
           "name": "AlwaysAppearsInImportingLibrary",
           "strict": true,
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
             "line": 19,
             "column": 12,
             "length": 31
@@ -1182,7 +1182,7 @@
     {
       "name": "test.bindingsdenylist/OnlyCppAndDeps",
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 37,
         "column": 17,
         "length": 14
@@ -1206,7 +1206,7 @@
                 }
               },
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 36,
                 "column": 20,
                 "length": 31
@@ -1214,7 +1214,7 @@
             }
           ],
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 36,
             "column": 1,
             "length": 51
@@ -1230,7 +1230,7 @@
     {
       "name": "test.bindingsdenylist/OnlyHlcpp",
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 40,
         "column": 9,
         "length": 9
@@ -1254,7 +1254,7 @@
                 }
               },
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 39,
                 "column": 20,
                 "length": 43
@@ -1262,7 +1262,7 @@
             }
           ],
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 39,
             "column": 1,
             "length": 63
@@ -1282,7 +1282,7 @@
         "response"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 100,
         "column": 25,
         "length": 282
@@ -1306,7 +1306,7 @@
           },
           "name": "should_never_appear_in_any_binding_4",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 101,
             "column": 9,
             "length": 36
@@ -1334,7 +1334,7 @@
           },
           "name": "should_never_appear_in_any_binding_5",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 104,
             "column": 9,
             "length": 36
@@ -1362,7 +1362,7 @@
           },
           "name": "should_never_appear_in_any_binding_6",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 107,
             "column": 9,
             "length": 36
@@ -1392,7 +1392,7 @@
         "DeniedAnonymous"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 114,
         "column": 6,
         "length": 15
@@ -1416,7 +1416,7 @@
                 }
               },
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 113,
                 "column": 20,
                 "length": 50
@@ -1424,7 +1424,7 @@
             }
           ],
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 113,
             "column": 1,
             "length": 70
@@ -1449,7 +1449,7 @@
           },
           "name": "should_never_appear_in_any_binding_7",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 115,
             "column": 5,
             "length": 36
@@ -1477,7 +1477,7 @@
           },
           "name": "should_never_appear_in_any_binding_8",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 118,
             "column": 5,
             "length": 36
@@ -1505,7 +1505,7 @@
           },
           "name": "should_never_appear_in_any_binding_9",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 121,
             "column": 5,
             "length": 36
@@ -1537,7 +1537,7 @@
         "Request"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 85,
         "column": 42,
         "length": 282
@@ -1561,7 +1561,7 @@
           },
           "name": "should_never_appear_in_any_binding_1",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 86,
             "column": 9,
             "length": 36
@@ -1589,7 +1589,7 @@
           },
           "name": "should_never_appear_in_any_binding_2",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 89,
             "column": 9,
             "length": 36
@@ -1617,7 +1617,7 @@
           },
           "name": "should_never_appear_in_any_binding_3",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 92,
             "column": 9,
             "length": 36
@@ -1649,7 +1649,7 @@
         "Request"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 46,
         "column": 24,
         "length": 30
@@ -1672,7 +1672,7 @@
           },
           "name": "a",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 47,
             "column": 9,
             "length": 1
@@ -1704,7 +1704,7 @@
         "Request"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 53,
         "column": 25,
         "length": 30
@@ -1727,7 +1727,7 @@
           },
           "name": "a",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 54,
             "column": 9,
             "length": 1
@@ -1759,7 +1759,7 @@
         "Request"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 60,
         "column": 27,
         "length": 30
@@ -1782,7 +1782,7 @@
           },
           "name": "a",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 61,
             "column": 9,
             "length": 1
@@ -1814,7 +1814,7 @@
         "Request"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 67,
         "column": 25,
         "length": 30
@@ -1837,7 +1837,7 @@
           },
           "name": "a",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 68,
             "column": 9,
             "length": 1
@@ -1869,7 +1869,7 @@
         "Request"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 74,
         "column": 30,
         "length": 30
@@ -1892,7 +1892,7 @@
           },
           "name": "a",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 75,
             "column": 9,
             "length": 1
@@ -1925,7 +1925,7 @@
         "response"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 48,
         "column": 12,
         "length": 31
@@ -1948,7 +1948,7 @@
           },
           "name": "b",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 49,
             "column": 9,
             "length": 1
@@ -1981,7 +1981,7 @@
         "response"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 55,
         "column": 12,
         "length": 31
@@ -2004,7 +2004,7 @@
           },
           "name": "b",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 56,
             "column": 9,
             "length": 1
@@ -2037,7 +2037,7 @@
         "response"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 62,
         "column": 12,
         "length": 31
@@ -2060,7 +2060,7 @@
           },
           "name": "b",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 63,
             "column": 9,
             "length": 1
@@ -2093,7 +2093,7 @@
         "response"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 69,
         "column": 12,
         "length": 31
@@ -2116,7 +2116,7 @@
           },
           "name": "b",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 70,
             "column": 9,
             "length": 1
@@ -2149,7 +2149,7 @@
         "response"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 76,
         "column": 12,
         "length": 31
@@ -2172,7 +2172,7 @@
           },
           "name": "b",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 77,
             "column": 9,
             "length": 1
@@ -2203,7 +2203,7 @@
         "member_only_appears_in_importing_library"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 136,
         "column": 46,
         "length": 30
@@ -2226,7 +2226,7 @@
           },
           "name": "a",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 137,
             "column": 9,
             "length": 1
@@ -2256,7 +2256,7 @@
         "OnlyAppearsInImportingLibrary"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 135,
         "column": 6,
         "length": 29
@@ -2280,7 +2280,7 @@
           },
           "name": "member_only_appears_in_importing_library",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 136,
             "column": 5,
             "length": 40
@@ -2313,7 +2313,7 @@
         "should_never_appear_in_any_binding_1"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 86,
         "column": 46,
         "length": 38
@@ -2336,7 +2336,7 @@
           },
           "name": "a",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 87,
             "column": 13,
             "length": 1
@@ -2370,7 +2370,7 @@
         "should_never_appear_in_any_binding_4"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 101,
         "column": 46,
         "length": 38
@@ -2393,7 +2393,7 @@
           },
           "name": "a",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 102,
             "column": 13,
             "length": 1
@@ -2424,7 +2424,7 @@
         "should_never_appear_in_any_binding_7"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 115,
         "column": 42,
         "length": 30
@@ -2447,7 +2447,7 @@
           },
           "name": "a",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 116,
             "column": 9,
             "length": 1
@@ -2481,7 +2481,7 @@
         "Request"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
         "line": 12,
         "column": 25,
         "length": 57
@@ -2505,7 +2505,7 @@
           },
           "name": "arg",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
             "line": 13,
             "column": 9,
             "length": 3
@@ -2537,7 +2537,7 @@
         "OnlyPython"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 23,
         "column": 6,
         "length": 10
@@ -2561,7 +2561,7 @@
                 }
               },
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 22,
                 "column": 20,
                 "length": 42
@@ -2569,7 +2569,7 @@
             }
           ],
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 22,
             "column": 1,
             "length": 62
@@ -2595,7 +2595,7 @@
         "OnlyRust"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 26,
         "column": 6,
         "length": 8
@@ -2619,7 +2619,7 @@
                 }
               },
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 25,
                 "column": 20,
                 "length": 44
@@ -2627,7 +2627,7 @@
             }
           ],
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 25,
             "column": 1,
             "length": 64
@@ -2656,7 +2656,7 @@
         "should_never_appear_in_any_binding_2"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 89,
         "column": 46,
         "length": 40
@@ -2680,7 +2680,7 @@
           },
           "name": "a",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 90,
             "column": 16,
             "length": 1
@@ -2710,7 +2710,7 @@
         "should_never_appear_in_any_binding_5"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 104,
         "column": 46,
         "length": 40
@@ -2734,7 +2734,7 @@
           },
           "name": "a",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 105,
             "column": 16,
             "length": 1
@@ -2761,7 +2761,7 @@
         "should_never_appear_in_any_binding_8"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 118,
         "column": 42,
         "length": 32
@@ -2785,7 +2785,7 @@
           },
           "name": "a",
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 119,
             "column": 12,
             "length": 1
@@ -2815,7 +2815,7 @@
         "Response"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 100,
         "column": 24,
         "length": 284
@@ -2893,7 +2893,7 @@
         "Response"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 48,
         "column": 11,
         "length": 33
@@ -2971,7 +2971,7 @@
         "Response"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 55,
         "column": 11,
         "length": 33
@@ -3049,7 +3049,7 @@
         "Response"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 62,
         "column": 11,
         "length": 33
@@ -3127,7 +3127,7 @@
         "Response"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 69,
         "column": 11,
         "length": 33
@@ -3205,7 +3205,7 @@
         "Response"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 76,
         "column": 11,
         "length": 33
@@ -3281,7 +3281,7 @@
         "OnlyLlcpp"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 29,
         "column": 6,
         "length": 9
@@ -3305,7 +3305,7 @@
                 }
               },
               "location": {
-                "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+                "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 28,
                 "column": 20,
                 "length": 43
@@ -3313,7 +3313,7 @@
             }
           ],
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 28,
             "column": 1,
             "length": 63
@@ -3338,7 +3338,7 @@
             }
           },
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 30,
             "column": 8,
             "length": 1
@@ -3368,7 +3368,7 @@
         "should_never_appear_in_any_binding_3"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 92,
         "column": 46,
         "length": 49
@@ -3392,7 +3392,7 @@
             }
           },
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 93,
             "column": 16,
             "length": 1
@@ -3423,7 +3423,7 @@
         "should_never_appear_in_any_binding_6"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 107,
         "column": 46,
         "length": 49
@@ -3447,7 +3447,7 @@
             }
           },
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 108,
             "column": 16,
             "length": 1
@@ -3475,7 +3475,7 @@
         "should_never_appear_in_any_binding_9"
       ],
       "location": {
-        "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 121,
         "column": 42,
         "length": 41
@@ -3499,7 +3499,7 @@
             }
           },
           "location": {
-            "filename": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 122,
             "column": 12,
             "length": 1

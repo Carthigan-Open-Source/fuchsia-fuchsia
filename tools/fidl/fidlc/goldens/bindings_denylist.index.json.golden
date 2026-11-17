@@ -3,7 +3,7 @@
   "lib_declarations": [
     {
       "is_virtual": false,
-      "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+      "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
       "data": "test.bindingsdenylist",
       "start_offset": 8,
       "end_offset": 29
@@ -14,7 +14,7 @@
       "library_name": "test.dependent",
       "referenced_at": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "test.dependent",
         "start_offset": 38,
         "end_offset": 52
@@ -26,7 +26,7 @@
       "library_name": "test.dependent",
       "library_location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
         "data": "test.dependent",
         "start_offset": 8,
         "end_offset": 22
@@ -38,7 +38,7 @@
       "identifier": "test.dependent/ContainsDeniedAlwaysDeniedRequest",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
         "data": "struct {\n        arg OnlyAppearsInImportingLibrary;\n    }",
         "start_offset": 393,
         "end_offset": 450
@@ -48,7 +48,7 @@
       "identifier": "test.dependent/OnlyAppearsInImportingLibrary",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
         "data": "OnlyAppearsInImportingLibrary",
         "start_offset": 204,
         "end_offset": 233
@@ -58,7 +58,7 @@
       "identifier": "test.dependent/ContainsAllowed",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
         "data": "ContainsAllowed",
         "start_offset": 500,
         "end_offset": 515
@@ -68,7 +68,7 @@
       "identifier": "test.dependent/ContainsDenied",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
         "data": "ContainsDenied",
         "start_offset": 277,
         "end_offset": 291
@@ -80,7 +80,7 @@
       "identifier": "test.bindingsdenylist/AllBindings",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "AllBindings",
         "start_offset": 379,
         "end_offset": 390
@@ -96,7 +96,7 @@
       "identifier": "test.bindingsdenylist/OnlyDart",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "OnlyDart",
         "start_offset": 584,
         "end_offset": 592
@@ -106,7 +106,7 @@
           "name": "A",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "A",
             "start_offset": 613,
             "end_offset": 614
@@ -280,7 +280,7 @@
       "identifier": "test.bindingsdenylist/OnlyLlcpp",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "OnlyLlcpp",
         "start_offset": 877,
         "end_offset": 886
@@ -291,7 +291,7 @@
           "name": "x",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "x",
             "start_offset": 911,
             "end_offset": 912
@@ -310,7 +310,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 2787,
             "end_offset": 2788
@@ -329,7 +329,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 3201,
             "end_offset": 3202
@@ -348,7 +348,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 3565,
             "end_offset": 3566
@@ -366,7 +366,7 @@
       "identifier": "test.bindingsdenylist/OnlyPython",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "OnlyPython",
         "start_offset": 692,
         "end_offset": 702
@@ -378,7 +378,7 @@
       "identifier": "test.bindingsdenylist/OnlyRust",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "OnlyRust",
         "start_offset": 786,
         "end_offset": 794
@@ -393,7 +393,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 2691,
             "end_offset": 2692
@@ -412,7 +412,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 3105,
             "end_offset": 3106
@@ -431,7 +431,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 3481,
             "end_offset": 3482
@@ -452,7 +452,7 @@
           "name": "should_never_appear_in_any_binding_4",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "should_never_appear_in_any_binding_4",
             "start_offset": 2960,
             "end_offset": 2996
@@ -466,7 +466,7 @@
           "name": "should_never_appear_in_any_binding_5",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "should_never_appear_in_any_binding_5",
             "start_offset": 3045,
             "end_offset": 3081
@@ -480,7 +480,7 @@
           "name": "should_never_appear_in_any_binding_6",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "should_never_appear_in_any_binding_6",
             "start_offset": 3132,
             "end_offset": 3168
@@ -497,7 +497,7 @@
       "identifier": "test.bindingsdenylist/DeniedAnonymous",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "DeniedAnonymous",
         "start_offset": 3321,
         "end_offset": 3336
@@ -507,7 +507,7 @@
           "name": "should_never_appear_in_any_binding_7",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "should_never_appear_in_any_binding_7",
             "start_offset": 3352,
             "end_offset": 3388
@@ -521,7 +521,7 @@
           "name": "should_never_appear_in_any_binding_8",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "should_never_appear_in_any_binding_8",
             "start_offset": 3425,
             "end_offset": 3461
@@ -535,7 +535,7 @@
           "name": "should_never_appear_in_any_binding_9",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "should_never_appear_in_any_binding_9",
             "start_offset": 3500,
             "end_offset": 3536
@@ -555,7 +555,7 @@
           "name": "should_never_appear_in_any_binding_1",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "should_never_appear_in_any_binding_1",
             "start_offset": 2546,
             "end_offset": 2582
@@ -569,7 +569,7 @@
           "name": "should_never_appear_in_any_binding_2",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "should_never_appear_in_any_binding_2",
             "start_offset": 2631,
             "end_offset": 2667
@@ -583,7 +583,7 @@
           "name": "should_never_appear_in_any_binding_3",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "should_never_appear_in_any_binding_3",
             "start_offset": 2718,
             "end_offset": 2754
@@ -603,7 +603,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 1601,
             "end_offset": 1602
@@ -622,7 +622,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 1740,
             "end_offset": 1741
@@ -641,7 +641,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 1883,
             "end_offset": 1884
@@ -660,7 +660,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 2022,
             "end_offset": 2023
@@ -679,7 +679,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 2171,
             "end_offset": 2172
@@ -698,7 +698,7 @@
           "name": "b",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "b",
             "start_offset": 1637,
             "end_offset": 1638
@@ -717,7 +717,7 @@
           "name": "b",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "b",
             "start_offset": 1776,
             "end_offset": 1777
@@ -736,7 +736,7 @@
           "name": "b",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "b",
             "start_offset": 1919,
             "end_offset": 1920
@@ -755,7 +755,7 @@
           "name": "b",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "b",
             "start_offset": 2058,
             "end_offset": 2059
@@ -774,7 +774,7 @@
           "name": "b",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "b",
             "start_offset": 2207,
             "end_offset": 2208
@@ -793,7 +793,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 4317,
             "end_offset": 4318
@@ -809,7 +809,7 @@
       "identifier": "test.bindingsdenylist/OnlyAppearsInImportingLibrary",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "OnlyAppearsInImportingLibrary",
         "start_offset": 4214,
         "end_offset": 4243
@@ -819,7 +819,7 @@
           "name": "member_only_appears_in_importing_library",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "member_only_appears_in_importing_library",
             "start_offset": 4259,
             "end_offset": 4299
@@ -839,7 +839,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 2604,
             "end_offset": 2605
@@ -858,7 +858,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 3018,
             "end_offset": 3019
@@ -877,7 +877,7 @@
           "name": "a",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "a",
             "start_offset": 3406,
             "end_offset": 3407
@@ -894,7 +894,7 @@
       "identifier": "test.bindingsdenylist/Allowed",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "Allowed",
         "start_offset": 2834,
         "end_offset": 2841
@@ -904,7 +904,7 @@
           "identifier": "Denied",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "Denied",
             "start_offset": 2930,
             "end_offset": 2936
@@ -921,7 +921,7 @@
       "identifier": "test.bindingsdenylist/ContainsAllowed",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "ContainsAllowed",
         "start_offset": 3970,
         "end_offset": 3985
@@ -933,7 +933,7 @@
       "identifier": "test.bindingsdenylist/Denied",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "Denied",
         "start_offset": 2479,
         "end_offset": 2485
@@ -943,7 +943,7 @@
           "identifier": "ShouldNeverAppearInAnyBinding",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "ShouldNeverAppearInAnyBinding",
             "start_offset": 2499,
             "end_offset": 2528
@@ -960,7 +960,7 @@
       "identifier": "test.bindingsdenylist/DenyEachBinding",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "DenyEachBinding",
         "start_offset": 1499,
         "end_offset": 1514
@@ -970,7 +970,7 @@
           "identifier": "OnlyDenyCpp",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "OnlyDenyCpp",
             "start_offset": 1572,
             "end_offset": 1583
@@ -988,7 +988,7 @@
           "identifier": "OnlyDenyDart",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "OnlyDenyDart",
             "start_offset": 1710,
             "end_offset": 1722
@@ -1006,7 +1006,7 @@
           "identifier": "OnlyDenyPython",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "OnlyDenyPython",
             "start_offset": 1851,
             "end_offset": 1865
@@ -1024,7 +1024,7 @@
           "identifier": "OnlyDenyRust",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "OnlyDenyRust",
             "start_offset": 1992,
             "end_offset": 2004
@@ -1042,7 +1042,7 @@
           "identifier": "OnlyDenySyzkaller",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "OnlyDenySyzkaller",
             "start_offset": 2136,
             "end_offset": 2153
@@ -1063,7 +1063,7 @@
       "identifier": "test.bindingsdenylist/ImportsSameNameContext",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "ImportsSameNameContext",
         "start_offset": 4352,
         "end_offset": 4374
@@ -1073,7 +1073,7 @@
           "identifier": "AlwaysDenied",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
             "data": "AlwaysDenied",
             "start_offset": 380,
             "end_offset": 392
@@ -1087,7 +1087,7 @@
           "identifier": "Unattributed",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
             "data": "Unattributed",
             "start_offset": 464,
             "end_offset": 476
@@ -1097,7 +1097,7 @@
           "identifier": "AlwaysAppearsInImportingLibrary",
           "location": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
             "data": "AlwaysAppearsInImportingLibrary",
             "start_offset": 529,
             "end_offset": 560
@@ -1109,7 +1109,7 @@
           "identifier": "test.dependent/ContainsDenied",
           "referenced_at": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "test.dependent.ContainsDenied",
             "start_offset": 4389,
             "end_offset": 4418
@@ -1119,7 +1119,7 @@
           "identifier": "test.dependent/ContainsAllowed",
           "referenced_at": {
             "is_virtual": false,
-            "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+            "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "data": "test.dependent.ContainsAllowed",
             "start_offset": 4432,
             "end_offset": 4462
@@ -1131,7 +1131,7 @@
       "identifier": "test.bindingsdenylist/OnlyCppAndDeps",
       "location": {
         "is_virtual": false,
-        "file": "../../tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
+        "file": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "data": "OnlyCppAndDeps",
         "start_offset": 1242,
         "end_offset": 1256

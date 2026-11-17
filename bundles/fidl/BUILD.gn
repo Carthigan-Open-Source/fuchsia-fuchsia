@@ -16,6 +16,7 @@ group("tests_no_e2e") {
     "//src/lib/fidl:tests",
     "//src/lib/fidl_codec:tests",
     "//src/tests:bazel_tests",
+    "//tools:bazel_tests",
     "//tools/fidl:tests",
     "//tools/fidlcat:tests",
   ]

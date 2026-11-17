@@ -55,6 +55,7 @@ test_suite(
         "//tools/docsgen/tests:host_tests",
         "//tools/emulator:emulator_tests",
         "//tools/fidl/abi-compat:abi_compat_test",
+        "//tools/fidl/fidlc:host_tests",
         "//tools/fidl/fidlc/tests:host_tests",
         "//tools/fidl/fidldoc:fidldoc_bin_test",
         "//tools/fidl/fidlgen_rust/codegen:fidlgen_rust_lib_tests",
