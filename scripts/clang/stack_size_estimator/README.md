@@ -12,6 +12,8 @@ The script accepts two positional arguments: the path to the configuration JSON,
 python3 scripts/clang/stack_size_estimator/stack_estimator.py config.json callgraph.json
 ```
 
+Other tools can run the analysis without writing files: `stack_estimator.estimate(config, data)` takes the parsed configuration and `llvm-readelf` JSON, and returns the same dictionary that the script outputs as JSON. It raises `ValueError` for unsupported input, such as the call graph of a relocatable object file.
+
 ## Configuration
 
 The `stack_estimator.py` expects a configuration JSON file. The schema of `config.json` is as follows:

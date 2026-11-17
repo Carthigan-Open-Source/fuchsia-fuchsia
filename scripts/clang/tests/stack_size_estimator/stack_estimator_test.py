@@ -240,6 +240,44 @@ class TestCallGraph(unittest.TestCase):
             with self.assertRaises(ValueError):
                 call_graph.single_file(output)
 
+    def test_single_file_checks_the_shape(self) -> None:
+        # Parseable JSON that is not shaped like llvm-readelf output is an
+        # error that names the problem, not a traceback. A key may be absent.
+        self.assertEqual(call_graph.single_file([{}]), {})
+        for file_entry, problem in (
+            ([], "llvm-readelf output: expected an object"),
+            (
+                {"CallGraph": {}},
+                "llvm-readelf output.CallGraph: expected a list",
+            ),
+            (
+                {"CallGraph": [{"Function": {"Address": "0x10"}}]},
+                "llvm-readelf output.CallGraph[0].Function.Address: "
+                "expected int",
+            ),
+            (
+                {"CallGraph": [{"Function": {"Names": "f"}}]},
+                "llvm-readelf output.CallGraph[0].Function.Names: "
+                "expected a list",
+            ),
+            (
+                {"CallGraph": [{"Function": {"TypeID": True}}]},
+                "llvm-readelf output.CallGraph[0].Function.TypeID: "
+                "expected int",
+            ),
+            (
+                {"StackSizes": [{"Entry": {"Size": None}}]},
+                "llvm-readelf output.StackSizes[0].Entry.Size: expected int",
+            ),
+            (
+                {"ElfHeader": {"Entry": "main"}},
+                "llvm-readelf output.ElfHeader.Entry: expected int",
+            ),
+        ):
+            with self.assertRaises(ValueError) as raised:
+                call_graph.single_file([file_entry])
+            self.assertEqual(str(raised.exception), problem)
+
     def test_unmatched_and_untyped_indirect_calls(self) -> None:
         data = {
             "CallGraph": [
@@ -491,53 +529,66 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
                 r for r in entry_funcs if r["entry_function"] == "foo"
             )
             self.assertEqual(foo_result["max_stack_usage"], 16)
+            self.assertEqual(main_result["address"], 6080)
+
+    def test_main_reports_errors(self) -> None:
+        """Tests that invalid input issues a diagnostic instead of an exception."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config_path = Path(tmp_dir) / "config.json"
+            config_path.write_text("{}")
+            bad_json = Path(tmp_dir) / "bad.json"
+            bad_json.write_text("{")
+            for callgraph in [bad_json, Path(tmp_dir) / "missing.json"]:
+                with patch.object(sys, "stderr", new=io.StringIO()) as err:
+                    with patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "stack_estimator.py",
+                            str(config_path),
+                            str(callgraph),
+                        ],
+                    ):
+                        self.assertEqual(stack_estimator.main(), 1)
+                self.assertIn(callgraph.name, err.getvalue())
 
     def test_dict_entry_functions_and_uninstrumented(self) -> None:
         """Tests dictionary entry_functions and uninstrumented callee reporting."""
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            config_path = Path(tmp_dir) / "test_config.json"
-            cg_path = Path(tmp_dir) / "test_cg.json"
-            config_data = {
-                "entry_functions": [{"name": "caller", "address": 0x1000}]
-            }
-            cg_data = [
+        config_data = {
+            "entry_functions": [{"name": "caller", "address": 0x1000}]
+        }
+        cg_data = {
+            "StackSizes": [_stack_size("caller", 48, addr=0x1000)],
+            "CallGraph": [
                 {
-                    "StackSizes": [_stack_size("caller", 48, addr=0x1000)],
-                    "CallGraph": [
-                        {
-                            "Function": {
-                                "Names": ["caller"],
-                                "Address": 0x1000,
-                                "DirectCallees": [
-                                    {"Names": ["ext_callee"], "Address": 0x9000}
-                                ],
-                            }
-                        }
-                    ],
-                }
-            ]
-            with open(config_path, "w") as f:
-                json.dump(config_data, f)
-            with open(cg_path, "w") as f:
-                json.dump(cg_data, f)
-
-            res = stack_estimator.estimate(config_path, cg_path)
-            entry_res = res["entry_functions"][0]
-            self.assertEqual(entry_res["entry_function"], "caller")
-            self.assertEqual(entry_res["address"], 0x1000)
-            self.assertEqual(entry_res["max_stack_usage"], 48)
-            self.assertTrue(entry_res["is_lower_bound"])
-            self.assertEqual(
-                entry_res["uninstrumented_callees"],
-                [
-                    {
-                        "name": "ext_callee",
-                        "address": 0x9000,
-                        "callers": [0x1000],
+                    "Function": {
+                        "Names": ["caller"],
+                        "Address": 0x1000,
+                        "DirectCallees": [
+                            {"Names": ["ext_callee"], "Address": 0x9000}
+                        ],
                     }
-                ],
-            )
-            self.assertEqual(res["nodes"][0x1000]["uninstrumented"], [0x9000])
+                }
+            ],
+        }
+
+        res = stack_estimator.estimate(config_data, cg_data)
+        entry_res = res["entry_functions"][0]
+        self.assertEqual(entry_res["entry_function"], "caller")
+        self.assertEqual(entry_res["address"], 0x1000)
+        self.assertEqual(entry_res["max_stack_usage"], 48)
+        self.assertTrue(entry_res["is_lower_bound"])
+        self.assertEqual(
+            entry_res["uninstrumented_callees"],
+            [
+                {
+                    "name": "ext_callee",
+                    "address": 0x9000,
+                    "callers": [0x1000],
+                }
+            ],
+        )
+        self.assertEqual(res["nodes"][0x1000]["uninstrumented"], [0x9000])
 
     def estimate(
         self,
@@ -546,22 +597,14 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
         stack_sizes: Any,
         arch: str = "",
     ) -> dict[str, Any]:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            config_path = Path(tmp_dir) / "config.json"
-            cg_path = Path(tmp_dir) / "cg.json"
-            config_path.write_text(json.dumps(config))
-            cg_path.write_text(
-                json.dumps(
-                    [
-                        {
-                            "FileSummary": {"Arch": arch},
-                            "CallGraph": records,
-                            "StackSizes": _stack_sizes(records, stack_sizes),
-                        }
-                    ]
-                )
-            )
-            return stack_estimator.estimate(config_path, cg_path)
+        return stack_estimator.estimate(
+            config,
+            {
+                "FileSummary": {"Arch": arch},
+                "CallGraph": records,
+                "StackSizes": _stack_sizes(records, stack_sizes),
+            },
+        )
 
     def test_recursion_below_entry(self) -> None:
         # main -> a <-> b -> c, and main -> rec -> rec.
@@ -734,14 +777,11 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
     def test_readelf_output(self) -> None:
         # Actual llvm-readelf output for the x86-64 file built from
         # test_readelf_output.c: see the comments there.
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            config_path = Path(tmp_dir) / "config.json"
-            config_path.write_text(
-                json.dumps({"entry_functions": ["entry", "helper_alias"]})
-            )
-            res = stack_estimator.estimate(
-                config_path, TESTDATA_DIR / "test_readelf_output.json"
-            )
+        with open(TESTDATA_DIR / "test_readelf_output.json", "r") as f:
+            data = call_graph.single_file(json.load(f))
+        res = stack_estimator.estimate(
+            {"entry_functions": ["entry", "helper_alias"]}, data
+        )
         leaf, helper, rec_a, rec_b, vla, add, mul, call_through, entry = (
             0x1600,
             0x1650,

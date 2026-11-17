@@ -45,19 +45,68 @@ def default_call_frame_overhead(data: JsonData) -> int:
     return _CALL_FRAME_OVERHEAD.get(get_arch(data), 0)
 
 
+# The shape of the llvm-readelf JSON that the analysis reads. A key may be
+# absent, but a key that is present must have the type given here: a scalar
+# type, a list of the element shape, or an object with further keys.
+_FILE_SHAPE: dict[str, Any] = {
+    "FileSummary": {"File": str, "Arch": str},
+    "ElfHeader": {"Type": str, "Entry": int},
+    "CallGraph": [
+        {
+            "Function": {
+                "Names": [str],
+                "Address": int,
+                "IsIndirectTarget": bool,
+                "TypeID": int,
+                "DirectCallees": [{"Names": [str], "Address": int}],
+                "IndirectTypeIDs": [int],
+            }
+        }
+    ],
+    "StackSizes": [
+        {"Entry": {"Functions": [str], "Address": int, "Size": int}}
+    ],
+}
+
+
+def check_shape(value: Any, shape: Any, path: str) -> None:
+    """
+    Raises ValueError naming the first part of value that is not shape, in
+    the terms of _FILE_SHAPE: a key may be absent, but a key that is present
+    must have the given type, which is a scalar type, a list of the element
+    shape, or an object with further keys. path names value in the message.
+    """
+    if isinstance(shape, dict):
+        if not isinstance(value, dict):
+            raise ValueError(f"{path}: expected an object")
+        for key, key_shape in shape.items():
+            if key in value:
+                check_shape(value[key], key_shape, f"{path}.{key}")
+    elif isinstance(shape, list):
+        if not isinstance(value, list):
+            raise ValueError(f"{path}: expected a list")
+        for index, item in enumerate(value):
+            check_shape(item, shape[0], f"{path}[{index}]")
+    elif not isinstance(value, shape) or (
+        shape is int and isinstance(value, bool)
+    ):
+        raise ValueError(f"{path}: expected {shape.__name__}")
+
+
 def single_file(readelf_output: Any) -> JsonData:
     """
     Returns the one file in llvm-readelf JSON output, which is a list with an
-    object per input file. The analysis is of one linked file, whose addresses
-    mean nothing in another file, so any other number is a ValueError.
+    object per input file, checked to have the shape the analysis reads. The
+    analysis is of one linked file, whose addresses mean nothing in another
+    file, so any other number of files, like a malformed file, is a
+    ValueError that names the problem.
     """
-    if (
-        isinstance(readelf_output, list)
-        and len(readelf_output) == 1
-        and isinstance(readelf_output[0], dict)
-    ):
-        return readelf_output[0]
-    raise ValueError("expected llvm-readelf JSON output for exactly one file")
+    if not isinstance(readelf_output, list) or len(readelf_output) != 1:
+        raise ValueError(
+            "expected llvm-readelf JSON output for exactly one file"
+        )
+    check_shape(readelf_output[0], _FILE_SHAPE, "llvm-readelf output")
+    return readelf_output[0]
 
 
 @dataclass(frozen=True)

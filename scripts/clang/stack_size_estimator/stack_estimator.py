@@ -145,22 +145,24 @@ def _parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "config",
+        type=Path,
         help="Path to configuration JSON file",
     )
     parser.add_argument(
         "callgraph",
+        type=Path,
         help="Path to call graph JSON file generated from llvm-readelf",
     )
     return parser.parse_args()
 
 
-def _load_json_file(path: Path | str) -> Any:
+def _load_json_file(path: Path) -> Any:
+    """Loads a JSON file from path."""
     try:
         with open(path, "r") as f:
             return json.load(f)
-    except (OSError, ValueError) as e:
-        print(f"Error reading JSON file {path}: {e}", file=sys.stderr)
-        sys.exit(1)
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from e
 
 
 def _max_stack_path(
@@ -375,22 +377,24 @@ def _generate_output_json(
 
 
 def estimate(
-    config_path: Path | str, callgraph_path: Path | str
+    config: dict[str, Any], data: call_graph.JsonData
 ) -> dict[str, Any]:
-    """Estimates max stack usage and returns the result as a dictionary."""
-    config = _load_json_file(config_path)
+    """
+    Estimates max stack usage and returns the result as a dictionary.
 
+    config is the parsed configuration JSON, and data the file in the parsed
+    output of llvm-readelf --call-graph-info --stack-sizes
+    --elf-output-style=JSON for a single linked ELF file, as
+    call_graph.single_file() returns it. The call graph section is described
+    at https://llvm.org/docs/CallGraphSection.html, and the configuration and
+    the output in README.md. Raises ValueError for unsupported input.
+    """
     entry_functions = config.get("entry_functions", ["main"])
 
-    try:
-        data = call_graph.single_file(_load_json_file(callgraph_path))
-        stack_sizes = call_graph.parse_stack_sizes(data)
-        cg, _, func_info, adj_list = call_graph.build_call_graph(
-            data, stack_sizes, config
-        )
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    stack_sizes = call_graph.parse_stack_sizes(data)
+    cg, _, func_info, adj_list = call_graph.build_call_graph(
+        data, stack_sizes, config
+    )
 
     call_frame_overhead = config.get("call_frame_overhead")
     if call_frame_overhead is None:
@@ -423,12 +427,19 @@ def estimate(
     )
 
 
-def main() -> None:
+def main() -> int:
     """Main entry point for stack estimator tool."""
     args = _parse_arguments()
-    output = estimate(args.config, args.callgraph)
+    try:
+        config = _load_json_file(args.config)
+        data = call_graph.single_file(_load_json_file(args.callgraph))
+        output = estimate(config, data)
+    except (OSError, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     print(json.dumps(output, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
