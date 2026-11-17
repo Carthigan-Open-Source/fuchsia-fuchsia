@@ -1044,6 +1044,16 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const SET_TIMERS_IOCTL: u32 = 1u32 << _IOC_NRSHIFT;
+    // Generous setup timeout for non-timeout tests so contended software-emulated environments
+    // (such as QEMU-riscv64) do not hit ETIMEDOUT prematurely.
+    const TEST_SETUP_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(15);
+    const HUNG_REGISTRY_SETUP_TIMEOUT: zx::MonotonicDuration =
+        zx::MonotonicDuration::from_millis(100);
+    // Multi-second headroom prevents startup, scheduling, and touch setup latency from outrunning
+    // test deadlines under contended software-emulated environments such as QEMU-riscv64.
+    const POWER_BUTTON_TEST_OFFSET_NS: i64 = 5_000_000_000;
+    const POWER_BUTTON_TEST_INTERVAL_NS: i64 = 2_000_000_000;
+    const PLANTED_ANCHOR_LEAD_TIME: zx::BootDuration = zx::BootDuration::from_seconds(5);
 
     type TestRegistrySender =
         mpsc::UnboundedSender<fidl::endpoints::ServerEnd<futinput::RegistryMarker>>;
@@ -1571,7 +1581,7 @@ mod tests {
             let device = WakeupTestDevice::new_for_test(
                 kernel,
                 registry_tx,
-                zx::MonotonicDuration::from_seconds(5),
+                TEST_SETUP_TIMEOUT,
                 zx::BootDuration::from_millis(5),
             );
             let file = anon_test_file(current_task, Box::new(device), OpenFlags::RDWR);
@@ -1630,7 +1640,7 @@ mod tests {
             let device = WakeupTestDevice::new_for_test(
                 kernel,
                 registry_tx,
-                zx::MonotonicDuration::from_seconds(5),
+                TEST_SETUP_TIMEOUT,
                 zx::BootDuration::from_millis(5),
             );
             let file = anon_test_file(current_task, Box::new(device), OpenFlags::RDWR);
@@ -1702,7 +1712,7 @@ mod tests {
             let device = WakeupTestDevice::new_for_test(
                 kernel,
                 registry_tx,
-                zx::MonotonicDuration::from_seconds(5),
+                TEST_SETUP_TIMEOUT,
                 zx::BootDuration::from_millis(5),
             );
             let first_file =
@@ -1856,7 +1866,7 @@ mod tests {
             let device = WakeupTestDevice::new_for_test(
                 kernel,
                 registry_tx,
-                zx::MonotonicDuration::from_seconds(5),
+                TEST_SETUP_TIMEOUT,
                 zx::BootDuration::from_millis(5),
             );
             let file = anon_test_file(current_task, Box::new(device.clone()), OpenFlags::RDWR);
@@ -1896,8 +1906,6 @@ mod tests {
         let scheduled_for_server = Arc::clone(&scheduled_before_return);
         let (done_tx, done_rx) = oneshot::channel::<(Vec<i64>, Vec<zx::BootInstant>, i64)>();
         let keepalive = zx::BootDuration::from_millis(25);
-        let offset_ns = 200_000_000i64;
-        let interval_ns = 100_000_000i64;
 
         let server_fut = async move {
             let mut delays = Vec::new();
@@ -1956,19 +1964,18 @@ mod tests {
 
         let kernel_fut = spawn_kernel_and_run(async move |current_task| {
             let kernel = current_task.kernel();
-            let device = WakeupTestDevice::new_for_test(
-                kernel,
-                registry_tx,
-                zx::MonotonicDuration::from_seconds(5),
-                keepalive,
-            );
+            let device =
+                WakeupTestDevice::new_for_test(kernel, registry_tx, TEST_SETUP_TIMEOUT, keepalive);
             let file = anon_test_file(current_task, Box::new(device.clone()), OpenFlags::RDWR);
             let user_addr = map_memory(current_task, UserAddress::default(), 4096);
 
             let mut info = base_timer_info(WakeupMethod::PowerButton);
             info.num_events = 2;
-            info.offset = offset_ns;
-            info.interval = interval_ns;
+            // Multi-second headroom prevents startup and scheduling latency from outrunning the
+            // initial offset or inter-event interval under contended software-emulated environments
+            // such as QEMU-riscv64.
+            info.offset = POWER_BUTTON_TEST_OFFSET_NS;
+            info.interval = POWER_BUTTON_TEST_INTERVAL_NS;
             UserMemoryWriter::new(current_task, user_addr).write(&encode_timer_info(&info));
 
             assert_eq!(file.ioctl(current_task, SET_TIMERS_IOCTL, user_addr.into()), Ok(SUCCESS));
@@ -1986,17 +1993,17 @@ mod tests {
         assert_eq!(delays.len(), 2);
         assert!(delays[0] > 0, "first alarm delay must be positive: {delays:?}");
         assert!(
-            server_span_ns < interval_ns,
-            "power button setup spanned {server_span_ns} ns >= interval {interval_ns} ns"
+            server_span_ns < POWER_BUTTON_TEST_INTERVAL_NS,
+            "power button setup spanned {server_span_ns} ns >= interval {POWER_BUTTON_TEST_INTERVAL_NS} ns"
         );
         let delay_delta_ns = delays[1] - delays[0];
         assert!(
-            delay_delta_ns <= interval_ns,
-            "delay delta {delay_delta_ns} ns exceeded interval {interval_ns} ns: {delays:?}"
+            delay_delta_ns <= POWER_BUTTON_TEST_INTERVAL_NS,
+            "delay delta {delay_delta_ns} ns exceeded interval {POWER_BUTTON_TEST_INTERVAL_NS} ns: {delays:?}"
         );
         assert!(
-            delay_delta_ns >= interval_ns - server_span_ns,
-            "delay delta {delay_delta_ns} ns below interval - server_span_ns ({interval_ns} - {server_span_ns}): {delays:?}"
+            delay_delta_ns >= POWER_BUTTON_TEST_INTERVAL_NS - server_span_ns,
+            "delay delta {delay_delta_ns} ns below interval - server_span_ns ({POWER_BUTTON_TEST_INTERVAL_NS} - {server_span_ns}): {delays:?}"
         );
         assert_eq!(close_timestamps.len(), 2);
         for closed_at in close_timestamps {
@@ -2072,7 +2079,7 @@ mod tests {
             let device = WakeupTestDevice::new_for_test(
                 kernel,
                 registry_tx,
-                zx::MonotonicDuration::from_seconds(5),
+                TEST_SETUP_TIMEOUT,
                 zx::BootDuration::from_millis(5),
             );
             // Open two separate file handles sharing the same WakeupTestDevice (mirroring two
@@ -2095,11 +2102,13 @@ mod tests {
                 device.commands.state.lock().last_power_schedule.expect("power anchor recorded");
             assert_eq!(recorded_anchor.offset_ns, 30_000_000);
 
-            // Plant an anchor 250 ms in the future with offset_ns = 10 ms so an unanchored
-            // touch_info (offset = 25 ms) would fire ~225 ms early and fail deterministically,
-            // independent of power_file.ioctl round-trip latency.
+            // Plant an anchor 5 s in the future with offset_ns = 10 ms so an unanchored
+            // touch_info (offset = 25 ms) would fire ~4.975 s early and fail deterministically,
+            // independent of power_file.ioctl round-trip latency, while providing multi-second
+            // headroom for touch_file.ioctl setup under contended software-emulated environments
+            // such as QEMU-riscv64.
             let planted_anchor = PowerScheduleAnchor {
-                target_boot: zx::BootInstant::get() + zx::BootDuration::from_millis(250),
+                target_boot: zx::BootInstant::get() + PLANTED_ANCHOR_LEAD_TIME,
                 offset_ns: 10_000_000,
             };
             device.commands.state.lock().last_power_schedule = Some(planted_anchor);
@@ -2157,7 +2166,7 @@ mod tests {
             let device = WakeupTestDevice::new_for_test(
                 kernel,
                 closed_registry_tx,
-                zx::MonotonicDuration::from_seconds(5),
+                TEST_SETUP_TIMEOUT,
                 zx::BootDuration::from_millis(5),
             );
             let file = anon_test_file(current_task, Box::new(device.clone()), OpenFlags::RDWR);
@@ -2220,7 +2229,7 @@ mod tests {
             let device = WakeupTestDevice::new_for_test(
                 kernel,
                 hung_registry_tx,
-                zx::MonotonicDuration::from_millis(100),
+                HUNG_REGISTRY_SETUP_TIMEOUT,
                 zx::BootDuration::from_millis(5),
             );
             let file = anon_test_file(current_task, Box::new(device.clone()), OpenFlags::RDWR);
@@ -2280,7 +2289,7 @@ mod tests {
             let device = WakeupTestDevice::new_for_test(
                 kernel,
                 hung_power_registry_tx,
-                zx::MonotonicDuration::from_millis(100),
+                HUNG_REGISTRY_SETUP_TIMEOUT,
                 zx::BootDuration::from_millis(5),
             );
             let file = anon_test_file(current_task, Box::new(device.clone()), OpenFlags::RDWR);
