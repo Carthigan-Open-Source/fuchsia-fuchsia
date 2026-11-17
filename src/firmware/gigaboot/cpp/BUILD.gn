@@ -17,11 +17,11 @@ if (current_toolchain == default_toolchain) {
     zircon_toolchain_suite("kernel.efi_$cpu") {
       cpu = cpu
 
-      # TODO(https://fxbug.dev/460196031): Remove this x64 check when aarch64-uefi triple is supported.
-      if (cpu == "x64") {
-        os = "uefi"
-      } else {
+      # Clang has no UEFI target for riscv64, so keep the Windows triple there.
+      if (cpu == "riscv64") {
         os = "win"
+      } else {
+        os = "uefi"
       }
       environment = "kernel.efi"
       with_shared = false

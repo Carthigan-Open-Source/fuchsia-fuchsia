@@ -146,8 +146,6 @@ if (current_os == "linux") {
 } else if (current_os == "win") {
   _suffix = "windows-msvc"
 } else if (current_os == "uefi") {
-  # TODO(https://fxbug.dev/460196031): Remove this assert when aarch64-uefi triple is supported.
-  assert(current_cpu == "x64")
   _suffix = "unknown-uefi"
 } else if (current_os == "fuchsia") {
   _suffix = "unknown-fuchsia"
