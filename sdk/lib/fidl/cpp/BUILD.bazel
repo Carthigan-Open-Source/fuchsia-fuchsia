@@ -94,6 +94,7 @@ idk_cc_source_library(
         "//src/media/audio/lib/format2:__pkg__",
         "//src/media/audio/services/mixer/common:__pkg__",
         "//src/performance/memory/thrasher:__pkg__",
+        "//src/power/testing/thermal-test-control:__pkg__",
         "//src/tests/benchmarks/fidl/driver_cpp:__pkg__",
         "//src/tests/fidl/dynsuite:__subpackages__",
         "//vendor/google:__subpackages__",

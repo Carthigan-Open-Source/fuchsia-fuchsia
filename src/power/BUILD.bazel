@@ -22,6 +22,7 @@ test_suite(
         "//src/power/broker/tests/integration:tests",
         "//src/power/cpu-manager/energy_model_config/parser:energy-model-config-parser-tests",
         "//src/power/shutdown-shim/tests",
+        "//src/power/testing/thermal-test-control:tests",
     ],
 )
 
