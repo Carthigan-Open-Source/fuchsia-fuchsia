@@ -642,20 +642,15 @@ esac
 echo "======== COMPARISON SUMMARY ========"
 exit_status=0
 
-if test "${#unexpected_diffs[@]}" != 0
-then
-  echo "UNEXPECTED DIFFS: (action: fix source of difference)"
-  for path in "${unexpected_diffs[@]}"
-  do echo "  $path"
-  done
-  echo "end of UNEXPECTED DIFFS"
-  echo
-  exit_status=1
-else
-  echo "No UNEXPECTED DIFFS found (good)"
-fi
+# Informational findings come first so the fatal ones are at the end of the
+# log, next to the exit status.
+echo "---- INFORMATIONAL FINDINGS (these don't fail the comparison) ----"
 
-# Good news: these files matched
+# Good news: these files matched. A match is never a determinism problem,
+# only a classification that's looser than it needs to be, and diff
+# classifications are mostly by file name, so new files that share a name
+# with a known-diffing output often show up here. Report them without
+# failing so they can be cleaned up without blocking anyone.
 if test "${#unexpected_matches[@]}" != 0
 then
   echo "UNEXPECTED MATCHES: (action: make these expect=\"match\" now?)"
@@ -664,26 +659,8 @@ then
   done
   echo "end of UNEXPECTED MATCHES"
   echo
-  exit_status=1
-else
-  echo "No UNEXPECTED MATCHES found (good)"
+  # Leave exit status as it were.
 fi
-
-# Make sure all cases are covered.
-if test "${#unspecified_files[@]}" != 0
-then
-  echo "UNSPECIFIED FILES: (action: classify into {match,diff,unknown,ignore,skip})"
-  for path in "${unspecified_files[@]}"
-  do echo "  $path"
-  done
-  echo "end of UNSPECIFIED FILES"
-  echo
-  exit_status=1
-fi
-
-[[ "$exit_status" == 0 ]] ||
-  echo "ACTION: investigate the above, perhaps file a go/fuchsia-build-bug."
-echo "The rest of this report is FYI only, no action is required."
 
 # This group mismatched, but we didn't know what to expect.
 if test "${#unclassified_diffs[@]}" != 0
@@ -748,6 +725,36 @@ if [[ "$hidden_lists" == 1 ]]
 then
   echo "Rerun with --verbose to list all files and show all diffs."
 fi
+
+echo
+echo "---- FATAL FINDINGS (these fail the comparison) ----"
+if test "${#unexpected_diffs[@]}" != 0
+then
+  echo "UNEXPECTED DIFFS: (action: fix source of difference)"
+  for path in "${unexpected_diffs[@]}"
+  do echo "  $path"
+  done
+  echo "end of UNEXPECTED DIFFS"
+  echo
+  exit_status=1
+else
+  echo "No UNEXPECTED DIFFS found (good)"
+fi
+
+# Make sure all cases are covered.
+if test "${#unspecified_files[@]}" != 0
+then
+  echo "UNSPECIFIED FILES: (action: classify into {match,diff,unknown,ignore,skip})"
+  for path in "${unspecified_files[@]}"
+  do echo "  $path"
+  done
+  echo "end of UNSPECIFIED FILES"
+  echo
+  exit_status=1
+fi
+
+[[ "$exit_status" == 0 ]] ||
+  echo "ACTION: investigate the above, perhaps file a go/fuchsia-build-bug."
 
 echo "Exiting with status $exit_status"
 exit "$exit_status"
