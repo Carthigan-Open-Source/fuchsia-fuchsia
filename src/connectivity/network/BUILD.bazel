@@ -70,6 +70,7 @@ test_suite(
         "//src/connectivity/network/lib/netfilter:netfilter-tests",
         "//src/connectivity/network/mdns/util:tests",
         "//src/connectivity/network/net-cli:tests",
+        "//src/connectivity/network/netlink:tests",
         "//src/connectivity/network/netstack3:target_tests",
         "//src/connectivity/network/testing/netemul/network-context:tests",
         "//src/connectivity/network/testing/netemul/service:tests",
