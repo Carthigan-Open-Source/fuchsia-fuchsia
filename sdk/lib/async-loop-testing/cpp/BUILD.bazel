@@ -26,6 +26,7 @@ idk_cc_source_library(
         "//sdk/lib/async_patterns/cpp/tests:__pkg__",
         "//src/lib/testing/loop_fixture:__pkg__",
         "//src/power/testing/system-integration/util:__pkg__",
+        "//vendor/google:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [
         # <real_loop.h> has #include <lib/async/cpp/executor.h>

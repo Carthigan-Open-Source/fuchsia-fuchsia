@@ -80,6 +80,7 @@ rustc_library("f2fs_reader") {
     ":*",
     "//src/storage/f2fs_reader/fuzzers:*",
     "//src/storage/f2fs_reader/migrate:*",
+    "//vendor/google/*",
   ]
   deps = [
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust",

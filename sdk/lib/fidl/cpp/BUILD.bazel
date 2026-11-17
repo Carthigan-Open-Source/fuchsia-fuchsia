@@ -95,6 +95,7 @@ idk_cc_source_library(
         "//src/performance/memory/thrasher:__pkg__",
         "//src/tests/benchmarks/fidl/driver_cpp:__pkg__",
         "//src/tests/fidl/dynsuite:__subpackages__",
+        "//vendor/google:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [
         ":cpp_base",

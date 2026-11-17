@@ -167,6 +167,7 @@ idk_cc_source_library(
         "//src/performance/memory/thrasher:__pkg__",
         "//src/storage/memfs:__pkg__",
         "//src/sys/loopback_resolver:__pkg__",
+        "//vendor/google:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     public_configs = [":include"],  # For bazel2gn.
 )

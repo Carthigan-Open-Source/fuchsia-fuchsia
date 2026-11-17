@@ -125,6 +125,7 @@ fx_cc_library(
     visibility = [
         "//src/sys/early_boot_instrumentation:__pkg__",
         "//src/sys/early_boot_instrumentation/test:__pkg__",
+        "//vendor/google:__subpackages__",
     ],
     deps = [
         ":headers",

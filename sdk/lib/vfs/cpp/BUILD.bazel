@@ -41,6 +41,7 @@ idk_cc_source_library(
         "//src/sys/early_boot_instrumentation:__pkg__",
         "//src/sys/early_boot_instrumentation/test:__pkg__",
         "//src/ui/a11y/lib/configuration/tests:__pkg__",
+        "//vendor/google:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",

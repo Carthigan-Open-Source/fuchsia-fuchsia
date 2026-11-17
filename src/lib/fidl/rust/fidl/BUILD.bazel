@@ -52,6 +52,7 @@ rustc_library(
         "//src:__subpackages__",
         "//third_party/tcpdump/tests:__subpackages__",
         "//tools:__subpackages__",
+        "//vendor/google:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [
         "//sdk/rust/zx-status",

@@ -83,7 +83,10 @@ rust_lint_config(
         },
     }),
     rustc = _STARNIX_RUSTC_LINTS,
-    visibility = ["//src/starnix:__subpackages__"],
+    visibility = [
+        "//src/starnix:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
 )
 
 # Lint config for Starnix test targets. Unlike GN, where test code does not get
@@ -100,5 +103,8 @@ rust_lint_config(
         },
     }),
     rustc = _STARNIX_RUSTC_LINTS,
-    visibility = ["//src/starnix:__subpackages__"],
+    visibility = [
+        "//src/starnix:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
 )

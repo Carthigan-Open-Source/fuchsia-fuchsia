@@ -33,7 +33,10 @@ fx_cc_library(
 cc_binary_host_tool(
     name = "converter_bin",
     srcs = ["main.cc"],
-    visibility = ["//src/performance/lib/perf_publish:__pkg__"],
+    visibility = [
+        "//src/performance/lib/perf_publish:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
     deps = [
         ":converter",
         "//third_party/rapidjson",
