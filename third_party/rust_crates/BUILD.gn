@@ -14,11 +14,11 @@ gn_source_root = rebase_path("//", root_build_dir)
 not_needed([ "gn_source_root" ])
 
 group("aes") {
-  public_deps = [ ":aes-v0_9_3" ]
+  public_deps = [ ":aes-v0_9_4" ]
 }
 
-group("aes-0.9.3") {
-  public_deps = [ ":aes-v0_9_3" ]
+group("aes-0.9.4") {
+  public_deps = [ ":aes-v0_9_4" ]
 }
 
 group("aes-gcm") {
@@ -3019,16 +3019,16 @@ rustc_library("aead-v0_6_1") {
   applicable_licenses = [ ":aead-v0_6_1.license" ]
 }
 
-license("aes-v0_9_3.license") {
+license("aes-v0_9_4.license") {
   public_package_name = "aes"
   license_files =
-      [ "//third_party/rust_crates/vendor/aes-0.9.3/LICENSE-APACHE" ]
+      [ "//third_party/rust_crates/vendor/aes-0.9.4/LICENSE-APACHE" ]
 }
 
-rustc_library("aes-v0_9_3") {
+rustc_library("aes-v0_9_4") {
   crate_name = "aes"
-  source_root = "//third_party/rust_crates/vendor/aes-0.9.3/src/lib.rs"
-  output_name = "aes-7285870cec0104ed"
+  source_root = "//third_party/rust_crates/vendor/aes-0.9.4/src/lib.rs"
+  output_name = "aes-c2121103ed67531a"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -3045,13 +3045,13 @@ rustc_library("aes-v0_9_3") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=7285870cec0104ed",
-    "-Cextra-filename=-7285870cec0104ed",
+    "-Cmetadata=c2121103ed67531a",
+    "-Cextra-filename=-c2121103ed67531a",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":aes-v0_9_3.license" ]
+  applicable_licenses = [ ":aes-v0_9_4.license" ]
 }
 
 license("aes-gcm-v0_11_1.license") {
@@ -3073,7 +3073,7 @@ rustc_library("aes-gcm-v0_11_1") {
 
   deps = []
   deps += [ ":aead-v0_6_1" ]
-  deps += [ ":aes-v0_9_3" ]
+  deps += [ ":aes-v0_9_4" ]
   deps += [ ":cipher-v0_5_2" ]
   deps += [ ":ctr-v0_10_1" ]
   deps += [ ":ctutils-v0_4_8" ]
@@ -3115,7 +3115,7 @@ rustc_library("aes-gcm-siv-v0_12_1") {
 
   deps = []
   deps += [ ":aead-v0_6_1" ]
-  deps += [ ":aes-v0_9_3" ]
+  deps += [ ":aes-v0_9_4" ]
   deps += [ ":cipher-v0_5_2" ]
   deps += [ ":ctr-v0_10_1" ]
   deps += [ ":ctutils-v0_4_8" ]
