@@ -6,17 +6,17 @@ The `stack_estimator.py` tool estimates the maximum stack usage of a program by 
 
 ## Usage
 
-The script accepts two positional arguments: the path to the configuration JSON, and the path to the call graph JSON. The call graph JSON is the output of `llvm-readelf --call-graph-info --stack-sizes --elf-output-style=JSON` for a single linked ELF file. A relocatable object file is currently not supported by the analysis.
+The script accepts an optional path to the configuration JSON, and the path to the call graph JSON. The call graph JSON is the output of `llvm-readelf --file-headers --dyn-symbols --call-graph-info --stack-sizes --elf-output-style=JSON` for a single linked ELF file (`--file-headers` and `--dyn-symbols` are only needed when the configuration doesn't list `entry_functions`). A relocatable object file is currently not supported by the analysis.
 
 ```bash
-python3 scripts/clang/stack_size_estimator/stack_estimator.py config.json callgraph.json
+python3 scripts/clang/stack_size_estimator/stack_estimator.py [config.json] callgraph.json
 ```
 
-Other tools can run the analysis without writing files: `stack_estimator.estimate(config, data)` takes the parsed configuration and `llvm-readelf` JSON, and returns the same dictionary that the script outputs as JSON. It raises `ValueError` for unsupported input, such as the call graph of a relocatable object file.
+Other tools can run the analysis without writing files: `stack_estimator.estimate(config, data)` takes the parsed configuration (or `None` for defaults) and `llvm-readelf` JSON, and returns the same dictionary that the script outputs as JSON. It raises `ValueError` for unsupported input, such as the call graph of a relocatable object file.
 
 ## Configuration
 
-The `stack_estimator.py` expects a configuration JSON file. The schema of `config.json` is as follows:
+The `stack_estimator.py` accepts an optional configuration JSON file. The schema of `config.json` is as follows:
 
 ```json
 {
@@ -26,7 +26,7 @@ The `stack_estimator.py` expects a configuration JSON file. The schema of `confi
 }
 ```
 
-*   `entry_functions`: (Optional) A list of entry point functions to analyze. Defaults to `["main"]` if not specified. Each is a function name, or a dictionary with a `name` and an `address`. Local functions in different translation units can have the same name; such functions must be given by address.
+*   `entry_functions`: (Optional) A list of entry point functions to analyze. Each is a function name, or a dictionary with an `address` (and optional `name`). Local functions in different translation units can have the same name; such functions must be given by address. If omitted, the entry points are the ones the linked file declares itself: the ELF header entry point (`ElfHeader.Entry`) if it is non-zero, and the defined function symbols of the dynamic symbol table (`DynamicSymbols`), e.g. the functions that a shared library exports. It is an error if that set is empty.
 *   `exclude_functions`: (Optional) A list of functions to leave out of the analysis, each a function name, or a dictionary with an `address` (and a `name`, for the reader), as for `entry_functions`; a local function whose name is not unique is given by address. An excluded function is treated as using no stack, and calls to it are ignored, so excluding a function asserts that it is never reached in this configuration, for example a panic handler that never returns.
 *   `call_frame_overhead`: (Optional) The number of bytes that a call instruction pushes onto the stack, which is not included in the `.stack_sizes` frame size. Defaults to 8 for x86_64, 4 for i386, and 0 for other architectures, which pass the return address in a register.
 

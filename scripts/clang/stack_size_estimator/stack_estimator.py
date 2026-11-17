@@ -146,7 +146,10 @@ def _parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "config",
         type=Path,
-        help="Path to configuration JSON file",
+        nargs="?",
+        help="Path to configuration JSON file (optional; without it, the "
+        "entry points are the ELF entry point and the dynamic function "
+        "symbols)",
     )
     parser.add_argument(
         "callgraph",
@@ -280,6 +283,8 @@ def _generate_output_json(
                 error = "Ambiguous entry function name; specify an address"
 
         if entry_addr is None:
+            if entry_function is None and specified_addr in display_names:
+                entry_function = display_names[specified_addr][0]
             entry_funcs_output.append(
                 {
                     "entry_function": entry_function,
@@ -288,6 +293,9 @@ def _generate_output_json(
                 }
             )
             continue
+
+        if entry_function is None:
+            entry_function = func_info[entry_addr]["label"]
 
         entry_scc_id = addr_to_scc_id.get(entry_addr)
         max_stack = 0
@@ -377,19 +385,35 @@ def _generate_output_json(
 
 
 def estimate(
-    config: dict[str, Any], data: call_graph.JsonData
+    config: dict[str, Any] | None, data: call_graph.JsonData
 ) -> dict[str, Any]:
     """
     Estimates max stack usage and returns the result as a dictionary.
 
-    config is the parsed configuration JSON, and data the file in the parsed
-    output of llvm-readelf --call-graph-info --stack-sizes
-    --elf-output-style=JSON for a single linked ELF file, as
+    config is the parsed configuration JSON (or None for defaults), and data
+    the file in the parsed output of llvm-readelf --call-graph-info
+    --stack-sizes --elf-output-style=JSON for a single linked ELF file, as
     call_graph.single_file() returns it. The call graph section is described
     at https://llvm.org/docs/CallGraphSection.html, and the configuration and
     the output in README.md. Raises ValueError for unsupported input.
     """
-    entry_functions = config.get("entry_functions", ["main"])
+    if config is None:
+        config = {}
+    entry_functions = config.get("entry_functions")
+    if entry_functions is None:
+        # The entry points that the linked file declares itself: the ELF
+        # header entry point, and the functions in its dynamic symbol table.
+        addresses = call_graph.get_dynamic_function_symbols(data)
+        elf_entry = call_graph.get_elf_entry_point(data)
+        if elf_entry is not None:
+            addresses.add(elf_entry)
+        if not addresses:
+            raise ValueError(
+                "no entry points: the ELF header entry point is zero or "
+                "absent and the dynamic symbol table defines no functions; "
+                "configure entry_functions"
+            )
+        entry_functions = [{"address": addr} for addr in sorted(addresses)]
 
     stack_sizes = call_graph.parse_stack_sizes(data)
     cg, _, func_info, adj_list = call_graph.build_call_graph(
@@ -431,7 +455,7 @@ def main() -> int:
     """Main entry point for stack estimator tool."""
     args = _parse_arguments()
     try:
-        config = _load_json_file(args.config)
+        config = _load_json_file(args.config) if args.config is not None else {}
         data = call_graph.single_file(_load_json_file(args.callgraph))
         output = estimate(config, data)
     except (OSError, ValueError) as e:

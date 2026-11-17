@@ -48,6 +48,14 @@ def default_call_frame_overhead(data: JsonData) -> int:
 # The shape of the llvm-readelf JSON that the analysis reads. A key may be
 # absent, but a key that is present must have the type given here: a scalar
 # type, a list of the element shape, or an object with further keys.
+_SYMBOL_SHAPE: dict[str, Any] = {
+    "Symbol": {
+        "Name": {"Name": str},
+        "Value": int,
+        "Type": {"Name": str},
+        "Section": {"Value": int},
+    }
+}
 _FILE_SHAPE: dict[str, Any] = {
     "FileSummary": {"File": str, "Arch": str},
     "ElfHeader": {"Type": str, "Entry": int},
@@ -66,6 +74,8 @@ _FILE_SHAPE: dict[str, Any] = {
     "StackSizes": [
         {"Entry": {"Functions": [str], "Address": int, "Size": int}}
     ],
+    "DynamicSymbols": [_SYMBOL_SHAPE],
+    "Symbols": [_SYMBOL_SHAPE],
 }
 
 
@@ -207,6 +217,42 @@ def find_unknown_type_targets(
     return targets
 
 
+def get_elf_entry_point(data: JsonData) -> Address | None:
+    """
+    Returns the ELF header entry point address if it is present and non-zero.
+    """
+    return data.get("ElfHeader", {}).get("Entry") or None
+
+
+def function_symbols(symbols: list[JsonData]) -> dict[Address, set[str]]:
+    """
+    Returns the names of the defined function symbols at each address, from
+    a symbol table (DynamicSymbols or Symbols) in llvm-readelf JSON format.
+    """
+    functions: dict[Address, set[str]] = {}
+    for entry in symbols:
+        symbol = entry.get("Symbol", {})
+        if symbol.get("Type", {}).get("Name") != "Function":
+            continue
+        # SHN_UNDEF: the symbol is a reference, not a definition.
+        if symbol.get("Section", {}).get("Value") == 0:
+            continue
+        name = symbol.get("Name", {}).get("Name")
+        addr = symbol.get("Value")
+        if not name or addr is None:
+            continue
+        functions.setdefault(addr, set()).add(name)
+    return functions
+
+
+def get_dynamic_function_symbols(data: JsonData) -> set[Address]:
+    """
+    Returns the addresses of the defined function symbols in the dynamic
+    symbol table, e.g. the functions that a shared library exports.
+    """
+    return set(function_symbols(data.get("DynamicSymbols", [])))
+
+
 def get_display_names(data: JsonData) -> dict[Address, list[str]]:
     """
     Returns the symbol names that llvm-readelf printed for each function and
@@ -219,6 +265,12 @@ def get_display_names(data: JsonData) -> dict[Address, list[str]]:
             addr = item.get("Address")
             if addr is not None and item.get("Names"):
                 names_by_addr.setdefault(addr, item["Names"])
+    sym_names: dict[Address, set[str]] = defaultdict(set)
+    for table in ("DynamicSymbols", "Symbols"):
+        for addr, names in function_symbols(data.get(table, [])).items():
+            sym_names[addr].update(names)
+    for addr, names in sym_names.items():
+        names_by_addr.setdefault(addr, sorted(names))
     return names_by_addr
 
 

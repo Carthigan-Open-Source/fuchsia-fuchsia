@@ -129,6 +129,48 @@ class TestCallGraph(unittest.TestCase):
         names = call_graph.get_display_names(data)
         self.assertEqual(names, {0x3000: ["sym_c"], 0x4000: ["uninst_d"]})
 
+    def test_get_elf_entry_point(self) -> None:
+        self.assertIsNone(call_graph.get_elf_entry_point({}))
+        self.assertIsNone(
+            call_graph.get_elf_entry_point({"ElfHeader": {"Entry": 0}})
+        )
+        self.assertEqual(
+            call_graph.get_elf_entry_point({"ElfHeader": {"Entry": 0x7000}}),
+            0x7000,
+        )
+
+    def test_get_dynamic_function_symbols(self) -> None:
+        def symbol(name: str, value: int, type_name: str, shndx: int) -> Any:
+            return {
+                "Symbol": {
+                    "Name": {"Name": name},
+                    "Value": value,
+                    "Type": {"Name": type_name},
+                    "Section": {"Value": shndx},
+                }
+            }
+
+        data = {
+            "DynamicSymbols": [
+                symbol("exported", 0x1000, "Function", 12),
+                symbol("alias", 0x1000, "Function", 12),
+                symbol("weak_export", 0x2000, "Function", 12),
+                # Undefined: a reference to another module.
+                symbol("imported", 0, "Function", 0),
+                symbol("variable", 0x3000, "Object", 14),
+            ],
+            # Only the dynamic symbol table counts.
+            "Symbols": [symbol("local_func", 0x4000, "Function", 12)],
+        }
+        self.assertEqual(
+            call_graph.function_symbols(data["DynamicSymbols"]),
+            {0x1000: {"exported", "alias"}, 0x2000: {"weak_export"}},
+        )
+        self.assertEqual(
+            call_graph.get_dynamic_function_symbols(data), {0x1000, 0x2000}
+        )
+        self.assertEqual(call_graph.get_dynamic_function_symbols({}), set())
+
     def test_uninstrumented_callees_in_adj_list(self) -> None:
         data = {
             "CallGraph": [
@@ -773,6 +815,91 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
         (main,) = res["entry_functions"]
         self.assertEqual(main["error"], "Entry function not found")
         self.assertEqual(main["address"], 0x999)
+
+    def test_elf_header_entry_point_default(self) -> None:
+        data = {
+            "FileSummary": {"Arch": "aarch64"},
+            "ElfHeader": {"Entry": 0x7000},
+            "CallGraph": [
+                _func(0x7000, "_start", [0x7100]),
+                _func(0x7100, "StartLd"),
+            ],
+            "StackSizes": [
+                _stack_size("_start", 16, addr=0x7000),
+                _stack_size("StartLd", 64, addr=0x7100),
+            ],
+        }
+        res = stack_estimator.estimate(None, data)
+        (entry,) = res["entry_functions"]
+        self.assertEqual(entry["entry_function"], "_start")
+        self.assertEqual(entry["address"], 0x7000)
+        self.assertEqual(entry["max_stack_usage"], 80)
+
+    def test_dynamic_symbols_default(self) -> None:
+        # Without configured entry_functions, the exported functions are the
+        # entry points, once per address: helper_alias is an alias of helper.
+        with open(TESTDATA_DIR / "test_readelf_output.json", "r") as f:
+            data = call_graph.single_file(json.load(f))
+        res = stack_estimator.estimate(None, data)
+        by_name = {e["entry_function"]: e for e in res["entry_functions"]}
+        self.assertEqual(
+            sorted(by_name),
+            [
+                "add",
+                "call_through",
+                "entry",
+                "helper",
+                "leaf",
+                "mul",
+                "rec_a",
+                "rec_b",
+                "vla",
+            ],
+        )
+        self.assertEqual(by_name["helper"]["address"], 0x1650)
+        self.assertEqual(by_name["helper"]["max_stack_usage"], 208)
+        self.assertEqual(by_name["entry"]["max_stack_usage"], 432)
+
+    def test_no_entry_points_error(self) -> None:
+        # Neither an ELF header entry point nor a dynamic symbol table: there
+        # is nothing robust to fall back on, so entry_functions is required.
+        data = {
+            "ElfHeader": {"Entry": 0},
+            "CallGraph": [_func(0x1000, "main")],
+            "StackSizes": [_stack_size("main", 16, addr=0x1000)],
+        }
+        with self.assertRaisesRegex(ValueError, "no entry points"):
+            stack_estimator.estimate(None, data)
+        self.assertEqual(
+            stack_estimator.estimate({"entry_functions": ["main"]}, data)[
+                "entry_functions"
+            ][0]["max_stack_usage"],
+            16,
+        )
+
+    def test_cli_without_config_file(self) -> None:
+        # test_combined.json has no ELF header or dynamic symbol table, so
+        # it can't be analyzed without a configuration file.
+        callgraph_path = TESTDATA_DIR / "test_combined.json"
+        with patch.object(sys, "stderr", new=io.StringIO()) as err:
+            with patch.object(
+                sys,
+                "argv",
+                ["stack_estimator.py", str(callgraph_path)],
+            ):
+                self.assertEqual(stack_estimator.main(), 1)
+        self.assertIn("no entry points", err.getvalue())
+
+        callgraph_path = TESTDATA_DIR / "test_readelf_output.json"
+        with patch.object(sys, "stdout", new=io.StringIO()) as fake_stdout:
+            with patch.object(
+                sys,
+                "argv",
+                ["stack_estimator.py", str(callgraph_path)],
+            ):
+                self.assertEqual(stack_estimator.main(), 0)
+        output_json = json.loads(fake_stdout.getvalue())
+        self.assertEqual(len(output_json["entry_functions"]), 9)
 
     def test_readelf_output(self) -> None:
         # Actual llvm-readelf output for the x86-64 file built from
