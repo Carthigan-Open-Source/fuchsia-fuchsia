@@ -163,6 +163,33 @@ def _load_json_file(path: Path | str) -> Any:
         sys.exit(1)
 
 
+def _max_stack_path(
+    results: SccResults, scc_id: int | None
+) -> list[dict[str, Any]]:
+    """
+    Returns the functions on the path with the maximum stack usage from the
+    given SCC, in call order, each with its stack size. All functions of a
+    recursive SCC on the path are listed, since all of their stack sizes are
+    counted. The condensation graph is acyclic, so the path is finite.
+    """
+    # TODO(https://fxbug.dev/581031215): Mark the frames that make the
+    # estimate a lower bound on the path itself, where a call enters a
+    # recursive cycle and where a frame has a dynamically sized object.
+    path = []
+    while scc_id is not None:
+        result = results[scc_id]
+        for function in result["functions"]:
+            path.append(
+                {
+                    "address": function["address"],
+                    "name": function["name"],
+                    "stack": function["stack_usage"],
+                }
+            )
+        scc_id = result["next_scc_on_max_path"]
+    return path
+
+
 def _generate_output_json(
     func_info: FunctionInfoByAddr,
     results: SccResults,
@@ -318,6 +345,7 @@ def _generate_output_json(
             "address": entry_addr,
             "scc_id": entry_scc_id,
             "max_stack_usage": max_stack,
+            "max_stack_path": _max_stack_path(results, entry_scc_id),
             "is_lower_bound": bool(
                 reachable_cycles
                 or unknown_stack_sizes

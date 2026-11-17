@@ -42,6 +42,10 @@ The standard output will be a JSON object containing the global graph nodes, det
       "scc_id": 0,
       "address": 12345,
       "max_stack_usage": 1024,
+      "max_stack_path": [
+        {"address": 12345, "name": "main", "stack": 64},
+        {"address": 12400, "name": "process", "stack": 944}
+      ],
       "is_lower_bound": false,
       "has_cycles": false,
       "cycles": [],
@@ -75,7 +79,7 @@ The standard output will be a JSON object containing the global graph nodes, det
 }
 ```
 
-`max_stack_usage` includes `call_frame_overhead` for each function on the path. On x86_64, the stack size of a function that makes no calls includes the 128-byte red zone below the stack pointer, which such a function may use without moving the stack pointer, and which `.stack_sizes` leaves out; the file doesn't say whether the function does, so the worst case is assumed. `is_lower_bound` is true if the stack usage could be higher than `max_stack_usage` because a function reachable from the entry function:
+`max_stack_usage` includes `call_frame_overhead` for each function on the path. On x86_64, the stack size of a function that makes no calls includes the 128-byte red zone below the stack pointer, which such a function may use without moving the stack pointer, and which `.stack_sizes` leaves out; the file doesn't say whether the function does, so the worst case is assumed. `max_stack_path` lists the functions on the path with the maximum stack usage, in call order, with their stack sizes; all functions of a recursive cycle on the path are listed, since all of their stack sizes are counted. `is_lower_bound` is true if the stack usage could be higher than `max_stack_usage` because a function reachable from the entry function:
 
 *   is recursive (`cycles`, `has_cycles`). Each function of a recursive cycle is counted once.
 *   has no stack size entry (`unknown_stack_sizes`), and is counted as 0. Clang omits stack sizes for functions with dynamically sized stack objects. A function's entry is the one at its address.

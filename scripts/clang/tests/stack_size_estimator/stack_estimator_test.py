@@ -585,6 +585,16 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
         self.assertFalse(c["is_lower_bound"])
         cycle_nodes = sorted(sorted(c["nodes"]) for c in res["cycles"])
         self.assertEqual(cycle_nodes, [[2, 3], [5]])
+        # main (5) -> {a, b} (10 + 20) -> c (30). Both functions of the
+        # recursive SCC are on the path.
+        path = main["max_stack_path"]
+        self.assertEqual([f["address"] for f in path[:1]], [1])
+        self.assertEqual(sorted(f["address"] for f in path[1:3]), [2, 3])
+        self.assertEqual(path[3:], [{"address": 4, "name": "c", "stack": 30}])
+        self.assertEqual(sum(f["stack"] for f in path), 65)
+        self.assertEqual(
+            c["max_stack_path"], [{"address": 4, "name": "c", "stack": 30}]
+        )
 
     def test_unknown_stack_size_is_lower_bound(self) -> None:
         res = self.estimate(
@@ -773,6 +783,14 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
         # address per frame.
         self.assertEqual(entry_result["address"], entry)
         self.assertEqual(entry_result["max_stack_usage"], 432)
+        self.assertEqual(
+            entry_result["max_stack_path"],
+            [
+                {"address": entry, "name": "entry", "stack": 152},
+                {"address": call_through, "name": "call_through", "stack": 56},
+                {"address": mul, "name": "mul", "stack": 72 + 128},
+            ],
+        )
         self.assertTrue(entry_result["is_lower_bound"])
         self.assertTrue(entry_result["has_cycles"])
         self.assertEqual(entry_result["unknown_stack_sizes"], [vla])
