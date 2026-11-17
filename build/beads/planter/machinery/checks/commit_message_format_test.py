@@ -91,6 +91,80 @@ Change-Id: I1234567890
             ]
             self.assertEqual(len(cats), 0, cats)
 
+    def test_converted_rustc_staticlib_and_companion_headers_bmt(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/wlan/BUILD.gn": (
+                        'rustc_staticlib("wlansoftmac-c") {\n'
+                        '  sources = ["src/lib.rs"]\n'
+                        '  public = ["c.h"]\n'
+                        "}\n"
+                    ),
+                    "src/wlan/BUILD.bazel": (
+                        'load("@rules_rust//rust:defs.bzl", "rust_static_library")\n\n'
+                        "rust_static_library(\n"
+                        '    name = "wlansoftmac-c",\n'
+                        '    srcs = ["src/lib.rs"],\n'
+                        ")\n"
+                    ),
+                },
+                "base",
+            )
+            with open(
+                os.path.join(tmpdir, "src/wlan/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n'
+                    'load("//build/bazel/rules/rust:rustc_staticlib.bzl", "rustc_staticlib")\n\n'
+                    "rustc_staticlib(\n"
+                    '    name = "wlansoftmac-c",\n'
+                    '    srcs = ["src/lib.rs"],\n'
+                    ")\n\n"
+                    "fx_cc_library(\n"
+                    '    name = "wlansoftmac-c_headers",\n'
+                    '    hdrs = ["c.h"],\n'
+                    '    deps = [":wlansoftmac-c"],\n'
+                    ")\n"
+                )
+            with open(
+                os.path.join(tmpdir, "src/wlan/BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write(
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n\n"
+                    'rustc_staticlib("wlansoftmac-c") {\n'
+                    '  sources = ["src/lib.rs"]\n'
+                    "}\n"
+                )
+            _git(tmpdir, "add", "src/wlan/BUILD.bazel", "src/wlan/BUILD.gn")
+            msg = """[bazel_migration] //src/wlan
+
+Convert wlansoftmac-c to rustc_staticlib synced via bazel2gn and add
+the companion wlansoftmac-c_headers target for C++ consumers.
+
+Test: fx bazel build --config=fuchsia_platform @//src/wlan:wlansoftmac-c
+Test: fx lint
+Bazel-Migration-Target: //src/wlan:wlansoftmac-c
+Change-Id: I1234567890
+"""
+            _git(tmpdir, "commit", "-q", "-m", msg)
+            findings = _run_commit_message_format(
+                tmpdir, base, ["src/wlan/BUILD.bazel", "src/wlan/BUILD.gn"]
+            )
+            bmt_errors = [
+                f
+                for f in findings
+                if f["category"]
+                in (
+                    "bazel_migration_target_not_migrated",
+                    "missing_bazel_migration_target_footer",
+                )
+            ]
+            self.assertEqual(bmt_errors, [], bmt_errors)
+
 
 if __name__ == "__main__":
     unittest.main()

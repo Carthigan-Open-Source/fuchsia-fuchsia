@@ -131,8 +131,12 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   default to `clippy_warn_default`). Map a GN `rustc_binary` `output_name` to `binary_name` (not
   `crate_name`; rules_rust names the executable from `binary_name`), and
   `//third_party/rust_crates:<c>` to `//third_party/rust_crates/vendor:<c>`. For `rustc_staticlib`
-  `public` headers, pair `# @bazel2gn:raw_attribute:public = ["<h>"]` with `# @bazel2gn:skip`
-  `compile_data = ["<h>"]`.
+  `public` headers, create a companion header-only `fx_cc_library` target
+  (`name = "<staticlib>_headers"`, `hdrs = ["<h>"]`, `visibility = [...]`,
+  `deps = [":<staticlib>"]`, matching `//src/storage/lib/block_server:block_server_cc`) instead
+  of `exports_files(["<h>"])`, `compile_data`, or `# @bazel2gn:raw_attribute:public` on the
+  `rustc_staticlib`; point C++ consumers (including unmigrated GN callers) at
+  `:<staticlib>_headers`, while keeping `Bazel-Migration-Target:` on `:<staticlib>`.
   - **Host tools**: For GN host-tool binaries (often in `install_host_tools()`), use
     `{rustc,cc,go}_binary_host_tool` (`//build/bazel/rules/host:defs.bzl`) and replace the GN
     binary with `bazel_host_tool` (`//build/bazel/bazel_host_tool.gni`; `bazel_target`,

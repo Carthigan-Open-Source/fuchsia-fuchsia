@@ -5837,6 +5837,60 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
             self.assertIn("`other.txt`", findings[0]["message"])
             self.assertNotIn("`item.txt`", findings[0]["message"])
 
+    def test_rustc_staticlib_raw_public_annotation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/foo/BUILD.gn": 'rustc_staticlib("c_lib") {}\n',
+                    "src/foo/BUILD.bazel": (
+                        HEADER
+                        + 'load("//build/bazel/rules/rust:rustc_staticlib.bzl", "rustc_staticlib")\n\n'
+                        + "rustc_staticlib(\n"
+                        + '    name = "kept_existing",\n'
+                        + '    srcs = ["src/kept.rs"],\n'
+                        + '    # @bazel2gn:raw_attribute:public = ["kept.h"]\n'
+                        + "    # @bazel2gn:skip\n"
+                        + '    compile_data = ["kept.h"],\n'
+                        + ")\n"
+                    ),
+                },
+            )
+            bz_rel = "src/foo/BUILD.bazel"
+            with open(os.path.join(tmpdir, bz_rel), "w", encoding="utf-8") as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/rules/rust:rustc_staticlib.bzl", "rustc_staticlib")\n\n'
+                    + "rustc_staticlib(\n"
+                    + '    name = "kept_existing",\n'
+                    + '    srcs = ["src/kept.rs"],\n'
+                    + '    # @bazel2gn:raw_attribute:public = ["kept.h"]\n'
+                    + "    # @bazel2gn:skip\n"
+                    + '    compile_data = ["kept.h"],\n'
+                    + ")\n\n"
+                    + "rustc_staticlib(\n"
+                    + '    name = "c_lib",\n'
+                    + '    srcs = ["src/lib.rs"],\n'
+                    + '    # @bazel2gn:raw_attribute:public = ["c_lib.h"]\n'
+                    + "    # @bazel2gn:skip\n"
+                    + '    compile_data = ["c_lib.h"],\n'
+                    + ")\n"
+                )
+            findings = self._run_check(
+                "bazel_minimality.sh",
+                tmpdir,
+                base,
+                "src/foo",
+                [bz_rel],
+            )
+            hits = [
+                f
+                for f in findings
+                if f["category"] == "rustc_staticlib_raw_public_annotation"
+            ]
+            self.assertEqual(len(hits), 1, hits)
+            self.assertIn("c_lib_headers", hits[0]["remediation"])
+
 
 if __name__ == "__main__":
     unittest.main()

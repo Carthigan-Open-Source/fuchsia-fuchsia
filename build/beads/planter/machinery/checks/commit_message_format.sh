@@ -2716,6 +2716,11 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 base_bazel_names.add(n.group(1))
                 if re.search(ut_re, m.group(0), re.M):
                     base_bazel_names.add(f"{n.group(1)}_test")
+        base_post_gtxt = (
+            base_gtxt.split("## BAZEL2GN SENTINEL", 1)[1]
+            if "## BAZEL2GN SENTINEL" in base_gtxt
+            else ""
+        )
         post_gtxt = (
             cur_gtxt.split("## BAZEL2GN SENTINEL", 1)[1]
             if "## BAZEL2GN SENTINEL" in cur_gtxt
@@ -2759,6 +2764,8 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         )
         orig_gn_names = collect_gn_migrated_names(base_pre_gtxt)
         base_gn_names = collect_gn_migrated_names(base_gtxt + "\n" + post_gtxt)
+        base_post_gn_names = collect_gn_migrated_names(base_post_gtxt)
+        post_gn_names = collect_gn_migrated_names(post_gtxt)
         blocks = list(re.finditer(r"^([A-Za-z_]\w*)\((?:[^\n#]*\)|.*?^\))", btxt, re.M | re.S))
         explicit_names = set()
         test_wrapped_pkgs = set()
@@ -2821,6 +2828,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
 
         all_dir_targets, new_dir_targets, dir_required_bmt = [], [], []
         new_dir_rules = {}
+        staticlib_headers_helpers = set()
         for m in blocks:
             rule, blk = m.group(1), m.group(0)
             n = re.search(r'^\s*name\s*=\s*"([^"]+)"', blk, re.M)
@@ -2863,12 +2871,26 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 )
                 continue
             all_dir_targets.append(lbl)
+            is_staticlib_headers_helper = (
+                rule == "fx_cc_library"
+                and tname.endswith("_headers")
+                and tname not in orig_gn_names
+                and f":{tname[:-len('_headers')]}" in blk
+            )
+            if is_staticlib_headers_helper:
+                staticlib_headers_helpers.add(lbl)
+            newly_synced_from_gn = (
+                tname in orig_gn_names
+                and tname in post_gn_names
+                and tname not in base_post_gn_names
+                and not has_bazel2gn_skip(btxt, m.start())
+            )
             is_synth_test_data = (
                 (rule in test_data_rules or is_testonly_helper)
                 and tname not in base_gn_names
             )
             if (
-                tname not in base_bazel_names
+                (tname not in base_bazel_names or newly_synced_from_gn)
                 and not is_synth_test_data
                 and not is_synth_comp
             ):
@@ -2884,6 +2906,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     and not is_implicit_args_subcrate_test(
                         blk, explicit_names, base_bazel_names
                     )
+                    and not is_staticlib_headers_helper
                     and rule != "test_suite"
                 ):
                     dir_required_bmt.append(lbl)
@@ -2910,8 +2933,14 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 required_bmt_targets.extend(dir_required_bmt)
             elif not base_gn_names:
                 # A new package with one migrated target needs its footer, but an ancestor
-                # `test_suite` (e.g. a new `target_tests` aggregator) is not a migrated target.
-                non_suite = [l for l in new_dir_targets if new_dir_rules.get(l) != "test_suite"]
+                # `test_suite` (e.g. a new `target_tests` aggregator) or companion
+                # `*_headers` helper is not a migrated target.
+                non_suite = [
+                    l
+                    for l in new_dir_targets
+                    if new_dir_rules.get(l) != "test_suite"
+                    and l not in staticlib_headers_helpers
+                ]
                 if len(non_suite) == 1:
                     required_bmt_targets.extend(non_suite)
         elif d in dirs and is_dir_migrated_in_commit(d):

@@ -4360,6 +4360,49 @@ for rel_path, full_path in bazel_files:
                 continue
             break
 
+    def check_rustc_staticlib_raw_public(call_node, r_name, t_name):
+        """Flag `# @bazel2gn:raw_attribute:public` on newly added or converted rustc_staticlib targets."""
+        if r_name != "rustc_staticlib" or not t_name:
+            return
+        raw_pub_re = re.compile(r"#\s*@bazel2gn:raw_attribute:\s*public\b")
+        start_ln = getattr(call_node, "lineno", 1)
+        end_ln = getattr(call_node, "end_lineno", start_ln)
+        candidate_lines = list(range(start_ln, min(end_ln, len(src_lines)) + 1))
+        idx = start_ln - 2
+        while idx >= 0:
+            s_line = src_lines[idx].strip()
+            if not s_line:
+                idx -= 1
+                continue
+            if s_line.startswith("#"):
+                candidate_lines.append(idx + 1)
+                idx -= 1
+                continue
+            break
+        for ln_no in sorted(set(candidate_lines)):
+            s_line = src_lines[ln_no - 1].strip()
+            if not raw_pub_re.search(s_line):
+                continue
+            if is_preexisting_target_attr(r_name, t_name) and (
+                re.sub(r"\s+", "", s_line) in base_bazel_flat
+            ):
+                continue
+            _emit(
+                findings,
+                "rustc_staticlib_raw_public_annotation",
+                "error",
+                rel_path,
+                ln_no,
+                f"Target '{t_name}' (rustc_staticlib) uses `# @bazel2gn:raw_attribute:public` "
+                "(and/or `compile_data` for C headers), which does not expose C headers to "
+                "Bazel dependents (`rust_static_library`'s `CcInfo` carries no headers).",
+                f"Remove `# @bazel2gn:raw_attribute:public` and `compile_data` on `{t_name}` "
+                f"in '{rel_path}', add a companion header-only `fx_cc_library` target "
+                f"`{t_name}_headers` (`hdrs = [...]`, `deps = [\":{t_name}\"]`), point C++ "
+                f"consumers at `:{t_name}_headers`, and re-run `fx bazel2gn -d {pkg_dir}` if "
+                "dual-building.",
+            )
+
 
     # Flag TODO comments missing the required fxbug.dev link format.
     for idx_l, raw_l in enumerate(src_lines, start=1):
@@ -6070,6 +6113,7 @@ for rel_path, full_path in bazel_files:
         # On rustc_binary, bazel2gn maps crate_name to GN output_name, so crate_name is intentional when output_name is needed.
         check_rustc_test_crate_reuse(node, rule_name, target_name, kw_map)
         check_rustc_test_raw_output_name(node, rule_name, target_name)
+        check_rustc_staticlib_raw_public(node, rule_name, target_name)
         if "crate_name" in kw_map and target_name and rule_name not in ("rustc_binary", "rustc_test", "host_rustc_test"):
             c_name, lineno = kw_map["crate_name"]
             if (
