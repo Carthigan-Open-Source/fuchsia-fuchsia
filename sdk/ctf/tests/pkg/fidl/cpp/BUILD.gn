@@ -44,8 +44,8 @@ source_set("host_test_sources") {
     "roundtrip_test.cc",
     "string_unittest.cc",
     "table_unittest.cc",
+    "union_unittest.cc",
     "vector_unittest.cc",
-    "xunion_unittest.cc",
   ]
 
   deps = [
@@ -85,7 +85,6 @@ source_set("test_sources") {
 
   deps = [
     ":test_util",
-    ":union_migration_test_fidl_hlcpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop",
     "//sdk/lib/async-loop:async-loop-cpp",
@@ -235,15 +234,6 @@ group("tests") {
 # rerun bazel2gn.
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
-
-fidl("union_migration_test_fidl") {
-  testonly = true
-  sources = [ "union_migration.test.fidl" ]
-  enable_hlcpp = true
-  excluded_checks = [ "invalid-copyright-for-platform-source-library" ]
-  name = "fidl.test.unionmigration"
-  visibility = [ ":*" ]
-}
 
 source_set("test_util") {
   testonly = true

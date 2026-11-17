@@ -4,7 +4,6 @@
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
 load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 load(
@@ -15,16 +14,6 @@ load(
 load("//tools/fidl/gidl:gidl.bzl", "gidl_hlcpp_conformance")
 
 package(default_applicable_licenses = ["//:license"])
-
-fidl_library(
-    name = "union_migration_test_fidl",
-    testonly = True,
-    srcs = ["union_migration.test.fidl"],
-    enable_hlcpp = True,
-    excluded_checks = ["invalid-copyright-for-platform-source-library"],
-    library_name = "fidl.test.unionmigration",
-    visibility = ["//visibility:private"],
-)
 
 fx_cc_library(
     name = "test_util",
