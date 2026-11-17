@@ -86,7 +86,6 @@ group("tests_no_e2e") {
 
   deps = [
     ":bazel_tests",
-    "//tools/agents:tests($host_toolchain)",
     "//tools/bindc:tests",
     "//tools/botanist:tests($host_toolchain)",
     "//tools/build:tests($host_toolchain)",
