@@ -18,6 +18,7 @@ test_suite(
 test_suite(
     name = "performance_tests",
     tests = [
+        "//src/performance/lib/fxt:tests",
         "//src/performance/lib/test_utils:tests",
         "//src/performance/lib/trace_converters:tests",
         "//src/performance/trace_session_manager:tests",
