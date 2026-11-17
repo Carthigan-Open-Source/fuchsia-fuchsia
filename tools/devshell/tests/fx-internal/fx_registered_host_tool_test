@@ -1539,4 +1539,32 @@ EOF
   BT_EXPECT_FILE_CONTAINS_SUBSTRING "${depfile}" "doc_sh.sh"
 }
 
+TEST_vars_sh_clears_ambient_pythonhome_and_pythonsafepath() {
+  mkdir -p "${BT_TEMP_DIR}/tools/devshell/host_tools/env_probe"
+  cat > "${BT_TEMP_DIR}/tools/devshell/host_tools/env_probe/env_probe.sh" <<'EOF'
+#!/bin/bash
+echo "PYTHONHOME=${PYTHONHOME-<UNSET>}"
+echo "PYTHONSAFEPATH=${PYTHONSAFEPATH-<UNSET>}"
+echo "PYTHONPATH=${PYTHONPATH-<UNSET>}"
+EOF
+  chmod +x "${BT_TEMP_DIR}/tools/devshell/host_tools/env_probe/env_probe.sh"
+
+  cat > "${BT_TEMP_DIR}/tools/devshell/fx_host_tools.json" <<'EOF'
+{
+  "env-probe": {
+    "category": "Build",
+    "script": "//tools/devshell/host_tools/env_probe/env_probe.sh",
+    "summary": "probe Python env vars"
+  }
+}
+EOF
+
+  local out
+  out="$(PYTHONHOME="${BT_TEMP_DIR}/nonexistent/prebuilt_python" PYTHONSAFEPATH=1 "${fx}" env-probe 2>&1)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "PYTHONHOME=<UNSET>"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "PYTHONSAFEPATH=<UNSET>"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "PYTHONPATH=${BT_TEMP_DIR}"
+}
+
 BT_RUN_TESTS "$@"

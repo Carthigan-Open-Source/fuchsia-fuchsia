@@ -36,6 +36,11 @@ fi
 
 export FUCHSIA_DIR
 export FUCHSIA_OUT_DIR="${FUCHSIA_OUT_DIR:-${FUCHSIA_DIR}/out}"
+# Clear inherited Python runtime overrides before setting PYTHONPATH so
+# vendored Python scripts run cleanly even when fx is invoked from an
+# external Python environment (e.g. a Bazel py_test or virtualenv).
+unset PYTHONHOME
+unset PYTHONSAFEPATH
 export PYTHONPATH="${FUCHSIA_DIR}"
 
 # Normalizes a build directory path by trimming whitespace, stripping trailing

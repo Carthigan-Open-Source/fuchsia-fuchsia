@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 # Ensure repository root is on sys.path when running standalone.
@@ -18,6 +19,139 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from build.bazel.scripts import generate_fx_host_tool
+
+_FAKE_PYTHON_REPO_NAME = "compact_prebuilt_python"
+_FAKE_PYTHON_VERSION = "3.14"
+
+_FAKE_COMPACT_PYTHON_REAL = (
+    "#!/bin/bash\n"
+    "set -euo pipefail\n"
+    'flags=""\n'
+    'while [[ $# -gt 0 && "$1" == -* ]]; do\n'
+    '  flags="${flags}${flags:+ }$1"\n'
+    "  shift\n"
+    "done\n"
+    'script="$1"\n'
+    "shift\n"
+    'if [[ "${script}" == */my_py_bin ]]; then\n'
+    '  if [[ -n "${PYTHONHOME+x}" ]]; then\n'
+    '    echo "ERROR: stage1 saw PYTHONHOME=${PYTHONHOME}" >&2\n'
+    "    exit 11\n"
+    "  fi\n"
+    '  venv_dir="$(mktemp -d)"\n'
+    '  mkdir -p "${venv_dir}/bin"\n'
+    '  ln -s "${RUNFILES_DIR}/compact_prebuilt_python/python3" "${venv_dir}/bin/python3"\n'
+    "  export PYTHONSAFEPATH=1\n"
+    '  exec "${venv_dir}/bin/python3" "${RUNFILES_DIR}/_main/pkg/stage2.py" "$@"\n'
+    "fi\n"
+    'echo "flags=${flags}"\n'
+    'echo "script=$(basename "${script}")"\n'
+    'echo "PYTHONHOME=${PYTHONHOME-<UNSET>}"\n'
+    'echo "PYTHONPATH=${PYTHONPATH-<UNSET>}"\n'
+    'echo "PYTHONSAFEPATH=${PYTHONSAFEPATH-<UNSET>}"\n'
+    'echo "_FX_UNSET_PYTHONSAFEPATH=${_FX_UNSET_PYTHONSAFEPATH-<UNSET>}"\n'
+    'echo "args=$*"\n'
+)
+
+
+def _stage_fake_compact_python_repo(
+    execroot: Path,
+) -> tuple[Path, Sequence[tuple[str, Path]]]:
+    external_repo = execroot / "external" / _FAKE_PYTHON_REPO_NAME
+    external_repo.mkdir(parents=True, exist_ok=True)
+
+    prebuilt_real = (
+        execroot
+        / "prebuilt"
+        / "third_party"
+        / "python3"
+        / "linux-x64"
+        / "bin"
+        / f"python{_FAKE_PYTHON_VERSION}"
+    )
+    prebuilt_real.parent.mkdir(parents=True, exist_ok=True)
+    prebuilt_real.write_text(_FAKE_COMPACT_PYTHON_REAL, encoding="utf-8")
+    prebuilt_real.chmod(0o755)
+
+    py_real_link = external_repo / f"python{_FAKE_PYTHON_VERSION}-real"
+    py_real_link.symlink_to(prebuilt_real)
+
+    lib_zip = external_repo / f"lib_python{_FAKE_PYTHON_VERSION}.zip"
+    lib_zip.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+    dynload_so = (
+        external_repo
+        / "lib"
+        / f"python{_FAKE_PYTHON_VERSION}"
+        / "lib-dynload"
+        / "_m.so"
+    )
+    dynload_so.parent.mkdir(parents=True, exist_ok=True)
+    dynload_so.write_bytes(b"\x7fELF")
+
+    orig_wrapper = external_repo / "python3"
+    orig_wrapper.write_text(
+        "#!/bin/bash\n"
+        "# ORIGINAL WRAPPER\n"
+        'PYTHONHOME="/broken" PYTHONPATH="/broken/lib.zip" exec true "$@"\n',
+        encoding="utf-8",
+    )
+    orig_wrapper.chmod(0o755)
+
+    manifest_entries = (
+        (f"{_FAKE_PYTHON_REPO_NAME}/python3", orig_wrapper),
+        (
+            f"{_FAKE_PYTHON_REPO_NAME}/python{_FAKE_PYTHON_VERSION}-real",
+            py_real_link,
+        ),
+        (
+            f"{_FAKE_PYTHON_REPO_NAME}/lib_python{_FAKE_PYTHON_VERSION}.zip",
+            lib_zip,
+        ),
+        (
+            f"{_FAKE_PYTHON_REPO_NAME}/lib/python{_FAKE_PYTHON_VERSION}/lib-dynload/_m.so",
+            dynload_so,
+        ),
+    )
+    return external_repo, manifest_entries
+
+
+def _generate_compact_python_tool(
+    execroot: Path,
+    *,
+    entry_body: str,
+    entry_name: str = "my_py_bin",
+    extra_manifest_entries: Sequence[tuple[str, Path]] = (),
+    runtime_tools: Mapping[str, Path] | None = None,
+) -> tuple[int, Path, Path, Path]:
+    bin_dir = execroot / "bazel-out" / "k8-opt" / "bin" / "pkg"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+
+    external_repo, py_entries = _stage_fake_compact_python_repo(execroot)
+
+    entry_point = bin_dir / entry_name
+    entry_point.write_text(entry_body, encoding="utf-8")
+    entry_point.chmod(0o755)
+
+    manifest_file = bin_dir / f"{entry_name}.runfiles_manifest"
+    all_entries = (*py_entries, *extra_manifest_entries)
+    manifest_file.write_text(
+        "\n".join(f"{rloc} {target}" for rloc, target in all_entries) + "\n",
+        encoding="utf-8",
+    )
+
+    out_launcher = bin_dir / "my-py-tool"
+    out_runtime = bin_dir / "my-py-tool.runtime_dir"
+    rc = generate_fx_host_tool.generate_fx_host_tool(
+        entry_point=entry_point.relative_to(execroot),
+        entry_runfiles_manifest=manifest_file.relative_to(execroot),
+        output_launcher=out_launcher,
+        output_runtime_dir=out_runtime,
+        bazel_execroot=execroot,
+        data_runfiles=(),
+        runtime_tools=runtime_tools if runtime_tools is not None else {},
+    )
+    return rc, external_repo, out_launcher, out_runtime
 
 
 class GenerateFxHostToolTest(unittest.TestCase):
@@ -1059,6 +1193,321 @@ class GenerateFxHostToolTest(unittest.TestCase):
             self.assertEqual(
                 content,
                 "BUILD.bazel\ntools/cmc/BUILD.bazel\ntools/lib/cml/BUILD.bazel\n",
+            )
+
+    def test_normalizes_compact_python_runtime_layout_and_manifest(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            execroot = Path(tmp) / "execroot"
+            rc, external_repo, _, out_runtime = _generate_compact_python_tool(
+                execroot,
+                entry_body="#!/bin/bash\nexit 0\n",
+            )
+            self.assertEqual(rc, 0)
+
+            staged_repo = (
+                out_runtime / "my_py_bin.runfiles" / "compact_prebuilt_python"
+            )
+            staged_bin = staged_repo / "bin" / "python3.14"
+            staged_zip = staged_repo / "lib" / "python314.zip"
+            staged_so = (
+                staged_repo / "lib" / "python3.14" / "lib-dynload" / "_m.so"
+            )
+
+            self.assertTrue(staged_bin.is_file())
+            self.assertFalse(staged_bin.is_symlink())
+            self.assertTrue(os.access(staged_bin, os.X_OK))
+            self.assertTrue(staged_zip.is_file())
+            self.assertEqual(
+                staged_zip.read_bytes(), b"PK\x05\x06" + b"\x00" * 18
+            )
+            self.assertTrue(staged_so.is_file())
+            self.assertFalse((staged_repo / "python3.14-real").exists())
+            self.assertFalse((staged_repo / "lib_python3.14.zip").exists())
+
+            # Rewriting staged python3 must not mutate the external hardlink source.
+            self.assertIn(
+                "ORIGINAL WRAPPER",
+                (external_repo / "python3").read_text(encoding="utf-8"),
+            )
+            staged_wrapper_text = (staged_repo / "python3").read_text(
+                encoding="utf-8"
+            )
+            self.assertNotIn("ORIGINAL WRAPPER", staged_wrapper_text)
+            self.assertIn("unset PYTHONHOME", staged_wrapper_text)
+            self.assertIn("bin/python3.14", staged_wrapper_text)
+
+            manifest_text = (
+                out_runtime / "my_py_bin.runfiles" / "MANIFEST"
+            ).read_text(encoding="utf-8")
+            self.assertIn(
+                "compact_prebuilt_python/bin/python3.14 "
+                "my_py_bin.runfiles/compact_prebuilt_python/bin/python3.14\n",
+                manifest_text,
+            )
+            self.assertIn(
+                "compact_prebuilt_python/lib/python314.zip "
+                "my_py_bin.runfiles/compact_prebuilt_python/lib/python314.zip\n",
+                manifest_text,
+            )
+            self.assertNotIn("python3.14-real", manifest_text)
+            self.assertNotIn("lib_python3.14.zip", manifest_text)
+
+    def test_normalized_compact_python_runtime_two_stage_bootstrap_env(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            execroot = tmp_path / "execroot"
+            stage2_py = execroot / "pkg" / "stage2.py"
+            stage2_py.parent.mkdir(parents=True, exist_ok=True)
+            stage2_py.write_text("# stage2\n", encoding="utf-8")
+
+            rc, _, out_launcher, out_runtime = _generate_compact_python_tool(
+                execroot,
+                entry_body=(
+                    "#!/bin/bash\n"
+                    '"exec" "${RUNFILES_DIR:-$(readlink "$0" || echo "$0").runfiles}/compact_prebuilt_python/python3" "$0" "$@"\n'
+                ),
+                extra_manifest_entries=(("_main/pkg/stage2.py", stage2_py),),
+            )
+            self.assertEqual(rc, 0)
+
+            # Relocate bundle and delete execroot to verify full relocatability.
+            relocated = tmp_path / "relocated"
+            relocated.mkdir()
+            shutil.copy2(out_launcher, relocated / "my-py-tool")
+            shutil.copytree(
+                out_runtime, relocated / "my-py-tool.runtime_dir", symlinks=True
+            )
+            shutil.rmtree(execroot)
+
+            # 1. Default caller env (no PYTHONSAFEPATH) with ambient PYTHONHOME
+            #    and caller PYTHONPATH: PYTHONHOME is cleared, caller PYTHONPATH
+            #    is preserved without lib_python zip pollution, -P is passed, and
+            #    PYTHONSAFEPATH + internal _FX_UNSET_PYTHONSAFEPATH are unset.
+            proc_default = subprocess.run(
+                (str(relocated / "my-py-tool"), "arg1", "arg2"),
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "TMPDIR": str(tmp_path),
+                    "PYTHONHOME": "/polluted/pythonhome",
+                    "PYTHONPATH": "/caller/site",
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertSequenceEqual(
+                proc_default.stdout.strip().splitlines(),
+                (
+                    "flags=-P -S -s",
+                    "script=stage2.py",
+                    "PYTHONHOME=<UNSET>",
+                    "PYTHONPATH=/caller/site",
+                    "PYTHONSAFEPATH=<UNSET>",
+                    "_FX_UNSET_PYTHONSAFEPATH=<UNSET>",
+                    "args=arg1 arg2",
+                ),
+            )
+
+            # 2. Caller explicitly sets PYTHONSAFEPATH=1: preserved without -P.
+            proc_explicit = subprocess.run(
+                (str(relocated / "my-py-tool"), "keep"),
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "TMPDIR": str(tmp_path),
+                    "PYTHONSAFEPATH": "1",
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertSequenceEqual(
+                proc_explicit.stdout.strip().splitlines(),
+                (
+                    "flags=-S -s",
+                    "script=stage2.py",
+                    "PYTHONHOME=<UNSET>",
+                    "PYTHONPATH=<UNSET>",
+                    "PYTHONSAFEPATH=1",
+                    "_FX_UNSET_PYTHONSAFEPATH=<UNSET>",
+                    "args=keep",
+                ),
+            )
+
+    def test_normalized_compact_python_runtime_single_stage_shell_bootstrap_env(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            execroot = Path(tmp) / "execroot"
+            stage2_py = execroot / "pkg" / "stage2.py"
+            stage2_py.parent.mkdir(parents=True, exist_ok=True)
+            stage2_py.write_text("# stage2\n", encoding="utf-8")
+
+            # Simulate rules_python's 1-stage shell bootstrap: sets
+            # PYTHONSAFEPATH=1 (unless already set) and invokes python3 once
+            # directly on stage2.py.
+            rc, _, out_launcher, _ = _generate_compact_python_tool(
+                execroot,
+                entry_body=(
+                    "#!/bin/bash\n"
+                    "set -euo pipefail\n"
+                    'if [[ -z "${PYTHONSAFEPATH+x}" ]]; then\n'
+                    "  export PYTHONSAFEPATH=1\n"
+                    "fi\n"
+                    'exec "${RUNFILES_DIR}/compact_prebuilt_python/python3" "${RUNFILES_DIR}/_main/pkg/stage2.py" "$@"\n'
+                ),
+                extra_manifest_entries=(("_main/pkg/stage2.py", stage2_py),),
+            )
+            self.assertEqual(rc, 0)
+
+            proc_default = subprocess.run(
+                (str(out_launcher), "hello"),
+                env={"PATH": "/usr/bin:/bin", "PYTHONHOME": "/polluted"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertSequenceEqual(
+                proc_default.stdout.strip().splitlines(),
+                (
+                    "flags=-P -S -s",
+                    "script=stage2.py",
+                    "PYTHONHOME=<UNSET>",
+                    "PYTHONPATH=<UNSET>",
+                    "PYTHONSAFEPATH=<UNSET>",
+                    "_FX_UNSET_PYTHONSAFEPATH=<UNSET>",
+                    "args=hello",
+                ),
+            )
+
+            proc_empty_safepath = subprocess.run(
+                (str(out_launcher), "empty"),
+                env={"PATH": "/usr/bin:/bin", "PYTHONSAFEPATH": ""},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertSequenceEqual(
+                proc_empty_safepath.stdout.strip().splitlines(),
+                (
+                    "flags=-S -s",
+                    "script=stage2.py",
+                    "PYTHONHOME=<UNSET>",
+                    "PYTHONPATH=<UNSET>",
+                    "PYTHONSAFEPATH=",
+                    "_FX_UNSET_PYTHONSAFEPATH=<UNSET>",
+                    "args=empty",
+                ),
+            )
+
+    def test_non_python_entry_with_compact_python_in_runfiles_skips_safepath_handshake(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            execroot = Path(tmp) / "execroot"
+            helper_script = execroot / "pkg" / "helper.py"
+            helper_script.parent.mkdir(parents=True, exist_ok=True)
+            helper_script.write_text("# helper\n", encoding="utf-8")
+
+            py_helper_bin = execroot / "pkg" / "py_helper"
+            py_helper_bin.write_text(
+                "#!/bin/bash\n"
+                "set -euo pipefail\n"
+                'exec "${RUNFILES_DIR}/compact_prebuilt_python/python3" "${RUNFILES_DIR}/_main/pkg/helper.py" "$@"\n',
+                encoding="utf-8",
+            )
+            py_helper_bin.chmod(0o755)
+
+            # Shell entry point does not invoke compact_prebuilt_python/python3
+            # directly; instead it calls a helper staged in .bin/ via PATH.
+            rc, _, out_launcher, out_runtime = _generate_compact_python_tool(
+                execroot,
+                entry_name="my_shell_tool",
+                entry_body=(
+                    "#!/bin/bash\n"
+                    "set -euo pipefail\n"
+                    'echo "entry_handshake=${_FX_UNSET_PYTHONSAFEPATH-<UNSET>}"\n'
+                    'py-helper "$@"\n'
+                ),
+                extra_manifest_entries=(
+                    ("_main/pkg/helper.py", helper_script),
+                ),
+                runtime_tools={
+                    "py-helper": py_helper_bin.relative_to(execroot),
+                },
+            )
+            self.assertEqual(rc, 0)
+
+            self.assertNotIn(
+                "_FX_UNSET_PYTHONSAFEPATH",
+                out_launcher.read_text(encoding="utf-8"),
+            )
+            staged_repo = (
+                out_runtime
+                / "my_shell_tool.runfiles"
+                / "compact_prebuilt_python"
+            )
+            self.assertTrue((staged_repo / "bin" / "python3.14").is_file())
+            self.assertTrue((staged_repo / "lib" / "python314.zip").is_file())
+
+            proc = subprocess.run(
+                (str(out_launcher), "hi"),
+                env={"PATH": "/usr/bin:/bin", "PYTHONHOME": "/polluted"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertSequenceEqual(
+                proc.stdout.strip().splitlines(),
+                (
+                    "entry_handshake=<UNSET>",
+                    "flags=-S -s",
+                    "script=helper.py",
+                    "PYTHONHOME=<UNSET>",
+                    "PYTHONPATH=<UNSET>",
+                    "PYTHONSAFEPATH=<UNSET>",
+                    "_FX_UNSET_PYTHONSAFEPATH=<UNSET>",
+                    "args=hi",
+                ),
+            )
+
+            # Even if _FX_UNSET_PYTHONSAFEPATH=1 is present in the environment,
+            # invoking the wrapper with PYTHONSAFEPATH unset must not inject -P.
+            direct_wrapper = subprocess.run(
+                (
+                    str(staged_repo / "python3"),
+                    str(
+                        out_runtime
+                        / "my_shell_tool.runfiles"
+                        / "_main"
+                        / "pkg"
+                        / "helper.py"
+                    ),
+                    "direct",
+                ),
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "PYTHONHOME": "/polluted",
+                    "_FX_UNSET_PYTHONSAFEPATH": "1",
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertSequenceEqual(
+                direct_wrapper.stdout.strip().splitlines(),
+                (
+                    "flags=-S -s",
+                    "script=helper.py",
+                    "PYTHONHOME=<UNSET>",
+                    "PYTHONPATH=<UNSET>",
+                    "PYTHONSAFEPATH=<UNSET>",
+                    "_FX_UNSET_PYTHONSAFEPATH=1",
+                    "args=direct",
+                ),
             )
 
 
