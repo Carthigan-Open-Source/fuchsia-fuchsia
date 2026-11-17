@@ -185,7 +185,7 @@ To contribute a package to the Fuchsia API surface, follow the guidelines below:
 
 [packages]: /docs/concepts/packages/package.md
 [api-surface]: /docs/glossary/README.md#fuchsia-api-surface
-[idk]:/docs/development/idk/README.md
+[idk]: /docs/development/idk/README.md
 [promoting-api]: /docs/contribute/sdk/README.md#promoting-to-partner
 [sdk-fuchsia-package-gni]: /build/packages/sdk_fuchsia_package.gni
 [package-contents]: /docs/concepts/packages/package.md#structure-of-a-package

@@ -832,7 +832,23 @@ Steps:
 
 <section class="unmanaged-element-demo">
 <div>
-<img src="resources/0250_power_topology/unmanaged-element-example-1.png" alt="Diagram showing the first of four steps in a sequence demonstrating the behavior of a system when an unmanaged element changes power levels. From left to right, a directional arrow with the caption 'Lease fulfilled` points to the Active power level of the first element, Audio Processor. The Audio Processor power element has two power levels: Inactive and Active. It is currently operating at the Active power level. Directional arrows representing assertive dependencies connect from the Active power level on Audio Processor to the Active power level of the Input Stream power element and the High power level of the System Activity power element. The Input Stream power element has two power levels: Inactive and Active. The System Activity power element has two power levels: Low and High. A dashed directional arrow, representing a basic dependency, connects from the Active power level on Input Stream to the Disengaged power level on the only unmanaged element in the diagram, Mute Switch. Mute Switch has two power levels: Engaged and Disengaged and is currently operating at the Disengaged power level.">
+<img src="resources/0250_power_topology/unmanaged-element-example-1.png"
+     alt="Diagram showing the first of four steps in a sequence demonstrating
+     the behavior of a system when an unmanaged element changes power levels.
+     From left to right, a directional arrow with the caption 'Lease fulfilled'
+     points to the Active power level of the first element, Audio Processor.
+     The Audio Processor power element has two power levels: Inactive and
+     Active. It is currently operating at the Active power level. Directional
+     arrows representing assertive dependencies connect from the Active power
+     level on Audio Processor to the Active power level of the Input Stream
+     power element and the High power level of the System Activity power
+     element. The Input Stream power element has two power levels: Inactive and
+     Active. The System Activity power element has two power levels: Low and
+     High. A dashed directional arrow, representing a basic dependency,
+     connects from the Active power level on Input Stream to the Disengaged
+     power level on the only unmanaged element in the diagram, Mute Switch.
+     Mute Switch has two power levels: Engaged and Disengaged and is currently
+     operating at the Disengaged power level.">
 
 Initially, a lease on (Audio Processor, Active) holds all managed elements at
 elevated power levels.
@@ -1368,29 +1384,26 @@ Windows
 -   [Power Framework (PoFx) Driver
     Samples][windows-pofx-driver-samples]{:.external}
 
-<!-- Reference links. There isn't a good way to write these without triggering
-mdlint warnings; see https://fxbug.dev/340348535. -->
+[power-topology-design-doc]: https://docs.google.com/document/d/1i0-lralxeTL7cswMIlZ9Q-E-yXKhDvb5GtYDy8iRces "Power Topology Design Doc"
 
-[power-topology-design-doc]:https://docs.google.com/document/d/1i0-lralxeTL7cswMIlZ9Q-E-yXKhDvb5GtYDy8iRces "Power Topology Design Doc"
+[power-broker-design-doc]: https://docs.google.com/document/d/1lx6gg3qCfuq3xUSwW0N7c_XHm3Yndp8FSGfjInNRG6o "Power Broker Design Doc"
 
-[power-broker-design-doc]:https://docs.google.com/document/d/1lx6gg3qCfuq3xUSwW0N7c_XHm3Yndp8FSGfjInNRG6o "Power Broker Design Doc"
+[sag-design-doc]: https://docs.google.com/document/d/1U7GUGnox6DADZgfxd5bQoKgi8706G8LMPPx1VjKW7wg "System Activity Governor Design Doc"
 
-[sag-design-doc]:https://docs.google.com/document/d/1U7GUGnox6DADZgfxd5bQoKgi8706G8LMPPx1VjKW7wg "System Activity Governor Design Doc"
+[compatibility-proposal]: https://docs.google.com/document/d/1K3x7YI3OwotLdXtB0u5L6HWApOcMr6tM7HVlsBX_M9o "Power Element/Level Compatibility"
 
-[compatibility-proposal]:https://docs.google.com/document/d/1K3x7YI3OwotLdXtB0u5L6HWApOcMr6tM7HVlsBX_M9o "Power Element/Level Compatibility"
+[linux-device-pm-basics]: https://www.kernel.org/doc/html/v4.17/driver-api/pm/devices.html "Linux: Device Power Management Basics"
 
-[linux-device-pm-basics]:https://www.kernel.org/doc/html/v4.17/driver-api/pm/devices.html "Linux: Device Power Management Basics"
+[sysfs-power-interface]: https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-devices-power "Linux: sysfs Power Interface"
 
-[sysfs-power-interface]:https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-devices-power "Linux: sysfs Power Interface"
+[device-links]: https://www.kernel.org/doc/html/v4.13/driver-api/device_link.html "Linux: Device Links"
 
-[device-links]:https://www.kernel.org/doc/html/v4.13/driver-api/device_link.html "Linux: Device Links"
+[wysocki-talk]: https://www.youtube.com/watch?v=wvcM-Uf3DBU "Linux: Evolution of Suspend-to-Idle Support in the Linux Kernel"
 
-[wysocki-talk]:https://www.youtube.com/watch?v=wvcM-Uf3DBU "Linux: Evolution of Suspend-to-Idle Support in the Linux Kernel"
+[iokit-power]: https://developer.apple.com/library/archive/documentation/DeviceDrivers/Conceptual/IOKitFundamentals/PowerMgmt/PowerMgmt.html "Mac OS: Managing Power - IOKit Fundamentals"
 
-[iokit-power]:https://developer.apple.com/library/archive/documentation/DeviceDrivers/Conceptual/IOKitFundamentals/PowerMgmt/PowerMgmt.html "Mac OS: Managing Power - IOKit Fundamentals"
+[windows-pm-framework]: https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/overview-of-the-power-management-framework "Windows: Overview of the Power Management Framework"
 
-[windows-pm-framework]:https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/overview-of-the-power-management-framework "Windows: Overview of the Power Management Framework"
+[windows-device-power-states]: https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/device-power-states "Windows: Device Power States"
 
-[windows-device-power-states]:https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/device-power-states "Windows: Device Power States"
-
-[windows-pofx-driver-samples]:https://learn.microsoft.com/en-us/windows-hardware/drivers/samples/power-framework--pofx--driver-samples "Windows: Power Framework (PoFx) Driver Samples"
+[windows-pofx-driver-samples]: https://learn.microsoft.com/en-us/windows-hardware/drivers/samples/power-framework--pofx--driver-samples "Windows: Power Framework (PoFx) Driver Samples"

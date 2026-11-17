@@ -1452,7 +1452,7 @@ the concept of panel drivers. New FIDL interfaces will be thoroughly documented.
 [khadas-ts050]: https://www.khadas.com/product-page/ts050-touchscreen
 [lib-edid]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/graphics/display/lib/edid/;drc=db2e9dea6532726295faafa80ea9b192474be827
 [nelson-post-init-display-gpio]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/devices/board/drivers/nelson/post-init/display.cc;l=107-120;drc=3280cb7ce57dfed35b7153928895796070d3137a
-[ti-lp8556]:https://www.ti.com/product/LP8556
+[ti-lp8556]: https://www.ti.com/product/LP8556
 [ti-lp8556-panel-list]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/ui/backlight/drivers/ti-lp8556/ti-lp8556.cc;l=26-81;drc=9e83a23ee806ccb8686fa42891d69f10d8698684
 [vesa-standards]: https://vesa.org/vesa-standards/
 

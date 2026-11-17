@@ -172,7 +172,7 @@ search rather than CL in gerrit. -->
 [fidlc-schema]: /tools/fidl/fidlc/schema.json
 [fidlc-types-tests]: /tools/fidl/fidlc/tests/types_tests.cc
 [fidlgen-types]: /tools/fidl/lib/fidlgen/types.go
-[fidlgen-ir]:/tools/fidl/fidlgen_rust/codegen/ir.go
+[fidlgen-ir]: /tools/fidl/fidlgen_rust/codegen/ir.go
 [zircon-types-header]: https://fuchsia-review.googlesource.com/c/fuchsia/+/1181176/9/zircon/system/public/zircon/types.h
 [api-summary]: https://fuchsia-review.googlesource.com/c/fuchsia/+/1181176/9/sdk/history/16/zx.api_summary.json
 [gen-syscalls-toc]: https://fuchsia-review.googlesource.com/c/fuchsia/+/1181176/9/tools/docsgen/gen_syscalls_toc.py
