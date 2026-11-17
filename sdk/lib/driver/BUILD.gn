@@ -50,6 +50,8 @@ group("tests") {
     "platform-device/rust:tests",
     "power:tests",
     "power/cpp:tests",
+    "resource-vote/cpp:tests",
+    "resource-vote/rust:tests",
     "resource/rust:tests",
     "runtime/rust:tests",
   ]

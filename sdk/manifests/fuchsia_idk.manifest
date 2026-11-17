@@ -83,6 +83,7 @@ cc_source_library://pkg/driver_outgoing_cpp
 cc_source_library://pkg/driver_pci_cpp (unstable)
 cc_source_library://pkg/driver_platform_device_cpp (unstable)
 cc_source_library://pkg/driver_power_cpp (unstable)
+cc_source_library://pkg/driver_resource_vote_cpp (unstable)
 cc_source_library://pkg/driver_runtime
 cc_source_library://pkg/driver_runtime_cpp
 cc_source_library://pkg/driver_runtime_env

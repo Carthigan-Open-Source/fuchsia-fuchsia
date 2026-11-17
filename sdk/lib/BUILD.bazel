@@ -46,6 +46,7 @@ test_suite(
         "//sdk/lib/driver/mmio/rust:unittests",
         "//sdk/lib/driver/mmio/testing/rust:tests",
         "//sdk/lib/driver/mock-mmio/rust:unittests",
+        "//sdk/lib/driver/resource-vote/rust:tests",
         "//sdk/lib/driver/resource/rust:tests",
         "//sdk/lib/fdio/tests/getaddrinfo:getaddrinfo_tests",
         "//sdk/lib/fidl/cpp/tests/coding:fidl_cpp_natural_coding_tests",

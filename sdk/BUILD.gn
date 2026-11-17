@@ -746,6 +746,7 @@ sdk_molecule("core_cc_source_libraries") {
     "//sdk/lib/driver/pci/cpp:cpp_sdk",
     "//sdk/lib/driver/platform-device/cpp:cpp_sdk",
     "//sdk/lib/driver/power/cpp:cpp_sdk",
+    "//sdk/lib/driver/resource-vote/cpp:cpp_sdk",
     "//sdk/lib/driver/testing/cpp:cpp_sdk",
     "//sdk/lib/driver/testing/cpp:scoped_global_logger_sdk",
     "//sdk/lib/fidl/cpp:cpp_sdk",
