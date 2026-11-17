@@ -2207,7 +2207,7 @@ assembly_input_bundle(
         "eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/devices/radar/bin/radar-proxy:radar-proxy-with-injector",
+        "//src/devices/radar/bin/radar-proxy:radar-proxy-with-injector",
     ],
     core_shards = [
         "//src/devices/radar/bin/radar-proxy:meta/radar-proxy-with-injector.core_shard.cml",
@@ -2218,7 +2218,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "radar_proxy_without_injector",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/devices/radar/bin/radar-proxy:radar-proxy-without-injector",
+        "//src/devices/radar/bin/radar-proxy:radar-proxy-without-injector",
     ],
     core_shards = [
         "//src/devices/radar/bin/radar-proxy:meta/radar-proxy-without-injector.core_shard.cml",

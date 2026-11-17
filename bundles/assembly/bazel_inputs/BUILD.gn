@@ -819,11 +819,11 @@ group("development_support_tools_connectivity_thread") {
 }
 
 group("radar_proxy_with_injector") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/radar/bin/radar-proxy:radar-proxy-with-injector" ]
+  deps = []
 }
 
 group("radar_proxy_without_injector") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/radar/bin/radar-proxy:radar-proxy-without-injector" ]
+  deps = []
 }
 
 group("no_remote_feedback_id") {
