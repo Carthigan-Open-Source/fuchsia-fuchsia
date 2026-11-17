@@ -206,6 +206,7 @@ partner_idk_unstable_fidl_libraries_targets_list = [
   "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework",
   "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata",
   "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token",
+  "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf",
   "//sdk/fidl/fuchsia.hardware.adcimpl:fuchsia.hardware.adcimpl",
   "//sdk/fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata",
   "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume",

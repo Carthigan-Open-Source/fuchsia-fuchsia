@@ -209,6 +209,7 @@ fidl_library://fidl/fuchsia.driver.metadata (unstable)
 fidl_library://fidl/fuchsia.driver.registrar
 fidl_library://fidl/fuchsia.driver.test
 fidl_library://fidl/fuchsia.driver.token (unstable)
+fidl_library://fidl/fuchsia.ebpf (unstable)
 fidl_library://fidl/fuchsia.element
 fidl_library://fidl/fuchsia.factory
 fidl_library://fidl/fuchsia.factory.wlan

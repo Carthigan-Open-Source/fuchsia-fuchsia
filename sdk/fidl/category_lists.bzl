@@ -205,6 +205,7 @@ PARTNER_IDK_UNSTABLE_FIDL_LIBRARY_ATOMS_LIST = [
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_idk",
     "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_idk",
     "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_idk",
+    "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_idk",
     "//sdk/fidl/fuchsia.hardware.adcimpl:fuchsia.hardware.adcimpl_idk",
     "//sdk/fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_idk",
     "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_idk",
