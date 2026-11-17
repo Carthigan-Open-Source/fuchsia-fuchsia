@@ -878,10 +878,14 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             f"Commit subject {subject!r} does not follow '[bazel_migration][<subsystem>] //<migrated dir>' "
             "(or '[bazel_migration] //<migrated dir>' when there is no established subsystem, "
             "without trailing punctuation).",
-            f"Use '{pref_subj}'{alt_note} on a single unwrapped line <= 65 characters (without a trailing period). "
-            "When adding `[<subsystem>]` would push the full `//<dir>` path over 65 characters, omit `[<subsystem>]` "
-            "or abbreviate leading path segments as `//.../<suffix>` rather than wrapping `//<dir>` onto the next line. "
-            f"{hint}", severity="error")
+            f"Amend HEAD (`git commit --amend`) to use '{pref_subj}'{alt_note} on a single "
+            "unwrapped line <= 65 characters (without a trailing period). Planter preserves "
+            "`[bazel_migration] ...` subjects across turns (`[bazel] Migrate ...` is only "
+            "synthesized when no `[bazel_migration]` subject was present), so never dispute "
+            "`commit_subject_format`. When adding `[<subsystem>]` would push the full "
+            "`//<dir>` path over 65 characters, omit `[<subsystem>]` or abbreviate leading "
+            "path segments as `//.../<suffix>` rather than wrapping `//<dir>` onto the next "
+            f"line. {hint}", severity="error")
     elif len(subject) > 65:
         subj_tag = m_tag.group(1) if m_tag else (preferred_tags[0] if preferred_tags else "")
         over_untagged = f"[bazel_migration] //{first}"

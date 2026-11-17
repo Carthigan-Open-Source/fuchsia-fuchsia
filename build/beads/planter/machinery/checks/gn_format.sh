@@ -258,7 +258,7 @@ stale_prebuilt = bool(
     gn_bin
     and cipd_pkg
     and pinned_rev
-    and (upstream_gn_roll or not local_rev or not pinned_rev.startswith(local_rev))
+    and (not local_rev or not pinned_rev.startswith(local_rev))
 )
 
 check_gn_bin = gn_bin
@@ -292,7 +292,6 @@ findings = []
 # Report a stale local GN prebuilt binary (or unmerged origin/main GN roll) so local fx bazel2gn and shac match CQ.
 if gn_files and stale_prebuilt:
     target_file = gn_files[0]
-    rebase_prefix = "Run `git rebase origin/main`, update " if upstream_gn_roll else "Update "
     msg = (
         f"Local GN prebuilt '{gn_rel}' is at revision '{local_rev or 'unknown'}', "
         f"but manifests/jiri.lock (on {'origin/main' if upstream_gn_roll else 'HEAD'}) "
@@ -302,7 +301,7 @@ if gn_files and stale_prebuilt:
         "`verify_bazel2gn` in CQ."
     )
     rem = (
-        f"{rebase_prefix}the local GN prebuilt in place to match manifests/jiri.lock by running "
+        "Update the local GN prebuilt in place to match manifests/jiri.lock by running "
         f"`{cipd_update_cmd}`, then re-sync bazel2gn directories with `{b2g_sync_cmd}` "
         f"and format any hand-edited GN files with `{gn_rel} format <file>`."
     )
