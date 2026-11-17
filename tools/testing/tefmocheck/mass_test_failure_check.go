@@ -42,3 +42,7 @@ It's unlikely that any one test is to blame. Rather the device or OS probably ha
 func (c MassTestFailureCheck) FailureReason() string {
 	return fmt.Sprintf("More than %d tests failed.", c.MaxFailed)
 }
+
+func (c MassTestFailureCheck) Category() runtests.FailureCategory {
+	return runtests.CategorySystemOrTest
+}
