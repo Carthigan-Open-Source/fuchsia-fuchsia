@@ -82,6 +82,7 @@ STABLE_CC_SOURCE_LIBRARY_ATOMS = [
 UNSTABLE_CC_SOURCE_LIBRARY_ATOMS = [
     # buildifier: keep sorted
     "//sdk/lib/driver/fake-resource/cpp:cpp_idk",
+    "//sdk/lib/driver/pci/cpp:cpp_idk",
     "//sdk/lib/memory_barriers:memory_barriers_idk",
 ]
 
