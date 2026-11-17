@@ -6,6 +6,15 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "target_tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tests = [
+        "//tools/fidl/example-tester/example/cpp_wire:tests",
+        "//tools/fidl/example-tester/example/rust:tests",
+    ],
+)
+
 rustc_library(
     name = "example_tester",
     testonly = True,

@@ -17,6 +17,12 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "tests",
+    tests = [":fidl_example_tester_cpp_wire_tests"],
+    visibility = ["//tools/fidl/example-tester:__pkg__"],
+)
+
 fx_packaged_binary(
     name = "client_bin_packaged",
     binary = "//tools/fidl/example-tester/example/cpp_wire/client:bin",

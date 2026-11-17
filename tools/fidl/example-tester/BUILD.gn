@@ -5,10 +5,7 @@
 import("//build/bazel/bazel_test_suite.gni")
 
 bazel_test_suite("bazel_tests") {
-  target_tests = [
-    "//tools/fidl/example-tester/example/cpp_wire:fidl_example_tester_cpp_wire_tests",
-    "//tools/fidl/example-tester/example/rust:fidl_example_tester_rust_tests",
-  ]
+  target_tests = [ "//tools/fidl/example-tester:target_tests" ]
 }
 
 group("tests") {
