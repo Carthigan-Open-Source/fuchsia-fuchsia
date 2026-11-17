@@ -11,6 +11,12 @@ load(
     "//build/bazel/rules/packages:resources.bzl",
     "resource",
 )
+load(
+    "//build/config/rust/lints:lint_configs.bzl",
+    "CLIPPY_WARN_DEFAULT",
+    "CLIPPY_WARN_PRODUCTION",
+    "RUSTC_LINT_CONFIGS",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -30,55 +36,24 @@ resource(
 )
 
 # Bazel `lint_config` replaces the default lint configs instead of appending to
-# them like GN does, so the defaults from //build/config/rust/lints are spelled
-# out here. Kept as handwritten `config()` targets above the bazel2gn sentinel
-# in BUILD.gn because bazel2gn does not convert `rust_lint_config()`.
+# them like GN does, so the defaults from //build/config/rust/lints are merged
+# here. Kept as handwritten `config()` targets above the bazel2gn sentinel in
+# BUILD.gn because bazel2gn does not convert `rust_lint_config()`.
 #
 # Lints applied to all Starnix code, including tests: clippy_warn_default plus
 # the Starnix-specific lints.
 # @bazel2gn:skip
-_STARNIX_CLIPPY_TEST = {
-    "all": "allow",
-    "await_holding_lock": "warn",
-    "clear_with_drain": "warn",
-    "confusing_method_to_numeric_cast": "warn",
-    "correctness": "warn",
-    "expect_fun_call": "warn",
-    "fn_to_numeric_cast_with_truncation": "warn",
-    "into_iter_on_ref": "warn",
-    "large_enum_variant": "warn",
-    "large_futures": "warn",
-    "missing_safety_doc": "warn",
-    "or_fun_call": "warn",
-    "unnecessary_mut_passed": "warn",
+_STARNIX_CLIPPY_SHARED = {
     "wildcard_imports": "warn",
 }
 
+# @bazel2gn:skip
+_STARNIX_CLIPPY_TEST = CLIPPY_WARN_DEFAULT | _STARNIX_CLIPPY_SHARED
+
 # Lints applied to non-test Starnix code: additionally clippy_warn_production.
 # @bazel2gn:skip
-_STARNIX_CLIPPY_COMMON = _STARNIX_CLIPPY_TEST | {
-    "collection_is_never_read": "warn",
+_STARNIX_CLIPPY_COMMON = CLIPPY_WARN_PRODUCTION | _STARNIX_CLIPPY_SHARED | {
     "disallowed_types": "warn",
-    "needless_collect": "warn",
-    "perf": "warn",
-    "redundant_clone": "warn",
-    "set_contains_or_insert": "warn",
-    "unnecessary_lazy_evaluations": "warn",
-}
-
-# @bazel2gn:skip
-_STARNIX_RUSTC_LINTS = {
-    "deref_nullptr": "deny",
-    "invalid_value": "deny",
-    "mismatched_lifetime_syntaxes": "allow",
-    "missing_unsafe_on_extern": "warn",
-    "non_local_definitions": "allow",
-    "renamed_and_removed_lints": "allow",
-    "rustdoc::redundant_explicit_links": "allow",
-    "unknown_lints": "allow",
-    "unsafe_attr_outside_unsafe": "warn",
-    "unused_crate_dependencies": "warn",
-    "unused_must_use": "deny",
 }
 
 # @bazel2gn:skip
@@ -90,7 +65,7 @@ rust_lint_config(
             "undocumented_unsafe_blocks": "warn",
         },
     }),
-    rustc = _STARNIX_RUSTC_LINTS,
+    rustc = RUSTC_LINT_CONFIGS,
     visibility = [
         "//src/starnix:__subpackages__",
         "//vendor/google:__subpackages__",
@@ -111,7 +86,7 @@ rust_lint_config(
             "undocumented_unsafe_blocks": "warn",
         },
     }),
-    rustc = _STARNIX_RUSTC_LINTS,
+    rustc = RUSTC_LINT_CONFIGS,
     visibility = [
         "//src/starnix:__subpackages__",
         "//vendor/google:__subpackages__",
