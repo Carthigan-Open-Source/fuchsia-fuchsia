@@ -78,6 +78,7 @@ group("tests") {
     "//src/developer/ffx/plugins/test",
     "//src/developer/ffx/plugins/trace",
     "//src/developer/ffx/plugins/wlan",
+    "driver",
     "echo",
     "efi",
     "monitor",
@@ -90,10 +91,6 @@ group("tests") {
   foreach(tool, _tools - _bazel_tested_tools) {
     deps += [ "$tool:tests" ]
   }
-
-  # Playground is experimental so it's not in _tools but we still want to run
-  # the tests.
-  deps += [ "playground:tests" ]
 }
 
 group("host_tests") {

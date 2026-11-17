@@ -147,6 +147,7 @@ _NON_BUILD_FFX_TOOLS_ATOMS_REQUIRED_BY_BAZEL_SDK = [
     # buildifier: keep sorted
     "//src/developer/ffx/plugins/product:ffx_product_tool_idk",
     "//src/developer/ffx/plugins/product_bundle:ffx_product_bundle_tool_idk",
+    "//src/developer/ffx/tools/driver:ffx_driver_tool_idk",
 ]
 
 NON_BUILD_FFX_TOOLS_ATOMS = _NON_BUILD_FFX_TOOLS_ATOMS_REQUIRED_BY_BAZEL_SDK + [
