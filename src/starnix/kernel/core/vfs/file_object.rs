@@ -2195,6 +2195,10 @@ impl FileObject {
         if prot_flags.contains(ProtectionFlags::EXEC) && !self.can_exec() {
             return error!(EPERM);
         }
+        // Only anonymous mappings can grow down.
+        if options.contains(MappingOptions::GROWSDOWN) {
+            return error!(EINVAL);
+        }
         self.ops().mmap(self, current_task, addr, memory_offset, length, prot_flags, options)
     }
 

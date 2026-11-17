@@ -49,6 +49,14 @@ constexpr size_t PAGE_SIZE = 0x1000;
 #define MREMAP_DONTUNMAP 4
 #endif
 
+#ifndef MAP_SHARED_VALIDATE
+#define MAP_SHARED_VALIDATE 0x03
+#endif
+
+#ifndef MAP_SYNC
+#define MAP_SYNC 0x080000
+#endif
+
 namespace {
 
 #if __x86_64__
@@ -1679,6 +1687,137 @@ TEST_F(MapGrowsdownTest, PartialZeroBelowGrowsdown) {
 
   kill(child, SIGKILL);
   EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(MmapTest, MapGrowsdownPrivateAnonymousSucceeds) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN, -1, 0),
+              SyscallResultIsOk());
+}
+
+TEST(MmapTest, MapGrowsdownSharedAnonymousFails) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  ASSERT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                            MAP_SHARED | MAP_ANONYMOUS, -1, 0),
+              SyscallResultIsOk());
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                            MAP_SHARED | MAP_ANONYMOUS | MAP_GROWSDOWN, -1, 0),
+              SyscallResultIsErrno(EINVAL));
+}
+
+TEST(MmapTest, MapGrowsdownSharedValidateAnonymousFails) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                            MAP_SHARED_VALIDATE | MAP_ANONYMOUS, -1, 0),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(
+      test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                    MAP_SHARED_VALIDATE | MAP_ANONYMOUS | MAP_GROWSDOWN, -1, 0),
+      SyscallResultIsErrno(EINVAL));
+}
+
+// Files of different types that support `mmap()`, each one page long.
+class MappableFiles {
+ public:
+  // Creates the files. Call with `ASSERT_NO_FATAL_FAILURE`.
+  void Create() {
+    const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+    memfd_.reset(test_helper::MemFdCreate("mappable_files", 0));
+    ASSERT_TRUE(memfd_.is_valid()) << strerror(errno);
+    ASSERT_THAT(ftruncate(memfd_.get(), static_cast<off_t>(page_size)), SyscallSucceeds());
+
+    ASSERT_TRUE(temp_file_.is_valid());
+    ASSERT_THAT(ftruncate(temp_file_.fd(), static_cast<off_t>(page_size)), SyscallSucceeds());
+
+    dev_zero_.reset(open("/dev/zero", O_RDWR));
+    ASSERT_TRUE(dev_zero_.is_valid()) << strerror(errno);
+  }
+
+  // Returns the files' descriptors, labeled for `SCOPED_TRACE`.
+  std::vector<std::pair<const char*, int>> fds() const {
+    return {
+        {"memfd", memfd_.get()}, {"temp file", temp_file_.fd()}, {"/dev/zero", dev_zero_.get()}};
+  }
+
+  const test_helper::ScopedTempFD& temp_file() const { return temp_file_; }
+
+ private:
+  fbl::unique_fd memfd_;
+  test_helper::ScopedTempFD temp_file_;
+  fbl::unique_fd dev_zero_;
+};
+
+// Checks that `type` mappings of `MappableFiles` succeed, but fail with `MAP_GROWSDOWN`.
+void ExpectFileBackedMapGrowsdownFails(int type) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  MappableFiles files;
+  ASSERT_NO_FATAL_FAILURE(files.Create());
+
+  for (const auto& [label, fd] : files.fds()) {
+    SCOPED_TRACE(label);
+    EXPECT_THAT(
+        test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE, type, fd, 0),
+        SyscallResultIsOk());
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                              type | MAP_GROWSDOWN, fd, 0),
+                SyscallResultIsErrno(EINVAL));
+  }
+}
+
+TEST(MmapTest, MapGrowsdownSharedFileBackedFails) {
+  ASSERT_NO_FATAL_FAILURE(ExpectFileBackedMapGrowsdownFails(MAP_SHARED));
+}
+
+TEST(MmapTest, MapGrowsdownSharedValidateFileBackedFails) {
+  ASSERT_NO_FATAL_FAILURE(ExpectFileBackedMapGrowsdownFails(MAP_SHARED_VALIDATE));
+}
+
+TEST(MmapTest, MapGrowsdownPrivateFileBackedFails) {
+  ASSERT_NO_FATAL_FAILURE(ExpectFileBackedMapGrowsdownFails(MAP_PRIVATE));
+}
+
+TEST(MmapTest, MapGrowsdownReadOnlyFileChecksAccessFirst) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  MappableFiles files;
+  ASSERT_NO_FATAL_FAILURE(files.Create());
+
+  fbl::unique_fd ro_fd(open(files.temp_file().name().c_str(), O_RDONLY));
+  ASSERT_TRUE(ro_fd.is_valid()) << strerror(errno);
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                            MAP_SHARED | MAP_GROWSDOWN, ro_fd.get(), 0),
+              SyscallResultIsErrno(EACCES));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ,
+                                            MAP_SHARED | MAP_GROWSDOWN, ro_fd.get(), 0),
+              SyscallResultIsErrno(EINVAL));
+}
+
+TEST(MmapTest, SharedValidateUnsupportedFlagErrorPrecedence) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  MappableFiles files;
+  ASSERT_NO_FATAL_FAILURE(files.Create());
+  const int memfd = files.fds()[0].second;
+  constexpr int kUnsupportedFlags = MAP_SHARED_VALIDATE | MAP_SYNC;
+
+  // An unsupported flag is only reported once the other arguments are valid.
+  EXPECT_THAT(
+      test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, kUnsupportedFlags, -1, 0),
+      SyscallResultIsErrno(EBADF));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ,
+                                            kUnsupportedFlags | MAP_ANONYMOUS, -1, 0),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ,
+                                            (kUnsupportedFlags & ~MAP_TYPE) | 0x07, memfd, 0),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, 0, PROT_READ, kUnsupportedFlags, memfd, 0),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(
+      test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, kUnsupportedFlags, memfd, 1),
+      SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(
+      test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, kUnsupportedFlags, memfd, 0),
+      SyscallResultIsErrno(EOPNOTSUPP));
 }
 
 TEST(Mprotect, ProtGrowsdownOnNonGrowsdownMapping) {

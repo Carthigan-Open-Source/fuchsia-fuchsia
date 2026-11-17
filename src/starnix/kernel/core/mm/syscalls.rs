@@ -32,8 +32,8 @@ use starnix_uapi::{
     FUTEX_TRYLOCK_PI, FUTEX_UNLOCK_PI, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAIT_REQUEUE_PI,
     FUTEX_WAKE, FUTEX_WAKE_BITSET, FUTEX_WAKE_OP, MAP_ANONYMOUS, MAP_DENYWRITE, MAP_FIXED,
     MAP_FIXED_NOREPLACE, MAP_GROWSDOWN, MAP_LOCKED, MAP_NORESERVE, MAP_POPULATE, MAP_PRIVATE,
-    MAP_SHARED, MAP_SHARED_VALIDATE, MAP_STACK, PROT_EXEC, errno, error, robust_list_head, tid_t,
-    uapi,
+    MAP_SHARED, MAP_SHARED_VALIDATE, MAP_STACK, MAP_TYPE, PROT_EXEC, errno, error,
+    robust_list_head, tid_t, uapi,
 };
 use zx;
 
@@ -101,27 +101,6 @@ pub fn do_mmap(
         errno!(EINVAL)
     })?;
 
-    let valid_flags: u32 = get_valid_platform_mmap_flags()
-        | MAP_PRIVATE
-        | MAP_SHARED
-        | MAP_SHARED_VALIDATE
-        | MAP_ANONYMOUS
-        | MAP_FIXED
-        | MAP_FIXED_NOREPLACE
-        | MAP_POPULATE
-        | MAP_NORESERVE
-        | MAP_STACK
-        | MAP_DENYWRITE
-        | MAP_GROWSDOWN
-        | MAP_LOCKED;
-    if flags & !valid_flags != 0 {
-        if flags & MAP_SHARED_VALIDATE != 0 {
-            return error!(EOPNOTSUPP);
-        }
-        track_stub!(TODO("https://fxbug.dev/322873638"), "mmap check flags", flags);
-        return error!(EINVAL);
-    }
-
     let file = if flags & MAP_ANONYMOUS != 0 {
         None
     } else {
@@ -140,15 +119,45 @@ pub fn do_mmap(
         prot_flags |= ProtectionFlags::EXEC;
     }
 
-    if flags & (MAP_PRIVATE | MAP_SHARED) == 0
-        || flags & (MAP_PRIVATE | MAP_SHARED) == MAP_PRIVATE | MAP_SHARED
-    {
+    let map_type = flags & MAP_TYPE;
+    if !matches!(map_type, MAP_PRIVATE | MAP_SHARED | MAP_SHARED_VALIDATE) {
+        return error!(EINVAL);
+    }
+    // `MAP_SHARED_VALIDATE` is only accepted for file-backed mappings.
+    if map_type == MAP_SHARED_VALIDATE && file.is_none() {
+        return error!(EINVAL);
+    }
+    // `MAP_GROWSDOWN` is only allowed for private anonymous mappings. File-backed mappings with
+    // `MAP_GROWSDOWN` are rejected in `FileObject::mmap()`, after file access checks.
+    if flags & MAP_GROWSDOWN != 0 && file.is_none() && map_type != MAP_PRIVATE {
         return error!(EINVAL);
     }
     if length == 0 {
         return error!(EINVAL);
     }
     if offset % *PAGE_SIZE != 0 {
+        return error!(EINVAL);
+    }
+
+    // Unsupported flags are only reported once the other arguments have been validated.
+    let valid_flags: u32 = get_valid_platform_mmap_flags()
+        | MAP_PRIVATE
+        | MAP_SHARED
+        | MAP_SHARED_VALIDATE
+        | MAP_ANONYMOUS
+        | MAP_FIXED
+        | MAP_FIXED_NOREPLACE
+        | MAP_POPULATE
+        | MAP_NORESERVE
+        | MAP_STACK
+        | MAP_DENYWRITE
+        | MAP_GROWSDOWN
+        | MAP_LOCKED;
+    if flags & !valid_flags != 0 {
+        if map_type == MAP_SHARED_VALIDATE {
+            return error!(EOPNOTSUPP);
+        }
+        track_stub!(TODO("https://fxbug.dev/322873638"), "mmap check flags", flags);
         return error!(EINVAL);
     }
 
@@ -975,6 +984,30 @@ mod tests {
                     panic!("mmap with fixed_noreplace collision failed: {result:?}");
                 }
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mmap_growsdown_requires_private_mapping() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mmap_anonymous = |flags| {
+                do_mmap(
+                    &current_task,
+                    UserAddress::default(),
+                    page_size,
+                    PROT_READ,
+                    flags | MAP_ANONYMOUS,
+                    FdNumber::from_raw(-1),
+                    0,
+                )
+            };
+
+            assert!(mmap_anonymous(MAP_PRIVATE | MAP_GROWSDOWN).is_ok());
+            assert_eq!(mmap_anonymous(MAP_SHARED | MAP_GROWSDOWN), error!(EINVAL));
+            assert_eq!(mmap_anonymous(MAP_SHARED_VALIDATE), error!(EINVAL));
+            assert_eq!(mmap_anonymous(MAP_SHARED_VALIDATE | MAP_GROWSDOWN), error!(EINVAL));
         })
         .await;
     }

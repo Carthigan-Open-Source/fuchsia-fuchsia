@@ -3064,8 +3064,10 @@ impl MemoryManagerState {
             // access.
             return Ok(false);
         }
-        if !mapping_to_grow.flags().contains(MappingFlags::ANONYMOUS) {
-            // Currently, we only grow anonymous mappings.
+        if !mapping_to_grow.flags().contains(MappingFlags::ANONYMOUS)
+            || mapping_to_grow.flags().contains(MappingFlags::SHARED)
+        {
+            // Only private anonymous mappings can grow.
             return Ok(false);
         }
         let low_addr = (addr - (addr.ptr() as u64 % *PAGE_SIZE))?;
