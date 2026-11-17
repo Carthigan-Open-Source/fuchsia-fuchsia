@@ -32,16 +32,17 @@ import call_graph  # pylint: disable=wrong-import-position
 import stack_estimator  # pylint: disable=wrong-import-position
 
 _DESCRIPTION = """\
-Check that no entry point of a linked ELF file can use more stack than a
-budget.
+Estimate the stack usage of the entry points of a linked ELF file, and
+optionally check that none can use more stack than a budget.
 
 The file must be compiled with -fexperimental-call-graph-section and
--fstack-size-section. Its entry points are the defined function symbols
-in its dynamic symbol table, e.g. the exported functions of a shared
-library, plus the functions in its symbol table whose names match an
-entry_points pattern of the policy, e.g. alternate entry points that the
-kernel patches in. The maximum stack usage of each is estimated by
-//scripts/clang/stack_size_estimator from the call graph section.
+-fstack-size-section. Its entry points are the ELF header entry point
+(if any), the defined function symbols in its dynamic symbol table, e.g.
+the exported functions of a shared library, plus the functions in its
+symbol table whose names match an entry_points pattern of the policy,
+e.g. alternate entry points that the kernel patches in. The maximum
+stack usage of each is estimated by //scripts/clang/stack_size_estimator
+from the call graph section.
 """
 
 _EPILOG = """\
@@ -64,19 +65,22 @@ the function must call nothing at all. Naming a function that is not an
 entry point is an error. exclude_functions are functions asserted to be
 unreachable in this file, such as a panic path that never returns, which
 the estimate leaves out along with the calls to them, in the form of the
-estimator's own configuration: names, or objects with an address.
+estimator's own configuration: names or objects with an address. Every
+key is optional, and so is the policy.
 
-Every entry point must have call graph information, and its estimate
-must not be a lower bound: it is an error if the entry point reaches
-recursion, a function without a stack size entry, an indirect call whose
-targets are unknown, or a call to a function without call graph
-information.
+With a budget (max_stack_usage or a limit), every entry point must have
+call graph information, and its estimate must not be a lower bound: it
+is an error if the entry point reaches recursion, a function without a
+stack size entry, an indirect call whose targets are unknown, or a call
+to a function without call graph information. Without one, nothing is
+enforced: the report just states what is known.
 
 The report written with --output is JSON:
 
   {
     "elf_file": "...",
     "max_stack_usage": 512,
+    "call_frame_overhead": 8,
     "entry_functions": [
       {
         "entry_function": "_zx_channel_call",
@@ -84,6 +88,7 @@ The report written with --output is JSON:
         "names": ["_zx_channel_call", "zx_channel_call"],
         "limit": 512,
         "max_stack_usage": 48,
+        "stack_usage_expression": "48",
         "max_stack_path": [{"name": "...", "address": 0, "stack": 0}],
         "is_lower_bound": true,
         "lower_bound_reasons": ["..."]
@@ -91,6 +96,12 @@ The report written with --output is JSON:
     ],
     "error_report": "..."
   }
+
+max_stack_usage and limit are present when there is a budget. The stack
+of each frame of max_stack_path excludes the call_frame_overhead, which
+max_stack_usage counts once per frame, and is null when it is unknown.
+Without --output, the script prints the report as text to stdout, for
+use by hand.
 
 A violation fails the script, and the report then has an error_report:
 the text that the script prints, which lists every violation. For an
@@ -120,7 +131,7 @@ _POLICY_SHAPE: dict[str, Any] = {
 class Policy:
     """What the check requires of the entry points."""
 
-    max_stack_usage: int
+    max_stack_usage: int | None = None
     entry_point_patterns: list[str] = field(default_factory=list)
     limits: dict[str, int] = field(default_factory=dict)
     leaves: set[str] = field(default_factory=set)
@@ -130,13 +141,11 @@ class Policy:
     def from_config(cls, config: Any) -> "Policy":
         """Parses a policy file; ValueError names what is wrong with it."""
         call_graph.check_shape(config, _POLICY_SHAPE, "policy")
-        if "max_stack_usage" not in config:
-            raise ValueError("policy: max_stack_usage is required")
         limits = config.get("limits", {})
         for name, limit in limits.items():
             call_graph.check_shape(limit, int, f"policy.limits.{name}")
         return cls(
-            max_stack_usage=config["max_stack_usage"],
+            max_stack_usage=config.get("max_stack_usage"),
             entry_point_patterns=config.get("entry_points", []),
             limits=dict(limits),
             leaves=set(config.get("leaves", [])),
@@ -254,23 +263,37 @@ def _callees(estimate: Json, address: int) -> list[str]:
     return callees
 
 
-def check_stack_sizes(
-    data: Json, policy: Policy
-) -> tuple[list[str], list[Json]]:
+def _format_frame(frame: Json) -> str:
+    """
+    Formats a frame of a max stack path: its stack size, the function's
+    name, and its address as symbolizer markup.
+    """
+    stack = "unknown" if frame["stack"] is None else frame["stack"]
+    return f"{stack!s:>6} {frame['name']} " + call_graph.markup_pc(
+        frame["address"]
+    )
+
+
+def check_stack_sizes(data: Json, policy: Policy) -> tuple[list[str], Json]:
     """
     Checks the entry points of the file described by the llvm-readelf JSON
     output data against the policy.
 
-    Returns the errors, and a report entry for each entry point.
+    Returns the errors, and the report: the call frame overhead that the
+    estimates count per frame, and an entry for each entry point.
     """
     exported = call_graph.function_symbols(data.get("DynamicSymbols", []))
     defined = call_graph.function_symbols(data.get("Symbols", []))
     for address, exported_names in exported.items():
         defined.setdefault(address, set()).update(exported_names)
 
-    # The entry points are the exported functions, and the functions that
-    # the policy names.
+    # The entry points are the ELF header entry point (if any), the
+    # exported functions, and the functions that the policy names.
     roots = {address: set(names) for address, names in exported.items()}
+    elf_entry = call_graph.get_elf_entry_point(data)
+    if elf_entry is not None:
+        defined.setdefault(elf_entry, {hex(elf_entry)})
+        roots.setdefault(elf_entry, set()).update(defined[elf_entry])
     for address, defined_names in defined.items():
         if any(policy.is_entry_point(name) for name in defined_names):
             roots.setdefault(address, set()).update(defined_names)
@@ -302,7 +325,7 @@ def check_stack_sizes(
         data,
     )
 
-    report = []
+    entries = []
     for result in estimate["entry_functions"]:
         address = result["address"]
         names = sorted(defined[address])
@@ -322,30 +345,28 @@ def check_stack_sizes(
                 + ", ".join(f"{n}={l}" for n, l in sorted(limits.items()))
             )
         limit = min(limits.values(), default=policy.max_stack_usage)
-        entry["limit"] = limit
+        if limit is not None:
+            entry["limit"] = limit
         leaf = bool(policy.leaves.intersection(names))
 
         if "error" in result:
             # The function has no call graph information, e.g. it is
             # written in assembly that doesn't emit the section.
-            errors.append(f"{entry_function} has no call graph information")
-            report.append(entry)
+            if limit is not None or leaf:
+                errors.append(f"{entry_function} has no call graph information")
+            entries.append(entry)
             continue
 
         usage = result["max_stack_usage"]
         entry["max_stack_usage"] = usage
+        entry["stack_usage_expression"] = result["stack_usage_expression"]
         entry["max_stack_path"] = result["max_stack_path"]
         entry["is_lower_bound"] = result["is_lower_bound"]
         reasons = _lower_bound_reasons(estimate, result, defined)
         entry["lower_bound_reasons"] = reasons
-        report.append(entry)
+        entries.append(entry)
 
-        if usage > limit:
-            frames = [
-                f"    {frame['stack']!s:>6} {frame['name']} "
-                + call_graph.markup_pc(frame["address"])
-                for frame in result["max_stack_path"]
-            ]
+        if limit is not None and usage > limit:
             overhead = estimate["call_frame_overhead"]
             detail = f" plus {overhead} bytes per call" if overhead else ""
             errors.append(
@@ -354,10 +375,13 @@ def check_stack_sizes(
                         f"{entry_function}: max stack usage {usage} exceeds "
                         f"{limit} (frames{detail}):"
                     ]
-                    + frames
+                    + [
+                        "    " + _format_frame(frame)
+                        for frame in result["max_stack_path"]
+                    ]
                 )
             )
-        if reasons:
+        if limit is not None and reasons:
             errors.append(
                 f"{entry_function}: the max stack usage {usage} is only a "
                 "lower bound: " + "; ".join(reasons)
@@ -369,7 +393,48 @@ def check_stack_sizes(
                     f"{entry_function} must be a leaf, but calls "
                     + ", ".join(callees)
                 )
+    report = {
+        "call_frame_overhead": estimate["call_frame_overhead"],
+        "entry_functions": entries,
+    }
     return errors, report
+
+
+def format_text_report(report: Json, markup_context: list[str]) -> str:
+    """
+    Formats the report for a reader, preceded by markup_context, which is
+    call_graph.symbolizer_markup_context(data), so that a markup filter can
+    resolve the functions on the max stack paths to source locations.
+    """
+    lines = list(markup_context)
+    overhead = report["call_frame_overhead"]
+    overhead_note = f" (+ {overhead} bytes per call)" if overhead else ""
+    for entry in report["entry_functions"]:
+        name = f"{entry['entry_function']} ({entry['address']:#x})"
+        if "max_stack_usage" not in entry:
+            lines.append(f"{name}: no call graph information")
+            continue
+        lines.append(f"{name}:")
+        lines.append(f"  stack usage: {entry['stack_usage_expression']}")
+        if entry["is_lower_bound"]:
+            lines.append(
+                f"  known stack usage: {entry['max_stack_usage']} bytes "
+                "(lower bound)"
+            )
+            lines.extend(
+                f"  reason: {reason}" for reason in entry["lower_bound_reasons"]
+            )
+        path = entry["max_stack_path"]
+        bound_note = (
+            " (at least; a frame size is unknown)"
+            if any(frame["stack"] is None for frame in path)
+            else ""
+        )
+        lines.append(f"  max stack path{overhead_note}{bound_note}:")
+        lines.extend("    " + _format_frame(frame) for frame in path)
+    if not report["entry_functions"]:
+        lines.append("no entry points")
+    return "\n".join(lines)
 
 
 def format_error_report(
@@ -377,7 +442,7 @@ def format_error_report(
     errors: list[str],
     policy: Policy,
     markup_context: list[str],
-    output: Path,
+    output: Path | None,
 ) -> str:
     """
     Formats the errors for a reader, preceded by markup_context, which is
@@ -385,17 +450,19 @@ def format_error_report(
     resolve the functions in the errors to source locations.
     """
     lines = list(markup_context)
+    detail = f" (see {output})" if output is not None else ""
     lines.append(
-        f"{elf_file}: {len(errors)} stack size check error(s) (see {output}):"
+        f"{elf_file}: {len(errors)} stack size check error(s){detail}:"
     )
     lines.extend(f"  {error}" for error in errors)
-    lines.append(
-        f"""\
+    if policy.max_stack_usage is not None:
+        lines.append(
+            f"""\
 The budget is {policy.max_stack_usage} bytes per entry point. Either reduce
 the stack usage, or raise the budget in the policy that the build passes to
 this script, if the new usage is acceptable to the callers that the budget
 documents."""
-    )
+        )
     return "\n".join(lines)
 
 
@@ -405,29 +472,32 @@ def main() -> int:
         epilog=_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument(
+    input_group = parser.add_mutually_exclusive_group(required=True)
+    input_group.add_argument(
         "--rspfile",
         type=Path,
-        required=True,
         help="Response file naming the linked ELF file to check",
+    )
+    input_group.add_argument(
+        "--elf",
+        type=Path,
+        help="Linked ELF file to check",
     )
     parser.add_argument(
         "--config",
         type=Path,
-        required=True,
         help="Policy JSON file (see below)",
     )
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
-        required=True,
-        help="JSON report to write (see below)",
+        help="JSON report to write (see below); "
+        "without it, the report is printed as text",
     )
     parser.add_argument(
         "--depfile",
         type=Path,
-        required=True,
         help="Depfile to write for --output",
     )
     parser.add_argument(
@@ -438,37 +508,46 @@ def main() -> int:
     )
     args = parser.parse_args()
     [readelf] = args.readelf
+    if args.depfile is not None and args.output is None:
+        parser.error("--depfile requires --output")
 
     try:
-        elf_file = linked_file(args.rspfile)
-        inputs = [readelf, elf_file, args.rspfile, args.config]
-        deps = " ".join(str(f) for f in inputs)
-        args.depfile.write_text(f"{args.output}: {deps}\n")
-        with open(args.config) as f:
-            policy = Policy.from_config(json.load(f))
+        if args.elf is not None:
+            elf_file = args.elf
+        else:
+            elf_file = linked_file(args.rspfile)
+        if args.depfile is not None:
+            inputs = [readelf, elf_file]
+            inputs += [f for f in (args.rspfile, args.config) if f is not None]
+            deps = " ".join(str(f) for f in inputs)
+            args.depfile.write_text(f"{args.output}: {deps}\n")
+        policy = Policy()
+        if args.config is not None:
+            with open(args.config) as f:
+                policy = Policy.from_config(json.load(f))
         data = read_elf(readelf, elf_file)
         errors, report = check_stack_sizes(data, policy)
     except ValueError as e:
         print(f"{sys.argv[0]}: {e}", file=sys.stderr)
         return 1
-    output: Json = {
-        "elf_file": str(elf_file),
-        "max_stack_usage": policy.max_stack_usage,
-        "entry_functions": report,
-    }
+    markup_context = call_graph.symbolizer_markup_context(data)
     error_report = None
     if errors:
         error_report = format_error_report(
-            elf_file,
-            errors,
-            policy,
-            call_graph.symbolizer_markup_context(data),
-            args.output,
+            elf_file, errors, policy, markup_context, args.output
         )
-        output["error_report"] = error_report
-    with open(args.output, "w") as f:
-        json.dump(output, f, indent=2)
-        f.write("\n")
+    if args.output is None:
+        print(format_text_report(report, markup_context))
+    else:
+        output: Json = {"elf_file": str(elf_file)}
+        if policy.max_stack_usage is not None:
+            output["max_stack_usage"] = policy.max_stack_usage
+        output.update(report)
+        if error_report is not None:
+            output["error_report"] = error_report
+        with open(args.output, "w") as f:
+            json.dump(output, f, indent=2)
+            f.write("\n")
     if error_report is not None:
         print(error_report, file=sys.stderr)
         return 1

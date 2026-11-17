@@ -152,8 +152,11 @@ def _policy(max_stack_usage: int = 64, **kwargs: Any) -> Policy:
 def _check(
     policy: Policy, data: dict[str, Any] = READELF_DATA
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """Checks data against policy; the entries are keyed by entry point."""
     errors, report = verify_stack_sizes.check_stack_sizes(data, policy)
-    return errors, {entry["entry_function"]: entry for entry in report}
+    return errors, {
+        entry["entry_function"]: entry for entry in report["entry_functions"]
+    }
 
 
 class TestCheckStackSizes(unittest.TestCase):
@@ -177,6 +180,7 @@ class TestCheckStackSizes(unittest.TestCase):
         self.assertEqual(wait["names"], ["VDSO_zx_wait", "_zx_wait", "zx_wait"])
         self.assertEqual(wait["limit"], 64)
         self.assertEqual(wait["max_stack_usage"], 32)
+        self.assertEqual(wait["stack_usage_expression"], "32")
         self.assertEqual(
             wait["max_stack_path"],
             [
@@ -188,6 +192,7 @@ class TestCheckStackSizes(unittest.TestCase):
         self.assertEqual(wait["lower_bound_reasons"], [])
         time = report["_zx_time"]
         self.assertEqual(time["max_stack_usage"], 64)
+        self.assertEqual(time["stack_usage_expression"], "64")
         self.assertFalse(time["is_lower_bound"])
         self.assertEqual(time["lower_bound_reasons"], [])
         self.assertEqual(report["CODE_time_via_kernel"]["max_stack_usage"], 24)
@@ -339,9 +344,11 @@ class TestCheckStackSizes(unittest.TestCase):
             policy.exclude_functions, ["panic", {"address": 0x2000}]
         )
         self.assertEqual(Policy.from_config({"max_stack_usage": 8}), Policy(8))
+        # Everything is optional: an empty policy enforces nothing.
+        self.assertEqual(Policy.from_config({}), Policy())
+        self.assertIsNone(Policy().max_stack_usage)
         # A malformed policy is an error that names the problem.
         for config, problem in (
-            ({}, "policy: max_stack_usage is required"),
             (
                 {"max_stack_usage": "512"},
                 "policy.max_stack_usage: expected int",
@@ -407,6 +414,152 @@ class TestCheckStackSizes(unittest.TestCase):
         self.assertEqual(lines[4], "        16 _zx_time {{{pc:0x1010}}}")
         self.assertEqual(lines[5], "        48 helper {{{pc:0x2000}}}")
         self.assertTrue(lines[6].startswith("The budget is 63 bytes"))
+        # By hand, without a report file, and without a budget, e.g. for a
+        # leaf violation: no report to see, no budget to raise.
+        errors, _ = _check(Policy(leaves={"zx_time"}))
+        text = verify_stack_sizes.format_error_report(
+            Path("libzircon.so"), errors, Policy(leaves={"zx_time"}), [], None
+        )
+        self.assertEqual(
+            text.split("\n"),
+            [
+                "libzircon.so: 1 stack size check error(s):",
+                "  _zx_time must be a leaf, but calls helper",
+            ],
+        )
+
+    def test_without_budget(self) -> None:
+        # Without a budget nothing is enforced, not even call graph
+        # information for every entry point: the report just states what
+        # is known, and the entries have no limit.
+        errors, report = _check(Policy(), READELF_DATA_WITHOUT_ASSEMBLY_INFO)
+        self.assertEqual(errors, [])
+        wait = report["_zx_wait"]
+        self.assertNotIn("limit", wait)
+        self.assertTrue(wait["is_lower_bound"])
+        self.assertEqual(
+            wait["lower_bound_reasons"],
+            [
+                "SYSCALL_zx_wait has no call graph information "
+                "(called by VDSO_zx_wait)"
+            ],
+        )
+        self.assertNotIn("max_stack_usage", report["_zx_create"])
+        # A limit for one entry point is a budget for it alone.
+        errors, report = _check(
+            Policy(limits={"zx_wait": 8}), READELF_DATA_WITHOUT_ASSEMBLY_INFO
+        )
+        self.assertEqual(len(errors), 2)
+        self.assertIn("_zx_wait: max stack usage 32 exceeds 8", errors[0])
+        self.assertIn("_zx_wait: the max stack usage 32 is only", errors[1])
+        self.assertEqual(report["_zx_wait"]["limit"], 8)
+        self.assertNotIn("limit", report["_zx_time"])
+        # A leaf requirement cannot be checked without call graph
+        # information, so that is an error even without a budget.
+        errors, _ = _check(
+            Policy(leaves={"zx_create", "zx_leaf"}),
+            READELF_DATA_WITHOUT_ASSEMBLY_INFO,
+        )
+        self.assertEqual(errors, ["_zx_create has no call graph information"])
+
+    def test_elf_entry_point(self) -> None:
+        # Like the startup dynamic linker: no exported functions, entered
+        # through the ELF header entry point (_start), calling external
+        # vDSO functions (callee address 0).
+        data = {
+            "FileSummary": {"File": "libld-startup.so", "Arch": "x86_64"},
+            "ElfHeader": {"Entry": 0x7000},
+            "DynamicSymbols": [_symbol("zx_vmo_read", 0, section=0)],
+            "Symbols": [
+                _symbol("_start", 0x7000, "Local"),
+                _symbol("StartLd", 0x7100, "Local"),
+            ],
+            "StackSizes": [
+                _stack_size(["_start"], 0x7000, 24),
+                _stack_size(["StartLd"], 0x7100, 600),
+            ],
+            "CallGraph": [
+                _func(["_start"], 0x7000, [0x7100]),
+                _func(["StartLd"], 0x7100, [0]),
+            ],
+        }
+        errors, report = verify_stack_sizes.check_stack_sizes(data, Policy())
+        self.assertEqual(errors, [])
+        self.assertEqual(report["call_frame_overhead"], 8)
+        [entry] = report["entry_functions"]
+        self.assertEqual(entry["entry_function"], "_start")
+        self.assertEqual(entry["address"], 0x7000)
+        self.assertEqual(entry["names"], ["_start"])
+        self.assertNotIn("limit", entry)
+        # _start (24+8) + StartLd (600+8), and whatever the external
+        # function uses; the expression counts the return address of that
+        # call too.
+        self.assertEqual(entry["max_stack_usage"], 640)
+        self.assertEqual(
+            entry["stack_usage_expression"], "648 + calls(<external>)"
+        )
+        self.assertTrue(entry["is_lower_bound"])
+        self.assertEqual(
+            entry["lower_bound_reasons"],
+            ["<external> has no call graph information (called by StartLd)"],
+        )
+        # With a budget, the entry point is checked like any other.
+        errors, _ = verify_stack_sizes.check_stack_sizes(data, Policy(1024))
+        self.assertEqual(
+            errors,
+            [
+                "_start: the max stack usage 640 is only a lower bound: "
+                "<external> has no call graph information (called by StartLd)"
+            ],
+        )
+        # The entry point is named by its address if it has no symbol.
+        data = dict(data, Symbols=[])
+        errors, report = verify_stack_sizes.check_stack_sizes(data, Policy())
+        self.assertEqual(errors, [])
+        [entry] = report["entry_functions"]
+        self.assertEqual(entry["entry_function"], "0x7000")
+        self.assertEqual(entry["address"], 0x7000)
+
+    def test_text_report(self) -> None:
+        errors, report = verify_stack_sizes.check_stack_sizes(
+            dict(READELF_DATA, FileSummary={"Arch": "x86_64"}),
+            Policy(limits={"zx_wait": 8}),
+        )
+        text = verify_stack_sizes.format_text_report(report, ["{{{reset}}}"])
+        lines = text.split("\n")
+        # The markup context comes first, then each entry point with its
+        # stack usage and the frames of its max stack path.
+        self.assertEqual(
+            lines[:6],
+            [
+                "{{{reset}}}",
+                "_zx_wait (0x1000):",
+                "  stack usage: 176",
+                "  max stack path (+ 8 bytes per call):",
+                "        32 VDSO_zx_wait {{{pc:0x1000}}}",
+                "       128 SYSCALL_zx_wait {{{pc:0x3000}}}",
+            ],
+        )
+        self.assertIn("_zx_time (0x1010):", lines)
+        # The errors are separate: the text report states what is known.
+        self.assertEqual(len(errors), 1)
+        self.assertNotIn("exceeds", text)
+        # Without call graph information or with a lower bound, it says so.
+        _, report = verify_stack_sizes.check_stack_sizes(
+            READELF_DATA_WITHOUT_ASSEMBLY_INFO, Policy()
+        )
+        text = verify_stack_sizes.format_text_report(report, [])
+        self.assertIn("_zx_create (0x3010): no call graph information", text)
+        self.assertIn(
+            "_zx_wait (0x1000):\n"
+            "  stack usage: 32 + calls(SYSCALL_zx_wait)\n"
+            "  known stack usage: 32 bytes (lower bound)\n"
+            "  reason: SYSCALL_zx_wait has no call graph information "
+            "(called by VDSO_zx_wait)\n"
+            "  max stack path:\n"
+            "        32 VDSO_zx_wait {{{pc:0x1000}}}",
+            text,
+        )
 
     def test_entry_point_patterns(self) -> None:
         errors, report = _check(_policy(entry_point_patterns=[]))
