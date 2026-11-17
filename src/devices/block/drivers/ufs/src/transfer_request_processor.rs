@@ -214,20 +214,29 @@ pub trait IoCompleter: Send + Sync {
     fn complete(&self, lun: u8, request_id: RequestId, status: Result<(), zx::Status>);
 }
 
-struct DeferredSlot {
+/// One slot's finishing work, held until the request list lock is released.
+struct DeferredCompletion {
+    /// Read buffer to cache-invalidate before the client sees the data.
     read_back: Option<ReadBack>,
+    /// Pinned client pages. Unpinned only once the controller can no longer access them.
     pmt: Option<zx::Pmt>,
+    /// `None` when nobody waits for the outcome (for example a reclaimed timed-out slot).
     completion: Option<SlotCompletion>,
     outcome: ScsiOutcome,
 }
 
-struct Deferred<'a, M: Mmio> {
+/// Completions collected under the request list lock and run after it is released.
+///
+/// Cache invalidation and unpinning are system calls and completion calls into the client
+/// (`IoCompleter` or oneshot), so none of them run under the lock. Holds at most one entry per
+/// slot. Dropping a non-empty list quarantines its PMTs instead of unpinning.
+struct DeferredCompletions<'a, M: Mmio> {
     processor: &'a TransferRequestProcessor<M>,
-    inline: [Option<DeferredSlot>; MAX_REQUEST_LIST_SIZE as usize],
+    inline: [Option<DeferredCompletion>; MAX_REQUEST_LIST_SIZE as usize],
     len: usize,
 }
 
-impl<'a, M: Mmio> Deferred<'a, M> {
+impl<'a, M: Mmio> DeferredCompletions<'a, M> {
     fn new(processor: &'a TransferRequestProcessor<M>) -> Self {
         Self { processor, inline: [const { None }; MAX_REQUEST_LIST_SIZE as usize], len: 0 }
     }
@@ -239,11 +248,11 @@ impl<'a, M: Mmio> Deferred<'a, M> {
         completion: Option<SlotCompletion>,
         outcome: ScsiOutcome,
     ) {
-        self.inline[self.len] = Some(DeferredSlot { read_back, pmt, completion, outcome });
+        self.inline[self.len] = Some(DeferredCompletion { read_back, pmt, completion, outcome });
         self.len += 1;
     }
 
-    fn drain(&mut self) -> impl Iterator<Item = DeferredSlot> + '_ {
+    fn drain(&mut self) -> impl Iterator<Item = DeferredCompletion> + '_ {
         let len = self.len;
         self.len = 0;
         self.inline[..len].iter_mut().filter_map(Option::take)
@@ -256,7 +265,7 @@ impl<'a, M: Mmio> Deferred<'a, M> {
     /// The controller must no longer access any buffer in `self` (doorbell bit 0 or `HCE == 0`).
     unsafe fn complete_after_dma(mut self) {
         let processor = self.processor;
-        for DeferredSlot { read_back, pmt, completion, mut outcome } in self.drain() {
+        for DeferredCompletion { read_back, pmt, completion, mut outcome } in self.drain() {
             if let Some(rb) = read_back
                 && let Err(err) = rb.invalidate_cache()
             {
@@ -277,7 +286,7 @@ impl<'a, M: Mmio> Deferred<'a, M> {
     /// errors without touching potentially live DMA read buffers.
     fn quarantine(&mut self) {
         let processor = self.processor;
-        for DeferredSlot { read_back: _, pmt, completion, outcome: _ } in self.drain() {
+        for DeferredCompletion { read_back: _, pmt, completion, outcome: _ } in self.drain() {
             if let Some(pmt) = pmt {
                 // ORDERING: Standalone monotonic counter read by tests.
                 processor.quarantined_pmt_count.fetch_add(1, Ordering::Relaxed);
@@ -290,7 +299,7 @@ impl<'a, M: Mmio> Deferred<'a, M> {
     }
 }
 
-impl<M: Mmio> Drop for Deferred<'_, M> {
+impl<M: Mmio> Drop for DeferredCompletions<'_, M> {
     fn drop(&mut self) {
         if self.len == 0 {
             return;
@@ -1083,7 +1092,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         // Executor time matches `run_io_timeout_task`'s timers (and the fake clock in tests).
         let now = fasync::MonotonicInstant::now().into_zx();
         let command_timeout = self.command_timeout();
-        let mut admin_deferred = Deferred::new(self);
+        let mut admin_deferred = DeferredCompletions::new(self);
 
         {
             let mut list = self.request_list.lock();
@@ -1144,7 +1153,12 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     /// Sweeps a controller-owned slot (`Scheduled` or `Timeout`) back to `Free` after
     /// `disable_host_controller()`, discarding `read_back` so potentially incomplete DMA buffers
     /// are never cache-invalidated.
-    fn sweep_slot_locked(&self, list: &mut RequestList, slot: u8, deferred: &mut Deferred<'_, M>) {
+    fn sweep_slot_locked(
+        &self,
+        list: &mut RequestList,
+        slot: u8,
+        deferred: &mut DeferredCompletions<'_, M>,
+    ) {
         let request_slot = list.slot_mut(slot).expect("slot index out of range");
         debug_assert!(matches!(request_slot.state, SlotState::Scheduled | SlotState::Timeout));
         let completion = request_slot.completion.take();
@@ -1287,7 +1301,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         list: &mut RequestList,
         slot: u8,
         result: Result<(), UfsError>,
-        deferred: &mut Deferred<'_, M>,
+        deferred: &mut DeferredCompletions<'_, M>,
     ) {
         let request_slot = list.slot_mut(slot).expect("slot index out of range");
         let scsi_opcode = request_slot.scsi_opcode;
@@ -1310,7 +1324,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         list: &mut RequestList,
         slot: u8,
         doorbell: u32,
-        deferred: &mut Deferred<'_, M>,
+        deferred: &mut DeferredCompletions<'_, M>,
     ) -> bool {
         debug_assert!((slot as usize) < SDB_SLOTS);
         let request_slot = list.slot(slot).expect("slot index out of range");
@@ -1348,7 +1362,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     /// Processes completions of `slot_mask`, then invalidates read caches, unpins PMTs, and
     /// delivers outcomes after releasing `request_list`.
     fn process_slots(&self, slot_mask: u64) -> u32 {
-        let mut deferred = Deferred::new(self);
+        let mut deferred = DeferredCompletions::new(self);
         let completed = {
             let mut list = self.request_list.lock();
             self.process_slots_locked(&mut list, slot_mask, &mut deferred)
@@ -1363,7 +1377,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         &self,
         list: &mut RequestList,
         slot_mask: u64,
-        deferred: &mut Deferred<'_, M>,
+        deferred: &mut DeferredCompletions<'_, M>,
     ) -> u32 {
         if list.is_stopped() {
             return 0;
@@ -1529,7 +1543,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             error!(err:? = e; "Failed to disable host controller; quarantining DMA memory");
         });
 
-        let mut deferred = Deferred::new(self);
+        let mut deferred = DeferredCompletions::new(self);
         {
             let mut list = self.request_list.lock();
             let mut remaining = list.controller_owned_mask();
@@ -2704,8 +2718,9 @@ mod tests {
         let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
         let cdb = ScsiOpcode::build_read_10_cdb(0, 1);
 
-        // 1. Async read: `finish_slot_locked` + `Deferred::complete_after_dma` frees the slot and
-        //    unpins the `zx::Pmt` inside `utp.complete(...)` BEFORE the async future is polled.
+        // 1. Async read: `finish_slot_locked` + `DeferredCompletions::complete_after_dma` frees
+        //    the slot and unpins the `zx::Pmt` inside `utp.complete(...)` BEFORE the async future
+        //    is polled.
         let mut async_req = Box::pin(processor.send_scsi_command(
             0,
             cdb,
@@ -2720,7 +2735,7 @@ mod tests {
         assert!(!slot_pinned(&processor, 0));
         assert!(async_req.await.is_ok());
 
-        // 2. Sync read: same `finish_slot_locked` + `Deferred::complete_after_dma` path.
+        // 2. Sync read: same `finish_slot_locked` + `DeferredCompletions::complete_after_dma` path.
         let (completion, mut rx) = io_callback();
         processor.submit_io(
             0,

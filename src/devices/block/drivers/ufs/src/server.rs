@@ -341,7 +341,8 @@ impl<M: Mmio> UfsServer<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device_manager::{DeviceManager, Quirks};
+    use crate::device_manager::DeviceManager;
+    use crate::quirks::HostQuirks;
     use crate::scsi::ScsiStatus;
     use crate::testing::{
         OCS_SUCCESS, PAGE_SIZE, TestProcessor, answer_queries, create_test_processor, fake_utp,
@@ -587,7 +588,7 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let utp = fake_utp(&mmio_vmo, &processor);
         let inspector = Inspector::default();
-        let mut device_manager = DeviceManager::new(Quirks::default());
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
         device_manager.init_inspect(inspector.root());
         let flags = Arc::clone(device_manager.flags());
         let (client, _server_task) = serve_ufs_with_flags(processor, Arc::clone(&flags));
@@ -666,7 +667,7 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let utp = fake_utp(&mmio_vmo, &processor);
         let inspector = Inspector::default();
-        let mut mgr = DeviceManager::new(Quirks::default());
+        let mut mgr = DeviceManager::new(HostQuirks::default());
         mgr.init_inspect(inspector.root());
 
         let server = Arc::new(UfsServer::new(Arc::clone(&processor), Arc::clone(mgr.flags())));

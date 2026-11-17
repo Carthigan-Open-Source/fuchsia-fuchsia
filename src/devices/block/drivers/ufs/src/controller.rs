@@ -55,6 +55,14 @@ struct ControllerState<M: Mmio> {
 }
 
 impl<M: Mmio> ControllerState<M> {
+    fn mmio(&self) -> &M {
+        &self.mmio
+    }
+
+    fn mmio_mut(&mut self) -> &mut M {
+        &mut self.mmio
+    }
+
     fn is_ah8_enabled(&self) -> bool {
         !self.uic_busy && self.ah8_hold_count == 0 && self.ah8_timer_raw != 0
     }
@@ -63,54 +71,68 @@ impl<M: Mmio> ControllerState<M> {
     fn write_hce(&mut self, enable: bool) {
         let mut hce = HostControllerEnableReg::from_raw(0);
         hce.set_host_controller_enable(enable);
-        hce.write(&mut self.mmio);
+        hce.write(self.mmio_mut());
     }
 
     /// Writes `IE = 0`.
-    fn write_interrupts_disabled(&mut self) {
-        InterruptEnableReg::from_raw(0).write(&mut self.mmio);
+    fn disable_interrupts(&mut self) {
+        InterruptEnableReg::from_raw(0).write(self.mmio_mut());
+    }
+
+    /// Writes the standard controller interrupt mask to `IE`.
+    fn enable_interrupts(&mut self) {
+        let ah8_enabled = self.is_ah8_enabled();
+        let mut enable = InterruptEnableReg::from_raw(0);
+        enable.set_utp_transfer_request_completion_enable(true);
+        enable.set_uic_error_enable(true);
+        enable.set_uic_hibernate_exit_status_enable(ah8_enabled);
+        enable.set_uic_hibernate_enter_status_enable(ah8_enabled);
+        enable.set_uic_link_lost_status_enable(true);
+        enable.set_utp_error_enable(true);
+        enable.set_device_fatal_error_enable(true);
+        enable.set_host_controller_fatal_error_enable(true);
+        enable.set_system_bus_fatal_error_enable(true);
+        enable.set_crypto_engine_fatal_error_enable(true);
+        enable.write(self.mmio_mut());
     }
 
     /// Enables or disables the `UHESE` and `UHXSE` interrupt bits in `IE` when controller
     /// interrupts are currently enabled (`IE != 0`).
-    fn set_ah8_interrupts_enabled(&mut self, enabled: bool) {
-        let mut enable = InterruptEnableReg::read(&self.mmio);
+    fn set_ah8_interrupts(&mut self, enabled: bool) {
+        let mut enable = InterruptEnableReg::read(self.mmio());
         if enable.0 == 0 {
             return;
         }
         enable.set_uic_hibernate_enter_status_enable(enabled);
         enable.set_uic_hibernate_exit_status_enable(enabled);
-        enable.write(&mut self.mmio);
+        enable.write(self.mmio_mut());
     }
 
     /// Disables auto-hibernate on hardware (`AHIT = 0`, `IE.UHESE = 0`, `IE.UHXSE = 0`,
     /// <https://fxbug.dev/572020288>).
     fn disable_ah8(&mut self) {
-        self.set_ah8_interrupts_enabled(false);
-        AutoHibernateIdleTimerReg::from_raw(0).write(&mut self.mmio);
+        self.set_ah8_interrupts(false);
+        AutoHibernateIdleTimerReg::from_raw(0).write(self.mmio_mut());
     }
 
     /// Restores auto-hibernate on hardware (`AHIT` and `IE.UHESE`/`IE.UHXSE`) if configured and
     /// no UIC command or hold guard is active.
     fn restore_ah8(&mut self) {
         if self.is_ah8_enabled() {
-            AutoHibernateIdleTimerReg::from_raw(self.ah8_timer_raw).write(&mut self.mmio);
-            self.set_ah8_interrupts_enabled(true);
+            let ahit = self.ah8_timer_raw;
+            AutoHibernateIdleTimerReg::from_raw(ahit).write(self.mmio_mut());
+            self.set_ah8_interrupts(true);
         }
-    }
-
-    /// Returns `Some(())` once `HCE` reads back as `enable`; for use with [`uic::poll_until`].
-    fn hce_is(&self, enable: bool) -> Option<()> {
-        (HostControllerEnableReg::read(&self.mmio).host_controller_enable() == enable).then_some(())
     }
 
     /// Reads (and thereby clears) the five UIC error code registers (`UECPA..UECDME`) once.
     fn read_uic_error_regs(&self) -> (u32, u32, u32, u32, u32) {
-        let pa = HostUicErrorCodePhyAdapterLayerReg::read(&self.mmio).0;
-        let dl = HostUicErrorCodeDataLinkLayerReg::read(&self.mmio).0;
-        let n = HostUicErrorCodeNetworkLayerReg::read(&self.mmio).0;
-        let t = HostUicErrorCodeTransportLayerReg::read(&self.mmio).0;
-        let dme = HostUicErrorCodeDmeReg::read(&self.mmio).0;
+        let mmio = self.mmio();
+        let pa = HostUicErrorCodePhyAdapterLayerReg::read(mmio).0;
+        let dl = HostUicErrorCodeDataLinkLayerReg::read(mmio).0;
+        let n = HostUicErrorCodeNetworkLayerReg::read(mmio).0;
+        let t = HostUicErrorCodeTransportLayerReg::read(mmio).0;
+        let dme = HostUicErrorCodeDmeReg::read(mmio).0;
         (pa, dl, n, t, dme)
     }
 
@@ -157,9 +179,10 @@ impl<M: Mmio> ControllerState<M> {
         suppressed_isr_errors: u64,
     ) {
         let (uecpa, uecdl, uecn, uect, uecdme) = uec_regs;
-        let hcs = HostControllerStatusReg::read(&self.mmio);
-        let ahit = AutoHibernateIdleTimerReg::read(&self.mmio);
-        let utrldbr = UtrListDoorBellReg::read(&self.mmio);
+        let mmio = self.mmio();
+        let hcs = HostControllerStatusReg::read(mmio);
+        let ahit = AutoHibernateIdleTimerReg::read(mmio);
+        let utrldbr = UtrListDoorBellReg::read(mmio);
         error!(
             is = status.0,
             hcs = hcs.0,
@@ -230,7 +253,8 @@ impl<M: Mmio> UfsController<M> {
     {
         let (version, cap) = {
             let state = self.state.lock();
-            (VersionReg::read(&state.mmio), CapabilityReg::read(&state.mmio))
+            let mmio = state.mmio();
+            (VersionReg::read(mmio), CapabilityReg::read(mmio))
         };
         ufs_node.record_child("version", |node| {
             node.record_uint("major_version_number", u64::from(version.major_version_number()));
@@ -305,31 +329,18 @@ impl<M: Mmio> UfsController<M> {
     /// Runs `f` with exclusive access to the register block. `f` runs under the controller lock
     /// and must not block; the lock cannot be held across an `.await`.
     pub fn with_mmio<R>(&self, f: impl FnOnce(&mut M) -> R) -> R {
-        f(&mut self.state.lock().mmio)
+        f(self.state.lock().mmio_mut())
     }
 
     /// Disables all controller interrupts.
     #[cfg(test)]
     pub fn disable_interrupts(&self) {
-        self.state.lock().write_interrupts_disabled();
+        self.state.lock().disable_interrupts();
     }
 
     /// Enables standard controller interrupts.
     pub fn enable_interrupts(&self) {
-        let mut state = self.state.lock();
-        let ah8_enabled = state.is_ah8_enabled();
-        let mut enable = InterruptEnableReg::from_raw(0);
-        enable.set_utp_transfer_request_completion_enable(true);
-        enable.set_uic_error_enable(true);
-        enable.set_uic_hibernate_exit_status_enable(ah8_enabled);
-        enable.set_uic_hibernate_enter_status_enable(ah8_enabled);
-        enable.set_uic_link_lost_status_enable(true);
-        enable.set_utp_error_enable(true);
-        enable.set_device_fatal_error_enable(true);
-        enable.set_host_controller_fatal_error_enable(true);
-        enable.set_system_bus_fatal_error_enable(true);
-        enable.set_crypto_engine_fatal_error_enable(true);
-        enable.write(&mut state.mmio);
+        self.state.lock().enable_interrupts();
     }
 
     /// Reads and clears the active interrupt status bits it handles, logging error sources and
@@ -339,7 +350,7 @@ impl<M: Mmio> UfsController<M> {
         let mut state = self.state.lock();
         let uic_busy = state.uic_busy;
         let ah8_configured = state.ah8_timer_raw != 0;
-        let status = Is::read(&state.mmio);
+        let status = Is::read(state.mmio());
         let mut clear = Is::default();
         let mut dump_registers = false;
         let mut uec_regs = None;
@@ -369,7 +380,7 @@ impl<M: Mmio> UfsController<M> {
             // (`ah8_configured`) the controller raises `IS.UHES`/`IS.UHXS` only when an autonomous
             // enter/exit fails; otherwise the transition failed if `HCS.UPMCRS` is not a valid
             // hibernate status.
-            let hcs = HostControllerStatusReg::read(&state.mmio);
+            let hcs = HostControllerStatusReg::read(state.mmio());
             hibernate_upmcrs = hcs.uic_power_mode_change_request_status();
             let pm_ok = hcs.power_mode_status().is_some_and(PowerModeStatus::is_success);
             let hibernate_events: [(fn(&Is) -> bool, fn(&mut Is, bool), &str); 2] = [
@@ -457,7 +468,7 @@ impl<M: Mmio> UfsController<M> {
                 );
             }
             if status.utp_error_status() {
-                let hcs = HostControllerStatusReg::read(&state.mmio);
+                let hcs = HostControllerStatusReg::read(state.mmio());
                 error!(
                     code:? = hcs.error_code(),
                     task_tag = hcs.task_tag_of_utp_error(),
@@ -478,7 +489,7 @@ impl<M: Mmio> UfsController<M> {
             }
         }
         if clear.0 != 0 {
-            clear.write(&mut state.mmio);
+            clear.write(state.mmio_mut());
         }
         status
     }
@@ -488,7 +499,7 @@ impl<M: Mmio> UfsController<M> {
     /// zeroing `AHIT` so software hibernate polling cannot race with the interrupt handler.
     pub fn configure_auto_hibernate(&self, timer_us: u32) {
         let mut state = self.state.lock();
-        if !CapabilityReg::read(&state.mmio).auto_hibernation_support() {
+        if !CapabilityReg::read(state.mmio()).auto_hibernation_support() {
             return;
         }
         if timer_us == 0 {
@@ -523,6 +534,15 @@ impl<M: Mmio> UfsController<M> {
         self.state.lock().is_ah8_enabled()
     }
 
+    /// Polls `f` under [`Self::state`] until it returns `Some(res)` or `timeout` elapses.
+    async fn poll_registers<T>(
+        &self,
+        timeout: zx::MonotonicDuration,
+        mut f: impl FnMut(&mut ControllerState<M>) -> Option<Result<T, UfsError>>,
+    ) -> Result<T, UfsError> {
+        uic::poll_until(timeout, || f(&mut self.state.lock())).await?
+    }
+
     /// Holds autonomous auto-hibernate (`AHIT = 0`, `IE.UHESE = 0`, `IE.UHXSE = 0`) disabled for
     /// the lifetime of the returned [`AutoHibernateHoldGuard`] and waits for `HCS.UCRDY == 1`.
     /// Used around multi-command UIC sequences such as gear changes so `AHIT` is not restored
@@ -541,16 +561,15 @@ impl<M: Mmio> UfsController<M> {
             }
         }
         let guard = AutoHibernateHoldGuard { controller: self };
-        uic::poll_until(timeout, || {
-            let mut state = self.state.lock();
-            if state.uic_busy || !uic::uic_command_ready(&state.mmio) {
+        self.poll_registers(timeout, |state| {
+            if state.uic_busy || !uic::uic_command_ready(state.mmio()) {
                 return None;
             }
-            uic::clear_interrupt_status(&mut state.mmio, |is| {
+            uic::clear_interrupt_status(state.mmio_mut(), |is| {
                 is.set_uic_hibernate_enter_status(true);
                 is.set_uic_hibernate_exit_status(true);
             });
-            Some(())
+            Some(Ok(()))
         })
         .await?;
         Ok(guard)
@@ -559,7 +578,7 @@ impl<M: Mmio> UfsController<M> {
     /// Returns whether the device answered link startup (`HCS.DP`).
     #[cfg(test)]
     pub fn device_present(&self) -> bool {
-        HostControllerStatusReg::read(&self.state.lock().mmio).device_present()
+        HostControllerStatusReg::read(self.state.lock().mmio()).device_present()
     }
 
     /// Returns whether a UIC command currently owns the UIC registers.
@@ -587,7 +606,11 @@ impl<M: Mmio> UfsController<M> {
 
     /// Waits for `HCE` to read back as `enable`.
     async fn wait_for_hce(&self, enable: bool) -> Result<(), UfsError> {
-        uic::poll_until(self.host_controller_timeout(), || self.state.lock().hce_is(enable)).await
+        self.poll_registers(self.host_controller_timeout(), |state| {
+            (HostControllerEnableReg::read(state.mmio()).host_controller_enable() == enable)
+                .then_some(Ok(()))
+        })
+        .await
     }
 
     /// Disables interrupts and resets/enables the host controller (`HCE`).
@@ -600,8 +623,8 @@ impl<M: Mmio> UfsController<M> {
             let mut state = self.state.lock();
             state.ah8_timer_raw = 0;
             state.ah8_logged = false;
-            state.write_interrupts_disabled();
-            let enabled = HostControllerEnableReg::read(&state.mmio).host_controller_enable();
+            state.disable_interrupts();
+            let enabled = HostControllerEnableReg::read(state.mmio()).host_controller_enable();
             if enabled {
                 state.write_hce(false);
             }
@@ -625,7 +648,7 @@ impl<M: Mmio> UfsController<M> {
             let mut state = self.state.lock();
             state.ah8_timer_raw = 0;
             state.ah8_logged = false;
-            state.write_interrupts_disabled();
+            state.disable_interrupts();
             state.write_hce(false);
         }
         self.wait_for_hce(false).await
@@ -637,11 +660,8 @@ impl<M: Mmio> UfsController<M> {
         &self,
         timeout: zx::MonotonicDuration,
     ) -> Result<(), UfsError> {
-        uic::poll_until(timeout, || {
-            let state = self.state.lock();
-            uic::uic_command_ready(&state.mmio).then_some(())
-        })
-        .await
+        self.poll_registers(timeout, |state| uic::uic_command_ready(state.mmio()).then_some(Ok(())))
+            .await
     }
 
     /// Claims the UIC registers with auto-hibernate held disabled (`AHIT = 0`, `UHESE = 0`,
@@ -657,8 +677,7 @@ impl<M: Mmio> UfsController<M> {
         }
         let mut guard: Option<UicBusyGuard<'_, M>> = None;
         let mut before_issue = Some(before_issue);
-        uic::poll_until(timeout, || {
-            let mut state = self.state.lock();
+        self.poll_registers(timeout, |state| {
             if guard.is_none() {
                 if state.uic_busy {
                     return None;
@@ -670,14 +689,14 @@ impl<M: Mmio> UfsController<M> {
                 }
                 guard = Some(UicBusyGuard { controller: self });
             }
-            if !uic::uic_command_ready(&state.mmio) {
+            if !uic::uic_command_ready(state.mmio()) {
                 return None;
             }
             if let Some(hook) = before_issue.take() {
-                hook(&mut state.mmio);
+                hook(state.mmio_mut());
             }
-            uic::issue_uic_command(&mut state.mmio, command);
-            Some(())
+            uic::issue_uic_command(state.mmio_mut(), command);
+            Some(Ok(()))
         })
         .await?;
         Ok(guard.expect("UicBusyGuard must be acquired before poll_until completes"))
@@ -689,16 +708,17 @@ impl<M: Mmio> UfsController<M> {
         opcode: UicCommandOpcode,
         timeout: zx::MonotonicDuration,
     ) -> Result<u32, UfsError> {
-        let result = uic::poll_until(timeout, || {
-            self.with_mmio(|mmio| uic::poll_uic_command_completion(mmio, opcode))
-        })
-        .await;
-        if result.is_err() {
+        let result = self
+            .poll_registers(timeout, |state| {
+                uic::poll_uic_command_completion(state.mmio_mut(), opcode)
+            })
+            .await;
+        if matches!(result, Err(UfsError::Timeout)) {
             self.with_mmio(|mmio| {
                 uic::clear_interrupt_status(mmio, |is| is.set_uic_command_completion_status(true))
             });
         }
-        result?
+        result
     }
 
     /// Sends a UIC command that completes through `IS.UCCS`. Concurrent commands are serialized.
@@ -724,13 +744,13 @@ impl<M: Mmio> UfsController<M> {
             match self.send_uic_command(&command).await {
                 Ok(_) => {
                     let mut state = self.state.lock();
-                    if HostControllerStatusReg::read(&state.mmio).device_present() {
+                    if HostControllerStatusReg::read(state.mmio()).device_present() {
                         // The error code registers clear on read; otherwise the first `IS.UE`
                         // after bring-up would report stale training-time `PA_INIT_ERROR` bits as
                         // a fatal UIC error.
-                        let _ = HostUicErrorCodePhyAdapterLayerReg::read(&state.mmio);
-                        let _ = HostUicErrorCodeDataLinkLayerReg::read(&state.mmio);
-                        uic::clear_interrupt_status(&mut state.mmio, |is| is.set_uic_error(true));
+                        let _ = HostUicErrorCodePhyAdapterLayerReg::read(state.mmio());
+                        let _ = HostUicErrorCodeDataLinkLayerReg::read(state.mmio());
+                        uic::clear_interrupt_status(state.mmio_mut(), |is| is.set_uic_error(true));
                         return Ok(());
                     }
                     drop(state);
@@ -815,16 +835,15 @@ impl<M: Mmio> UfsController<M> {
             })
             .await?;
         self.poll_uic_completion(command.opcode, timeout).await?;
-        uic::poll_until(timeout, || {
-            let mut state = self.state.lock();
-            if !InterruptStatusReg::read(&state.mmio).uic_power_mode_status() {
+        self.poll_registers(timeout, |state| {
+            if !InterruptStatusReg::read(state.mmio()).uic_power_mode_status() {
                 return None;
             }
-            let result = uic::check_power_mode_status(&state.mmio, UicCommandOpcode::DmeSet);
-            uic::clear_interrupt_status(&mut state.mmio, |is| is.set_uic_power_mode_status(true));
+            let result = uic::check_power_mode_status(state.mmio(), UicCommandOpcode::DmeSet);
+            uic::clear_interrupt_status(state.mmio_mut(), |is| is.set_uic_power_mode_status(true));
             Some(result)
         })
-        .await?
+        .await
     }
 }
 

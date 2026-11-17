@@ -81,6 +81,13 @@ impl SenseKey {
     }
 }
 
+/// 4-bit `POWER CONDITION` field of the `START STOP UNIT` CDB (UFS 4.0 section 11.3.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StartStopPowerCondition {
+    Active = 0x1,
+}
+
 /// Whether a `WRITE` sets Force Unit Access (`FUA`): the data must reach the medium before the
 /// command completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

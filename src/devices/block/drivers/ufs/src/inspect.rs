@@ -17,11 +17,17 @@ use inspect_runtime::PublishOptions;
 use log::error;
 use mmio::Mmio;
 
-use crate::constants::{
-    HIGHEST_ACTIVE_ICC_LEVEL, LINK_STATE_ACTIVE, MAX_TRANSFER_BYTES, POWER_CONDITION_ACTIVE,
-};
+use crate::constants::{HIGHEST_ACTIVE_ICC_LEVEL, MAX_TRANSFER_BYTES};
 use crate::device_manager::{DeviceManager, UfsPowerMode};
+use crate::scsi::StartStopPowerCondition;
 use crate::transfer_request_processor::TransferRequestProcessor;
+
+/// UniPro link state, reported as the `controller/LinkState` Inspect property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LinkState {
+    Active = 1,
+}
 
 /// Inspect tree name (`[name=ufs]root/ufs:*`) expected by Sampler and diagnostics selectors.
 pub const UFS_INSPECT_TREE_NAME: &str = "ufs";
@@ -192,7 +198,7 @@ pub struct DeviceFlags {
     background_ops_enabled: AtomicBool,
     wb_enabled: AtomicBool,
     wb_flush_enabled: AtomicBool,
-    wb_flush_hibernate_enabled: AtomicBool,
+    wb_flush_hibernate_requested: AtomicBool,
     wb_dedicated_lun: AtomicU8,
     boot_lun_en: AtomicU32,
     inspect: OnceLock<DeviceFlagsInspect>,
@@ -219,7 +225,7 @@ impl DeviceFlags {
             background_ops_enabled: AtomicBool::new(false),
             wb_enabled: AtomicBool::new(false),
             wb_flush_enabled: AtomicBool::new(false),
-            wb_flush_hibernate_enabled: AtomicBool::new(false),
+            wb_flush_hibernate_requested: AtomicBool::new(false),
             wb_dedicated_lun: AtomicU8::new(NO_DEDICATED_WB_LUN),
             boot_lun_en: AtomicU32::new(0),
             inspect: OnceLock::new(),
@@ -239,7 +245,7 @@ impl DeviceFlags {
         let bg = self.background_ops_enabled.load(Ordering::Acquire);
         let wb = self.wb_enabled.load(Ordering::Acquire);
         let wb_flush = self.wb_flush_enabled.load(Ordering::Acquire);
-        let wb_hib = self.wb_flush_hibernate_enabled.load(Ordering::Acquire);
+        let wb_hib = self.wb_flush_hibernate_requested.load(Ordering::Acquire);
         let boot_lun_en = self.boot_lun_en.load(Ordering::Acquire);
         let _ = self.inspect.set(DeviceFlagsInspect {
             is_background_op_enabled: background_op.create_bool("is_background_op_enabled", bg),
@@ -306,7 +312,7 @@ impl DeviceFlags {
                 }
             }
             fufs::FlagType::WriteBoosterBufferFlushHibernate => {
-                self.wb_flush_hibernate_enabled.store(enabled, Ordering::Release);
+                self.wb_flush_hibernate_requested.store(enabled, Ordering::Release);
                 if let Some(i) = inspect {
                     i.writebooster_buffer_flush_during_hibernate.set(enabled);
                 }
@@ -380,8 +386,9 @@ impl DeviceInspect {
                 .create_uint("max_transfer_bytes", MAX_TRANSFER_BYTES),
             logical_unit_count: controller_node.create_uint("logical_unit_count", 0),
             reference_clock: controller_node.create_string("reference_clock", ""),
-            power_condition: controller_node.create_uint("PowerCondition", POWER_CONDITION_ACTIVE),
-            link_state: controller_node.create_uint("LinkState", LINK_STATE_ACTIVE),
+            power_condition: controller_node
+                .create_uint("PowerCondition", StartStopPowerCondition::Active as u64),
+            link_state: controller_node.create_uint("LinkState", LinkState::Active as u64),
             b_current_power_mode: attributes_node
                 .create_uint("bCurrentPowerMode", UfsPowerMode::Active as u64),
             b_active_icc_level: attributes_node
@@ -440,7 +447,7 @@ mod tests {
 
     use super::*;
     use crate::constants::{FAST_PWR_MODE, HS_SERIES_B};
-    use crate::device_manager::Quirks;
+    use crate::quirks::HostQuirks;
     use crate::registers::{CapabilityReg, PowerModeStatus, VersionReg};
     use crate::testing::fake_ufs::{CAP_AUTO_HIBERNATE_SUPPORT, hcs_power_mode_status};
     use crate::testing::{
@@ -530,7 +537,7 @@ mod tests {
         processor.io_stats().record(Some(BlockIoOp::Flush));
         processor.io_stats().record(Some(BlockIoOp::Trim(16384)));
 
-        let mut device_manager = DeviceManager::new(Quirks::default());
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
         device_manager.init_inspect(&ufs_node);
         device_manager.record_logical_unit_count(3);
 

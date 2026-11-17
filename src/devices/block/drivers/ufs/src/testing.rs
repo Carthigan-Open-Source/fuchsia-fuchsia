@@ -11,8 +11,9 @@ pub mod fake_ufs;
 pub use crate::constants::ADMIN_SLOT;
 use crate::constants::{PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_MAXRXHSGEAR, PA_PWRMODE};
 use crate::controller::UfsController;
-use crate::device_manager::{DeviceManager, Quirks};
+use crate::device_manager::DeviceManager;
 use crate::query::QueryUpiu;
+use crate::quirks::HostQuirks;
 use crate::registers::{HostControllerStatusReg, UicCommandArgument1Reg, UicCommandArgument3Reg};
 use crate::request_list::{OverallCommandStatus, SlotState};
 use crate::scsi::ScsiStatus;
@@ -144,7 +145,7 @@ pub fn wait_for_any_doorbell(utp: &FakeUtp) -> u8 {
 
 /// A device manager populated with `fake_ufs`'s device and geometry descriptors.
 pub fn create_test_device_manager(fake_ufs: &FakeUfs) -> DeviceManager {
-    let mut device_manager = DeviceManager::new(Quirks::default());
+    let mut device_manager = DeviceManager::new(HostQuirks::default());
     device_manager.set_descriptors(fake_ufs.device_desc, fake_ufs.geometry_desc);
     device_manager
 }

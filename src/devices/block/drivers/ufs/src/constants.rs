@@ -268,7 +268,7 @@ pub const PROVISIONING_TYPE_THIN_READ_ZERO: u8 = 0x03;
 /// Unit Descriptor `bLUWriteProtect`: permanently write protected (UFS 3.1/4.0 section 14.1.4.5).
 pub const LU_WRITE_PROTECT_PERMANENT: u8 = 0x02;
 /// PCI vendor ID of Intel host controllers, which need the 19.2 MHz reference clock and the
-/// link-timing workarounds in `Quirks`.
+/// link-timing workarounds in `HostQuirks`.
 pub const INTEL_VENDOR_ID: u16 = 0x8086;
 /// PCI vendor ID used by QEMU's emulated UFS controller.
 pub const REDHAT_VENDOR_ID: u16 = 0x1B36;
@@ -316,11 +316,6 @@ pub const MAX_NUMBER_LU_32: u8 = 1;
 pub const LUN_SCAN_COUNT_8: u8 = 8;
 /// Number of logical units scanned when `bMaxNumberLU == 1` (UFS 3.1/4.0 section 14.1.4.4).
 pub const LUN_SCAN_COUNT_32: u8 = 32;
-/// `PowerCondition` Inspect value recorded when the UFS device is in the active power condition
-/// (UFS 3.1/4.0 section 11.3.10, `START STOP UNIT` `POWER CONDITION = 1h`).
-pub const POWER_CONDITION_ACTIVE: u64 = 1;
-/// `LinkState` Inspect value recorded when the UniPro link is in the active state.
-pub const LINK_STATE_ACTIVE: u64 = 1;
 
 // --- SCSI command set, sense, and RPMB constants (SPC-4 / SBC-3 / UFS 3.1/4.0 sec 11 - 12) ---
 

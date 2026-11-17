@@ -304,6 +304,7 @@ fuchsia_rust_driver("ufs_rust") {
     "src/inspect.rs",
     "src/lib.rs",
     "src/query.rs",
+    "src/quirks.rs",
     "src/registers.rs",
     "src/request_list.rs",
     "src/rpmb.rs",

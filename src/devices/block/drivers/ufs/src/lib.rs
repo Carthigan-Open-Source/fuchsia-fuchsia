@@ -33,6 +33,7 @@ mod controller;
 mod device_manager;
 mod dma_buffer;
 mod inspect;
+mod quirks;
 mod request_list;
 mod rpmb;
 mod server;
@@ -47,8 +48,9 @@ use crate::constants::{
     WORKER_SCHEDULER_ROLE,
 };
 use crate::controller::UfsController;
-use crate::device_manager::{DeviceManager, DiscoveredUnit, Quirks};
+use crate::device_manager::{DeviceManager, DiscoveredUnit};
 use crate::query::Attribute;
+use crate::quirks::HostQuirks;
 use crate::rpmb::UfsRpmbServer;
 use crate::server::UfsServer;
 use crate::transfer_request_processor::TransferRequestProcessor;
@@ -172,7 +174,7 @@ struct HardwareResources {
     bti: zx::Bti,
     phy_proxy: Option<fufs_phy::UfsPhyProxy>,
     bus: Bus,
-    quirks: Quirks,
+    quirks: HostQuirks,
 }
 
 /// Forwards every `Connect` request on a devfs connector `stream` to `connect_cb`.
@@ -373,7 +375,7 @@ impl UfsDriver {
             bti,
             phy_proxy,
             bus: Bus::Pdev { interconnect_path },
-            quirks: Quirks::for_pdev(),
+            quirks: HostQuirks::for_pdev(),
         }))
     }
 
@@ -430,7 +432,7 @@ impl UfsDriver {
             error!(err:? = e; "Failed to get PCI device info");
             DriverError::from(e)
         })?;
-        let quirks = Quirks::from_pci_ids(info.vendor_id, info.device_id);
+        let quirks = HostQuirks::from_pci_ids(info.vendor_id, info.device_id);
         info!(
             vendor_id = info.vendor_id,
             device_id = info.device_id,
@@ -534,8 +536,8 @@ impl UfsDriver {
     }
 
     /// Initializes the attached PHY, if any, and starts the link.
-    async fn init_phy_and_link(
-        controller: &Arc<UfsController<DriverMmio>>,
+    async fn init_phy_and_link<M: Mmio + Send + Sync + 'static>(
+        controller: &Arc<UfsController<M>>,
         phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
         scope: &fasync::Scope,
     ) -> Result<(), DriverError> {
@@ -545,7 +547,7 @@ impl UfsDriver {
 
     /// [`UfsController::disable_host_controller`] for failure paths, where the error can only be
     /// logged.
-    async fn disable_controller_or_log(controller: &UfsController<DriverMmio>) {
+    async fn disable_controller_or_log<M: Mmio>(controller: &UfsController<M>) {
         if let Err(e) = controller.disable_host_controller().await {
             error!(err:% = e; "Failed to disable host controller");
         }
@@ -878,7 +880,7 @@ impl UfsDriver {
     /// power mode, and auto-hibernate steps.
     async fn bring_up_device(
         context: &mut DriverContext,
-        quirks: Quirks,
+        quirks: HostQuirks,
         config: &ufs_rust_config::Config,
         phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
         controller: &UfsController<DriverMmio>,

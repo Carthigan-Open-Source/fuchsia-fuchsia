@@ -21,46 +21,24 @@ use crate::constants::{
     DME_LOCAL_FC0_PROTECTION_TIMEOUT_VAL, DME_LOCAL_TC0_REPLAY_TIMEOUT_VAL,
     EXTENDED_FEATURE_WRITE_BOOSTER, FAST_PWR_MODE, GEOMETRY_SIZE_UNIT, HIGHEST_ACTIVE_ICC_LEVEL,
     HS_GEAR_ADAPT_MIN, HS_SERIES_B, INTEL_PEER_T_ACTIVATE_INCREMENT, INTEL_POST_POWER_MODE_DELAY,
-    INTEL_VENDOR_ID, LINK_STARTUP_ATTEMPTS, LINK_STARTUP_RETRY_DELAY, LINK_STATE_ACTIVE,
-    LU_ENABLED, LUN_SCAN_COUNT_8, LUN_SCAN_COUNT_32, MAX_NUMBER_LU_8, MAX_NUMBER_LU_32,
-    MIN_LOGICAL_BLOCK_SIZE, PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES, PA_AVAILRXDATALANES,
-    PA_AVAILTXDATALANES, PA_GRANULARITY, PA_HSSERIES, PA_INITIAL_ADAPT, PA_LOCALVERINFO,
-    PA_MAXRXHSGEAR, PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1, PA_PWRMODEUSERDATA2,
-    PA_PWRMODEUSERDATA3, PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5, PA_REMOTEVERINFO, PA_RXGEAR,
-    PA_RXTERMINATION, PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE, PA_TXTERMINATION,
-    POWER_CONDITION_ACTIVE, POWER_MODE_CHANGE_TIMEOUT, QEMU_UFS_DEVICE_ID, REDHAT_VENDOR_ID,
+    LINK_STARTUP_ATTEMPTS, LINK_STARTUP_RETRY_DELAY, LU_ENABLED, LUN_SCAN_COUNT_8,
+    LUN_SCAN_COUNT_32, MAX_NUMBER_LU_8, MAX_NUMBER_LU_32, MIN_LOGICAL_BLOCK_SIZE,
+    PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES, PA_AVAILRXDATALANES, PA_AVAILTXDATALANES,
+    PA_GRANULARITY, PA_HSSERIES, PA_INITIAL_ADAPT, PA_LOCALVERINFO, PA_MAXRXHSGEAR,
+    PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1, PA_PWRMODEUSERDATA2, PA_PWRMODEUSERDATA3,
+    PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5, PA_REMOTEVERINFO, PA_RXGEAR, PA_RXTERMINATION,
+    PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE, PA_TXTERMINATION, POWER_MODE_CHANGE_TIMEOUT,
     SEGMENT_SIZE_UNIT, TERMINATION_ON, WRITE_BOOSTER_LIFETIME_EXCEEDED,
 };
 use crate::controller::UfsController;
 use crate::descriptors::{
     Descriptor, DeviceDescriptor, GeometryDescriptor, UnitDescriptor, WriteBoosterBufferType,
 };
-use crate::inspect::{DeviceFlags, DeviceInspect};
+use crate::inspect::{DeviceFlags, DeviceInspect, LinkState};
 use crate::query::{Attribute, Flag, QueryUpiu, RefClkFreq};
+use crate::quirks::HostQuirks;
+use crate::scsi::StartStopPowerCondition;
 use crate::transfer_request_processor::TransferRequestProcessor;
-
-/// Host controller quirks, detected from the PCI vendor and device IDs or implied by the platform
-/// device bus.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Quirks {
-    /// Intel host: 19.2 MHz `bRefClkFreq` and the link timing workarounds.
-    pub intel: bool,
-    /// QEMU: no UniPro attributes, power mode change or auto-hibernate.
-    pub qemu: bool,
-}
-
-impl Quirks {
-    /// Returns the quirks for a platform device host.
-    pub fn for_pdev() -> Self {
-        Self::default()
-    }
-
-    /// Returns the quirks for a PCI function.
-    pub fn from_pci_ids(vendor_id: u16, device_id: u16) -> Self {
-        let qemu = vendor_id == REDHAT_VENDOR_ID && device_id == QEMU_UFS_DEVICE_ID;
-        Self { intel: !qemu && vendor_id == INTEL_VENDOR_ID, qemu }
-    }
-}
 
 /// UFS device power mode (`bCurrentPowerMode`, UFS 3.1/4.0 sections 13.4 and 14.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +87,7 @@ struct LinkCaps {
 /// UFS device state: quirks and cached Device and Geometry Descriptors.
 #[derive(Debug, Default)]
 pub struct DeviceManager {
-    quirks: Quirks,
+    quirks: HostQuirks,
     /// Cached Device Descriptor (`IDN = 0x00`).
     device_descriptor: DeviceDescriptor,
     /// Cached Geometry Descriptor (`IDN = 0x07`).
@@ -125,7 +103,7 @@ pub struct DeviceManager {
 
 impl DeviceManager {
     /// Creates a `DeviceManager` for a host with `quirks`.
-    pub fn new(quirks: Quirks) -> Self {
+    pub fn new(quirks: HostQuirks) -> Self {
         Self { quirks, ..Default::default() }
     }
 
@@ -558,8 +536,8 @@ impl DeviceManager {
         self.write_attribute(processor, Attribute::ActiveIccLevel, 0, HIGHEST_ACTIVE_ICC_LEVEL)
             .await?;
         self.inspect.b_active_icc_level.set(u64::from(HIGHEST_ACTIVE_ICC_LEVEL));
-        self.inspect.power_condition.set(POWER_CONDITION_ACTIVE);
-        self.inspect.link_state.set(LINK_STATE_ACTIVE);
+        self.inspect.power_condition.set(StartStopPowerCondition::Active as u64);
+        self.inspect.link_state.set(LinkState::Active as u64);
         Ok(())
     }
 
@@ -721,22 +699,8 @@ mod tests {
     use crate::upiu::UpiuTransactionCode;
 
     #[fuchsia::test]
-    fn test_quirks_from_pci_ids() {
-        assert_eq!(
-            Quirks::from_pci_ids(REDHAT_VENDOR_ID, QEMU_UFS_DEVICE_ID),
-            Quirks { qemu: true, ..Default::default() }
-        );
-        assert_eq!(Quirks::from_pci_ids(REDHAT_VENDOR_ID, 0x0001), Quirks::default());
-        assert_eq!(
-            Quirks::from_pci_ids(INTEL_VENDOR_ID, 0x98FA),
-            Quirks { intel: true, ..Default::default() }
-        );
-        assert_eq!(Quirks::from_pci_ids(0x144D, QEMU_UFS_DEVICE_ID), Quirks::default());
-    }
-
-    #[fuchsia::test]
     fn test_logical_block_size_validation() {
-        let mut device_manager = DeviceManager::new(Quirks::default());
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
         // bMinAddrBlockSize = 4 KiB, bMaxIn/OutBufferSize = 8 KiB / 16 KiB.
         device_manager.geometry_descriptor.min_addr_block_size = 8;
         device_manager.geometry_descriptor.max_in_buffer_size = 16;
@@ -780,7 +744,7 @@ mod tests {
             POWER_MODE_CHANGE_UIC_COMMANDS_G4,
             link_capabilities(4, 4),
         );
-        let device_manager = DeviceManager::new(Quirks::default());
+        let device_manager = DeviceManager::new(HostQuirks::default());
         assert_eq!(device_manager.init_uic_power_mode(&processor, None).await, Ok(()));
         let records = hardware.join().unwrap();
         assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_TXGEAR), Some(4));
@@ -804,7 +768,7 @@ mod tests {
             POWER_MODE_CHANGE_UIC_COMMANDS_G4,
             link_capabilities(5, 4),
         );
-        let device_manager = DeviceManager::new(Quirks::default());
+        let device_manager = DeviceManager::new(HostQuirks::default());
         assert_eq!(device_manager.init_uic_power_mode(&processor, None).await, Ok(()));
         let records = hardware.join().unwrap();
         assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_TXGEAR), Some(4));
@@ -822,7 +786,7 @@ mod tests {
             POWER_MODE_CHANGE_UIC_COMMANDS_G3,
             link_capabilities(3, 5),
         );
-        let device_manager = DeviceManager::new(Quirks::default());
+        let device_manager = DeviceManager::new(HostQuirks::default());
         assert_eq!(device_manager.init_uic_power_mode(&processor, None).await, Ok(()));
         let records = hardware.join().unwrap();
         assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_TXGEAR), Some(3));
@@ -840,7 +804,7 @@ mod tests {
             POWER_MODE_CHANGE_UIC_COMMANDS_G4 + (LINK_STARTUP_ATTEMPTS as usize - 1),
             link_capabilities(4, 4),
         );
-        let device_manager = DeviceManager::new(Quirks::default());
+        let device_manager = DeviceManager::new(HostQuirks::default());
         assert!(matches!(
             device_manager.init_uic_power_mode(&processor, None).await,
             Err(UfsError::UicError { .. })
@@ -857,7 +821,7 @@ mod tests {
         let answer = |_, attribute| if attribute == PA_TACTIVATE { 5 } else { 0 };
         let (mmio_vmo, processor) = create_test_processor();
         let hardware = fake_uic_device(&mmio_vmo, 0, UNIPRO_ATTRIBUTE_UIC_COMMANDS, answer);
-        let device_manager = DeviceManager::new(Quirks::default());
+        let device_manager = DeviceManager::new(HostQuirks::default());
         assert_eq!(device_manager.init_unipro_attributes(&processor).await, Ok(()));
         let commands: Vec<_> =
             hardware.join().unwrap().iter().map(|r| (r.opcode, r.attribute)).collect();
@@ -877,7 +841,7 @@ mod tests {
         // before it is read back.
         let (mmio_vmo, processor) = create_test_processor();
         let hardware = fake_uic_device(&mmio_vmo, 0, UNIPRO_ATTRIBUTE_UIC_COMMANDS + 1, answer);
-        let device_manager = DeviceManager::new(Quirks { intel: true, ..Default::default() });
+        let device_manager = DeviceManager::new(HostQuirks { intel: true, ..Default::default() });
         assert_eq!(device_manager.init_unipro_attributes(&processor).await, Ok(()));
         let records = hardware.join().unwrap();
         assert_eq!(records[3], UicRecord { opcode: PEER_SET, attribute: PA_TACTIVATE, arg3: 7 });
@@ -941,7 +905,7 @@ mod tests {
             }
         });
 
-        let mut device_manager = DeviceManager::new(Quirks::default());
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
         assert_eq!(device_manager.lun_scan_count(), 0);
         device_manager.device_init(&processor).await.expect("Failed to initialize device");
         device_manager
@@ -964,7 +928,7 @@ mod tests {
         // Invalid IDN.
         let hardware =
             answer_queries(fake_utp(&mmio_vmo, &processor), 3, |r| r.header.response = 0xFD);
-        let device_manager = DeviceManager::new(Quirks::default());
+        let device_manager = DeviceManager::new(HostQuirks::default());
         assert_eq!(
             device_manager.read_flag(&processor, Flag::DeviceInit).await,
             Err(UfsError::IoError)
@@ -979,8 +943,8 @@ mod tests {
     #[fuchsia::test]
     async fn test_init_reference_clock() {
         for (quirks, expected) in [
-            (Quirks::default(), RefClkFreq::Freq38_4MHz),
-            (Quirks { intel: true, ..Default::default() }, RefClkFreq::Freq19_2MHz),
+            (HostQuirks::default(), RefClkFreq::Freq38_4MHz),
+            (HostQuirks { intel: true, ..Default::default() }, RefClkFreq::Freq19_2MHz),
         ] {
             let target = expected as u32;
             let (mmio_vmo, processor) = create_test_processor();
@@ -1035,7 +999,7 @@ mod tests {
             response.command_data[..descriptor.len()].copy_from_slice(&descriptor);
             response.length = U16::new(descriptor.len() as u16);
         });
-        let mut device_manager = DeviceManager::new(Quirks::default());
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
         let result = device_manager.read_descriptors(&processor).await;
         assert_eq!(result, Err(UfsError::InvalidParameter));
         assert_eq!(device_manager.lun_scan_count(), 0);
@@ -1054,7 +1018,7 @@ mod tests {
                 resp.value = U32::new(u32::from(idx < 2));
             }
         });
-        let device_manager = DeviceManager::new(Quirks::default());
+        let device_manager = DeviceManager::new(HostQuirks::default());
         assert_eq!(device_manager.device_init(&processor).await, Ok(()));
         assert_eq!(poll_count.load(Ordering::SeqCst), 3);
         hardware.join().unwrap();
@@ -1065,7 +1029,7 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let inspector = inspect::Inspector::default();
         let ufs_node = inspector.root().create_child("ufs");
-        let mut device_manager = DeviceManager::new(Quirks::default());
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
         device_manager.init_inspect(&ufs_node);
 
         // 1. Non-Active bCurrentPowerMode fails with IoError.
