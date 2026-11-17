@@ -3,9 +3,34 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
 load("//build/bazel/rules/idk:idk_cc_prebuilt_library.bzl", "idk_cc_shared_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":driver_runtime_death_tests",
+        ":driver_runtime_scheduler_role_tests",
+        ":driver_runtime_sdk_tests",
+        ":driver_runtime_shutdown_process_tests",
+        ":driver_runtime_tests",
+    ],
+    visibility = ["//src/devices:__pkg__"],
+)
 
 exports_files(
     ["libdriver_runtime.ifs"],
@@ -36,44 +61,42 @@ fx_cc_library(
     srcs = [
         "api.cc",
         "arena.cc",
+        "channel.cc",
+        "dispatcher.cc",
+        "dispatcher_coordinator.cc",
+        "dispatcher_dump.cc",
+        "dispatcher_internals.cc",
+        "handle.cc",
+        "message_packet.cc",
+        "thread_context.cc",
+        "thread_pool.cc",
+        "token_manager.cc",
+    ],
+    # The unit tests in this package include these internal headers.
+    hdrs = [
         "arena.h",
         "async_loop_owned_event_handler.h",
         "callback_request.h",
         "canary.h",
-        "channel.cc",
         "channel.h",
-        "dispatcher.cc",
         "dispatcher.h",
-        "dispatcher_coordinator.cc",
         "dispatcher_coordinator.h",
-        "dispatcher_dump.cc",
-        "dispatcher_internals.cc",
         "dispatcher_internals.h",
         "dispatcher_state.h",
-        "handle.cc",
         "handle.h",
-        "message_packet.cc",
         "message_packet.h",
         "object.h",
-        "thread_context.cc",
         "thread_context.h",
-        "thread_pool.cc",
         "thread_pool.h",
-        "token_manager.cc",
         "token_manager.h",
     ],
     implementation_deps = [
         "//sdk/fidl/fuchsia.driver.host:fuchsia.driver.host_cpp",
         "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
         "//sdk/lib/component/incoming/cpp",
-        "//sdk/lib/driver/runtime:driver_runtime_env",
         "//sdk/lib/driver/runtime:driver_runtime_internal",
         "//sdk/lib/driver/runtime:driver_runtime_testing",
-        "//sdk/lib/fidl/cpp/wire",
         "//src/devices/lib/log",
-        "//src/zircon/lib/zircon:headers",
-        "//zircon/system/ulib/fbl",
-        "//zircon/system/ulib/sync:sync-cpp",
         "//zircon/system/ulib/trace",
     ],
     public_configs = [":include"],
@@ -87,6 +110,208 @@ fx_cc_library(
     deps = [
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/driver/runtime:driver_runtime_env",
+        "//sdk/lib/fidl/cpp/wire",
+        "//src/zircon/lib/zircon:headers",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync:sync-cpp",
     ],
     alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "driver_runtime_test",
+    srcs = [
+        "arena_test.cc",
+        "channel_test.cc",
+        "dispatcher_dump_test.cc",
+        "dispatcher_test.cc",
+        "handle_test.cc",
+        "runtime_test_case.cc",
+        "runtime_test_case.h",
+        "test_utils.h",
+        "thread_context_test.cc",
+        "token_test.cc",
+    ],
+    deps = [
+        ":driver_runtime_impl",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_env_cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_internal",
+        "//sdk/lib/driver/runtime:driver_runtime_testing",
+        "//sdk/lib/driver/runtime/testing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/fidl_driver:fidl_driver_transport",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "driver_runtime_scheduler_role_test",
+    srcs = [
+        "runtime_test_case.h",
+        "scheduler_role_test.cc",
+    ],
+    deps = [
+        ":driver_runtime_impl",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_env_cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_testing",
+        "//sdk/lib/driver/testing/cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "driver_runtime_death_test",
+    srcs = [
+        "channel_death_test.cc",
+        "test_utils.h",
+    ],
+    deps = [
+        ":driver_runtime_impl",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "driver_runtime_dispatcher_death_test",
+    srcs = [
+        "dispatcher_death_test.cc",
+        "test_utils.h",
+    ],
+    deps = [
+        ":driver_runtime_impl",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_env",
+        "//sdk/lib/fidl/cpp/wire",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "driver_runtime_shutdown_process_test",
+    srcs = [
+        "runtime_test_case.h",
+        "shutdown_process_test.cc",
+    ],
+    deps = [
+        ":driver_runtime_impl",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_testing",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "fixture_test",
+    srcs = ["fixture_test.cc"],
+    deps = [
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "driver_runtime_sdk_tests",
+    unit_tests = [":fixture_test"],
+)
+
+fx_unittest_package(
+    name = "driver_runtime_tests",
+    unit_tests = [":driver_runtime_test"],
+)
+
+fx_packaged_binary(
+    name = "driver_runtime_scheduler_role_test_packaged",
+    testonly = True,
+    binary = ":driver_runtime_scheduler_role_test",
+    binary_name = "driver_runtime_scheduler_role_test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "driver_runtime_scheduler_role_tests_manifest",
+    testonly = True,
+    component_name = "driver_runtime_scheduler_role_tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/driver_runtime_scheduler_role_test.cml",
+)
+
+fx_test_component(
+    name = "driver_runtime_scheduler_role_tests_component",
+    compiled_manifest = ":driver_runtime_scheduler_role_tests_manifest",
+    test_type = "system",
+    deps = [":driver_runtime_scheduler_role_test_packaged"],
+)
+
+fx_package(
+    name = "driver_runtime_scheduler_role_tests_package",
+    package_name = "driver_runtime_scheduler_role_tests",
+    testonly = True,
+    test_components = [":driver_runtime_scheduler_role_tests_component"],
+)
+
+fx_test(
+    name = "driver_runtime_scheduler_role_tests",
+    max_log_severity = "ERROR",
+    package = ":driver_runtime_scheduler_role_tests_package",
+)
+
+fx_unittest_package(
+    name = "driver_runtime_death_tests",
+    unit_tests = [":driver_runtime_death_test"],
+)
+
+# Not in the "tests" test_suite or GN group("tests"), matching the GN
+# build before migration: it never ran in CQ, and it logs an
+# AddressSanitizer error on ASan builders.
+# TODO(https://fxbug.dev/570694755): Wire into CQ in a follow-up once it
+# passes on every builder.
+fx_unittest_package(
+    name = "driver_runtime_dispatcher_death_tests",
+    unit_tests = [":driver_runtime_dispatcher_death_test"],
+)
+
+fx_unittest_package(
+    name = "driver_runtime_shutdown_process_tests",
+    unit_tests = [":driver_runtime_shutdown_process_test"],
 )
