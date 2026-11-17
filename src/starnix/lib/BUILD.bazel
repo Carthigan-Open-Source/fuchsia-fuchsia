@@ -28,6 +28,7 @@ test_suite(
         "//src/starnix/lib/starnix_registers:starnix_registers_tests",
         "//src/starnix/lib/starnix_stack:starnix_stack-unittests",
         "//src/starnix/lib/starnix_task_command:starnix_task_command_tests",
+        "//src/starnix/lib/third_party/rust_netlink/netlink_packet_core:tests",
     ],
     visibility = ["//src/starnix:__pkg__"],
 )
