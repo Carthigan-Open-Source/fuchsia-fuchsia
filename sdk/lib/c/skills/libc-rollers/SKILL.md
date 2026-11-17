@@ -73,23 +73,27 @@ LUCI buckets, upstream mirror URLs, target paths in `fuchsia.git`, or cron
 schedules):
 
 - [`scripts/check_libc_rollers.py`](./scripts/check_libc_rollers.py)
-  self-updates the `AUTO-GENERATED ROLLERS TABLE` block above and
-  `DEFAULT_ROLLERS` in `check_libc_rollers.py` when run with `--update-skill` in
-  a writable worktree (and reports any detected drift without modifying files on
-  routine read-only queries).
+  self-updates the `AUTO-GENERATED ROLLERS TABLE` block in `SKILL.md` and
+  `DEFAULT_ROLLERS` in
+  [`scripts/libc_rollers/constants.py`](./scripts/libc_rollers/constants.py)
+  when run with `--update-skill` in a writable worktree (and reports any
+  detected drift without modifying files on routine read-only queries).
 - If a broader LUCI implementation change occurs (for example, a new roller
   recipe or a structural change to `//sdk/lib/c/manual-roll.sh` or
   `//integration/infra/config/builders/integration_rollers.star`), update
-  [`scripts/check_libc_rollers.py`](./scripts/check_libc_rollers.py) and
-  `SKILL.md` in a dedicated worktree to match.
+  [`scripts/check_libc_rollers.py`](./scripts/check_libc_rollers.py), the
+  [`scripts/libc_rollers/`](./scripts/libc_rollers/) modules, and `SKILL.md` in
+  a dedicated worktree, then verify via `fx build`, `fx format-code`, `fx lint`,
+  and `fx test //sdk/lib/c/skills/libc-rollers/scripts:check_libc_rollers_test`.
 
 ---
 
 ## Checkout-free CLI execution and worktree isolation
 
 - **Pure CLI and checkout-free execution**:
-  [`scripts/check_libc_rollers.py`](./scripts/check_libc_rollers.py) uses only
-  the Python 3 standard library and operates both inside a Fuchsia checkout and
+  [`scripts/check_libc_rollers.py`](./scripts/check_libc_rollers.py) and its
+  [`scripts/libc_rollers/`](./scripts/libc_rollers/) package use only the Python
+  3 standard library and operate both inside a Fuchsia checkout and
   checkout-free from any standalone directory:
   - When no local Fuchsia checkout is present, it fetches
     `//manifests/third_party/all`, `//sdk/lib/c/manual-roll.sh`, and
@@ -97,7 +101,8 @@ schedules):
     `refs/heads/main`.
   - External LUCI CLIs (`bb`, `luci-auth`) resolve from explicit `--bb-bin` and
     `--luci-auth-bin` flags (or `BB_BIN`, `LUCI_AUTH_BIN`), Fuchsia
-    `prebuilt/tools/...` when inside a checkout, or `~/.local/bin` and `~/bin`.
+    `prebuilt/tools/...` when inside a checkout, or `~/.local/bin`, `~/bin`, and
+    `PATH`.
   - LUCI Scheduler and TreeStatus RPCs authenticate via `luci-auth token` when
     installed, or directly via `LUCI_AUTH_CREDENTIAL_HELPER` JSON token output.
 - **Never modify a primary/reference Fuchsia checkout** (such as `~/fuchsia`).

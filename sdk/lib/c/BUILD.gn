@@ -797,6 +797,7 @@ group("tests") {
   testonly = true
   deps = [
     "dlfcn:tests",
+    "skills:tests",
     "test:tests",
   ]
 }
