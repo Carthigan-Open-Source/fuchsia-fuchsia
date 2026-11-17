@@ -971,6 +971,32 @@ TEST_F(FrameSchedulerTest, ScheduleAsapWithZeroTime_ShouldScheduleASAP) {
 }
 
 TEST_F(FrameSchedulerTest,
+       ScheduleAsap_WhenPreviousFrameStillInFlight_ShouldRenderImmediatelyAfterPresentation) {
+  constexpr SessionId kSessionId = 1;
+
+  // Render frame 1 and leave it in flight.
+  ScheduleUpdate(kSessionId, Now(), /*squashable=*/true, /*schedule_asap=*/true);
+  RunLoopUntilIdle();
+  EXPECT_EQ(update_sessions_call_count_, 1u);
+  ASSERT_TRUE(frame_presented_callback_.has_value());
+
+  // Advance slightly and schedule frame 2 with `schedule_asap=true` while frame 1 is still in
+  // flight. Frame 2 will latch updates and then skip rendering until frame 1 completes.
+  RunLoopFor(zx::msec(5));
+  ScheduleUpdate(kSessionId, Now(), /*squashable=*/true, /*schedule_asap=*/true);
+  RunLoopUntilIdle();
+  EXPECT_EQ(update_sessions_call_count_, 2u);
+  EXPECT_EQ(cpu_work_done_count_, 1u);
+
+  // Completing frame 1 should reschedule the skipped ASAP frame to render immediately (`now`), not
+  // defer it to the next predicted latch point.
+  FireFramePresentedCallback();
+  RunLoopUntilIdle();
+  EXPECT_EQ(cpu_work_done_count_, 2u);
+  EXPECT_TRUE(frame_presented_callback_.has_value());
+}
+
+TEST_F(FrameSchedulerTest,
        ScheduleAsap_FutureAsapUpdateOnOtherSession_ShouldNotForceImmediateWakeupForNormalSession) {
   constexpr SessionId kAsapSessionId = 1;
   constexpr SessionId kNormalSessionId = 2;

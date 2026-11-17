@@ -498,11 +498,14 @@ void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time
   sessions_with_unsquashable_updates_pending_presentation_.clear();
 
   if (!last_frame_is_presented_ || render_continuously_) {
-    RequestFrame(zx::time(0), /*schedule_asap=*/false);
-  } else {
-    // Schedule next frame if any unhandled presents are left.
-    HandleNextFrameRequest();
+    // `!last_frame_is_presented_` means `MaybeRenderFrame` already woke up at its scheduled time
+    // and latched updates, skipping `RenderScheduledFrame` only because the previous frame was
+    // still in flight. Render that already-latched frame immediately now that the display is free;
+    // otherwise (`render_continuously_`), pace the next empty frame via `FramePredictor`.
+    RequestFrame(zx::time(0), /*schedule_asap=*/!last_frame_is_presented_);
   }
+  // Schedule next frame if any unhandled presents are left.
+  HandleNextFrameRequest();
 }
 
 void DefaultFrameScheduler::RemoveSession(SessionId session_id) {
