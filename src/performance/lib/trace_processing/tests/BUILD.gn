@@ -44,7 +44,6 @@ host_test_data("trace_metrics_test_data") {
     "data/fps_metric.fxt",
     "data/fps_metric.json",
     "data/input_latency_metric.fxt",
-    "data/input_latency_metric.json",
     "data/scenic_metric.fxt",
     "data/scenic_metric.json",
   ]
