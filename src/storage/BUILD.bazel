@@ -23,6 +23,7 @@ test_suite(
         "//src/storage/f2fs_reader:tests",
         "//src/storage/f2fs_reader/migrate:tests",
         "//src/storage/fxfs/remote_volume:fxfs-remote-volume-tests",
+        "//src/storage/fxfs/test:tests",
         "//src/storage/fxfs/trace:fxfs-trace-tests-package",
         "//src/storage/lib/blob_metadata:tests",
         "//src/storage/lib/block_server:tests",

@@ -10,6 +10,7 @@ exports_files(
         "//bundles/assembly:__subpackages__",
         "//src/storage/benchmarks/fuchsia/pkgdir-component:__pkg__",
         "//src/storage/fvm:__pkg__",
+        "//src/storage/fxfs/test:__pkg__",
         "//src/sys/pkg/bin/system-updater:__pkg__",
         "//src/sys/pkg/lib/package-directory:__pkg__",
         "//src/sys/pkg/tests/pkgdir/test_realm_proxy:__pkg__",
