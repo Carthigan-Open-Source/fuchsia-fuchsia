@@ -326,8 +326,8 @@
     },
     {
         "package": "fuchsia/third_party/android/aemu/release-gfxstream/linux-amd64",
-        "version": "bid:16931313",
-        "instance_id": "lFW4UX5mMsk7T2PzrZelfwvR1y3OlTDSMCMzQ2dAP-YC"
+        "version": "bid:16716839",
+        "instance_id": "BYnAxN1RT7kcAnmpKNk_RpL3Wryf-bEsqFOWYQuMIb8C"
     },
     {
         "package": "fuchsia/third_party/android/aemu/release-gfxstream/linux-arm64",
@@ -336,8 +336,8 @@
     },
     {
         "package": "fuchsia/third_party/android/aemu/release-gfxstream/linux-arm64",
-        "version": "bid:16931313",
-        "instance_id": "ThhmlnOQ2lhdWXU1zjtdZCwZLw2o5dMSwNyckbCu6SIC"
+        "version": "bid:16716839",
+        "instance_id": "j3yuG91IEgn-4bmpn-uMkm9C71gPRPenBbhoIPlgB_UC"
     },
     {
         "package": "fuchsia/third_party/android/aemu/release/linux-amd64",
