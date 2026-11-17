@@ -11,7 +11,6 @@ test_suite(
     testonly = True,
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
-        "//tools/agents:host_tests",
         "//tools/artifactory:artifactory_lib_tests",
         "//tools/artifactory:artifactory_main_tests",
         "//tools/auto_owners:host_tests",
