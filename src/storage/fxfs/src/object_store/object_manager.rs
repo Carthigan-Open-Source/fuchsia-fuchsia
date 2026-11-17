@@ -143,9 +143,13 @@
 //!      - `Commit` (non-borrowing): Adds `4 * txn_size` to `M_total`.
 //!      - `CommitBorrowed(reserved)` (borrowing): Updates `M_total` to `reserved` (the
 //!        post-`apply_transaction` `metadata_reservation.amount()` recorded in live mode).
-//! 3. **Reconciling with Current Software Requirements (`init_metadata_reservation`)**: Once replay
-//!    completes and all child volumes are opened, `min(M_total, R_total)` is reserved from the
-//!    allocator (while `total_store_borrowed` clamps each `store_borrowed[S]` to `h_S` on read):
+//! 3. **Reconciling with Current Software Requirements (`on_replay_complete` /
+//!    `init_metadata_reservation`)**: Once replay completes and all child volumes are opened,
+//!    `on_replay_complete` reconciles the replayed reservation state in memory (migrating `< V61`
+//!    super-blocks and pruning removed stores from `store_borrowed`), while
+//!    `total_store_borrowed` clamps each `store_borrowed[S]` to `h_S` on read. When formatting or
+//!    mounting writable, `init_metadata_reservation` then reserves `min(M_total, R_total)` from
+//!    the allocator:
 //!    - **If required reservations increased** (`M_total < R_total`): Only `M_total` is reserved
 //!      from the allocator at mount time, never asking for extra space.
 //!    - **If required reservations decreased** (`M_total > R_total`): The reservation is capped
@@ -760,11 +764,65 @@ impl ObjectManager {
             self.open_store(&root_store, store_id).await?;
         }
 
-        // This can fail if a filesystem is created and truncated to a size
-        // that doesn't leave enough free space for metadata reservations.
-        self.init_metadata_reservation()
-            .await
-            .context("Insufficient free space for metadata reservation.")?;
+        let legacy_required = if matches!(
+            self.inner.read().replay_metadata_reservation,
+            ReplayMetadataReservation::Borrowed(_)
+        ) {
+            Some(self.legacy_required_reservation().await?)
+        } else {
+            None
+        };
+        let mut inner = self.inner.write();
+        match inner.replay_metadata_reservation {
+            // When migrating from a `< V61` super-block, only a single global `borrowed` scalar is
+            // known, which was computed against `legacy_required_reservation()`. Recover
+            // `M_total = min(legacy_required - legacy_borrowed, required)`, subtract any unflushed
+            // journal borrowing already tracked in `journal_checkpoints`, and distribute the
+            // remaining non-journal deficit proportionally across child stores' layer headroom
+            // using u128 arithmetic to avoid overflow.
+            ReplayMetadataReservation::Borrowed(legacy_borrowed) => {
+                let legacy_required = legacy_required.unwrap();
+                ensure!(legacy_required >= legacy_borrowed, FxfsError::Inconsistent);
+                let required = inner.required_reservation();
+                let amount = std::cmp::min(legacy_required - legacy_borrowed, required);
+                let borrowed = required - amount;
+                let max_scratch = inner.max_tree_scratch();
+                let total_journal_space =
+                    reserved_space_from_journal_usage(inner.total_journal_usage());
+                let flushed_headroom = required.saturating_sub(max_scratch + total_journal_space);
+                let total_unflushed_borrowed: u64 = inner
+                    .journal_checkpoints
+                    .values()
+                    .map(|c| reserved_space_from_journal_usage(c.borrowed_usage()))
+                    .sum();
+                let flushed_borrowed = borrowed.saturating_sub(total_unflushed_borrowed);
+                inner.store_borrowed.clear();
+                let store_ids: Vec<u64> = inner.stores.keys().copied().collect();
+                for id in store_ids {
+                    if inner.is_child_store(id) {
+                        let layer_size = inner.layer_sizes.get(&id).copied().unwrap_or(0);
+                        let h_s = Inner::child_headroom_store_share(layer_size);
+                        let layer_borrowed = if flushed_headroom > 0 {
+                            std::cmp::min(
+                                h_s,
+                                ((h_s as u128 * flushed_borrowed as u128)
+                                    / flushed_headroom as u128)
+                                    as u64,
+                            )
+                        } else {
+                            0
+                        };
+                        inner.store_borrowed.insert(id, layer_borrowed);
+                    }
+                }
+                inner.prune_stores_borrowed();
+                inner.replay_metadata_reservation = ReplayMetadataReservation::Reserved(amount);
+            }
+
+            ReplayMetadataReservation::Reserved(_) => {
+                inner.prune_stores_borrowed();
+            }
+        }
 
         Ok(())
     }
@@ -1191,83 +1249,23 @@ impl ObjectManager {
         Ok(max_tree_reservation + total_journal_usage * 4 + LEGACY_RESERVED_SPACE)
     }
 
-    /// Initializes the live `metadata_reservation` from the allocator after journal replay and
-    /// opening all volumes.
-    pub async fn init_metadata_reservation(&self) -> Result<(), Error> {
-        let legacy_required = if matches!(
-            self.inner.read().replay_metadata_reservation,
-            ReplayMetadataReservation::Borrowed(_)
-        ) {
-            Some(self.legacy_required_reservation().await?)
-        } else {
-            None
-        };
+    /// Reserves the live `metadata_reservation` from the allocator when formatting, or when
+    /// mounting writable after `on_replay_complete`.
+    pub fn init_metadata_reservation(&self) -> Result<(), Error> {
         let (amount, required, replay_state, allocator) = {
-            let mut inner = self.inner.write();
+            let inner = self.inner.read();
             let required = inner.required_reservation();
             let replay_state = inner.replay_metadata_reservation;
-            let amount = match replay_state {
-                // When migrating from a `< V61` super-block, only a single global `borrowed`
-                // scalar is known, which was computed against `legacy_required_reservation()`.
-                // Recover `M_total = min(legacy_required - legacy_borrowed, required)`, subtract
-                // any unflushed journal borrowing already tracked in `journal_checkpoints`, and
-                // distribute the remaining non-journal deficit proportionally across child stores'
-                // layer headroom using u128 arithmetic to avoid overflow.
-                ReplayMetadataReservation::Borrowed(legacy_borrowed) => {
-                    let legacy_required = legacy_required.unwrap();
-                    ensure!(legacy_required >= legacy_borrowed, FxfsError::Inconsistent);
-                    let amount = std::cmp::min(legacy_required - legacy_borrowed, required);
-                    let borrowed = required - amount;
-                    let max_scratch = inner.max_tree_scratch();
-                    let total_journal_space =
-                        reserved_space_from_journal_usage(inner.total_journal_usage());
-                    let flushed_headroom =
-                        required.saturating_sub(max_scratch + total_journal_space);
-                    let total_unflushed_borrowed: u64 = inner
-                        .journal_checkpoints
-                        .values()
-                        .map(|c| reserved_space_from_journal_usage(c.borrowed_usage()))
-                        .sum();
-                    let flushed_borrowed = borrowed.saturating_sub(total_unflushed_borrowed);
-                    inner.store_borrowed.clear();
-                    let store_ids: Vec<u64> = inner.stores.keys().copied().collect();
-                    for id in store_ids {
-                        if inner.is_child_store(id) {
-                            let layer_size = inner.layer_sizes.get(&id).copied().unwrap_or(0);
-                            let h_s = Inner::child_headroom_store_share(layer_size);
-                            let layer_borrowed = if flushed_headroom > 0 {
-                                std::cmp::min(
-                                    h_s,
-                                    ((h_s as u128 * flushed_borrowed as u128)
-                                        / flushed_headroom as u128)
-                                        as u64,
-                                )
-                            } else {
-                                0
-                            };
-                            inner.store_borrowed.insert(id, layer_borrowed);
-                        }
-                    }
-                    inner.prune_stores_borrowed();
-                    inner.replay_metadata_reservation = ReplayMetadataReservation::Reserved(amount);
-                    amount
-                }
-
-                // For V61+ super-blocks, prune any removed stores from `store_borrowed` and
-                // reserve `min(reserved_total, required)` so that if a software update increased
-                // `required_reservation()`, we never attempt to reserve more from the allocator at
-                // mount time than was previously held on disk.
-                ReplayMetadataReservation::Reserved(reserved_total) => {
-                    inner.prune_stores_borrowed();
-                    std::cmp::min(reserved_total, required)
-                }
+            let ReplayMetadataReservation::Reserved(reserved_total) = replay_state else {
+                unreachable!("on_replay_complete reconciles Borrowed into Reserved");
             };
+            // Reserve `min(reserved_total, required)` so that if a software update increased
+            // `required_reservation()`, we never attempt to reserve more from the allocator at
+            // mount time than was previously held on disk (and on format `reserved_total` starts
+            // at `u64::MAX`).
+            let amount = std::cmp::min(reserved_total, required);
             (amount, required, replay_state, inner.allocator.as_ref().cloned().unwrap())
         };
-        if self.root_parent_store().filesystem().options().read_only {
-            // We don't need metadata reservations in read-only mode.
-            return Ok(());
-        }
         self.metadata_reservation
             .set(allocator.clone().reserve(None, amount).with_context(|| {
                 format!(

@@ -589,6 +589,17 @@ impl FxFilesystemBuilder {
             filesystem.root_store().set_trace(self.trace);
 
             if !read_only {
+                filesystem.allocator().ensure_free_space()?;
+
+                // This can fail if a filesystem is created and truncated to a size
+                // that doesn't leave enough free space for metadata reservations.
+                objects
+                    .init_metadata_reservation()
+                    .context("Insufficient free space for metadata reservation.")?;
+
+                // The device was flushed before replay, so the replayed super-block is durable.
+                filesystem.journal.zero_journal_before_checkpoint();
+
                 // Queue all purged entries for tombstoning.  Don't start the reaper yet because
                 // that can trigger a flush which can add more entries to the graveyard which might
                 // get caught in the initial reap and cause objects to be prematurely tombstoned.
@@ -2578,7 +2589,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_read_only_mount_on_full_filesystem() {
+    async fn test_mount_on_full_filesystem() {
         let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystemBuilder::new().format(device).await.expect("new_empty failed");
         let root_store = fs.root_store();
@@ -2624,12 +2635,26 @@ mod tests {
         device.read(0, buffer.as_mut()).await.expect("read failed");
 
         let image_data = buffer.to_vec();
-        let device = DeviceHolder::new(
-            FakeDevice::from_image(image_data.as_slice(), TEST_DEVICE_BLOCK_SIZE)
-                .expect("from_image failed"),
-        );
-        let fs =
-            FxFilesystemBuilder::new().read_only(true).open(device).await.expect("open failed");
+        let new_device = || {
+            DeviceHolder::new(
+                FakeDevice::from_image(image_data.as_slice(), TEST_DEVICE_BLOCK_SIZE)
+                    .expect("from_image failed"),
+            )
+        };
+
+        // A writable mount needs free space.
+        let error = FxFilesystemBuilder::new()
+            .open(new_device())
+            .await
+            .map(|_| ())
+            .expect_err("writable open succeeded on a full filesystem");
+        assert!(FxfsError::Inconsistent.matches(&error), "{error:?}");
+
+        let fs = FxFilesystemBuilder::new()
+            .read_only(true)
+            .open(new_device())
+            .await
+            .expect("open failed");
         fs.close().await.expect("Close failed");
     }
 

@@ -990,15 +990,6 @@ impl Journal {
             if last_checkpoint.file_offset < inner.flushed_offset {
                 inner.discard_offset = Some(last_checkpoint.file_offset);
             }
-            if !filesystem.options().read_only {
-                // `Inner::zero_offset` is only tracked in memory. Since opening as writable
-                // flushes the device before replay, the loaded superblock is durable and any
-                // journal extents before its checkpoint can be reclaimed on the next `pre_commit`.
-                let zero_offset = block_size.align_down(super_block.journal_checkpoint.file_offset);
-                if zero_offset > 0 {
-                    inner.zero_offset = Some(zero_offset);
-                }
-            }
         }
 
         self.objects
@@ -1394,7 +1385,7 @@ impl Journal {
 
         let allocator = Arc::new(Allocator::new(filesystem.clone(), INIT_ALLOCATOR_OBJECT_ID));
         self.objects.set_allocator(allocator.clone());
-        self.objects.init_metadata_reservation().await?;
+        self.objects.init_metadata_reservation()?;
 
         let journal_handle;
         let super_block_a_handle;
@@ -1869,6 +1860,23 @@ impl Journal {
     /// Returns a copy of the super-block header.
     pub fn super_block_header(&self) -> SuperBlockHeader {
         self.inner.lock().super_block_header.clone()
+    }
+
+    /// Arranges for the journal extents before the current super-block's checkpoint to be zeroed
+    /// (and so freed) by the next `pre_commit`.
+    ///
+    /// `Inner::zero_offset` is only tracked in memory, so this should be called when mounting
+    /// writable; otherwise these extents stay allocated until the next compaction.  It must not
+    /// be called until the current super-block is durable, i.e. the device has been flushed since
+    /// it was written.
+    pub fn zero_journal_before_checkpoint(&self) {
+        let block_size = self.objects.root_parent_store().block_size();
+        let mut inner = self.inner.lock();
+        let zero_offset =
+            block_size.align_down(inner.super_block_header.journal_checkpoint.file_offset);
+        if zero_offset > 0 {
+            inner.zero_offset = Some(zero_offset);
+        }
     }
 
     /// Waits for there to be sufficient space in the journal.
@@ -4313,15 +4321,13 @@ mod tests {
         fs.sync(SyncOptions { flush_device: true, ..Default::default() })
             .await
             .expect("sync failed");
+        let snapshot_corrupt_ro = fs.device().snapshot().expect("snapshot failed");
+        let snapshot_legacy_ro = fs.device().snapshot().expect("snapshot failed");
         let snapshot_legacy = fs.device().snapshot().expect("snapshot failed");
         fs.close().await.expect("close failed");
 
-        // Seed `ReplayMetadataReservation::Borrowed` when `store_a` is opened in
-        // `on_replay_complete` (right before `init_metadata_reservation`) so
-        // `init_metadata_reservation` runs in `< V61` migration mode with `store_b`'s unflushed
-        // borrowing in `journal_checkpoints`.
-        let fs2 = FxFilesystemBuilder::new()
-            .on_new_store(move |store| {
+        let seed_legacy = |borrowed: u64| {
+            move |store: &ObjectStore| {
                 if store.store_object_id() == store_a_id {
                     store
                         .filesystem()
@@ -4329,15 +4335,50 @@ mod tests {
                         .object_manager()
                         .init_replay_metadata_reservation(
                             Version { major: 59, minor: 0 },
-                            &HashMap::from_iter([(0, expected_final_legacy_borrowed)]),
+                            &HashMap::from_iter([(0, borrowed)]),
                         );
                 }
-            })
+            }
+        };
+
+        // Read-only mounts reconcile `< V61` reservation state in `on_replay_complete` (and reject
+        // corrupt `legacy_borrowed > legacy_required`) without reserving from the allocator.
+        let err = FxFilesystemBuilder::new()
+            .read_only(true)
+            .on_new_store(seed_legacy(legacy_required + 1))
+            .open(snapshot_corrupt_ro)
+            .await
+            .map(|_| ())
+            .expect_err("corrupt legacy borrowed succeeded on read-only open");
+        assert!(FxfsError::Inconsistent.matches(&err), "{err:?}");
+
+        let expected_reservation = legacy_required - expected_final_legacy_borrowed;
+        let fs_ro = FxFilesystemBuilder::new()
+            .read_only(true)
+            .on_new_store(seed_legacy(expected_final_legacy_borrowed))
+            .open(snapshot_legacy_ro)
+            .await
+            .expect("read-only open failed");
+        assert_eq!(
+            fs_ro.object_manager().borrowed_metadata_space(),
+            new_required - expected_reservation
+        );
+        let (ro_b_a, ro_r_a) = fs_ro.object_manager().store_borrowed(store_a_id).unwrap();
+        let (ro_b_b, ro_r_b) = fs_ro.object_manager().store_borrowed(store_b_id).unwrap();
+        assert!(ro_b_a > 0 && ro_b_a < ro_r_a);
+        assert!(ro_b_b > 0 && ro_b_b < ro_r_b);
+        fs_ro.close().await.expect("close failed");
+
+        // Seed `ReplayMetadataReservation::Borrowed` when `store_a` is opened in
+        // `on_replay_complete` so reservation reconciliation at the end of `on_replay_complete`
+        // runs in `< V61` migration mode with `store_b`'s unflushed borrowing in
+        // `journal_checkpoints`.
+        let fs2 = FxFilesystemBuilder::new()
+            .on_new_store(seed_legacy(expected_final_legacy_borrowed))
             .open(snapshot_legacy)
             .await
             .expect("open failed");
 
-        let expected_reservation = legacy_required - expected_final_legacy_borrowed;
         assert_eq!(fs2.object_manager().metadata_reservation().amount(), expected_reservation);
         assert_eq!(
             fs2.object_manager().borrowed_metadata_space(),

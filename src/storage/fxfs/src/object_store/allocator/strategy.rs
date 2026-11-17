@@ -74,6 +74,13 @@ pub struct BestFit {
 }
 
 impl BestFit {
+    /// Returns true if `ranges` is non-empty. Note that un-reset overflow markers also keep
+    /// buckets in `ranges` even after their tracked extents have been allocated or removed, so
+    /// this is only exact right after `reset_overflow_markers` / rebuilding from disk.
+    pub fn has_free_space(&self) -> bool {
+        !self.ranges.is_empty()
+    }
+
     /// Tries to assign a set of contiguous `bytes` and returns the range, removing it
     /// from the pool of available bytes and returning it.
     ///

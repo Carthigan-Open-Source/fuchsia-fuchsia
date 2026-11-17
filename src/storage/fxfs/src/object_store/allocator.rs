@@ -1078,20 +1078,22 @@ impl Allocator {
             inner.marked_for_deletion = inner.info.marked_for_deletion.clone();
         }
 
-        // Build free extent structure from disk. For now, we expect disks to have *some* free
-        // space at all times. This may change if we ever support mounting of read-only
-        // redistributable filesystem images.
+        // Build free extent structure from disk.
         if !self.rebuild_strategy().await.context("Build free extents")? {
-            if self.filesystem.upgrade().unwrap().options().read_only {
-                info!("Device contains no free space (read-only mode).");
-            } else {
-                info!("Device contains no free space.");
-                return Err(FxfsError::Inconsistent)
-                    .context("Device appears to contain no free space");
-            }
+            info!("Device contains no free space.");
         }
 
         assert_eq!(std::mem::replace(&mut self.inner.lock().opened, true), false);
+        Ok(())
+    }
+
+    /// Returns an error if the in-memory free extents are empty, which is only authoritative right
+    /// after they have been rebuilt (e.g. after replay).  For now, we expect writable filesystems
+    /// to have *some* free space at all times.
+    pub fn ensure_free_space(&self) -> Result<(), Error> {
+        if !self.inner.lock().strategy.has_free_space() {
+            return Err(FxfsError::Inconsistent).context("Device appears to contain no free space");
+        }
         Ok(())
     }
 
