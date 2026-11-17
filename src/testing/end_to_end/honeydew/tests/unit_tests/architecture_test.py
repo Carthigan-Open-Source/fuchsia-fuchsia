@@ -8,12 +8,18 @@ import ast
 import dataclasses
 import importlib
 import inspect
+import pathlib
 import pkgutil
 import textwrap
+import types
 import unittest
+import zipfile
+import zipimport
 from collections import defaultdict
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
+import honeydew
 from honeydew import (
     affordances,
     auxiliary_devices,
@@ -45,6 +51,93 @@ from honeydew.utils import properties
 _CROSS_REPO_ABCS: set[type[abc.ABC]] = {
     usb_power_hub.UsbPowerHub,
 }
+
+# Honeydew library modules mapped to the exact `mobly.*` targets they may
+# import. Honeydew library code must remain test-framework agnostic:
+# - Prefer native Python `assert`, standard Python exceptions, or Honeydew
+#   errors instead of `mobly.asserts` or `mobly.signals`.
+# - Never import or pass Mobly testbed configs, controller objects, or
+#   `user_params` into Honeydew library code (keep those in `mobly_controller`
+#   or test cases).
+# - Reserve `_MOBLY_IMPORT_ALLOWLIST` strictly for unavoidable integration
+#   points (such as propagating `mobly.signals.TestSignal` in core retry
+#   helpers so test aborts/timeouts are not swallowed, or adapting a
+#   Mobly-coupled third-party snippet client like `snippet_uiautomator`).
+_MOBLY_IMPORT_ALLOWLIST = types.MappingProxyType(
+    {
+        "honeydew.affordances.ui_navigation.ui_navigation": frozenset(
+            {
+                "mobly.controllers.android_device",
+                "mobly.controllers.android_device_lib.adb",
+                "mobly.utils",
+            }
+        ),
+        "honeydew.utils.common": frozenset({"mobly.signals"}),
+        "honeydew.utils.control_flows": frozenset({"mobly.signals"}),
+    }
+)
+
+
+def _module_name_for_parts(rel_parts: Sequence[str]) -> str | None:
+    trimmed = (
+        rel_parts[:-1]
+        if rel_parts and rel_parts[-1] == "__init__"
+        else rel_parts
+    )
+    if "tests" in trimmed:
+        return None
+    return ".".join(("honeydew", *trimmed))
+
+
+def _load_honeydew_module_sources() -> Mapping[str, str]:
+    loader = getattr(honeydew, "__loader__", None)
+    if isinstance(loader, zipimport.zipimporter):
+        prefix = f"{loader.prefix}honeydew/"
+        with zipfile.ZipFile(loader.archive) as zf:
+            return {
+                module_name: zf.read(name).decode("utf-8")
+                for name in zf.namelist()
+                if name.startswith(prefix)
+                and name.endswith(".py")
+                and (
+                    module_name := _module_name_for_parts(
+                        name.removeprefix(prefix).removesuffix(".py").split("/")
+                    )
+                )
+                is not None
+            }
+
+    return {
+        module_name: py_file.read_text(encoding="utf-8")
+        for root_str in honeydew.__path__
+        for py_file in pathlib.Path(root_str).rglob("*.py")
+        if (
+            module_name := _module_name_for_parts(
+                py_file.relative_to(root_str).with_suffix("").parts
+            )
+        )
+        is not None
+    }
+
+
+def _iter_mobly_imports(source: str) -> Iterator[tuple[int, str]]:
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "mobly" or alias.name.startswith("mobly."):
+                    yield (node.lineno, alias.name)
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module is not None
+            and (node.module == "mobly" or node.module.startswith("mobly."))
+        ):
+            for alias in node.names:
+                yield (node.lineno, f"{node.module}.{alias.name}")
+
+
+def _find_mobly_imports(source: str) -> Sequence[tuple[int, str]]:
+    return tuple(sorted(_iter_mobly_imports(source)))
 
 
 class ArchitectureTests(unittest.TestCase):
@@ -457,6 +550,112 @@ class ArchitectureTests(unittest.TestCase):
                 "'<name>_using_<impl>.py' (or '<name>_impl.py') inheriting from "
                 "'<Name>'.",
             )
+
+    def test_all_packaged_modules_are_walkable(self) -> None:
+        """Verifies pkgutil.walk_packages visits every packaged non-test module."""
+        module_sources = _load_honeydew_module_sources()
+        self.assertTrue(module_sources, "No Honeydew module sources found.")
+        walked_modules = {
+            "honeydew",
+            *(
+                module_name
+                for _, module_name, _ in pkgutil.walk_packages(
+                    honeydew.__path__, "honeydew."
+                )
+                if "tests" not in module_name.split(".")
+            ),
+        }
+        missing_from_walk = tuple(sorted(set(module_sources) - walked_modules))
+        self.assertSequenceEqual(
+            missing_from_walk,
+            (),
+            "Packaged Honeydew modules were skipped by pkgutil.walk_packages "
+            "(likely missing an __init__.py entry in "
+            f"src/testing/end_to_end/honeydew/BUILD.gn): {missing_from_walk}.",
+        )
+
+    def test_no_mobly_imports(self) -> None:
+        """Verifies Honeydew library modules do not import mobly directly."""
+        module_sources = _load_honeydew_module_sources()
+        self.assertTrue(module_sources, "No Honeydew module sources found.")
+        imports_by_module = {
+            module_name: _find_mobly_imports(source)
+            for module_name, source in sorted(module_sources.items())
+        }
+        violations = tuple(
+            (module_name, lineno, target)
+            for module_name, imports in imports_by_module.items()
+            for lineno, target in imports
+            if target
+            not in _MOBLY_IMPORT_ALLOWLIST.get(module_name, frozenset())
+        )
+        self.assertSequenceEqual(
+            violations,
+            (),
+            "Honeydew library modules must not depend on mobly: "
+            f"{violations}. Use native Python `assert`, standard Python "
+            "exceptions, or Honeydew errors instead. If a mobly import is "
+            "genuinely unavoidable (see the criteria on "
+            "`_MOBLY_IMPORT_ALLOWLIST`), add the `(module, target)` entry to "
+            "`_MOBLY_IMPORT_ALLOWLIST` in "
+            "src/testing/end_to_end/honeydew/tests/unit_tests/architecture_test.py.",
+        )
+
+        stale_allowlist = tuple(
+            sorted(
+                (module_name, target)
+                for module_name, allowed_targets in _MOBLY_IMPORT_ALLOWLIST.items()
+                for target in (
+                    allowed_targets
+                    - {
+                        imported_target
+                        for _, imported_target in imports_by_module.get(
+                            module_name, ()
+                        )
+                    }
+                )
+            )
+        )
+        self.assertSequenceEqual(
+            stale_allowlist,
+            (),
+            "Entries in _MOBLY_IMPORT_ALLOWLIST are no longer imported and "
+            f"should be removed: {stale_allowlist}.",
+        )
+
+    def test_find_mobly_imports(self) -> None:
+        """Verifies _find_mobly_imports extracts mobly targets and ignores literals."""
+        sample = textwrap.dedent(
+            '''\
+            r"""
+            import mobly
+            """
+            # from mobly import signals
+            EXAMPLE = """
+            from mobly import signals
+            """
+            import mobly_utils
+            from . import mobly
+            from .mobly import signals
+            import mobly
+            import os, mobly.utils as mobly_utils
+            from mobly.controllers import android_device as mobly_android_device
+
+
+            def connect() -> None:
+                from mobly import signals, asserts
+            '''
+        )
+        self.assertSequenceEqual(
+            _find_mobly_imports(sample),
+            (
+                (11, "mobly"),
+                (12, "mobly.utils"),
+                (13, "mobly.controllers.android_device"),
+                (17, "mobly.asserts"),
+                (17, "mobly.signals"),
+            ),
+        )
 
 
 if __name__ == "__main__":
