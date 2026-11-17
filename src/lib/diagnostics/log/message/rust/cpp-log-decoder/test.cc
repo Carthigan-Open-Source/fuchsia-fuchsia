@@ -287,5 +287,128 @@ TEST(LogDecoderApi, ToFidlLogMessageNoMessageNoFile) {
   EXPECT_EQ(DecodeBuffer(buffer2).msg(), "a=10 b=20");
 }
 
+struct ScopedMessageParser final {
+  MessageParser* parser;
+  ScopedMessageParser() : parser(fuchsia_new_message_parser()) {}
+  ScopedMessageParser(const ScopedMessageParser&) = delete;
+  ScopedMessageParser& operator=(const ScopedMessageParser&) = delete;
+  ~ScopedMessageParser() { fuchsia_free_message_parser(parser); }
+};
+
+std::vector<uint8_t> WithHeaderTag(std::span<const uint8_t> span, uint32_t tag, bool is_control) {
+  std::vector<uint8_t> raw(span.begin(), span.end());
+  ZX_ASSERT(raw.size() >= sizeof(uint64_t));
+  uint64_t header = 0;
+  memcpy(&header, raw.data(), sizeof(header));
+  constexpr uint64_t kTagMask = 0xFFFFFFFFULL << 16;
+  uint32_t full_tag = is_control ? (tag | (1u << 31)) : (tag & ~(1u << 31));
+  header = (header & ~kTagMask) | (static_cast<uint64_t>(full_tag) << 16);
+  memcpy(raw.data(), &header, sizeof(header));
+  return raw;
+}
+
+TEST(LogDecoderApi, MessageParserCachesMonikerTagAcrossMessages) {
+  ScopedMessageParser parser;
+  constexpr uint32_t kTagId = 7;
+
+  fuchsia_logging::LogBufferBuilder manifest_builder(fuchsia_logging::LogSeverity::Info);
+  auto manifest_buffer = manifest_builder.Build();
+  manifest_buffer.WriteKeyValue("moniker", "core/network/netstack");
+  manifest_buffer.WriteKeyValue("url", "fuchsia-pkg://fuchsia.com/netstack#meta/netstack.cm");
+  std::vector<uint8_t> manifest_raw =
+      WithHeaderTag(manifest_buffer.EndRecord(), kTagId, /*is_control=*/true);
+
+  {
+    ScopedLogMessages decoded(fuchsia_decode_log_messages_to_struct(
+        manifest_raw.data(), manifest_raw.size(), /*expect_extended_attribution=*/false,
+        parser.parser));
+    ASSERT_EQ(decoded.messages.error_str, nullptr);
+    ASSERT_EQ(decoded.messages.messages.len, 0u);
+  }
+
+  fuchsia_logging::LogBufferBuilder log_builder1(fuchsia_logging::LogSeverity::Info);
+  auto log_buffer1 = log_builder1.WithMsg("first message").Build();
+  log_buffer1.WriteKeyValue("tag", "custom_tag");
+  std::vector<uint8_t> log_raw1 =
+      WithHeaderTag(log_buffer1.EndRecord(), kTagId, /*is_control=*/false);
+
+  {
+    ScopedLogMessages decoded(fuchsia_decode_log_messages_to_struct(
+        log_raw1.data(), log_raw1.size(), /*expect_extended_attribution=*/false, parser.parser));
+    ASSERT_EQ(decoded.messages.error_str, nullptr);
+    ASSERT_EQ(decoded.messages.messages.len, 1u);
+    const LogMessage* raw_msg = decoded.messages.messages.ptr[0];
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(raw_msg->moniker_tag.ptr),
+                               raw_msg->moniker_tag.len),
+              "netstack");
+    auto fidl_res = ToFidlLogMessage(*raw_msg);
+    ASSERT_TRUE(fidl_res.is_ok());
+    auto fidl_msg = fidl_res.take_value();
+    ASSERT_EQ(fidl_msg.tags().size(), 2u);
+    EXPECT_EQ(fidl_msg.tags()[0], "netstack");
+    EXPECT_EQ(fidl_msg.tags()[1], "custom_tag");
+  }
+
+  fuchsia_logging::LogBufferBuilder log_builder2(fuchsia_logging::LogSeverity::Info);
+  auto log_buffer2 = log_builder2.WithMsg("second message").Build();
+  log_buffer2.WriteKeyValue("tag", "netstack");
+  std::vector<uint8_t> log_raw2 =
+      WithHeaderTag(log_buffer2.EndRecord(), kTagId, /*is_control=*/false);
+
+  {
+    ScopedLogMessages decoded(fuchsia_decode_log_messages_to_struct(
+        log_raw2.data(), log_raw2.size(), /*expect_extended_attribution=*/false, parser.parser));
+    ASSERT_EQ(decoded.messages.error_str, nullptr);
+    ASSERT_EQ(decoded.messages.messages.len, 1u);
+    const LogMessage* raw_msg = decoded.messages.messages.ptr[0];
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(raw_msg->moniker_tag.ptr),
+                               raw_msg->moniker_tag.len),
+              "netstack");
+    auto fidl_res = ToFidlLogMessage(*raw_msg);
+    ASSERT_TRUE(fidl_res.is_ok());
+    auto fidl_msg = fidl_res.take_value();
+    ASSERT_EQ(fidl_msg.tags().size(), 1u);
+    EXPECT_EQ(fidl_msg.tags()[0], "netstack");
+  }
+}
+
+TEST(LogDecoderApi, MessageParserRootMonikerOmitsDotTag) {
+  ScopedMessageParser parser;
+  constexpr uint32_t kTagId = 3;
+
+  fuchsia_logging::LogBufferBuilder manifest_builder(fuchsia_logging::LogSeverity::Info);
+  auto manifest_buffer = manifest_builder.Build();
+  manifest_buffer.WriteKeyValue("moniker", ".");
+  manifest_buffer.WriteKeyValue("url", "fuchsia-pkg://fuchsia.com/root#meta/root.cm");
+  std::vector<uint8_t> manifest_raw =
+      WithHeaderTag(manifest_buffer.EndRecord(), kTagId, /*is_control=*/true);
+
+  {
+    ScopedLogMessages decoded(fuchsia_decode_log_messages_to_struct(
+        manifest_raw.data(), manifest_raw.size(), /*expect_extended_attribution=*/false,
+        parser.parser));
+    ASSERT_EQ(decoded.messages.error_str, nullptr);
+    ASSERT_EQ(decoded.messages.messages.len, 0u);
+  }
+
+  fuchsia_logging::LogBufferBuilder log_builder(fuchsia_logging::LogSeverity::Info);
+  auto log_buffer = log_builder.WithMsg("hello root").Build();
+  log_buffer.WriteKeyValue("tag", "integration_test");
+  std::vector<uint8_t> log_raw =
+      WithHeaderTag(log_buffer.EndRecord(), kTagId, /*is_control=*/false);
+
+  ScopedLogMessages decoded(fuchsia_decode_log_messages_to_struct(
+      log_raw.data(), log_raw.size(), /*expect_extended_attribution=*/false, parser.parser));
+  ASSERT_EQ(decoded.messages.error_str, nullptr);
+  ASSERT_EQ(decoded.messages.messages.len, 1u);
+  const LogMessage* raw_msg = decoded.messages.messages.ptr[0];
+  EXPECT_EQ(raw_msg->moniker_tag.len, 0u);
+  auto fidl_res = ToFidlLogMessage(*raw_msg);
+  ASSERT_TRUE(fidl_res.is_ok());
+  auto fidl_msg = fidl_res.take_value();
+  ASSERT_EQ(fidl_msg.tags().size(), 1u);
+  EXPECT_EQ(fidl_msg.tags()[0], "integration_test");
+}
+
 }  // namespace
 }  // namespace log_decoder
