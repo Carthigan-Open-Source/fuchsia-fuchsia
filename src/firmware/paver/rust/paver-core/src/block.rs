@@ -22,6 +22,13 @@ use std::num::NonZero;
 /// need a finite timeout to return `zx::Status::NOT_FOUND`.
 const STAGED_ENTRY_PROBE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
 
+/// Component namespace path for the `BootManager` block subdirectory.
+const BOOT_MANAGER_BLOCK_DIR_PATH: &str = "/block/bootmanager";
+
+/// Default bounce-buffer and transfer-VMO capacity (64 KiB) used when opening small A/B/R metadata
+/// partitions via [`boot_manager_open_partition`] and [`boot_manager_open_any_partition`].
+const BOOT_MANAGER_BOUNCE_VMO_BYTES: NonZero<usize> = NonZero::new(64 * 1024).unwrap();
+
 /// Maps logical paver partition names (such as `"zircon_a"`, `"vbmeta_a"`, or `"bootloader_a"`)
 /// to a [`PartitionClient`] by opening one or more underlying physical block partitions via
 /// `physical_part_opener`.
@@ -237,6 +244,111 @@ pub async fn open_partition_in_block_dir(
     open_block_partition_client(block_proxy, bounce_buffer_bytes, transfer_vmo_pool_bytes).await
 }
 
+/// Opens the component namespace's [`BOOT_MANAGER_BLOCK_DIR_PATH`] (`/block/bootmanager`)
+/// directory.
+///
+/// # Errors
+///
+/// Returns the [`zx::Status`] from `fdio::open` (logged at `error`), for example
+/// `Err(zx::Status::NOT_FOUND)` if `/block/bootmanager` is not routed to this component.
+fn open_boot_manager_block_dir() -> Result<fidl_next::ClientEnd<fio::Directory>, zx::Status> {
+    let (block_dir, server_end) = fidl_next::fuchsia::create_channel::<fio::Directory>();
+    fdio::open(
+        BOOT_MANAGER_BLOCK_DIR_PATH,
+        fidl_fuchsia_io::Flags::PROTOCOL_DIRECTORY | fidl_fuchsia_io::PERM_READABLE,
+        server_end.into_untyped(),
+    )
+    .inspect_err(|status| {
+        log::error!(
+            status:?;
+            "Failed to open {BOOT_MANAGER_BLOCK_DIR_PATH}; check that it is routed to this component"
+        );
+    })?;
+    Ok(block_dir)
+}
+
+/// Concurrently opens candidate partitions in `candidates` from the direct entries of
+/// `block_dir` via [`open_partition_in_block_dir`], returning the first opened partition and
+/// cancelling any remaining in-flight probes.
+async fn boot_manager_open_any_partition_in(
+    block_dir: &fidl_next::ClientEnd<fio::Directory>,
+    candidates: &[&str],
+) -> Result<BlockPartitionClient<RemoteBlockClient>, zx::Status> {
+    let res = open_any_matching_partition(candidates, async |candidate| {
+        open_partition_in_block_dir(
+            block_dir,
+            candidate,
+            BOOT_MANAGER_BOUNCE_VMO_BYTES,
+            BOOT_MANAGER_BOUNCE_VMO_BYTES,
+        )
+        .await
+    })
+    .await;
+    if matches!(res, Err(zx::Status::NOT_FOUND)) {
+        log::debug!(candidates:?; "Partition not found under {BOOT_MANAGER_BLOCK_DIR_PATH}");
+    }
+    res
+}
+
+/// Opens a [`BlockPartitionClient<RemoteBlockClient>`] at `/block/bootmanager/<partition_name>` in
+/// the component namespace for [`BootManager`](crate::boot_manager::BootManager).
+///
+/// # Capability Routing Contract
+///
+/// To expose an A/B/R metadata partition to [`BootManager`](crate::boot_manager::BootManager), the
+/// board configuration publishes it under `/block/bootmanager/<partition_name>` and the component
+/// manifest routes that directory at `/block/bootmanager` (for example, using
+/// `subdir: "bootmanager"` from `block`, or via a mounted `/block` directory during transition).
+///
+/// Only [`BootManager`](crate::boot_manager::BootManager) implementations should call this helper;
+/// [`PartitionIo`](crate::partition_io::PartitionIo) and [`DataSink`](crate::data_sink::DataSink)
+/// open block partitions from an explicit `block_dir` via [`open_partition_in_block_dir`].
+///
+/// # Errors
+///
+/// - Returns the [`zx::Status`] from `fdio::open` (logged at `error`) if `/block/bootmanager`
+///   cannot be opened, for example because it is not routed to this component.
+/// - Returns `Err(zx::Status::NOT_FOUND)` if `partition_name` is not a single relative path segment
+///   or no served entry at `/block/bootmanager/<partition_name>` responds within
+///   [`STAGED_ENTRY_PROBE_TIMEOUT`].
+/// - Returns `Err(zx::Status::IO)` (or the underlying [`zx::Status`]) if the `/block/bootmanager`
+///   directory is closed or probing/opening a block session on the partition fails.
+pub async fn boot_manager_open_partition(
+    partition_name: &str,
+) -> Result<BlockPartitionClient<RemoteBlockClient>, zx::Status> {
+    boot_manager_open_any_partition(&[partition_name]).await
+}
+
+/// Concurrently opens candidate partitions in `candidates` at `/block/bootmanager/<candidate>` for
+/// [`BootManager`](crate::boot_manager::BootManager), returning the first opened partition and
+/// cancelling any remaining in-flight probes.
+///
+/// Candidates must represent mutually-exclusive partition aliases for the same logical A/B/R
+/// metadata partition (for example, `"durable_boot"` vs. legacy `"misc"`). Probing concurrently
+/// avoids stalling on an unserved `fshost` `StagedPublisher` entry when a sibling alias is present,
+/// but means there is no priority order between candidates: whichever served candidate responds
+/// first is returned. Board configurations uphold mutual exclusivity by publishing exactly one
+/// A/B/R metadata entry under `/block/bootmanager`, so at most one candidate is ever served. See
+/// [`boot_manager_open_partition`] for the capability routing contract.
+///
+/// # Errors
+///
+/// - Returns `Err(zx::Status::NOT_SUPPORTED)` if `candidates` is empty.
+/// - Returns the [`zx::Status`] from `fdio::open` (logged at `error`) if `/block/bootmanager`
+///   cannot be opened, for example because it is not routed to this component.
+/// - Returns `Err(zx::Status::NOT_FOUND)` if no valid candidate is served under
+///   `/block/bootmanager` within [`STAGED_ENTRY_PROBE_TIMEOUT`].
+/// - Propagates any non-`NOT_FOUND` error immediately, cancelling remaining candidate probes.
+pub async fn boot_manager_open_any_partition(
+    candidates: &[&str],
+) -> Result<BlockPartitionClient<RemoteBlockClient>, zx::Status> {
+    if candidates.is_empty() {
+        return Err(zx::Status::NOT_SUPPORTED);
+    }
+    let block_dir = open_boot_manager_block_dir()?;
+    boot_manager_open_any_partition_in(&block_dir, candidates).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +364,29 @@ mod tests {
     enum MockBlockBehavior {
         Ready { block_count: u64, block_size: u32 },
         FailGetInfo(zx::Status),
+    }
+
+    /// RAII guard that unbinds a test path from the process `fdio::Namespace` when dropped.
+    struct NamespaceBindGuard(&'static str);
+
+    impl NamespaceBindGuard {
+        fn bind(
+            path: &'static str,
+            dir: fidl::endpoints::ClientEnd<fidl_fuchsia_io::DirectoryMarker>,
+        ) -> Self {
+            let ns = fdio::Namespace::installed().expect("installed namespace");
+            let _ = ns.unbind(path);
+            ns.bind(path, dir).expect("bind test namespace path");
+            Self(path)
+        }
+    }
+
+    impl Drop for NamespaceBindGuard {
+        fn drop(&mut self) {
+            if let Ok(ns) = fdio::Namespace::installed() {
+                let _ = ns.unbind(self.0);
+            }
+        }
     }
 
     async fn serve_mock_session(mut stream: fblock::SessionRequestStream) {
@@ -825,5 +960,200 @@ mod tests {
             exec.run_until_stalled(&mut unsupported_fut),
             Poll::Ready(Err(zx::Status::NOT_SUPPORTED))
         ));
+    }
+
+    /// Verifies [`boot_manager_open_any_partition_in`] against a `BootManager` block directory,
+    /// including empty/invalid candidate handling, immediate resolution of a live
+    /// candidate (`"misc"`) without waiting [`STAGED_ENTRY_PROBE_TIMEOUT`] on an unserved sibling
+    /// `StagedPublisher` (`"durable_boot"`), non-`NOT_FOUND` error propagation, and parallel
+    /// timeout when all staged candidates are unserved.
+    #[fuchsia::test]
+    fn test_boot_manager_open_any_partition_in_and_staged_fallback() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+
+        enum BlockDirMock {
+            StalledDurableBoot(fblock::BlockRequestStream),
+            NamedMisc(fblock::BlockRequestStream),
+            DeniedPart(fblock::BlockRequestStream),
+            StalledMissingA(fblock::BlockRequestStream),
+            StalledMissingB(fblock::BlockRequestStream),
+        }
+        let mut bm_fs = ServiceFs::new_local();
+        bm_fs.dir("durable_boot").add_fidl_service(BlockDirMock::StalledDurableBoot);
+        bm_fs.dir("misc").add_fidl_service(BlockDirMock::NamedMisc);
+        bm_fs.dir("denied_part").add_fidl_service(BlockDirMock::DeniedPart);
+        bm_fs.dir("stalled_a").add_fidl_service(BlockDirMock::StalledMissingA);
+        bm_fs.dir("stalled_b").add_fidl_service(BlockDirMock::StalledMissingB);
+        let (bm_dir, bm_server) = fidl_next::fuchsia::create_channel::<fio::Directory>();
+        bm_fs
+            .serve_connection(fidl::endpoints::ServerEnd::new(bm_server.into_untyped()))
+            .expect("serve bootmanager block dir");
+
+        let stalled_durable_boot: std::rc::Rc<RefCell<Option<fblock::BlockRequestStream>>> =
+            std::rc::Rc::new(RefCell::new(None));
+        let stalled_durable_boot_capture = stalled_durable_boot.clone();
+
+        let scope = fasync::Scope::new_with_name("test_bm_bootmanager");
+        let bm_worker = scope.to_handle();
+        scope.spawn_local(async move {
+            let mut stalled = Vec::new();
+            while let Some(req) = bm_fs.next().await {
+                match req {
+                    BlockDirMock::StalledDurableBoot(stream) => {
+                        *stalled_durable_boot_capture.borrow_mut() = Some(stream);
+                    }
+                    BlockDirMock::NamedMisc(stream) => {
+                        spawn_mock_block(
+                            &bm_worker,
+                            stream,
+                            Some("misc"),
+                            MockBlockBehavior::Ready { block_count: 32, block_size: 512 },
+                        );
+                    }
+                    BlockDirMock::DeniedPart(stream) => {
+                        spawn_mock_block(
+                            &bm_worker,
+                            stream,
+                            Some("denied_part"),
+                            MockBlockBehavior::FailGetInfo(zx::Status::ACCESS_DENIED),
+                        );
+                    }
+                    BlockDirMock::StalledMissingA(stream)
+                    | BlockDirMock::StalledMissingB(stream) => {
+                        stalled.push(stream);
+                    }
+                }
+            }
+        });
+
+        let mut empty_fut = std::pin::pin!(boot_manager_open_any_partition_in(&bm_dir, &[]));
+        assert!(matches!(
+            exec.run_until_stalled(&mut empty_fut),
+            Poll::Ready(Err(zx::Status::NOT_SUPPORTED))
+        ));
+
+        let mut invalid_fut = std::pin::pin!(boot_manager_open_any_partition_in(
+            &bm_dir,
+            &["", ".", "..", "sub/part"],
+        ));
+        assert!(matches!(
+            exec.run_until_stalled(&mut invalid_fut),
+            Poll::Ready(Err(zx::Status::NOT_FOUND))
+        ));
+
+        // Live `"misc"` resolves immediately without advancing fake time past
+        // `STAGED_ENTRY_PROBE_TIMEOUT` on stalled `"durable_boot"`, and cancels `"durable_boot"`'s
+        // in-flight `GetInfo` channel.
+        let start = exec.now();
+        let mut open_fut = std::pin::pin!(boot_manager_open_any_partition_in(
+            &bm_dir,
+            &["", "abr-meta", "durable_boot", "misc"],
+        ));
+        let Poll::Ready(Ok(client)) = exec.run_until_stalled(&mut open_fut) else {
+            panic!("expected immediate resolution of misc without 5s staged timeout");
+        };
+        assert_eq!(exec.now(), start);
+        assert_eq!(client.partition_size(), Ok(32 * 512));
+        drop(client);
+
+        let mut stalled_stream = stalled_durable_boot
+            .borrow_mut()
+            .take()
+            .expect("stalled durable_boot stream connected during concurrent probe");
+        assert!(matches!(exec.run_until_stalled(&mut stalled_stream.next()), Poll::Ready(Some(_))));
+        assert!(matches!(exec.run_until_stalled(&mut stalled_stream.next()), Poll::Ready(None)));
+
+        // Non-`NOT_FOUND` errors propagate immediately without waiting on stalled siblings.
+        let mut denied_fut = std::pin::pin!(boot_manager_open_any_partition_in(
+            &bm_dir,
+            &["stalled_a", "denied_part"],
+        ));
+        assert!(matches!(
+            exec.run_until_stalled(&mut denied_fut),
+            Poll::Ready(Err(zx::Status::ACCESS_DENIED))
+        ));
+        assert_eq!(exec.now(), start);
+
+        // Two unserved staged candidates time out concurrently in a single
+        // `STAGED_ENTRY_PROBE_TIMEOUT` window.
+        let mut stalled_missing_fut = std::pin::pin!(boot_manager_open_any_partition_in(
+            &bm_dir,
+            &["stalled_a", "stalled_b"],
+        ));
+        assert!(matches!(exec.run_until_stalled(&mut stalled_missing_fut), Poll::Pending));
+        exec.set_fake_time(
+            start + STAGED_ENTRY_PROBE_TIMEOUT - zx::MonotonicDuration::from_millis(1),
+        );
+        exec.wake_expired_timers();
+        assert!(matches!(exec.run_until_stalled(&mut stalled_missing_fut), Poll::Pending));
+        exec.set_fake_time(start + STAGED_ENTRY_PROBE_TIMEOUT);
+        exec.wake_expired_timers();
+        assert!(matches!(
+            exec.run_until_stalled(&mut stalled_missing_fut),
+            Poll::Ready(Err(zx::Status::NOT_FOUND))
+        ));
+    }
+
+    /// Verifies that the public [`boot_manager_open_partition`] and
+    /// [`boot_manager_open_any_partition`] helpers resolve entries strictly under
+    /// `/block/bootmanager` and ignore unrelated entries under `/block`.
+    #[fuchsia::test]
+    async fn test_boot_manager_public_apis_open_under_block_bootmanager() {
+        let mut bm_fs = ServiceFs::new_local();
+        bm_fs.dir("durable_boot").add_fidl_service(|stream: fblock::BlockRequestStream| stream);
+        let (bm_client, bm_server) =
+            fidl::endpoints::create_endpoints::<fidl_fuchsia_io::DirectoryMarker>();
+        bm_fs.serve_connection(bm_server).expect("serve /block/bootmanager");
+        let _bm_guard = NamespaceBindGuard::bind(BOOT_MANAGER_BLOCK_DIR_PATH, bm_client);
+
+        let mut root_only_fs = ServiceFs::new_local();
+        root_only_fs.add_fidl_service(|stream: fblock::BlockRequestStream| stream);
+        let (root_only_client, root_only_server) =
+            fidl::endpoints::create_endpoints::<fidl_fuchsia_io::DirectoryMarker>();
+        root_only_fs.serve_connection(root_only_server).expect("serve /block/root_only");
+        let _root_only_guard = NamespaceBindGuard::bind("/block/root_only", root_only_client);
+
+        let scope = fasync::Scope::new_with_name("test_bm_public_ns");
+        let bm_worker = scope.to_handle();
+        scope.spawn_local(async move {
+            while let Some(stream) = bm_fs.next().await {
+                spawn_mock_block(
+                    &bm_worker,
+                    stream,
+                    Some("durable_boot"),
+                    MockBlockBehavior::Ready { block_count: 12, block_size: 512 },
+                );
+            }
+        });
+        let root_worker = scope.to_handle();
+        scope.spawn_local(async move {
+            while let Some(stream) = root_only_fs.next().await {
+                spawn_mock_block(
+                    &root_worker,
+                    stream,
+                    Some("root_only"),
+                    MockBlockBehavior::Ready { block_count: 16, block_size: 512 },
+                );
+            }
+        });
+
+        let single = boot_manager_open_partition("durable_boot")
+            .await
+            .expect("open /block/bootmanager/durable_boot");
+        assert_eq!(single.partition_size(), Ok(12 * 512));
+        drop(single);
+
+        let any = boot_manager_open_any_partition(&["abr_meta", "durable_boot"])
+            .await
+            .expect("open matching candidate under /block/bootmanager");
+        assert_eq!(any.partition_size(), Ok(12 * 512));
+        drop(any);
+
+        assert_eq!(
+            boot_manager_open_partition("root_only").await.err(),
+            Some(zx::Status::NOT_FOUND)
+        );
+
+        scope.cancel().await;
     }
 }
