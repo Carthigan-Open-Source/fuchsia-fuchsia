@@ -88,6 +88,7 @@ class ZxdbProcessResponseBody(DapBaseModel):
 class ZxdbProcessResponse(Response):
     """Response for `zxdb.Process` request."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ZxdbProcessResponseBody = Field(
         default_factory=ZxdbProcessResponseBody
     )

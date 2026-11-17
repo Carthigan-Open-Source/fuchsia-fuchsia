@@ -15,10 +15,8 @@ test_suite(
     visibility = ["//src/lib:__pkg__"],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
-# Enable mypy for the dual-built GN target so GN consumers (e.g.
-# //scripts/debug/zxdb_cli/daemon:daemon_lib) still receive type information
-# while pyrefly is disabled.
+# Enable mypy for the dual-built GN target so GN consumers that run mypy (e.g.
+# //scripts/debug/zxdb_cli/daemon:daemon_lib) still receive type information.
 # @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "zxdb_dap",
@@ -28,7 +26,6 @@ py_library(
         "zxdb_dap/zxdb_dap_mixin.py",
     ],
     imports = ["."],
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//scripts/debug/zxdb_cli/daemon:__pkg__",
@@ -38,12 +35,10 @@ py_library(
     deps = ["//src/lib/debug/dap/python:lib"],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "zxdb_dap_mixin_test",
     srcs = ["tests/zxdb_dap_mixin_test.py"],
     main = "tests/zxdb_dap_mixin_test.py",
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     # In Bazel, unlike GN, Python binaries are not zipped, so pydantic_core's
     # DSO stays in runfiles via //third_party/pylibs/pydantic without a

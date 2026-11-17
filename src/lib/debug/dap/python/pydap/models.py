@@ -120,8 +120,11 @@ class ThreadEvent(Event):
         body: Thread event payload.
     """
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     type: Literal["event"] = "event"
+    # pyrefly: ignore[bad-override-mutable-attribute]
     event: Literal["thread"] = "thread"
+    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ThreadEventBody
 
 
@@ -171,6 +174,7 @@ class StackTraceResponse(Response):
         body: The stack trace response body.
     """
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     body: StackTraceResponseBody
 
 
@@ -196,6 +200,7 @@ class ContinueResponse(Response):
         body: The continue response body.
     """
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ContinueResponseBody = Field(default_factory=ContinueResponseBody)
 
 
@@ -216,6 +221,7 @@ class ThreadsResponse(Response):
         body: The threads response body.
     """
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ThreadsResponseBody
 
 
@@ -358,6 +364,7 @@ class EvaluateResponse(Response):
         body: The evaluate response body.
     """
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     body: EvaluateResponseBody
 
 
@@ -411,6 +418,7 @@ class ScopesResponse(Response):
         body: The scopes response body.
     """
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ScopesResponseBody
 
 
@@ -445,6 +453,7 @@ class VariablesResponse(Response):
         body: The variables response body.
     """
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     body: VariablesResponseBody
 
 
@@ -479,6 +488,7 @@ class SetBreakpointsResponse(Response):
         body: The setBreakpoints response body.
     """
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     body: SetBreakpointsResponseBody
 
 
@@ -536,6 +546,7 @@ class DataBreakpointInfoResponse(Response):
         body: The dataBreakpointInfo response body.
     """
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     body: DataBreakpointInfoResponseBody
 
 
@@ -567,6 +578,7 @@ class SetDataBreakpointsResponse(Response):
         body: The setDataBreakpoints response body.
     """
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     body: SetDataBreakpointsResponseBody
 
 
@@ -597,4 +609,5 @@ class SetFunctionBreakpointsResponse(Response):
         body: The setFunctionBreakpoints response body.
     """
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     body: SetFunctionBreakpointsResponseBody
