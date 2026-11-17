@@ -22,6 +22,7 @@ use fidl_next_fuchsia_hardware_spiimpl::{
 use fidl_next_fuchsia_mem as fmem;
 use fuchsia_async as fasync;
 use fuchsia_async::TimeoutExt;
+use fuchsia_inspect as inspect;
 use futures::lock::{Mutex, MutexGuard};
 use futures::{FutureExt, StreamExt};
 use log::{debug, error, warn};
@@ -65,6 +66,10 @@ pub const DIAG_POWER_UP_COUNT: &str = "power_up_count";
 pub const DIAG_POWER_DOWN_COUNT: &str = "power_down_count";
 pub const DIAG_POWER_UP_FAILURES: &str = "power_up_failures";
 pub const DIAG_POWER_DOWN_FAILURES: &str = "power_down_failures";
+pub const DIAG_POWER_UP_WAITS: &str = "power_up_waits";
+pub const DIAG_LAST_POWER_UP_NS: &str = "last_power_up_ns";
+pub const DIAG_MAX_POWER_UP_NS: &str = "max_power_up_ns";
+pub const DIAG_TOTAL_POWER_UP_NS: &str = "total_power_up_ns";
 pub const DIAG_REASON: &str = "reason";
 
 /// Pin states selected on power-up and power-down.
@@ -107,10 +112,14 @@ pub struct DwSpiTiming {
     pub rx_sample_delay_ns: u64,
 }
 
-/// Runtime PM state and transition counters, read by `health_check()` without waiting for a
-/// transfer or a power transition (see the invariant on `DwSpiDevice::inner`). It is only
-/// modified with the device mutex held, and `powered` uses release/acquire ordering so lock-free
-/// readers observe updated transition counters (and any latched fault) once a transition finishes.
+/// Runtime PM state and transition metrics, exported to Inspect under `runtime_pm` and to
+/// `health_check()` diagnostics.
+///
+/// It is kept in atomics outside of the device mutex, so that the lazy Inspect node computes the
+/// values when Inspect is read without waiting for a transfer or a power transition (see the
+/// invariant on `DwSpiDevice::inner`). It is only modified with the device mutex held, and
+/// `powered` uses release/acquire ordering so lock-free readers observe updated transition
+/// counters (and any latched fault) once a transition finishes.
 #[derive(Default)]
 struct RuntimePmState {
     powered: AtomicBool,
@@ -119,11 +128,40 @@ struct RuntimePmState {
     power_down_count: AtomicU64,
     power_up_failures: AtomicU64,
     power_down_failures: AtomicU64,
+    /// Transfers that found the controller unpowered and had to wait for a power-up.
+    power_up_waits: AtomicU64,
+    last_power_up_ns: AtomicU64,
+    max_power_up_ns: AtomicU64,
+    total_power_up_ns: AtomicU64,
 }
 
 impl RuntimePmState {
     fn increment(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_power_up(&self, elapsed_ns: u64) {
+        self.power_up_count.fetch_add(1, Ordering::Relaxed);
+        self.last_power_up_ns.store(elapsed_ns, Ordering::Relaxed);
+        self.max_power_up_ns.fetch_max(elapsed_ns, Ordering::Relaxed);
+        self.total_power_up_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+    }
+
+    fn record(&self, node: &inspect::Node) {
+        let powered = self.powered.load(Ordering::Acquire);
+        node.record_bool(DIAG_POWERED, powered);
+        node.record_bool("irq_controller_vote", self.irq_controller_vote.load(Ordering::Relaxed));
+        node.record_uint(DIAG_POWER_UP_COUNT, self.power_up_count.load(Ordering::Relaxed));
+        node.record_uint(DIAG_POWER_DOWN_COUNT, self.power_down_count.load(Ordering::Relaxed));
+        node.record_uint(DIAG_POWER_UP_FAILURES, self.power_up_failures.load(Ordering::Relaxed));
+        node.record_uint(
+            DIAG_POWER_DOWN_FAILURES,
+            self.power_down_failures.load(Ordering::Relaxed),
+        );
+        node.record_uint(DIAG_POWER_UP_WAITS, self.power_up_waits.load(Ordering::Relaxed));
+        node.record_uint(DIAG_LAST_POWER_UP_NS, self.last_power_up_ns.load(Ordering::Relaxed));
+        node.record_uint(DIAG_MAX_POWER_UP_NS, self.max_power_up_ns.load(Ordering::Relaxed));
+        node.record_uint(DIAG_TOTAL_POWER_UP_NS, self.total_power_up_ns.load(Ordering::Relaxed));
     }
 
     fn diagnostics(&self) -> Vec<HealthDiagnosticItem> {
@@ -134,6 +172,10 @@ impl RuntimePmState {
             diag_uint(DIAG_POWER_DOWN_COUNT, self.power_down_count.load(Ordering::Relaxed)),
             diag_uint(DIAG_POWER_UP_FAILURES, self.power_up_failures.load(Ordering::Relaxed)),
             diag_uint(DIAG_POWER_DOWN_FAILURES, self.power_down_failures.load(Ordering::Relaxed)),
+            diag_uint(DIAG_POWER_UP_WAITS, self.power_up_waits.load(Ordering::Relaxed)),
+            diag_uint(DIAG_LAST_POWER_UP_NS, self.last_power_up_ns.load(Ordering::Relaxed)),
+            diag_uint(DIAG_MAX_POWER_UP_NS, self.max_power_up_ns.load(Ordering::Relaxed)),
+            diag_uint(DIAG_TOTAL_POWER_UP_NS, self.total_power_up_ns.load(Ordering::Relaxed)),
         ]
     }
 }
@@ -223,7 +265,8 @@ pub struct DwSpiDevice {
     inner: Arc<Mutex<DwSpiDeviceInner>>,
     // The driver's scope on the fuchsia-async executor, which runs the autosuspend timer.
     scope: fasync::ScopeHandle,
-    // Shared with `inner`, read by `health_check()` without taking the mutex.
+    // Shared with `inner`, read by the lazy Inspect node and `health_check()` without taking the
+    // mutex.
     runtime_pm: Arc<RuntimePmState>,
     health_latch: HealthAlertLatch,
 }
@@ -291,6 +334,17 @@ impl DwSpiDevice {
             }
             _ => Err(HealthCheckError::NotSupported),
         }
+    }
+
+    /// Exports the runtime PM state to Inspect as the lazy child `runtime_pm` of `node`. The values
+    /// are only computed when Inspect is read, without taking the device mutex.
+    pub fn record_inspect(&self, node: &inspect::Node) {
+        let runtime_pm = self.runtime_pm.clone();
+        node.record_lazy_child("runtime_pm", move || {
+            let inspector = inspect::Inspector::default();
+            runtime_pm.record(inspector.root());
+            futures::future::ok(inspector).boxed()
+        });
     }
 
     /// Powers up and initializes the controller, then arms the autosuspend timer so that it is
@@ -369,6 +423,7 @@ impl DwSpiDevice {
         }
         inner.cancel_autosuspend();
         if !inner.powered() {
+            RuntimePmState::increment(&self.runtime_pm.power_up_waits);
             // On failure nothing is held, so there is nothing to autosuspend.
             inner.power_up().await?;
         }
@@ -652,6 +707,7 @@ impl DwSpiDeviceInner {
         if self.powered() {
             return Ok(());
         }
+        let start = zx::MonotonicInstant::get();
         if let Err((status, failed_action, stage)) = self.acquire_resources().await {
             self.record_power_up_failure(failed_action);
             if let Err((rollback_err, rollback_action)) = self.release_resources(stage).await {
@@ -663,7 +719,9 @@ impl DwSpiDeviceInner {
 
         // Register state is lost while the power domain is off, so always reinitialize.
         self.init_registers();
-        RuntimePmState::increment(&self.runtime_pm.power_up_count);
+        let elapsed_ns =
+            u64::try_from((zx::MonotonicInstant::get() - start).into_nanos()).unwrap_or(0);
+        self.runtime_pm.record_power_up(elapsed_ns);
         self.health_latch.clear(REASON_POWER_UP_FAILED);
         self.set_powered(true);
         Ok(())
@@ -691,7 +749,7 @@ impl DwSpiDeviceInner {
         self.mmio.baudr_mut().write(registers::Baudr::from_raw(0));
 
         // From here on the registers must not be touched. Update counters and latch any release
-        // fault before clearing `powered` so lock-free `health_check()` never observes
+        // fault before clearing `powered` so lock-free `health_check()` and Inspect never observe
         // `powered == false` with stale counters or before the fault is latched.
         let release_result = self.release_resources(PowerStage::RegistersClock).await;
         let result = pin_result.and(release_result);

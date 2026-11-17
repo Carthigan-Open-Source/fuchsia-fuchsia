@@ -4,8 +4,9 @@
 
 use super::DwSpiDriver;
 use super::spi_device::{
-    DIAG_POWER_DOWN_COUNT, DIAG_POWER_DOWN_FAILURES, DIAG_POWER_UP_COUNT, DIAG_POWER_UP_FAILURES,
-    DIAG_POWERED, DIAG_REASON, DwSpiDevice, INTERRUPT_TIMEOUT, REASON_POWER_RELEASE_FAILED,
+    DIAG_LAST_POWER_UP_NS, DIAG_MAX_POWER_UP_NS, DIAG_POWER_DOWN_COUNT, DIAG_POWER_DOWN_FAILURES,
+    DIAG_POWER_UP_COUNT, DIAG_POWER_UP_FAILURES, DIAG_POWER_UP_WAITS, DIAG_POWERED, DIAG_REASON,
+    DIAG_TOTAL_POWER_UP_NS, DwSpiDevice, INTERRUPT_TIMEOUT, REASON_POWER_RELEASE_FAILED,
     REASON_POWER_UP_FAILED, registers,
 };
 use fake_clock::FakeClock;
@@ -36,6 +37,7 @@ use fidl_next_fuchsia_mem as fmem;
 use fuchsia_async as fasync;
 use fuchsia_async::TimeoutExt;
 use fuchsia_component::server::{ServiceFs, ServiceObjTrait};
+use fuchsia_inspect::hierarchy::Property as InspectProperty;
 use fuchsia_sync::Mutex;
 use futures::future::{self, Either};
 use mmio::Register;
@@ -1992,6 +1994,57 @@ async fn test_power_down_failure_forgets_vote_skips_mmio_and_latches_health() {
     assert_eq!(env.powerdomain.disable_calls(), 3);
 }
 
+async fn read_runtime_pm_property(driver: &DwSpiDriver, name: &str) -> InspectProperty {
+    let hierarchy =
+        fuchsia_inspect::reader::read(&driver.inspector).await.expect("Failed to read inspect");
+    hierarchy
+        .get_property_by_path(&["runtime_pm", name])
+        .unwrap_or_else(|| panic!("Missing runtime_pm/{name}"))
+        .clone()
+}
+
+async fn read_runtime_pm_uint(driver: &DwSpiDriver, name: &str) -> u64 {
+    match read_runtime_pm_property(driver, name).await {
+        InspectProperty::Uint(_, v) => v,
+        other => panic!("Unexpected runtime_pm/{name}: {other:?}"),
+    }
+}
+
+#[fuchsia::test]
+async fn test_inspect_runtime_pm() {
+    let mut env = RuntimePmEnv::new(InterruptControllerParent::Served);
+    let drv = env.start().await;
+
+    assert!(matches!(
+        read_runtime_pm_property(drv.driver(), "powered").await,
+        InspectProperty::Bool(_, true)
+    ));
+    assert!(matches!(
+        read_runtime_pm_property(drv.driver(), "irq_controller_vote").await,
+        InspectProperty::Bool(_, true)
+    ));
+    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_up_count").await, 1);
+    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_down_count").await, 0);
+
+    force_runtime_suspend(drv.device()).await;
+    assert!(matches!(
+        read_runtime_pm_property(drv.driver(), "powered").await,
+        InspectProperty::Bool(_, false)
+    ));
+    assert!(matches!(
+        read_runtime_pm_property(drv.driver(), "irq_controller_vote").await,
+        InspectProperty::Bool(_, false)
+    ));
+    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_down_count").await, 1);
+
+    drv.interrupt_controller.set_enable_error(Some(zx::Status::BAD_STATE));
+    let result = drv.client.exchange_vector(0, vec![1u8]).await.expect("FIDL call failed");
+    assert_eq!(result.unwrap_err(), zx::Status::BAD_STATE);
+    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_up_failures").await, 1);
+
+    drv.stop().await;
+}
+
 #[fuchsia::test]
 async fn test_missing_sleep_state_is_only_requested_once() {
     let mut env = RuntimePmEnv::new(InterruptControllerParent::Absent);
@@ -2027,6 +2080,7 @@ async fn test_system_suspend_release_failure_is_not_fatal() {
     take_log(&drv.log);
     drv.driver().system_suspend().await.expect("system_suspend failed");
     assert!(!drv.device().is_powered());
+    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_down_failures").await, 1);
     assert!(drv.powerdomain.enabled());
     assert_eq!(drv.powerdomain.disable_calls(), 0);
     assert!(take_log(&drv.log).is_empty());
@@ -2312,6 +2366,56 @@ async fn test_sleep_pin_state_error_latches_power_release_failed() {
     .await;
     expect_condition(&resp, REASON_POWER_RELEASE_FAILED, 1, "select sleep pin state");
     expect_diag_uint(&resp, DIAG_POWER_DOWN_FAILURES, 1);
+
+    drv.stop().await;
+}
+
+#[fuchsia::test]
+async fn test_power_up_latency_stats() {
+    let mut env = RuntimePmEnv::new(InterruptControllerParent::Served);
+    let drv = env.start().await;
+
+    // Initial power-up at start records latency without counting as a transfer wait.
+    let last_1 = read_runtime_pm_uint(drv.driver(), "last_power_up_ns").await;
+    let max_1 = read_runtime_pm_uint(drv.driver(), "max_power_up_ns").await;
+    let total_1 = read_runtime_pm_uint(drv.driver(), "total_power_up_ns").await;
+    assert!(last_1 > 0);
+    assert_eq!(max_1, last_1);
+    assert_eq!(total_1, last_1);
+    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_up_waits").await, 0);
+
+    let resp =
+        expect_health(&drv.started_driver, HealthCheckRequest::Ping, HealthStatus::Ok, &[]).await;
+    expect_diag_uint(&resp, DIAG_POWER_UP_WAITS, 0);
+    expect_diag_uint(&resp, DIAG_LAST_POWER_UP_NS, last_1);
+    expect_diag_uint(&resp, DIAG_MAX_POWER_UP_NS, max_1);
+    expect_diag_uint(&resp, DIAG_TOTAL_POWER_UP_NS, total_1);
+
+    // A transfer while already powered does not wait for or record another power-up.
+    drv.transfer().await;
+    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_up_waits").await, 0);
+    assert_eq!(read_runtime_pm_uint(drv.driver(), "last_power_up_ns").await, last_1);
+    assert_eq!(read_runtime_pm_uint(drv.driver(), "total_power_up_ns").await, total_1);
+
+    // After runtime suspend, the first transfer waits for a power-up and updates latency stats.
+    force_runtime_suspend(drv.device()).await;
+    drv.transfer().await;
+
+    let last_2 = read_runtime_pm_uint(drv.driver(), "last_power_up_ns").await;
+    let max_2 = read_runtime_pm_uint(drv.driver(), "max_power_up_ns").await;
+    let total_2 = read_runtime_pm_uint(drv.driver(), "total_power_up_ns").await;
+    assert_eq!(read_runtime_pm_uint(drv.driver(), "power_up_waits").await, 1);
+    assert!(last_2 > 0);
+    assert!(max_2 >= last_2);
+    assert_eq!(max_2, std::cmp::max(max_1, last_2));
+    assert_eq!(total_2, total_1 + last_2);
+
+    let resp =
+        expect_health(&drv.started_driver, HealthCheckRequest::Ping, HealthStatus::Ok, &[]).await;
+    expect_diag_uint(&resp, DIAG_POWER_UP_WAITS, 1);
+    expect_diag_uint(&resp, DIAG_LAST_POWER_UP_NS, last_2);
+    expect_diag_uint(&resp, DIAG_MAX_POWER_UP_NS, max_2);
+    expect_diag_uint(&resp, DIAG_TOTAL_POWER_UP_NS, total_2);
 
     drv.stop().await;
 }

@@ -50,8 +50,8 @@ struct DwSpiDriver {
     _node: Node,
     _scope: fasync::Scope,
     _businfo_server: Option<MetadataServer>,
-    /// Held to keep the Inspect data published.
-    #[expect(dead_code)]
+    /// Held to keep the Inspect data published. Only read by tests.
+    #[cfg_attr(not(test), expect(dead_code))]
     inspector: Inspector,
     health_inspect: Arc<HealthCheckInspect>,
     device: DwSpiDevice,
@@ -183,6 +183,7 @@ impl Driver for DwSpiDriver {
             scope.to_handle(),
             health_latch,
         );
+        device.record_inspect(inspector.root());
 
         let timing =
             DwSpiTiming { max_bus_clock_hz, rx_sample_delay_ns: config.dw_spi_rx_sample_delay_ns };
