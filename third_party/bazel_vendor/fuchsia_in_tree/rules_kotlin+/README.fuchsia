@@ -1,7 +1,13 @@
 Name: rules_kotlin+
 URL: https://github.com/bazelbuild/rules_kotlin/
-Revision: fe0d4604479990e56b075ad6ea99671af46dc172
 Version: v1.9.6
+Revision: fe0d4604479990e56b075ad6ea99671af46dc172
+Security Critical: no
+First Party: yes
+
+License: BSD-2-Clause
 License File: ../../../../LICENSE
-Description: Stubbed rules_kotlin repository
-Revision and version found from third_party/bazel_registries/bcr.bazel.build/modules/rules_kotlin/1.9.6/source.json
+
+Description:
+  Stubbed rules_kotlin repository
+  Revision and version found from third_party/bazel_registries/bcr.bazel.build/modules/rules_kotlin/1.9.6/source.json

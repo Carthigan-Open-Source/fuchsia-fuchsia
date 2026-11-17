@@ -5,8 +5,6 @@
                 "bug": "b/514317894",
                 "description": "Missing required field 'Security Critical'",
                 "paths": [
-                    "third_party/Vulkan-Loader",
-                    "third_party/Vulkan-Tools",
                     "third_party/colorama",
                     "third_party/flatbuffers",
                     "third_party/gfxstream",
