@@ -5,6 +5,7 @@
 #include <fidl/fuchsia.hardware.fastboot/cpp/wire.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
+#include <lib/component/incoming/cpp/directory.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/component/incoming/cpp/service_member_watcher.h>
 #include <lib/fastboot/fastboot.h>
@@ -12,6 +13,8 @@
 #include <lib/zx/clock.h>
 #include <lib/zx/time.h>
 #include <zircon/syscalls.h>
+
+#include "src/firmware/fastboot-usb/fastboot_usb_config.h"
 
 namespace {
 
@@ -110,6 +113,7 @@ class UsbPacketTransport : public fastboot::Transport {
 
 int main(int argc, const char **argv) {
   FX_LOGS(INFO) << "Starting fastboot usb";
+  const auto config = fastboot_usb_config::Config::TakeFromStartupHandle();
   component::SyncServiceMemberWatcher<fuchsia_hardware_fastboot::Service::Fastboot> watcher;
   while (true) {
     auto connect_device = watcher.GetNextInstance(false);
@@ -124,7 +128,15 @@ int main(int argc, const char **argv) {
     LogLimiter log_limiter;
     bool device_connected = true;
     while (device_connected) {
-      fastboot::Fastboot fastboot;
+      fidl::ClientEnd<fuchsia_io::Directory> misc_dir;
+      if (config.use_android_bcb()) {
+        if (zx::result res = component::OpenDirectory("/misc"); res.is_ok()) {
+          misc_dir = std::move(*res);
+        } else {
+          FX_LOGS(WARNING) << "Failed to open /misc: " << res.status_string();
+        }
+      }
+      fastboot::Fastboot fastboot(std::move(misc_dir));
       while (true) {
         // Note: fastboot.remaining_download_size() returns 0 in command stage.
         size_t request_size =

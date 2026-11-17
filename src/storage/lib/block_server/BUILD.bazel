@@ -139,6 +139,7 @@ fx_cc_library(
     hdrs = ["fake_server.h"],
     visibility = [
         "//src/developer/adb/bin/adb-reboot:__pkg__",
+        "//src/firmware/lib/fastboot/test:__pkg__",
         "//src/firmware/paver/test:__pkg__",
         "//src/storage/fvm:__pkg__",
         "//src/storage/lib/fs_management/cpp:__pkg__",
