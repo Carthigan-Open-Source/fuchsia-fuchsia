@@ -556,7 +556,7 @@ typed messages, and leave the rendering to the UI layer.
 
 If all your messages are simple and unparameterized, use `enum`s for error
 reporting and general UI strings. For more detailed messages, with parameters
-such as names, numbers, and locations, use `table`s or `xunion`s, and pass
+such as names, numbers, and locations, use `table`s or `union`s, and pass
 the parameters as string or numeric fields.
 
 It may be tempting to generate messages (in English) in the service and provide
