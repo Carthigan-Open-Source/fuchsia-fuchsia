@@ -320,7 +320,8 @@ hyper-rustls = { version = "0.27.9", default-features = false, features = ["ring
 mock-omaha-server = "0.5.0"
 openat = "0.1.21"
 openssl = { version = "0.10.81", features = ["unstable_boringssl"] }
-pkcs1 = "0.7.5"
+pkcs1 = "0.8.0"
+pkcs1-0_7_5 = { package = "pkcs1", version = "0.7.5" }
 pkcs8 = "0.11.0"
 pkcs8-0_10_2 = { package = "pkcs8", version = "0.10.2" }
 rust_icu_common = { version = "5.8.0", default-features = false, features = ["renaming"] }
@@ -968,8 +969,12 @@ license_files = ["LICENSE-APACHE", "LICENSE-MIT"]
 
 [gn.package.pkcs1."0.7.5"]
 groups = [
+  { name = "pkcs1-0.7", visibility = [ "//vendor/*" ] },
+]
+
+[gn.package.pkcs1."0.8.0"]
+groups = [
   { name = "pkcs1", visibility = [ "//vendor/*" ] },
-  { name = "pkcs1-0.7", visibility = [ "//vendor/*" ] }
 ]
 
 [gn.package.pkcs8."0.10.2"]

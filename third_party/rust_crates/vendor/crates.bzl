@@ -591,7 +591,8 @@ _NORMAL_DEPENDENCIES = {
             "mock-omaha-server": Label("//third_party/rust_crates/vendor/mock-omaha-server-0.5.0:mock_omaha_server"),
             "openat": Label("//third_party/rust_crates/vendor/openat-0.1.21:openat"),
             "openssl": Label("//third_party/rust_crates/vendor/openssl-0.10.81:openssl"),
-            "pkcs1": Label("//third_party/rust_crates/vendor/pkcs1-0.7.5:pkcs1"),
+            "pkcs1": Label("//third_party/rust_crates/vendor/pkcs1-0.8.0:pkcs1"),
+            "pkcs1_0_7_5": Label("//third_party/rust_crates/vendor/pkcs1-0.7.5:pkcs1"),
             "pkcs8": Label("//third_party/rust_crates/vendor/pkcs8-0.11.0:pkcs8"),
             "pkcs8_0_10_2": Label("//third_party/rust_crates/vendor/pkcs8-0.10.2:pkcs8"),
             "rust_icu_common": Label("//third_party/rust_crates/vendor/rust_icu_common-5.8.0:rust_icu_common"),
@@ -653,6 +654,7 @@ _NORMAL_ALIASES = {
         },
         "cfg(target_os = \"fuchsia\")": {
             Label("//third_party/rust_crates/vendor/der-0.7.10:der"): "der_0_7_10",
+            Label("//third_party/rust_crates/vendor/pkcs1-0.7.5:pkcs1"): "pkcs1_0_7_5",
             Label("//third_party/rust_crates/vendor/pkcs8-0.10.2:pkcs8"): "pkcs8_0_10_2",
             Label("//third_party/rust_crates/vendor/sec1-0.7.3:sec1"): "sec1_0_7_3",
             Label("//third_party/rust_crates/vendor/spki-0.7.3:spki"): "spki_0_7_3",

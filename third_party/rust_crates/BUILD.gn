@@ -1548,12 +1548,6 @@ group("pin-weak-1.1.0") {
 }
 
 if (current_os == "fuchsia") {
-  group("pkcs1") {
-    public_deps = [ ":pkcs1-v0_7_5" ]
-
-    visibility = [ "//vendor/*" ]
-  }
-
   group("pkcs1-0.7") {
     public_deps = [ ":pkcs1-v0_7_5" ]
 
@@ -1564,6 +1558,22 @@ if (current_os == "fuchsia") {
 if (current_os == "fuchsia") {
   group("pkcs1-0.7.5") {
     public_deps = [ ":pkcs1-v0_7_5" ]
+
+    visibility = [ "//vendor/*" ]
+  }
+}
+
+if (current_os == "fuchsia") {
+  group("pkcs1") {
+    public_deps = [ ":pkcs1-v0_8_0" ]
+
+    visibility = [ "//vendor/*" ]
+  }
+}
+
+if (current_os == "fuchsia") {
+  group("pkcs1-0.8.0") {
+    public_deps = [ ":pkcs1-v0_8_0" ]
 
     visibility = [ "//vendor/*" ]
   }
@@ -16365,6 +16375,40 @@ rustc_library("pkcs1-v0_7_5") {
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":pkcs1-v0_7_5.license" ]
+}
+
+license("pkcs1-v0_8_0.license") {
+  public_package_name = "pkcs1"
+  license_files = [
+    "//third_party/rust_crates/vendor/pkcs1-0.8.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/pkcs1-0.8.0/LICENSE-MIT",
+  ]
+}
+
+rustc_library("pkcs1-v0_8_0") {
+  crate_name = "pkcs1"
+  source_root = "//third_party/rust_crates/vendor/pkcs1-0.8.0/src/lib.rs"
+  output_name = "pkcs1-d9af807a0f018193"
+  edition = "2024"
+  disable_clippy = true
+  enforce_source_listing = false
+  configs -= [ "//build/config/rust:2018_idioms" ]
+
+  deps = []
+  deps += [ ":der-v0_8_3" ]
+  deps += [ ":spki-v0_8_1" ]
+
+  rustenv = []
+
+  rustflags = [
+    "--cap-lints=allow",
+    "-Cmetadata=d9af807a0f018193",
+    "-Cextra-filename=-d9af807a0f018193",
+  ]
+
+  visibility = [ ":*" ]
+
+  applicable_licenses = [ ":pkcs1-v0_8_0.license" ]
 }
 
 license("pkcs8-v0_10_2.license") {

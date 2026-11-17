@@ -2086,8 +2086,26 @@ alias(
 )
 
 alias(
-    name = "pkcs1",
+    name = "pkcs1_0_7_5-0.7.5",
     actual = "//third_party/rust_crates/vendor/pkcs1-0.7.5:pkcs1",
+    tags = ["manual"],
+)
+
+alias(
+    name = "pkcs1_0_7_5",
+    actual = "//third_party/rust_crates/vendor/pkcs1-0.7.5:pkcs1",
+    tags = ["manual"],
+)
+
+alias(
+    name = "pkcs1-0.8.0",
+    actual = "//third_party/rust_crates/vendor/pkcs1-0.8.0:pkcs1",
+    tags = ["manual"],
+)
+
+alias(
+    name = "pkcs1",
+    actual = "//third_party/rust_crates/vendor/pkcs1-0.8.0:pkcs1",
     tags = ["manual"],
 )
 
