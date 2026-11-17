@@ -185,13 +185,6 @@ class CodecImpl final : public fuchsia::media::StreamProcessor,
             async_dispatcher_t* shared_fidl_dispatcher, StreamProcessorParams params,
             fidl::InterfaceRequest<fuchsia::media::StreamProcessor> request);
 
-  // Deprecated; use the constructor overload without shared_fidl_thread.
-  CodecImpl(fidl::ClientEnd<fuchsia_sysmem2::Allocator> sysmem,
-            std::unique_ptr<CodecAdmission> codec_admission,
-            async_dispatcher_t* shared_fidl_dispatcher, thrd_t shared_fidl_thread,
-            StreamProcessorParams params,
-            fidl::InterfaceRequest<fuchsia::media::StreamProcessor> request);
-
   // If the client code calls SetSharingFidlDomainForCoreCodec or returns true from
   // IsSupportsDynamicBuffers, ~CodecImpl must not be called until CodecImpl has called the
   // error_handler passed to BindAsync (during is fine, a bit later async is fine).
