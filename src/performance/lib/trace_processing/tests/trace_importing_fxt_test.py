@@ -415,7 +415,10 @@ class QueriesTest(unittest.TestCase):
                 1000, 360.0, "Rate:CPU:3", 0, 0, None, 11
             ),
             trace_importing_fxt._CounterRow(
-                1000, 0.75, "cpu_load", 0, 0, None, 12
+                1000, 250.0, "Demand:Constant:CPU:3", 0, 0, None, 12
+            ),
+            trace_importing_fxt._CounterRow(
+                1000, 0.75, "cpu_load", 0, 0, None, 13
             ),
         ]
         with mock.patch.object(
@@ -443,6 +446,15 @@ class QueriesTest(unittest.TestCase):
                 args={"CPU": 360.0},
             ),
             trace_model.CounterEvent(
+                3,
+                category="",
+                name="Demand:Constant",
+                start=trace_time.TimePoint(1000),
+                pid=0,
+                tid=0,
+                args={"CPU": 250.0},
+            ),
+            trace_model.CounterEvent(
                 0,
                 category="",
                 name="cpu_load",
@@ -450,6 +462,51 @@ class QueriesTest(unittest.TestCase):
                 pid=0,
                 tid=0,
                 args={"value": 0.75},
+            ),
+        ]
+        test_utils.assertEventListsEqual(self, events, expected)
+
+    def test_get_counter_events_keeps_colon_named_counters_separate(
+        self,
+    ) -> None:
+        # Counters whose event names share a colon-separated prefix must stay
+        # separate events, even when sampled at the same timestamp on the same CPU.
+        fresh_importer = trace_importing_fxt._FxtImporter(self.session)
+        fresh_importer._args_map = {}
+        mock_rows = [
+            trace_importing_fxt._CounterRow(
+                1000, 250.0, "Demand:Constant:CPU:3", 0, 0, None, 10
+            ),
+            trace_importing_fxt._CounterRow(
+                1000, 0.5, "Demand:Constant:Normalized:3", 0, 0, None, 11
+            ),
+            trace_importing_fxt._CounterRow(
+                1000, 900.0, "Demand:Total:CPU:3", 0, 0, None, 12
+            ),
+        ]
+        with mock.patch.object(
+            fresh_importer, "_query_as", return_value=iter(mock_rows)
+        ):
+            events = fresh_importer.get_counter_events().events
+
+        expected: list[trace_model.Event] = [
+            trace_model.CounterEvent(
+                3,
+                category="",
+                name="Demand:Constant",
+                start=trace_time.TimePoint(1000),
+                pid=0,
+                tid=0,
+                args={"CPU": 250.0, "Normalized": 0.5},
+            ),
+            trace_model.CounterEvent(
+                3,
+                category="",
+                name="Demand:Total",
+                start=trace_time.TimePoint(1000),
+                pid=0,
+                tid=0,
+                args={"CPU": 900.0},
             ),
         ]
         test_utils.assertEventListsEqual(self, events, expected)
@@ -1024,3 +1081,32 @@ class QueriesTest(unittest.TestCase):
         # After context manager exits, querying closed session raises RuntimeError
         with self.assertRaises(RuntimeError):
             session.run_query("SELECT count(*) FROM slice")
+
+
+class ParseCounterTrackTest(unittest.TestCase):
+    """Tests for splitting Perfetto counter track names."""
+
+    def test_parse_counter_track(self) -> None:
+        cases = (
+            ("cpu_load", ("cpu_load", "value", None)),
+            (
+                "kmem_stats_a:zram_bytes",
+                ("kmem_stats_a:zram_bytes", "value", None),
+            ),
+            ("Rate:CPU:3", ("Rate", "CPU", 3)),
+            ("Demand:Constant:CPU:3", ("Demand:Constant", "CPU", 3)),
+            # Names not ending in a numeric counter ID are kept whole.
+            ("a:b:c", ("a:b:c", "value", None)),
+            # So are names with a numeric suffix but fewer than three parts.
+            ("cpu_load:0", ("cpu_load:0", "value", None)),
+            (
+                "cpu_usage:average_cpu_percentage:0",
+                ("cpu_usage", "average_cpu_percentage", 0),
+            ),
+        )
+        for track_name, expected in cases:
+            with self.subTest(track_name=track_name):
+                self.assertEqual(
+                    trace_importing_fxt._parse_counter_track(track_name),
+                    expected,
+                )

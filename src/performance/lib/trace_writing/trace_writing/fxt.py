@@ -998,18 +998,16 @@ class Builder:
                     args=ev.get("args"),
                 )
             elif ph == "C":
-                args = ev.get("args") or {}
-                for k, v in args.items():
-                    compound_name = f"{name}:{k}:0"
-                    builder.add_counter(
-                        cat,
-                        compound_name,
-                        ts_ns,
-                        pid,
-                        tid,
-                        {"value": v},
-                        counter_id=0,
-                    )
+                counter_id = cls._parse_correlation_id(ev.get("id", 0))
+                builder.add_counter(
+                    cat,
+                    name,
+                    ts_ns,
+                    pid,
+                    tid,
+                    ev.get("args") or {},
+                    counter_id=counter_id,
+                )
             elif ph == "b":
                 async_id = cls._parse_correlation_id(ev.get("id", 0))
                 builder.add_async_begin(cat, name, ts_ns, pid, tid, async_id)

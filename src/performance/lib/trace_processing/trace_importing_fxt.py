@@ -70,25 +70,22 @@ class _CounterRow(NamedTuple):
 def _parse_counter_track(track_name: str) -> tuple[str, str, int | None]:
     """Parse a Perfetto counter track name into event name, arg key, and track ID.
 
-    Fuchsia counter events ingested into Perfetto are named in counter_track
-    by joining category, counter metric name, and track ID with colons (':'),
-    e.g. "kmem_stats_a:zram_bytes:0".
+    Perfetto's Fuchsia importer names each counter track by joining the event
+    name, the counter argument name, and the counter ID with colons
+    ("<event_name>:<arg_key>:<counter_id>", e.g. "Rate:CPU:3"). Event names may
+    themselves contain colons (e.g. "Demand:Constant:CPU:3"), so the name is
+    split from the right. Names that don't have this form are returned whole as
+    the event name, with the argument key "value" and no track ID.
     """
-    track_id: int | None = None
-    if ":" in track_name:
-        parts = track_name.split(":")
-        event_name = sys.intern(parts[0])
-        arg_key = sys.intern(parts[1])
-        for part in parts[1:]:
-            try:
-                track_id = int(part)
-                break
-            except ValueError:
-                pass
-    else:
-        event_name = sys.intern(track_name)
-        arg_key = "value"
-    return (event_name, arg_key, track_id)
+    rparts = track_name.rsplit(":", 2)
+    if len(rparts) == 3:
+        try:
+            track_id = int(rparts[2])
+        except ValueError:
+            pass
+        else:
+            return sys.intern(rparts[0]), sys.intern(rparts[1]), track_id
+    return sys.intern(track_name), "value", None
 
 
 class _FlowRow(NamedTuple):
