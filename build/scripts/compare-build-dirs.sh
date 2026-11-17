@@ -252,7 +252,14 @@ function diff_file_relpath() {
     recovery-eng_blobs.json) expect="diff"; diff_json "$left" "$right" ;;  # diffs: bytes, merkle, size (ordering)
     *.zbi.json) expect=unknown; diff_json "$left" "$right" ;;  # diffs: crc32, size
     *.vbmeta) expect="skip" ;; # Always timestamped in the digital signature
-    product_bundle.json) expect="diff"; diff_json "$left" "$right" ;;  # update package hash, due to vbmeta
+    product_bundle.json)
+      case "$common_path" in
+        # Checked-in test data copied by //tools/make-fuchsia-vol's tests.
+        */make-fuchsia-vol_test_data/product_bundle.json) expect="match"; diff_json "$left" "$right" ;;
+        */tools/make-fuchsia-vol/test_data/product_bundle.json) expect="match"; diff_json "$left" "$right" ;;
+        *) expect="diff"; diff_json "$left" "$right" ;;  # update package hash, due to vbmeta
+      esac
+      ;;
     update_packages.manifest.json) expect="diff"; diff_json "$left" "$right" ;;  # hashes
     ota_manifest) expect="diff"; diff_binary "$left" "$right" ;;  # vbmeta hash
     root.json)
