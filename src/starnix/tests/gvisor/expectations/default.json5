@@ -222,6 +222,9 @@
                 "ClockNanosleepProcessTest.SleepFiveSeconds",
 
                 // epoll_test
+                // TODO(https://fxbug.dev/586789080): Support epoll on /dev/random and /dev/urandom.
+                "EpollTest.WatchOpenRandomDevice",
+
                 // TODO(https://fxbug.dev/581946201): Validate event pointer and target pollability in Linux epoll_ctl order.
                 "EpollTest.BadEventPointerCheckedFirst",
                 "EpollTest.RegularFiles",
@@ -512,6 +515,10 @@
                 // TODO(https://fxbug.dev/537429210): Starnix does not support nr_blocks option.
                 "MountTest.TmpfsNrBlocksAllocation",
 
+                // mremap_test
+                // TODO(https://fxbug.dev/586788473): Return EFAULT when MREMAP_FIXED with old_size 0 unmaps source.
+                "MremapTest.MustMove_CopyOntoSource",
+
                 // msgqueue_test
                 // TODO(https://fxbug.dev/529448634): Requires SysV message queues.
                 "MsgqueueTest.InterruptRecv",
@@ -789,6 +796,11 @@
                 // sigreturn_test
                 // TODO(https://fxbug.dev/322874521): Requires setitimer(ITIMER_VIRTUAL).
                 "SigIretTest.CheckRcxR11",
+
+                // signalfd_test
+                // TODO(https://fxbug.dev/586788852): Wake signalfd epoll waiters when signal mask changes.
+                "Signalfd/SignalfdTest.SetMask/kSigno",
+                "Signalfd/SignalfdTest.SetMask/kSignoMax",
 
                 // socket_abstract_test - https://fxbug.dev/297460498
                 "AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*",
@@ -1331,8 +1343,11 @@
                 // TODO(b/2974389 Re-enable once timers are implemented.
                 "PpollTest.SignalMaskBlocksSignal",
 
+                // TODO(https://fxbug.dev/586788966): Convert existing group-stop into waitable ptrace-stop on PTRACE_ATTACH/PTRACE_SEIZE.
+                "Seize/PtraceAttachTest.AttachingConvertsGroupStopToPtraceStop/0",
+                "Seize/PtraceAttachTest.AttachingConvertsGroupStopToPtraceStop/1",
+
                 // These tests hang / hard crash
-                "PtraceTest.AttachingConvertsGroupStopToPtraceStop",
                 "PtraceTest.SingleStep",
 
                 // TODO(https://fxbug.dev/328690720) Re-enable once flake is resolved.
