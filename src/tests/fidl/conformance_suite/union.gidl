@@ -101,8 +101,8 @@ success("FlexibleUnionUnknownValueStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of FlexibleUnionUnknownValue
     // decode_success and encode_failure tests.
     bindings_allowlist = [dart],
-    value = TestFlexibleXUnionInStruct{
-        xu: SampleXUnion{
+    value = TestFlexibleUnionInStruct{
+        xu: SampleUnion{
             1234: {
                 // padding must be included in the raw bytes
                 bytes = [repeat(0xab):20, padding:4],
@@ -121,8 +121,8 @@ success("FlexibleUnionUnknownValueStored") {
 decode_success("FlexibleUnionUnknownValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     bindings_allowlist = [rust, rust_codec, rust_next],
-    value = TestFlexibleXUnionInStruct{
-        xu: SampleXUnion{
+    value = TestFlexibleUnionInStruct{
+        xu: SampleUnion{
             1234: null,
         },
     },
@@ -138,9 +138,9 @@ decode_success("FlexibleUnionUnknownValue") {
 encode_failure("FlexibleUnionUnknownValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     bindings_allowlist = [rust],
-    value = TestFlexibleXUnionInStruct{
+    value = TestFlexibleUnionInStruct{
         xu: decode({
-            type = SampleXUnion,
+            type = SampleUnion,
             bytes = {
                 v2 = [
                     num(1234):8, // unknown ordinal
@@ -157,8 +157,8 @@ success("FlexibleResourceUnionUnknownValueStored") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of
     // FlexibleResourceUnionUnknownValue decode_success and encode_failure tests.
     bindings_allowlist = [dart],
-    value = TestFlexibleResourceXUnionInStruct{
-        xu: SampleResourceXUnion{
+    value = TestFlexibleResourceUnionInStruct{
+        xu: SampleResourceUnion{
             1234: {
                 // padding must be included in the raw bytes
                 bytes = [repeat(0xab):20, padding:4],
@@ -177,8 +177,8 @@ success("FlexibleResourceUnionUnknownValueStored") {
 decode_success("FlexibleResourceUnionUnknownValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     bindings_allowlist = [rust, rust_codec, rust_next],
-    value = TestFlexibleResourceXUnionInStruct{
-        xu: SampleResourceXUnion{
+    value = TestFlexibleResourceUnionInStruct{
+        xu: SampleResourceUnion{
             1234: null,
         },
     },
@@ -194,9 +194,9 @@ decode_success("FlexibleResourceUnionUnknownValue") {
 encode_failure("FlexibleResourceUnionUnknownValue") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     bindings_allowlist = [rust],
-    value = TestFlexibleResourceXUnionInStruct{
+    value = TestFlexibleResourceUnionInStruct{
         xu: decode({
-            type = SampleResourceXUnion,
+            type = SampleResourceUnion,
             bytes = {
                 v2 = [
                     num(1234):8, // unknown ordinal
@@ -220,8 +220,8 @@ success("FlexibleResourceUnionUnknownValueWithHandlesStored") {
         #2 = channel(),
         #3 = channel(),
     },
-    value = TestFlexibleResourceXUnionInStruct{
-        xu: SampleResourceXUnion{
+    value = TestFlexibleResourceUnionInStruct{
+        xu: SampleResourceUnion{
             1234: {
                 // padding must be included in the raw bytes
                 bytes = [repeat(0xab):20, padding:4],
@@ -252,8 +252,8 @@ decode_success("FlexibleResourceUnionUnknownValueWithHandles") {
         #2 = channel(),
         #3 = channel(),
     },
-    value = TestFlexibleResourceXUnionInStruct{
-        xu: SampleResourceXUnion{
+    value = TestFlexibleResourceUnionInStruct{
+        xu: SampleResourceUnion{
             1234: null,
         },
     },
@@ -280,9 +280,9 @@ encode_failure("FlexibleResourceUnionUnknownValueWithHandles") {
         #2 = channel(),
         #3 = channel(),
     },
-    value = TestFlexibleResourceXUnionInStruct{
+    value = TestFlexibleResourceUnionInStruct{
         xu: decode({
-            type = SampleResourceXUnion,
+            type = SampleResourceUnion,
             bytes = {
                 v2 = [
                     num(1234):8, // unknown ordinal
@@ -301,7 +301,7 @@ encode_failure("FlexibleResourceUnionUnknownValueWithHandles") {
 }
 
 decode_failure("StrictUnionUnknownValue") {
-    type = TestStrictXUnionInStruct,
+    type = TestStrictUnionInStruct,
     bytes = {
         v2 = [
             num(1234):8, // unknown ordinal
@@ -319,7 +319,7 @@ decode_failure("StrictUnionUnknownValueWithHandles") {
         #2 = channel(),
         #3 = channel(),
     },
-    type = TestStrictXUnionInStruct,
+    type = TestStrictUnionInStruct,
     bytes = {
         v2 = [
             num(1234):8, // unknown ordinal
@@ -345,7 +345,7 @@ decode_failure("FlexibleUnionUnknownValueWithHandles") {
         #2 = channel(),
         #3 = channel(),
     },
-    type = TestFlexibleXUnionInStruct,
+    type = TestFlexibleUnionInStruct,
     bytes = {
         v2 = [
             num(1234):8, // unknown ordinal
@@ -370,8 +370,8 @@ decode_success("FlexibleUnionUnknownValueWithHandlesCloseHandles") {
         #2 = channel(),
         #3 = channel(),
     },
-    value = TestFlexibleXUnionInStruct{
-        xu: SampleXUnion{
+    value = TestFlexibleUnionInStruct{
+        xu: SampleUnion{
             1234: null,
         },
     },
@@ -392,8 +392,8 @@ decode_success("FlexibleUnionUnknownValueWithHandlesCloseHandles") {
 encode_failure("StrictUnionUnknownValue") {
     // Currently no bindings allow constructing a strict union with an unknown variant
     bindings_allowlist = [],
-    value = TestStrictXUnionInStruct{
-        xu: SampleStrictXUnion{
+    value = TestStrictUnionInStruct{
+        xu: SampleStrictUnion{
             1234: {
                 // padding must be included in the raw bytes
                 bytes = [repeat(0xab):20, padding:4],
@@ -404,7 +404,7 @@ encode_failure("StrictUnionUnknownValue") {
 }
 
 decode_failure("FlexibleValueUnionUnknownBytesNonMultipleOf8") {
-    type = TestFlexibleXUnionInStruct,
+    type = TestFlexibleUnionInStruct,
     bytes = {
         v2 = [
             num(123):8, // ordinal (unknown)
@@ -416,7 +416,7 @@ decode_failure("FlexibleValueUnionUnknownBytesNonMultipleOf8") {
 }
 
 decode_failure("FlexibleResourceUnionUnknownBytesNonMultipleOf8") {
-    type = TestFlexibleResourceXUnionInStruct,
+    type = TestFlexibleResourceUnionInStruct,
     bytes = {
         v2 = [
             num(123):8, // ordinal (unknown)
@@ -619,8 +619,8 @@ encode_failure("RequiredFlexibleValueUnionZeroOrdinalNoPayloadOld") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of
     // RequiredFlexibleValueUnionZeroOrdinalNoPayload.
     bindings_allowlist = [dart],
-    value = TestFlexibleXUnionInStruct{
-        xu: SampleXUnion{
+    value = TestFlexibleUnionInStruct{
+        xu: SampleUnion{
             0: {
                 bytes = [],
             },
@@ -632,8 +632,8 @@ encode_failure("RequiredFlexibleValueUnionZeroOrdinalNoPayloadOld") {
 encode_failure("RequiredFlexibleValueUnionZeroOrdinalNoPayload") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     bindings_allowlist = [rust, rust_codec],
-    value = TestFlexibleXUnionInStruct{
-        xu: SampleXUnion{
+    value = TestFlexibleUnionInStruct{
+        xu: SampleUnion{
             0: null,
         },
     },
@@ -644,8 +644,8 @@ encode_failure("RequiredFlexibleValueUnionZeroOrdinalWithPayload") {
     // TODO(https://fxbug.dev/42166276): Remove this test once no binding stores unknown
     // data (it's only expressible when you can store unknown data).
     bindings_allowlist = [dart],
-    value = TestFlexibleXUnionInStruct{
-        xu: SampleXUnion{
+    value = TestFlexibleUnionInStruct{
+        xu: SampleUnion{
             0: {
                 bytes = [repeat(0xab):20, padding:4],
             },
@@ -658,8 +658,8 @@ encode_failure("RequiredFlexibleResourceUnionZeroOrdinalNoPayloadOld") {
     // TODO(https://fxbug.dev/42166276): Remove in favor of
     // RequiredFlexibleResourceUnionZeroOrdinalNoPayload.
     bindings_allowlist = [dart],
-    value = TestFlexibleResourceXUnionInStruct{
-        xu: SampleResourceXUnion{
+    value = TestFlexibleResourceUnionInStruct{
+        xu: SampleResourceUnion{
             0: {
                 bytes = [],
             },
@@ -671,8 +671,8 @@ encode_failure("RequiredFlexibleResourceUnionZeroOrdinalNoPayloadOld") {
 encode_failure("RequiredFlexibleResourceUnionZeroOrdinalNoPayload") {
     // TODO(https://fxbug.dev/42166276): Drop unknown data in all bindings.
     bindings_allowlist = [rust, rust_codec],
-    value = TestFlexibleResourceXUnionInStruct{
-        xu: SampleResourceXUnion{
+    value = TestFlexibleResourceUnionInStruct{
+        xu: SampleResourceUnion{
             0: null,
         },
     },
@@ -683,8 +683,8 @@ encode_failure("RequiredFlexibleResourceUnionZeroOrdinalWithPayload") {
     // TODO(https://fxbug.dev/42166276): Remove this test once no binding stores unknown
     // data (it's only expressible when you can store unknown data).
     bindings_allowlist = [dart],
-    value = TestFlexibleResourceXUnionInStruct{
-        xu: SampleResourceXUnion{
+    value = TestFlexibleResourceUnionInStruct{
+        xu: SampleResourceUnion{
             0: {
                 bytes = [repeat(0xab):20, padding:4],
             },
@@ -697,8 +697,8 @@ encode_failure("OptionalFlexibleValueUnionZeroOrdinalWithPayload") {
     // TODO(https://fxbug.dev/42166276): Remove this test once no binding stores unknown
     // data (it's only expressible when you can store unknown data).
     bindings_allowlist = [dart],
-    value = TestOptionalFlexibleXUnionInStruct{
-        xu: SampleXUnion{
+    value = TestOptionalFlexibleUnionInStruct{
+        xu: SampleUnion{
             0: {
                 bytes = [repeat(0xab):20, padding:4],
             },
@@ -711,8 +711,8 @@ encode_failure("OptionalFlexibleResourceUnionZeroOrdinalWithPayload") {
     // TODO(https://fxbug.dev/42166276): Remove this test once no binding stores unknown
     // data (it's only expressible when you can store unknown data).
     bindings_allowlist = [dart],
-    value = TestOptionalFlexibleResourceXUnionInStruct{
-        xu: SampleResourceXUnion{
+    value = TestOptionalFlexibleResourceUnionInStruct{
+        xu: SampleResourceUnion{
             0: {
                 bytes = [repeat(0xab):20, padding:4],
             },
@@ -723,7 +723,7 @@ encode_failure("OptionalFlexibleResourceUnionZeroOrdinalWithPayload") {
 
 decode_failure("RequiredStrictValueUnionZeroOrdinalNoPayload") {
     bindings_denylist = [rust_next],
-    type = TestStrictXUnionInStruct,
+    type = TestStrictUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -735,7 +735,7 @@ decode_failure("RequiredStrictValueUnionZeroOrdinalNoPayload") {
 
 decode_failure("RequiredStrictValueUnionZeroOrdinalWithPayload") {
     bindings_denylist = [rust_next],
-    type = TestStrictXUnionInStruct,
+    type = TestStrictUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -748,7 +748,7 @@ decode_failure("RequiredStrictValueUnionZeroOrdinalWithPayload") {
 
 decode_failure("RequiredStrictResourceUnionZeroOrdinalNoPayload") {
     bindings_denylist = [rust_next],
-    type = TestStrictResourceXUnionInStruct,
+    type = TestStrictResourceUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -760,7 +760,7 @@ decode_failure("RequiredStrictResourceUnionZeroOrdinalNoPayload") {
 
 decode_failure("RequiredStrictResourceUnionZeroOrdinalWithPayload") {
     bindings_denylist = [rust_next],
-    type = TestStrictResourceXUnionInStruct,
+    type = TestStrictResourceUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -773,7 +773,7 @@ decode_failure("RequiredStrictResourceUnionZeroOrdinalWithPayload") {
 
 decode_failure("RequiredFlexibleValueUnionZeroOrdinalNoPayload") {
     bindings_denylist = [rust_next],
-    type = TestFlexibleXUnionInStruct,
+    type = TestFlexibleUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -786,7 +786,7 @@ decode_failure("RequiredFlexibleValueUnionZeroOrdinalNoPayload") {
 decode_failure("RequiredFlexibleValueUnionZeroOrdinalWithPayload") {
     // unsafe precondition(s) violated: hint::unreachable_unchecked must never be reached
     bindings_denylist = [rust_next],
-    type = TestFlexibleXUnionInStruct,
+    type = TestFlexibleUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -799,7 +799,7 @@ decode_failure("RequiredFlexibleValueUnionZeroOrdinalWithPayload") {
 
 decode_failure("RequiredFlexibleResourceUnionZeroOrdinalNoPayload") {
     bindings_denylist = [rust_next],
-    type = TestFlexibleResourceXUnionInStruct,
+    type = TestFlexibleResourceUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -812,7 +812,7 @@ decode_failure("RequiredFlexibleResourceUnionZeroOrdinalNoPayload") {
 decode_failure("RequiredFlexibleResourceUnionZeroOrdinalWithPayload") {
     // unsafe precondition(s) violated: hint::unreachable_unchecked must never be reached
     bindings_denylist = [rust_next],
-    type = TestFlexibleResourceXUnionInStruct,
+    type = TestFlexibleResourceUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -824,7 +824,7 @@ decode_failure("RequiredFlexibleResourceUnionZeroOrdinalWithPayload") {
 }
 
 success("OptionalStrictValueUnionZeroOrdinalNoPayload") {
-    value = TestOptionalStrictXUnionInStruct{
+    value = TestOptionalStrictUnionInStruct{
         xu: null,
     },
     bytes = {
@@ -836,7 +836,7 @@ success("OptionalStrictValueUnionZeroOrdinalNoPayload") {
 }
 
 decode_failure("OptionalStrictValueUnionZeroOrdinalWithPayload") {
-    type = TestOptionalStrictXUnionInStruct,
+    type = TestOptionalStrictUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -848,7 +848,7 @@ decode_failure("OptionalStrictValueUnionZeroOrdinalWithPayload") {
 }
 
 success("OptionalStrictResourceUnionZeroOrdinalNoPayload") {
-    value = TestOptionalStrictResourceXUnionInStruct{
+    value = TestOptionalStrictResourceUnionInStruct{
         xu: null,
     },
     bytes = {
@@ -860,7 +860,7 @@ success("OptionalStrictResourceUnionZeroOrdinalNoPayload") {
 }
 
 decode_failure("OptionalStrictResourceUnionZeroOrdinalWithPayload") {
-    type = TestOptionalStrictResourceXUnionInStruct,
+    type = TestOptionalStrictResourceUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -872,7 +872,7 @@ decode_failure("OptionalStrictResourceUnionZeroOrdinalWithPayload") {
 }
 
 success("OptionalFlexibleValueUnionZeroOrdinalNoPayload") {
-    value = TestOptionalFlexibleXUnionInStruct{
+    value = TestOptionalFlexibleUnionInStruct{
         xu: null,
     },
     bytes = {
@@ -884,7 +884,7 @@ success("OptionalFlexibleValueUnionZeroOrdinalNoPayload") {
 }
 
 decode_failure("OptionalFlexibleValueUnionZeroOrdinalWithPayload") {
-    type = TestOptionalFlexibleXUnionInStruct,
+    type = TestOptionalFlexibleUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -896,7 +896,7 @@ decode_failure("OptionalFlexibleValueUnionZeroOrdinalWithPayload") {
 }
 
 success("OptionalFlexibleResourceUnionZeroOrdinalNoPayload") {
-    value = TestOptionalFlexibleResourceXUnionInStruct{
+    value = TestOptionalFlexibleResourceUnionInStruct{
         xu: null,
     },
     bytes = {
@@ -908,7 +908,7 @@ success("OptionalFlexibleResourceUnionZeroOrdinalNoPayload") {
 }
 
 decode_failure("OptionalFlexibleResourceUnionZeroOrdinalWithPayload") {
-    type = TestOptionalFlexibleResourceXUnionInStruct,
+    type = TestOptionalFlexibleResourceUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -921,32 +921,32 @@ decode_failure("OptionalFlexibleResourceUnionZeroOrdinalWithPayload") {
 
 encode_failure("RequiredStrictValueUnionDefaultInitialized") {
     bindings_allowlist = [llcpp, hlcpp, rust_codec],
-    value = TestStrictXUnionInStruct{
-        xu: SampleStrictXUnion{},
+    value = TestStrictUnionInStruct{
+        xu: SampleStrictUnion{},
     },
     err = UNION_FIELD_NOT_SET,
 }
 
 encode_failure("RequiredStrictResourceUnionDefaultInitialized") {
     bindings_allowlist = [llcpp, hlcpp, rust_codec],
-    value = TestStrictResourceXUnionInStruct{
-        xu: SampleStrictResourceXUnion{},
+    value = TestStrictResourceUnionInStruct{
+        xu: SampleStrictResourceUnion{},
     },
     err = UNION_FIELD_NOT_SET,
 }
 
 encode_failure("RequiredFlexibleValueUnionDefaultInitialized") {
     bindings_allowlist = [llcpp, hlcpp, rust_codec],
-    value = TestFlexibleXUnionInStruct{
-        xu: SampleXUnion{},
+    value = TestFlexibleUnionInStruct{
+        xu: SampleUnion{},
     },
     err = UNION_FIELD_NOT_SET,
 }
 
 encode_failure("RequiredFlexibleResourceUnionDefaultInitialized") {
     bindings_allowlist = [llcpp, hlcpp, rust_codec],
-    value = TestFlexibleResourceXUnionInStruct{
-        xu: SampleResourceXUnion{},
+    value = TestFlexibleResourceUnionInStruct{
+        xu: SampleResourceUnion{},
     },
     err = UNION_FIELD_NOT_SET,
 }
@@ -954,8 +954,8 @@ encode_failure("RequiredFlexibleResourceUnionDefaultInitialized") {
 encode_failure("OptionalStrictValueUnionDefaultInitialized") {
     // TODO(https://fxbug.dev/42158133): Enable in HLCPP and LLCPP.
     bindings_allowlist = [],
-    value = TestOptionalStrictXUnionInStruct{
-        xu: SampleStrictXUnion{},
+    value = TestOptionalStrictUnionInStruct{
+        xu: SampleStrictUnion{},
     },
     err = UNION_FIELD_NOT_SET,
 }
@@ -963,8 +963,8 @@ encode_failure("OptionalStrictValueUnionDefaultInitialized") {
 encode_failure("OptionalStrictResourceUnionDefaultInitialized") {
     // TODO(https://fxbug.dev/42158133): Enable in HLCPP and LLCPP.
     bindings_allowlist = [],
-    value = TestOptionalStrictResourceXUnionInStruct{
-        xu: SampleStrictResourceXUnion{},
+    value = TestOptionalStrictResourceUnionInStruct{
+        xu: SampleStrictResourceUnion{},
     },
     err = UNION_FIELD_NOT_SET,
 }
@@ -972,8 +972,8 @@ encode_failure("OptionalStrictResourceUnionDefaultInitialized") {
 encode_failure("OptionalFlexibleValueUnionDefaultInitialized") {
     // TODO(https://fxbug.dev/42158133): Enable in HLCPP, LLCPP.
     bindings_allowlist = [],
-    value = TestOptionalFlexibleXUnionInStruct{
-        xu: SampleXUnion{},
+    value = TestOptionalFlexibleUnionInStruct{
+        xu: SampleUnion{},
     },
     err = UNION_FIELD_NOT_SET,
 }
@@ -981,8 +981,8 @@ encode_failure("OptionalFlexibleValueUnionDefaultInitialized") {
 encode_failure("OptionalFlexibleResourceUnionDefaultInitialized") {
     // TODO(https://fxbug.dev/42158133): Enable in HLCPP, LLCPP.
     bindings_allowlist = [],
-    value = TestOptionalFlexibleResourceXUnionInStruct{
-        xu: SampleResourceXUnion{},
+    value = TestOptionalFlexibleResourceUnionInStruct{
+        xu: SampleResourceUnion{},
     },
     err = UNION_FIELD_NOT_SET,
 }
@@ -1111,7 +1111,7 @@ decode_success("EmptyFlexibleUnionDecodesUnknownLargeValue") {
 }
 
 decode_failure("StrictUnionUnknownValueInline") {
-    type = TestStrictXUnionInStruct,
+    type = TestStrictUnionInStruct,
     bytes = {
         v2 = [
             num(1234):8, // unknown ordinal
@@ -1124,7 +1124,7 @@ decode_failure("StrictUnionUnknownValueInline") {
 decode_failure("OptionalStrictUnionUnknownValueOutOfLine") {
     // TODO(https://fxbug.dev/579582163): Reject unknown ordinals in optional strict unions in rust_next.
     bindings_denylist = [rust_next],
-    type = TestOptionalStrictXUnionInStruct,
+    type = TestOptionalStrictUnionInStruct,
     bytes = {
         v2 = [
             num(1234):8, // unknown ordinal
@@ -1138,7 +1138,7 @@ decode_failure("OptionalStrictUnionUnknownValueOutOfLine") {
 decode_failure("OptionalStrictUnionUnknownValueInline") {
     // TODO(https://fxbug.dev/579582163): Reject unknown ordinals in optional strict unions in rust_next.
     bindings_denylist = [rust_next],
-    type = TestOptionalStrictXUnionInStruct,
+    type = TestOptionalStrictUnionInStruct,
     bytes = {
         v2 = [
             num(1234):8, // unknown ordinal
@@ -1151,7 +1151,7 @@ decode_failure("OptionalStrictUnionUnknownValueInline") {
 decode_failure("RequiredStrictValueUnionZeroOrdinalWithInlinePayload") {
     // TODO(https://fxbug.dev/579582163): Return UNION_FIELD_NOT_SET for zero ordinal in strict unions in rust_next.
     bindings_denylist = [rust_next],
-    type = TestStrictXUnionInStruct,
+    type = TestStrictUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -1164,7 +1164,7 @@ decode_failure("RequiredStrictValueUnionZeroOrdinalWithInlinePayload") {
 decode_failure("RequiredFlexibleValueUnionZeroOrdinalWithInlinePayload") {
     // TODO(https://fxbug.dev/579582163): Reject ordinal 0 with payload in required flexible unions in rust_next.
     bindings_denylist = [rust_next],
-    type = TestFlexibleXUnionInStruct,
+    type = TestFlexibleUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -1175,7 +1175,7 @@ decode_failure("RequiredFlexibleValueUnionZeroOrdinalWithInlinePayload") {
 }
 
 decode_failure("OptionalStrictValueUnionZeroOrdinalWithInlinePayload") {
-    type = TestOptionalStrictXUnionInStruct,
+    type = TestOptionalStrictUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -1186,7 +1186,7 @@ decode_failure("OptionalStrictValueUnionZeroOrdinalWithInlinePayload") {
 }
 
 decode_failure("OptionalFlexibleValueUnionZeroOrdinalWithInlinePayload") {
-    type = TestOptionalFlexibleXUnionInStruct,
+    type = TestOptionalFlexibleUnionInStruct,
     bytes = {
         v2 = [
             num(0):8, // zero ordinal
@@ -1199,7 +1199,7 @@ decode_failure("OptionalFlexibleValueUnionZeroOrdinalWithInlinePayload") {
 decode_failure("RequiredStrictUnionKnownOrdinalAbsentEnvelope") {
     // TODO(https://fxbug.dev/579582163): Reject absent envelope with non-zero ordinal in rust_next.
     bindings_denylist = [rust_next],
-    type = TestStrictXUnionInStruct,
+    type = TestStrictUnionInStruct,
     bytes = {
         v2 = [
             num(1):8, // known ordinal
@@ -1213,7 +1213,7 @@ decode_failure("OptionalStrictUnionKnownOrdinalAbsentEnvelope") {
     // TODO(https://fxbug.dev/579581713): Reject absent envelope with non-zero ordinal in rust_codec.
     // TODO(https://fxbug.dev/579582163): Reject absent envelope with non-zero ordinal in rust_next.
     bindings_denylist = [rust_codec, rust_next],
-    type = TestOptionalStrictXUnionInStruct,
+    type = TestOptionalStrictUnionInStruct,
     bytes = {
         v2 = [
             num(1):8, // known ordinal
@@ -1226,7 +1226,7 @@ decode_failure("OptionalStrictUnionKnownOrdinalAbsentEnvelope") {
 decode_failure("RequiredFlexibleUnionKnownOrdinalAbsentEnvelope") {
     // TODO(https://fxbug.dev/579582163): Reject absent envelope with non-zero ordinal in rust_next.
     bindings_denylist = [rust_next],
-    type = TestFlexibleXUnionInStruct,
+    type = TestFlexibleUnionInStruct,
     bytes = {
         v2 = [
             num(1):8, // known ordinal
@@ -1240,7 +1240,7 @@ decode_failure("OptionalFlexibleUnionKnownOrdinalAbsentEnvelope") {
     // TODO(https://fxbug.dev/579581713): Reject absent envelope with non-zero ordinal in rust_codec.
     // TODO(https://fxbug.dev/579582163): Reject absent envelope with non-zero ordinal in rust_next.
     bindings_denylist = [rust_codec, rust_next],
-    type = TestOptionalFlexibleXUnionInStruct,
+    type = TestOptionalFlexibleUnionInStruct,
     bytes = {
         v2 = [
             num(1):8, // known ordinal
@@ -1255,7 +1255,7 @@ decode_failure("RequiredFlexibleUnionUnknownOrdinalAbsentEnvelope") {
     // TODO(https://fxbug.dev/579581713): Reject absent envelope with non-zero ordinal in rust_codec.
     // TODO(https://fxbug.dev/579582163): Reject absent envelope with non-zero ordinal in rust_next.
     bindings_denylist = [llcpp, rust_codec, rust_next],
-    type = TestFlexibleXUnionInStruct,
+    type = TestFlexibleUnionInStruct,
     bytes = {
         v2 = [
             num(1234):8, // unknown ordinal
@@ -1270,7 +1270,7 @@ decode_failure("OptionalFlexibleUnionUnknownOrdinalAbsentEnvelope") {
     // TODO(https://fxbug.dev/579581713): Reject absent envelope with non-zero ordinal in rust_codec.
     // TODO(https://fxbug.dev/579582163): Reject absent envelope with non-zero ordinal in rust_next.
     bindings_denylist = [llcpp, rust_codec, rust_next],
-    type = TestOptionalFlexibleXUnionInStruct,
+    type = TestOptionalFlexibleUnionInStruct,
     bytes = {
         v2 = [
             num(1234):8, // unknown ordinal
@@ -1393,8 +1393,8 @@ decode_failure("UnionUnknownEnvelopeBadInlineMarker") {
 decode_success("FlexibleUnionUnknown64BitOrdinal") {
     // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
     bindings_allowlist = [cpp, rust, rust_codec, rust_next],
-    value = TestFlexibleXUnionInStruct{
-        xu: SampleXUnion{
+    value = TestFlexibleUnionInStruct{
+        xu: SampleUnion{
             0x100000001: null,
         },
     },
