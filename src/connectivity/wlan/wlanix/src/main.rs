@@ -54,9 +54,7 @@ use nl80211::{
     Nl80211SchedScanMatchAttr, Nl80211SchedScanPlanAttr,
 };
 use scheduled_scans::ScheduledScanController;
-use wlan_power_manager::{
-    DevicePowerManager, POWER_LEVEL_ACTIVE, POWER_LEVEL_SUSPEND, PowerManager, WakeLease,
-};
+use wlan_power_manager::{DevicePowerManager, PowerLevel, PowerManager, WakeLease};
 
 // TODO(https://fxbug.dev/368005870): Need to reconsider the consequences of using
 // the same iface name, even when an iface is recreated.
@@ -992,7 +990,7 @@ async fn handle_wifi_request<I: IfaceManager, P: PowerManager>(
                 {
                     let lease_name = format!("wlanix-phy-{}-dependency", phy_id);
                     match power_manager
-                        .power_element_lease(&lease_name, token_orig, POWER_LEVEL_ACTIVE)
+                        .power_element_lease(&lease_name, token_orig, PowerLevel::Active)
                         .await
                     {
                         Ok(lease_token_local) => {
@@ -3473,7 +3471,7 @@ async fn serve_suspend_blocker<P: PowerManager>(
                 for (phy_id, token) in tokens {
                     let lease_name = format!("wlanix-phy-{}-dependency-suspend", phy_id);
                     match power_manager
-                        .power_element_lease(&lease_name, token, POWER_LEVEL_SUSPEND)
+                        .power_element_lease(&lease_name, token, PowerLevel::Suspend)
                         .await
                     {
                         Ok(lease) => new_leases.push((phy_id, lease)),
@@ -3515,7 +3513,7 @@ async fn serve_suspend_blocker<P: PowerManager>(
                 for (phy_id, token) in tokens {
                     let lease_name = format!("wlanix-phy-{}-dependency", phy_id);
                     match power_manager
-                        .power_element_lease(&lease_name, token, POWER_LEVEL_ACTIVE)
+                        .power_element_lease(&lease_name, token, PowerLevel::Active)
                         .await
                     {
                         Ok(lease) => new_leases.push((phy_id, lease)),

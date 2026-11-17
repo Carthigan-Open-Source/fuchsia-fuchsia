@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use fidl_fuchsia_power_system as fsystem;
 use fuchsia_sync::Mutex;
 use std::sync::Arc;
-use wlan_power_manager::{PowerManager, SyncPowerManager, WakeLease};
+use wlan_power_manager::{PowerLevel, PowerManager, SyncPowerManager, WakeLease};
 
 pub struct TestPowerManager {
     pub calls: Arc<Mutex<Vec<String>>>,
@@ -58,7 +58,7 @@ impl PowerManager for TestPowerManager {
         &self,
         lease_name: &str,
         _dependency_token: fidl_fuchsia_power_broker::DependencyToken,
-        _dependency_level: u8,
+        _dependency_level: PowerLevel,
     ) -> Result<fidl_fuchsia_power_broker::LeaseToken, Error> {
         self.calls.lock().push(lease_name.to_string());
         if let Err(e) = self.mock_power_element_lease_result.lock().as_ref() {

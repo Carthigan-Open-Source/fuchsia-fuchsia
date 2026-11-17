@@ -8,9 +8,19 @@ use fidl_fuchsia_power_broker as fbroker;
 use fidl_fuchsia_power_system as fsystem;
 use log::warn;
 
-pub const POWER_LEVEL_OFF: u8 = 0;
-pub const POWER_LEVEL_SUSPEND: u8 = 1;
-pub const POWER_LEVEL_ACTIVE: u8 = 2;
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum PowerLevel {
+    Off = 0,
+    Suspend = 1,
+    Active = 2,
+}
+
+impl From<PowerLevel> for u8 {
+    fn from(level: PowerLevel) -> Self {
+        level as u8
+    }
+}
 
 #[derive(Debug)]
 pub struct WakeLease {
@@ -84,7 +94,7 @@ pub trait PowerManager: Send + Sync {
         &self,
         lease_name: &str,
         dependency_token: fbroker::DependencyToken,
-        dependency_level: u8,
+        dependency_level: PowerLevel,
     ) -> Result<fbroker::LeaseToken, Error>;
     async fn register_suspend_blocker(
         &self,
@@ -124,14 +134,14 @@ impl PowerManager for DevicePowerManager {
         &self,
         lease_name: &str,
         dependency_token: fbroker::DependencyToken,
-        dependency_level: u8,
+        dependency_level: PowerLevel,
     ) -> Result<fbroker::LeaseToken, Error> {
         let (_, power_broker) =
             self.proxies.as_ref().ok_or_else(|| anyhow::anyhow!("Power broker not available"))?;
 
         let dep = fbroker::LeaseDependency {
             requires_token: Some(dependency_token),
-            requires_level: Some(dependency_level),
+            requires_level: Some(dependency_level as u8),
             ..Default::default()
         };
         let (lease_token_local, lease_token_server) = zx::EventPair::create();
@@ -187,7 +197,7 @@ mod tests {
     async fn test_power_manager_disabled_power_element_lease() {
         let pm = DevicePowerManager::new(None);
         let token = zx::Event::create();
-        assert!(pm.power_element_lease("test-lease", token, 1).await.is_err());
+        assert!(pm.power_element_lease("test-lease", token, PowerLevel::Suspend).await.is_err());
     }
 
     #[fasync::run_singlethreaded(test)]
@@ -333,7 +343,7 @@ mod tests {
         };
         let client_fut = async move {
             let token = zx::Event::create();
-            let lease = pm.power_element_lease("test-lease", token, 1).await;
+            let lease = pm.power_element_lease("test-lease", token, PowerLevel::Suspend).await;
             assert_matches!(lease, Ok(_));
         };
         futures::join!(server_fut, client_fut);
@@ -359,7 +369,7 @@ mod tests {
         };
         let client_fut = async move {
             let token = zx::Event::create();
-            let lease = pm.power_element_lease("test-lease", token, 1).await;
+            let lease = pm.power_element_lease("test-lease", token, PowerLevel::Suspend).await;
             assert_matches!(lease, Err(_));
         };
         futures::join!(server_fut, client_fut);
