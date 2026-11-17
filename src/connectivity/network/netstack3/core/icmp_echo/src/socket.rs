@@ -1789,11 +1789,13 @@ mod tests {
             original_body.as_ref(),
             I::map_ip_out(
                 (),
-                |()| {
-                    Icmpv4ErrorCode::DestUnreachable(
-                        Icmpv4DestUnreachableCode::DestNetworkUnreachable,
-                        IcmpDestUnreachable::default(),
+                |()| Icmpv4ErrorCode::DestUnreachable {
+                    code: Icmpv4DestUnreachableCode::DestNetworkUnreachable,
+                    message: IcmpDestUnreachable::default(),
+                    original_packet_length: u16::try_from(
+                        packet_formats::ipv4::HDR_PREFIX_LEN + original_body.as_ref().len(),
                     )
+                    .unwrap(),
                 },
                 |()| Icmpv6ErrorCode::DestUnreachable(Icmpv6DestUnreachableCode::AddrUnreachable),
             ),

@@ -89,7 +89,11 @@ impl IcmpErrorResult {
     // https://cs.opensource.google/gvisor/gvisor/+/master:test/packetimpact/tests/tcp_network_unreachable_test.go;drc=611e6e1247a0691f5fd198f411c68b3bc79d90af
     pub(crate) fn try_from_icmp_error(err: IcmpErrorCode) -> Option<IcmpErrorResult> {
         match err {
-            IcmpErrorCode::V4(Icmpv4ErrorCode::DestUnreachable(code, message)) => {
+            IcmpErrorCode::V4(Icmpv4ErrorCode::DestUnreachable {
+                code,
+                message,
+                original_packet_length: _,
+            }) => {
                 match code {
                     Icmpv4DestUnreachableCode::DestNetworkUnreachable => {
                         Some(IcmpErrorResult::ConnectionError(ConnectionError::NetworkUnreachable))

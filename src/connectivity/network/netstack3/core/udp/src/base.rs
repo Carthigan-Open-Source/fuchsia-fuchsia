@@ -8231,34 +8231,38 @@ mod tests {
     }
 
     #[test_case(
-        Icmpv4ErrorCode::DestUnreachable(
-            Icmpv4DestUnreachableCode::DestNetworkUnreachable,
-            Default::default()
-        ),
+        Icmpv4ErrorCode::DestUnreachable {
+            code: Icmpv4DestUnreachableCode::DestNetworkUnreachable,
+            message: Default::default(),
+            original_packet_length: 0,
+        },
         None;
         "v4 network unreachable"
     )]
     #[test_case(
-        Icmpv4ErrorCode::DestUnreachable(
-            Icmpv4DestUnreachableCode::DestHostUnreachable,
-            Default::default()
-        ),
+        Icmpv4ErrorCode::DestUnreachable {
+            code: Icmpv4DestUnreachableCode::DestHostUnreachable,
+            message: Default::default(),
+            original_packet_length: 0,
+        },
         None;
         "v4 host unreachable"
     )]
     #[test_case(
-        Icmpv4ErrorCode::DestUnreachable(
-            Icmpv4DestUnreachableCode::DestProtocolUnreachable,
-            Default::default()
-        ),
+        Icmpv4ErrorCode::DestUnreachable {
+            code: Icmpv4DestUnreachableCode::DestProtocolUnreachable,
+            message: Default::default(),
+            original_packet_length: 0,
+        },
         Some(PendingDatagramSocketError::ProtocolUnreachable);
         "v4 protocol unreachable"
     )]
     #[test_case(
-        Icmpv4ErrorCode::DestUnreachable(
-            Icmpv4DestUnreachableCode::DestPortUnreachable,
-            Default::default()
-        ),
+        Icmpv4ErrorCode::DestUnreachable {
+            code: Icmpv4DestUnreachableCode::DestPortUnreachable,
+            message: Default::default(),
+            original_packet_length: 0,
+        },
         Some(PendingDatagramSocketError::PortUnreachable);
         "v4 connection refused"
     )]
@@ -8328,10 +8332,14 @@ mod tests {
 
         let (core_ctx, bindings_ctx) = api.contexts();
 
-        let err = Icmpv4ErrorCode::DestUnreachable(
-            Icmpv4DestUnreachableCode::DestPortUnreachable,
-            Default::default(),
-        );
+        let err = Icmpv4ErrorCode::DestUnreachable {
+            code: Icmpv4DestUnreachableCode::DestPortUnreachable,
+            message: Default::default(),
+            original_packet_length: u16::try_from(
+                packet_formats::ipv4::HDR_PREFIX_LEN + original_body.len(),
+            )
+            .unwrap(),
+        };
 
         <UdpIpTransportContext as IpTransportContext<Ipv4, _, _>>::receive_icmp_error(
             core_ctx,
@@ -8439,10 +8447,11 @@ mod tests {
     }
 
     #[test_case(
-        Icmpv4ErrorCode::DestUnreachable(
-            Icmpv4DestUnreachableCode::DestPortUnreachable,
-            Default::default()
-        );
+        Icmpv4ErrorCode::DestUnreachable {
+            code: Icmpv4DestUnreachableCode::DestPortUnreachable,
+            message: Default::default(),
+            original_packet_length: 0,
+        };
         "v4 failed icmp counters"
     )]
     fn icmp_error_failed_counters_v4(icmp_err: Icmpv4ErrorCode) {

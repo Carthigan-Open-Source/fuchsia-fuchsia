@@ -1137,64 +1137,69 @@ impl<
                     Received a Destination Unreachable message"
                 );
 
-                let error = if dest_unreachable.code()
-                    == Icmpv4DestUnreachableCode::FragmentationRequired
-                {
-                    // PMTUD applies to the path between the source and
-                    // destination of the original packet. Ignore the source
-                    // of the ICMP packet, which may well be an intermediate
-                    // router.
-                    let mtu = dest_unreachable.with_original_packet(|res| match res {
-                        Ok(original_packet) => {
-                            let (src_ip, dst_ip) = pmtu_path_from_original_packet::<Ipv4, _>(
+                dest_unreachable.with_original_packet(|res| match res {
+                    Ok(original_packet) => {
+                        let code = dest_unreachable.code();
+                        let message = if code == Icmpv4DestUnreachableCode::FragmentationRequired {
+                            // PMTUD applies to the path between the source and
+                            // destination of the original packet. Ignore the
+                            // source of the ICMP packet, which may well be an
+                            // intermediate router.
+                            let Some((src_ip, dst_ip)) = pmtu_path_from_original_packet::<Ipv4, _>(
                                 core_ctx,
                                 device,
                                 original_packet.src_ip(),
                                 original_packet.dst_ip(),
-                            )?;
-                            match path_mtu::pmtu_from_icmpv4_fragmentation_required(
+                            ) else {
+                                return;
+                            };
+                            let mtu = match path_mtu::pmtu_from_icmpv4_fragmentation_required(
                                 dest_unreachable.message(),
                                 original_packet.total_len(),
                             ) {
-                                Some(new_mtu) => Some(core_ctx.update_pmtu_if_less(
+                                Some(new_mtu) => core_ctx.update_pmtu_if_less(
                                     bindings_ctx,
                                     src_ip,
                                     dst_ip,
                                     new_mtu,
-                                )),
-                                None => core_ctx.get_pmtu(src_ip, dst_ip),
-                            }
-                        }
-                        Err(_) => {
-                            // Ok to silently ignore as RFC 792 requires nodes
-                            // to send the original IP packet header + 64 bytes
-                            // of the original IP packet's body so the node
-                            // itself is already violating the RFC.
-                            debug!(
-                                "Ignoring Fragmentation Required with an unparseable original \
-                                IPv4 packet"
-                            );
-                            None
-                        }
-                    });
-                    mtu.map(|mtu| {
-                        let mtu =
-                            NonZeroU16::try_from(NonZeroU32::from(mtu)).unwrap_or(NonZeroU16::MAX);
-                        Icmpv4ErrorCode::DestUnreachable(
-                            dest_unreachable.code(),
-                            IcmpDestUnreachable::new_for_frag_req(mtu),
-                        )
-                    })
-                } else {
-                    Some(Icmpv4ErrorCode::DestUnreachable(
-                        dest_unreachable.code(),
-                        *dest_unreachable.message(),
-                    ))
-                };
-
-                if let Some(error) = error {
-                    receive_icmpv4_error(core_ctx, bindings_ctx, device, &dest_unreachable, error);
-                }
+                                ),
+                                None => {
+                                    let Some(mtu) = core_ctx.get_pmtu(src_ip, dst_ip) else {
+                                        return;
+                                    };
+                                    mtu
+                                }
+                            };
+                            let mtu = NonZeroU16::try_from(NonZeroU32::from(mtu))
+                                .unwrap_or(NonZeroU16::MAX);
+                            IcmpDestUnreachable::new_for_frag_req(mtu)
+                        } else {
+                            *dest_unreachable.message()
+                        };
+                        let error = Icmpv4ErrorCode::DestUnreachable {
+                            code,
+                            message,
+                            original_packet_length: original_packet.total_len(),
+                        };
+                        receive_icmpv4_error(
+                            core_ctx,
+                            bindings_ctx,
+                            device,
+                            &dest_unreachable,
+                            error,
+                        );
+                    }
+                    Err(_) => {
+                        // Ok to silently ignore as RFC 792 requires nodes to
+                        // send the original IP packet header + 64 bytes of the
+                        // original IP packet's body so the node itself is
+                        // already violating the RFC.
+                        debug!(
+                            "Ignoring Destination Unreachable with an unparseable original IPv4 \
+                            packet"
+                        );
+                    }
+                });
             }
             Icmpv4Packet::TimeExceeded(time_exceeded) => {
                 CounterContext::<IcmpRxCounters<Ipv4>>::counters(core_ctx)
@@ -3436,6 +3441,7 @@ mod tests {
             ))
             .serialize_vec_outer(&mut NetworkSerializationContext::default())
             .unwrap();
+        let original_packet_length = u16::try_from(buffer.as_ref().len()).unwrap();
 
         test_receive_icmpv4_error_helper(
             buffer.as_mut(),
@@ -3449,10 +3455,11 @@ mod tests {
                     core_ctx.icmp.rx_counters.dest_unreachable.dest_network_unreachable.get(),
                     1
                 );
-                let err = Icmpv4ErrorCode::DestUnreachable(
-                    Icmpv4DestUnreachableCode::DestNetworkUnreachable,
-                    IcmpDestUnreachable::default(),
-                );
+                let err = Icmpv4ErrorCode::DestUnreachable {
+                    code: Icmpv4DestUnreachableCode::DestNetworkUnreachable,
+                    message: IcmpDestUnreachable::default(),
+                    original_packet_length,
+                };
                 assert_eq!(core_ctx.icmp.receive_icmp_error, [err]);
             },
         );
@@ -3504,6 +3511,7 @@ mod tests {
         .wrap_body(EmptyBuf)
         .serialize_vec_outer(&mut NetworkSerializationContext::default())
         .unwrap();
+        let original_packet_length = u16::try_from(buffer.as_ref().len()).unwrap();
 
         test_receive_icmpv4_error_helper(
             buffer.as_mut(),
@@ -3517,10 +3525,11 @@ mod tests {
                     core_ctx.icmp.rx_counters.dest_unreachable.dest_network_unreachable.get(),
                     1
                 );
-                let err = Icmpv4ErrorCode::DestUnreachable(
-                    Icmpv4DestUnreachableCode::DestNetworkUnreachable,
-                    IcmpDestUnreachable::default(),
-                );
+                let err = Icmpv4ErrorCode::DestUnreachable {
+                    code: Icmpv4DestUnreachableCode::DestNetworkUnreachable,
+                    message: IcmpDestUnreachable::default(),
+                    original_packet_length,
+                };
                 assert_eq!(core_ctx.icmp.receive_icmp_error, [err]);
             },
         );
@@ -3571,6 +3580,7 @@ mod tests {
         .wrap_body(EmptyBuf)
         .serialize_vec_outer(&mut NetworkSerializationContext::default())
         .unwrap();
+        let original_packet_length = u16::try_from(buffer.as_ref().len()).unwrap();
 
         test_receive_icmpv4_error_helper(
             buffer.as_mut(),
@@ -3584,10 +3594,11 @@ mod tests {
                     core_ctx.icmp.rx_counters.dest_unreachable.dest_network_unreachable.get(),
                     1
                 );
-                let err = Icmpv4ErrorCode::DestUnreachable(
-                    Icmpv4DestUnreachableCode::DestNetworkUnreachable,
-                    IcmpDestUnreachable::default(),
-                );
+                let err = Icmpv4ErrorCode::DestUnreachable {
+                    code: Icmpv4DestUnreachableCode::DestNetworkUnreachable,
+                    message: IcmpDestUnreachable::default(),
+                    original_packet_length,
+                };
                 assert_eq!(core_ctx.icmp.receive_icmp_error, [err]);
             },
         );

@@ -9041,21 +9041,21 @@ mod tests {
         );
     }
 
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::DestNetworkUnreachable, IcmpDestUnreachable::default()) => ConnectionError::NetworkUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::DestHostUnreachable, IcmpDestUnreachable::default()) => ConnectionError::HostUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::DestProtocolUnreachable, IcmpDestUnreachable::default()) => ConnectionError::ProtocolUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::DestPortUnreachable, IcmpDestUnreachable::default()) => ConnectionError::PortUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::SourceRouteFailed, IcmpDestUnreachable::default()) => ConnectionError::SourceRouteFailed)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::DestNetworkUnknown, IcmpDestUnreachable::default()) => ConnectionError::NetworkUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::DestHostUnknown, IcmpDestUnreachable::default()) => ConnectionError::DestinationHostDown)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::SourceHostIsolated, IcmpDestUnreachable::default()) => ConnectionError::SourceHostIsolated)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::NetworkAdministrativelyProhibited, IcmpDestUnreachable::default()) => ConnectionError::NetworkUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::HostAdministrativelyProhibited, IcmpDestUnreachable::default()) => ConnectionError::HostUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::NetworkUnreachableForToS, IcmpDestUnreachable::default()) => ConnectionError::NetworkUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::HostUnreachableForToS, IcmpDestUnreachable::default()) => ConnectionError::HostUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::CommAdministrativelyProhibited, IcmpDestUnreachable::default()) => ConnectionError::HostUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::HostPrecedenceViolation, IcmpDestUnreachable::default()) => ConnectionError::HostUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::PrecedenceCutoffInEffect, IcmpDestUnreachable::default()) => ConnectionError::HostUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::DestNetworkUnreachable, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::NetworkUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::DestHostUnreachable, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::HostUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::DestProtocolUnreachable, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::ProtocolUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::DestPortUnreachable, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::PortUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::SourceRouteFailed, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::SourceRouteFailed)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::DestNetworkUnknown, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::NetworkUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::DestHostUnknown, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::DestinationHostDown)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::SourceHostIsolated, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::SourceHostIsolated)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::NetworkAdministrativelyProhibited, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::NetworkUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::HostAdministrativelyProhibited, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::HostUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::NetworkUnreachableForToS, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::NetworkUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::HostUnreachableForToS, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::HostUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::CommAdministrativelyProhibited, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::HostUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::HostPrecedenceViolation, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::HostUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::PrecedenceCutoffInEffect, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::HostUnreachable)]
     #[test_case(Icmpv4ErrorCode::ParameterProblem(Icmpv4ParameterProblemCode::PointerIndicatesError) => ConnectionError::ProtocolError)]
     #[test_case(Icmpv4ErrorCode::ParameterProblem(Icmpv4ParameterProblemCode::MissingRequiredOption) => ConnectionError::ProtocolError)]
     #[test_case(Icmpv4ErrorCode::ParameterProblem(Icmpv4ParameterProblemCode::BadLength) => ConnectionError::ProtocolError)]
@@ -9126,10 +9126,11 @@ mod tests {
 
     #[test]
     fn icmp_destination_unreachable_device_bound_connect_v4() {
-        let error = Icmpv4ErrorCode::DestUnreachable(
-            Icmpv4DestUnreachableCode::DestPortUnreachable,
-            IcmpDestUnreachable::default(),
-        );
+        let error = Icmpv4ErrorCode::DestUnreachable {
+            code: Icmpv4DestUnreachableCode::DestPortUnreachable,
+            message: IcmpDestUnreachable::default(),
+            original_packet_length: 0,
+        };
         assert_eq!(
             icmp_destination_unreachable_connect_inner::<Ipv4>(error, true),
             ConnectionError::PortUnreachable
@@ -9145,21 +9146,21 @@ mod tests {
         );
     }
 
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::DestNetworkUnreachable, IcmpDestUnreachable::default()) => ConnectionError::NetworkUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::DestHostUnreachable, IcmpDestUnreachable::default()) => ConnectionError::HostUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::DestProtocolUnreachable, IcmpDestUnreachable::default()) => ConnectionError::ProtocolUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::DestPortUnreachable, IcmpDestUnreachable::default()) => ConnectionError::PortUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::SourceRouteFailed, IcmpDestUnreachable::default()) => ConnectionError::SourceRouteFailed)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::DestNetworkUnknown, IcmpDestUnreachable::default()) => ConnectionError::NetworkUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::DestHostUnknown, IcmpDestUnreachable::default()) => ConnectionError::DestinationHostDown)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::SourceHostIsolated, IcmpDestUnreachable::default()) => ConnectionError::SourceHostIsolated)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::NetworkAdministrativelyProhibited, IcmpDestUnreachable::default()) => ConnectionError::NetworkUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::HostAdministrativelyProhibited, IcmpDestUnreachable::default()) => ConnectionError::HostUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::NetworkUnreachableForToS, IcmpDestUnreachable::default()) => ConnectionError::NetworkUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::HostUnreachableForToS, IcmpDestUnreachable::default()) => ConnectionError::HostUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::CommAdministrativelyProhibited, IcmpDestUnreachable::default()) => ConnectionError::HostUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::HostPrecedenceViolation, IcmpDestUnreachable::default()) => ConnectionError::HostUnreachable)]
-    #[test_case(Icmpv4ErrorCode::DestUnreachable(Icmpv4DestUnreachableCode::PrecedenceCutoffInEffect, IcmpDestUnreachable::default()) => ConnectionError::HostUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::DestNetworkUnreachable, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::NetworkUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::DestHostUnreachable, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::HostUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::DestProtocolUnreachable, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::ProtocolUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::DestPortUnreachable, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::PortUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::SourceRouteFailed, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::SourceRouteFailed)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::DestNetworkUnknown, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::NetworkUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::DestHostUnknown, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::DestinationHostDown)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::SourceHostIsolated, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::SourceHostIsolated)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::NetworkAdministrativelyProhibited, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::NetworkUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::HostAdministrativelyProhibited, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::HostUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::NetworkUnreachableForToS, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::NetworkUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::HostUnreachableForToS, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::HostUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::CommAdministrativelyProhibited, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::HostUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::HostPrecedenceViolation, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::HostUnreachable)]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable { code: Icmpv4DestUnreachableCode::PrecedenceCutoffInEffect, message: IcmpDestUnreachable::default(), original_packet_length: 0 } => ConnectionError::HostUnreachable)]
     #[test_case(Icmpv4ErrorCode::ParameterProblem(Icmpv4ParameterProblemCode::PointerIndicatesError) => ConnectionError::ProtocolError)]
     #[test_case(Icmpv4ErrorCode::ParameterProblem(Icmpv4ParameterProblemCode::MissingRequiredOption) => ConnectionError::ProtocolError)]
     #[test_case(Icmpv4ErrorCode::ParameterProblem(Icmpv4ParameterProblemCode::BadLength) => ConnectionError::ProtocolError)]
@@ -9293,11 +9294,13 @@ mod tests {
         });
         let icmp_error = I::map_ip(
             (),
-            |()| {
-                Icmpv4ErrorCode::DestUnreachable(
-                    Icmpv4DestUnreachableCode::DestPortUnreachable,
-                    IcmpDestUnreachable::default(),
+            |()| Icmpv4ErrorCode::DestUnreachable {
+                code: Icmpv4DestUnreachableCode::DestPortUnreachable,
+                message: IcmpDestUnreachable::default(),
+                original_packet_length: u16::try_from(
+                    packet_formats::ipv4::HDR_PREFIX_LEN + original_body.len(),
                 )
+                .unwrap(),
             },
             |()| Icmpv6ErrorCode::DestUnreachable(Icmpv6DestUnreachableCode::PortUnreachable),
         );
@@ -10597,10 +10600,11 @@ mod tests {
             |()| {
                 let mtu = u16::try_from(pmtu_update.get()).unwrap_or(u16::MAX);
                 let mtu = NonZeroU16::new(mtu).unwrap();
-                Icmpv4ErrorCode::DestUnreachable(
-                    Icmpv4DestUnreachableCode::FragmentationRequired,
-                    IcmpDestUnreachable::new_for_frag_req(mtu),
-                )
+                Icmpv4ErrorCode::DestUnreachable {
+                    code: Icmpv4DestUnreachableCode::FragmentationRequired,
+                    message: IcmpDestUnreachable::new_for_frag_req(mtu),
+                    original_packet_length: 0,
+                }
             },
             |()| Icmpv6ErrorCode::PacketTooBig(pmtu_update),
         );
