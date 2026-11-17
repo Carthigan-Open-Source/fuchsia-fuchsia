@@ -152,14 +152,6 @@ template("_aidl_gen") {
   }
 
   compiled_action(target_name) {
-    forward_variables_from(invoker,
-                           [
-                             "testonly",
-                             "visibility",
-                           ])
-    if (defined(visibility)) {
-      visibility += [ ":*" ]
-    }
     deps = action_deps
     if (defined(invoker.deps)) {
       deps += invoker.deps
@@ -216,33 +208,11 @@ template("aidl_ndk") {
   main_target_name = target_name
   cpp_aidl_gen_dir = "$target_gen_dir/${main_target_name}_aidl"
 
-  invoker_bases = []
-  if (defined(invoker.bases)) {
-    invoker_bases = invoker.bases
-  }
-  if (defined(invoker.base)) {
-    invoker_bases += [ invoker.base ]
-  }
-  assert(invoker_bases != [],
-         "At least one of `base` or `bases` must be specified.")
-
   aidl_cpp_outputs = []
 
   if (defined(invoker.parcelables)) {
     foreach(parcelable, invoker.parcelables) {
-      matched = false
-      foreach(base_dir, invoker_bases) {
-        if (!matched) {
-          candidate = rebase_path(parcelable, base_dir)
-          if (string_replace("##" + candidate, "##../", "") ==
-              "##" + candidate) {
-            matched = true
-            relative_path = candidate
-          }
-        }
-      }
-      assert(matched,
-             "AIDL file $parcelable is not under any base in $invoker_bases")
+      relative_path = rebase_path(parcelable, invoker.base)
       object_name = get_path_info(relative_path, "name")
       sub_directory = get_path_info(relative_path, "dir")
       aidl_cpp_outputs += [
@@ -256,19 +226,7 @@ template("aidl_ndk") {
 
   if (defined(invoker.interfaces)) {
     foreach(interface, invoker.interfaces) {
-      matched = false
-      foreach(base_dir, invoker_bases) {
-        if (!matched) {
-          candidate = rebase_path(interface, base_dir)
-          if (string_replace("##" + candidate, "##../", "") ==
-              "##" + candidate) {
-            matched = true
-            relative_path = candidate
-          }
-        }
-      }
-      assert(matched,
-             "AIDL file $interface is not under any base in $invoker_bases")
+      relative_path = rebase_path(interface, invoker.base)
       service = string_replace(get_path_info(relative_path, "name"), "I", "", 1)
       sub_directory = get_path_info(relative_path, "dir")
       aidl_cpp_outputs += [
@@ -299,8 +257,6 @@ template("aidl_ndk") {
                              "stability",
                              "structured",
                              "version",
-                             "testonly",
-                             "visibility",
                            ])
     args = aidl_args
     outputs = aidl_cpp_outputs
@@ -312,11 +268,6 @@ template("aidl_ndk") {
   }
 
   source_set(main_target_name) {
-    forward_variables_from(invoker,
-                           [
-                             "testonly",
-                             "visibility",
-                           ])
     sources = aidl_cpp_outputs
     deps = [ ":${main_target_name}_aidl" ]
 
@@ -379,33 +330,11 @@ template("aidl_cpp") {
   main_target_name = target_name
   cpp_aidl_gen_dir = "$target_gen_dir/${main_target_name}_aidl"
 
-  invoker_bases = []
-  if (defined(invoker.bases)) {
-    invoker_bases = invoker.bases
-  }
-  if (defined(invoker.base)) {
-    invoker_bases += [ invoker.base ]
-  }
-  assert(invoker_bases != [],
-         "At least one of `base` or `bases` must be specified.")
-
   aidl_cpp_outputs = []
 
   if (defined(invoker.parcelables)) {
     foreach(parcelable, invoker.parcelables) {
-      matched = false
-      foreach(base_dir, invoker_bases) {
-        if (!matched) {
-          candidate = rebase_path(parcelable, base_dir)
-          if (string_replace("##" + candidate, "##../", "") ==
-              "##" + candidate) {
-            matched = true
-            relative_path = candidate
-          }
-        }
-      }
-      assert(matched,
-             "AIDL file $parcelable is not under any base in $invoker_bases")
+      relative_path = rebase_path(parcelable, invoker.base)
       object_name = get_path_info(relative_path, "name")
       sub_directory = get_path_info(relative_path, "dir")
       aidl_cpp_outputs += [
@@ -419,19 +348,7 @@ template("aidl_cpp") {
 
   if (defined(invoker.interfaces)) {
     foreach(interface, invoker.interfaces) {
-      matched = false
-      foreach(base_dir, invoker_bases) {
-        if (!matched) {
-          candidate = rebase_path(interface, base_dir)
-          if (string_replace("##" + candidate, "##../", "") ==
-              "##" + candidate) {
-            matched = true
-            relative_path = candidate
-          }
-        }
-      }
-      assert(matched,
-             "AIDL file $interface is not under any base in $invoker_bases")
+      relative_path = rebase_path(interface, invoker.base)
       service = string_replace(get_path_info(relative_path, "name"), "I", "", 1)
       sub_directory = get_path_info(relative_path, "dir")
       aidl_cpp_outputs += [
@@ -462,8 +379,6 @@ template("aidl_cpp") {
                              "stability",
                              "structured",
                              "version",
-                             "testonly",
-                             "visibility",
                            ])
     args = aidl_args
     outputs = aidl_cpp_outputs
@@ -475,20 +390,10 @@ template("aidl_cpp") {
 
   if (defined(invoker.is_bootstrap) && invoker.is_bootstrap) {
     group(main_target_name) {
-      forward_variables_from(invoker,
-                             [
-                               "testonly",
-                               "visibility",
-                             ])
       public_deps = [ ":${main_target_name}_aidl" ]
     }
   } else {
     source_set(main_target_name) {
-      forward_variables_from(invoker,
-                             [
-                               "testonly",
-                               "visibility",
-                             ])
       sources = aidl_cpp_outputs
       deps = [ ":${main_target_name}_aidl" ]
 
@@ -621,8 +526,6 @@ template("aidl_rust") {
                              "stability",
                              "structured",
                              "version",
-                             "testonly",
-                             "visibility",
                            ])
     args = aidl_args
     outputs = aidl_rust_outputs
@@ -633,7 +536,6 @@ template("aidl_rust") {
   write_file(rust_glue_args, rebase_path(aidl_rust_outputs, root_build_dir))
 
   python_action("${main_target_name}_aidl_rust_glue") {
-    forward_variables_from(invoker, [ "testonly" ])
     binary_label = "//src/lib/android/aidl:aidl_rust_glue"
     deps = [ ":${main_target_name}_aidl" ]
     sources = aidl_rust_outputs + [
@@ -650,11 +552,6 @@ template("aidl_rust") {
   }
 
   rustc_library(main_target_name) {
-    forward_variables_from(invoker,
-                           [
-                             "testonly",
-                             "visibility",
-                           ])
     edition = "2024"
     sources = [ root_rust_file ]
     name = name
