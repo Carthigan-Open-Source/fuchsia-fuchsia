@@ -38,6 +38,7 @@ package_group(
 package_group(
     name = "once_cell_visibility",
     packages = [
+        "//src/connectivity/network/netstack3",
         "//src/lib/async-utils",
         "//src/starnix/kernel/core",
         "//src/starnix/modules/ashmem",
