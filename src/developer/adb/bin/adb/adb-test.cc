@@ -14,9 +14,10 @@
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
+#include <lib/zx/clock.h>
 #include <sched.h>
-#include <unistd.h>
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -37,12 +38,32 @@ using namespace component_testing;
 
 class FakeAdbDriver {
  public:
-  explicit FakeAdbDriver() : device_(this) {}
+  explicit FakeAdbDriver() : impl_(this), device_(this) {}
 
   bool expectations_empty() {
     fbl::AutoLock _(&impl_.lock_);
     return device_.expect_start_ == 0 && impl_.expect_queue_tx_.empty() &&
            impl_.expect_receive_.empty();
+  }
+
+  void WaitForExpectations(zx::duration timeout = zx::sec(5)) {
+    const zx::time deadline = zx::deadline_after(timeout);
+    while (true) {
+      expectations_changed_.Reset();
+      if (expectations_empty() || testing::Test::HasFailure()) {
+        return;
+      }
+      const zx::duration remaining = deadline - zx::clock::get_monotonic();
+      if (remaining <= zx::duration(0)) {
+        ADD_FAILURE() << "Timed out waiting for FakeAdbDriver expectations";
+        return;
+      }
+      const zx_status_t status = expectations_changed_.Wait(std::min(remaining, zx::msec(10)));
+      if (status != ZX_OK && status != ZX_ERR_TIMED_OUT) {
+        ADD_FAILURE() << "Unexpected Wait status: " << status;
+        return;
+      }
+    }
   }
 
   // Helper functions to test ADB Protocol
@@ -121,11 +142,16 @@ class FakeAdbDriver {
 
   class UsbAdbImplServer : public fidl::Server<fuchsia_hardware_adb::UsbAdbImpl> {
    public:
-    UsbAdbImplServer() : loop_(&kAsyncLoopConfigNeverAttachToThread) {
+    explicit UsbAdbImplServer(FakeAdbDriver* driver)
+        : driver_(driver), loop_(&kAsyncLoopConfigNeverAttachToThread) {
       EXPECT_EQ(loop_.StartThread("adb-test-impl-thread"), ZX_OK);
     }
 
-    ~UsbAdbImplServer() override { Close(); }
+    ~UsbAdbImplServer() override {
+      Close();
+      // Shut down before member destructors run so safety does not depend on |loop_| being last.
+      loop_.Shutdown();
+    }
 
     void Bind(fidl::ServerEnd<fuchsia_hardware_adb::UsbAdbImpl> server) {
       Close();
@@ -167,28 +193,41 @@ class FakeAdbDriver {
       std::vector<uint8_t> expect;
       {
         fbl::AutoLock _(&lock_);
-        ASSERT_FALSE(expect_queue_tx_.empty());
-        expect = std::move(expect_queue_tx_.front());
-        expect_queue_tx_.pop();
+        if (expect_queue_tx_.empty()) {
+          ADD_FAILURE() << "Unexpected QueueTx of " << request.data().size() << " bytes";
+          completer.Reply(fit::error(ZX_ERR_BAD_STATE));
+          driver_->expectations_changed_.Signal();
+          return;
+        }
+        expect = expect_queue_tx_.front();
       }
       EXPECT_EQ(request.data().size(), expect.size());
       EXPECT_TRUE(
           std::equal(request.data().begin(), request.data().end(), expect.begin(), expect.end()));
-
       completer.Reply(fit::success());
+      {
+        fbl::AutoLock _(&lock_);
+        if (!expect_queue_tx_.empty()) {
+          expect_queue_tx_.pop();
+        }
+      }
+      driver_->expectations_changed_.Signal();
     }
 
     // Neither Receive nor ExpectReceive should block the thread. If either blocks the thread,
     // execution will not be able to proceed.
     void Receive(ReceiveCompleter::Sync& completer) override {
-      fbl::AutoLock _(&lock_);
-      if (expect_receive_.empty()) {
-        receive_completer_.emplace(completer.ToAsync());
-        receive_armed_.Signal();
-        return;
+      {
+        fbl::AutoLock _(&lock_);
+        if (expect_receive_.empty()) {
+          receive_completer_.emplace(completer.ToAsync());
+          receive_armed_.Signal();
+          return;
+        }
+        completer.Reply(fit::ok(std::move(expect_receive_.front())));
+        expect_receive_.pop();
       }
-      completer.Reply(fit::ok(std::move(expect_receive_.front())));
-      expect_receive_.pop();
+      driver_->expectations_changed_.Signal();
     }
     void ExpectReceive(std::vector<uint8_t> vec) {
       fbl::AutoLock _(&lock_);
@@ -213,7 +252,7 @@ class FakeAdbDriver {
     //  private:
     friend class FakeAdbDriver;
 
-    async::Loop loop_;
+    FakeAdbDriver* driver_;
     fbl::Mutex lock_;
     libsync::Completion receive_armed_;
     std::shared_ptr<libsync::Completion> unbound_ __TA_GUARDED(lock_);
@@ -222,13 +261,19 @@ class FakeAdbDriver {
     std::queue<std::vector<uint8_t>> expect_queue_tx_ __TA_GUARDED(lock_);
     std::queue<std::vector<uint8_t>> expect_receive_ __TA_GUARDED(lock_);
     std::optional<ReceiveCompleter::Async> receive_completer_ __TA_GUARDED(lock_);
+    async::Loop loop_;
   } impl_;
 
   class DeviceServer : public fidl::Server<fuchsia_hardware_adb::Device> {
    public:
     explicit DeviceServer(FakeAdbDriver* adb)
-        : impl_(&adb->impl_), loop_(&kAsyncLoopConfigNeverAttachToThread) {
+        : driver_(adb), impl_(&adb->impl_), loop_(&kAsyncLoopConfigNeverAttachToThread) {
       EXPECT_EQ(loop_.StartThread("adb-test-device-thread"), ZX_OK);
+    }
+
+    ~DeviceServer() override {
+      // Shut down before member destructors run so safety does not depend on |loop_| being last.
+      loop_.Shutdown();
     }
 
     void Bind(fidl::ServerEnd<fuchsia_hardware_adb::Device> server) {
@@ -236,8 +281,14 @@ class FakeAdbDriver {
     }
 
     void StartAdb(StartAdbRequest& request, StartAdbCompleter::Sync& completer) override {
-      ASSERT_TRUE(expect_start_ > 0);
+      if (expect_start_ == 0) {
+        ADD_FAILURE() << "Unexpected StartAdb call";
+        completer.Reply(fit::error(ZX_ERR_BAD_STATE));
+        driver_->expectations_changed_.Signal();
+        return;
+      }
       expect_start_--;
+      driver_->expectations_changed_.Signal();
       impl_->Bind(std::move(request.interface()));
 
       completer.Reply(fit::success());
@@ -256,12 +307,15 @@ class FakeAdbDriver {
 
    private:
     friend class FakeAdbDriver;
+    FakeAdbDriver* driver_;
     UsbAdbImplServer* impl_;
 
     std::atomic_uint32_t expect_start_ = 0;
-    async::Loop loop_;
     std::optional<fidl::ServerBindingRef<fuchsia_hardware_adb::Device>> binding_;
+    async::Loop loop_;
   } device_;
+
+  libsync::Completion expectations_changed_;
 };
 
 class FakeAdb : public Adb, public component_testing::LocalComponentImpl {
@@ -322,11 +376,8 @@ class AdbTest : public testing::Test {
     EXPECT_EQ(dev_->Init(&test_connector), ZX_OK);
   }
   void TearDown() override {
-    while (!fake_driver_.expectations_empty()) {
-      usleep(1'000);
-    }
+    fake_driver_.WaitForExpectations();
     fake_driver_.TearDown();
-    fidl_loop_.RunUntilIdle();
     dev_.reset();
     fidl_loop_.Shutdown();
     set_system_type(kCsDevice);
@@ -340,9 +391,10 @@ class AdbTest : public testing::Test {
     }
   }
 
-  void SendConnect() {
-    std::string connection_string =
-        "device::ro.product.name=zircon;ro.product.model=zircon;ro.product.device=zircon;";
+  void SendConnect(std::string_view system_type = "device") {
+    std::string connection_string = std::string(system_type) +
+                                    "::ro.product.name=zircon;ro.product.model=zircon;"
+                                    "ro.product.device=zircon;";
     fake_driver_.ExpectQueueTx(
         0, {
                .msg =
@@ -359,9 +411,7 @@ class AdbTest : public testing::Test {
     fake_driver_.ExpectQueueTx(
         0, std::vector<uint8_t>(connection_string.begin(), connection_string.end()));
     fake_driver_.SendConnect();
-    while (!fake_driver_.expectations_empty()) {
-      usleep(1'000);
-    }
+    fake_driver_.WaitForExpectations();
   }
 
   async::Loop fidl_loop_;
@@ -372,30 +422,11 @@ class AdbTest : public testing::Test {
 TEST_F(AdbTest, SendUsbPacketTest) {
   uint8_t test[] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05};
   fake_driver_.ExpectQueueTx(0, std::vector(test, test + sizeof(test)));
-  dev_->SendUsbPacket(test, sizeof(test));
+  EXPECT_TRUE(dev_->SendUsbPacket(test, sizeof(test)));
+  fake_driver_.WaitForExpectations();
 }
 
-TEST_F(AdbTest, ConnectTest) {
-  // Send A_CNXN
-  std::string connection_string =
-      "device::ro.product.name=zircon;ro.product.model=zircon;ro.product.device=zircon;";
-  fake_driver_.ExpectQueueTx(
-      0, {
-             .msg =
-                 {
-                     .command = A_CNXN,
-                     .arg0 = A_VERSION,
-                     .arg1 = MAX_PAYLOAD,
-                     .data_length = static_cast<uint32_t>(connection_string.size()),
-                     .data_check = 0,
-                     .magic = A_CNXN ^ 0xffffffff,
-                 },
-             .payload = {},
-         });
-  fake_driver_.ExpectQueueTx(
-      0, std::vector<uint8_t>(connection_string.begin(), connection_string.end()));
-  fake_driver_.SendConnect();
-}
+TEST_F(AdbTest, ConnectTest) { SendConnect(); }
 
 TEST_F(AdbTest, SplitHeaderConnectTest) {
   std::string connection_string =
@@ -440,10 +471,8 @@ TEST_F(AdbTest, OversizedPayloadHeaderRejectedTest) {
   fuchsia_logging::LogSettingsBuilder()
       .WithMinLogSeverity(fuchsia_logging::LogSeverity::Fatal)
       .BuildAndInitialize();
-  auto restore_logs = fit::defer([this]() {
-    while (!fake_driver_.expectations_empty()) {
-      usleep(1'000);
-    }
+  auto restore_logs = fit::defer([this] {
+    fake_driver_.WaitForExpectations();
     fuchsia_logging::LogSettingsBuilder()
         .WithMinLogSeverity(fuchsia_logging::kDefaultLogLevel)
         .BuildAndInitialize();
@@ -464,34 +493,15 @@ TEST_F(AdbTest, OversizedPayloadHeaderRejectedTest) {
   });
 
   // Subsequent valid A_CNXN should still succeed.
-  std::string connection_string =
-      "device::ro.product.name=zircon;ro.product.model=zircon;ro.product.device=zircon;";
-  fake_driver_.ExpectQueueTx(
-      0, {
-             .msg =
-                 {
-                     .command = A_CNXN,
-                     .arg0 = A_VERSION,
-                     .arg1 = MAX_PAYLOAD,
-                     .data_length = static_cast<uint32_t>(connection_string.size()),
-                     .data_check = 0,
-                     .magic = A_CNXN ^ 0xffffffff,
-                 },
-             .payload = {},
-         });
-  fake_driver_.ExpectQueueTx(
-      0, std::vector<uint8_t>(connection_string.begin(), connection_string.end()));
-  fake_driver_.SendConnect();
+  SendConnect();
 }
 
 TEST_F(AdbTest, InvalidMagicHeaderRejectedTest) {
   fuchsia_logging::LogSettingsBuilder()
       .WithMinLogSeverity(fuchsia_logging::LogSeverity::Fatal)
       .BuildAndInitialize();
-  auto restore_logs = fit::defer([this]() {
-    while (!fake_driver_.expectations_empty()) {
-      usleep(1'000);
-    }
+  auto restore_logs = fit::defer([this] {
+    fake_driver_.WaitForExpectations();
     fuchsia_logging::LogSettingsBuilder()
         .WithMinLogSeverity(fuchsia_logging::kDefaultLogLevel)
         .BuildAndInitialize();
@@ -514,56 +524,19 @@ TEST_F(AdbTest, InvalidMagicHeaderRejectedTest) {
       std::vector<uint8_t>(bad_msg_bytes + kFirstFragmentSize, bad_msg_bytes + sizeof(amessage)));
 
   // Subsequent valid A_CNXN should still succeed.
-  std::string connection_string =
-      "device::ro.product.name=zircon;ro.product.model=zircon;ro.product.device=zircon;";
-  fake_driver_.ExpectQueueTx(
-      0, {
-             .msg =
-                 {
-                     .command = A_CNXN,
-                     .arg0 = A_VERSION,
-                     .arg1 = MAX_PAYLOAD,
-                     .data_length = static_cast<uint32_t>(connection_string.size()),
-                     .data_check = 0,
-                     .magic = A_CNXN ^ 0xffffffff,
-                 },
-             .payload = {},
-         });
-  fake_driver_.ExpectQueueTx(
-      0, std::vector<uint8_t>(connection_string.begin(), connection_string.end()));
-  fake_driver_.SendConnect();
+  SendConnect();
 }
 
 TEST_F(AdbTest, RecoveryConnectTest) {
   set_system_type(kCsRecovery);
-  std::string connection_string =
-      "recovery::ro.product.name=zircon;ro.product.model=zircon;ro.product.device=zircon;";
-  fake_driver_.ExpectQueueTx(
-      0, {
-             .msg =
-                 {
-                     .command = A_CNXN,
-                     .arg0 = A_VERSION,
-                     .arg1 = MAX_PAYLOAD,
-                     .data_length = static_cast<uint32_t>(connection_string.size()),
-                     .data_check = 0,
-                     .magic = A_CNXN ^ 0xffffffff,
-                 },
-             .payload = {},
-         });
-  fake_driver_.ExpectQueueTx(
-      0, std::vector<uint8_t>(connection_string.begin(), connection_string.end()));
-  fake_driver_.SendConnect();
+  SendConnect("recovery");
 }
 
 TEST_F(AdbTest, ResetTest) {
   fake_driver_.ExpectStart();
   EXPECT_EQ(dev_->Reset(), ZX_OK);
   EXPECT_EQ(fake_driver_.device_.stop_called_.load(), 1UL);
-
-  while (!fake_driver_.expectations_empty()) {
-    usleep(1'000);
-  }
+  EXPECT_TRUE(fake_driver_.expectations_empty());
 }
 
 TEST_F(AdbTest, ResetClearsIncompletePacketTest) {
@@ -684,31 +657,6 @@ class AdbRealmTest : public AdbTest, public loop_fixture::RealLoop {
     AdbTest::TearDown();
   }
 
-  void SendConnect() {
-    // Send A_CNXN
-    std::string connection_string =
-        "device::ro.product.name=zircon;ro.product.model=zircon;ro.product.device=zircon;";
-    fake_driver_.ExpectQueueTx(
-        0, {
-               .msg =
-                   {
-                       .command = A_CNXN,
-                       .arg0 = A_VERSION,
-                       .arg1 = MAX_PAYLOAD,
-                       .data_length = static_cast<uint32_t>(connection_string.size()),
-                       .data_check = 0,
-                       .magic = A_CNXN ^ 0xffffffff,
-                   },
-               .payload = {},
-           });
-    fake_driver_.ExpectQueueTx(
-        0, std::vector<uint8_t>(connection_string.begin(), connection_string.end()));
-    fake_driver_.SendConnect();
-    while (!fake_driver_.expectations_empty()) {
-      usleep(1'000);
-    }
-  }
-
   void BuildRealm() {
     auto builder = RealmBuilder::Create();
     dev_ptr_ = dev_.get();
@@ -780,9 +728,7 @@ TEST_F(AdbRealmTest, ServiceOpenCloseTest) {
                                 });
   fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', '\0'});
 
-  while (!fake_driver_.expectations_empty()) {
-    usleep(1'000);
-  }
+  fake_driver_.WaitForExpectations();
 
   // Expect A_CLSE
   fake_driver_.ExpectQueueTx(0, {
@@ -798,9 +744,7 @@ TEST_F(AdbRealmTest, ServiceOpenCloseTest) {
                                     .payload = {},
                                 });
   service_provider_ptr_->socket().reset();
-  while (!fake_driver_.expectations_empty()) {
-    usleep(1'000);
-  }
+  fake_driver_.WaitForExpectations();
 }
 
 TEST_F(AdbRealmTest, ServiceReadWriteTest) {
@@ -849,14 +793,11 @@ TEST_F(AdbRealmTest, ServiceReadWriteTest) {
                                     .payload = {},
                                 });
   fake_driver_.SendWrite(std::vector<uint8_t>(helloworld, helloworld + sizeof(helloworld)));
-  while (!fake_driver_.expectations_empty()) {
-    usleep(1'000);
-  }
+  fake_driver_.WaitForExpectations();
 
   zx_signals_t signal;
   ASSERT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_READABLE | ZX_SOCKET_PEER_CLOSED,
-                                                     zx::deadline_after(zx::duration::infinite()),
-                                                     &signal),
+                                                     zx::deadline_after(zx::sec(5)), &signal),
             ZX_OK);
   ASSERT_FALSE((signal & ZX_SOCKET_READABLE) == 0);
   char out_helloworld[11];
@@ -891,9 +832,7 @@ TEST_F(AdbRealmTest, ServiceReadWriteTest) {
             ZX_OK);
   ASSERT_EQ(actual, sizeof(helloworld));
 
-  while (!fake_driver_.expectations_empty()) {
-    usleep(1'000);
-  }
+  fake_driver_.WaitForExpectations();
 
   // Expect A_CLSE
   fake_driver_.ExpectQueueTx(0, {
@@ -909,9 +848,7 @@ TEST_F(AdbRealmTest, ServiceReadWriteTest) {
                                     .payload = {},
                                 });
   service_provider_ptr_->socket().reset();
-  while (!fake_driver_.expectations_empty()) {
-    usleep(1'000);
-  }
+  fake_driver_.WaitForExpectations();
 }
 
 namespace {
