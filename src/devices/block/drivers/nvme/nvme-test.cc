@@ -799,6 +799,66 @@ TEST_F(NvmeTest, InitResetsActiveControllerBeforeEnablingBusMasteringAndInterrup
   EXPECT_FALSE(TestNvme::controller_.registers().csts().controller_fatal_status());
 }
 
+TEST_F(NvmeTest, NonMsixInterruptOrdersMaskSetBeforeDoorbellBeforeMaskClear) {
+  TestNvme::controller_.SetMaxIrqs(2);
+  TestNvme::controller_.SetSupportedIrqMode(fuchsia_hardware_pci::InterruptMode::kMsi);
+  fake_nvme::FakeNamespace fake_ns;
+  TestNvme::controller_.AddNamespace(1, fake_ns);
+  TestNvme::controller_.AddIoCommand(
+      IoCommandOpcode::kRead,
+      [](Submission& submission, const TransactionData& data, Completion& completion) {
+        TestNvme::controller_.registers().ClearIrqOrderingEvents();
+        completion.set_status_code_type(StatusCodeType::kGeneric)
+            .set_status_code(GenericStatus::kSuccess);
+      });
+  driver_test().runtime().StartBackgroundDispatcher();
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  auto [volume_client, volume_server] = fidl::Endpoints<fuchsia_storage_block::Block>::Create();
+  driver_test().RunInDriverContext([&volume_server](TestNvme& driver) mutable {
+    EXPECT_EQ(0u, driver.io_irq_vector());
+    driver.namespaces()[0]->ServeRequests(std::move(volume_server));
+  });
+
+  zx::result<std::unique_ptr<block_client::RemoteBlockDevice>> client =
+      block_client::RemoteBlockDevice::Create(std::move(volume_client));
+  ASSERT_OK(client);
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+  ::storage::Vmoid vmoid;
+  ASSERT_OK(client.value()->BlockAttachVmo(vmo, &vmoid));
+
+  BlockFifoRequest request = {
+      .command = {.opcode = BLOCK_OPCODE_READ, .flags = 0},
+      .vmoid = vmoid.get(),
+      .length = 1,
+      .vmo_offset = 0,
+      .dev_offset = 0,
+  };
+  ASSERT_OK(client.value()->FifoTransaction(&request, 1));
+  ASSERT_OK(client.value()->BlockDetachVmo(std::move(vmoid)));
+  client.value().reset();
+
+  // RingCompletionDb() and INTMC write run immediately after io_cmd->Complete(ZX_OK) on
+  // nvme-io-thread; wait briefly for all 3 MMIO events to be recorded.
+  const zx::time deadline = zx::deadline_after(zx::sec(2));
+  while (TestNvme::controller_.registers().irq_ordering_events().size() < 3 &&
+         zx::clock::get_monotonic() < deadline) {
+    zx::nanosleep(zx::deadline_after(zx::msec(1)));
+  }
+
+  using Type = fake_nvme::FakeRegisters::IrqOrderingEventType;
+  const auto events = TestNvme::controller_.registers().irq_ordering_events();
+  ASSERT_EQ(3u, events.size());
+  EXPECT_EQ(Type::kMaskSet, events[0].type);
+  EXPECT_EQ(1u << 0, events[0].value);
+  EXPECT_EQ(Type::kIoCqDoorbell, events[1].type);
+  EXPECT_EQ(Type::kMaskClear, events[2].type);
+  EXPECT_EQ(1u << 0, events[2].value);
+}
+
 TEST_F(NvmeTest, MaxDataTransferLargeShiftClampsWithoutOverflowOrUb) {
   // MDTS = 31 would invoke signed shift UB (`1 << 31`) and overflow uint32_t if unguarded.
   TestNvme::controller_.SetMaxDataTransfer(31);

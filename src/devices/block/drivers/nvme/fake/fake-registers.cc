@@ -54,6 +54,10 @@ void FakeRegisters::Reset() {
     completion_doorbells_.emplace(0, nvme::DoorbellReg{});
     submission_doorbells_.emplace(0, nvme::DoorbellReg{});
   }
+  {
+    std::lock_guard<std::mutex> lock(events_lock_);
+    irq_ordering_events_.clear();
+  }
 }
 
 uint64_t FakeRegisters::Read64(zx_off_t offs) {
@@ -126,6 +130,11 @@ void FakeRegisters::Write32(uint32_t val, zx_off_t offs) {
       doorbell = &iter->second;
     }
     doorbell->set_reg_value(val);
+    if (is_completion && queue_id != 0) {
+      std::lock_guard<std::mutex> lock(events_lock_);
+      irq_ordering_events_.push_back(
+          IrqOrderingEvent{.type = IrqOrderingEventType::kIoCqDoorbell, .value = val});
+    }
     if (callbacks_) {
       callbacks_->doorbell_ring(!is_completion, queue_id, *doorbell);
     }
@@ -136,12 +145,22 @@ void FakeRegisters::Write32(uint32_t val, zx_off_t offs) {
       ZX_ASSERT_MSG(false, "VS register is read-only.");
     case nvme::NVME_REG_INTMS:
       interrupt_mask_set_.set_reg_value(val);
+      {
+        std::lock_guard<std::mutex> lock(events_lock_);
+        irq_ordering_events_.push_back(
+            IrqOrderingEvent{.type = IrqOrderingEventType::kMaskSet, .value = val});
+      }
       if (callbacks_) {
         callbacks_->interrupt_mask_update(false, interrupt_mask_set_);
       }
       return;
     case nvme::NVME_REG_INTMC:
       interrupt_mask_clear_.set_reg_value(val);
+      {
+        std::lock_guard<std::mutex> lock(events_lock_);
+        irq_ordering_events_.push_back(
+            IrqOrderingEvent{.type = IrqOrderingEventType::kMaskClear, .value = val});
+      }
       if (callbacks_) {
         callbacks_->interrupt_mask_update(true, interrupt_mask_clear_);
       }

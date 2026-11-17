@@ -69,17 +69,17 @@ int Nvme::IrqLoop() {
 
     interrupt_count_property_.Add(1);
 
-    // The interrupt mask register should only be used when not using MSI-X.
+    // The interrupt mask registers must only be accessed when not using MSI-X (NVMe Base Spec 2.0,
+    // sections 3.1.3.3 and 3.1.3.4). Per section 7.5.1.1, leave the vector masked until IoLoop()
+    // drains completions and updates CQHDBL so pin-based INTx cannot immediately re-assert.
     if (irq_mode_ != fuchsia_hardware_pci::InterruptMode::kMsiX) {
+      std::lock_guard<std::mutex> lock(legacy_irq_lock_);
       InterruptReg::MaskSet().FromValue(uint32_t{1} << io_irq_vector_).WriteTo(&*mmio_);
+      legacy_irq_masked_ = true;
+      ++legacy_irq_mask_gen_;
     }
 
     sync_completion_signal(&io_signal_);
-
-    if (irq_mode_ != fuchsia_hardware_pci::InterruptMode::kMsiX) {
-      // Unmask the interrupt.
-      InterruptReg::MaskClear().FromValue(uint32_t{1} << io_irq_vector_).WriteTo(&*mmio_);
-    }
   }
   return thrd_success;
 }
@@ -276,8 +276,23 @@ int Nvme::IoLoop() {
     }
     sync_completion_reset(&io_signal_);
 
-    // process completion messages
+    bool was_masked = false;
+    uint64_t mask_gen = 0;
+    if (irq_mode_ != fuchsia_hardware_pci::InterruptMode::kMsiX) {
+      std::lock_guard<std::mutex> lock(legacy_irq_lock_);
+      was_masked = legacy_irq_masked_;
+      mask_gen = legacy_irq_mask_gen_;
+    }
+
+    // Process completion messages and ring CQHDBL before unmasking non-MSI-X interrupts.
     ProcessIoCompletions();
+    if (was_masked) {
+      std::lock_guard<std::mutex> lock(legacy_irq_lock_);
+      if (legacy_irq_masked_ && legacy_irq_mask_gen_ == mask_gen) {
+        InterruptReg::MaskClear().FromValue(uint32_t{1} << io_irq_vector_).WriteTo(&*mmio_);
+        legacy_irq_masked_ = false;
+      }
+    }
 
     // process work queue
     ProcessIoSubmissions();

@@ -135,6 +135,8 @@ class Nvme : public fdf::DriverBase2 {
   //    io_thread_ (ProcessIoSubmissions()), and PerformTeardown().
   //  - admin_lock_: serializes DoAdminCommandSync() callers and PerformTeardown() access to
   //    admin_queue_.
+  //  - legacy_irq_lock_: guards legacy_irq_masked_ and legacy_irq_mask_gen_ to serialize non-MSI-X
+  //    INTMS (IrqLoop()) and INTMC (IoLoop()) updates.
   //  - io_queue_: created in Init() before io_thread_ starts, accessed exclusively on io_thread_
   //    while running, and cancelled in PerformTeardown() only after thrd_join(io_thread_).
   //  - io_signal_: thread-safe sync_completion_t signaled by QueueIoCommand(), IrqLoop(), and
@@ -164,6 +166,9 @@ class Nvme : public fdf::DriverBase2 {
   std::unique_ptr<QueuePair> io_queue_;
   // Notifies IoThread() that it has work to do. Signaled from QueueIoCommand() or the IRQ handler.
   sync_completion_t io_signal_;
+  std::mutex legacy_irq_lock_;
+  bool legacy_irq_masked_ TA_GUARDED(legacy_irq_lock_) = false;
+  uint64_t legacy_irq_mask_gen_ TA_GUARDED(legacy_irq_lock_) = 0;
 
   thrd_t irq_thread_;
   thrd_t io_thread_;
