@@ -5,8 +5,12 @@ workspace, generated and maintained by `fx update-bazel-vendor-dir`:
 
 - `fuchsia_in_tree/`: Vendored repositories for the Fuchsia in-tree platform
   build (`//build/bazel/toplevel.MODULE.bazel`).
-- `bazel_sdk_oot/`: Vendored repositories for the Fuchsia Bazel SDK test suite
-  (`//build/bazel_sdk/tests/MODULE.bazel`).
+- `bazel_sdk_in_tree/`: Vendored repositories for running the Fuchsia Bazel SDK
+  test suite (`//build/bazel_sdk/tests/MODULE.bazel`) against the in-tree Bazel
+  binary (`//prebuilt/third_party/bazel`).
+- `bazel_sdk_oot/`: Vendored repositories for running the Fuchsia Bazel SDK test
+  suite (`//build/bazel_sdk/tests/MODULE.bazel`) against the pinned out-of-tree
+  Bazel binary (`//prebuilt/third_party/bazel_oot`).
 
 Avoid manually making changes to the content of these directories, unless you
 are certain they won't be automatically overwritten in the future.

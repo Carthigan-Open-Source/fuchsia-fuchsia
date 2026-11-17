@@ -2568,6 +2568,7 @@ group("root_targets") {
 
     # The Bazel SDK test suite running against the in-tree @fuchsia_sdk
     # repository.
+    "//build/bazel/bazel_sdk:bazel_sdk_oot_tests",
     "//build/bazel/bazel_sdk:bazel_sdk_tests",
 
     # Tests of platform Bazel rules, macros, and migrated targets.

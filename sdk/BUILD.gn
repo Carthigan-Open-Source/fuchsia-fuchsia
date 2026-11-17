@@ -223,6 +223,7 @@ run_fuchsia_bazel_sdk_tests("final_fuchsia_idk_bazel_sdk_tests") {
   target_cpus = idk_buildable_cpus
   idk_exported_path = "$root_build_dir/sdk/exported/fuchsia_idk"
   idk_exported_target = "//sdk:final_fuchsia_idk.exported"
+  use_oot_bazel = true
 }
 
 # This target generates a Fuchsia Bazel SDK directory directly
@@ -239,6 +240,7 @@ generate_fuchsia_bazel_sdk("final_fuchsia_sdk") {
 run_fuchsia_bazel_sdk_tests("final_fuchsia_sdk_tests") {
   target_cpus = idk_buildable_cpus
   fuchsia_sdk_target = ":final_fuchsia_sdk"
+  use_oot_bazel = true
 
   # NOTE: For now, nothing should depend on the :final_fuchsia_sdk_test
   # target, except //:root_targets and //:build_only. This ensures the

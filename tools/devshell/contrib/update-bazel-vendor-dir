@@ -14,9 +14,10 @@
 ##
 ## Versions of vendored repositories are based on the content of:
 ##   - //build/bazel/toplevel.MODULE.bazel (for //third_party/bazel_vendor/fuchsia_in_tree)
-##   - //build/bazel_sdk/tests/MODULE.bazel (for //third_party/bazel_vendor/bazel_sdk_oot)
+##   - //build/bazel_sdk/tests/MODULE.bazel (for //third_party/bazel_vendor/bazel_sdk_in_tree
+##     and //third_party/bazel_vendor/bazel_sdk_oot)
 ##
-## Both workspaces share the merged BCR registry at
+## All workspaces share the merged BCR registry at
 ## //third_party/bazel_registries/bcr.bazel.build.
 ##
 ## If any of the direct or transitive dependencies in those MODULE.bazel files
@@ -81,10 +82,11 @@ fi
 # shellcheck source=/dev/null
 source "${FUCHSIA_DIR}/tools/devshell/lib/bazel_utils.sh" || exit $?
 readonly SDK_TESTS_BAZEL_LAUNCHER="${FUCHSIA_BUILD_DIR}/obj/build/bazel/bazel_sdk/bazel_sdk_tests/bazel_sdk_tests.bazel"
+readonly SDK_OOT_TESTS_BAZEL_LAUNCHER="${FUCHSIA_BUILD_DIR}/obj/build/bazel/bazel_sdk/bazel_sdk_oot_tests/bazel_sdk_oot_tests.bazel"
 if "${do_build}"; then
   fx-update-bazel-workspace
-elif [[ ! -x "${SDK_TESTS_BAZEL_LAUNCHER}" ]]; then
-  fx-error "Missing ${SDK_TESTS_BAZEL_LAUNCHER}. Run without --no-build or run 'fx build //build/bazel/bazel_sdk:bazel_sdk_tests.bazel' first."
+elif [[ ! -x "${SDK_TESTS_BAZEL_LAUNCHER}" || ! -x "${SDK_OOT_TESTS_BAZEL_LAUNCHER}" ]]; then
+  fx-error "Missing ${SDK_TESTS_BAZEL_LAUNCHER} or ${SDK_OOT_TESTS_BAZEL_LAUNCHER}. Run without --no-build or run 'fx build //build/bazel/bazel_sdk:bazel_sdk_tests.bazel //build/bazel/bazel_sdk:bazel_sdk_oot_tests.bazel' first."
   exit 1
 fi
 
@@ -158,41 +160,53 @@ run_update_vendor_dir \
     --exclude='rules_rust+/crate_universe/tests' \
     --exclude='rules_rust+/test'
 
-# 2. Update //third_party/bazel_vendor/bazel_sdk_oot and merge its BCR module
+# 2. Update //third_party/bazel_vendor/bazel_sdk_in_tree and
+#    //third_party/bazel_vendor/bazel_sdk_oot, merging their BCR module
 #    metadata into //third_party/bazel_registries/bcr.bazel.build.
 if "${do_build}"; then
-  fx-command-run build //build/bazel/bazel_sdk:bazel_sdk_tests.bazel
+  fx-command-run build \
+    //build/bazel/bazel_sdk:bazel_sdk_tests.bazel \
+    //build/bazel/bazel_sdk:bazel_sdk_oot_tests.bazel
 fi
 
-if [[ ! -x "${SDK_TESTS_BAZEL_LAUNCHER}" ]]; then
-  fx-error "Missing ${SDK_TESTS_BAZEL_LAUNCHER}. Run without --no-build or run 'fx build //build/bazel/bazel_sdk:bazel_sdk_tests.bazel' first."
+if [[ ! -x "${SDK_TESTS_BAZEL_LAUNCHER}" || ! -x "${SDK_OOT_TESTS_BAZEL_LAUNCHER}" ]]; then
+  fx-error "Missing ${SDK_TESTS_BAZEL_LAUNCHER} or ${SDK_OOT_TESTS_BAZEL_LAUNCHER}. Run without --no-build or run 'fx build //build/bazel/bazel_sdk:bazel_sdk_tests.bazel //build/bazel/bazel_sdk:bazel_sdk_oot_tests.bazel' first."
   exit 1
 fi
 
-run_update_vendor_dir \
-    --workspace="${FUCHSIA_DIR}/build/bazel_sdk/tests" \
-    --bazel="${SDK_TESTS_BAZEL_LAUNCHER}" \
-    --bazel-vendor-dir="${BAZEL_VENDOR_DIR}/bazel_sdk_oot" \
-    --bazel-registry-dir="${BAZEL_REGISTRY_DIR}" \
-    --merge-registry \
-    --repo='@@bazel_features+' \
-    --repo='@@bazel_skylib+' \
-    --repo='@@package_metadata+' \
-    --repo='@@platforms' \
-    --repo='@@rules_cc+' \
-    --repo='@@rules_java+' \
-    --repo='@@rules_license+' \
-    --repo='@@rules_python+' \
-    --repo='@@rules_rust+' \
-    --repo='@@rules_shell+' \
-    --stub-repo='@@apple_support+' \
-    --stub-repo='@@bazel_tools+remote_coverage_tools_extension+remote_coverage_tools' \
-    --stub-repo='@@rules_kotlin+' \
-    --exclude='**/MODULE.bazel.lock' \
-    --exclude='rules_python+/gazelle/python/testdata' \
-    --exclude='rules_python+/tests' \
-    --exclude='rules_rust+/*/cargo-bazel' \
-    --exclude='rules_rust+/*/cargo-bazel.exe' \
-    --exclude='rules_rust+/crate_universe/test_data' \
-    --exclude='rules_rust+/crate_universe/tests' \
+readonly -a SDK_TESTS_VENDOR_ARGS=(
+    --workspace="${FUCHSIA_DIR}/build/bazel_sdk/tests"
+    --bazel-registry-dir="${BAZEL_REGISTRY_DIR}"
+    --merge-registry
+    --repo='@@bazel_features+'
+    --repo='@@bazel_skylib+'
+    --repo='@@package_metadata+'
+    --repo='@@platforms'
+    --repo='@@rules_cc+'
+    --repo='@@rules_java+'
+    --repo='@@rules_license+'
+    --repo='@@rules_python+'
+    --repo='@@rules_rust+'
+    --repo='@@rules_shell+'
+    --stub-repo='@@apple_support+'
+    --stub-repo='@@bazel_tools+remote_coverage_tools_extension+remote_coverage_tools'
+    --stub-repo='@@rules_kotlin+'
+    --exclude='**/MODULE.bazel.lock'
+    --exclude='rules_python+/gazelle/python/testdata'
+    --exclude='rules_python+/tests'
+    --exclude='rules_rust+/*/cargo-bazel'
+    --exclude='rules_rust+/*/cargo-bazel.exe'
+    --exclude='rules_rust+/crate_universe/test_data'
+    --exclude='rules_rust+/crate_universe/tests'
     --exclude='rules_rust+/test'
+)
+
+run_update_vendor_dir \
+    --bazel="${SDK_TESTS_BAZEL_LAUNCHER}" \
+    --bazel-vendor-dir="${BAZEL_VENDOR_DIR}/bazel_sdk_in_tree" \
+    "${SDK_TESTS_VENDOR_ARGS[@]}"
+
+run_update_vendor_dir \
+    --bazel="${SDK_OOT_TESTS_BAZEL_LAUNCHER}" \
+    --bazel-vendor-dir="${BAZEL_VENDOR_DIR}/bazel_sdk_oot" \
+    "${SDK_TESTS_VENDOR_ARGS[@]}"
