@@ -71,6 +71,7 @@ uapi::check_arch_independent_layout! {
     fuse_create_in {}
     fuse_dirent {}
     fuse_entry_out {}
+    fuse_fallocate_in {}
     fuse_flush_in {}
     fuse_forget_in {}
     fuse_getxattr_in {}
@@ -1191,14 +1192,61 @@ impl FileOps for FuseFileObject {
     fn fallocate(
         &self,
         _guard: &AppendLockWriteGuard<'_>,
-        _file: &FileObject,
-        _current_task: &CurrentTask,
-        _mode: FallocMode,
-        _offset: u64,
-        _length: u64,
+        file: &FileObject,
+        current_task: &CurrentTask,
+        mode: FallocMode,
+        offset: u64,
+        length: u64,
     ) -> Result<(), Errno> {
-        track_stub!(TODO("https://fxbug.dev/322875414"), "FileOps::fallocate");
-        error!(ENOTSUP)
+        // FUSE only supports allocating, zeroing, and punching holes. Always send the request to
+        // the daemon, even when passthrough is active, so the daemon keeps cached attributes in
+        // sync.
+        let keep_size = match mode {
+            FallocMode::Allocate { keep_size } | FallocMode::Zero { keep_size } => keep_size,
+            FallocMode::PunchHole => true,
+            FallocMode::Collapse | FallocMode::InsertRange | FallocMode::UnshareRange => {
+                return error!(EOPNOTSUPP);
+            }
+        };
+        // Check cached `FUSE_FALLOCATE` support before `RLIMIT_FSIZE` so unsupported calls do not
+        // raise `SIGXFSZ`.
+        if let Some(result) =
+            self.connection.lock().operations_state.get(&uapi::fuse_opcode_FUSE_FALLOCATE).cloned()
+        {
+            result?;
+        }
+        // Unlike tmpfs, Linux FUSE exempts `FALLOC_FL_KEEP_SIZE` from `RLIMIT_FSIZE`.
+        let new_size = if !keep_size {
+            let end = offset.checked_add(length).ok_or_else(|| errno!(EFBIG))?;
+            Some(file.node().check_size_limit(current_task, end)?)
+        } else {
+            None
+        };
+
+        let node = Self::get_fuse_node(file);
+        self.connection.lock().execute_operation(
+            current_task,
+            node,
+            FuseOperation::Fallocate(uapi::fuse_fallocate_in {
+                fh: self.open_out.fh,
+                offset,
+                length,
+                mode: mode.into_bits(),
+                padding: 0,
+            }),
+        )?;
+
+        // Update `info.size` and invalidate cached attributes under the `FsNodeInfo` lock so
+        // concurrent `stat` calls cannot observe the updated size with stale cached attributes.
+        file.node().update_info(|info| {
+            if let Some(new_size) = new_size
+                && new_size > info.size
+            {
+                info.size = new_size;
+            }
+            node.invalidate_attributes();
+        });
+        Ok(())
     }
 }
 
@@ -1588,17 +1636,18 @@ impl FsNodeOps for FuseNode {
         _guard: &AppendLockWriteGuard<'_>,
         node: &FsNode,
         current_task: &CurrentTask,
-        _file: Option<&FileObject>,
+        file: Option<&FileObject>,
         length: u64,
     ) -> Result<(), Errno> {
-        node.update_info(|info| {
-            // Truncate is implemented by updating the attributes of the file.
-            let attributes = uapi::fuse_setattr_in {
-                size: length,
-                valid: uapi::FATTR_SIZE,
-                ..Default::default()
-            };
+        // Truncate updates file attributes; attach the open file handle when available.
+        let mut attributes =
+            uapi::fuse_setattr_in { size: length, valid: uapi::FATTR_SIZE, ..Default::default() };
+        if let Some(fuse_file) = file.and_then(|file| file.downcast_file::<FuseFileObject>()) {
+            attributes.valid |= uapi::FATTR_FH;
+            attributes.fh = fuse_file.open_out.fh;
+        }
 
+        node.update_info(|info| {
             let response = self.connection.lock().execute_operation(
                 current_task,
                 self,
@@ -2383,6 +2432,7 @@ impl FuseInitFlags {
 enum RunningOperationKind {
     Access,
     Create,
+    Fallocate,
     Flush,
     Forget,
     Fsync {
@@ -2441,6 +2491,7 @@ impl RunningOperationKind {
         match self {
             Self::Access => uapi::fuse_opcode_FUSE_ACCESS,
             Self::Create => uapi::fuse_opcode_FUSE_CREATE,
+            Self::Fallocate => uapi::fuse_opcode_FUSE_FALLOCATE,
             Self::Flush => uapi::fuse_opcode_FUSE_FLUSH,
             Self::Forget => uapi::fuse_opcode_FUSE_FORGET,
             Self::Fsync { dir } => {
@@ -2570,7 +2621,8 @@ impl RunningOperationKind {
                 }
                 Ok(FuseResponse::Readdir(result))
             }
-            Self::Flush
+            Self::Fallocate
+            | Self::Flush
             | Self::Fsync { .. }
             | Self::Release { .. }
             | Self::RemoveXAttr
@@ -2629,7 +2681,11 @@ impl RunningOperationKind {
                 state.insert(self.opcode(), Ok(response.clone()));
                 Ok(response)
             }
-            Self::GetXAttr { .. } | Self::SetXAttr | Self::RemoveXAttr | Self::ListXAttr { .. }
+            Self::Fallocate
+            | Self::GetXAttr { .. }
+            | Self::SetXAttr
+            | Self::RemoveXAttr
+            | Self::ListXAttr { .. }
                 if errno == ENOSYS =>
             {
                 let response = error!(ENOTSUP);
@@ -2648,6 +2704,7 @@ enum FuseOperation {
         mask: u32,
     },
     Create(uapi::fuse_create_in, FsString),
+    Fallocate(uapi::fuse_fallocate_in),
     Flush(uapi::fuse_open_out),
     Forget(uapi::fuse_forget_in),
     Fsync {
@@ -2797,6 +2854,7 @@ impl FuseOperation {
             Self::Create(create_in, name) => {
                 Ok(data.write_all(create_in.as_bytes())? + Self::write_null_terminated(data, name)?)
             }
+            Self::Fallocate(fallocate_in) => data.write_all(fallocate_in.as_bytes()),
             Self::Flush(open_in) => {
                 let message =
                     uapi::fuse_flush_in { fh: open_in.fh, unused: 0, padding: 0, lock_owner: 0 };
@@ -2917,6 +2975,7 @@ impl FuseOperation {
         match self {
             Self::Access { .. } => uapi::fuse_opcode_FUSE_ACCESS,
             Self::Create { .. } => uapi::fuse_opcode_FUSE_CREATE,
+            Self::Fallocate(_) => uapi::fuse_opcode_FUSE_FALLOCATE,
             Self::Flush(_) => uapi::fuse_opcode_FUSE_FLUSH,
             Self::Forget(_) => uapi::fuse_opcode_FUSE_FORGET,
             Self::Fsync { is_dir, .. } => {
@@ -2971,6 +3030,7 @@ impl FuseOperation {
         match self {
             Self::Access { .. } => RunningOperationKind::Access,
             Self::Create { .. } => RunningOperationKind::Create,
+            Self::Fallocate(_) => RunningOperationKind::Fallocate,
             Self::Flush(_) => RunningOperationKind::Flush,
             Self::Forget(_) => RunningOperationKind::Forget,
             Self::Fsync { is_dir, .. } => RunningOperationKind::Fsync { dir: *is_dir },

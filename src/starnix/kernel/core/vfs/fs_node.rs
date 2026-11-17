@@ -585,6 +585,20 @@ impl FallocMode {
             None
         }
     }
+
+    /// Converts this mode back into `FALLOC_FL_*` bitflags.
+    pub fn into_bits(self) -> u32 {
+        match self {
+            Self::Allocate { keep_size: false } => 0,
+            Self::Allocate { keep_size: true } => FALLOC_FL_KEEP_SIZE,
+            Self::PunchHole => FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+            Self::Collapse => FALLOC_FL_COLLAPSE_RANGE,
+            Self::Zero { keep_size: false } => FALLOC_FL_ZERO_RANGE,
+            Self::Zero { keep_size: true } => FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE,
+            Self::InsertRange => FALLOC_FL_INSERT_RANGE,
+            Self::UnshareRange => FALLOC_FL_UNSHARE_RANGE,
+        }
+    }
 }
 
 pub type LookupVec<T> = SmallVec<[T; 8]>;
@@ -3113,6 +3127,23 @@ mod tests {
             assert_eq!(dir_entry.set_casefold(&current_task, false), Ok(()));
         })
         .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_falloc_mode_bits_roundtrip() {
+        let modes = [
+            FallocMode::Allocate { keep_size: false },
+            FallocMode::Allocate { keep_size: true },
+            FallocMode::PunchHole,
+            FallocMode::Collapse,
+            FallocMode::Zero { keep_size: false },
+            FallocMode::Zero { keep_size: true },
+            FallocMode::InsertRange,
+            FallocMode::UnshareRange,
+        ];
+        for mode in modes {
+            assert_eq!(FallocMode::from_bits(mode.into_bits()), Some(mode));
+        }
     }
 
     #[fuchsia::test]

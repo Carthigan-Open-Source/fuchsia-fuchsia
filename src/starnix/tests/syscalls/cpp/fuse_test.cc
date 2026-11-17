@@ -5,8 +5,10 @@
 #include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/epoll.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
@@ -16,13 +18,16 @@
 #include <zircon/compiler.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <fbl/unique_fd.h>
@@ -514,6 +519,15 @@ class FuseServer {
         OK_OR_RETURN(HandleGetAttr(node, in_header, &getattr_in));
         break;
       }
+      case FUSE_SETATTR: {
+        if (message.size() < sizeof(fuse_in_header) + sizeof(fuse_setattr_in)) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        struct fuse_setattr_in setattr_in = {};
+        memcpy(&setattr_in, in_payload, sizeof(setattr_in));
+        OK_OR_RETURN(HandleSetAttr(node, in_header, &setattr_in));
+        break;
+      }
       case FUSE_LOOKUP: {
         OK_OR_RETURN(HandleLookup(node, in_header, reinterpret_cast<const char*>(in_payload)));
         break;
@@ -600,6 +614,15 @@ class FuseServer {
         OK_OR_RETURN(HandleRename(node, in_header, &rename_in, name, target_name));
         break;
       }
+      case FUSE_FALLOCATE: {
+        if (message.size() < sizeof(fuse_in_header) + sizeof(fuse_fallocate_in)) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        struct fuse_fallocate_in fallocate_in = {};
+        memcpy(&fallocate_in, in_payload, sizeof(fallocate_in));
+        OK_OR_RETURN(HandleFallocate(node, in_header, &fallocate_in));
+        break;
+      }
       default:
         return testing::AssertionFailure() << "Unknown FUSE opcode: " << in_header.opcode;
     }
@@ -632,6 +655,17 @@ class FuseServer {
   virtual testing::AssertionResult HandleGetAttr(const std::shared_ptr<Node>& node,
                                                  const struct fuse_in_header& in_header,
                                                  const struct fuse_getattr_in* getattr_in) {
+    fuse_attr_out attr_out = {};
+    node->PopulateAttr(attr_out);
+    return WriteStructResponse(in_header, attr_out);
+  }
+
+  virtual testing::AssertionResult HandleSetAttr(const std::shared_ptr<Node>& node,
+                                                 const struct fuse_in_header& in_header,
+                                                 const struct fuse_setattr_in* setattr_in) {
+    if ((setattr_in->valid & FATTR_SIZE) != 0) {
+      node->SetSize(setattr_in->size);
+    }
     fuse_attr_out attr_out = {};
     node->PopulateAttr(attr_out);
     return WriteStructResponse(in_header, attr_out);
@@ -720,6 +754,12 @@ class FuseServer {
 
   virtual testing::AssertionResult HandleXAttr(const std::shared_ptr<Node>& node,
                                                const struct fuse_in_header& in_header) {
+    return WriteDataFreeResponse(in_header, -ENOSYS);
+  }
+
+  virtual testing::AssertionResult HandleFallocate(const std::shared_ptr<Node>& node,
+                                                   const struct fuse_in_header& in_header,
+                                                   const struct fuse_fallocate_in* fallocate_in) {
     return WriteDataFreeResponse(in_header, -ENOSYS);
   }
 
@@ -2977,4 +3017,478 @@ TEST_F(FuseServerTest, EpollDevFuse) {
   ev.events = EPOLLIN | EPOLLOUT;
   ASSERT_EQ(epoll_ctl(epfd.get(), EPOLL_CTL_MOD, fuse_fd.get(), &ev), 0) << strerror(errno);
   ASSERT_EQ(epoll_ctl(epfd.get(), EPOLL_CTL_DEL, fuse_fd.get(), nullptr), 0) << strerror(errno);
+}
+
+TEST_F(FuseServerTest, FallocateEnosysTranslatesAndShortCircuitsToEopnotsupp) {
+  class EnosysFallocateServer : public CountingFuseServer {
+   public:
+    EnosysFallocateServer() : CountingFuseServer(0, 0) {}
+
+    uint64_t FallocateCount() const { return fallocate_count_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleFallocate(
+        const std::shared_ptr<Node>& node, const struct fuse_in_header& in_header,
+        const struct fuse_fallocate_in* fallocate_in) override {
+      fallocate_count_.fetch_add(1, std::memory_order_relaxed);
+      return WriteDataFreeResponse(in_header, -ENOSYS);
+    }
+
+   private:
+    std::atomic_uint64_t fallocate_count_ = 0;
+  };
+
+  auto server = std::make_shared<EnosysFallocateServer>();
+  std::shared_ptr<File> file = server->fs().AddFileAtRoot("file");
+  file->SetPermissions(0666);
+  ASSERT_TRUE(Mount(server));
+
+  std::string file_path = GetMountDir() + "/file";
+  fbl::unique_fd fd(open(file_path.c_str(), O_RDWR));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  EXPECT_EQ(fallocate(fd.get(), 0, 0, 4096), -1);
+  EXPECT_EQ(errno, EOPNOTSUPP);
+  EXPECT_EQ(server->FallocateCount(), 1u);
+
+  // Subsequent calls must short-circuit in the kernel without another FUSE_FALLOCATE round-trip.
+  EXPECT_EQ(fallocate(fd.get(), 0, 0, 4096), -1);
+  EXPECT_EQ(errno, EOPNOTSUPP);
+  EXPECT_EQ(server->FallocateCount(), 1u);
+}
+
+TEST_F(FuseServerTest, FallocateExtendsSizeAndRespectsKeepSize) {
+  static constexpr uint64_t kExpectedFh = 0x4242;
+
+  class FallocateServer : public CountingFuseServer {
+   public:
+    FallocateServer() : CountingFuseServer(0, 0) {}
+
+    uint64_t FallocateCount() const { return fallocate_count_.load(std::memory_order_relaxed); }
+    uint64_t LastFh() const { return last_fh_.load(std::memory_order_relaxed); }
+    uint32_t LastMode() const { return last_mode_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleOpen(const std::shared_ptr<Node>& node,
+                                        const struct fuse_in_header& in_header,
+                                        const struct fuse_open_in* open_in) override {
+      struct fuse_open_out open_out = {};
+      open_out.fh = kExpectedFh;
+      return WriteStructResponse(in_header, open_out);
+    }
+
+    testing::AssertionResult HandleFallocate(
+        const std::shared_ptr<Node>& node, const struct fuse_in_header& in_header,
+        const struct fuse_fallocate_in* fallocate_in) override {
+      fallocate_count_.fetch_add(1, std::memory_order_relaxed);
+      last_fh_.store(fallocate_in->fh, std::memory_order_relaxed);
+      last_mode_.store(fallocate_in->mode, std::memory_order_relaxed);
+      if ((fallocate_in->mode & FALLOC_FL_KEEP_SIZE) == 0) {
+        uint64_t end = fallocate_in->offset + fallocate_in->length;
+        fuse_attr_out attr_out = {};
+        node->PopulateAttr(attr_out);
+        if (end > attr_out.attr.size) {
+          node->SetSize(end);
+        }
+      }
+      return WriteAckResponse(in_header);
+    }
+
+   private:
+    std::atomic_uint64_t fallocate_count_ = 0;
+    std::atomic_uint64_t last_fh_ = 0;
+    std::atomic_uint32_t last_mode_ = 0;
+  };
+
+  auto server = std::make_shared<FallocateServer>();
+  server->fs().RootDir()->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  server->fs().RootDir()->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  std::shared_ptr<File> file = server->fs().AddFileAtRoot("file");
+  file->SetPermissions(0666);
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  ASSERT_TRUE(Mount(server));
+
+  std::string file_path = GetMountDir() + "/file";
+  fbl::unique_fd fd(open(file_path.c_str(), O_RDWR));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  struct stat st = {};
+  ASSERT_EQ(fstat(fd.get(), &st), 0) << strerror(errno);
+  EXPECT_EQ(st.st_size, 0);
+
+  // Invalid zero length must fail before reaching the FUSE server.
+  EXPECT_EQ(fallocate(fd.get(), 0, 0, 0), -1);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(server->FallocateCount(), 0u);
+
+  // Default mode (0) extends file size and invalidates cached attributes.
+  ASSERT_EQ(fallocate(fd.get(), 0, 0, 8192), 0) << strerror(errno);
+  EXPECT_EQ(server->FallocateCount(), 1u);
+  EXPECT_EQ(server->LastFh(), kExpectedFh);
+  ASSERT_EQ(fstat(fd.get(), &st), 0) << strerror(errno);
+  EXPECT_EQ(st.st_size, 8192);
+
+  // FALLOC_FL_KEEP_SIZE preserves st_size, but still invalidates cached attributes such as
+  // st_blocks.
+  const uint64_t getattr_count = server->NonRootGetAttrCount();
+  ASSERT_EQ(fallocate(fd.get(), FALLOC_FL_KEEP_SIZE, 8192, 4096), 0) << strerror(errno);
+  EXPECT_EQ(server->FallocateCount(), 2u);
+  EXPECT_EQ(server->LastFh(), kExpectedFh);
+  ASSERT_EQ(fstat(fd.get(), &st), 0) << strerror(errno);
+  EXPECT_EQ(st.st_size, 8192);
+  EXPECT_GT(server->NonRootGetAttrCount(), getattr_count);
+
+  // Punching a hole and zeroing a range are sent to the FUSE server with their mode bits.
+  ASSERT_EQ(fallocate(fd.get(), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096), 0)
+      << strerror(errno);
+  EXPECT_EQ(server->FallocateCount(), 3u);
+  EXPECT_EQ(server->LastMode(), static_cast<uint32_t>(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE));
+  ASSERT_EQ(fstat(fd.get(), &st), 0) << strerror(errno);
+  EXPECT_EQ(st.st_size, 8192);
+
+  ASSERT_EQ(fallocate(fd.get(), FALLOC_FL_ZERO_RANGE, 8192, 4096), 0) << strerror(errno);
+  EXPECT_EQ(server->FallocateCount(), 4u);
+  EXPECT_EQ(server->LastMode(), static_cast<uint32_t>(FALLOC_FL_ZERO_RANGE));
+  ASSERT_EQ(fstat(fd.get(), &st), 0) << strerror(errno);
+  EXPECT_EQ(st.st_size, 12288);
+
+  // Modes that FUSE does not support fail without reaching the FUSE server.
+  EXPECT_EQ(fallocate(fd.get(), FALLOC_FL_COLLAPSE_RANGE, 0, 4096), -1);
+  EXPECT_EQ(errno, EOPNOTSUPP);
+  EXPECT_EQ(server->FallocateCount(), 4u);
+}
+
+TEST_F(FuseServerTest, FallocateAndFtruncateRlimitFsize) {
+  class RlimitServer : public FuseServer {
+   public:
+    uint64_t FallocateCount() const { return fallocate_count_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleFallocate(
+        const std::shared_ptr<Node>& node, const struct fuse_in_header& in_header,
+        const struct fuse_fallocate_in* fallocate_in) override {
+      fallocate_count_.fetch_add(1, std::memory_order_relaxed);
+      if ((fallocate_in->mode & FALLOC_FL_KEEP_SIZE) == 0) {
+        uint64_t end = fallocate_in->offset + fallocate_in->length;
+        fuse_attr_out attr_out = {};
+        node->PopulateAttr(attr_out);
+        if (end > attr_out.attr.size) {
+          node->SetSize(end);
+        }
+      }
+      return WriteAckResponse(in_header);
+    }
+
+   private:
+    std::atomic_uint64_t fallocate_count_ = 0;
+  };
+
+  static std::atomic_size_t sigxfsz_count = 0;
+  sigxfsz_count.store(0, std::memory_order_relaxed);
+
+  struct sigaction sa = {};
+  sa.sa_handler = +[](int) { sigxfsz_count.fetch_add(1, std::memory_order_relaxed); };
+  sigemptyset(&sa.sa_mask);
+  struct sigaction old_sa = {};
+  ASSERT_EQ(sigaction(SIGXFSZ, &sa, &old_sa), 0) << strerror(errno);
+  auto restore_sig = fit::defer([&] { sigaction(SIGXFSZ, &old_sa, nullptr); });
+
+  struct rlimit old_limit = {};
+  ASSERT_EQ(getrlimit(RLIMIT_FSIZE, &old_limit), 0) << strerror(errno);
+  auto with_fsize_limit = [&](rlim_t soft_limit, auto fn) {
+    struct rlimit limit = {.rlim_cur = soft_limit, .rlim_max = old_limit.rlim_max};
+    EXPECT_EQ(setrlimit(RLIMIT_FSIZE, &limit), 0);
+    auto restore = fit::defer([&] {
+      int saved_errno = errno;
+      EXPECT_EQ(setrlimit(RLIMIT_FSIZE, &old_limit), 0);
+      errno = saved_errno;
+    });
+    return fn();
+  };
+
+  auto server = std::make_shared<RlimitServer>();
+  std::shared_ptr<File> file = server->fs().AddFileAtRoot("file");
+  file->SetSize(4096);
+  file->SetPermissions(0666);
+  ASSERT_TRUE(Mount(server));
+
+  std::string file_path = GetMountDir() + "/file";
+  fbl::unique_fd fd(open(file_path.c_str(), O_RDWR));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  // Ranges within the current size, FALLOC_FL_KEEP_SIZE, and unsupported modes do not raise
+  // SIGXFSZ.
+  EXPECT_EQ(with_fsize_limit(1024, [&] { return fallocate(fd.get(), 0, 0, 2048); }), 0)
+      << strerror(errno);
+  EXPECT_EQ(
+      with_fsize_limit(1024, [&] { return fallocate(fd.get(), FALLOC_FL_KEEP_SIZE, 4096, 4096); }),
+      0)
+      << strerror(errno);
+  EXPECT_EQ(with_fsize_limit(1024,
+                             [&] {
+                               return fallocate(fd.get(),
+                                                FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE, 4096,
+                                                4096);
+                             }),
+            0)
+      << strerror(errno);
+  EXPECT_EQ(with_fsize_limit(
+                1024, [&] { return fallocate(fd.get(), FALLOC_FL_COLLAPSE_RANGE, 4096, 4096); }),
+            -1);
+  EXPECT_EQ(errno, EOPNOTSUPP);
+  EXPECT_EQ(sigxfsz_count.load(std::memory_order_relaxed), 0u);
+  EXPECT_EQ(server->FallocateCount(), 3u);
+
+  // Growing past RLIMIT_FSIZE fails with EFBIG, raises SIGXFSZ, and does not reach the daemon.
+  EXPECT_EQ(with_fsize_limit(1024, [&] { return fallocate(fd.get(), 0, 4096, 4096); }), -1);
+  EXPECT_EQ(errno, EFBIG);
+  EXPECT_EQ(sigxfsz_count.load(std::memory_order_relaxed), 1u);
+  EXPECT_EQ(
+      with_fsize_limit(1024, [&] { return fallocate(fd.get(), FALLOC_FL_ZERO_RANGE, 4096, 4096); }),
+      -1);
+  EXPECT_EQ(errno, EFBIG);
+  EXPECT_EQ(sigxfsz_count.load(std::memory_order_relaxed), 2u);
+  EXPECT_EQ(server->FallocateCount(), 3u);
+
+  // Shrinking above RLIMIT_FSIZE succeeds, while growing past RLIMIT_FSIZE fails with EFBIG.
+  EXPECT_EQ(with_fsize_limit(1024, [&] { return ftruncate(fd.get(), 2048); }), 0)
+      << strerror(errno);
+  EXPECT_EQ(sigxfsz_count.load(std::memory_order_relaxed), 2u);
+  EXPECT_EQ(with_fsize_limit(1024, [&] { return ftruncate(fd.get(), 3072); }), -1);
+  EXPECT_EQ(errno, EFBIG);
+  EXPECT_EQ(sigxfsz_count.load(std::memory_order_relaxed), 3u);
+}
+
+TEST_F(FuseServerTest, TruncateNonRegularFileFailsWithoutSetAttr) {
+  class Fifo : public Node {
+   public:
+    explicit Fifo(uint64_t id) : Node(S_IFIFO, id) {}
+  };
+
+  class SetAttrCountingServer : public FuseServer {
+   public:
+    uint64_t SetAttrCount() const { return setattr_count_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleSetAttr(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_setattr_in* setattr_in) override {
+      setattr_count_.fetch_add(1, std::memory_order_relaxed);
+      return FuseServer::HandleSetAttr(node, in_header, setattr_in);
+    }
+
+   private:
+    std::atomic_uint64_t setattr_count_ = 0;
+  };
+
+  auto server = std::make_shared<SetAttrCountingServer>();
+  std::shared_ptr<Fifo> fifo =
+      server->fs().AddNodeAt<Fifo>(server->fs().RootDir(), "fifo",
+                                   [](uint64_t nodeid) { return std::make_shared<Fifo>(nodeid); });
+  // Include setuid/setgid bits to verify VFS rejects non-regular files before stripping privileges
+  // or checking RLIMIT_FSIZE.
+  fifo->SetPermissions(S_ISUID | S_ISGID | 0666);
+  ASSERT_TRUE(Mount(server));
+
+  struct rlimit old_limit = {};
+  ASSERT_EQ(getrlimit(RLIMIT_FSIZE, &old_limit), 0) << strerror(errno);
+  struct rlimit low_limit = {.rlim_cur = 1024, .rlim_max = old_limit.rlim_max};
+  ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &low_limit), 0) << strerror(errno);
+  auto restore_limit = fit::defer([&] { EXPECT_EQ(setrlimit(RLIMIT_FSIZE, &old_limit), 0); });
+
+  std::string fifo_path = GetMountDir() + "/fifo";
+  EXPECT_EQ(truncate(fifo_path.c_str(), 4096), -1);
+  EXPECT_EQ(errno, EINVAL);
+
+  fbl::unique_fd fd(open(fifo_path.c_str(), O_RDWR | O_NONBLOCK));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  EXPECT_EQ(ftruncate(fd.get(), 4096), -1);
+  EXPECT_EQ(errno, EINVAL);
+
+  EXPECT_EQ(server->SetAttrCount(), 0u);
+}
+
+TEST_F(FuseServerTest, PassthroughFallocate) {
+  class PassthroughFallocateServer : public PassthroughMmapServer {
+   public:
+    void SetBackingFd(std::shared_ptr<Node> node, int fd) {
+      std::lock_guard guard(backing_mu_);
+      backing_fds_[node] = fd;
+    }
+
+    uint64_t FallocateCount() const { return fallocate_count_.load(std::memory_order_relaxed); }
+
+    testing::AssertionResult HandleGetAttr(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_getattr_in* getattr_in) override {
+      {
+        std::lock_guard guard(backing_mu_);
+        auto it = backing_fds_.find(node);
+        if (it != backing_fds_.end()) {
+          struct stat st = {};
+          if (fstat(it->second, &st) == 0) {
+            node->SetSize(static_cast<uint64_t>(st.st_size));
+          }
+        }
+      }
+      return PassthroughMmapServer::HandleGetAttr(node, in_header, getattr_in);
+    }
+
+    testing::AssertionResult HandleFallocate(
+        const std::shared_ptr<Node>& node, const struct fuse_in_header& in_header,
+        const struct fuse_fallocate_in* fallocate_in) override {
+      fallocate_count_.fetch_add(1, std::memory_order_relaxed);
+      int backing_fd = -1;
+      {
+        std::lock_guard guard(backing_mu_);
+        auto it = backing_fds_.find(node);
+        if (it != backing_fds_.end()) {
+          backing_fd = it->second;
+        }
+      }
+      if (backing_fd >= 0) {
+        if (fallocate(backing_fd, static_cast<int>(fallocate_in->mode),
+                      static_cast<off_t>(fallocate_in->offset),
+                      static_cast<off_t>(fallocate_in->length)) != 0) {
+          return WriteDataFreeResponse(in_header, -errno);
+        }
+        return WriteAckResponse(in_header);
+      }
+      return WriteDataFreeResponse(in_header, -ENOSYS);
+    }
+
+   private:
+    std::mutex backing_mu_;
+    std::unordered_map<std::shared_ptr<Node>, int> backing_fds_ __TA_GUARDED(backing_mu_);
+    std::atomic_uint64_t fallocate_count_ = 0;
+  };
+
+  auto server = std::make_shared<PassthroughFallocateServer>();
+  std::shared_ptr<File> pt_file = server->fs().AddFileAtRoot("passthrough_file");
+  ASSERT_TRUE(pt_file);
+  pt_file->SetSize(0);
+  pt_file->SetPermissions(0666);
+  pt_file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+  if (!server->kernel_supports_passthrough()) {
+    GTEST_SKIP() << "FUSE passthrough is not supported by the kernel";
+  }
+
+  char backing_path[] = "/tmp/fuse_falloc_backing_XXXXXX";
+  int backing_fd_raw = mkstemp(backing_path);
+  ASSERT_GE(backing_fd_raw, 0) << strerror(errno);
+  fbl::unique_fd backing_fd(backing_fd_raw);
+  unlink(backing_path);
+
+  int passthrough_id =
+      ioctl(server->fuse_fd().get(), FUSE_DEV_IOC_PASSTHROUGH_OPEN_V2, &backing_fd_raw);
+  ASSERT_GT(passthrough_id, 0) << strerror(errno);
+  server->SetPassthrough(pt_file, static_cast<uint32_t>(passthrough_id));
+  server->SetBackingFd(pt_file, backing_fd.get());
+
+  std::string pt_path = GetMountDir() + "/passthrough_file";
+  fbl::unique_fd pt_client_fd(open(pt_path.c_str(), O_RDWR));
+  ASSERT_TRUE(pt_client_fd.is_valid()) << strerror(errno);
+
+  ASSERT_EQ(fallocate(pt_client_fd.get(), 0, 0, 16384), 0) << strerror(errno);
+  ASSERT_EQ(fallocate(pt_client_fd.get(), FALLOC_FL_KEEP_SIZE, 16384, 8192), 0) << strerror(errno);
+  // fallocate is not passed through; the daemon updates the backing file.
+  EXPECT_EQ(server->FallocateCount(), 2u);
+
+  struct stat backing_st = {};
+  ASSERT_EQ(fstat(backing_fd.get(), &backing_st), 0) << strerror(errno);
+  EXPECT_EQ(backing_st.st_size, 16384);
+
+  struct stat fuse_st = {};
+  ASSERT_EQ(fstat(pt_client_fd.get(), &fuse_st), 0) << strerror(errno);
+  EXPECT_EQ(fuse_st.st_size, 16384);
+}
+
+TEST_F(FuseServerTest, FtruncateSendsFileHandle) {
+  class FtruncateServer : public PassthroughMmapServer {
+   public:
+    void SetRejectSetAttr(bool reject) { reject_setattr_.store(reject, std::memory_order_relaxed); }
+    uint32_t LastValidFlags() const { return last_valid_.load(std::memory_order_relaxed); }
+    uint64_t LastFh() const { return last_fh_.load(std::memory_order_relaxed); }
+
+    testing::AssertionResult HandleSetAttr(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_setattr_in* setattr_in) override {
+      last_valid_.store(setattr_in->valid, std::memory_order_relaxed);
+      last_fh_.store(setattr_in->fh, std::memory_order_relaxed);
+      if (reject_setattr_.load(std::memory_order_relaxed)) {
+        return WriteDataFreeResponse(in_header, -EPERM);
+      }
+      return PassthroughMmapServer::HandleSetAttr(node, in_header, setattr_in);
+    }
+
+   private:
+    std::atomic_bool reject_setattr_ = false;
+    std::atomic_uint32_t last_valid_ = 0;
+    std::atomic_uint64_t last_fh_ = 0;
+  };
+
+  auto server = std::make_shared<FtruncateServer>();
+  std::shared_ptr<File> non_pt_file = server->fs().AddFileAtRoot("non_pt_file");
+  ASSERT_TRUE(non_pt_file);
+  non_pt_file->SetSize(4096);
+  non_pt_file->SetPermissions(0666);
+
+  std::shared_ptr<File> pt_file = server->fs().AddFileAtRoot("pt_file");
+  ASSERT_TRUE(pt_file);
+  pt_file->SetSize(4096);
+  pt_file->SetPermissions(0666);
+
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  // 1. Non-passthrough ftruncate must pass FATTR_SIZE | FATTR_FH and open_out.fh, while
+  // path-based truncate must omit FATTR_FH.
+  std::string non_pt_path = GetMountDir() + "/non_pt_file";
+  fbl::unique_fd non_pt_fd(open(non_pt_path.c_str(), O_RDWR));
+  ASSERT_TRUE(non_pt_fd.is_valid()) << strerror(errno);
+  ASSERT_EQ(ftruncate(non_pt_fd.get(), 1024), 0) << strerror(errno);
+  EXPECT_EQ(server->LastValidFlags() & (FATTR_SIZE | FATTR_FH),
+            static_cast<uint32_t>(FATTR_SIZE | FATTR_FH));
+  EXPECT_GT(server->LastFh(), 0u);
+  ASSERT_EQ(truncate(non_pt_path.c_str(), 2048), 0) << strerror(errno);
+  EXPECT_EQ(server->LastValidFlags() & (FATTR_SIZE | FATTR_FH), static_cast<uint32_t>(FATTR_SIZE));
+
+  if (!server->kernel_supports_passthrough()) {
+    return;
+  }
+
+  // 2. Passthrough ftruncate is sent to the daemon without resizing the backing file directly.
+  char backing_path[] = "/tmp/fuse_ftrunc_backing_XXXXXX";
+  int backing_fd_raw = mkstemp(backing_path);
+  ASSERT_GE(backing_fd_raw, 0) << strerror(errno);
+  fbl::unique_fd backing_fd(backing_fd_raw);
+  unlink(backing_path);
+  ASSERT_EQ(ftruncate(backing_fd.get(), 4096), 0) << strerror(errno);
+
+  int passthrough_id =
+      ioctl(server->fuse_fd().get(), FUSE_DEV_IOC_PASSTHROUGH_OPEN_V2, &backing_fd_raw);
+  ASSERT_GT(passthrough_id, 0) << strerror(errno);
+  server->SetPassthrough(pt_file, static_cast<uint32_t>(passthrough_id));
+
+  std::string pt_path = GetMountDir() + "/pt_file";
+  fbl::unique_fd pt_fd(open(pt_path.c_str(), O_RDWR));
+  ASSERT_TRUE(pt_fd.is_valid()) << strerror(errno);
+
+  server->SetRejectSetAttr(true);
+  EXPECT_EQ(ftruncate(pt_fd.get(), 0), -1);
+  EXPECT_EQ(errno, EPERM);
+  struct stat backing_st = {};
+  ASSERT_EQ(fstat(backing_fd.get(), &backing_st), 0) << strerror(errno);
+  EXPECT_EQ(backing_st.st_size, 4096);
+
+  server->SetRejectSetAttr(false);
+  ASSERT_EQ(ftruncate(pt_fd.get(), 512), 0) << strerror(errno);
+  EXPECT_EQ(server->LastValidFlags() & (FATTR_SIZE | FATTR_FH),
+            static_cast<uint32_t>(FATTR_SIZE | FATTR_FH));
+  ASSERT_EQ(fstat(backing_fd.get(), &backing_st), 0) << strerror(errno);
+  EXPECT_EQ(backing_st.st_size, 4096);
 }

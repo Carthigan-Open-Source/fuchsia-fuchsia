@@ -1089,9 +1089,6 @@
                 "FuseTest.CloneToConnectedDeviceFails",
                 "FuseTest.CloneFromUnconnectedDeviceFails",
 
-                // TODO(https://fxbug.dev/322875414): Implement FUSE fallocate.
-                "FuseTest.Fallocate",
-
                 // partial usercopy
                 "WriteTest.PartialWriteSIGSEGV",
                 "WriteTest.PartialWriteSIGBUS",
