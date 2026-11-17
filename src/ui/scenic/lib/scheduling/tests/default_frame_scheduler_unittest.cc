@@ -971,6 +971,30 @@ TEST_F(FrameSchedulerTest, ScheduleAsapWithZeroTime_ShouldScheduleASAP) {
 }
 
 TEST_F(FrameSchedulerTest,
+       ScheduleAsap_FutureAsapUpdateOnOtherSession_ShouldNotForceImmediateWakeupForNormalSession) {
+  constexpr SessionId kAsapSessionId = 1;
+  constexpr SessionId kNormalSessionId = 2;
+  const zx::duration vsync_interval = vsync_timing_->vsync_interval();
+
+  // Session 1 schedules a future ASAP update (5 VSyncs out).
+  // Session 2 schedules a normal (non-ASAP) update for the next VSync.
+  ScheduleUpdate(kAsapSessionId, Now() + vsync_interval * 5, /*squashable=*/true,
+                 /*schedule_asap=*/true);
+  ScheduleUpdate(kNormalSessionId, Now() + vsync_interval, /*squashable=*/true,
+                 /*schedule_asap=*/false);
+
+  // Session 2's normal update should wait for its predicted latch point, not wake immediately at
+  // `Now() = 0` due to Session 1's `schedule_asap` flag.
+  RunLoopUntilIdle();
+  EXPECT_EQ(update_sessions_call_count_, 0u);
+  EXPECT_FALSE(frame_presented_callback_.has_value());
+
+  RunLoopUntil(Now() + vsync_interval);
+  EXPECT_EQ(update_sessions_call_count_, 1u);
+  EXPECT_TRUE(frame_presented_callback_.has_value());
+}
+
+TEST_F(FrameSchedulerTest,
        ScheduleAsap_FutureTargetAt60FpsOn120HzDisplay_WakesAfterPrecedingVsyncWithoutEarlyPresent) {
   class TrackingFramePredictor : public FramePredictor {
    public:

@@ -98,8 +98,8 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // If `schedule_asp` is given, immediately starts the render.
   void RequestFrame(zx::time requested_presentation_time, bool schedule_asap);
 
-  // Check if there are pending updates, and if there are then find the lowest next requested
-  // presentation time among all sessions and use it to request another frame.
+  // Check if there are pending updates across updatable sessions, and if so request a frame for
+  // whichever session's next update requires the earliest wakeup.
   void HandleNextFrameRequest();
 
   // Update the global scene and then draw it... maybe.  There are multiple reasons why this might

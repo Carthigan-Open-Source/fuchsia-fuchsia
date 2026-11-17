@@ -10,6 +10,7 @@
 #include <lib/trace/event.h>
 
 #include <algorithm>
+#include <tuple>
 
 #include "src/ui/scenic/lib/utils/logging.h"
 
@@ -147,9 +148,13 @@ void DefaultFrameScheduler::RequestFrame(zx::time requested_presentation_time, b
                          << "  wakeup=" << new_wakeup_time.get();
   }
 
-  // If there is no render waiting we should schedule a frame. Likewise, if newly predicted wake up
-  // time is earlier than the current one then we need to reschedule the next wake-up.
-  if (!frame_render_task_.is_pending() || new_wakeup_time < wakeup_time_) {
+  // If there is no render waiting we should schedule a frame. Likewise, if the newly predicted
+  // wake up time is earlier than the current one, or wakes at the same time (e.g. `now`) for an
+  // earlier target VSync, we need to reschedule so `next_target_presentation_time_` does not stay
+  // pointed at a later VSync and prematurely collect future updates.
+  if (!frame_render_task_.is_pending() ||
+      std::tie(new_wakeup_time, new_target_presentation_time) <
+          std::tie(wakeup_time_, next_target_presentation_time_)) {
     frame_render_task_.Cancel();
 
     next_target_presentation_time_ = new_target_presentation_time;
@@ -159,24 +164,38 @@ void DefaultFrameScheduler::RequestFrame(zx::time requested_presentation_time, b
 }
 
 void DefaultFrameScheduler::HandleNextFrameRequest() {
-  // Finds and requests a frame for the lowest `requested_presentation_time` across all sessions'
-  // next update.
-  if (!pending_present_requests_.empty()) {
-    SessionId last_session = scheduling::kInvalidSessionId;
-    zx::time next_min_time = zx::time(std::numeric_limits<zx_time_t>::max());
-    bool schedule_asap = false;
-    for (const auto& [id_pair, request] : pending_present_requests_) {
-      if (id_pair.session_id != last_session &&
-          !sessions_with_unsquashable_updates_pending_presentation_.contains(id_pair.session_id)) {
-        last_session = id_pair.session_id;
-        next_min_time = std::min(next_min_time, request.requested_presentation_time);
-        schedule_asap |= request.schedule_asap;
-      }
+  // ASAP and normal sessions map `requested_presentation_time` to `(wakeup_time, target_time)` via
+  // different rules: e.g., a normal `Present(0)` sleeps until its predicted latch point, whereas a
+  // future ASAP `Present(V5)` wakes after `V4`. Merging both into a single `min(requested_time)`
+  // and OR-ing `schedule_asap` would let a future ASAP request on one session force an immediate
+  // `now` wakeup for another session's normal request.
+  //
+  // Within ASAP sessions alone and within normal sessions alone, `(wakeup_time, target_time)` is
+  // monotonic in `requested_presentation_time`, so we only need the minimum timestamp from the head
+  // (`PresentId`-earliest) updatable request of each group.
+  SessionId last_session = scheduling::kInvalidSessionId;
+  zx::time min_asap_time = zx::time::infinite();
+  zx::time min_normal_time = zx::time::infinite();
+  for (const auto& [id_pair, request] : pending_present_requests_) {
+    // `pending_present_requests_` is sorted by `(session_id, present_id)`, so the first entry seen
+    // for each session is its next present in order. Skip sessions blocked on an in-flight
+    // unsquashable present.
+    if (id_pair.session_id != last_session &&
+        !sessions_with_unsquashable_updates_pending_presentation_.contains(id_pair.session_id)) {
+      last_session = id_pair.session_id;
+      zx::time& min_time = request.schedule_asap ? min_asap_time : min_normal_time;
+      min_time = std::min(min_time, request.requested_presentation_time);
     }
+  }
 
-    if (next_min_time.get() != std::numeric_limits<zx_time_t>::max()) {
-      RequestFrame(next_min_time, /*schedule_asap=*/schedule_asap);
-    }
+  // `RequestFrame` retains whichever call produces the earlier `(wakeup_time, target_time)`. Submit
+  // ASAP first so the common immediate (`wakeup = now`) case avoids canceling and re-posting
+  // `frame_render_task_` when a normal session is also pending.
+  if (min_asap_time < zx::time::infinite()) {
+    RequestFrame(min_asap_time, /*schedule_asap=*/true);
+  }
+  if (min_normal_time < zx::time::infinite()) {
+    RequestFrame(min_normal_time, /*schedule_asap=*/false);
   }
 }
 
