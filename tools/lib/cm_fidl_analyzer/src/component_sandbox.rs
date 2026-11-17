@@ -292,13 +292,17 @@ pub fn build_capability_sourced_capabilities_dictionary(
     let output = Dictionary::new();
     for capability in &decl.capabilities {
         if let cm_rust::CapabilityDecl::Storage(storage_decl) = capability {
-            let router = new_debug_only_specific_router::<Connector>(CapabilitySource::Capability(
-                CapabilityToCapabilitySource {
+            let router: Capability = new_debug_only_specific_router::<Connector>(
+                CapabilitySource::Capability(CapabilityToCapabilitySource {
                     source_capability: ComponentCapability::Storage(storage_decl.clone()),
                     moniker: component.moniker().clone(),
-                },
-            ));
-            output.insert_capability(&storage_decl.name, Capability::ConnectorRouter(router));
+                }),
+            )
+            .into();
+            let inner_dict = Dictionary::new();
+            inner_dict.insert("fuchsia.component.StorageAdmin".parse().unwrap(), router.clone());
+            inner_dict.insert("fuchsia.sys2.StorageAdmin".parse().unwrap(), router);
+            output.insert_capability(&storage_decl.name, Capability::Dictionary(inner_dict));
         }
     }
     output
