@@ -202,29 +202,6 @@ impl UsbDeviceManager {
     }
 }
 
-async fn run_in_kernel_task_async<F, R>(
-    kernel: &Kernel,
-    debug_name: &'static str,
-    f: F,
-) -> Result<R, Errno>
-where
-    F: FnOnce(&CurrentTask) -> R + Send + 'static,
-    R: Send + 'static,
-{
-    let closure = move |current_task: &CurrentTask| {
-        current_task.override_creds(
-            starnix_core::security::creds_start_internal_operation(current_task),
-            || f(current_task),
-        )
-    };
-    let (result_fut, req) = SpawnRequestBuilder::new()
-        .with_debug_name(debug_name)
-        .with_sync_closure(closure)
-        .build_with_async_result();
-    kernel.kthreads.spawner().spawn_from_request(req);
-    result_fut.await
-}
-
 pub fn usbfs_init(kernel: &Arc<Kernel>) -> Result<UsbDeviceManager, Errno> {
     let registry = &kernel.device_registry;
 
@@ -391,10 +368,9 @@ async fn watch_usb_devices_from_service(
                         let mut event_stream = proxy_for_close.take_event_stream();
                         let _ = event_stream.try_next().await;
                         active_hw_ids_for_close.lock().remove(&hw_device_id);
-                        let _ = run_in_kernel_task_async(
-                            &kernel_for_close,
-                            "usbfs-device-disconnect",
-                            move |current_task| {
+                        let req = SpawnRequestBuilder::new()
+                            .with_debug_name("usbfs-device-disconnect")
+                            .with_sync_closure(move |current_task| {
                                 if manager_for_close
                                     .remove_device(current_task, registered_device)
                                     .is_ok()
@@ -404,9 +380,9 @@ async fn watch_usb_devices_from_service(
                                         assigned_dev_num
                                     );
                                 }
-                            },
-                        )
-                        .await;
+                            })
+                            .build();
+                        kernel_for_close.kthreads.spawner().spawn_from_request(req);
                     },
                     "usbfs-device-lifecycle",
                 );
