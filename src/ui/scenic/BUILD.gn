@@ -47,6 +47,8 @@ group("tests") {
   ]
 
   if (current_cpu == "arm64") {
+    # Intentionally limited to boards where hardware display capture runs
+    # stably; see the comment on the package definitions below.
     public_deps += [
       ":flatland_display_compositor_pixeltests_astro",
       ":flatland_display_compositor_pixeltests_sherlock",
@@ -129,10 +131,10 @@ fuchsia_unittest_package("flatland_buffers_unittests") {
 #  - The package only runs in that board's 'environment' in infra due to the
 #    specification of the matching environment in the test package's 'environments' param.
 #
-# To add support for a new board:
-#  1.  The test binary needs to have support for the new board added
-#  2.  A new cml file and test package that passes the argument for that board
-#      needs to be added here, and to the set of tests that are run.
+# Do not add new boards (such as Nelson) here. Although other display engines
+# also support display capture, hardware readback is flaky on other boards even
+# with board-specific comparison workarounds. We intentionally only run these
+# tests on Astro, Sherlock and VIM3 where they are known to be stable.
 #
 # When running locally, run only the package for the board under test (e.g.
 # `fx test flatland_display_compositor_pixeltests_vim3`). Running all of them
