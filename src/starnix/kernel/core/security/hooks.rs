@@ -37,9 +37,9 @@
 
 use super::selinux_hooks::audit::Auditable;
 use super::{
-    BpfMapState, BpfProgState, FileObjectState, FileSystemState, KernelState, NonPrivateDirEntry,
-    NonPrivateFsNode, NonPrivateSocket, NonPrivateSocketFile, PerfEventState, SecurityContextToken,
-    common_cap, selinux_hooks, yama,
+    BpfMapState, BpfProgState, CurrentTaskState, FileObjectState, FileSystemState, KernelState,
+    NonPrivateDirEntry, NonPrivateFsNode, NonPrivateSocket, NonPrivateSocketFile, PerfEventState,
+    SecurityContextToken, common_cap, selinux_hooks, yama,
 };
 use crate::mm::{Mapping, MappingOptions, ProtectionFlags};
 use crate::perf::PerfEventFile;
@@ -1091,6 +1091,13 @@ pub fn check_fs_node_setattr_access(
 pub fn task_alloc_for_kernel() -> TaskAttrs {
     track_hook_duration!("security.hooks.task_alloc_for_kernel");
     TaskAttrs::for_kernel()
+}
+
+/// Returns per-thread security state for a child task cloned from `current_task`.
+/// Corresponds to the per-task state allocation portion of the `task_alloc()` LSM hook.
+pub fn task_alloc_current_state(current_task: &CurrentTask) -> CurrentTaskState {
+    track_hook_duration!("security.hooks.task_alloc_current_state");
+    CurrentTaskState { state: selinux_hooks::task::task_alloc_current_state(current_task) }
 }
 
 /// Labels an [`crate::vfs::FsNode`], by attaching a pseudo-label to the `fs_node`, which allows
@@ -2716,6 +2723,43 @@ mod tests {
             assert_eq!(check_task_create_access(current_task), error!(EACCES));
             security_server.set_enforcing(false);
             assert_eq!(check_task_create_access(current_task), Ok(()));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn clone_task_copies_parent_local_cache() {
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            let lookups_before = security_server.avc_cache_stats().lookups;
+            assert_eq!(check_task_create_access(current_task), error!(EACCES));
+            let lookups_after_parent = security_server.avc_cache_stats().lookups;
+            assert!(lookups_after_parent > lookups_before);
+
+            let child = current_task.clone_task_for_test(0, None);
+            let lookups_before_child = security_server.avc_cache_stats().lookups;
+            assert_eq!(check_task_create_access(&child), error!(EACCES));
+            assert_eq!(security_server.avc_cache_stats().lookups, lookups_before_child);
+
+            testing::mutate_attrs_for_test(&child, |attrs| {
+                attrs.current_sid = security_server
+                    .security_context_to_sid(b"u:object_r:fork_yes_t:s0".into())
+                    .expect("invalid security context");
+            });
+            assert_eq!(check_task_create_access(&child), Ok(()));
+            assert!(security_server.avc_cache_stats().lookups > lookups_before_child);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn create_task_starts_with_cold_local_cache() {
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            assert_eq!(check_task_create_access(current_task), error!(EACCES));
+
+            let fresh_task = create_task(&current_task.kernel(), "fresh-task");
+            let lookups_before = security_server.avc_cache_stats().lookups;
+            assert_eq!(check_task_create_access(&fresh_task), error!(EACCES));
+            assert!(security_server.avc_cache_stats().lookups > lookups_before);
         })
         .await;
     }

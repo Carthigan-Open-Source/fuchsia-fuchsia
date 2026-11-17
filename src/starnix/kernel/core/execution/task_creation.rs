@@ -349,6 +349,7 @@ where
             default_timerslack,
         ),
         thread_state: Default::default(),
+        security_state: Default::default(),
     };
     release_on_error!(builder, {
         builder.thread_group().add(Arc::clone(&builder.task))?;

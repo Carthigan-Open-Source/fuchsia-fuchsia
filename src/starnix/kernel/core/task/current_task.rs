@@ -76,11 +76,13 @@ pub struct TaskBuilder {
     pub task: Arc<Task>,
 
     pub thread_state: ThreadState<HeapRegs>,
+
+    pub security_state: security::CurrentTaskState,
 }
 
 impl TaskBuilder {
     pub fn new(task: Arc<Task>) -> Self {
-        Self { task, thread_state: Default::default() }
+        Self { task, thread_state: Default::default(), security_state: Default::default() }
     }
 
     #[inline(always)]
@@ -91,7 +93,7 @@ impl TaskBuilder {
 
 impl From<TaskBuilder> for CurrentTask {
     fn from(builder: TaskBuilder) -> Self {
-        Self::new(builder.task, builder.thread_state.into())
+        Self::new(builder.task, builder.thread_state.into(), builder.security_state)
     }
 }
 
@@ -100,7 +102,7 @@ impl Releasable for TaskBuilder {
 
     fn release<'a>(self, _context: Self::Context<'a>) {
         // Build a temporary CurrentTask to run release actions that require ThreadState.
-        let current_task = CurrentTask::new(self.task, self.thread_state.into());
+        let current_task = CurrentTask::from(self);
         current_task.exit();
     }
 }
@@ -203,7 +205,11 @@ impl fmt::Debug for CurrentTask {
 }
 
 impl CurrentTask {
-    pub fn new(task: Arc<Task>, thread_state: ThreadState<RegisterStorageEnum>) -> Self {
+    pub fn new(
+        task: Arc<Task>,
+        thread_state: ThreadState<RegisterStorageEnum>,
+        security_state: security::CurrentTaskState,
+    ) -> Self {
         let current_creds = RefCell::new(CurrentCreds::Cached(task.clone_creds()));
         let running_state = task.running_state().expect("CurrentTask must have TaskRunningState");
         let files = running_state.files().expect("CurrentTask must have FdTable");
@@ -215,7 +221,7 @@ impl CurrentTask {
             files: RefCell::new(Some(files)),
             mm,
             current_creds,
-            security_state: Default::default(),
+            security_state,
             _local_marker: Default::default(),
         }
     }
@@ -1913,6 +1919,7 @@ impl CurrentTask {
             robust_list_head,
             timerslack_ns,
         ));
+        child.security_state = security::task_alloc_current_state(self);
         let parent_cpuset_path = self.read().cpuset_path.clone();
         child.task.write().cpuset_path = parent_cpuset_path;
 

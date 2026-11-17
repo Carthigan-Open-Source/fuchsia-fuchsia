@@ -3,10 +3,11 @@
 // found in the LICENSE file.
 
 use crate::security::selinux_hooks::{
-    CommonFsNodePermission, FileClass, KernelPermission, NonPrivateFsNode, PermissionCheck,
-    ProcessPermission, build_permission_check, check_permission, check_self_permission,
-    common_fs_node_permissions_from_flags, current_task_state, fs_node_effective_sid_and_class,
-    fs_node_ensure_class, has_file_permissions, is_internal_operation, task_consistent_attrs,
+    CommonFsNodePermission, CurrentTaskState, FileClass, KernelPermission, NonPrivateFsNode,
+    PermissionCheck, ProcessPermission, build_permission_check, check_permission,
+    check_self_permission, common_fs_node_permissions_from_flags, current_task_state,
+    fs_node_effective_sid_and_class, fs_node_ensure_class, has_file_permissions,
+    is_internal_operation, task_consistent_attrs,
 };
 use crate::security::{Auditable, ProcAttr};
 use crate::task::loader::ResolvedProgram;
@@ -228,6 +229,15 @@ pub(in crate::security) fn task_alloc_from_context(
             .map_err(|e| errno!(EINVAL, format!("{:?}", e)))?
     };
     Ok(TaskAttrs::for_transition(sid, InitialSid::Kernel.into()))
+}
+
+/// Returns per-thread security state for a child task cloned from `current_task`.
+pub(in crate::security) fn task_alloc_current_state(
+    current_task: &CurrentTask,
+) -> CurrentTaskState {
+    // Clone the parent's per-thread cache so newly cloned threads and forked children start
+    // with a copy of the parent's warm cache.
+    current_task.security_state.state.clone()
 }
 
 /// Checks if creating a task is allowed.
