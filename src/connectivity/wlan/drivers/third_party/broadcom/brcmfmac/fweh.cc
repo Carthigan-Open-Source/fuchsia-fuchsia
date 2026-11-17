@@ -421,7 +421,11 @@ void brcmf_fweh_detach(struct brcmf_pub* drvr) {
   if (ifp) {
     /* clear all events */
     memset(eventmask, 0, BRCMF_EVENTING_MASK_LEN);
-    (void)brcmf_fil_iovar_data_set(ifp, "event_msgs", eventmask, BRCMF_EVENTING_MASK_LEN, nullptr);
+    zx_status_t status =
+        brcmf_fil_iovar_data_set(ifp, "event_msgs", eventmask, BRCMF_EVENTING_MASK_LEN, nullptr);
+    if (status != ZX_OK) {
+      BRCMF_DBG(FIL, "Failed to clear event_msgs on detach: %s", zx_status_get_string(status));
+    }
   }
   /* cancel the worker */
   fweh->event_work.Cancel();

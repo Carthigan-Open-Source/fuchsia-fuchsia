@@ -4811,7 +4811,10 @@ static void brcmf_update_ht_cap(struct brcmf_if* ifp,
 
   // Rx STBC
   uint32_t rx_stbc = 0;
-  (void)brcmf_fil_iovar_int_get(ifp, "stbc_rx", &rx_stbc, nullptr);
+  if (zx_status_t status = brcmf_fil_iovar_int_get(ifp, "stbc_rx", &rx_stbc, nullptr);
+      status != ZX_OK) {
+    BRCMF_DBG(FIL, "Failed to get iovar stbc_rx: %s", zx_status_get_string(status));
+  }
   ht_caps->ht_cap_info.set_rx_stbc(rx_stbc & 0x3);
 
   // Tx STBC
@@ -4889,12 +4892,20 @@ static void brcmf_update_vht_cap(struct brcmf_if* ifp,
   zx_status_t status;
   status = brcmf_fil_iovar_int_get(ifp, "txbf_bfe_cap_hw", &txbf_bfe_cap, nullptr);
   if (status != ZX_OK) {
-    (void)brcmf_fil_iovar_int_get(ifp, "txbf_bfe_cap", &txbf_bfe_cap, nullptr);
+    status = brcmf_fil_iovar_int_get(ifp, "txbf_bfe_cap", &txbf_bfe_cap, nullptr);
+    if (status != ZX_OK) {
+      BRCMF_DBG(FIL, "Failed to get fallback iovar txbf_bfe_cap: %s",
+                zx_status_get_string(status));
+    }
   }
   status = brcmf_fil_iovar_int_get(ifp, "txbf_bfr_cap_hw", &txbf_bfr_cap, nullptr);
   if (status != ZX_OK) {
     BRCMF_DBG(FIL, "Failed to get iovar txbf_bfr_cap_hw. Falling back to txbf_bfr_cap.");
-    (void)brcmf_fil_iovar_int_get(ifp, "txbf_bfr_cap", &txbf_bfr_cap, nullptr);
+    status = brcmf_fil_iovar_int_get(ifp, "txbf_bfr_cap", &txbf_bfr_cap, nullptr);
+    if (status != ZX_OK) {
+      BRCMF_DBG(FIL, "Failed to get fallback iovar txbf_bfr_cap: %s",
+                zx_status_get_string(status));
+    }
   }
 
   if (txbf_bfe_cap & BRCMF_TXBF_SU_BFE_CAP) {
@@ -4915,7 +4926,10 @@ static void brcmf_update_vht_cap(struct brcmf_if* ifp,
   // provides capability info regardless of current operating state.
   status = brcmf_fil_iovar_int_get(ifp, "txstreams_cap", &txstreams, nullptr);
   if (status != ZX_OK) {
-    (void)brcmf_fil_iovar_int_get(ifp, "txstreams", &txstreams, nullptr);
+    status = brcmf_fil_iovar_int_get(ifp, "txstreams", &txstreams, nullptr);
+    if (status != ZX_OK) {
+      BRCMF_DBG(FIL, "Failed to get fallback iovar txstreams: %s", zx_status_get_string(status));
+    }
   }
   // The num_sounding VHT capability (the maximum number of spatial streams during beamforming) is
   // represented by 3 bits, therefore it's limited to values 0 through 7. The value is the number of
@@ -5187,7 +5201,10 @@ void brcmf_if_query(net_device* ndev, fuchsia_wlan_fullmac::WlanFullmacImplQuery
   vhtmode = 0;
   rxchain = 0;
   nchain = 0;
-  (void)brcmf_fil_iovar_int_get(ifp, "vhtmode", &vhtmode, nullptr);
+  status = brcmf_fil_iovar_int_get(ifp, "vhtmode", &vhtmode, nullptr);
+  if (status != ZX_OK) {
+    BRCMF_DBG(FIL, "Failed to get iovar vhtmode: %s", zx_status_get_string(status));
+  }
   status = brcmf_fil_iovar_int_get(ifp, "nmode", &nmode, &fw_err);
   if (status != ZX_OK) {
     BRCMF_ERR("nmode error: %s, fw err %s. Assuming both HT mode and VHT mode are not available.",
@@ -5203,7 +5220,10 @@ void brcmf_if_query(net_device* ndev, fuchsia_wlan_fullmac::WlanFullmacImplQuery
 
   // LDPC support, applies to both HT and VHT
   ldpc_cap = 0;
-  (void)brcmf_fil_iovar_int_get(ifp, "ldpc_cap", &ldpc_cap, nullptr);
+  status = brcmf_fil_iovar_int_get(ifp, "ldpc_cap", &ldpc_cap, nullptr);
+  if (status != ZX_OK) {
+    BRCMF_DBG(FIL, "Failed to get iovar ldpc_cap: %s", zx_status_get_string(status));
+  }
 
   // Max AMPDU length
   max_ampdu_len_exp = 0;
