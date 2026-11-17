@@ -2673,11 +2673,26 @@ mod tests {
             fasync::Timer::new(std::time::Duration::from_millis(5)).await;
         }
 
-        // A 384 KiB `vmo.read()` triggers a single page request spanning multiple pages.
-        // Chunk 1 (0..128 KiB) is valid, Chunk 2 (128..256 KiB) is corrupted, and Chunk 3 is not
-        // delivered because delivery stops on verification failure.
-        // Verify that when Chunk 2 fails verification, the page request fails and
-        // `vmo.read()` returns `IO_DATA_INTEGRITY`.
+        fn deliver_chunk(
+            sender: &mut SyncSender<RawDeliveryCommand>,
+            data: &[u8],
+            target_offset: u64,
+        ) {
+            let mut payload = sender.reserve_payload(data.len()).expect("reserve_payload failed");
+            payload.data().copy_from_slice(data);
+            let raw_cmd: RawDeliveryCommand = DeliveryCommand::Data {
+                key: TEST_VMO_KEY,
+                offset: payload.offset(),
+                length: data.len() as u32,
+                target_offset,
+            }
+            .into();
+            payload.commit(raw_cmd).expect("commit failed");
+        }
+
+        // A 384 KiB `vmo.read()` triggers a single page request spanning three chunks.
+        // Chunk 1 (0..128 KiB) is valid, Chunk 2 (128..256 KiB) is corrupted, and Chunk 3
+        // (256..384 KiB) is valid. Verify that `vmo.read()` fails with `IO_DATA_INTEGRITY`.
         let reader = spawn_reader_expect_error(
             &paged_vmo,
             0,
@@ -2687,44 +2702,70 @@ mod tests {
         env.wait_for_page_request(0..blob_size);
 
         // Deliver Chunk 1 (0..128 KiB) valid.
-        let valid_chunk1 = &env.blob_data[..read_alignment];
-        let mut payload =
-            sender.reserve_payload(valid_chunk1.len()).expect("reserve_payload failed");
-        payload.data().copy_from_slice(valid_chunk1);
-        let raw_cmd: RawDeliveryCommand = DeliveryCommand::Data {
-            key: TEST_VMO_KEY,
-            offset: payload.offset(),
-            length: valid_chunk1.len() as u32,
-            target_offset: 0,
-        }
-        .into();
-        payload.commit(raw_cmd).expect("commit failed");
+        deliver_chunk(&mut sender, &env.blob_data[..read_alignment], 0);
 
-        // Wait for the first chunk to be supplied so the kernel advances the request's
-        // `wake_offset_` to the second chunk before `ZX_PAGER_OP_FAIL` is issued on it.
+        // Wait for Chunk 1 to commit before queueing Chunk 2 so `UnverifiedPages::next_chunk`
+        // does not coalesce Chunk 1 + Chunk 2 into a single failed verification batch.
         while blob.vmo.info().expect("vmo info failed").committed_bytes < read_alignment as u64 {
             fasync::Timer::new(std::time::Duration::from_millis(5)).await;
         }
 
-        // Deliver Chunk 2 (128..256 KiB) corrupted.
+        // Deliver corrupted Chunk 2 (128..256 KiB) and valid Chunk 3 (256..384 KiB).
+        // If Chunk 2's `fail_pages` arrives before the reader thread consumes Chunk 1's `ZX_OK`
+        // wakeup, the kernel drops `IO_DATA_INTEGRITY` instead of overwriting `ZX_OK`.
+        // Delivering Chunk 3 is required to close the initial `[0..384 KiB)` request; otherwise
+        // the reader would re-wait on the still-open request forever instead of retrying Chunk 2.
         let mut corrupted_chunk2 = env.blob_data[read_alignment..read_alignment * 2].to_vec();
         corrupted_chunk2[0] ^= 0xFF;
-        let mut payload =
-            sender.reserve_payload(corrupted_chunk2.len()).expect("reserve_payload failed");
-        payload.data().copy_from_slice(&corrupted_chunk2);
-        let raw_cmd: RawDeliveryCommand = DeliveryCommand::Data {
-            key: TEST_VMO_KEY,
-            offset: payload.offset(),
-            length: corrupted_chunk2.len() as u32,
-            target_offset: read_alignment as u64,
-        }
-        .into();
-        payload.commit(raw_cmd).expect("commit failed");
+        let valid_chunk3 = env.blob_data[read_alignment * 2..].to_vec();
+        deliver_chunk(&mut sender, &corrupted_chunk2, read_alignment as u64);
+        deliver_chunk(&mut sender, &valid_chunk3, (read_alignment * 2) as u64);
 
-        // Don't deliver chunk 3 since chunk 2 failed.
+        // Act as a minimal block-driver pager loop (like `mapping::Files::run_pager_loop`).
+        // When Chunk 2's error is dropped as above, the reader consumes Chunk 1's `ZX_OK`, sees
+        // `[0..384 KiB)` closed, and emits a retry `ZX_PAGER_VMO_READ` starting at Chunk 2; this
+        // loop answers that retry until `vmo.read()` finishes.
+        let port = env
+            .pager_and_verifier
+            .cache
+            .port
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .expect("duplicate port handle failed");
+        let responder = std::thread::spawn(move || {
+            loop {
+                let packet = port.wait(zx::MonotonicInstant::INFINITE).expect("port wait failed");
+                match packet.contents() {
+                    zx::PacketContents::User(_) => break,
+                    zx::PacketContents::Pager(pager_packet)
+                        if pager_packet.command() == ZX_PAGER_VMO_READ =>
+                    {
+                        assert_eq!(packet.key(), TEST_VMO_KEY);
+                        let range = pager_packet.range();
+                        assert!(
+                            range == (read_alignment as u64..(read_alignment * 2) as u64)
+                                || range == (read_alignment as u64..blob_size),
+                            "unexpected retry page request range: {range:?}"
+                        );
+                        deliver_chunk(&mut sender, &corrupted_chunk2, read_alignment as u64);
+                        if range.end > (read_alignment * 2) as u64 {
+                            deliver_chunk(&mut sender, &valid_chunk3, (read_alignment * 2) as u64);
+                        }
+                    }
+                    other => panic!("unexpected port packet: {other:?}"),
+                }
+            }
+        });
 
         // The `vmo.read()` must fail with IO_DATA_INTEGRITY.
         reader.wait_and_verify().await;
+
+        // Wake `responder` out of `port.wait` and join it before `drop(paged_vmo)`.
+        env.pager_and_verifier
+            .cache
+            .port
+            .queue(&zx::Packet::from_user_packet(0, 0, zx::UserPacket::default()))
+            .expect("queue shutdown packet failed");
+        responder.join().expect("responder thread panicked");
 
         drop(paged_vmo);
         env.teardown().await;
