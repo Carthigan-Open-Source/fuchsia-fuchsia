@@ -4398,7 +4398,16 @@ LogicalBufferCollection::GenerateUnpopulatedBufferCollectionInfo(
       // color_space.type is a valid value.
       min_image.color_space() = image_format_constraints.color_spaces()->at(0);
 
-      uint64_t image_min_size_bytes = ImageFormatImageSize(min_image);
+      uint64_t image_min_size_bytes = 0;
+      if (!ImageFormatImageSizeChecked(min_image).AssignIfValid(&image_min_size_bytes)) {
+        LogError(FROM_HERE,
+                 "ImageFormatImageSizeChecked() failed for pixel_format=%u modifier=0x%" PRIx64
+                 " size={%u, %u} bytes_per_row=%u",
+                 fidl::ToUnderlying(*min_image.pixel_format()),
+                 fidl::ToUnderlying(*min_image.pixel_format_modifier()), min_image.size()->width(),
+                 min_image.size()->height(), *min_image.bytes_per_row());
+        return fpromise::error(ZX_ERR_NOT_SUPPORTED);
+      }
 
       if (image_min_size_bytes > min_size_bytes) {
         if (image_min_size_bytes > max_size_bytes) {

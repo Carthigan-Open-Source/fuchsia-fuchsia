@@ -8910,6 +8910,59 @@ TEST(Sysmem, SizeAlignmentFlowsToMinSizeAndMinBytesPerRow) {
   ASSERT_EQ(16 * 4, *allocated_image_constraints->min_bytes_per_row());
 }
 
+TEST(Sysmem, TiledAndTeImageSizeOverflowFailsCleanly) {
+  constexpr uint32_t kXTileRowBytes = 512;
+  constexpr uint32_t kPvric16x4RowBytes = 64;
+  constexpr uint32_t kNearMaxHeight = 0xFFFFFFFEu;
+
+  struct Case {
+    fuchsia_images2::PixelFormatModifier modifier;
+    fuchsia_math::SizeU min_size;
+    uint32_t min_bytes_per_row;
+  };
+  const Case kCases[] = {
+      // 64-row ARM transaction-elimination tile height alignment overflows uint32_t.
+      {fuchsia_images2::PixelFormatModifier::kArmLinearTe, {1, kNearMaxHeight}, 4},
+      // 8-row Intel X-tile height alignment overflows uint32_t.
+      {fuchsia_images2::PixelFormatModifier::kIntelI915XTiled, {1, kNearMaxHeight}, kXTileRowBytes},
+      // Intel 32-bit width_in_tiles * height_in_tiles * 4096 overflows uint32_t while
+      // width * height == 2^30 <= UINT32_MAX.
+      {fuchsia_images2::PixelFormatModifier::kIntelI915XTiled, {32768, 32768}, 32768 * 4},
+      // 4-row PVRIC 16x4 tile height alignment overflows uint32_t.
+      {fuchsia_images2::PixelFormatModifier::kPvrFbcdc16X4V14,
+       {1, kNearMaxHeight},
+       kPvric16x4RowBytes},
+  };
+
+  for (size_t i = 0; i < std::size(kCases); ++i) {
+    const auto& test_case = kCases[i];
+    auto collection = make_single_participant_collection_v2();
+    ASSERT_OK(collection);
+    fuchsia_sysmem2::BufferCollectionSetConstraintsRequest set_constraints;
+    auto& constraints = set_constraints.constraints().emplace();
+    constraints.usage().emplace().cpu() = fuchsia_sysmem2::kCpuUsageRead;
+    constraints.min_buffer_count() = 1;
+    auto& image_constraints = constraints.image_format_constraints().emplace().emplace_back();
+    image_constraints.pixel_format() = fuchsia_images2::PixelFormat::kR8G8B8A8;
+    image_constraints.pixel_format_modifier() = test_case.modifier;
+    image_constraints.min_size() = test_case.min_size;
+    image_constraints.min_bytes_per_row() = test_case.min_bytes_per_row;
+    image_constraints.color_spaces().emplace().emplace_back(fuchsia_images2::ColorSpace::kSrgb);
+
+    auto set_constraints_result = collection->SetConstraints(std::move(set_constraints));
+    ASSERT_TRUE(set_constraints_result.is_ok());
+    auto wait_result = collection->WaitForAllBuffersAllocated();
+    ASSERT_FALSE(wait_result.is_ok(),
+                 "case %zu: modifier=0x%" PRIx64 " min_size={%u, %u} min_bytes_per_row=%u", i,
+                 fidl::ToUnderlying(test_case.modifier), test_case.min_size.width(),
+                 test_case.min_size.height(), test_case.min_bytes_per_row);
+  }
+
+  // Verify the sysmem server remained alive rather than panicking inside ImageFormatImageSize.
+  auto alive_token = create_initial_token_v2();
+  ASSERT_TRUE(alive_token->Sync().is_ok());
+}
+
 // This test is too likely to cause an OOM which would be treated as a flake. For now we can enable
 // and run this manually.
 #if 0
