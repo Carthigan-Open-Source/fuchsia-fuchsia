@@ -243,7 +243,7 @@ group("e2e_tests") {
     "//src/testing/sl4f",
 
     # The run-emu scripts depend on make-fuchsia-vol being compiled to work.
-    "//tools/make-fuchsia-vol:host",
+    "//tools/make-fuchsia-vol($host_toolchain)",
 
     # TODO(https://fxbug.dev/42055411) Re-enable these tests when they can be made blocking.
     ":workstation-release-reboot($host_toolchain)",
