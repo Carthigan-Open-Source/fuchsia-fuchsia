@@ -7,13 +7,13 @@ use crate::bindings::util::IntoCore;
 use ebpf::{
     BpfProgramContext, BpfValue, CbpfConfig, DataWidth, EbpfBufferPtr, EbpfInstruction,
     EbpfProgram, EbpfProgramContext, FieldMapping, FromBpfValue, MapReference, MapSchema, Packet,
-    ProgramArgument, Type, VerifiedEbpfProgram,
+    ProgramArgument, Type,
 };
 use ebpf_api::{
     __sk_buff, BpfSockContext, CGROUP_SKB_SK_BUF_TYPE, Map, MapError, MapValueRef,
     PacketWithLoadBytes, PinnedMap, SKF_AD_OFF, SKF_AD_PKTTYPE, SKF_AD_PROTOCOL, SKF_LL_OFF,
-    SKF_NET_OFF, SOCKET_FILTER_ARGS, SOCKET_FILTER_CBPF_CONFIG, SOCKET_FILTER_SK_BUF_TYPE,
-    SocketRef, bpf_sock, uaddr, uid_t,
+    SKF_NET_OFF, SOCKET_FILTER_CBPF_CONFIG, SOCKET_FILTER_SK_BUF_TYPE, SocketRef, bpf_sock, uaddr,
+    uid_t,
 };
 use fidl_fuchsia_ebpf as febpf;
 use fidl_fuchsia_net as fnet;
@@ -464,22 +464,6 @@ impl SocketFilterProgram {
         // verification.
         let program = parse_verified_program_fidl::<Self>(program, map_cache).await?;
 
-        Ok(Self { program })
-    }
-
-    // TODO(https://fxbug.dev/477940321): Update AttachBpfFilterUnsafe to pass VerifiedProgram
-    // and remove this function.
-    pub(crate) fn new_from_bytecode(code: Vec<u64>) -> Result<Self, EbpfError> {
-        let program = VerifiedEbpfProgram::from_verified_code(
-            code_from_vec(code),
-            SOCKET_FILTER_ARGS.clone(),
-            vec![],
-            vec![],
-        );
-        let program = ebpf::link_program(&program, vec![]).map_err(|e| {
-            error!("Failed to link socket filter bytecode: {:?}", e);
-            EbpfError::LinkFailed
-        })?;
         Ok(Self { program })
     }
 

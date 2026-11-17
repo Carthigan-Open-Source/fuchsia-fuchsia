@@ -485,6 +485,17 @@ impl TryFrom<&Program> for febpf::VerifiedProgram {
     }
 }
 
+pub(crate) fn new_verified_program_fidl(
+    kernel: &Kernel,
+    program: Arc<VerifiedEbpfProgram>,
+) -> febpf::VerifiedProgram {
+    febpf::VerifiedProgram {
+        linker: Some(spawn_program_linker(kernel, program)),
+        maps: Some(vec![]),
+        ..Default::default()
+    }
+}
+
 /// Links maps referenced by FD, replacing them with by-index references.
 fn link_maps_fds(
     current_task: &CurrentTask,

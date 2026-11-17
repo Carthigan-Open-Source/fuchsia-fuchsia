@@ -14,6 +14,7 @@ fidl_library(
     stable = True,
     visibility = ["//visibility:public"],
     deps = [
+        "//sdk/fidl/fuchsia.ebpf",
         "//sdk/fidl/fuchsia.net",
         "//sdk/fidl/fuchsia.posix",
         "//sdk/fidl/fuchsia.posix.socket",
