@@ -93,6 +93,7 @@ source_set("tests") {
     "tracepoint_capture_unittest.cc",
     "tracepoint_unittest.cc",
     "until_thread_controller_unittest.cc",
+    "zxdump_memory_unittest.cc",
     "zxdump_preparer_unittest.cc",
     "zxdump_thread_state_unittest.cc",
   ]
@@ -112,6 +113,7 @@ source_set("tests") {
     "//src/developer/debug/zxdb/common:test_support",
     "//src/developer/debug/zxdb/expr:test_support",
     "//src/developer/debug/zxdb/symbols:test_support",
+    "//src/lib/zxdump",
     "//third_party/googletest:gtest",
     "//third_party/zstd",
 
@@ -241,6 +243,8 @@ static_library("client") {
     "tracepoint_capture.cc",
     "until_process_controller.cc",
     "until_thread_controller.cc",
+    "zxdump_memory.cc",
+    "zxdump_memory.h",
     "zxdump_preparer.cc",
     "zxdump_preparer.h",
     "zxdump_thread_state.cc",
@@ -331,6 +335,7 @@ static_library("client") {
     "//src/lib/llvm/host:LLVMMC",
     "//src/lib/llvm/host:LLVMObject",
     "//src/lib/unwinder",
+    "//src/lib/zxdump",
     "//third_party/crashpad/src/compat",
     "//third_party/crashpad/src/snapshot",
     "//third_party/crashpad/src/util",

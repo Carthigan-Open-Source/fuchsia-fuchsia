@@ -99,6 +99,8 @@ fx_cc_library(
         "tracepoint_capture.cc",
         "until_process_controller.cc",
         "until_thread_controller.cc",
+        "zxdump_memory.cc",
+        "zxdump_memory.h",
         "zxdump_preparer.cc",
         "zxdump_preparer.h",
         "zxdump_thread_state.cc",
@@ -190,6 +192,7 @@ fx_cc_library(
         "//src/lib/llvm/host:LLVMMC",
         "//src/lib/llvm/host:LLVMObject",
         "//src/lib/unwinder",
+        "//src/lib/zxdump",
         # Crashpad defines top-level Bazel targets rather than per-subdirectory packages.
         "//third_party/crashpad:compat",  # @bazel2gn:path_overwrite://third_party/crashpad/src/compat
         # Crashpad defines top-level Bazel targets rather than per-subdirectory packages.

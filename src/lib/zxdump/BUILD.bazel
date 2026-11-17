@@ -76,7 +76,10 @@ fx_cc_source_library_zx(
         "//conditions:default": [],
     }),
     includes = ["include"],
-    visibility = ["//src/performance/cpu_profiler:__pkg__"],
+    visibility = [
+        "//src/developer/debug/zxdb/client:__pkg__",
+        "//src/performance/cpu_profiler:__pkg__",
+    ],
     deps = [
         # <lib/zxdump/dump.h> has #include <lib/fit/function.h>.
         "//sdk/lib/fit",
