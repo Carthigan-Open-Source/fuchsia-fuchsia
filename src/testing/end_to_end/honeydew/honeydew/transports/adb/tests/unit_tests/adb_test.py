@@ -30,6 +30,7 @@ from mobly import signals
 
 _DEVICE_NAME = "fuchsia-mock-device"
 _SERIAL_NUMBER = "12345678"
+_TCP_SERIAL_NUMBER = "127.0.0.1:5555"
 
 # Arbitrary ports for `adb forward` / `adb reverse` tests.
 _HOST_PORT = 15000
@@ -43,6 +44,8 @@ class AdbTests(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
 
+        # TODO(b/584076049): Scope verify_supported and check_connection patches
+        # to self.adb_obj initialization so tests do not need to stop/restart them.
         self._verify_supported_patcher = mock.patch.object(
             adb.Adb,
             "verify_supported",
@@ -200,13 +203,13 @@ class AdbTests(unittest.TestCase):
         """Test verify_supported skips sysfs check when serial is a TCP address."""
         self._verify_supported_patcher.stop()
         try:
-            self.adb_obj._serial_number = "127.0.0.1:5555"
+            self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
             with self.assertLogs(level="INFO") as log:
                 self.adb_obj.verify_supported()
             mock_check.assert_not_called()
             self.assertTrue(
                 any(
-                    "TCP ADB serial '127.0.0.1:5555' detected" in msg
+                    f"TCP ADB serial '{_TCP_SERIAL_NUMBER}' detected" in msg
                     for msg in log.output
                 )
             )
@@ -548,6 +551,160 @@ class AdbTests(unittest.TestCase):
                 ["wait-for-device"],
                 timeout=10.0,
                 attempts=adb._DEFAULT_RUN_ATTEMPTS,
+                log_devices_on_failure=False,
+            )
+        finally:
+            self._check_connection_patcher.start()
+
+    @mock.patch.object(
+        host_shell,
+        "run",
+        return_value=f"List of devices attached\n{_TCP_SERIAL_NUMBER}\toffline\n",
+        autospec=True,
+    )
+    @mock.patch("time.time", side_effect=[100.0, 110.0], autospec=True)
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    @mock.patch.object(adb.Adb, "_connect_tcp", autospec=True)
+    def test_check_connection_tcp_timeout_expired(
+        self,
+        mock_connect_tcp: mock.Mock,
+        mock_run: mock.Mock,
+        mock_time: mock.Mock,
+        mock_host_shell_run: mock.Mock,
+    ) -> None:
+        """Test check_connection logs adb devices -l and raises AdbConnectionError if timeout expires during connect_tcp."""
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
+        self._check_connection_patcher.stop()
+        try:
+            with (
+                self.assertLogs(adb._LOGGER, level="INFO") as logs,
+                self.assertRaises(adb_errors.AdbConnectionError) as context,
+            ):
+                self.adb_obj.check_connection(timeout=10.0)
+            self.assertIn("connect_tcp", str(context.exception))
+            self.assertNotIn("List of devices attached", str(context.exception))
+            self.assertTrue(
+                any(
+                    f"(serial {_TCP_SERIAL_NUMBER}) state on host: offline"
+                    in msg
+                    for msg in logs.output
+                )
+            )
+            self.assertIsInstance(
+                context.exception.__cause__, adb_errors.AdbTimeoutError
+            )
+            mock_run.assert_not_called()
+            mock_host_shell_run.assert_called_once_with(
+                cmd=["/custom/adb", "devices", "-l"],
+                capture_output=True,
+                capture_error_in_output=True,
+                timeout=adb._COLLECT_ADB_DEVICES_TIMEOUT_SECS,
+                env=mock.ANY,
+            )
+        finally:
+            self._check_connection_patcher.start()
+
+    @mock.patch.object(
+        host_shell,
+        "run",
+        return_value="List of devices attached\n\n",
+        autospec=True,
+    )
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    @mock.patch.object(adb.Adb, "_connect_tcp", autospec=True)
+    def test_check_connection_tcp_connect_failure_logs_adb_devices(
+        self,
+        mock_connect_tcp: mock.Mock,
+        mock_run: mock.Mock,
+        mock_host_shell_run: mock.Mock,
+    ) -> None:
+        """Test check_connection logs adb devices -l and re-raises the original error when _connect_tcp raises."""
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
+        self._check_connection_patcher.stop()
+        try:
+            for err_cls, err_msg in (
+                (adb_errors.AdbConnectionError, "tcp connect timed out"),
+                (adb_errors.AdbUnauthorizedError, "tcp unauthorized"),
+            ):
+                with self.subTest(err_cls=err_cls):
+                    mock_host_shell_run.reset_mock()
+                    cause = errors.HostCmdError("underlying connect error")
+                    connect_err = err_cls(err_msg)
+                    connect_err.__cause__ = cause
+                    mock_connect_tcp.side_effect = connect_err
+                    with (
+                        self.assertLogs(adb._LOGGER, level="INFO") as logs,
+                        self.assertRaises(err_cls) as ctx,
+                    ):
+                        self.adb_obj.check_connection(timeout=10.0)
+                    self.assertIs(ctx.exception, connect_err)
+                    self.assertEqual(str(ctx.exception), err_msg)
+                    self.assertIs(ctx.exception.__cause__, cause)
+                    self.assertTrue(
+                        any(
+                            f"(serial {_TCP_SERIAL_NUMBER}) state on host: "
+                            "not listed" in msg
+                            for msg in logs.output
+                        )
+                    )
+                    mock_run.assert_not_called()
+                    mock_host_shell_run.assert_called_once()
+        finally:
+            self._check_connection_patcher.start()
+
+    @mock.patch.object(host_shell, "run", autospec=True)
+    def test_check_connection_wait_for_device_failure_collects_once(
+        self,
+        mock_host_shell_run: mock.Mock,
+    ) -> None:
+        """Test check_connection logs adb devices -l once when wait-for-device fails."""
+        self._check_connection_patcher.stop()
+        try:
+            mock_server = mock.create_autospec(
+                adb_server.AdbServer, instance=True
+            )
+            mock_server.host.return_value = "127.0.0.1"
+            mock_server.port.return_value = 5037
+            # 3 failed wait-for-device attempts (adb._DEFAULT_RUN_ATTEMPTS = 3),
+            # followed by 1 `adb devices -l` call after the final attempt.
+            mock_host_shell_run.side_effect = [
+                errors.HoneydewTimeoutError("timed out 1"),
+                errors.HoneydewTimeoutError("timed out 2"),
+                errors.HoneydewTimeoutError("timed out 3"),
+                f"List of devices attached\n{_SERIAL_NUMBER}\toffline\n",
+            ]
+            with (
+                mock.patch.object(self.adb_obj, "_adb_server", mock_server),
+                mock.patch.object(
+                    self.adb_obj, "_recover_adb_server", autospec=True
+                ) as mock_recover,
+                self.assertLogs(adb._LOGGER, level="INFO") as logs,
+                self.assertRaises(adb_errors.AdbConnectionError) as context,
+            ):
+                self.adb_obj.check_connection(timeout=10.0)
+            self.assertEqual(mock_recover.call_count, 2)
+            self.assertNotIn("List of devices attached", str(context.exception))
+            self.assertIn(
+                "(adb state: offline) with err:", str(context.exception)
+            )
+            self.assertEqual(
+                sum("ADB Triage:" in msg for msg in logs.output), 1
+            )
+            self.assertTrue(
+                any(
+                    f"(serial {_SERIAL_NUMBER}) state on host: offline" in msg
+                    for msg in logs.output
+                )
+            )
+            base_cmd = ["/custom/adb", "-H", "127.0.0.1", "-P", "5037"]
+            wait_cmd = [*base_cmd, "-s", _SERIAL_NUMBER, "wait-for-device"]
+            devices_cmd = [*base_cmd, "devices", "-l"]
+            self.assertEqual(
+                [
+                    call.kwargs["cmd"]
+                    for call in mock_host_shell_run.call_args_list
+                ],
+                [wait_cmd, wait_cmd, wait_cmd, devices_cmd],
             )
         finally:
             self._check_connection_patcher.start()
@@ -556,14 +713,43 @@ class AdbTests(unittest.TestCase):
     def test_check_connection_failure_wait_for_device(
         self, mock_run: mock.Mock
     ) -> None:
-        """Test check_connection raises AdbConnectionError when wait-for-device fails."""
+        """Test check_connection raises AdbConnectionError with the adb state when wait-for-device fails."""
         self._check_connection_patcher.stop()
         try:
-            mock_run.side_effect = adb_errors.AdbCommandError(
-                "wait-for-device failed"
-            )
-            with self.assertRaises(adb_errors.AdbConnectionError):
-                self.adb_obj.check_connection(timeout=10.0)
+            for adb_state, expected_msg in (
+                (
+                    "offline",
+                    f"ADB connection check failed for {self.adb_obj._device_name} "
+                    "(adb state: offline) with err: wait-for-device failed",
+                ),
+                # No state is added if `adb devices -l` itself fails.
+                (
+                    None,
+                    f"ADB connection check failed for {self.adb_obj._device_name} "
+                    "with err: wait-for-device failed",
+                ),
+            ):
+                with self.subTest(adb_state=adb_state):
+                    mock_run.side_effect = adb_errors.AdbCommandError(
+                        "wait-for-device failed"
+                    )
+                    with (
+                        mock.patch.object(
+                            self.adb_obj,
+                            "_log_adb_devices",
+                            return_value=adb_state,
+                            autospec=True,
+                        ) as mock_log_adb_devices,
+                        self.assertRaises(
+                            adb_errors.AdbConnectionError
+                        ) as context,
+                    ):
+                        self.adb_obj.check_connection(timeout=10.0)
+                    self.assertEqual(str(context.exception), expected_msg)
+                    self.assertIs(
+                        context.exception.__cause__, mock_run.side_effect
+                    )
+                    mock_log_adb_devices.assert_called_once()
         finally:
             self._check_connection_patcher.start()
 
@@ -577,7 +763,7 @@ class AdbTests(unittest.TestCase):
         mock_time: mock.Mock,
     ) -> None:
         """Test check_connection connects over TCP before wait-for-device."""
-        self.adb_obj._serial_number = "127.0.0.1:5555"
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
         self._check_connection_patcher.stop()
         try:
             self.adb_obj.check_connection(timeout=10.0)
@@ -587,6 +773,7 @@ class AdbTests(unittest.TestCase):
                 ["wait-for-device"],
                 timeout=8.0,
                 attempts=adb._DEFAULT_RUN_ATTEMPTS,
+                log_devices_on_failure=False,
             )
         finally:
             self._check_connection_patcher.start()
@@ -594,13 +781,15 @@ class AdbTests(unittest.TestCase):
     @mock.patch.object(host_shell, "run", autospec=True)
     def test_connect_tcp_success(self, mock_host_shell_run: mock.Mock) -> None:
         """Test _connect_tcp succeeds when adb connect reports connected."""
-        self.adb_obj._serial_number = "127.0.0.1:5555"
-        mock_host_shell_run.return_value = "connected to 127.0.0.1:5555\n"
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
+        mock_host_shell_run.return_value = (
+            f"connected to {_TCP_SERIAL_NUMBER}\n"
+        )
 
         self.adb_obj._connect_tcp(timeout=5.0)
 
         mock_host_shell_run.assert_called_once_with(
-            cmd=["/custom/adb", "connect", "127.0.0.1:5555"],
+            cmd=["/custom/adb", "connect", _TCP_SERIAL_NUMBER],
             capture_output=True,
             capture_error_in_output=True,
             timeout=5.0,
@@ -613,12 +802,12 @@ class AdbTests(unittest.TestCase):
         self, mock_host_shell_run: mock.Mock, mock_sleep: mock.Mock
     ) -> None:
         """Test _connect_tcp polls when initial connect attempt fails."""
-        self.adb_obj._serial_number = "127.0.0.1:5555"
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
         mock_host_shell_run.side_effect = [
-            "failed to connect to '127.0.0.1:5555': Connection refused\n",
-            "unable to connect to 127.0.0.1:5555: No route to host\n",
+            f"failed to connect to '{_TCP_SERIAL_NUMBER}': Connection refused\n",
+            f"unable to connect to {_TCP_SERIAL_NUMBER}: No route to host\n",
             errors.HostCmdError("adb connect failed"),
-            "already connected to 127.0.0.1:5555\n",
+            f"already connected to {_TCP_SERIAL_NUMBER}\n",
         ]
 
         self.adb_obj._connect_tcp(timeout=5.0, poll_interval=0.5)
@@ -638,9 +827,9 @@ class AdbTests(unittest.TestCase):
         mock_sleep: mock.Mock,
     ) -> None:
         """Test _connect_tcp raises AdbConnectionError with last error on timeout."""
-        self.adb_obj._serial_number = "127.0.0.1:5555"
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
         mock_host_shell_run.return_value = (
-            "failed to connect to '127.0.0.1:5555': Connection refused\n"
+            f"failed to connect to '{_TCP_SERIAL_NUMBER}': Connection refused\n"
         )
 
         with self.assertRaisesRegex(
@@ -653,7 +842,7 @@ class AdbTests(unittest.TestCase):
         self, mock_host_shell_run: mock.Mock
     ) -> None:
         """Test _connect_tcp raises AdbConnectionError immediately when timeout <= 0."""
-        self.adb_obj._serial_number = "127.0.0.1:5555"
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
         for bad_timeout in (0.0, -1.0):
             with self.subTest(timeout=bad_timeout):
                 with self.assertRaises(adb_errors.AdbConnectionError):
@@ -665,10 +854,10 @@ class AdbTests(unittest.TestCase):
         self, mock_host_shell_run: mock.Mock
     ) -> None:
         """Test _connect_tcp raises AdbUnauthorizedError immediately when unauthorized or auth fails."""
-        self.adb_obj._serial_number = "127.0.0.1:5555"
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
         for bad_output in (
             "error: device unauthorized.\n",
-            "failed to authenticate to 127.0.0.1:5555\n",
+            f"failed to authenticate to {_TCP_SERIAL_NUMBER}\n",
         ):
             with self.subTest(output=bad_output):
                 mock_host_shell_run.reset_mock()
@@ -679,7 +868,7 @@ class AdbTests(unittest.TestCase):
 
         for bad_err in (
             "error: device unauthorized.",
-            "failed to authenticate to 127.0.0.1:5555",
+            f"failed to authenticate to {_TCP_SERIAL_NUMBER}",
         ):
             with self.subTest(err=bad_err):
                 mock_host_shell_run.reset_mock()
@@ -736,6 +925,357 @@ class AdbTests(unittest.TestCase):
             self.adb_obj.run(["shell", "bad_command"])
 
         self.assertIn("error_text", str(context.exception))
+
+    @mock.patch.object(host_shell, "run", autospec=True)
+    def test_log_adb_devices_success(
+        self, mock_host_shell_run: mock.Mock
+    ) -> None:
+        """Test _log_adb_devices runs adb devices -l, logs output and device state, and returns the state."""
+        mock_host_shell_run.return_value = (
+            f"List of devices attached\n{_SERIAL_NUMBER}\tdevice\n"
+        )
+        with self.assertLogs(adb._LOGGER, level="INFO") as cm:
+            state = self.adb_obj._log_adb_devices()
+        self.assertEqual(state, "device")
+        self.assertTrue(
+            any(
+                f"Host `adb devices -l` output (checking for "
+                f"{self.adb_obj._device_name}):\nList of devices attached\n"
+                f"{_SERIAL_NUMBER}\tdevice" in msg
+                for msg in cm.output
+            )
+        )
+        self.assertTrue(
+            any(
+                f"(serial {_SERIAL_NUMBER}) state on host: device" in msg
+                for msg in cm.output
+            )
+        )
+        mock_host_shell_run.assert_called_once_with(
+            cmd=["/custom/adb", "devices", "-l"],
+            capture_output=True,
+            capture_error_in_output=True,
+            timeout=adb._COLLECT_ADB_DEVICES_TIMEOUT_SECS,
+            env=mock.ANY,
+        )
+
+    def test_get_device_state_from_adb_devices(self) -> None:
+        """Test _get_device_state_from_adb_devices parses this device's state."""
+        header = "List of devices attached"
+        cases: list[tuple[str, str]] = [
+            (
+                f"{header}\n{_SERIAL_NUMBER}\tdevice usb:1-1 product:p model:m",
+                "device",
+            ),
+            (f"{header}\n{_SERIAL_NUMBER}\toffline", "offline"),
+            (f"{header}\n{_SERIAL_NUMBER}\tunauthorized", "unauthorized"),
+            (
+                f"{header}\n{_SERIAL_NUMBER}\tno permissions (user in plugdev "
+                "group; are your udev rules wrong?); see [http://dev/udev]",
+                "no permissions",
+            ),
+            (f"{header}\nother_serial\tdevice", "not listed"),
+            # A serial that merely starts with ours must not match.
+            (f"{header}\n{_SERIAL_NUMBER}9\tdevice", "not listed"),
+            (header, "not listed"),
+            ("", "not listed"),
+        ]
+        for devices_output, expected_state in cases:
+            with self.subTest(devices_output=devices_output):
+                self.assertEqual(
+                    self.adb_obj._get_device_state_from_adb_devices(
+                        devices_output
+                    ),
+                    expected_state,
+                )
+
+    @mock.patch.object(
+        host_shell,
+        "run",
+        side_effect=errors.HostCmdError("devices failed"),
+        autospec=True,
+    )
+    def test_log_adb_devices_failure(
+        self, mock_host_shell_run: mock.Mock
+    ) -> None:
+        """Test _log_adb_devices logs a warning, returns None and does not raise when HoneydewError is raised."""
+        with self.assertLogs(adb._LOGGER, level="WARNING") as cm:
+            self.assertIsNone(self.adb_obj._log_adb_devices())
+        self.assertTrue(
+            any(
+                "Failed to collect `adb devices -l`" in msg for msg in cm.output
+            )
+        )
+        mock_host_shell_run.assert_called_once()
+
+    @mock.patch.object(host_shell, "run", autospec=True)
+    def test_wait_for_device_failure_logs_adb_devices_output(
+        self, mock_host_shell_run: mock.Mock
+    ) -> None:
+        """Test wait-for-device single-attempt failure logs adb devices -l and raises the original error."""
+        cases: list[
+            tuple[
+                Exception,
+                str,
+                type[adb_errors.AdbError],
+                str,
+                float | None,
+            ]
+        ] = [
+            (
+                errors.HoneydewTimeoutError("timed out"),
+                f"List of devices attached\n{_SERIAL_NUMBER}\toffline\n",
+                adb_errors.AdbTimeoutError,
+                "offline",
+                10.0,
+            ),
+            (
+                errors.HostCmdError("error: device unauthorized."),
+                f"List of devices attached\n{_SERIAL_NUMBER}\tunauthorized\n",
+                adb_errors.AdbUnauthorizedError,
+                "unauthorized",
+                None,
+            ),
+            (
+                errors.HostCmdError("error: device not found"),
+                "List of devices attached\n\n",
+                adb_errors.AdbCommandError,
+                "not listed",
+                None,
+            ),
+            (
+                errors.HoneydewError("unexpected transport failure"),
+                f"List of devices attached\n{_SERIAL_NUMBER}\tno permissions\n",
+                adb_errors.AdbCommandError,
+                "no permissions",
+                None,
+            ),
+        ]
+        for (
+            underlying_err,
+            devices_output,
+            expected_err_cls,
+            expected_state,
+            timeout,
+        ) in cases:
+            with self.subTest(underlying_err=underlying_err):
+                mock_host_shell_run.reset_mock()
+                mock_host_shell_run.side_effect = [
+                    underlying_err,
+                    devices_output,
+                ]
+                with (
+                    self.assertLogs(adb._LOGGER, level="INFO") as logs,
+                    self.assertRaises(expected_err_cls) as ctx,
+                ):
+                    self.adb_obj.run(
+                        ["wait-for-device"],
+                        timeout=timeout,
+                        attempts=1,
+                        log_devices_on_failure=True,
+                    )
+                self.assertNotIn("List of devices attached", str(ctx.exception))
+                self.assertIs(ctx.exception.__cause__, underlying_err)
+                self.assertEqual(mock_host_shell_run.call_count, 2)
+                self.assertTrue(
+                    any(
+                        f"(serial {_SERIAL_NUMBER}) state on host: "
+                        f"{expected_state}" in msg
+                        for msg in logs.output
+                    )
+                )
+
+    @mock.patch.object(host_shell, "run", autospec=True)
+    def test_wait_for_device_failure_when_adb_devices_collection_fails(
+        self, mock_host_shell_run: mock.Mock
+    ) -> None:
+        """Test wait-for-device failure still raises original error if adb devices -l fails."""
+        underlying_err = errors.HoneydewTimeoutError("timed out")
+        mock_host_shell_run.side_effect = [
+            underlying_err,
+            errors.HostCmdError("adb devices failed"),
+        ]
+        with self.assertRaises(adb_errors.AdbTimeoutError) as ctx:
+            self.adb_obj.run(
+                ["wait-for-device"],
+                timeout=10.0,
+                attempts=1,
+                log_devices_on_failure=True,
+            )
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertIs(ctx.exception.__cause__, underlying_err)
+        self.assertEqual(mock_host_shell_run.call_count, 2)
+
+    @mock.patch.object(host_shell, "run", autospec=True)
+    def test_run_failure_does_not_log_adb_devices_by_default(
+        self, mock_host_shell_run: mock.Mock
+    ) -> None:
+        """Test run does not run adb devices -l on failure unless log_devices_on_failure is set."""
+        for cmd in (["wait-for-device"], ["shell", "id"]):
+            with self.subTest(cmd=cmd):
+                mock_host_shell_run.reset_mock()
+                underlying_err = errors.HostCmdError("error: device not found")
+                mock_host_shell_run.side_effect = [underlying_err]
+                with (
+                    mock.patch.object(
+                        self.adb_obj, "_log_adb_devices", autospec=True
+                    ) as mock_log_adb_devices,
+                    self.assertRaises(adb_errors.AdbCommandError) as ctx,
+                ):
+                    self.adb_obj.run(cmd, attempts=1)
+                self.assertIs(ctx.exception.__cause__, underlying_err)
+                mock_host_shell_run.assert_called_once()
+                mock_log_adb_devices.assert_not_called()
+
+    @mock.patch.object(host_shell, "run", autospec=True)
+    def test_wait_for_device_multi_attempt_failure_collects_adb_devices_once(
+        self, mock_host_shell_run: mock.Mock
+    ) -> None:
+        """Test multi-attempt wait-for-device failure logs adb devices -l only once after final attempt."""
+        mock_server = mock.create_autospec(adb_server.AdbServer, instance=True)
+        mock_server.host.return_value = "127.0.0.1"
+        mock_server.port.return_value = 5037
+        # 3 failed wait-for-device attempts (adb._DEFAULT_RUN_ATTEMPTS = 3),
+        # followed by 1 `adb devices -l` call after the final attempt.
+        mock_host_shell_run.side_effect = [
+            errors.HostCmdError("error: device not found"),
+            errors.HostCmdError("error: device not found"),
+            errors.HostCmdError("error: device not found"),
+            "List of devices attached\n\n",
+        ]
+        with (
+            mock.patch.object(self.adb_obj, "_adb_server", mock_server),
+            mock.patch.object(
+                self.adb_obj, "_recover_adb_server", autospec=True
+            ) as mock_recover,
+            self.assertRaises(adb_errors.AdbCommandError) as multi_ctx,
+        ):
+            self.adb_obj.run(["wait-for-device"], log_devices_on_failure=True)
+        self.assertEqual(mock_recover.call_count, 2)
+        self.assertEqual(
+            str(multi_ctx.exception),
+            "error: device not found",
+        )
+        base_cmd = ["/custom/adb", "-H", "127.0.0.1", "-P", "5037"]
+        wait_cmd = [*base_cmd, "-s", _SERIAL_NUMBER, "wait-for-device"]
+        devices_cmd = [*base_cmd, "devices", "-l"]
+        self.assertEqual(
+            [call.kwargs["cmd"] for call in mock_host_shell_run.call_args_list],
+            [wait_cmd, wait_cmd, wait_cmd, devices_cmd],
+        )
+
+    @mock.patch.object(host_shell, "run", autospec=True)
+    def test_wait_for_device_server_recovery_error_logs_adb_devices_output(
+        self, mock_host_shell_run: mock.Mock
+    ) -> None:
+        """Test wait-for-device logs adb devices -l when _recover_adb_server raises."""
+        mock_server = mock.create_autospec(adb_server.AdbServer, instance=True)
+        mock_server.host.return_value = "127.0.0.1"
+        mock_server.port.return_value = 5037
+        mock_host_shell_run.side_effect = [
+            errors.HoneydewTimeoutError("timed out"),
+            f"List of devices attached\n{_SERIAL_NUMBER}\toffline\n",
+        ]
+        with (
+            mock.patch.object(self.adb_obj, "_adb_server", mock_server),
+            mock.patch.object(
+                self.adb_obj,
+                "_recover_adb_server",
+                side_effect=adb_errors.AdbConnectionError(
+                    "TCP reconnect failed after server restart"
+                ),
+                autospec=True,
+            ),
+            self.assertLogs(adb._LOGGER, level="INFO") as logs,
+            self.assertRaises(
+                adb_errors.AdbConnectionError
+            ) as recover_conn_ctx,
+        ):
+            self.adb_obj.run(["wait-for-device"], log_devices_on_failure=True)
+        self.assertEqual(
+            str(recover_conn_ctx.exception),
+            "TCP reconnect failed after server restart",
+        )
+        self.assertTrue(
+            any(
+                f"(serial {_SERIAL_NUMBER}) state on host: offline" in msg
+                for msg in logs.output
+            )
+        )
+
+    @mock.patch.object(host_shell, "run", autospec=True)
+    def test_wait_for_device_tcp_reconnect_unauthorized_logs_adb_devices_output(
+        self, mock_host_shell_run: mock.Mock
+    ) -> None:
+        """Test wait-for-device logs adb devices -l when TCP retry _connect_tcp raises AdbUnauthorizedError."""
+        mock_host_shell_run.side_effect = [
+            errors.HostCmdError("error: connection reset"),
+            f"List of devices attached\n{_TCP_SERIAL_NUMBER}\tunauthorized\n",
+        ]
+        with (
+            mock.patch.object(
+                self.adb_obj, "_serial_number", _TCP_SERIAL_NUMBER
+            ),
+            mock.patch.object(
+                self.adb_obj,
+                "_connect_tcp",
+                side_effect=adb_errors.AdbUnauthorizedError(
+                    "TCP target unauthorized"
+                ),
+                autospec=True,
+            ),
+            self.assertLogs(adb._LOGGER, level="INFO") as logs,
+            self.assertRaises(
+                adb_errors.AdbUnauthorizedError
+            ) as tcp_unauth_ctx,
+        ):
+            self.adb_obj.run(["wait-for-device"], log_devices_on_failure=True)
+        self.assertEqual(
+            str(tcp_unauth_ctx.exception),
+            "TCP target unauthorized",
+        )
+        self.assertTrue(
+            any(
+                f"(serial {_TCP_SERIAL_NUMBER}) state on host: unauthorized"
+                in msg
+                for msg in logs.output
+            )
+        )
+
+    @mock.patch.object(host_shell, "run", autospec=True)
+    def test_wait_for_device_offline_reconnect_unauthorized_logs_adb_devices_output(
+        self, mock_host_shell_run: mock.Mock
+    ) -> None:
+        """Test wait-for-device logs adb devices -l when _reconnect_offline raises AdbUnauthorizedError."""
+        mock_host_shell_run.side_effect = [
+            errors.HostCmdError("error: device offline"),
+            f"List of devices attached\n{_SERIAL_NUMBER}\tunauthorized\n",
+        ]
+        with (
+            mock.patch.object(
+                self.adb_obj,
+                "_reconnect_offline",
+                side_effect=adb_errors.AdbUnauthorizedError(
+                    "Offline reconnect unauthorized"
+                ),
+                autospec=True,
+            ),
+            self.assertLogs(adb._LOGGER, level="INFO") as logs,
+            self.assertRaises(
+                adb_errors.AdbUnauthorizedError
+            ) as offline_unauth_ctx,
+        ):
+            self.adb_obj.run(["wait-for-device"], log_devices_on_failure=True)
+        self.assertEqual(
+            str(offline_unauth_ctx.exception),
+            "Offline reconnect unauthorized",
+        )
+        self.assertTrue(
+            any(
+                f"(serial {_SERIAL_NUMBER}) state on host: unauthorized" in msg
+                for msg in logs.output
+            )
+        )
 
     @mock.patch.object(
         host_shell,
@@ -1244,7 +1784,7 @@ class AdbTests(unittest.TestCase):
         self, mock_sleep: mock.Mock, mock_host_shell_run: mock.Mock
     ) -> None:
         """Test _recover_adb_server reconnects over TCP after server restart and root."""
-        self.adb_obj._serial_number = "127.0.0.1:5555"
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
         mock_server = mock.create_autospec(adb_server.AdbServer, instance=True)
         mock_server.host.return_value = "127.0.0.1"
         mock_server.port.return_value = 12345
@@ -1252,9 +1792,9 @@ class AdbTests(unittest.TestCase):
         self.adb_obj._is_root = True
 
         mock_host_shell_run.side_effect = [
-            "connected to 127.0.0.1:5555\n",
+            f"connected to {_TCP_SERIAL_NUMBER}\n",
             "restarting adbd as root",
-            "connected to 127.0.0.1:5555\n",
+            f"connected to {_TCP_SERIAL_NUMBER}\n",
             "",
             "8765\n",
         ]
@@ -1266,7 +1806,7 @@ class AdbTests(unittest.TestCase):
         connect_calls = [
             c
             for c in mock_host_shell_run.call_args_list
-            if c.kwargs["cmd"][-2:] == ["connect", "127.0.0.1:5555"]
+            if c.kwargs["cmd"][-2:] == ["connect", _TCP_SERIAL_NUMBER]
         ]
         self.assertEqual(len(connect_calls), 2)
 
@@ -1282,7 +1822,7 @@ class AdbTests(unittest.TestCase):
         mock_cache_pid: mock.Mock,
     ) -> None:
         """Test _recover_adb_server propagates AdbConnectionError and AdbUnauthorizedError on TCP connect failure."""
-        self.adb_obj._serial_number = "127.0.0.1:5555"
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
         mock_server = mock.create_autospec(adb_server.AdbServer, instance=True)
         self.adb_obj._adb_server = mock_server
         self.adb_obj._is_root = True
@@ -1313,11 +1853,13 @@ class AdbTests(unittest.TestCase):
         mock_connect_tcp: mock.Mock,
     ) -> None:
         """Test run reconnects over TCP and retries on drop even when _adb_server is None."""
-        self.adb_obj._serial_number = "127.0.0.1:5555"
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
         self.adb_obj._adb_server = None
 
         mock_host_shell_run.side_effect = [
-            errors.HostCmdError("error: device '127.0.0.1:5555' not found"),
+            errors.HostCmdError(
+                f"error: device '{_TCP_SERIAL_NUMBER}' not found"
+            ),
             "recovered_output",
         ]
 
@@ -1342,10 +1884,10 @@ class AdbTests(unittest.TestCase):
         self, mock_host_shell_run: mock.Mock
     ) -> None:
         """Test _reconnect_offline runs adb connect after reconnect offline for TCP."""
-        self.adb_obj._serial_number = "127.0.0.1:5555"
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
         mock_host_shell_run.side_effect = [
             "reconnecting offline",
-            "connected to 127.0.0.1:5555\n",
+            f"connected to {_TCP_SERIAL_NUMBER}\n",
         ]
 
         self.adb_obj._reconnect_offline()
@@ -1357,7 +1899,7 @@ class AdbTests(unittest.TestCase):
         )
         self.assertEqual(
             mock_host_shell_run.call_args_list[1].kwargs["cmd"],
-            ["/custom/adb", "connect", "127.0.0.1:5555"],
+            ["/custom/adb", "connect", _TCP_SERIAL_NUMBER],
         )
 
     @mock.patch(
@@ -1374,7 +1916,7 @@ class AdbTests(unittest.TestCase):
         mock_time: mock.Mock,
     ) -> None:
         """Test root and unroot reconnect over TCP before wait-for-device."""
-        self.adb_obj._serial_number = "127.0.0.1:5555"
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
 
         self.adb_obj.root(timeout=10.0)
         self.adb_obj.unroot(timeout=10.0)
@@ -1398,6 +1940,7 @@ class AdbTests(unittest.TestCase):
                     ["wait-for-device"],
                     timeout=6.0 / adb._DEFAULT_RUN_ATTEMPTS,
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
+                    log_devices_on_failure=True,
                 ),
                 mock.call(
                     self.adb_obj,
@@ -1410,6 +1953,7 @@ class AdbTests(unittest.TestCase):
                     ["wait-for-device"],
                     timeout=5.0 / adb._DEFAULT_RUN_ATTEMPTS,
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
+                    log_devices_on_failure=True,
                 ),
             ]
         )
@@ -1474,6 +2018,7 @@ class AdbTests(unittest.TestCase):
                     ["wait-for-device"],
                     timeout=7.0 / adb._DEFAULT_RUN_ATTEMPTS,
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
+                    log_devices_on_failure=True,
                 ),
             ]
         )
@@ -1540,6 +2085,7 @@ class AdbTests(unittest.TestCase):
                     ["wait-for-device"],
                     timeout=6.0 / adb._DEFAULT_RUN_ATTEMPTS,
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
+                    log_devices_on_failure=True,
                 ),
             ]
         )

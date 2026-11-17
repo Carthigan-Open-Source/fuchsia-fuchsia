@@ -40,6 +40,8 @@ _TCP_RECONNECT_TIMEOUT_SECS: float = 30.0
 
 _DEFAULT_RUN_ATTEMPTS: int = 3
 
+_COLLECT_ADB_DEVICES_TIMEOUT_SECS: float = 10.0
+
 # Serializes `adb forward` and `adb reverse` calls across all Adb instances in
 # this process. The ADB server has known concurrency issues when it creates or
 # removes socket bindings from several threads at once (matches Mobly's
@@ -928,6 +930,70 @@ class Adb(transport.Transport):
             )
         return remaining_timeout
 
+    def _get_device_state_from_adb_devices(self, devices_output: str) -> str:
+        """Returns this device's state from `adb devices -l` output.
+
+        Args:
+            devices_output: Output of `adb devices -l`.
+
+        Returns:
+            The device state as reported by ADB (e.g. "device", "offline",
+            "unauthorized", "no permissions"), or "not listed" if this device's
+            serial number is not in the output.
+        """
+        # Skip the "List of devices attached" header line.
+        for line in devices_output.splitlines()[1:]:
+            tokens: list[str] = line.split()
+            if not tokens or tokens[0] != self._serial_number:
+                continue
+            if tokens[1:3] == ["no", "permissions"]:
+                return "no permissions"
+            return tokens[1] if len(tokens) > 1 else "unknown"
+        return "not listed"
+
+    def _log_adb_devices(self) -> str | None:
+        """Logs `adb devices -l` output and this device's state, for triage.
+
+        With the isolated ADB server, the server is started with
+        `--one-device <serial>`, so the output lists at most this device.
+        Otherwise the shared host ADB server lists every attached device.
+
+        Returns:
+            This device's state (see `_get_device_state_from_adb_devices()`),
+            or None if `adb devices -l` could not be run.
+        """
+        try:
+            output = (
+                host_shell.run(
+                    cmd=self._build_adb_cmd(
+                        ["devices", "-l"], include_serial=False
+                    ),
+                    capture_output=True,
+                    capture_error_in_output=True,
+                    timeout=_COLLECT_ADB_DEVICES_TIMEOUT_SECS,
+                    env=self._get_command_env(),
+                )
+                or ""
+            ).strip()
+            state: str = self._get_device_state_from_adb_devices(output)
+            _LOGGER.info(
+                "ADB Triage: %s (serial %s) state on host: %s. "
+                "Host `adb devices -l` output (checking for %s):\n%s",
+                self._device_name,
+                self._serial_number,
+                state,
+                self._device_name,
+                output,
+            )
+            return state
+        except errors.HoneydewError as err:
+            _LOGGER.warning(
+                "Failed to collect `adb devices -l` output for %s: %s",
+                self._device_name,
+                err,
+            )
+            return None
+
     def check_connection(
         self,
         timeout: float,
@@ -970,20 +1036,28 @@ class Adb(transport.Transport):
                     timeout=timeout,
                     operation="connect_tcp",
                 )
+            # Host `adb devices -l` is logged below for any failure, so don't
+            # also log it from `run()`.
             self.run(
                 ["wait-for-device"],
                 timeout=remaining_timeout,
                 attempts=attempts,
+                log_devices_on_failure=False,
             )
             _LOGGER.info(
                 "ADB completed the connection check from host to %s.",
                 self._device_name,
             )
-        except adb_errors.AdbConnectionError:
-            raise
         except errors.HoneydewError as err:
+            adb_state: str | None = self._log_adb_devices()
+            if isinstance(err, adb_errors.AdbConnectionError):
+                raise
+            # Keep the state before `err`, which can be long, so it stays
+            # visible in truncated failure summaries.
+            state_info: str = f" (adb state: {adb_state})" if adb_state else ""
             raise adb_errors.AdbConnectionError(
-                f"ADB connection check failed for {self._device_name} with err: {err}"
+                f"ADB connection check failed for {self._device_name}"
+                f"{state_info} with err: {err}"
             ) from err
 
     def run(
@@ -992,6 +1066,7 @@ class Adb(transport.Transport):
         timeout: float | None = None,
         include_serial: bool = True,
         attempts: int | None = None,
+        log_devices_on_failure: bool = False,
     ) -> str:
         """Runs an ADB command and returns the output.
 
@@ -1005,6 +1080,9 @@ class Adb(transport.Transport):
                 Defaults to True. Should be set to False for commands like 'adb devices'.
             attempts: Maximum number of attempts to run the command. Defaults to the instance's
                 configured default attempts.
+            log_devices_on_failure: Whether to log host `adb devices -l` output and this
+                device's state if the command fails after all attempts. Useful for
+                connection-related commands such as `wait-for-device`. Defaults to False.
 
         Returns:
             The combined stdout and stderr of the command.
@@ -1024,114 +1102,121 @@ class Adb(transport.Transport):
             )
 
         attempt = 1
-        while True:
-            # Construct adb_cmd inside the loop to ensure we use the updated port if restarted
-            adb_cmd = self._build_adb_cmd(cmd, include_serial=include_serial)
-
-            _LOGGER.debug(
-                "Running ADB command (attempt %d/%d): %s",
-                attempt,
-                attempts,
-                adb_cmd,
-            )
-            env = self._get_command_env()
-
-            try:
-                output: str = (
-                    host_shell.run(
-                        cmd=adb_cmd,
-                        capture_output=True,
-                        capture_error_in_output=True,
-                        timeout=timeout,
-                        env=env,
-                    )
-                    or ""
+        try:
+            while True:
+                # Construct adb_cmd inside the loop to ensure we use the updated port if restarted
+                adb_cmd = self._build_adb_cmd(
+                    cmd, include_serial=include_serial
                 )
-                if self._adb_server:
-                    self._adb_server.reset_restart_count()
-                return output
 
-            except errors.HoneydewTimeoutError as err:
-                if attempt < attempts and self._adb_server:
-                    _LOGGER.warning(
-                        "ADB command timed out. "
-                        "Attempting to restart isolated ADB server and retry..."
-                    )
-                    self._recover_adb_server()
-                    attempt += 1
-                    continue
-                raise adb_errors.AdbTimeoutError(
-                    f"ADB command '{adb_cmd}' timed out after {timeout} seconds"
-                ) from err
-
-            except errors.HostCmdError as err:
-                err_msg_lower = str(err).lower()
-                if "unauthorized" in err_msg_lower:
-                    raise adb_errors.AdbUnauthorizedError(
-                        f"Device '{self._device_name}' ({self._serial_number}) is unauthorized. "
-                        "Ensure valid ADB vendor keys are bundled or configured via vendor_keys_path / ADB_VENDOR_KEYS. "
-                        f"Original error: {err}"
-                    ) from err
-
-                is_retriable = any(
-                    x in err_msg_lower
-                    for x in [
-                        "offline",
-                        "not found",
-                        "connection refused",
-                        "cannot connect",
-                        "closed",
-                        "protocol fault",
-                        "connection reset",
-                        "no route to host",
-                        "network is unreachable",
-                        "connection timed out",
-                        # Include the leading ": " (e.g. "failed to read copy response: EOF")
-                        # to avoid matching "eof" inside ordinary words or shell syntax errors.
-                        ": eof",
-                    ]
+                _LOGGER.debug(
+                    "Running ADB command (attempt %d/%d): %s",
+                    attempt,
+                    attempts,
+                    adb_cmd,
                 )
-                if is_retriable and attempt < attempts:
-                    if "offline" in err_msg_lower and attempt == 1:
-                        self._reconnect_offline()
-                        time.sleep(2)
-                        attempt += 1
-                        continue
+                env = self._get_command_env()
+
+                try:
+                    output: str = (
+                        host_shell.run(
+                            cmd=adb_cmd,
+                            capture_output=True,
+                            capture_error_in_output=True,
+                            timeout=timeout,
+                            env=env,
+                        )
+                        or ""
+                    )
                     if self._adb_server:
+                        self._adb_server.reset_restart_count()
+                    return output
+
+                except errors.HoneydewTimeoutError as err:
+                    if attempt < attempts and self._adb_server:
                         _LOGGER.warning(
-                            "ADB command failed with connection error: %s. "
-                            "Attempting to restart isolated ADB server and retry...",
-                            str(err),
+                            "ADB command timed out. "
+                            "Attempting to restart isolated ADB server and retry..."
                         )
                         self._recover_adb_server()
                         attempt += 1
                         continue
-                    elif is_tcp_serial(self._serial_number):
-                        _LOGGER.warning(
-                            "ADB command failed with connection error: %s. "
-                            "Attempting to reconnect ADB over TCP and retry...",
-                            str(err),
-                        )
-                        try:
-                            self._connect_tcp(
-                                timeout=_TCP_RECONNECT_TIMEOUT_SECS
-                            )
-                        except adb_errors.AdbUnauthorizedError:
-                            raise
-                        except errors.HoneydewError as connect_err:
-                            _LOGGER.warning(
-                                "Failed to reconnect ADB over TCP on %s: %s",
-                                self._device_name,
-                                connect_err,
-                            )
-                        attempt += 1
-                        continue
-                raise adb_errors.AdbCommandError(str(err)) from err
+                    raise adb_errors.AdbTimeoutError(
+                        f"ADB command '{adb_cmd}' timed out after {timeout} seconds"
+                    ) from err
 
-            except errors.HoneydewError as err:
-                raise adb_errors.AdbCommandError(
-                    f"Failed to run ADB command '{adb_cmd}': {err}"
-                ) from err
+                except errors.HostCmdError as err:
+                    err_msg_lower = str(err).lower()
+                    if "unauthorized" in err_msg_lower:
+                        raise adb_errors.AdbUnauthorizedError(
+                            f"Device '{self._device_name}' ({self._serial_number}) is unauthorized. "
+                            "Ensure valid ADB vendor keys are bundled or configured via vendor_keys_path / ADB_VENDOR_KEYS. "
+                            f"Original error: {err}"
+                        ) from err
+
+                    is_retriable = any(
+                        x in err_msg_lower
+                        for x in [
+                            "offline",
+                            "not found",
+                            "connection refused",
+                            "cannot connect",
+                            "closed",
+                            "protocol fault",
+                            "connection reset",
+                            "no route to host",
+                            "network is unreachable",
+                            "connection timed out",
+                            # Include the leading ": " (e.g. "failed to read copy response: EOF")
+                            # to avoid matching "eof" inside ordinary words or shell syntax errors.
+                            ": eof",
+                        ]
+                    )
+                    if is_retriable and attempt < attempts:
+                        if "offline" in err_msg_lower and attempt == 1:
+                            self._reconnect_offline()
+                            time.sleep(2)
+                            attempt += 1
+                            continue
+                        if self._adb_server:
+                            _LOGGER.warning(
+                                "ADB command failed with connection error: %s. "
+                                "Attempting to restart isolated ADB server and retry...",
+                                str(err),
+                            )
+                            self._recover_adb_server()
+                            attempt += 1
+                            continue
+                        elif is_tcp_serial(self._serial_number):
+                            _LOGGER.warning(
+                                "ADB command failed with connection error: %s. "
+                                "Attempting to reconnect ADB over TCP and retry...",
+                                str(err),
+                            )
+                            try:
+                                self._connect_tcp(
+                                    timeout=_TCP_RECONNECT_TIMEOUT_SECS
+                                )
+                            except adb_errors.AdbUnauthorizedError:
+                                raise
+                            except errors.HoneydewError as connect_err:
+                                _LOGGER.warning(
+                                    "Failed to reconnect ADB over TCP on %s: %s",
+                                    self._device_name,
+                                    connect_err,
+                                )
+                            attempt += 1
+                            continue
+                    raise adb_errors.AdbCommandError(str(err)) from err
+
+                except errors.HoneydewError as err:
+                    raise adb_errors.AdbCommandError(
+                        f"Failed to run ADB command '{adb_cmd}': {err}"
+                    ) from err
+        except adb_errors.AdbError:
+            if log_devices_on_failure:
+                self._log_adb_devices()
+            raise
 
     @property
     def is_root(self) -> bool:
@@ -1192,6 +1277,7 @@ class Adb(transport.Transport):
                 else None
             ),
             attempts=attempts,
+            log_devices_on_failure=True,
         )
         self._is_root = True
         # `adb root` terminates the running adbd process and spawns a new adbd
@@ -1251,6 +1337,7 @@ class Adb(transport.Transport):
                 else None
             ),
             attempts=attempts,
+            log_devices_on_failure=True,
         )
         self._is_root = False
         self._rooted_by_context = False
