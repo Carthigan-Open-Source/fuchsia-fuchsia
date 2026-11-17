@@ -25,8 +25,10 @@ use mmio::Register;
 use mmio::region::MmioRegion;
 use mmio::vmo::VmoMemory;
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use zx::Status;
 
@@ -39,6 +41,31 @@ const FIFO_SIZE: usize = 256;
 /// less than this at any supported bus clock.
 pub const INTERRUPT_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(1);
 
+/// How long the controller stays powered after the last transfer before it is runtime suspended,
+/// avoiding the power-up latency on every transfer of a burst.
+const AUTOSUSPEND_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(200);
+
+/// The autosuspend delay a new device starts with. Unit tests start with autosuspend disabled so
+/// that they are not timing sensitive, and enable it explicitly with `set_autosuspend_delay()`.
+const DEFAULT_AUTOSUSPEND_DELAY: Option<zx::MonotonicDuration> =
+    if cfg!(test) { None } else { Some(AUTOSUSPEND_DELAY) };
+
+/// Pin states selected on power-up and power-down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PinState {
+    Default,
+    Sleep,
+}
+
+impl PinState {
+    fn as_str(self) -> &'static str {
+        match self {
+            PinState::Default => "default",
+            PinState::Sleep => "sleep",
+        }
+    }
+}
+
 pub struct RegisteredVmo {
     pub vmo: fmem::natural::Range,
     pub rights: SharedVmoRight,
@@ -46,6 +73,11 @@ pub struct RegisteredVmo {
 
 pub struct DwSpiResources {
     pub powerdomain: fidl_next::Client<fpowerdomain::Domain>,
+    /// Vote on the power domain of the interrupt controller (interrupt aggregator) that aggregates
+    /// our interrupt, which loses its mask state when its domain collapses. `None` when the
+    /// interrupt is not routed through such a controller or the controller does not offer the
+    /// vote.
+    pub interrupt_controller: Option<fidl_next::Client<fpowerdomain::Domain>>,
     pub clock_bus: fidl_next::Client<fclock::Clock>,
     pub clock_regs: fidl_next::Client<fclock::Clock>,
     pub reset: fidl_next::Client<freset::Reset>,
@@ -56,6 +88,45 @@ pub struct DwSpiResources {
 pub struct DwSpiTiming {
     pub max_bus_clock_hz: u64,
     pub rx_sample_delay_ns: u64,
+}
+
+/// The resources acquired so far by a power-up, in power-up order.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+enum PowerStage {
+    Off,
+    Domain,
+    InterruptController,
+    BusClock,
+    RegistersClock,
+}
+
+/// Converts a FIDL transport error to a `Status`, keeping `PEER_CLOSED` distinguishable.
+fn transport_status(error: &fidl_next::Error) -> Status {
+    match error {
+        fidl_next::Error::Protocol(fidl_next::ProtocolError::PeerClosed) => Status::PEER_CLOSED,
+        fidl_next::Error::Protocol(fidl_next::ProtocolError::PeerClosedWithEpitaph(status)) => {
+            Status::try_from_raw(*status).unwrap_or(Status::PEER_CLOSED)
+        }
+        _ => Status::INTERNAL,
+    }
+}
+
+/// Converts the result of a two-way FIDL call with an error syntax to a `Status`, logging any
+/// failure at error.
+fn check_fidl<T>(
+    result: Result<Result<T, Status>, fidl_next::Error>,
+    action: &str,
+) -> Result<T, Status> {
+    let status = match result {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(status)) => status,
+        Err(e) => {
+            debug!("FIDL transport error: {e}");
+            transport_status(&e)
+        }
+    };
+    error!("Failed to {action}: {status}");
+    Err(status)
 }
 
 struct DwSpiDeviceInner {
@@ -71,8 +142,23 @@ struct DwSpiDeviceInner {
     resources: DwSpiResources,
     registered_vmos: HashMap<u32, RegisteredVmo>,
     loopback_registered_vmos: HashMap<u32, RegisteredVmo>,
-    suspended: bool,
-    // Cached SCKDV and RSD register field values.
+    // Whether the power domain, clock and interrupt controller votes are held (`powered()`).
+    powered: Arc<AtomicBool>,
+    // Whether the interrupt controller vote is held.
+    irq_controller_vote: bool,
+    // Set between system suspend and resume. Transfers are rejected rather than powering the
+    // controller up while the system suspends.
+    system_suspended: bool,
+    // Set when the driver stops. Transfers are rejected so the votes can't be taken again.
+    stopped: bool,
+    // For each of `resources.pin_states`, whether it reported that it has no "sleep" state.
+    pin_states_without_sleep: Vec<bool>,
+    // Incremented whenever the pending autosuspend (if any) becomes stale.
+    autosuspend_generation: u64,
+    autosuspend_delay: Option<zx::MonotonicDuration>,
+    // Dropping the task cancels the pending autosuspend.
+    autosuspend_timer: Option<fasync::Task<()>>,
+    // Cached SCKDV and RSD register field values, restored on every power-up.
     sckdv: Option<u32>,
     rsd: Option<u32>,
 }
@@ -80,8 +166,43 @@ struct DwSpiDeviceInner {
 #[derive(Clone)]
 pub struct DwSpiDevice {
     // Using a Mutex to guard DwSpiDeviceInner guarantees that we can make async calls without
-    // worrying about SPI requests and suspend/resume requests being interleaved.
+    // worrying about SPI requests, autosuspend and suspend/resume requests being interleaved.
+    //
+    // Invariant: no task on a power-managed dispatcher may await this mutex or hold it across an
+    // `.await`. Such a task can be parked when its dispatcher suspends, and its wakeup is then
+    // deferred until resume, so `system_suspend()` would wait for the mutex forever. Everything
+    // that takes it runs on the driver's fuchsia-async executor, which is not power managed.
     inner: Arc<Mutex<DwSpiDeviceInner>>,
+    // The driver's scope on the fuchsia-async executor, which runs the autosuspend timer.
+    scope: fasync::ScopeHandle,
+    #[cfg_attr(not(test), expect(dead_code))]
+    powered: Arc<AtomicBool>,
+}
+
+/// Access to a powered controller for the duration of a transfer. Arms the autosuspend timer when
+/// dropped.
+struct PoweredDevice<'a> {
+    device: &'a DwSpiDevice,
+    inner: MutexGuard<'a, DwSpiDeviceInner>,
+}
+
+impl Deref for PoweredDevice<'_> {
+    type Target = DwSpiDeviceInner;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for PoweredDevice<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+impl Drop for PoweredDevice<'_> {
+    fn drop(&mut self) {
+        self.device.schedule_autosuspend(&mut self.inner);
+    }
 }
 
 impl DwSpiDevice {
@@ -90,22 +211,70 @@ impl DwSpiDevice {
         cs_gpio: Option<fidl_next::Client<fgpio::Gpio>>,
         interrupt: zx::Interrupt,
         resources: DwSpiResources,
+        scope: fasync::ScopeHandle,
     ) -> Self {
+        let powered = Arc::new(AtomicBool::new(false));
         Self {
-            inner: Arc::new(Mutex::new(DwSpiDeviceInner::new(mmio, cs_gpio, interrupt, resources))),
+            inner: Arc::new(Mutex::new(DwSpiDeviceInner::new(
+                mmio,
+                cs_gpio,
+                interrupt,
+                resources,
+                powered.clone(),
+            ))),
+            scope,
+            powered,
         }
     }
 
+    /// Powers up and initializes the controller, then arms the autosuspend timer so that it is
+    /// powered down once the bus has been idle for the autosuspend delay.
     pub async fn init(&self, timing: DwSpiTiming) -> Result<(), DriverError> {
-        self.inner.lock().await.init(timing).await
+        let mut inner = self.inner.lock().await;
+        inner.init(timing).await?;
+        self.schedule_autosuspend(&mut inner);
+        Ok(())
     }
 
-    pub async fn suspend(&self) -> Result<(), DriverError> {
-        self.inner.lock().await.suspend().await
+    /// Powers the controller down immediately if it is powered.
+    pub async fn power_off(&self) -> Result<(), DriverError> {
+        let mut inner = self.inner.lock().await;
+        inner.power_off().await?;
+        Ok(())
     }
 
-    pub async fn resume(&self) -> Result<(), DriverError> {
-        self.inner.lock().await.resume().await
+    /// Powers the controller down for good: transfers are rejected from now on, so the votes
+    /// cannot be taken again before the driver is gone.
+    pub async fn stop(&self) -> Result<(), DriverError> {
+        let mut inner = self.inner.lock().await;
+        inner.stopped = true;
+        inner.power_off().await?;
+        Ok(())
+    }
+
+    /// Powers the controller down for system suspend. This never fails: even on failure the
+    /// controller is no longer considered powered. Failing suspend would make the driver host stop
+    /// the driver for no benefit, so the failure is only logged.
+    pub async fn suspend(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.system_suspended = true;
+        if let Err(e) = inner.power_off().await {
+            warn!("Failed to release all power votes on suspend: {e}");
+        }
+    }
+
+    /// Does not power up eagerly. The next transfer powers the controller up and reinitializes it.
+    pub async fn resume(&self) {
+        self.inner.lock().await.system_suspended = false;
+    }
+
+    /// Changes the autosuspend delay. `None` disables autosuspend. If the controller is powered,
+    /// the autosuspend timer is re-armed with the new delay.
+    #[cfg(test)]
+    pub fn set_autosuspend_delay(&self, delay: Option<zx::MonotonicDuration>) {
+        let mut inner = futures::executor::block_on(self.inner.lock());
+        inner.autosuspend_delay = delay;
+        self.schedule_autosuspend(&mut inner);
     }
 
     #[cfg(test)]
@@ -113,11 +282,64 @@ impl DwSpiDevice {
         futures::executor::block_on(self.inner.lock()).interrupt_timeout = timeout;
     }
 
-    async fn get_if_resumed(&self) -> MutexGuard<'_, DwSpiDeviceInner> {
-        let inner = self.inner.lock().await;
-        // It shouldn't be possible to get here since our dispatcher will be paused in suspend.
-        assert!(!inner.suspended);
-        inner
+    #[cfg(test)]
+    pub fn is_powered(&self) -> bool {
+        self.powered.load(Ordering::Acquire)
+    }
+
+    /// Locks the device and makes sure that the controller is powered, cancelling any pending
+    /// autosuspend. The returned guard re-arms the autosuspend timer when dropped.
+    async fn lock_powered(&self) -> Result<PoweredDevice<'_>, Status> {
+        let mut inner = self.inner.lock().await;
+        if inner.stopped {
+            return Err(Status::BAD_STATE);
+        }
+        if inner.system_suspended {
+            // A request that was read before the dispatcher was paused can get here after
+            // system_suspend(). Don't take the power votes across system suspend.
+            warn!("Rejecting transfer while system suspended");
+            return Err(Status::BAD_STATE);
+        }
+        inner.cancel_autosuspend();
+        if !inner.powered() {
+            // On failure nothing is held, so there is nothing to autosuspend.
+            inner.power_up().await?;
+        }
+        Ok(PoweredDevice { device: self, inner })
+    }
+
+    fn schedule_autosuspend(&self, inner: &mut DwSpiDeviceInner) {
+        inner.cancel_autosuspend();
+        if !inner.powered() {
+            return;
+        }
+        let Some(delay) = inner.autosuspend_delay else {
+            return;
+        };
+        let generation = inner.autosuspend_generation;
+        let weak_inner: Weak<Mutex<DwSpiDeviceInner>> = Arc::downgrade(&self.inner);
+        // Runs on the fuchsia-async executor rather than a power-managed dispatcher, see the
+        // invariant on `inner`. System suspend cancels it under the lock, and the checks below
+        // make a timer that already fired and is waiting for the lock a no-op.
+        let task = self.scope.compute(async move {
+            fasync::Timer::new(fasync::MonotonicInstant::after(delay)).await;
+            let Some(inner) = weak_inner.upgrade() else {
+                return;
+            };
+            let mut inner = inner.lock().await;
+            // A transfer, system suspend or a newer timer may have raced with this one.
+            if inner.autosuspend_generation != generation
+                || !inner.powered()
+                || inner.system_suspended
+            {
+                return;
+            }
+            debug!("Runtime suspending after {} ms idle", delay.into_millis());
+            if let Err(e) = inner.power_down().await {
+                warn!("Failed to runtime suspend: {e}");
+            }
+        });
+        inner.autosuspend_timer = Some(task);
     }
 }
 
@@ -127,7 +349,9 @@ impl DwSpiDeviceInner {
         cs_gpio: Option<fidl_next::Client<fgpio::Gpio>>,
         interrupt: zx::Interrupt,
         resources: DwSpiResources,
+        powered: Arc<AtomicBool>,
     ) -> Self {
+        let pin_states_without_sleep = vec![false; resources.pin_states.len()];
         Self {
             mmio: DwSpiRegsBlock { mmio },
             cs_gpio,
@@ -137,41 +361,88 @@ impl DwSpiDeviceInner {
             resources,
             registered_vmos: HashMap::new(),
             loopback_registered_vmos: HashMap::new(),
-            suspended: false,
+            powered,
+            irq_controller_vote: false,
+            system_suspended: false,
+            stopped: false,
+            pin_states_without_sleep,
+            autosuspend_generation: 0,
+            autosuspend_delay: DEFAULT_AUTOSUSPEND_DELAY,
+            autosuspend_timer: None,
             sckdv: None,
             rsd: None,
         }
     }
 
-    async fn select_pin_states(&self, state: &str) -> Result<(), DriverError> {
-        for pin_state in &self.resources.pin_states {
-            match pin_state.select_state(state).await {
+    fn cancel_autosuspend(&mut self) {
+        self.autosuspend_generation = self.autosuspend_generation.wrapping_add(1);
+        // The timer task never drops its own handle, so this never aborts a running power-down.
+        self.autosuspend_timer = None;
+    }
+
+    async fn power_off(&mut self) -> Result<(), Status> {
+        self.cancel_autosuspend();
+        if self.powered() { self.power_down().await } else { Ok(()) }
+    }
+
+    /// Whether the power domain, clock and interrupt controller votes are held. The provider keeps
+    /// a single reference count per resource, so votes are only taken or released when this
+    /// changes. The controller registers must not be accessed while this is false.
+    fn powered(&self) -> bool {
+        self.powered.load(Ordering::Relaxed)
+    }
+
+    fn set_powered(&self, powered: bool) {
+        self.powered.store(powered, Ordering::Release);
+    }
+
+    /// Whether the interrupt controller vote is currently held.
+    fn interrupt_controller_voted(&self) -> bool {
+        self.irq_controller_vote
+    }
+
+    fn set_interrupt_controller_voted(&mut self, voted: bool) {
+        self.irq_controller_vote = voted;
+    }
+
+    /// Selects `state` on every pin controller, continuing past failures. Returns the first error.
+    /// Boards are not required to provide a "sleep" state: a missing one is skipped quietly, and
+    /// after the first `NOT_FOUND` it is not requested from that pin controller again (the pin
+    /// states protocol has no way to query the available states up front).
+    async fn select_pin_states(&mut self, pin_state: PinState) -> Result<(), Status> {
+        let is_sleep = pin_state == PinState::Sleep;
+        let state = pin_state.as_str();
+        let mut result = Ok(());
+        for (index, pin_states) in self.resources.pin_states.iter().enumerate() {
+            if is_sleep && self.pin_states_without_sleep[index] {
+                continue;
+            }
+            match pin_states.select_state(state).await {
                 Ok(Ok(_)) => {}
+                Ok(Err(Status::NOT_FOUND)) if is_sleep => {
+                    self.pin_states_without_sleep[index] = true;
+                }
                 Ok(Err(s)) => {
                     error!("Failed to select pin state {state}: {s}");
-                    return Err(s.into());
+                    result = result.and(Err(s));
                 }
-                // Pin states are optional, so ignore transport errors.
+                // Pin states are optional, so ignore closed channels when a composite parent is
+                // absent.
+                Err(fidl_next::Error::Protocol(fidl_next::ProtocolError::PeerClosed)) => {
+                    debug!("Pin states channel closed while selecting {state}");
+                }
                 Err(e) => {
-                    debug!("Failed to select pin state {state}: {e}");
+                    let s = transport_status(&e);
+                    error!("Failed to select pin state {state}: {e}");
+                    result = result.and(Err(s));
                 }
             }
         }
-        Ok(())
+        result
     }
 
     async fn init(&mut self, timing: DwSpiTiming) -> Result<(), DriverError> {
-        self.resources
-            .powerdomain
-            .enable()
-            .await?
-            .map_err(|s| anyhow::Error::new(s).context("Failed to enable power domain"))?;
-
-        self.resources
-            .clock_bus
-            .enable()
-            .await?
-            .map_err(|s| anyhow::Error::new(s).context("Failed to enable bus clock"))?;
+        self.power_up().await?;
 
         let parent_clock_hz = self
             .resources
@@ -187,101 +458,155 @@ impl DwSpiDeviceInner {
             .hz;
 
         if timing.max_bus_clock_hz > 0 {
+            // The caller powers off on any init() failure.
             let (sckdv, rsd) = Self::get_sckdv_rsd(timing, parent_clock_hz)?;
             self.sckdv = Some(sckdv);
             self.rsd = Some(rsd);
         } else {
-            warn!("Max bus clock rate reported to be zero, skipping baud rate initialization");
+            warn!("Max bus clock rate reported to be zero, keeping the current baud rate divider");
+            // power_down() clears BAUDR, so cache the divider and RX sample delay in effect now and
+            // restore them on every power-up. power_up() leaves them alone while they are not
+            // cached, so these are the values present after the reset toggle and power-up, which
+            // are the bootloader's only if the reset does not clear them.
+            let sckdv = self.mmio.baudr().read().sckdv();
+            if sckdv != 0 {
+                self.sckdv = Some(sckdv);
+                self.rsd = Some(self.mmio.rx_sample_dly().read().rsd());
+            }
         }
 
-        self.resources
-            .clock_regs
-            .enable()
-            .await?
-            .map_err(|s| anyhow::Error::new(s).context("Failed to enable registers clock"))?;
-
-        self.resources
-            .reset
-            .toggle()
-            .await?
-            .map_err(|s| anyhow::Error::new(s).context("Failed to toggle reset"))?;
-
-        self.select_pin_states("default").await?;
+        // Program the baud rate and RX sample delay computed above.
         self.init_registers();
 
         Ok(())
     }
 
-    async fn suspend(&mut self) -> Result<(), DriverError> {
-        if self.suspended {
+    /// Takes the power resources and selects the default pin state, returning the stage reached on
+    /// failure so that acquired votes can be rolled back.
+    async fn acquire_resources(&mut self) -> Result<(), (Status, PowerStage)> {
+        check_fidl(self.resources.powerdomain.enable().await, "enable power domain")
+            .map_err(|s| (s, PowerStage::Off))?;
+
+        if let Some(interrupt_controller) = &self.resources.interrupt_controller {
+            check_fidl(
+                interrupt_controller.enable().await,
+                "enable interrupt controller power domain",
+            )
+            .map_err(|s| (s, PowerStage::Domain))?;
+            self.set_interrupt_controller_voted(true);
+        }
+
+        // Enable the SPI functional clock ("bus") before the APB registers clock ("registers").
+        check_fidl(self.resources.clock_bus.enable().await, "enable bus clock")
+            .map_err(|s| (s, PowerStage::InterruptController))?;
+
+        check_fidl(self.resources.clock_regs.enable().await, "enable registers clock")
+            .map_err(|s| (s, PowerStage::BusClock))?;
+
+        check_fidl(self.resources.reset.toggle().await, "toggle reset")
+            .map_err(|s| (s, PowerStage::RegistersClock))?;
+
+        self.select_pin_states(PinState::Default)
+            .await
+            .map_err(|s| (s, PowerStage::RegistersClock))?;
+        Ok(())
+    }
+
+    /// Releases the resources up to and including `stage`, in reverse power-up order, without
+    /// retries. Every resource is released even if releasing another one fails, except that the
+    /// power domain is not disabled if disabling a clock failed (so the domain never powers off
+    /// under a still-prepared clock). Returns the first error.
+    async fn release_resources(&mut self, stage: PowerStage) -> Result<(), Status> {
+        let mut result = Ok(());
+        let mut clock_disable_failed = false;
+        if stage >= PowerStage::RegistersClock
+            && let Err(s) =
+                check_fidl(self.resources.clock_regs.disable().await, "disable registers clock")
+        {
+            clock_disable_failed = true;
+            result = result.and(Err(s));
+        }
+        if stage >= PowerStage::BusClock
+            && let Err(s) =
+                check_fidl(self.resources.clock_bus.disable().await, "disable bus clock")
+        {
+            clock_disable_failed = true;
+            result = result.and(Err(s));
+        }
+        if stage >= PowerStage::InterruptController && self.interrupt_controller_voted() {
+            self.set_interrupt_controller_voted(false);
+            if let Some(interrupt_controller) = &self.resources.interrupt_controller
+                && let Err(s) = check_fidl(
+                    interrupt_controller.disable().await,
+                    "disable interrupt controller power domain",
+                )
+            {
+                result = result.and(Err(s));
+            }
+        }
+        // Never disable the power domain while a clock vote is still held.
+        if stage >= PowerStage::Domain
+            && !clock_disable_failed
+            && let Err(s) =
+                check_fidl(self.resources.powerdomain.disable().await, "disable power domain")
+        {
+            result = result.and(Err(s));
+        }
+        result
+    }
+
+    /// Power-up order: power domain -> interrupt controller vote -> bus clock -> registers clock ->
+    /// reset toggle -> default pin state -> register initialization. Rolls back on failure.
+    async fn power_up(&mut self) -> Result<(), Status> {
+        debug_assert!(!self.powered());
+        if self.powered() {
+            return Ok(());
+        }
+        if let Err((status, stage)) = self.acquire_resources().await {
+            if let Err(rollback_err) = self.release_resources(stage).await {
+                warn!("Failed to roll back power-up: {rollback_err}");
+            }
+            return Err(status);
+        }
+
+        // Register state is lost while the power domain is off, so always reinitialize.
+        self.init_registers();
+        self.set_powered(true);
+        Ok(())
+    }
+
+    /// Power-down order: sleep pin state -> quiesce the controller -> registers clock ->
+    /// bus clock -> interrupt controller vote -> power domain. Releases are never retried, the
+    /// power domain vote is kept if a clock Disable fails, and the registers are not touched again
+    /// until the next successful power-up.
+    async fn power_down(&mut self) -> Result<(), Status> {
+        debug_assert!(self.powered());
+        if !self.powered() {
             return Ok(());
         }
 
-        self.suspended = true;
+        let pin_result = self.select_pin_states(PinState::Sleep).await;
 
-        self.select_pin_states("sleep").await?;
-
-        // Disable the SPI peripheral and stop the serial clock.
+        // Mask all interrupts, disable the SPI peripheral and stop the serial clock so that nothing
+        // is left asserted towards the interrupt controller while power is removed.
+        self.mmio.imr_mut().write(registers::Imr::from_raw(0));
         self.mmio.ssi_enr_mut().write(registers::SsiEnr::from_raw(0));
         self.mmio.baudr_mut().write(registers::Baudr::from_raw(0));
 
-        self.resources
-            .clock_regs
-            .disable()
-            .await?
-            .map_err(|s| anyhow::Error::new(s).context("Failed to disable registers clock"))?;
-
-        self.resources
-            .clock_bus
-            .disable()
-            .await?
-            .map_err(|s| anyhow::Error::new(s).context("Failed to disable bus clock"))?;
-
-        self.resources
-            .powerdomain
-            .disable()
-            .await?
-            .map_err(|s| anyhow::Error::new(s).context("Failed to disable power domain"))?;
-
-        Ok(())
-    }
-
-    async fn resume(&mut self) -> Result<(), DriverError> {
-        self.resources
-            .powerdomain
-            .enable()
-            .await?
-            .map_err(|s| anyhow::Error::new(s).context("Failed to enable power domain"))?;
-
-        self.resources
-            .clock_bus
-            .enable()
-            .await?
-            .map_err(|s| anyhow::Error::new(s).context("Failed to enable bus clock"))?;
-
-        self.resources
-            .clock_regs
-            .enable()
-            .await?
-            .map_err(|s| anyhow::Error::new(s).context("Failed to enable registers clock"))?;
-
-        self.resources
-            .reset
-            .toggle()
-            .await?
-            .map_err(|s| anyhow::Error::new(s).context("Failed to toggle reset"))?;
-
-        self.select_pin_states("default").await?;
-
-        self.init_registers();
-
-        self.suspended = false;
-        Ok(())
+        // From here on the registers must not be touched.
+        let release_result = self.release_resources(PowerStage::RegistersClock).await;
+        self.set_powered(false);
+        pin_result.and(release_result)
     }
 
     fn get_sckdv_rsd(timing: DwSpiTiming, parent_clock_hz: u64) -> Result<(u32, u32), Status> {
         let max_bus_clock_hz = timing.max_bus_clock_hz;
         let rx_sample_delay_ns = timing.rx_sample_delay_ns;
+
+        if parent_clock_hz == 0 {
+            error!("Unknown parent clock rate, can't compute the baud rate divider");
+            return Err(Status::BAD_STATE);
+        }
 
         // Round the divider up to avoid overclocking.
         let Some(numerator) = parent_clock_hz.checked_add(max_bus_clock_hz - 1) else {
@@ -763,9 +1088,10 @@ impl DwSpiDeviceInner {
     }
 }
 
+// Transfers power the controller up on demand (see `DwSpiDevice::lock_powered()`) and arm the
+// autosuspend timer when they complete. Requests that do not touch the hardware only take the lock.
 impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
     async fn get_chip_select_count(&mut self, responder: Responder<fspi_impl::GetChipSelectCount>) {
-        let _ = self.get_if_resumed().await;
         let _ = responder.respond(1).await;
     }
 
@@ -775,12 +1101,13 @@ impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
         responder: Responder<fspi_impl::TransmitVector>,
     ) {
         let payload = request.payload();
-        let result = self
-            .get_if_resumed()
-            .await
-            .exchange_pio(payload.chip_select, &payload.data, false, payload.data.len())
-            .await
-            .map(|_| ());
+        let result = match self.lock_powered().await {
+            Ok(mut device) => device
+                .exchange_pio(payload.chip_select, &payload.data, false, payload.data.len())
+                .await
+                .map(|_| ()),
+            Err(status) => Err(status),
+        };
         let _ = responder.respond_with(result).await;
     }
 
@@ -790,12 +1117,13 @@ impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
         responder: Responder<fspi_impl::ReceiveVector>,
     ) {
         let payload = request.payload();
-        let result = self
-            .get_if_resumed()
-            .await
-            .exchange_pio(payload.chip_select, &[], true, payload.size as usize)
-            .await
-            .map(|data| SpiImplReceiveVectorResponse { data });
+        let result = match self.lock_powered().await {
+            Ok(mut device) => device
+                .exchange_pio(payload.chip_select, &[], true, payload.size as usize)
+                .await
+                .map(|data| SpiImplReceiveVectorResponse { data }),
+            Err(status) => Err(status),
+        };
         let _ = responder.respond_with(result).await;
     }
 
@@ -805,21 +1133,23 @@ impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
         responder: Responder<fspi_impl::ExchangeVector>,
     ) {
         let payload = request.payload();
-        let result = self
-            .get_if_resumed()
-            .await
-            .exchange_pio(payload.chip_select, &payload.txdata, true, payload.txdata.len())
-            .await
-            .map(|rxdata| SpiImplExchangeVectorResponse { rxdata });
+        let result = match self.lock_powered().await {
+            Ok(mut device) => device
+                .exchange_pio(payload.chip_select, &payload.txdata, true, payload.txdata.len())
+                .await
+                .map(|rxdata| SpiImplExchangeVectorResponse { rxdata }),
+            Err(status) => Err(status),
+        };
         let _ = responder.respond_with(result).await;
     }
 
+    // Bus locking is not supported, so chip select is never held asserted across requests and the
+    // controller can always be runtime suspended between transfers.
     async fn lock_bus(
         &mut self,
         _request: Request<fspi_impl::LockBus>,
         responder: Responder<fspi_impl::LockBus>,
     ) {
-        let _ = self.get_if_resumed().await;
         let _ = responder.respond_err(Status::NOT_SUPPORTED).await;
     }
 
@@ -828,7 +1158,6 @@ impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
         _request: Request<fspi_impl::UnlockBus>,
         responder: Responder<fspi_impl::UnlockBus>,
     ) {
-        let _ = self.get_if_resumed().await;
         let _ = responder.respond_err(Status::NOT_SUPPORTED).await;
     }
 
@@ -838,7 +1167,7 @@ impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
         responder: Responder<fspi_impl::RegisterVmo>,
     ) {
         let payload = request.payload();
-        let result = self.get_if_resumed().await.register_vmo_impl(
+        let result = self.inner.lock().await.register_vmo_impl(
             payload.chip_select,
             payload.vmo_id,
             payload.vmo,
@@ -854,7 +1183,8 @@ impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
     ) {
         let payload = request.payload();
         let result = self
-            .get_if_resumed()
+            .inner
+            .lock()
             .await
             .unregister_vmo_impl(payload.chip_select, payload.vmo_id)
             .map(|vmo| SpiImplUnregisterVmoResponse { vmo });
@@ -866,7 +1196,7 @@ impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
         request: Request<fspi_impl::ReleaseRegisteredVmos>,
     ) {
         let payload = request.payload();
-        self.get_if_resumed().await.release_registered_vmos_impl(payload.chip_select);
+        self.inner.lock().await.release_registered_vmos_impl(payload.chip_select);
     }
 
     async fn transmit_vmo(
@@ -875,11 +1205,10 @@ impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
         responder: Responder<fspi_impl::TransmitVmo>,
     ) {
         let payload = request.payload();
-        let result = self
-            .get_if_resumed()
-            .await
-            .transmit_vmo_impl(payload.chip_select, &payload.buffer)
-            .await;
+        let result = match self.lock_powered().await {
+            Ok(mut device) => device.transmit_vmo_impl(payload.chip_select, &payload.buffer).await,
+            Err(status) => Err(status),
+        };
         let _ = responder.respond_with(result).await;
     }
 
@@ -889,11 +1218,10 @@ impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
         responder: Responder<fspi_impl::ReceiveVmo>,
     ) {
         let payload = request.payload();
-        let result = self
-            .get_if_resumed()
-            .await
-            .receive_vmo_impl(payload.chip_select, &payload.buffer)
-            .await;
+        let result = match self.lock_powered().await {
+            Ok(mut device) => device.receive_vmo_impl(payload.chip_select, &payload.buffer).await,
+            Err(status) => Err(status),
+        };
         let _ = responder.respond_with(result).await;
     }
 
@@ -903,11 +1231,14 @@ impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
         responder: Responder<fspi_impl::ExchangeVmo>,
     ) {
         let payload = request.payload();
-        let result = self
-            .get_if_resumed()
-            .await
-            .exchange_vmo_impl(payload.chip_select, &payload.tx_buffer, &payload.rx_buffer)
-            .await;
+        let result = match self.lock_powered().await {
+            Ok(mut device) => {
+                device
+                    .exchange_vmo_impl(payload.chip_select, &payload.tx_buffer, &payload.rx_buffer)
+                    .await
+            }
+            Err(status) => Err(status),
+        };
         let _ = responder.respond_with(result).await;
     }
 }

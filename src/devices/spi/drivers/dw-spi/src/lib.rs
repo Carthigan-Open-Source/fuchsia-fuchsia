@@ -14,12 +14,13 @@ use fidl_next::ServerEnd;
 use fidl_next::util::{Multiserver, multiserver};
 use fidl_next_fuchsia_hardware_pin as fpin;
 use fidl_next_fuchsia_hardware_platform_device as fpdev;
+use fidl_next_fuchsia_hardware_powerdomain as fpowerdomain;
 use fidl_next_fuchsia_hardware_spiimpl as fspi_impl;
 use fspi_businfo::SpiBusMetadata;
 use fuchsia_async as fasync;
 use fuchsia_component::server::ServiceFs;
 use futures::StreamExt;
-use log::{error, info};
+use log::{error, info, warn};
 use pdev::{PdevExt, PlatformDevice};
 use serde::Deserialize;
 use zx::Status;
@@ -75,6 +76,37 @@ impl DwSpiDriver {
         service.device(server).ok()?;
         Some(client.spawn())
     }
+
+    /// Connects to the power domain vote offered by the interrupt controller (interrupt aggregator)
+    /// that aggregates our interrupt. This is optional: the composite parent is absent when the
+    /// interrupt is routed directly to the GIC, and older interrupt controller drivers do not
+    /// offer the service. Probe the connection once and fall back to not voting. Both of those
+    /// cases close the channel with `PEER_CLOSED` and can't be told apart here, so they are logged
+    /// at info. Any other probe failure is logged at warn: with an interrupt controller that
+    /// powers down when idle, transfers would then time out.
+    async fn connect_to_interrupt_controller_domain(
+        context: &DriverContext,
+    ) -> Option<fidl_next::Client<fpowerdomain::Domain>> {
+        let domain = match context.connect_to_powerdomain("interrupt-controller-0") {
+            Ok(domain) => domain,
+            Err(e) => {
+                info!("No interrupt controller power domain ({e}); not voting for it");
+                return None;
+            }
+        };
+        match domain.is_enabled().await {
+            Ok(_) => Some(domain),
+            // No interrupt-controller-0 parent, or a parent that does not offer the service.
+            Err(fidl_next::Error::Protocol(fidl_next::ProtocolError::PeerClosed)) => {
+                info!("No interrupt controller power domain; not voting for it");
+                None
+            }
+            Err(e) => {
+                warn!("Interrupt controller power domain is not available ({e}); not voting");
+                None
+            }
+        }
+    }
 }
 
 impl Driver for DwSpiDriver {
@@ -82,6 +114,7 @@ impl Driver for DwSpiDriver {
 
     async fn start(mut context: DriverContext) -> Result<Self, DriverError> {
         let powerdomain = context.connect_to_powerdomain("power-domain")?;
+        let interrupt_controller = Self::connect_to_interrupt_controller_domain(&context).await;
         let clock_bus = context.connect_to_clock("bus")?;
         let clock_regs = context.connect_to_clock("registers")?;
         let reset = context.connect_to_reset("reset")?;
@@ -118,23 +151,71 @@ impl Driver for DwSpiDriver {
             })
             .unwrap_or(DwSpiConfig { dw_spi_rx_sample_delay_ns: 0 });
 
+        let scope = fasync::Scope::new_with_name(Self::NAME);
+
         let device = DwSpiDevice::new(
             pdev.map_mmio_by_id(0).await?,
             cs_gpio,
             interrupt,
-            DwSpiResources { powerdomain, clock_bus, clock_regs, reset, pin_states },
+            DwSpiResources {
+                powerdomain,
+                interrupt_controller,
+                clock_bus,
+                clock_regs,
+                reset,
+                pin_states,
+            },
+            scope.to_handle(),
         );
 
-        device
-            .init(DwSpiTiming {
-                max_bus_clock_hz,
-                rx_sample_delay_ns: config.dw_spi_rx_sample_delay_ns,
-            })
-            .await?;
+        let timing =
+            DwSpiTiming { max_bus_clock_hz, rx_sample_delay_ns: config.dw_spi_rx_sample_delay_ns };
+        let start_result = async {
+            device.init(timing).await?;
+            Self::serve(&mut context, &pdev, &scope, &device).await
+        }
+        .await;
+        let (node, businfo_server) = match start_result {
+            Ok(v) => v,
+            Err(e) => {
+                // Release any power votes left held if init() or serve() failed after power_up().
+                if let Err(off_err) = device.power_off().await {
+                    warn!("Failed to power off after start failure: {off_err}");
+                }
+                return Err(e);
+            }
+        };
 
+        info!("dw-spi driver initialized successfully");
+
+        Ok(Self { _node: node, _scope: scope, _businfo_server: businfo_server, device })
+    }
+
+    async fn stop(&self) {
+        if let Err(e) = self.device.stop().await {
+            warn!("Failed to power off on stop: {e}");
+        }
+    }
+
+    async fn system_suspend(&self) -> Result<(), DriverError> {
+        self.device.suspend().await;
+        Ok(())
+    }
+
+    async fn system_resume(&self, _lease: Option<zx::EventPair>) -> Result<(), DriverError> {
+        self.device.resume().await;
+        Ok(())
+    }
+}
+
+impl DwSpiDriver {
+    async fn serve(
+        context: &mut DriverContext,
+        pdev: &fidl_next::Client<fpdev::Device>,
+        scope: &fasync::Scope,
+        device: &DwSpiDevice,
+    ) -> Result<(Node, Option<MetadataServer>), DriverError> {
         let mut outgoing = ServiceFs::new();
-
-        let scope = fasync::Scope::new_with_name(Self::NAME);
 
         let (server, dispatcher) = multiserver();
 
@@ -145,7 +226,7 @@ impl Driver for DwSpiDriver {
         let mut node_args = NodeBuilder::new(Self::NAME).add_offer(offer);
 
         let businfo_server = MetadataServer::new(SpiBusMetadata::SERIALIZABLE_NAME)
-            .forward_from_pdev_next(&pdev)
+            .forward_from_pdev_next(pdev)
             .await;
         match businfo_server {
             Ok(ref server) => {
@@ -170,19 +251,7 @@ impl Driver for DwSpiDriver {
 
         scope.spawn_local(dispatcher.run(device.clone()));
 
-        info!("dw-spi driver initialized successfully");
-
-        Ok(Self { _node: node, _scope: scope, _businfo_server: businfo_server.ok(), device })
-    }
-
-    async fn stop(&self) {}
-
-    async fn system_suspend(&self) -> Result<(), DriverError> {
-        self.device.suspend().await
-    }
-
-    async fn system_resume(&self, _lease: Option<zx::EventPair>) -> Result<(), DriverError> {
-        self.device.resume().await
+        Ok((node, businfo_server.ok()))
     }
 }
 
