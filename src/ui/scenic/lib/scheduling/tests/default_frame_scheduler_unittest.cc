@@ -890,9 +890,9 @@ TEST_F(FrameSchedulerTest, ScheduleAsap_WhenNowExceedsPredictedTarget_ShouldClam
         presented_callback = std::move(callback);
       });
 
-  // Advance clock to a time past the next vsync.
-  // `vsync_interval` = 100ms. `last_vsync` = 0. `next_vsync` = 100ms.
-  // We advance to 120ms.
+  // Advance clock to a time past the next vsync (simulating an idle gap or delayed VSync).
+  // `vsync_interval` = 100ms. `last_vsync` = 0. `next_vsync` = 100ms (stale).
+  // We advance to 120ms, so the next projected vsync on the VSync grid is 200ms.
   zx::time past_vsync_time =
       vsync_timing_->last_vsync_time() + vsync_timing_->vsync_interval() + zx::msec(20);
   RunLoopUntil(past_vsync_time);
@@ -905,15 +905,17 @@ TEST_F(FrameSchedulerTest, ScheduleAsap_WhenNowExceedsPredictedTarget_ShouldClam
   // Trigger `MaybeRenderFrame`.
   RunLoopUntilIdle();
 
-  // Verify `target_presentation_time` was correctly picked as `next_vsync` (100ms).
-  // Even though we are at 120ms, the scheduler uses the known vsync timing.
-  zx::time expected_target = vsync_timing_->last_vsync_time() + vsync_timing_->vsync_interval();
+  // Verify `target_presentation_time` was projected forward onto the VSync grid (200ms >= now).
+  // Even though we are at 120ms, the scheduler projects forward using the known vsync timing
+  // rather than targeting the stale 100ms vsync in the past.
+  zx::time expected_target = vsync_timing_->last_vsync_time() + vsync_timing_->vsync_interval() * 2;
   EXPECT_EQ(captured_presentation_time, expected_target);
 
-  // Verify `wakeup_time` was clamped to `target_time` (since now=120 > target=100).
+  // Verify `wakeup_time` (and thus `latched_time`) was `now` (120ms <= target=200ms) rather than
+  // clamped backward to a past target.
   ASSERT_TRUE(presented_callback);
   presented_callback(CreateTimestamps());
-  EXPECT_EQ(captured_latched_time, expected_target);
+  EXPECT_EQ(captured_latched_time, past_vsync_time);
 }
 
 TEST_F(FrameSchedulerTest, ScheduleAsapWithFutureTime_ShouldScheduleForFuture) {

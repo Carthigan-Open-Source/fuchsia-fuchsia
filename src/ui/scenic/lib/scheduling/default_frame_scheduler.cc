@@ -9,6 +9,8 @@
 #include <lib/syslog/cpp/macros.h>
 #include <lib/trace/event.h>
 
+#include <algorithm>
+
 #include "src/ui/scenic/lib/utils/logging.h"
 
 namespace {
@@ -83,12 +85,16 @@ std::pair<zx::time, zx::time> DefaultFrameScheduler::ComputePresentationAndWakeu
   if (schedule_asap) {
     // If the client requested a future time, we should respect it. We only want to schedule ASAP
     // if the requested time is effectively "now" (i.e. within the current vsync interval), or
-    // explicitly 0.
-    const zx::time next_vsync_time = last_vsync_time + vsync_interval;
+    // explicitly 0. Project `next_vsync_time` onto the VSync grid at or after `now` so idle gaps
+    // or VRR self-refresh periods (where `now > last_vsync_time + vsync_interval`) do not leave
+    // the target in the past.
+    const zx::time next_vsync_time = FramePredictor::ComputeNextVsyncTime(
+        last_vsync_time, vsync_interval, std::max(now, last_vsync_time + vsync_interval));
     if (requested_presentation_time <= next_vsync_time) {
-      // We target scheduling the frame as soon as possible, i.e. "now". However, kernel CPU
-      // scheduling delays might result in `new_target_presentation_time` being in the past. We pick
-      // the earlier time to avoid violating the `DCHECK` invariant in `ApplyUpdates()`.
+      // We target scheduling the frame as soon as possible, i.e. "now". Although `next_vsync_time`
+      // is projected at or after `now`, kernel CPU scheduling delays or uncalibrated VSync timings
+      // might still result in `new_target_presentation_time` being in the past. We pick the earlier
+      // time to avoid violating the `DCHECK` invariant in `ApplyUpdates()`.
       return std::make_pair(next_vsync_time, std::min(now, next_vsync_time));
     }
   }
