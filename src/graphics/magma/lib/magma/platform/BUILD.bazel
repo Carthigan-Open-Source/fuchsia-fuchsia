@@ -138,6 +138,27 @@ fx_cc_library(
 )
 
 fx_cc_library(
+    name = "logger_impl",
+    implementation_deps = select({
+        "@platforms//os:fuchsia": ["//src/graphics/magma/lib/magma/platform/zircon:logger"],
+        "@platforms//os:linux": ["//src/graphics/magma/lib/magma/platform/linux:logger"],
+        "//conditions:default": [],
+    }),
+    visibility = [
+        "//src/graphics/lib/magma/src/libmagma:__pkg__",
+        "//src/graphics/lib/magma/src/libmagma_virt:__pkg__",
+        "//src/graphics/magma/lib/magma/test_util:__pkg__",
+        "//src/graphics/magma/lib/magma_client/mock:__pkg__",
+        "//src/graphics/tests/vkext:__pkg__",
+    ],
+    deps = [
+        ":logger_header",
+        ":logger_provider_header",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "object_header",
     hdrs = ["platform_object.h"],
     includes = ["../../.."],

@@ -189,19 +189,6 @@ group("logger") {
   public_deps = [ ":logger_header" ]
 }
 
-group("logger_impl") {
-  public_deps = [
-    ":logger_header",
-    ":logger_provider_header",
-  ]
-  if (is_fuchsia) {
-    deps = [ "zircon:logger" ]
-  }
-  if (is_linux) {
-    deps = [ "linux:logger" ]
-  }
-}
-
 source_set("logger_for_system_drivers") {
   public_deps = [ ":logger_header" ]
   if (is_fuchsia) {
@@ -473,6 +460,28 @@ static_library("logger_header") {
     "//src/graphics/lib/magma/src/libmagma_virt:*",
     "//src/graphics/magma/*",
     "//src/graphics/tests/vkext:*",
+  ]
+}
+
+source_set("logger_impl") {
+  if (is_fuchsia) {
+    deps = [ "//src/graphics/magma/lib/magma/platform/zircon:logger" ]
+  } else if (is_linux) {
+    deps = [ "//src/graphics/magma/lib/magma/platform/linux:logger" ]
+  } else {
+    deps = []
+  }
+  visibility = [
+    ":*",
+    "//src/graphics/lib/magma/src/libmagma:*",
+    "//src/graphics/lib/magma/src/libmagma_virt:*",
+    "//src/graphics/magma/lib/magma/test_util:*",
+    "//src/graphics/magma/lib/magma_client/mock:*",
+    "//src/graphics/tests/vkext:*",
+  ]
+  public_deps = [
+    ":logger_header",
+    ":logger_provider_header",
   ]
 }
 
