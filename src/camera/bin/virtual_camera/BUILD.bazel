@@ -39,6 +39,10 @@ fidl_library(
     visibility = ["//src/testing/sl4f:__pkg__"],
 )
 
+# Only fuchsia.camera.test.virtualcamera has external GN dependents
+# (//src/testing/sl4f); the C++ libraries, binary/component targets, and unit
+# tests are Bazel-only.
+# @bazel2gn:skip
 fx_cc_library(
     name = "virtual_camera_hal_controller",
     srcs = ["virtual_camera_hal_controller.cc"],
@@ -51,6 +55,7 @@ fx_cc_library(
     alwayslink = True,
 )
 
+# @bazel2gn:skip
 fx_cc_library(
     name = "stream_storage",
     srcs = ["stream_storage.cc"],
@@ -62,6 +67,7 @@ fx_cc_library(
     alwayslink = True,
 )
 
+# @bazel2gn:skip
 fx_cc_library(
     name = "virtual_camera_agent",
     srcs = ["virtual_camera_agent.cc"],
@@ -81,8 +87,6 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# virtual_camera_pkg is not referenced in GN, so skip syncing the binary,
-# manifest, and component targets to BUILD.gn.
 # @bazel2gn:skip
 fx_cc_binary(
     name = "virtual_camera_bin",
@@ -123,6 +127,8 @@ fx_package(
     components = [":virtual_camera_component"],
 )
 
+# virtual_camera_agent is Bazel-only (no external GN dependents).
+# @bazel2gn:skip
 fx_cc_test_binary(
     name = "virtual_camera_agent_unittest_bin",
     srcs = ["virtual_camera_agent_unittest.cc"],
@@ -137,11 +143,15 @@ fx_cc_test_binary(
     ],
 )
 
+# virtual_camera_agent is Bazel-only (no external GN dependents).
+# @bazel2gn:skip
 fx_unittest_package(
     name = "virtual_camera_agent_unittest",
     unit_tests = [":virtual_camera_agent_unittest_bin"],
 )
 
+# stream_storage is Bazel-only (no external GN dependents).
+# @bazel2gn:skip
 fx_cc_test_binary(
     name = "stream_storage_unittest_bin",
     srcs = ["stream_storage_unittest.cc"],
@@ -155,6 +165,8 @@ fx_cc_test_binary(
     ],
 )
 
+# stream_storage is Bazel-only (no external GN dependents).
+# @bazel2gn:skip
 fx_unittest_package(
     name = "stream_storage_unittest",
     unit_tests = [":stream_storage_unittest_bin"],
