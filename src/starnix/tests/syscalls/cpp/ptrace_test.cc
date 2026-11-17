@@ -2720,6 +2720,78 @@ TEST(PtraceTest, AttachAllowedWithCapSysPtrace) {
   });
 }
 
+void VerifyTraceeWaitidUid(pid_t tid, uid_t expected_uid) {
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, tid, nullptr, nullptr), SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_INTERRUPT, tid, nullptr, nullptr), SyscallSucceeds());
+
+  siginfo_t si = {};
+  ASSERT_THAT(waitid(P_PID, tid, &si, WSTOPPED | __WALL), SyscallSucceeds());
+  EXPECT_EQ(si.si_signo, SIGCHLD);
+  EXPECT_EQ(si.si_pid, tid);
+  EXPECT_EQ(si.si_uid, expected_uid);
+
+  ASSERT_THAT(ptrace(PTRACE_DETACH, tid, nullptr, nullptr), SyscallSucceeds());
+}
+
+TEST(PtraceTest, WaitidReportsPerThreadTraceeRealUid) {
+  if (!test_helper::HasCapability(CAP_SETUID) ||
+      !test_helper::HasCapabilityPermitted(CAP_SYS_PTRACE)) {
+    GTEST_SKIP() << "Needs CAP_SETUID and CAP_SYS_PTRACE capabilities.";
+  }
+
+  constexpr uid_t kLeaderUid = 1001;
+  constexpr uid_t kWorkerUid = 1002;
+
+  test_helper::ScopedPipe tid_pipe;
+  test_helper::ScopedPipe exit_pipe;
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  pid_t child_pid = helper.RunInForkedProcess([&] {
+    tid_pipe.ReadSide().reset();
+    exit_pipe.WriteSide().reset();
+    SAFE_SYSCALL(prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0));
+
+    test_helper::Rendezvous worker_ready = test_helper::MakeRendezvous();
+    pid_t worker_tid = 0;
+    std::thread worker([&, poker = std::move(worker_ready.poker)]() mutable {
+      worker_tid = static_cast<pid_t>(SAFE_SYSCALL(syscall(SYS_gettid)));
+      // Call the kernel syscall directly; libc's setuid() wrapper syncs UIDs across all threads.
+      SAFE_SYSCALL(syscall(SYS_setuid, kWorkerUid));
+      poker.poke();
+
+      char c = 0;
+      ASSERT_THAT(HANDLE_EINTR(read(exit_pipe.ReadSide().get(), &c, 1)),
+                  SyscallSucceedsWithValue(0));
+    });
+
+    worker_ready.holder.hold();
+    SAFE_SYSCALL(syscall(SYS_setuid, kLeaderUid));
+    ASSERT_THAT(HANDLE_EINTR(write(tid_pipe.WriteSide().get(), &worker_tid, sizeof(worker_tid))),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(worker_tid))));
+    tid_pipe.WriteSide().reset();
+
+    char c = 0;
+    ASSERT_THAT(HANDLE_EINTR(read(exit_pipe.ReadSide().get(), &c, 1)), SyscallSucceedsWithValue(0));
+    worker.join();
+  });
+
+  tid_pipe.WriteSide().reset();
+  exit_pipe.ReadSide().reset();
+
+  pid_t worker_tid = 0;
+  ASSERT_THAT(HANDLE_EINTR(read(tid_pipe.ReadSide().get(), &worker_tid, sizeof(worker_tid))),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(worker_tid))));
+  ASSERT_GT(worker_tid, 0);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyTraceeWaitidUid(child_pid, kLeaderUid));
+  ASSERT_NO_FATAL_FAILURE(VerifyTraceeWaitidUid(worker_tid, kWorkerUid));
+
+  exit_pipe.WriteSide().reset();
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 class PtraceThreadTracerTest : public ::testing::Test {
  protected:
   pid_t tracee_pid() const { return tracee_pid_; }

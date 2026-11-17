@@ -1835,8 +1835,7 @@ impl ThreadGroup {
                 // thread's information (if we are in a different stop).
 
                 // The shared information:
-                let info = process_state.tasks.iter().next().unwrap().clone();
-                let uid = info.real_creds().uid;
+                let uid = task_ref.real_creds().uid;
                 let mut exit_status = None;
                 let exit_signal = process_state.exit_signal.clone();
                 let time_stats =
