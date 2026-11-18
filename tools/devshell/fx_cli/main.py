@@ -330,7 +330,8 @@ def _apply_registered_path(
 def _emit_lookup_log(
     cmd_name: str, dispatch: locator.ResolvedCommand, stderr: TextIO
 ) -> None:
-    if not builder._fx_registry_log_enabled():
+    env = os.environ
+    if not builder._fx_registry_log_enabled(env):
         return
     kind = str(dispatch.kind or "")
     vendor = str(dispatch.vendor or "")
@@ -341,22 +342,26 @@ def _emit_lookup_log(
             builder._emit_registry_action(
                 f"lookup '{cmd_name}': found in vendor '{vendor}' registry (mode=target, target={target})",
                 stderr,
+                env,
             )
         else:
             builder._emit_registry_action(
                 f"lookup '{cmd_name}': found in core registry (mode=target, target={target})",
                 stderr,
+                env,
             )
     elif kind == "registered_script":
         if vendor:
             builder._emit_registry_action(
                 f"lookup '{cmd_name}': found in vendor '{vendor}' registry (mode=script, script={script})",
                 stderr,
+                env,
             )
         else:
             builder._emit_registry_action(
                 f"lookup '{cmd_name}': found in core registry (mode=script, script={script})",
                 stderr,
+                env,
             )
 
 
@@ -508,15 +513,17 @@ def _dispatch_direct_command(
 
     try:
         exec_path = builder.ensure_registered_host_tool(
-            fuchsia_dir,
+            builder.BuildContext(
+                fuchsia_dir=fuchsia_dir,
+                build_dir=valid_bdir,
+                stderr=err,
+            ),
             target_cmd,
             target=str(dispatch.target or ""),
             script_rel=str(dispatch.script or ""),
             vendor=vendor,
-            build_dir=valid_bdir,
             no_build=no_build,
             force_build=force_build,
-            stderr=err,
         )
     except builder.HostToolBuildError:
         if os.environ.get("FX_NO_BUILD_HOST_TOOL") != "1":

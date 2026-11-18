@@ -622,7 +622,7 @@ function fx-config-read {
 
   # LINT.IfChange(build_lock)
   _FX_LOCK_FILE="${FUCHSIA_BUILD_DIR}.build_lock"
-  # LINT.ThenChange(//build/scripts/main_build.py:build_lock)
+  # LINT.ThenChange(//build/scripts/main_build.py:build_lock, //tools/devshell/fx_cli/builder.py:build_lock)
 }
 
 # Evaluates $@ if $FUCHSIA_NODENAME or $FUCHSIA_DEVICE_ADDR have been set by the

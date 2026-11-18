@@ -1655,6 +1655,24 @@ class BuildInvocationTest(MainBuildTestBase):
         context.env = {"USER": "test-user", "HOME": ""}
         self.assertNotIn("HOME", context.configured_env)
 
+    def test_configured_env_forwards_fx_host_tool_building(self) -> None:
+        """Verifies that _HOST_TOOL_BUILDING_ENV is forwarded when present and omitted otherwise."""
+        context_absent = self.create_context()
+        context_absent.env = {"USER": "test-user"}
+        self.assertNotIn(
+            main_build._HOST_TOOL_BUILDING_ENV, context_absent.configured_env
+        )
+
+        context_present = self.create_context()
+        context_present.env = {
+            "USER": "test-user",
+            main_build._HOST_TOOL_BUILDING_ENV: "my-host-tool",
+        }
+        self.assertEqual(
+            context_present.configured_env[main_build._HOST_TOOL_BUILDING_ENV],
+            "my-host-tool",
+        )
+
     def test_ephemeral_env_ignores_empty_logdir(self) -> None:
         """Verifies that empty FX_BUILD_LOGDIR is ignored rather than resolving to CWD."""
         context = self.create_context()

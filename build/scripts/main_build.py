@@ -160,6 +160,9 @@ LOCAL_RESULTSTORE_CONFIG = pathlib.Path(".resultstore")
 # LINT.IfChange(ninja_build_trace_filename)
 NINJA_BUILD_TRACE_GZ = "ninja_build_trace.json.gz"
 # LINT.ThenChange(/tools/integration/fint/fint_build.py:ninja_build_trace_filename)
+# LINT.IfChange(host_tool_building_env)
+_HOST_TOOL_BUILDING_ENV = "_FX_HOST_TOOL_BUILDING"
+# LINT.ThenChange(//tools/devshell/fx_cli/builder.py:host_tool_building_env)
 NINJA_LOGS_DIR = "ninja_logs"
 NINJA_ACTION_METRICS_JSON = "ninja_action_metrics.json"
 NINJA_ERRORS_JSON = "ninja_errors.json"
@@ -611,7 +614,7 @@ class BuildLock:
     ) -> None:
         # LINT.IfChange(build_lock)
         self.build_lock_file = pathlib.Path(f"{build_dir}.build_lock")
-        # LINT.ThenChange(//tools/devshell/lib/vars.sh:build_lock)
+        # LINT.ThenChange(//tools/devshell/lib/vars.sh:build_lock, //tools/devshell/fx_cli/builder.py:build_lock)
         self._has_shlock = check_shell_command("shlock")
         self.print_message = print_message
 
@@ -934,6 +937,7 @@ class FuchsiaBuildContext(object):
             "FX_BUILD_RBE_STATS",
             "FX_BUILD_QUIET",
             "FX_REMOTE_BUILD_METRICS",  # Honor environment variable to disable RBE build metrics.
+            _HOST_TOOL_BUILDING_ENV,  # Preserve active fx host tool build guard across main_build.py.
             "BUILDBUCKET_ID",  # Propagated in infra environments to tag ResultStore/BES uploads
             "BUILDBUCKET_BUILDER",
             "SWARMING_TASK_ID",

@@ -4,17 +4,21 @@
 
 """Unit tests for fx_cli.builder."""
 
+import fcntl
 import hashlib
+import inspect
 import io
 import os
 import stat
+import subprocess
 import tempfile
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Self, TextIO
 from unittest import mock
 
 import builder
-from build.auth import auth_env
 
 
 def _git_blob_sha1(data: bytes) -> str:
@@ -22,22 +26,118 @@ def _git_blob_sha1(data: bytes) -> str:
     return hashlib.sha1(header + data).hexdigest()
 
 
-class BuilderTest(unittest.TestCase):
+def _parse_nul_env_dump(path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for entry in path.read_bytes().split(b"\0"):
+        if not entry:
+            continue
+        key, sep, value = entry.decode("utf-8").partition("=")
+        if sep:
+            env[key] = value
+    return env
+
+
+class _BuilderTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.fuchsia_dir = Path(self._tmp.name)
+        self.fuchsia_dir = Path(self._tmp.name).resolve()
         (self.fuchsia_dir / ".fx-root").write_text("", encoding="utf-8")
         (self.fuchsia_dir / "out").mkdir(parents=True, exist_ok=True)
-        self._resolve_auth_patcher = mock.patch.object(
-            auth_env,
-            "resolve_build_auth_type",
-            return_value=auth_env.LOAS.value,
-        )
-        self.mock_resolve_auth = self._resolve_auth_patcher.start()
-        self.addCleanup(self._resolve_auth_patcher.stop)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def _make_context(
+        self,
+        *,
+        fuchsia_dir: Path | None = None,
+        build_dir: Path | None = None,
+        env: Mapping[str, str] | None = None,
+        stderr: TextIO | None = None,
+    ) -> builder.BuildContext:
+        return builder.BuildContext(
+            fuchsia_dir=fuchsia_dir or self.fuchsia_dir,
+            build_dir=build_dir,
+            env={} if env is None else env,
+            stderr=io.StringIO() if stderr is None else stderr,
+        )
+
+    def _stage_tool(
+        self,
+        cmd_name: str,
+        *,
+        install_dir: Path | None = None,
+        content: str = "#!/bin/sh\n",
+    ) -> Path:
+        target_dir = (
+            install_dir
+            if install_dir is not None
+            else (self.fuchsia_dir / builder._STAGED_HOST_TOOLS_REL_DIR)
+        )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        tool_bin = target_dir / cmd_name
+        tool_bin.write_text(content, encoding="utf-8")
+        tool_bin.chmod(0o755)
+        return tool_bin
+
+
+class BuilderTest(_BuilderTestBase):
+    def test_build_context_paths_and_resolution(self) -> None:
+        build_dir = self.fuchsia_dir / "out/default"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "out/default\n", encoding="utf-8"
+        )
+
+        ctx = self._make_context()
+        self.assertEqual(
+            ctx.fx_reentry_script,
+            self.fuchsia_dir / builder._FX_REENTRY_REL_PATH,
+        )
+        self.assertEqual(ctx.out_dir, self.fuchsia_dir / "out")
+        self.assertEqual(
+            ctx.install_dir(),
+            self.fuchsia_dir / builder._STAGED_HOST_TOOLS_REL_DIR,
+        )
+        self.assertEqual(
+            ctx.install_dir(vendor="example"),
+            self.fuchsia_dir
+            / builder._STAGED_HOST_TOOLS_REL_DIR
+            / "vendor/example",
+        )
+        self.assertEqual(ctx.resolve_build_dir(), build_dir)
+
+        # Custom FUCHSIA_OUT_DIR overrides out_dir and install_dir.
+        custom_out = self.fuchsia_dir / "custom_out"
+        custom_ctx = self._make_context(
+            env={"FUCHSIA_OUT_DIR": str(custom_out)}
+        )
+        self.assertEqual(custom_ctx.out_dir, custom_out)
+        self.assertEqual(
+            custom_ctx.install_dir(),
+            custom_out / builder._STAGED_HOST_TOOLS_DIR_NAME,
+        )
+        self.assertEqual(
+            custom_ctx.install_dir(vendor="example"),
+            custom_out / builder._STAGED_HOST_TOOLS_DIR_NAME / "vendor/example",
+        )
+
+        # with_build_dir normalizes relative and //-prefixed paths immutably.
+        slashed_dir = self.fuchsia_dir / "out/slashed"
+        slashed_dir.mkdir(parents=True, exist_ok=True)
+        updated_ctx = ctx.with_build_dir(Path("//out/slashed"))
+        self.assertIsNone(ctx.build_dir)
+        self.assertEqual(updated_ctx.build_dir, slashed_dir)
+        self.assertEqual(updated_ctx.resolve_build_dir(), slashed_dir)
+
+        # host_bazel_args_for_marker returns None unless marker exists.
+        marker = self.fuchsia_dir / builder._ALWAYS_BUILD_MARKER
+        self.assertIsNone(ctx.host_bazel_args_for_marker(marker))
+        marker.write_text("", encoding="utf-8")
+        self.assertEqual(
+            ctx.host_bazel_args_for_marker(marker),
+            build_dir / builder._HOST_BAZEL_ARGS_REL_PATH,
+        )
 
     def test_script_mode_python_resolution(self) -> None:
         script_rel = "tools/my_tool/run.py"
@@ -51,15 +151,14 @@ class BuilderTest(unittest.TestCase):
             "summary": "Test python script tool",
         }
         stderr_buf = io.StringIO()
-        with mock.patch.dict(
-            os.environ, {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}, clear=False
-        ):
-            resolved = builder.ensure_registered_host_tool(
-                self.fuchsia_dir,
-                "my-tool",
-                entry=entry,
+        resolved = builder.ensure_registered_host_tool(
+            self._make_context(
+                env={"FX_OUTPUT_REGISTRY_ACTIONS": "1"},
                 stderr=stderr_buf,
-            )
+            ),
+            "my-tool",
+            entry=entry,
+        )
         self.assertEqual(resolved, script_abs)
         self.assertIn(
             "[fx-registry] skip build 'my-tool': script mode, running //tools/my_tool/run.py directly",
@@ -73,7 +172,7 @@ class BuilderTest(unittest.TestCase):
         }
         with self.assertRaises(builder.HostToolBuildError):
             builder.ensure_registered_host_tool(
-                self.fuchsia_dir, "missing-py", entry=entry_py
+                self._make_context(), "missing-py", entry=entry_py
             )
 
         sh_rel = "tools/non_exec.sh"
@@ -88,7 +187,7 @@ class BuilderTest(unittest.TestCase):
         }
         with self.assertRaises(builder.HostToolBuildError):
             builder.ensure_registered_host_tool(
-                self.fuchsia_dir, "non-exec", entry=entry_sh
+                self._make_context(), "non-exec", entry=entry_sh
             )
 
     def test_target_mode_stamp_hit_fast_path(self) -> None:
@@ -103,15 +202,14 @@ class BuilderTest(unittest.TestCase):
         src_file.write_bytes(src_bytes)
         src_hash = _git_blob_sha1(src_bytes)
 
-        install_dir = self.fuchsia_dir / "out" / "_fx_host_tools"
-        install_dir.mkdir(parents=True, exist_ok=True)
-        tool_bin = install_dir / "my-tool"
-        tool_bin.write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
-        tool_bin.chmod(0o755)
+        install_dir = self.fuchsia_dir / builder._STAGED_HOST_TOOLS_REL_DIR
+        tool_bin = self._stage_tool(
+            "my-tool", install_dir=install_dir, content="#!/bin/bash\necho ok\n"
+        )
 
-        rt_dir = install_dir / "my-tool.runtime_dir"
+        rt_dir = install_dir / f"my-tool{builder._RUNTIME_DIR_SUFFIX}"
         rt_dir.mkdir(parents=True, exist_ok=True)
-        (rt_dir / "sources.manifest").write_text(
+        (rt_dir / builder._SOURCES_MANIFEST).write_text(
             f"{src_hash}  tools/my_tool/main.py\n", encoding="utf-8"
         )
 
@@ -123,26 +221,17 @@ class BuilderTest(unittest.TestCase):
         )
 
         stderr_buf = io.StringIO()
-        with mock.patch.dict(
-            os.environ,
-            {
-                "FX_OUTPUT_REGISTRY_ACTIONS": "1",
-                "FX_NO_BUILD_HOST_TOOL": "",
-                "FX_NO_BUILD": "",
-                "FX_FORCE_BUILD_HOST_TOOL": "",
-                "FX_FORCE_BUILD": "",
-            },
-            clear=False,
-        ):
-            resolved = builder.ensure_registered_host_tool(
-                self.fuchsia_dir,
-                "my-tool",
-                entry=entry,
+        resolved = builder.ensure_registered_host_tool(
+            self._make_context(
+                env={"FX_OUTPUT_REGISTRY_ACTIONS": "1"},
                 stderr=stderr_buf,
-            )
+            ),
+            "my-tool",
+            entry=entry,
+        )
         self.assertEqual(resolved, tool_bin)
         self.assertIn(
-            "[fx-registry] skip build 'my-tool' (//tools/my_tool:my-tool): up-to-date (stamp and sources.manifest valid), using //out/_fx_host_tools/my-tool",
+            f"[fx-registry] skip build 'my-tool' (//tools/my_tool:my-tool): up-to-date (stamp and {builder._SOURCES_MANIFEST} valid), using //{builder._STAGED_HOST_TOOLS_REL_DIR}/my-tool",
             stderr_buf.getvalue(),
         )
 
@@ -194,9 +283,10 @@ class BuilderTest(unittest.TestCase):
         (self.fuchsia_dir / "tools/my_tool/BUILD.bazel").write_text(
             "# build v1\n", encoding="utf-8"
         )
-        host_args_dir = self.fuchsia_dir / "out/default/bazel_args"
-        host_args_dir.mkdir(parents=True, exist_ok=True)
-        host_args_file = host_args_dir / "host.json"
+        host_args_file = (
+            self.fuchsia_dir / "out/default" / builder._HOST_BAZEL_ARGS_REL_PATH
+        )
+        host_args_file.parent.mkdir(parents=True, exist_ok=True)
         host_args_file.write_text('{"select_variant": []}\n', encoding="utf-8")
 
         # 1. Base stamp with host_bazel_args=None vs host_bazel_args=host_args_file
@@ -278,7 +368,7 @@ class BuilderTest(unittest.TestCase):
             self.assertNotEqual(stamp_a, stamp_b)
 
         # 3. Deduplicates <pkg_path>/BUILD.bazel when packages.manifest also lists pkg_path/BUILD.bazel
-        pkg_manifest = self.fuchsia_dir / "packages.manifest"
+        pkg_manifest = self.fuchsia_dir / builder._PACKAGES_MANIFEST
         pkg_manifest.write_text("tools/my_tool/BUILD.bazel\n", encoding="utf-8")
         seen_paths: list[str] = []
 
@@ -314,22 +404,19 @@ class BuilderTest(unittest.TestCase):
         (self.fuchsia_dir / ".fx-build-dir").write_text(
             "out/default\n", encoding="utf-8"
         )
-        host_args_dir = build_dir / "bazel_args"
-        host_args_dir.mkdir(parents=True, exist_ok=True)
-        host_args_file = host_args_dir / "host.json"
+        host_args_file = build_dir / builder._HOST_BAZEL_ARGS_REL_PATH
+        host_args_file.parent.mkdir(parents=True, exist_ok=True)
         host_args_file.write_text('{"select_variant": []}\n', encoding="utf-8")
 
-        install_dir = self.fuchsia_dir / "out/_fx_host_tools"
-        install_dir.mkdir(parents=True, exist_ok=True)
-        tool_bin = install_dir / "my-tool"
-        tool_bin.write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
-        tool_bin.chmod(0o755)
+        install_dir = self.fuchsia_dir / builder._STAGED_HOST_TOOLS_REL_DIR
+        tool_bin = self._stage_tool(
+            "my-tool", install_dir=install_dir, content="#!/bin/bash\necho ok\n"
+        )
 
-        rt_dir = install_dir / "my-tool.runtime_dir"
+        rt_dir = install_dir / f"my-tool{builder._RUNTIME_DIR_SUFFIX}"
         rt_dir.mkdir(parents=True, exist_ok=True)
-        (rt_dir / ".always_build").write_text("", encoding="utf-8")
-        sources_manifest = rt_dir / "sources.manifest"
-        sources_manifest.write_text(
+        (rt_dir / builder._ALWAYS_BUILD_MARKER).write_text("", encoding="utf-8")
+        (rt_dir / builder._SOURCES_MANIFEST).write_text(
             f"{src_hash}  tools/my_tool/main.cc\n", encoding="utf-8"
         )
 
@@ -354,10 +441,9 @@ class BuilderTest(unittest.TestCase):
             builder, "_run_bazel_build_and_stage", side_effect=fake_build
         ):
             resolved = builder.ensure_registered_host_tool(
-                self.fuchsia_dir,
+                self._make_context(),
                 "my-tool",
                 entry=entry,
-                build_dir=None,
             )
         self.assertEqual(resolved, tool_bin)
         self.assertEqual(len(build_calls), 0)
@@ -370,16 +456,15 @@ class BuilderTest(unittest.TestCase):
             builder, "_run_bazel_build_and_stage", side_effect=fake_build
         ):
             resolved = builder.ensure_registered_host_tool(
-                self.fuchsia_dir,
+                self._make_context(),
                 "my-tool",
                 entry=entry,
-                build_dir=None,
             )
         self.assertEqual(resolved, tool_bin)
         self.assertEqual(len(build_calls), 1)
 
         # 3. For a non-.always_build tool, changing or removing host.json does NOT invalidate stamp
-        (rt_dir / ".always_build").unlink()
+        (rt_dir / builder._ALWAYS_BUILD_MARKER).unlink()
         build_calls.clear()
         non_compiled_stamp = builder.compute_stamp_hash(
             self.fuchsia_dir,
@@ -396,10 +481,9 @@ class BuilderTest(unittest.TestCase):
             builder, "_run_bazel_build_and_stage", side_effect=fake_build
         ):
             resolved = builder.ensure_registered_host_tool(
-                self.fuchsia_dir,
+                self._make_context(),
                 "my-tool",
                 entry=entry,
-                build_dir=None,
             )
         self.assertEqual(resolved, tool_bin)
         self.assertEqual(len(build_calls), 0)
@@ -410,27 +494,26 @@ class BuilderTest(unittest.TestCase):
             "target": target,
             "category": "Build",
         }
-        install_dir = self.fuchsia_dir / "out" / "_fx_host_tools"
+        install_dir = self.fuchsia_dir / builder._STAGED_HOST_TOOLS_REL_DIR
         tool_bin = install_dir / "my-tool"
 
         def fake_build(*args: object, **kwargs: object) -> None:
-            install_dir.mkdir(parents=True, exist_ok=True)
-            tool_bin.write_text("#!/bin/bash\n", encoding="utf-8")
-            tool_bin.chmod(0o755)
+            self._stage_tool(
+                "my-tool", install_dir=install_dir, content="#!/bin/bash\n"
+            )
 
         stderr_buf = io.StringIO()
         with mock.patch.object(
             builder, "_run_bazel_build_and_stage", side_effect=fake_build
         ) as mock_build:
-            with mock.patch.dict(
-                os.environ, {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}, clear=False
-            ):
-                resolved = builder.ensure_registered_host_tool(
-                    self.fuchsia_dir,
-                    "my-tool",
-                    entry=entry,
+            resolved = builder.ensure_registered_host_tool(
+                self._make_context(
+                    env={"FX_OUTPUT_REGISTRY_ACTIONS": "1"},
                     stderr=stderr_buf,
-                )
+                ),
+                "my-tool",
+                entry=entry,
+            )
         self.assertEqual(resolved, tool_bin)
         self.assertEqual(mock_build.call_count, 1)
         self.assertIn("staged binary missing", stderr_buf.getvalue())
@@ -439,10 +522,10 @@ class BuilderTest(unittest.TestCase):
         src_file = self.fuchsia_dir / "tools/my_tool/main.py"
         src_file.parent.mkdir(parents=True, exist_ok=True)
         src_file.write_bytes(b"v1\n")
-        rt_dir = install_dir / "my-tool.runtime_dir"
+        rt_dir = install_dir / f"my-tool{builder._RUNTIME_DIR_SUFFIX}"
         rt_dir.mkdir(parents=True, exist_ok=True)
         v1_hash = _git_blob_sha1(b"v1\n")
-        (rt_dir / "sources.manifest").write_text(
+        (rt_dir / builder._SOURCES_MANIFEST).write_text(
             f"{v1_hash}  tools/my_tool/main.py\n",
             encoding="utf-8",
         )
@@ -459,15 +542,14 @@ class BuilderTest(unittest.TestCase):
         with mock.patch.object(
             builder, "_run_bazel_build_and_stage", side_effect=fake_build
         ) as mock_build2:
-            with mock.patch.dict(
-                os.environ, {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}, clear=False
-            ):
-                builder.ensure_registered_host_tool(
-                    self.fuchsia_dir,
-                    "my-tool",
-                    entry=entry,
+            builder.ensure_registered_host_tool(
+                self._make_context(
+                    env={"FX_OUTPUT_REGISTRY_ACTIONS": "1"},
                     stderr=stderr_buf2,
-                )
+                ),
+                "my-tool",
+                entry=entry,
+            )
         self.assertEqual(mock_build2.call_count, 1)
         self.assertIn(
             "source 'tools/my_tool/main.py' modified", stderr_buf2.getvalue()
@@ -482,34 +564,32 @@ class BuilderTest(unittest.TestCase):
         # --no-build when binary does not exist -> raises HostToolBuildError
         with self.assertRaises(builder.HostToolBuildError):
             builder.ensure_registered_host_tool(
-                self.fuchsia_dir, "my-tool", entry=entry, no_build=True
+                self._make_context(), "my-tool", entry=entry, no_build=True
             )
 
         # Create binary without stamp -> --no-build succeeds without building
-        install_dir = self.fuchsia_dir / "out" / "_fx_host_tools"
-        install_dir.mkdir(parents=True, exist_ok=True)
-        tool_bin = install_dir / "my-tool"
-        tool_bin.write_text("#!/bin/bash\n", encoding="utf-8")
-        tool_bin.chmod(0o755)
+        install_dir = self.fuchsia_dir / builder._STAGED_HOST_TOOLS_REL_DIR
+        tool_bin = self._stage_tool(
+            "my-tool", install_dir=install_dir, content="#!/bin/bash\n"
+        )
 
         stderr_buf = io.StringIO()
-        with mock.patch.dict(
-            os.environ, {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}, clear=False
-        ):
-            resolved = builder.ensure_registered_host_tool(
-                self.fuchsia_dir,
-                "my-tool",
-                entry=entry,
-                no_build=True,
+        resolved = builder.ensure_registered_host_tool(
+            self._make_context(
+                env={"FX_OUTPUT_REGISTRY_ACTIONS": "1"},
                 stderr=stderr_buf,
-            )
+            ),
+            "my-tool",
+            entry=entry,
+            no_build=True,
+        )
         self.assertEqual(resolved, tool_bin)
         self.assertIn("--no-build", stderr_buf.getvalue())
 
         # Create valid stamp -> force_build=True forces build
-        rt_dir = install_dir / "my-tool.runtime_dir"
+        rt_dir = install_dir / f"my-tool{builder._RUNTIME_DIR_SUFFIX}"
         rt_dir.mkdir(parents=True, exist_ok=True)
-        (rt_dir / "sources.manifest").write_text("", encoding="utf-8")
+        (rt_dir / builder._SOURCES_MANIFEST).write_text("", encoding="utf-8")
         stamp_dir = install_dir / ".stamps"
         stamp_dir.mkdir(parents=True, exist_ok=True)
         (stamp_dir / "my-tool.stamp").write_text(
@@ -521,16 +601,15 @@ class BuilderTest(unittest.TestCase):
         with mock.patch.object(
             builder, "_run_bazel_build_and_stage"
         ) as mock_build:
-            with mock.patch.dict(
-                os.environ, {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}, clear=False
-            ):
-                builder.ensure_registered_host_tool(
-                    self.fuchsia_dir,
-                    "my-tool",
-                    entry=entry,
-                    force_build=True,
+            builder.ensure_registered_host_tool(
+                self._make_context(
+                    env={"FX_OUTPUT_REGISTRY_ACTIONS": "1"},
                     stderr=stderr_buf_force,
-                )
+                ),
+                "my-tool",
+                entry=entry,
+                force_build=True,
+            )
         self.assertEqual(mock_build.call_count, 1)
         self.assertIn(
             "--build forced rebuild",
@@ -544,7 +623,11 @@ class BuilderTest(unittest.TestCase):
         external_file.write_bytes(b"ELF_PAYLOAD")
         external_file.chmod(0o755)
 
-        stage_dir = self.fuchsia_dir / "out/_fx_host_tools/.staging/my-tool"
+        stage_dir = (
+            self.fuchsia_dir
+            / builder._STAGED_HOST_TOOLS_REL_DIR
+            / ".staging/my-tool"
+        )
         stage_dir.mkdir(parents=True, exist_ok=True)
 
         # 1. Internal relative symlink -> must remain a symlink
@@ -654,7 +737,6 @@ class BuilderTest(unittest.TestCase):
         build_dir = self.fuchsia_dir / "out/default"
         bazel_top_dir = build_dir / "gen/build/bazel"
         output_base = bazel_top_dir / "output_base"
-        (bazel_top_dir / "workspace").mkdir(parents=True, exist_ok=True)
         bin_dir = (
             output_base
             / "execroot/_main/bazel-out/x86_64-opt/bin/tools/my_tool"
@@ -664,10 +746,19 @@ class BuilderTest(unittest.TestCase):
         built_bin.write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
         built_bin.chmod(0o755)
 
-        bazel_bin = bazel_top_dir / "bazel"
-        bazel_bin.write_text(
+        non_tty_stderr = io.StringIO()
+        non_tty_ctx = self._make_context(
+            build_dir=build_dir,
+            env={"PATH": os.environ.get("PATH", "")},
+            stderr=non_tty_stderr,
+        )
+        args_file = self.fuchsia_dir / "reentry_args.txt"
+        reentry_script = non_tty_ctx.fx_reentry_script
+        reentry_script.parent.mkdir(parents=True, exist_ok=True)
+        reentry_script.write_text(
             f"""#!/bin/bash
 set -euo pipefail
+printf '%s\\n' "$@" > "{args_file}"
 for arg in "$@"; do
   if [[ "${{arg}}" == "--config=quiet" ]]; then
     echo "Unexpected --config=quiet" >&2
@@ -687,26 +778,40 @@ echo "Simulated noisy build stdout"
 """,
             encoding="utf-8",
         )
-        bazel_bin.chmod(0o755)
+        reentry_script.chmod(0o755)
 
-        install_dir = self.fuchsia_dir / "out/_fx_host_tools"
+        install_dir = non_tty_ctx.install_dir()
         stamp_file = install_dir / ".stamps/my-tool.stamp"
 
         # 1. Non-TTY stderr: only prints INFO line, no transient ANSI progress lines
-        non_tty_stderr = io.StringIO()
         builder._run_bazel_build_and_stage(
-            fuchsia_dir=self.fuchsia_dir,
+            context=non_tty_ctx,
             cmd_name="my-tool",
             target="//tools/my_tool:my-tool",
             install_dir=install_dir,
             stamp_file=stamp_file,
-            expected_stamp="stamp",
-            build_dir=build_dir,
-            stderr=non_tty_stderr,
+        )
+        recorded_args = args_file.read_text(encoding="utf-8").splitlines()
+        self.assertSequenceEqual(
+            recorded_args[:-1],
+            (
+                "build",
+                "--no-checks",
+                "--no-status",
+                "--no-resultstore",
+                "--skip-auth-check",
+                "--host",
+                "@//tools/my_tool:my-tool",
+                "--",
+                "--experimental_convenience_symlinks=ignore",
+            ),
+        )
+        self.assertTrue(
+            recorded_args[-1].startswith("--build_event_json_file=")
         )
         non_tty_out = non_tty_stderr.getvalue()
         self.assertIn(
-            "INFO: Building required tool 'my-tool' with Bazel (log: //out/_fx_host_tools/.bazel_logs/my-tool.",
+            f"INFO: Building required tool 'my-tool' with Bazel (log: //{builder._STAGED_HOST_TOOLS_REL_DIR}/.bazel_logs/my-tool.",
             non_tty_out,
         )
         self.assertNotIn("\r\x1b[K", non_tty_out)
@@ -726,19 +831,21 @@ echo "Simulated noisy build stdout"
                 return True
 
         tty_stderr = _TtyStringIO()
+        tty_ctx = self._make_context(
+            build_dir=build_dir,
+            env={"PATH": os.environ.get("PATH", "")},
+            stderr=tty_stderr,
+        )
         builder._run_bazel_build_and_stage(
-            fuchsia_dir=self.fuchsia_dir,
+            context=tty_ctx,
             cmd_name="my-tool",
             target="//tools/my_tool:my-tool",
             install_dir=install_dir,
             stamp_file=stamp_file,
-            expected_stamp="stamp",
-            build_dir=build_dir,
-            stderr=tty_stderr,
         )
         tty_out = tty_stderr.getvalue()
         self.assertIn(
-            "INFO: Building required tool 'my-tool' with Bazel (log: //out/_fx_host_tools/.bazel_logs/my-tool.",
+            f"INFO: Building required tool 'my-tool' with Bazel (log: //{builder._STAGED_HOST_TOOLS_REL_DIR}/.bazel_logs/my-tool.",
             tty_out,
         )
         self.assertIn(
@@ -752,16 +859,275 @@ echo "Simulated noisy build stdout"
         self.assertTrue(tty_out.endswith("\r\x1b[K"))
         self.assertNotIn("Simulated noisy build stdout", tty_out)
 
+    def test_fx_reentry_env_contract_omits_auth_and_sanitizes_pythonhome(
+        self,
+    ) -> None:
+        build_dir = self.fuchsia_dir / "out/custom"
+        bazel_top_dir = build_dir / "gen/build/bazel"
+        bin_dir = (
+            bazel_top_dir
+            / "output_base/execroot/_main/bazel-out/x86_64-opt/bin/tools/my_tool"
+        )
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        built_bin = bin_dir / "my-tool"
+        built_bin.write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
+        built_bin.chmod(0o755)
+
+        missing_stderr = io.StringIO()
+        missing_ctx = self._make_context(
+            build_dir=build_dir,
+            stderr=missing_stderr,
+        )
+        install_dir = missing_ctx.install_dir()
+        stamp_file = install_dir / ".stamps/my-tool.stamp"
+
+        # 1. Missing scripts/fx-reentry prints ERROR to stderr and fails closed
+        with self.assertRaises(builder.HostToolBuildError) as missing_exc:
+            builder._run_bazel_build_and_stage(
+                context=missing_ctx,
+                cmd_name="my-tool",
+                target="//tools/my_tool:my-tool",
+                install_dir=install_dir,
+                stamp_file=stamp_file,
+            )
+        self.assertIn("ERROR:", missing_stderr.getvalue())
+        self.assertIn("fx-reentry not found", missing_stderr.getvalue())
+        self.assertIn("fx-reentry not found", str(missing_exc.exception))
+
+        # Use pure bash builtins (rather than sys.executable) so the fake script
+        # runs under Swarming compact Python tests even after PYTHONHOME and
+        # PYTHONPATH are stripped by _build_fx_reentry_env.
+        env_dump_file = self.fuchsia_dir / "reentry_env.nul"
+        reentry_script = missing_ctx.fx_reentry_script
+        reentry_script.parent.mkdir(parents=True, exist_ok=True)
+        reentry_script.write_text(
+            f"""#!/bin/bash
+set -euo pipefail
+: > "{env_dump_file}"
+compgen -e | while IFS= read -r name; do
+  if [ -n "${{!name+x}}" ]; then
+    printf '%s=%s\\0' "${{name}}" "${{!name}}" >> "{env_dump_file}"
+  fi
+done
+for arg in "$@"; do
+  case "${{arg}}" in
+    --build_event_json_file=*)
+      bep_file="${{arg#--build_event_json_file=}}"
+      printf '{{"id":{{"targetCompleted":{{}}}},"namedSetOfFiles":{{"files":[{{"uri":"file://{built_bin}"}}]}}}}\\n' > "${{bep_file}}"
+      ;;
+  esac
+done
+""",
+            encoding="utf-8",
+        )
+        reentry_script.chmod(0o755)
+
+        # 2. Auth vars and FX_BUILD_LOGDIR are never synthesized; FX_ENTRY_CMD
+        # defaults to cmd_name; _FX_BUILD_DIR, FX_BUILD_QUIET, FX_FORCE_BUILD*,
+        # and staged _fx_host_tools PYTHON* vars are sanitized; and
+        # _HOST_TOOL_BUILDING_ENV marks the active host tool build.
+        staged_rt = (
+            f"/some/{builder._STAGED_HOST_TOOLS_REL_DIR}/"
+            f"foo{builder._RUNTIME_DIR_SUFFIX}"
+        )
+        clean_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "_FX_BUILD_DIR": str(self.fuchsia_dir / "out/stale"),
+            "FX_BUILD_QUIET": "1",
+            "FX_FORCE_BUILD": "1",
+            "FX_FORCE_BUILD_HOST_TOOL": "1",
+            "TUI_ENABLED": "1",
+            "PYTHONHOME": f"{staged_rt}/py",
+            "PYTHONPATH": f"{staged_rt}/lib.zip",
+            "PYTHONSAFEPATH": "1",
+            "PYTHONPYCACHEPREFIX": f"{staged_rt}/__pycache__",
+        }
+        builder._run_bazel_build_and_stage(
+            context=self._make_context(build_dir=build_dir, env=clean_env),
+            cmd_name="my-tool",
+            target="//tools/my_tool:my-tool",
+            install_dir=install_dir,
+            stamp_file=stamp_file,
+        )
+
+        captured_env = _parse_nul_env_dump(env_dump_file)
+        self.assertNotIn("FX_BUILD_RBE_AUTH_TYPE", captured_env)
+        self.assertNotIn("FX_BUILD_RS_AUTH_TYPE", captured_env)
+        self.assertNotIn("FX_BUILD_LOGDIR", captured_env)
+        self.assertNotIn("_FX_BUILD_DIR", captured_env)
+        self.assertNotIn("FX_BUILD_QUIET", captured_env)
+        self.assertNotIn("FX_FORCE_BUILD", captured_env)
+        self.assertNotIn("FX_FORCE_BUILD_HOST_TOOL", captured_env)
+        self.assertNotIn("PYTHONHOME", captured_env)
+        self.assertNotIn("PYTHONPATH", captured_env)
+        self.assertNotIn("PYTHONSAFEPATH", captured_env)
+        self.assertNotIn("PYTHONPYCACHEPREFIX", captured_env)
+        self.assertEqual(captured_env["FUCHSIA_DIR"], str(self.fuchsia_dir))
+        self.assertEqual(captured_env["FUCHSIA_BUILD_DIR"], str(build_dir))
+        self.assertEqual(captured_env["FX_ENTRY_CMD"], "my-tool")
+        self.assertEqual(captured_env["TUI_ENABLED"], "0")
+        self.assertEqual(
+            captured_env[builder._HOST_TOOL_BUILDING_ENV], "my-tool"
+        )
+
+        # 3. Existing FX_ENTRY_CMD from an outer fx invocation is preserved.
+        outer_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "FX_ENTRY_CMD": "outer-cmd",
+        }
+        builder._run_bazel_build_and_stage(
+            context=self._make_context(build_dir=build_dir, env=outer_env),
+            cmd_name="my-tool",
+            target="//tools/my_tool:my-tool",
+            install_dir=install_dir,
+            stamp_file=stamp_file,
+        )
+        captured_outer_env = _parse_nul_env_dump(env_dump_file)
+        self.assertEqual(captured_outer_env["FX_ENTRY_CMD"], "outer-cmd")
+
+    def test_run_bazel_build_and_stage_non_executable_fx_reentry_prints_error(
+        self,
+    ) -> None:
+        build_dir = self.fuchsia_dir / "out/default"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        stderr_buf = io.StringIO()
+        ctx = self._make_context(build_dir=build_dir, stderr=stderr_buf)
+        reentry_script = ctx.fx_reentry_script
+        reentry_script.parent.mkdir(parents=True, exist_ok=True)
+        reentry_script.write_text("#!/bin/bash\n", encoding="utf-8")
+        reentry_script.chmod(0o644)
+
+        install_dir = ctx.install_dir()
+        stamp_file = install_dir / ".stamps/my-tool.stamp"
+        with self.assertRaises(builder.HostToolBuildError) as exc:
+            builder._run_bazel_build_and_stage(
+                context=ctx,
+                cmd_name="my-tool",
+                target="//tools/my_tool:my-tool",
+                install_dir=install_dir,
+                stamp_file=stamp_file,
+            )
+        self.assertIn("ERROR:", stderr_buf.getvalue())
+        self.assertIn(str(reentry_script), stderr_buf.getvalue())
+        self.assertEqual(stderr_buf.getvalue().strip(), str(exc.exception))
+
+    def test_build_fx_reentry_env_preserves_non_staged_python_vars(
+        self,
+    ) -> None:
+        build_dir = self.fuchsia_dir / "out/custom"
+        ctx = self._make_context(
+            build_dir=build_dir,
+            env={
+                "PATH": "/usr/bin",
+                "PYTHONHOME": "/usr/local/python3",
+                "PYTHONPATH": "/custom/site-packages",
+                "PYTHONSAFEPATH": "1",
+                "PYTHONPYCACHEPREFIX": "/custom/pycache",
+                "_FX_BUILD_DIR": "/stale/out",
+                "FX_BUILD_QUIET": "1",
+                "FX_FORCE_BUILD": "1",
+                "FX_FORCE_BUILD_HOST_TOOL": "1",
+                "FX_ENTRY_CMD": "outer-cmd",
+            },
+        )
+        build_env = builder._build_fx_reentry_env(ctx, "my-tool")
+        self.assertEqual(build_env["PYTHONHOME"], "/usr/local/python3")
+        self.assertEqual(build_env["PYTHONPATH"], "/custom/site-packages")
+        self.assertEqual(build_env["PYTHONSAFEPATH"], "1")
+        self.assertEqual(build_env["PYTHONPYCACHEPREFIX"], "/custom/pycache")
+        self.assertEqual(build_env["FUCHSIA_DIR"], str(self.fuchsia_dir))
+        self.assertEqual(build_env["FUCHSIA_BUILD_DIR"], str(build_dir))
+        self.assertEqual(build_env["FX_ENTRY_CMD"], "outer-cmd")
+        self.assertEqual(build_env["TUI_ENABLED"], "0")
+        self.assertEqual(build_env[builder._HOST_TOOL_BUILDING_ENV], "my-tool")
+        self.assertNotIn("_FX_BUILD_DIR", build_env)
+        self.assertNotIn("FX_BUILD_QUIET", build_env)
+        self.assertNotIn("FX_FORCE_BUILD", build_env)
+        self.assertNotIn("FX_FORCE_BUILD_HOST_TOOL", build_env)
+
+    def test_build_fx_reentry_env_strips_staged_python_vars_from_pythonpath(
+        self,
+    ) -> None:
+        build_dir = self.fuchsia_dir / "out/custom"
+        ctx = self._make_context(
+            build_dir=build_dir,
+            env={
+                "PATH": "/usr/bin",
+                "PYTHONPATH": f"/some/{builder._STAGED_HOST_TOOLS_REL_DIR}/foo{builder._RUNTIME_DIR_SUFFIX}/lib.zip",
+                "PYTHONSAFEPATH": "1",
+                "PYTHONPYCACHEPREFIX": "/some/pycache",
+            },
+        )
+        build_env = builder._build_fx_reentry_env(ctx, "my-tool")
+        self.assertNotIn("PYTHONHOME", build_env)
+        self.assertNotIn("PYTHONPATH", build_env)
+        self.assertNotIn("PYTHONSAFEPATH", build_env)
+        self.assertNotIn("PYTHONPYCACHEPREFIX", build_env)
+        self.assertEqual(build_env["FUCHSIA_DIR"], str(self.fuchsia_dir))
+        self.assertEqual(build_env["FUCHSIA_BUILD_DIR"], str(build_dir))
+        self.assertEqual(build_env["FX_ENTRY_CMD"], "my-tool")
+        self.assertEqual(build_env["TUI_ENABLED"], "0")
+        self.assertEqual(build_env[builder._HOST_TOOL_BUILDING_ENV], "my-tool")
+
+    @mock.patch.object(builder, "subprocess", autospec=True, spec_set=True)
+    def test_run_bazel_build_and_stage_closes_stdout_after_terminate_and_wait(
+        self, mock_subprocess: mock.MagicMock
+    ) -> None:
+        build_dir = self.fuchsia_dir / "out/default"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        ctx = self._make_context(build_dir=build_dir)
+        reentry_script = ctx.fx_reentry_script
+        reentry_script.parent.mkdir(parents=True, exist_ok=True)
+        reentry_script.write_text("#!/bin/bash\n", encoding="utf-8")
+        reentry_script.chmod(0o755)
+
+        events: list[str] = []
+
+        class _InterruptingStdout:
+            def __iter__(self) -> Self:
+                return self
+
+            def __next__(self) -> str:
+                events.append("read")
+                raise KeyboardInterrupt
+
+            def close(self) -> None:
+                events.append("stdout.close")
+
+        fake_proc = mock.create_autospec(subprocess.Popen, instance=True)
+        fake_proc.stdout = _InterruptingStdout()
+        fake_proc.terminate.side_effect = lambda: events.append("terminate")
+
+        def _fake_wait() -> int:
+            events.append("wait")
+            return -15
+
+        fake_proc.wait.side_effect = _fake_wait
+        mock_subprocess.Popen.return_value = fake_proc
+
+        install_dir = ctx.install_dir()
+        stamp_file = install_dir / ".stamps/my-tool.stamp"
+        with self.assertRaises(KeyboardInterrupt):
+            builder._run_bazel_build_and_stage(
+                context=ctx,
+                cmd_name="my-tool",
+                target="//tools/my_tool:my-tool",
+                install_dir=install_dir,
+                stamp_file=stamp_file,
+            )
+        self.assertSequenceEqual(
+            events, ("read", "terminate", "wait", "stdout.close")
+        )
+
     def test_staged_host_tool_is_intact_deep_runfiles(self) -> None:
-        install_dir = self.fuchsia_dir / "out/_fx_host_tools"
-        install_dir.mkdir(parents=True, exist_ok=True)
-        tool_bin = install_dir / "my-tool"
-        tool_bin.write_text("#!/bin/bash\n", encoding="utf-8")
-        tool_bin.chmod(0o755)
+        install_dir = self.fuchsia_dir / builder._STAGED_HOST_TOOLS_REL_DIR
+        tool_bin = self._stage_tool(
+            "my-tool", install_dir=install_dir, content="#!/bin/bash\n"
+        )
 
         deep_dir = (
             install_dir
-            / "my-tool.runtime_dir"
+            / f"my-tool{builder._RUNTIME_DIR_SUFFIX}"
             / "my-tool.runfiles"
             / "_main"
             / "tools"
@@ -780,11 +1146,13 @@ echo "Simulated noisy build stdout"
         # A staged wrapper whose own `<cmd>.runtime_dir` is missing but which
         # references another tool's runtime_dir must be checked against that
         # alternate directory.
-        install_dir = self.fuchsia_dir / "out/_fx_host_tools"
+        install_dir = self.fuchsia_dir / builder._STAGED_HOST_TOOLS_REL_DIR
         install_dir.mkdir(parents=True, exist_ok=True)
         tool_bin = install_dir / "my-tool"
         tool_bin.write_bytes(
-            b"#!/bin/bash\nexec /x/_fx_host_tools/my_tool_host.runtime_dir/run\n"
+            f"#!/bin/bash\nexec /x/{builder._STAGED_HOST_TOOLS_DIR_NAME}/my_tool_host{builder._RUNTIME_DIR_SUFFIX}/run\n".encode(
+                "ascii"
+            )
         )
         tool_bin.chmod(0o755)
 
@@ -793,7 +1161,7 @@ echo "Simulated noisy build stdout"
             builder._staged_host_tool_is_intact("my-tool", tool_bin)
         )
 
-        alt_dir = install_dir / "my_tool_host.runtime_dir"
+        alt_dir = install_dir / f"my_tool_host{builder._RUNTIME_DIR_SUFFIX}"
         alt_dir.mkdir()
         (alt_dir / "ok.py").write_text("", encoding="utf-8")
         self.assertTrue(
@@ -814,7 +1182,7 @@ echo "Simulated noisy build stdout"
 
         with mock.patch.object(builder, "_is_ancestor_pid", return_value=False):
             self.assertEqual(
-                builder._find_active_build_pid(build_dir),
+                builder._find_active_build_pid(build_dir, env={}),
                 str(os.getpid()),
             )
 
@@ -850,7 +1218,11 @@ echo "Simulated noisy build stdout"
 
         # 2. Chained relative symlink A -> B where B points outside stage_dir:
         # B is materialized into a file, while A remains a relative symlink to B.
-        stage_dir = self.fuchsia_dir / "out/_fx_host_tools/.staging/chain-test"
+        stage_dir = (
+            self.fuchsia_dir
+            / builder._STAGED_HOST_TOOLS_REL_DIR
+            / ".staging/chain-test"
+        )
         stage_dir.mkdir(parents=True, exist_ok=True)
         link_b = stage_dir / "b_target.py"
         link_b.symlink_to(checkout_src)
@@ -881,7 +1253,9 @@ echo "Simulated noisy build stdout"
 
         # 3. Broken external symlink raises HostToolBuildError
         broken_stage = (
-            self.fuchsia_dir / "out/_fx_host_tools/.staging/broken-test"
+            self.fuchsia_dir
+            / builder._STAGED_HOST_TOOLS_REL_DIR
+            / ".staging/broken-test"
         )
         broken_stage.mkdir(parents=True, exist_ok=True)
         (broken_stage / "dangling").symlink_to(
@@ -892,7 +1266,7 @@ echo "Simulated noisy build stdout"
                 broken_stage, fuchsia_dir=self.fuchsia_dir
             )
 
-    def test_fx_gen_passes_dir_flag_and_bep_selection_and_staging_transitions(
+    def test_fx_reentry_build_bep_selection_and_staging_transitions(
         self,
     ) -> None:
         # Test under an ancestor directory named 'bin' to verify BEP /bazel-out/.../bin/ parsing
@@ -920,16 +1294,18 @@ echo "Simulated noisy build stdout"
         )
         launcher_bin.chmod(0o755)
 
-        fx_script = sub_root / "scripts/fx"
-        fx_script.parent.mkdir(parents=True, exist_ok=True)
-        gen_args_file = sub_root / "fx_gen_args.txt"
-        fx_script.write_text(
+        ctx = self._make_context(
+            fuchsia_dir=sub_root,
+            build_dir=build_dir,
+            env={"PATH": os.environ.get("PATH", "")},
+        )
+        reentry_script = ctx.fx_reentry_script
+        reentry_script.parent.mkdir(parents=True, exist_ok=True)
+        build_meta_file = sub_root / "fx_reentry_meta.txt"
+        reentry_script.write_text(
             f"""#!/bin/bash
 set -euo pipefail
-printf '%s\\n' "$@" > "{gen_args_file}"
-mkdir -p "{bazel_top_dir}/workspace"
-cat > "{bazel_top_dir}/bazel" <<'EOF'
-#!/bin/bash
+printf 'FUCHSIA_DIR=%s\\nFUCHSIA_BUILD_DIR=%s\\n' "${{FUCHSIA_DIR}}" "${{FUCHSIA_BUILD_DIR}}" > "{build_meta_file}"
 for arg in "$@"; do
   case "${{arg}}" in
     --build_event_json_file=*)
@@ -938,40 +1314,38 @@ for arg in "$@"; do
       ;;
   esac
 done
-EOF
-chmod +x "{bazel_top_dir}/bazel"
 """,
             encoding="utf-8",
         )
-        fx_script.chmod(0o755)
+        reentry_script.chmod(0o755)
 
-        install_dir = sub_root / "out/_fx_host_tools"
+        install_dir = ctx.install_dir()
         install_dir.mkdir(parents=True, exist_ok=True)
         # Pre-seed stale symlinks for both dst_runtime_dir and cmd_rt_dir_name
         ext_dir = sub_root / "ext_preserved"
         ext_dir.mkdir(parents=True, exist_ok=True)
         (ext_dir / "keep.txt").write_text("keep", encoding="utf-8")
-        (install_dir / "my_tool_host.runtime_dir").symlink_to(ext_dir)
-        (install_dir / "my-tool.runtime_dir").symlink_to(
-            "my_tool_host.runtime_dir"
-        )
+        host_rt_name = f"my_tool_host{builder._RUNTIME_DIR_SUFFIX}"
+        cmd_rt_name = f"my-tool{builder._RUNTIME_DIR_SUFFIX}"
+        (install_dir / host_rt_name).symlink_to(ext_dir)
+        (install_dir / cmd_rt_name).symlink_to(host_rt_name)
 
         stamp_file = install_dir / ".stamps/my-tool.stamp"
         builder._run_bazel_build_and_stage(
-            fuchsia_dir=sub_root,
+            context=ctx,
             cmd_name="my-tool",
             target="//tools/my_tool:my_tool_host",
             install_dir=install_dir,
             stamp_file=stamp_file,
-            expected_stamp="stamp-val",
-            build_dir=build_dir,
-            stderr=io.StringIO(),
         )
 
-        # 1. fx gen was invoked with --dir <build_dir> gen
-        self.assertEqual(
-            gen_args_file.read_text(encoding="utf-8").splitlines(),
-            ["--dir", str(build_dir), "gen"],
+        # 1. fx-reentry build was invoked directly (even without gen/build/bazel/bazel) with build_dir env
+        self.assertSequenceEqual(
+            build_meta_file.read_text(encoding="utf-8").splitlines(),
+            (
+                f"FUCHSIA_DIR={sub_root}",
+                f"FUCHSIA_BUILD_DIR={build_dir}",
+            ),
         )
         # 2. BEP selected want2 (my_tool_host) over want1 (my-tool)
         self.assertIn(
@@ -980,8 +1354,8 @@ chmod +x "{bazel_top_dir}/bazel"
         )
         # 3. Stale runtime_dir symlinks were cleaned up without deleting ext_preserved
         self.assertTrue((ext_dir / "keep.txt").is_file())
-        self.assertFalse((install_dir / "my-tool.runtime_dir").is_symlink())
-        self.assertFalse((install_dir / "my-tool.runtime_dir").exists())
+        self.assertFalse((install_dir / cmd_rt_name).is_symlink())
+        self.assertFalse((install_dir / cmd_rt_name).exists())
 
     def test_no_build_and_resolve_build_dir_edge_cases(self) -> None:
         # 1. _resolve_build_dir strips leading //
@@ -992,18 +1366,17 @@ chmod +x "{bazel_top_dir}/bazel"
         )
 
         # 2. --no-build rejects a staged binary whose runtime_dir has a broken symlink
-        install_dir = self.fuchsia_dir / "out/_fx_host_tools"
-        install_dir.mkdir(parents=True, exist_ok=True)
-        tool_bin = install_dir / "broken-tool"
-        tool_bin.write_text("#!/bin/bash\n", encoding="utf-8")
-        tool_bin.chmod(0o755)
-        rt_dir = install_dir / "broken-tool.runtime_dir"
+        install_dir = self.fuchsia_dir / builder._STAGED_HOST_TOOLS_REL_DIR
+        self._stage_tool(
+            "broken-tool", install_dir=install_dir, content="#!/bin/bash\n"
+        )
+        rt_dir = install_dir / f"broken-tool{builder._RUNTIME_DIR_SUFFIX}"
         rt_dir.mkdir(parents=True, exist_ok=True)
         (rt_dir / "dangling.so").symlink_to(self.fuchsia_dir / "missing.so")
 
         with self.assertRaises(builder.HostToolBuildError):
             builder.ensure_registered_host_tool(
-                self.fuchsia_dir,
+                self._make_context(),
                 "broken-tool",
                 entry={"target": "//tools:broken-tool"},
                 no_build=True,
@@ -1055,7 +1428,9 @@ chmod +x "{bazel_top_dir}/bazel"
         ephemeral_ws_link.symlink_to(self.fuchsia_dir / ("pre" + "built"))
 
         stage_dir = (
-            self.fuchsia_dir / "out/_fx_host_tools/.staging/ephemeral-ws"
+            self.fuchsia_dir
+            / builder._STAGED_HOST_TOOLS_REL_DIR
+            / ".staging/ephemeral-ws"
         )
         (stage_dir / ".bin").mkdir(parents=True, exist_ok=True)
         bin_link = stage_dir / ".bin" / "jq"
@@ -1097,35 +1472,38 @@ chmod +x "{bazel_top_dir}/bazel"
         built_bin = bin_dir / "my-tool"
         built_bin.symlink_to(checkout_script)
 
+        ctx = self._make_context(
+            fuchsia_dir=spaced_root,
+            build_dir=build_dir,
+            env={"PATH": os.environ.get("PATH", "")},
+        )
         encoded_uri_path = str(built_bin).replace(" ", "%20")
-        bazel_bin = bazel_top_dir / "bazel"
-        bazel_bin.write_text(
+        reentry_script = ctx.fx_reentry_script
+        reentry_script.parent.mkdir(parents=True, exist_ok=True)
+        reentry_script.write_text(
             f"""#!/bin/bash
 set -euo pipefail
 for arg in "$@"; do
   case "${{arg}}" in
     --build_event_json_file=*)
       bep_file="${{arg#--build_event_json_file=}}"
-      printf '%s\n' '{{"id":{{"targetCompleted":{{}}}},"namedSetOfFiles":{{"files":[{{"uri":"file://{encoded_uri_path}"}}]}}}}' > "${{bep_file}}"
+      printf '%s\\n' '{{"id":{{"targetCompleted":{{}}}},"namedSetOfFiles":{{"files":[{{"uri":"file://{encoded_uri_path}"}}]}}}}' > "${{bep_file}}"
       ;;
   esac
 done
 """,
             encoding="utf-8",
         )
-        bazel_bin.chmod(0o755)
+        reentry_script.chmod(0o755)
 
-        install_dir = spaced_root / "out/_fx_host_tools"
+        install_dir = ctx.install_dir()
         stamp_file = install_dir / ".stamps/my-tool.stamp"
         builder._run_bazel_build_and_stage(
-            fuchsia_dir=spaced_root,
+            context=ctx,
             cmd_name="my-tool",
             target="//tools/my_tool:my-tool",
             install_dir=install_dir,
             stamp_file=stamp_file,
-            expected_stamp="stamp",
-            build_dir=build_dir,
-            stderr=io.StringIO(),
         )
         self.assertIn(
             "SYMLINK_OK",
@@ -1137,159 +1515,586 @@ done
     ) -> None:
         target = "//tools/my_tool:my-tool"
         entry = {"target": target}
-        install_dir = self.fuchsia_dir / "out/_fx_host_tools"
+        install_dir = self.fuchsia_dir / builder._STAGED_HOST_TOOLS_REL_DIR
         tool_bin = install_dir / "my-tool"
 
         def fake_build(*args: object, **kwargs: object) -> None:
-            install_dir.mkdir(parents=True, exist_ok=True)
-            tool_bin.write_text("#!/bin/bash\n", encoding="utf-8")
-            tool_bin.chmod(0o755)
+            self._stage_tool(
+                "my-tool", install_dir=install_dir, content="#!/bin/bash\n"
+            )
 
         with mock.patch.object(
             builder, "_run_bazel_build_and_stage", side_effect=fake_build
         ) as mock_build:
-            with mock.patch.dict(
-                os.environ,
-                {"FX_NO_BUILD": "1", "FX_NO_BUILD_HOST_TOOL": "1"},
-                clear=False,
-            ):
-                resolved = builder.ensure_registered_host_tool(
-                    self.fuchsia_dir,
-                    "my-tool",
-                    entry=entry,
-                    force_build=True,
-                    stderr=io.StringIO(),
-                )
+            resolved = builder.ensure_registered_host_tool(
+                self._make_context(
+                    env={"FX_NO_BUILD": "1", "FX_NO_BUILD_HOST_TOOL": "1"}
+                ),
+                "my-tool",
+                entry=entry,
+                force_build=True,
+            )
         self.assertEqual(resolved, tool_bin)
         self.assertEqual(mock_build.call_count, 1)
 
         with self.assertRaises(builder.HostToolBuildError):
             builder.ensure_registered_host_tool(
-                self.fuchsia_dir,
+                self._make_context(),
                 "my-tool",
                 entry=entry,
                 no_build=True,
                 force_build=True,
-                stderr=io.StringIO(),
             )
 
         with self.assertRaises(SystemExit):
             builder.main(["--no-build", "--build", "my-tool"])
 
-    def test_run_bazel_build_resolves_auth_env(self) -> None:
-        build_dir = self.fuchsia_dir / "out/default"
-        bazel_top_dir = build_dir / "gen/build/bazel"
-        output_base = bazel_top_dir / "output_base"
-        (bazel_top_dir / "workspace").mkdir(parents=True, exist_ok=True)
-        bin_dir = (
-            output_base
-            / "execroot/_main/bazel-out/x86_64-opt/bin/tools/my_tool"
-        )
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        built_bin = bin_dir / "my-tool"
-        built_bin.write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
-        built_bin.chmod(0o755)
 
-        captured_env_file = self.fuchsia_dir / "captured_auth_env.txt"
-        bazel_bin = bazel_top_dir / "bazel"
-        bazel_bin.write_text(
-            f"""#!/bin/bash
-set -euo pipefail
-env > "{captured_env_file}"
-for arg in "$@"; do
-  case "${{arg}}" in
-    --build_event_json_file=*)
-      bep_file="${{arg#--build_event_json_file=}}"
-      printf '{{"id":{{"targetCompleted":{{}}}},"namedSetOfFiles":{{"files":[{{"uri":"file://{built_bin}"}}]}}}}\\n' > "${{bep_file}}"
-      ;;
-  esac
-done
-""",
+class RecursiveBuildGuardTest(_BuilderTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.stderr_buf = io.StringIO()
+        self.env = {
+            builder._HOST_TOOL_BUILDING_ENV: "tool-a",
+            "FX_OUTPUT_REGISTRY_ACTIONS": "1",
+        }
+        self.context = self._make_context(
+            env=self.env,
+            stderr=self.stderr_buf,
+        )
+        self.install_dir = self.context.install_dir()
+
+    @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
+    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    def test_self_recursion_fails_before_flock(
+        self,
+        mock_fcntl: mock.MagicMock,
+        mock_build: mock.MagicMock,
+    ) -> None:
+        mock_fcntl.flock.side_effect = AssertionError(
+            "flock must not be acquired on recursive build"
+        )
+        with self.assertRaises(builder.HostToolBuildError) as exc:
+            builder.ensure_registered_host_tool(
+                self.context,
+                "tool-a",
+                entry={"target": "//tools/a:tool-a"},
+            )
+        self.assertIn("Recursive host tool build detected", str(exc.exception))
+        self.assertIn("tool-a", self.stderr_buf.getvalue())
+        self.assertIn("[fx-registry]", self.stderr_buf.getvalue())
+        mock_fcntl.flock.assert_not_called()
+        mock_build.assert_not_called()
+
+    @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
+    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    def test_transitive_recursion_fails_before_flock(
+        self,
+        mock_fcntl: mock.MagicMock,
+        mock_build: mock.MagicMock,
+    ) -> None:
+        mock_fcntl.flock.side_effect = AssertionError(
+            "flock must not be acquired on recursive build"
+        )
+        with self.assertRaises(builder.HostToolBuildError):
+            builder.ensure_registered_host_tool(
+                self.context,
+                "tool-b",
+                entry={"target": "//tools/b:tool-b"},
+            )
+        self.assertIn(
+            "Recursive host tool build detected", self.stderr_buf.getvalue()
+        )
+        self.assertIn("tool-b", self.stderr_buf.getvalue())
+        self.assertIn("tool-a", self.stderr_buf.getvalue())
+        mock_fcntl.flock.assert_not_called()
+        mock_build.assert_not_called()
+
+    @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
+    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    def test_allows_up_to_date_fast_path(
+        self,
+        mock_fcntl: mock.MagicMock,
+        mock_build: mock.MagicMock,
+    ) -> None:
+        target_b = "//tools/b:tool-b"
+        tool_b = self._stage_tool("tool-b", install_dir=self.install_dir)
+        stamp_b = self.install_dir / ".stamps/tool-b.stamp"
+        stamp_b.parent.mkdir(parents=True, exist_ok=True)
+        stamp_b.write_text(
+            builder.compute_stamp_hash(self.fuchsia_dir, target_b) + "\n",
             encoding="utf-8",
         )
-        bazel_bin.chmod(0o755)
+        mock_fcntl.flock.side_effect = AssertionError(
+            "flock must not be acquired on fast path"
+        )
+        resolved = builder.ensure_registered_host_tool(
+            self.context,
+            "tool-b",
+            entry={"target": target_b},
+        )
+        self.assertEqual(resolved, tool_b)
+        mock_fcntl.flock.assert_not_called()
+        mock_build.assert_not_called()
 
-        install_dir = self.fuchsia_dir / "out/_fx_host_tools"
-        stamp_file = install_dir / ".stamps/my-tool.stamp"
+    def test_allows_script_mode_tools(self) -> None:
+        helper_script = self.fuchsia_dir / "tools/helper/run.sh"
+        helper_script.parent.mkdir(parents=True, exist_ok=True)
+        helper_script.write_text("#!/bin/sh\n", encoding="utf-8")
+        helper_script.chmod(0o755)
+        resolved_script = builder.ensure_registered_host_tool(
+            self.context,
+            "helper",
+            entry={"script": "//tools/helper/run.sh"},
+        )
+        self.assertEqual(resolved_script, helper_script)
 
-        self.mock_resolve_auth.return_value = auth_env.OAUTH.value
-        builder._run_bazel_build_and_stage(
-            fuchsia_dir=self.fuchsia_dir,
-            cmd_name="my-tool",
-            target="//tools/my_tool:my-tool",
-            install_dir=install_dir,
-            stamp_file=stamp_file,
-            expected_stamp="stamp",
+    @mock.patch.object(builder, "subprocess", autospec=True, spec_set=True)
+    def test_direct_bazel_build_fails_before_popen(
+        self, mock_subprocess: mock.MagicMock
+    ) -> None:
+        stamp_b = self.install_dir / ".stamps/tool-b.stamp"
+        with self.assertRaises(builder.HostToolBuildError):
+            builder._run_bazel_build_and_stage(
+                context=self.context.with_build_dir(
+                    self.fuchsia_dir / "out/default"
+                ),
+                cmd_name="tool-b",
+                target="//tools/b:tool-b",
+                install_dir=self.install_dir,
+                stamp_file=stamp_b,
+            )
+        self.assertIn(
+            "Recursive host tool build detected", self.stderr_buf.getvalue()
+        )
+        mock_subprocess.Popen.assert_not_called()
+
+
+class AncestorBuildLockTest(_BuilderTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.build_dir = self.fuchsia_dir / "out/default"
+        self.build_dir.mkdir(parents=True, exist_ok=True)
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "out/default\n", encoding="utf-8"
+        )
+        self.lock_file = self.fuchsia_dir / "out/default.build_lock"
+        self.lock_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        self.stderr_buf = io.StringIO()
+        self.env = {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}
+        self.context = self._make_context(
+            env=self.env,
+            stderr=self.stderr_buf,
+        )
+        self.install_dir = self.context.install_dir()
+
+    @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
+    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    def test_reuses_existing_intact_binary_before_flock(
+        self,
+        mock_fcntl: mock.MagicMock,
+        mock_build: mock.MagicMock,
+    ) -> None:
+        # Staged binary exists without a stamp so it misses the fast path.
+        tool_bin = self._stage_tool("tool-a", install_dir=self.install_dir)
+        mock_fcntl.flock.side_effect = AssertionError(
+            "flock must not be acquired when ancestor holds .build_lock"
+        )
+        resolved = builder.ensure_registered_host_tool(
+            self.context,
+            "tool-a",
+            entry={"target": "//tools/a:tool-a"},
+        )
+        self.assertEqual(resolved, tool_bin)
+        self.assertIn(
+            "[fx-registry] skip build 'tool-a'", self.stderr_buf.getvalue()
+        )
+        self.assertIn("WARNING:", self.stderr_buf.getvalue())
+        self.assertIn(str(os.getpid()), self.stderr_buf.getvalue())
+        mock_fcntl.flock.assert_not_called()
+        mock_build.assert_not_called()
+
+    @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
+    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    def test_fails_before_flock_when_unbuilt(
+        self,
+        mock_fcntl: mock.MagicMock,
+        mock_build: mock.MagicMock,
+    ) -> None:
+        mock_fcntl.flock.side_effect = AssertionError(
+            "flock must not be acquired when ancestor holds .build_lock"
+        )
+        with self.assertRaises(builder.HostToolBuildError) as exc:
+            builder.ensure_registered_host_tool(
+                self.context,
+                "tool-a",
+                entry={"target": "//tools/a:tool-a"},
+            )
+        self.assertIn(
+            "[fx-registry] error 'tool-a'", self.stderr_buf.getvalue()
+        )
+        self.assertIn("ERROR:", self.stderr_buf.getvalue())
+        self.assertIn(str(os.getpid()), self.stderr_buf.getvalue())
+        self.assertIn("ancestor", str(exc.exception))
+        mock_fcntl.flock.assert_not_called()
+        mock_build.assert_not_called()
+
+    @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
+    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    def test_fails_before_flock_when_force_build(
+        self,
+        mock_fcntl: mock.MagicMock,
+        mock_build: mock.MagicMock,
+    ) -> None:
+        # Exercise the inside-build_dir .build_lock fallback location as well.
+        self.lock_file.unlink()
+        (self.build_dir / ".build_lock").write_text(
+            f"{os.getpid()}\n", encoding="utf-8"
+        )
+        self._stage_tool("tool-a", install_dir=self.install_dir)
+        mock_fcntl.flock.side_effect = AssertionError(
+            "flock must not be acquired when ancestor holds .build_lock"
+        )
+        with self.assertRaises(builder.HostToolBuildError):
+            builder.ensure_registered_host_tool(
+                self.context.with_build_dir(self.build_dir),
+                "tool-a",
+                entry={"target": "//tools/a:tool-a"},
+                force_build=True,
+            )
+        self.assertIn(
+            "[fx-registry] error 'tool-a'", self.stderr_buf.getvalue()
+        )
+        self.assertIn("ERROR:", self.stderr_buf.getvalue())
+        mock_fcntl.flock.assert_not_called()
+        mock_build.assert_not_called()
+
+    @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
+    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    def test_fails_before_flock_when_staged_binary_broken(
+        self,
+        mock_fcntl: mock.MagicMock,
+        mock_build: mock.MagicMock,
+    ) -> None:
+        self._stage_tool("tool-a", install_dir=self.install_dir)
+        rt_dir = self.install_dir / f"tool-a{builder._RUNTIME_DIR_SUFFIX}"
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        (rt_dir / "dangling.so").symlink_to(self.fuchsia_dir / "missing.so")
+
+        mock_fcntl.flock.side_effect = AssertionError(
+            "flock must not be acquired when ancestor holds .build_lock"
+        )
+        with self.assertRaises(builder.HostToolBuildError):
+            builder.ensure_registered_host_tool(
+                self.context.with_build_dir(self.build_dir),
+                "tool-a",
+                entry={"target": "//tools/a:tool-a"},
+            )
+        self.assertIn(
+            "[fx-registry] error 'tool-a'", self.stderr_buf.getvalue()
+        )
+        self.assertIn("ERROR:", self.stderr_buf.getvalue())
+        mock_fcntl.flock.assert_not_called()
+        mock_build.assert_not_called()
+
+    @mock.patch.object(builder, "subprocess", autospec=True, spec_set=True)
+    def test_direct_bazel_build_fails_before_popen(
+        self, mock_subprocess: mock.MagicMock
+    ) -> None:
+        reentry_script = self.context.fx_reentry_script
+        reentry_script.parent.mkdir(parents=True, exist_ok=True)
+        reentry_script.write_text("#!/bin/bash\n", encoding="utf-8")
+        reentry_script.chmod(0o755)
+
+        stamp_file = self.install_dir / ".stamps/tool-a.stamp"
+        with self.assertRaises(builder.HostToolBuildError) as exc:
+            builder._run_bazel_build_and_stage(
+                context=self.context.with_build_dir(self.build_dir),
+                cmd_name="tool-a",
+                target="//tools/a:tool-a",
+                install_dir=self.install_dir,
+                stamp_file=stamp_file,
+            )
+        self.assertIn(
+            "[fx-registry] error 'tool-a'", self.stderr_buf.getvalue()
+        )
+        self.assertIn("ERROR:", self.stderr_buf.getvalue())
+        self.assertIn(str(os.getpid()), self.stderr_buf.getvalue())
+        self.assertIn("ancestor", str(exc.exception))
+        mock_subprocess.Popen.assert_not_called()
+
+    @mock.patch.object(builder, "_is_ancestor_pid", autospec=True)
+    @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
+    def test_non_ancestor_build_lock_reuses_existing_binary_under_flock(
+        self,
+        mock_build: mock.MagicMock,
+        mock_is_ancestor: mock.MagicMock,
+    ) -> None:
+        mock_is_ancestor.return_value = False
+        tool_bin = self._stage_tool("tool-a", install_dir=self.install_dir)
+        resolved = builder.ensure_registered_host_tool(
+            self.context.with_build_dir(self.build_dir),
+            "tool-a",
+            entry={"target": "//tools/a:tool-a"},
+        )
+        self.assertEqual(resolved, tool_bin)
+        self.assertIn("active fx build", self.stderr_buf.getvalue())
+        self.assertIn("WARNING:", self.stderr_buf.getvalue())
+        mock_build.assert_not_called()
+
+    def test_is_ancestor_pid_matches_pid_1_self(self) -> None:
+        # Inside PID namespaces (e.g. nsjail on Swarming), the test process
+        # itself can execute as PID 1.
+        with mock.patch.object(os, "getpid", return_value=1):
+            self.assertTrue(builder._is_ancestor_pid("1"))
+            self.assertFalse(builder._is_ancestor_pid("42"))
+            self.assertFalse(builder._is_ancestor_pid("0"))
+            self.assertFalse(builder._is_ancestor_pid(""))
+            self.assertFalse(builder._is_ancestor_pid("not-a-pid"))
+
+    def test_is_ancestor_pid_walks_proc_chain_through_pid_1(self) -> None:
+        fake_proc = self.fuchsia_dir / "fake_proc"
+        (fake_proc / "42").mkdir(parents=True)
+        (fake_proc / "42/stat").write_text(
+            "42 (python3 (test)) S 10 1 1 0 -1\n", encoding="utf-8"
+        )
+        (fake_proc / "10").mkdir(parents=True)
+        (fake_proc / "10/stat").write_text(
+            "10 (fx-build) S 1 1 1 0 -1\n", encoding="utf-8"
+        )
+        # Process injected into a PID namespace (ppid == 0) is not a descendant
+        # of PID 1.
+        (fake_proc / "43").mkdir(parents=True)
+        (fake_proc / "43/stat").write_text(
+            "43 (exec-tool) S 0 0 0 0 -1\n", encoding="utf-8"
+        )
+
+        with mock.patch.object(os, "getpid", return_value=42):
+            self.assertTrue(builder._is_ancestor_pid("42", proc_root=fake_proc))
+            self.assertTrue(builder._is_ancestor_pid("10", proc_root=fake_proc))
+            self.assertTrue(builder._is_ancestor_pid("1", proc_root=fake_proc))
+            self.assertFalse(
+                builder._is_ancestor_pid("99", proc_root=fake_proc)
+            )
+
+        with mock.patch.object(os, "getpid", return_value=43):
+            self.assertTrue(builder._is_ancestor_pid("43", proc_root=fake_proc))
+            self.assertFalse(builder._is_ancestor_pid("1", proc_root=fake_proc))
+
+
+class BuilderHelpersTest(_BuilderTestBase):
+    def test_module_path_and_lock_constants(self) -> None:
+        self.assertEqual(
+            builder._DEFAULT_BAZEL_TOP_DIR_REL, Path("gen/build/bazel")
+        )
+        self.assertEqual(
+            builder._BAZEL_TOP_DIR_CFG_REL,
+            Path("build/bazel/config/bazel_top_dir"),
+        )
+        self.assertEqual(builder._BUILD_LOCK_SUFFIX, ".build_lock")
+
+    def test_env_helpers_require_explicit_env_mapping(self) -> None:
+        for fn in (
+            builder._fx_registry_log_enabled,
+            builder._emit_registry_action,
+            builder._find_active_build_pid,
+        ):
+            self.assertIs(
+                inspect.signature(fn).parameters["env"].default,
+                inspect.Parameter.empty,
+                f"{fn.__name__} must require an explicit env mapping",
+            )
+
+        self.assertTrue(
+            builder._fx_registry_log_enabled(
+                {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}
+            )
+        )
+        self.assertFalse(
+            builder._fx_registry_log_enabled(
+                {"FX_OUTPUT_REGISTRY_ACTIONS": "0"}
+            )
+        )
+
+        stderr_buf = io.StringIO()
+        builder._emit_registry_action(
+            "hello", stderr_buf, {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}
+        )
+        self.assertIn("[fx-registry] hello", stderr_buf.getvalue())
+
+        self.assertEqual(
+            builder._find_active_build_pid(
+                None, {"FX_SIMULATE_ACTIVE_BUILD": "4242"}
+            ),
+            "4242",
+        )
+
+    def test_resolve_bazel_top_dir_default_and_config_override(self) -> None:
+        build_dir = self.fuchsia_dir / "out/default"
+        self.assertEqual(
+            builder._resolve_bazel_top_dir(self.fuchsia_dir, build_dir),
+            build_dir / "gen/build/bazel",
+        )
+
+        cfg = self.fuchsia_dir / builder._BAZEL_TOP_DIR_CFG_REL
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text("custom/bazel_top\n", encoding="utf-8")
+        self.assertEqual(
+            builder._resolve_bazel_top_dir(self.fuchsia_dir, build_dir),
+            build_dir / "custom/bazel_top",
+        )
+
+    def test_acquire_tool_staging_lock_uncontended_contended_and_cleanup(
+        self,
+    ) -> None:
+        lock_file = self.fuchsia_dir / "out/_fx_host_tools/.stamps/my-tool.lock"
+        stderr_buf = io.StringIO()
+
+        with builder._acquire_tool_staging_lock(
+            lock_file, "my-tool", stderr_buf
+        ) as waited:
+            self.assertFalse(waited)
+        self.assertEqual(stderr_buf.getvalue(), "")
+
+        flock_calls: list[int] = []
+
+        def fake_flock(_fd: int, op: int) -> None:
+            flock_calls.append(op)
+            if op == (fcntl.LOCK_EX | fcntl.LOCK_NB):
+                raise BlockingIOError("busy")
+
+        with mock.patch.object(
+            builder, "fcntl", autospec=True, spec_set=True
+        ) as mock_fcntl:
+            mock_fcntl.LOCK_EX = fcntl.LOCK_EX
+            mock_fcntl.LOCK_NB = fcntl.LOCK_NB
+            mock_fcntl.LOCK_UN = fcntl.LOCK_UN
+            mock_fcntl.flock.side_effect = fake_flock
+            with self.assertRaises(RuntimeError):
+                with builder._acquire_tool_staging_lock(
+                    lock_file, "my-tool", stderr_buf
+                ) as waited:
+                    self.assertTrue(waited)
+                    raise RuntimeError("boom")
+
+        self.assertIn(
+            "Waiting for concurrent build of host tool 'my-tool'...",
+            stderr_buf.getvalue(),
+        )
+        self.assertSequenceEqual(
+            flock_calls,
+            (
+                fcntl.LOCK_EX | fcntl.LOCK_NB,
+                fcntl.LOCK_EX,
+                fcntl.LOCK_UN,
+            ),
+        )
+
+    def test_find_binary_in_bep_precedence_and_validation(self) -> None:
+        bazel_top_dir = self.fuchsia_dir / "out/default/gen/build/bazel"
+        bin_dir = (
+            bazel_top_dir
+            / "output_base/execroot/_main/bazel-out/x86_64-opt/bin/tools/demo"
+        )
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        cand1 = bin_dir / "my-tool"
+        cand1.write_text("#!/bin/bash\n", encoding="utf-8")
+        fallback = bin_dir / "demo_host"
+        fallback.write_text("#!/bin/bash\n", encoding="utf-8")
+        (bin_dir / f"demo_host{builder._RUNTIME_DIR_SUFFIX}").mkdir()
+
+        bep_file = self.fuchsia_dir / "bep.json"
+        bep_file.write_text(
+            f'{{"uri":"file://{cand1}"}}\n{{"uri":"file://{fallback}"}}\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            builder._find_binary_in_bep(
+                bep_file, "my-tool", "//tools/demo:demo_host", bazel_top_dir
+            ),
+            fallback,
+        )
+
+        # Artifact outside output_base must be rejected.
+        outside_bin = (
+            self.fuchsia_dir / "bazel-out/x86_64-opt/bin/tools/demo/my-tool"
+        )
+        outside_bin.parent.mkdir(parents=True, exist_ok=True)
+        outside_bin.write_text("#!/bin/bash\n", encoding="utf-8")
+        bep_file.write_text(
+            f'{{"uri":"file://{outside_bin}"}}\n', encoding="utf-8"
+        )
+        with self.assertRaises(builder.HostToolBuildError):
+            builder._find_binary_in_bep(
+                bep_file, "my-tool", "//tools/demo:my-tool", bazel_top_dir
+            )
+
+    def test_compute_rebuild_reason_and_wait_for_active_build(self) -> None:
+        build_dir = self.fuchsia_dir / "out/default"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        target = "//tools/demo:my-tool"
+        stderr_buf = io.StringIO()
+        ctx = self._make_context(
             build_dir=build_dir,
-            stderr=io.StringIO(),
-            env={},
+            env={"FX_OUTPUT_REGISTRY_ACTIONS": "1"},
+            stderr=stderr_buf,
         )
-        captured_env = dict(
-            line.split("=", 1)
-            for line in captured_env_file.read_text(
-                encoding="utf-8"
-            ).splitlines()
-            if "=" in line
-        )
+        paths = builder._ToolStagingPaths.for_tool(ctx.install_dir(), "my-tool")
+
         self.assertEqual(
-            auth_env.rbe_auth_type(captured_env), auth_env.OAUTH.value
+            builder._compute_rebuild_reason(
+                ctx, "my-tool", target, paths, force_build=True
+            ),
+            "--build forced rebuild",
         )
-        self.assertEqual(
-            auth_env.rs_auth_type(captured_env), auth_env.OAUTH.value
+        self.assertIn(
+            "staged binary missing",
+            builder._compute_rebuild_reason(
+                ctx, "my-tool", target, paths, force_build=False
+            )
+            or "",
         )
 
-        # Explicit ResultStore auth is preserved when RBE auth resolves.
-        builder._run_bazel_build_and_stage(
-            fuchsia_dir=self.fuchsia_dir,
-            cmd_name="my-tool",
-            target="//tools/my_tool:my-tool",
-            install_dir=install_dir,
-            stamp_file=stamp_file,
-            expected_stamp="stamp",
-            build_dir=build_dir,
-            stderr=io.StringIO(),
-            env=auth_env.make_auth_env(rs_auth=auth_env.LOAS),
-        )
-        captured_env = dict(
-            line.split("=", 1)
-            for line in captured_env_file.read_text(
-                encoding="utf-8"
-            ).splitlines()
-            if "=" in line
-        )
+        tool_bin = self._stage_tool("my-tool", install_dir=paths.install_dir)
         self.assertEqual(
-            auth_env.rbe_auth_type(captured_env), auth_env.OAUTH.value
-        )
-        self.assertEqual(
-            auth_env.rs_auth_type(captured_env), auth_env.LOAS.value
+            builder._compute_rebuild_reason(
+                ctx, "my-tool", target, paths, force_build=False
+            ),
+            "stamp missing",
         )
 
-        # RuntimeError during auth resolution is ignored and preserves env.
-        self.mock_resolve_auth.side_effect = RuntimeError("no auth")
-        builder._run_bazel_build_and_stage(
-            fuchsia_dir=self.fuchsia_dir,
-            cmd_name="my-tool",
-            target="//tools/my_tool:my-tool",
-            install_dir=install_dir,
-            stamp_file=stamp_file,
-            expected_stamp="stamp",
+        paths.stamp_file.parent.mkdir(parents=True, exist_ok=True)
+        stamp_hash = builder.compute_stamp_hash(self.fuchsia_dir, target)
+        paths.stamp_file.write_text(f"{stamp_hash}\n", encoding="utf-8")
+        self.assertIsNone(
+            builder._compute_rebuild_reason(
+                ctx, "my-tool", target, paths, force_build=False
+            )
+        )
+
+        # Wait helper returns None when no active build holds lock.
+        self.assertIsNone(
+            builder._wait_for_active_build(
+                ctx, "my-tool", target, paths, force_build=False
+            )
+        )
+
+        # Wait helper reuses intact existing binary when active build holds lock.
+        active_ctx = self._make_context(
             build_dir=build_dir,
-            stderr=io.StringIO(),
-            env=auth_env.make_auth_env(rs_auth=auth_env.LOAS),
-        )
-        captured_env = dict(
-            line.split("=", 1)
-            for line in captured_env_file.read_text(
-                encoding="utf-8"
-            ).splitlines()
-            if "=" in line
+            env={
+                "FX_OUTPUT_REGISTRY_ACTIONS": "1",
+                "FX_SIMULATE_ACTIVE_BUILD": "9999",
+            },
+            stderr=stderr_buf,
         )
         self.assertEqual(
-            auth_env.rbe_auth_type(captured_env), auth_env.NONE.value
+            builder._wait_for_active_build(
+                active_ctx, "my-tool", target, paths, force_build=False
+            ),
+            tool_bin,
         )
-        self.assertEqual(
-            auth_env.rs_auth_type(captured_env), auth_env.LOAS.value
-        )
+        self.assertIn("active fx build (PID 9999)", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

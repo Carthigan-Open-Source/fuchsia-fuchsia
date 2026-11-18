@@ -3,32 +3,9 @@
 # found in the LICENSE file.
 
 import("//build/python/python_host_test.gni")
-import("//build/python/python_library.gni")
 import("//build/testing/host_test_data.gni")
 
 if (is_host) {
-  python_library("build_rbe_textpb_pyz_lib") {
-    library_name = "build/rbe"
-    source_root = "//build/rbe"
-    sources = [ "textpb.py" ]
-    enable_mypy = false
-  }
-
-  python_library("build_auth_pyz_lib") {
-    library_name = "build/auth"
-    source_root = "//build/auth"
-    sources = [
-      "apt.py",
-      "auth_env.py",
-      "gcloud.py",
-      "gcloud_creds.py",
-      "loas.py",
-      "select_auth_method.py",
-    ]
-    library_deps = [ ":build_rbe_textpb_pyz_lib" ]
-    enable_mypy = false
-  }
-
   python_host_test("builder_test") {
     main_source = "builder_test.py"
     sources = [
@@ -36,7 +13,6 @@ if (is_host) {
       "builder.py",
       "registry.py",
     ]
-    libraries = [ ":build_auth_pyz_lib" ]
   }
 
   python_host_test("fx_builtins_test") {
@@ -48,7 +24,6 @@ if (is_host) {
       "locator.py",
       "registry.py",
     ]
-    libraries = [ ":build_auth_pyz_lib" ]
     data_package_name = "data"
     data_sources = [
       "//tools/devshell/lib/agent_session_ids.txt",
@@ -82,7 +57,6 @@ if (is_host) {
       "main.py",
       "registry.py",
     ]
-    libraries = [ ":build_auth_pyz_lib" ]
     data_package_name = "data"
     data_sources = [
       "//tools/devshell/lib/agent_session_ids.txt",
