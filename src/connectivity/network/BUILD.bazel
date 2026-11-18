@@ -61,6 +61,7 @@ test_suite(
     name = "target_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
+        "//src/connectivity/network/dhcpv4/client/bindings:tests",
         "//src/connectivity/network/dhcpv4/client/core:tests",
         "//src/connectivity/network/dhcpv4/lib:tests",
         "//src/connectivity/network/dhcpv4/server:tests",

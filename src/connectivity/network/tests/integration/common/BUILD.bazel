@@ -97,4 +97,5 @@ cml_shard(
     name = "client.shard",
     includes = ["//src/connectivity/network/testing/netemul/service/meta:client.shard"],
     shard = "client.shard.cml",
+    visibility = ["//src/connectivity/network/dhcpv4/client/bindings:__pkg__"],
 )
