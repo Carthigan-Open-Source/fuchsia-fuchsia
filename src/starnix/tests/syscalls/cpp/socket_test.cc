@@ -1605,16 +1605,9 @@ TEST(Socket, SocketCookie) {
   EXPECT_NE(cookie1, cookie2);
 }
 
-class SocketFault : public FaultTest, public testing::WithParamInterface<std::pair<int, int>> {
+class LoopbackSocketBase {
  protected:
-  void SetUp() override {
-    const auto [type, protocol] = GetParam();
-
-    // TODO(https://fxbug.dev/317285180) don't skip on baseline
-    if (type == SOCK_DGRAM && protocol == IPPROTO_ICMP && getuid() != 0) {
-      GTEST_SKIP() << "Ping sockets require root.";
-    }
-
+  void SetUpLoopbackSockets(int type, int protocol) {
     sockaddr_in addr = {
         .sin_family = AF_INET,
         .sin_addr = {htonl(INADDR_LOOPBACK)},
@@ -1647,21 +1640,39 @@ class SocketFault : public FaultTest, public testing::WithParamInterface<std::pa
     }
   }
 
-  void TearDown() override {
+  void TearDownLoopbackSockets() {
     send_fd_.reset();
     recv_fd_.reset();
     listen_fd_.reset();
   }
+
+  fbl::unique_fd recv_fd_;
+  fbl::unique_fd listen_fd_;
+  fbl::unique_fd send_fd_;
+};
+
+class SocketFault : public FaultTest,
+                    public LoopbackSocketBase,
+                    public testing::WithParamInterface<std::pair<int, int>> {
+ protected:
+  void SetUp() override {
+    const auto [type, protocol] = GetParam();
+
+    // TODO(https://fxbug.dev/317285180) don't skip on baseline
+    if (type == SOCK_DGRAM && protocol == IPPROTO_ICMP && getuid() != 0) {
+      GTEST_SKIP() << "Ping sockets require root.";
+    }
+
+    ASSERT_NO_FATAL_FAILURE(SetUpLoopbackSockets(type, protocol));
+  }
+
+  void TearDown() override { TearDownLoopbackSockets(); }
 
   void SetRecvFdNonBlocking() {
     int flags = fcntl(recv_fd_.get(), F_GETFL, 0);
     ASSERT_GE(flags, 0) << strerror(errno);
     ASSERT_EQ(fcntl(recv_fd_.get(), F_SETFL, flags | O_NONBLOCK), 0) << strerror(errno);
   }
-
-  fbl::unique_fd recv_fd_;
-  fbl::unique_fd listen_fd_;
-  fbl::unique_fd send_fd_;
 };
 
 // Test sending a packet from invalid memory.
@@ -1812,10 +1823,176 @@ TEST_P(SocketFault, SendmsgENOBUFS) {
   ASSERT_EQ(errno, ENOBUFS);
 }
 
+class InetLoopbackSocketTest : public LoopbackSocketBase, public testing::TestWithParam<int> {
+ protected:
+  void SetUp() override { ASSERT_NO_FATAL_FAILURE(SetUpLoopbackSockets(GetParam(), 0)); }
+
+  void TearDown() override { TearDownLoopbackSockets(); }
+};
+
+TEST_P(InetLoopbackSocketTest, SendmsgSolSocketCmsg) {
+  auto send_cmsg = [&](int cmsg_type, const void* data, size_t data_len) -> ssize_t {
+    char payload = 'a';
+    iovec iov = {.iov_base = &payload, .iov_len = sizeof(payload)};
+    std::vector<char> cmsg_buf(CMSG_SPACE(data_len), 0);
+    msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = cmsg_buf.data(),
+        .msg_controllen = cmsg_buf.size(),
+    };
+    cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = cmsg_type;
+    cmsg->cmsg_len = CMSG_LEN(data_len);
+    if (data_len > 0) {
+      std::memcpy(CMSG_DATA(cmsg), data, data_len);
+    }
+    return sendmsg(send_fd_.get(), &msg, 0);
+  };
+
+  auto expect_recv_without_cmsg = [&]() {
+    char recv_buf = 0;
+    iovec recv_iov = {.iov_base = &recv_buf, .iov_len = sizeof(recv_buf)};
+    char recv_cmsg_buf[CMSG_SPACE(sizeof(struct ucred))] = {};
+    msghdr recv_msg = {
+        .msg_iov = &recv_iov,
+        .msg_iovlen = 1,
+        .msg_control = recv_cmsg_buf,
+        .msg_controllen = sizeof(recv_cmsg_buf),
+    };
+    ASSERT_THAT(recvmsg(recv_fd_.get(), &recv_msg, 0), SyscallSucceedsWithValue(1));
+    EXPECT_EQ('a', recv_buf);
+    EXPECT_EQ(0u, recv_msg.msg_controllen);
+  };
+
+  // 1. SOL_SOCKET / SCM_RIGHTS with a valid open file descriptor (as used by LTP recvmsg01) is
+  // silently ignored on AF_INET sockets.
+  const int valid_fd = send_fd_.get();
+  ASSERT_THAT(send_cmsg(SCM_RIGHTS, &valid_fd, sizeof(valid_fd)), SyscallSucceedsWithValue(1));
+  ASSERT_NO_FATAL_FAILURE(expect_recv_without_cmsg());
+
+  // 2. SOL_SOCKET / SCM_RIGHTS with an invalid file descriptor (-1) is also ignored without
+  // inspecting the payload on AF_INET sockets.
+  constexpr int kInvalidFd = -1;
+  ASSERT_THAT(send_cmsg(SCM_RIGHTS, &kInvalidFd, sizeof(kInvalidFd)), SyscallSucceedsWithValue(1));
+  ASSERT_NO_FATAL_FAILURE(expect_recv_without_cmsg());
+
+  // 3. SOL_SOCKET / SCM_CREDENTIALS (both with a forged ucred payload and an empty payload) is
+  // ignored without validating credentials on AF_INET sockets.
+  constexpr struct ucred kForgedCred = {.pid = 0, .uid = 65534, .gid = 65534};
+  ASSERT_THAT(send_cmsg(SCM_CREDENTIALS, &kForgedCred, sizeof(kForgedCred)),
+              SyscallSucceedsWithValue(1));
+  ASSERT_NO_FATAL_FAILURE(expect_recv_without_cmsg());
+
+  ASSERT_THAT(send_cmsg(SCM_CREDENTIALS, nullptr, 0), SyscallSucceedsWithValue(1));
+  ASSERT_NO_FATAL_FAILURE(expect_recv_without_cmsg());
+
+  // 4. Unrecognized SOL_SOCKET cmsg_type values (such as SCM_SECURITY or an unknown type) are
+  // rejected with EINVAL.
+  constexpr int kScmSecurity = 0x03;
+  for (int bad_type : {kScmSecurity, 0xdead}) {
+    EXPECT_THAT(send_cmsg(bad_type, &valid_fd, sizeof(valid_fd)), SyscallFailsWithErrno(EINVAL));
+  }
+
+  // 5. When an ignored SCM_RIGHTS or SCM_CREDENTIALS precedes another cmsghdr in the same msghdr,
+  // subsequent control messages are still processed rather than skipped.
+  for (int ignored_type : {SCM_RIGHTS, SCM_CREDENTIALS}) {
+    char payload = 'a';
+    iovec iov = {.iov_base = &payload, .iov_len = sizeof(payload)};
+    std::vector<char> cmsg_buf(CMSG_SPACE(sizeof(valid_fd)) + CMSG_SPACE(sizeof(valid_fd)), 0);
+    msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = cmsg_buf.data(),
+        .msg_controllen = cmsg_buf.size(),
+    };
+    cmsghdr* first = CMSG_FIRSTHDR(&msg);
+    ASSERT_NE(first, nullptr);
+    first->cmsg_level = SOL_SOCKET;
+    first->cmsg_type = ignored_type;
+    first->cmsg_len = CMSG_LEN(sizeof(valid_fd));
+    std::memcpy(CMSG_DATA(first), &valid_fd, sizeof(valid_fd));
+
+    cmsghdr* second = CMSG_NXTHDR(&msg, first);
+    ASSERT_NE(second, nullptr);
+    second->cmsg_level = SOL_SOCKET;
+    second->cmsg_type = 0xdead;
+    second->cmsg_len = CMSG_LEN(sizeof(valid_fd));
+    std::memcpy(CMSG_DATA(second), &valid_fd, sizeof(valid_fd));
+
+    EXPECT_THAT(sendmsg(send_fd_.get(), &msg, 0), SyscallFailsWithErrno(EINVAL));
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SocketFault, SocketFault,
                          testing::Values(std::make_pair(SOCK_DGRAM, 0),
                                          std::make_pair(SOCK_DGRAM, IPPROTO_ICMP),
                                          std::make_pair(SOCK_STREAM, 0)));
+INSTANTIATE_TEST_SUITE_P(InetLoopbackSocketTest, InetLoopbackSocketTest,
+                         testing::Values(SOCK_DGRAM, SOCK_STREAM),
+                         [](const testing::TestParamInfo<InetLoopbackSocketTest::ParamType>& info) {
+                           return info.param == SOCK_STREAM ? "SOCK_STREAM" : "SOCK_DGRAM";
+                         });
+
+TEST(NetlinkSocket, SendmsgSolSocketCmsg) {
+  fbl::unique_fd fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  test_helper::NetlinkEncoder encoder(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP);
+  ifinfomsg ifi = {.ifi_family = AF_UNSPEC};
+  encoder.Write(ifi);
+  iovec iov = {};
+  encoder.Finalize(iov);
+
+  auto send_cmsg = [&](int cmsg_type, const void* data, size_t data_len) -> ssize_t {
+    std::vector<char> cmsg_buf(CMSG_SPACE(data_len), 0);
+    msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = cmsg_buf.data(),
+        .msg_controllen = cmsg_buf.size(),
+    };
+    cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = cmsg_type;
+    cmsg->cmsg_len = CMSG_LEN(data_len);
+    if (data_len > 0) {
+      std::memcpy(CMSG_DATA(cmsg), data, data_len);
+    }
+    return sendmsg(fd.get(), &msg, 0);
+  };
+
+  // 1. AF_NETLINK rejects SOL_SOCKET / SCM_RIGHTS with EINVAL rather than ignoring it.
+  const int valid_fd = fd.get();
+  EXPECT_THAT(send_cmsg(SCM_RIGHTS, &valid_fd, sizeof(valid_fd)), SyscallFailsWithErrno(EINVAL));
+
+  // 2. AF_NETLINK validates SOL_SOCKET / SCM_CREDENTIALS: a truncated payload fails with EINVAL,
+  // unprivileged credential forgery fails with EPERM, and the caller's own credentials succeed.
+  EXPECT_THAT(send_cmsg(SCM_CREDENTIALS, nullptr, 0), SyscallFailsWithErrno(EINVAL));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&]() {
+    test_helper::DropAllCapabilities();
+    const struct ucred forged_cred = {
+        .pid = getppid(),
+        .uid = getuid(),
+        .gid = getgid(),
+    };
+    EXPECT_THAT(send_cmsg(SCM_CREDENTIALS, &forged_cred, sizeof(forged_cred)),
+                SyscallFailsWithErrno(EPERM));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  const struct ucred self_cred = {
+      .pid = getpid(),
+      .uid = getuid(),
+      .gid = getgid(),
+  };
+  EXPECT_THAT(send_cmsg(SCM_CREDENTIALS, &self_cred, sizeof(self_cred)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(iov.iov_len)));
+}
+
 class SndRcvBufSockOpt : public testing::TestWithParam<int> {};
 
 // This test asserts that the value of SO_RCVBUF and SO_SNDBUF are doubled on

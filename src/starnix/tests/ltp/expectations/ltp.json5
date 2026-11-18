@@ -344,10 +344,6 @@
                 // Flaky tests.
                 "ptrace06",
 
-                // TODO(https://fxbug.dev/536096605): Test sendmsg on TCP socket with SCM_RIGHTS.
-                // Linux silently ignores it, but Starnix returns EINVAL.
-                "recvmsg01",
-
                 // TODO(https://fxbug.dev/534918239): This test intentionally exhausts disk space to
                 // verify fallocate behavior under that condition. Intentionally exhausting space in
                 // Starnix causes an OOM and subsequent crash of the test environment.

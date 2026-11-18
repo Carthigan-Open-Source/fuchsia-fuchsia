@@ -821,6 +821,7 @@ fn sendmsg_internal_with_header(
     )?;
     let iovec = read_iovec_from_msghdr(current_task, message_header.into())?;
 
+    let socket_ops = file.downcast_file::<SocketFile>().unwrap();
     let mut next_message_offset: usize = 0;
     let mut ancillary_data = Vec::new();
     let header_size = CMsgHdrPtr::size_of_object_for(current_task);
@@ -844,10 +845,15 @@ fn sendmsg_internal_with_header(
         let data = current_task
             .read_memory_to_vec((message_header.control + next_data_offset)?, data_size)?;
         next_message_offset += cmsg_align(current_task, header_size + data.len())?;
-        let data = AncillaryData::from_cmsg(
+
+        let Some(data) = AncillaryData::from_cmsg(
             current_task,
+            socket_ops.socket.domain,
             ControlMsg::new(cmsg.cmsg_level, cmsg.cmsg_type, data),
-        )?;
+        )?
+        else {
+            continue;
+        };
         if data.total_size(current_task) == 0 {
             continue;
         }
@@ -855,7 +861,6 @@ fn sendmsg_internal_with_header(
     }
 
     let flags = SocketMessageFlags::from_bits(flags).ok_or_else(|| errno!(EOPNOTSUPP))?;
-    let socket_ops = file.downcast_file::<SocketFile>().unwrap();
     if dest_address.is_some()
         && socket_ops.socket.domain == SocketDomain::Inet
         && socket_ops.socket.socket_type != SocketType::Stream
