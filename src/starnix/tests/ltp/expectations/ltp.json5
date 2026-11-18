@@ -376,9 +376,6 @@
                 // TODO(https://fxbug.dev/544688052): Resolve the flake and re-enable.
                 "starvation",
 
-                // TODO(https://fxbug.dev/328694820) Re-enable once flake is resolved.
-                "ptrace01",
-
                 // TODO(https://fxbug.dev/353535860) deflake and enable
                 "pidfd_open03",
 
