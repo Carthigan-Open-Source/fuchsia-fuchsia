@@ -142,3 +142,17 @@ fx_cc_library(
     ],
     alwayslink = True,
 )
+
+fx_cc_library(
+    name = "fdio-spawn-actions",
+    hdrs = ["include/lib/fdio/spawn-actions.h"],
+    build_flags = ["//build/config:all_source"],
+    includes = ["include"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/devices/bin/driver_playground:__pkg__"],
+    deps = [
+        ":fdio",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
