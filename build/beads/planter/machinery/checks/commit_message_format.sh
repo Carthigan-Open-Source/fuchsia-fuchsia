@@ -3150,10 +3150,20 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 )
 
         all_changed = set(changed) | {f for f in git("diff", "--name-only", base_rev).splitlines() if f}
+        deleted_dead_gn_files = sorted(
+            f
+            for f in all_changed
+            if os.path.basename(f) == "BUILD.gn"
+            and git("show", f"{base_rev}:{f}")
+            and not os.path.isfile(os.path.join(workdir, f))
+            and not os.path.isfile(os.path.join(workdir, os.path.dirname(f), "BUILD.bazel"))
+            and not os.path.isfile(os.path.join(workdir, os.path.dirname(f), "BUILD"))
+        )
 
         # Check that a `Migrate ...` sentence in the commit body does not claim to migrate
-        # targets that still remain hand-written in BUILD.gn or claim to migrate/sync BUILD.gn
-        # when the package's BUILD.gn file was not touched by the commit.
+        # targets that still remain hand-written in BUILD.gn, claim to migrate/sync BUILD.gn
+        # when the package's BUILD.gn file was not touched by the commit, or claim migration
+        # on a dead-code-only BUILD.gn deletion that creates no BUILD.bazel.
         def check_body_unmigrated_targets(msg_lines, kept_by_dir, mig_lbls, changed_paths):
             for start_ln, end_ln, para in body_paragraphs(msg_lines):
                 for sent in re.split(r"(?<=\.)\s+", para):
@@ -3165,6 +3175,27 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     )
                     if not (is_mig_sent or claims_gn_sync):
                         continue
+                    if nothing_migrated and deleted_dead_gn_files:
+                        gn_list = ", ".join(f"`{f}`" for f in deleted_dead_gn_files)
+                        msg_text = (
+                            "Commit body claims to migrate targets or sync `BUILD.gn`, "
+                            f"but {gn_list} was deleted with no `BUILD.bazel` created "
+                            "(dead-code deletion, nothing migrated to Bazel)."
+                        )
+                        rem_text = (
+                            "Replace the `Migrate ...` / `bazel2gn` wording in the commit "
+                            f"body with a concise explanation that {gn_list} is unused dead "
+                            "code (state why the package has no remaining consumers and was "
+                            "removed instead of migrated to Bazel)."
+                        )
+                        add(
+                            "commit_body_claims_unmigrated_target",
+                            start_ln,
+                            msg_text,
+                            rem_text,
+                            severity="error",
+                        )
+                        return
                     clause = re.split(
                         r"\b(?:while\s+keeping|keeping|and\s+keep)\b", sent, maxsplit=1, flags=re.I
                     )[0]

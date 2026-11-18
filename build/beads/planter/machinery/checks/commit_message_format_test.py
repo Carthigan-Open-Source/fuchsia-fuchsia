@@ -165,6 +165,54 @@ Change-Id: I1234567890
             ]
             self.assertEqual(bmt_errors, [], bmt_errors)
 
+    def test_dead_code_build_gn_deletion_rejects_migrate_body(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/dead/BUILD.gn": 'group("dead") {}\n',
+                },
+                "base",
+            )
+            _git(tmpdir, "rm", "src/dead/BUILD.gn")
+            bad_msg = """[bazel_migration] //src/dead
+
+Migrate //src/dead from GN to Bazel.
+
+Test: fx lint
+Change-Id: I1234567890
+"""
+            _git(tmpdir, "commit", "-q", "-m", bad_msg)
+            findings = _run_commit_message_format(
+                tmpdir, base, ["src/dead/BUILD.gn"]
+            )
+            errs = [
+                f
+                for f in findings
+                if f["category"] == "commit_body_claims_unmigrated_target"
+                and f["severity"] == "error"
+            ]
+            self.assertEqual(len(errs), 1, findings)
+
+            good_msg = """[bazel_migration] //src/dead
+
+Delete unused src/dead/BUILD.gn because the package has no remaining GN
+consumers and nothing is migrated to Bazel.
+
+Test: fx lint
+Change-Id: I1234567890
+"""
+            _git(tmpdir, "commit", "-q", "--amend", "-m", good_msg)
+            findings2 = _run_commit_message_format(
+                tmpdir, base, ["src/dead/BUILD.gn"]
+            )
+            errs2 = [
+                f
+                for f in findings2
+                if f["category"] == "commit_body_claims_unmigrated_target"
+            ]
+            self.assertEqual(errs2, [], findings2)
+
 
 if __name__ == "__main__":
     unittest.main()
