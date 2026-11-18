@@ -473,12 +473,12 @@ assembly_input_bundle(
             "driver_components": ["meta/buttons.cm"],
         },
         {
-            "set": "bootfs",
+            "set": "bootfs_or_base",
             "package_target": "//bundles/assembly/bazel_inputs/src/ui/input/drivers/hid:package",
             "driver_components": ["meta/hid.cm"],
         },
         {
-            "set": "bootfs",
+            "set": "bootfs_or_base",
             "package_target": "//bundles/assembly/bazel_inputs/src/ui/input/drivers/hid-input-report:package",
             "driver_components": ["meta/hid-input-report.cm"],
         },

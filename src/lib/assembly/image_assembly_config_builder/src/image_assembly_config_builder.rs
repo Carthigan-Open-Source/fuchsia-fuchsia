@@ -743,7 +743,7 @@ impl ImageAssemblyConfigBuilder {
                 driver_details.package.clone()
             });
 
-        self.add_package_from_path(&driver_package_path, origin, &set)?;
+        let set = self.add_package_from_path(&driver_package_path, origin, &set)?;
 
         let driver_package_type = match set {
             PackageSet::Base => DriverPackageType::Base,
@@ -3013,5 +3013,45 @@ mod tests {
         };
 
         assert!(validate_cache_package_environments(&product_passing).is_ok());
+    }
+
+    #[test]
+    fn test_aib_bootfs_or_base_driver() {
+        for (feature_set_level, image_mode, expect_in_base) in [
+            (FeatureSetLevel::Standard, FilesystemImageMode::Partition, true),
+            (FeatureSetLevel::Bootstrap, FilesystemImageMode::NoImage, false),
+        ] {
+            let vars = TempdirPathsForTest::new();
+            let tools = FakeToolProvider::default();
+            let mut aib = make_test_assembly_bundle(&vars.outdir, &vars.bundle_path, false);
+            let driver = make_test_driver("bootfs_or_base_driver", &vars.outdir).unwrap();
+            aib.drivers.push(PackagedDriverDetails {
+                package: "bootfs_or_base_driver".into(),
+                set: PackageSet::BootfsOrBase,
+                components: driver.components,
+            });
+
+            let mut builder = ImageAssemblyConfigBuilder::new(
+                BuildType::UserDebug,
+                feature_set_level,
+                "my_board".into(),
+                None::<Utf8PathBuf>,
+                image_mode,
+                AssemblyMode::default(),
+                SystemReleaseInfo::new_for_testing(),
+            );
+            builder.add_parsed_bundle(&vars.outdir, aib).unwrap();
+            let (result, _) =
+                builder.build_and_validate(&vars.outdir, &tools, ValidationMode::On).unwrap();
+
+            let expected_manifest = vars.outdir.join("bootfs_or_base_driver");
+            if expect_in_base {
+                assert!(result.base.contains(&expected_manifest));
+                assert!(!result.bootfs_packages.contains(&expected_manifest));
+            } else {
+                assert!(result.bootfs_packages.contains(&expected_manifest));
+                assert!(!result.base.contains(&expected_manifest));
+            }
+        }
     }
 }
