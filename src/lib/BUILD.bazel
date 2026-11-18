@@ -115,6 +115,7 @@ test_suite(
         "//src/lib/fostr:tests",
         "//src/lib/fsl:tests",
         "//src/lib/fuchsia-component-test/tests",
+        "//src/lib/fuchsia-fs:tests",
         "//src/lib/fuchsia-image-format:fuchsia-image-format-tests",
         "//src/lib/fuchsia-rcu:tests",
         "//src/lib/fuchsia-rcu-collections:tests",
