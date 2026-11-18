@@ -1629,7 +1629,21 @@ for rel_path in sorted(candidate_files):
             and not (is_testonly and not func_name.startswith("idk_"))
             and (func_name.startswith("idk_") or rl.is_public_sdk_or_ulib_pkg(pkg_path))
         )
-        allow_unrestricted_gn_subpkgs = is_unrestricted_public_lib
+        # Allow `//:__subpackages__` on non-test GN-synced `fostr_fidl` formatting
+        # libraries whose base GN target had unrestricted visibility so callers across
+        # areas can use them for local debug printing without forcing tree-wide
+        # visibility when kept narrow.
+        is_unrestricted_fostr_lib = (
+            func_name == "fostr_fidl"
+            and not is_testonly
+            and target_name not in test_rule_targets
+            and target_name not in non_gn_synced_targets
+            and target_name not in orig_gn_vis_map
+            and target_name in orig_gn_unrestricted_targets
+        )
+        allow_unrestricted_gn_subpkgs = (
+            is_unrestricted_public_lib or is_unrestricted_fostr_lib
+        )
         narrow_vis = rl.recommend_narrow_visibility(target_rdeps, pkg_path)
         area_rollup_vis = rl.recommend_area_rollup_visibility(target_rdeps, pkg_path)
         rec_target_vis = rl.recommend_visibility(

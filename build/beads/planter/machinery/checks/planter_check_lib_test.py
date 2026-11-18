@@ -2496,6 +2496,140 @@ rustc_library(
                 ],
             )
 
+    def test_unrestricted_fostr_fidl_subpackages(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        vis_audit_sh = os.path.join(checks_dir, "visibility_audit.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "-C", tmpdir, "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "test-user"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+
+            pkg_dir = os.path.join(tmpdir, "src/lib/fostr/fidl/fuchsia.example")
+            caller_dir = os.path.join(tmpdir, "src/sys/bar")
+            os.makedirs(pkg_dir)
+            os.makedirs(caller_dir)
+
+            with open(os.path.join(pkg_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        fostr_fidl("fuchsia.example") {
+                          fidl_target = "//sdk/fidl/fuchsia.example"
+                        }
+                        fostr_fidl("testonly_ex") {
+                          fidl_target = "//sdk/fidl/fuchsia.example"
+                          testonly = true
+                        }
+                        """
+                    )
+                )
+            with open(os.path.join(caller_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        source_set("bar") {
+                          deps = [
+                            "//src/lib/fostr/fidl/fuchsia.example",
+                            "//src/lib/fostr/fidl/fuchsia.example:testonly_ex",
+                          ]
+                        }
+                        """
+                    )
+                )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "init"], check=True
+            )
+
+            with open(os.path.join(pkg_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                        fostr_fidl("fuchsia.example") {
+                          fidl_target = "//sdk/fidl/fuchsia.example"
+                        }
+                        fostr_fidl("testonly_ex") {
+                          fidl_target = "//sdk/fidl/fuchsia.example"
+                          testonly = true
+                        }
+                        """
+                    )
+                )
+
+            env = dict(os.environ)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/lib/fostr/fidl/fuchsia.example"
+            env["PLANTER_SKIP_FETCH"] = "1"
+            env["PLANTER_SKIP_DIFF_COVERAGE"] = "1"
+            env.pop("PLANTER_CHANGED_FILES", None)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+
+            # 1. Non-test unrestricted GN-synced fostr_fidl allows //:__subpackages__.
+            with open(os.path.join(pkg_dir, "BUILD.bazel"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        load("//src/lib/fostr/build:fostr_fidl.bzl", "fostr_fidl")
+
+                        fostr_fidl(
+                            name = "fuchsia.example",
+                            fidl_target = "//sdk/fidl/fuchsia.example",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        """
+                    )
+                )
+            va_out = subprocess.check_output([vis_audit_sh], env=env, text=True)
+            findings = json.loads(va_out)
+            disguised = [
+                f
+                for f in findings
+                if f.get("category") == "disguised_public_visibility"
+            ]
+            self.assertEqual(disguised, [], findings)
+
+            # 2. testonly=True or @bazel2gn:skip fostr_fidl still flags disguised_public_visibility.
+            with open(os.path.join(pkg_dir, "BUILD.bazel"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        load("//src/lib/fostr/build:fostr_fidl.bzl", "fostr_fidl")
+
+                        fostr_fidl(
+                            name = "testonly_ex",
+                            fidl_target = "//sdk/fidl/fuchsia.example",
+                            testonly = True,
+                            visibility = ["//:__subpackages__"],
+                        )
+
+                        # @bazel2gn:skip
+                        fostr_fidl(
+                            name = "brand_new",
+                            fidl_target = "//sdk/fidl/fuchsia.example",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        """
+                    )
+                )
+            va_out2 = subprocess.check_output(
+                [vis_audit_sh], env=env, text=True
+            )
+            findings2 = json.loads(va_out2)
+            disguised2 = [
+                f
+                for f in findings2
+                if f.get("category") == "disguised_public_visibility"
+            ]
+            self.assertEqual(len(disguised2), 2, findings2)
+
 
 if __name__ == "__main__":
     unittest.main()
