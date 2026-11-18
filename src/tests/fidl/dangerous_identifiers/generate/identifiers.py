@@ -317,7 +317,6 @@ IDENTIFIERS = [
     Identifier("with"),
     Identifier("xor"),
     Identifier("xor_eq"),
-    Identifier("xunion"),
     Identifier("yield", RUST_KEYWORD),
     Identifier("zx"),
 ]
