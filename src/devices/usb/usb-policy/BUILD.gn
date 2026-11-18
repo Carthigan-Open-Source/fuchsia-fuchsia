@@ -107,6 +107,7 @@ if (is_fuchsia) {
              "//third_party/rust_crates:futures",
              "//third_party/rust_crates:log",
            ] + [
+             "//sdk/fidl/fuchsia.hardware.power.source:fuchsia.hardware.power.source_rust",
              "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
              "//src/lib/fidl/rust/fidl",
            ]

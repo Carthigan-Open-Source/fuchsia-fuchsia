@@ -147,7 +147,7 @@ impl BytesFileOps for CcToggleEnableSysfsFile {
         let (method, result) = if enable {
             ("ConnectCable", proxy.connect_cable(zx::MonotonicInstant::INFINITE))
         } else {
-            ("DisconnectCable", proxy.disconnect_cable(0, zx::MonotonicInstant::INFINITE))
+            ("DisconnectCable", proxy.disconnect_cable(0, false, zx::MonotonicInstant::INFINITE))
         };
         match result {
             Ok(Ok(())) => {}
@@ -438,7 +438,8 @@ mod tests {
             let mut requests = Vec::new();
             while let Some(Ok(req)) = config_stream.next().await {
                 match req {
-                    ConfigurationRequest::DisconnectCable { duration, responder } => {
+                    ConfigurationRequest::DisconnectCable { duration, wait, responder } => {
+                        assert!(!wait);
                         requests.push((false, duration));
                         let _ = responder.send(Ok(()));
                     }

@@ -47,6 +47,10 @@ struct CableBreakerArgs {
     /// pending automatic reconnect.
     #[argh(switch, short = 'r')]
     reconnect: bool,
+
+    /// waits for the automatic reconnect to finish before exiting (requires `--duration`).
+    #[argh(switch, short = 'w')]
+    wait: bool,
 }
 
 #[derive(FromArgs, PartialEq, Debug)]
@@ -332,6 +336,9 @@ async fn execute_cable_breaker(
         if args.duration.is_some() {
             anyhow::bail!("Cannot specify both --reconnect and --duration");
         }
+        if args.wait {
+            anyhow::bail!("Cannot specify both --reconnect and --wait");
+        }
         println!("Restoring Type-C cable connection (closing CC1/CC2)...");
         config_client
             .connect_cable()
@@ -343,12 +350,17 @@ async fn execute_cable_breaker(
         return Ok(());
     }
 
+    if args.wait && args.duration.is_none() {
+        anyhow::bail!("Cannot specify --wait without --duration");
+    }
+
     let duration_nanos = if let Some(nanos) = args.duration {
         if nanos <= 0 {
             anyhow::bail!("Duration must be greater than 0");
         }
+        let action = if args.wait { "waiting for" } else { "scheduling" };
         println!(
-            "Breaking Type-C cable connection (opening CC1/CC2) and scheduling wake alarm \
+            "Breaking Type-C cable connection (opening CC1/CC2) and {action} wake alarm \
              reconnect ({})...",
             format_duration_nanos(nanos)
         );
@@ -359,12 +371,16 @@ async fn execute_cable_breaker(
     };
 
     config_client
-        .disconnect_cable(duration_nanos)
+        .disconnect_cable(duration_nanos, args.wait)
         .await
         .context("Failed FIDL call disconnect_cable")?
         .map_err(zx::Status::err_from_raw)
         .context("DisconnectCable returned an error status")?;
-    println!("Type-C cable connection broken.");
+    if args.wait {
+        println!("Type-C cable connection restored.");
+    } else {
+        println!("Type-C cable connection broken.");
+    }
     Ok(())
 }
 
@@ -405,6 +421,7 @@ mod tests {
                 subcommand: SubCommand::CableBreaker(CableBreakerArgs {
                     duration: None,
                     reconnect: false,
+                    wait: false,
                 })
             }
         );
@@ -417,6 +434,7 @@ mod tests {
                 subcommand: SubCommand::CableBreaker(CableBreakerArgs {
                     duration: Some(10_000_000_000),
                     reconnect: false,
+                    wait: false,
                 })
             }
         );
@@ -428,6 +446,7 @@ mod tests {
                 subcommand: SubCommand::CableBreaker(CableBreakerArgs {
                     duration: Some(15_000_000_000),
                     reconnect: false,
+                    wait: false,
                 })
             }
         );
@@ -439,6 +458,7 @@ mod tests {
                 subcommand: SubCommand::CableBreaker(CableBreakerArgs {
                     duration: Some(250_000_000),
                     reconnect: false,
+                    wait: false,
                 })
             }
         );
@@ -450,6 +470,7 @@ mod tests {
                 subcommand: SubCommand::CableBreaker(CableBreakerArgs {
                     duration: Some(500_000),
                     reconnect: false,
+                    wait: false,
                 })
             }
         );
@@ -462,6 +483,33 @@ mod tests {
                 subcommand: SubCommand::CableBreaker(CableBreakerArgs {
                     duration: Some(500_000_000),
                     reconnect: false,
+                    wait: false,
+                })
+            }
+        );
+
+        let cb_wait =
+            UsbCliArgs::from_args(&["usb-cli"], &["cable-breaker", "-d", "5s", "--wait"]).unwrap();
+        assert_eq!(
+            cb_wait,
+            UsbCliArgs {
+                subcommand: SubCommand::CableBreaker(CableBreakerArgs {
+                    duration: Some(5_000_000_000),
+                    reconnect: false,
+                    wait: true,
+                })
+            }
+        );
+
+        let cb_wait_short =
+            UsbCliArgs::from_args(&["usb-cli"], &["cable-breaker", "-d", "5s", "-w"]).unwrap();
+        assert_eq!(
+            cb_wait_short,
+            UsbCliArgs {
+                subcommand: SubCommand::CableBreaker(CableBreakerArgs {
+                    duration: Some(5_000_000_000),
+                    reconnect: false,
+                    wait: true,
                 })
             }
         );
@@ -474,6 +522,7 @@ mod tests {
                 subcommand: SubCommand::CableBreaker(CableBreakerArgs {
                     duration: None,
                     reconnect: true,
+                    wait: false,
                 })
             }
         );
@@ -486,6 +535,7 @@ mod tests {
                 subcommand: SubCommand::CableBreaker(CableBreakerArgs {
                     duration: None,
                     reconnect: true,
+                    wait: false,
                 })
             }
         );
@@ -518,8 +568,12 @@ mod tests {
             let mut events = Vec::new();
             while let Some(Ok(request)) = stream.next().await {
                 match request {
-                    usb_policy::ConfigurationRequest::DisconnectCable { duration, responder } => {
-                        events.push(format!("disconnect_cable:{duration}"));
+                    usb_policy::ConfigurationRequest::DisconnectCable {
+                        duration,
+                        wait,
+                        responder,
+                    } => {
+                        events.push(format!("disconnect_cable:{duration}:{wait}"));
                         responder.send(result.map_err(zx::Status::into_raw)).unwrap();
                     }
                     usb_policy::ConfigurationRequest::ConnectCable { responder } => {
@@ -541,13 +595,13 @@ mod tests {
 
         execute_cable_breaker(
             &config_proxy,
-            &CableBreakerArgs { duration: Some(10_000_000_000), reconnect: false },
+            &CableBreakerArgs { duration: Some(10_000_000_000), reconnect: false, wait: false },
         )
         .await
         .expect("execute_cable_breaker should succeed");
         drop(config_proxy);
 
-        assert_eq!(server_task.await, vec!["disconnect_cable:10000000000"]);
+        assert_eq!(server_task.await, vec!["disconnect_cable:10000000000:false"]);
     }
 
     #[fuchsia::test]
@@ -558,13 +612,68 @@ mod tests {
 
         execute_cable_breaker(
             &config_proxy,
-            &CableBreakerArgs { duration: Some(250_000_000), reconnect: false },
+            &CableBreakerArgs { duration: Some(250_000_000), reconnect: false, wait: false },
         )
         .await
         .expect("execute_cable_breaker should succeed");
         drop(config_proxy);
 
-        assert_eq!(server_task.await, vec!["disconnect_cable:250000000"]);
+        assert_eq!(server_task.await, vec!["disconnect_cable:250000000:false"]);
+    }
+
+    #[fuchsia::test]
+    async fn test_execute_cable_breaker_with_wait() {
+        let (config_proxy, config_stream) =
+            fidl::endpoints::create_proxy_and_stream::<usb_policy::ConfigurationMarker>();
+        let server_task = serve_configuration(config_stream, Ok(()));
+
+        execute_cable_breaker(
+            &config_proxy,
+            &CableBreakerArgs { duration: Some(250_000_000), reconnect: false, wait: true },
+        )
+        .await
+        .expect("execute_cable_breaker --wait should succeed");
+        drop(config_proxy);
+
+        assert_eq!(server_task.await, vec!["disconnect_cable:250000000:true"]);
+    }
+
+    #[fuchsia::test]
+    async fn test_execute_cable_breaker_wait_requires_duration() {
+        let (config_proxy, config_stream) =
+            fidl::endpoints::create_proxy_and_stream::<usb_policy::ConfigurationMarker>();
+        let server_task = serve_configuration(config_stream, Ok(()));
+
+        assert!(
+            execute_cable_breaker(
+                &config_proxy,
+                &CableBreakerArgs { duration: None, reconnect: false, wait: true },
+            )
+            .await
+            .is_err()
+        );
+        drop(config_proxy);
+
+        assert_eq!(server_task.await, Vec::<String>::new());
+    }
+
+    #[fuchsia::test]
+    async fn test_execute_cable_breaker_wait_conflicts_with_reconnect() {
+        let (config_proxy, config_stream) =
+            fidl::endpoints::create_proxy_and_stream::<usb_policy::ConfigurationMarker>();
+        let server_task = serve_configuration(config_stream, Ok(()));
+
+        assert!(
+            execute_cable_breaker(
+                &config_proxy,
+                &CableBreakerArgs { duration: None, reconnect: true, wait: true },
+            )
+            .await
+            .is_err()
+        );
+        drop(config_proxy);
+
+        assert_eq!(server_task.await, Vec::<String>::new());
     }
 
     #[fuchsia::test]
@@ -573,9 +682,12 @@ mod tests {
             fidl::endpoints::create_proxy_and_stream::<usb_policy::ConfigurationMarker>();
         let server_task = serve_configuration(config_stream, Ok(()));
 
-        execute_cable_breaker(&config_proxy, &CableBreakerArgs { duration: None, reconnect: true })
-            .await
-            .expect("execute_cable_breaker --reconnect should succeed");
+        execute_cable_breaker(
+            &config_proxy,
+            &CableBreakerArgs { duration: None, reconnect: true, wait: false },
+        )
+        .await
+        .expect("execute_cable_breaker --reconnect should succeed");
         drop(config_proxy);
 
         assert_eq!(server_task.await, vec!["connect_cable"]);
@@ -590,7 +702,7 @@ mod tests {
         assert!(
             execute_cable_breaker(
                 &config_proxy,
-                &CableBreakerArgs { duration: None, reconnect: true },
+                &CableBreakerArgs { duration: None, reconnect: true, wait: false },
             )
             .await
             .is_err()
@@ -609,7 +721,7 @@ mod tests {
         assert!(
             execute_cable_breaker(
                 &config_proxy,
-                &CableBreakerArgs { duration: Some(10_000_000_000), reconnect: true },
+                &CableBreakerArgs { duration: Some(10_000_000_000), reconnect: true, wait: false },
             )
             .await
             .is_err()
@@ -627,13 +739,13 @@ mod tests {
 
         execute_cable_breaker(
             &config_proxy,
-            &CableBreakerArgs { duration: None, reconnect: false },
+            &CableBreakerArgs { duration: None, reconnect: false, wait: false },
         )
         .await
         .expect("execute_cable_breaker should succeed");
         drop(config_proxy);
 
-        assert_eq!(server_task.await, vec!["disconnect_cable:0"]);
+        assert_eq!(server_task.await, vec!["disconnect_cable:0:false"]);
     }
 
     #[fuchsia::test]
@@ -645,14 +757,14 @@ mod tests {
         assert!(
             execute_cable_breaker(
                 &config_proxy,
-                &CableBreakerArgs { duration: Some(10_000_000_000), reconnect: false },
+                &CableBreakerArgs { duration: Some(10_000_000_000), reconnect: false, wait: false },
             )
             .await
             .is_err()
         );
         drop(config_proxy);
 
-        assert_eq!(server_task.await, vec!["disconnect_cable:10000000000"]);
+        assert_eq!(server_task.await, vec!["disconnect_cable:10000000000:false"]);
     }
 
     #[test]

@@ -80,6 +80,7 @@ rustc_test(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
+        "//sdk/fidl/fuchsia.hardware.power.source:fuchsia.hardware.power.source_rust",
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
         "//src/lib/fidl/rust/fidl",
     ],
