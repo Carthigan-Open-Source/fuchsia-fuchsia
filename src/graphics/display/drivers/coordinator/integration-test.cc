@@ -1242,7 +1242,7 @@ TEST_F(IntegrationTest, MustUseUniqueEventIDs) {
     ASSERT_OK(client->ImportEvent(std::move(event_b), kEventId));
     // This test passes if it closes without deadlocking.
   }
-  // TODO: Use LLCPP epitaphs when available to detect ZX_ERR_PEER_CLOSED.
+  // TODO: Use FIDL wire epitaphs when available to detect ZX_ERR_PEER_CLOSED.
 }
 
 TEST_F(IntegrationTest, MaxLayerCountPropagatedToClient) {
