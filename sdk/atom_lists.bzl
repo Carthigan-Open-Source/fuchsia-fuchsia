@@ -153,6 +153,7 @@ _NON_BUILD_FFX_TOOLS_ATOMS_REQUIRED_BY_BAZEL_SDK = [
 
 NON_BUILD_FFX_TOOLS_ATOMS = _NON_BUILD_FFX_TOOLS_ATOMS_REQUIRED_BY_BAZEL_SDK + [
     # buildifier: keep sorted
+    "//src/developer/ffx/plugins/component:ffx_component_tool_idk",
     "//src/developer/ffx/plugins/coverage:ffx_coverage_tool_idk",
     "//src/developer/ffx/plugins/fuzz:ffx_fuzz_tool_idk",
     "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_idk",
