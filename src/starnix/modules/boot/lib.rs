@@ -73,7 +73,6 @@ struct BootedDevice {
 const CURRENT_PHASE_INSPECT_KEY: &str = "current_phase";
 const PRELIMINARY_PHASE_TAG: &str = "waiting_boot";
 const SYSTEM_BOOT_TAG: &str = "system_boot";
-const LEGACY_SYSTEM_BOOT_DESCRIPTION: &str = "System boot completed";
 const MAX_BOOT_PHASES: usize = 16;
 const MAX_TAG_LEN: usize = 64;
 const MAX_DESCRIPTION_LEN: usize = 256;
@@ -279,15 +278,6 @@ fn parse_boot_phase(content: &[u8], timestamp: zx::BootInstant) -> Result<BootPh
     };
     let trimmed = s.trim();
 
-    // Legacy compatibility for prebuilt images that still write bare "1".
-    if trimmed == "1" {
-        return Ok(BootPhase {
-            tag: SYSTEM_BOOT_TAG.to_string(),
-            description: LEGACY_SYSTEM_BOOT_DESCRIPTION.to_string(),
-            timestamp,
-        });
-    }
-
     let mut parts = trimmed.split(';');
     let (Some(tag), Some(description), None) = (parts.next(), parts.next(), parts.next()) else {
         log_warn!("Invalid /dev/booted value {trimmed:?} - expected '<tag>; <description>'");
@@ -345,32 +335,8 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    fn test_parse_boot_phase_legacy_and_valid() {
+    fn test_parse_boot_phase_valid() {
         let timestamp = zx::BootInstant::from_nanos(12345);
-        assert_eq!(
-            parse_boot_phase(b"1", timestamp),
-            Ok(BootPhase {
-                tag: SYSTEM_BOOT_TAG.to_string(),
-                description: LEGACY_SYSTEM_BOOT_DESCRIPTION.to_string(),
-                timestamp,
-            })
-        );
-        assert_eq!(
-            parse_boot_phase(b"1\n", timestamp),
-            Ok(BootPhase {
-                tag: SYSTEM_BOOT_TAG.to_string(),
-                description: LEGACY_SYSTEM_BOOT_DESCRIPTION.to_string(),
-                timestamp,
-            })
-        );
-        assert_eq!(
-            parse_boot_phase(b"  1 \n", timestamp),
-            Ok(BootPhase {
-                tag: SYSTEM_BOOT_TAG.to_string(),
-                description: LEGACY_SYSTEM_BOOT_DESCRIPTION.to_string(),
-                timestamp,
-            })
-        );
         assert_eq!(
             parse_boot_phase(
                 b"system_boot; Android sys.boot_completed=1 (Device Encrypted storage unlocked)",
@@ -416,6 +382,9 @@ mod tests {
             &[0xff, 0xfe],
             b"0",
             b"0\n",
+            b"1",
+            b"1\n",
+            b"  1 \n",
             b"2",
             b"2\n",
             b"system_boot",
@@ -487,10 +456,9 @@ mod tests {
             }
         });
 
-        // Duplicate tags (including legacy "1" mapping to "system_boot") are rejected without
-        // recording duplicate Inspect properties or re-notifying BootController.
+        // Duplicate tags are rejected without recording duplicate Inspect properties or
+        // re-notifying BootController.
         assert_eq!(write_and_process(b"system_boot; Duplicate system boot"), Err(errno!(EEXIST)));
-        assert_eq!(write_and_process(b"1"), Err(errno!(EEXIST)));
         assert_eq!(write_and_process(ce_unlocked), Err(errno!(EEXIST)));
         assert!(receiver.try_recv().is_err());
         assert_eq!(boot_notifier.notify_count.load(Ordering::Relaxed), 1);
