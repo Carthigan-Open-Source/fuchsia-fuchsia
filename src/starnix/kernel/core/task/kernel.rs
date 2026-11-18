@@ -964,10 +964,15 @@ impl Kernel {
         self.generic_netlink.get_or_init(|| {
             let (generic_netlink, worker_params) = GenericNetlink::new();
             let enable_nl80211 = self.features.wifi;
+            let suspend_resume_manager = self.suspend_resume_manager.clone();
             self.kthreads.spawn_future(
                 move || async move {
-                    crate::vfs::socket::run_generic_netlink_worker(worker_params, enable_nl80211)
-                        .await;
+                    crate::vfs::socket::run_generic_netlink_worker(
+                        worker_params,
+                        enable_nl80211,
+                        suspend_resume_manager,
+                    )
+                    .await;
                     log_error!("Generic Netlink future unexpectedly exited");
                 },
                 "generic_netlink_worker",
