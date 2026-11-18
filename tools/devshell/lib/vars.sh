@@ -1056,11 +1056,11 @@ function fx-target-finder-resolve {
     fx-error "Invalid arguments to fx-target-finder-resolve: [$*]"
     return 1
   fi
-  ffx target list --format addresses "$1"
+  ffx target list --format addresses --allow-addrs ip "$1"
 }
 
 function fx-target-finder-list {
-  ffx target list --format addresses
+  ffx target list --format addresses --allow-addrs ip
 }
 
 function fx-target-finder-info {
@@ -1068,7 +1068,7 @@ function fx-target-finder-info {
 }
 
 function fx-target-ssh-address {
-  ffx target list --format addresses
+  ffx target list --format addresses --allow-addrs ip
 }
 
 function multi-device-fail {

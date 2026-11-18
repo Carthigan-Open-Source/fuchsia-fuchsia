@@ -1033,4 +1033,25 @@ TEST_fx-command-stdout-to-array_propagates_exit_status() {
   BT_EXPECT_EQ "${arr[1]}" "second line"
 }
 
+TEST_fx-target-ssh-address() {
+  echo "127.0.0.1:22" > "${ffx}.mock_stdout"
+  BT_EXPECT_EQ "$(fx-target-ssh-address)" "127.0.0.1:22"
+  source "${ffx}.mock_state"
+  BT_EXPECT_EQ "${BT_MOCK_ARGS[*]:1}" "--config fuchsia.analytics.ffx_invoker=fx target list --format addresses --allow-addrs ip"
+}
+
+TEST_fx-target-finder-list() {
+  echo "127.0.0.1:22" > "${ffx}.mock_stdout"
+  BT_EXPECT_EQ "$(fx-target-finder-list)" "127.0.0.1:22"
+  source "${ffx}.mock_state"
+  BT_EXPECT_EQ "${BT_MOCK_ARGS[*]:1}" "--config fuchsia.analytics.ffx_invoker=fx target list --format addresses --allow-addrs ip"
+}
+
+TEST_fx-target-finder-resolve() {
+  echo "127.0.0.1:22" > "${ffx}.mock_stdout"
+  BT_EXPECT_EQ "$(fx-target-finder-resolve my-target)" "127.0.0.1:22"
+  source "${ffx}.mock_state"
+  BT_EXPECT_EQ "${BT_MOCK_ARGS[*]:1}" "--config fuchsia.analytics.ffx_invoker=fx target list --format addresses --allow-addrs ip my-target"
+}
+
 BT_RUN_TESTS "$@"
