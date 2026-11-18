@@ -4930,23 +4930,58 @@ mod tests {
         .await;
     }
 
-    /// Syncs `file` and returns the bytes of journal written by the flush.
+    /// Syncs `file` and returns the number of journal bytes written by the flush.
     ///
-    /// Compactions are paused so nothing else lands in the journal during the measurement. The
-    /// filesystem is synced first, so the flush starts at the next journal block boundary. The
-    /// count runs from that boundary to the end of the flush.
-    async fn measure_sync_journal_usage(fixture: &TestFixture, file: &fio::FileProxy) -> u64 {
-        let journal = fixture.fs().journal();
+    /// Compactions are paused so nothing else is written to the journal during the measurement,
+    /// and the filesystem is synced first so the flush starts on a journal block boundary. While
+    /// the flush is paused in `Journal::pre_commit`, a concurrent `fs.sync()` runs; if
+    /// `pre_commit` wrote records before taking `writer_mutex`, that sync would pad a second
+    /// block. Usage is counted from the initial block boundary to the end of the flush.
+    async fn measure_sync_journal_usage(
+        fixture: &TestFixture,
+        file: &fio::FileProxy,
+        file_id: u64,
+    ) -> u64 {
+        let fs = fixture.fs();
+        let journal = fs.journal();
+        // The first compaction moves `super_block_header.journal_checkpoint` past zero; the second
+        // sets `zero_offset`, so the next `pre_commit` runs its async zeroing pass.
+        journal.force_compact().await.expect("force_compact failed");
+        journal.force_compact().await.expect("force_compact failed");
         journal.pause_compactions().await;
-        fixture
-            .fs()
-            .sync(SyncOptions { flush_device: true, ..Default::default() })
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
             .await
             .expect("fs sync failed");
-        let offset_before = fixture.fs().object_manager().last_end_offset();
+        let offset_before = fs.object_manager().last_end_offset();
         let writer_offset_before = journal::BLOCK_SIZE.align_up(offset_before).unwrap();
-        file.sync().await.unwrap().expect("sync failed");
-        let offset_after = fixture.fs().object_manager().last_end_offset();
+
+        // Hold the journal object lock so `file.sync()` pauses in `Journal::pre_commit` after its
+        // initial check, while zeroing the old journal tail left by `force_compact`.
+        let journal_lock = fs
+            .lock_manager()
+            .txn_lock(lock_keys![LockKey::object(
+                fs.root_parent_store().store_object_id(),
+                journal.super_block_header().journal_object_id,
+            )])
+            .await;
+        let file_key = lock_keys![LockKey::object(
+            fixture.volume().volume().store().store_object_id(),
+            file_id,
+        )];
+
+        let mut sync_fut = std::pin::pin!(file.sync());
+        while futures::poll!(std::pin::pin!(fs.lock_manager().read_lock(file_key.clone())))
+            .is_ready()
+        {
+            assert!(futures::poll!(&mut sync_fut).is_pending());
+            fuchsia_async::yield_now().await;
+        }
+
+        fs.sync(SyncOptions::default()).await.expect("concurrent fs sync failed");
+        drop(journal_lock);
+
+        sync_fut.await.unwrap().expect("sync failed");
+        let offset_after = fs.object_manager().last_end_offset();
         journal.resume_compactions();
         offset_after - writer_offset_before
     }
@@ -5016,7 +5051,7 @@ mod tests {
             (0..pages_per_batch).map(|i| FULL_WIDTH_VARINT_OFFSET + i * 2 * page_size);
         write_stream_at_offsets(&target_stream, even_offsets, &[0xcc]).await;
 
-        let txn_journal_usage = measure_sync_journal_usage(&fixture, &target).await;
+        let txn_journal_usage = measure_sync_journal_usage(&fixture, &target, target_id).await;
 
         // Check that the file really is 256 separate one-page extents, and that none of the 128
         // new blocks are next to each other on disk.
@@ -5106,7 +5141,7 @@ mod tests {
             (0..pages_per_batch).map(|i| FULL_WIDTH_VARINT_OFFSET + i * extent_bytes);
         write_stream_at_offsets(&stream, first_block_offsets, &[0xdd]).await;
 
-        let txn_journal_usage = measure_sync_journal_usage(&fixture, &file).await;
+        let txn_journal_usage = measure_sync_journal_usage(&fixture, &file, file_id).await;
 
         // Check that the file is still 128 separate 448-block extents.
         let extents = cached_node::<FxFile>(&fixture, file_id)

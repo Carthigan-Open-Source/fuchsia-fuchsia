@@ -324,7 +324,7 @@ struct Inner {
     writer: JournalWriter,
 
     // Set when a reset is encountered during a read.
-    // Used at write pre_commit() time to ensure we write a version first thing after a reset.
+    // Used in write_and_apply_mutations() to ensure we write a version first thing after a reset.
     output_reset_version: bool,
 
     // Waker for the flush task.
@@ -1591,33 +1591,17 @@ impl Journal {
             return Ok(self.inner.lock().writer.journal_file_checkpoint().file_offset);
         }
 
-        self.pre_commit(transaction).await?;
+        self.pre_commit().await?;
         Ok(self.write_and_apply_mutations(transaction))
     }
 
-    // Before we commit, we might need to extend the journal or write pending records to the
-    // journal.
-    async fn pre_commit(&self, _transaction: &Transaction<'_>) -> Result<(), Error> {
+    // Before we commit, we might need to extend or zero the journal, or borrow space for journal
+    // overhead.
+    async fn pre_commit(&self) -> Result<(), Error> {
         let handle;
 
         let (size, zero_offset) = {
-            let mut inner = self.inner.lock();
-
-            // If this is the first write after a RESET, we need to output version first.
-            if std::mem::take(&mut inner.output_reset_version) {
-                LATEST_VERSION.serialize_into(&mut inner.writer)?;
-            }
-
-            if let Some(discard_offset) = inner.discard_offset {
-                JournalRecord::Discard(discard_offset).serialize_into(&mut inner.writer)?;
-                inner.discard_offset = None;
-            }
-
-            if inner.needs_did_flush_device {
-                let offset = inner.device_flushed_offset;
-                JournalRecord::DidFlushDevice(offset).serialize_into(&mut inner.writer)?;
-                inner.needs_did_flush_device = false;
-            }
+            let inner = self.inner.lock();
 
             handle = match self.handle.get() {
                 None => return Ok(()),
@@ -1626,6 +1610,9 @@ impl Journal {
 
             let file_offset = inner.writer.journal_file_checkpoint().file_offset;
 
+            // Note that `write_and_apply_mutations` might write a few small records (version,
+            // `Discard` and `DidFlushDevice`) before the transaction, which aren't accounted for
+            // here, but these are negligible compared to `chunk_size`.
             let size = handle.get_size();
             let size = if file_offset + self.chunk_size() > size { Some(size) } else { None };
 
@@ -1927,6 +1914,19 @@ impl Journal {
             let _guard = self.writer_mutex.lock();
             checkpoint_before = {
                 let mut inner = self.inner.lock();
+                // Write pending records here, under `writer_mutex`, so that `sync` and
+                // `write_super_block` cannot pad the journal between them and this transaction.
+                // If this is the first write after a RESET, we need to output version first.
+                if std::mem::take(&mut inner.output_reset_version) {
+                    LATEST_VERSION.serialize_into(&mut inner.writer).unwrap();
+                }
+                if let Some(discard_offset) = inner.discard_offset.take() {
+                    inner.writer.write_record(&JournalRecord::Discard(discard_offset)).unwrap();
+                }
+                if std::mem::take(&mut inner.needs_did_flush_device) {
+                    let offset = inner.device_flushed_offset;
+                    inner.writer.write_record(&JournalRecord::DidFlushDevice(offset)).unwrap();
+                }
                 if transaction.includes_write() {
                     inner.needs_barrier = true;
                 }

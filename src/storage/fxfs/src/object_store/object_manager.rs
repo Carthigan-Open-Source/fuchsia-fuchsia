@@ -1478,14 +1478,15 @@ impl ObjectManager {
     /// we run the risk of there not being enough reserved.  To handle this, if the amount is
     /// significant, we force the journal to borrow the space (using a journal created transaction).
     ///
-    /// We allow up to `BLOCK_SIZE + 64` bytes before borrowing to cover up to a full block of
-    /// padding (from `pad_to_block` or `skip_to_end_of_block`) plus any `RESET` version, `Discard`,
-    /// or `DidFlushDevice` records written in `pre_commit`.
+    /// Up to `BLOCK_SIZE` bytes are allowed before borrowing, enough for a full block of padding
+    /// (from `pad_to_block` or `skip_to_end_of_block`). Pending `RESET` version, `Discard` and
+    /// `DidFlushDevice` records are excluded: `write_and_apply_mutations` writes them after this
+    /// check, immediately before the next transaction it writes, so they are charged to
+    /// `pre_commit`'s borrowed transaction when one runs, or else to the committing transaction.
     pub fn needs_borrow_for_journal(&self, checkpoint: u64) -> bool {
         let inner = self.inner.read();
         !inner.journal_checkpoints.is_empty()
-            && checkpoint.checked_sub(inner.last_end_offset).unwrap()
-                > journal::BLOCK_SIZE.get() + 64
+            && checkpoint.checked_sub(inner.last_end_offset).unwrap() > journal::BLOCK_SIZE.get()
     }
 
     #[cfg(test)]
@@ -1551,14 +1552,16 @@ mod tests {
         Directory, FlushReason, HandleOptions, INVALID_OBJECT_ID, NewChildStoreOptions, ObjectKey,
         ObjectStore, ObjectValue, StoreOptions,
     };
+    use event_listener::Event;
     use fxfs_crypto::Crypt;
     use fxfs_insecure_crypto::new_insecure_crypt;
     use rand::rngs::SmallRng;
     use rand::{RngExt, SeedableRng};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
     use storage_device::DeviceHolder;
-    use storage_device::fake_device::FakeDevice;
+    use storage_device::fake_device::{FakeDevice, Observer};
 
     // Runs a randomized stress test exercising per-store metadata reservations, borrowing,
     // minor/major compactions, locked flushes, dynamic volume creation/deletion, and remounts
@@ -2425,6 +2428,157 @@ mod tests {
         assert_eq!(
             borrowed_after, borrowed_before,
             "Funded transaction after sync() should pay for block padding rather than borrowing from metadata_reservation"
+        );
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_discard_over_block_size_borrows_from_metadata_reservation() {
+        struct WriteObserver {
+            bytes_written: Arc<AtomicUsize>,
+            event: Arc<Event>,
+        }
+        impl Observer for WriteObserver {
+            fn write(&self, _offset: u64, len: usize) {
+                self.bytes_written.fetch_add(len, Ordering::SeqCst);
+                self.event.notify(usize::MAX);
+            }
+        }
+
+        let bytes_written = Arc::new(AtomicUsize::new(0));
+        let event = Arc::new(Event::new());
+        let mut fake_device = FakeDevice::new(8192, 4096);
+        fake_device.set_observer(Box::new(WriteObserver {
+            bytes_written: bytes_written.clone(),
+            event: event.clone(),
+        }));
+
+        let (snapshot, handle_id, end_t1, block_start) = {
+            let fs =
+                FxFilesystem::new_empty(DeviceHolder::new(fake_device)).await.expect("new_empty");
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("txn");
+            let handle = ObjectStore::create_object(
+                &fs.root_store(),
+                &mut transaction,
+                HandleOptions::default(),
+                None,
+            )
+            .await
+            .expect("create_object");
+            transaction.commit().await.expect("commit");
+
+            // Pad and flush the journal to a 4 KiB block boundary without compacting, so
+            // `super_block_header.journal_checkpoint.file_offset` stays 0 and `zero_offset` stays
+            // `None` on remount.
+            let sync_cp = fs
+                .journal()
+                .sync(SyncOptions { flush_device: true, ..Default::default() })
+                .await
+                .expect("sync")
+                .unwrap();
+            let block_start = sync_cp.file_offset.next_multiple_of(4096);
+            bytes_written.store(0, Ordering::SeqCst);
+
+            // Commit `T1` so that it ends in the last 64 bytes of the block
+            // `[block_start, block_start + 4096)`.
+            let mut t1 = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(
+                        fs.root_store().store_object_id(),
+                        handle.object_id()
+                    )],
+                    Options::default(),
+                )
+                .await
+                .expect("t1");
+            t1.add(
+                fs.root_store().store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extended_attribute(handle.object_id(), b"a".to_vec()),
+                    ObjectValue::inline_extended_attribute(vec![0x11; 4040]),
+                ),
+            );
+            t1.commit().await.expect("t1 commit");
+            let end_t1 = fs.object_manager().last_end_offset();
+            let tail_rem = (block_start + 4096) - end_t1;
+            assert!((1..=64).contains(&tail_rem), "expected 1..=64 tail bytes, got {tail_rem}");
+
+            // Commit `T2` across `[block_start, block_start + 8192)` into a third block. Its first
+            // mutation moves replay into the second block, while the tail of its second mutation
+            // and its `Commit` record stay unflushed in memory in the third block.
+            let mut t2 = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(
+                        fs.root_store().store_object_id(),
+                        handle.object_id()
+                    )],
+                    Options::default(),
+                )
+                .await
+                .expect("t2");
+            t2.add(
+                fs.root_store().store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extended_attribute(handle.object_id(), b"b1".to_vec()),
+                    ObjectValue::inline_extended_attribute(vec![0x22; 2100]),
+                ),
+            );
+            t2.add(
+                fs.root_store().store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extended_attribute(handle.object_id(), b"b2".to_vec()),
+                    ObjectValue::inline_extended_attribute(vec![0x33; 2100]),
+                ),
+            );
+            t2.commit().await.expect("t2 commit");
+
+            while bytes_written.load(Ordering::SeqCst) < 8192 {
+                let listener = event.listen();
+                if bytes_written.load(Ordering::SeqCst) >= 8192 {
+                    break;
+                }
+                listener.await;
+            }
+            assert_eq!(bytes_written.load(Ordering::SeqCst), 8192);
+
+            (fs.device().snapshot().expect("snapshot"), handle.object_id(), end_t1, block_start)
+        };
+
+        let fs = FxFilesystem::open(snapshot).await.expect("open failed");
+        assert_eq!(fs.object_manager().last_end_offset(), end_t1);
+        let discard_gap = (block_start + 8192) - end_t1;
+        assert!(
+            (4097..=4160).contains(&discard_gap),
+            "expected discard gap in 4097..=4160, got {discard_gap}"
+        );
+
+        let borrowed_before = fs.object_manager().borrowed_metadata_space();
+        let mut t3 = fs
+            .root_store()
+            .new_transaction(
+                lock_keys![LockKey::object(fs.root_store().store_object_id(), handle_id)],
+                Options::default(),
+            )
+            .await
+            .expect("t3");
+        t3.add(
+            fs.root_store().store_object_id(),
+            Mutation::merge_object(ObjectKey::object(handle_id), ObjectValue::None),
+        );
+        t3.commit().await.expect("t3 commit");
+
+        let borrowed_after = fs.object_manager().borrowed_metadata_space();
+        assert!(
+            borrowed_after - borrowed_before
+                > super::reserved_space_from_journal_usage(discard_gap),
+            "pre_commit should borrow to absorb > BLOCK_SIZE discard gap ({borrowed_after} vs {borrowed_before})"
         );
 
         fs.close().await.expect("close failed");
