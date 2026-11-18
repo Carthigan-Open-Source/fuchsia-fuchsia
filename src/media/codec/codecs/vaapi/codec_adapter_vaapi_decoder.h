@@ -512,7 +512,6 @@ class CodecAdapterVaApiDecoder : public CodecAdapter {
         auto& tiled_constraints = constraints.image_format_constraints()->emplace_back();
         tiled_constraints.pixel_format_modifier() =
             fuchsia_images2::PixelFormatModifier::kIntelI915YTiled;
-        tiled_constraints.bytes_per_row_divisor() = 0;
 
         set_common_constraints(tiled_constraints);
       }
