@@ -11,10 +11,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-import cl_utils
-import remotetool
 from build.auth import auth_env
-from build.rbe import rbe_profile, reclient
+from build.rbe import cl_utils, rbe_profile, reclient, remotetool
 
 
 class DictionaryDiffTests(unittest.TestCase):

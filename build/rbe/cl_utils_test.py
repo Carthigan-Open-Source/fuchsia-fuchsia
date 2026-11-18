@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import cl_utils
+from build.rbe import cl_utils
 
 
 class ImmediateExit(Exception):
@@ -48,7 +48,7 @@ class AutoEnvPrefixCommandTests(unittest.TestCase):
 
 
 class TimerCMTests(unittest.TestCase):
-    @mock.patch("cl_utils._ENABLE_TIMERS", True)
+    @mock.patch.object(cl_utils, "_ENABLE_TIMERS", True)
     def test_basic(self) -> None:
         output = io.StringIO()
         with contextlib.redirect_stdout(output):

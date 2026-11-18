@@ -16,8 +16,7 @@ import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-import remotetool
-import reproxy_logs
+from build.rbe import remotetool, reproxy_logs
 
 _SCRIPT_BASENAME = Path(__file__).name
 

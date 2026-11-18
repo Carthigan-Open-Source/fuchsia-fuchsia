@@ -41,6 +41,7 @@ group("tests") {
     ":rustc_test($host_toolchain)",
     ":tablefmt_test($host_toolchain)",
     ":textpb_test($host_toolchain)",
+    ":type_checked_scripts($host_toolchain)",
   ]
 }
 
@@ -237,7 +238,12 @@ if (is_host) {
 
   python_library("dlwrap") {
     sources = [ "dlwrap.py" ]
-    library_deps = [ ":remote_action" ]
+    library_deps = [
+      ":cl_utils",
+      ":fuchsia",
+      ":remote_action",
+      ":remotetool",
+    ]
   }
 
   python_build_time_tests("dlwrap_test") {
@@ -259,7 +265,9 @@ if (is_host) {
     sources = [ "cxx_link_remote_wrapper.py" ]
     library_deps = [
       ":casfs",
+      ":cl_utils",
       ":cxx",
+      ":depfile",
       ":fuchsia",
       ":linker",
       ":remote_action",
@@ -277,6 +285,7 @@ if (is_host) {
       ":casfs",
       ":cl_utils",
       ":cxx",
+      ":depfile",
       ":fuchsia",
       ":remote_action",
     ]
@@ -302,6 +311,7 @@ if (is_host) {
     library_deps = [
       ":casfs",
       ":cl_utils",
+      ":depfile",
       ":fuchsia",
       ":linker",
       ":remote_action",
@@ -418,10 +428,6 @@ if (is_host) {
       "bb_fetch_rbe_cas_test.py",
       "pb_message_util.py",
       "pb_message_util_test.py",
-      "rbe_profile.py",
-      "rbe_profile_test.py",
-      "rbe_settings.py",
-      "rbe_settings_test.py",
       "reproxy_logs.py",
       "reproxy_logs_test.py",
       "rpl_tool.py",
@@ -429,6 +435,13 @@ if (is_host) {
       "textpb_benchmark.py",
       "upload_reproxy_logs.py",
       "upload_reproxy_logs_test.py",
+    ]
+    library_deps = [
+      ":bbtool",
+      ":cl_utils",
+      ":fuchsia",
+      ":remotetool",
+      ":textpb",
     ]
   }
 

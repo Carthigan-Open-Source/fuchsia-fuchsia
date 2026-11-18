@@ -15,8 +15,8 @@ import time
 import unittest
 from unittest import mock
 
-import rbe_diagnose
 from build.auth import auth_env
+from build.rbe import rbe_diagnose
 
 
 class MeasureLatencyTests(unittest.TestCase):

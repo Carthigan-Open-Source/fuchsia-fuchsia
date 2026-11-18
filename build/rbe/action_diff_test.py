@@ -10,10 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import action_diff
-import remotetool
-import reproxy_logs
 from api.log import log_pb2
+from build.rbe import action_diff, remotetool, reproxy_logs
 
 
 def add_output_file_digests_to_record(

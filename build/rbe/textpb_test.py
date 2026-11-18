@@ -6,7 +6,7 @@
 import unittest
 from collections.abc import Iterable, Sequence
 
-import textpb
+from build.rbe import textpb
 
 
 def unlex(tokens: Iterable[textpb.Token]) -> str:

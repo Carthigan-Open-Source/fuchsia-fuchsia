@@ -18,10 +18,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import cl_utils
-import fuchsia
 from build.auth import auth_env
-from build.rbe import rbe_profile, reclient
+from build.rbe import cl_utils, fuchsia, rbe_profile, reclient
 
 _SCRIPT_BASENAME = Path(__file__).name
 _SCRIPT_DIR = Path(__file__).parent

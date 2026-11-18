@@ -12,8 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-import cl_utils
-import rustc
+from build.rbe import cl_utils, rustc
 
 
 def _strs(items: Sequence[Any]) -> Sequence[str]:

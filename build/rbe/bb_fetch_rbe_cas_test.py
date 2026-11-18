@@ -10,11 +10,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import bb_fetch_rbe_cas
-import bbtool
-import cl_utils
-import remotetool
-import reproxy_logs
+from build.rbe import (
+    bb_fetch_rbe_cas,
+    bbtool,
+    cl_utils,
+    remotetool,
+    reproxy_logs,
+)
 
 
 class MainArgParserTests(unittest.TestCase):

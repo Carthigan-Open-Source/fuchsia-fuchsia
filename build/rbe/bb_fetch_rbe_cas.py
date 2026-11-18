@@ -15,11 +15,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-import bbtool
-import cl_utils
-import fuchsia
-import remotetool
-import reproxy_logs
+from build.rbe import bbtool, cl_utils, fuchsia, remotetool, reproxy_logs
 
 # This requires python pb2 in build/rbe/proto (generated).
 

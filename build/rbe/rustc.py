@@ -14,7 +14,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import AbstractSet
 
-import cl_utils
+from build.rbe import cl_utils
 
 _RUSTC_FUSED_FLAGS = ["-C", "-L", "-Z"]
 

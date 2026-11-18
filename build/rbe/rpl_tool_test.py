@@ -11,10 +11,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import remotetool
-import reproxy_logs
-import rpl_tool
 from api.log import log_pb2
+from build.rbe import remotetool, reproxy_logs, rpl_tool
 
 
 class NormalizeInputPathPrefixTests(unittest.TestCase):

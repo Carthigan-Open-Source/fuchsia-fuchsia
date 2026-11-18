@@ -10,8 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import build_summary
-import textpb
+from build.rbe import build_summary, textpb
 
 
 class LabelsToDictTests(unittest.TestCase):
