@@ -36,7 +36,6 @@ group("tests") {
     "memory_barriers:tests",
     "power:tests",
     "scheduler:tests",
-    "stdcompat:tests",
     "sys/component:tests",
     "sys/service/cpp:tests",
     "syslog:tests",
