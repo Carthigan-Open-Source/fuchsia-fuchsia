@@ -840,6 +840,12 @@ func (t *FFXTester) Reconnect(ctx context.Context) error {
 			break
 		}
 	}
+	// Botanist runs testrunner in-process, so also point the target's own
+	// FFXInstance at the new address; later ffx calls made through it would
+	// otherwise still use the stale one.
+	if targetFFX := t.target.GetFFX(); targetFFX != nil {
+		targetFFX.SetTarget(addr.String())
+	}
 	t.ffx.SetTarget(addr.String())
 	return ffxTesterReconnect(t, ctx)
 }

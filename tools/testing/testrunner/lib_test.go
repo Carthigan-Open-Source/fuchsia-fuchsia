@@ -1270,6 +1270,10 @@ func (t *fuchsiaTarget) IPv6() (*net.IPAddr, error) {
 	return nil, nil
 }
 
+func (t *fuchsiaTarget) GetFFX() *targets.FFXInstance {
+	return nil
+}
+
 func TestExecute(t *testing.T) {
 	tests := []testsharder.Test{
 		{

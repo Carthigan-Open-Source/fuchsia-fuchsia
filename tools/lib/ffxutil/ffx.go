@@ -783,6 +783,9 @@ func (f *FFXInstance) TargetList(ctx context.Context, configs map[string]any, ar
 	return entries, nil
 }
 
+// SetTarget sets the target that later ffx commands run against. It is not
+// synchronized, so it must not be called while another goroutine runs commands
+// through f.
 func (f *FFXInstance) SetTarget(target string) {
 	f.target = target
 }

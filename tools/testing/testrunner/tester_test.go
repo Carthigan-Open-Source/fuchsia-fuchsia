@@ -25,6 +25,7 @@ import (
 
 	"go.fuchsia.dev/fuchsia/tools/botanist"
 	botanistconstants "go.fuchsia.dev/fuchsia/tools/botanist/constants"
+	"go.fuchsia.dev/fuchsia/tools/botanist/targets"
 	"go.fuchsia.dev/fuchsia/tools/build"
 	"go.fuchsia.dev/fuchsia/tools/integration/testsharder"
 	"go.fuchsia.dev/fuchsia/tools/integration/testsharder/metadata"
@@ -1456,5 +1457,77 @@ func TestProcessTestResult(t *testing.T) {
 	tcSkipped := testDetails.Cases[2]
 	if tcSkipped.FailureReason != nil {
 		t.Errorf("skipped case got FailureReason %v, want nil", tcSkipped.FailureReason)
+	}
+}
+
+type reconnectTestTarget struct {
+	fuchsiaTarget
+	ffxInstance *targets.FFXInstance
+	ipv6Addr    *net.IPAddr
+	nodename    string
+}
+
+func (t *reconnectTestTarget) GetFFX() *targets.FFXInstance { return t.ffxInstance }
+func (t *reconnectTestTarget) Nodename() string             { return t.nodename }
+func (t *reconnectTestTarget) IPv6() (*net.IPAddr, error)   { return t.ipv6Addr, nil }
+
+// newReconnectHarness returns an FFXTester for an emulator-like target whose
+// address changes to fe80::2%qemu on reconnect, along with the target's
+// FFXInstance. The first ffxTesterReconnect call fails so that Reconnect
+// re-resolves the address.
+func newReconnectHarness(t *testing.T) (*ffxutil.FFXInstance, *reconnectTestTarget, *FFXTester) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	t.Setenv(botanistconstants.NodenameEnvKey, targets.DefaultEmulatorNodename)
+	t.Setenv(botanistconstants.DeviceAddrEnvKey, "")
+	t.Setenv(botanistconstants.IPv4AddrEnvKey, "")
+	t.Setenv(botanistconstants.IPv6AddrEnvKey, "")
+	t.Setenv(botanistconstants.TestbedConfigEnvKey, "")
+
+	ffxPath := filepath.Join(tmpDir, "ffx")
+	if err := os.WriteFile(ffxPath, []byte("#!/bin/bash\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sshKeys := ffxutil.SSHInfo{
+		SshPriv: filepath.Join(tmpDir, "privKey"),
+		SshPub:  filepath.Join(tmpDir, "pubKey"),
+	}
+	realFFX, err := ffxutil.NewFFXInstance(t.Context(), ffxPath, tmpDir, nil, "", &sshKeys, filepath.Join(tmpDir, "out"), ffxutil.UseFFXStrict)
+	if err != nil {
+		t.Fatalf("NewFFXInstance failed: %v", err)
+	}
+	realFFX.SetTarget("fe80::1%qemu")
+
+	target := &reconnectTestTarget{
+		ffxInstance: &targets.FFXInstance{FFXInstance: realFFX},
+		ipv6Addr:    &net.IPAddr{IP: net.ParseIP("fe80::2"), Zone: "qemu"},
+		nodename:    targets.DefaultEmulatorNodename,
+	}
+	tester := &FFXTester{
+		ffx:    &ffxutil.MockFFXInstance{},
+		target: target,
+	}
+
+	oldReconnect := ffxTesterReconnect
+	t.Cleanup(func() { ffxTesterReconnect = oldReconnect })
+	calls := 0
+	ffxTesterReconnect = func(_ *FFXTester, _ context.Context) error {
+		calls++
+		if calls == 1 {
+			return fmt.Errorf("initial reconnect failure")
+		}
+		return nil
+	}
+	return realFFX, target, tester
+}
+
+func TestFFXTesterReconnect_RepointsTargetFFX(t *testing.T) {
+	_, target, tester := newReconnectHarness(t)
+
+	if err := tester.Reconnect(t.Context()); err != nil {
+		t.Fatalf("Reconnect() unexpected error: %v", err)
+	}
+	if got := target.GetFFX().GetTarget(); got != "fe80::2%qemu" {
+		t.Errorf("Reconnect() target.GetFFX().GetTarget() = %q, want %q", got, "fe80::2%qemu")
 	}
 }
