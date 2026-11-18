@@ -158,18 +158,21 @@ zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_fac
     return zx::error(ZX_ERR_NO_MEMORY);
   }
   max_slots_ = 32;
-  device_state_ = fbl::MakeArray<fbl::RefPtr<DeviceState>>(&ac, max_slots_);
+  auto device_states = fbl::MakeArray<fbl::RefPtr<DeviceState>>(&ac, max_slots_);
   if (!ac.check()) {
     return zx::error(ZX_ERR_NO_MEMORY);
   }
+  InitDeviceState(std::move(device_states));
 
   // Create device_state_
   auto state = fbl::MakeRefCounted<DeviceState>(kDeviceId, this);
-  fbl::AutoLock _(&state->transaction_lock());
-  state->SetDeviceInformation(kSlot, kPort, std::nullopt);
-  state->AddressDeviceCommand(this, kSlot, kPort, std::nullopt, nullptr, 0, nullptr, nullptr,
-                              false);
-  GetDeviceState()[kDeviceId] = std::move(state);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    state->SetDeviceInformation(kSlot, kPort, std::nullopt);
+    state->AddressDeviceCommand(this, kSlot, kPort, std::nullopt, nullptr, 0, nullptr, nullptr,
+                                false);
+  }
+  SetDeviceState(kDeviceId, std::move(state));
 
   zx::result bti = fake_bti::CreateFakeBti();
   EXPECT_OK(bti);
@@ -508,7 +511,7 @@ TEST_F(EndpointHarness, QueueRequestWithNullDeviceState) {
   }
 
   // Simulate device teardown racing with in-flight FIDL requests.
-  driver_test().driver()->GetDeviceState()[kDeviceId].reset();
+  driver_test().driver()->SetDeviceState(kDeviceId, nullptr);
 
   // Queue a request - must complete gracefully, not crash.
   // No doorbell should be rung since the request fails early.
@@ -534,7 +537,7 @@ TEST_F(EndpointHarness, UnbindAfterDeviceStateDropped) {
 
   auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
   {
-    auto state = driver_test().driver()->GetDeviceState()[kDeviceId];
+    auto state = driver_test().driver()->GetDeviceState(kDeviceId);
     ASSERT_TRUE(state);
     fbl::AutoLock _(&state->transaction_lock());
     auto& ep = state->GetEndpoint(0);
@@ -552,7 +555,7 @@ TEST_F(EndpointHarness, UnbindAfterDeviceStateDropped) {
   // Simulate UsbXhci::DeviceOffline disconnecting and dropping UsbXhci's DeviceState reference
   // while the FIDL Endpoint client channel is still bound.
   {
-    auto state = std::move(driver_test().driver()->GetDeviceState()[kDeviceId]);
+    auto state = driver_test().driver()->TakeDeviceState(kDeviceId);
     ASSERT_TRUE(state);
     {
       fbl::AutoLock _(&state->transaction_lock());
@@ -560,7 +563,7 @@ TEST_F(EndpointHarness, UnbindAfterDeviceStateDropped) {
     }
     state->ResetHci();
   }
-  ASSERT_FALSE(driver_test().driver()->GetDeviceState()[kDeviceId]);
+  ASSERT_FALSE(driver_test().driver()->GetDeviceState(kDeviceId));
 
   auto cancel_res = client->CancelAll();
   ASSERT_TRUE(cancel_res.is_error());
@@ -575,7 +578,7 @@ TEST_F(EndpointHarness, UnbindAfterDeviceStateDropped) {
 namespace {
 
 TEST_F(EndpointHarness, GetEndpointAfterResetHciDoesNotDereferenceNullHci) {
-  auto state = driver_test().driver()->GetDeviceState()[kDeviceId];
+  auto state = driver_test().driver()->GetDeviceState(kDeviceId);
   ASSERT_TRUE(state);
   state->ResetHci();
 
@@ -640,7 +643,7 @@ TEST_F(EndpointHarness, ConcurrentResetHciDuringEndpointCalls) {
 
   auto endpoints = fidl::Endpoints<fendpoint::Endpoint>::Create();
   {
-    auto state = driver_test().driver()->GetDeviceState()[kDeviceId];
+    auto state = driver_test().driver()->GetDeviceState(kDeviceId);
     ASSERT_TRUE(state);
     fbl::AutoLock _(&state->transaction_lock());
     auto& ep = state->GetEndpoint(0);
@@ -675,7 +678,7 @@ TEST_F(EndpointHarness, ConcurrentResetHciDuringEndpointCalls) {
   // Let worker issue a few rounds of FIDL calls before tearing down DeviceState.
   zx::nanosleep(zx::deadline_after(zx::msec(5)));
   {
-    auto state = std::move(driver_test().driver()->GetDeviceState()[kDeviceId]);
+    auto state = driver_test().driver()->TakeDeviceState(kDeviceId);
     ASSERT_TRUE(state);
     state->ResetHci();
   }

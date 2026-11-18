@@ -27,7 +27,7 @@ void UsbXhci::Stop(fdf::StopCompleter completer) { completer(zx::ok()); }
 void UsbXhci::AbortPendingCommands() {}
 
 UsbXhci::~UsbXhci() {
-  device_state_.reset();
+  (void)TakeAllDeviceStates();
   interrupters_.reset();
 }
 

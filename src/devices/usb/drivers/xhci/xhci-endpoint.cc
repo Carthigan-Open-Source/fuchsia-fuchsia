@@ -61,12 +61,9 @@ void Endpoint::Connect(async_dispatcher_t* dispatcher,
   if (state) {
     fbl::AutoLock _(&binding_lock_);
     binding_refs_.push_back(std::move(state));
-  } else if (hci_->GetDeviceState()) {
-    auto dev_state = hci_->GetDeviceState()[device_id_];
-    if (dev_state) {
-      fbl::AutoLock _(&binding_lock_);
-      binding_refs_.push_back(std::move(dev_state));
-    }
+  } else if (auto dev_state = hci_->GetDeviceState(device_id_)) {
+    fbl::AutoLock _(&binding_lock_);
+    binding_refs_.push_back(std::move(dev_state));
   }
   usb::EndpointServer::Connect(dispatcher, std::move(server_end));
 }
@@ -114,7 +111,7 @@ void Endpoint::QueueRequests(QueueRequestsRequest& request,
     }
     return;
   }
-  auto state = hci_->GetDeviceState() ? hci_->GetDeviceState()[device_id_] : nullptr;
+  auto state = hci_->GetDeviceState(device_id_);
   if (!state) {
     for (auto& req : request.req()) {
       RequestComplete(ZX_ERR_IO_NOT_PRESENT, 0, usb::FidlRequest{std::move(req)});
@@ -124,13 +121,13 @@ void Endpoint::QueueRequests(QueueRequestsRequest& request,
   for (auto& req : request.req()) {
     QueueRequest(usb::FidlRequest{std::move(req)});
   }
-  if (!hci_->Running() || !hci_->GetDeviceState() || !hci_->GetDeviceState()[device_id_]) {
+  if (!hci_->Running() || !hci_->GetDeviceState(device_id_)) {
     return;
   }
   uint8_t slot = 0;
   {
     fbl::AutoLock _(&state->transaction_lock());
-    if (state->IsDisconnecting() || !state->GetSlot()) {
+    if (!hci_->Running() || state->IsDisconnecting() || !state->GetSlot()) {
       return;
     }
     slot = state->GetSlot();
@@ -144,7 +141,7 @@ void Endpoint::CancelAll(CancelAllCompleter::Sync& completer) {
     completer.Reply(fit::as_error(ZX_ERR_BAD_STATE));
     return;
   }
-  auto state = hci_->GetDeviceState() ? hci_->GetDeviceState()[device_id_] : nullptr;
+  auto state = hci_->GetDeviceState(device_id_);
   if (!state) {
     completer.Reply(fit::as_error(ZX_ERR_IO_NOT_PRESENT));
     return;
@@ -169,7 +166,7 @@ void Endpoint::QueueRequest(usb::RequestVariant request) {
     RequestComplete(ZX_ERR_BAD_STATE, 0, std::move(request));
     return;
   }
-  auto state = hci_->GetDeviceState() ? hci_->GetDeviceState()[device_id_] : nullptr;
+  auto state = hci_->GetDeviceState(device_id_);
   if (!state) {
     RequestComplete(ZX_ERR_IO_NOT_PRESENT, 0, std::move(request));
     return;
@@ -187,6 +184,9 @@ void Endpoint::QueueRequest(usb::RequestVariant request) {
 
 zx_status_t Endpoint::LockedQueue::QueueRequestLocked(Endpoint& ep, DeviceState& state,
                                                       std::optional<usb::RequestVariant>& request) {
+  if (!ep.hci_->Running()) {
+    return ZX_ERR_BAD_STATE;
+  }
   if (!state.GetSlot() || state.IsDisconnecting()) {
     return ZX_ERR_IO_NOT_PRESENT;
   }

@@ -480,8 +480,12 @@ void EventRing::ScheduleTask(fpromise::promise<void, zx_status_t> promise) {
     // a fatal error in xHCI. When this occurs, we should immediately
     // attempt to shutdown the controller. This error cannot be recovered from.
     if (status == ZX_ERR_BAD_STATE) {
-      fdf::error("Scheduled task returned a fatal error, shutting down");
-      hci_->Shutdown(status);
+      if (hci_ && hci_->Running()) {
+        fdf::error("Scheduled task returned a fatal error, shutting down");
+        hci_->Shutdown(status);
+      } else {
+        fdf::warn("Scheduled task returned ZX_ERR_BAD_STATE during shutdown; ignoring");
+      }
     } else if (status != ZX_ERR_IO_NOT_PRESENT) {
       fdf::warn("Scheduled task failed: {}", zx_status_get_string(status));
     }
@@ -816,6 +820,11 @@ zx_status_t EventRing::HandleCommandCompletionInterrupt() {
   std::unique_ptr<TRBContext> context;
   zx_status_t status = command_ring_->CompleteTRB(trb, &context);
   if (status != ZX_OK) {
+    if (status == ZX_ERR_CANCELED && hci_->IsHaltedOrStopping()) {
+      fdf::warn(
+          "Ignoring command completion on already-drained command ring while halted/stopping");
+      return ZX_OK;
+    }
     fdf::error("command_ring_->CompleteTRB(): {}", zx_status_get_string(status));
     hci_->Shutdown(ZX_ERR_BAD_STATE);
     return ZX_ERR_BAD_STATE;
@@ -842,12 +851,12 @@ void EventRing::HandleTransferInterrupt() {
   transfer_event_->Insert(transfer_event->CompletionCode());
 
   uint8_t slot_id = static_cast<uint8_t>(transfer_event->SlotID());
-  if (slot_id < 1 || slot_id > hci_->GetDeviceState().size()) {
-    fdf::warn("Invalid slot ID {} in transfer event (max slots: {})", slot_id,
-              hci_->GetDeviceState().size());
+  const size_t max_slots = hci_->DeviceStateCount();
+  if (slot_id < 1 || slot_id > max_slots) {
+    fdf::warn("Invalid slot ID {} in transfer event (max slots: {})", slot_id, max_slots);
     return;
   }
-  auto device_state = hci_->GetDeviceState()[slot_id - 1];
+  auto device_state = hci_->GetDeviceState(slot_id - 1);
   if (!device_state) {
     fdf::warn("Device state invalid");
     return;
@@ -896,7 +905,15 @@ void EventRing::HandleTransferInterrupt() {
                transfer_event->EndpointID());
     std::unique_ptr<TRBContext> context;
     ring.CompleteTRB(nullptr, &context);
-    ep->RequestComplete(ZX_ERR_IO_MISSED_DEADLINE, 0, std::move(*context->request));
+    l.release();
+    if (!context) {
+      fdf::warn("Missed service error on slot {} endpoint {} with no pending TRB",
+                transfer_event->SlotID(), transfer_event->EndpointID());
+      return;
+    }
+    if (context->request.has_value()) {
+      ep->RequestComplete(ZX_ERR_IO_MISSED_DEADLINE, 0, std::move(*context->request));
+    }
 
     // set resynchronize_ to wait for next successful transfer.
     resynchronize_ = true;
@@ -959,6 +976,13 @@ void EventRing::HandleTransferInterrupt() {
   if (transfer_event->CompletionCode() == CommandCompletionEvent::ShortPacket) {
     TRB* last_trb = trb;
     zx_status_t status = ring.HandleShortPacket(trb, transfer_event->TransferLength(), &last_trb);
+    if (status != ZX_OK && (device_state->IsDisconnecting() || hci_->IsHaltedOrStopping())) {
+      fdf::warn(
+          "Ignoring short packet on already-drained ring for slot {} endpoint {} while "
+          "halted/stopping: {}",
+          transfer_event->SlotID(), transfer_event->EndpointID(), zx_status_get_string(status));
+      return;
+    }
 
     // If the TRB is not at the head of the pending list then we're out of sync with the device,
     // which indicates a bug in the driver.
@@ -978,7 +1002,9 @@ void EventRing::HandleTransferInterrupt() {
       if (!completion) {
         break;
       }
-      ep->RequestComplete(ZX_ERR_IO_MISSED_DEADLINE, 0, std::move(*completion->request));
+      if (completion->request.has_value()) {
+        ep->RequestComplete(ZX_ERR_IO_MISSED_DEADLINE, 0, std::move(*completion->request));
+      }
     }
   });
   if (resynchronize_) {
@@ -999,6 +1025,7 @@ void EventRing::HandleTransferInterrupt() {
     // UsbHciCancelAllAsync drains and completes all pending requests after the Stop Endpoint
     // command completes, avoiding RequestComplete calls (and resulting FIDL callbacks) from
     // within the event ring handler.
+    l.release();
     return;
   }
 
@@ -1013,13 +1040,22 @@ void EventRing::HandleTransferInterrupt() {
   // TODO(https://fxbug.dev/42059338): Once we reliably keep track of TRBs, this error handling
   // should be removed and replaced by: ZX_ASSERT(status == ZX_OK).
   if (status != ZX_OK) {
+    if (status == ZX_ERR_CANCELED &&
+        (device_state->IsDisconnecting() || hci_->IsHaltedOrStopping())) {
+      l.release();
+      fdf::warn(
+          "Ignoring transfer completion (code {}) on already-drained ring for slot {} endpoint {} "
+          "while halted/stopping",
+          transfer_event->CompletionCode(), transfer_event->SlotID(), transfer_event->EndpointID());
+      return;
+    }
     fdf::error("Lost a TRB! Completion code is {}", transfer_event->CompletionCode());
 
     auto completions = ring.TakePendingTRBs();
     l.release();
 
     // CompleteTRB already popped the head off the list, so complete it first.
-    if (context) {
+    if (context && context->request.has_value()) {
       ep->RequestComplete(ZX_ERR_IO, 0, std::move(*context->request));
     }
 
@@ -1035,7 +1071,9 @@ void EventRing::HandleTransferInterrupt() {
         fdf::error("Current TRB was found at index {}", index);
         found = true;
       }
-      ep->RequestComplete(ZX_ERR_IO, 0, std::move(*completion->request));
+      if (completion->request.has_value()) {
+        ep->RequestComplete(ZX_ERR_IO, 0, std::move(*completion->request));
+      }
       index++;
     }
     if (!found) {

@@ -26,6 +26,9 @@
 #include <lib/zx/profile.h>
 #include <unistd.h>
 
+#include <memory>
+#include <string_view>
+
 #include <fbl/array.h>
 #include <fbl/auto_lock.h>
 #include <fbl/mutex.h>
@@ -189,7 +192,10 @@ class UsbXhci : public fdf::DriverBase2,
   // Returns whether or not a device is connected to the root hub.
   // Always returns true for devices attached via a hub.
   bool IsDeviceConnected(uint8_t slot) {
-    auto state = device_state_[slot - 1];
+    if (slot == 0) {
+      return false;
+    }
+    auto state = GetDeviceState(slot - 1);
     if (!state) {
       return false;
     }
@@ -263,7 +269,66 @@ class UsbXhci : public fdf::DriverBase2,
 
   CommandRing* GetCommandRing() { return &command_ring_; }
 
-  fbl::Array<fbl::RefPtr<DeviceState>>& GetDeviceState() { return device_state_; }
+  fbl::RefPtr<DeviceState> GetDeviceState(uint32_t device_id) const {
+    fbl::AutoLock _(&device_state_lock_);
+    if (device_id >= device_state_.size()) {
+      return nullptr;
+    }
+    return device_state_[device_id];
+  }
+
+  void SetDeviceState(uint32_t device_id, fbl::RefPtr<DeviceState> state) {
+    fbl::RefPtr<DeviceState> old_state;
+    {
+      fbl::AutoLock _(&device_state_lock_);
+      if (device_id < device_state_.size()) {
+        old_state = std::move(device_state_[device_id]);
+        device_state_[device_id] = std::move(state);
+      }
+    }
+  }
+
+  fbl::RefPtr<DeviceState> TakeDeviceState(uint32_t device_id) {
+    fbl::AutoLock _(&device_state_lock_);
+    if (device_id >= device_state_.size()) {
+      return nullptr;
+    }
+    return std::move(device_state_[device_id]);
+  }
+
+  void ClearDeviceStateIfMatches(uint32_t device_id, const DeviceState* expected) {
+    fbl::RefPtr<DeviceState> old_state;
+    {
+      fbl::AutoLock _(&device_state_lock_);
+      if (device_id < device_state_.size() && device_state_[device_id].get() == expected) {
+        old_state = std::move(device_state_[device_id]);
+      }
+    }
+  }
+
+  size_t DeviceStateCount() const {
+    fbl::AutoLock _(&device_state_lock_);
+    return device_state_.size();
+  }
+
+  bool HasDeviceState() const {
+    fbl::AutoLock _(&device_state_lock_);
+    return static_cast<bool>(device_state_);
+  }
+
+  void InitDeviceState(fbl::Array<fbl::RefPtr<DeviceState>> states) {
+    fbl::Array<fbl::RefPtr<DeviceState>> old_states;
+    {
+      fbl::AutoLock _(&device_state_lock_);
+      old_states = std::move(device_state_);
+      device_state_ = std::move(states);
+    }
+  }
+
+  fbl::Array<fbl::RefPtr<DeviceState>> TakeAllDeviceStates() {
+    fbl::AutoLock _(&device_state_lock_);
+    return std::move(device_state_);
+  }
 
   // Returns the state of a 1-based port index.
   PortState& GetPortState(size_t port_id) {
@@ -294,6 +359,10 @@ class UsbXhci : public fdf::DriverBase2,
   // Schedules a promise for execution on the executor
   void ScheduleTask(uint16_t target_interrupter, fpromise::promise<void, zx_status_t> promise) {
     interrupter(target_interrupter).ring().ScheduleTask(std::move(promise));
+  }
+
+  bool IsControllerHalted() const {
+    return !mmio_.has_value() || USBSTS::Get(cap_length_).ReadFrom(&mmio_.value()).HCHalted();
   }
 
   bool IsHaltedOrStopping() const {
@@ -396,8 +465,19 @@ class UsbXhci : public fdf::DriverBase2,
   }
 
  private:
+  void HaltController(std::string_view phase);
+  bool DrainPendingOnce();
+  void DrainUntilQuiescent();
+  void DisconnectAllDevices() const;
+  void ResetAllDevices() const;
+  void ShutdownDdkInteractionDispatcher();
   std::vector<fbl::RefPtr<DeviceState>> CollectDisconnectSubtree(fbl::RefPtr<DeviceState> root);
   static void DrainAndResetDeviceOnInterrupter(const fbl::RefPtr<DeviceState>& state);
+  bool DrainDisabledSubtree(
+      const std::vector<fbl::RefPtr<DeviceState>>& targets,
+      const fpromise::result<std::vector<fpromise::result<void, zx_status_t>>>& results,
+      std::string_view context, std::vector<fbl::RefPtr<DeviceState>>* removable_downstream,
+      zx_status_t* root_error);
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(UsbXhci);
 
@@ -406,11 +486,16 @@ class UsbXhci : public fdf::DriverBase2,
   static constexpr uint16_t kMaxInterrupters = 2;
 
   template <typename T>
-  void PostCallback(T&& callback) {
+  bool PostCallback(T&& callback) {
+    fbl::AutoLock _(&ddk_interaction_lock_);
+    if (ddk_interaction_shutting_down_ || !ddk_interaction_executor_) {
+      return false;
+    }
     ddk_interaction_executor_->schedule_task(fpromise::make_ok_promise().then(
         [this, cb = std::forward<T>(callback)](fpromise::result<void, void>& result) mutable {
           cb(bus_);
         }));
+    return true;
   }
 
   fpromise::promise<void, zx_status_t> ConfigureHubAsync(uint32_t device_id, usb_speed_t speed,
@@ -490,7 +575,7 @@ class UsbXhci : public fdf::DriverBase2,
   DoorbellOffset doorbell_offset_;
 
   // The value in the CAPLENGTH register (see xHCI section 5.3.1)
-  uint8_t cap_length_;
+  uint8_t cap_length_ = 0;
 
   // The last recorded MFINDEX value
   std::atomic<uint32_t> last_mfindex_ = 0;
@@ -498,8 +583,12 @@ class UsbXhci : public fdf::DriverBase2,
   // Runtime register offset (see xHCI section 5.3.8)
   RuntimeRegisterOffset runtime_offset_;
 
+  // Leaf lock guarding device_state_. Never hold across transaction_lock_, callbacks, or
+  // DeviceState destruction.
+  mutable fbl::Mutex device_state_lock_;
+
   // Status information on connected devices
-  fbl::Array<fbl::RefPtr<DeviceState>> device_state_;
+  fbl::Array<fbl::RefPtr<DeviceState>> device_state_ __TA_GUARDED(device_state_lock_);
 
   // Status information for each port in the system
   fbl::Array<PortState> port_state_;
@@ -511,7 +600,7 @@ class UsbXhci : public fdf::DriverBase2,
   HCCPARAMS1 hcc_;
 
   // Number of slots supported by the HCI
-  size_t max_slots_;
+  size_t max_slots_ = 0;
 
   // The size of a slot entry in bytes
   size_t slot_size_bytes_;
@@ -531,14 +620,16 @@ class UsbXhci : public fdf::DriverBase2,
   // Pending DDK callbacks that need to be ran on the dedicated DDK interaction thread
   fdf::SynchronizedDispatcher ddk_interaction_dispatcher_;
   libsync::Completion ddk_interaction_shutdown_;
-  std::optional<async::Executor> ddk_interaction_executor_;
+  fbl::Mutex ddk_interaction_lock_;
+  bool ddk_interaction_shutting_down_ __TA_GUARDED(ddk_interaction_lock_) = false;
+  std::unique_ptr<async::Executor> ddk_interaction_executor_ __TA_GUARDED(ddk_interaction_lock_);
 
   // Whether or not the HCI instance is currently active
   std::atomic_bool running_ = true;
 
   // Pointer to the test harness when being called from a unit test
   // This is an opaque pointer that is managed by the test.
-  void* test_harness_;
+  void* test_harness_ = nullptr;
 
   // Init Helper Functions and Variables
   // Resets the xHCI controller. This should only be called during initialization.
