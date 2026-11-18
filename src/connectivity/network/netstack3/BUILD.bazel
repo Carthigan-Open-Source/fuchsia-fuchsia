@@ -509,7 +509,7 @@ fx_package(
     package_name = "netstack-debug",
     testonly = True,
     components = [":component-debug"],
-    visibility = ["//src/connectivity/network/dhcpv4/client/bindings:__pkg__"],
+    visibility = ["//src/connectivity/network:__subpackages__"],
 )
 
 # @bazel2gn:skip
