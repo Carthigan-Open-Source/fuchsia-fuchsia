@@ -102,10 +102,9 @@ group("tests") {
   deps = [ ":rust-trace-test" ]
 }
 
-# Defined in BUILD.bazel too, where it is a static library, so Bazel builds can
-# link `:trace-provider`. Kept in GN because librust-trace-provider.so is
-# included in bootfs and in the packages of Rust components that use
-# `:trace-provider`.
+# Defined in BUILD.bazel too (with `@bazel2gn:skip`). Kept in GN because
+# librust-trace-provider.so is included in bootfs and in the packages of Rust
+# components that use `:trace-provider`.
 shared_library("rust-trace-provider") {
   visibility = [ ":*" ]
   deps = [ ":rust-trace-provider-cpp" ]
