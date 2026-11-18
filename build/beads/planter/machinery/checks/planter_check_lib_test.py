@@ -2630,6 +2630,96 @@ rustc_library(
             ]
             self.assertEqual(len(disguised2), 2, findings2)
 
+    def test_visibility_allowlist_files_not_external_rdeps(self):
+        import rdeps_lib
+
+        self.assertTrue(
+            rdeps_lib.is_visibility_allowlist_file(
+                "build/cpp/hlcpp_visibility.gni"
+            )
+        )
+        self.assertTrue(
+            rdeps_lib.is_visibility_allowlist_file(
+                "build/cpp/hlcpp_visibility.bzl"
+            )
+        )
+        self.assertFalse(
+            rdeps_lib.is_visibility_allowlist_file("src/foo/BUILD.gn")
+        )
+
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        vis_audit_sh = os.path.join(checks_dir, "visibility_audit.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "-C", tmpdir, "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "test-user"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+            pkg_dir = os.path.join(tmpdir, "src/camera/bin/factory_cli")
+            allow_dir = os.path.join(tmpdir, "build/cpp")
+            os.makedirs(pkg_dir)
+            os.makedirs(allow_dir)
+            with open(
+                os.path.join(allow_dir, "hlcpp_visibility.gni"), "w"
+            ) as f:
+                f.write(
+                    'hlcpp_visibility = [\n  "//src/camera/bin/factory_cli:camera_factory_cli_bin",\n]\n'
+                )
+            with open(
+                os.path.join(allow_dir, "hlcpp_visibility.bzl"), "w"
+            ) as f:
+                f.write(
+                    'HLCPP_VISIBILITY = [\n    "//src/camera/bin/factory_cli:__pkg__",\n]\n'
+                )
+            with open(os.path.join(pkg_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    'executable("camera_factory_cli_bin") {\n  sources = [ "main.cc" ]\n}\n'
+                )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "init"], check=True
+            )
+            with open(os.path.join(pkg_dir, "BUILD.bazel"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        load("//build/bazel/rules/cc:defs.bzl", "fx_cc_binary")
+
+                        fx_cc_binary(
+                            name = "camera_factory_cli_bin",
+                            srcs = ["main.cc"],
+                        )
+                        """
+                    )
+                )
+            env = dict(os.environ)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/camera/bin/factory_cli"
+            env["PLANTER_SKIP_FETCH"] = "1"
+            env["PLANTER_SKIP_DIFF_COVERAGE"] = "1"
+            env.pop("PLANTER_CHANGED_FILES", None)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+            out = subprocess.check_output([vis_audit_sh], env=env, text=True)
+            findings = json.loads(out)
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f.get("category")
+                    in (
+                        "missing_target_visibility",
+                        "visibility_allowlist_false_rdep",
+                        "false_positive_rdep_visibility",
+                    )
+                ],
+                [],
+                findings,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -199,13 +199,34 @@ GN_TARGET_PARAM_VARS = {
 # Keep origin/main fetch cache short so end-of-turn run_checks sees recent upstream commits.
 FETCH_TTL_SECS = 15
 
+# Match visibility and FIDL binding allowlist assignments (e.g. `visibility`,
+# `*_visibility`, `visibility_*`, `fidl_rust_next_allowlist`, `*_fidl*_allowlist`).
+_VIS_OR_ALLOWLIST_VAR_PAT = (
+    r"(?:[A-Za-z0-9_]*_)?visibility(?:_[A-Za-z0-9_]+)?"
+    r"|fidl_rust_next_allowlist"
+    r"|[A-Za-z0-9_]*_fidls?_[A-Za-z0-9_]*allowlist"
+)
 _NON_DEP_LIST_RE = re.compile(
-    r"\b(?:visibility|packages|assert_no_deps|_?excluded_[A-Za-z0-9_]*)\s*\+?=\s*\[[^\]]*\]",
+    r"\b(?:"
+    + _VIS_OR_ALLOWLIST_VAR_PAT
+    + r"|packages|assert_no_deps|_?excluded_[A-Za-z0-9_]*)\s*\+?=\s*\[[^\]]*\]",
     re.DOTALL,
 )
 _GN_NON_DEP_VAR_RE = re.compile(
-    r"\b(?:visibility|packages|assert_no_deps|_?excluded_[A-Za-z0-9_]*)\s*\+?=\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
+    r"\b(?:"
+    + _VIS_OR_ALLOWLIST_VAR_PAT
+    + r"|packages|assert_no_deps|_?excluded_[A-Za-z0-9_]*)\s*\+?=\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
 )
+
+
+# Return True when `rel_path` is a dedicated visibility allowlist `.gni`/`.bzl` file.
+def is_visibility_allowlist_file(rel_path):
+    base = os.path.basename(rel_path or "")
+    return base in ("visibility.gni", "visibility.bzl") or base.endswith(
+        ("_visibility.gni", "_visibility.bzl")
+    )
+
+
 _GN_MEMBERSHIP_CHECK_RE = re.compile(
     r"\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*"
     r"(?:\+\s*\[[^\]]+\]\s*-\s*\[[^\]]+\]\s*[!=]=\s*\1\b"
@@ -2187,7 +2208,7 @@ def _raw_gni_importers(
         workdir, os.path.basename(gni_rel), grep_cache
     ):
         imp_rel = os.path.relpath(imp_abs, workdir).strip("/")
-        if imp_rel == gni_rel or os.path.basename(imp_rel) == "visibility.gni":
+        if imp_rel == gni_rel or is_visibility_allowlist_file(imp_rel):
             continue
         try:
             with open(imp_abs, "r", encoding="utf-8", errors="ignore") as f:
@@ -2954,9 +2975,8 @@ def compute_package_rdeps(
             if pkg_prefix not in strp:
                 continue
             g_rel = os.path.relpath(fp, workdir).strip("/")
-            if (
-                not g_rel.endswith(".gni")
-                or os.path.basename(g_rel) == "visibility.gni"
+            if not g_rel.endswith(".gni") or is_visibility_allowlist_file(
+                g_rel
             ):
                 continue
             m_list = list(label_re.finditer(strp))
@@ -3137,8 +3157,10 @@ def compute_package_rdeps(
             else None
         )
 
-        if os.path.basename(rel) == "visibility.gni":
-            if abs_label_re.search(no_comments):
+        if is_visibility_allowlist_file(rel):
+            if abs_label_re.search(no_comments) or (
+                rel_label_re and rel_label_re.search(no_comments)
+            ):
                 visibility_only_packages.add(caller_pkg)
             continue
 
@@ -3199,11 +3221,18 @@ def compute_package_rdeps(
         if not all_matches:
             continue
 
-        dep_matches = (
+        # Exclude Bazel `:__pkg__` and `:__subpackages__` package-group specifiers,
+        # which only appear in visibility/allowlist lists and never name dependency targets.
+        raw_dep_matches = (
             list(abs_label_re.finditer(stripped))
             + (list(rel_label_re.finditer(stripped)) if rel_label_re else [])
             + gni_call_matches
         )
+        dep_matches = [
+            m
+            for m in raw_dep_matches
+            if m.group(1) not in ("__pkg__", "__subpackages__")
+        ]
         if not dep_matches:
             visibility_only_packages.add(caller_pkg)
             continue

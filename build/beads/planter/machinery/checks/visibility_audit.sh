@@ -2343,24 +2343,56 @@ for rel_path in sorted(candidate_files):
                             ),
                         )
                     elif caller_pkg in vis_only_pkgs:
+                        can_omit_vis = (
+                            not target_rdeps
+                            and not has_macro_injected_rdeps
+                            and not preserved_gn_vis
+                            and func_name not in PUBLIC_BY_DEFAULT_TYPES
+                        )
+                        allowlist_rem = (
+                            f"Omit 'visibility' on '{target_name}' (so it defaults to "
+                            "package-private) and re-run fx bazel2gn."
+                            if can_omit_vis
+                            else f"Remove '{val}' from visibility and re-run fx bazel2gn."
+                        )
                         emit_finding(
                             "visibility_allowlist_false_rdep",
                             "error",
                             rel_path,
                             lineno,
-                            f"Target '{target_name}' grants visibility to '{val}', but '//{caller_pkg}' only references '//{pkg_path}' inside its own visibility allowlist.",
-                            f"Remove '{val}' from visibility.",
+                            (
+                                f"Target '{target_name}' grants visibility to '{val}', "
+                                f"but '//{caller_pkg}' only references '//{pkg_path}' "
+                                "inside its own visibility allowlist."
+                            ),
+                            allowlist_rem,
                         )
                     elif caller_pkg not in target_rdeps:
                         if func_name in ("fuchsia_package_resource_collection", "fuchsia_package_resource_group", "fuchsia_package_resource"):
                             continue
+                        can_omit_vis = (
+                            not target_rdeps
+                            and not has_macro_injected_rdeps
+                            and not preserved_gn_vis
+                            and func_name not in PUBLIC_BY_DEFAULT_TYPES
+                        )
+                        false_rdep_rem = (
+                            f"Omit 'visibility' on '{target_name}' (so it defaults to "
+                            "package-private) and re-run fx bazel2gn."
+                            if can_omit_vis
+                            else f"Remove '{val}' from visibility and re-run fx bazel2gn."
+                        )
                         emit_finding(
                             "false_positive_rdep_visibility",
                             "error",
                             rel_path,
                             lineno,
-                            f"Target '{target_name}' grants visibility to '{val}', but '//{caller_pkg}' does not depend on Bazel target '{target_name}' (e.g. only references :tests or :benchmarks).",
-                            f"Remove '{val}' from visibility.",
+                            (
+                                f"Target '{target_name}' grants visibility to '{val}', "
+                                f"but '//{caller_pkg}' does not depend on Bazel target "
+                                f"'{target_name}' (e.g. only references :tests or :benchmarks)."
+                            ),
+                            false_rdep_rem,
                         )
 
         if len(top_level_subpkgs) >= 5 and not allow_broad_rollup:
