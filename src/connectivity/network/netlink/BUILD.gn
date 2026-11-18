@@ -7,7 +7,6 @@ group("tests") {
   deps = [
     ":netlink-lib-test-no-err-logs-package",
     ":netlink-lib-test-with-err-logs-package",
-    "tests",
   ]
 }
 
