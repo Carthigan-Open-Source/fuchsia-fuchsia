@@ -278,21 +278,22 @@ impl<T> SharedQueue<T> {
         State(self.read_head_atomic().load(ordering))
     }
 
-    // Attempts to set `HAS_WAITER` on `read_head` if it still equals `curr_read_head`, returning
-    // `true` if set or `false` if `read_head` changed concurrently or `compare_exchange_weak`
-    // failed spuriously.
-    fn try_set_waiter(&self, curr_read_head: State) -> bool {
+    // Attempts to set `HAS_WAITER` on `read_head` when it matches `curr_read_head`, returning the
+    // observed state on mismatch or spurious failure.
+    fn try_set_waiter(&self, curr_read_head: State) -> Result<(), State> {
         let next_read_head = curr_read_head.with_waiter();
         self.read_head_atomic()
             .compare_exchange_weak(
                 curr_read_head.0,
                 next_read_head.0,
-                // `Ordering::Relaxed`: We are just publishing a sleep signal.
+                // `Ordering::Relaxed`: only sets `HAS_WAITER`; does not access slots or payloads.
                 Ordering::Relaxed,
-                // `Ordering::Acquire`: exchange failed (reader likely popped an item).
+                // `Ordering::Acquire`: synchronises with `Receiver::retire_slots` so callers can
+                // use `Err(actual)` without reloading `read_head`.
                 Ordering::Acquire,
             )
-            .is_ok()
+            .map(|_| ())
+            .map_err(State)
     }
 
     // Returns a mutable pointer slice for `[offset .. offset + size)` in the payload region.
@@ -342,40 +343,40 @@ impl SenderState {
         })
     }
 
-    fn try_allocate<T: FromBytes + IntoBytes + KnownLayout + Copy>(
+    // `curr_read_head` must have been loaded with `Ordering::Acquire` so consumer reads of retired
+    // payloads complete before those blocks are reclaimed and overwritten.
+    fn try_allocate(
         &mut self,
-        queue: &SharedQueue<T>,
+        curr_read_head: State,
         size: usize,
         headroom_bytes: usize,
-    ) -> (Option<u32>, State) {
-        // `Ordering::Acquire`: ensures consumer reads of retired payload ranges have completed
-        // before those blocks are reclaimed and overwritten.
-        let curr_read_head = queue.load_read_head(Ordering::Acquire);
+    ) -> Option<u32> {
         self.allocator.reclaim_consumed_slots(curr_read_head.index());
-        (self.allocator.allocate(size, headroom_bytes), curr_read_head)
+        self.allocator.allocate(size, headroom_bytes)
     }
 
+    // `curr_read_head` must have been loaded with `Ordering::Acquire` so consumer reads of retired
+    // slots and payloads complete before they are reclaimed and overwritten.
     fn try_push_with_payload<T: FromBytes + IntoBytes + KnownLayout + Copy>(
         &mut self,
         queue: &SharedQueue<T>,
+        curr_read_head: State,
         msg: T,
         payload_offset: Option<u32>,
-    ) -> Result<u64, State> {
+    ) -> Option<u64> {
         let mut curr_write_head = queue.load_write_head(Ordering::Relaxed);
-        // `Ordering::Acquire`: guarantees the consumer finished reading the previous item in this
-        // slot before we overwrite it.
-        let curr_read_head = queue.load_read_head(Ordering::Acquire);
         self.allocator.reclaim_consumed_slots(curr_read_head.index());
 
         if queue.is_full_at(curr_write_head.index(), curr_read_head.index()) {
-            return Err(curr_read_head);
+            return None;
         }
 
         let write_idx = curr_write_head.index();
         let slot_ptr = queue.get_slot_ptr(write_idx);
         // SAFETY: `slot_ptr` is within the mapped VMO slots region, callers serialize access to
-        // `SenderState` so we exclusively own `write_idx`, and `T: IntoBytes` ensures all bytes of
-        // `msg` are initialized.
+        // `SenderState` so we exclusively own `write_idx`, `curr_read_head` was loaded with
+        // `Ordering::Acquire` so the consumer finished reading any prior item in this slot, and
+        // `T: IntoBytes` ensures all bytes of `msg` are initialized.
         unsafe {
             std::ptr::write(slot_ptr, msg);
         }
@@ -400,7 +401,7 @@ impl SenderState {
                         // and `commit_to_slot` has taken ownership of `payload_offset`.
                         let _ = self.data_available.signal(vmo);
                     }
-                    return Ok(write_idx);
+                    return Some(write_idx);
                 }
                 Err(actual) => curr_write_head = State(actual),
             }
@@ -602,13 +603,14 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> SyncSender<T> {
             return Err(zx::Status::NO_MEMORY);
         }
 
+        let mut curr_read_head = self.inner.load_read_head(Ordering::Acquire);
         let base_offset = loop {
-            match state.inner.try_allocate(&self.inner, aligned_len, headroom_bytes) {
-                (Some(offset), _) => break offset,
-                (None, curr_read_head) => {
-                    state = self.wait_for_space_locked(state, curr_read_head)?;
-                }
+            if let Some(offset) =
+                state.inner.try_allocate(curr_read_head, aligned_len, headroom_bytes)
+            {
+                break offset;
             }
+            (state, curr_read_head) = self.wait_for_space_locked(state, curr_read_head)?;
         };
         drop(state);
 
@@ -622,31 +624,35 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> SyncSender<T> {
 
     fn push_with_payload(&self, msg: T, payload_offset: Option<u32>) -> Result<u64, zx::Status> {
         let mut state = self.state.lock();
+        let mut curr_read_head = self.inner.load_read_head(Ordering::Acquire);
         loop {
-            match state.inner.try_push_with_payload(&self.inner, msg, payload_offset) {
-                Ok(slot) => return Ok(slot),
-                Err(curr_read_head) => {
-                    state = self.wait_for_space_locked(state, curr_read_head)?;
-                }
+            if let Some(slot) =
+                state.inner.try_push_with_payload(&self.inner, curr_read_head, msg, payload_offset)
+            {
+                return Ok(slot);
             }
+            (state, curr_read_head) = self.wait_for_space_locked(state, curr_read_head)?;
         }
     }
 
-    // Arms `HAS_WAITER` + `vmo.wait_async` if not yet armed, drops `state` while waiting on
-    // `self.port`, and returns the re-acquired lock guard once woken (or immediately if `read_head`
-    // raced ahead before arming).
+    // Waits for free space, dropping `state` while sleeping so other writers can commit or release
+    // reservations, and returns the re-locked guard with the updated `read_head`.
     fn wait_for_space_locked<'a>(
         &'a self,
         mut state: fuchsia_sync::MutexGuard<'a, SyncSenderState>,
-        curr_read_head: State,
-    ) -> Result<fuchsia_sync::MutexGuard<'a, SyncSenderState>, zx::Status> {
+        mut curr_read_head: State,
+    ) -> Result<(fuchsia_sync::MutexGuard<'a, SyncSenderState>, State), zx::Status> {
         if state.shutting_down {
             return Err(zx::Status::CANCELED);
         }
 
         if !state.wait_async_armed {
-            if !self.inner.try_set_waiter(curr_read_head) {
-                return Ok(state);
+            while let Err(actual) = self.inner.try_set_waiter(curr_read_head) {
+                if actual.index() != curr_read_head.index() {
+                    // `read_head` advanced; let the caller re-check space before sleeping.
+                    return Ok((state, actual));
+                }
+                curr_read_head = actual;
             }
 
             let vmo = self.inner.mapping.vmo();
@@ -682,7 +688,8 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> SyncSender<T> {
         if state.shutting_down {
             return Err(zx::Status::CANCELED);
         }
-        Ok(state)
+        let curr_read_head = self.inner.load_read_head(Ordering::Acquire);
+        Ok((state, curr_read_head))
     }
 
     fn release_uncommitted_payload(&self, base_offset: u32, last_committed_slot: Option<u64>) {
@@ -748,13 +755,13 @@ struct AsyncSenderShared<T> {
 }
 
 impl<T> AsyncSenderShared<T> {
-    // Waits until `slot` has been popped by the receiver, returning `Err(zx::Status::CANCELED)` if
-    // the queue shuts down first.
+    // Waits until `slot` has been popped by the receiver, returning the observed `read_head`
+    // state, or `Err(zx::Status::CANCELED)` if the queue shuts down first.
     //
     // Because `read_head` has a single `HAS_WAITER` bit and `space_available` toggles a single
     // signal pair, at most one task (the leader) sets `HAS_WAITER` and awaits `OnSignals` on the
     // VMO at a time; concurrent waiters subscribe to `self.event` as followers.
-    async fn wait_until_popped(&self, slot: u64) -> Result<(), zx::Status> {
+    async fn wait_until_popped(&self, slot: u64) -> Result<State, zx::Status> {
         enum Action {
             Follow(EventListener),
             Lead(zx::Signals),
@@ -764,8 +771,9 @@ impl<T> AsyncSenderShared<T> {
             // `Ordering::Acquire`: synchronises with `Ordering::Release` in
             // `Receiver::retire_slots`, guaranteeing all receiver work guarded by `slot`
             // (including any `SlotGuard`) happens-before `wait_until_popped` returns.
-            if self.queue.load_read_head(Ordering::Acquire).has_popped(slot) {
-                return Ok(());
+            let curr_read_head = self.queue.load_read_head(Ordering::Acquire);
+            if curr_read_head.has_popped(slot) {
+                return Ok(curr_read_head);
             }
 
             let action = {
@@ -773,9 +781,9 @@ impl<T> AsyncSenderShared<T> {
                 // Re-check under `signal_state` in case `slot` was popped after the fast-path load
                 // above (including concurrently with shutdown or while `unconsumed_waiter` is set
                 // for a later slot).
-                let curr_read_head = self.queue.load_read_head(Ordering::Acquire);
+                let mut curr_read_head = self.queue.load_read_head(Ordering::Acquire);
                 if curr_read_head.has_popped(slot) {
-                    return Ok(());
+                    return Ok(curr_read_head);
                 }
                 if state.shutting_down {
                     return Err(zx::Status::CANCELED);
@@ -788,8 +796,11 @@ impl<T> AsyncSenderShared<T> {
                     // Become the leader, setting `HAS_WAITER` unless an earlier cancelled leader
                     // already set it (`unconsumed_waiter`).
                     if !state.unconsumed_waiter {
-                        if !self.queue.try_set_waiter(curr_read_head) {
-                            continue;
+                        while let Err(actual) = self.queue.try_set_waiter(curr_read_head) {
+                            if actual.has_popped(slot) {
+                                return Ok(actual);
+                            }
+                            curr_read_head = actual;
                         }
                         state.unconsumed_waiter = true;
                     }
@@ -896,13 +907,17 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> AsyncSender<T> {
         msg: T,
         payload_offset: Option<u32>,
     ) -> Result<u64, zx::Status> {
+        let mut curr_read_head = self.shared.queue.load_read_head(Ordering::Acquire);
         loop {
-            match self.state.try_push_with_payload(&self.shared.queue, msg, payload_offset) {
-                Ok(slot) => return Ok(slot),
-                Err(curr_read_head) => {
-                    self.shared.wait_until_popped(curr_read_head.index()).await?;
-                }
+            if let Some(slot) = self.state.try_push_with_payload(
+                &self.shared.queue,
+                curr_read_head,
+                msg,
+                payload_offset,
+            ) {
+                return Ok(slot);
             }
+            curr_read_head = self.shared.wait_until_popped(curr_read_head.index()).await?;
         }
     }
 
@@ -921,7 +936,7 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> AsyncSender<T> {
         T: Send + Sync + 'static,
     {
         let shared = Arc::clone(&self.shared);
-        async move { shared.wait_until_popped(slot).await }
+        async move { shared.wait_until_popped(slot).await.map(|_| ()) }
     }
 
     /// Reserves a payload buffer in the VMO. Yields to the executor if there is insufficient
@@ -934,13 +949,12 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> AsyncSender<T> {
         if !self.state.allocator.is_within_capacity(size, 0) {
             return Err(zx::Status::NO_MEMORY);
         }
+        let mut curr_read_head = self.shared.queue.load_read_head(Ordering::Acquire);
         let offset = loop {
-            match self.state.try_allocate(&self.shared.queue, size, 0) {
-                (Some(offset), _) => break offset,
-                (None, curr_read_head) => {
-                    self.shared.wait_until_popped(curr_read_head.index()).await?;
-                }
+            if let Some(offset) = self.state.try_allocate(curr_read_head, size, 0) {
+                break offset;
             }
+            curr_read_head = self.shared.wait_until_popped(curr_read_head.index()).await?;
         };
 
         // SAFETY: `offset` was allocated by `try_allocate` for `size` bytes.
@@ -3196,7 +3210,9 @@ mod tests {
             // asserted) and simulate an earlier cancelled leader having set `HAS_WAITER` on
             // `slot1`.
             receiver.peek().expect("peek slot0 failed").pop().expect("pop slot0 failed");
-            assert!(sender.shared.queue.try_set_waiter(State(1)));
+            while let Err(actual) = sender.shared.queue.try_set_waiter(State(1)) {
+                assert_eq!(actual.0, 1);
+            }
             state_guard.unconsumed_waiter = true;
         }
 
