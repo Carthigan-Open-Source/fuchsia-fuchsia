@@ -1405,18 +1405,14 @@ impl Catalog {
         }
     }
 
-    /// Returns an iterator over all claimed dependencies where `element_id` is the required
-    /// element, including root dependencies.
-    ///
-    /// Prefer this over `Topology::dependencies_for_required_element`, which only covers the
-    /// topology graph and therefore omits lease targets.
+    /// Returns an iterator over all dependencies in the topology graph where `element_id` is the
+    /// required element, chained with claimed root dependencies on `element_id`.
     fn all_dependencies_for_required_element(
         &self,
         element_id: ElementID,
     ) -> impl Iterator<Item = &Dependency> {
-        self.topology.dependencies_for_required_element(element_id).chain(
-            self.root_deps_by_required_element.get(&element_id).into_iter().flat_map(|d| d.iter()),
-        )
+        self.topology
+            .all_dependencies_for_required_element(element_id, &self.root_deps_by_required_element)
     }
 
     /// Returns the leases with a claim on a dependency that involves the `removed_element_id` that will
@@ -2473,8 +2469,7 @@ mod tests {
                 if active_satisfied {
                     let has_enforced_edge = broker
                         .catalog
-                        .topology
-                        .dependencies_for_required_element(parent_dep.requires.element_id)
+                        .all_dependencies_for_required_element(parent_dep.requires.element_id)
                         .any(|enforced_dep| {
                             enforced_dep
                                 .dependent
@@ -7092,8 +7087,10 @@ mod tests {
                 0
             );
             // The dependency of the other element is not affected.
-            let topology = &broker.catalog.topology;
-            assert_eq!(topology.dependencies_for_required_element(element_b).count(), 1 - index);
+            assert_eq!(
+                broker.catalog.all_dependencies_for_required_element(element_b).count(),
+                1 - index
+            );
         }
         let topology = &broker.catalog.topology;
         assert!(topology.get_removable_dependencies_for_required_element(element_b).is_empty());
