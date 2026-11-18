@@ -66,9 +66,7 @@ foreach(test_type, test_types) {
               tags = [ "stress-tests" ]
             },
             {
-              dimensions = {
-                device_type = "Vim3"
-              }
+              dimensions = vim3_env.dimensions
               tags = [ "stress-tests" ]
             },
           ]
