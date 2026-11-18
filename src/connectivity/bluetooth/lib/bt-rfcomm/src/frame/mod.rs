@@ -105,7 +105,7 @@ impl Encodable for UserData {
         if buf.len() < self.encoded_len() {
             return Err(FrameParseError::BufferTooSmall);
         }
-        buf.copy_from_slice(&self.information);
+        buf[..self.encoded_len()].copy_from_slice(&self.information);
         Ok(())
     }
 }
@@ -319,19 +319,14 @@ impl Frame {
         let mut header_size = 2 + if is_two_octet_length { 2 } else { 1 };
         let mut credits = None;
         if frame_type.has_credit_octet(credit_based_flow, poll_final, dlci) {
-            if buf.len() < header_size {
-                return Err(FrameParseError::BufferTooSmall);
-            }
-            credits = Some(buf[header_size]);
+            let credit_octet = *buf.get(header_size).ok_or(FrameParseError::BufferTooSmall)?;
+            credits = Some(credit_octet);
             header_size += 1;
         }
 
         // Check the FCS before parsing the body of the packet.
         let fcs_index = header_size + usize::from(length);
-        if buf.len() <= fcs_index {
-            return Err(FrameParseError::BufferTooSmall);
-        }
-        let fcs = buf[fcs_index];
+        let fcs = *buf.get(fcs_index).ok_or(FrameParseError::BufferTooSmall)?;
         if !verify_fcs(fcs, &buf[..frame_type.fcs_octets()]) {
             return Err(FrameParseError::FCSCheckFailed);
         }
@@ -1105,5 +1100,34 @@ mod tests {
         };
         let mut buf = vec![0; frame.encoded_len()];
         assert_matches!(frame.encode(&mut buf[..]), Err(FrameParseError::FrameTooLarge(32768)));
+    }
+
+    #[test]
+    fn parse_four_byte_two_octet_length_uih_with_credits_returns_buffer_too_small() {
+        let crashing_inputs: [&[u8]; 3] = [
+            // Minimal crafted packet: DLCI=2, C/R=0, EA=0, UIH P/F=1, 2-octet length = 0.
+            &[0x08, 0xFF, 0x00, 0x00],
+            // Spec-like crafted packet: DLCI=2, C/R=1, EA=1, UIH P/F=1, 2-octet length = 0.
+            &[0x0B, 0xFF, 0x00, 0x00],
+            // Upper edge: DLCI=61, C/R=1, EA=1, UIH P/F=1, 2-octet max length = 32767.
+            &[0xF7, 0xFF, 0xFE, 0xFF],
+        ];
+        for role in [Role::Initiator, Role::Responder] {
+            for input in crashing_inputs {
+                assert_matches!(
+                    Frame::parse(role, /* credit_based_flow= */ true, input),
+                    Err(FrameParseError::BufferTooSmall)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn encode_user_data_oversized_buffer_preserves_trailing_bytes() {
+        const SENTINEL: u8 = 0xAA;
+        let data = UserData { information: vec![0x01, 0x02, 0x03] };
+        let mut buf = [SENTINEL; 6];
+        assert!(data.encode(&mut buf).is_ok());
+        assert_eq!(buf, [0x01, 0x02, 0x03, SENTINEL, SENTINEL, SENTINEL]);
     }
 }
