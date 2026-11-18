@@ -4,8 +4,9 @@ Revision: 66da97b9420113c1cab4ca567b4f4d6f2aa2178c
 Upstream Revision: https://boringssl.googlesource.com/boringssl/+/66da97b9420113c1cab4ca567b4f4d6f2aa2178c/
 Security Critical: yes
 
+License: Apache-2.0, BSD-3-Clause, ISC
 License File: src/LICENSE
-  License: BSD-3-Clause, Copyright, ISC, MIT, Misc, OpenSSL
+Generated Notice File: NOTICE.fuchsia
 
 Description:
   A fork of OpenSSL, as described at https://www.imperialviolet.org/2014/06/20/boringssl.html

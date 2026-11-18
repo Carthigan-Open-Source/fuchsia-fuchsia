@@ -9,7 +9,6 @@
                     "build/secondary/third_party/gflags",
                     "build/secondary/third_party/ogg",
                     "third_party",
-                    "third_party/github.com/jd/tenacity",
                     "third_party/network-conformance/vendor"
                 ]
             }
