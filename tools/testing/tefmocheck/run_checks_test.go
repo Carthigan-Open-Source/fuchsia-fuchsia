@@ -182,6 +182,7 @@ func TestRunChecks(t *testing.T) {
 				},
 			},
 			wantFailureMode: &runtests.FailureModeSummary{
+				Name:   trueCheck.Name(),
 				Result: runtests.FailureModeFail,
 				Failures: []runtests.CheckFailure{
 					{
@@ -209,6 +210,7 @@ func TestRunChecks(t *testing.T) {
 				},
 			},
 			wantFailureMode: &runtests.FailureModeSummary{
+				Name:     infraFailCheck.Name(),
 				Category: runtests.CategoryInfra,
 				Result:   runtests.FailureModeFail,
 				Infra:    nil,
@@ -248,6 +250,7 @@ func TestRunChecks(t *testing.T) {
 				},
 			},
 			wantFailureMode: &runtests.FailureModeSummary{
+				Name:     systemOrTestFatalCheck.Name(),
 				Category: runtests.CategorySystemOrTest,
 				Result:   runtests.FailureModeFail,
 				Failures: []runtests.CheckFailure{
@@ -255,6 +258,7 @@ func TestRunChecks(t *testing.T) {
 						Name:        infraFlakeCheck.Name(),
 						Result:      runtests.FailureModeFlaky,
 						Category:    runtests.CategoryInfra,
+						Infra:       &runtests.InfraDetails{Domain: runtests.InfraDomainTools},
 						OutputFiles: []string{debugPathForCheck(infraFlakeCheck)},
 					},
 					{
@@ -306,6 +310,7 @@ func TestRunChecks(t *testing.T) {
 				},
 			},
 			wantFailureMode: &runtests.FailureModeSummary{
+				Name:     infraOrSystemFlakeCheck.Name(),
 				Category: runtests.CategoryInfraOrSystem,
 				Result:   runtests.FailureModeFlaky,
 				Failures: []runtests.CheckFailure{
@@ -344,6 +349,7 @@ func TestRunChecks(t *testing.T) {
 				},
 			},
 			wantFailureMode: &runtests.FailureModeSummary{
+				Name:     infraDomainCheck.Name(),
 				Category: runtests.CategoryInfra,
 				Result:   runtests.FailureModeFail,
 				Infra: &runtests.InfraDetails{
@@ -355,7 +361,10 @@ func TestRunChecks(t *testing.T) {
 						Result:         runtests.FailureModeFail,
 						FailureMessage: "invalid boot config",
 						Category:       runtests.CategoryInfra,
-						OutputFiles:    []string{debugPathForCheck(infraDomainCheck)},
+						Infra: &runtests.InfraDetails{
+							Domain: runtests.InfraDomainEnvironment,
+						},
+						OutputFiles: []string{debugPathForCheck(infraDomainCheck)},
 					},
 				},
 			},
@@ -847,6 +856,7 @@ func TestRunChecks_GlobalEnrichment(t *testing.T) {
 		t.Errorf("RunChecks() returned top-level tests %+v, want only %q", got, checkTestNamePrefix+check1.Name())
 	}
 	wantFailureMode := &runtests.FailureModeSummary{
+		Name:   check1.Name(),
 		Result: runtests.FailureModeFail,
 		Failures: []runtests.CheckFailure{
 			{
@@ -1065,6 +1075,7 @@ func TestRunChecks_Exoneration(t *testing.T) {
 			t.Fatalf("RunChecks() returned %+v, want only %q", got, checkTestNamePrefix+nonExonerationCheck.Name())
 		}
 		wantFailureMode := &runtests.FailureModeSummary{
+			Name:   nonExonerationCheck.Name(),
 			Result: runtests.FailureModeFail,
 			Failures: []runtests.CheckFailure{
 				{

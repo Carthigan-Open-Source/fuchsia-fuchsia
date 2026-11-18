@@ -89,7 +89,7 @@ func RunChecks(checks []FailureModeCheck, to *TestingOutputs, outputsDir string)
 	var checkFailures []runtests.CheckFailure
 	var fatalCheck FailureModeCheck
 	var highestFlakeCategory runtests.FailureCategory
-	var primaryFlakeInfraCheck FailureModeCheck
+	var primaryFlakeCheck FailureModeCheck
 	reachedFailure := false
 	for _, check := range checks {
 		if failed := check.Check(to); !failed {
@@ -249,20 +249,25 @@ func RunChecks(checks []FailureModeCheck, to *TestingOutputs, outputsDir string)
 		if check.IsFlake() {
 			checkResult = runtests.FailureModeFlaky
 		}
+		var infraDetails *runtests.InfraDetails
+		if cat == runtests.CategoryInfra && check.InfraDomain() != "" {
+			infraDetails = &runtests.InfraDetails{
+				Domain: check.InfraDomain(),
+			}
+		}
 		checkFailures = append(checkFailures, runtests.CheckFailure{
 			Name:           check.Name(),
 			Result:         checkResult,
 			FailureMessage: strings.TrimSpace(check.FailureReason()),
 			OutputFiles:    slices.Clone(testDetails.OutputFiles),
 			Category:       cat,
+			Infra:          infraDetails,
 		})
 		checkTests = append(checkTests, testDetails)
 		if check.IsFlake() {
-			if categoryRank(cat) > categoryRank(highestFlakeCategory) {
+			if primaryFlakeCheck == nil || categoryRank(cat) > categoryRank(highestFlakeCategory) {
 				highestFlakeCategory = cat
-				if cat == runtests.CategoryInfra {
-					primaryFlakeInfraCheck = check
-				}
+				primaryFlakeCheck = check
 			}
 			checkTests = append(checkTests, runtests.TestDetails{
 				Name:                 checkTestNamePrefix + check.Name(),
@@ -294,6 +299,7 @@ func RunChecks(checks []FailureModeCheck, to *TestingOutputs, outputsDir string)
 	// earlier non-fatal flakes cannot reclassify a real failure. Category
 	// precedence only applies when every matched check was a flake.
 	if fatalCheck != nil {
+		failureMode.Name = fatalCheck.Name()
 		failureMode.Result = runtests.FailureModeFail
 		failureMode.Category = effectiveCategory(fatalCheck)
 		if failureMode.Category == runtests.CategoryInfra && fatalCheck.InfraDomain() != "" {
@@ -302,11 +308,14 @@ func RunChecks(checks []FailureModeCheck, to *TestingOutputs, outputsDir string)
 			}
 		}
 	} else {
+		if primaryFlakeCheck != nil {
+			failureMode.Name = primaryFlakeCheck.Name()
+		}
 		failureMode.Result = runtests.FailureModeFlaky
 		failureMode.Category = highestFlakeCategory
-		if failureMode.Category == runtests.CategoryInfra && primaryFlakeInfraCheck != nil && primaryFlakeInfraCheck.InfraDomain() != "" {
+		if failureMode.Category == runtests.CategoryInfra && primaryFlakeCheck != nil && primaryFlakeCheck.InfraDomain() != "" {
 			failureMode.Infra = &runtests.InfraDetails{
-				Domain: primaryFlakeInfraCheck.InfraDomain(),
+				Domain: primaryFlakeCheck.InfraDomain(),
 			}
 		}
 	}

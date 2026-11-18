@@ -140,6 +140,7 @@ func TestFailureModeSummarySerialization(t *testing.T) {
 	infraSummary := TestSummary{
 		Tests: []TestDetails{},
 		FailureMode: &FailureModeSummary{
+			Name:     "task_state/BOT_DIED",
 			Category: CategoryInfra,
 			Result:   FailureModeFail,
 			Infra:    &InfraDetails{Domain: InfraDomainTools},
@@ -148,6 +149,7 @@ func TestFailureModeSummarySerialization(t *testing.T) {
 					Name:     "task_state/BOT_DIED",
 					Result:   FailureModeFail,
 					Category: CategoryInfra,
+					Infra:    &InfraDetails{Domain: InfraDomainTools},
 				},
 				{
 					Name:   "generic_check",
@@ -167,6 +169,7 @@ func TestFailureModeSummarySerialization(t *testing.T) {
 	wantInfra := map[string]any{
 		"tests": []any{},
 		"failure_mode": map[string]any{
+			"name":     "task_state/BOT_DIED",
 			"category": string(CategoryInfra),
 			"result":   string(FailureModeFail),
 			"infra": map[string]any{
@@ -177,6 +180,9 @@ func TestFailureModeSummarySerialization(t *testing.T) {
 					"name":     "task_state/BOT_DIED",
 					"result":   string(FailureModeFail),
 					"category": string(CategoryInfra),
+					"infra": map[string]any{
+						"domain": string(InfraDomainTools),
+					},
 				},
 				map[string]any{
 					"name":   "generic_check",

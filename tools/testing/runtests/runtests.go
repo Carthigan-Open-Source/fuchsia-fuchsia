@@ -110,12 +110,14 @@ type CheckFailure struct {
 	FailureMessage string            `json:"failure_message,omitempty"`
 	OutputFiles    []string          `json:"output_files,omitempty"`
 	Category       FailureCategory   `json:"category,omitempty"`
+	Infra          *InfraDetails     `json:"infra,omitempty"`
 }
 
 // FailureModeSummary aggregates shard-level failure modes detected by
 // tefmocheck so recipes can classify task failures without parsing synthetic
 // test entries out of Tests.
 type FailureModeSummary struct {
+	Name     string            `json:"name,omitempty"`
 	Category FailureCategory   `json:"category,omitempty"`
 	Result   FailureModeResult `json:"result"`
 	Infra    *InfraDetails     `json:"infra,omitempty"`
