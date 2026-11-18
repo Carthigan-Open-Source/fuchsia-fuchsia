@@ -12,7 +12,11 @@ if (is_host) {
 
     environments = [
       nuc11_env,
-      astro_env,
+      {
+        dimensions = {
+          device_type = "Astro"
+        }
+      },
     ]
 
     # Runs on "main" builders (try and ci) in QEMU environments, but only on

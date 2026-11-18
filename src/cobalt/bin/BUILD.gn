@@ -193,11 +193,15 @@ fuchsia_test_package("cobalt_tests_do_not_run_manually") {
     # whose output is inspected.
     environments = [
       {
-        dimensions = nelson_env.dimensions
+        dimensions = {
+          device_type = "Nelson"
+        }
         tags = [ "cobalt-prober" ]
       },
       {
-        dimensions = nuc11_env.dimensions
+        dimensions = {
+          device_type = "Intel NUC Kit NUC11TNHv5"
+        }
         tags = [ "cobalt-prober" ]
       },
     ]

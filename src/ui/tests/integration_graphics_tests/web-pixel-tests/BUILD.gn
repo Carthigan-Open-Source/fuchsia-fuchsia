@@ -66,8 +66,12 @@ fuchsia_test_package("web_runner_pixel_test") {
       max_severity = "ERROR"
     }
     environments = [
-      # Ensure the device has Vulkan.
-      aemu_env,
+      {
+        dimensions = {
+          # Ensure the device has Vulkan.
+          device_type = "AEMU"
+        }
+      },
     ]
   }
 }

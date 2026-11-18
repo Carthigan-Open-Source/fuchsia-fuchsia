@@ -104,11 +104,15 @@ if (is_linux) {
     environments = [
       # These are disabled on NUCs to preserve hardware capacity.
       #{
-      #  dimensions = nuc11_env.dimensions
+      #  dimensions = {
+      #    device_type = "Intel NUC Kit NUC11TNHv5"
+      #  }
       #  tags = [ "e2e-isolated" ]
       #},
       {
-        dimensions = gce_env.dimensions
+        dimensions = {
+          device_type = "GCE"
+        }
         tags = [ "e2e-isolated" ]
       },
     ]
@@ -120,7 +124,9 @@ if (is_linux) {
   system_test_recovery_suite("workstation-release-recovery") {
     environments = [
       {
-        dimensions = nuc11_env.dimensions
+        dimensions = {
+          device_type = "Intel NUC Kit NUC11TNHv5"
+        }
         tags = [ "e2e-isolated-recovery" ]
       },
     ]
@@ -132,7 +138,9 @@ if (is_linux) {
   system_test_reboot_suite("workstation-release-reboot-longevity") {
     environments = [
       {
-        dimensions = nuc11_env.dimensions
+        dimensions = {
+          device_type = "Intel NUC Kit NUC11TNHv5"
+        }
         tags = [ "e2e-isolated-longevity" ]
       },
     ]
@@ -148,11 +156,15 @@ if (is_linux) {
     environments = [
       # These are disabled on NUCs to preserve hardware capacity.
       #{
-      #  dimensions = nuc11_env.dimensions
+      #  dimensions = {
+      #    device_type = "Intel NUC Kit NUC11TNHv5"
+      #  }
       #  tags = [ "e2e-isolated" ]
       #},
       {
-        dimensions = gce_env.dimensions
+        dimensions = {
+          device_type = "GCE"
+        }
         tags = [ "e2e-isolated" ]
       },
     ]
@@ -170,7 +182,9 @@ if (is_linux) {
 
     environments = [
       {
-        dimensions = nuc11_env.dimensions
+        dimensions = {
+          device_type = "Intel NUC Kit NUC11TNHv5"
+        }
         tags = [ "e2e-isolated-longevity" ]
       },
     ]
@@ -186,7 +200,9 @@ if (is_linux) {
     installer = "omaha"
     environments = [
       {
-        dimensions = nuc11_env.dimensions
+        dimensions = {
+          device_type = "Intel NUC Kit NUC11TNHv5"
+        }
         tags = [ "e2e-isolated-omaha" ]
       },
     ]

@@ -33,7 +33,9 @@ fuchsia_unittest_package("usb-hci-test-package") {
   test_specs = {
     environments = [
       {
-        dimensions = nuc11_env.dimensions
+        dimensions = {
+          device_type = "Intel NUC Kit NUC11TNHv5"
+        }
         tags = [ "usb-compliance-tests" ]
       },
     ]

@@ -540,8 +540,12 @@ template("generate_touch-test-suite") {
         max_severity = "ERROR"
       }
       environments = [
-        # Ensure the device has Vulkan.
-        aemu_env,
+        {
+          dimensions = {
+            # Ensure the device has Vulkan.
+            device_type = "AEMU"
+          }
+        },
       ]
     }
   }
@@ -567,8 +571,12 @@ template("generate_mouse-test-suite") {
         max_severity = "ERROR"
       }
       environments = [
-        # Ensure the device has Vulkan.
-        aemu_env,
+        {
+          dimensions = {
+            # Ensure the device has Vulkan.
+            device_type = "AEMU"
+          }
+        },
       ]
     }
   }
@@ -595,8 +603,12 @@ template("generate_key-test-suite") {
         max_severity = "ERROR"
       }
       environments = [
-        # Ensure the device has Vulkan.
-        aemu_env,
+        {
+          dimensions = {
+            # Ensure the device has Vulkan.
+            device_type = "AEMU"
+          }
+        },
       ]
     }
   }
@@ -622,8 +634,12 @@ template("generate_focus-test-suite") {
         max_severity = "ERROR"
       }
       environments = [
-        # Ensure the device has Vulkan.
-        aemu_env,
+        {
+          dimensions = {
+            # Ensure the device has Vulkan.
+            device_type = "AEMU"
+          }
+        },
       ]
     }
   }
@@ -649,8 +665,12 @@ template("generate_media-button-test-suite") {
         max_severity = "ERROR"
       }
       environments = [
-        # Ensure the device has Vulkan.
-        aemu_env,
+        {
+          dimensions = {
+            # Ensure the device has Vulkan.
+            device_type = "AEMU"
+          }
+        },
       ]
     }
   }

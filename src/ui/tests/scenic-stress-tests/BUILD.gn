@@ -76,7 +76,9 @@ fuchsia_unittest_package("scenic-stress-test-flatland") {
     }
     environments = [
       {
-        dimensions = aemu_env.dimensions
+        dimensions = {
+          device_type = "AEMU"
+        }
         tags = [ "stress-tests" ]
       },
     ]
@@ -98,7 +100,13 @@ fuchsia_unittest_package("scenic-stress-test-flatland-short") {
     log_settings = {
       max_severity = "ERROR"
     }
-    environments = [ aemu_env ]
+    environments = [
+      {
+        dimensions = {
+          device_type = "AEMU"
+        }
+      },
+    ]
   }
   test_type = "vulkan"
 }

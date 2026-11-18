@@ -90,8 +90,12 @@ fuchsia_test_package("flatland-a11y-view-test") {
       max_severity = "ERROR"
     }
     environments = [
-      # Ensure the device has Vulkan.
-      aemu_env,
+      {
+        dimensions = {
+          # Ensure the device has Vulkan.
+          device_type = "AEMU"
+        }
+      },
     ]
   }
 }
@@ -134,8 +138,12 @@ fuchsia_test_package("flatland-scene-integration-test") {
       max_severity = "ERROR"
     }
     environments = [
-      # Ensure the device has Vulkan.
-      aemu_env,
+      {
+        dimensions = {
+          # Ensure the device has Vulkan.
+          device_type = "AEMU"
+        }
+      },
     ]
   }
 }

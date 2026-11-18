@@ -78,8 +78,12 @@ fuchsia_test_package("factory-reset-handler-test") {
   ]
   test_specs = {
     environments = [
-      # Ensure the device has Vulkan.
-      aemu_env,
+      {
+        dimensions = {
+          # Ensure the device has Vulkan.
+          device_type = "AEMU"
+        }
+      },
     ]
 
     # Scene Manager variant emits errors from failing to connecting to

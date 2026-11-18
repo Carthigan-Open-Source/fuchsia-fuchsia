@@ -80,8 +80,12 @@ fuchsia_test_package("touch-input-test") {
       max_severity = "ERROR"
     }
     environments = [
-      # Ensure the device has Vulkan.
-      aemu_env,
+      {
+        dimensions = {
+          # Ensure the device has Vulkan.
+          device_type = "AEMU"
+        }
+      },
     ]
   }
 }
@@ -132,8 +136,12 @@ fuchsia_test_package("pointerinjector-config-test") {
       max_severity = "ERROR"
     }
     environments = [
-      # Ensure the device has Vulkan.
-      aemu_env,
+      {
+        dimensions = {
+          # Ensure the device has Vulkan.
+          device_type = "AEMU"
+        }
+      },
     ]
   }
 }

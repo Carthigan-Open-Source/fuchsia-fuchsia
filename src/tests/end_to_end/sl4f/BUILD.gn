@@ -36,7 +36,9 @@ dart_test("sl4f_test") {
 
     # The astro environment has tags as it is still to be run on an FYI builder.
     {
-      dimensions = astro_env.dimensions
+      dimensions = {
+        device_type = "Astro"
+      }
       tags = [ "e2e-fyi" ]
     },
   ]
@@ -58,7 +60,9 @@ dart_test("sl4f_test_astro_only") {
   environments = [
     # The astro environment has tags as it is still to be run on an FYI builder.
     {
-      dimensions = astro_env.dimensions
+      dimensions = {
+        device_type = "Astro"
+      }
       tags = [ "e2e-fyi" ]
     },
   ]

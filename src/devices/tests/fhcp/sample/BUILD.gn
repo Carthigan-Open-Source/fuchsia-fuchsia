@@ -33,7 +33,9 @@ fhcp_test_package("fhcp-sample-touchpad-test") {
   test_specs = {
     environments = [
       {
-        dimensions = aemu_env.dimensions
+        dimensions = {
+          device_type = "AEMU"
+        }
         tags = [ "fhcp-automated" ]
       },
     ]
@@ -52,11 +54,15 @@ fhcp_test_package("fhcp-sample-camera-test") {
   test_specs = {
     environments = [
       {
-        dimensions = aemu_env.dimensions
+        dimensions = {
+          device_type = "AEMU"
+        }
         tags = [ "fhcp-automated" ]
       },
       {
-        dimensions = nuc11_env.dimensions
+        dimensions = {
+          device_type = "Intel NUC Kit NUC11TNHv5"
+        }
         tags = [ "fhcp-automated" ]
       },
     ]
@@ -75,11 +81,15 @@ fhcp_test_package("fhcp-sample-misc-test") {
   test_specs = {
     environments = [
       {
-        dimensions = aemu_env.dimensions
+        dimensions = {
+          device_type = "AEMU"
+        }
         tags = [ "fhcp-automated" ]
       },
       {
-        dimensions = nuc11_env.dimensions
+        dimensions = {
+          device_type = "Intel NUC Kit NUC11TNHv5"
+        }
         tags = [ "fhcp-automated" ]
       },
     ]
@@ -98,11 +108,15 @@ fhcp_test_package("fhcp-sample-misc-manual-test") {
   test_specs = {
     environments = [
       {
-        dimensions = aemu_env.dimensions
+        dimensions = {
+          device_type = "AEMU"
+        }
         tags = [ "fhcp-manual" ]
       },
       {
-        dimensions = nuc11_env.dimensions
+        dimensions = {
+          device_type = "Intel NUC Kit NUC11TNHv5"
+        }
         tags = [ "fhcp-manual" ]
       },
     ]

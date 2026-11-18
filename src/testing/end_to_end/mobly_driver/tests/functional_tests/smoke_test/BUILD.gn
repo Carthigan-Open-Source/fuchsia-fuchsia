@@ -14,5 +14,11 @@ python_mobly_test("smoke_test") {
   params_source = "params.yaml"
 
   # Used for infra Swarming bot allocation.
-  environments = [ aemu_env ]
+  environments = [
+    {
+      dimensions = {
+        device_type = "AEMU"
+      }
+    },
+  ]
 }
