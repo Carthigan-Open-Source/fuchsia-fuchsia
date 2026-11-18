@@ -59,13 +59,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/developer/adb/bin/adb/BUILD.bazel",
-            "targets": [
-                "adb-test-bin"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "src/developer/debug/zxdb/client/BUILD.bazel",
             "targets": [
                 "client"
@@ -83,13 +76,6 @@
             "path": "src/developer/ffx/plugins/assembly/BUILD.bazel",
             "targets": [
                 "ffx_assembly"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
-            "path": "src/developer/process_explorer/tests/BUILD.bazel",
-            "targets": [
-                "integration_test"
             ]
         },
         {
@@ -258,13 +244,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/memory/thrasher/BUILD.bazel",
-            "targets": [
-                "thrasher_test"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "src/security/bin/kms/BUILD.bazel",
             "targets": [
                 "bin"
@@ -318,13 +297,6 @@
             "path": "src/storage/fxfs/unicode/BUILD.bazel",
             "targets": [
                 "fxfs_unicode_test"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
-            "path": "src/storage/lib/ramdevice_client/cpp/BUILD.bazel",
-            "targets": [
-                "ramdevice-client-test"
             ]
         },
         {
@@ -406,13 +378,6 @@
             "path": "src/testing/end_to_end/honeydew/honeydew/affordances/ui/screenshot/tests/unit_tests/resources/BUILD.bazel",
             "targets": [
                 "resources"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
-            "path": "src/ui/scenic/lib/flatland/testing/BUILD.bazel",
-            "targets": [
-                "build_display_realm"
             ]
         },
         {

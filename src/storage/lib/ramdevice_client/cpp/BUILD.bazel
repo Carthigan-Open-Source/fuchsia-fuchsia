@@ -101,8 +101,6 @@ fx_cc_library(
         # <ramdevice-client/ramnand.h> has #include
         # <fidl/fuchsia.hardware.nand/cpp/wire.h>
         "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
-        # Bazel depends on cpp_library, but GN expects the cpp group alias.
-        "//sdk/lib/sys/component/cpp/testing:cpp_library",  # @bazel2gn:path_overwrite://sdk/lib/sys/component/cpp/testing:cpp
         "//zircon/system/ulib/fbl",
     ],
     alwayslink = True,

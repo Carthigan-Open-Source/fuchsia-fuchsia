@@ -47,7 +47,7 @@ cc_test_executable("integration_test") {
     "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
     "//sdk/fidl/fuchsia.process.explorer:fuchsia.process.explorer_cpp",
     "//sdk/lib/fdio",
-    "//sdk/lib/sys/component/cpp/testing:cpp",
+    "//sdk/lib/sys/component/cpp/testing:cpp_library",
     "//src/developer/process_explorer:lib",
     "//src/lib/fsl",
     "//src/lib/fxl/test:gtest_main",
@@ -75,7 +75,10 @@ fuchsia_test_component("process_explorer_integration_test") {
 fuchsia_test_package("process_explorer_integration_tests_package") {
   package_name = "process_explorer_integration_tests-gn"
   test_components = [ ":process_explorer_integration_test" ]
-  deps = [ "//src/developer/process_explorer:process_explorer_component" ]
+  deps = [
+    "//src/developer/process_explorer:process_explorer_component",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+  ]
 }
 
 cc_test_executable("process_explorer_unittest") {

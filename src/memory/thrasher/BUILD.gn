@@ -35,6 +35,7 @@ fuchsia_unittest_package("thrasher_tests") {
     ":thrasher_test_packaged",
     ":thrasher_test_resources",
     ":thrasher_unmappable_dir_resource",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
   ]
 }
 
@@ -159,7 +160,7 @@ if (is_fuchsia) {
       "//sdk/lib/component/incoming/cpp",
       "//sdk/lib/fidl/cpp",
       "//sdk/lib/fidl/cpp/wire",
-      "//sdk/lib/sys/component/cpp/testing:cpp",
+      "//sdk/lib/sys/component/cpp/testing:cpp_library",
       "//sdk/lib/sys/cpp/testing:cpp",
       "//sdk/lib/syslog/cpp",
       "//src/lib/fxl/test:gtest_main",

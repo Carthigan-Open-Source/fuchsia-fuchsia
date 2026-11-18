@@ -95,7 +95,7 @@ if (is_fuchsia) {
     deps = [
       ":common",
       "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_hlcpp",
-      "//sdk/lib/sys/component/cpp/testing:cpp",
+      "//sdk/lib/sys/component/cpp/testing:cpp_library",
       "//src/lib/fxl/test:gtest_main",
       "//src/lib/testing/loop_fixture",
       "//third_party/googletest:gtest",
@@ -128,4 +128,5 @@ fuchsia_test_component("adb-test-component") {
 fuchsia_test_package("adb-test") {
   package_name = "adb-test-gn"
   test_components = [ ":adb-test-component" ]
+  deps = [ "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component" ]
 }

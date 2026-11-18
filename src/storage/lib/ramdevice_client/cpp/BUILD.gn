@@ -106,7 +106,6 @@ if (is_fuchsia) {
       ":ramdevice-client",
       "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
       "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
-      "//sdk/lib/sys/component/cpp/testing:cpp",
       "//zircon/system/ulib/fbl",
     ]
   }

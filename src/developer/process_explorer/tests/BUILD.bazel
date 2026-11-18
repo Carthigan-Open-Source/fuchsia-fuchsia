@@ -51,8 +51,7 @@ fx_cc_test_binary(
         "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
         "//sdk/fidl/fuchsia.process.explorer:fuchsia.process.explorer_cpp",
         "//sdk/lib/fdio",
-        # Bazel depends on cpp_library, while GN expects the cpp umbrella group.
-        "//sdk/lib/sys/component/cpp/testing:cpp_library",  # @bazel2gn:path_overwrite://sdk/lib/sys/component/cpp/testing:cpp
+        "//sdk/lib/sys/component/cpp/testing:cpp_library",
         "//src/developer/process_explorer:lib",
         "//src/lib/fsl",
         "//src/lib/fxl/test:gtest_main",
@@ -95,9 +94,7 @@ fx_package(
     testonly = True,
     components = [
         "//src/developer/process_explorer:process_explorer_component",
-        # In GN, realm_builder_server_component is pulled in transitively via
-        # //sdk/lib/sys/component/cpp/testing:cpp.
-        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",  # @bazel2gn:skip
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
     ],
     test_components = [":process_explorer_integration_test"],
 )

@@ -17,10 +17,10 @@ fx_cc_library(
     ],
     deps = [
         "//examples/diagnostics/inspect/codelab/fidl:fuchsia.examples.inspect_hlcpp",
-        # TODO(https://fxbug.dev/570694755): Drop the path_overwrite once
-        # //sdk/lib/sys/component/cpp/testing:cpp migrates to Bazel. In GN,
-        # :cpp is a group that forwards :cpp_library alongside RealmBuilder
-        # component and sanitizer deps for GN integration tests.
+        # TODO(https://fxbug.dev/570694755): Drop the path_overwrite once GN
+        # test packages list realm_builder_server_component directly. In GN,
+        # :cpp is a group that forwards :cpp_library alongside the RealmBuilder
+        # server component and shard includes for GN integration tests.
         "//sdk/lib/sys/component/cpp/testing:cpp_library",  # @bazel2gn:path_overwrite://sdk/lib/sys/component/cpp/testing:cpp
         "//src/lib/testing/loop_fixture",
     ],

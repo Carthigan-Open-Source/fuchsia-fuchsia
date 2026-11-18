@@ -117,10 +117,7 @@ fx_cc_test_binary(
     deps = [
         ":common",
         "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_hlcpp",
-        # TODO(https://fxbug.dev/570694755): Drop path_overwrite (tracked under
-        # https://fxbug.dev/584376026) once :cpp migrates; GN's :cpp group adds
-        # suppress-asan-container-overflow and realm_builder_server_component.
-        "//sdk/lib/sys/component/cpp/testing:cpp_library",  # @bazel2gn:path_overwrite://sdk/lib/sys/component/cpp/testing:cpp
+        "//sdk/lib/sys/component/cpp/testing:cpp_library",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
         "//zircon/system/ulib/fbl",
@@ -158,9 +155,6 @@ fx_test_component(
 fx_package(
     name = "adb-test",
     testonly = True,
-    # In GN, realm_builder_server_component is pulled in transitively via
-    # //sdk/lib/sys/component/cpp/testing:cpp.
-    # @bazel2gn:skip
     components = [
         "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
     ],

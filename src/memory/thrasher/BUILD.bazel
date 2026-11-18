@@ -110,8 +110,7 @@ fx_cc_test_binary(
         "//sdk/lib/component/incoming/cpp",
         "//sdk/lib/fidl/cpp",
         "//sdk/lib/fidl/cpp/wire",
-        # Bazel depends on cpp_library, while GN expects the cpp group alias.
-        "//sdk/lib/sys/component/cpp/testing:cpp_library",  # @bazel2gn:path_overwrite://sdk/lib/sys/component/cpp/testing:cpp
+        "//sdk/lib/sys/component/cpp/testing:cpp_library",
         "//sdk/lib/sys/cpp/testing:cpp",
         "//sdk/lib/syslog/cpp",
         "//src/lib/fxl/test:gtest_main",
