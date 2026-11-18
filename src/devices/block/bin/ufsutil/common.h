@@ -17,6 +17,10 @@
 namespace ufsutil {
 using OptionValue = std::variant<uint32_t, std::string>;
 
+// Maximum size of data that can be transferred in a single request.
+// The device driver limits transfer size to 1MiB for performance reasons.
+constexpr uint32_t kMaxTransferSize = 1024 * 1024;
+
 template <typename T>
 bool GetOptionAs(const std::unordered_map<uint32_t, OptionValue>& options, char opt, T& out,
                  std::ostream& err) {

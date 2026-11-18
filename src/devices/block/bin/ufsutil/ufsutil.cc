@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "error-history.h"
 #include "query.h"
 #include "uic.h"
 
@@ -43,6 +44,16 @@ constexpr char kWriteDescUsageMessage[] = QUERY_REQUEST_COMMAND_USAGE_MESSAGE(
     "  [--file=<FILE_PATH>, -f <FILE_PATH>]  (required by the configuration descriptor)\n");
 constexpr char kWriteAttributeUsageMessage[] =
     QUERY_REQUEST_COMMAND_USAGE_MESSAGE("write-attr", "  [--value=<NUM>, -v <NUM>]\n");
+constexpr char kErrorHistoryUsageMessage[] =
+    "Usage: ufsutil <device> error-history [options]\n"
+    "options:\n"
+    "  [--out-dir=<OUTPUT_DIR>, -o <OUTPUT_DIR>]    (required)\n"
+    "\n"
+    "  Retrieves error history data from the UFS device and saves it to files\n"
+    "  in the specified output directory.\n"
+    "\n"
+    "  Each error history entry will be saved as:\n"
+    "    ufsutil_error_entry_<buffer_id>.bin (buffer_id in hex, e.g. 10)\n";
 constexpr char kDmeGetUsageMessage[] =
     "Usage: ufsutil <device> dme-get [options]\n"
     "options:\n"
@@ -94,6 +105,13 @@ const struct option kWriteDescriptorOptions[] = {
     {.name = nullptr, .has_arg = 0, .flag = nullptr, .val = 0},
 };
 
+const char* kErrorHistoryShortOptions = "ho:";
+const struct option kErrorHistoryLongOptions[] = {
+    {.name = "help", .has_arg = no_argument, .flag = nullptr, .val = 'h'},
+    {.name = "out-dir", .has_arg = required_argument, .flag = nullptr, .val = 'o'},
+    {.name = nullptr, .has_arg = 0, .flag = nullptr, .val = 0},
+};
+
 const char* kDmeGetShortOptions = "hi:s:p";
 const struct option kDmeGetLongOptions[] = {
     {.name = "help", .has_arg = no_argument, .flag = nullptr, .val = 'h'},
@@ -122,6 +140,7 @@ enum class UfsCommand : uint8_t {
   TOGGLE_FLAG,
   READ_ATTR,
   WRITE_ATTR,
+  ERROR_HISTORY,
   DME_GET,
   DME_SET,
 };
@@ -194,6 +213,7 @@ zx::result<std::optional<ParsedCommand>> ParseCommand(int argc, char** argv, std
         out << cmd->second.description << "\n" << cmd->second.helpMessage;
         return zx::ok(std::nullopt);
       case 'f':
+      case 'o':
         result.options[opt] = optarg;
         break;
       case 't':
@@ -295,6 +315,14 @@ void Initialize() {
                    .short_opts = kWriteAttributeShortOptions,
                    .handler = HandleWriteAttribute,
                    .helpMessage = kWriteAttributeUsageMessage});
+  registerCommand(
+      "error-history",
+      {.command_type = UfsCommand::ERROR_HISTORY,
+       .description = "Retrieve the error history directory and data of the UFS device.\n",
+       .long_opts = kErrorHistoryLongOptions,
+       .short_opts = kErrorHistoryShortOptions,
+       .handler = HandleErrorHistory,
+       .helpMessage = kErrorHistoryUsageMessage});
   registerCommand(
       "dme-get",
       {.command_type = UfsCommand::DME_GET,

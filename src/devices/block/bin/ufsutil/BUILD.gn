@@ -43,6 +43,8 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 executable("ufsutil") {
   sources = [
     "common.h",
+    "error-history.cc",
+    "error-history.h",
     "main.cc",
     "query.cc",
     "query.h",
@@ -55,6 +57,7 @@ executable("ufsutil") {
     "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
     "//sdk/lib/component/incoming/cpp",
     "//src/lib/files",
+    "//zircon/system/ulib/fzl",
     "//zircon/third_party/ulib/safemath",
   ]
 }
@@ -62,6 +65,8 @@ executable("ufsutil") {
 cc_test_executable("ufsutil-test-bin") {
   sources = [
     "common.h",
+    "error-history.cc",
+    "error-history.h",
     "query.cc",
     "query.h",
     "ufsutil-test.cc",
@@ -78,9 +83,11 @@ cc_test_executable("ufsutil-test-bin") {
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/component/incoming/cpp",
     "//src/lib/files",
+    "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/zxtest",
     "//zircon/third_party/ulib/safemath",
   ]
+  deps += [ "//src/sys/test_runners:tmp_storage" ]
   testonly = true
   emit_tool_path = false
 }

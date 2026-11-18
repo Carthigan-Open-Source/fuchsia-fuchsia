@@ -4,21 +4,32 @@
 
 #include "ufsutil.h"
 
+#include <endian.h>
 #include <fidl/fuchsia.hardware.ufs/cpp/wire_test_base.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <format>
 #include <initializer_list>
 #include <map>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include <safemath/safe_conversions.h>
 #include <zxtest/zxtest.h>
+
+#include "common.h"
+#include "error-history.h"
+#include "src/lib/files/file.h"
+#include "src/lib/files/path.h"
+#include "src/lib/files/scoped_temp_dir.h"
 
 namespace ufsutil {
 namespace {
@@ -66,6 +77,18 @@ size_t CountFields(std::string_view output, std::string_view name) {
     pos = end + 1;
   }
   return count;
+}
+
+// Fills `buf` with a position-dependent byte pattern.
+void FillTestData(std::vector<uint8_t>& buf) {
+  for (size_t i = 0; i < buf.size(); ++i) {
+    buf[i] = static_cast<uint8_t>(((i * 31) + 7) & 0xFFu);
+  }
+}
+
+// File name that error-history uses for the entry with `buffer_id`.
+std::string EntryFileName(uint8_t buffer_id) {
+  return std::format("ufsutil_error_entry_{:02X}.bin", buffer_id);
 }
 
 }  // namespace
@@ -142,6 +165,72 @@ class UfsUtilTest : public zxtest::Test,
     completer.ReplySuccess();
   }
 
+  void ReadBuffer(::fuchsia_hardware_scsi::wire::ScsiReadBufferRequest* request,
+                  ReadBufferCompleter::Sync& completer) override {
+    ++read_buffer_count_;
+    if (request->mode != fuchsia_hardware_scsi::wire::ReadBufferMode::kErrorHistory) {
+      completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+      return;
+    }
+    // The driver rejects lengths that are not a multiple of 4.
+    if (request->length % 4 != 0) {
+      completer.ReplyError(ZX_ERR_INVALID_ARGS);
+      return;
+    }
+    if (read_buffer_error_ != ZX_OK) {
+      completer.ReplyError(read_buffer_error_);
+      return;
+    }
+
+    if (request->buffer_id == 0) {
+      auto checked_size = safemath::checked_cast<uint16_t>(error_history_entries_.size() *
+                                                           sizeof(ErrorDirectoryEntry));
+      uint16_t checked_length = forced_directory_length_.value_or(checked_size);
+      std::vector<uint8_t> buffer(std::max(checked_length, checked_size) +
+                                  sizeof(ErrorDirectoryHeader));
+      ErrorDirectoryHeader* header = reinterpret_cast<ErrorDirectoryHeader*>(buffer.data());
+      header->directory_length = htobe16(checked_length);
+      std::memcpy(header->vendor_id.data(), "VENDOR01", 8);
+      header->version = 1;
+
+      ErrorDirectoryEntry* raw_entries =
+          reinterpret_cast<ErrorDirectoryEntry*>(buffer.data() + sizeof(ErrorDirectoryHeader));
+      for (size_t i = 0; i < error_history_entries_.size(); ++i) {
+        raw_entries[i].buffer_id = error_history_entries_[i].buffer_id;
+        raw_entries[i].reserved = error_history_entries_[i].reserved;
+        raw_entries[i].length = htobe32(error_history_entries_[i].length);
+      }
+
+      if (request->data.write(buffer.data(), 0, buffer.size()) != ZX_OK) {
+        completer.ReplyError(ZX_ERR_IO);
+        return;
+      }
+      completer.ReplySuccess();
+      return;
+    }
+
+    for (const auto& entry : error_history_entries_) {
+      if (request->buffer_id == entry.buffer_id) {
+        ++entry_read_count_;
+        // The driver rejects transfers above kMaxTransferSize.
+        if (request->length > kMaxTransferSize ||
+            request->buffer_offset >= error_history_data_.size()) {
+          completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+          return;
+        }
+        entry_read_requests_.emplace_back(request->buffer_offset, request->length);
+        // A read past the end underflows and returns only the available bytes.
+        const size_t available =
+            std::min<size_t>(request->length, error_history_data_.size() - request->buffer_offset);
+        request->data.write(error_history_data_.data() + request->buffer_offset, 0, available);
+        completer.ReplySuccess();
+        return;
+      }
+    }
+
+    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  }
+
   void SendUicCommand(::fuchsia_hardware_ufs::wire::UicCommand* request,
                       SendUicCommandCompleter::Sync& completer) override {
     last_uic_command_ = *request;
@@ -159,6 +248,11 @@ class UfsUtilTest : public zxtest::Test,
   // fall back to `data_`.
   void SetDescriptor(fuchsia_hardware_ufs::wire::DescriptorType type, std::vector<uint8_t> data) {
     descriptors_[static_cast<uint8_t>(type)] = std::move(data);
+  }
+
+  // Adds an entry to the error history directory returned by `ReadBuffer`.
+  void InjectErrorHistoryEntry(uint8_t buffer_id, uint32_t length) {
+    error_history_entries_.push_back({.buffer_id = buffer_id, .reserved = {}, .length = length});
   }
 
   // Invokes `RunUfsUtils` with `args` and returns the captured standard output on success or the
@@ -195,6 +289,19 @@ class UfsUtilTest : public zxtest::Test,
   zx_status_t uic_error_ = ZX_OK;
   fuchsia_hardware_ufs::wire::UicCommand last_uic_command_{};
   size_t uic_command_count_ = 0;
+  std::vector<ErrorDirectoryEntry> error_history_entries_;
+  // Overrides the directory length reported in the error history directory header.
+  std::optional<uint16_t> forced_directory_length_;
+  // Contents of every error history entry buffer.
+  std::vector<uint8_t> error_history_data_;
+  zx_status_t read_buffer_error_ = ZX_OK;
+  // Number of ReadBuffer requests, including the directory.
+  size_t read_buffer_count_ = 0;
+  // Number of ReadBuffer requests for error history entries (not the directory).
+  size_t entry_read_count_ = 0;
+  // (buffer_offset, length) of every ReadBuffer request for an error history entry.
+  std::vector<std::pair<uint32_t, uint32_t>> entry_read_requests_;
+  files::ScopedTempDir temp_dir_;
   async::Loop loop_;
 };
 
@@ -657,6 +764,192 @@ TEST_F(UfsUtilTest, DmeSetOutOfRangeSelector) {
       RunCommand({"ufsutil", "<device>", "dme-set", "-i", "0x1587", "-s", "65536", "-v", "0"}),
       ZX_ERR_INVALID_ARGS);
   EXPECT_EQ(0u, uic_command_count_);
+}
+
+TEST_F(UfsUtilTest, ErrorHistory) {
+  constexpr uint32_t kEntryBufferSize = 128;
+  error_history_data_.resize(kEntryBufferSize);
+  FillTestData(error_history_data_);
+  InjectErrorHistoryEntry(0x10, kEntryBufferSize);
+  InjectErrorHistoryEntry(0x11, kEntryBufferSize);
+
+  zx::result<std::string> output =
+      RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()});
+  ASSERT_OK(output);
+  EXPECT_NE(std::string::npos, output->find("Vendor ID  : VENDOR01"));
+  EXPECT_NE(std::string::npos, output->find("Entry #0 | Buffer ID: 0x10 | Length: 128 bytes"));
+  EXPECT_NE(std::string::npos, output->find("Entry #1 | Buffer ID: 0x11 | Length: 128 bytes"));
+  for (uint8_t buffer_id : {uint8_t{0x10}, uint8_t{0x11}}) {
+    std::vector<uint8_t> written;
+    ASSERT_TRUE(files::ReadFileToVector(files::JoinPath(temp_dir_.path(), EntryFileName(buffer_id)),
+                                        &written));
+    EXPECT_EQ(error_history_data_, written);
+  }
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryData) {
+  // An entry larger than kMaxTransferSize is read in kMaxTransferSize chunks.
+  constexpr uint8_t kBufferId = 0x10;
+  constexpr uint32_t kEntryLength = kMaxTransferSize * 2;
+  error_history_data_.resize(kEntryLength);
+  FillTestData(error_history_data_);
+  InjectErrorHistoryEntry(kBufferId, kEntryLength);
+
+  ASSERT_OK(RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()}));
+  EXPECT_EQ(2u, entry_read_count_);
+  std::vector<uint8_t> written;
+  ASSERT_TRUE(files::ReadFileToVector(files::JoinPath(temp_dir_.path(), EntryFileName(kBufferId)),
+                                      &written));
+  EXPECT_EQ(error_history_data_, written);
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryUnalignedEntryLength) {
+  // An unaligned entry is read with the length rounded up to a multiple of 4.
+  constexpr uint8_t kBufferId = 0x10;
+  constexpr uint32_t kEntryLength = 130;
+  error_history_data_.resize(kEntryLength);
+  FillTestData(error_history_data_);
+  InjectErrorHistoryEntry(kBufferId, kEntryLength);
+
+  ASSERT_OK(RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()}));
+
+  ASSERT_EQ(1u, entry_read_requests_.size());
+  EXPECT_EQ(0u, entry_read_requests_[0].first);
+  EXPECT_EQ(132u, entry_read_requests_[0].second);
+
+  std::vector<uint8_t> written;
+  ASSERT_TRUE(files::ReadFileToVector(files::JoinPath(temp_dir_.path(), EntryFileName(kBufferId)),
+                                      &written));
+  EXPECT_EQ(error_history_data_, written);
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryUnalignedEntryLengthMultipleChunks) {
+  // Only the last chunk is rounded up.
+  constexpr uint8_t kBufferId = 0x10;
+  constexpr uint32_t kEntryLength = kMaxTransferSize + 130;
+  error_history_data_.resize(kEntryLength);
+  FillTestData(error_history_data_);
+  InjectErrorHistoryEntry(kBufferId, kEntryLength);
+
+  ASSERT_OK(RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()}));
+
+  ASSERT_EQ(2u, entry_read_requests_.size());
+  EXPECT_EQ(0u, entry_read_requests_[0].first);
+  EXPECT_EQ(kMaxTransferSize, entry_read_requests_[0].second);
+  EXPECT_EQ(kMaxTransferSize, entry_read_requests_[1].first);
+  EXPECT_EQ(132u, entry_read_requests_[1].second);
+
+  std::vector<uint8_t> written;
+  ASSERT_TRUE(files::ReadFileToVector(files::JoinPath(temp_dir_.path(), EntryFileName(kBufferId)),
+                                      &written));
+  EXPECT_EQ(error_history_data_, written);
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryOutputDirMissing) {
+  InjectErrorHistoryEntry(0x10, 128);
+  std::string missing_dir = files::JoinPath(temp_dir_.path(), "missing");
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "error-history", "-o", missing_dir.c_str()}),
+                ZX_ERR_INVALID_ARGS);
+  // The directory is checked before anything is read from the device.
+  EXPECT_EQ(0u, read_buffer_count_);
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryReadBufferError) {
+  read_buffer_error_ = ZX_ERR_NOT_SUPPORTED;
+  EXPECT_STATUS(
+      RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()}),
+      ZX_ERR_NOT_SUPPORTED);
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryEntryTooLarge) {
+  // READ BUFFER carries the buffer offset in 24 bits, so larger entries cannot be read.
+  InjectErrorHistoryEntry(0x10, (1u << 24u) + 1);
+  EXPECT_STATUS(
+      RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()}),
+      ZX_ERR_IO);
+  EXPECT_EQ(0u, entry_read_count_);
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryMissingRequiredArgs) {
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "error-history"}), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryNoArgument) {
+  EXPECT_STATUS(RunCommand({"ufsutil", "<device>", "error-history", "-o"}), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryDirectoryZeroLength) {
+  forced_directory_length_ = 0;
+  EXPECT_STATUS(
+      RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()}),
+      ZX_ERR_IO);
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryDirectoryShorterThanEntries) {
+  // The directory reports one entry although two are present; only the first one is read.
+  error_history_data_.resize(128);
+  FillTestData(error_history_data_);
+  InjectErrorHistoryEntry(0x10, 128);
+  InjectErrorHistoryEntry(0x11, 128);
+  forced_directory_length_ = sizeof(ErrorDirectoryEntry);
+
+  ASSERT_OK(RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()}));
+  EXPECT_EQ(1u, entry_read_count_);
+  EXPECT_TRUE(files::IsFile(files::JoinPath(temp_dir_.path(), EntryFileName(0x10))));
+  EXPECT_FALSE(files::IsFile(files::JoinPath(temp_dir_.path(), EntryFileName(0x11))));
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryEntryZeroLength) {
+  InjectErrorHistoryEntry(0x10, 0);
+  EXPECT_STATUS(
+      RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()}),
+      ZX_ERR_IO);
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryEntryReadError) {
+  // The directory is read, but the fake rejects the entry read because `error_history_data_` is
+  // empty.
+  InjectErrorHistoryEntry(0x10, 128);
+  EXPECT_STATUS(
+      RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()}),
+      ZX_ERR_OUT_OF_RANGE);
+  EXPECT_EQ(1u, entry_read_count_);
+  EXPECT_FALSE(files::IsFile(files::JoinPath(temp_dir_.path(), EntryFileName(0x10))));
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryEntryBufferIdOutOfRange) {
+  // Buffer IDs outside 10h - EFh are rejected before reading the entry.
+  for (uint8_t buffer_id : {uint8_t{0x0F}, uint8_t{0xF0}}) {
+    error_history_entries_.clear();
+    InjectErrorHistoryEntry(buffer_id, 128);
+    EXPECT_STATUS(
+        RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()}),
+        ZX_ERR_IO);
+  }
+  EXPECT_EQ(0u, entry_read_count_);
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryUnalignedLength) {
+  InjectErrorHistoryEntry(0x10, 128);
+  forced_directory_length_ = sizeof(ErrorDirectoryEntry) + 1;
+  EXPECT_STATUS(
+      RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()}),
+      ZX_ERR_IO);
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryExceedMaxEntryCount) {
+  // Buffer ID range as defined in the UFS spec (10h - EFh)
+  constexpr size_t kMaxErrorHistoryEntries = 224;
+  forced_directory_length_ = sizeof(ErrorDirectoryEntry) * (kMaxErrorHistoryEntries + 1);
+  EXPECT_STATUS(
+      RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()}),
+      ZX_ERR_IO);
+}
+
+TEST_F(UfsUtilTest, ErrorHistoryNoEntries) {
+  EXPECT_STATUS(
+      RunCommand({"ufsutil", "<device>", "error-history", "-o", temp_dir_.path().c_str()}),
+      ZX_ERR_IO);
 }
 
 }  // namespace ufsutil

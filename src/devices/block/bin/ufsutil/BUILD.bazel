@@ -18,6 +18,8 @@ fx_cc_binary(
     name = "ufsutil",
     srcs = [
         "common.h",
+        "error-history.cc",
+        "error-history.h",
         "main.cc",
         "query.cc",
         "query.h",
@@ -30,6 +32,7 @@ fx_cc_binary(
         "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
         "//sdk/lib/component/incoming/cpp",
         "//src/lib/files",
+        "//zircon/system/ulib/fzl",
         "//zircon/third_party/ulib/safemath",
     ],
 )
@@ -38,6 +41,8 @@ fx_cc_test_binary(
     name = "ufsutil-test-bin",
     srcs = [
         "common.h",
+        "error-history.cc",
+        "error-history.h",
         "query.cc",
         "query.h",
         "ufsutil.cc",
@@ -46,6 +51,8 @@ fx_cc_test_binary(
         "uic.cc",
         "uic.h",
     ],
+    # Error history tests write their output files under /tmp.
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
     gn_output_name = "ufsutil-test",
     # Packaged into :ufsutil-test below; do not run bare.
     tags = ["manual"],
@@ -56,6 +63,7 @@ fx_cc_test_binary(
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/component/incoming/cpp",
         "//src/lib/files",
+        "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/zxtest",
         "//zircon/third_party/ulib/safemath",
     ],
