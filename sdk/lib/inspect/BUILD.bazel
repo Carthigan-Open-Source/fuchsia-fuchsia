@@ -30,6 +30,7 @@ cml_shard(
     visibility = [
         "//examples:__subpackages__",
         "//sdk/ctf/tests/pkg/fidl/cpp:__pkg__",
+        "//sdk/ctf/tests/pkg/svc:__pkg__",
         "//sdk/lib/fdio/tests/getaddrinfo:__pkg__",
         "//src:__subpackages__",
     ],
