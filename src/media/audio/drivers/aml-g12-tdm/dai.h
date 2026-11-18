@@ -49,7 +49,7 @@ class AmlG12TdmDai : public AmlG12TdmDaiDeviceType,
   void Stop(StopCallback callback) override;  // Protected for unit test.
 
  private:
-  // FIDL LLCPP method for fuchsia.hardware.audio.DaiConnector.
+  // FIDL wire method for fuchsia.hardware.audio.DaiConnector.
   void Connect(ConnectRequestView request, ConnectCompleter::Sync& completer) override;
 
   // FIDL HLCPP methods for fuchsia.hardware.audio.Dai.
