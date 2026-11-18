@@ -193,14 +193,22 @@ func NewDevice(ctx context.Context, config DeviceConfig, opts Options) (*Device,
 	}, nil
 }
 
-// Nodename returns the name of the node.
+// Nodename returns the configured name of the node, falling back to any
+// nodename discovered at runtime once booted.
 func (t *Device) Nodename() string {
-	return t.config.Network.Nodename
+	if t.config.Network.Nodename != "" {
+		return t.config.Network.Nodename
+	}
+	return t.nodename
 }
 
-// SerialNumber returns the serial number configured for the device.
+// SerialNumber returns the serial number configured for the device, falling back
+// to any serial number discovered at runtime once booted.
 func (t *Device) SerialNumber() string {
-	return t.config.SerialNumber
+	if t.config.SerialNumber != "" {
+		return t.config.SerialNumber
+	}
+	return t.serialNum
 }
 
 // SetUSBConfig records the ffx usb-driver socket path and discovered USB

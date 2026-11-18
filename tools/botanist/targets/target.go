@@ -157,6 +157,16 @@ type FuchsiaTarget interface {
 
 	// GetSharedData returns the path of shared_data directory used by ffx.
 	GetSharedData() string
+
+	// SerialNumber returns the hardware or virtual serial number of the target, if known.
+	SerialNumber() string
+
+	// SetSerialNumber records a runtime-discovered serial number on the target.
+	SetSerialNumber(serial string)
+
+	// SetNodename records a runtime-discovered nodename on a target whose
+	// nodename is not statically configured.
+	SetNodename(nodename string)
 }
 
 // genericFuchsiaTarget is a generic Fuchsia instance.
@@ -170,7 +180,12 @@ type genericFuchsiaTarget struct {
 	// This will be set by CaptureSyslog().
 	stopSyslog func()
 
-	nodename                string
+	// nodename and serialNum can be recorded at runtime via SetNodename and
+	// SetSerialNumber. They are unsynchronized: botanist sets them only while
+	// starting and connecting to targets, before it runs tests.
+	nodename  string
+	serialNum string
+
 	serial                  io.ReadWriteCloser
 	serialSocket            string
 	sshKeys                 []string
@@ -219,6 +234,21 @@ func (t *genericFuchsiaTarget) GetSharedData() string {
 		return ""
 	}
 	return t.ffx.SharedData()
+}
+
+// SerialNumber returns the serial number recorded on the target, if known.
+func (t *genericFuchsiaTarget) SerialNumber() string {
+	return t.serialNum
+}
+
+// SetSerialNumber records a runtime-discovered serial number on the target.
+func (t *genericFuchsiaTarget) SetSerialNumber(serial string) {
+	t.serialNum = serial
+}
+
+// SetNodename records a runtime-discovered nodename on the target.
+func (t *genericFuchsiaTarget) SetNodename(nodename string) {
+	t.nodename = nodename
 }
 
 // UseFFXExperiment returns whether the provided experiment is enabled.

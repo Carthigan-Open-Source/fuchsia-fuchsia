@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -40,6 +41,8 @@ import (
 type MockTarget struct {
 	mu               sync.Mutex
 	ffx              *targets.FFXInstance
+	serialNum        string
+	nodename         string
 	serialSocketPath string
 	sshClientFunc    func(attempt int) (*sshutil.Client, error)
 	sshClientCalls   int
@@ -77,7 +80,26 @@ func (m *MockTarget) IPv6() (*net.IPAddr, error) {
 func (m *MockTarget) IPv4() (net.IP, error) {
 	return net.ParseIP("127.0.0.1"), nil
 }
-func (m *MockTarget) Nodename() string           { return "mock-target" }
+func (m *MockTarget) Nodename() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return cmp.Or(m.nodename, "mock-target")
+}
+func (m *MockTarget) SetNodename(nodename string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nodename = nodename
+}
+func (m *MockTarget) SerialNumber() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.serialNum
+}
+func (m *MockTarget) SetSerialNumber(serial string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.serialNum = serial
+}
 func (m *MockTarget) Serial() io.ReadWriteCloser { return nil }
 func (m *MockTarget) SerialSocketPath() string {
 	m.mu.Lock()

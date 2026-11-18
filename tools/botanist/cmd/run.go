@@ -367,6 +367,25 @@ func (r *RunCommand) setupFFXUSBDriver(ctx context.Context, dev *targets.Device)
 	return stopDriver, nil
 }
 
+// configureTarget sets the target specifier on t's FFXInstance and, for
+// force_ffx_usb devices, starts the ffx USB driver. It returns whether the
+// target uses force_ffx_usb and a function to call once the target is no
+// longer in use.
+func (r *RunCommand) configureTarget(ctx context.Context, t targets.FuchsiaTarget, addr net.IPAddr, experiments botanist.Experiments) (bool, func(), error) {
+	noop := func() {}
+	dev, ok := t.(*targets.Device)
+	if !ok || !experiments.Contains(botanist.ForceFFXUSB) {
+		t.GetFFX().SetTarget(addr.String())
+		return false, noop, nil
+	}
+
+	cleanupUSBDriver, err := r.setupFFXUSBDriver(ctx, dev)
+	if err != nil {
+		return true, noop, fmt.Errorf("failed to set up ffx usb driver: %w", err)
+	}
+	return true, cleanupUSBDriver, nil
+}
+
 func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFunc, eg *errgroup.Group, baseTargets []targets.Base, fuchsiaTargets []targets.FuchsiaTarget, primaryTarget targets.FuchsiaTarget, pkgSrv *botanist.PackageServer, testsPath string, experiments botanist.Experiments) {
 	// Log any failures after running tests.
 	for _, t := range fuchsiaTargets {
@@ -436,17 +455,11 @@ func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFun
 				if err != nil {
 					return err
 				}
-				forceFFXUSB := false
-				if dev, ok := t.(*targets.Device); !ok || !experiments.Contains(botanist.ForceFFXUSB) {
-					t.GetFFX().SetTarget(addr.String())
-				} else {
-					forceFFXUSB = true
-					cleanupUSBDriver, err := r.setupFFXUSBDriver(ctx, dev)
-					if err != nil {
-						return fmt.Errorf("failed to set up ffx usb driver: %w", err)
-					}
-					defer cleanupUSBDriver()
+				forceFFXUSB, cleanupTarget, err := r.configureTarget(ctx, t, addr, experiments)
+				if err != nil {
+					return err
 				}
+				defer cleanupTarget()
 				if experiments.Contains(botanist.UseFFXRepository) {
 					repoName := "fuchsia-package-server"
 					pkgSrvPort, cleanupPkgServer, err := r.setupFFXPackageServer(ctx, t.GetFFX(), repoName)
