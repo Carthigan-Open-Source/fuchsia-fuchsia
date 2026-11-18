@@ -23,7 +23,7 @@ use netlink_packet_core::{
     DoneMessage, ErrorMessage, NetlinkHeader, NetlinkMessage, NetlinkPayload,
 };
 use netlink_packet_utils::Emitable;
-use starnix_sync::{LockDepMutex, Nl80211ProxyLock};
+use starnix_sync::{LockDepMutex, Nl80211ProxyLock, Nl80211UnicastWakeLock};
 use starnix_uapi::errors;
 use std::sync::Arc;
 
@@ -37,6 +37,11 @@ const MAX_RECONNECT_BACKOFF: zx::MonotonicDuration = zx::MonotonicDuration::from
 /// Matches Linux `bcmdhd`'s `CUSTOM_PNO_EVENT_LOCK_xTIME * DHD_PACKET_TIMEOUT_MS`
 /// (`10 * 100ms = 1000ms`).
 const MULTICAST_WAKE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(1);
+/// Maximum duration to hold a Starnix wakeup source for an in-flight unicast
+/// `nl80211` request before timing out, so a hung `wlanix` FIDL call cannot
+/// block container suspension indefinitely.
+const UNICAST_WAKE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
+const UNICAST_WAKE_NAME: &str = "nl80211-unicast";
 
 type ConnectWlanixFn =
     Box<dyn Fn() -> Result<fidl_wlanix::WlanixProxy, Error> + Send + Sync + 'static>;
@@ -85,6 +90,46 @@ struct Nl80211FamilyInner {
     connect_wlanix_fn: ConnectWlanixFn,
     proxy_wake_channel_fn: ProxyWakeChannelFn,
     suspend_resume_manager: SuspendResumeManagerHandle,
+    in_flight_unicast_requests: LockDepMutex<usize, Nl80211UnicastWakeLock>,
+}
+
+/// Reference-counted RAII guard that keeps the `nl80211-unicast` Starnix wakeup
+/// source active while one or more unicast `nl80211` requests are in flight.
+struct UnicastWakeGuard<'a> {
+    inner: &'a Nl80211FamilyInner,
+    timed_out: bool,
+}
+
+impl<'a> UnicastWakeGuard<'a> {
+    fn acquire(inner: &'a Nl80211FamilyInner) -> Self {
+        let mut in_flight = inner.in_flight_unicast_requests.lock();
+        if *in_flight == 0 {
+            inner
+                .suspend_resume_manager
+                .activate_wakeup_source(WakeupSourceOrigin::WakeLock(UNICAST_WAKE_NAME.into()));
+        }
+        *in_flight += 1;
+        Self { inner, timed_out: false }
+    }
+
+    fn timeout(mut self) {
+        self.timed_out = true;
+    }
+}
+
+impl Drop for UnicastWakeGuard<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self.inner.in_flight_unicast_requests.lock();
+        *in_flight -= 1;
+        if *in_flight == 0 {
+            let origin = WakeupSourceOrigin::WakeLock(UNICAST_WAKE_NAME.into());
+            if self.timed_out {
+                self.inner.suspend_resume_manager.timeout_wakeup_source(&origin);
+            } else {
+                self.inner.suspend_resume_manager.deactivate_wakeup_source(&origin);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -121,6 +166,7 @@ impl Nl80211Family {
                 connect_wlanix_fn: Box::new(connect_wlanix_fn),
                 proxy_wake_channel_fn: Box::new(proxy_wake_channel_fn),
                 suspend_resume_manager,
+                in_flight_unicast_requests: LockDepMutex::new(0),
             }),
         })
     }
@@ -441,8 +487,28 @@ impl<S: Sender<GenericMessage>> GenericNetlinkFamily<S> for Nl80211Family {
             send_error_response(netlink_header, errors::EIO, sender);
             return;
         };
+        let mut wake_guard = Some(UnicastWakeGuard::acquire(&self.inner));
         let message = fidl_wlanix::Nl80211Message::Message(fidl_wlanix::Message { payload });
-        let vmo = match proxy.message_v2(&message).await {
+        let mut message_fut = proxy.message_v2(&message).fuse();
+        let mut wake_timeout = std::pin::pin!(
+            fasync::Timer::new(fasync::MonotonicInstant::after(UNICAST_WAKE_TIMEOUT)).fuse()
+        );
+        let message_res = loop {
+            select_biased! {
+                res = message_fut => break res,
+                _ = wake_timeout => {
+                    log_warn!(
+                        tag = NETLINK_LOG_TAG;
+                        "Unicast nl80211 request timed out holding wakeup source after {:?}",
+                        UNICAST_WAKE_TIMEOUT,
+                    );
+                    if let Some(guard) = wake_guard.take() {
+                        guard.timeout();
+                    }
+                }
+            }
+        };
+        let vmo = match message_res {
             Ok(Ok(value)) => value,
             Ok(Err(errno)) => {
                 log_error!(tag = NETLINK_LOG_TAG; "Failed to read nl80211 message: {}", errno);
@@ -1277,5 +1343,211 @@ mod tests {
         drop(client_proxy);
         assert_matches!(exec.run_until_stalled(&mut mcast_fut), Poll::Pending);
         assert!(harness.suspend_resume_manager.lock().can_suspend());
+    }
+
+    fn serialize_messages_to_vmo(messages: Vec<Nl80211Message>) -> zx::Vmo {
+        let bytes =
+            fidl::persist(&Nl80211MessageArray { messages }).expect("Failed to persist messages");
+        let vmo = zx::Vmo::create(bytes.len() as u64).expect("Failed to create VMO");
+        vmo.write(&bytes, 0).expect("Failed to write VMO");
+        vmo.set_content_size(&(bytes.len() as u64)).expect("Failed to set VMO content size");
+        vmo
+    }
+
+    // Verifies that an in-flight unicast `handle_message` call activates the Starnix wakeup
+    // source (blocking container suspension) until all reply messages are enqueued on the sender.
+    #[::fuchsia::test]
+    fn test_unicast_holds_wakeup_source_until_replies_queued() {
+        let mut exec = TestExecutor::new_with_fake_time();
+        let (harness, mut nl80211_stream) = TestHarness::new();
+        assert!(harness.suspend_resume_manager.lock().can_suspend());
+
+        let mut header = NetlinkHeader::default();
+        header.message_type = 123;
+        header.sequence_number = 42;
+        let messages = Arc::new(Mutex::new(vec![]));
+        let mut sender = TestSender { messages: messages.clone() };
+
+        let handle_fut = GenericNetlinkFamily::handle_message(
+            &harness.family,
+            header,
+            vec![1, 2, 3, 4],
+            &mut sender,
+        );
+        pin_mut!(handle_fut);
+
+        // Polling `handle_fut` dispatches `MessageV2` to wlanix and holds the wakeup source.
+        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Pending);
+        assert!(!harness.suspend_resume_manager.lock().can_suspend());
+
+        let responder = assert_matches!(
+            exec.run_until_stalled(&mut nl80211_stream.select_next_some()),
+            Poll::Ready(Ok(fidl_wlanix::Nl80211Request::MessageV2 { responder, .. })) => responder
+        );
+        let vmo = serialize_messages_to_vmo(vec![
+            Nl80211Message::Message(fidl_wlanix::Message { payload: vec![9, 8, 7, 6] }),
+            Nl80211Message::Done(fidl_wlanix::Done),
+        ]);
+        responder.send(Ok(vmo)).expect("Failed to send VMO response");
+
+        // Once `handle_fut` processes the reply and enqueues both messages, the wakeup source is
+        // deactivated.
+        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(()));
+        assert_eq!(messages.lock().len(), 2);
+        assert!(harness.suspend_resume_manager.lock().can_suspend());
+    }
+
+    // Verifies that overlapping in-flight unicast requests reference-count the wakeup source so
+    // completing the first request does not allow suspension while the second request is still
+    // waiting for wlanix.
+    #[::fuchsia::test]
+    fn test_unicast_overlapping_requests_refcount_wakeup_source() {
+        let mut exec = TestExecutor::new_with_fake_time();
+        let (harness, mut nl80211_stream) = TestHarness::new();
+
+        let messages_1 = Arc::new(Mutex::new(vec![]));
+        let mut sender_1 = TestSender { messages: messages_1.clone() };
+        let messages_2 = Arc::new(Mutex::new(vec![]));
+        let mut sender_2 = TestSender { messages: messages_2.clone() };
+
+        let handle_fut_1 = GenericNetlinkFamily::handle_message(
+            &harness.family,
+            NetlinkHeader::default(),
+            vec![1],
+            &mut sender_1,
+        );
+        let handle_fut_2 = GenericNetlinkFamily::handle_message(
+            &harness.family,
+            NetlinkHeader::default(),
+            vec![2],
+            &mut sender_2,
+        );
+        pin_mut!(handle_fut_1);
+        pin_mut!(handle_fut_2);
+
+        // Start both requests concurrently; both are now waiting for `MessageV2` replies.
+        assert_matches!(exec.run_until_stalled(&mut handle_fut_1), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut handle_fut_2), Poll::Pending);
+        assert!(!harness.suspend_resume_manager.lock().can_suspend());
+
+        let responder_1 = assert_matches!(
+            exec.run_until_stalled(&mut nl80211_stream.select_next_some()),
+            Poll::Ready(Ok(fidl_wlanix::Nl80211Request::MessageV2 { responder, .. })) => responder
+        );
+        let responder_2 = assert_matches!(
+            exec.run_until_stalled(&mut nl80211_stream.select_next_some()),
+            Poll::Ready(Ok(fidl_wlanix::Nl80211Request::MessageV2 { responder, .. })) => responder
+        );
+
+        // Complete the first request; the wakeup source must remain active for the second request.
+        responder_1
+            .send(Ok(serialize_messages_to_vmo(vec![Nl80211Message::Ack(fidl_wlanix::Ack)])))
+            .expect("Failed to send first response");
+        assert_matches!(exec.run_until_stalled(&mut handle_fut_1), Poll::Ready(()));
+        assert_eq!(messages_1.lock().len(), 1);
+        assert!(!harness.suspend_resume_manager.lock().can_suspend());
+
+        // Complete the second request; now the wakeup source is released.
+        responder_2
+            .send(Ok(serialize_messages_to_vmo(vec![Nl80211Message::Ack(fidl_wlanix::Ack)])))
+            .expect("Failed to send second response");
+        assert_matches!(exec.run_until_stalled(&mut handle_fut_2), Poll::Ready(()));
+        assert_eq!(messages_2.lock().len(), 1);
+        assert!(harness.suspend_resume_manager.lock().can_suspend());
+    }
+
+    // Verifies that if an in-flight unicast request future is dropped (e.g. client socket closed)
+    // or if the wlanix channel closes mid-request, the wakeup source is released.
+    #[::fuchsia::test]
+    fn test_unicast_releases_wakeup_source_on_drop_or_channel_close() {
+        let mut exec = TestExecutor::new_with_fake_time();
+        let (harness, mut nl80211_stream) = TestHarness::new();
+        let messages = Arc::new(Mutex::new(vec![]));
+        let mut sender = TestSender { messages };
+
+        // 1. Dropping the `handle_message` future mid-flight releases the wakeup source.
+        {
+            let mut handle_fut = Box::pin(GenericNetlinkFamily::handle_message(
+                &harness.family,
+                NetlinkHeader::default(),
+                vec![1, 2],
+                &mut sender,
+            ));
+            assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Pending);
+            assert!(!harness.suspend_resume_manager.lock().can_suspend());
+            let _responder = assert_matches!(
+                exec.run_until_stalled(&mut nl80211_stream.select_next_some()),
+                Poll::Ready(Ok(fidl_wlanix::Nl80211Request::MessageV2 { responder, .. })) => responder
+            );
+        }
+        assert!(harness.suspend_resume_manager.lock().can_suspend());
+
+        // 2. Closing the wlanix `Nl80211` channel mid-request returns an error reply and releases
+        //    the wakeup source.
+        let handle_fut = GenericNetlinkFamily::handle_message(
+            &harness.family,
+            NetlinkHeader::default(),
+            vec![3, 4],
+            &mut sender,
+        );
+        pin_mut!(handle_fut);
+        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Pending);
+        assert!(!harness.suspend_resume_manager.lock().can_suspend());
+
+        drop(nl80211_stream);
+        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(()));
+        assert!(harness.suspend_resume_manager.lock().can_suspend());
+    }
+
+    // Verifies that if wlanix does not reply within `UNICAST_WAKE_TIMEOUT` (5s), the safety timer
+    // releases the wakeup source so a hung FIDL call cannot block suspension indefinitely, and a
+    // late reply does not underflow the reference count.
+    #[::fuchsia::test]
+    fn test_unicast_safety_timeout_releases_wakeup_source() {
+        let mut exec = TestExecutor::new_with_fake_time();
+        let (harness, mut nl80211_stream) = TestHarness::new();
+        let messages = Arc::new(Mutex::new(vec![]));
+        let mut sender = TestSender { messages: messages.clone() };
+
+        let handle_fut = GenericNetlinkFamily::handle_message(
+            &harness.family,
+            NetlinkHeader::default(),
+            vec![1, 2, 3, 4],
+            &mut sender,
+        );
+        pin_mut!(handle_fut);
+
+        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Pending);
+        assert!(!harness.suspend_resume_manager.lock().can_suspend());
+
+        let responder = assert_matches!(
+            exec.run_until_stalled(&mut nl80211_stream.select_next_some()),
+            Poll::Ready(Ok(fidl_wlanix::Nl80211Request::MessageV2 { responder, .. })) => responder
+        );
+
+        // Just before `UNICAST_WAKE_TIMEOUT` (5s), the wakeup source is still held.
+        exec.set_fake_time(
+            exec.now() + UNICAST_WAKE_TIMEOUT - zx::MonotonicDuration::from_millis(1),
+        );
+        assert!(!exec.wake_expired_timers());
+        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Pending);
+        assert!(!harness.suspend_resume_manager.lock().can_suspend());
+
+        // At `UNICAST_WAKE_TIMEOUT` (5s), the timer fires and releases the wakeup source while
+        // `handle_fut` remains pending waiting for `MessageV2`.
+        exec.set_fake_time(exec.now() + zx::MonotonicDuration::from_millis(1));
+        assert!(exec.wake_expired_timers());
+        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Pending);
+        assert!(harness.suspend_resume_manager.lock().can_suspend());
+
+        // When the late reply arrives, `handle_fut` completes normally without double-decrementing
+        // `in_flight_unicast_requests`.
+        responder
+            .send(Ok(serialize_messages_to_vmo(vec![Nl80211Message::Ack(fidl_wlanix::Ack)])))
+            .expect("Failed to send late response");
+        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(()));
+        assert_eq!(messages.lock().len(), 1);
+        assert!(harness.suspend_resume_manager.lock().can_suspend());
+        assert_eq!(*harness.family.inner.in_flight_unicast_requests.lock(), 0);
     }
 }
