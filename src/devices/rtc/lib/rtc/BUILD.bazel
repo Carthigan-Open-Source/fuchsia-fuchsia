@@ -25,9 +25,9 @@ fx_cc_source_library_zx(
 )
 
 fx_cc_source_library_zx(
-    name = "rtc_llcpp",
-    srcs = ["librtc_llcpp.cc"],
-    hdrs = ["include/librtc_llcpp.h"],
+    name = "rtc_wire",
+    srcs = ["librtc_wire.cc"],
+    hdrs = ["include/librtc_wire.h"],
     implementation_deps = [
         "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_cpp",
     ],

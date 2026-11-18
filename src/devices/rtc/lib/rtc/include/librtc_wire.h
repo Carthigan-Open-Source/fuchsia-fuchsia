@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_DEVICES_RTC_LIB_RTC_INCLUDE_LIBRTC_LLCPP_H_
-#define SRC_DEVICES_RTC_LIB_RTC_INCLUDE_LIBRTC_LLCPP_H_
+#ifndef SRC_DEVICES_RTC_LIB_RTC_INCLUDE_LIBRTC_WIRE_H_
+#define SRC_DEVICES_RTC_LIB_RTC_INCLUDE_LIBRTC_WIRE_H_
 
 #include <fidl/fuchsia.hardware.rtc/cpp/wire.h>
 
@@ -41,4 +41,4 @@ FidlRtc::wire::Time SanitizeRtc(FidlRtc::wire::Time rtc);
 
 }  // namespace rtc
 
-#endif  // SRC_DEVICES_RTC_LIB_RTC_INCLUDE_LIBRTC_LLCPP_H_
+#endif  // SRC_DEVICES_RTC_LIB_RTC_INCLUDE_LIBRTC_WIRE_H_

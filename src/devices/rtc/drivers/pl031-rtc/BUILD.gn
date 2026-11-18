@@ -32,7 +32,7 @@ fuchsia_cc_driver("pl031-rtc-driver") {
     "//sdk/lib/driver/mmio/cpp",
     "//sdk/lib/driver/platform-device/cpp",
     "//src/devices/lib/driver:driver_runtime",
-    "//src/devices/rtc/lib/rtc:rtc_llcpp",
+    "//src/devices/rtc/lib/rtc:rtc_wire",
   ]
 }
 

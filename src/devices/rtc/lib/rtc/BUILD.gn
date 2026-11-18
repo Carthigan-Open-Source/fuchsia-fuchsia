@@ -48,9 +48,9 @@ zx_library("rtc") {
   sdk = "source"
 }
 
-zx_library("rtc_llcpp") {
-  sources = [ "librtc_llcpp.cc" ]
-  public = [ "include/librtc_llcpp.h" ]
+zx_library("rtc_wire") {
+  sources = [ "librtc_wire.cc" ]
+  public = [ "include/librtc_wire.h" ]
   deps = [ "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_cpp" ]
   includes = [ "include" ]
   visibility = [

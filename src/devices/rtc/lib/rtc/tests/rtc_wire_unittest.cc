@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <librtc_llcpp.h>
+#include <librtc_wire.h>
 
 #include <zxtest/zxtest.h>
 
@@ -19,7 +19,7 @@ FidlRtc::wire::Time MakeRtc(uint16_t year, uint8_t month, uint8_t day, uint8_t h
 
 }  // namespace
 
-TEST(RtcLlccpTest, RTCYearsValid) {
+TEST(RtcWireTest, RTCYearsValid) {
   auto t0 = MakeRtc(1999, 1, 1, 0, 0, 0);
   EXPECT_FALSE(IsRtcValid(t0));
 
@@ -30,7 +30,7 @@ TEST(RtcLlccpTest, RTCYearsValid) {
   EXPECT_FALSE(IsRtcValid(t0));
 }
 
-TEST(RtcLlccpTest, RTCMonthsValid) {
+TEST(RtcWireTest, RTCMonthsValid) {
   auto t0 = MakeRtc(2001, 7, 1, 0, 0, 0);
   EXPECT_TRUE(IsRtcValid(t0));
 
@@ -41,7 +41,7 @@ TEST(RtcLlccpTest, RTCMonthsValid) {
   EXPECT_FALSE(IsRtcValid(t0));
 }
 
-TEST(RtcLlccpTest, RTCDaysValid) {
+TEST(RtcWireTest, RTCDaysValid) {
   auto t0 = MakeRtc(2001, 1, 1, 0, 0, 0);
   EXPECT_TRUE(IsRtcValid(t0));
 
@@ -123,7 +123,7 @@ TEST(RtcLlccpTest, RTCDaysValid) {
   EXPECT_FALSE(IsRtcValid(t0));
 }
 
-TEST(RtcLlccpTest, HoursMinutesSecondsValid) {
+TEST(RtcWireTest, HoursMinutesSecondsValid) {
   auto t0 = MakeRtc(2001, 1, 1, 0, 0, 0);
   EXPECT_TRUE(IsRtcValid(t0));
 
@@ -158,7 +158,7 @@ TEST(RtcLlccpTest, HoursMinutesSecondsValid) {
   EXPECT_FALSE(IsRtcValid(t0));
 }
 
-TEST(RtcLlccpTest, LeapYears) {
+TEST(RtcWireTest, LeapYears) {
   auto t0 = MakeRtc(2000, 2, 28, 0, 0, 0);  // Is a leap year
   EXPECT_TRUE(IsRtcValid(t0));
 
@@ -175,7 +175,7 @@ TEST(RtcLlccpTest, LeapYears) {
   EXPECT_TRUE(IsRtcValid(t0));
 }
 
-TEST(RtcLlccpTest, SecondsSinceEpoch) {
+TEST(RtcWireTest, SecondsSinceEpoch) {
   auto t0 = MakeRtc(2018, 8, 4, 1, 19, 1);
   EXPECT_EQ(1533345541, SecondsSinceEpoch(t0));
 
