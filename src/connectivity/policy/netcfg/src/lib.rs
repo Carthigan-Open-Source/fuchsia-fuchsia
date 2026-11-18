@@ -42,10 +42,12 @@ use fidl_fuchsia_net_matchers_ext as fnet_matchers_ext;
 use fidl_fuchsia_net_name as fnet_name;
 use fidl_fuchsia_net_ndp as fnet_ndp;
 use fidl_fuchsia_net_policy_properties as fnp_properties;
+use fidl_fuchsia_net_policy_socketproxy as fnp_socketproxy;
 use fidl_fuchsia_net_reachability as freachability;
 use fidl_fuchsia_net_resources as fnet_resources;
 use fidl_fuchsia_net_routes_admin as fnet_routes_admin;
 use fidl_fuchsia_net_routes_ext as fnet_routes_ext;
+use fidl_fuchsia_posix_socket as fposix_socket;
 use fuchsia_async as fasync;
 
 use anyhow::{Context as _, anyhow, format_err};
@@ -654,6 +656,7 @@ impl InterfaceState {
 
 /// Network Configuration state.
 pub struct NetCfg<'a> {
+    svc_dir: fio::DirectoryProxy,
     lookup_admin: fnet_name::LookupAdminProxy,
     filter_control: FilterControl,
     interface_state: fnet_interfaces::StateProxy,
@@ -751,6 +754,46 @@ async fn optional_svc_connect<S: fidl::endpoints::DiscoverableProtocolMarker>(
         Ok(None)
     } else {
         req.connect().context("error connecting to service").map(Some)
+    }
+}
+
+/// Handles a `SocketProviderConnector` request as a pass-through for
+/// configurations without a means of aligning sockets with a network.
+///
+/// Forwards requests without a `network_token` directly to
+/// `fuchsia.posix.socket/Provider`, and closes requests that specify a
+/// `network_token` with `ZX_ERR_NOT_SUPPORTED`.
+fn handle_socket_provider_connector_request(
+    svc_dir: &fio::DirectoryProxy,
+    res: Result<fnp_socketproxy::SocketProviderConnectorRequest, fidl::Error>,
+) {
+    match res {
+        Ok(fnp_socketproxy::SocketProviderConnectorRequest::Connect {
+            options,
+            provider,
+            control_handle: _,
+        }) => {
+            if options.network_token.is_some() {
+                warn!(
+                    "Rejecting SocketProviderConnector.Connect with NetworkToken: \
+                    aligning sockets with a specific network is not supported"
+                );
+                if let Err(e) = provider.close_with_epitaph(zx::Status::NOT_SUPPORTED) {
+                    warn!("Failed to close fuchsia.posix.socket/Provider with epitaph: {e:?}");
+                }
+            } else if let Err(e) =
+                new_protocol_connector_in_dir::<fposix_socket::ProviderMarker>(svc_dir)
+                    .connect_with(provider.into_channel())
+            {
+                warn!("Failed to forward fuchsia.posix.socket/Provider to netstack: {e:?}");
+            }
+        }
+        Ok(fnp_socketproxy::SocketProviderConnectorRequest::_UnknownMethod { ordinal, .. }) => {
+            warn!("Received unknown method with ordinal {ordinal} on SocketProviderConnector");
+        }
+        Err(e) => {
+            error!("fuchsia.net.policy.socketproxy/SocketProviderConnector request error: {e:?}");
+        }
     }
 }
 
@@ -875,6 +918,7 @@ enum RequestStream {
     DelegatedNetworks(fnp_properties::NetworkRegistryRequestStream),
     NetworkTokenResolver(fnp_properties::NetworkTokenResolverRequestStream),
     PrivilegedNetworkLookup(fnp_properties::PrivilegedNetworkLookupRequestStream),
+    SocketProviderConnector(fnp_socketproxy::SocketProviderConnectorRequestStream),
     Reachability(freachability::MonitorRequestStream),
 }
 
@@ -888,6 +932,9 @@ impl std::fmt::Debug for RequestStream {
             RequestStream::DelegatedNetworks(_) => write!(f, "DelegatedNetworks"),
             RequestStream::NetworkTokenResolver(_) => write!(f, "NetworkTokenResolver"),
             RequestStream::PrivilegedNetworkLookup(_) => write!(f, "PrivilegedNetworkLookup"),
+            RequestStream::SocketProviderConnector(_) => {
+                write!(f, "SocketProviderConnector")
+            }
             RequestStream::Reachability(_) => write!(f, "Reachability"),
         }
     }
@@ -940,6 +987,9 @@ enum ProvisioningEvent {
     Dhcpv6Prefixes(Option<(InterfaceId, Result<Vec<fnet_dhcpv6::Prefix>, fidl::Error>)>),
     DnsServerWatcherRequest(
         (dns::ConnectionId, Result<fnet_name::DnsServerWatcherRequest, fidl::Error>),
+    ),
+    SocketProviderConnectorRequest(
+        Result<fnp_socketproxy::SocketProviderConnectorRequest, fidl::Error>,
     ),
     MasqueradeEvent(masquerade::Event),
     NdpDnsExpired(InterfaceId, net_types::ip::Ipv6Addr),
@@ -1012,6 +1062,7 @@ impl<'a> NetCfg<'a> {
             .context("failed to initialize network registry inspect")?;
 
         Ok(NetCfg {
+            svc_dir,
             lookup_admin,
             filter_control,
             interface_state,
@@ -1210,8 +1261,8 @@ impl<'a> NetCfg<'a> {
         let mut masquerade_handler = MasqueradeHandler::default();
 
         let mut fs = ServiceFs::new_local();
-        let _: &mut ServiceFsDir<'_, _> = fs
-            .dir("svc")
+        let mut outgoing_svc = fs.dir("svc");
+        let _: &mut ServiceFsDir<'_, _> = outgoing_svc
             .add_fidl_service(RequestStream::Dhcpv6PrefixProvider)
             .add_fidl_service(RequestStream::Masquerade)
             .add_fidl_service(RequestStream::DnsServerWatcher)
@@ -1220,6 +1271,11 @@ impl<'a> NetCfg<'a> {
             .add_fidl_service(RequestStream::NetworkTokenResolver)
             .add_fidl_service(RequestStream::PrivilegedNetworkLookup)
             .add_fidl_service(RequestStream::Reachability);
+        // Only serve the pass-through connector when per-network socket proxying is disabled.
+        if !self.enable_socket_proxy {
+            let _: &mut ServiceFsDir<'_, _> =
+                outgoing_svc.add_fidl_service(RequestStream::SocketProviderConnector);
+        }
 
         let _inspect_server_task =
             inspect_runtime::publish(&self.inspector, inspect_runtime::PublishOptions::default())
@@ -1231,6 +1287,10 @@ impl<'a> NetCfg<'a> {
 
         let mut dhcpv6_prefix_provider_requests =
             futures::stream::SelectAll::<fnet_dhcpv6::PrefixProviderRequestStream>::new();
+
+        let mut socket_provider_connector_requests = futures::stream::SelectAll::<
+            fnp_socketproxy::SocketProviderConnectorRequestStream,
+        >::new();
 
         // Maintain a queue of masquerade events to be dispatched to the masquerade handler.
         let mut masquerade_events = futures::stream::SelectAll::<masquerade::EventStream>::new();
@@ -1353,6 +1413,11 @@ impl<'a> NetCfg<'a> {
                         ProvisioningEvent::DnsServerWatcherRequest(req)
                     )
                 }
+                req = socket_provider_connector_requests.select_next_some() => {
+                    Event::ProvisioningEvent(
+                        ProvisioningEvent::SocketProviderConnectorRequest(req)
+                    )
+                }
                 masq_event = masquerade_events.select_next_some() => {
                     Event::ProvisioningEvent(
                         ProvisioningEvent::MasqueradeEvent(
@@ -1437,6 +1502,7 @@ impl<'a> NetCfg<'a> {
                         event,
                         &mut dns_watchers,
                         &mut dhcpv6_prefix_provider_requests,
+                        &mut socket_provider_connector_requests,
                         &mut dns_server_watcher_incoming_requests,
                         &mut masquerade_handler,
                         &mut masquerade_events,
@@ -1453,6 +1519,9 @@ impl<'a> NetCfg<'a> {
         dns_watchers: &mut DnsServerWatchers<'_>,
         dhcpv6_prefix_provider_requests: &mut futures::stream::SelectAll<
             fnet_dhcpv6::PrefixProviderRequestStream,
+        >,
+        socket_provider_connector_requests: &mut futures::stream::SelectAll<
+            fnp_socketproxy::SocketProviderConnectorRequestStream,
         >,
         dns_server_watcher_incoming_requests: &mut dns::DnsServerWatcherRequestStreams,
         masquerade_handler: &mut MasqueradeHandler,
@@ -1590,6 +1659,9 @@ impl<'a> NetCfg<'a> {
                     }
                     RequestStream::PrivilegedNetworkLookup(req_stream) => {
                         self.netpol_networks_service.add_stream(req_stream);
+                    }
+                    RequestStream::SocketProviderConnector(req_stream) => {
+                        socket_provider_connector_requests.push(req_stream);
                     }
                     RequestStream::Reachability(req_stream) => {
                         self.netpol_networks_service.add_stream(req_stream);
@@ -1737,6 +1809,9 @@ impl<'a> NetCfg<'a> {
             }
             ProvisioningEvent::DnsServerWatcherRequest((id, req)) => {
                 self.dns_server_watch_responders.handle_request(id, req, &self.dns_servers)?;
+            }
+            ProvisioningEvent::SocketProviderConnectorRequest(res) => {
+                handle_socket_provider_connector_request(&self.svc_dir, res);
             }
             ProvisioningEvent::MasqueradeEvent(event) => {
                 masquerade_handler
@@ -3955,6 +4030,7 @@ mod tests {
     }
 
     fn test_netcfg(args: NetcfgTestArgs) -> Result<(NetCfg<'static>, ServerEnds), anyhow::Error> {
+        let (svc_dir, _svc_dir_server) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
         let (lookup_admin, lookup_admin_server) =
             fidl::endpoints::create_proxy::<fnet_name::LookupAdminMarker>();
         let (filter_control, _filter_server) = crate::masquerade::test::MockFilter::default()
@@ -3998,6 +4074,7 @@ mod tests {
 
         Ok((
             NetCfg {
+                svc_dir,
                 lookup_admin,
                 filter_control,
                 interface_state,
@@ -7060,5 +7137,68 @@ mod tests {
         assert_eq!(netcfg.ndp_dns_servers.len(), 1);
         assert_eq!(netcfg.ndp_dns_servers.get(&(IFACE_ID, router_a)), None);
         assert!(netcfg.ndp_dns_servers.contains_key(&(IFACE_ID, router_b)));
+    }
+
+    #[fuchsia::test]
+    async fn test_passthrough_socket_provider_connector() {
+        let mut fs = ServiceFs::new_local();
+        let _: &mut ServiceFs<_> =
+            fs.add_fidl_service(|stream: fposix_socket::ProviderRequestStream| stream);
+        let (svc_dir, svc_server) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+        let _: &mut ServiceFs<_> = fs.serve_connection(svc_server).expect("serve svc_dir");
+
+        let (connector, mut connector_stream) = fidl::endpoints::create_proxy_and_stream::<
+            fnp_socketproxy::SocketProviderConnectorMarker,
+        >();
+
+        // Providing any NetworkToken closes the provider channel with NOT_SUPPORTED.
+        let (token_handle, _peer) = zx::EventPair::create();
+        let (rejected_provider, rejected_server) =
+            fidl::endpoints::create_proxy::<fposix_socket::ProviderMarker>();
+        connector
+            .connect(
+                fnp_socketproxy::SocketProviderOptions {
+                    network_token: Some(fnp_properties::NetworkToken { value: token_handle }),
+                    ..Default::default()
+                },
+                rejected_server,
+            )
+            .expect("connect with token");
+        let req = connector_stream.next().await.expect("connector request");
+        handle_socket_provider_connector_request(&svc_dir, req);
+        assert_matches!(
+            rejected_provider.take_event_stream().next().await,
+            Some(Err(fidl::Error::ClientChannelClosed { epitaph, .. }))
+                if epitaph == zx::Status::NOT_SUPPORTED
+        );
+
+        // Omitting the NetworkToken forwards the provider channel to fuchsia.posix.socket.Provider.
+        let (forwarded_provider, forwarded_server) =
+            fidl::endpoints::create_proxy::<fposix_socket::ProviderMarker>();
+        connector
+            .connect(fnp_socketproxy::SocketProviderOptions::default(), forwarded_server)
+            .expect("connect without token");
+        let req = connector_stream.next().await.expect("connector request");
+        handle_socket_provider_connector_request(&svc_dir, req);
+
+        // Send a Provider request over the vended channel and answer it from the mock
+        // ServiceFs to verify that netcfg connected the server end to
+        // fuchsia.posix.socket.Provider in svc_dir.
+        let provider_server_fut = async {
+            let mut provider_stream = fs.next().await.expect("forwarded Provider connection");
+            match provider_stream.next().await.expect("Provider request").expect("fidl ok") {
+                fposix_socket::ProviderRequest::InterfaceNameToIndex { name, responder } => {
+                    assert_eq!(name, "lo");
+                    responder.send(Ok(1)).expect("send response");
+                }
+                other => panic!("unexpected Provider request: {other:?}"),
+            }
+        };
+        let ((), idx_res) = futures::future::join(
+            provider_server_fut,
+            forwarded_provider.interface_name_to_index("lo"),
+        )
+        .await;
+        assert_eq!(idx_res.expect("fidl call"), Ok(1));
     }
 }

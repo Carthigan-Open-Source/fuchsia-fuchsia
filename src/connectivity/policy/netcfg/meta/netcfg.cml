@@ -29,6 +29,7 @@
                 "fuchsia.net.policy.properties.Networks",
                 "fuchsia.net.policy.properties.NetworkTokenResolver",
                 "fuchsia.net.policy.properties.PrivilegedNetworkLookup",
+                "fuchsia.net.policy.socketproxy.SocketProviderConnector",
                 "fuchsia.net.reachability.Monitor",
             ],
         },
@@ -54,6 +55,10 @@
         },
         {
             protocol: "fuchsia.net.dhcpv6.ClientProvider",
+            availability: "optional",
+        },
+        {
+            protocol: "fuchsia.posix.socket.Provider",
             availability: "optional",
         },
         { service: "fuchsia.hardware.network.Service" },
@@ -109,6 +114,7 @@
                 "fuchsia.net.policy.properties.Networks",
                 "fuchsia.net.policy.properties.NetworkTokenResolver",
                 "fuchsia.net.policy.properties.PrivilegedNetworkLookup",
+                "fuchsia.net.policy.socketproxy.SocketProviderConnector",
                 "fuchsia.net.reachability.Monitor",
             ],
             from: "self",

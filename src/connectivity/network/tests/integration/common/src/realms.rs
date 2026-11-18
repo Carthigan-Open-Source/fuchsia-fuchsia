@@ -321,7 +321,7 @@ impl<'a> From<&'a KnownServiceProvider> for fnetemul::ChildDef {
                 },
                 ..Default::default()
             },
-            KnownServiceProvider::Manager { use_dhcp_server, config, socket_proxy_type: _ } => {
+            KnownServiceProvider::Manager { use_dhcp_server, config, socket_proxy_type } => {
                 let enable_dhcpv6 = match config {
                     ManagerConfig::Dhcpv6 => true,
                     ManagerConfig::Forwarding
@@ -378,6 +378,12 @@ impl<'a> From<&'a KnownServiceProvider> for fnetemul::ChildDef {
                             or_void_protocol_dep::<fnet_dhcpv6::ClientProviderMarker>(
                                 constants::dhcpv6_client::COMPONENT_NAME,
                                 enable_dhcpv6,
+                            ),
+                        )))
+                        .chain(std::iter::once(fnetemul::Capability::ChildDep(
+                            or_void_protocol_dep::<fposix_socket::ProviderMarker>(
+                                constants::netstack::COMPONENT_NAME,
+                                matches!(socket_proxy_type, SocketProxyType::None),
                             ),
                         )))
                         .chain(
