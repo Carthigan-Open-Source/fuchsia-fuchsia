@@ -319,12 +319,9 @@ TEST_P(FsSecurityTest, Sendfile) {
   std::string context = MakeTestSecurityContext(params.test_domain);
 
   EXPECT_TRUE(RunSubprocessAs(context, [&]() {
-    if (params.src_readable && params.dst_writable) {
-      EXPECT_THAT(sendfile(dst_file.fd(), src_file.fd(), nullptr, kPayloadSize), SyscallSucceeds());
-    } else {
-      EXPECT_THAT(sendfile(dst_file.fd(), src_file.fd(), nullptr, kPayloadSize),
-                  SyscallFailsWithErrno(EACCES));
-    }
+    EXPECT_THAT(
+        sendfile(dst_file.fd(), src_file.fd(), nullptr, kPayloadSize),
+        SyscallSucceedsOrFailsWithErrno(params.src_readable && params.dst_writable, EACCES));
   }));
 }
 
@@ -345,13 +342,8 @@ TEST_P(FsSecurityTest, SpliceFromSrc) {
   std::string context = MakeTestSecurityContext(params.test_domain);
 
   EXPECT_TRUE(RunSubprocessAs(context, [&]() {
-    if (params.src_readable) {
-      EXPECT_THAT(splice(src_file.fd(), nullptr, pipe_out.get(), nullptr, kPayloadSize, 0),
-                  SyscallSucceeds());
-    } else {
-      EXPECT_THAT(splice(src_file.fd(), nullptr, pipe_out.get(), nullptr, kPayloadSize, 0),
-                  SyscallFailsWithErrno(EACCES));
-    }
+    EXPECT_THAT(splice(src_file.fd(), nullptr, pipe_out.get(), nullptr, kPayloadSize, 0),
+                SyscallSucceedsOrFailsWithErrno(params.src_readable, EACCES));
   }));
 }
 
@@ -372,13 +364,8 @@ TEST_P(FsSecurityTest, SpliceToDst) {
   std::string context = MakeTestSecurityContext(params.test_domain);
 
   EXPECT_TRUE(RunSubprocessAs(context, [&]() {
-    if (params.dst_writable) {
-      EXPECT_THAT(splice(pipe_in.get(), nullptr, dst_file.fd(), nullptr, kPayloadSize, 0),
-                  SyscallSucceeds());
-    } else {
-      EXPECT_THAT(splice(pipe_in.get(), nullptr, dst_file.fd(), nullptr, kPayloadSize, 0),
-                  SyscallFailsWithErrno(EACCES));
-    }
+    EXPECT_THAT(splice(pipe_in.get(), nullptr, dst_file.fd(), nullptr, kPayloadSize, 0),
+                SyscallSucceedsOrFailsWithErrno(params.dst_writable, EACCES));
   }));
 }
 

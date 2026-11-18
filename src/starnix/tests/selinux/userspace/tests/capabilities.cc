@@ -367,11 +367,8 @@ TEST_P(PrctlCapbsetDropTest, Drop) {
       allowed ? "test_u:test_r:test_allow_setpcap_t:s0" : "test_u:test_r:test_deny_setpcap_t:s0";
 
   ASSERT_TRUE(RunSubprocessAs(domain, [allowed] {
-    if (allowed) {
-      EXPECT_THAT(prctl(PR_CAPBSET_DROP, CAP_CHOWN, 0, 0, 0), SyscallSucceeds());
-    } else {
-      EXPECT_THAT(prctl(PR_CAPBSET_DROP, CAP_CHOWN, 0, 0, 0), SyscallFailsWithErrno(EPERM));
-    }
+    EXPECT_THAT(prctl(PR_CAPBSET_DROP, CAP_CHOWN, 0, 0, 0),
+                SyscallSucceedsOrFailsWithErrno(allowed, EPERM));
   }));
 }
 

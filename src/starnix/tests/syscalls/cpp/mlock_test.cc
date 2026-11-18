@@ -450,11 +450,8 @@ TEST_P(MlockProtTest, MlockApplied) {
 
   // PROT_NONE mappings cannot be populated, so mlock() fails, but the range is locked in all
   // cases.
-  if (prot == PROT_NONE) {
-    EXPECT_THAT(mlock(mapping->mapping(), size), SyscallFailsWithErrno(ENOMEM));
-  } else {
-    EXPECT_THAT(mlock(mapping->mapping(), size), SyscallSucceeds());
-  }
+  EXPECT_THAT(mlock(mapping->mapping(), size),
+              SyscallSucceedsOrFailsWithErrno(prot != PROT_NONE, ENOMEM));
   auto smap = GetSmapsEntry(base);
   ASSERT_NE(smap, std::nullopt);
   EXPECT_TRUE(smap->ContainsFlag("lo")) << *smap;

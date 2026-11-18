@@ -1955,10 +1955,8 @@ TEST_P(BpfMapCapabilityTest, MapCreation) {
     auto fd = TryCreateMap(map_type, key_size, value_size, max_entries, map_flags);
     if (may_fail) {
       EXPECT_THAT(fd.get(), AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EPERM)));
-    } else if (expect_success) {
-      EXPECT_THAT(fd.get(), SyscallSucceeds());
     } else {
-      EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(fd.get(), SyscallSucceedsOrFailsWithErrno(expect_success, EPERM));
     }
   });
 }
@@ -2073,11 +2071,7 @@ TEST_P(BpfProgramCapabilityTest, ProgramLoad) {
 
     auto fd = TryLoadProgram(program_insns, sizeof(program_insns) / sizeof(program_insns[0]),
                              prog_type, 0);
-    if (expect_success) {
-      EXPECT_THAT(fd.get(), SyscallSucceeds());
-    } else {
-      EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EPERM));
-    }
+    EXPECT_THAT(fd.get(), SyscallSucceedsOrFailsWithErrno(expect_success, EPERM));
   });
   EXPECT_TRUE(fork_helper.WaitForChildren());
 }

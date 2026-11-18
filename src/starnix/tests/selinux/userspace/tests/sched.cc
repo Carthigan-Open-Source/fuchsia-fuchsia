@@ -190,11 +190,7 @@ TEST_P(SchedSysNiceTest, MissingTargetCapRequiresSysNice) {
     // both tasks share the same UID.
     test_helper::UnsetCapabilityEffective(CAP_NET_RAW);
     test_helper::UnsetCapabilityPermitted(CAP_NET_RAW);
-    if (allowed) {
-      EXPECT_THAT(op.fn(target.pid()), SyscallSucceeds());
-    } else {
-      EXPECT_THAT(op.fn(target.pid()), SyscallFailsWithErrno(EPERM));
-    }
+    EXPECT_THAT(op.fn(target.pid()), SyscallSucceedsOrFailsWithErrno(allowed, EPERM));
   }));
 }
 

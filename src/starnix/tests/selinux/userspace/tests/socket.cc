@@ -402,13 +402,8 @@ std::string NetlinkSocketTestName(
 TEST_P(NetlinkSocketTest, CheckNetlinkMsgPermission) {
   const netlink_util::NetlinkSocketTestCase& test_case = GetParam();
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:socket_sendmsg_test_t:s0", [test_case]() {
-    int result = netlink_util::SendNetlinkMsg(test_case);
-
-    if (test_case.expected_result.is_ok()) {
-      EXPECT_THAT(result, SyscallSucceeds());
-    } else {
-      EXPECT_THAT(result, SyscallFailsWithErrno(test_case.expected_result.error_value()));
-    }
+    EXPECT_THAT(netlink_util::SendNetlinkMsg(test_case),
+                SyscallMatchesResult(test_case.expected_result));
   }));
 }
 
@@ -867,7 +862,7 @@ TEST(SocketPassSecTest, UnixDomainDatagramSendBeforePassSec) {
 
 struct SocketBindTestCase {
   const char* label;
-  int expected_errno;
+  fit::result<int> expected_result;
   const char* test_name;
 };
 
@@ -889,12 +884,8 @@ TEST_P(SocketBindTest, Bind) {
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, kSockPath, sizeof(addr.sun_path) - 1);
 
-    if (test_case.expected_errno == 0) {
-      EXPECT_THAT(bind(sock.get(), (struct sockaddr*)&addr, sizeof(addr)), SyscallSucceeds());
-    } else {
-      EXPECT_THAT(bind(sock.get(), (struct sockaddr*)&addr, sizeof(addr)),
-                  SyscallFailsWithErrno(test_case.expected_errno));
-    }
+    EXPECT_THAT(bind(sock.get(), (struct sockaddr*)&addr, sizeof(addr)),
+                SyscallMatchesResult(test_case.expected_result));
   }));
 }
 
@@ -903,12 +894,12 @@ TEST_P(SocketBindTest, Bind) {
 INSTANTIATE_TEST_SUITE_P(
     SocketBindTests, SocketBindTest,
     ::testing::Values(SocketBindTestCase{"test_u:test_r:socket_bind_test_sock_file_create_no_t:s0",
-                                         EACCES, "RequiresSockFileCreate"},
-                      SocketBindTestCase{"test_u:test_r:socket_bind_test_dir_write_no_t:s0", EACCES,
-                                         "RequiresDirWrite"},
+                                         fit::error(EACCES), "RequiresSockFileCreate"},
+                      SocketBindTestCase{"test_u:test_r:socket_bind_test_dir_write_no_t:s0",
+                                         fit::error(EACCES), "RequiresDirWrite"},
                       SocketBindTestCase{"test_u:test_r:socket_bind_test_dir_add_name_no_t:s0",
-                                         EACCES, "RequiresDirAddName"},
-                      SocketBindTestCase{"test_u:test_r:socket_bind_test_yes_t:s0", 0,
+                                         fit::error(EACCES), "RequiresDirAddName"},
+                      SocketBindTestCase{"test_u:test_r:socket_bind_test_yes_t:s0", fit::ok(),
                                          "SucceedsWithSockFileAndDirPerms"}),
     [](const testing::TestParamInfo<SocketBindTestCase>& info) { return info.param.test_name; });
 

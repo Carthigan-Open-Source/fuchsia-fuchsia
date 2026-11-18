@@ -494,12 +494,8 @@ class SysctlNodeTest : public testing::TestWithParam<SysctlNodeParam> {
     fbl::unique_fd fd(open(path.c_str(), O_WRONLY));
     ASSERT_THAT(fd.get(), SyscallSucceeds());
 
-    if (!GetParam().writable) {
-      EXPECT_THAT(write(fd.get(), val.data(), val.size()),
-                  SyscallFailsWithErrno(expected_write_errno));
-    } else {
-      EXPECT_THAT(write(fd.get(), val.data(), val.size()), SyscallSucceeds());
-    }
+    EXPECT_THAT(write(fd.get(), val.data(), val.size()),
+                SyscallSucceedsOrFailsWithErrno(GetParam().writable, expected_write_errno));
   }
 };
 

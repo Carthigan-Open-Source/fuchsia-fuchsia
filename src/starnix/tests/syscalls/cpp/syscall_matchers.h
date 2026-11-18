@@ -297,4 +297,39 @@ inline ::testing::PolymorphicMatcher<internal::SyscallResultFailureMatcher> Sysc
   return SyscallResultIsErrno(internal::SpecificErrno(expected));
 }
 
+namespace internal {
+
+class SyscallExpectedResultMatcher {
+ public:
+  explicit SyscallExpectedResultMatcher(fit::result<int> expected) : expected_(expected) {}
+
+  template <typename T>
+  operator ::testing::Matcher<T>() const {
+    if (expected_.is_ok()) {
+      return ::testing::SafeMatcherCast<T>(SyscallSucceeds());
+    }
+    return ::testing::SafeMatcherCast<T>(SyscallFailsWithErrno(expected_.error_value()));
+  }
+
+ private:
+  fit::result<int> expected_;
+};
+
+}  // namespace internal
+
+// Matches a raw syscall return value (`!= -1` on success, or `-1` with `errno`) against `expected`.
+inline internal::SyscallExpectedResultMatcher SyscallMatchesResult(fit::result<int> expected) {
+  return internal::SyscallExpectedResultMatcher(expected);
+}
+
+// Matches a successful raw syscall return value when `expect_success` is true, or `-1` with
+// `errno == expected_errno` otherwise.
+inline internal::SyscallExpectedResultMatcher SyscallSucceedsOrFailsWithErrno(bool expect_success,
+                                                                              int expected_errno) {
+  if (expect_success) {
+    return SyscallMatchesResult(fit::ok());
+  }
+  return SyscallMatchesResult(fit::error(expected_errno));
+}
+
 #endif  // SRC_STARNIX_TESTS_SYSCALLS_CPP_SYSCALL_MATCHERS_H_

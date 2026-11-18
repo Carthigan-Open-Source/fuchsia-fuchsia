@@ -348,6 +348,29 @@ TEST(SyscallMatchersTest, SyscallSucceedsRejectsMinusOneEvenWhenErrnoIsZero) {
   EXPECT_THAT(0, SyscallSucceeds());
 }
 
+TEST(SyscallMatchersTest, SyscallMatchesResultAndSucceedsOrFailsWithErrno) {
+  EXPECT_THAT(0, SyscallMatchesResult(fit::ok()));
+  EXPECT_THAT(42, SyscallMatchesResult(fit::ok()));
+  EXPECT_THAT(intptr_t{-4096}, SyscallMatchesResult(fit::ok()));
+  EXPECT_THAT(0, SyscallSucceedsOrFailsWithErrno(/* expect_success = */ true, EACCES));
+
+  errno = EACCES;
+  EXPECT_THAT(-1, ::testing::Not(SyscallMatchesResult(fit::ok())));
+  EXPECT_THAT(-1,
+              ::testing::Not(SyscallSucceedsOrFailsWithErrno(/* expect_success = */ true, EACCES)));
+  EXPECT_THAT(-1, SyscallMatchesResult(fit::error(EACCES)));
+  EXPECT_THAT(-1, SyscallSucceedsOrFailsWithErrno(/* expect_success = */ false, EACCES));
+
+  EXPECT_THAT(0, ::testing::Not(SyscallMatchesResult(fit::error(EACCES))));
+  EXPECT_THAT(
+      0, ::testing::Not(SyscallSucceedsOrFailsWithErrno(/* expect_success = */ false, EACCES)));
+
+  errno = ENOENT;
+  EXPECT_THAT(-1, ::testing::Not(SyscallMatchesResult(fit::error(EACCES))));
+  EXPECT_THAT(
+      -1, ::testing::Not(SyscallSucceedsOrFailsWithErrno(/* expect_success = */ false, EACCES)));
+}
+
 TEST(TestHelperTest, SignalMaskHelperBlocksMultipleSignalsAndRestoresOnDestroy) {
   sigset_t initial_mask;
   ASSERT_THAT(sigprocmask(SIG_SETMASK, nullptr, &initial_mask), SyscallSucceeds());

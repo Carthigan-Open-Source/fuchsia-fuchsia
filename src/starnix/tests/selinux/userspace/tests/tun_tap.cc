@@ -67,11 +67,9 @@ TEST_P(TunTapCreateTest, CheckCreateAccess) {
     ifr.ifr_flags = test_case.tun_or_tap | IFF_NO_PI;
 
     int result = ioctl(fd.get(), TUNSETIFF, &ifr);
+    EXPECT_THAT(result, SyscallMatchesResult(test_case.expected_result));
     if (test_case.expected_result.is_ok()) {
-      EXPECT_THAT(result, SyscallSucceeds());
       EXPECT_THAT(GetLinkLabel(fd.get()), SyscallResultIsOk(std::string(test_case.label).c_str()));
-    } else {
-      EXPECT_THAT(result, SyscallFailsWithErrno(test_case.expected_result.error_value()));
     }
   }));
 }
@@ -155,12 +153,8 @@ TEST_P(TunTapAttachTest, AttachQueue) {
     memset(&ifr, 0, sizeof(ifr));
     ifr.ifr_flags = IFF_ATTACH_QUEUE;
     // Trigger an `attach_queue` event.
-    result = ioctl(fd.get(), TUNSETQUEUE, &ifr);
-    if (test_case.expected_result.is_ok()) {
-      EXPECT_THAT(result, SyscallSucceeds());
-    } else {
-      EXPECT_THAT(result, SyscallFailsWithErrno(test_case.expected_result.error_value()));
-    }
+    EXPECT_THAT(ioctl(fd.get(), TUNSETQUEUE, &ifr),
+                SyscallMatchesResult(test_case.expected_result));
   }));
 }
 
@@ -206,12 +200,7 @@ TEST_P(TunTapRelabelTest, Relabel) {
     ifr.ifr_flags = test_case.tun_or_tap | IFF_MULTI_QUEUE;
     // Use the initial tun name to test relabeling.
     strcpy(ifr.ifr_name, tun_name);
-    int result = ioctl(fd2.get(), TUNSETIFF, &ifr);
-    if (test_case.expected_result.is_ok()) {
-      EXPECT_THAT(result, SyscallSucceeds());
-    } else {
-      EXPECT_THAT(result, SyscallFailsWithErrno(test_case.expected_result.error_value()));
-    }
+    EXPECT_THAT(ioctl(fd2.get(), TUNSETIFF, &ifr), SyscallMatchesResult(test_case.expected_result));
   }));
 }
 

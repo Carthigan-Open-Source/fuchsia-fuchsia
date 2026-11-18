@@ -2274,11 +2274,8 @@ TEST_P(ProcfsAccessTest, AccessDeniedToNonOwnerWithoutCapPtrace) {
 
     // Without CAP_SYS_PTRACE access should be denied if it requires ptrace.
     std::string path = fxl::StringPrintf("/proc/%d/%s", parent_pid, GetParam().path);
-    if (GetParam().requires_ptrace) {
-      EXPECT_THAT(open(path.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
-    } else {
-      EXPECT_THAT(open(path.c_str(), O_RDONLY), SyscallSucceeds());
-    }
+    fbl::unique_fd fd(open(path.c_str(), O_RDONLY));
+    EXPECT_THAT(fd.get(), SyscallSucceedsOrFailsWithErrno(!GetParam().requires_ptrace, EACCES));
   });
   ASSERT_TRUE(helper.WaitForChildren());
 }
