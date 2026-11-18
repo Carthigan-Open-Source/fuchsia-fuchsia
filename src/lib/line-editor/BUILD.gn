@@ -58,6 +58,7 @@ rustc_library("line-editor") {
     ":*",
     "//src/connectivity/bluetooth/lib/bt-repl:*",
     "//src/connectivity/lowpan/tools/lowpanctl:*",
+    "//src/power/battery-manager/battery-cli:*",
     "//src/zircon/bin/zxsh:*",
     "//vendor/google/*",
   ]
