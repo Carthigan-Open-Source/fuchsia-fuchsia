@@ -3,18 +3,18 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_test_suite.gni")
-import("//build/test.gni")
-import("//build/testing/cc_test_executable.gni")
-import("//sdk/ctf/build/ctf.gni")
+import("//build/components.gni")
 import("//src/tests/fidl/conformance_suite/gidl-conformance-suite.gni")
 import("//tools/fidl/gidl/gidl.gni")
 
-gidl_output_prefix = "conformance_suite__"
-gidl_deps = []
+# Retained above the sentinel because bazel2gn does not translate
+# gidl_hlcpp_conformance().
+_GIDL_OUTPUT_PREFIX = "conformance_suite__"
+_GIDL_DEPS = []
 foreach(gidl_file, conformance_suite_gidl_files) {
   gidl_name = get_path_info(gidl_file, "name")
-  target = "${gidl_output_prefix}${gidl_name}"
-  gidl_deps += [ ":" + target ]
+  target = "${_GIDL_OUTPUT_PREFIX}${gidl_name}"
+  _GIDL_DEPS += [ ":" + target ]
 
   gidl_hlcpp_conformance(target) {
     testonly = true
@@ -30,178 +30,22 @@ foreach(gidl_file, conformance_suite_gidl_files) {
   }
 }
 
-source_set("host_test_sources") {
-  testonly = true
-
-  sources = [
-    "bits_unittest.cc",
-    "bitset_unittest.cc",
-    "clone_unittest.cc",
-    "comparison_unittest.cc",
-    "defaults_unittest.cc",
-    "enum_unittest.cc",
-    "fidl_test.cc",
-    "roundtrip_test.cc",
-    "string_unittest.cc",
-    "table_unittest.cc",
-    "union_unittest.cc",
-    "vector_unittest.cc",
-  ]
-
-  deps = [
-    ":test_util",
-    "//sdk/testing/fidl:fidl_test_hlcpp",
-    "//zircon/system/ulib/zxtest",
-  ]
-}
-
-source_set("test_sources") {
-  testonly = true
-
-  # TODO(jamesr): Make this an sdk source set
-  # sdk_name = "fidl_cpp_tests"
-  # include_base = "//sdk"
-
-  sources = [
-    "binding_set_unittest.cc",
-    "binding_unittest.cc",
-    "collision_unittest.cc",
-    "decode_handle_rights_test.cc",
-    "encode_decode_unittest.cc",
-    "event_sender_unittest.cc",
-    "handle_close_many_unittest.cc",
-    "interface_handle_unittest.cc",
-    "interface_ptr_set_unittest.cc",
-    "interface_ptr_unittest.cc",
-    "interface_request_unittest.cc",
-    "message_reader_unittest.cc",
-    "message_unittest.cc",
-    "proxy_controller_unittest.cc",
-    "stub_controller_unittest.cc",
-    "synchronous_interface_ptr_unittest.cc",
-    "unknown_interactions_test.cc",
-    "wire_format_v2_decode_test.cc",
-  ]
-
-  deps = [
-    ":test_util",
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/async-loop",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/fit-promise",
-    "//sdk/testing/fidl:collision_test_hlcpp",
-    "//sdk/testing/fidl:fidl_test_handles_hlcpp",
-    "//sdk/testing/fidl:fidl_test_hlcpp",
-    "//sdk/testing/fidl:test",
-    "//sdk/testing/fidl:test_support",
-    "//sdk/testing/fidl/protocols_tests:test.unknown.interactions_hlcpp",
-    "//zircon/system/ulib/zxtest",
-  ]
-
-  public_configs = [ "//sdk/config" ]
-}
-
-cc_test_executable("fidl-hlcpp-conformance-tests_bin") {
-  visibility = [ ":*" ]
-  testonly = true
-
-  output_name = "fidl-hlcpp-conformance-tests"
-
-  # TODO(75000): Add GIDL to the CTS archive.
-  deps = gidl_deps + [
-           "//sdk/lib/async-loop:async-loop-cpp",
-           "//sdk/lib/async-loop:async-loop-default",
-           "//sdk/testing/fidl:test",
-           "//sdk/testing/fidl:test_support",
-           "//zircon/system/ulib/zxtest",
-         ]
-}
-
-fuchsia_component("fidl-hlcpp-conformance-tests-component") {
-  testonly = true
-  component_name = "fidl-hlcpp-conformance-tests"
-  manifest = "meta/fidl-hlcpp-conformance-tests.cml"
-  visibility = [ ":*" ]
-  deps = [ ":fidl-hlcpp-conformance-tests_bin" ]
-}
-
-cc_test_executable("fidl-hlcpp-unit-tests_bin") {
-  visibility = [ ":*" ]
-  testonly = true
-
-  output_name = "fidl-hlcpp-unit-tests"
-
-  deps = [
-    ":host_test_sources",
-    ":test_sources",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/testing/fidl:test",
-    "//sdk/testing/fidl:test_support",
-    "//zircon/system/ulib/zxtest",
-  ]
-}
-
-fuchsia_component("fidl-hlcpp-unit-tests-component") {
-  testonly = true
-  component_name = "fidl-hlcpp-unit-tests"
-  manifest = "meta/fidl-hlcpp-unit-tests.cml"
-  testonly = true
-  visibility = [ ":*" ]
-  deps = [ ":fidl-hlcpp-unit-tests_bin" ]
-}
-
-ctf_fuchsia_package("fidl-hlcpp-unit-tests") {
-  testonly = true
-  package_name = "fidl-hlcpp-unit-tests"
-  deps = [ ":fidl-hlcpp-unit-tests-component" ]
-}
-
-ctf_fuchsia_package("fidl-hlcpp-conformance-tests") {
-  testonly = true
-  package_name = "fidl-hlcpp-conformance-tests"
-  deps = [ ":fidl-hlcpp-conformance-tests-component" ]
-}
-
+# Retained for //sdk/ctf/build/generate_ctf_tests.gni because
+# fidl-hlcpp-conformance-tests-latest_package runs only in Bazel.
 fuchsia_test_component("fidl-hlcpp-conformance-tests-root") {
   manifest = "meta/fidl-hlcpp-conformance-tests-root.cml"
   test_type = "ctf"
 }
 
-fuchsia_test_component("fidl-hlcpp-unit-tests-root") {
-  manifest = "meta/fidl-hlcpp-unit-tests-root.cml"
-  test_type = "ctf"
-}
-
-fuchsia_test_package("fidl-hlcpp-unit-tests-latest") {
-  test_components = [ ":fidl-hlcpp-unit-tests-root" ]
-  subpackages = [ ":fidl-hlcpp-unit-tests" ]
-}
-
-if (is_host) {
-  # TODO(johnshamoon): Add cts_test() and do this in the template.
-  test("fidl-hlcpp-unit-tests-host") {
-    output_name = "fidl-hlcpp-unit-tests"
-    deps = [
-      ":host_test_sources",
-      "//zircon/system/ulib/zxtest",
-    ]
-  }
-}
-
 bazel_test_suite("bazel_tests") {
-  target_tests =
-      [ "//sdk/ctf/tests/pkg/fidl/cpp:fidl-hlcpp-conformance-tests-latest" ]
-  host_tests =
-      [ "//sdk/ctf/tests/pkg/fidl/cpp:fidl-hlcpp-conformance-tests-host" ]
+  target_tests = [ "//sdk/ctf/tests/pkg/fidl/cpp:tests" ]
+  host_tests = [ "//sdk/ctf/tests/pkg/fidl/cpp:host_tests" ]
 }
 
 group("tests") {
   testonly = true
   deps = [
     ":bazel_tests",
-    ":fidl-hlcpp-unit-tests-host($host_toolchain)",
     ":fidl-hlcpp-unit-tests-latest",
 
     # CTF release archives
@@ -259,4 +103,155 @@ if (is_fuchsia) {
     ]
     public_deps = [ "//zircon/system/ulib/zx" ]
   }
+}
+
+source_set("host_test_sources") {
+  testonly = true
+  sources = [
+    "bits_unittest.cc",
+    "bitset_unittest.cc",
+    "clone_unittest.cc",
+    "comparison_unittest.cc",
+    "defaults_unittest.cc",
+    "enum_unittest.cc",
+    "fidl_test.cc",
+    "roundtrip_test.cc",
+    "string_unittest.cc",
+    "table_unittest.cc",
+    "union_unittest.cc",
+    "vector_unittest.cc",
+  ]
+  deps = [
+    ":test_util",
+    "//sdk/testing/fidl:fidl_test_hlcpp",
+    "//zircon/system/ulib/zxtest",
+  ]
+}
+if (is_fuchsia) {
+  source_set("test_sources") {
+    testonly = true
+    sources = [
+      "binding_set_unittest.cc",
+      "binding_unittest.cc",
+      "collision_unittest.cc",
+      "decode_handle_rights_test.cc",
+      "encode_decode_unittest.cc",
+      "event_sender_unittest.cc",
+      "handle_close_many_unittest.cc",
+      "interface_handle_unittest.cc",
+      "interface_ptr_set_unittest.cc",
+      "interface_ptr_unittest.cc",
+      "interface_request_unittest.cc",
+      "message_reader_unittest.cc",
+      "message_unittest.cc",
+      "proxy_controller_unittest.cc",
+      "stub_controller_unittest.cc",
+      "synchronous_interface_ptr_unittest.cc",
+      "unknown_interactions_test.cc",
+      "wire_format_v2_decode_test.cc",
+    ]
+    deps = [
+      ":test_util",
+      "//sdk/lib/async:async-cpp",
+      "//sdk/lib/async-loop",
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/async-loop:async-loop-default",
+      "//sdk/lib/fit-promise",
+      "//sdk/testing/fidl:collision_test_hlcpp",
+      "//sdk/testing/fidl:fidl_test_handles_hlcpp",
+      "//sdk/testing/fidl:fidl_test_hlcpp",
+      "//sdk/testing/fidl:test",
+      "//sdk/testing/fidl:test_support",
+      "//sdk/testing/fidl/protocols_tests:test.unknown.interactions_hlcpp",
+      "//zircon/system/ulib/zxtest",
+    ]
+    public_configs = [ "//sdk/config" ]
+  }
+}
+if (is_fuchsia) {
+  cc_test_executable("fidl-hlcpp-conformance-tests_bin") {
+    output_name = "fidl-hlcpp-conformance-tests"
+    visibility = [ ":*" ]
+    deps = _GIDL_DEPS + [
+             "//sdk/lib/async-loop:async-loop-cpp",
+             "//sdk/lib/async-loop:async-loop-default",
+             "//sdk/testing/fidl:test",
+             "//sdk/testing/fidl:test_support",
+             "//zircon/system/ulib/zxtest",
+           ]
+    testonly = true
+    emit_tool_path = false
+  }
+}
+
+fuchsia_component_manifest("fidl-hlcpp-conformance-tests-manifest") {
+  testonly = true
+  component_name = "fidl-hlcpp-conformance-tests"
+  manifest = "meta/fidl-hlcpp-conformance-tests.cml"
+}
+
+fuchsia_component("fidl-hlcpp-conformance-tests-component") {
+  testonly = true
+  cm_label = ":fidl-hlcpp-conformance-tests-manifest"
+  visibility = [ ":*" ]
+  deps = [ ":fidl-hlcpp-conformance-tests_bin" ]
+}
+
+ctf_fuchsia_package("fidl-hlcpp-conformance-tests") {
+  testonly = true
+  package_name = "fidl-hlcpp-conformance-tests"
+  deps = [ ":fidl-hlcpp-conformance-tests-component" ]
+}
+if (is_fuchsia) {
+  cc_test_executable("fidl-hlcpp-unit-tests_bin") {
+    output_name = "fidl-hlcpp-unit-tests"
+    visibility = [ ":*" ]
+    deps = [
+      ":host_test_sources",
+      ":test_sources",
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/async-loop:async-loop-default",
+      "//sdk/testing/fidl:test",
+      "//sdk/testing/fidl:test_support",
+      "//zircon/system/ulib/zxtest",
+    ]
+    testonly = true
+    emit_tool_path = false
+  }
+}
+
+fuchsia_component_manifest("fidl-hlcpp-unit-tests-manifest") {
+  testonly = true
+  component_name = "fidl-hlcpp-unit-tests"
+  manifest = "meta/fidl-hlcpp-unit-tests.cml"
+}
+
+fuchsia_component("fidl-hlcpp-unit-tests-component") {
+  testonly = true
+  cm_label = ":fidl-hlcpp-unit-tests-manifest"
+  visibility = [ ":*" ]
+  deps = [ ":fidl-hlcpp-unit-tests_bin" ]
+}
+
+ctf_fuchsia_package("fidl-hlcpp-unit-tests") {
+  testonly = true
+  package_name = "fidl-hlcpp-unit-tests"
+  deps = [ ":fidl-hlcpp-unit-tests-component" ]
+}
+
+fuchsia_component_manifest("fidl-hlcpp-unit-tests-root-manifest") {
+  testonly = true
+  component_name = "fidl-hlcpp-unit-tests-root"
+  manifest = "meta/fidl-hlcpp-unit-tests-root.cml"
+}
+
+fuchsia_test_component("fidl-hlcpp-unit-tests-root") {
+  cm_label = ":fidl-hlcpp-unit-tests-root-manifest"
+  test_type = "ctf"
+}
+
+fuchsia_test_package("fidl-hlcpp-unit-tests-latest") {
+  package_name = "fidl-hlcpp-unit-tests-latest-gn"
+  test_components = [ ":fidl-hlcpp-unit-tests-root" ]
+  subpackages = [ ":fidl-hlcpp-unit-tests" ]
 }
