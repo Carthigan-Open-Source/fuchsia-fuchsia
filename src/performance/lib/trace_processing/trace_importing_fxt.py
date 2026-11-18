@@ -8,13 +8,14 @@ This module handles the direct ingestion of Fuchsia Trace (FXT) files into the
 in-memory trace model using PerfettoTraceProcessor.
 """
 
+import dataclasses
 import functools
 import gc
 import sys
 import types
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Set
-from typing import Any, NamedTuple, TypeVar
+from typing import Any, NamedTuple, Self, TypeVar
 
 from tp_shell import PerfettoTraceProcessor
 from trace_processing import trace_model, trace_time
@@ -193,6 +194,55 @@ def create_model_from_fxt_path_directly(
         return create_model_from_tp_session(session, patterns, categories)
 
 
+@dataclasses.dataclass(frozen=True)
+class _EventFilter:
+    """Normalized event filter compiled from `(patterns, categories)` arguments.
+
+    `patterns` and `categories` have OR semantics (`trace_metrics.py`): an event
+    is kept if its name full-matches `patterns` OR its category is in
+    `categories`. Resolving the `None`, `set()`, and `r".*"` edge cases once
+    into `include_all` avoids repeating `None`-vs.-empty disambiguation across
+    slice, counter, flow, and argument queries.
+
+    TODO(b/587038888): Promote this to a public `EventFilter` type accepted by
+    `MetricsProcessor` and the trace importers in place of the split
+    `patterns` / `categories` arguments, so callers express "all events",
+    "no events", name patterns, and categories directly instead of via `None`,
+    `set()`, and `r".*"` sentinels.
+    """
+
+    include_all: bool
+    name_patterns: frozenset[str]
+    categories: frozenset[str]
+
+    @classmethod
+    def from_args(
+        cls,
+        patterns: Set[str] | None,
+        categories: Set[str] | None,
+    ) -> Self:
+        # Import is unfiltered in two cases:
+        # 1. Neither `patterns` nor `categories` was specified
+        #    (`patterns is None and not categories`).
+        # 2. `patterns` contains `r".*"` (e.g. `MetricsProcessor.event_patterns`
+        #    default). Under OR semantics, `r".*"` matches every event name and
+        #    subsumes any `categories` filter; clearing both avoids running a
+        #    no-op `REGEXP` or mistakenly narrowing the import to `categories`.
+        if (patterns is None and not categories) or (
+            patterns is not None and r".*" in patterns
+        ):
+            return cls(
+                include_all=True,
+                name_patterns=frozenset(),
+                categories=frozenset(),
+            )
+        return cls(
+            include_all=False,
+            name_patterns=frozenset(patterns) if patterns else frozenset(),
+            categories=frozenset(categories) if categories else frozenset(),
+        )
+
+
 class _FxtImporter:
     """Encapsulates Perfetto FXT ingestion session state and query parsing."""
 
@@ -227,8 +277,7 @@ class _FxtImporter:
         categories: Set[str] | None = None,
     ) -> None:
         self.session = session
-        self.patterns = patterns
-        self.categories = categories
+        self._filter = _EventFilter.from_args(patterns, categories)
         self._args_map: (
             Mapping[int, types.MappingProxyType[str, Any]] | None
         ) = None
@@ -308,28 +357,20 @@ class _FxtImporter:
             return self._args_map
 
         arg_id_filter_sql = ""
-        if self.patterns is not None or self.categories:
+        if not self._filter.include_all:
             arg_id_subqueries: list[str] = []
             slice_filter = self._slice_filter_sql("s")
-            if slice_filter is not None:
+            if slice_filter not in (None, "0"):
                 arg_id_subqueries.append(
                     "SELECT s.arg_set_id FROM slice s "
                     f"WHERE s.arg_set_id IS NOT NULL AND ({slice_filter})"
                 )
-            if self.patterns is None:
-                arg_id_subqueries.append(
-                    "SELECT c.arg_set_id FROM counter c "
-                    "WHERE c.arg_set_id IS NOT NULL"
-                )
-            elif self.patterns:
-                combined_pattern = "|".join(
-                    f"({p})" for p in sorted(self.patterns)
-                )
+            counter_filter = self._counter_filter_sql("ct")
+            if counter_filter not in (None, "0"):
                 arg_id_subqueries.append(
                     "SELECT c.arg_set_id FROM counter c "
                     "JOIN counter_track ct ON c.track_id = ct.id "
-                    "WHERE c.arg_set_id IS NOT NULL "
-                    f"AND ct.name REGEXP '{combined_pattern}'"
+                    f"WHERE c.arg_set_id IS NOT NULL AND ({counter_filter})"
                 )
             if not arg_id_subqueries:
                 self._args_map = {}
@@ -375,29 +416,73 @@ class _FxtImporter:
 
         The predicate references columns of the slice table aliased as
         `table_alias`, so the same filter can be applied to the main `slice`
-        query and to `ancestor_slice(...)` subqueries. Returns None when neither
-        `categories` nor a non-empty `patterns` set is configured: either no
-        filtering at all, or `patterns=set()`, which `get_slices()` handles
-        separately by keeping no slices.
+        query and to `ancestor_slice(...)` subqueries. Patterns are anchored to
+        enforce full-match semantics (`^(?:...)$`), matching `trace2json`'s
+        `RE2::FullMatch`. Returns `None` when unfiltered (`include_all=True`),
+        or `"0"` when filtering is active with no matching patterns or
+        categories.
         """
+        if self._filter.include_all:
+            return None
         where_clauses: list[str] = []
-        if self.categories:
-            cats_joined = ", ".join(f"'{c}'" for c in sorted(self.categories))
+        if self._filter.categories:
+            cats_joined = ", ".join(
+                f"'{c}'" for c in sorted(self._filter.categories)
+            )
             where_clauses.append(
                 f"COALESCE({table_alias}.category, '') IN ({cats_joined})"
             )
-        if self.patterns:
-            combined_pattern = "|".join(f"({p})" for p in sorted(self.patterns))
-            where_clauses.append(
-                f"{table_alias}.name REGEXP '{combined_pattern}'"
+        if self._filter.name_patterns:
+            combined_pattern = "|".join(
+                f"({p})" for p in sorted(self._filter.name_patterns)
             )
-        return " OR ".join(where_clauses) if where_clauses else None
+            where_clauses.append(
+                f"{table_alias}.name REGEXP '^(?:{combined_pattern})$'"
+            )
+        return " OR ".join(where_clauses) if where_clauses else "0"
+
+    def _counter_filter_sql(self, table_alias: str) -> str | None:
+        """Returns a SQL predicate selecting the counter tracks this importer keeps.
+
+        Returns `None` when unfiltered (`include_all=True`), a full-match
+        (`^(?:...)$`) `REGEXP` predicate on the parsed `event_name` in
+        `"{event_name}:{arg_key}:{track_id}"` (matching `_parse_counter_track`'s
+        right-split so colon-containing names like `"Demand:Constant:CPU:3"`
+        preserve `"Demand:Constant"`, and falling back to the full name for
+        native Perfetto counters) when `name_patterns` is non-empty, or `"0"`
+        otherwise.
+
+        Note: Perfetto's Fuchsia trace parser discards FXT counter categories
+        when populating `counter_track` (all imported `CounterEvent`s have
+        `category=""`), and `MetricsProcessor.category_names` is used only for
+        slice/flow chains while counter processors always declare
+        `event_patterns`. Consequently, category-only filters return `"0"` here
+        and match no counters.
+        """
+        if self._filter.include_all:
+            return None
+        if self._filter.name_patterns:
+            combined_pattern = "|".join(
+                f"({p})" for p in sorted(self._filter.name_patterns)
+            )
+            event_name_expr = (
+                f"COALESCE(REGEXP_EXTRACT({table_alias}.name,"
+                f" '^(.*):[^:]+:-?[0-9]+$'), {table_alias}.name)"
+            )
+            return f"{event_name_expr} REGEXP '^(?:{combined_pattern})$'"
+        return "0"
 
     def get_slices(self) -> _Slices:
         arg_set_id_to_args = self._get_args_map()
         filter_sql = self._slice_filter_sql("slice")
 
-        if filter_sql is not None:
+        if filter_sql is None:
+            where_sql = ""
+            parent_id_expr = "slice.parent_id"
+        elif filter_sql == "0":
+            where_sql = " WHERE 0"
+            parent_id_expr = "slice.parent_id"
+        else:
             ancestor_filter_sql = self._slice_filter_sql("a")
             where_sql = f" WHERE {filter_sql}"
             # A kept slice's direct parent may have been filtered out. Re-parent
@@ -419,12 +504,6 @@ class _FxtImporter:
               )
             END
             """
-        elif self.patterns is not None and len(self.patterns) == 0:
-            where_sql = " WHERE 0"
-            parent_id_expr = "slice.parent_id"
-        else:
-            where_sql = ""
-            parent_id_expr = "slice.parent_id"
 
         sql = f"""
         SELECT
@@ -503,13 +582,10 @@ class _FxtImporter:
         return self._Slices(slice_events, slice_id_to_event, slice_parent_map)
 
     def get_counter_events(self) -> _Counters:
-        if self.patterns is not None and len(self.patterns) > 0:
-            combined_pattern = "|".join(f"({p})" for p in sorted(self.patterns))
-            where_sql = f" WHERE counter_track.name REGEXP '{combined_pattern}'"
-        elif self.patterns is not None and len(self.patterns) == 0:
-            where_sql = " WHERE 0"
-        else:
-            where_sql = ""
+        counter_filter = self._counter_filter_sql("counter_track")
+        where_sql = (
+            f" WHERE {counter_filter}" if counter_filter is not None else ""
+        )
 
         sql = f"""
         SELECT

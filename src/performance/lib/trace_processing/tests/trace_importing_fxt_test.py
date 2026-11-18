@@ -89,32 +89,58 @@ class QueriesTest(unittest.TestCase):
         )
 
     def test_get_slices_with_filtering(self) -> None:
-        # 1. Filter by pattern
+        # 1. Filter by pattern uses full-match semantics: "Read" matches "Read"
+        # but not "ReadSubBegin", while "Read.*" matches both.
         importer_filtered = trace_importing_fxt._FxtImporter(
             self.session, patterns={"Read"}
         )
         events, _, _ = importer_filtered.get_slices()
         self.assertGreater(len(events), 0)
         for event in events:
-            self.assertIn("Read", event.name)
+            self.assertEqual(event.name, "Read")
 
-        # 2. Filter by category
+        importer_prefix = trace_importing_fxt._FxtImporter(
+            self.session, patterns={"Read.*"}
+        )
+        prefix_events, _, _ = importer_prefix.get_slices()
+        self.assertIn("ReadSubBegin", {e.name for e in prefix_events})
+
+        # 2. Filter by category (both with patterns=None and patterns=set())
         all_events, _, _ = self.importer.get_slices()
         target_cat = all_events[0].category
-        importer_cat = trace_importing_fxt._FxtImporter(
-            self.session, categories={target_cat}
-        )
-        cat_events, _, _ = importer_cat.get_slices()
-        self.assertGreater(len(cat_events), 0)
-        for event in cat_events:
-            self.assertEqual(event.category, target_cat)
+        patterns_opts: tuple[set[str] | None, ...] = (None, set())
+        for patterns_arg in patterns_opts:
+            importer_cat = trace_importing_fxt._FxtImporter(
+                self.session, patterns=patterns_arg, categories={target_cat}
+            )
+            cat_events, _, _ = importer_cat.get_slices()
+            self.assertGreater(len(cat_events), 0)
+            for event in cat_events:
+                self.assertEqual(event.category, target_cat)
 
-        # 3. Empty pattern set (discards all events)
+        # 3. Empty pattern set with no categories discards all events.
         importer_empty = trace_importing_fxt._FxtImporter(
             self.session, patterns=set()
         )
         empty_events, _, _ = importer_empty.get_slices()
         self.assertEqual(len(empty_events), 0)
+
+        # 4. Wildcard pattern r".*" short-circuits filtering (including when
+        # combined with categories under OR semantics).
+        importer_wildcard = trace_importing_fxt._FxtImporter(
+            self.session, patterns={r".*"}, categories={target_cat}
+        )
+        self.assertTrue(importer_wildcard._filter.include_all)
+        self.assertEqual(importer_wildcard._filter.name_patterns, frozenset())
+        self.assertEqual(importer_wildcard._filter.categories, frozenset())
+        wildcard_events, _, _ = importer_wildcard.get_slices()
+        self.assertEqual(len(wildcard_events), len(all_events))
+        all_counters = self.importer.get_counter_events().events
+        self.assertGreater(len(all_counters), 0)
+        self.assertEqual(
+            len(importer_wildcard.get_counter_events().events),
+            len(all_counters),
+        )
 
     def test_get_pid_to_name(self) -> None:
         processes = self.importer.get_pid_to_name()
@@ -307,6 +333,53 @@ class QueriesTest(unittest.TestCase):
             [event.name for event in matching_events],
             ["cpu_usage"] * len(matching_events),
         )
+
+        # Partial substring pattern ("cpu") and arg_key suffix pattern
+        # (".*percentage") do not match "cpu_usage:average_cpu_percentage:0"
+        # under event_name full-match anchoring, whereas "cpu.*" and explicit
+        # "^cpu_usage$" do.
+        for non_matching_pat in ("cpu", ".*percentage"):
+            partial_importer = trace_importing_fxt._FxtImporter(
+                self.session, patterns={non_matching_pat}
+            )
+            self.assertEqual(partial_importer.get_counter_events().events, [])
+
+        for matching_pat in ("cpu.*", "^cpu_usage$"):
+            regex_importer = trace_importing_fxt._FxtImporter(
+                self.session, patterns={matching_pat}
+            )
+            self.assertEqual(
+                [
+                    event.name
+                    for event in regex_importer.get_counter_events().events
+                ],
+                ["cpu_usage"] * len(matching_events),
+            )
+
+        # Category-only filter with empty patterns returns no counter events.
+        category_only_importer = trace_importing_fxt._FxtImporter(
+            self.session, patterns=set(), categories={"io"}
+        )
+        self.assertEqual(category_only_importer.get_counter_events().events, [])
+
+        # Colon-containing counter event names (e.g. "Demand:Constant:CPU:3")
+        # are right-split consistently with `_parse_counter_track`.
+        colon_importer = trace_importing_fxt._FxtImporter(
+            self.session, patterns={"Demand:Constant"}
+        )
+        colon_filter = colon_importer._counter_filter_sql("ct")
+        assert colon_filter is not None
+        matched_tracks = tuple(
+            row["name"]
+            for row in self.session.run_query(
+                "WITH ct(name) AS (VALUES"
+                " ('Demand:Constant:CPU:3'),"
+                " ('Demand:Variable:CPU:3'),"
+                " ('Demand:CPU:3'))"
+                f" SELECT ct.name FROM ct WHERE {colon_filter}"
+            )
+        )
+        self.assertSequenceEqual(matched_tracks, ("Demand:Constant:CPU:3",))
 
         non_matching_importer = trace_importing_fxt._FxtImporter(
             self.session, patterns={"^Read$"}
