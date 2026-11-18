@@ -119,6 +119,8 @@ class ProcessHandle {
   // multiple times will replace the observer pointer.
   virtual debug::Status Attach(ProcessHandleObserver* observer, AttachConfig config) = 0;
 
+  // Returns true only when this handle owns the process debugger exception channel, not when it
+  // only watches process termination signals.
   virtual bool IsAttached() const = 0;
 
   // Unregisters for process notifications. See Attach(). It is legal to call Detach() multiple

@@ -98,22 +98,24 @@ int64_t ZirconProcessHandle::GetReturnCode() const {
 debug::Status ZirconProcessHandle::Attach(ProcessHandleObserver* observer,
                                           AttachConfig attach_config) {
   FX_DCHECK(observer);
-  observer_ = observer;
 
-  if (!process_watch_handle_.watching()) {
-    // Start watching.
+  // Register on initial attach or when upgrading a termination-only watch to claim the debugger
+  // exception channel. Keeping watch_handle local ensures failed upgrades preserve the existing
+  // termination watch, while move-assignment on success stops and replaces the prior watch.
+  if (!process_watch_handle_.watching() ||
+      (attach_config.claim_exception_channel && !exception_channel_claimed_)) {
     debug::MessageLoopFuchsia* loop = debug::MessageLoopFuchsia::Current();
     FX_DCHECK(loop);  // Loop must be created on this thread first.
 
-    // Register for debug exceptions.
     debug::MessageLoopFuchsia::WatchProcessConfig config;
     config.process_name = GetName();
     config.process_handle = process_.get();
     config.process_koid = GetKoid();
     config.watcher = this;
     config.claim_exception_channel = attach_config.claim_exception_channel;
-    if (auto status = debug::ZxStatus(
-            loop->WatchProcessExceptions(std::move(config), &process_watch_handle_));
+    debug::MessageLoop::WatchHandle watch_handle;
+    if (auto status =
+            debug::ZxStatus(loop->WatchProcessExceptions(std::move(config), &watch_handle));
         status.has_error()) {
       return status;
     }
@@ -132,19 +134,28 @@ debug::Status ZirconProcessHandle::Attach(ProcessHandleObserver* observer,
                                      sizeof(break_on_load));
       FX_CHECK(status == ZX_OK);
     }
+
+    process_watch_handle_ = std::move(watch_handle);
+    exception_channel_claimed_ = attach_config.claim_exception_channel;
   }
+  observer_ = observer;
   return debug::Status();
 }
 
-bool ZirconProcessHandle::IsAttached() const { return process_watch_handle_.watching(); }
+bool ZirconProcessHandle::IsAttached() const {
+  return process_watch_handle_.watching() && exception_channel_claimed_;
+}
 
 void ZirconProcessHandle::Detach() {
   observer_ = nullptr;
 
-  // Unset ZX_PROP_PROCESS_BREAK_ON_LOAD.
-  uintptr_t break_on_load = 0;
-  FX_CHECK(process_.set_property(ZX_PROP_PROCESS_BREAK_ON_LOAD, &break_on_load,
-                                 sizeof(break_on_load)) == ZX_OK);
+  // Unset ZX_PROP_PROCESS_BREAK_ON_LOAD only when this handle claimed the exception channel.
+  if (exception_channel_claimed_) {
+    uintptr_t break_on_load = 0;
+    FX_CHECK(process_.set_property(ZX_PROP_PROCESS_BREAK_ON_LOAD, &break_on_load,
+                                   sizeof(break_on_load)) == ZX_OK);
+    exception_channel_claimed_ = false;
+  }
 
   // Unbind from the exception port.
   process_watch_handle_.StopWatching();

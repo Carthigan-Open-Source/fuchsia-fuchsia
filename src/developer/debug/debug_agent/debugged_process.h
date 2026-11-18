@@ -5,6 +5,8 @@
 #ifndef SRC_DEVELOPER_DEBUG_DEBUG_AGENT_DEBUGGED_PROCESS_H_
 #define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_DEBUGGED_PROCESS_H_
 
+#include <zircon/types.h>
+
 #include <map>
 #include <memory>
 #include <vector>
@@ -113,9 +115,10 @@ class DebuggedProcess : public ProcessHandleObserver {
   std::vector<DebuggedThread*> GetThreads() const;
 
   // Populates the thread map with the current threads for this process.
-  // This function does not notify the client of thread start, but rather updates the internal
-  // thread state according to the underlying zircon truth.
-  void PopulateCurrentThreads();
+  // This function notifies the client of newly discovered threads. When |running_thread_koid|
+  // matches a newly discovered thread, that thread is reported as running without querying OS
+  // state.
+  void PopulateCurrentThreads(zx_koid_t running_thread_koid = ZX_KOID_INVALID);
 
   // Returns the information for all current threads. This gets minimal stacks.
   std::vector<debug_ipc::ThreadRecord> GetThreadRecords() const;

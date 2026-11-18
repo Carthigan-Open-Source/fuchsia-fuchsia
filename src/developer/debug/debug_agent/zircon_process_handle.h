@@ -63,6 +63,7 @@ class ZirconProcessHandle final : public ProcessHandle, private debug::ZirconExc
 
   // Handle for watching the process exceptions.
   debug::MessageLoop::WatchHandle process_watch_handle_;
+  bool exception_channel_claimed_ = false;
 };
 
 }  // namespace debug_agent

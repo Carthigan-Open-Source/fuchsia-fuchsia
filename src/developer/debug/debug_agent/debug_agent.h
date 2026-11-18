@@ -78,7 +78,8 @@ class DebugAgent : public RemoteAPI,  // NOLINT(misc-multiple-inheritance)
     kStarting,
     kNameChanged,
   };
-  void OnProcessChanged(ProcessChangedHow how, std::unique_ptr<ProcessHandle> process_handle);
+  void OnProcessChanged(ProcessChangedHow how, std::unique_ptr<ProcessHandle> process_handle,
+                        zx_koid_t exception_thread_koid = ZX_KOID_INVALID);
 
   // Notified by ComponentManager.
   void OnComponentStarted(const std::string& moniker, const std::string& url, zx_koid_t job_koid);

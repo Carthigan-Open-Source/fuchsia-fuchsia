@@ -277,7 +277,10 @@ std::vector<DebuggedThread*> DebuggedProcess::GetThreads() const {
   return threads;
 }
 
-void DebuggedProcess::PopulateCurrentThreads() {
+void DebuggedProcess::PopulateCurrentThreads(zx_koid_t running_thread_koid) {
+  // DebugAgent::OnProcessChanged only passes a valid running_thread_koid when populating a newly
+  // created DebuggedProcess. Every child thread is newly discovered on that path, so the duplicate
+  // check below never skips running_thread_koid.
   for (auto& thread : process_handle_->GetChildThreads()) {
     // We should never populate the same thread twice.
     zx_koid_t thread_koid = thread->GetKoid();
@@ -289,7 +292,11 @@ void DebuggedProcess::PopulateCurrentThreads() {
     threads_.emplace(thread_koid, std::move(new_thread));
 
     // Notify the client.
-    new_thread_ptr->SendThreadNotification();
+    if (running_thread_koid != ZX_KOID_INVALID && thread_koid == running_thread_koid) {
+      new_thread_ptr->SendRunningThreadNotification();
+    } else {
+      new_thread_ptr->SendThreadNotification();
+    }
   }
 }
 

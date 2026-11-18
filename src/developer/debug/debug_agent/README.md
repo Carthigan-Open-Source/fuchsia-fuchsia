@@ -128,6 +128,14 @@ Callers and implementations must preserve these invariants:
   `ClientSuspend(false)` before `exception.reset()`, then call
   `WaitForSuspensionSignal` to wait for the suspended signal without accepting a
   blocked exception state.
+- On deferred-module attaches where `ShouldDeferModules` is true,
+  `DebugAgent::OnProcessChanged` must not send transient `State::kBlocked`
+  notifications for the thread held in a job exception. On `kWeak` process
+  start, skip `PopulateCurrentThreads` so `DebuggedProcess::OnThreadStarting`
+  reports the initial thread. On `job_only`, `kMinimal`, and `kNameChanged`
+  events, pass `exception_thread_koid` to `PopulateCurrentThreads` so that
+  thread reports `State::kRunning` with `StackAmount::kNone` while other threads
+  keep their live state.
 
 ## Side Effects
 

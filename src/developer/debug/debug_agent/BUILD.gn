@@ -404,6 +404,7 @@ test("unit_tests") {
       "watchpoint_unittest.cc",
       "zircon_job_handle_unittest.cc",
       "zircon_limbo_provider_unittest.cc",
+      "zircon_process_handle_unittest.cc",
       "zircon_system_interface_unittest.cc",
       "zircon_thread_handle_unittest.cc",
     ]

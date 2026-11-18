@@ -1072,7 +1072,8 @@ void DebugAgent::LaunchProcess(const debug_ipc::RunBinaryRequest& request,
 }
 
 void DebugAgent::OnProcessChanged(ProcessChangedHow how,
-                                  std::unique_ptr<ProcessHandle> process_handle) {
+                                  std::unique_ptr<ProcessHandle> process_handle,
+                                  zx_koid_t exception_thread_koid) {
   if (procs_.contains(process_handle->GetKoid())) {
     return;  // The process might have been attached in |LaunchProcess|.
   }
@@ -1212,14 +1213,22 @@ void DebugAgent::OnProcessChanged(ProcessChangedHow how,
 
   SendNotification(notify);
 
-  new_process->PopulateCurrentThreads();
+  if (debug_ipc::AttachConfig::ShouldDeferModules(attach_config)) {
+    // Weakly attached starting processes claim the process debugger channel, so skip initial
+    // thread population and let DebuggedProcess::OnThreadStarting report the initial thread.
+    // Job-only, minimal, and rename events won't emit OnThreadStarting, so populate threads now
+    // and report the thread held in the job exception as running.
+    if (how != ProcessChangedHow::kStarting || !new_process->IsAttached()) {
+      new_process->PopulateCurrentThreads(exception_thread_koid);
+    }
+  } else {
+    new_process->PopulateCurrentThreads();
 
-  // If this is a strong attach, we need to send modules here. We cannot wait for the client to
-  // request all the modules later because we won't be able to load symbols early enough to set
-  // breakpoints on things like _dl_start, which will resolve from the first modules being sent
-  // now. The rest of the modules will be sent later on when the client requests them or we hit the
-  // loader breakpoint.
-  if (!debug_ipc::AttachConfig::ShouldDeferModules(attach_config)) {
+    // If this is a strong attach, we need to send modules here. We cannot wait for the client to
+    // request all the modules later because we won't be able to load symbols early enough to set
+    // breakpoints on things like _dl_start, which will resolve from the first modules being sent
+    // now. The rest of the modules will be sent later on when the client requests them or we hit
+    // the loader breakpoint.
     new_process->SuspendAndSendModules();
   }
 }

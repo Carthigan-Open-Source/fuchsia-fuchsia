@@ -3,8 +3,19 @@
 
 #include "src/developer/debug/debug_agent/debug_agent.h"
 
+#include <lib/fdio/spawn.h>
+#include <lib/fit/defer.h>
 #include <lib/syslog/cpp/macros.h>
+#include <lib/zx/job.h>
+#include <lib/zx/process.h>
 #include <zircon/status.h>
+
+#include <algorithm>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 
 #include <gtest/gtest.h>
 
@@ -17,6 +28,7 @@
 #include "src/developer/debug/debug_agent/mock_thread_handle.h"
 #include "src/developer/debug/debug_agent/remote_api.h"
 #include "src/developer/debug/debug_agent/test_utils.h"
+#include "src/developer/debug/debug_agent/zircon_job_handle.h"
 #include "src/developer/debug/ipc/filter_utils.h"
 #include "src/developer/debug/ipc/protocol.h"
 #include "src/developer/debug/ipc/records.h"
@@ -62,6 +74,155 @@ class DebugAgentMockProcess : public MockProcess {
  private:
   debug_ipc::NotifyModules modules_to_send_;
 };
+
+// Provides a configured process handle when MockJobHandle queries an exception token during
+// process-starting and process-rename tests.
+class ProcessEventExceptionHandle : public MockExceptionHandle {
+ public:
+  ProcessEventExceptionHandle(uint64_t process_koid, uint64_t thread_koid,
+                              MockProcessHandle process_handle)
+      : MockExceptionHandle(process_koid, thread_koid),
+        process_handle_(std::move(process_handle)) {}
+
+  std::unique_ptr<ProcessHandle> GetProcessHandle() const override {
+    return std::make_unique<MockProcessHandle>(process_handle_);
+  }
+
+ private:
+  MockProcessHandle process_handle_;
+};
+
+MockJobHandle* AttachWeakJob(MockDebugAgentHarness& harness, zx_koid_t job_koid) {
+  debug_ipc::AttachRequest attach_request;
+  attach_request.koid = job_koid;
+  attach_request.config.target = debug_ipc::TaskType::kJob;
+  attach_request.config.priority = debug_ipc::AttachConfig::Priority::kWeak;
+
+  debug_ipc::AttachReply attach_reply;
+  harness.debug_agent()->OnAttach(attach_request, &attach_reply);
+  EXPECT_TRUE(attach_reply.status.ok()) << attach_reply.status.message();
+
+  DebuggedJob* debugged_job = harness.debug_agent()->GetDebuggedJob(job_koid);
+  EXPECT_NE(debugged_job, nullptr);
+  if (!debugged_job) {
+    return nullptr;
+  }
+  EXPECT_EQ(debugged_job->type(), JobExceptionChannelType::kDebugger);
+  return static_cast<MockJobHandle*>(&debugged_job->job_handle());
+}
+
+void InstallFilter(DebugAgent* debug_agent, debug_ipc::Filter::Type type, std::string pattern,
+                   debug_ipc::FilterConfig config) {
+  debug_ipc::UpdateFilterRequest request;
+  auto& filter = request.filters.emplace_back();
+  filter.type = type;
+  filter.pattern = std::move(pattern);
+  filter.id = debug_ipc::Filter::Identifier(1, debug_ipc::Filter::Originator::kUnknown);
+  filter.config = config;
+
+  debug_ipc::UpdateFilterReply reply;
+  debug_agent->OnUpdateFilter(request, &reply);
+}
+
+const debug_ipc::ThreadRecord* FindThreadStartRecord(
+    const std::vector<debug_ipc::NotifyThreadStarting>& starts, zx_koid_t thread_koid) {
+  for (const auto& start : starts) {
+    if (start.record.id.thread == thread_koid) {
+      return &start.record;
+    }
+  }
+  return nullptr;
+}
+
+void ExpectRunningThreadRecord(const debug_ipc::ThreadRecord& record, zx_koid_t process_koid,
+                               std::optional<zx_koid_t> expected_thread_koid = std::nullopt,
+                               std::optional<std::string_view> expected_name = std::nullopt) {
+  EXPECT_EQ(record.id.process, process_koid);
+  if (expected_thread_koid) {
+    EXPECT_EQ(record.id.thread, *expected_thread_koid);
+  } else {
+    EXPECT_NE(record.id.thread, ZX_KOID_INVALID);
+  }
+  if (expected_name) {
+    EXPECT_EQ(record.name, *expected_name);
+  }
+  EXPECT_EQ(record.state, debug_ipc::ThreadRecord::State::kRunning);
+  EXPECT_EQ(record.blocked_reason, debug_ipc::ThreadRecord::BlockedReason::kNotBlocked);
+  EXPECT_EQ(record.stack_amount, debug_ipc::ThreadRecord::StackAmount::kNone);
+  EXPECT_TRUE(record.frames.empty());
+}
+
+void RunZirconJobStartupTest(debug::MessageLoop& loop, debug_ipc::FilterConfig filter_config,
+                             bool expect_process_attached) {
+  bool got_thread_start = false;
+  auto timed_out = std::make_shared<bool>(false);
+  MockDebugAgentHarness harness;
+  auto clear_callback =
+      fit::defer([&harness] { harness.stream_backend()->set_notify_thread_starting_callback({}); });
+
+  zx::job child_job;
+  ASSERT_ZX_EQ(zx::job::create(*zx::job::default_job(), 0, &child_job), ZX_OK);
+
+  DebuggedJob job(harness.debug_agent());
+  auto kill_job = fit::defer([&child_job] {
+    if (child_job.is_valid()) {
+      child_job.kill();
+    }
+  });
+
+  zx::job job_for_handle;
+  const zx_status_t dup_status = child_job.duplicate(
+      ZX_RIGHT_SAME_RIGHTS, &job_for_handle);  // NOLINT(bugprone-signed-bitwise)
+  ASSERT_ZX_EQ(dup_status, ZX_OK);
+  DebuggedJobCreateInfo create_info(std::make_unique<ZirconJobHandle>(std::move(job_for_handle)));
+  create_info.priority = debug_ipc::AttachConfig::Priority::kWeak;
+  ASSERT_TRUE(job.Init(std::move(create_info)).ok());
+  EXPECT_EQ(job.type(), JobExceptionChannelType::kDebugger);
+
+  InstallFilter(harness.debug_agent(), debug_ipc::Filter::Type::kProcessName,
+                "debug_agent_unit_tests", filter_config);
+
+  harness.stream_backend()->set_notify_thread_starting_callback(
+      [&](const debug_ipc::NotifyThreadStarting& notify) {
+        if (!got_thread_start) {
+          got_thread_start = true;
+          loop.QuitNow();
+        }
+      });
+  loop.PostTimer(FROM_HERE, 10000, [timed_out, &loop] {
+    *timed_out = true;
+    loop.QuitNow();
+  });
+
+  const char* argv[] = {"/pkg/test/debug_agent_unit_tests", "--gtest_filter=NonExistent", nullptr};
+  const fdio_spawn_action_t actions[] = {
+      {
+          .action = FDIO_SPAWN_ACTION_SET_NAME,
+          .name = {.data = "debug_agent_unit_tests"},
+      },
+  };
+  char err_msg[FDIO_SPAWN_ERR_MSG_MAX_LENGTH] = {};
+  zx::process child_process;
+  zx_status_t spawn_status = fdio_spawn_etc(
+      child_job.get(), FDIO_SPAWN_CLONE_ALL, "/pkg/test/debug_agent_unit_tests", argv, nullptr,
+      std::size(actions), actions, child_process.reset_and_get_address(), err_msg);
+  ASSERT_EQ(spawn_status, ZX_OK) << zx_status_get_string(spawn_status) << ": " << err_msg;
+
+  loop.Run();
+
+  ASSERT_FALSE(*timed_out);
+  ASSERT_TRUE(got_thread_start);
+  ASSERT_EQ(harness.stream_backend()->process_starts().size(), 1u);
+  EXPECT_TRUE(harness.stream_backend()->modules().empty());
+  ASSERT_EQ(harness.stream_backend()->thread_starts().size(), 1u);
+
+  const zx_koid_t process_koid = harness.stream_backend()->process_starts()[0].koid;
+  DebuggedProcess* created_process = harness.debug_agent()->GetDebuggedProcess(process_koid);
+  ASSERT_NE(created_process, nullptr);
+  EXPECT_EQ(created_process->IsAttached(), expect_process_attached);
+
+  ExpectRunningThreadRecord(harness.stream_backend()->thread_starts()[0].record, process_koid);
+}
 
 // Tests -------------------------------------------------------------------------------------------
 
@@ -1043,6 +1204,103 @@ TEST_F(DebugAgentTests, OnThreadsUpdatesThreadsForProcess) {
   EXPECT_EQ(reply.threads[1].id.thread, kThread2Koid);
   EXPECT_EQ(reply.threads[2].id.process, kProcessKoid);
   EXPECT_EQ(reply.threads[2].id.thread, kThread3Koid);
+}
+
+TEST_F(DebugAgentTests, WeakJobProcessStartSkipsInitialThreadPopulation) {
+  constexpr zx_koid_t kObservedJobKoid = 8;  // MockSystemInterface job1.
+  constexpr zx_koid_t kProcessKoid = 1003;
+  constexpr zx_koid_t kThreadKoid = 1004;
+  constexpr char kProcessName[] = "weak-proc";
+
+  MockDebugAgentHarness harness;
+  MockJobHandle* mock_job = AttachWeakJob(harness, kObservedJobKoid);
+  ASSERT_NE(mock_job, nullptr);
+
+  debug_ipc::FilterConfig filter_config;
+  filter_config.weak = true;
+  InstallFilter(harness.debug_agent(), debug_ipc::Filter::Type::kProcessName, kProcessName,
+                filter_config);
+
+  MockThreadHandle initial_thread(kThreadKoid, "initial-thread");
+  initial_thread.set_state(ThreadHandle::State(debug_ipc::ThreadRecord::BlockedReason::kException));
+
+  MockProcessHandle proc_handle(kProcessKoid, kProcessName);
+  proc_handle.set_job_koid(kObservedJobKoid);
+  proc_handle.set_threads({initial_thread});
+
+  mock_job->OnException(
+      std::make_unique<ProcessEventExceptionHandle>(kProcessKoid, kThreadKoid, proc_handle),
+      MockJobExceptionInfo::kProcessStarting);
+
+  ASSERT_EQ(harness.stream_backend()->process_starts().size(), 1u);
+  EXPECT_EQ(harness.stream_backend()->process_starts()[0].koid, kProcessKoid);
+  EXPECT_TRUE(harness.stream_backend()->modules().empty());
+  EXPECT_TRUE(harness.stream_backend()->thread_starts().empty());
+
+  DebuggedProcess* created_process = harness.debug_agent()->GetDebuggedProcess(kProcessKoid);
+  ASSERT_NE(created_process, nullptr);
+  EXPECT_TRUE(created_process->IsAttached());
+  EXPECT_TRUE(created_process->GetThreads().empty());
+}
+
+TEST_F(DebugAgentTests, WeakProcessNameChangedReportsOnlyExceptionThreadAsRunning) {
+  constexpr zx_koid_t kObservedJobKoid = 8;  // MockSystemInterface job1.
+  constexpr zx_koid_t kProcessKoid = 1003;
+  constexpr zx_koid_t kThread1Koid = 1004;
+  constexpr zx_koid_t kThread2Koid = 1005;
+  constexpr char kNewProcessName[] = "renamed-proc";
+
+  MockDebugAgentHarness harness;
+  MockJobHandle* mock_job = AttachWeakJob(harness, kObservedJobKoid);
+  ASSERT_NE(mock_job, nullptr);
+
+  debug_ipc::FilterConfig filter_config;
+  filter_config.weak = true;
+  InstallFilter(harness.debug_agent(), debug_ipc::Filter::Type::kProcessName, kNewProcessName,
+                filter_config);
+
+  MockThreadHandle thread1(kThread1Koid, "renaming-thread");
+  thread1.set_state(ThreadHandle::State(debug_ipc::ThreadRecord::BlockedReason::kException));
+  MockThreadHandle thread2(kThread2Koid, "port-thread");
+  thread2.set_state(ThreadHandle::State(debug_ipc::ThreadRecord::BlockedReason::kPort));
+
+  MockProcessHandle proc_handle(kProcessKoid, kNewProcessName);
+  proc_handle.set_job_koid(kObservedJobKoid);
+  proc_handle.set_threads({thread1, thread2});
+
+  mock_job->OnException(
+      std::make_unique<ProcessEventExceptionHandle>(kProcessKoid, kThread1Koid, proc_handle),
+      MockJobExceptionInfo::kProcessNameChanged);
+
+  ASSERT_EQ(harness.stream_backend()->process_starts().size(), 1u);
+  EXPECT_TRUE(harness.stream_backend()->modules().empty());
+  ASSERT_EQ(harness.stream_backend()->thread_starts().size(), 2u);
+
+  const debug_ipc::ThreadRecord* t1_record =
+      FindThreadStartRecord(harness.stream_backend()->thread_starts(), kThread1Koid);
+  ASSERT_NE(t1_record, nullptr);
+  ExpectRunningThreadRecord(*t1_record, kProcessKoid, kThread1Koid, "renaming-thread");
+
+  const debug_ipc::ThreadRecord* t2_record =
+      FindThreadStartRecord(harness.stream_backend()->thread_starts(), kThread2Koid);
+  ASSERT_NE(t2_record, nullptr);
+  EXPECT_EQ(t2_record->name, "port-thread");
+  EXPECT_EQ(t2_record->state, debug_ipc::ThreadRecord::State::kBlocked);
+  EXPECT_EQ(t2_record->blocked_reason, debug_ipc::ThreadRecord::BlockedReason::kPort);
+}
+
+TEST_F(DebugAgentTests, WeakJobAttachEmitsRunningThreadStartOnZircon) {
+  debug_ipc::FilterConfig filter_config;
+  filter_config.weak = true;
+  ASSERT_NO_FATAL_FAILURE(
+      RunZirconJobStartupTest(loop(), filter_config, /*expect_process_attached=*/true));
+}
+
+TEST_F(DebugAgentTests, JobOnlyAttachEmitsRunningThreadStartOnZircon) {
+  debug_ipc::FilterConfig filter_config;
+  filter_config.job_only = true;
+  ASSERT_NO_FATAL_FAILURE(
+      RunZirconJobStartupTest(loop(), filter_config, /*expect_process_attached=*/false));
 }
 
 }  // namespace
