@@ -70,11 +70,6 @@ prebuilt_package(
 )
 
 prebuilt_package(
-    name = "ufsutil.bootfs_files_package",
-    archive = "@gn_targets//bundles/assembly/bazel_inputs:ufsutil.bootfs_files_package",
-)
-
-prebuilt_package(
     name = "spmi-ctl.bootfs_files_package",
     archive = "@gn_targets//bundles/assembly/bazel_inputs:spmi-ctl.bootfs_files_package",
 )

@@ -168,9 +168,6 @@ bringup_platform_aib_names = [
     "ufs_pci_driver",
     "ufs_pdev_driver",
 
-    # UFS device user-space utility.
-    "ufsutil",
-
     # SPMI device user-space utility.
     "spmi-ctl",
 

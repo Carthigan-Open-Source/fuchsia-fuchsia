@@ -501,18 +501,6 @@ export_fuchsia_package_to_bazel("lspci.bootfs_files_package.bazel_input") {
   package = ":lspci.bootfs_files_package"
 }
 
-group("ufsutil") {
-  deps = [ ":ufsutil.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("ufsutil.bootfs_files_package") {
-  deps = [ "//src/devices/block/bin/ufsutil:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel("ufsutil.bootfs_files_package.bazel_input") {
-  package = ":ufsutil.bootfs_files_package"
-}
-
 group("spmi-ctl") {
   deps = [ ":spmi-ctl.bootfs_files_package.bazel_input" ]
 }

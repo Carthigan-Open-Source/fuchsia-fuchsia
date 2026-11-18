@@ -1006,17 +1006,6 @@ assembly_input_bundle(
     bootfs_files_package = "//bundles/assembly/bazel_inputs:lspci.bootfs_files_package",
 )
 
-# ufsutil shell utility. Used in products that use UFS and have shell commands enabled.
-#
-# buildifier: leave-alone
-assembly_input_bundle(
-    name = "ufsutil",
-    allowed_in = [
-        "eng",
-    ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:ufsutil.bootfs_files_package",
-)
-
 # spmi-ctl shell utility. Used in products that use SPMI and have shell commands enabled.
 #
 # buildifier: leave-alone
@@ -3311,6 +3300,7 @@ assembly_input_bundle(
                 "iochk",
                 "iotime",
                 "lsblk",
+                "ufsutil",
             ],
         },
     ],
