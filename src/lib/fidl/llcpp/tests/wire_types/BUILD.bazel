@@ -32,7 +32,7 @@ fx_cc_test_binary(
 
             # These tests use handles.
             "table_test.cc",
-            "xunion_test.cc",
+            "union_test.cc",
         ],
         "//conditions:default": [],
     }),

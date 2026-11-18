@@ -93,9 +93,9 @@ TEST(Unpersist, WireUnion) {
   EXPECT_EQ(bytes.size(), 24U);
 
   fit::result result =
-      ::fidl::InplaceUnpersist<test_types::wire::TestStrictXUnion>(cpp20::span(bytes));
+      ::fidl::InplaceUnpersist<test_types::wire::TestStrictUnion>(cpp20::span(bytes));
   ASSERT_TRUE(result.is_ok()) << "Error during unpersist: " << result.error_value();
-  test_types::wire::TestStrictXUnion& obj = *result.value();
+  test_types::wire::TestStrictUnion& obj = *result.value();
 
   // Check decoded value.
   EXPECT_TRUE(obj.is_primitive());
@@ -103,7 +103,7 @@ TEST(Unpersist, WireUnion) {
 }
 
 TEST(Persist, WireUnion) {
-  auto obj = test_types::wire::TestStrictXUnion::WithPrimitive(42);
+  auto obj = test_types::wire::TestStrictUnion::WithPrimitive(42);
 
   fit::result result = ::fidl::Persist(obj);
   ASSERT_TRUE(result.is_ok()) << "Error during persist: " << result.error_value();

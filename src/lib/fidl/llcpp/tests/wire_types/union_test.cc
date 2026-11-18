@@ -18,7 +18,7 @@
 
 namespace llcpp_test = ::test_types;
 
-TEST(XUnionPayload, Primitive) {
+TEST(UnionPayload, Primitive) {
   {
     llcpp_test::wire::TestUnion test_union;
     EXPECT_TRUE(test_union.has_invalid_tag());
@@ -42,18 +42,18 @@ TEST(XUnionPayload, Primitive) {
   }
 }
 
-TEST(XUnionPayload, WhichDisallowedWhenUninitialized) {
+TEST(UnionPayload, WhichDisallowedWhenUninitialized) {
   llcpp_test::wire::TestUnion test_union;
   ASSERT_DEATH({ test_union.Which(); }, "!has_invalid_tag()");
 }
 
-TEST(XUnionPayload, Struct) {
+TEST(UnionPayload, Struct) {
   llcpp_test::wire::CopyableStruct copyable{.x = 5};
-  auto test_xunion = llcpp_test::wire::TestXUnion::WithCopyable(copyable);
-  EXPECT_EQ(llcpp_test::wire::TestXUnion::Tag::kCopyable, test_xunion.Which());
+  auto test_flexible_union = llcpp_test::wire::TestFlexibleUnion::WithCopyable(copyable);
+  EXPECT_EQ(llcpp_test::wire::TestFlexibleUnion::Tag::kCopyable, test_flexible_union.Which());
 }
 
-TEST(XUnionPayload, CopyableStruct) {
+TEST(UnionPayload, CopyableStruct) {
   {
     llcpp_test::wire::TestUnion test_union;
     EXPECT_TRUE(test_union.has_invalid_tag());
@@ -68,7 +68,7 @@ TEST(XUnionPayload, CopyableStruct) {
   }
 }
 
-TEST(XUnionPayload, MoveOnlyStruct) {
+TEST(UnionPayload, MoveOnlyStruct) {
   {
     llcpp_test::wire::TestUnion test_union;
     EXPECT_TRUE(test_union.has_invalid_tag());
@@ -134,10 +134,10 @@ TEST(MoveUnion, NoDoubleDestructPayload) {
   zx_handle_close(h);
 }
 
-TEST(XUnion, InitialTag) {
-  llcpp_test::wire::TestXUnion flexible_xunion;
-  EXPECT_TRUE(flexible_xunion.has_invalid_tag());
+TEST(Union, InitialTag) {
+  llcpp_test::wire::TestFlexibleUnion flexible_union;
+  EXPECT_TRUE(flexible_union.has_invalid_tag());
 
-  llcpp_test::wire::TestStrictXUnion strict_xunion;
-  EXPECT_TRUE(strict_xunion.has_invalid_tag());
+  llcpp_test::wire::TestStrictUnion strict_union;
+  EXPECT_TRUE(strict_union.has_invalid_tag());
 }
