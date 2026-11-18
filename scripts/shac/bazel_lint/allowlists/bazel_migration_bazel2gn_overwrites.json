@@ -52,6 +52,13 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
+            "path": "src/developer/adb/bin/adb/BUILD.bazel",
+            "targets": [
+                "adb-test-bin"
+            ]
+        },
+        {
+            "bug": "https://fxbug.dev/584376026",
             "path": "src/developer/debug/zxdb/client/BUILD.bazel",
             "targets": [
                 "client"
