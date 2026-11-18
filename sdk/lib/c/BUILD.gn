@@ -101,11 +101,11 @@ group("unittests") {
 # compiled into libc or just into unit test code.
 config("llvm-libc.config") {
   visibility = [ "./*" ]
-  defines = [
-    "LIBC_ENABLE_CONSTEXPR=1",
-    "LIBC_COPT_USE_C_ASSERT=1",
-    "LIBC_CONF_WCTYPE_MODE=LIBC_WCTYPE_MODE_UTF8",
-  ]
+
+  configs = [ "config" ]  # This handles everything in $llvm_libc/config.json.
+
+  defines = [ "LIBC_ENABLE_CONSTEXPR=1" ]
+
   include_dirs = [
     ".",
 
@@ -135,7 +135,7 @@ config("llvm-libc.config") {
     ]
   }
 
-  configs = [ "//build/config:Wmissing-declarations" ]
+  configs += [ "//build/config:Wmissing-declarations" ]
 }
 
 # This is needed when compiling libc-related code for use in unit tests.
