@@ -211,6 +211,40 @@
         }
     },
     {
+        "id": "cmd_bazel_zx_all_source_define",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-D_ALL_SOURCE"
+        },
+        "reason": "Bazel zx_library macros (build/bazel/rules/cc/zx_library_utils.bzl) put _ALL_SOURCE in defines so it propagates to dependents, while GN zx_library applies it only to the library itself (build/config/zircon/BUILD.gn). Only exposes extra libc header declarations.",
+        "source": "fxr/1980795 (src/recovery/factory_reset)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/factory_reset cpp_compile",
+            "item": "-D_ALL_SOURCE",
+            "gn": "absent",
+            "bazel": "present"
+        }
+    },
+    {
+        "id": "cmd_bazel_relative_prefix_map",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-ffile-prefix-map=.*"
+        },
+        "reason": "Bazel //build/config:relative_paths passes -ffile-prefix-map=... on @platforms//os:fuchsia so embedded debug paths match GN's Ninja-relative -ffile-compilation-dir=.",
+        "source": "fxr/1980795 (src/recovery/factory_reset), fxr/1980794 (fan-controller)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/factory_reset cpp_compile",
+            "item": "-ffile-prefix-map=.=.",
+            "gn": "absent",
+            "bazel": "present"
+        }
+    },
+    {
         "id": "pkg_cm_generated_manifest_path",
         "comparison": "package_contents",
         "match": {
