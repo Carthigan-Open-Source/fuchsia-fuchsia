@@ -849,7 +849,10 @@ impl Commands {
         let waiter = Waiter::new();
         let rendezvous = Arc::new(SetupRendezvous::default());
         let setup_notifier = SetupNotifier::new(Arc::clone(&rendezvous), waiter.clone());
-        let setup_deadline = MonotonicInstant::after(self.setup_timeout);
+        // Starnix user threads have no fuchsia_async executor, so read the clock via `zx` rather
+        // than `MonotonicInstant::after`, which panics without one.
+        let setup_deadline =
+            MonotonicInstant::from_zx(zx::MonotonicInstant::after(self.setup_timeout));
         let (_caller_alive_tx, caller_cancelled_rx) = oneshot::channel::<()>();
         let registry_client = self.registry_client.clone();
         let power_button_keepalive_duration = self.power_button_keepalive_duration;
@@ -1034,6 +1037,7 @@ mod tests {
     use starnix_core::task::Waiter;
     use starnix_core::testing::{
         UserMemoryWriter, anon_test_file, map_memory, spawn_kernel_and_run,
+        spawn_kernel_and_run_sync,
     };
     use starnix_syscalls::{SUCCESS, SyscallArg};
     use starnix_uapi::errno;
@@ -2153,6 +2157,36 @@ mod tests {
             down_timestamps[1],
             down_timestamps[0]
         );
+    }
+
+    #[fuchsia::test]
+    async fn ioctl_set_timers_does_not_require_caller_executor() {
+        // Real Starnix user threads have no fuchsia_async executor, unlike the
+        // `spawn_kernel_and_run` callback, so issue the ioctl from a synchronous task.
+        let (closed_registry_tx, closed_registry_stream) = create_test_registry();
+        drop(closed_registry_stream);
+
+        spawn_kernel_and_run_sync(move |current_task| {
+            let kernel = current_task.kernel();
+            let device = WakeupTestDevice::new_for_test(
+                kernel,
+                closed_registry_tx,
+                TEST_SETUP_TIMEOUT,
+                zx::BootDuration::from_millis(5),
+            );
+            let file = anon_test_file(current_task, Box::new(device), OpenFlags::RDWR);
+            let user_addr = map_memory(current_task, UserAddress::default(), 4096);
+
+            for method in [WakeupMethod::WakeupByTouch, WakeupMethod::PowerButton] {
+                let info = base_timer_info(method);
+                UserMemoryWriter::new(current_task, user_addr).write(&encode_timer_info(&info));
+                assert_eq!(
+                    file.ioctl(current_task, SET_TIMERS_IOCTL, user_addr.into()),
+                    Err(errno!(EIO))
+                );
+            }
+        })
+        .await;
     }
 
     #[fuchsia::test]
