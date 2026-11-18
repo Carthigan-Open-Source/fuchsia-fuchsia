@@ -2483,7 +2483,7 @@ assembly_input_bundle(
     cache_packages = [
         # Backend for ffx process command.
         "//bundles/assembly/bazel_inputs/src/developer/process_explorer:process_explorer_package",
-        "//bundles/assembly/bazel_inputs/src/devices/bin/driver_playground:pkg",
+        "//src/devices/bin/driver_playground:pkg",
         "//bundles/assembly/bazel_inputs/src/power/metrics-logger:metrics-logger-pkg",
     ],
     core_shards = [

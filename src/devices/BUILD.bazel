@@ -21,6 +21,7 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/devices/bin/driver_debug/tests",
+        "//src/devices/bin/driver_playground:tests",
         "//src/devices/bin/driver_runtime:tests",
         "//src/devices/block/bin/sdio:tests",
         "//src/devices/block/bin/ufsutil:tests",
