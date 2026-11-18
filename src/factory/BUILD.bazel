@@ -10,5 +10,6 @@ test_suite(
     tests = [
         "//src/factory/factoryctl:tests",
         "//src/factory/fake_factory_items:tests",
+        "//src/factory/fake_factory_store_providers:tests",
     ],
 )
