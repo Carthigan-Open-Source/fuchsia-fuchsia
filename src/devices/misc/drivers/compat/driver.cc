@@ -522,7 +522,7 @@ zx_status_t Driver::GetProperties(device_props_args_t* out_args,
         break;
       default:
         logger_->log(fdf::ERROR, "Unsupported property type, value: %lu",
-                     static_cast<fidl_xunion_tag_t>(value.Which()));
+                     static_cast<fidl_union_tag_t>(value.Which()));
         break;
     }
     return out_value;

@@ -33,10 +33,6 @@ template <> struct IsPrimitive<double> : public std::true_type {};
 template <typename T>
 struct IsFidlUnion : public std::false_type {};
 
-// Temporary alias for backwards compatibility while callers migrate.
-template <typename T>
-struct IsFidlXUnion : public IsFidlUnion<T> {};
-
 template <typename T>
 struct IsStdArray : public std::false_type {};
 

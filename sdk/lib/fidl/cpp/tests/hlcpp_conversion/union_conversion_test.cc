@@ -14,26 +14,26 @@
 TEST(UnionConversion, StrictToNatural) {
   auto primitive = fidl::HLCPPToNatural(test::types::TestUnion::WithPrimitive(42));
   ASSERT_TRUE(primitive.primitive().has_value())
-      << "Union tag: " << static_cast<fidl_xunion_tag_t>(primitive.Which());
+      << "Union tag: " << static_cast<fidl_union_tag_t>(primitive.Which());
   EXPECT_EQ(primitive.primitive().value(), 42);
 
   auto copyable = fidl::HLCPPToNatural(
       test::types::TestUnion::WithCopyable(test::types::CopyableStruct{.x = 23}));
   ASSERT_TRUE(copyable.copyable().has_value())
-      << "Union tag: " << static_cast<fidl_xunion_tag_t>(copyable.Which());
+      << "Union tag: " << static_cast<fidl_union_tag_t>(copyable.Which());
   EXPECT_EQ(copyable.copyable().value().x(), 23);
 }
 
 TEST(UnionConversion, StrictToHLCPP) {
   auto primitive = fidl::NaturalToHLCPP(test_types::TestUnion::WithPrimitive(42));
   ASSERT_TRUE(primitive.is_primitive())
-      << "Union tag: " << static_cast<fidl_xunion_tag_t>(primitive.Which());
+      << "Union tag: " << static_cast<fidl_union_tag_t>(primitive.Which());
   EXPECT_EQ(primitive.primitive(), 42);
 
   auto copyable = fidl::NaturalToHLCPP(
       test_types::TestUnion::WithCopyable(test_types::CopyableStruct{{.x = 23}}));
   ASSERT_TRUE(copyable.is_copyable())
-      << "Union tag: " << static_cast<fidl_xunion_tag_t>(copyable.Which());
+      << "Union tag: " << static_cast<fidl_union_tag_t>(copyable.Which());
   EXPECT_EQ(copyable.copyable().x, 23);
 }
 
@@ -42,30 +42,30 @@ TEST(UnionConversion, StrictToHLCPP) {
 TEST(UnionConversion, FlexibleToNatural) {
   auto primitive = fidl::HLCPPToNatural(test::types::TestFlexibleUnion::WithPrimitive(42));
   ASSERT_TRUE(primitive.primitive().has_value())
-      << "Union tag: " << static_cast<fidl_xunion_tag_t>(primitive.Which());
+      << "Union tag: " << static_cast<fidl_union_tag_t>(primitive.Which());
   EXPECT_EQ(primitive.primitive().value(), 42);
 
   auto copyable = fidl::HLCPPToNatural(
       test::types::TestFlexibleUnion::WithCopyable(test::types::CopyableStruct{.x = 23}));
   ASSERT_TRUE(copyable.copyable().has_value())
-      << "Union tag: " << static_cast<fidl_xunion_tag_t>(copyable.Which());
+      << "Union tag: " << static_cast<fidl_union_tag_t>(copyable.Which());
   EXPECT_EQ(copyable.copyable().value().x(), 23);
 
   auto unknown = fidl::HLCPPToNatural(test::types::TestFlexibleUnion{});
   ASSERT_TRUE(unknown.IsUnknown())
-      << "Union tag: " << static_cast<fidl_xunion_tag_t>(unknown.Which());
+      << "Union tag: " << static_cast<fidl_union_tag_t>(unknown.Which());
 }
 
 TEST(UnionConversion, FlexibleToHLCPP) {
   auto primitive = fidl::NaturalToHLCPP(test_types::TestFlexibleUnion::WithPrimitive(42));
   ASSERT_TRUE(primitive.is_primitive())
-      << "Union tag: " << static_cast<fidl_xunion_tag_t>(primitive.Which());
+      << "Union tag: " << static_cast<fidl_union_tag_t>(primitive.Which());
   EXPECT_EQ(primitive.primitive(), 42);
 
   auto copyable = fidl::NaturalToHLCPP(
       test_types::TestFlexibleUnion::WithCopyable(test_types::CopyableStruct{{.x = 23}}));
   ASSERT_TRUE(copyable.is_copyable())
-      << "Union tag: " << static_cast<fidl_xunion_tag_t>(copyable.Which());
+      << "Union tag: " << static_cast<fidl_union_tag_t>(copyable.Which());
   EXPECT_EQ(copyable.copyable().x, 23);
 
   // Use an internal API to make an unknown union.
@@ -74,7 +74,7 @@ TEST(UnionConversion, FlexibleToHLCPP) {
   auto unknown = fidl::NaturalToHLCPP(
       test_types::TestFlexibleUnion(fidl::internal::DefaultConstructPossiblyInvalidObjectTag{}));
   ASSERT_TRUE(unknown.has_invalid_tag())
-      << "Union tag: " << static_cast<fidl_xunion_tag_t>(unknown.Which());
+      << "Union tag: " << static_cast<fidl_union_tag_t>(unknown.Which());
 }
 
 TEST(UnionConversion, HandleToNatural) {
@@ -87,7 +87,7 @@ TEST(UnionConversion, HandleToNatural) {
   auto natural = fidl::HLCPPToNatural(std::move(hlcpp));
   static_assert(std::is_same_v<decltype(natural), test_types::TestFlexibleUnion>);
   ASSERT_TRUE(natural.h().has_value())
-      << "Union tag: " << static_cast<fidl_xunion_tag_t>(natural.Which());
+      << "Union tag: " << static_cast<fidl_union_tag_t>(natural.Which());
   EXPECT_EQ(natural.h()->get(), handle);
   EXPECT_EQ(hlcpp.h().get(), ZX_HANDLE_INVALID);
 }
@@ -100,7 +100,7 @@ TEST(UnionConversion, HandleToHLCPP) {
 
   auto natural = test_types::TestFlexibleUnion::WithH(std::move(event));
   auto hlcpp = fidl::NaturalToHLCPP(std::move(natural));
-  ASSERT_TRUE(hlcpp.is_h()) << "Union tag: " << static_cast<fidl_xunion_tag_t>(hlcpp.Which());
+  ASSERT_TRUE(hlcpp.is_h()) << "Union tag: " << static_cast<fidl_union_tag_t>(hlcpp.Which());
   EXPECT_EQ(hlcpp.h().get(), handle);
   EXPECT_EQ(natural.h()->get(), ZX_HANDLE_INVALID);
 }

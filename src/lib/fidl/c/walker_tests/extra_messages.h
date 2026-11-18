@@ -82,7 +82,7 @@ class WireStyleUnion {
   }
 
  private:
-  enum class Ordinal : fidl_xunion_tag_t {
+  enum class Ordinal : fidl_union_tag_t {
     Invalid = 0,
     kPrimitive = 1,  // 0x1
   };

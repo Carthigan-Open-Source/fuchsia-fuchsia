@@ -18,7 +18,7 @@
   "pkg/fidl_cpp_base/include/lib/fidl/cpp/message_buffer.h": "cb3870d95b861f5d6b5918bf10354e22",
   "pkg/fidl_cpp_base/include/lib/fidl/cpp/message_part.h": "7e16db0daeeaec2565506d21c32c855a",
   "pkg/fidl_cpp_base/include/lib/fidl/cpp/string.h": "11d9cb4f3e0fde6cf3086ba0148d9075",
-  "pkg/fidl_cpp_base/include/lib/fidl/cpp/traits.h": "8e6405142d5f7d18da551760d54ddf31",
+  "pkg/fidl_cpp_base/include/lib/fidl/cpp/traits.h": "1a23b1b75c3564e774e71d5b4fe93acd",
   "pkg/fidl_cpp_base/include/lib/fidl/cpp/types.h": "56e709911f72250dfe5755dfcc2d1445",
   "pkg/fidl_cpp_base/include/lib/fidl/cpp/unknown_interactions_hlcpp.h": "cb821f70d252201a9621b1a247ce391f",
   "pkg/fidl_cpp_base/include/lib/fidl/cpp/vector.h": "4400d5ae29d905f16e1446548f87efb5"
