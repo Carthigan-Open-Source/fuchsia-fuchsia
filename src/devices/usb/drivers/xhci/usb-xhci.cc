@@ -258,7 +258,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(
   uint8_t port = 0;
   bool connected_to_hub = false;
   {
-    fbl::AutoLock _(&state.transaction_lock());
+    fbl::AutoLock lock(&state.transaction_lock());
     if (!state.IsValid()) {
       fdf::error("DisableSlotCommand state is not valid");
       state.Disconnect();
@@ -269,14 +269,30 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(
     state.Disconnect();
     if (state.ExchangeSlotDisableStarted()) {
       // A Disable Slot command has already been issued for this slot.
-      if (!running_) {
-        if (dcbaa_) {
-          dcbaa_[state.GetSlot()] = 0;
+      if (std::optional<zx_status_t> status = state.SlotDisableStatusLocked(); status.has_value()) {
+        if (*status != ZX_OK) {
+          return fpromise::make_error_promise<zx_status_t>(*status);
         }
-        state.slot_disabled_.Signal();
+        return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
+      }
+      // Per Intel xHCI 1.2 Specification Sections 4.6.4 ("Disable Slot") and 6.1 ("Device
+      // Context Base Address Array",
+      // https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf),
+      // concurrent callers must wait for the in-flight Disable Slot command to complete before
+      // unpinning transfer rings or releasing Device Context structures referenced by the DCBAA.
+      // Even during shutdown (!running_), waiters stay queued until the initiator completes after
+      // the controller halts and pending commands are aborted so dcbaa_[slot] and DMA buffers are
+      // never released while the xHC may still access them.
+      if (!keep_alive) {
         return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
       }
-      return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
+      fpromise::bridge<void, zx_status_t> bridge;
+      state.AddSlotDisableWaiterLocked(std::move(bridge.completer));
+      lock.release();
+      return bridge.consumer.promise()
+          .then([keep_alive = std::move(keep_alive)](fpromise::result<void, zx_status_t>& result)
+                    -> fpromise::result<void, zx_status_t> { return result; })
+          .box();
     }
     slot = state.GetSlot();
     port = state.GetPort();
@@ -286,8 +302,14 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(
         state.GetHubLocked().has_value() && state.GetHubLocked()->parent_port_number != 0;
   }
 
-  auto signal =
-      fit::defer([&state, keep_alive = std::move(keep_alive)] { state.slot_disabled_.Signal(); });
+  // When keep_alive is null (only from DeviceState::~DeviceState(), when refcount is already 0),
+  // asynchronous cleanup must not capture or dereference &state because RunSynchronously() may
+  // return early if the controller halts while an interrupter executor still owns the task.
+  auto signal = fit::defer([keep_alive] {
+    if (keep_alive) {
+      keep_alive->CompleteSlotDisable(ZX_ERR_IO_NOT_PRESENT);
+    }
+  });
 
   if (!connected_to_hub && port > 0 && port <= port_state_.size() &&
       GetPortState(port).slot_id == slot) {
@@ -297,6 +319,8 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(
     if (dcbaa_) {
       dcbaa_[slot] = 0;
     }
+    state.CompleteSlotDisable(ZX_ERR_IO_NOT_PRESENT);
+    signal.cancel();
     return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
   }
 
@@ -304,25 +328,37 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(
   cmd.set_slot(slot);
   auto context = command_ring_.AllocateContext();
   if (!context) {
+    state.CompleteSlotDisable(ZX_ERR_BAD_STATE);
+    signal.cancel();
     return fpromise::make_error_promise<zx_status_t>(ZX_ERR_BAD_STATE);
   }
 
   return SubmitCommand(cmd, std::move(context))
-      .then([this, slot, signal = std::move(signal)](fpromise::result<TRB*, zx_status_t>& result)
+      .then([this, keep_alive = std::move(keep_alive), slot,
+             signal = std::move(signal)](fpromise::result<TRB*, zx_status_t>& result) mutable
                 -> fpromise::result<void, zx_status_t> {
+        zx_status_t status = ZX_OK;
         if (result.is_error()) {
-          return fpromise::error(result.error());
-        }
-        TRB* trb = result.value();
-        auto completion_event = reinterpret_cast<CommandCompletionEvent*>(trb);
-        if (completion_event->CompletionCode() != CommandCompletionEvent::Success) {
-          if (completion_event->CompletionCode() == CommandCompletionEvent::SlotNotEnabledError) {
-            dcbaa_[slot] = 0;
-            return fpromise::ok();
+          status = result.error();
+        } else {
+          TRB* trb = result.value();
+          auto* completion_event = static_cast<CommandCompletionEvent*>(trb);
+          if (completion_event->CompletionCode() == CommandCompletionEvent::Success ||
+              completion_event->CompletionCode() == CommandCompletionEvent::SlotNotEnabledError) {
+            if (dcbaa_) {
+              dcbaa_[slot] = 0;
+            }
+          } else {
+            status = ZX_ERR_IO;
           }
-          return fpromise::error(ZX_ERR_IO);
         }
-        dcbaa_[slot] = 0;
+        if (keep_alive) {
+          keep_alive->CompleteSlotDisable(status);
+        }
+        signal.cancel();
+        if (status != ZX_OK) {
+          return fpromise::error(status);
+        }
         return fpromise::ok();
       })
       .box();

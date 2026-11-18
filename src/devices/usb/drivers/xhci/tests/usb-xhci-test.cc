@@ -3815,6 +3815,394 @@ TEST_F(XhciMmioHarness, DisableSlotFailureWhileRunningSkipsRemoveDeviceAndKeepsD
     EXPECT_FALSE(state->GetEndpoint(bulk_ep_index).transfer_ring().active());
   }
 }
+
+TEST_F(XhciMmioHarness, ConcurrentDisableSlotAndDeviceOfflineAwaitInFlightHardwareCommand) {
+  UsbXhci* xhci = driver_test().driver();
+  const zx_paddr_t dcbaa_phys = driver_test().RunInEnvironmentTypeContext<zx_paddr_t>(
+      [](XhciTestEnvironment& env) { return env.fake_device().dcbaa_phys(); });
+  ASSERT_NE(dcbaa_phys, 0u);
+  auto* dcbaa = ddk_fake::PhysToVirt<uint64_t*>(dcbaa_phys);
+
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+  CommandCompletionEvent error_event;
+  error_event.set_CompletionCode(CommandCompletionEvent::ContextStateError);
+
+  uint8_t held_slot = 0;
+  uint32_t held_slot_disable_count = 0;
+  std::optional<fpromise::completer<TRB*, zx_status_t>> held_disable_completer;
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t target) {
+    if (doorbell != 0) {
+      return;
+    }
+    auto pending = xhci->GetCommandRing()->TakePendingTRBs();
+    for (auto& cmd : pending) {
+      if (cmd.trb && Control::FromTRB(cmd.trb).Type() == Control::DisableSlot) {
+        DisableSlot disable_cmd;
+        static_cast<TRB&>(disable_cmd) = *cmd.trb;
+        if (held_slot != 0 && disable_cmd.slot() == held_slot) {
+          ++held_slot_disable_count;
+          held_disable_completer = std::move(cmd.completer);
+          continue;
+        }
+      }
+      if (cmd.completer.has_value()) {
+        cmd.completer->complete_ok(&success_event);
+      }
+    }
+  });
+  auto cleanup_listener = fit::defer([&] {
+    SetDoorbellListener([](uint8_t, uint8_t) {});
+    if (held_disable_completer.has_value()) {
+      held_disable_completer->complete_error(ZX_ERR_IO_NOT_PRESENT);
+      held_disable_completer.reset();
+      xhci->RunUntilIdle();
+    }
+  });
+
+  // Connect a root-attached hub and a downstream child with an active endpoint transfer.
+  FakeUsbDevice hub_dev = ConnectDevice(1, USB_SPEED_HIGH);
+  const uint32_t hub_id = hub_dev.device_id;
+  const uint8_t hub_slot = static_cast<uint8_t>(hub_id + 1);
+  fbl::RefPtr<DeviceState> hub_state = xhci->GetDeviceState(hub_id);
+  ASSERT_TRUE(hub_state);
+  usb_hub_descriptor_t hub_desc = {};
+  hub_desc.b_nbr_ports = 4;
+  ASSERT_OK(xhci->UsbHciConfigureHub(hub_id, USB_SPEED_HIGH, &hub_desc, true));
+
+  const uint8_t child_slot = AllocateSlot();
+  const uint32_t child_id = child_slot - 1u;
+  HubInfo info = {};
+  info.hub_state = hub_state;
+  info.speed = USB_SPEED_FULL;
+  info.hub_speed = USB_SPEED_HIGH;
+  info.rh_port = 1;
+  info.parent_port_number = 3;
+  xhci->SetDeviceInformation(child_slot, 3, info);
+  xhci->ScheduleTask(0, xhci->AddressDeviceCommand(child_slot, 3, info, true));
+  xhci->RunUntilIdle();
+  fbl::RefPtr<DeviceState> child_state = xhci->GetDeviceState(child_id);
+  ASSERT_TRUE(child_state);
+  ASSERT_NE(dcbaa[child_slot], 0u);
+  EnableEndpoint(child_id, 2, false);
+
+  struct PromiseOutcome {
+    bool done = false;
+    zx_status_t status = ZX_ERR_INTERNAL;
+  };
+  auto record_outcome = [](std::shared_ptr<PromiseOutcome> outcome) {
+    return [outcome = std::move(outcome)](fpromise::result<void, zx_status_t>& result) {
+      outcome->done = true;
+      outcome->status = result.is_ok() ? ZX_OK : result.error();
+      return result;
+    };
+  };
+
+  struct BanjoCbState {
+    size_t parent_req_size = 0;
+    zx_status_t status = ZX_OK;
+    libsync::Completion completed;
+  };
+  auto banjo_state = std::make_shared<BanjoCbState>();
+  banjo_state->parent_req_size = xhci->UsbHciGetRequestSize();
+  std::optional<usb::Request<void>> banjo_req;
+  ASSERT_OK(usb::Request<void>::Alloc(&banjo_req, zx_system_get_page_size(), 0x02,
+                                      banjo_state->parent_req_size));
+  ASSERT_TRUE(banjo_req.has_value());
+  banjo_req->request()->header.device_id = child_id;
+  banjo_req->request()->header.ep_address = 0x02;
+  banjo_req->request()->header.length = zx_system_get_page_size();
+  auto* cb_state_copy = std::make_unique<std::shared_ptr<BanjoCbState>>(banjo_state).release();
+  usb_request_complete_callback_t banjo_cb = {
+      .callback =
+          [](void* ctx, usb_request_t* req) {
+            std::unique_ptr<std::shared_ptr<BanjoCbState>> state_holder(
+                static_cast<std::shared_ptr<BanjoCbState>*>(ctx));
+            (*state_holder)->status = req->response.status;
+            usb::Request<void> owned_req(req, (*state_holder)->parent_req_size);
+            (*state_holder)->completed.Signal();
+          },
+      .ctx = cb_state_copy,
+  };
+  xhci->UsbHciRequestQueue(banjo_req->take(), &banjo_cb);
+
+  // Hold the child's hardware Disable Slot command in flight.
+  held_slot = child_slot;
+  auto first_outcome = std::make_shared<PromiseOutcome>();
+  xhci->ScheduleTask(0, xhci->DisableSlotCommand(*child_state, child_state)
+                            .then(record_outcome(first_outcome))
+                            .box());
+  xhci->RunUntilIdle();
+  ASSERT_EQ(held_slot_disable_count, 1u);
+  ASSERT_TRUE(held_disable_completer.has_value());
+  EXPECT_FALSE(first_outcome->done);
+  EXPECT_NE(dcbaa[child_slot], 0u);
+
+  // Issue both a direct concurrent DisableSlotCommand(*child_state) and DeviceOffline(hub_slot)
+  // while the child's Disable Slot command is still in flight. Hub Disable Slot completes
+  // immediately, but neither the direct waiter nor DeviceOffline may resolve or drain/reset the
+  // child until the child's hardware Disable Slot command completes.
+  auto second_outcome = std::make_shared<PromiseOutcome>();
+  xhci->ScheduleTask(0, xhci->DisableSlotCommand(*child_state, child_state)
+                            .then(record_outcome(second_outcome))
+                            .box());
+
+  bus_.reset_remove();
+  struct OfflineState {
+    zx_status_t status = ZX_ERR_INTERNAL;
+    libsync::Completion completed;
+  };
+  auto offline_state = std::make_shared<OfflineState>();
+  xhci->ScheduleTask(0, xhci->DeviceOffline(hub_slot)
+                            .then([offline_state](fpromise::result<void, zx_status_t>& result) {
+                              offline_state->status = result.is_ok() ? ZX_OK : result.error();
+                              offline_state->completed.Signal();
+                              return result;
+                            })
+                            .box());
+  xhci->RunUntilIdle();
+
+  EXPECT_EQ(held_slot_disable_count, 1u);
+  EXPECT_FALSE(first_outcome->done);
+  EXPECT_FALSE(second_outcome->done);
+  EXPECT_FALSE(offline_state->completed.signaled());
+  EXPECT_FALSE(child_state->slot_disabled_.signaled());
+  EXPECT_NE(dcbaa[child_slot], 0u);
+  EXPECT_EQ(xhci->GetDeviceState(child_id).get(), child_state.get());
+  EXPECT_FALSE(banjo_state->completed.signaled());
+
+  // Complete the in-flight Disable Slot command: all waiters resolve and DeviceOffline now safely
+  // drains the pending transfer request and resets DeviceState.
+  held_disable_completer->complete_ok(&success_event);
+  held_disable_completer.reset();
+  xhci->RunUntilIdle();
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([this] { bus_.wait_for_remove(); }));
+  const zx::time deadline = zx::deadline_after(zx::sec(30));
+  while (!offline_state->completed.signaled()) {
+    ASSERT_LT(zx::clock::get_monotonic(), deadline)
+        << "Timed out waiting for DeviceOffline(" << static_cast<uint32_t>(hub_slot) << ")";
+    xhci->RunUntilIdle();
+    if (!offline_state->completed.signaled()) {
+      zx::nanosleep(zx::deadline_after(zx::usec(50)));
+    }
+  }
+
+  EXPECT_TRUE(first_outcome->done);
+  EXPECT_OK(first_outcome->status);
+  EXPECT_TRUE(second_outcome->done);
+  EXPECT_OK(second_outcome->status);
+  EXPECT_OK(offline_state->status);
+  EXPECT_EQ(dcbaa[child_slot], 0u);
+  EXPECT_TRUE(child_state->slot_disabled_.signaled());
+  EXPECT_FALSE(xhci->GetDeviceState(child_id));
+  EXPECT_FALSE(xhci->GetDeviceState(hub_id));
+  EXPECT_OK(banjo_state->completed.Wait(zx::sec(5)));
+  EXPECT_STATUS(banjo_state->status, ZX_ERR_IO_NOT_PRESENT);
+
+  // Subsequent DisableSlotCommand after completion resolves immediately without submitting another
+  // hardware command.
+  EXPECT_OK(xhci->RunSynchronously(0, xhci->DisableSlotCommand(*child_state, child_state)));
+  EXPECT_EQ(held_slot_disable_count, 1u);
+
+  // Hardware Disable Slot errors propagate to concurrent waiters and subsequent callers.
+  const uint8_t err_slot = AllocateSlot();
+  held_slot = err_slot;
+  held_slot_disable_count = 0;
+  xhci->SetDeviceInformation(err_slot, 2, std::nullopt);
+  xhci->ScheduleTask(0, xhci->AddressDeviceCommand(err_slot, 2, std::nullopt, true));
+  xhci->RunUntilIdle();
+  fbl::RefPtr<DeviceState> err_state = xhci->GetDeviceState(err_slot - 1u);
+  ASSERT_TRUE(err_state);
+
+  auto err_first = std::make_shared<PromiseOutcome>();
+  auto err_second = std::make_shared<PromiseOutcome>();
+  xhci->ScheduleTask(
+      0, xhci->DisableSlotCommand(*err_state, err_state).then(record_outcome(err_first)).box());
+  xhci->ScheduleTask(
+      0, xhci->DisableSlotCommand(*err_state, err_state).then(record_outcome(err_second)).box());
+  xhci->RunUntilIdle();
+  ASSERT_EQ(held_slot_disable_count, 1u);
+  ASSERT_TRUE(held_disable_completer.has_value());
+  EXPECT_FALSE(err_first->done);
+  EXPECT_FALSE(err_second->done);
+
+  held_disable_completer->complete_ok(&error_event);
+  held_disable_completer.reset();
+  xhci->RunUntilIdle();
+  EXPECT_TRUE(err_first->done);
+  EXPECT_STATUS(err_first->status, ZX_ERR_IO);
+  EXPECT_TRUE(err_second->done);
+  EXPECT_STATUS(err_second->status, ZX_ERR_IO);
+  EXPECT_TRUE(err_state->slot_disabled_.signaled());
+  EXPECT_NE(dcbaa[err_slot], 0u);
+  EXPECT_STATUS(xhci->RunSynchronously(0, xhci->DisableSlotCommand(*err_state, err_state)),
+                ZX_ERR_IO);
+  EXPECT_EQ(held_slot_disable_count, 1u);
+
+  // SlotNotEnabledError clears dcbaa_[slot] and resolves both initiator and waiter with ZX_OK.
+  CommandCompletionEvent slot_not_enabled_event;
+  slot_not_enabled_event.set_CompletionCode(CommandCompletionEvent::SlotNotEnabledError);
+  const uint8_t not_enabled_slot = AllocateSlot();
+  held_slot = not_enabled_slot;
+  held_slot_disable_count = 0;
+  xhci->SetDeviceInformation(not_enabled_slot, 2, std::nullopt);
+  xhci->ScheduleTask(0, xhci->AddressDeviceCommand(not_enabled_slot, 2, std::nullopt, true));
+  xhci->RunUntilIdle();
+  fbl::RefPtr<DeviceState> not_enabled_state = xhci->GetDeviceState(not_enabled_slot - 1u);
+  ASSERT_TRUE(not_enabled_state);
+  ASSERT_NE(dcbaa[not_enabled_slot], 0u);
+
+  auto not_enabled_first = std::make_shared<PromiseOutcome>();
+  auto not_enabled_second = std::make_shared<PromiseOutcome>();
+  xhci->ScheduleTask(0, xhci->DisableSlotCommand(*not_enabled_state, not_enabled_state)
+                            .then(record_outcome(not_enabled_first))
+                            .box());
+  xhci->ScheduleTask(0, xhci->DisableSlotCommand(*not_enabled_state, not_enabled_state)
+                            .then(record_outcome(not_enabled_second))
+                            .box());
+  xhci->RunUntilIdle();
+  ASSERT_EQ(held_slot_disable_count, 1u);
+  ASSERT_TRUE(held_disable_completer.has_value());
+  EXPECT_FALSE(not_enabled_first->done);
+  EXPECT_FALSE(not_enabled_second->done);
+
+  held_disable_completer->complete_ok(&slot_not_enabled_event);
+  held_disable_completer.reset();
+  xhci->RunUntilIdle();
+  EXPECT_TRUE(not_enabled_first->done);
+  EXPECT_OK(not_enabled_first->status);
+  EXPECT_TRUE(not_enabled_second->done);
+  EXPECT_OK(not_enabled_second->status);
+  EXPECT_TRUE(not_enabled_state->slot_disabled_.signaled());
+  EXPECT_EQ(dcbaa[not_enabled_slot], 0u);
+
+  // Dropping an initiator promise while a concurrent waiter is queued triggers the fit::defer
+  // cleanup: the waiter resolves with ZX_ERR_IO_NOT_PRESENT, slot_disabled_ signals, and
+  // dcbaa_[slot] is left untouched.
+  const uint8_t drop_slot = AllocateSlot();
+  held_slot = drop_slot;
+  held_slot_disable_count = 0;
+  xhci->SetDeviceInformation(drop_slot, 2, std::nullopt);
+  xhci->ScheduleTask(0, xhci->AddressDeviceCommand(drop_slot, 2, std::nullopt, true));
+  xhci->RunUntilIdle();
+  fbl::RefPtr<DeviceState> drop_state = xhci->GetDeviceState(drop_slot - 1u);
+  ASSERT_TRUE(drop_state);
+  const uint64_t drop_initial_dcbaa = dcbaa[drop_slot];
+  ASSERT_NE(drop_initial_dcbaa, 0u);
+
+  auto drop_waiter = std::make_shared<PromiseOutcome>();
+  {
+    auto dropped_initiator = xhci->DisableSlotCommand(*drop_state, drop_state);
+    ASSERT_EQ(held_slot_disable_count, 1u);
+    ASSERT_TRUE(held_disable_completer.has_value());
+    xhci->ScheduleTask(
+        0,
+        xhci->DisableSlotCommand(*drop_state, drop_state).then(record_outcome(drop_waiter)).box());
+    xhci->RunUntilIdle();
+    EXPECT_FALSE(drop_waiter->done);
+    EXPECT_FALSE(drop_state->slot_disabled_.signaled());
+  }
+  xhci->RunUntilIdle();
+  EXPECT_TRUE(drop_waiter->done);
+  EXPECT_STATUS(drop_waiter->status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_TRUE(drop_state->slot_disabled_.signaled());
+  EXPECT_EQ(dcbaa[drop_slot], drop_initial_dcbaa);
+  held_disable_completer->complete_error(ZX_ERR_IO_NOT_PRESENT);
+  held_disable_completer.reset();
+  xhci->RunUntilIdle();
+
+  // ResetHci() wakes any queued DisableSlotCommand waiter with ZX_ERR_IO_NOT_PRESENT.
+  const uint8_t reset_slot = AllocateSlot();
+  held_slot = reset_slot;
+  held_slot_disable_count = 0;
+  xhci->SetDeviceInformation(reset_slot, 2, std::nullopt);
+  xhci->ScheduleTask(0, xhci->AddressDeviceCommand(reset_slot, 2, std::nullopt, true));
+  xhci->RunUntilIdle();
+  fbl::RefPtr<DeviceState> reset_state = xhci->GetDeviceState(reset_slot - 1u);
+  ASSERT_TRUE(reset_state);
+
+  auto reset_waiter = std::make_shared<PromiseOutcome>();
+  xhci->ScheduleTask(0, xhci->DisableSlotCommand(*reset_state, reset_state));
+  xhci->ScheduleTask(
+      0,
+      xhci->DisableSlotCommand(*reset_state, reset_state).then(record_outcome(reset_waiter)).box());
+  xhci->RunUntilIdle();
+  ASSERT_TRUE(held_disable_completer.has_value());
+  EXPECT_FALSE(reset_waiter->done);
+
+  reset_state->ResetHci();
+  xhci->RunUntilIdle();
+  EXPECT_TRUE(reset_waiter->done);
+  EXPECT_STATUS(reset_waiter->status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_TRUE(reset_state->slot_disabled_.signaled());
+  held_disable_completer->complete_error(ZX_ERR_IO_NOT_PRESENT);
+  held_disable_completer.reset();
+  xhci->RunUntilIdle();
+
+  // Once Shutdown(ZX_OK) sets !running_ and halts the controller (before StopDriver() calls
+  // ResetAllDevices()), DisableSlotCommand on an un-started slot takes the !running_ early-exit
+  // path (clearing dcbaa_[slot], signaling slot_disabled_, and returning ZX_ERR_IO_NOT_PRESENT),
+  // while an already in-flight DisableSlotCommand and its queued waiter stay pending until
+  // StopDriver() aborts pending commands (leaving dcbaa_[slot] non-zero). Calling
+  // DisableSlotCommand on an already completed DeviceState returns its cached status without
+  // clobbering a reused dcbaa_[slot] entry.
+  const uint8_t stop_slot = AllocateSlot();
+  const uint8_t unstarted_slot = AllocateSlot();
+  held_slot = 0;
+  xhci->SetDeviceInformation(stop_slot, 2, std::nullopt);
+  xhci->ScheduleTask(0, xhci->AddressDeviceCommand(stop_slot, 2, std::nullopt, true));
+  xhci->SetDeviceInformation(unstarted_slot, 2, std::nullopt);
+  xhci->ScheduleTask(0, xhci->AddressDeviceCommand(unstarted_slot, 2, std::nullopt, true));
+  xhci->RunUntilIdle();
+  fbl::RefPtr<DeviceState> stop_state = xhci->GetDeviceState(stop_slot - 1u);
+  fbl::RefPtr<DeviceState> unstarted_state = xhci->GetDeviceState(unstarted_slot - 1u);
+  ASSERT_TRUE(stop_state);
+  ASSERT_TRUE(unstarted_state);
+  ASSERT_NE(dcbaa[stop_slot], 0u);
+  ASSERT_NE(dcbaa[unstarted_slot], 0u);
+
+  // Stop intercepting command ring TRBs so stop_slot's Disable Slot stays pending in command_ring_
+  // for StopDriver() to abort after halting the controller.
+  SetDoorbellListener([](uint8_t, uint8_t) {});
+  auto stop_waiter = std::make_shared<PromiseOutcome>();
+  xhci->ScheduleTask(0, xhci->DisableSlotCommand(*stop_state, stop_state));
+  xhci->ScheduleTask(
+      0, xhci->DisableSlotCommand(*stop_state, stop_state).then(record_outcome(stop_waiter)).box());
+  xhci->RunUntilIdle();
+  EXPECT_FALSE(stop_waiter->done);
+
+  xhci->Shutdown(ZX_OK);
+  EXPECT_FALSE(stop_waiter->done);
+  EXPECT_STATUS(
+      xhci->RunSynchronously(0, xhci->DisableSlotCommand(*unstarted_state, unstarted_state)),
+      ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_TRUE(unstarted_state->slot_disabled_.signaled());
+  EXPECT_EQ(dcbaa[unstarted_slot], 0u);
+
+  stopped_ = true;
+  ASSERT_TRUE(driver_test().StopDriver().is_ok());
+  EXPECT_TRUE(stop_waiter->done);
+  EXPECT_STATUS(stop_waiter->status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_TRUE(stop_state->slot_disabled_.signaled());
+  EXPECT_NE(dcbaa[stop_slot], 0u);
+
+  constexpr uint64_t kReusedSlotDcbaaSentinel = 0x12340000u;
+  dcbaa[child_slot] = kReusedSlotDcbaaSentinel;
+  EXPECT_OK(xhci->RunSynchronously(0, xhci->DisableSlotCommand(*child_state, child_state)));
+  EXPECT_EQ(dcbaa[child_slot], kReusedSlotDcbaaSentinel);
+  dcbaa[child_slot] = 0;
+
+  // Reinitializing a completed DeviceState resets all slot-disable state, including slot_disabled_.
+  {
+    fbl::AutoLock _(&child_state->transaction_lock());
+    EXPECT_TRUE(child_state->slot_disabled_.signaled());
+    child_state->SetDeviceInformation(child_slot, 2, std::nullopt);
+    EXPECT_FALSE(child_state->IsDisconnecting());
+    EXPECT_FALSE(child_state->SlotDisableStatusLocked().has_value());
+    EXPECT_FALSE(child_state->slot_disabled_.signaled());
+    EXPECT_FALSE(child_state->ExchangeSlotDisableStarted());
+  }
+}
 }  // namespace
 
 }  // namespace usb_xhci
