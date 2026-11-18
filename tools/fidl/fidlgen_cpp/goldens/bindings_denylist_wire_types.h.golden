@@ -113,7 +113,7 @@ class OnlyLlcpp {
   OnlyLlcpp(OnlyLlcpp&&) = default;
   OnlyLlcpp& operator=(OnlyLlcpp&&) = default;
 
-  enum class Tag : fidl_xunion_tag_t {
+  enum class Tag : fidl_union_tag_t {
     kX = 1,  // 0x1
   };
 
@@ -130,7 +130,7 @@ class OnlyLlcpp {
   ::test_bindingsdenylist::wire::OnlyLlcpp::Tag Which() const;
 
  private:
-  enum class Ordinal : fidl_xunion_tag_t {
+  enum class Ordinal : fidl_union_tag_t {
     Invalid = 0,
     kX = 1,  // 0x1
   };
@@ -152,7 +152,7 @@ class DenyEachBindingOnlyDenyDartResult {
   DenyEachBindingOnlyDenyDartResult(DenyEachBindingOnlyDenyDartResult&&) = default;
   DenyEachBindingOnlyDenyDartResult& operator=(DenyEachBindingOnlyDenyDartResult&&) = default;
 
-  enum class Tag : fidl_xunion_tag_t {
+  enum class Tag : fidl_union_tag_t {
     kResponse = 1,  // 0x1
     kErr = 2,       // 0x2
   };
@@ -178,7 +178,7 @@ class DenyEachBindingOnlyDenyDartResult {
   ::test_bindingsdenylist::wire::DenyEachBindingOnlyDenyDartResult::Tag Which() const;
 
  private:
-  enum class Ordinal : fidl_xunion_tag_t {
+  enum class Ordinal : fidl_union_tag_t {
     Invalid = 0,
     kResponse = 1,  // 0x1
     kErr = 2,       // 0x2
@@ -201,7 +201,7 @@ class DenyEachBindingOnlyDenyPythonResult {
   DenyEachBindingOnlyDenyPythonResult(DenyEachBindingOnlyDenyPythonResult&&) = default;
   DenyEachBindingOnlyDenyPythonResult& operator=(DenyEachBindingOnlyDenyPythonResult&&) = default;
 
-  enum class Tag : fidl_xunion_tag_t {
+  enum class Tag : fidl_union_tag_t {
     kResponse = 1,  // 0x1
     kErr = 2,       // 0x2
   };
@@ -227,7 +227,7 @@ class DenyEachBindingOnlyDenyPythonResult {
   ::test_bindingsdenylist::wire::DenyEachBindingOnlyDenyPythonResult::Tag Which() const;
 
  private:
-  enum class Ordinal : fidl_xunion_tag_t {
+  enum class Ordinal : fidl_union_tag_t {
     Invalid = 0,
     kResponse = 1,  // 0x1
     kErr = 2,       // 0x2
@@ -250,7 +250,7 @@ class DenyEachBindingOnlyDenyRustResult {
   DenyEachBindingOnlyDenyRustResult(DenyEachBindingOnlyDenyRustResult&&) = default;
   DenyEachBindingOnlyDenyRustResult& operator=(DenyEachBindingOnlyDenyRustResult&&) = default;
 
-  enum class Tag : fidl_xunion_tag_t {
+  enum class Tag : fidl_union_tag_t {
     kResponse = 1,  // 0x1
     kErr = 2,       // 0x2
   };
@@ -276,7 +276,7 @@ class DenyEachBindingOnlyDenyRustResult {
   ::test_bindingsdenylist::wire::DenyEachBindingOnlyDenyRustResult::Tag Which() const;
 
  private:
-  enum class Ordinal : fidl_xunion_tag_t {
+  enum class Ordinal : fidl_union_tag_t {
     Invalid = 0,
     kResponse = 1,  // 0x1
     kErr = 2,       // 0x2
@@ -299,7 +299,7 @@ class DenyEachBindingOnlyDenySyzkallerResult {
   DenyEachBindingOnlyDenySyzkallerResult(DenyEachBindingOnlyDenySyzkallerResult&&) = default;
   DenyEachBindingOnlyDenySyzkallerResult& operator=(DenyEachBindingOnlyDenySyzkallerResult&&) = default;
 
-  enum class Tag : fidl_xunion_tag_t {
+  enum class Tag : fidl_union_tag_t {
     kResponse = 1,  // 0x1
     kErr = 2,       // 0x2
   };
@@ -325,7 +325,7 @@ class DenyEachBindingOnlyDenySyzkallerResult {
   ::test_bindingsdenylist::wire::DenyEachBindingOnlyDenySyzkallerResult::Tag Which() const;
 
  private:
-  enum class Ordinal : fidl_xunion_tag_t {
+  enum class Ordinal : fidl_union_tag_t {
     Invalid = 0,
     kResponse = 1,  // 0x1
     kErr = 2,       // 0x2

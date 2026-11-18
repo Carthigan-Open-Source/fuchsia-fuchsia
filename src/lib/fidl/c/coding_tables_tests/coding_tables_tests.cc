@@ -106,10 +106,10 @@ TEST(MyXUnion, CodingTableWhenNullable) {
   EXPECT_EQ(0, my_xunion_field.offset_v2);
 
   const fidl_type& my_xunion_type = *my_xunion_field.field_type;
-  ASSERT_EQ(kFidlTypeXUnion, my_xunion_type.type_tag());
-  const FidlCodedXUnion& my_xunion_table = my_xunion_type.coded_union();
+  ASSERT_EQ(kFidlTypeUnion, my_xunion_type.type_tag());
+  const FidlCodedUnion& my_xunion_table = my_xunion_type.coded_union();
 
-  // Please keep these assertions in the same order as FidlCodedXUnion's member variables.
+  // Please keep these assertions in the same order as FidlCodedUnion's member variables.
 
   ASSERT_EQ(2, my_xunion_table.field_count);
 
@@ -137,10 +137,10 @@ TEST(MyStrictXUnion, CodingTableWhenNullable) {
   EXPECT_EQ(0, my_strict_xunion_field.offset_v2);
 
   const fidl_type& my_strict_xunion_type = *my_strict_xunion_field.field_type;
-  ASSERT_EQ(kFidlTypeXUnion, my_strict_xunion_type.type_tag());
-  const FidlCodedXUnion& my_strict_xunion_table = my_strict_xunion_type.coded_union();
+  ASSERT_EQ(kFidlTypeUnion, my_strict_xunion_type.type_tag());
+  const FidlCodedUnion& my_strict_xunion_table = my_strict_xunion_type.coded_union();
 
-  // Please keep these assertions in the same order as FidlCodedXUnion's member variables.
+  // Please keep these assertions in the same order as FidlCodedUnion's member variables.
 
   ASSERT_EQ(2, my_strict_xunion_table.field_count);
 
@@ -210,8 +210,8 @@ TEST(MyXUnion, CodingTableWhenNonnullable) {
   const FidlCodedVector& xunion_vector = vector_of_my_xunion_type.coded_vector();
 
   const fidl_type& xunion_type = *xunion_vector.element;
-  ASSERT_EQ(kFidlTypeXUnion, xunion_type.type_tag());
-  const FidlCodedXUnion& coded_xunion = xunion_type.coded_union();
+  ASSERT_EQ(kFidlTypeUnion, xunion_type.type_tag());
+  const FidlCodedUnion& coded_xunion = xunion_type.coded_union();
 
   ASSERT_EQ(kFidlNullability_Nonnullable, coded_xunion.nullable);
 
@@ -236,8 +236,8 @@ TEST(MyStrictXUnion, CodingTableWhenNonnullable) {
   const FidlCodedVector& xunion_vector = vector_of_my_xunion_type.coded_vector();
 
   const fidl_type& xunion_type = *xunion_vector.element;
-  ASSERT_EQ(kFidlTypeXUnion, xunion_type.type_tag());
-  const FidlCodedXUnion& coded_xunion = xunion_type.coded_union();
+  ASSERT_EQ(kFidlTypeUnion, xunion_type.type_tag());
+  const FidlCodedUnion& coded_xunion = xunion_type.coded_union();
 
   ASSERT_EQ(kFidlNullability_Nonnullable, coded_xunion.nullable);
 
@@ -303,8 +303,8 @@ TEST(ForeignXUnions, CodingTable) {
   ASSERT_EQ(kFidlIsResource_NotResource, request_struct.elements[0].header.is_resource);
   const FidlStructField& tx_field = request_struct.elements[0].field;
   const fidl_type& tx_type = *tx_field.field_type;
-  ASSERT_EQ(kFidlTypeXUnion, tx_type.type_tag());
-  const FidlCodedXUnion& tx_table = tx_type.coded_union();
+  ASSERT_EQ(kFidlTypeUnion, tx_type.type_tag());
+  const FidlCodedUnion& tx_table = tx_type.coded_union();
   ASSERT_STREQ("fidl.test.example.codingtablesdeps/MyXUnionA", tx_table.name);
   ASSERT_EQ(kFidlNullability_Nonnullable, tx_table.nullable);
   ASSERT_EQ(kFidlIsResource_NotResource, tx_table.is_resource);
@@ -320,8 +320,8 @@ TEST(ForeignXUnions, CodingTable) {
   ASSERT_EQ(kFidlIsResource_NotResource, request_struct.elements[0].header.is_resource);
   const FidlStructField& rx_field = response_struct.elements[0].field;
   const fidl_type& rx_type = *rx_field.field_type;
-  ASSERT_EQ(kFidlTypeXUnion, rx_type.type_tag());
-  const FidlCodedXUnion& rx_table = rx_type.coded_union();
+  ASSERT_EQ(kFidlTypeUnion, rx_type.type_tag());
+  const FidlCodedUnion& rx_table = rx_type.coded_union();
   ASSERT_STREQ("fidl.test.example.codingtablesdeps/MyXUnionA", rx_table.name);
   ASSERT_EQ(kFidlNullability_Nullable, rx_table.nullable);
   ASSERT_EQ(kFidlIsResource_NotResource, rx_table.is_resource);

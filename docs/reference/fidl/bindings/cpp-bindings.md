@@ -231,7 +231,7 @@ FIDL will generate a `JsonValue` class. `JsonValue` contains a public tag enum
 class representing the possible [variants][union-lexicon]:
 
 ```c++
-enum class Tag : fidl_xunion_tag_t {
+enum class Tag : fidl_union_tag_t {
   kIntValue = 2,
   kStringValue = 3,
 };
@@ -279,9 +279,9 @@ Example usage:
 class:
 
 ```c++
-  enum class Tag : fidl_xunion_tag_t {
+  enum class Tag : fidl_union_tag_t {
     ... // other fields omitted
-    kUnknown = ::std::numeric_limits<::fidl_union_tag_t>::max(),
+    kUnknown = ::std::numeric_limits<uint32_t>::max(),
   };
 ```
 

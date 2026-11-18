@@ -468,7 +468,7 @@ TEST(Xunions, validate_v2_empty_nonnullable_xunion) {
                                                        &message, sizeof(fidl_union_t), 0, &error);
   EXPECT_EQ(status, ZX_ERR_INVALID_ARGS);
   EXPECT_NOT_NULL(error);
-  EXPECT_STREQ(error, "non-nullable xunion is absent");
+  EXPECT_STREQ(error, "non-nullable union is absent");
 }
 
 TEST(Xunions, validate_v2_empty_nullable_xunion_nonzero_ordinal) {
@@ -480,7 +480,7 @@ TEST(Xunions, validate_v2_empty_nullable_xunion_nonzero_ordinal) {
       &fidl_test_coding_SampleNullableXUnionStructTable, &message, sizeof(fidl_union_t), 0, &error);
   EXPECT_EQ(status, ZX_ERR_INVALID_ARGS);
   EXPECT_NOT_NULL(error);
-  EXPECT_STREQ(error, "empty xunion must have zero as ordinal");
+  EXPECT_STREQ(error, "empty union must have zero as ordinal");
 }
 
 TEST(Xunions, validate_v2_nonempty_xunion_zero_ordinal) {
@@ -492,7 +492,7 @@ TEST(Xunions, validate_v2_nonempty_xunion_zero_ordinal) {
       &fidl_test_coding_SampleXUnionStructTable, &message, sizeof(SampleXUnionV2Struct), 0, &error);
   EXPECT_EQ(status, ZX_ERR_INVALID_ARGS);
   EXPECT_NOT_NULL(error);
-  EXPECT_STREQ(error, "xunion with zero as ordinal must be empty");
+  EXPECT_STREQ(error, "union with zero as ordinal must be empty");
 }
 
 TEST(Xunions, validate_v2_nonempty_nullable_xunion_zero_ordinal) {
@@ -505,7 +505,7 @@ TEST(Xunions, validate_v2_nonempty_nullable_xunion_zero_ordinal) {
       sizeof(SampleNullableXUnionV2Struct), 0, &error);
   EXPECT_EQ(status, ZX_ERR_INVALID_ARGS);
   EXPECT_NOT_NULL(error);
-  EXPECT_STREQ(error, "xunion with zero as ordinal must be empty");
+  EXPECT_STREQ(error, "union with zero as ordinal must be empty");
 }
 
 TEST(Xunions, validate_v2_strict_xunion_unknown_ordinal) {
@@ -522,7 +522,7 @@ TEST(Xunions, validate_v2_strict_xunion_unknown_ordinal) {
       &fidl_test_coding_SampleStrictXUnionStructTable, bytes, sizeof(bytes), 0, &error);
   EXPECT_EQ(status, ZX_ERR_INVALID_ARGS);
   EXPECT_NOT_NULL(error);
-  EXPECT_STREQ(error, "strict xunion has unknown ordinal");
+  EXPECT_STREQ(error, "strict union has unknown ordinal");
 }
 
 TEST(Xunions, validate_v2_flexible_xunion_unknown_ordinal) {
