@@ -72,7 +72,7 @@ test_suite(
         "//tools/gemini_analysis:host_tests",
         "//tools/gn_desc:host_tests",
         "//tools/go_test_parser:go_test_parser_lib_tests",
-        "//tools/gtest_test_parser:gtest_test_parser_lib_tests",
+        "//tools/gtest_test_parser:host_tests",
         "//tools/integration/fint:fint_lib_tests",
         "//tools/integration/fint:main_tests",
         "//tools/integration/testsharder:testsharder_lib_tests",
