@@ -218,7 +218,7 @@ def get_cl_tags(files: List[Path]) -> List[str]:
        either "ulib" or "utest", e.g.
        zircon/system/ulib/fdio-caller/test/fdio.cc -> fdio-caller
     4) If the path begins with "examples" or "tools", then pick the next path
-       component, e.g. examples/fidl/llcpp/async_completer/client/main.cc -> fidl
+       component, e.g. examples/fidl/cpp/client/wire/main.cc -> fidl
 
     Example:
 

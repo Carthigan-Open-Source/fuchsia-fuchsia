@@ -90,8 +90,6 @@ also depend on only the wire parts of the bindings by depending on the
 
 <!-- TODO(https://fxbug.dev/42181382): Talk about Bazel targets -->
 
-Note: the wire types portions of the bindings was historically named "Low-Level
-C++ bindings", or LLCPP.
 
 ### `Sync` vs no `sync` in clients
 
