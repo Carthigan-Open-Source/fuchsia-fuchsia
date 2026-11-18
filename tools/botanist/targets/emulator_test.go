@@ -64,32 +64,42 @@ func TestNewEmulator(t *testing.T) {
 	}
 }
 
+// newTestEmulator creates an emulator of emuType backed by mock emulator and
+// ffx binaries, where ffxScript is the contents of the mock ffx binary.
+func newTestEmulator(t *testing.T, emuType, ffxScript string) *Emulator {
+	t.Helper()
+	tmpDir := t.TempDir()
+	ffxPath := filepath.Join(tmpDir, "ffx")
+	if err := os.WriteFile(ffxPath, []byte(ffxScript), 0o755); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", ffxPath, err)
+	}
+	emu, err := NewEmulator(t.Context(), EmulatorConfig{
+		Path:   tmpDir,
+		Target: TargetX64,
+	}, Options{}, emuType)
+	if err != nil {
+		t.Fatalf("NewEmulator() failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, emu.binary), []byte("#!/bin/bash\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("os.WriteFile(emu binary) failed: %v", err)
+	}
+	sshKeys := ffxutil.SSHInfo{
+		SshPriv: filepath.Join(tmpDir, "privKey"),
+		SshPub:  filepath.Join(tmpDir, "pubKey"),
+	}
+	ffx, err := ffxutil.NewFFXInstance(t.Context(), ffxPath, tmpDir, nil, DefaultEmulatorNodename, &sshKeys, filepath.Join(tmpDir, "out"), ffxutil.UseFFXLegacy)
+	if err != nil {
+		t.Fatalf("NewFFXInstance() failed: %v", err)
+	}
+	emu.SetFFX(&FFXInstance{FFXInstance: ffx}, nil)
+	return emu
+}
+
 func TestEmulatorStartDryRun(t *testing.T) {
 	for _, emuType := range []string{"qemu", "crosvm"} {
 		t.Run(emuType+"_dry_run_flag_does_not_start_vm", func(t *testing.T) {
-			tmpDir := t.TempDir()
-			ffxPath := filepath.Join(tmpDir, "ffx")
-			if err := os.WriteFile(ffxPath, []byte("#!/bin/bash\nexit 0\n"), 0o755); err != nil {
-				t.Fatalf("failed to write mock ffx: %s", err)
-			}
-			ctx := context.Background()
-			emu, err := NewEmulator(ctx, EmulatorConfig{
-				Path:   tmpDir,
-				Target: TargetX64,
-			}, Options{}, emuType)
-			if err != nil {
-				t.Fatalf("NewEmulator failed: %s", err)
-			}
-			if err := os.WriteFile(filepath.Join(tmpDir, emu.binary), []byte("#!/bin/bash\nexit 0\n"), 0o755); err != nil {
-				t.Fatalf("failed to write mock binary: %s", err)
-			}
-			ffx, err := ffxutil.NewFFXInstance(ctx, ffxPath, tmpDir, nil, DefaultEmulatorNodename, &ffxutil.SSHInfo{}, filepath.Join(tmpDir, "out"), ffxutil.UseFFXLegacy)
-			if err != nil {
-				t.Fatalf("NewFFXInstance failed: %s", err)
-			}
-			emu.SetFFX(&FFXInstance{FFXInstance: ffx}, nil)
-
-			if err := emu.Start(ctx, []string{"-dry-run"}, "pb_path", false); err != nil {
+			emu := newTestEmulator(t, emuType, "#!/bin/bash\nexit 0\n")
+			if err := emu.Start(t.Context(), []string{"-dry-run"}, "pb_path", false); err != nil {
 				t.Fatalf("Start with -dry-run returned unexpected error: %s", err)
 			}
 			if emu.process != nil {
@@ -98,30 +108,9 @@ func TestEmulatorStartDryRun(t *testing.T) {
 		})
 
 		t.Run(emuType+"_dry_run_failure_fails_fast_without_starting_vm", func(t *testing.T) {
-			tmpDir := t.TempDir()
-			ffxPath := filepath.Join(tmpDir, "ffx")
 			script := "#!/bin/bash\nif [[ \"$*\" == *\"--dry-run\"* ]]; then\n  exit 1\nfi\nexit 0\n"
-			if err := os.WriteFile(ffxPath, []byte(script), 0o755); err != nil {
-				t.Fatalf("failed to write mock ffx: %s", err)
-			}
-			ctx := context.Background()
-			emu, err := NewEmulator(ctx, EmulatorConfig{
-				Path:   tmpDir,
-				Target: TargetX64,
-			}, Options{}, emuType)
-			if err != nil {
-				t.Fatalf("NewEmulator failed: %s", err)
-			}
-			if err := os.WriteFile(filepath.Join(tmpDir, emu.binary), []byte("#!/bin/bash\nexit 0\n"), 0o755); err != nil {
-				t.Fatalf("failed to write mock binary: %s", err)
-			}
-			ffx, err := ffxutil.NewFFXInstance(ctx, ffxPath, tmpDir, nil, DefaultEmulatorNodename, &ffxutil.SSHInfo{}, filepath.Join(tmpDir, "out"), ffxutil.UseFFXLegacy)
-			if err != nil {
-				t.Fatalf("NewFFXInstance failed: %s", err)
-			}
-			emu.SetFFX(&FFXInstance{FFXInstance: ffx}, nil)
-
-			if err := emu.Start(ctx, nil, "pb_path", true); err == nil {
+			emu := newTestEmulator(t, emuType, script)
+			if err := emu.Start(t.Context(), nil, "pb_path", true); err == nil {
 				t.Errorf("expected Start to fail when ffx emu start --dry-run fails, got nil")
 			}
 			if emu.process != nil {
@@ -130,7 +119,6 @@ func TestEmulatorStartDryRun(t *testing.T) {
 		})
 	}
 }
-
 func TestNewEmulatorSerialAssignsMasterAndSlave(t *testing.T) {
 	tmpDir := t.TempDir()
 	wantMaster, err := os.CreateTemp(tmpDir, "master")
@@ -245,5 +233,16 @@ printf "%%s" "$line" > %q
 	}
 	if gotStdin := string(gotStdinBytes); gotStdin != "runtests" {
 		t.Errorf("emulator stdin received %q, want %q", gotStdin, "runtests")
+	}
+}
+func TestEmulatorStartClearsSerialNumber(t *testing.T) {
+	emu := newTestEmulator(t, "qemu", "#!/bin/bash\nexit 0\n")
+	emu.SetSerialNumber("EM-CAFEBABE")
+
+	if err := emu.Start(t.Context(), []string{"-dry-run"}, "pb_path", false); err != nil {
+		t.Fatalf("emu.Start(-dry-run) failed: %v", err)
+	}
+	if got := emu.SerialNumber(); got != "" {
+		t.Errorf("SerialNumber() after Start() = %q, want empty", got)
 	}
 }

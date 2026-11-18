@@ -842,8 +842,20 @@ func (t *FFXTester) Reconnect(ctx context.Context) error {
 	}
 	// Botanist runs testrunner in-process, so also point the target's own
 	// FFXInstance at the new address; later ffx calls made through it would
-	// otherwise still use the stale one.
+	// otherwise still use the stale one. With use_serial_target_id, update the
+	// target's registry entry instead for a target addressed as `id:<serial>`,
+	// since ffx finds its new address there. t.ffx is a copy of the target's
+	// FFXInstance, so it is addressed the same way.
 	if targetFFX := t.target.GetFFX(); targetFFX != nil {
+		if targetFFX.Experiments.Contains(botanist.UseSerialTargetID) {
+			if err := targets.RegisterTargetAddress(t.target, addr.String()); err != nil {
+				return fmt.Errorf("updating registered target: %w", err)
+			}
+			if strings.HasPrefix(targetFFX.GetTarget(), "id:") {
+				logger.Infof(ctx, "updated the registered address of %s to %s", targetFFX.GetTarget(), addr.String())
+				return ffxTesterReconnect(t, ctx)
+			}
+		}
 		targetFFX.SetTarget(addr.String())
 	}
 	t.ffx.SetTarget(addr.String())

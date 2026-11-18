@@ -367,15 +367,69 @@ func (r *RunCommand) setupFFXUSBDriver(ctx context.Context, dev *targets.Device)
 	return stopDriver, nil
 }
 
-// configureTarget sets the target specifier on t's FFXInstance and, for
-// force_ffx_usb devices, starts the ffx USB driver. It returns whether the
-// target uses force_ffx_usb and a function to call once the target is no
-// longer in use.
-func (r *RunCommand) configureTarget(ctx context.Context, t targets.FuchsiaTarget, addr net.IPAddr, experiments botanist.Experiments) (bool, func(), error) {
+const defaultTargetIdentifyTimeout = 15 * time.Second
+
+// identifyTarget queries a booted target via `ffx target list <targetAddr>`
+// when its serial number or nodename is not statically known, recording any
+// discovered values on t.
+// Failures are logged and ignored so targets without RCS can still proceed.
+func identifyTarget(ctx context.Context, t targets.FuchsiaTarget, targetAddr string) {
+	ffx := t.GetFFX()
+	if (t.SerialNumber() != "" && t.Nodename() != "") || targetAddr == "" {
+		return
+	}
+	entries, err := ffx.TargetList(
+		ctx,
+		map[string]any{"discovery.timeout": defaultTargetIdentifyTimeout.Milliseconds()},
+		targetAddr,
+	)
+	if err != nil {
+		logger.Debugf(ctx, "unable to identify target %s (%s): %s", cmp.Or(t.Nodename(), "<unknown>"), targetAddr, err)
+		return
+	}
+	if len(entries) == 0 || entries[0].RCSState != "Y" {
+		logger.Debugf(ctx, "target %s (%s) RCS not ready during identification", cmp.Or(t.Nodename(), "<unknown>"), targetAddr)
+		return
+	}
+	if serial := entries[0].NormalizedSerial(); serial != "" && t.SerialNumber() == "" {
+		t.SetSerialNumber(serial)
+	}
+	// When queried by address, ffx may echo the address as the nodename.
+	if n := entries[0].NormalizedNodename(); n != "" && n != targetAddr && t.Nodename() == "" {
+		t.SetNodename(n)
+	}
+}
+
+// configureAndRegisterTarget sets the target specifier on t's FFXInstance and,
+// for force_ffx_usb devices, starts the ffx USB driver. With
+// use_serial_target_id, it also identifies other targets when needed, records
+// their addresses in $SHARED_DATA/targets.json (when shared_data is
+// configured), and targets them by `id:<serial>`, so strict-mode ffx commands
+// can resolve them without implicit discovery. It returns whether the target
+// uses force_ffx_usb and a function to call once the target is no longer in
+// use.
+func (r *RunCommand) configureAndRegisterTarget(ctx context.Context, t targets.FuchsiaTarget, addr net.IPAddr, experiments botanist.Experiments) (bool, func(), error) {
 	noop := func() {}
+	ffx := t.GetFFX()
 	dev, ok := t.(*targets.Device)
 	if !ok || !experiments.Contains(botanist.ForceFFXUSB) {
-		t.GetFFX().SetTarget(addr.String())
+		ffx.SetTarget(addr.String())
+		if experiments.Contains(botanist.UseSerialTargetID) {
+			identifyTarget(ctx, t, addr.String())
+			if err := targets.RegisterTargetAddress(t, addr.String()); err != nil {
+				return false, noop, fmt.Errorf("registering target %s: %w", t.Nodename(), err)
+			}
+			// Once the serial number and address are in the registry, strict-mode
+			// ffx can resolve `id:<serial>`, so target the device by its serial
+			// number. Targets without a serial number (e.g. user builds) or
+			// without a registry keep using the IP address.
+			if serial := t.SerialNumber(); serial != "" && t.GetSharedData() != "" {
+				ffx.SetTarget("id:" + serial)
+				logger.Infof(ctx, "targeting %s as id:%s (registered address %s)", cmp.Or(t.Nodename(), "<unknown>"), serial, addr.String())
+			} else {
+				logger.Infof(ctx, "targeting %s by IP address %s: serial number known: %t, shared_data set: %t", cmp.Or(t.Nodename(), "<unknown>"), addr.String(), serial != "", t.GetSharedData() != "")
+			}
+		}
 		return false, noop, nil
 	}
 
@@ -433,6 +487,9 @@ func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFun
 			targets.StopTargets(ctx, fuchsiaTargets)
 		}()
 
+		// Capture the primary target's statically known nodename before
+		// configureAndRegisterTarget can record a runtime-discovered one.
+		primaryNodename := primaryTarget.Nodename()
 		if r.expectsSSH {
 			for _, t := range fuchsiaTargets {
 				t := t
@@ -455,7 +512,7 @@ func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFun
 				if err != nil {
 					return err
 				}
-				forceFFXUSB, cleanupTarget, err := r.configureTarget(ctx, t, addr, experiments)
+				forceFFXUSB, cleanupTarget, err := r.configureAndRegisterTarget(ctx, t, addr, experiments)
 				if err != nil {
 					return err
 				}
@@ -595,7 +652,12 @@ func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFun
 		}
 		defer os.Remove(testbedConfigPath)
 
-		err = r.runAgainstTarget(ctx, primaryTarget, testsPath, testbedConfig, testbedConfigPath)
+		// testrunner treats a FUCHSIA_NODENAME that is neither empty nor the
+		// emulator's as a physical device that DMC can power-cycle, and skips
+		// refreshing such a target's address on reconnect. A nodename
+		// discovered from the booted target says nothing about either, so
+		// pass only a statically known nodename.
+		err = r.runAgainstTarget(ctx, primaryTarget, primaryNodename, testsPath, testbedConfig, testbedConfigPath)
 		// Cancel ctx to notify other goroutines that this routine has completed.
 		// If another goroutine gets an error and the context is canceled, it
 		// should return nil so that we always prioritize the result from this
@@ -877,9 +939,11 @@ func (r *RunCommand) dumpSyslogOverSerial(ctx context.Context, socketPath string
 	return nil
 }
 
-func (r *RunCommand) runAgainstTarget(ctx context.Context, t targets.FuchsiaTarget, testsPath string, testbedConfig []any, testbedConfigPath string) error {
+// runAgainstTarget runs testrunner against t, exporting nodename as
+// FUCHSIA_NODENAME.
+func (r *RunCommand) runAgainstTarget(ctx context.Context, t targets.FuchsiaTarget, nodename, testsPath string, testbedConfig []any, testbedConfigPath string) error {
 	testrunnerEnv := map[string]string{
-		constants.NodenameEnvKey:                   t.Nodename(),
+		constants.NodenameEnvKey:                   nodename,
 		constants.SerialSocketEnvKey:               t.SerialSocketPath(),
 		constants.ECCableEnvKey:                    os.Getenv(constants.ECCableEnvKey),
 		constants.TestbedConfigEnvKey:              testbedConfigPath,

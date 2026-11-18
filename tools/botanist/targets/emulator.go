@@ -203,6 +203,7 @@ func (t *Emulator) Start(ctx context.Context, args []string, pbPath string, isBo
 	if t.process != nil {
 		return fmt.Errorf("a process has already been started with PID %d", t.process.Pid)
 	}
+	t.SetSerialNumber("")
 
 	if t.config.Path == "" {
 		return fmt.Errorf("directory must be set")

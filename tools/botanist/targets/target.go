@@ -1093,3 +1093,18 @@ func TestbedConfig(t FuchsiaTarget, expectsSSH bool, opts *testbedConfigOptions)
 
 	return cfg, nil
 }
+
+// RegisterTargetAddress upserts t's nodename, serial number, and addr into
+// $SHARED_DATA/targets.json. Targets with no shared_data, no address, or no
+// identifier are skipped: such entries can't be resolved, and an empty
+// address breaks loading the whole registry.
+func RegisterTargetAddress(t FuchsiaTarget, addr string) error {
+	if t.GetSharedData() == "" || addr == "" || (t.Nodename() == "" && t.SerialNumber() == "") {
+		return nil
+	}
+	return t.GetFFX().UpsertRegisteredTarget(ffxutil.RegisteredTarget{
+		Nodename: t.Nodename(),
+		ID:       t.SerialNumber(),
+		Address:  addr,
+	})
+}

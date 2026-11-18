@@ -1465,10 +1465,13 @@ type reconnectTestTarget struct {
 	ffxInstance *targets.FFXInstance
 	ipv6Addr    *net.IPAddr
 	nodename    string
+	serialNum   string
 }
 
 func (t *reconnectTestTarget) GetFFX() *targets.FFXInstance { return t.ffxInstance }
+func (t *reconnectTestTarget) GetSharedData() string        { return t.ffxInstance.SharedData() }
 func (t *reconnectTestTarget) Nodename() string             { return t.nodename }
+func (t *reconnectTestTarget) SerialNumber() string         { return t.serialNum }
 func (t *reconnectTestTarget) IPv6() (*net.IPAddr, error)   { return t.ipv6Addr, nil }
 
 // newReconnectHarness returns an FFXTester for an emulator-like target whose
@@ -1499,9 +1502,13 @@ func newReconnectHarness(t *testing.T) (*ffxutil.FFXInstance, *reconnectTestTarg
 	realFFX.SetTarget("fe80::1%qemu")
 
 	target := &reconnectTestTarget{
-		ffxInstance: &targets.FFXInstance{FFXInstance: realFFX},
-		ipv6Addr:    &net.IPAddr{IP: net.ParseIP("fe80::2"), Zone: "qemu"},
-		nodename:    targets.DefaultEmulatorNodename,
+		ffxInstance: &targets.FFXInstance{
+			FFXInstance: realFFX,
+			Experiments: botanist.GetExperiments([]string{string(botanist.UseSerialTargetID)}),
+		},
+		ipv6Addr:  &net.IPAddr{IP: net.ParseIP("fe80::2"), Zone: "qemu"},
+		nodename:  targets.DefaultEmulatorNodename,
+		serialNum: "EM-REBOOT1",
 	}
 	tester := &FFXTester{
 		ffx:    &ffxutil.MockFFXInstance{},
@@ -1521,13 +1528,99 @@ func newReconnectHarness(t *testing.T) (*ffxutil.FFXInstance, *reconnectTestTarg
 	return realFFX, target, tester
 }
 
-func TestFFXTesterReconnect_RepointsTargetFFX(t *testing.T) {
-	_, target, tester := newReconnectHarness(t)
+func TestFFXTesterReconnect_UpdatesRegisteredTargets(t *testing.T) {
+	peer := ffxutil.RegisteredTarget{Nodename: "fuchsia-peer-1", ID: "PEER-001", Address: "192.168.42.10"}
+	for _, tc := range []struct {
+		name      string
+		nodename  string
+		serialNum string
+		existing  []ffxutil.RegisteredTarget
+		want      []ffxutil.RegisteredTarget
+		// noExperiment disables use_serial_target_id.
+		noExperiment bool
+		// ffxTarget is the target's ffx target before reconnecting, or empty
+		// for its IP address.
+		ffxTarget string
+		// wantTarget is the target's ffx target after reconnecting.
+		wantTarget string
+	}{
+		{
+			// configureAndRegisterTarget targets devices with a serial number
+			// by `id:<serial>`.
+			name:      "updates_matching_target_and_preserves_peers",
+			nodename:  targets.DefaultEmulatorNodename,
+			serialNum: "EM-REBOOT1",
+			ffxTarget: "id:EM-REBOOT1",
+			existing: []ffxutil.RegisteredTarget{
+				peer,
+				{Nodename: targets.DefaultEmulatorNodename, ID: "EM-REBOOT1", Address: "fe80::1%qemu"},
+			},
+			want: []ffxutil.RegisteredTarget{
+				peer,
+				{Nodename: targets.DefaultEmulatorNodename, ID: "EM-REBOOT1", Address: "fe80::2%qemu"},
+			},
+			// A target addressed by serial number keeps that target, and ffx
+			// finds the new address through the registry.
+			wantTarget: "id:EM-REBOOT1",
+		},
+		{
+			// Without the experiment, the target keeps its IP address target
+			// and the registry is left alone.
+			name:         "without_experiment_repoints_target",
+			nodename:     targets.DefaultEmulatorNodename,
+			serialNum:    "EM-REBOOT1",
+			existing:     []ffxutil.RegisteredTarget{peer},
+			want:         []ffxutil.RegisteredTarget{peer},
+			noExperiment: true,
+			wantTarget:   "fe80::2%qemu",
+		},
+		{
+			// Without the experiment, a target addressed as `id:<serial>`
+			// (as force_ffx_usb devices are) is still pointed at the new IP
+			// address.
+			name:         "without_experiment_repoints_id_target",
+			nodename:     targets.DefaultEmulatorNodename,
+			serialNum:    "EM-REBOOT1",
+			existing:     []ffxutil.RegisteredTarget{peer},
+			want:         []ffxutil.RegisteredTarget{peer},
+			noExperiment: true,
+			ffxTarget:    "id:EM-REBOOT1",
+			wantTarget:   "fe80::2%qemu",
+		},
+		{
+			name:       "unidentifiable_target_not_registered",
+			existing:   []ffxutil.RegisteredTarget{peer},
+			want:       []ffxutil.RegisteredTarget{peer},
+			wantTarget: "fe80::2%qemu",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			realFFX, target, tester := newReconnectHarness(t)
+			target.nodename = tc.nodename
+			target.serialNum = tc.serialNum
+			if tc.noExperiment {
+				target.ffxInstance.Experiments = nil
+			}
+			if tc.ffxTarget != "" {
+				realFFX.SetTarget(tc.ffxTarget)
+			}
+			if err := realFFX.RegisterTargets(tc.existing); err != nil {
+				t.Fatal(err)
+			}
 
-	if err := tester.Reconnect(t.Context()); err != nil {
-		t.Fatalf("Reconnect() unexpected error: %v", err)
-	}
-	if got := target.GetFFX().GetTarget(); got != "fe80::2%qemu" {
-		t.Errorf("Reconnect() target.GetFFX().GetTarget() = %q, want %q", got, "fe80::2%qemu")
+			if err := tester.Reconnect(t.Context()); err != nil {
+				t.Fatalf("Reconnect() unexpected error: %v", err)
+			}
+			if got := target.GetFFX().GetTarget(); got != tc.wantTarget {
+				t.Errorf("Reconnect() target.GetFFX().GetTarget() = %q, want %q", got, tc.wantTarget)
+			}
+			got, err := realFFX.LoadRegisteredTargets()
+			if err != nil {
+				t.Fatalf("LoadRegisteredTargets() failed: %v", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("LoadRegisteredTargets() mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
