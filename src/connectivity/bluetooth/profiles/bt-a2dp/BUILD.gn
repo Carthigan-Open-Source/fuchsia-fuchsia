@@ -213,6 +213,7 @@ if (is_fuchsia) {
            ] + [
              "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
              "//src/connectivity/bluetooth/lib/async-helpers:async-test-helpers",
+             "//src/connectivity/bluetooth/lib/profile-client:test-profile-server",
              "//src/connectivity/bluetooth/testing/bt-channel-test-support",
              "//src/connectivity/bluetooth/testing/test-battery-manager",
              "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
@@ -299,6 +300,7 @@ if (is_fuchsia) {
              "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
              "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
              "//src/connectivity/bluetooth/lib/async-helpers:async-test-helpers",
+             "//src/connectivity/bluetooth/lib/profile-client:test-profile-server",
              "//src/connectivity/bluetooth/testing/bt-channel-test-support",
              "//src/connectivity/bluetooth/testing/test-battery-manager",
              "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
