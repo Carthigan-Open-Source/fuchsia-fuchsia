@@ -1795,91 +1795,7 @@ def _final_from_v1_record(
     )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument(
-        "--workdir", default=os.environ.get("PLANTER_WORKDIR") or os.getcwd()
-    )
-    parser.add_argument(
-        "--build-dir", help="Ninja build dir (default: from .fx-build-dir)"
-    )
-    parser.add_argument(
-        "--base",
-        help="change base (default: $PLANTER_RESOLVED_CHANGE_BASE or HEAD)",
-    )
-    parser.add_argument(
-        "--phase", choices=("auto", "parallel", "final"), default="auto"
-    )
-    parser.add_argument(
-        "--tier",
-        choices=("quick", "contents"),
-        default="quick",
-        help="quick: package content and build command comparisons; contents: package contents only",
-    )
-    parser.add_argument(
-        "--package-arch",
-        choices=("", "arm64"),
-        default="",
-        help="also build the GN and Bazel packages for this CPU (in a reusable "
-        "out dir) and compare their contents there (default: the build "
-        "directory's CPU); set from $PLANTER_CUTOVER_PACKAGE_ARCH by the check",
-    )
-    parser.add_argument(
-        "--changed-files",
-        help="file listing the changed paths (default: $PLANTER_CHANGED_FILES or git diff)",
-    )
-    parser.add_argument(
-        "--no-build", action="store_true", help="use existing build outputs"
-    )
-    parser.add_argument(
-        "--json", action="store_true", help="print Planter findings as JSON"
-    )
-    parser.add_argument("--list-normalizations", action="store_true")
-    parser.add_argument(
-        "--markdown",
-        action="store_true",
-        help="with --list-normalizations: print CUTOVER_NORMALIZATIONS.md",
-    )
-    parser.add_argument(
-        "--capture",
-        choices=("gn", "bazel"),
-        help="build one side and write its facts to --out",
-    )
-    parser.add_argument("--label", help="with --capture: the package label")
-    parser.add_argument(
-        "--bazel-label",
-        help="with --capture gn: the Bazel package, used to find binaries for the build command comparison",
-    )
-    parser.add_argument(
-        "--bazel-rev",
-        help="with --capture gn: read the Bazel package BUILD.bazel at this revision",
-    )
-    parser.add_argument("--out", help="with --capture: facts file to write")
-    parser.add_argument(
-        "--gn-facts", help="compare these captured GN facts ..."
-    )
-    parser.add_argument(
-        "--bazel-facts", help="... with these captured Bazel facts"
-    )
-    args = parser.parse_args()
-
-    if args.list_normalizations:
-        normalizations = cu.load_normalizations(str(NORMALIZATIONS_JSON))
-        if args.markdown:
-            print(
-                cu.registry_markdown(normalizations, cu.load_categories()),
-                end="",
-            )
-        else:
-            for e in normalizations:
-                print(
-                    f"{e['id']} [{e['comparison']}] {json.dumps(e['match'])}: {e['reason']}"
-                )
-        return 0
-
+def _run_main(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     normalization_error = ""
     try:
         normalizations = cu.load_normalizations(str(NORMALIZATIONS_JSON))
@@ -1983,6 +1899,110 @@ def main() -> int:
         if not findings:
             print("No package cutover detected.")
     return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--workdir", default=os.environ.get("PLANTER_WORKDIR") or os.getcwd()
+    )
+    parser.add_argument(
+        "--build-dir", help="Ninja build dir (default: from .fx-build-dir)"
+    )
+    parser.add_argument(
+        "--base",
+        help="change base (default: $PLANTER_RESOLVED_CHANGE_BASE or HEAD)",
+    )
+    parser.add_argument(
+        "--phase", choices=("auto", "parallel", "final"), default="auto"
+    )
+    parser.add_argument(
+        "--tier",
+        choices=("quick", "contents"),
+        default="quick",
+        help="quick: package content and build command comparisons; contents: package contents only",
+    )
+    parser.add_argument(
+        "--package-arch",
+        choices=("", "arm64"),
+        default="",
+        help="also build the GN and Bazel packages for this CPU (in a reusable "
+        "out dir) and compare their contents there (default: the build "
+        "directory's CPU); set from $PLANTER_CUTOVER_PACKAGE_ARCH by the check",
+    )
+    parser.add_argument(
+        "--changed-files",
+        help="file listing the changed paths (default: $PLANTER_CHANGED_FILES or git diff)",
+    )
+    parser.add_argument(
+        "--record-dir",
+        help="directory for phase-1 records (default: $PLANTER_CUTOVER_RECORD_DIR "
+        "or <git-common-dir>/planter-cutover); set from $PLANTER_CUTOVER_RECORD_DIR by the check",
+    )
+    parser.add_argument(
+        "--no-build", action="store_true", help="use existing build outputs"
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="print Planter findings as JSON"
+    )
+    parser.add_argument("--list-normalizations", action="store_true")
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        help="with --list-normalizations: print CUTOVER_NORMALIZATIONS.md",
+    )
+    parser.add_argument(
+        "--capture",
+        choices=("gn", "bazel"),
+        help="build one side and write its facts to --out",
+    )
+    parser.add_argument("--label", help="with --capture: the package label")
+    parser.add_argument(
+        "--bazel-label",
+        help="with --capture gn: the Bazel package, used to find binaries for the build command comparison",
+    )
+    parser.add_argument(
+        "--bazel-rev",
+        help="with --capture gn: read the Bazel package BUILD.bazel at this revision",
+    )
+    parser.add_argument("--out", help="with --capture: facts file to write")
+    parser.add_argument(
+        "--gn-facts", help="compare these captured GN facts ..."
+    )
+    parser.add_argument(
+        "--bazel-facts", help="... with these captured Bazel facts"
+    )
+    args = parser.parse_args()
+
+    if args.list_normalizations:
+        normalizations = cu.load_normalizations(str(NORMALIZATIONS_JSON))
+        if args.markdown:
+            print(
+                cu.registry_markdown(normalizations, cu.load_categories()),
+                end="",
+            )
+        else:
+            for e in normalizations:
+                print(
+                    f"{e['id']} [{e['comparison']}] {json.dumps(e['match'])}: {e['reason']}"
+                )
+        return 0
+
+    record_dir = args.record_dir.strip() if args.record_dir is not None else ""
+    old_record_dir = os.environ.get(cu.RECORD_DIR_ENV)
+    if record_dir:
+        os.environ[cu.RECORD_DIR_ENV] = os.path.abspath(record_dir)
+    try:
+        return _run_main(parser, args)
+    finally:
+        if record_dir:
+            if old_record_dir is None:
+                os.environ.pop(cu.RECORD_DIR_ENV, None)
+            else:
+                os.environ[cu.RECORD_DIR_ENV] = old_record_dir
 
 
 if __name__ == "__main__":

@@ -120,6 +120,7 @@ if (is_host) {
     tests = [ "verify_package_cutover_test.py" ]
     deps = [ ":verify_package_cutover_lib" ]
     inputs = [
+      "//build/beads/planter/machinery/checks/cutover_consistency.sh",
       "CUTOVER_NORMALIZATIONS.md",
       "cutover_categories.json",
       "cutover_normalizations.json",

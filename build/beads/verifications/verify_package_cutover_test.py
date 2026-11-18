@@ -6,6 +6,8 @@ import argparse
 import io
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -124,6 +126,34 @@ class NormalizationRegistryTest(unittest.TestCase):
             {"cmd_link_library_spelling": 1},
         )
         self.assertEqual(norm("-lfdio", "bin/x rustc arm64"), {})
+
+    def test_fuchsia_link_pthread_normalization_only_matches_cpp_link(
+        self,
+    ) -> None:
+        def norm(item: str, key: str) -> dict[str, int]:
+            d = cu.Diff(
+                "cmd_flags",
+                key,
+                "absent",
+                "present",
+                item=item,
+                comparison="build_commands",
+            )
+            return cu.apply_normalizations([d], self.entries)[1]
+
+        self.assertEqual(
+            norm("-pthread", "bin/unit_tests cpp_link"),
+            {"cmd_fuchsia_link_pthread": 1},
+        )
+        self.assertEqual(
+            norm("-pthread", "bin/unit_tests cpp_link arm64"),
+            {"cmd_fuchsia_link_pthread": 1},
+        )
+        self.assertEqual(norm("-pthread", "bin/unit_tests cpp_compile"), {})
+        self.assertEqual(
+            norm("-pthread", "bin/unit_tests cpp_compile arm64"), {}
+        )
+        self.assertEqual(norm("-pthread", "bin/unit_tests rustc"), {})
 
     def test_markdown_is_up_to_date(self) -> None:
         with open(os.path.join(_DIR, "CUTOVER_NORMALIZATIONS.md")) as f:
@@ -1480,6 +1510,171 @@ class RunDetectedTest(unittest.TestCase):
         self.assertIn("- Normalizations: n/a.", summary)
         self.assertNotIn("compared on", summary)
         self.assertNotIn(" 0,", summary)
+
+    def _stage_check_workdir(self) -> str:
+        """Populates `self.dir` with the cutover CLI and an `env -i` python wrapper."""
+        verif_dir = os.path.join(self.dir, "build/beads/verifications")
+        scripts_dir = os.path.join(self.dir, "build/beads/scripts")
+        os.makedirs(verif_dir, exist_ok=True)
+        os.makedirs(scripts_dir, exist_ok=True)
+        for init_dir in (
+            os.path.join(self.dir, "build"),
+            os.path.join(self.dir, "build/beads"),
+            verif_dir,
+            scripts_dir,
+        ):
+            with open(os.path.join(init_dir, "__init__.py"), "w"):
+                pass
+        assert vpc.__file__ is not None
+        assert cu.__file__ is not None
+        shutil.copyfile(
+            os.path.abspath(vpc.__file__),
+            os.path.join(verif_dir, "verify_package_cutover.py"),
+        )
+        for name in ("cutover_normalizations.json", "cutover_categories.json"):
+            shutil.copyfile(
+                os.path.join(_DIR, name), os.path.join(verif_dir, name)
+            )
+        shutil.copyfile(
+            os.path.abspath(cu.__file__),
+            os.path.join(scripts_dir, "cutover_utils.py"),
+        )
+        wrapper = os.path.join(self.dir, "scripts/fuchsia-vendored-python")
+        os.makedirs(os.path.dirname(wrapper), exist_ok=True)
+        with open(wrapper, "w") as f:
+            f.write(
+                "#!/usr/bin/env bash\n"
+                'exec /usr/bin/env -i PATH="$PATH" HOME="${HOME:-/tmp}" '
+                f'{shlex.quote(sys.executable)} "$@"\n'
+            )
+        os.chmod(wrapper, 0o755)
+        fx = os.path.join(self.dir, "scripts/fx")
+        with open(fx, "w") as f:
+            f.write("#!/usr/bin/env bash\nexit 1\n")
+        os.chmod(fx, 0o755)
+        return os.path.abspath(
+            os.path.join(
+                _DIR, "../planter/machinery/checks/cutover_consistency.sh"
+            )
+        )
+
+    @mock.patch.object(vpc, "capture", autospec=True, spec_set=True)
+    def test_main_record_dir_flag_sets_and_restores_env(
+        self, mock_capture: mock.MagicMock
+    ) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        data = facts(blobs={"data/x": {"merkle": "d", "size": 1}}, commands={})
+        mock_capture.return_value = (data, [])
+        with tempfile.TemporaryDirectory() as records:
+            out = io.StringIO()
+            with mock.patch.dict(
+                os.environ, {cu.RECORD_DIR_ENV: "/prior/records"}
+            ), mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "vpc",
+                    "--workdir",
+                    self.dir,
+                    "--build-dir",
+                    self.dir,
+                    "--phase",
+                    "parallel",
+                    "--record-dir",
+                    records,
+                    "--json",
+                ],
+            ), mock.patch.object(
+                sys, "stdout", out
+            ):
+                self.assertEqual(vpc.main(), 0)
+                self.assertEqual(
+                    os.environ.get(cu.RECORD_DIR_ENV), "/prior/records"
+                )
+            self.assertTrue(
+                os.path.exists(os.path.join(records, "snapshot--pkg.json"))
+            )
+            self.assertFalse(
+                os.path.exists(
+                    cu.record_path(self.dir, "snapshot", "pkg", local=True)
+                )
+            )
+
+    def test_cutover_consistency_script_forwards_record_dir_across_hermetic_env(
+        self,
+    ) -> None:
+        check_script = self._stage_check_workdir()
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        data = facts(blobs={"data/x": {"merkle": "d", "size": 1}}, commands={})
+        with tempfile.TemporaryDirectory() as caller_cwd:
+            records = os.path.join(caller_cwd, "rel-records")
+            with mock.patch.dict(os.environ, {cu.RECORD_DIR_ENV: records}):
+                self.run_with(data, facts(merkle="p1", blobs={}, commands={}))
+                rec = self.record()
+                rec["workdir"] = "/some/other/worktree"
+                self.rewrite_record(rec)
+            self.write("src/snap/BUILD.gn", "")
+            env = dict(
+                os.environ,
+                PLANTER_WORKDIR=self.dir,
+                PLANTER_CUTOVER_PHASE="final",
+                PLANTER_SKIP_BUILD="1",
+                PLANTER_CUTOVER_RECORD_DIR="rel-records",
+            )
+            proc = subprocess.run(
+                ("bash", check_script),
+                cwd=caller_cwd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            findings = json.loads(proc.stdout)
+            cats = self.categories(findings)
+            self.assertNotIn("cutover_info_phase1_missing", cats)
+            self.assertIn("cutover_diff_missing_blob", cats)
+            self.assertIn(
+                "the differences shown are from phase 1",
+                findings[-1]["message"],
+            )
+
+    def test_cutover_consistency_script_omits_record_dir_for_legacy_cli(
+        self,
+    ) -> None:
+        check_script = self._stage_check_workdir()
+        self.write(
+            "build/beads/verifications/verify_package_cutover.py",
+            "import argparse\n"
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('--workdir')\n"
+            "p.add_argument('--json', action='store_true')\n"
+            "p.add_argument('--base')\n"
+            "p.add_argument('--phase')\n"
+            "p.add_argument('--no-build', action='store_true')\n"
+            "p.parse_args()\n"
+            "print('[]')\n",
+        )
+        with tempfile.TemporaryDirectory() as records:
+            env = dict(
+                os.environ,
+                PLANTER_WORKDIR=self.dir,
+                PLANTER_CUTOVER_PHASE="final",
+                PLANTER_SKIP_BUILD="1",
+                PLANTER_CUTOVER_RECORD_DIR=records,
+            )
+            proc = subprocess.run(
+                ("bash", check_script),
+                cwd=self.dir,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout), [])
 
 
 if __name__ == "__main__":

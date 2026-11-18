@@ -245,6 +245,24 @@
         }
     },
     {
+        "id": "cmd_fuchsia_link_pthread",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-pthread",
+            "key": ".* cpp_link( \\w+)?"
+        },
+        "reason": "Upstream Bazel targets such as @com_google_googletest//:gtest propagate linkopts = [\"-pthread\"]. On Fuchsia link lines Clang translates -pthread to -lpthread, which resolves to the sysroot's empty libpthread.so placeholder (pthreads is built into libc.so) and does not change DT_NEEDED or the output binary.",
+        "source": "fxr/1989115 (src/devices/bin/driver_playground)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/unit_tests cpp_link",
+            "item": "-pthread",
+            "gn": "absent",
+            "bazel": "present"
+        }
+    },
+    {
         "id": "pkg_cm_generated_manifest_path",
         "comparison": "package_contents",
         "match": {

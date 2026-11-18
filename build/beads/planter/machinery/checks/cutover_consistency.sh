@@ -113,6 +113,11 @@ case "${PLANTER_CUTOVER_PHASE:-}" in
 esac
 [[ -n "${PLANTER_SKIP_BUILD:-}" && "${PLANTER_SKIP_BUILD}" != "0" ]] && args+=(--no-build)
 [[ "${PLANTER_CUTOVER_PACKAGE_ARCH:-}" == "arm64" ]] && args+=(--package-arch arm64)
+record_dir="${PLANTER_CUTOVER_RECORD_DIR:-}"
+if [[ -n "${record_dir//[[:space:]]/}" ]] && grep -q -- '--record-dir' "$CLI"; then
+  [[ "$record_dir" == /* ]] || record_dir="$PWD/$record_dir"
+  args+=(--record-dir "$record_dir")
+fi
 changed_file=""
 if [[ -n "${PLANTER_CHANGED_FILES:-}" ]]; then
   changed_file="$(mktemp)"
