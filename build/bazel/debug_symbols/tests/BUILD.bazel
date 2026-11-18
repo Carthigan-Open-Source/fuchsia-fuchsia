@@ -2,47 +2,38 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Definitions used to test debug symbol collection.
+"""Definitions used to test debug symbol collection and path remapping.
 
-NOTE: For now, only manual verification is supported. See TODOs below.
+Automated CQ coverage (`//build/bazel/rules/tests:quick_tests`):
+- `:verify_oot_debug_binaries` (via `:verify_oot_debug_binaries_from_fuchsia`)
+  validates DWARF `.debug_info`, `.debug_line`, and `.rodata` path invariants
+  for Linux out-of-tree (`use_default_build_flags = False`) C++ executables
+  (`:a_cc_binary`) and shared libraries (`:a_cc_shared_library`) across all
+  three `dbg`, `fastbuild`, and `opt` compilation modes.
 
-To verify that debug symbol collection works properly for all supported binary
-types, build the //build/bazel/debug_symbols/tests:debug_symbols target, which will
-generate a file under bazel-bin/build/bazel/debug_symbols/tests/debug_symbols.json
-which should include an entry for each target below compiled for each one of
-the "dbg", "fastbuild" and "opt" compilation modes.
-
-For example, for Linux:
-
-```
-fx bazel build --config=host \
-  --output_groups=+debug_symbol_files \
-  //build/bazel/debug_symbols/tests:debug_symbols
-
-python3 build/bazel/debug_symbols/tests/check_debug_binaries.py \
-  --manifest bazel-bin/build/bazel/debug_symbols/tests/debug_symbols.json
-```
-
-For Fuchsia, there is no comparable command until --config=fuchsia
-works (see https://fxrev.dev/1269985).
-
-TODO(digit): Ensure `fx bazel run //build/bazel/debug_symbols/tests:check_debug_binaries
-             works properly (it inherits Bazel options like --config=gcertauth !?).
-
-TODO(digit): Find a way to generate a single manifest and generate debug binaries
-             for both host and Fuchsia build configurations at the same time.
-             For now, trying to use a transition function to change --platforms
-             fails with a Rust toolchain resolution error !?
-
-TODO(digit): Make this a proper build-time test instead.
+Manual / follow-up wave targets:
+- `:debug_symbols` (`:binaries`) retains the full multi-mode Fuchsia and Rust
+  target matrix for manual inspection (`fx bazel build --config=host
+  --output_groups=+debug_symbol_files
+  //build/bazel/debug_symbols/tests:debug_symbols`) until follow-up waves wire
+  up build-time in-tree C++ and Rust DWARF verification.
 """
 
+load("@fuchsia_build_config//:defs.bzl", "build_config")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_shared_library")
+load("@rules_fuchsia//common/platforms:utils.bzl", "to_bazel_cpu_name")
 load("@rules_fuchsia//fuchsia:defs.bzl", "fuchsia_cc_binary", "fuchsia_cc_test", "fuchsia_wrap_rust_binary")
 load("@rules_python//python:defs.bzl", "py_binary")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_dylib_library", "rust_test")
-load(":defs.bzl", "debug_symbols_manifest", "multi_compilation_mode_filegroup")
+load(
+    ":defs.bzl",
+    "debug_symbols_manifest",
+    "host_target_filegroup",
+    "multi_compilation_mode_filegroup",
+    "oot_mode_filegroup",
+    "verify_debug_symbols_manifest",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -55,11 +46,72 @@ debug_symbols_manifest(
 
 # A script used to check the content of a debug symbols manifest
 # and to verify that all debug binaries it points to are indeed
-# unstripped (to verify that toolchains are configured properly).
+# unstripped and satisfy source path remapping invariants.
 py_binary(
     name = "check_debug_binaries",
     srcs = ["check_debug_binaries.py"],
     deps = ["//build/python/modules/elf"],
+)
+
+# Minimal Linux host platform used only by `_oot_mode_transition` in `defs.bzl`.
+# Real out-of-tree `@rules_fuchsia` workspaces use Bazel's built-in host
+# platform (`@platforms//os:linux` + CPU constraint) directly with no custom
+# platform definition to sync via `LINT.IfChange`, whereas in-tree
+# `//build/bazel/platforms:linux_*` targets attach in-tree platform flags that
+# would override the out-of-tree transition settings.
+platform(
+    name = "oot_host_platform",
+    constraint_values = [
+        "@platforms//os:linux",
+        build_config.host_platform_cpu_constraint,
+    ],
+    flags = [
+        "--cpu=" + to_bazel_cpu_name(build_config.host_arch),
+    ],
+)
+
+oot_mode_filegroup(
+    name = "oot_binaries",
+    testonly = True,
+    srcs = [
+        ":a_cc_binary",
+        ":a_cc_shared_library",
+    ],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+debug_symbols_manifest(
+    name = "oot_debug_symbols",
+    testonly = True,
+    dep = ":oot_binaries",
+    output = "oot_debug_symbols.json",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+verify_debug_symbols_manifest(
+    name = "verify_oot_debug_binaries",
+    testonly = True,
+    dep = ":oot_debug_symbols",
+    expected_configs = [
+        "dbg",
+        "fastbuild",
+        "opt",
+    ],
+    expected_targets = [
+        "a_cc_binary",
+        "a_cc_shared_library",
+    ],
+    mode = "oot",
+    stamp = "verify_oot_debug_binaries.stamp",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+host_target_filegroup(
+    name = "verify_oot_debug_binaries_from_fuchsia",
+    testonly = True,
+    srcs = [":verify_oot_debug_binaries"] if build_config.host_os == "linux" else [],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
 
 # A single target that will build multiple dependencies in all
@@ -88,14 +140,33 @@ multi_compilation_mode_filegroup(
     }),
 )
 
+genrule(
+    name = "gen_header",
+    outs = ["generated_header.h"],
+    cmd = "echo 'static __attribute__((noinline)) int generated_header_value(int x) { return x + 13; }' > $@",
+)
+
+cc_library(
+    name = "gen_header_lib",
+    hdrs = [":gen_header"],
+)
+
 cc_binary(
     name = "a_cc_binary",
     srcs = ["a_main.cc"],
+    deps = [
+        ":a_cc_library",
+        ":gen_header_lib",
+    ],
 )
 
 cc_test(
     name = "a_cc_test",
     srcs = ["a_main.cc"],
+    deps = [
+        ":a_cc_library",
+        ":gen_header_lib",
+    ],
 )
 
 cc_library(
@@ -157,11 +228,19 @@ rust_binary(
 fuchsia_cc_binary(
     name = "a_fuchsia_cc_binary",
     srcs = ["a_main.cc"],
+    deps = [
+        ":a_cc_library",
+        ":gen_header_lib",
+    ],
 )
 
 fuchsia_cc_test(
     name = "a_fuchsia_cc_test",
     srcs = ["a_main.cc"],
+    deps = [
+        ":a_cc_library",
+        ":gen_header_lib",
+    ],
 )
 
 fuchsia_wrap_rust_binary(
