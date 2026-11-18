@@ -87,6 +87,13 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
+            "path": "src/devices/tee/bin/BUILD.bazel",
+            "targets": [
+                "tee-test"
+            ]
+        },
+        {
+            "bug": "https://fxbug.dev/584376026",
             "path": "src/graphics/display/testing/software-compositor/BUILD.bazel",
             "targets": [
                 "software-compositor-tests-bin"

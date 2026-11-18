@@ -68,6 +68,7 @@ cc_import(
     name = "tee-client-api-import",
     shared_library = ":tee-client-api",
     visibility = [
+        "//src/devices/tee/bin:__pkg__",
         "//src/security/bin/kms:__pkg__",
         "//src/security/lib/kms-stateless:__pkg__",
         "//src/security/lib/tee/rust:__pkg__",
