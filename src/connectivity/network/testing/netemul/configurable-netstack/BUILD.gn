@@ -9,8 +9,3 @@ bazel_fuchsia_package("configurable-netstack") {
   package_name = "configurable-netstack"
   bazel_config = "fuchsia_platform"
 }
-
-group("tests") {
-  testonly = true
-  deps = [ "tests" ]
-}

@@ -75,6 +75,7 @@ test_suite(
         "//src/connectivity/network/netlink/tests",
         "//src/connectivity/network/netstack3:target_tests",
         "//src/connectivity/network/testing/netemul/configurable-netstack:tests",
+        "//src/connectivity/network/testing/netemul/configurable-netstack/tests",
         "//src/connectivity/network/testing/netemul/network-context:tests",
         "//src/connectivity/network/testing/netemul/service:tests",
         "//src/connectivity/network/testing/netemul/sync-manager:tests",
