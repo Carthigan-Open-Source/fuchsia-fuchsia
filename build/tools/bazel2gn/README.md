@@ -664,6 +664,13 @@ ignored by `bazel2gn`; while a `py_library()` still has GN consumers, skip its
 `py_data_package()` `deps` entry and set `data_package_name` and `data_sources`
 with `# @bazel2gn:raw_attribute:`.
 
+#### Python C extensions
+
+`python_c_extension()` (from `//build/bazel/rules/python:python_c_extension.bzl`)
+maps to GN `python_c_extension()` inside `if (is_host && is_linux)`, converting
+`srcs` to `sources` and passing `defines`, `deps`, `stubs`, `stubs_root`,
+`testonly`, and `visibility` through.
+
 ### Starlark vs GN
 
 [Starlark][starlark] is the language of Bazel for defining build targets, while

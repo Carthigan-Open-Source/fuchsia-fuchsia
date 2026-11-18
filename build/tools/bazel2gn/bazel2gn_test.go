@@ -201,6 +201,7 @@ go_test("bazel2gn_tests") {
 		{
 			name: "Simple Python targets",
 			bazel: `load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("//build/bazel/rules/python:python_c_extension.bzl", "python_c_extension")
 
 py_library(
 	name = "generate_version_history",
@@ -213,6 +214,16 @@ py_binary(
 	srcs = ["cmd.py"],
 	main = "cmd.py",
 	deps = [":generate_version_history"],
+)
+
+python_c_extension(
+	name = "my_ext",
+	srcs = ["mod.cc", "mod.h"],
+	defines = ["Py_LIMITED_API=0x030b00f0"],
+	stubs_root = "my_ext",
+	stubs = ["__init__.pyi"],
+	visibility = ["//visibility:public"],
+	deps = [":abi"],
 )`,
 			wantGN: `python_library("generate_version_history") {
 	sources = [
@@ -232,6 +243,27 @@ python_binary("generate_version_history_bin") {
 		":generate_version_history",
 	]
 	enable_mypy = false
+}
+if (is_host && is_linux) {
+	python_c_extension("my_ext") {
+		sources = [
+			"mod.cc",
+			"mod.h",
+		]
+		defines = [
+			"Py_LIMITED_API=0x030b00f0",
+		]
+		stubs_root = "my_ext"
+		stubs = [
+			"__init__.pyi",
+		]
+		visibility = [
+			"*",
+		]
+		deps = [
+			":abi",
+		]
+	}
 }`,
 		},
 		{

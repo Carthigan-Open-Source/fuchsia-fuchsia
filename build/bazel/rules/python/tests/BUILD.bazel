@@ -3,20 +3,34 @@
 # found in the LICENSE file.
 
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@rules_cc//cc:defs.bzl", "cc_import")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/host:defs.bzl", "cc_binary_host_tool")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 load("//build/bazel/rules/python:py_data_package.bzl", "py_data_package")
 load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")
+load("//build/bazel/rules/python:python_c_extension.bzl", "python_c_extension")
 load("//build/bazel/rules/testing:defs.bzl", "analysis_failure_test")
 load(
     ":py_data_package_analysis_test.bzl",
     "py_data_package_providers_test",
 )
+load(
+    ":python_c_extension_test.bzl",
+    "c_extension_shlib_data_test",
+    "c_extension_shlib_test",
+    "python_c_extension_lib_test",
+)
 
 package(default_applicable_licenses = ["//:license"])
+
+_LINUX_HOST_CONSTRAINTS = [
+    "@platforms//os:linux",
+    "//build/bazel/platforms:linux_flavor_host",
+]
 
 # --- Test suites ---
 
@@ -25,6 +39,7 @@ test_suite(
     tests = [
         ":py_data_package_test",
         ":py_zipapp_binary_test",
+        ":python_c_extension_test",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
@@ -32,6 +47,13 @@ test_suite(
 test_suite(
     name = "analysis_tests",
     tests = [
+        ":c_ext_compat_list_analysis_test",
+        ":c_ext_compat_select_analysis_test",
+        ":c_ext_minimal_lib_analysis_test",
+        ":c_ext_trailing_slash_stubs_analysis_test",
+        ":c_ext_with_stubs_lib_analysis_test",
+        ":c_ext_with_stubs_shlib_analysis_test",
+        ":c_ext_with_stubs_shlib_data_analysis_test",
         ":dotted_package_providers_test",
         ":invalid_default_name_ident_test",
         ":invalid_duplicate_dest_test",
@@ -341,4 +363,179 @@ analysis_failure_test(
     name = "invalid_duplicate_dest_test",
     expected_message = "Duplicate data resource filename",
     target_under_test = ":invalid_duplicate_dest",
+)
+
+# --- python_c_extension tests ---
+
+fx_cc_library(
+    name = "c_ext_static_helper",
+    testonly = True,
+    srcs = ["c_extension/helper.cc"],
+    hdrs = ["c_extension/helper.h"],
+    data = ["c_extension/non_lib_data.txt"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+fx_cc_binary(
+    name = "libc_ext_shared_helper.so",
+    testonly = True,
+    srcs = [
+        "c_extension/shared_helper.cc",
+        "c_extension/shared_helper.h",
+    ],
+    linkshared = True,
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+)
+
+cc_import(
+    name = "c_ext_shared_helper",
+    testonly = True,
+    hdrs = ["c_extension/shared_helper.h"],
+    shared_library = ":libc_ext_shared_helper.so",
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+)
+
+python_c_extension(
+    name = "c_ext_with_stubs",
+    testonly = True,
+    srcs = ["c_extension/ext_with_stubs.cc"],
+    defines = [
+        "Py_LIMITED_API=0x030b00f0",
+        "PY_SSIZE_T_CLEAN",
+        "EXT_TEST_DEFINE_VAL=42",
+    ],
+    stubs = [
+        "__init__.pyi",
+        "sub/__init__.pyi",
+    ],
+    stubs_root = "c_extension/stubs",
+    deps = [
+        ":c_ext_shared_helper",
+        ":c_ext_static_helper",
+    ],
+)
+
+python_c_extension(
+    name = "c_ext_minimal",
+    testonly = True,
+    srcs = ["c_extension/ext_minimal.cc"],
+)
+
+python_c_extension(
+    name = "c_ext_compat_list",
+    testonly = True,
+    srcs = ["c_extension/ext_minimal.cc"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+python_c_extension(
+    name = "c_ext_compat_select",
+    testonly = True,
+    srcs = ["c_extension/ext_minimal.cc"],
+    target_compatible_with = select({"//conditions:default": []}),
+)
+
+python_c_extension(
+    name = "c_ext_trailing_slash_stubs",
+    testonly = True,
+    srcs = ["c_extension/ext_minimal.cc"],
+    stubs = ["__init__.pyi"],
+    stubs_root = "./c_extension/stubs/",
+)
+
+host_py_test(
+    name = "python_c_extension_test",
+    testonly = True,
+    srcs = ["python_c_extension_test.py"],
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    deps = [
+        ":c_ext_minimal",
+        ":c_ext_with_stubs",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+python_c_extension_lib_test(
+    name = "c_ext_with_stubs_lib_analysis_test",
+    expected_constraints = _LINUX_HOST_CONSTRAINTS,
+    expected_import = "_main/build/bazel/rules/python/tests/_c_ext_with_stubs_py_stage",
+    expected_pyi_files = [
+        "build/bazel/rules/python/tests/_c_ext_with_stubs_py_stage/c_ext_with_stubs/__init__.pyi",
+        "build/bazel/rules/python/tests/_c_ext_with_stubs_py_stage/c_ext_with_stubs/sub/__init__.pyi",
+    ],
+    expected_runfile_substrings = [
+        "libc_ext_with_stubs.so",
+        "libc_ext_shared_helper.so",
+        "_c_ext_with_stubs_py_stage/c_ext_with_stubs/__init__.pyi",
+        "_c_ext_with_stubs_py_stage/c_ext_with_stubs/sub/__init__.pyi",
+    ],
+    expected_search_path = "build/bazel/rules/python/tests/_c_ext_with_stubs_py_stage",
+    expected_staged_init = "build/bazel/rules/python/tests/_c_ext_with_stubs_py_stage/c_ext_with_stubs/__init__.py",
+    expected_testonly = True,
+    forbidden_runfile_substrings = ["non_lib_data.txt"],
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    target_under_test = ":c_ext_with_stubs",
+)
+
+python_c_extension_lib_test(
+    name = "c_ext_minimal_lib_analysis_test",
+    expected_constraints = _LINUX_HOST_CONSTRAINTS,
+    expected_import = "_main/build/bazel/rules/python/tests/_c_ext_minimal_py_stage",
+    expected_pyi_files = [],
+    expected_runfile_substrings = ["libc_ext_minimal.so"],
+    expected_search_path = "build/bazel/rules/python/tests/_c_ext_minimal_py_stage",
+    expected_staged_init = "build/bazel/rules/python/tests/_c_ext_minimal_py_stage/c_ext_minimal/__init__.py",
+    expected_testonly = True,
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    target_under_test = ":c_ext_minimal",
+)
+
+python_c_extension_lib_test(
+    name = "c_ext_compat_list_analysis_test",
+    expected_constraints = _LINUX_HOST_CONSTRAINTS,
+    expected_import = "_main/build/bazel/rules/python/tests/_c_ext_compat_list_py_stage",
+    expected_staged_init = "build/bazel/rules/python/tests/_c_ext_compat_list_py_stage/c_ext_compat_list/__init__.py",
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    target_under_test = ":c_ext_compat_list",
+)
+
+python_c_extension_lib_test(
+    name = "c_ext_compat_select_analysis_test",
+    expected_constraints = _LINUX_HOST_CONSTRAINTS,
+    expected_import = "_main/build/bazel/rules/python/tests/_c_ext_compat_select_py_stage",
+    expected_staged_init = "build/bazel/rules/python/tests/_c_ext_compat_select_py_stage/c_ext_compat_select/__init__.py",
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    target_under_test = ":c_ext_compat_select",
+)
+
+python_c_extension_lib_test(
+    name = "c_ext_trailing_slash_stubs_analysis_test",
+    expected_constraints = _LINUX_HOST_CONSTRAINTS,
+    expected_import = "_main/build/bazel/rules/python/tests/_c_ext_trailing_slash_stubs_py_stage",
+    expected_pyi_files = [
+        "build/bazel/rules/python/tests/_c_ext_trailing_slash_stubs_py_stage/c_ext_trailing_slash_stubs/__init__.pyi",
+    ],
+    expected_staged_init = "build/bazel/rules/python/tests/_c_ext_trailing_slash_stubs_py_stage/c_ext_trailing_slash_stubs/__init__.py",
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    target_under_test = ":c_ext_trailing_slash_stubs",
+)
+
+c_extension_shlib_data_test(
+    name = "c_ext_with_stubs_shlib_data_analysis_test",
+    expected_runfile_substrings = [
+        "libc_ext_with_stubs.so",
+        "libc_ext_shared_helper.so",
+    ],
+    expected_shlib_short_path = "build/bazel/rules/python/tests/_c_ext_with_stubs_py_stage/c_ext_with_stubs/libc_ext_with_stubs.so",
+    forbidden_runfile_substrings = ["non_lib_data.txt"],
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    target_under_test = ":c_ext_with_stubs_shlib_data",
+)
+
+c_extension_shlib_test(
+    name = "c_ext_with_stubs_shlib_analysis_test",
+    expected_define = "EXT_TEST_DEFINE_VAL=42",
+    expected_shlib_short_path = "build/bazel/rules/python/tests/_c_ext_with_stubs_py_stage/c_ext_with_stubs/libc_ext_with_stubs.so",
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    target_under_test = ":_c_ext_with_stubs_py_stage/c_ext_with_stubs/libc_ext_with_stubs.so",
 )

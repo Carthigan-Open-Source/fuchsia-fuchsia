@@ -11,4 +11,5 @@ go_binary_host_tool(
     name = "generate_python_api_symbols",
     srcs = ["main.go"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/config/python:__pkg__"],
 )

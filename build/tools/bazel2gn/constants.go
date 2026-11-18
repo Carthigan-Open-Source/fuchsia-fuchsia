@@ -78,8 +78,9 @@ var bazelRuleToGNTemplate = map[string]string{
 	"go_test":    "go_test",
 
 	// Python
-	"py_library": "python_library",
-	"py_binary":  "python_binary",
+	"py_library":         "python_library",
+	"py_binary":          "python_binary",
+	"python_c_extension": "python_c_extension",
 
 	// Rust
 	"fuchsia_rust_dso":     "fuchsia_rust_dso",
@@ -393,6 +394,9 @@ var implicitConditionsByRules = map[string]string{
 	// GN's `go_test()` asserts that `args` and `timeout` are only set on host.
 	"host_go_test":    "is_host",
 	"host_rustc_test": "is_host",
+	// GN's `python_c_extension()` uses `//build/config/python`, which asserts
+	// `is_host && is_linux`.
+	"python_c_extension": "is_host && is_linux",
 }
 
 // Common Bazel attributes that use different names in GN.
