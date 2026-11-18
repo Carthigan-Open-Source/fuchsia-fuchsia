@@ -191,7 +191,7 @@ mod tests {
 
     #[derive(Debug)]
     struct PlaceholderConnector;
-    impl ffx_target::TargetConnector for PlaceholderConnector {
+    impl ffx_target::TransportConnector for PlaceholderConnector {
         const CONNECTION_TYPE: &'static str = "placeholder";
         async fn connect(
             &mut self,

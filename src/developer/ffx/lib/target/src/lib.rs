@@ -36,7 +36,7 @@ mod fidl_pipe;
 mod registry;
 mod resolve;
 mod store;
-mod target_connector;
+mod transport_connector;
 
 pub use cache::{
     create_target_cache, get_discovery_cache_dir, get_discovery_cache_file,
@@ -58,8 +58,9 @@ pub use resolve::{
     build_discovery_builder_common, build_discovery_from_config, discover_single_default_target,
     get_discovered_targets, get_discovery_stream, resolve_target_address,
 };
-pub use target_connector::{
-    FDomainConnection, OvernetConnection, TargetConnection, TargetConnectionError, TargetConnector,
+pub use transport_connector::{
+    FDomainConnection, OvernetConnection, TargetConnection, TargetConnectionError,
+    TransportConnector,
 };
 
 pub use target_errors::{UNKNOWN_TARGET_NAME, UNSPECIFIED_TARGET_NAME};

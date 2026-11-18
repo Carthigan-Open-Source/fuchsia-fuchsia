@@ -248,7 +248,7 @@ pub async fn setup_fake_resolution(host_address: Option<String>) -> Resolution {
 mod tests {
     use super::*;
     use crate::{
-        FDomainConnection, TargetConnection, TargetConnectionError, TargetConnector, TargetInfo,
+        FDomainConnection, TargetConnection, TargetConnectionError, TargetInfo, TransportConnector,
         get_discovery_cache_file, info, register_targets,
     };
     use discovery::{DiscoveryBuilder, TargetEvent, TargetHandle, TargetState};
@@ -259,7 +259,7 @@ mod tests {
 
     #[derive(Debug)]
     struct InvalidConnector;
-    impl TargetConnector for InvalidConnector {
+    impl TransportConnector for InvalidConnector {
         const CONNECTION_TYPE: &'static str = "invalid";
         async fn connect(&mut self) -> Result<TargetConnection, TargetConnectionError> {
             Ok(TargetConnection::FDomain(FDomainConnection::invalid()))

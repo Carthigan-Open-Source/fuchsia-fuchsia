@@ -50,7 +50,7 @@ pub enum TargetConnection {
     FDomain(FDomainConnection),
 }
 
-pub trait TargetConnector: Debug {
+pub trait TransportConnector: Debug {
     /// A debugging label for the type of connection. Intended to be for error formatting.
     const CONNECTION_TYPE: &'static str;
 

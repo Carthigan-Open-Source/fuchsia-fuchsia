@@ -1358,7 +1358,7 @@ mod test {
     async fn test_successful_connection_clears_from_cache() {
         #[derive(Debug)]
         struct PlaceholderConnector;
-        impl crate::TargetConnector for PlaceholderConnector {
+        impl crate::TransportConnector for PlaceholderConnector {
             const CONNECTION_TYPE: &'static str = "placeholder";
             async fn connect(
                 &mut self,

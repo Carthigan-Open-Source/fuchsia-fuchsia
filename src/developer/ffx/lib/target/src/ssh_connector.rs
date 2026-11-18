@@ -3,9 +3,9 @@
 // found in the LICENSE file.
 
 use crate::Resolution;
-use crate::target_connector::{
+use crate::transport_connector::{
     BUFFER_SIZE, ConnectionStreamError, FDomainConnection, OvernetConnection, TargetConnection,
-    TargetConnectionError, TargetConnector,
+    TargetConnectionError, TransportConnector,
 };
 use anyhow::Result;
 use async_channel::Sender;
@@ -414,7 +414,7 @@ async fn try_ssh_cmd_cleanup(mut cmd: Child) -> Result<()> {
     Ok(())
 }
 
-impl TargetConnector for SshConnector {
+impl TransportConnector for SshConnector {
     const CONNECTION_TYPE: &'static str = "ssh";
 
     async fn connect(&mut self) -> Result<TargetConnection, TargetConnectionError> {
