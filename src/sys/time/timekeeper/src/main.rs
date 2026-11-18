@@ -30,6 +30,7 @@ use crate::time_source_manager::TimeSourceManager;
 use anyhow::{Context as _, Result};
 use chrono::prelude::*;
 use fidl_fuchsia_net_reachability as ffnr;
+use fidl_fuchsia_power_system as fps;
 use fidl_fuchsia_time as ftime;
 use fidl_fuchsia_time_alarms as fta;
 use fidl_fuchsia_time_external as ffte;
@@ -384,11 +385,43 @@ async fn main() -> Result<()> {
         None
     };
 
+    let loop_inspect = inspector_root.create_child("wake_alarms");
+    let activity_governor = if config.power_topology_integration_enabled() {
+        match fuchsia_component::client::connect_to_protocol::<fps::ActivityGovernorMarker>() {
+            Ok(proxy) => Some(proxy),
+            Err(err) => {
+                error!("could not connect to ActivityGovernor for wake leases: {err:?}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let timer_loop = if serve_fuchsia_time_alarms {
+        // Instantiate connections to wake alarms. Wait for hrtimer device to enumerate before
+        // proceeding and exit if it is failed to be found.
+        let proxy = hrtimer_proxy
+            .clone()
+            .expect("hrtimer_proxy must be present if serve_fuchsia_time_alarms is true");
+        Rc::new(alarms::Loop::new(
+            scope.to_handle(),
+            proxy,
+            loop_inspect,
+            utc_clock_for_alarms,
+            activity_governor,
+        ))
+    } else {
+        // Emulate wake alarms. This is used on platforms that do not have
+        // power management, and will *not* actually sleep.
+        Rc::new(alarms::Loop::new_emulated(scope.to_handle(), loop_inspect, utc_clock_for_alarms))
+    };
+    let timer_loop_for_pm = timer_loop.clone();
+
     if config.has_always_on_counter() {
         // A read only RTC implementation using an always-on counter.
         let read_only_rtc = rtc::new_read_only_rtc(
             persistent_state.clone(),
-            hrtimer_proxy.clone(),
+            hrtimer_proxy,
             config.get_rtc_initialization_policy(),
         );
         scope.spawn_local(async move {
@@ -401,6 +434,7 @@ async fn main() -> Result<()> {
                 cmd_send_clone,
                 cmd_rcv,
                 ps,
+                Some(timer_loop_for_pm),
             )
             .await;
         });
@@ -430,12 +464,11 @@ async fn main() -> Result<()> {
                 cmd_send_clone,
                 cmd_rcv,
                 ps,
+                Some(timer_loop_for_pm),
             )
             .await;
         });
     }
-
-    let loop_inspect = inspector_root.create_child("wake_alarms");
 
     let _inspect_server_task = inspect_runtime::publish(
         &diagnostics::INSPECTOR,
@@ -459,18 +492,6 @@ async fn main() -> Result<()> {
     // Ensures that only one handler of fuchsia.time.test/RPC is active at
     // any one time.
     let time_test_mutex: Rc<RefCell<()>> = Rc::new(RefCell::new(()));
-
-    let timer_loop = if serve_fuchsia_time_alarms {
-        // Instantiate connections to wake alarms. Wait for hrtimer device to enumerate before
-        // proceeding and exit if it is failed to be found.
-        let proxy = hrtimer_proxy
-            .expect("hrtimer_proxy must be present if serve_fuchsia_time_alarms is true");
-        Rc::new(alarms::Loop::new(scope.to_handle(), proxy, loop_inspect, utc_clock_for_alarms))
-    } else {
-        // Emulate wake alarms. This is used on platforms that do not have
-        // power management, and will *not* actually sleep.
-        Rc::new(alarms::Loop::new_emulated(scope.to_handle(), loop_inspect, utc_clock_for_alarms))
-    };
 
     // Look for this text to know whether connections have succeeded.
     info!("now starting to serve exported FIDL protocols");
@@ -700,6 +721,7 @@ async fn maintain_utc<R: Rtc, D: 'static>(
     cmd_send: mpsc::Sender<Command>,
     cmd_recv: mpsc::Receiver<Command>,
     persistent_state: Rc<RefCell<time_persistence::State>>,
+    timer_loop: Option<Rc<alarms::Loop>>,
 ) where
     D: Diagnostics,
 {
@@ -811,7 +833,7 @@ async fn maintain_utc<R: Rtc, D: 'static>(
     let oneshot = Box::pin(async move {
         info!("power_topology_integration_enabled: {}", pte);
         if pte {
-            power_topology_integration::manage(cmd_send_oneshot)
+            power_topology_integration::manage(cmd_send_oneshot, timer_loop)
                 .await
                 .context("(timekeeper will ignore this error and just turn the integration off)")
                 .map_err(|e| error!("power management integration: {:#}", e))
@@ -1081,6 +1103,7 @@ mod tests {
             s,
             r,
             b,
+            None,
         ));
         let _ = executor.run_until_stalled(&mut fut);
 
@@ -1158,6 +1181,7 @@ mod tests {
             s,
             r,
             b,
+            None,
         ));
 
         // This is slightly silly, but allows us to run the clock maintenance
@@ -1245,6 +1269,7 @@ mod tests {
             s,
             r,
             b,
+            None,
         ));
 
         let start_time = executor.now();
@@ -1291,6 +1316,7 @@ mod tests {
             s,
             r,
             b,
+            None,
         ));
         let _ignore = run_in_fake_time(
             &mut executor,
@@ -1343,6 +1369,7 @@ mod tests {
             s,
             r,
             b,
+            None,
         ));
         // Run beyond first sample update.
         let _ignore_poll =
@@ -1398,6 +1425,7 @@ mod tests {
             s,
             r,
             b,
+            None,
         ));
         let _ignore =
             run_in_fake_time(&mut executor, &mut fut, fasync::MonotonicDuration::from_millis(1));
@@ -1456,6 +1484,7 @@ mod tests {
             s,
             r,
             b,
+            None,
         ));
         let _ignore =
             run_in_fake_time(&mut executor, &mut fut, fasync::MonotonicDuration::from_millis(1));
@@ -1518,6 +1547,7 @@ mod tests {
             s,
             r,
             b,
+            None,
         ));
         let _ = executor.run_until_stalled(&mut fut);
 
@@ -1569,6 +1599,7 @@ mod tests {
             s,
             r,
             b,
+            None,
         ));
         let _ignore = run_in_fake_time(
             &mut executor,
