@@ -183,7 +183,7 @@ cc_library(
         "//src/media/audio/audio_core:__pkg__",
         "//src/media/audio/services/device_registry:__pkg__",
         "//src/media/codec/factory:__pkg__",
-        "//src/performance/memory/thrasher:__pkg__",
+        "//src/memory/thrasher:__pkg__",
         "//src/storage/blobfs:__pkg__",
         "//src/storage/blobfs/bin:__pkg__",
         "//src/storage/conformance/conformance_harness/cppvfs:__pkg__",

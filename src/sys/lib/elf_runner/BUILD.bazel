@@ -54,7 +54,7 @@ rustc_library(
         "//src/lib/fuchsia-sync",
         "//src/lib/process_builder",
         "//src/lib/trace/rust:trace",
-        "//src/performance/memory/attribution/server",
+        "//src/memory/attribution/server",
         "//src/storage/lib/pseudo_fs",
         "//src/storage/lib/vfs/rust:vfs",
         "//src/sys/lib/cm_types",

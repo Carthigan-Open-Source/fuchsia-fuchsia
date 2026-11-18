@@ -95,7 +95,7 @@ if (is_host) {
       "//src/lib/fidl/rust/fidl",
       "//src/lib/fuchsia",
       "//src/lib/fuchsia-fs",
-      "//src/performance/memory/attribution/refaults_vmo",
+      "//src/memory/attribution/refaults_vmo",
       "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",
       "//src/storage/fxfs:lib",
       "//src/storage/fxfs/crypto",

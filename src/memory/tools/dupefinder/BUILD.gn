@@ -73,7 +73,7 @@ if (is_host) {
       "//src/memory/tools/dupefinder/tests/*",
     ]
     deps = [
-      "//src/performance/memory/pprof",
+      "//src/memory/lib/pprof",
       "//third_party/rust_crates:flate2",
       "//third_party/rust_crates:handlebars",
       "//third_party/rust_crates:log",
@@ -91,7 +91,7 @@ if (is_host) {
     inputs = [ "templates/report.html.hbs" ]
     edition = "2024"
     deps = [
-      "//src/performance/memory/pprof",
+      "//src/memory/lib/pprof",
       "//third_party/rust_crates:flate2",
       "//third_party/rust_crates:handlebars",
       "//third_party/rust_crates:log",

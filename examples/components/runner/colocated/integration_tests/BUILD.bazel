@@ -41,7 +41,7 @@ rustc_test(
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component-test",
         "//src/lib/fuchsia-runtime",
-        "//src/performance/memory/attribution/testing",
+        "//src/memory/attribution/testing",
         "//third_party/rust_crates/vendor:async-channel",
         "//third_party/rust_crates/vendor:futures-util",
     ],

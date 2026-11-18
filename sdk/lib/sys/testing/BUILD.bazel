@@ -39,7 +39,7 @@ cml_shard(
     shard = "gtest_runner.shard.cml",
     visibility = [
         "//src/devices/block/tests/rpmb-integration-test:__pkg__",
-        "//src/performance/memory/thrasher:__pkg__",
+        "//src/memory/thrasher:__pkg__",
     ],
 )
 

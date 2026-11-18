@@ -53,7 +53,7 @@ rustc_library("starnix_kernel_runner") {
     "//src/lib/fuchsia-rcu",
     "//src/lib/fuchsia-runtime",
     "//src/lib/trace/rust:trace",
-    "//src/performance/memory/attribution/server",
+    "//src/memory/attribution/server",
     "//src/starnix/kernel:starnix_container_structured_config",
     "//src/starnix/kernel/core",
     "//src/starnix/kernel/syscall_loop:starnix_syscall_loop",

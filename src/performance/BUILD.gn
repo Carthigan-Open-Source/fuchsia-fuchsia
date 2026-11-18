@@ -24,7 +24,6 @@ group("tests") {
     "cpu_profiler:tests",
     "ktrace_provider:tests",
     "lib:tests",
-    "memory:tests",
     "perf-analyze:tests",
     "perfetto-bridge:tests",
     "profiler_session_manager:tests",

@@ -96,7 +96,7 @@ CC_PREBUILT_SHARED_LIBRARY_ATOMS = [
     "//sdk/lib/syslog/cpp:backend_fuchsia_globals_idk",
     "//sdk/lib/vfs/internal:vfs_internal_idk",
     "//src/devices/bin/driver_runtime:driver_runtime_idk",
-    "//src/performance/memory/heapdump/instrumentation:instrumentation_idk",
+    "//src/memory/heapdump/instrumentation:instrumentation_idk",
     "//zircon/system/ulib/trace-engine:trace-engine_idk",
 ]
 

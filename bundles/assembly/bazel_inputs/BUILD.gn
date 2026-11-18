@@ -663,9 +663,7 @@ group("core_realm") {
 }
 
 group("heapdump_global_collector") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/performance/memory/heapdump/collector",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/memory/heapdump/collector" ]
 }
 
 group("core_realm_networking") {
@@ -893,7 +891,7 @@ group("memory_monitor") {
 group("memory_monitor_with_memory_sampler") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/memory/legacy/monitor:monitor_with_memory_sampler",
-    "//bundles/assembly/bazel_inputs/src/performance/memory/sampler:memory_sampler",
+    "//bundles/assembly/bazel_inputs/src/memory/sampler:memory_sampler",
   ]
 }
 
@@ -902,7 +900,7 @@ group("memory_monitor_critical_reports") {
 }
 
 group("memory_monitor2") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/performance/memory/attribution/monitor" ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/memory/attribution/monitor" ]
 }
 
 group("memory_monitor_page_refaults") {

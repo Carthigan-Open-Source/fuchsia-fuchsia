@@ -71,7 +71,7 @@ rustc_library(
     edition = "2024",
     link_deps = ["//zircon/system/ulib/trace"],
     visibility = [
-        "//src/performance/memory/attribution/monitor:__pkg__",
+        "//src/memory/attribution/monitor:__pkg__",
         "//src/starnix/kernel/core:__pkg__",
         "//src/starnix/modules/perfetto_consumer:__pkg__",
         "//vendor/google:__subpackages__",

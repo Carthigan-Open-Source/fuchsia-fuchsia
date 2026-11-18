@@ -205,7 +205,7 @@ rustc_library("trace-observer") {
   link_deps = [ "//zircon/system/ulib/trace" ]
   visibility = [
     ":*",
-    "//src/performance/memory/attribution/monitor:*",
+    "//src/memory/attribution/monitor:*",
     "//src/starnix/kernel/core:*",
     "//src/starnix/modules/perfetto_consumer:*",
     "//vendor/google/*",

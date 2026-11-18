@@ -160,7 +160,7 @@ source_set("purge_memory") {
   public = [ "purge_memory.h" ]
   deps = [
     "//sdk/lib/syslog/cpp",
-    "//src/performance/memory/scudo",
+    "//src/memory/lib/scudo",
   ]
   visibility = [
     ":*",

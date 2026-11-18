@@ -250,7 +250,7 @@ regex_visibility = [
   "//src/lib/testing/sharding:*",
   "//src/lib/testing/sharding/tests/integration:*",
   "//src/lib/utf8_path:*",
-  "//src/performance/memory/attribution/monitor:*",
+  "//src/memory/attribution/monitor:*",
   "//src/starnix/tests/memory_attribution:*",
   "//src/storage/benchmarks:*",
   "//src/storage/benchmarks/fuchsia:*",

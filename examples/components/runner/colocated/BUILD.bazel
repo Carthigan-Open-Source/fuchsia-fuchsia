@@ -54,7 +54,7 @@ rustc_binary(
         "//src/lib/fuchsia-component",
         "//src/lib/fuchsia-runtime",
         "//src/lib/fuchsia-sync",
-        "//src/performance/memory/attribution/server",
+        "//src/memory/attribution/server",
         "//src/sys/lib/runner",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:async-lock",

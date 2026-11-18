@@ -63,7 +63,7 @@ source_set("metrics") {
     "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
     "//sdk/lib/syslog/cpp",
     "//src/lib/fxl",
-    "//src/performance/memory/scudo",
+    "//src/memory/lib/scudo",
     "//third_party/re2",
     "//zircon/system/ulib/ffl",
   ]

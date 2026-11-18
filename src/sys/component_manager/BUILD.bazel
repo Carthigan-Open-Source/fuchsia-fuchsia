@@ -198,7 +198,7 @@ _COMPONENT_MANAGER_DEPS = [
     "//src/lib/trace/rust:trace",
     "//src/lib/versioning/version-history/rust",
     "//src/lib/versioning/version-history/rust/data",
-    "//src/performance/memory/scudo:rust",
+    "//src/memory/lib/scudo:rust",
     "//src/power/shutdown-shim:lib",
     "//src/storage/lib/vfs/rust:vfs",
     "//src/sys/component_manager/lib/builtins",

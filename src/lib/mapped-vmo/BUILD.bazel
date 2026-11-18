@@ -23,7 +23,7 @@ rustc_library(
         "//src/firmware:__subpackages__",
         "//src/graphics:__subpackages__",
         "//src/lib/ui/carnelian:__pkg__",
-        "//src/performance:__subpackages__",
+        "//src/memory:__subpackages__",
         "//src/sys:__subpackages__",
         "//src/testing/system-validation:__pkg__",
         "//src/ui:__subpackages__",

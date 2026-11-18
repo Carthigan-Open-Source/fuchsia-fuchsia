@@ -146,7 +146,7 @@ fx_cc_library(
     hdrs = ["purge_memory.h"],
     implementation_deps = [
         "//sdk/lib/syslog/cpp",
-        "//src/performance/memory/scudo",
+        "//src/memory/lib/scudo",
     ],
     visibility = [
         "//src/developer/forensics/feedback_data/system_log_recorder:__pkg__",

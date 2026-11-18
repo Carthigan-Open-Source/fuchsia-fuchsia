@@ -296,7 +296,7 @@ static_library("cpp") {
     "//src/media/audio/audio_core:*",
     "//src/media/audio/services/device_registry:*",
     "//src/media/codec/factory:*",
-    "//src/performance/memory/thrasher:*",
+    "//src/memory/thrasher:*",
     "//src/storage/blobfs:*",
     "//src/storage/blobfs/bin:*",
     "//src/storage/conformance/conformance_harness/cppvfs:*",

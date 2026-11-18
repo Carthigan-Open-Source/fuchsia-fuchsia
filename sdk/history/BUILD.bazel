@@ -19,7 +19,7 @@ package_group(
         "//build/bazel/bazel_idk/tests/...",
         "//sdk/lib/...",
         "//src/devices/bin/driver_runtime",
-        "//src/performance/memory/heapdump/instrumentation",
+        "//src/memory/heapdump/instrumentation",
         "//zircon/system/ulib/trace-engine",
     ],
 )

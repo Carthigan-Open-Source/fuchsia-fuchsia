@@ -47,7 +47,7 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
         "//sdk/lib/syslog/cpp",
         "//src/lib/fxl",
-        "//src/performance/memory/scudo",
+        "//src/memory/lib/scudo",
         "//zircon/system/ulib/ffl",
         "@re2",
     ],

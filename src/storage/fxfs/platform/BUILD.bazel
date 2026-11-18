@@ -66,7 +66,7 @@ _PLATFORM_DEPS = [
     "//src/lib/fuchsia-component/client",
     "//src/lib/fuchsia-runtime",
     "//src/lib/fuchsia-sync",
-    "//src/performance/memory/attribution/refaults_vmo",
+    "//src/memory/attribution/refaults_vmo",
     "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_rust",
     "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",
     "//src/storage/fxfs:lib",

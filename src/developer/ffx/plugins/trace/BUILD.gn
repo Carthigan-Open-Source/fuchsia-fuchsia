@@ -37,7 +37,7 @@ if (is_host) {
     testonly = false
     visibility = [
       "//sdk/ctf/*",
-      "//src/performance/memory/attribution/monitor/tests/e2e:*",
+      "//src/memory/attribution/monitor/tests/e2e:*",
       "//src/testing/end_to_end/honeydew:*",
       "//vendor/google/*",
     ]

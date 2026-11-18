@@ -53,7 +53,7 @@ rustc_library("mapped-vmo") {
     "//src/firmware/*",
     "//src/graphics/*",
     "//src/lib/ui/carnelian:*",
-    "//src/performance/*",
+    "//src/memory/*",
     "//src/sys/*",
     "//src/testing/system-validation:*",
     "//src/ui/*",

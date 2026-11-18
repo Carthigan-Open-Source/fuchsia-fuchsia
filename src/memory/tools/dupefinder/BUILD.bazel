@@ -46,7 +46,7 @@ rustc_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//src/memory/tools/dupefinder/tests:__subpackages__"],
     deps = [
-        "//src/performance/memory/pprof",
+        "//src/memory/lib/pprof",
         "//third_party/rust_crates/vendor:flate2",
         "//third_party/rust_crates/vendor:handlebars",
         "//third_party/rust_crates/vendor:log",

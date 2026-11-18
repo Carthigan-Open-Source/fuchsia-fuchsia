@@ -251,7 +251,7 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/performance/memory/thrasher/BUILD.bazel",
+            "path": "src/memory/thrasher/BUILD.bazel",
             "targets": [
                 "thrasher_test"
             ]

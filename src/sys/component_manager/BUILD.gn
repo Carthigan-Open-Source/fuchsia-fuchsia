@@ -45,7 +45,7 @@ dispatcher_cm_out_dir =
 dispatcher_cm = "$dispatcher_cm_out_dir/cml/dispatcher_cm/dispatcher.cm"
 dispatcher_cm_path = rebase_path(dispatcher_cm, root_build_dir)
 
-# Retained in GN because //src/performance/memory/heapdump/instrumentation:rust
+# Retained in GN because //src/memory/heapdump/instrumentation:rust
 # is GN-only.
 rustc_binary("bin_with_tracing_and_heapdump") {
   output_name = "component_manager_with_tracing_and_heapdump"
@@ -119,8 +119,8 @@ rustc_binary("bin_with_tracing_and_heapdump") {
     "//src/lib/trace/rust:trace-provider",
     "//src/lib/versioning/version-history/rust",
     "//src/lib/versioning/version-history/rust/data",
-    "//src/performance/memory/heapdump/instrumentation:rust",
-    "//src/performance/memory/scudo:rust",
+    "//src/memory/heapdump/instrumentation:rust",
+    "//src/memory/lib/scudo:rust",
     "//src/power/shutdown-shim:lib",
     "//src/storage/lib/vfs/rust:vfs",
     "//src/sys/component_manager/lib/builtins",
@@ -615,7 +615,7 @@ _COMPONENT_MANAGER_DEPS = [
   "//src/lib/trace/rust:trace",
   "//src/lib/versioning/version-history/rust",
   "//src/lib/versioning/version-history/rust/data",
-  "//src/performance/memory/scudo:rust",
+  "//src/memory/lib/scudo:rust",
   "//src/power/shutdown-shim:lib",
   "//src/storage/lib/vfs/rust:vfs",
   "//src/sys/component_manager/lib/builtins",
