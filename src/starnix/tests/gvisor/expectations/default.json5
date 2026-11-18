@@ -1320,9 +1320,6 @@
                 // Passes in debian image, remove.
                 "PartialBadBufferTest*",
 
-                // TODO(https://fxbug.dev/584823974): Fix non-atomic multi-VMO snapshot in snapshot_of during multithreaded fork.
-                "SigstopTest.SIGCONTAbortsSIGSTOP",
-
                 // exec_binary_test
                 // Passes on x86 and fails on arm.
                 "ElfTest.MissingText",

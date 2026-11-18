@@ -40,7 +40,7 @@ use starnix_lifecycle::DropNotifier;
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_error, log_warn, track_stub};
 use starnix_sync::{
     LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, MemoryManagerCachedStatsLock,
-    MemoryManagerStateLock, assert_lock_level, ordered_write_lock,
+    MemoryManagerStateLock, assert_lock_level,
 };
 use starnix_types::arch::ArchWidth;
 use starnix_types::futex_address::FutexAddress;
@@ -4697,7 +4697,8 @@ fn check_access_permissions_in_page_fault(
 impl MemoryManager {
     /// Returns a new `MemoryManager` suitable for use in tests.
     pub fn new_for_test(root_vmar: zx::Unowned<'_, zx::Vmar>, arch_width: ArchWidth) -> Arc<Self> {
-        Self::new(root_vmar, arch_width, None, None).expect("can create MemoryManager")
+        Self::new(root_vmar, arch_width, /* executable_node = */ None)
+            .expect("can create MemoryManager")
     }
 
     // Returns details of mappings in the `user_vmar`, or an empty vector if the `user_vmar` has
@@ -4737,15 +4738,11 @@ impl MemoryManager {
         )
     }
 
-    /// Returns a new `MemoryManager` initialized with a new userspace VMAR matching the specified
-    /// `arch_width`, under the specified restricted-mode `root_vmar`.  The `executable_node` that
-    /// the new address-space will execute may optionally be supplied.
-    fn new(
+    /// Allocates a new userspace VMAR matching `arch_width` under the restricted-mode `root_vmar`.
+    fn create_user_vmar(
         root_vmar: zx::Unowned<'_, zx::Vmar>,
         arch_width: ArchWidth,
-        executable_node: Option<NamespaceNode>,
-        private_anonymous: Option<PrivateAnonymousMemoryManager>,
-    ) -> Result<Arc<Self>, Errno> {
+    ) -> Result<(zx::Vmar, zx::VmarInfo), Errno> {
         debug_assert!(!root_vmar.is_invalid());
 
         let mut vmar_info = root_vmar.info().map_err(|status| from_status_like_fdio!(status))?;
@@ -4776,6 +4773,19 @@ impl MemoryManager {
             debug_assert_eq!(RESTRICTED_ASPACE_SIZE, user_vmar_info.len);
         }
 
+        Ok((user_vmar, user_vmar_info))
+    }
+
+    /// Returns a new `MemoryManager` initialized with a new userspace VMAR matching the specified
+    /// `arch_width`, under the specified restricted-mode `root_vmar`.  The `executable_node` that
+    /// the new address-space will execute may optionally be supplied.
+    fn new(
+        root_vmar: zx::Unowned<'_, zx::Vmar>,
+        arch_width: ArchWidth,
+        executable_node: Option<NamespaceNode>,
+    ) -> Result<Arc<Self>, Errno> {
+        let (user_vmar, user_vmar_info) = Self::create_user_vmar(root_vmar, arch_width)?;
+
         // The private anonymous backing memory object extend from the user address 0 up to the
         // highest mappable address. The pages below `user_vmar_info.base` are never mapped, but
         // including them in the memory object makes the math for mapping address to memory object
@@ -4800,8 +4810,7 @@ impl MemoryManager {
             mapping_context: MappingContext {
                 user_vmar,
                 user_vmar_info,
-                private_anonymous: private_anonymous
-                    .unwrap_or_else(|| PrivateAnonymousMemoryManager::new(backing_size)),
+                private_anonymous: PrivateAnonymousMemoryManager::new(backing_size),
             },
             state: MemoryManagerState {
                 mappings: Default::default(),
@@ -5006,25 +5015,17 @@ impl MemoryManager {
         arch_width: ArchWidth,
     ) -> Result<Arc<Self>, Errno> {
         fuchsia_trace::duration!(CATEGORY_STARNIX_MM, "snapshot_of");
-        let backing_size = (source_mm.mapping_context.user_vmar_info.base
-            + source_mm.mapping_context.user_vmar_info.len) as u64;
-        let private_anonymous =
-            source_mm.mapping_context.private_anonymous.snapshot(backing_size)?;
-        let target = MemoryManager::new(
-            root_vmar,
-            arch_width,
-            source_mm.executable_node(),
-            Some(private_anonymous),
-        )?;
+        let (user_vmar, user_vmar_info) = Self::create_user_vmar(root_vmar, arch_width)?;
+        let backing_size = (user_vmar_info.base + user_vmar_info.len) as u64;
 
         // Hold the lock throughout the operation to uphold memory manager's invariants.
         // See mm/README.md.
-        {
-            let (state, mut target_state) = ordered_write_lock(&source_mm.state, &target.state);
-            debug_assert_eq!(
-                source_mm.mapping_context.user_vmar_info,
-                target.mapping_context.user_vmar_info
-            );
+        let (private_anonymous, target_state, dumpable) = {
+            let state = source_mm.state.write();
+            debug_assert_eq!(source_mm.mapping_context.user_vmar_info, user_vmar_info);
+
+            let mut target_mappings = Mappings::default();
+            let mut wipe_on_fork = Vec::new();
 
             // The target's memory for the source's private memory, by koid of the source's memory.
             let mut clone_cache = HashMap::<zx::Koid, ForkedMemory>::with_capacity(64);
@@ -5078,22 +5079,15 @@ impl MemoryManager {
                             mapping.name().to_owned(),
                             MappingMode::Lazy,
                         );
-                        assert!(
-                            target_state.mappings.append_non_overlapping(range.clone(), mapping)
-                        );
+                        assert!(target_mappings.append_non_overlapping(range.clone(), mapping));
                     }
                     MappingBacking::PrivateAnonymous => {
                         fuchsia_trace::duration!(
                             CATEGORY_STARNIX_MM,
                             "private_anonymous_backing_clone"
                         );
-                        let length = range.end - range.start;
                         if mapping.flags().contains(MappingFlags::WIPEONFORK) {
-                            target
-                                .mapping_context
-                                .private_anonymous
-                                .zero(range.start, length)
-                                .map_err(|_| errno!(ENOMEM))?;
+                            wipe_on_fork.push(range.clone());
                         }
 
                         let mapping = Mapping::new_private_anonymous(
@@ -5101,18 +5095,55 @@ impl MemoryManager {
                             mapping.name().to_owned(),
                             MappingMode::Lazy,
                         );
-                        assert!(
-                            target_state.mappings.append_non_overlapping(range.clone(), mapping)
-                        );
+                        assert!(target_mappings.append_non_overlapping(range.clone(), mapping));
                     }
                 };
             }
 
-            target_state.forkable_state = state.forkable_state.clone();
-        }
+            // Snapshot `private_anonymous` under `source_mm.state.write()` so concurrent `mmap()` /
+            // `munmap()` calls cannot race with it and leave it inconsistent with `state.mappings`.
+            //
+            // Other threads in the source process may still execute in userspace and write to
+            // already-mapped pages while VMOs are snapshotted one by one. Dynamically allocated
+            // heap and stack memory lives in `private_anonymous`, whereas global variables in
+            // executables and shared libraries live in private file VMOs (`MappingBacking::Memory`).
+            // Snapshotting `MappingBacking::Memory` first and `private_anonymous` second ensures
+            // that if a thread initializes heap/stack data and then publishes a pointer to it in a
+            // global (e.g., `pthread_create()` linking a new stack into `ld.so`'s `.data` list), a
+            // child that observes the published pointer will also observe the initialized data.
+            let private_anonymous =
+                source_mm.mapping_context.private_anonymous.snapshot(backing_size)?;
+            for range in wipe_on_fork {
+                let length = range.end - range.start;
+                private_anonymous.zero(range.start, length).map_err(|_| errno!(ENOMEM))?;
+            }
 
+            let target_state = MemoryManagerState {
+                mappings: target_mappings,
+                userfaultfds: Default::default(),
+                shadow_mappings_for_mlock: Default::default(),
+                forkable_state: state.forkable_state.clone(),
+            };
+            let dumpable = source_mm.dumpable.load();
+            (private_anonymous, target_state, dumpable)
+        };
+
+        let target = Arc::new(MemoryManager {
+            base_addr: UserAddress::from_ptr(user_vmar_info.base),
+            mapping_context: MappingContext { user_vmar, user_vmar_info, private_anonymous },
+            state: target_state.into(),
+            dumpable: AtomicCell::new(dumpable),
+            maximum_valid_user_address: UserAddress::from_ptr(
+                user_vmar_info.base + user_vmar_info.len,
+            ),
+            inflight_vmspliced_payloads: Default::default(),
+            drop_notifier: DropNotifier::default(),
+            arch_width,
+            cached_stats: LockDepMutex::default(),
+            membarrier_registrations: Default::default(),
+            cached_stats_invalidations: AtomicU64::new(0),
+        });
         target.membarrier_registrations.inherit_from(&source_mm.membarrier_registrations);
-        target.dumpable.store(source_mm.dumpable.load());
 
         Ok(target)
     }
@@ -5156,7 +5187,7 @@ impl MemoryManager {
             };
         }
 
-        Self::new(root_vmar, arch_width, Some(exe_node), None)
+        Self::new(root_vmar, arch_width, Some(exe_node))
     }
 
     pub fn initialize_brk_origin(
