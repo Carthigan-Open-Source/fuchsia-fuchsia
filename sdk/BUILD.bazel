@@ -278,6 +278,7 @@ test_suite(
 test_suite(
     name = "target_tests",
     tests = [
+        "//sdk/ctf/tests/examples/fidl/fuchsia.examples/cc:tests",
         "//sdk/ctf/tests/pkg/svc:tests",
         "//sdk/rust/iob:tests",
         "//sdk/rust/zx-status:tests",

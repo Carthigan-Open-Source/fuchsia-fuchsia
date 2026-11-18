@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -60,4 +61,15 @@ fx_component(
     testonly = True,
     compiled_manifest = ":echo-realm-factory_manifest",
     deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "echo-realm-factory",
+    testonly = True,
+    components = [
+        ":echo-realm-factory-component",
+        "//examples/fidl/cpp/server:echo-server",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    visibility = ["//sdk/ctf/tests/examples/fidl/fuchsia.examples:__subpackages__"],
 )
