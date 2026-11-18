@@ -354,7 +354,9 @@ struct MemoryMapping {
 };
 
 struct MemoryMappingExt : public MemoryMapping {
-  size_t rss;
+  size_t rss = 0;
+  size_t pss = 0;
+  size_t locked = 0;
   std::vector<std::string> vm_flags;
 
  public:

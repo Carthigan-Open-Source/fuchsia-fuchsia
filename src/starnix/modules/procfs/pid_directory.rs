@@ -1713,6 +1713,7 @@ fn stub_memory_stats() -> MemoryStats {
         vm_exe: STUBBED_MEM_BYTES,
         vm_swap: 0,
         vm_lck: 0,
+        rss_locked: 0,
     }
 }
 

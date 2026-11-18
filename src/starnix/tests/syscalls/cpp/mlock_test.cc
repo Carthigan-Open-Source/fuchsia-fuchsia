@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -216,6 +217,97 @@ TEST_F(MlockProcTest, MlockOnePageIncreasesVmLck) {
               0)
         << strerror(errno);
   }
+}
+
+TEST_F(MlockProcTest, SmapsLockedIsPssOfLockedMappings) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  const size_t map_size = 4 * page_size;
+
+  // Private anonymous memory.
+  uint8_t* locked;
+  auto locked_mapping = MapIsolated(map_size, &locked);
+  ASSERT_THAT(locked_mapping, SyscallResultIsOk());
+  uint8_t* unlocked;
+  auto unlocked_mapping = MapIsolated(map_size, &unlocked);
+  ASSERT_THAT(unlocked_mapping, SyscallResultIsOk());
+  memset(locked, 1, map_size);
+  memset(unlocked, 1, map_size);
+  ASSERT_THAT(mlock(locked, map_size), SyscallSucceeds());
+
+  // Each entry is read at once, as the PSS changes as other processes map or unmap the memory.
+  auto smap = GetSmapsEntry(locked);
+  ASSERT_NE(smap, std::nullopt);
+  EXPECT_GT(smap->locked, 0u) << *smap;
+  EXPECT_EQ(smap->locked, smap->pss) << *smap;
+  smap = GetSmapsEntry(unlocked);
+  ASSERT_NE(smap, std::nullopt);
+  EXPECT_EQ(smap->locked, 0u) << *smap;
+
+  // Shared memory that is also mapped in another process, so that its PSS is lower than its RSS.
+  auto shared = test_helper::ScopedMMap::MMap(nullptr, map_size, PROT_READ | PROT_WRITE,
+                                              MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  ASSERT_THAT(shared, SyscallResultIsOk());
+  memset(shared->mapping(), 1, map_size);
+  test_helper::ForkHelper helper;
+  // If the test fails early, kill the child rather than waiting for it forever.
+  helper.KillChildrenOnDestroy();
+  // Declared after `helper`, so that an early return closes the pipes before `helper` waits for
+  // the child.
+  test_helper::ScopedPipe child_pipe;
+  ASSERT_TRUE(child_pipe.ReadSide().is_valid() && child_pipe.WriteSide().is_valid());
+  test_helper::ScopedPipe ready_pipe;
+  ASSERT_TRUE(ready_pipe.ReadSide().is_valid() && ready_pipe.WriteSide().is_valid());
+  helper.RunInForkedProcess([&child_pipe, &ready_pipe, &shared, map_size, page_size] {
+    child_pipe.WriteSide().reset();
+    ready_pipe.ReadSide().reset();
+    // The child doesn't map the shared memory until it accesses it.
+    auto bytes = static_cast<volatile uint8_t*>(shared->mapping());
+    for (size_t offset = 0; offset < map_size; offset += page_size) {
+      EXPECT_EQ(bytes[offset], 1);
+    }
+    char c = 0;
+    EXPECT_EQ(write(ready_pipe.WriteSide().get(), &c, 1), 1);
+    ready_pipe.WriteSide().reset();
+    // Keep the shared memory mapped until the parent closes the pipe.
+    EXPECT_EQ(read(child_pipe.ReadSide().get(), &c, 1), 0);
+  });
+  child_pipe.ReadSide().reset();
+  ready_pipe.WriteSide().reset();
+  char c;
+  ASSERT_EQ(read(ready_pipe.ReadSide().get(), &c, 1), 1);
+
+  ASSERT_THAT(mlock(shared->mapping(), map_size), SyscallSucceeds());
+  smap = GetSmapsEntry(shared->mapping());
+  ASSERT_NE(smap, std::nullopt);
+  EXPECT_LT(smap->pss, smap->rss) << *smap;
+  EXPECT_GT(smap->locked, 0u) << *smap;
+  EXPECT_EQ(smap->locked, smap->pss) << *smap;
+
+  child_pipe.WriteSide().reset();
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(MlockProcTest, VmLckCountsNonResidentLockedPages) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  const size_t map_size = 4 * page_size;
+  uint8_t* start;
+  auto mapping = MapIsolated(map_size, &start);
+  ASSERT_THAT(mapping, SyscallResultIsOk());
+
+  auto vmlck_before = GetVmLckInKb();
+  ASSERT_NE(vmlck_before, std::nullopt);
+
+  // Pages locked with MLOCK_ONFAULT are not populated, but they still count in VmLck.
+  ASSERT_THAT(syscall(SYS_mlock2, start, map_size, MLOCK_ONFAULT), SyscallSucceeds());
+  ASSERT_EQ(GetRss(start), 0u);
+  auto vmlck_after = GetVmLckInKb();
+  ASSERT_NE(vmlck_after, std::nullopt);
+  EXPECT_EQ(*vmlck_after - *vmlck_before, map_size / 1024);
+
+  ASSERT_THAT(munlock(start, map_size), SyscallSucceeds());
+  auto vmlck_unlocked = GetVmLckInKb();
+  ASSERT_NE(vmlck_unlocked, std::nullopt);
+  EXPECT_EQ(*vmlck_unlocked, *vmlck_before);
 }
 
 TEST_F(MlockProcTest, MlockPrefaultsPrivateAnonymousMemory) {

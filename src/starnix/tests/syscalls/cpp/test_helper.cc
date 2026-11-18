@@ -776,6 +776,20 @@ std::optional<MemoryMappingExt> find_memory_mapping_ext(
         return std::nullopt;
       }
     }
+    if (fields[0] == "Pss") {
+      if (std::optional<size_t> pss = parse_field_in_kb(fields[1])) {
+        current_mapping->pss = *pss;
+      } else {
+        return std::nullopt;
+      }
+    }
+    if (fields[0] == "Locked") {
+      if (std::optional<size_t> locked = parse_field_in_kb(fields[1])) {
+        current_mapping->locked = *locked;
+      } else {
+        return std::nullopt;
+      }
+    }
     if (fields[0] == "VmFlags") {
       current_mapping->vm_flags =
           fxl::SplitStringCopy(fields[1], " ", fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty);
@@ -804,6 +818,8 @@ std::ostream &operator<<(std::ostream &os, const MemoryMappingExt &mapping) {
   os << "\tinode:\t" << mapping.inode << "\n";
   os << "\tpath:\t" << mapping.pathname << "\n";
   os << "\trss:\t" << mapping.rss << "\n";
+  os << "\tpss:\t" << mapping.pss << "\n";
+  os << "\tlocked:\t" << mapping.locked << "\n";
   os << "\tflags:\t";
   for (auto &vm_flag : mapping.vm_flags) {
     os << vm_flag << " ";

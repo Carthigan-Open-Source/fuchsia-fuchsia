@@ -68,7 +68,7 @@ use starnix_uapi::{
 use std::collections::HashMap;
 use std::hash::Hasher;
 use std::mem::MaybeUninit;
-use std::ops::{ControlFlow, Deref, DerefMut, Range, RangeBounds};
+use std::ops::{ControlFlow, Deref, DerefMut, Range};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use zerocopy::IntoBytes;
@@ -289,6 +289,9 @@ struct Mappings {
 
     /// The cached sum of the lengths of all `MappingFlags::GROWSDOWN` ranges.
     stack_usage: usize,
+
+    /// The cached sum of the lengths of all `MappingFlags::LOCKED` ranges.
+    locked_usage: usize,
 }
 
 impl Deref for Mappings {
@@ -300,37 +303,41 @@ impl Deref for Mappings {
 }
 
 impl Mappings {
+    /// Returns the total, `GROWSDOWN` and `LOCKED` lengths of the mappings in `range`.
+    fn usage_in_range(&self, range: &std::ops::Range<UserAddress>) -> (usize, usize, usize) {
+        self.map.range(range.clone()).fold((0, 0, 0), |(total, stack, locked), (r, m)| {
+            let intersection = r.intersect(range);
+            let len = intersection.end - intersection.start;
+            let stack_len = if m.flags().contains(MappingFlags::GROWSDOWN) { len } else { 0 };
+            let locked_len = if m.flags().contains(MappingFlags::LOCKED) { len } else { 0 };
+            (total + len, stack + stack_len, locked + locked_len)
+        })
+    }
+
     pub fn insert(&mut self, range: std::ops::Range<UserAddress>, value: Mapping) -> Vec<Mapping> {
         self.generation = self.generation.wrapping_add(1);
         let range_len = range.end - range.start;
         let is_growsdown = value.flags().contains(MappingFlags::GROWSDOWN);
-        let (removed_len, removed_stack_len) =
-            self.map.range(range.clone()).fold((0usize, 0usize), |(total, stack), (r, m)| {
-                let intersection = r.intersect(&range);
-                let len = intersection.end - intersection.start;
-                let stack_len = if m.flags().contains(MappingFlags::GROWSDOWN) { len } else { 0 };
-                (total + len, stack + stack_len)
-            });
+        let is_locked = value.flags().contains(MappingFlags::LOCKED);
+        let (removed_len, removed_stack_len, removed_locked_len) = self.usage_in_range(&range);
         let removed = self.map.insert(range, value);
         self.total_usage = self.total_usage.saturating_add(range_len).saturating_sub(removed_len);
         let added_stack_len = if is_growsdown { range_len } else { 0 };
         self.stack_usage =
             self.stack_usage.saturating_add(added_stack_len).saturating_sub(removed_stack_len);
+        let added_locked_len = if is_locked { range_len } else { 0 };
+        self.locked_usage =
+            self.locked_usage.saturating_add(added_locked_len).saturating_sub(removed_locked_len);
         removed
     }
 
     pub fn remove(&mut self, range: std::ops::Range<UserAddress>) -> Vec<Mapping> {
         self.generation = self.generation.wrapping_add(1);
-        let (removed_len, removed_stack_len) =
-            self.map.range(range.clone()).fold((0usize, 0usize), |(total, stack), (r, m)| {
-                let intersection = r.intersect(&range);
-                let len = intersection.end - intersection.start;
-                let stack_len = if m.flags().contains(MappingFlags::GROWSDOWN) { len } else { 0 };
-                (total + len, stack + stack_len)
-            });
+        let (removed_len, removed_stack_len, removed_locked_len) = self.usage_in_range(&range);
         let removed = self.map.remove(range);
         self.total_usage = self.total_usage.saturating_sub(removed_len);
         self.stack_usage = self.stack_usage.saturating_sub(removed_stack_len);
+        self.locked_usage = self.locked_usage.saturating_sub(removed_locked_len);
         removed
     }
 
@@ -342,10 +349,14 @@ impl Mappings {
         self.generation = self.generation.wrapping_add(1);
         let range_len = range.end - range.start;
         let is_growsdown = value.flags().contains(MappingFlags::GROWSDOWN);
+        let is_locked = value.flags().contains(MappingFlags::LOCKED);
         if self.map.append_non_overlapping(range, value) {
             self.total_usage = self.total_usage.saturating_add(range_len);
             if is_growsdown {
                 self.stack_usage = self.stack_usage.saturating_add(range_len);
+            }
+            if is_locked {
+                self.locked_usage = self.locked_usage.saturating_add(range_len);
             }
             true
         } else {
@@ -353,6 +364,10 @@ impl Mappings {
         }
     }
 
+    /// Updates the mapping covering exactly `range` with `f`.
+    ///
+    /// `f` must not change `MappingFlags::GROWSDOWN` or `MappingFlags::LOCKED`, so that
+    /// `stack_usage` and `locked_usage` stay exact. Change them with `insert()` instead.
     pub fn update_exact<F, E>(
         &mut self,
         range: &std::ops::Range<UserAddress>,
@@ -362,6 +377,16 @@ impl Mappings {
         F: FnOnce(&mut Mapping) -> Result<(), E>,
     {
         self.generation = self.generation.wrapping_add(1);
+        // In debug builds, check that `f` leaves the flags counted in `stack_usage` and
+        // `locked_usage` alone.
+        #[cfg(debug_assertions)]
+        let f = |mapping: &mut Mapping| {
+            let counted_flags = MappingFlags::GROWSDOWN | MappingFlags::LOCKED;
+            let counted_flags_before = mapping.flags() & counted_flags;
+            let result = f(mapping);
+            assert_eq!(mapping.flags() & counted_flags, counted_flags_before);
+            result
+        };
         self.map.update_exact(range, f)
     }
 }
@@ -2574,12 +2599,7 @@ impl MemoryManagerState {
         }
 
         let memlock_rlimit = current_task.thread_group().get_rlimit(Resource::MEMLOCK);
-        let total_locked = self.num_locked_bytes(
-            UserAddress::from(context.user_vmar_info.base as u64)
-                ..UserAddress::from(
-                    (context.user_vmar_info.base + context.user_vmar_info.len) as u64,
-                ),
-        );
+        let total_locked = self.mappings.locked_usage as u64;
         if total_locked + num_new_locked_bytes > memlock_rlimit {
             if crate::security::check_task_capable(current_task, CAP_IPC_LOCK).is_err() {
                 let code = if memlock_rlimit > 0 { errno!(ENOMEM) } else { errno!(EPERM) };
@@ -2867,15 +2887,6 @@ impl MemoryManagerState {
         }
 
         Ok(())
-    }
-
-    pub fn num_locked_bytes(&self, range: impl RangeBounds<UserAddress>) -> u64 {
-        self.mappings
-            .map
-            .range(range)
-            .filter(|(_, mapping)| mapping.flags().contains(MappingFlags::LOCKED))
-            .map(|(range, _)| (range.end - range.start) as u64)
-            .sum()
     }
 
     /// Builds a list of page-bounded [`VmsplicePayload`] segments covering up to `max_bytes`
@@ -4748,16 +4759,6 @@ impl MemoryManager {
         *cached_stats = None;
     }
 
-    pub fn total_locked_bytes(&self) -> u64 {
-        self.state.read().num_locked_bytes(
-            UserAddress::from(self.mapping_context.user_vmar_info.base as u64)
-                ..UserAddress::from(
-                    (self.mapping_context.user_vmar_info.base
-                        + self.mapping_context.user_vmar_info.len) as u64,
-                ),
-        )
-    }
-
     /// Allocates a new userspace VMAR matching `arch_width` under the restricted-mode `root_vmar`.
     fn create_user_vmar(
         root_vmar: zx::Unowned<'_, zx::Vmar>,
@@ -6119,15 +6120,16 @@ impl MemoryManager {
     /// are cached in `self.cached_stats` for `CACHE_TTL` (2s). When returning cached stats (any
     /// non-self read, or a self-read with `SelfStatsCacheMode::AllowCached`):
     /// - `vm_size` and `vm_stack` are always exact (`O(1)` from `Mappings::{total_usage,
-    ///   stack_usage}`).
+    ///   stack_usage}`), and so is `vm_lck` (from `Mappings::locked_usage`).
     /// - `MAP_POPULATE` (when `!prot_flags.is_empty()`, since `PROT_NONE` does not populate
     ///   pages), `mlock`, `munlock`, and `process_mrelease` explicitly invalidate the cache, so
-    ///   bulk page population/reclaim and `vm_lck` changes are reflected immediately.
+    ///   bulk page population/reclaim and `rss_locked` changes are reflected immediately.
     /// - Other `Mappings` mutations (lazy VMA fault materialization, `mprotect`, `PR_SET_VMA`,
     ///   `madvise`, non-`POPULATE` `mmap`, `PROT_NONE` `MAP_POPULATE`, `munmap`) and in-place page
     ///   faults do not invalidate the cache, so `vm_rss`, `rss_*`, `vm_swap`, `vm_data`, and
     ///   `vm_exe` may be up to `CACHE_TTL` stale, except that cached entries with `vm_rss >
-    ///   vm_size` (after a large `munmap`) are bypassed so `vm_rss <= vm_size` always holds.
+    ///   vm_size` or `rss_locked > vm_lck` (after a large `munmap`) are bypassed so that
+    ///   `vm_rss <= vm_size` and `rss_locked <= vm_lck` always hold.
     ///   Callers requiring immediate resident page accuracy on self-reads (such as
     ///   `/proc/self/statm`) pass `SelfStatsCacheMode::BypassCache`.
     ///
@@ -6156,6 +6158,9 @@ impl MemoryManager {
 
         let total_usage = state.mappings.total_usage;
         let stack_usage = state.mappings.stack_usage;
+        // Like `VmSize`, `VmLck` counts the full size of the locked mappings, whether or not their
+        // pages are resident.
+        let locked_usage = state.mappings.locked_usage;
         let now = zx::MonotonicInstant::get();
         if !(self_cache_mode == SelfStatsCacheMode::BypassCache && is_self_read) {
             const CACHE_TTL: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(2000);
@@ -6164,30 +6169,28 @@ impl MemoryManager {
                 // `munmap` does not invalidate `cached_stats`, so unmapping a large populated
                 // region can drop `total_usage` (`vm_size`) below the cached `vm_rss`. Bypass the
                 // cache when `stats.vm_rss > total_usage` so `vm_rss <= vm_size` always holds.
-                if now - timestamp < CACHE_TTL && stats.vm_rss <= total_usage {
+                // Likewise for `rss_locked` and `locked_usage` (`vm_lck`).
+                if now - timestamp < CACHE_TTL
+                    && stats.vm_rss <= total_usage
+                    && stats.rss_locked <= locked_usage
+                {
                     stats.vm_size = total_usage;
                     stats.vm_stack = stack_usage;
+                    stats.vm_lck = locked_usage;
                     return stats;
                 }
             }
         }
 
         let mut stats = MemoryStats::default();
+        // Recounting all the mappings is O(number of mappings), so it's only done in debug builds.
         debug_assert_eq!(
-            total_usage,
-            state.mappings.iter().map(|(range, _)| range.end - range.start).sum::<usize>(),
-        );
-        debug_assert_eq!(
-            stack_usage,
-            state
-                .mappings
-                .iter()
-                .filter(|(_, m)| m.flags().contains(MappingFlags::GROWSDOWN))
-                .map(|(range, _)| range.end - range.start)
-                .sum::<usize>(),
+            (total_usage, stack_usage, locked_usage),
+            state.mappings.usage_in_range(&(UserAddress::NULL..UserAddress::from(u64::MAX))),
         );
         stats.vm_size = total_usage;
         stats.vm_stack = stack_usage;
+        stats.vm_lck = locked_usage;
 
         // Walking the Zircon mappings is slow, and holding the state lock during the walk would
         // block every mapping change and lazy mapping fault of the process. Instead, take a
@@ -6242,7 +6245,7 @@ impl MemoryManager {
                 }
 
                 if mm_mapping.flags.contains(MappingFlags::LOCKED) {
-                    stats.vm_lck += zx_details.committed_bytes;
+                    stats.rss_locked += zx_details.committed_bytes;
                 }
 
                 if mm_mapping.flags.contains(MappingFlags::ELF_BINARY)
@@ -6266,7 +6269,7 @@ impl MemoryManager {
         stats.rss_anonymous = stats.rss_anonymous.min(stats.vm_rss);
         stats.rss_file = stats.rss_file.min(stats.vm_rss);
         stats.rss_shared = stats.rss_shared.min(stats.vm_rss);
-        stats.vm_lck = stats.vm_lck.min(stats.vm_rss);
+        stats.rss_locked = stats.rss_locked.min(stats.vm_rss).min(stats.vm_lck);
 
         // TODO(https://fxbug.dev/396221597): Placeholder for now. We need kernel support to track
         // the committed bytes high water mark.
@@ -6636,7 +6639,10 @@ pub struct MemoryStats {
     pub vm_stack: usize,
     pub vm_exe: usize,
     pub vm_swap: usize,
+    /// The full size of the locked mappings, whether or not their pages are resident.
     pub vm_lck: usize,
+    /// The resident memory of the locked mappings.
+    pub rss_locked: usize,
 }
 
 /// Implements `/proc/self/maps`.
@@ -6852,6 +6858,9 @@ impl DynamicFileSource for ProcSmapsFile {
                      VmFlags: "
                 )?;
             } else {
+                // TODO(https://fxbug.dev/419882465): With the shadow process pin flavor, the mlock
+                // shadow process maps the VMOs it pins, which adds one to their share count, and
+                // so lowers the PSS (and `Locked:`) of the locked mappings. Don't count it.
                 let share_count = match state.get_mapping_backing(mm_mapping) {
                     MappingBacking::Memory(backing) => {
                         let memory = backing.memory();
@@ -6886,7 +6895,7 @@ impl DynamicFileSource for ProcSmapsFile {
 
                 let anonymous_kb = if mm_mapping.private_anonymous() { rss_kb } else { 0 };
                 let locked_kb =
-                    if mm_mapping.flags().contains(MappingFlags::LOCKED) { rss_kb } else { 0 };
+                    if mm_mapping.flags().contains(MappingFlags::LOCKED) { pss_kb } else { 0 };
                 write!(
                     sink,
                     "Size:           {size_kb:>8} kB\n\
@@ -6941,7 +6950,8 @@ impl DynamicFileSource for ProcSmapsRollupFile {
         let file_kb = mem_stats.rss_file / 1024;
         let shmem_kb = mem_stats.rss_shared / 1024;
         let swap_kb = mem_stats.vm_swap / 1024;
-        let locked_kb = mem_stats.vm_lck / 1024;
+        // TODO(https://fxbug.dev/419882465): Report the PSS of the locked mappings, not their RSS.
+        let locked_kb = mem_stats.rss_locked / 1024;
 
         // Anonymous memory is private dirty (heap/stack/anon).
         let private_dirty_kb = anon_kb;
@@ -10003,6 +10013,103 @@ mod tests {
     }
 
     #[::fuchsia::test]
+    async fn test_locked_usage_tracks_locked_mappings() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+            let check_locked_usage = |expected: usize| {
+                let state = mm.state.read();
+                assert_eq!(state.mappings.locked_usage, expected);
+                let full_range = UserAddress::NULL..UserAddress::from(u64::MAX);
+                assert_eq!(state.mappings.usage_in_range(&full_range).2, expected);
+            };
+            // Map 16 pages and keep the first 8, so that the last 8 are free to move pages to.
+            let addr = do_mmap(
+                current_task,
+                UserAddress::default(),
+                page_size * 16,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                FdNumber::from_raw(-1),
+                0,
+            )
+            .expect("mmap failed");
+            let page = |i: usize| (addr + page_size * i).unwrap();
+            mm.unmap(page(8), page_size * 8).expect("munmap failed");
+
+            mm.mlock(current_task, addr, page_size * 8, false).expect("mlock failed");
+            check_locked_usage(page_size * 8);
+
+            mm.munlock(current_task, page(2), page_size * 2).expect("munlock failed");
+            check_locked_usage(page_size * 6);
+
+            mm.unmap(page(6), page_size * 2).expect("munmap failed");
+            check_locked_usage(page_size * 4);
+
+            // Moving the first two locked pages keeps them locked.
+            mm.remap(
+                current_task,
+                addr,
+                page_size * 2,
+                page_size * 2,
+                MremapFlags::MAYMOVE | MremapFlags::FIXED,
+                page(10),
+            )
+            .expect("mremap failed");
+            check_locked_usage(page_size * 4);
+
+            mm.unmap(addr, page_size * 16).expect("munmap failed");
+            check_locked_usage(0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_stats_bypasses_cache_with_unmapped_locked_memory() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+            // Unpopulated memory that stays mapped, so that `vm_size` stays above the cached
+            // `vm_rss` once the locked memory is unmapped.
+            let _unlocked = do_mmap(
+                current_task,
+                UserAddress::default(),
+                page_size * 4,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                FdNumber::from_raw(-1),
+                0,
+            )
+            .expect("mmap failed");
+            let addr = do_mmap(
+                current_task,
+                UserAddress::default(),
+                page_size * 2,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                FdNumber::from_raw(-1),
+                0,
+            )
+            .expect("mmap failed");
+            mm.mlock(current_task, addr, page_size * 2, false).expect("mlock failed");
+            let stats = mm.get_stats(current_task, SelfStatsCacheMode::AllowCached);
+            assert!(stats.rss_locked > 0);
+            // Keep the cached stats from expiring, even if this thread is preempted.
+            let far_future = zx::MonotonicInstant::get() + zx::MonotonicDuration::from_hours(1);
+            mm.cached_stats.lock().as_mut().unwrap().0 = far_future;
+
+            // munmap() doesn't invalidate the cached stats, but they are no longer used once their
+            // locked resident memory exceeds the locked memory.
+            mm.unmap(addr, page_size * 2).expect("munmap failed");
+            assert!(stats.vm_rss <= mm.state.read().mappings.total_usage);
+            let stats = mm.get_stats(current_task, SelfStatsCacheMode::AllowCached);
+            assert_eq!(stats.vm_lck, 0);
+            assert_eq!(stats.rss_locked, 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
     async fn test_mlock_always_onfault_feature_does_not_prefault() {
         let mut features = KernelFeatures::default();
         features.cached_zx_map_info_bytes = *PAGE_SIZE as u32;
@@ -10027,7 +10134,8 @@ mod tests {
 
                 let stats = mm.get_stats(current_task, SelfStatsCacheMode::AllowCached);
                 assert_eq!(stats.vm_rss, 0);
-                assert_eq!(stats.vm_lck, 0);
+                assert_eq!(stats.rss_locked, 0);
+                assert_eq!(stats.vm_lck, page_size);
             },
             features,
         )
@@ -10064,11 +10172,13 @@ mod tests {
                     error!(ENOMEM)
                 );
 
-                // [RW, PROT_NONE, RW] returns ENOMEM and only commits the first RW page.
+                // [RW, PROT_NONE, RW] returns ENOMEM and only commits the first RW page, but
+                // locks all three.
                 assert_eq!(mm.mlock(current_task, addr, page_size * 3, false), error!(ENOMEM));
                 let stats = mm.get_stats(current_task, SelfStatsCacheMode::AllowCached);
                 assert_eq!(stats.vm_rss, page_size);
-                assert_eq!(stats.vm_lck, page_size);
+                assert_eq!(stats.rss_locked, page_size);
+                assert_eq!(stats.vm_lck, page_size * 3);
             },
             KernelFeatures { cached_zx_map_info_bytes: *PAGE_SIZE as u32, ..Default::default() },
         )
