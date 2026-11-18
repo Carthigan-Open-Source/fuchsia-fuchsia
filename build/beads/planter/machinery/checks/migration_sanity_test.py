@@ -775,6 +775,96 @@ fx_cc_test_binary(
             ]
             self.assertEqual(hits_live, [], findings_live)
 
+    def test_ancillary_preexisting_targets_exempted(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/upstream/BUILD.bazel": (
+                        HEADER
+                        + 'load("//build/bazel/rules/packages:defs.bzl", "fx_package")\n'
+                        + 'load("//build/bazel/rules/rust:defs.bzl", "rustc_test")\n\n'
+                        + "rustc_test(\n"
+                        + '    name = "bin_test",\n'
+                        + '    srcs = ["lib.rs"],\n'
+                        + ")\n\n"
+                        + "fx_package(\n"
+                        + '    name = "upstream",\n'
+                        + '    test_components = [":bin_comp"],\n'
+                        + ")\n\n"
+                        + "fx_package(\n"
+                        + '    name = "package-debug",\n'
+                        + '    visibility = ["//src/other:__pkg__"],\n'
+                        + ")\n"
+                    ),
+                    "src/upstream/BUILD.gn": (
+                        HEADER
+                        + 'fuchsia_package("upstream") {\n'
+                        + '  deps = [ ":bin_comp" ]\n'
+                        + "}\n"
+                    ),
+                    "src/caller/BUILD.gn": (HEADER + 'group("caller") {\n}\n'),
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/upstream/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/packages:defs.bzl", "fx_package")\n'
+                + 'load("//build/bazel/rules/rust:defs.bzl", "rustc_test")\n\n'
+                + "rustc_test(\n"
+                + '    name = "bin_test",\n'
+                + '    srcs = ["lib.rs"],\n'
+                + ")\n\n"
+                + "fx_package(\n"
+                + '    name = "upstream",\n'
+                + '    test_components = [":bin_comp"],\n'
+                + ")\n\n"
+                + "fx_package(\n"
+                + '    name = "package-debug",\n'
+                + "    visibility = [\n"
+                + '        "//src/caller:__pkg__",\n'
+                + '        "//src/other:__pkg__",\n'
+                + "    ],\n"
+                + ")\n",
+            )
+            _write_file(
+                tmpdir,
+                "src/caller/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/packages:defs.bzl", "fx_package")\n'
+                + 'load("//build/bazel/rules/rust:defs.bzl", "rustc_test")\n'
+                + 'load("//build/bazel/rules/testing:defs.bzl", "fx_unittest_package")\n\n'
+                + "rustc_test(\n"
+                + '    name = "caller_test",\n'
+                + '    srcs = ["caller.rs"],\n'
+                + ")\n\n"
+                + "fx_unittest_package(\n"
+                + '    name = "caller_tests",\n'
+                + '    unit_tests = [":caller_test"],\n'
+                + ")\n",
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/caller",
+                ["src/caller/BUILD.bazel", "src/upstream/BUILD.bazel"],
+            )
+            ancillary_hits = [
+                f
+                for f in findings
+                if f.get("file") == "src/upstream/BUILD.bazel"
+                or f.get("category") == "duplicate_gn_fuchsia_package"
+            ]
+            self.assertEqual(ancillary_hits, [], findings)
+            caller_manual = [
+                f
+                for f in findings
+                if f.get("file") == "src/caller/BUILD.bazel"
+                and f.get("category") == "missing_manual_tag_on_packaged_test"
+            ]
+            self.assertEqual(len(caller_manual), 1, findings)
+
 
 if __name__ == "__main__":
     unittest.main()

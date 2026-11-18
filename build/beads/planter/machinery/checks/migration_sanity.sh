@@ -7098,7 +7098,7 @@ for pkg_dir in sorted(candidate_dirs):
     # BUILD.bazel (and that only serve assembly or have an assembly bazel_inputs bridge)
     # are migrated to # @bazel2gn:skip fx_package in BUILD.bazel and removed from BUILD.gn.
     def check_unmigrated_gn_fuchsia_packages(btargets, brel, grel, pdir, g_info):
-        if not g_info:
+        if not g_info or is_ancillary_pkg:
             return
         fx_pkg_names = {
             t["name"] for t in btargets if t["rule"] in ("fx_package", "fuchsia_package")
@@ -7381,6 +7381,40 @@ for pkg_dir in sorted(candidate_dirs):
         bazel_targets, bazel_rel, gn_rel, pkg_dir, gn_info
     )
     check_reordered_gn_targets_above_sentinel(gn_rel, gn_info)
+    # Load pre-existing BUILD.bazel targets at change_base to exempt untouched upstream targets.
+    def load_change_base_bazel_targets(brel, pdir):
+        if not change_base:
+            return []
+        raw_lines = git_lines(["show", f"{change_base}:{brel}"])
+        if not raw_lines:
+            return []
+        return parse_bazel_targets(brel, pdir, text="\n".join(raw_lines))
+
+    base_cb_targets = load_change_base_bazel_targets(bazel_rel, pkg_dir)
+    base_cb_unskipped_names = {
+        bt["name"] for bt in base_cb_targets if bt.get("skip_line") is None
+    }
+    base_cb_fx_pkg_names = {
+        bt["name"]
+        for bt in base_cb_targets
+        if bt["rule"] in ("fx_package", "fuchsia_package")
+        and not bt.get("is_test_pkg")
+        and not bt.get("testonly")
+    }
+
+    # Check whether a pre-existing fx_package remains held back alongside its GN fuchsia_package.
+    def is_unstaged_preexisting_fx_pkg(pname, pdir, g_info):
+        if pname not in base_cb_fx_pkg_names:
+            return False
+        kept_gn_pkg = bool(
+            g_info
+            and pname in g_info.get("pre_targets", {})
+            and g_info["pre_targets"][pname][0]
+            in ("fuchsia_package", "fuchsia_package_with_single_component")
+        )
+        bridge_gn_path = f"bundles/assembly/bazel_inputs/{pdir}/BUILD.gn"
+        return kept_gn_pkg and bridge_gn_path not in changed
+
     if gn_info and gn_info["has_sentinel"]:
         # A package-private testonly helper that only skipped (Bazel-only) tests use would
         # otherwise be generated into BUILD.gn with no GN consumer.
@@ -7389,6 +7423,7 @@ for pkg_dir in sorted(candidate_dirs):
                 t["rule"] in CONVERTIBLE_BAZEL_RULES
                 and t["skip_line"] is None
                 and t["name"] not in auto_skipped_manifests
+                and not (is_ancillary_pkg and t["name"] in base_cb_unskipped_names)
                 and is_bazel_only_private_test_dep(
                     t, bazel_targets, gn_info, pkg_dir, packaged_binaries, gn_kept_pkg_test_deps
                 )
@@ -7404,6 +7439,9 @@ for pkg_dir in sorted(candidate_dirs):
                         "keeps the skip valid once visibility_audit has you drop a redundant private "
                         f"`visibility`), and re-run `fx bazel2gn -d {pkg_dir}`."
                     ))
+
+    if is_ancillary_pkg:
+        fx_pkgs = [fp for fp in fx_pkgs if fp["name"] not in base_cb_fx_pkg_names]
 
     if fx_pkgs:
         fx_pkg_name = fx_pkgs[0]["name"]
@@ -7439,6 +7477,8 @@ for pkg_dir in sorted(candidate_dirs):
                 # dedupe across the GN/Bazel BlobFS boundary).
                 found_dylib = True
                 pname = fpkg["name"]
+                if is_unstaged_preexisting_fx_pkg(pname, pdir, gn_info):
+                    continue
                 prule = fpkg.get("rule", "fx_package")
                 msg = (
                     f'Target `{prule}(name = "{pname}")` in \'{brel}\' packages a binary '
@@ -7510,6 +7550,8 @@ for pkg_dir in sorted(candidate_dirs):
                     continue
                 found_unlicensed = True
                 pname = fpkg["name"]
+                if is_unstaged_preexisting_fx_pkg(pname, pdir, gn_info):
+                    continue
                 unlic_str = ", ".join(f"`{d}`" for d in unlicensed_deps[:4])
                 msg = (
                     f'Assembled `fx_package(name = "{pname}")` in \'{brel}\' '
@@ -8990,21 +9032,61 @@ for pkg_dir in sorted(candidate_dirs):
             return lbl.split(":", 1)[1]
         return None
 
-    packaged_rust_tests = set()
-    for _cname, (crule, ckws, _cline) in calls.items():
-        if crule == "fx_unittest_package":
-            for lbl in str_list(ckws.get("unit_tests")):
-                if local_target_name(lbl):
-                    packaged_rust_tests.add(local_target_name(lbl))
-        elif crule in ("fx_unittest_component", "fx_packaged_binary"):
-            if local_target_name(str_val(ckws.get("binary"))):
-                packaged_rust_tests.add(local_target_name(str_val(ckws.get("binary"))))
+    base_calls = (
+        _collect_named_top_level_calls(base_btree_for_loads)
+        if base_btree_for_loads
+        else {}
+    )
+
+    # Build a normalized AST signature for a top-level rule call to detect unchanged base targets.
+    def _call_ast_signature(calls_map, tname, include_visibility=False):
+        entry = calls_map.get(tname)
+        if not entry:
+            return None
+        c_rule, c_kws, _ = entry
+        kept_kws = sorted(
+            (k, ast.dump(v))
+            for k, v in c_kws.items()
+            if include_visibility or k != "visibility"
+        )
+        return (c_rule, tuple(kept_kws))
+
+    def _is_unchanged_base_call(tname, include_visibility=False):
+        base_sig = _call_ast_signature(base_calls, tname, include_visibility)
+        return bool(
+            base_sig is not None
+            and base_sig == _call_ast_signature(calls, tname, include_visibility)
+        )
+
+    # Collect local test binary target names wrapped by Fuchsia package or component rules.
+    def _collect_packaged_test_binaries(calls_map):
+        packaged = set()
+        for _cname, (crule, ckws, _cline) in calls_map.items():
+            if crule == "fx_unittest_package":
+                for lbl in str_list(ckws.get("unit_tests")):
+                    loc = local_target_name(lbl)
+                    if loc:
+                        packaged.add(loc)
+            elif crule in ("fx_unittest_component", "fx_packaged_binary"):
+                loc = local_target_name(str_val(ckws.get("binary")))
+                if loc:
+                    packaged.add(loc)
+        return packaged
+
+    packaged_rust_tests = _collect_packaged_test_binaries(calls)
+    base_packaged_rust_tests = _collect_packaged_test_binaries(base_calls)
 
     # Check that packaged test binaries carry tags = ["manual"].
     # `fx_cc_test_binary` builds a plain binary (not a Bazel test rule), so a wildcard
     # `bazel test` never runs it bare and it must not carry the tag.
     for tname, (rule, kws, line) in calls.items():
         if rule == "fx_cc_test_binary":
+            continue
+        if (
+            tname in base_packaged_rust_tests
+            and tname not in base_manual_targets
+            and (is_ancillary_pkg or _is_unchanged_base_call(tname))
+        ):
             continue
         if tname in packaged_rust_tests and (rule.endswith("_test") or "test" in rule):
             if "manual" not in all_str_vals(kws.get("tags")):
@@ -9036,7 +9118,9 @@ for pkg_dir in sorted(candidate_dirs):
         )
         crate_of_test[tname] = crate_name
 
-        if crate_name and crate_name in calls:
+        if crate_name and crate_name in calls and not (
+            _is_unchanged_base_call(tname) and _is_unchanged_base_call(crate_name)
+        ):
             lib_deps = set(str_list(calls[crate_name][1].get("deps")))
             dup = sorted(lib_deps & set(str_list(kws.get("deps"))))
             if dup:
@@ -9146,23 +9230,33 @@ for pkg_dir in sorted(candidate_dirs):
                     staged_test_binaries.add(loc_t)
 
     # Map each named top-level rule call to its source slice including leading comments.
-    call_raw_slices = {}
-    for stmt in btree.body:
-        if not (
-            isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Call)
-            and isinstance(stmt.value.func, ast.Name)
-        ):
-            continue
-        skws = {kw.arg: kw.value for kw in stmt.value.keywords if kw.arg}
-        sn = skws.get("name")
-        if not (isinstance(sn, ast.Constant) and isinstance(sn.value, str)):
-            continue
-        s_start = stmt.lineno - 2
-        while s_start >= 0 and btext_lines[s_start].strip().startswith("#"):
-            s_start -= 1
-        s_end = getattr(stmt, "end_lineno", stmt.lineno)
-        call_raw_slices[sn.value] = "\n".join(btext_lines[s_start + 1 : s_end])
+    def _extract_call_raw_slices(tree_node, src_lines):
+        slices = {}
+        if not tree_node or not src_lines:
+            return slices
+        for stmt in tree_node.body:
+            if not (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name)
+            ):
+                continue
+            skws = {kw.arg: kw.value for kw in stmt.value.keywords if kw.arg}
+            sn = skws.get("name")
+            if not (isinstance(sn, ast.Constant) and isinstance(sn.value, str)):
+                continue
+            s_start = stmt.lineno - 2
+            while s_start >= 0 and src_lines[s_start].strip().startswith("#"):
+                s_start -= 1
+            s_end = getattr(stmt, "end_lineno", stmt.lineno)
+            slices[sn.value] = "\n".join(src_lines[s_start + 1 : s_end])
+        return slices
+
+    call_raw_slices = _extract_call_raw_slices(btree, btext_lines)
+    base_call_raw_slices = _extract_call_raw_slices(
+        base_btree_for_loads,
+        base_btext_for_loads.splitlines() if base_btext_for_loads else [],
+    )
 
     # Check whether a test target requires tags = ["manual"] because it is an
     # unparameterized/disabled_env binary or omits GN-only runtime test data deps.
@@ -9268,7 +9362,22 @@ for pkg_dir in sorted(candidate_dirs):
                     f'`fx bazel2gn -d {pkg_dir}` if dual-building.'
                 ),
             )
-        elif "manual" not in tag_vals and manual_reason and bazel_rel in changed:
+        elif (
+            "manual" not in tag_vals
+            and manual_reason
+            and bazel_rel in changed
+            and not (
+                tname in base_calls
+                and tname not in base_manual_targets
+                and (
+                    is_ancillary_pkg
+                    or (
+                        _is_unchanged_base_call(tname)
+                        and call_raw_slices.get(tname) == base_call_raw_slices.get(tname)
+                    )
+                )
+            )
+        ):
             _emit(
                 findings,
                 "missing_manual_tag_on_test",
@@ -9291,7 +9400,19 @@ for pkg_dir in sorted(candidate_dirs):
             or (rule == "fx_package" and "test_components" in kws)
         )
         vis_vals = vis_of(kws)
-        if plumbing and vis_vals not in (None, [":__pkg__"], ["//visibility:private"]):
+        base_vis_vals = vis_of(base_calls[tname][1]) if tname in base_calls else None
+        is_unchanged_base_plumbing_vis = bool(
+            tname in base_calls
+            and (
+                _is_unchanged_base_call(tname, include_visibility=True)
+                or (is_ancillary_pkg and vis_vals == base_vis_vals)
+            )
+        )
+        if (
+            plumbing
+            and not is_unchanged_base_plumbing_vis
+            and vis_vals not in (None, [":__pkg__"], ["//visibility:private"])
+        ):
             has_ext_rdeps = has_external_test_plumbing_rdeps(tname)
             if "//visibility:public" in vis_vals or not has_ext_rdeps:
                 hygiene(
@@ -9309,7 +9430,7 @@ for pkg_dir in sorted(candidate_dirs):
                         "test plumbing targets."
                     ),
                 )
-        if rule.startswith("wrap_host_"):
+        if rule.startswith("wrap_host_") and tname not in base_calls:
             bn = kws.get("binary_name")
             test = bn.value if isinstance(bn, ast.Constant) and isinstance(bn.value, str) else None
             crate_name = crate_of_test.get(test)
@@ -9383,6 +9504,15 @@ for pkg_dir in sorted(candidate_dirs):
         out_name = raw_output_name or (str_val(kws.get("binary_name")) if rule == "rustc_test" else None) or str_val(kws.get("crate_name")) or tname
         effective_out = out_name.replace("-", "_")
         if is_generic_rust_test_output_name(effective_out):
+            if tname in base_calls and (
+                is_ancillary_pkg
+                or (
+                    _is_unchanged_base_call(tname)
+                    and "## BAZEL2GN SENTINEL"
+                    in "\n".join(git_lines(["show", f"{change_base or 'HEAD'}:{gn_rel}"]))
+                )
+            ):
+                continue
             _emit(findings, "generic_test_output_name", "error", bazel_rel, line, (
                     f"`{rule}(name = \"{tname}\")` in '{bazel_rel}' resolves to generic test binary name "
                     f"`{effective_out}` in `${{root_out_dir}}`, which collides across packages."
