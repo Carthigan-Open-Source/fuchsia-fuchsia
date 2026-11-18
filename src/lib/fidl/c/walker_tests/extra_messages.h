@@ -52,7 +52,7 @@ extern const FidlCodedStruct fidl_test_coding_Uint64EnumStructTable;
 extern const FidlCodedStruct fidl_test_coding_LinearizerTestVectorOfUint32RequestTable;
 extern const FidlCodedStruct fidl_test_coding_LinearizerTestVectorOfStringRequestTable;
 
-extern const FidlCodedStruct fidl_test_coding_LLCPPStyleUnionStructTable;
+extern const FidlCodedStruct fidl_test_coding_WireStyleUnionStructTable;
 
 extern const FidlCodedStruct fidl_test_coding_Uint32VectorStructTable;
 extern const FidlCodedStruct fidl_test_coding_StringStructTable;
@@ -67,14 +67,14 @@ extern const FidlCodedStruct fidl_test_coding_OptionalBoolStructTable;
 
 namespace fidl {
 
-class LLCPPStyleUnion {
+class WireStyleUnion {
  public:
-  LLCPPStyleUnion() : ordinal_(Ordinal::Invalid), envelope_{} {}
+  WireStyleUnion() : ordinal_(Ordinal::Invalid), envelope_{} {}
 
-  LLCPPStyleUnion(LLCPPStyleUnion&&) = default;
-  LLCPPStyleUnion& operator=(LLCPPStyleUnion&&) = default;
+  WireStyleUnion(WireStyleUnion&&) = default;
+  WireStyleUnion& operator=(WireStyleUnion&&) = default;
 
-  ~LLCPPStyleUnion() { reset_ptr(nullptr); }
+  ~WireStyleUnion() { reset_ptr(nullptr); }
 
   void set_Primitive(::fidl::ObjectView<int32_t> elem) {
     ordinal_ = Ordinal::kPrimitive;
@@ -98,9 +98,9 @@ class LLCPPStyleUnion {
   ::fidl::UntypedEnvelope envelope_;
 };
 
-struct LLCPPStyleUnionStruct {
+struct WireStyleUnionStruct {
   FIDL_ALIGNDECL
-  LLCPPStyleUnion u;
+  WireStyleUnion u;
 };
 
 using SimpleTable = fidl::VectorView<fidl_envelope_t>;

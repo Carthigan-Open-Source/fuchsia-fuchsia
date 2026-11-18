@@ -128,7 +128,7 @@ TEST(NullParameters, validate_v2_null_validate_parameters) {
 }
 
 // The Walker tests are disabled for host because they depend on fidl
-// generated LLCPP code that can't run on host.
+// generated C++ wire code that can't run on host.
 
 // TODO(https://fxbug.dev/42129678): Move this test to GIDL.
 #ifdef __Fuchsia__

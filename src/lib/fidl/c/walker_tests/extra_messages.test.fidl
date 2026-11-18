@@ -62,12 +62,12 @@ type SampleNullableXUnionStruct = struct {
     opt_xu SampleXUnion:optional;
 };
 
-type LLCPPStyleUnion = flexible union {
+type WireStyleUnion = flexible union {
     1: primitive int32;
 };
 
-type LLCPPStyleUnionStruct = struct {
-    u LLCPPStyleUnion;
+type WireStyleUnionStruct = struct {
+    u WireStyleUnion;
 };
 
 type Int16Bits = strict bits : uint16 {
