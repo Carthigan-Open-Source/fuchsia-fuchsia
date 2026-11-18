@@ -121,6 +121,20 @@ impl HierarchyMatcher {
         Ok(matcher)
     }
 
+    /// Builds a [`HierarchyMatcher`] by parsing selector strings (for example,
+    /// `"*:root/foo:bar"` or `"*:root/subtree"`).
+    pub fn from_selector_strs<I, S>(selectors: I) -> Result<Self, Error>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let parsed = selectors
+            .into_iter()
+            .map(|s| selectors::parse_selector::<selectors::VerboseError>(s.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::new(parsed.into_iter())
+    }
+
     fn insert_subtree(&mut self, selector: SubtreeSelector) {
         self.insert(selector.node_path, None);
     }
@@ -143,6 +157,26 @@ impl HierarchyMatcher {
             }
             None => matcher.subtree = true,
         }
+    }
+
+    /// Returns whether a property named `property_name` located at `node_path` (including the root
+    /// node segment, e.g. `["root", "foo"]`) would be retained when filtering a hierarchy with
+    /// this [`HierarchyMatcher`].
+    pub fn matches_property<S: AsRef<str>>(&self, node_path: &[S], property_name: &str) -> bool {
+        if node_path.is_empty() {
+            return false;
+        }
+        let mut current = vec![self];
+        for segment in node_path {
+            current = eval_matchers_on_node_name(segment.as_ref(), &current);
+            if current.is_empty() {
+                return false;
+            }
+            if current.iter().any(|m| m.subtree) {
+                return true;
+            }
+        }
+        eval_matchers_on_property(property_name, &current)
     }
 }
 
@@ -324,10 +358,10 @@ where
     !(node.children.is_empty() && node.properties.is_empty())
 }
 
-fn eval_matchers_on_node_name<'a>(
-    node_name: &'a str,
-    matchers: &'a [&'a HierarchyMatcher],
-) -> Vec<&'a HierarchyMatcher> {
+fn eval_matchers_on_node_name<'m>(
+    node_name: &str,
+    matchers: &[&'m HierarchyMatcher],
+) -> Vec<&'m HierarchyMatcher> {
     let mut result = vec![];
     for matcher in matchers {
         for (node_pattern, tree_matcher) in matcher.nodes.iter() {
@@ -682,5 +716,71 @@ mod tests {
                 ],
             ))
         );
+    }
+
+    #[fuchsia::test]
+    fn hierarchy_matcher_matches_property() {
+        let matcher = HierarchyMatcher::from_selector_strs([
+            "*:root:z",
+            "*:root/foo:11",
+            r#"*:root/bar/zed:13\/\:"#,
+            "*:root/sub",
+            "*:root/w*:p*",
+        ])
+        .expect("create matcher");
+        assert!(HierarchyMatcher::from_selector_strs(["invalid"]).is_err());
+
+        // Exact property matches.
+        assert!(matcher.matches_property(&["root"], "z"));
+        assert!(matcher.matches_property(&["root", "foo"], "11"));
+        assert!(matcher.matches_property(&["root", "bar", "zed"], "13/:"));
+
+        // Wildcard node and property matches.
+        assert!(matcher.matches_property(&["root", "wild"], "prop_1"));
+        assert!(!matcher.matches_property(&["root", "wild"], "other"));
+
+        // Subtree selector matches properties on the node and at arbitrary depth below it.
+        assert!(matcher.matches_property(&["root", "sub"], "direct_prop"));
+        assert!(matcher.matches_property(&["root", "sub", "nested", "deep"], "any_prop"));
+
+        // Non-matching paths, empty path, and partial node paths without subtree/property matchers.
+        assert!(!matcher.matches_property(&[] as &[&str], "z"));
+        assert!(!matcher.matches_property(&["not_root"], "z"));
+        assert!(!matcher.matches_property(&["root"], "unselected"));
+        assert!(!matcher.matches_property(&["root", "bar"], "13/:"));
+        assert!(!matcher.matches_property(&["root", "unknown"], "11"));
+        assert!(!HierarchyMatcher::default().matches_property(&["root"], "z"));
+    }
+
+    #[fuchsia::test]
+    fn hierarchy_matcher_matches_property_agrees_with_filter_hierarchy() {
+        let matcher = HierarchyMatcher::from_selector_strs([
+            "*:root/foo:11",
+            "*:root:z",
+            r#"*:root/bar/zed:13\/\:"#,
+            "*:root/foo/zed",
+        ])
+        .expect("create matcher");
+
+        let unfiltered = get_test_hierarchy();
+        let filtered =
+            filter_hierarchy(unfiltered.clone(), &matcher).expect("filtered hierarchy exists");
+
+        for (node_path, maybe_prop) in unfiltered.property_iter() {
+            let Some(prop) = maybe_prop else {
+                continue;
+            };
+            let matched = matcher.matches_property(&node_path, prop.name());
+            let in_filtered = filtered
+                .property_iter()
+                .any(|(f_path, f_prop)| f_path == node_path && f_prop == Some(prop));
+            assert_eq!(
+                matched,
+                in_filtered,
+                "mismatch at {:?}:{}: matches_property={matched}, in_filtered={in_filtered}",
+                node_path,
+                prop.name()
+            );
+        }
     }
 }
