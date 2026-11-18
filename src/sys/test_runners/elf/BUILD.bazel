@@ -25,6 +25,13 @@ exports_files(
     ],
 )
 
+exports_files(
+    ["create_raw_processes_ambient_exec.shard.cml"],
+    visibility = [
+        "//zircon/system/utest/debugger:__pkg__",
+    ],
+)
+
 # Note: GN's `with_unit_tests = true` on `lib` was never wired into `group("tests")`,
 # contains no `#[cfg(test)]` tests, and fails `-Wunused_crate_dependencies` on its
 # unused `test_deps = ["//src/lib/fuchsia"]`; omitted per unbuilt template unit test rule.
