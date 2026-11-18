@@ -101,13 +101,17 @@ func TestFromJSON(t *testing.T) {
 // of TestConfig.
 type testTarget struct {
 	FuchsiaTarget
-	nodename string
-	serial   string
-	pdu      *targetPDU
-	monsoon  *targetMonsoon
-	ipv4     net.IP
-	ipv6     *net.IPAddr
+	nodename     string
+	serial       string
+	deviceSerial string
+	experiments  botanist.Experiments
+	pdu          *targetPDU
+	monsoon      *targetMonsoon
+	ipv4         net.IP
+	ipv6         *net.IPAddr
 }
+
+var serialTargetIDExperiments = botanist.GetExperiments([]string{string(botanist.UseSerialTargetID)})
 
 func (t *testTarget) TestConfig(expectsSSH bool) (any, error) {
 	return TestbedConfig(t, expectsSSH, &testbedConfigOptions{PDU: t.pdu, Monsoon: t.monsoon})
@@ -116,8 +120,12 @@ func (t *testTarget) IPv4() (net.IP, error)      { return t.ipv4, nil }
 func (t *testTarget) IPv6() (*net.IPAddr, error) { return t.ipv6, nil }
 func (t *testTarget) Nodename() string           { return t.nodename }
 func (t *testTarget) SerialSocketPath() string   { return t.serial }
+func (t *testTarget) SerialNumber() string       { return t.deviceSerial }
 func (t *testTarget) SSHKey() string             { return "" }
 func (t *testTarget) GetSharedData() string      { return "/tmp/shared_data" }
+func (t *testTarget) UseFFXExperiment(e botanist.Experiment) bool {
+	return t.experiments.Contains(e)
+}
 
 func TestTestbedConfig(t *testing.T) {
 	tests := []struct {
@@ -168,16 +176,28 @@ func TestTestbedConfig(t *testing.T) {
 				Sernum: "12345",
 			}, SharedData: "/tmp/shared_data"},
 		},
+		{
+			name:       "valid_with_device_serial",
+			target:     testTarget{nodename: "node", serial: "serial", deviceSerial: "EM-12345678", ipv4: net.IPv4zero, ipv6: &net.IPAddr{IP: net.IPv6zero}, experiments: serialTargetIDExperiments},
+			expectsSSH: true,
+			want:       FuchsiaTestbedConfig{Type: "FuchsiaDevice", Nodename: "node", DeviceSerial: "EM-12345678", SerialSocket: "serial", IPv4: net.IPv4zero.String(), IPv6: net.IPv6zero.String(), SharedData: "/tmp/shared_data"},
+		},
+		{
+			name:       "device_serial_omitted_without_experiment",
+			target:     testTarget{nodename: "node", serial: "serial", deviceSerial: "EM-12345678", ipv4: net.IPv4zero, ipv6: &net.IPAddr{IP: net.IPv6zero}},
+			expectsSSH: true,
+			want:       FuchsiaTestbedConfig{Type: "FuchsiaDevice", Nodename: "node", SerialSocket: "serial", IPv4: net.IPv4zero.String(), IPv6: net.IPv6zero.String(), SharedData: "/tmp/shared_data"},
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := test.target.TestConfig(test.expectsSSH)
 			if err != nil {
-				t.Errorf("unexpected error from target.TestConfig(false): %s", err)
+				t.Errorf("unexpected error from target.TestConfig(%v): %s", test.expectsSSH, err)
 			}
 			if diff := cmp.Diff(test.want, got); diff != "" {
-				t.Errorf("TestConfig(false) mismatch (-want +got):\n%s", diff)
+				t.Errorf("TestConfig(%v) mismatch (-want +got):\n%s", test.expectsSSH, diff)
 			}
 		})
 	}

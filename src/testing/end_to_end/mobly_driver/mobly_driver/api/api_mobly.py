@@ -105,6 +105,7 @@ def new_testbed_config(
     #       "nodename":"fuchsia-54b2-030e-eb19",
     #       "ipv4":"192.168.42.112",
     #       "ipv6":"",
+    #       "device_serial":"3676a5a3",
     #       "serial_socket":"/tmp/fuchsia-54b2-030e-eb19_mux",
     #       "ssh_key":"/etc/botanist/keys/pkey_infra",
     #       "shared_data":"/etc/botanist/shared_data",

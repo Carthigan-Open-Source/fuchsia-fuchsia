@@ -1234,7 +1234,7 @@ func TestDispatchTests_UseSerialTargetID(t *testing.T) {
 		},
 		{
 			// Without the experiment, botanist neither queries the target nor
-			// records it in $SHARED_DATA/targets.json.
+			// records it in testbed.json or $SHARED_DATA/targets.json.
 			name:            "without_experiment",
 			wantTarget:      "127.0.0.1",
 			wantNodenameEnv: "mock-target",
@@ -1248,6 +1248,9 @@ fi
 			tmpDir := t.TempDir()
 			target := newFFXTarget(t, tmpDir, mockFFXPrelude+script, ffxutil.UseFFXStrict)
 			target.emptyNodename = tc.emptyNodename
+			target.testConfigFunc = func(expectsSSH bool) (any, error) {
+				return targets.TestbedConfig(target, expectsSSH, nil)
+			}
 			experiments := botanist.GetExperiments(tc.experiments)
 			target.ffx.Experiments = experiments
 
@@ -1274,6 +1277,16 @@ fi
 			)
 			_ = eg.Wait()
 
+			if len(cmd.testrunnerOptions.TestbedConfig) != 1 {
+				t.Fatalf("len(TestbedConfig) = %d, want 1", len(cmd.testrunnerOptions.TestbedConfig))
+			}
+			gotCfg, ok := cmd.testrunnerOptions.TestbedConfig[0].(targets.FuchsiaTestbedConfig)
+			if !ok {
+				t.Fatalf("TestbedConfig[0] has type %T, want targets.FuchsiaTestbedConfig", cmd.testrunnerOptions.TestbedConfig[0])
+			}
+			if gotCfg.DeviceSerial != tc.wantSerial {
+				t.Errorf("TestbedConfig[0].DeviceSerial = %q, want %q", gotCfg.DeviceSerial, tc.wantSerial)
+			}
 			if got := target.SerialNumber(); got != tc.wantSerial {
 				t.Errorf("target.SerialNumber() = %q, want %q", got, tc.wantSerial)
 			}

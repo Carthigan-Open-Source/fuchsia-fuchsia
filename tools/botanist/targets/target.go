@@ -995,6 +995,11 @@ type FuchsiaTestbedConfig struct {
 	// Nodename is the Fuchsia nodename of the target.
 	Nodename string `json:"nodename"`
 
+	// DeviceSerial is the serial number of the target: the hardware serial
+	// number for physical devices (e.g. "3676a5a3") or the virtual serial
+	// number assigned by `ffx emu` for emulators (e.g. "EM-0A1B2C3D4").
+	DeviceSerial string `json:"device_serial,omitempty"`
+
 	// IPv4 is the IPv4 address of the target.
 	IPv4 string `json:"ipv4"`
 
@@ -1059,6 +1064,9 @@ func TestbedConfig(t FuchsiaTarget, expectsSSH bool, opts *testbedConfigOptions)
 		Type:         "FuchsiaDevice",
 		Nodename:     t.Nodename(),
 		SerialSocket: t.SerialSocketPath(),
+	}
+	if t.UseFFXExperiment(botanist.UseSerialTargetID) {
+		cfg.DeviceSerial = t.SerialNumber()
 	}
 	if opts != nil {
 		cfg.PDU = opts.PDU

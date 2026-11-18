@@ -644,13 +644,20 @@ func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFun
 		}
 
 		// Create a testbed config file after starting targets and establishing
-		// target connectivity so IP addresses and USB driver configuration are
-		// populated.
+		// target connectivity so IP addresses, USB driver configuration, and
+		// runtime-discovered serial numbers are populated.
 		testbedConfig, testbedConfigPath, err := r.createTestbedConfig(baseTargets)
 		if err != nil {
 			return err
 		}
 		defer os.Remove(testbedConfigPath)
+		if experiments.Contains(botanist.UseSerialTargetID) {
+			for _, t := range fuchsiaTargets {
+				if t.SerialNumber() == "" {
+					logger.Infof(ctx, "serial number of target %s is unknown; omitting device_serial from testbed.json", cmp.Or(t.Nodename(), "<unknown>"))
+				}
+			}
+		}
 
 		// testrunner treats a FUCHSIA_NODENAME that is neither empty nor the
 		// emulator's as a physical device that DMC can power-cycle, and skips
