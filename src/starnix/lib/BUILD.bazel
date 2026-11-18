@@ -13,6 +13,7 @@ test_suite(
     name = "target_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
+        "//src/starnix/lib/atomic_bitflags:tests",
         "//src/starnix/lib/crash_throttling:crash-throttling-tests",
         "//src/starnix/lib/ebpf:starnix-ebpf-tests",
         "//src/starnix/lib/ebpf_api:tests",
