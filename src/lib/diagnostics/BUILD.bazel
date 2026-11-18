@@ -10,6 +10,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//src/lib/diagnostics/log/rust:host_tests",
         "//src/lib/diagnostics/python/fuchsia_inspect:python_inspect_test",
     ],
 )
@@ -30,6 +31,7 @@ test_suite(
         "//src/lib/diagnostics/inspect/rust/bench/utils:inspect-bench-utils-unittests",
         "//src/lib/diagnostics/log/encoding/rust:tests",
         "//src/lib/diagnostics/log/message/rust/cpp-log-decoder:tests",
+        "//src/lib/diagnostics/log/rust:tests",
         "//src/lib/diagnostics/log/rust_cpp_bridge:tests",
         "//src/lib/diagnostics/selectors-ext:selectors-ext-test",
     ],
