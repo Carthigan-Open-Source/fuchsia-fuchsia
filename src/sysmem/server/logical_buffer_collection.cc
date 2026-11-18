@@ -3846,11 +3846,11 @@ bool LogicalBufferCollection::AccumulateConstraintImageFormats(
       auto c_pixel_format_and_modifier = PixelFormatAndModifierFromConstraints(c[ci]);
       if (ImageFormatIsPixelFormatEqual(acc_pixel_format_and_modifier,
                                         c_pixel_format_and_modifier)) {
-        // Move last entry into the entry we're consuming, since LLCPP FIDL tables don't have any
-        // way to detect that they've been moved out of, so we need to keep c tightly packed with
-        // not-moved-out-of entries.  We don't need to adjust ci to stay at the same entry for the
-        // next iteration of the loop because by this point we know we're done scanning c in this
-        // iteration of the ai loop.
+        // Move last entry into the entry we're consuming, since FIDL C++ natural tables don't have
+        // any way to detect that they've been moved out of, so we need to keep c tightly packed
+        // with not-moved-out-of entries.  We don't need to adjust ci to stay at the same entry for
+        // the next iteration of the loop because by this point we know we're done scanning c in
+        // this iteration of the ai loop.
         fuchsia_sysmem2::ImageFormatConstraints old_c_ci = std::move(c[ci]);
         if (ci != c.size() - 1) {
           c[ci] = std::move(c[c.size() - 1]);

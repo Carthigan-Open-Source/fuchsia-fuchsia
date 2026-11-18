@@ -49,12 +49,12 @@ class ServerAndClient {
               ->AddPublicService<fuchsia::metrics::MetricEventLoggerFactory>(
                   [this](
                       fidl::InterfaceRequest<fuchsia::metrics::MetricEventLoggerFactory> request) {
-                    fidl::ServerEnd<fuchsia_metrics::MetricEventLoggerFactory> llcpp_server_end(
+                    fidl::ServerEnd<fuchsia_metrics::MetricEventLoggerFactory> wire_server_end(
                         request.TakeChannel());
                     auto logger_factory = std::make_unique<MetricEventLoggerFactory>(this);
                     // Ignore the result - logger_factory will be destroyed and the channel will be
                     // closed on error.
-                    fidl::BindServer(loop_.dispatcher(), std::move(llcpp_server_end),
+                    fidl::BindServer(loop_.dispatcher(), std::move(wire_server_end),
                                      std::move(logger_factory));
                   });
       outgoing_aux_service_directory_ =
