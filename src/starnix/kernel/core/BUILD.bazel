@@ -444,9 +444,8 @@ rustc_library(
     ],
 )
 
-# In GN, //src/starnix/kernel/vdso and //src/storage/ext4/tests:test_img are
-# resource() targets propagated to starnix_core_tests through deps.
-# @bazel2gn:raw_attribute:deps += [ "//src/starnix/kernel/vdso", "//src/storage/ext4/tests:test_img" ]
+# The test binary and package are only built with Bazel.
+# @bazel2gn:skip
 rustc_test(
     name = "starnix_core_test",
     crate = ":core",
@@ -484,8 +483,6 @@ rustc_test(
     ],
 )
 
-# LINT.IfChange
-# Hand-maintained in BUILD.gn above the sentinel while GN consumers remain.
 # @bazel2gn:skip
 fuchsia_package_resource_group(
     name = "test_files",
@@ -498,6 +495,7 @@ fuchsia_package_resource_group(
     dest = "data",
 )
 
+# @bazel2gn:skip
 fx_packaged_binary(
     name = "starnix_core_test_packaged_bin",
     testonly = True,
@@ -505,6 +503,7 @@ fx_packaged_binary(
     binary_name = "starnix_core_lib_test",
 )
 
+# @bazel2gn:skip
 fx_component_manifest(
     name = "starnix_core_tests-manifest",
     testonly = True,
@@ -517,6 +516,7 @@ fx_component_manifest(
     manifest = "meta/starnix_core_tests.cml",
 )
 
+# @bazel2gn:skip
 fx_test_component(
     name = "starnix_core_tests-component",
     compiled_manifest = ":starnix_core_tests-manifest",
@@ -530,16 +530,17 @@ fx_test_component(
     ],
 )
 
+# @bazel2gn:skip
 fx_package(
     name = "starnix_core_tests-package",
     package_name = "starnix_core_tests",
     test_components = [":starnix_core_tests-component"],
 )
 
+# @bazel2gn:skip
 fx_test(
     name = "starnix_core_tests",
     # Tests exercise failure cases, so ERROR logs are expected.
     max_log_severity = "ERROR",
     package = ":starnix_core_tests-package",
 )
-# LINT.ThenChange(BUILD.gn)
