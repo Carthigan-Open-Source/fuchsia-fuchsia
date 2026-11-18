@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -83,6 +84,14 @@ func TestGetSerialEndpoint(t *testing.T) {
 		{
 			zone: "us-east1-b",
 			want: "us-east1-ssh-serialport.googleapis.com:9600",
+		},
+		{
+			zone: "us-east4-a",
+			want: "us-east4-ssh-serialport.googleapis.com:9600",
+		},
+		{
+			zone: "us-west1-a",
+			want: "us-west1-ssh-serialport.googleapis.com:9600",
 		},
 		{
 			zone: "us-central1-a",
@@ -792,9 +801,9 @@ func TestGCEInitTargetBoundsCreateInstanceTimeoutWithoutOuterLoop(t *testing.T) 
 			CloudProject: "fuchsia-infra",
 			MachineShape: "c4a-standard-4",
 		},
-		loggerCtx:            ctx,
-		mediatorTimeout:      25 * time.Millisecond,
-		serialConnectBackoff: retry.NewConstantBackoff(10 * time.Millisecond),
+		loggerCtx:             ctx,
+		createInstanceTimeout: 25 * time.Millisecond,
+		serialConnectBackoff:  retry.NewConstantBackoff(10 * time.Millisecond),
 		createInstanceFn: func() error {
 			createCalls++
 			return errMediator
@@ -812,11 +821,17 @@ func TestGCEInitTargetBoundsCreateInstanceTimeoutWithoutOuterLoop(t *testing.T) 
 	if !errors.Is(err, errMediator) {
 		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, errMediator)
 	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, context.DeadlineExceeded)
+	}
+	if got := strings.Count(err.Error(), context.DeadlineExceeded.Error()); got != 1 {
+		t.Errorf("g.initTarget() error = %q, got %d occurrences of %q, want 1", err.Error(), got, context.DeadlineExceeded.Error())
+	}
 	if !strings.Contains(err.Error(), "failed to create GCE instance") {
 		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), "failed to create GCE instance")
 	}
 	if createCalls < 2 {
-		t.Errorf("createCalls = %d, want >= 2 retries within mediatorTimeout", createCalls)
+		t.Errorf("createCalls = %d, want >= 2 retries within createInstanceTimeout", createCalls)
 	}
 	if connectCalls != 0 {
 		t.Errorf("connectCalls = %d, want 0", connectCalls)
@@ -833,13 +848,13 @@ func TestGCEInitTargetRetriesCreateInstanceWhileImagePendingAndSucceeds(t *testi
 			CloudProject: "fuchsia-infra",
 			MachineShape: "c4a-standard-4",
 		},
-		loggerCtx:            ctx,
-		mediatorTimeout:      100 * time.Millisecond,
-		serialConnectBackoff: retry.NewConstantBackoff(5 * time.Millisecond),
+		loggerCtx:             ctx,
+		createInstanceTimeout: 100 * time.Millisecond,
+		serialConnectBackoff:  retry.NewConstantBackoff(5 * time.Millisecond),
 	}
 	// Simulate createInstance failing more than maxCreateInstanceAttempts (3)
 	// times while the GCE image is still PENDING, then succeeding within a
-	// single mediatorTimeout window.
+	// single createInstanceTimeout window.
 	g.createInstanceFn = func() error {
 		createCalls++
 		if createCalls <= maxCreateInstanceAttempts+1 {
@@ -939,6 +954,12 @@ func TestGCEInitTargetPreexistingInstanceBoundsSerialTimeout(t *testing.T) {
 	err := g.initTarget(ctx)
 	if err == nil {
 		t.Fatal("g.initTarget() succeeded, want timeout error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, context.DeadlineExceeded)
+	}
+	if got := strings.Count(err.Error(), context.DeadlineExceeded.Error()); got != 1 {
+		t.Errorf("g.initTarget() error = %q, got %d occurrences of %q, want 1", err.Error(), got, context.DeadlineExceeded.Error())
 	}
 	if !strings.Contains(err.Error(), "failed to connect to GCE instance") {
 		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), "failed to connect to GCE instance")
@@ -1128,10 +1149,518 @@ func TestGCEInitTargetBoundsResolveIPv4Timeout(t *testing.T) {
 	if !errors.Is(err, errDNS) {
 		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, errDNS)
 	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, context.DeadlineExceeded)
+	}
+	if got := strings.Count(err.Error(), context.DeadlineExceeded.Error()); got != 1 {
+		t.Errorf("g.initTarget() error = %q, got %d occurrences of %q, want 1", err.Error(), got, context.DeadlineExceeded.Error())
+	}
 	if !strings.Contains(err.Error(), "failed to resolve IPv4") {
 		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), "failed to resolve IPv4")
 	}
 	if resolveCalls < 2 {
 		t.Errorf("resolveCalls = %d, want >= 2 retries within resolveIPTimeout", resolveCalls)
+	}
+}
+
+func TestDefaultExponentialBackoff(t *testing.T) {
+	b := defaultExponentialBackoff()
+	// First interval is 15s plus retry.ExponentialBackoff's jitter of [0, min(10s, 15s/2)].
+	first := b.Next()
+	if first < 15*time.Second || first > 22500*time.Millisecond {
+		t.Errorf("defaultExponentialBackoff().Next() call 1 = %s, want in [15s, 22.5s]", first)
+	}
+	// Subsequent intervals double to >= 30s and must be capped at 30s.
+	for i := 2; i <= 5; i++ {
+		if got := b.Next(); got != 30*time.Second {
+			t.Errorf("defaultExponentialBackoff().Next() call %d = %s, want 30s", i, got)
+		}
+	}
+}
+
+func TestHelperGCEMClient(t *testing.T) {
+	if os.Getenv("GO_WANT_GCEM_HELPER_PROCESS") != "1" {
+		return
+	}
+	switch os.Getenv("GCEM_HELPER_MODE") {
+	case "sleep":
+		if s := os.Getenv("GCEM_HELPER_STDERR"); s != "" {
+			fmt.Fprintln(os.Stderr, s)
+		}
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	case "fail":
+		fmt.Fprintln(os.Stderr, os.Getenv("GCEM_HELPER_STDERR"))
+		os.Exit(1)
+	case "succeed":
+		fmt.Fprint(os.Stdout, os.Getenv("GCEM_HELPER_STDOUT"))
+		os.Exit(0)
+	default:
+		os.Exit(2)
+	}
+}
+
+func fakeGCEMCommand(mode, stdout, stderr string) func(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHelperGCEMClient$", "--")
+		cmd.Env = append(os.Environ(),
+			"GO_WANT_GCEM_HELPER_PROCESS=1",
+			"GCEM_HELPER_MODE="+mode,
+			"GCEM_HELPER_STDOUT="+stdout,
+			"GCEM_HELPER_STDERR="+stderr,
+		)
+		return cmd
+	}
+}
+
+func TestGCEInitTargetEnforcesSharedOuterDeadline(t *testing.T) {
+	ctx := context.Background()
+	var createCalls int
+	var connectCalls int
+	errSerial := errors.New("ssh: handshake failed")
+
+	g := &GCE{
+		config: GCEConfig{
+			CloudProject: "fuchsia-infra",
+			MachineShape: "c4a-standard-4",
+		},
+		loggerCtx:             ctx,
+		createInstanceTimeout: 5 * time.Second,
+		serialConnectTimeout:  5 * time.Second,
+		initTargetTimeout:     40 * time.Millisecond,
+		serialConnectBackoff:  retry.NewConstantBackoff(5 * time.Millisecond),
+	}
+	g.createInstanceFn = func() error {
+		createCalls++
+		g.config.InstanceName = fmt.Sprintf("fuchsia-gce-outer-%d", createCalls)
+		g.config.Zone = "us-central1-a"
+		return nil
+	}
+	g.connectToSerialFn = func() error {
+		connectCalls++
+		// Wait past initTargetTimeout so the shared outer deadline expires
+		// during attempt 1, preventing attempts 2..maxCreateInstanceAttempts.
+		time.Sleep(60 * time.Millisecond)
+		return errSerial
+	}
+
+	err := g.initTarget(ctx)
+	if err == nil {
+		t.Fatal("g.initTarget() succeeded, want outer deadline timeout error")
+	}
+	if !errors.Is(err, errSerial) {
+		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, errSerial)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, context.DeadlineExceeded)
+	}
+	if got := strings.Count(err.Error(), context.DeadlineExceeded.Error()); got != 1 {
+		t.Errorf("g.initTarget() error = %q, got %d occurrences of %q, want 1", err.Error(), got, context.DeadlineExceeded.Error())
+	}
+	if !strings.Contains(err.Error(), "failed to create and connect to GCE instance") {
+		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), "failed to create and connect to GCE instance")
+	}
+	if !strings.Contains(err.Error(), "timed out initializing GCE instance") {
+		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), "timed out initializing GCE instance")
+	}
+	if createCalls != 1 {
+		t.Errorf("createCalls = %d, want 1 (outer deadline should stop before recreate)", createCalls)
+	}
+	if connectCalls != 1 {
+		t.Errorf("connectCalls = %d, want 1", connectCalls)
+	}
+}
+
+func TestIsPermanentCreateInstanceError(t *testing.T) {
+	tests := []struct {
+		name   string
+		stderr string
+		want   bool
+	}{
+		{
+			name:   "InvalidArgument",
+			stderr: "CreateInstance() call failed: rpc error: code = InvalidArgument desc = machine shape bad is unsupported",
+			want:   true,
+		},
+		{
+			name:   "ResourceExhausted",
+			stderr: "CreateInstance() call failed: rpc error: code = ResourceExhausted desc = build b1 has exhausted allowed number of instances (48)",
+			want:   true,
+		},
+		{
+			name:   "PermissionDenied",
+			stderr: "CreateInstance() call failed: rpc error: code = PermissionDenied desc = caller lacks permission",
+			want:   true,
+		},
+		{
+			name:   "Unauthenticated",
+			stderr: "CreateInstance() call failed: rpc error: code = Unauthenticated desc = missing token",
+			want:   true,
+		},
+		{
+			name:   "terminal image FAILED",
+			stderr: "CreateInstance() call failed: rpc error: code = FailedPrecondition desc = source image fuchsia-123 in project p is in terminal status FAILED",
+			want:   true,
+		},
+		{
+			name:   "terminal image DELETING",
+			stderr: "CreateInstance() call failed: rpc error: code = FailedPrecondition desc = source image fuchsia-123 in project p is in terminal status DELETING",
+			want:   true,
+		},
+		{
+			name:   "unreadable pubkey",
+			stderr: "failed to read pubkey file /missing: no such file or directory",
+			want:   true,
+		},
+		{
+			name:   "unparseable pubkey",
+			stderr: "failed to parse public key: ssh: no key found",
+			want:   true,
+		},
+		{
+			name:   "empty machine shape",
+			stderr: "-machine-shape cannot be empty",
+			want:   true,
+		},
+		{
+			name:   "transient Unavailable",
+			stderr: "CreateInstance() call failed: rpc error: code = Unavailable desc = ZONE_RESOURCE_POOL_EXHAUSTED",
+			want:   false,
+		},
+		{
+			name:   "transient DeadlineExceeded",
+			stderr: "CreateInstance() call failed: rpc error: code = DeadlineExceeded desc = context deadline exceeded",
+			want:   false,
+		},
+		{
+			name:   "transient image PENDING",
+			stderr: "CreateInstance() call failed: rpc error: code = FailedPrecondition desc = source image fuchsia-123 in project p is not ready yet (status: PENDING)",
+			want:   false,
+		},
+		{
+			name:   "empty stderr",
+			stderr: "",
+			want:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isPermanentCreateInstanceError(tc.stderr); got != tc.want {
+				t.Errorf("isPermanentCreateInstanceError(%q) = %v, want %v", tc.stderr, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGCEInitTargetFailsFastOnPermanentCreateInstanceError(t *testing.T) {
+	tests := []struct {
+		name          string
+		taskID        string
+		stderr        string
+		wantErrSubstr string
+	}{
+		{
+			name:          "missing SWARMING_TASK_ID",
+			taskID:        "",
+			wantErrSubstr: "task did not specify SWARMING_TASK_ID",
+		},
+		{
+			name:          "permanent gcem_client error",
+			taskID:        "task-123",
+			stderr:        "CreateInstance() call failed: rpc error: code = InvalidArgument desc = machine shape bad is unsupported",
+			wantErrSubstr: "code = InvalidArgument",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SWARMING_TASK_ID", tc.taskID)
+			ctx := context.Background()
+			var execCalls atomic.Int32
+
+			g := &GCE{
+				config: GCEConfig{
+					MediatorURL:    "mediator.example.com",
+					CloudProject:   "fuchsia-testing-vms",
+					BuildID:        "build-123",
+					SwarmingServer: "chromium-swarm.appspot.com",
+					MachineShape:   "c4a-standard-4",
+				},
+				currentUser:           "swarming",
+				loggerCtx:             ctx,
+				createInstanceTimeout: 5 * time.Second,
+				serialConnectBackoff:  retry.NewConstantBackoff(1 * time.Millisecond),
+				execCommand: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+					execCalls.Add(1)
+					return fakeGCEMCommand("fail", "", tc.stderr)(ctx, name, args...)
+				},
+			}
+
+			err := g.initTarget(ctx)
+			if err == nil {
+				t.Fatal("g.initTarget() succeeded, want permanent error")
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), tc.wantErrSubstr)
+			}
+			if strings.Contains(err.Error(), "EOF") {
+				t.Errorf("g.initTarget() error = %q, must surface stderr rather than EOF", err.Error())
+			}
+			wantCalls := int32(1)
+			if tc.taskID == "" {
+				wantCalls = 0
+			}
+			if got := execCalls.Load(); got != wantCalls {
+				t.Errorf("execCalls = %d, want %d (must fail fast without retrying)", got, wantCalls)
+			}
+		})
+	}
+}
+
+func TestGCECreateInstanceRetriesTransientStderrAndSucceeds(t *testing.T) {
+	t.Setenv("SWARMING_TASK_ID", "task-123")
+	ctx := context.Background()
+	var execCalls atomic.Int32
+	const pendingStderr = "CreateInstance() call failed: rpc error: code = FailedPrecondition desc = source image fuchsia-123 in project p is not ready yet (status: PENDING)"
+
+	g := &GCE{
+		config: GCEConfig{
+			MediatorURL:    "mediator.example.com",
+			CloudProject:   "fuchsia-testing-vms",
+			BuildID:        "build-123",
+			SwarmingServer: "chromium-swarm.appspot.com",
+			MachineShape:   "c4a-standard-4",
+		},
+		currentUser:           "swarming",
+		loggerCtx:             ctx,
+		createInstanceTimeout: 5 * time.Second,
+		serialConnectBackoff:  retry.NewConstantBackoff(5 * time.Millisecond),
+		connectToSerialFn: func() error {
+			return nil
+		},
+		resolveIPv4Fn: func() error {
+			return nil
+		},
+	}
+	g.execCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		if execCalls.Add(1) == 1 {
+			return fakeGCEMCommand("fail", "", pendingStderr)(ctx, name, args...)
+		}
+		return fakeGCEMCommand("succeed", `{"instanceName":"fuchsia-gce-1","zone":"us-east4-a","machineShape":"c4a-standard-8"}`, "")(ctx, name, args...)
+	}
+
+	if err := g.initTarget(ctx); err != nil {
+		t.Fatalf("g.initTarget() failed: %s", err)
+	}
+	if got := execCalls.Load(); got != 2 {
+		t.Errorf("execCalls = %d, want 2", got)
+	}
+	if g.config.InstanceName != "fuchsia-gce-1" || g.config.Zone != "us-east4-a" {
+		t.Errorf("g.config = (%q, %q), want (\"fuchsia-gce-1\", \"us-east4-a\")", g.config.InstanceName, g.config.Zone)
+	}
+	if g.createdMachineShape != "c4a-standard-8" {
+		t.Errorf("g.createdMachineShape = %q, want %q", g.createdMachineShape, "c4a-standard-8")
+	}
+	if g.config.MachineShape != "c4a-standard-4" {
+		t.Errorf("g.config.MachineShape = %q, want %q (must preserve requested shape)", g.config.MachineShape, "c4a-standard-4")
+	}
+}
+
+func TestGCECreateInstanceCancelsSubprocessOnContextCancel(t *testing.T) {
+	t.Setenv("SWARMING_TASK_ID", "task-123")
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+
+	g := &GCE{
+		config: GCEConfig{
+			MediatorURL:    "mediator.example.com",
+			CloudProject:   "fuchsia-testing-vms",
+			BuildID:        "build-123",
+			SwarmingServer: "chromium-swarm.appspot.com",
+			MachineShape:   "c4a-standard-4",
+		},
+		currentUser: "swarming",
+		loggerCtx:   ctx,
+		execCommand: fakeGCEMCommand("sleep", "", "dialing mediator..."),
+	}
+
+	start := time.Now()
+	err := g.createInstance(ctx)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("g.createInstance() succeeded, want error on timed-out context")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("g.createInstance() error = %v, want errors.Is(..., %v)", err, context.DeadlineExceeded)
+	}
+	if !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Errorf("g.createInstance() error = %q, want substring %q", err.Error(), "context deadline exceeded")
+	}
+	if !strings.Contains(err.Error(), "dialing mediator...") {
+		t.Errorf("g.createInstance() error = %q, want substring %q", err.Error(), "dialing mediator...")
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("g.createInstance() took %s after context timeout, want prompt termination", elapsed)
+	}
+}
+
+func TestGCEInitTargetCreateInstanceTimeoutHardInterruptsSubprocess(t *testing.T) {
+	t.Setenv("SWARMING_TASK_ID", "task-123")
+	ctx := context.Background()
+	var execCalls atomic.Int32
+
+	g := &GCE{
+		config: GCEConfig{
+			MediatorURL:    "mediator.example.com",
+			CloudProject:   "fuchsia-testing-vms",
+			BuildID:        "build-123",
+			SwarmingServer: "chromium-swarm.appspot.com",
+			MachineShape:   "c4a-standard-4",
+		},
+		currentUser:           "swarming",
+		loggerCtx:             ctx,
+		createInstanceTimeout: 50 * time.Millisecond,
+		initTargetTimeout:     10 * time.Second,
+		serialConnectBackoff:  retry.NewConstantBackoff(5 * time.Second),
+		execCommand: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			execCalls.Add(1)
+			return fakeGCEMCommand("sleep", "", "")(ctx, name, args...)
+		},
+	}
+
+	start := time.Now()
+	err := g.initTarget(ctx)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("g.initTarget() succeeded, want createInstanceTimeout error")
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("g.initTarget() took %s, want hard interrupt at createInstanceTimeout << initTargetTimeout", elapsed)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, context.DeadlineExceeded)
+	}
+	if got := strings.Count(err.Error(), context.DeadlineExceeded.Error()); got != 1 {
+		t.Errorf("g.initTarget() error = %q, got %d occurrences of %q, want 1", err.Error(), got, context.DeadlineExceeded.Error())
+	}
+	if !strings.Contains(err.Error(), "failed to create GCE instance") {
+		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), "failed to create GCE instance")
+	}
+	if !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), "context deadline exceeded")
+	}
+	if strings.Contains(err.Error(), "timed out initializing GCE instance") {
+		t.Errorf("g.initTarget() error = %q, must report createInstance timeout rather than outer initTargetTimeout", err.Error())
+	}
+	if got := execCalls.Load(); got != 1 {
+		t.Errorf("execCalls = %d, want 1", got)
+	}
+}
+
+func TestGCEInitTargetRecreatesSubprocessWithFreshCreateContext(t *testing.T) {
+	t.Setenv("SWARMING_TASK_ID", "task-123")
+	ctx := context.Background()
+	var execCalls atomic.Int32
+
+	g := &GCE{
+		config: GCEConfig{
+			MediatorURL:    "mediator.example.com",
+			CloudProject:   "fuchsia-testing-vms",
+			BuildID:        "build-123",
+			SwarmingServer: "chromium-swarm.appspot.com",
+			MachineShape:   "c4a-standard-4",
+		},
+		currentUser:           "swarming",
+		loggerCtx:             ctx,
+		createInstanceTimeout: 5 * time.Second,
+		serialConnectTimeout:  20 * time.Millisecond,
+		serialConnectBackoff:  retry.NewConstantBackoff(5 * time.Millisecond),
+		execCommand: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			attempt := execCalls.Add(1)
+			stdout := fmt.Sprintf(`{"instanceName":"fuchsia-gce-%d","zone":"us-east4-a"}`, attempt)
+			return fakeGCEMCommand("succeed", stdout, "")(ctx, name, args...)
+		},
+	}
+	g.resolveIPv4Fn = func() error {
+		g.ipv4 = net.IPv4(10, 128, 0, 9)
+		return nil
+	}
+	g.connectToSerialFn = func() error {
+		if g.config.InstanceName == "fuchsia-gce-1" {
+			return errors.New("serial unreachable on attempt 1")
+		}
+		return nil
+	}
+
+	if err := g.initTarget(ctx); err != nil {
+		t.Fatalf("g.initTarget() failed on recreate attempt: %s", err)
+	}
+	if got := execCalls.Load(); got != 2 {
+		t.Errorf("execCalls = %d, want 2", got)
+	}
+	if g.config.InstanceName != "fuchsia-gce-2" {
+		t.Errorf("g.config.InstanceName = %q, want %q", g.config.InstanceName, "fuchsia-gce-2")
+	}
+}
+
+func TestGCEAddSSHKeyWrapsContextDeadlineExceeded(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	g := &GCE{
+		config: GCEConfig{
+			MediatorURL:  "mediator.example.com",
+			CloudProject: "fuchsia-testing-vms",
+			InstanceName: "fuchsia-gce-existing",
+			Zone:         "us-central1-a",
+		},
+		currentUser: "swarming",
+		loggerCtx:   ctx,
+		execCommand: fakeGCEMCommand("sleep", "", ""),
+	}
+
+	err := g.addSSHKey(ctx)
+	if err == nil {
+		t.Fatal("g.addSSHKey() succeeded, want timeout error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("g.addSSHKey() error = %v, want errors.Is(..., %v)", err, context.DeadlineExceeded)
+	}
+	if !strings.Contains(err.Error(), "gcem_client add-ssh-key failed") {
+		t.Errorf("g.addSSHKey() error = %q, want substring %q", err.Error(), "gcem_client add-ssh-key failed")
+	}
+	if !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Errorf("g.addSSHKey() error = %q, want substring %q", err.Error(), "context deadline exceeded")
+	}
+}
+
+func TestWrapContextErr(t *testing.T) {
+	errSerial := errors.New("ssh: handshake failed")
+
+	if got := wrapContextErr(context.Background(), nil); got != nil {
+		t.Errorf("wrapContextErr(liveCtx, nil) = %v, want nil", got)
+	}
+	if got := wrapContextErr(context.Background(), errSerial); !errors.Is(got, errSerial) || errors.Is(got, context.DeadlineExceeded) {
+		t.Errorf("wrapContextErr(liveCtx, errSerial) = %v, want unwrapped %v", got, errSerial)
+	}
+
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	wrappedOnce := wrapContextErr(expiredCtx, errSerial)
+	if !errors.Is(wrappedOnce, errSerial) {
+		t.Errorf("wrapContextErr(expiredCtx, errSerial) = %v, want errors.Is(..., %v)", wrappedOnce, errSerial)
+	}
+	if !errors.Is(wrappedOnce, context.DeadlineExceeded) {
+		t.Errorf("wrapContextErr(expiredCtx, errSerial) = %v, want errors.Is(..., %v)", wrappedOnce, context.DeadlineExceeded)
+	}
+	if got := strings.Count(wrappedOnce.Error(), context.DeadlineExceeded.Error()); got != 1 {
+		t.Errorf("wrappedOnce = %q, got %d occurrences of %q, want 1", wrappedOnce.Error(), got, context.DeadlineExceeded.Error())
+	}
+
+	wrappedTwice := wrapContextErr(expiredCtx, wrappedOnce)
+	if got := strings.Count(wrappedTwice.Error(), context.DeadlineExceeded.Error()); got != 1 {
+		t.Errorf("wrapContextErr(expiredCtx, wrappedOnce) = %q, got %d occurrences of %q, want 1 (idempotent)", wrappedTwice.Error(), got, context.DeadlineExceeded.Error())
 	}
 }

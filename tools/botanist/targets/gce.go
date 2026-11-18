@@ -5,6 +5,7 @@
 package targets
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -35,14 +36,16 @@ import (
 const (
 	gcemClientBinary = "./gcem_client"
 
-	defaultMediatorTimeout      = 5 * time.Minute
-	defaultSerialConnectTimeout = 3 * time.Minute
-	defaultSerialDialTimeout    = 30 * time.Second
-	defaultSerialBootTimeout    = 2 * time.Minute
-	defaultSerialReadTimeout    = 30 * time.Second
-	defaultSerialRetryDelay     = 5 * time.Second
-	defaultResolveIPTimeout     = 1 * time.Minute
-	maxCreateInstanceAttempts   = 3
+	defaultMediatorTimeout       = 5 * time.Minute
+	defaultCreateInstanceTimeout = 10 * time.Minute
+	defaultInitTargetTimeout     = 18 * time.Minute
+	defaultSerialConnectTimeout  = 3 * time.Minute
+	defaultSerialDialTimeout     = 30 * time.Second
+	defaultSerialBootTimeout     = 2 * time.Minute
+	defaultSerialReadTimeout     = 30 * time.Second
+	defaultSerialRetryDelay      = 5 * time.Second
+	defaultResolveIPTimeout      = 1 * time.Minute
+	maxCreateInstanceAttempts    = 3
 
 	serialTermReadyMarker   = "TERM_IS_dumb"
 	serialDataMountedMarker = "DATA_MOUNTED /data"
@@ -227,21 +230,24 @@ type GCEConfig struct {
 // GCE represents a GCE VM running Fuchsia.
 type GCE struct {
 	*genericFuchsiaTarget
-	config               GCEConfig
-	currentUser          string
-	ipv4                 net.IP
-	loggerCtx            context.Context
-	opts                 Options
-	serial               io.ReadWriteCloser
-	mediatorTimeout      time.Duration
-	serialConnectTimeout time.Duration
-	resolveIPTimeout     time.Duration
+	config                GCEConfig
+	currentUser           string
+	ipv4                  net.IP
+	loggerCtx             context.Context
+	opts                  Options
+	serial                io.ReadWriteCloser
+	createInstanceTimeout time.Duration
+	initTargetTimeout     time.Duration
+	serialConnectTimeout  time.Duration
+	resolveIPTimeout      time.Duration
 	// serialConnectBackoff overrides the default backoff used when retrying
 	// serial connection, GCE instance creation, and IPv4 resolution.
 	serialConnectBackoff retry.Backoff
 	serialBootTimeout    time.Duration
 	serialReadTimeout    time.Duration
 	serialRetryDelay     time.Duration
+	createdMachineShape  string
+	execCommand          func(ctx context.Context, name string, args ...string) *exec.Cmd
 	createInstanceFn     func() error
 	addSSHKeyFn          func() error
 	connectToSerialFn    func() error
@@ -256,6 +262,7 @@ var _ FuchsiaTarget = (*GCE)(nil)
 type createInstanceRes struct {
 	InstanceName string `json:"instanceName"`
 	Zone         string `json:"zone"`
+	MachineShape string `json:"machineShape"`
 }
 
 // NewGCE creates, starts, and connects to the serial console of a GCE VM.
@@ -284,18 +291,10 @@ func NewGCE(ctx context.Context, config GCEConfig, opts Options) (*GCE, error) {
 }
 
 func defaultExponentialBackoff() retry.Backoff {
-	return retry.NewExponentialBackoff(15*time.Second, 2*time.Minute, 2)
+	return retry.NewExponentialBackoff(15*time.Second, 30*time.Second, 2)
 }
 
 func (g *GCE) initTarget(ctx context.Context) error {
-	createFn := g.createInstanceFn
-	if createFn == nil {
-		createFn = g.createInstance
-	}
-	addKeyFn := g.addSSHKeyFn
-	if addKeyFn == nil {
-		addKeyFn = g.addSSHKey
-	}
 	connectFn := g.connectToSerialFn
 	if connectFn == nil {
 		connectFn = g.connectToSerial
@@ -304,9 +303,13 @@ func (g *GCE) initTarget(ctx context.Context) error {
 	if resolveIPFn == nil {
 		resolveIPFn = g.resolveIPv4
 	}
-	mediatorTimeout := g.mediatorTimeout
-	if mediatorTimeout <= 0 {
-		mediatorTimeout = defaultMediatorTimeout
+	createInstanceTimeout := g.createInstanceTimeout
+	if createInstanceTimeout <= 0 {
+		createInstanceTimeout = defaultCreateInstanceTimeout
+	}
+	initTargetTimeout := g.initTargetTimeout
+	if initTargetTimeout <= 0 {
+		initTargetTimeout = defaultInitTargetTimeout
 	}
 	connectTimeout := g.serialConnectTimeout
 	if connectTimeout <= 0 {
@@ -316,6 +319,9 @@ func (g *GCE) initTarget(ctx context.Context) error {
 	if resolveIPTimeout <= 0 {
 		resolveIPTimeout = defaultResolveIPTimeout
 	}
+	// retry.WithMaxDuration only checks elapsed time between attempts rather than
+	// interrupting an in-flight call or backoff sleep, so callers pair newBackoff
+	// with context.WithTimeout.
 	newBackoff := func(timeout time.Duration) retry.Backoff {
 		baseBackoff := g.serialConnectBackoff
 		if baseBackoff == nil {
@@ -324,20 +330,30 @@ func (g *GCE) initTarget(ctx context.Context) error {
 		return retry.WithMaxDuration(baseBackoff, timeout)
 	}
 
-	connectSerial := func() error {
+	connectSerial := func(serialCtx context.Context) error {
+		if err := serialCtx.Err(); err != nil {
+			return err
+		}
 		logger.Infof(ctx, "setting up the serial connection to the GCE instance")
+		connectCtx, cancelConnect := context.WithTimeout(serialCtx, connectTimeout)
+		defer cancelConnect()
 		connectSerialErrs := make(chan error)
 		defer close(connectSerialErrs)
 		go logErrors(ctx, "connectToSerial()", connectSerialErrs)
-		if err := retry.Retry(ctx, newBackoff(connectTimeout), connectFn, connectSerialErrs); err != nil {
-			return err
+		if err := retry.Retry(connectCtx, newBackoff(connectTimeout), connectFn, connectSerialErrs); err != nil {
+			return wrapContextErr(serialCtx, wrapContextErr(connectCtx, err))
 		}
 		logger.Infof(ctx, "successfully connected to serial")
 		return nil
 	}
 
-	resolveIP := func() error {
+	resolveIP := func(parentCtx context.Context) error {
+		if err := parentCtx.Err(); err != nil {
+			return fmt.Errorf("failed to resolve IPv4 for GCE instance %s: %w", g.config.InstanceName, err)
+		}
 		logger.Infof(ctx, "resolving the IPv4 address of GCE instance %s", g.config.InstanceName)
+		resolveCtx, cancelResolve := context.WithTimeout(parentCtx, resolveIPTimeout)
+		defer cancelResolve()
 		resolveIPErrs := make(chan error)
 		defer close(resolveIPErrs)
 		go logErrors(ctx, "resolveIPv4()", resolveIPErrs)
@@ -345,8 +361,8 @@ func (g *GCE) initTarget(ctx context.Context) error {
 		if baseBackoff == nil {
 			baseBackoff = retry.NewExponentialBackoff(time.Second, 10*time.Second, 2)
 		}
-		if err := retry.Retry(ctx, retry.WithMaxDuration(baseBackoff, resolveIPTimeout), resolveIPFn, resolveIPErrs); err != nil {
-			return fmt.Errorf("failed to resolve IPv4 for GCE instance %s: %w", g.config.InstanceName, err)
+		if err := retry.Retry(resolveCtx, retry.WithMaxDuration(baseBackoff, resolveIPTimeout), resolveIPFn, resolveIPErrs); err != nil {
+			return fmt.Errorf("failed to resolve IPv4 for GCE instance %s: %w", g.config.InstanceName, wrapContextErr(parentCtx, wrapContextErr(resolveCtx, err)))
 		}
 		logger.Infof(ctx, "resolved IPv4 address %s for GCE instance %s (nodename %s)", g.ipv4, g.config.InstanceName, g.Nodename())
 		return nil
@@ -359,28 +375,67 @@ func (g *GCE) initTarget(ctx context.Context) error {
 		// if serial connection fails. Instead, gce_mediator associates every
 		// created instance in Datastore with the Swarming task ID and automatically
 		// garbage-collects all instances belonging to the task once it completes.
+		initCtx, cancelInit := context.WithTimeout(ctx, initTargetTimeout)
+		defer cancelInit()
+
 		var lastErr error
 		for attempt := 1; attempt <= maxCreateInstanceAttempts; attempt++ {
+			if initCtx.Err() != nil {
+				if ctx.Err() != nil {
+					if lastErr != nil {
+						return fmt.Errorf("failed to connect to GCE instance: %w", wrapContextErr(ctx, lastErr))
+					}
+					return fmt.Errorf("failed to create GCE instance: %w", ctx.Err())
+				}
+				if lastErr != nil {
+					return fmt.Errorf("failed to create and connect to GCE instance: timed out initializing GCE instance after %s: %w", initTargetTimeout, wrapContextErr(initCtx, lastErr))
+				}
+				return fmt.Errorf("failed to create GCE instance: timed out initializing GCE instance after %s: %w", initTargetTimeout, initCtx.Err())
+			}
 			g.config.InstanceName = ""
 			g.config.Zone = ""
+			g.createdMachineShape = ""
 			g.ipv4 = nil
 			logger.Infof(ctx, "creating the GCE instance (attempt %d/%d)", attempt, maxCreateInstanceAttempts)
-			createErrs := make(chan error)
-			go logErrors(ctx, "createInstance()", createErrs)
-			err := retry.Retry(ctx, newBackoff(mediatorTimeout), createFn, createErrs)
-			close(createErrs)
+			err := func() error {
+				createCtx, cancelCreate := context.WithTimeout(initCtx, createInstanceTimeout)
+				defer cancelCreate()
+				createFn := g.createInstanceFn
+				if createFn == nil {
+					createFn = func() error {
+						return g.createInstance(createCtx)
+					}
+				}
+				createErrs := make(chan error)
+				defer close(createErrs)
+				go logErrors(ctx, "createInstance()", createErrs)
+				return wrapContextErr(createCtx, retry.Retry(createCtx, newBackoff(createInstanceTimeout), createFn, createErrs))
+			}()
 			if err != nil {
-				// Return immediately rather than repeating the 5-minute
+				if ctx.Err() != nil {
+					return fmt.Errorf("failed to create GCE instance: %w", wrapContextErr(ctx, err))
+				}
+				if initCtx.Err() != nil {
+					return fmt.Errorf("failed to create GCE instance: timed out initializing GCE instance after %s: %w", initTargetTimeout, wrapContextErr(initCtx, err))
+				}
+				// Return immediately rather than repeating the createInstanceTimeout
 				// createInstance backoff loop maxCreateInstanceAttempts times;
 				// the outer loop is strictly for recreating a VM whose serial
 				// console failed to become reachable after creation succeeded.
 				return fmt.Errorf("failed to create GCE instance: %w", err)
 			}
-			logger.Infof(ctx, "successfully created GCE instance: Name: %s, Zone: %s", g.config.InstanceName, g.config.Zone)
-			if err := connectSerial(); err != nil {
+			if g.createdMachineShape != "" {
+				logger.Infof(ctx, "successfully created GCE instance: Name: %s, Zone: %s, Shape: %s", g.config.InstanceName, g.config.Zone, g.createdMachineShape)
+			} else {
+				logger.Infof(ctx, "successfully created GCE instance: Name: %s, Zone: %s", g.config.InstanceName, g.config.Zone)
+			}
+			if err := connectSerial(initCtx); err != nil {
 				lastErr = err
 				if ctx.Err() != nil {
-					return fmt.Errorf("failed to connect to GCE instance: %w", err)
+					return fmt.Errorf("failed to connect to GCE instance: %w", wrapContextErr(ctx, err))
+				}
+				if initCtx.Err() != nil {
+					return fmt.Errorf("failed to create and connect to GCE instance: timed out initializing GCE instance after %s: %w", initTargetTimeout, wrapContextErr(initCtx, lastErr))
 				}
 				if attempt == maxCreateInstanceAttempts {
 					break
@@ -388,21 +443,31 @@ func (g *GCE) initTarget(ctx context.Context) error {
 				logger.Warningf(ctx, "failed to connect to serial for GCE instance %s in %s (%s); recreating instance", g.config.InstanceName, g.config.Zone, err)
 				continue
 			}
-			return resolveIP()
+			return resolveIP(initCtx)
 		}
 		return fmt.Errorf("failed to create and connect to GCE instance after %d attempts: %w", maxCreateInstanceAttempts, lastErr)
 	}
 
 	// The instance has already been created, so add the SSH key to it.
 	logger.Infof(ctx, "adding the SSH public key to GCE instance %s", g.config.InstanceName)
-	if err := retry.Retry(ctx, newBackoff(mediatorTimeout), addKeyFn, nil); err != nil {
-		return fmt.Errorf("failed to connect to GCE instance: %w", err)
+	if err := func() error {
+		addKeyCtx, cancelAddKey := context.WithTimeout(ctx, defaultMediatorTimeout)
+		defer cancelAddKey()
+		addKeyFn := g.addSSHKeyFn
+		if addKeyFn == nil {
+			addKeyFn = func() error {
+				return g.addSSHKey(addKeyCtx)
+			}
+		}
+		return wrapContextErr(addKeyCtx, retry.Retry(addKeyCtx, newBackoff(defaultMediatorTimeout), addKeyFn, nil))
+	}(); err != nil {
+		return fmt.Errorf("failed to connect to GCE instance: %w", wrapContextErr(ctx, err))
 	}
 	logger.Infof(ctx, "successfully added SSH key")
-	if err := connectSerial(); err != nil {
-		return fmt.Errorf("failed to connect to GCE instance: %w", err)
+	if err := connectSerial(ctx); err != nil {
+		return fmt.Errorf("failed to connect to GCE instance: %w", wrapContextErr(ctx, err))
 	}
-	return resolveIP()
+	return resolveIP(ctx)
 	// LINT.ThenChange(//tools/testing/tefmocheck/check-configs.yaml:gce_init_failed)
 }
 
@@ -627,7 +692,24 @@ func (g *GCE) connectToSerial() error {
 	return err
 }
 
-func (g *GCE) addSSHKey() error {
+func (g *GCE) commandContext(ctx context.Context, name string, args ...string) *exec.Cmd {
+	if g.execCommand != nil {
+		return g.execCommand(ctx, name, args...)
+	}
+	return exec.CommandContext(ctx, name, args...)
+}
+
+func wrapContextErr(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		return fmt.Errorf("%w: %w", ctxErr, err)
+	}
+	return err
+}
+
+func (g *GCE) addSSHKey(ctx context.Context) error {
 	invocation := []string{
 		gcemClientBinary,
 		"add-ssh-key",
@@ -639,18 +721,42 @@ func (g *GCE) addSSHKey() error {
 		"-pubkey", g.opts.AuthorizedKey,
 	}
 	logger.Infof(g.loggerCtx, "GCE Mediator client command: %s", invocation)
-	cmd := exec.Command(invocation[0], invocation[1:]...)
+	cmd := g.commandContext(ctx, invocation[0], invocation[1:]...)
 	stdout, stderr, flush := botanist.NewStdioWriters(g.loggerCtx, "gce")
 	defer flush()
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("gcem_client add-ssh-key failed: %w", wrapContextErr(ctx, err))
+	}
+	return nil
 }
 
-func (g *GCE) createInstance() error {
+// isPermanentCreateInstanceError reports whether stderr from gcem_client
+// create-instance indicates a terminal failure that cannot succeed on retry.
+func isPermanentCreateInstanceError(stderr string) bool {
+	for _, substr := range []string{
+		"code = InvalidArgument",
+		"code = ResourceExhausted",
+		"code = PermissionDenied",
+		"code = Unauthenticated",
+		"is in terminal status FAILED",
+		"is in terminal status DELETING",
+		"failed to read pubkey file",
+		"failed to parse public key",
+		"-machine-shape cannot be empty",
+	} {
+		if strings.Contains(stderr, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *GCE) createInstance(ctx context.Context) error {
 	taskID := os.Getenv("SWARMING_TASK_ID")
 	if taskID == "" {
-		return errors.New("task did not specify SWARMING_TASK_ID")
+		return retry.Fatal(errors.New("task did not specify SWARMING_TASK_ID"))
 	}
 
 	invocation := []string{
@@ -667,25 +773,33 @@ func (g *GCE) createInstance() error {
 	}
 
 	logger.Infof(g.loggerCtx, "GCE Mediator client command: %s", invocation)
-	cmd := exec.Command(invocation[0], invocation[1:]...)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	cmd.Stderr = os.Stderr
+	cmd := g.commandContext(ctx, invocation[0], invocation[1:]...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
 
-	if err := cmd.Start(); err != nil {
+	if err := cmd.Run(); err != nil {
+		ctxCanceled := ctx.Err() != nil
+		err = wrapContextErr(ctx, err)
+		errMsg := strings.TrimSpace(stderr.String())
+		if errMsg != "" {
+			err = fmt.Errorf("gcem_client create-instance failed: %w: %s", err, errMsg)
+		} else {
+			err = fmt.Errorf("gcem_client create-instance failed: %w", err)
+		}
+		if !ctxCanceled && isPermanentCreateInstanceError(errMsg) {
+			return retry.Fatal(err)
+		}
 		return err
 	}
+
 	var res createInstanceRes
-	if err := json.NewDecoder(stdout).Decode(&res); err != nil {
-		return err
-	}
-	if err := cmd.Wait(); err != nil {
-		return err
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		return fmt.Errorf("failed to decode gcem_client create-instance output: %w", err)
 	}
 	g.config.InstanceName = res.InstanceName
 	g.config.Zone = res.Zone
+	g.createdMachineShape = res.MachineShape
 	return nil
 }
 
