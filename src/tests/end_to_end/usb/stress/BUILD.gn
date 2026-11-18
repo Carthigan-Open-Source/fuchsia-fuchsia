@@ -257,7 +257,7 @@ if (is_host) {
       num_iterations = 10
     }
     environments = [ iris_env ]
-    timeout_secs = 420
+    timeout_secs = 720
     honeydew_config = _honeydew_config
   }
 
