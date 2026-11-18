@@ -396,6 +396,13 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
+            "path": "src/sysmem/format_costs/video_decoder_nv12/BUILD.bazel",
+            "targets": [
+                "video_decoder_nv12"
+            ]
+        },
+        {
+            "bug": "https://fxbug.dev/584376026",
             "path": "src/testing/end_to_end/honeydew/honeydew/affordances/ui/screenshot/tests/unit_tests/resources/BUILD.bazel",
             "targets": [
                 "resources"
