@@ -445,9 +445,9 @@ void update_cwd_path(fdio_internal::PathBuffer& fdio_cwd_path, const char* path)
       // remove the current trailing path segment from cwd
       if (x == fdio_cwd_path.data()) {
         // but never remove the first /
-        fdio_cwd_path[1] = 0;
+        fdio_cwd_path.Resize(1);
       } else {
-        x[0] = 0;
+        fdio_cwd_path.Resize(x - fdio_cwd_path.data());
       }
       continue;
     }
