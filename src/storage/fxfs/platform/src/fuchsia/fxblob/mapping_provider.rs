@@ -418,6 +418,9 @@ mod tests {
             let cmd1_raw = receiver.peek().expect("peek failed");
             let cmd1 = MappingCommand::try_from(*cmd1_raw).expect("try_from failed");
 
+            let data_extents_container = Extents::try_new(&data_extents, 0).unwrap();
+            let merkle_extents_container = Extents::try_new(&merkle_extents, 0).unwrap();
+
             let (cmd1_offset, cmd1_extent_count, cmd1_metadata_count) = match cmd1 {
                 MappingCommand::Mappings {
                     key,
@@ -429,8 +432,8 @@ mod tests {
                     encrypted,
                 } => {
                     assert_eq!(key, 1);
-                    assert_eq!(extent_count, data_extents.len() as u32);
-                    assert_eq!(metadata_count, merkle_extents.len() as u32);
+                    assert_eq!(extent_count, data_extents_container.len() as u32);
+                    assert_eq!(metadata_count, merkle_extents_container.len() as u32);
                     assert!(!encrypted);
                     (offset, extent_count, metadata_count)
                 }
@@ -441,8 +444,6 @@ mod tests {
             let total_extents = cmd1_extent_count + cmd1_metadata_count;
             let buffer = cmd1_raw.payload_slice(cmd1_offset, total_extents * 8).to_vec();
 
-            let data_extents_container = Extents::try_new(&data_extents, 0).unwrap();
-            let merkle_extents_container = Extents::try_new(&merkle_extents, 0).unwrap();
             let mut expected_payload = Vec::new();
             for val in Extents::encode_extents(&data_extents_container)
                 .chain(Extents::encode_extents(&merkle_extents_container))

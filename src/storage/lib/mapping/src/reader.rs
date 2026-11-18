@@ -724,6 +724,7 @@ pub(crate) mod tests {
             ControlFlow::Continue(())
         });
 
+        assert_eq!(service.read_count(), 2);
         assert!(completed.load(Ordering::Relaxed));
     }
 
@@ -1153,9 +1154,9 @@ pub(crate) mod tests {
 
     #[test]
     fn test_read_aligned_range_extent_beyond_actual_end_break() {
-        let inner = FakeBlockService::new_with_cap(vec![0u8; 8192], Some(4096));
+        let inner = FakeBlockService::new_with_cap(vec![0u8; 12288], Some(4096));
         let mappings = Extents::try_new(
-            [Extent::new(0..4096, Some(0)), Extent::new(4096..8192, Some(4096))],
+            [Extent::new(0..4096, Some(0)), Extent::new(4096..8192, Some(8192))],
             0,
         )
         .unwrap();
@@ -1183,6 +1184,7 @@ pub(crate) mod tests {
             0,
         )
         .unwrap();
+        assert_eq!(mappings.len(), 1);
 
         let count = Arc::new(AtomicUsize::new(0));
         let count_clone = count.clone();
@@ -1200,6 +1202,7 @@ pub(crate) mod tests {
         });
 
         assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(service.read_count(), 1);
         assert!(completed.load(Ordering::Relaxed));
     }
 
