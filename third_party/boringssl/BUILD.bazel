@@ -4,6 +4,7 @@
 
 load("@rules_cc//cc:defs.bzl", "cc_import", "cc_library", "cc_shared_library")
 load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/rules/cc:shared_library.bzl", "shared_library_gn_outputs")
 load(
     ":BUILD.generated.bzl",
     "crypto_headers",
@@ -225,6 +226,14 @@ cc_import(
     shared_library = ":_crypto_shared_lib",
     visibility = ["//:__subpackages__"],
     deps = [":crypto-headers"],
+)
+
+# Exposes the Bazel-built libcrypto.so outputs for import into GN.
+# See //build/bazel/bazel_shared_library.gni.
+shared_library_gn_outputs(
+    name = "crypto_gn_outputs",
+    shared_library = ":_crypto_shared_lib",
+    target_compatible_with = ["@platforms//os:fuchsia"],
 )
 # LINT.ThenChange(BUILD.gn:crypto_targets)
 

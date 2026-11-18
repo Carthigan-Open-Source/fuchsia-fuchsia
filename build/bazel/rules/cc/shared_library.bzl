@@ -18,6 +18,7 @@ visibility([
     "//build/bazel/rules/idk/...",
     "//src/devices/lib/driver/...",
     "//src/zircon/lib/zircon/...",
+    "//third_party/boringssl/...",
 ])
 
 def _to_clang_cpu(cpu):
