@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <net/ethernet.h>
+#include <net/if.h>
 #include <netinet/icmp6.h>
 #include <netinet/in.h>
 #include <netinet/ip_icmp.h>
@@ -3249,6 +3250,251 @@ TEST(SocketTest, SockoptHugeOptlen) {
                 SyscallSucceeds());
     EXPECT_EQ(actual_len, sizeof(actual));
     EXPECT_EQ(actual, kExpected);
+  }
+}
+
+void CheckSendtoAndSendmsgTooLarge(int fd, const struct sockaddr* addr, socklen_t addr_len,
+                                   void* fault_buf, size_t too_large_len) {
+  ASSERT_THAT(sendto(fd, fault_buf, too_large_len, 0, addr, addr_len),
+              SyscallFailsWithErrno(EMSGSIZE));
+
+  struct iovec iov[2] = {
+      {.iov_base = fault_buf, .iov_len = too_large_len / 2},
+      {.iov_base = fault_buf, .iov_len = too_large_len - (too_large_len / 2)},
+  };
+  struct msghdr msg = {};
+  msg.msg_name = const_cast<struct sockaddr*>(addr);
+  msg.msg_namelen = addr_len;
+  msg.msg_iov = iov;
+  msg.msg_iovlen = 2;
+  ASSERT_THAT(sendmsg(fd, &msg, 0), SyscallFailsWithErrno(EMSGSIZE));
+}
+
+void CheckDatagramPayloadTooLarge(int domain, int protocol, const struct sockaddr* addr,
+                                  socklen_t addr_len, void* fault_buf, size_t too_large_len) {
+  fbl::unique_fd fd(socket(domain, SOCK_DGRAM, protocol));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  ASSERT_NO_FATAL_FAILURE(
+      CheckSendtoAndSendmsgTooLarge(fd.get(), addr, addr_len, fault_buf, too_large_len));
+
+  ASSERT_THAT(connect(fd.get(), addr, addr_len), SyscallSucceeds());
+  ASSERT_THAT(send(fd.get(), fault_buf, too_large_len, 0), SyscallFailsWithErrno(EMSGSIZE));
+  ASSERT_THAT(write(fd.get(), fault_buf, too_large_len), SyscallFailsWithErrno(EMSGSIZE));
+}
+
+TEST(SocketTest, UdpPayloadTooLargeRejectsBeforeFault) {
+  constexpr size_t kMaxIpPayloadLen = std::numeric_limits<uint16_t>::max();
+  constexpr size_t kTooLargeLen = kMaxIpPayloadLen + size_t{1};
+  void* fault_buf = mmap(nullptr, kTooLargeLen, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(fault_buf, MAP_FAILED) << strerror(errno);
+  auto unmap = fit::defer([&] { munmap(fault_buf, kTooLargeLen); });
+
+  sockaddr_in addr4 = {
+      .sin_family = AF_INET,
+      .sin_port = htons(12345),
+      .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)},
+  };
+  sockaddr_in6 addr6 = {
+      .sin6_family = AF_INET6,
+      .sin6_port = htons(12345),
+      .sin6_addr = IN6ADDR_LOOPBACK_INIT,
+  };
+  struct {
+    int domain;
+    const sockaddr* addr;
+    socklen_t addr_len;
+    size_t max_payload;
+  } udp_cases[] = {
+      // Max IPv4 UDP payload: 65535 - 20 (IPv4) - 8 (UDP) = 65507.
+      {
+          .domain = AF_INET,
+          .addr = reinterpret_cast<const sockaddr*>(&addr4),
+          .addr_len = sizeof(addr4),
+          .max_payload = 65507,
+      },
+      // Max IPv6 UDP payload: 65535 - 8 (UDP) = 65527 (Payload Length excludes the 40B IPv6
+      // header).
+      {
+          .domain = AF_INET6,
+          .addr = reinterpret_cast<const sockaddr*>(&addr6),
+          .addr_len = sizeof(addr6),
+          .max_payload = 65527,
+      },
+  };
+  for (const auto& c : udp_cases) {
+    SCOPED_TRACE(c.domain);
+    fbl::unique_fd fd(socket(c.domain, SOCK_DGRAM, IPPROTO_UDP));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    EXPECT_THAT(sendto(fd.get(), fault_buf, c.max_payload, 0, c.addr, c.addr_len),
+                SyscallFailsWithErrno(EFAULT));
+
+    EXPECT_THAT(sendto(fd.get(), fault_buf, kMaxIpPayloadLen, 0, c.addr, c.addr_len),
+                SyscallFailsWithErrno(EMSGSIZE));
+    EXPECT_THAT(sendto(fd.get(), fault_buf, kTooLargeLen, 0, c.addr, c.addr_len),
+                SyscallFailsWithErrno(EMSGSIZE));
+
+    // Also verify default protocol `0` resolves to UDP for the pre-check.
+    fbl::unique_fd default_proto_fd(socket(c.domain, SOCK_DGRAM, 0));
+    ASSERT_TRUE(default_proto_fd.is_valid()) << strerror(errno);
+    EXPECT_THAT(sendto(default_proto_fd.get(), fault_buf, c.max_payload + 1, 0, c.addr, c.addr_len),
+                SyscallFailsWithErrno(EMSGSIZE));
+    default_proto_fd.reset();
+    fd.reset();
+
+    CheckDatagramPayloadTooLarge(c.domain, IPPROTO_UDP, c.addr, c.addr_len, fault_buf,
+                                 c.max_payload + 1);
+  }
+}
+
+TEST(SocketTest, PingPayloadTooLargeRejectsBeforeFault) {
+  constexpr size_t kMaxPingPrecheckLen = std::numeric_limits<uint16_t>::max();
+  constexpr size_t kTooLargeLen = kMaxPingPrecheckLen + size_t{1};
+  void* fault_buf = mmap(nullptr, kTooLargeLen, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(fault_buf, MAP_FAILED) << strerror(errno);
+  auto unmap = fit::defer([&] { munmap(fault_buf, kTooLargeLen); });
+
+  IcmpPingGidOverride gid_range;
+  if (gid_range.can_override()) {
+    gid_t gid = getegid();
+    gid_range.Set(gid, gid);
+  } else if (test_helper::IsStarnix()) {
+    FAIL() << "Expected writable " << IcmpPingGidOverride::FILE_NAME << " on Starnix";
+  }
+
+  sockaddr_in addr4 = {
+      .sin_family = AF_INET,
+      .sin_port = 0,
+      .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)},
+  };
+  sockaddr_in6 addr6 = {
+      .sin6_family = AF_INET6,
+      .sin6_port = 0,
+      .sin6_addr = IN6ADDR_LOOPBACK_INIT,
+  };
+  struct {
+    int domain;
+    int protocol;
+    const sockaddr* addr;
+    socklen_t addr_len;
+  } icmp_cases[] = {
+      {
+          .domain = AF_INET,
+          .protocol = IPPROTO_ICMP,
+          .addr = reinterpret_cast<const sockaddr*>(&addr4),
+          .addr_len = sizeof(addr4),
+      },
+      {
+          .domain = AF_INET6,
+          .protocol = IPPROTO_ICMPV6,
+          .addr = reinterpret_cast<const sockaddr*>(&addr6),
+          .addr_len = sizeof(addr6),
+      },
+  };
+  size_t tested_icmp = 0;
+  for (const auto& c : icmp_cases) {
+    SCOPED_TRACE(c.domain);
+    fbl::unique_fd probe(socket(c.domain, SOCK_DGRAM, c.protocol));
+    if (!test_helper::IsStarnix() && !probe.is_valid() &&
+        (errno == EACCES || errno == EPERM || errno == EPROTONOSUPPORT)) {
+      continue;
+    }
+    ASSERT_TRUE(probe.is_valid()) << strerror(errno);
+    ++tested_icmp;
+
+    // Both Linux `ping_common_sendmsg()` and Starnix pre-check `len > 0xFFFF`
+    // before reading the user buffer, so `0xFFFF` faults before returning.
+    EXPECT_THAT(sendto(probe.get(), fault_buf, kMaxPingPrecheckLen, 0, c.addr, c.addr_len),
+                SyscallFailsWithErrno(EFAULT));
+    probe.reset();
+
+    CheckDatagramPayloadTooLarge(c.domain, c.protocol, c.addr, c.addr_len, fault_buf, kTooLargeLen);
+  }
+  if (tested_icmp == 0) {
+    GTEST_SKIP() << "ICMP ping sockets are not permitted in this environment";
+  }
+}
+
+TEST(SocketTest, RawPayloadTooLargeRejectsBeforeFault) {
+  if (!test_helper::HasCapability(CAP_NET_RAW)) {
+    GTEST_SKIP() << "Need CAP_NET_RAW to test SOCK_RAW sockets";
+  }
+
+  constexpr size_t kMaxRawPrecheckLen = std::numeric_limits<uint16_t>::max();
+  constexpr size_t kTooLargeLen = kMaxRawPrecheckLen + size_t{1};
+  void* fault_buf = mmap(nullptr, kTooLargeLen, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(fault_buf, MAP_FAILED) << strerror(errno);
+  auto unmap = fit::defer([&] { munmap(fault_buf, kTooLargeLen); });
+
+  sockaddr_in addr4 = {
+      .sin_family = AF_INET,
+      .sin_port = 0,
+      .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)},
+  };
+  sockaddr_in6 addr6 = {
+      .sin6_family = AF_INET6,
+      .sin6_port = 0,
+      .sin6_addr = IN6ADDR_LOOPBACK_INIT,
+  };
+  struct {
+    int domain;
+    const sockaddr* addr;
+    socklen_t addr_len;
+    size_t max_payload;
+  } raw_cases[] = {
+      {
+          .domain = AF_INET,
+          .addr = reinterpret_cast<const sockaddr*>(&addr4),
+          .addr_len = sizeof(addr4),
+          // Without IP_HDRINCL, kernel adds a 20-byte IPv4 header: 65535 - 20 = 65515.
+          .max_payload = kMaxRawPrecheckLen - 20,
+      },
+      {
+          .domain = AF_INET6,
+          .addr = reinterpret_cast<const sockaddr*>(&addr6),
+          .addr_len = sizeof(addr6),
+          .max_payload = kMaxRawPrecheckLen,
+      },
+  };
+  for (const auto& c : raw_cases) {
+    SCOPED_TRACE(c.domain);
+    fbl::unique_fd fd(socket(c.domain, SOCK_RAW, IPPROTO_UDP));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    EXPECT_THAT(sendto(fd.get(), fault_buf, c.max_payload, 0, c.addr, c.addr_len),
+                SyscallFailsWithErrno(EFAULT));
+    CheckSendtoAndSendmsgTooLarge(fd.get(), c.addr, c.addr_len, fault_buf, kTooLargeLen);
+  }
+}
+
+TEST(SocketTest, PacketPayloadTooLargeRejectsBeforeFault) {
+  if (!test_helper::HasCapability(CAP_NET_RAW)) {
+    GTEST_SKIP() << "Need CAP_NET_RAW to test AF_PACKET sockets";
+  }
+
+  unsigned int lo_index = if_nametoindex("lo");
+  ASSERT_NE(lo_index, 0u) << strerror(errno);
+
+  // Larger than both Zircon channel limit (64 KiB) and Linux loopback MTU + L2 header.
+  constexpr size_t kTooLargeLen = size_t{128} * 1024;
+  void* fault_buf = mmap(nullptr, kTooLargeLen, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(fault_buf, MAP_FAILED) << strerror(errno);
+  auto unmap = fit::defer([&] { munmap(fault_buf, kTooLargeLen); });
+
+  sockaddr_ll addr = {
+      .sll_family = AF_PACKET,
+      .sll_protocol = htons(ETH_P_IP),
+      .sll_ifindex = static_cast<int>(lo_index),
+  };
+
+  for (int type : {SOCK_RAW, SOCK_DGRAM}) {
+    SCOPED_TRACE(type);
+    fbl::unique_fd fd(socket(AF_PACKET, type, 0));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    CheckSendtoAndSendmsgTooLarge(fd.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr),
+                                  fault_buf, kTooLargeLen);
   }
 }
 

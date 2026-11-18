@@ -602,10 +602,6 @@
                 "PingSockets/Fixture.Bind/ICMPv6_socket_V6Multicast",
                 "PingSockets/Fixture.Bind/ICMPv6_socket_V6MulticastInterfaceLocalAllNodes",
 
-                // TODO(https://fxbug.dev/572921953): Check ping payload size limit before faulting user buffer.
-                "IP/PingSocketPayloadTest.PayloadTooLarge/0",
-                "IP/PingSocketPayloadTest.PayloadTooLarge/1",
-
                 // pivot_root_test
                 "PivotRootTest.LockedNewRootFails",
                 "PivotRootTest.OldRootUnlocked",

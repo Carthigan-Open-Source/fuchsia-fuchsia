@@ -223,9 +223,44 @@ impl ZxioBackedSocket {
             None => vec![],
         };
 
+        // Pre-validate maximum message payload sizes before running eBPF hooks
+        // or copying user memory into zxio/kernel buffers.
+        const IPV4_HEADER_LEN: usize = 20;
+        const UDP_HEADER_LEN: usize = 8;
+        let max_payload_len = match (socket.domain, socket.socket_type, socket.protocol) {
+            // Standard IPv4 UDP payloads cannot exceed 65535 - 20 (IPv4) - 8
+            // (UDP) = 65507 bytes. Starnix/Netstack3 do not support UDP GSO.
+            (SocketDomain::Inet, SocketType::Datagram, SocketProtocol::UDP) => {
+                Some(u16::MAX as usize - IPV4_HEADER_LEN - UDP_HEADER_LEN)
+            }
+            // Standard IPv6 UDP payloads cannot exceed 65535 - 8 (UDP) = 65527
+            // bytes (IPv6 Payload Length excludes the 40-byte IPv6 header).
+            // Starnix/Netstack3 do not support RFC 2675 jumbograms or UDP GSO.
+            (SocketDomain::Inet6, SocketType::Datagram, SocketProtocol::UDP) => {
+                Some(u16::MAX as usize - UDP_HEADER_LEN)
+            }
+            // ICMP ping and raw IP sockets reject payloads exceeding `u16::MAX`
+            // (which also cannot fit in FIDL `SendMsg` over a Zircon channel).
+            (
+                SocketDomain::Inet | SocketDomain::Inet6,
+                SocketType::Datagram | SocketType::Raw,
+                _,
+            ) => Some(u16::MAX as usize),
+            // Packet sockets send frames inline via FIDL `SendMsg` over a
+            // Zircon channel, so payloads >= `ZX_CHANNEL_MAX_MSG_BYTES` always
+            // fail with `ZX_ERR_OUT_OF_RANGE` (`EMSGSIZE`).
+            (SocketDomain::Packet, _, _) => Some((zx::sys::ZX_CHANNEL_MAX_MSG_BYTES as usize) - 1),
+            _ => None,
+        };
+        if let Some(max_len) = max_payload_len {
+            if data.available() > max_len {
+                return error!(EMSGSIZE);
+            }
+        }
+
         // Run `CGROUP_UDP[46]_SENDMSG` eBPF programs for `sendto()` and
-        // `sendmsg()` on UDP sockets. Not necessary for `send()` (i.e. when
-        // `addr` is empty).
+        // `sendmsg()` on IPv4/IPv6 datagram sockets. Not necessary for `send()`
+        // (i.e. when `addr` is empty).
         if matches!(
             (socket.domain, socket.socket_type),
             (SocketDomain::Inet | SocketDomain::Inet6, SocketType::Datagram)
