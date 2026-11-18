@@ -162,7 +162,7 @@
          TODO(phosek): repo/bot link about provenance
     -->
     <package name="fuchsia/tools/breakpad/${platform}"
-             version="git_revision:94c818ea27482d8a8d32b0c8de50cbca0270db9a"
+             version="git_revision:350ff60e5e046754e332c22425f27a94720b6e8f"
              platforms="linux-amd64"
              path="prebuilt/third_party/breakpad/{{.OS}}-{{.Arch}}"/>
 
