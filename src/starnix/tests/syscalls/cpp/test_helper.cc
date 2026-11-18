@@ -459,29 +459,50 @@ fit::result<int> WriteSysctl(const std::string &path, std::string_view value) {
 
 }  // namespace
 
-ScopedSysctl::ScopedSysctl(std::string path) : path_(std::move(path)) {
-  auto prev = ReadSysctl(path_);
+fit::result<int, ScopedSysctl> ScopedSysctl::Create(std::string path) {
+  auto prev = ReadSysctl(path);
   if (prev.is_error()) {
-    int err = prev.error_value();
-    ADD_FAILURE() << path_ << ": " << strerror(err);
-    errno = err;
-    return;
+    return prev.take_error();
   }
-  previous_value_ = std::move(prev.value());
-  restore_ = true;
+  ScopedSysctl sysctl;
+  sysctl.path_ = std::move(path);
+  sysctl.previous_value_ = std::move(prev.value());
+  sysctl.restore_ = true;
+  return fit::ok(std::move(sysctl));
 }
 
-ScopedSysctl::ScopedSysctl(std::string path, std::string_view value)
-    : ScopedSysctl(std::move(path)) {
-  if (!restore_) {
+fit::result<int, ScopedSysctl> ScopedSysctl::Create(std::string path, std::string_view value) {
+  auto sysctl = Create(std::move(path));
+  if (sysctl.is_error()) {
+    return sysctl.take_error();
+  }
+  if (auto res = WriteSysctl(sysctl.value().path_, value); res.is_error()) {
+    sysctl.value().restore_ = false;
+    return res.take_error();
+  }
+  return sysctl;
+}
+
+ScopedSysctl::ScopedSysctl(std::string path) {
+  auto res = Create(path);
+  if (res.is_error()) {
+    int err = res.error_value();
+    ADD_FAILURE() << path << ": " << strerror(err);
+    errno = err;
     return;
   }
-  if (auto res = WriteSysctl(path_, value); res.is_error()) {
+  *this = std::move(res.value());
+}
+
+ScopedSysctl::ScopedSysctl(std::string path, std::string_view value) {
+  auto res = Create(path, value);
+  if (res.is_error()) {
     int err = res.error_value();
-    ADD_FAILURE() << path_ << ": " << strerror(err);
+    ADD_FAILURE() << path << ": " << strerror(err);
     errno = err;
-    restore_ = false;
+    return;
   }
+  *this = std::move(res.value());
 }
 
 ScopedSysctl::ScopedSysctl(ScopedSysctl &&other) noexcept

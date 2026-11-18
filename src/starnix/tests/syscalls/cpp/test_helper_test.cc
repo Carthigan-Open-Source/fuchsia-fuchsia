@@ -480,6 +480,37 @@ TEST(TestHelperTest, ScopedSysctlRestoresValueAndPreservesErrno) {
       "No such file or directory");
 }
 
+TEST(TestHelperTest, ScopedSysctlCreateRestoresAndReturnsErrno) {
+  test_helper::ScopedTempFD temp_file;
+  ASSERT_TRUE(temp_file.is_valid());
+  ASSERT_TRUE(files::WriteFile(temp_file.name(), "initial"));
+
+  {
+    auto sysctl = test_helper::ScopedSysctl::Create(temp_file.name(), "updated");
+    ASSERT_THAT(sysctl, SyscallResultIsOk());
+    EXPECT_TRUE(sysctl.value().is_valid());
+    std::string content;
+    ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &content));
+    EXPECT_EQ(content, "updated");
+  }
+
+  std::string restored;
+  ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
+  EXPECT_EQ(restored, "initial");
+
+  {
+    auto save_only = test_helper::ScopedSysctl::Create(temp_file.name());
+    ASSERT_THAT(save_only, SyscallResultIsOk());
+    ASSERT_TRUE(files::WriteFile(temp_file.name(), "modified_later"));
+  }
+
+  ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
+  EXPECT_EQ(restored, "initial");
+
+  auto missing = test_helper::ScopedSysctl::Create("/proc/sys/nonexistent_test_helper_sysctl", "1");
+  EXPECT_THAT(missing, SyscallResultIsErrno(ENOENT));
+}
+
 void DummySignalHandler(int) {}
 void DummySigInfoHandler(int, siginfo_t*, void*) {}
 

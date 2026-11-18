@@ -5,6 +5,8 @@
 #include "third_party/android/platform/bionic/libc/kernel/uapi/linux/bpf.h"
 
 #include <fcntl.h>
+#include <lib/fit/defer.h>
+#include <lib/fit/result.h>
 #include <netinet/in.h>
 #include <sys/epoll.h>
 #include <sys/file.h>
@@ -21,7 +23,9 @@
 #include <atomic>
 #include <climits>
 #include <fstream>
+#include <optional>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <fbl/unique_fd.h>
@@ -32,6 +36,7 @@
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
+#include "third_party/android/platform/bionic/libc/kernel/uapi/linux/btf.h"
 
 #ifndef CAP_PERFMON
 #define CAP_PERFMON 38
@@ -314,6 +319,25 @@ class BpfTestBase : public testing::Test {
     };
     return info.id;
   }
+
+  // Configures `/proc/sys/kernel/unprivileged_bpf_disabled` for `disabled`, returning an RAII
+  // restore guard (empty if already disabled and locked at `1`), or `EPERM` when `!disabled` and
+  // locked at `1`.
+  fit::result<int, test_helper::ScopedSysctl> SetUnprivilegedBpfDisabled(bool disabled) {
+    constexpr char kPath[] = "/proc/sys/kernel/unprivileged_bpf_disabled";
+    auto res = test_helper::ScopedSysctl::Create(kPath, disabled ? "2" : "0");
+    if (res.is_error() && (res.error_value() == EPERM || res.error_value() == EACCES)) {
+      std::ifstream file(kPath);
+      int current_value = 0;
+      if ((file >> current_value) && current_value == 1) {
+        if (disabled) {
+          return fit::ok(test_helper::ScopedSysctl());
+        }
+        return fit::error(EPERM);
+      }
+    }
+    return res;
+  }
 };
 
 // Call fcntl syscall directly. It's used instead of `fcntl()` provided by libc
@@ -369,13 +393,17 @@ class BpfMapTest : public BpfTestBase {
     EXPECT_EQ(map_info.map_flags, 0u);
   }
 
-  void Pin(int fd, const char* pin_path) {
-    unlink(pin_path);
+  int TryPin(int fd, const char* pin_path) {
     bpf_attr attr = {
         .pathname = reinterpret_cast<uintptr_t>(pin_path),
-        .bpf_fd = static_cast<unsigned>(fd),
+        .bpf_fd = static_cast<uint32_t>(fd),
     };
-    ASSERT_EQ(bpf(BPF_OBJ_PIN, &attr), 0) << strerror(errno);
+    return bpf(BPF_OBJ_PIN, &attr);
+  }
+
+  void Pin(int fd, const char* pin_path) {
+    unlink(pin_path);
+    ASSERT_EQ(TryPin(fd, pin_path), 0) << strerror(errno);
   }
 
   fbl::unique_fd BpfLock(fbl::unique_fd fd, short type) {
@@ -1861,12 +1889,6 @@ class BpfMapCapabilityTest
       GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
     }
   }
-
-  void GetUnprivilegedBpfDisabled(int* out_result) {
-    std::ifstream file("/proc/sys/kernel/unprivileged_bpf_disabled");
-    ASSERT_TRUE(file.is_open());
-    ASSERT_TRUE(file >> *out_result);
-  }
 };
 
 TEST_P(BpfMapCapabilityTest, MapCreation) {
@@ -1879,27 +1901,11 @@ TEST_P(BpfMapCapabilityTest, MapCreation) {
     }
   }
 
-  // `unprivileged_bpf_disabled` can be set to 0, 1, or 2. Unprivileged BPF
-  // access is disabled when the value is either 1 or 2, but 1 also prohibits
-  // changing it.
-  int current_unpriv_bpf_disabled = {};
-  ASSERT_NO_FATAL_FAILURE(GetUnprivilegedBpfDisabled(&current_unpriv_bpf_disabled));
-
-  // True if we need to update `unprivileged_bpf_disabled` for this test.
-  bool update_unpriv_bpf_disabled = unpriv_bpf_disabled != (current_unpriv_bpf_disabled != 0);
-
-  // If `unprivileged_bpf_disabled` is 1 then we cannot update it, which means
-  // we may need to skip the test.
-  if (current_unpriv_bpf_disabled == 1 && update_unpriv_bpf_disabled) {
+  auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(unpriv_bpf_disabled);
+  if (unpriv_bpf_disabled_sysctl.is_error() && unpriv_bpf_disabled_sysctl.error_value() == EPERM) {
     GTEST_SKIP() << "/proc/sys/kernel/unprivileged_bpf_disabled is set to 1";
   }
-
-  std::optional<test_helper::ScopedSysctl> unpriv_bpf_disabled_sysctl;
-  if (update_unpriv_bpf_disabled) {
-    unpriv_bpf_disabled_sysctl.emplace("/proc/sys/kernel/unprivileged_bpf_disabled",
-                                       unpriv_bpf_disabled ? "2" : "0");
-    ASSERT_TRUE(unpriv_bpf_disabled_sysctl->is_valid());
-  }
+  ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
 
   // Determine expected success.
   bool cap_bpf_always = (map_type == BPF_MAP_TYPE_LPM_TRIE || map_type == BPF_MAP_TYPE_LRU_HASH ||
@@ -2022,32 +2028,17 @@ class BpfProgramCapabilityTest
       GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
     }
   }
-
-  void GetUnprivilegedBpfDisabled(int* out_result) {
-    std::ifstream file("/proc/sys/kernel/unprivileged_bpf_disabled");
-    ASSERT_TRUE(file.is_open());
-    ASSERT_TRUE(file >> *out_result);
-  }
 };
 
 TEST_P(BpfProgramCapabilityTest, ProgramLoad) {
   auto [prog_type, unpriv_bpf_disabled, has_bpf, has_perfmon, has_net_admin, has_sys_admin] =
       GetParam();
 
-  int current_unpriv_bpf_disabled = {};
-  ASSERT_NO_FATAL_FAILURE(GetUnprivilegedBpfDisabled(&current_unpriv_bpf_disabled));
-
-  bool update_unpriv_bpf_disabled = unpriv_bpf_disabled != (current_unpriv_bpf_disabled != 0);
-  if (current_unpriv_bpf_disabled == 1 && update_unpriv_bpf_disabled) {
+  auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(unpriv_bpf_disabled);
+  if (unpriv_bpf_disabled_sysctl.is_error() && unpriv_bpf_disabled_sysctl.error_value() == EPERM) {
     GTEST_SKIP() << "/proc/sys/kernel/unprivileged_bpf_disabled is set to 1";
   }
-
-  std::optional<test_helper::ScopedSysctl> unpriv_bpf_disabled_sysctl;
-  if (update_unpriv_bpf_disabled) {
-    unpriv_bpf_disabled_sysctl.emplace("/proc/sys/kernel/unprivileged_bpf_disabled",
-                                       unpriv_bpf_disabled ? "2" : "0");
-    ASSERT_TRUE(unpriv_bpf_disabled_sysctl->is_valid());
-  }
+  ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
 
   bool allow_unpriv = !unpriv_bpf_disabled && (prog_type == BPF_PROG_TYPE_SOCKET_FILTER ||
                                                prog_type == BPF_PROG_TYPE_CGROUP_SKB);
@@ -2144,6 +2135,183 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Bool(), ::testing::Bool(), ::testing::Bool(), ::testing::Bool(),
                        ::testing::Bool()),
     BpfProgramCapabilityTestName);
+
+TEST_F(BpfTestBase, ProgRunDoesNotRequireCapabilities) {
+  bpf_insn prog[] = {
+      BPF_MOV_IMM(0, 42),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd prog_fd = LoadProgram(prog, std::size(prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  ASSERT_TRUE(prog_fd.is_valid());
+
+  auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/true);
+  ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
+
+  uint8_t data_in[64] = {};
+  bpf_attr run_attr = {};
+  run_attr.test.prog_fd = static_cast<uint32_t>(prog_fd.get());
+  run_attr.test.data_size_in = sizeof(data_in);
+  run_attr.test.data_in = reinterpret_cast<uint64_t>(data_in);
+
+  // BPF_PROG_TEST_RUN does not require capabilities even when unprivileged_bpf_disabled is set.
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::DropAllCapabilities();
+    EXPECT_THAT(bpf(BPF_PROG_TEST_RUN, &run_attr), SyscallSucceeds());
+    EXPECT_EQ(run_attr.test.retval, 42u);
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST_F(BpfTestBase, BtfLoadRequiresCapBpfOrSysAdmin) {
+  struct MinimalBtf {
+    btf_header header;
+    btf_type ptr_type;
+    char str_section[1];
+  } __attribute__((packed));
+
+  constexpr MinimalBtf kMinimalBtf = {
+      .header =
+          {
+              .magic = BTF_MAGIC,
+              .version = BTF_VERSION,
+              .flags = 0,
+              .hdr_len = sizeof(btf_header),
+              .type_off = 0,
+              .type_len = sizeof(btf_type),
+              .str_off = sizeof(btf_type),
+              .str_len = sizeof(kMinimalBtf.str_section),
+          },
+      .ptr_type =
+          {
+              .name_off = 0,
+              .info = static_cast<uint32_t>(BTF_KIND_PTR) << 24,
+              .type = 0,
+          },
+      .str_section = {'\0'},
+  };
+
+  struct Case {
+    const char* label;
+    bool unpriv_bpf_disabled;
+    std::vector<int> unset_caps;
+    int expected_errno = 0;
+  };
+  test_helper::ForkHelper fork_helper;
+  for (const auto& tc : {
+           Case{
+               .label = "CAP_BPF only", .unpriv_bpf_disabled = true, .unset_caps = {CAP_SYS_ADMIN}},
+           Case{
+               .label = "CAP_SYS_ADMIN only", .unpriv_bpf_disabled = true, .unset_caps = {CAP_BPF}},
+           Case{.label = "neither CAP_BPF nor CAP_SYS_ADMIN",
+                .unpriv_bpf_disabled = false,
+                .unset_caps = {CAP_BPF, CAP_SYS_ADMIN},
+                .expected_errno = EPERM},
+       }) {
+    SCOPED_TRACE(tc.label);
+    auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(tc.unpriv_bpf_disabled);
+    if (unpriv_bpf_disabled_sysctl.is_error()) {
+      ASSERT_FALSE(tc.unpriv_bpf_disabled);
+      ASSERT_EQ(unpriv_bpf_disabled_sysctl.error_value(), EPERM);
+    }
+    fork_helper.RunInForkedProcess([&]() {
+      for (int cap : tc.unset_caps) {
+        test_helper::UnsetCapabilityEffective(cap);
+      }
+      bpf_attr attr = {};
+      attr.btf = reinterpret_cast<uint64_t>(&kMinimalBtf);
+      attr.btf_size = sizeof(kMinimalBtf);
+      fbl::unique_fd fd(bpf(BPF_BTF_LOAD, &attr));
+      if (tc.expected_errno == 0) {
+        EXPECT_THAT(fd.get(), SyscallSucceeds());
+      } else {
+        EXPECT_THAT(fd.get(), SyscallFailsWithErrno(tc.expected_errno));
+      }
+    });
+    EXPECT_TRUE(fork_helper.WaitForChildren());
+  }
+}
+
+TEST_F(BpfMapTest, UnprivilegedMapOpsIgnoreUnprivilegedBpfDisabled) {
+  auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/true);
+  ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
+
+  fbl::unique_fd freeze_map_fd = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), sizeof(int), 1);
+  ASSERT_TRUE(freeze_map_fd.is_valid());
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::DropAllCapabilities();
+
+    int key = 1;
+    int val = 100;
+    bpf_attr update_attr = {
+        .map_fd = static_cast<uint32_t>(map_fd()),
+        .key = reinterpret_cast<uint64_t>(&key),
+        .value = reinterpret_cast<uint64_t>(&val),
+    };
+    EXPECT_THAT(bpf(BPF_MAP_UPDATE_ELEM, &update_attr), SyscallSucceeds());
+
+    int out_val = 0;
+    bpf_attr lookup_attr = {
+        .map_fd = static_cast<uint32_t>(map_fd()),
+        .key = reinterpret_cast<uint64_t>(&key),
+        .value = reinterpret_cast<uint64_t>(&out_val),
+    };
+    EXPECT_THAT(bpf(BPF_MAP_LOOKUP_ELEM, &lookup_attr), SyscallSucceeds());
+    EXPECT_EQ(out_val, 100);
+
+    int next_key = 0;
+    bpf_attr next_key_attr = {
+        .map_fd = static_cast<uint32_t>(map_fd()),
+        .next_key = reinterpret_cast<uint64_t>(&next_key),
+    };
+    EXPECT_THAT(bpf(BPF_MAP_GET_NEXT_KEY, &next_key_attr), SyscallSucceeds());
+    EXPECT_EQ(next_key, 1);
+
+    bpf_attr delete_attr = {
+        .map_fd = static_cast<uint32_t>(map_fd()),
+        .key = reinterpret_cast<uint64_t>(&key),
+    };
+    EXPECT_THAT(bpf(BPF_MAP_DELETE_ELEM, &delete_attr), SyscallSucceeds());
+
+    bpf_attr freeze_attr = {.map_fd = static_cast<uint32_t>(freeze_map_fd.get())};
+    EXPECT_THAT(bpf(BPF_MAP_FREEZE, &freeze_attr), SyscallSucceeds());
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST_F(BpfMapTest, UnprivilegedObjOpsIgnoreUnprivilegedBpfDisabled) {
+  constexpr char kPinPath[] = "/sys/fs/bpf/unpriv_pin_test";
+
+  bpf_insn prog_insns[] = {
+      BPF_MOV_IMM(0, 1),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd prog_fd =
+      LoadProgram(prog_insns, std::size(prog_insns), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  ASSERT_TRUE(prog_fd.is_valid());
+
+  auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/true);
+  ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
+
+  unlink(kPinPath);
+  auto cleanup_pin = fit::defer([&]() { unlink(kPinPath); });
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::UnsetCapabilityEffective(CAP_BPF);
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+
+    EXPECT_THAT(BpfGetMapId(map_fd()), SyscallSucceeds());
+    EXPECT_THAT(BpfGetProgId(prog_fd.get()), SyscallSucceeds());
+    EXPECT_THAT(TryPin(array_fd(), kPinPath), SyscallSucceeds());
+
+    fbl::unique_fd get_fd = BpfFdGet(kPinPath, 0);
+    EXPECT_THAT(get_fd.get(), SyscallSucceeds());
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+}
 
 class BpfCgroupTest : public BpfTestBase {
  protected:
@@ -2516,7 +2684,23 @@ TEST_F(BpfCgroupTest, CgroupSkbAttachRequiresNetAdmin) {
     ASSERT_TRUE(fork_helper.WaitForChildren());
   }
 
+  {
+    SCOPED_TRACE("Without CAP_SYS_ADMIN and CAP_BPF, unpriv_disabled");
+    auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/true);
+    ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
+
+    fork_helper.RunInForkedProcess([&]() {
+      test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+      test_helper::UnsetCapabilityEffective(CAP_BPF);
+      AttachToRootCgroup(BPF_CGROUP_INET_INGRESS, prog.get());
+      DetachFromRootCgroup(BPF_CGROUP_INET_INGRESS);
+    });
+    ASSERT_TRUE(fork_helper.WaitForChildren());
+  }
+
   SCOPED_TRACE("Without CAP_SYS_ADMIN and CAP_NET_ADMIN");
+  AttachToRootCgroup(BPF_CGROUP_INET_INGRESS, prog.get());
+  auto detach_on_exit = fit::defer([&]() { TryDetachFromRootCgroup(BPF_CGROUP_INET_INGRESS); });
   fork_helper.RunInForkedProcess([&]() {
     test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
     test_helper::UnsetCapabilityEffective(CAP_NET_ADMIN);
@@ -2526,6 +2710,9 @@ TEST_F(BpfCgroupTest, CgroupSkbAttachRequiresNetAdmin) {
     if (version_at_least_6_9) {
       EXPECT_EQ(errno, EPERM);
     }
+
+    test_helper::DropAllCapabilities();
+    EXPECT_THAT(TryDetachFromRootCgroup(BPF_CGROUP_INET_INGRESS), SyscallSucceeds());
   });
   ASSERT_TRUE(fork_helper.WaitForChildren());
 }
@@ -2691,8 +2878,18 @@ TEST_F(BpfCgroupTest, QueryProg) {
   ASSERT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallSucceeds());
   EXPECT_EQ(attr.query.prog_cnt, 1u);
 
-  // Querying without CAP_NET_ADMIN fails with EPERM.
+  // Querying succeeds with CAP_NET_ADMIN alone (without CAP_BPF or CAP_SYS_ADMIN).
   test_helper::ForkHelper fork_helper;
+  attr.query.prog_cnt = 0;
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::UnsetCapabilityEffective(CAP_BPF);
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    EXPECT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallSucceeds());
+    EXPECT_EQ(attr.query.prog_cnt, 1u);
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+
+  // Querying without CAP_NET_ADMIN fails with EPERM.
   fork_helper.RunInForkedProcess([&]() {
     test_helper::UnsetCapabilityEffective(CAP_NET_ADMIN);
     EXPECT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallFailsWithErrno(EPERM));

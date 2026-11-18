@@ -245,6 +245,12 @@ class ScopedSysctl {
   // previous value.
   static ScopedSysctl PerfEventParanoid(int value);
 
+  // Reads and saves the current contents of `path` without modifying it.
+  static fit::result<int, ScopedSysctl> Create(std::string path);
+
+  // Saves the current contents of `path` and writes `value`.
+  static fit::result<int, ScopedSysctl> Create(std::string path, std::string_view value);
+
   ScopedSysctl() = default;
   explicit ScopedSysctl(std::string path);
   ScopedSysctl(std::string path, std::string_view value);

@@ -6,6 +6,7 @@
 #![allow(non_upper_case_globals)]
 
 use crate::bpf::attachments::{BpfAttachAttr, bpf_prog_attach, bpf_prog_detach};
+use crate::bpf::check_cap_or_sys_admin;
 use crate::bpf::fs::{BpfFsDir, BpfHandle, get_bpf_object, resolve_pinned_bpf_object};
 use crate::bpf::map::{self, BpfMap, BpfMapHandle};
 use crate::bpf::program::{Program, ProgramInfo, bpf_prog_run};
@@ -20,7 +21,7 @@ use smallvec::smallvec;
 use starnix_logging::{log_error, log_trace, log_warn, track_stub};
 use starnix_syscalls::{SUCCESS, SyscallResult};
 use starnix_types::user_buffer::UserBuffer;
-use starnix_uapi::auth::{CAP_NET_ADMIN, CAP_SYS_ADMIN};
+use starnix_uapi::auth::{CAP_BPF, CAP_NET_ADMIN, CAP_SYS_ADMIN};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
@@ -157,9 +158,6 @@ pub fn sys_bpf(
     attr_addr: UserAddress,
     attr_size: u32,
 ) -> Result<SyscallResult, Errno> {
-    // TODO: https://fxbug.dev/322874504 - Allow containers to configure the kernel's initial
-    // "unprivileged_bpf_disabled" setting, and apply capability checks appropriately.
-
     // The best available documentation on the various BPF commands is at
     // https://www.kernel.org/doc/html/latest/userspace-api/ebpf/syscall.html.
     // Comments on commands are copied from there.
@@ -526,6 +524,7 @@ pub fn sys_bpf(
             let btf_attr: bpf_attr__bindgen_ty_12 = read_attr(current_task, attr_addr, attr_size)?;
             log_trace!("BPF_BTF_LOAD {:?}", btf_attr);
             security::check_bpf_access(current_task, cmd, &btf_attr, attr_size)?;
+            check_cap_or_sys_admin(current_task, CAP_BPF)?;
             let data = current_task
                 .read_memory_to_vec(UserAddress::from(btf_attr.btf), btf_attr.btf_size as usize)?;
             install_bpf_fd(current_task, BpfTypeFormat { data })
@@ -533,6 +532,7 @@ pub fn sys_bpf(
         bpf_cmd_BPF_PROG_DETACH => {
             let attach_attr: BpfAttachAttr = read_attr(current_task, attr_addr, attr_size)?;
             security::check_bpf_access(current_task, cmd, &attach_attr, attr_size)?;
+            // Linux gates cgroup BPF_PROG_DETACH on the BPF LSM hook rather than CAP_NET_ADMIN.
             bpf_prog_detach(current_task, attach_attr)
         }
         bpf_cmd_BPF_PROG_RUN => {
@@ -540,6 +540,7 @@ pub fn sys_bpf(
                 read_attr(current_task, attr_addr, attr_size)?;
             log_trace!("BPF_PROG_RUN {:?}", run_attr);
             security::check_bpf_access(current_task, cmd, &run_attr, attr_size)?;
+            // Capabilities are enforced when loading programs, not in BPF_PROG_RUN, matching Linux.
             let bpf_fd = FdNumber::from_raw(run_attr.prog_fd as i32);
             let object = get_bpf_object(current_task, bpf_fd)?;
             let program = object.as_program()?;
