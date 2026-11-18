@@ -30,6 +30,8 @@ source_set("common_srcs") {
   sources = [
     "board-resources.cc",
     "board-resources.h",
+    "capture-image-info.cc",
+    "capture-image-info.h",
     "capture.cc",
     "capture.h",
     "clock-regs.cc",

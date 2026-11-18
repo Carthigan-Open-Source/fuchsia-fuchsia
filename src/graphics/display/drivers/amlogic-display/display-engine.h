@@ -21,9 +21,9 @@
 #include <span>
 
 #include <fbl/auto_lock.h>
-#include <fbl/intrusive_single_list.h>
 #include <fbl/mutex.h>
 
+#include "src/graphics/display/drivers/amlogic-display/capture-image-info.h"
 #include "src/graphics/display/drivers/amlogic-display/capture.h"
 #include "src/graphics/display/drivers/amlogic-display/common.h"
 #include "src/graphics/display/drivers/amlogic-display/hot-plug-detection.h"
@@ -241,9 +241,10 @@ class DisplayEngine final : public display::DisplayEngineInterface {
   // Emits engine events over the EngineListener interface.
   display::DisplayEngineEventsInterface& engine_events_ __TA_GUARDED(display_mutex_);
 
-  // Points to the next capture target image to capture displayed contents into.
-  // Stores nullptr if capture is not going to be performed.
-  ImageInfo* current_capture_target_image_ __TA_GUARDED(capture_mutex_) = nullptr;
+  // The ID of the active capture target image, or `kInvalidDriverCaptureImageId`
+  // if capture is not currently in progress.
+  display::DriverCaptureImageId current_capture_target_image_id_ __TA_GUARDED(capture_mutex_) =
+      display::kInvalidDriverCaptureImageId;
 
   // Imported sysmem buffer collections.
   std::unordered_map<display::DriverBufferCollectionId,
@@ -254,7 +255,12 @@ class DisplayEngine final : public display::DisplayEngineInterface {
   ImageInfo::HashTable imported_images_ __TA_GUARDED(image_mutex_);
   display::DriverImageId next_imported_image_id_ __TA_GUARDED(image_mutex_) =
       display::DriverImageId(1);
-  fbl::SinglyLinkedList<std::unique_ptr<ImageInfo>> imported_captures_ __TA_GUARDED(capture_mutex_);
+
+  CaptureImageInfo::HashTable imported_captures_ __TA_GUARDED(capture_mutex_);
+  // Capture image IDs start far above display image IDs so the two namespaces
+  // are easy to tell apart in logs and debuggers.
+  display::DriverCaptureImageId next_imported_capture_image_id_ __TA_GUARDED(capture_mutex_) =
+      display::DriverCaptureImageId(1'000'000'001);
 
   // Monitoring. We create a named "amlogic-display" node to allow for easier filtering
   // of inspect tree when defining selectors and metrics.
