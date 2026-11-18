@@ -1916,16 +1916,35 @@ def check_bazel_shared_to_static_substitutions(pkg, old_targets, reported_pairs)
             shared_to_static_remedy(pkg, gn_lbl, gn_info["tmpl"], [bz_lbl]),
         )
 
+    old_all_deps = set()
     old_shared_deps = {}
     for ot in old_targets.values():
         for d_set in gn_deps(ot, pkg).values():
             for lbl in d_set:
+                old_all_deps.add(lbl)
                 gi, _ = resolve(lbl)
                 if gi and gi["tmpl"] in SHARED_LIB_TEMPLATES:
                     old_shared_deps[lbl] = gi
     if not old_shared_deps:
         return
     bz_clean = gn_code(bz_text)
+    # Collect direct (non-path_overwrite) BUILD.bazel labels and surviving BUILD.gn
+    # labels so pre-existing sibling static libraries are not mistaken for shared_library
+    # substitutions when the shared_library dependency itself is still preserved.
+    bz_direct_labels = set()
+    for raw_ln, clean_ln in zip(bz_text.splitlines(), bz_clean.splitlines()):
+        if ow_re.match(raw_ln):
+            continue
+        for s_lit in GN_STRING.findall(clean_ln):
+            norm_s = normalize(s_lit, pkg)
+            if norm_s:
+                bz_direct_labels.add(norm_s)
+    after_gn_txt = new_text(f"{pkg}/BUILD.gn")
+    retained_gn_deps = set()
+    if after_gn_txt:
+        for nt in gn_targets(after_gn_txt, pkg=pkg, version="new").values():
+            for d_set in gn_deps(nt, pkg).values():
+                retained_gn_deps.update(d_set)
     for lineno, (raw_line, clean_line) in enumerate(
         zip(bz_text.splitlines(), bz_clean.splitlines()), 1
     ):
@@ -1941,6 +1960,10 @@ def check_bazel_shared_to_static_substitutions(pkg, old_targets, reported_pairs)
             for gn_lbl, gn_info in sorted(old_shared_deps.items()):
                 gn_pkg, gn_name = split(gn_lbl)
                 if gn_pkg != dep_pkg or gn_name == bz_name:
+                    continue
+                if gn_lbl in bz_direct_labels:
+                    continue
+                if bz_lbl in old_all_deps and gn_lbl in retained_gn_deps:
                     continue
                 if (gn_lbl, bz_lbl) in reported_pairs:
                     continue

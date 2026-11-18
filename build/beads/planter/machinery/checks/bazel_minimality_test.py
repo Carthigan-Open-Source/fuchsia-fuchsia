@@ -5891,6 +5891,83 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
             self.assertEqual(len(hits), 1, hits)
             self.assertIn("c_lib_headers", hits[0]["remediation"])
 
+    def test_gn_dep_parity_preserves_sibling_shared_and_static_deps(self):
+        dep_gn = (
+            'source_set("processing") {}\n'
+            'shared_library("prebuilt_coefficient_tables") {}\n'
+        )
+        dep_bz = (
+            HEADER
+            + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+            + 'fx_cc_library(\n    name = "processing",\n    srcs = ["a.cc"],\n)\n\n'
+            + "# @bazel2gn:skip\n"
+            + 'fx_cc_library(\n    name = "prebuilt_coefficient_tables",\n    srcs = ["b.cc"],\n)\n'
+        )
+        consumer_gn = (
+            'executable("mixer_bin") {\n'
+            "  deps = [\n"
+            '    "//src/dep:prebuilt_coefficient_tables",\n'
+            '    "//src/dep:processing",\n'
+            "  ]\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/dep/BUILD.gn": dep_gn,
+                    "src/dep/BUILD.bazel": dep_bz,
+                    "src/consumer/BUILD.gn": consumer_gn,
+                },
+            )
+            os.remove(os.path.join(tmpdir, "src/consumer/BUILD.gn"))
+            bz_rel = "src/consumer/BUILD.bazel"
+            with open(os.path.join(tmpdir, bz_rel), "w", encoding="utf-8") as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_binary")\n\n'
+                    + "fx_cc_binary(\n"
+                    + '    name = "mixer_bin",\n'
+                    + "    deps = [\n"
+                    + '        "//src/dep:prebuilt_coefficient_tables",\n'
+                    + '        "//src/dep:processing",\n'
+                    + "    ],\n"
+                    + ")\n"
+                )
+            findings = self._run_check(
+                "gn_dep_parity.sh",
+                tmpdir,
+                base,
+                "src/consumer",
+                [bz_rel, "src/consumer/BUILD.gn"],
+            )
+            subs = [
+                f for f in findings if f["category"] == "dep_label_substituted"
+            ]
+            self.assertEqual(subs, [], subs)
+
+            # Dropping the shared_library dep while keeping the sibling static dep still flags.
+            with open(os.path.join(tmpdir, bz_rel), "w", encoding="utf-8") as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_binary")\n\n'
+                    + "fx_cc_binary(\n"
+                    + '    name = "mixer_bin",\n'
+                    + '    deps = ["//src/dep:processing"],\n'
+                    + ")\n"
+                )
+            findings2 = self._run_check(
+                "gn_dep_parity.sh",
+                tmpdir,
+                base,
+                "src/consumer",
+                [bz_rel, "src/consumer/BUILD.gn"],
+            )
+            subs2 = [
+                f for f in findings2 if f["category"] == "dep_label_substituted"
+            ]
+            self.assertEqual(len(subs2), 1, subs2)
+
 
 if __name__ == "__main__":
     unittest.main()
