@@ -289,3 +289,16 @@ host_py_test(
     visibility = ["//build:__subpackages__"],
     deps = [":fetch_cipd_prebuilt"],
 )
+
+py_library(
+    name = "update_no_workspace_bazel_vendor_dir",
+    srcs = ["update_no_workspace_bazel_vendor_dir.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "update_no_workspace_bazel_vendor_dir_test",
+    srcs = ["update_no_workspace_bazel_vendor_dir_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":update_no_workspace_bazel_vendor_dir"],
+)

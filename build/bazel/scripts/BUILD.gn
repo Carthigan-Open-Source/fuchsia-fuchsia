@@ -305,6 +305,7 @@ bazel_test_suite("bazel_tests") {
     "//build/bazel/scripts:generate_host_test_wrapper_test",
     "//build/bazel/scripts:runfiles_utils_test",
     "//build/bazel/scripts:stdio_redirection_test",
+    "//build/bazel/scripts:update_no_workspace_bazel_vendor_dir_test",
     "//build/bazel/scripts:workspace_utils_test",
   ]
 }
@@ -568,6 +569,12 @@ if (is_host) {
 if (is_host) {
   python_library("fetch_cipd_prebuilt") {
     sources = [ "fetch_cipd_prebuilt.py" ]
+    enable_mypy = false
+  }
+}
+if (is_host) {
+  python_library("update_no_workspace_bazel_vendor_dir") {
+    sources = [ "update_no_workspace_bazel_vendor_dir.py" ]
     enable_mypy = false
   }
 }
