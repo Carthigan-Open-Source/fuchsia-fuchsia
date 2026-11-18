@@ -23,7 +23,9 @@ set -euo pipefail
 #      (unless the library is header-only with no compiled sources).
 #   2. static_library_became_source_set (error): remove `alwayslink = True`.
 #   2b. header_only_library_with_alwayslink (error): remove `alwayslink = True`
-#      from a header-only `cc_library` or `fx_cc_library`.
+#      from a header-only `cc_library` or `fx_cc_library` unless it dual-builds
+#      a pre-migration GN `source_set()` below `## BAZEL2GN SENTINEL` (where
+#      `alwayslink = True` makes `bazel2gn` preserve `source_set()`).
 #   3. gn_target_type_changed (error): any other type change (e.g. an
 #      sdk_source_set, or a GN-only wrapper template replaced by the rules it
 #      generates). Dispute it in the CoderReport if the new type is equivalent.
@@ -641,6 +643,17 @@ def is_header_only_cc_library(before_gn, orig_name, bazel_text, name):
     return has_bazel_hdrs
 
 
+# Check whether a header-only C/C++ library dual-builds a pre-migration GN
+# `source_set()` below `## BAZEL2GN SENTINEL` (where `alwayslink = True` makes
+# `bazel2gn` preserve `source_set()` instead of emitting `static_library()`).
+def is_dual_built_header_only_source_set(old_types, after_gn, new_map, name):
+    return (
+        "source_set" in old_types
+        and bool(after_gn and BAZEL2GN_SENTINEL_RE.search(after_gn))
+        and name in new_map
+    )
+
+
 def type_change_finding(label, name, pkg, gn_rel, line, old_types, new_types):
     was, now = "/".join(sorted(old_types)), "/".join(sorted(new_types))
     f = {"source": "gn_target_type_parity", "severity": "ERROR", "file": gn_rel, "line": line}
@@ -1026,8 +1039,23 @@ for pkg in sorted(candidate_dirs):
             name in cc_libs
             and is_header_only_cc_library(before, orig_name, bazel_text, name)
         )
-        if is_header_only_cc and cc_libs[name][1] and not old_cc_libs.get(name, (None, False, 0))[1]:
+        # Allow `alwayslink = True` when dual-building a GN `source_set()` below
+        # `## BAZEL2GN SENTINEL` so `bazel2gn` preserves `source_set()`.
+        if (
+            is_header_only_cc
+            and cc_libs[name][1]
+            and not old_cc_libs.get(name, (None, False, 0))[1]
+            and not is_dual_built_header_only_source_set(old_types, after, new, name)
+        ):
             rule, _, al_line = cc_libs[name]
+            remediation_msg = (
+                f"Remove `alwayslink = True` from `{name}` in `{bazel_rel}`"
+                + (
+                    f" and run `fx bazel2gn -d {pkg}`."
+                    if after and BAZEL2GN_SENTINEL_RE.search(after)
+                    else "."
+                )
+            )
             _emit(
                 findings,
                 "header_only_library_with_alwayslink",
@@ -1036,12 +1064,7 @@ for pkg in sorted(candidate_dirs):
                 al_line,
                 f"`{label}` is a header-only library with no compiled sources, so "
                 f"`alwayslink = True` on `{rule}` is unnecessary.",
-                f"Remove `alwayslink = True` from `{name}` in `{bazel_rel}`. If `review_diff/alwayslink` requested this attribute on a header-only library, explicitly dispute the `review_diff` finding in your CoderReport, explaining that `bazel2gn` correctly maps header-only libraries to `source_set` while Bazel's `cc_library` rejects `alwayslink = True` on empty `srcs`"
-                + (
-                    f" and run `fx bazel2gn -d {pkg}`."
-                    if after and "BAZEL2GN SENTINEL" in after
-                    else "."
-                ),
+                remediation_msg,
             )
         if name in new:
             new_types, line = new[name]

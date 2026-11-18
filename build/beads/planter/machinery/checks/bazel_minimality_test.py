@@ -6048,6 +6048,91 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
             )
             self.assertTrue(any("new_lib" in m for m in panic_msgs), panic_msgs)
 
+    def test_header_only_dual_built_source_set_alwayslink_allowed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/dual/BUILD.gn": (
+                        HEADER
+                        + 'source_set("constants") {\n'
+                        + '  sources = [ "constants.h" ]\n'
+                        + "}\n"
+                    ),
+                    "src/dual/constants.h": "// header\n",
+                    "src/case1/BUILD.gn": (
+                        HEADER
+                        + 'source_set("headers") {\n'
+                        + '  sources = [ "headers.h" ]\n'
+                        + "}\n"
+                    ),
+                    "src/case1/headers.h": "// header\n",
+                },
+            )
+            with open(
+                os.path.join(tmpdir, "src/dual/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+                    + 'fx_cc_library(\n    name = "constants",\n'
+                    + '    hdrs = ["constants.h"],\n    alwayslink = True,\n)\n'
+                )
+            with open(
+                os.path.join(tmpdir, "src/dual/BUILD.gn"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    HEADER
+                    + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    + 'source_set("constants") {\n  public = [ "constants.h" ]\n}\n'
+                )
+            findings_dual = self._run_check(
+                "gn_target_type_parity.sh",
+                tmpdir,
+                base,
+                "src/dual",
+                ["src/dual/BUILD.bazel", "src/dual/BUILD.gn"],
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in findings_dual
+                    if f["category"] == "header_only_library_with_alwayslink"
+                ],
+                [],
+                findings_dual,
+            )
+
+            with open(
+                os.path.join(tmpdir, "src/case1/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+                    + 'fx_cc_library(\n    name = "headers",\n'
+                    + '    hdrs = ["headers.h"],\n    alwayslink = True,\n)\n'
+                )
+            _git(tmpdir, "rm", "-q", "src/case1/BUILD.gn")
+            findings_case1 = self._run_check(
+                "gn_target_type_parity.sh",
+                tmpdir,
+                base,
+                "src/case1",
+                ["src/case1/BUILD.bazel", "src/case1/BUILD.gn"],
+            )
+            hits_case1 = [
+                f
+                for f in findings_case1
+                if f["category"] == "header_only_library_with_alwayslink"
+            ]
+            self.assertEqual(len(hits_case1), 1, findings_case1)
+
 
 if __name__ == "__main__":
     unittest.main()

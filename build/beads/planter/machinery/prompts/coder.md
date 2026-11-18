@@ -103,11 +103,13 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `//build/bazel/rules/cc:fx_cc_<rule>.bzl` and `fx_cc_{source,static,shared}_library_zx`
   (`:fx_cc_<kind>_library_zx.bzl` for non-IDK `zx_library`); never use raw `@rules_cc` rules or
   removed `//build/bazel/rules:zx_library.bzl`.
-- Set `alwayslink = True` on `fx_cc_library` iff the GN target was a non-header-only `source_set()`
-  (omit for `static_library()` and header-only targets), and `gn_output_name = "<out>"` on
-  `fx_cc_binary`/`fx_cc_test_binary` when GN `output_name != name` and `BUILD.gn` keeps it (omit in
-  Case 1, where `fx_packaged_binary(binary_name)` names it). `fx_cc_binary` links fdio by
-  default: add `//sdk/lib/fdio` only if its sources include fdio headers.
+- Set `alwayslink = True` on `fx_cc_library` iff GN had `source_set()` (including dual-built
+  header-only `source_set()` synced below `## BAZEL2GN SENTINEL` so `bazel2gn` preserves
+  `source_set()`; omit for `static_library()` and Case 1 header-only targets), and
+  `gn_output_name = "<out>"` on `fx_cc_binary`/`fx_cc_test_binary` when GN `output_name != name`
+  and `BUILD.gn` keeps it (omit in Case 1, where `fx_packaged_binary(binary_name)` names it).
+  `fx_cc_binary` links fdio by default: add `//sdk/lib/fdio` only if its sources include fdio
+  headers.
 - Declare each header in one target: never add to `srcs` a header that a dep already exports in
   `hdrs`.
 - **GN `shared_library` is never `fx_cc_binary(linkshared = True)`** (it drops `CcInfo` headers):
