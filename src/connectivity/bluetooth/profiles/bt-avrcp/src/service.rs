@@ -919,9 +919,7 @@ mod tests {
                         let response = GetPlayerApplicationSettingAttributeTextResponse::new(vec![
                             AttributeInfo::new(
                                 player_application_settings::PlayerApplicationSettingAttributeId::Equalizer,
-                                CharsetId::Utf8,
-                                1,
-                                vec![0x62],
+                                "b",
                             ),
                         ])
                         .encode_packet()
@@ -947,7 +945,7 @@ mod tests {
                                 "GetPlayerApplicationSettingValueText: unable to packet body",
                             );
                         let response = GetPlayerApplicationSettingValueTextResponse::new(vec![
-                            ValueInfo::new(1, CharsetId::Utf8, 1, vec![0x63]),
+                            ValueInfo::new(1, "c"),
                         ])
                         .encode_packet()
                         .expect("Unable to encode response");
