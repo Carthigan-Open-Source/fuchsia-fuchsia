@@ -1699,6 +1699,10 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                 .await;
             }
         }
+        fidl_wlanix::SupplicantStaNetworkRequest::Disable { responder } => {
+            info!("fidl_wlanix::SupplicantStaNetworkRequest::Disable");
+            responder.send().context("failed to send Disable response")?;
+        }
         fidl_wlanix::SupplicantStaNetworkRequest::_UnknownMethod { ordinal, .. } => {
             warn!("Unknown SupplicantStaNetworkRequest ordinal: {}", ordinal);
         }
@@ -4941,6 +4945,17 @@ mod tests {
             test.power_manager.calls.lock().contains(&"wlanix-supplicant-disconnect".to_string())
         );
         assert!(test.power_manager.is_lease_dropped("wlanix-supplicant-disconnect"));
+    }
+
+    #[fuchsia::test]
+    fn test_supplicant_sta_network_disable() {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let network = test.add_supplicant_sta_network(&sta_iface);
+
+        test.run(&mut exec, network.disable()).expect("Disable failed");
     }
 
     #[fuchsia::test]

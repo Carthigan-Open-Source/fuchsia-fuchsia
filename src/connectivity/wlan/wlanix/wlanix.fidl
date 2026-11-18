@@ -302,6 +302,11 @@ open protocol SupplicantStaIfaceCallback {
         3: status_code fuchsia.wlan.ieee80211.StatusCode;
         4: timed_out bool;
     });
+
+    /// A connect scan finished without finding the selected network.
+    flexible OnNetworkNotFound(table {
+        1: ssid fuchsia.wlan.ieee80211.Ssid;
+    });
 };
 
 type StaIfaceCallbackState = flexible enum : uint32 {
@@ -371,6 +376,8 @@ open protocol SupplicantStaNetwork {
         1: key_idx int32;
     });
     flexible Select() -> () error zx.Status;
+    /// Stops any connect attempt or connection started by this network's Select.
+    flexible Disable() -> ();
 };
 
 type Nl80211Message = flexible union {
