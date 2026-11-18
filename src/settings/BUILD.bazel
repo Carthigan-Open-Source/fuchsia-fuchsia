@@ -14,6 +14,7 @@ test_suite(
         "//src/settings/common:tests",
         "//src/settings/do_not_disturb:tests",
         "//src/settings/factory_reset:tests",
+        "//src/settings/input:tests",
         "//src/settings/inspect_utils:settings_inspect_utils_tests",
         "//src/settings/media_buttons:settings_media_buttons_tests",
         "//src/settings/media_buttons_agent:tests",
