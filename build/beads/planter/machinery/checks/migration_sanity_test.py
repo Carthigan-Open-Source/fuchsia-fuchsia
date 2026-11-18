@@ -599,6 +599,118 @@ fx_cc_test_binary(
             self.assertEqual(len(cats), 1, cats)
             self.assertIn("rust_test", cats[0][1])
 
+    def test_owner_kept_skip_widening_visibility(self):
+        base_gn = (
+            'shared_library("prebuilt_tbl") {\n'
+            '  sources = ["a.cc"]\n'
+            '  visibility = [":*"]\n'
+            "}\n\n"
+            "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+        )
+        base_bz = (
+            HEADER
+            + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+            + "# Owner-kept shared_library mirror.\n"
+            + "# @bazel2gn:skip\n"
+            + "fx_cc_library(\n"
+            + '    name = "prebuilt_tbl",\n'
+            + '    srcs = ["a.cc"],\n'
+            + '    visibility = [":__pkg__"],\n'
+            + ")\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/dep/BUILD.gn": base_gn,
+                    "src/dep/BUILD.bazel": base_bz,
+                    "src/consumer/BUILD.gn": 'source_set("consumer") {}\n',
+                },
+            )
+            os.remove(os.path.join(tmpdir, "src/consumer/BUILD.gn"))
+            _write_file(
+                tmpdir,
+                "src/consumer/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+                + 'fx_cc_library(\n    name = "consumer",\n    deps = ["//src/dep:prebuilt_tbl"],\n)\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/dep/BUILD.gn",
+                'shared_library("prebuilt_tbl") {\n'
+                '  sources = ["a.cc"]\n'
+                '  visibility = [":*", "//src/consumer:*"]\n'
+                "}\n\n"
+                "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n",
+            )
+            _write_file(
+                tmpdir,
+                "src/dep/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+                + "# Owner-kept shared_library mirror.\n"
+                + "# @bazel2gn:skip\n"
+                + "fx_cc_library(\n"
+                + '    name = "prebuilt_tbl",\n'
+                + '    srcs = ["a.cc"],\n'
+                + '    visibility = [":__pkg__", "//src/consumer:__pkg__"],\n'
+                + ")\n",
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/consumer",
+                [
+                    "src/consumer/BUILD.gn",
+                    "src/consumer/BUILD.bazel",
+                    "src/dep/BUILD.gn",
+                    "src/dep/BUILD.bazel",
+                ],
+            )
+            kept = [
+                f
+                for f in findings
+                if f["category"] == "preexisting_owner_skip_kept"
+            ]
+            new_skip = [
+                f for f in findings if f["category"] == "new_bazel2gn_skip"
+            ]
+            self.assertEqual(len(kept), 1, findings)
+            self.assertEqual(new_skip, [], findings)
+
+            # Changing srcs breaks owner_kept_skips.
+            _write_file(
+                tmpdir,
+                "src/dep/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+                + "# Owner-kept shared_library mirror.\n"
+                + "# @bazel2gn:skip\n"
+                + "fx_cc_library(\n"
+                + '    name = "prebuilt_tbl",\n'
+                + '    srcs = ["a.cc", "b.cc"],\n'
+                + '    visibility = [":__pkg__", "//src/consumer:__pkg__"],\n'
+                + ")\n",
+            )
+            findings2 = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/consumer",
+                [
+                    "src/consumer/BUILD.gn",
+                    "src/consumer/BUILD.bazel",
+                    "src/dep/BUILD.gn",
+                    "src/dep/BUILD.bazel",
+                ],
+            )
+            kept2 = [
+                f
+                for f in findings2
+                if f["category"] == "preexisting_owner_skip_kept"
+            ]
+            self.assertEqual(kept2, [], findings2)
+
 
 if __name__ == "__main__":
     unittest.main()

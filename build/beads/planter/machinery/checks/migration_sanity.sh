@@ -4312,7 +4312,9 @@ for pkg_dir in sorted(candidate_dirs):
         # hand-written GN definition are both unchanged since then, stays as the owners wrote it.
         # Reviewers ask to keep such targets untouched; flagging them makes the coder either
         # rewrite owner code or dispute the finding.
-        def bazel_call_text(text, name):
+        # Normalize a Starlark target call AST excluding `visibility` so widening
+        # visibility on a pre-existing `# @bazel2gn:skip` target preserves owner skip state.
+        def bazel_call_non_vis_key(text, name):
             try:
                 tree = ast.parse(text)
             except Exception:
@@ -4324,8 +4326,20 @@ for pkg_dir in sorted(candidate_dirs):
                     and kw.value.value == name
                     for kw in node.keywords
                 ):
-                    return ast.get_source_segment(text, node)
+                    non_vis_kws = sorted(
+                        (kw.arg or "", ast.dump(kw.value))
+                        for kw in node.keywords
+                        if kw.arg != "visibility"
+                    )
+                    pos_args = [ast.dump(a) for a in node.args]
+                    return (ast.dump(node.func), pos_args, non_vis_kws)
             return None
+
+        # Strip `visibility` assignments and comments from a GN target body for comparison.
+        def gn_body_without_visibility(body):
+            no_comments = re.sub(r"#[^\n]*", "", body)
+            no_vis = re.sub(r"\bvisibility\s*\+?=\s*\[[^\]]*\]", "", no_comments)
+            return re.sub(r"\s+", " ", no_vis).strip()
 
         def find_owner_kept_skips():
             base_gn_all = (
@@ -4345,10 +4359,12 @@ for pkg_dir in sorted(candidate_dirs):
                 cur_g = gn_info["pre_targets"].get(bname)
                 if not (was_skipped and cur_t and cur_t["skip_line"] and base_g and cur_g):
                     continue
-                if base_g[0] != cur_g[0] or base_g[2].strip() != cur_g[2].strip():
+                if base_g[0] != cur_g[0] or gn_body_without_visibility(
+                    base_g[2]
+                ) != gn_body_without_visibility(cur_g[2]):
                     continue
-                base_call = bazel_call_text(base_bazel_text, bname)
-                if base_call and base_call == bazel_call_text(cur_bazel_text, bname):
+                base_key = bazel_call_non_vis_key(base_bazel_text, bname)
+                if base_key and base_key == bazel_call_non_vis_key(cur_bazel_text, bname):
                     kept.add(bname)
             return kept
 
