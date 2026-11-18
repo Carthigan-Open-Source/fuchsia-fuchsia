@@ -77,6 +77,47 @@ TEST(MmapTest, UnmapPartialMapped) {
   EXPECT_EQ(munmap(mmap_addr + page_size, page_size), 0) << strerror(errno);
 }
 
+// Splits a private anonymous region of `kPages` pages into mappings of two pages each by
+// alternating their protection, fills it with a non-zero byte, unmaps pages [unmap_start,
+// unmap_end) and maps them again at the same address. The pages that were unmapped must read
+// back as zero, and all other pages must keep their contents.
+void CheckUnmapOfFragmentedRegion(size_t unmap_start, size_t unmap_end) {
+  constexpr size_t kPages = 16;
+  constexpr uint8_t kFill = 0xab;
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  uint8_t* base = static_cast<uint8_t*>(mmap(nullptr, kPages * page_size, PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(base, MAP_FAILED) << strerror(errno);
+  auto unmap_all = fit::defer([&] { munmap(base, kPages * page_size); });
+  memset(base, kFill, kPages * page_size);
+  for (size_t page = 2; page < kPages; page += 4) {
+    ASSERT_EQ(mprotect(base + (page * page_size), 2 * page_size, PROT_READ), 0) << strerror(errno);
+  }
+
+  uint8_t* hole = base + (unmap_start * page_size);
+  const size_t hole_size = (unmap_end - unmap_start) * page_size;
+  ASSERT_EQ(munmap(hole, hole_size), 0) << strerror(errno);
+  ASSERT_EQ(
+      mmap(hole, hole_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
+      hole)
+      << strerror(errno);
+
+  const std::vector<uint8_t> zero_page(page_size, 0);
+  const std::vector<uint8_t> filled_page(page_size, kFill);
+  for (size_t page = 0; page < kPages; ++page) {
+    const std::vector<uint8_t>& expected =
+        page >= unmap_start && page < unmap_end ? zero_page : filled_page;
+    ASSERT_EQ(memcmp(base + (page * page_size), expected.data(), page_size), 0) << "page " << page;
+  }
+}
+
+TEST(MmapTest, UnmapWholeFragmentedRegionZeroesIt) { CheckUnmapOfFragmentedRegion(0, 16); }
+
+TEST(MmapTest, UnmapPartOfFragmentedRegionZeroesOnlyThatPart) {
+  // Start and end in the middle of two-page mappings.
+  CheckUnmapOfFragmentedRegion(3, 13);
+}
+
 TEST(MmapTest, Map32Test) {
   char* tmp = getenv("TEST_TMPDIR");
   std::string path = tmp == nullptr ? "/tmp/mmaptest" : std::string(tmp) + "/mmaptest";
