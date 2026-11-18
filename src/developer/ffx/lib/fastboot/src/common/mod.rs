@@ -61,6 +61,51 @@ pub trait Product<P> {
     fn oem_files(&self) -> &Vec<OemFile>;
 }
 
+/// Slot suffixes that are ignored when matching partitions against `skip_partitions`.
+const SLOT_SUFFIXES: [&str; 3] = ["_a", "_b", "_r"];
+
+/// Returns `name` without its slot suffix, if it has one.
+fn partition_base_name(name: &str) -> &str {
+    SLOT_SUFFIXES.iter().find_map(|suffix| name.strip_suffix(suffix)).unwrap_or(name)
+}
+
+/// Returns the partitions in `partitions` whose base name isn't in `skip_partitions`.
+fn unskipped_partitions<'a, P: Partition>(
+    partitions: &'a [P],
+    skip_partitions: &'a [String],
+) -> impl Iterator<Item = &'a P> + Clone {
+    partitions
+        .iter()
+        .filter(|p| !skip_partitions.iter().any(|s| s == partition_base_name(p.name())))
+}
+
+/// Checks that every entry in `skip_partitions` is a base name that matches at least one of
+/// `product`'s partitions, so that typos or slotted names fail before anything is flashed.
+pub fn check_skip_partitions<Part: Partition, P: Product<Part>>(
+    product: &P,
+    skip_partitions: &[String],
+) -> Result<()> {
+    let all_partitions = || product.bootloader_partitions().iter().chain(product.partitions());
+    for name in skip_partitions {
+        // Reject slotted names: skipping individual slots isn't supported, so the caller must
+        // pass the base name, which skips every slot.
+        let base_name = partition_base_name(name);
+        if base_name != name {
+            return Err(FfxFastbootError::SlottedSkipPartition {
+                name: name.clone(),
+                base_name: base_name.to_string(),
+            });
+        }
+        if !all_partitions().any(|p| partition_base_name(p.name()) == name) {
+            return Err(FfxFastbootError::UnknownSkipPartition {
+                name: name.clone(),
+                available: all_partitions().map(|p| p.name().to_string()).collect(),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub trait Flash {
     fn flash<F, T>(
         &self,
@@ -1111,10 +1156,15 @@ pub async fn set_slot_a_active(fastboot_interface: &mut impl FastbootInterface) 
     Ok(())
 }
 
-pub async fn flash_partitions<F: FileResolver + Sync, P: Partition, T: FastbootInterface>(
+pub async fn flash_partitions<
+    'a,
+    F: FileResolver + Sync,
+    P: Partition + 'a,
+    T: FastbootInterface,
+>(
     messenger: &Sender<Event>,
     file_resolver: &mut F,
-    partitions: &Vec<P>,
+    partitions: impl IntoIterator<Item = &'a P>,
     fastboot_interface: &mut T,
     min_timeout_secs: u64,
     flash_timeout_rate_mb_per_second: f64,
@@ -1180,8 +1230,8 @@ pub async fn flash_partitions<F: FileResolver + Sync, P: Partition, T: FastbootI
     }
 }
 
-async fn resolve_partitions<'a, F: FileResolver, P: Partition, T: FastbootInterface>(
-    partitions: &'a [P],
+async fn resolve_partitions<'a, F: FileResolver, P: Partition + 'a, T: FastbootInterface>(
+    partitions: impl IntoIterator<Item = &'a P>,
     file_resolver: &mut F,
     fastboot_interface: &mut T,
 ) -> Result<Vec<(&'a str, String)>> {
@@ -1203,10 +1253,15 @@ async fn resolve_partitions<'a, F: FileResolver, P: Partition, T: FastbootInterf
     Ok(resolved_partitions)
 }
 
-pub async fn flash_partitions_stream<F: FileResolver + Sync, P: Partition, T: FastbootInterface>(
+pub async fn flash_partitions_stream<
+    'a,
+    F: FileResolver + Sync,
+    P: Partition + 'a,
+    T: FastbootInterface,
+>(
     messenger: &Sender<Event>,
     file_resolver: &mut F,
-    partitions: &[P],
+    partitions: impl IntoIterator<Item = &'a P>,
     fastboot_interface: &mut T,
     stream_segment_size: u64,
     min_timeout_secs: u64,
@@ -1319,10 +1374,14 @@ where
     P: Product<Part>,
     T: FastbootInterface,
 {
+    check_skip_partitions(product, &cmd.skip_partitions)?;
+    if !cmd.skip_partitions.is_empty() {
+        log::info!("Skipping partitions: {:?}", cmd.skip_partitions);
+    }
     messenger
         .send(Event::FlashProduct {
             product_name: product.name().clone(),
-            partition_count: product.bootloader_partitions().len() + product.partitions().len(),
+            partition_count: flashed_partition_count(product, &cmd),
         })
         .await?;
     let mut cached_fastboot = CachingFastboot::new(fastboot_interface);
@@ -1349,12 +1408,21 @@ pub async fn is_userspace_fastboot(
     }
 }
 
-/// Flashes bootloader partitions from `product`.
+/// Returns the number of `product`'s bootloader and product partitions that `cmd` will flash.
+pub fn flashed_partition_count<Part: Partition, P: Product<Part>>(
+    product: &P,
+    cmd: &ManifestParams,
+) -> usize {
+    unskipped_partitions(product.bootloader_partitions(), &cmd.skip_partitions).count()
+        + unskipped_partitions(product.partitions(), &cmd.skip_partitions).count()
+}
+
+/// Flashes bootloader partitions from `product`, except those in `cmd.skip_partitions`.
 ///
 /// # Returns
 ///
 /// `Ok(true)` if slot A was marked active as part of bootloader flashing (which occurs when
-/// bootloader partitions were present and the bootloader was rebooted), or `Ok(false)` otherwise.
+/// bootloader partitions were flashed and the bootloader was rebooted), or `Ok(false)` otherwise.
 pub async fn flash_bootloader<F, Part, P, T>(
     messenger: &Sender<Event>,
     file_resolver: &mut F,
@@ -1368,17 +1436,19 @@ where
     P: Product<Part>,
     T: FastbootInterface,
 {
+    let partitions = unskipped_partitions(product.bootloader_partitions(), &cmd.skip_partitions);
+    let flashing_any = partitions.clone().next().is_some();
     flash_partitions(
         messenger,
         file_resolver,
-        product.bootloader_partitions(),
+        partitions,
         fastboot_interface,
         cmd.flash_min_timeout_seconds,
         cmd.flash_timeout_rate_mb_per_second,
         cmd.streaming_flash,
     )
     .await?;
-    if product.bootloader_partitions().len() > 0
+    if flashing_any
         && !cmd.no_bootloader_reboot
         && !is_userspace_fastboot(fastboot_interface).await?
     {
@@ -1407,7 +1477,7 @@ where
     flash_partitions(
         &messenger,
         file_resolver,
-        product.partitions(),
+        unskipped_partitions(product.partitions(), &cmd.skip_partitions),
         fastboot_interface,
         cmd.flash_min_timeout_seconds,
         cmd.flash_timeout_rate_mb_per_second,
