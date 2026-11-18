@@ -262,7 +262,8 @@ emit findings to re-litigate rules owned by passing checks:
      `fx_component` / `fx_test_component` do not set `component_name`, and `fx_component_manifest`
      lists all direct and transitive `.shard.cml` dependencies in `includes`.
    - Verify migrated `fuchsia_package` / `fuchsia_package_with_single_component` /
-     `fuchsia_component` definitions are removed from `BUILD.gn`, and if
+     `fuchsia_component` definitions are removed from `BUILD.gn` (or replaced by
+     `bazel_fuchsia_package` when non-assembly GN callers remain), and if
      `//bundles/assembly/bazel_inputs/<pkg>` bridged the package, `//bundles/assembly/BUILD.bazel`
      points directly to `//<pkg>:<fx_pkg>` and the `bazel_inputs` bridge is deleted -- EXCEPT when
      `fx_package` assembly cutover is blocked by non-assembly GN callers, a packaged binary
@@ -271,6 +272,11 @@ emit findings to re-litigate rules owned by passing checks:
      `//bundles/assembly/bazel_inputs/<pkg>` bridge intact and omitting the non-test `fx_package`
      (and any unreferenced `fx_packaged_binary`) from `BUILD.bazel` while migrating binaries,
      manifests, components, and tests in `BUILD.bazel` synced via `bazel2gn` is valid and must pass.
+     When cutting over an assembly package to a non-testonly `assembly_input_bundle` in
+     `//bundles/assembly/BUILD.bazel`, dropping `testonly = True` on the `fx_package`, its packaged
+     components/manifests/binaries, any `bazel_fuchsia_package` bridge, and its transitive in-tree
+     dependencies is valid and required by Bazel (since `export_fuchsia_package_to_bazel` /
+     `prebuilt_package` previously stripped `testonly` at the GN-to-Bazel bridge).
 2. **Test Migration & Unified `# @bazel2gn:skip` Conditions**:
    - Device unit tests without custom `.cml` manifests or extra capability shards must use
      `fx_unittest_package` (or `fx_unittest_component`), NOT an unrolled `fx_test_component` with a

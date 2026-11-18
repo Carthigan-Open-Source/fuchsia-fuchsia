@@ -7199,16 +7199,18 @@ for pkg_dir in sorted(candidate_dirs):
                 if non_to_aib:
                     info_msg = (
                         f'GN `{gtmpl}("{gname}")` in \'{grel}\' stays above '
-                        "`## BAZEL2GN SENTINEL` because it requires `testonly` while "
+                        "`## BAZEL2GN SENTINEL` because it sets `testonly` while "
                         f"non-testonly `//bundles/assembly:{non_to_aib}` consumes it "
                         f"via `//bundles/assembly/bazel_inputs/{pdir}` (`prebuilt_package` "
                         "omits `testonly = True`, whereas a `testonly = True` `fx_package` "
                         "fails Bazel analysis)."
                     )
                     info_rem = (
-                        f'Keep `{gtmpl}("{gname}")` in \'{grel}\' bridged via '
-                        f"`//bundles/assembly/bazel_inputs/{pdir}` while "
-                        f"`//bundles/assembly:{non_to_aib}` is non-testonly."
+                        f'To cut over to `//bundles/assembly:{non_to_aib}`, remove '
+                        "`testonly = True` from the package, its packaged components/"
+                        "binaries, any `bazel_fuchsia_package` bridge, and its `testonly` "
+                        f"deps (if in scope); otherwise keep `{gtmpl}(\"{gname}\")` "
+                        f"bridged via `//bundles/assembly/bazel_inputs/{pdir}`."
                     )
                     _emit(
                         findings,

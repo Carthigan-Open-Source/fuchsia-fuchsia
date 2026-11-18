@@ -252,15 +252,18 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   Test helper components use `fx_component(testonly = True)`, never `fx_test_component`.
 - **`BUILD.gn`, assembly & size-creep fallback**: `bazel2gn` converts
   `fx_component`/`fx_component_manifest` and resources, not non-test `fx_package`. Keep
-  `fuchsia_package` above `## BAZEL2GN SENTINEL` in `BUILD.gn` (keeping its
-  `//bundles/assembly/bazel_inputs/<dir>` bridge intact, omitting non-test `fx_package` and
-  orphaned `fx_packaged_binary` from `BUILD.bazel` and `Bazel-Migration-Target:`, syncing
-  binaries/manifests/components/tests via `fx bazel2gn -d <dir>`, listing generated `<pkg>-gn` in
-  `group("tests")`, and explaining why in the commit body) when it has non-assembly GN callers
-  (e.g. `//bundles/tools`), links a dual-built `rustc_dylib`, or hits CQ `check size creep`; else
-  delete it from `BUILD.gn`, wire `"//<dir>:<pkg>"` in `//bundles/assembly/BUILD.bazel`, delete its
-  `bazel_inputs` entry/files, and set `visibility = ["//bundles/assembly:__subpackages__"]`. Omit
-  `## BAZEL2GN SENTINEL` when `BUILD.gn` retains only GN-only targets.
+  `fuchsia_package` above `## BAZEL2GN SENTINEL` (and its `//bundles/assembly/bazel_inputs/<dir>`
+  bridge, omitting non-test `fx_package` and orphaned `fx_packaged_binary` from `BUILD.bazel` and
+  `Bazel-Migration-Target:`, syncing binaries/manifests/components/tests via `fx bazel2gn -d <dir>`,
+  listing `<pkg>-gn` in `group("tests")`, and explaining why in commit body) when non-assembly GN
+  callers cannot use `bazel_fuchsia_package`, it links dual-built `rustc_dylib`, or hits CQ
+  `check size creep`; else delete `fuchsia_package` (keeping `bazel_fuchsia_package` only for GN
+  callers), wire `"//<dir>:<pkg>"` in `//bundles/assembly/BUILD.bazel`, delete `bazel_inputs`, and
+  set `visibility = ["//bundles/assembly:__subpackages__"]`. Never mark `assembly_input_bundle`
+  `testonly = True`: to cut over a `testonly` assembly package, drop `testonly` on the package,
+  its packaged targets/bridge, and in-scope `testonly` deps (keep `bazel_inputs` only if
+  out-of-scope `testonly` deps block it and no reviewer asked to drop `testonly`). Omit
+  `## BAZEL2GN SENTINEL` when only GN-only targets remain.
 - **Package cutover (two phases)**: Deleting a GN `fuchsia_package` (or `fuchsia_test_package`,
   `fuchsia_package_with_single_component`, `fuchsia_unittest_package`) and adding a Bazel package
   with the same package name, replacing such a GN package with a `bazel_fuchsia_package` bridge
@@ -289,8 +292,7 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
      `//build/bazel/bazel_fuchsia_package.gni` bridge only if GN still consumes the package. Do
      not change the Bazel package's inputs unless you are fixing a reported difference (the
      final run compares the Bazel package with the recorded GN package again and reports every
-     difference it finds; one that your phase-2 edits introduce also gets a `cutover_diff_guard`
-     that the uploader must rule on). Report
+     difference it finds; new phase-2 differences get a `cutover_diff_guard` for the uploader). Report
      `"cutover_phase": ""` and one `cutover_dispositions` entry per `cutover_diff_*` finding you
      were shown: `{"category", "key" (the `[...]` prefix of its message), "disposition", "note",
      "proposed_normalization"}`. Dispositions (the uploader sees your note next to the raw
@@ -305,12 +307,8 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
        `.cm` for no reason you can find. Known but unfixed causes are `expected` (with the reason
        or bug) when benign, or should be fixed; do not use `unexplained` for them.
      Packages that stay dual-built (a bazel2gn `<name>-gn` mirror, or a migrated test package
-     that the assembly does not use) are not cut over and get no dispositions. The uploader
-     reviews the `cutover_diff_*` and not-compared findings in a cutover review that is stored and
-     enforced separately from the acknowledgment of disputes (`planter ack` asks about both in one
-     session): each item is approved on its own (stage-1 items with a `real` or `benign` verdict)
-     and asked again when its content changes, and `--no-ack` does not waive it. The reviewer sees each difference as an inline comment on its
-     target in `BUILD.bazel` (the package, component manifest or binary rule).
+     that the assembly does not use) are not cut over and get no dispositions. The reviewer sees
+     each `cutover_diff_*` item as an inline comment on its `BUILD.bazel` target.
 - **`ffx_plugin`, `ffx_tool` & `idk_ffx_tool`**: Map GN `ffx_plugin` to `ffx_plugin`
   (`//src/developer/ffx/build:ffx_plugin.bzl`, `sources` -> `srcs`, `args_sources` -> `args_srcs`,
   synced via `fx bazel2gn`; never decompose `ffx_plugin` into `rustc_library` targets, and in
