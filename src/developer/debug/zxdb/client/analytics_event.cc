@@ -63,6 +63,11 @@ AnalyticsEvent::AnalyticsEvent(const std::string& name, const std::string& sessi
 SessionStarted::SessionStarted(const std::string& session_id)
     : AnalyticsEvent("session_started", session_id) {}
 
+void SessionStarted::SetRunByAgent(bool run_by_agent) {
+  // This name is consistent with the parameter that ffx reports.
+  SetParameter("is_agent_env", run_by_agent);
+}
+
 SessionConnected::SessionConnected(const std::string& session_id)
     : AnalyticsEvent("session_connected", session_id) {}
 

@@ -32,6 +32,10 @@ class AnalyticsEvent : public analytics::core_dev_tools::Ga4Event {
 class SessionStarted final : public AnalyticsEvent {
  public:
   explicit SessionStarted(const std::string& session_id);
+
+  // Records whether an AI agent started this zxdb process. This comes from the environment of the
+  // process, so it's the same for all events in the session.
+  void SetRunByAgent(bool run_by_agent);
 };
 
 // Issued when the session is connected to a RemoteAPI implementation.

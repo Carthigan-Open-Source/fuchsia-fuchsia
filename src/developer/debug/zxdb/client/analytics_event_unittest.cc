@@ -16,6 +16,19 @@ namespace zxdb {
 
 class AnalyticsEventTest : public RemoteAPITest {};
 
+TEST_F(AnalyticsEventTest, SessionStartedRecordsRunByAgent) {
+  for (bool run_by_agent : {true, false}) {
+    SessionStarted event("1234");
+    event.SetRunByAgent(run_by_agent);
+
+    ASSERT_TRUE(event.parameters_opt());
+    auto parameters = *event.parameters_opt();
+
+    ASSERT_NE(parameters.find("is_agent_env"), parameters.end());
+    EXPECT_EQ(std::get<bool>(parameters.find("is_agent_env")->second), run_by_agent);
+  }
+}
+
 TEST_F(AnalyticsEventTest, DoNotLeakUsername) {
   const std::string kUsername = "BobAlice";
   ScopedTestEnv env;
