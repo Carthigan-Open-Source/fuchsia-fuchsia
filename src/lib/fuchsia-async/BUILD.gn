@@ -36,6 +36,11 @@ group("tests") {
   ]
 }
 
+group("benchmarks") {
+  testonly = true
+  deps = [ "benchmarks" ]
+}
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
