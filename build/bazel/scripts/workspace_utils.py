@@ -1573,6 +1573,40 @@ def _extract_variant_and_subpath(dest: str, prefix: str) -> tuple[str, str]:
     return variant, subpath
 
 
+# Variant names that have `@@//build/bazel/toolchains/clang:<variant>_variant`
+# alias targets.
+# LINT.IfChange(sysroot_variants)
+_BAZEL_CLANG_SYSROOT_VARIANTS = frozenset(
+    {
+        "asan",
+        "asan-sancov",
+        "asan-ubsan",
+        "coverage",
+        "coverage-rust",
+        "hwasan",
+        "hwasan-ubsan",
+        "profile",
+        "profile-rust",
+        "ubsan",
+        "ubsan-sancov",
+    }
+)
+# LINT.ThenChange(//build/bazel/toolchains/clang/BUILD.bazel:sysroot_variants)
+
+# Temporarily skip the 4 sysroot variants added in
+# //sdk/lib/c/sysroot_entries.gni whose
+# `@@//build/bazel/toolchains/clang:<variant>_variant` aliases are wired in a
+# follow-up commit; this special case will be removed by that commit.
+_PENDING_BAZEL_CLANG_SYSROOT_VARIANTS = frozenset(
+    {
+        "coverage-cts",
+        "heapdump",
+        "profile-use",
+        "profile-use-rust",
+    }
+)
+
+
 def _generate_sysroot_dist_targets(
     dist_files: dict[str, tuple[str, str]],
     debug_files: dict[str, str],
@@ -1598,6 +1632,14 @@ def _generate_sysroot_dist_targets(
     for variant in sorted(dist_files.keys()):
         if variant not in debug_files:
             continue
+        if variant and variant not in _BAZEL_CLANG_SYSROOT_VARIANTS:
+            if variant in _PENDING_BAZEL_CLANG_SYSROOT_VARIANTS:
+                continue
+            raise ValueError(
+                f"Unmapped sysroot variant {variant!r}; add it to "
+                f"_BAZEL_CLANG_SYSROOT_VARIANTS and "
+                f"//build/bazel/toolchains/clang/BUILD.bazel"
+            )
         variant_suffix = variant if variant else "novariant"
         target_name = f"sysroot_library_dist.{variant_suffix}"
         stripped_file, subpath = dist_files[variant]
@@ -1618,7 +1660,7 @@ def _generate_sysroot_dist_targets(
                 )"""
             )
         )
-        # LINT.IfChange(sysroot_variants)
+        # LINT.IfChange
         if variant:
             select_entries[
                 f"@@//build/bazel/toolchains/clang:{variant}_variant"

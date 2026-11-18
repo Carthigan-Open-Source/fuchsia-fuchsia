@@ -291,6 +291,9 @@ if (current_toolchain == default_toolchain) {
       # The asan and hwasan variants are always exported to the IDK sysroot,
       # while the other instrumented variants are needed by the in-tree Bazel
       # sysroot (and when -fuzzer variants redirect to their base variant).
+      # Note: "heapdump" is intentionally omitted here because
+      # //sdk/lib/c/sysroot_entries.gni maps dist/lib/heapdump/ld.so.1 to
+      # the uninstrumented system_libc_target.
       enable_variants = [
         "asan",
         "asan-sancov",
@@ -298,9 +301,12 @@ if (current_toolchain == default_toolchain) {
         "ubsan",
         "ubsan-sancov",
         "coverage",
+        "coverage-cts",
         "coverage-rust",
         "profile",
         "profile-rust",
+        "profile-use",
+        "profile-use-rust",
       ]
 
       # TODO(https://fxbug.dev/327442322): Support hwasan for x64 and riscv64.

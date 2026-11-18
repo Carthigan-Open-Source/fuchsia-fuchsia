@@ -1244,6 +1244,99 @@ alias(
         self.assertNotEqual(build_bazel.stat().st_mtime, 1000)
         self.assertEqual(module_bazel.stat().st_mtime, 1000)
 
+    def test_generate_fuchsia_platform_sysroot_repository_skips_pending_variants(
+        self,
+    ) -> None:
+        sysroot_entries = [
+            {"source": "user.libc_x64/libc.so", "dest": "dist/lib/ld.so.1"},
+            {"source": "user.libc_x64/libc.so.debug", "dest": "debug/libc.so"},
+            {
+                "source": "user.libc_x64-asan/libc.so",
+                "dest": "dist/lib/asan/ld.so.1",
+            },
+            {
+                "source": "user.libc_x64-asan/libc.so.debug",
+                "dest": "debug/asan/libc.so",
+            },
+            {
+                "source": "user.libc_x64/libc.so",
+                "dest": "dist/lib/heapdump/ld.so.1",
+            },
+            {
+                "source": "user.libc_x64/libc.so.debug",
+                "dest": "debug/heapdump/libc.so",
+            },
+            {
+                "source": "user.libc_x64-coverage-cts/libc.so",
+                "dest": "dist/lib/coverage-cts/ld.so.1",
+            },
+            {
+                "source": "user.libc_x64-coverage-cts/libc.so.debug",
+                "dest": "debug/coverage-cts/libc.so",
+            },
+            {
+                "source": "user.libc_x64-profile-use/libc.so",
+                "dest": "dist/lib/profile-use/ld.so.1",
+            },
+            {
+                "source": "user.libc_x64-profile-use/libc.so.debug",
+                "dest": "debug/profile-use/libc.so",
+            },
+            {
+                "source": "user.libc_x64-profile-use-rust/libc.so",
+                "dest": "dist/lib/profile-use-rust/ld.so.1",
+            },
+            {
+                "source": "user.libc_x64-profile-use-rust/libc.so.debug",
+                "dest": "debug/profile-use-rust/libc.so",
+            },
+        ]
+        with self._sysroot_json_path.open("w") as f:
+            json.dump(sysroot_entries, f)
+
+        workspace_utils.generate_fuchsia_platform_sysroot_repository(
+            self._repository_dir,
+            "test_sysroot_repo_name",
+            self._sysroot_json_path,
+            "x64",
+            self._build_dir,
+        )
+
+        build_bazel_content = (self._repository_dir / "BUILD.bazel").read_text()
+        self.assertIn("sysroot_library_dist.novariant", build_bazel_content)
+        self.assertIn("sysroot_library_dist.asan", build_bazel_content)
+        self.assertNotIn("heapdump", build_bazel_content)
+        self.assertNotIn("coverage-cts", build_bazel_content)
+        self.assertNotIn("profile-use", build_bazel_content)
+        self.assertNotIn("profile-use-rust", build_bazel_content)
+
+    def test_generate_fuchsia_platform_sysroot_repository_rejects_unmapped_variant(
+        self,
+    ) -> None:
+        sysroot_entries = [
+            {
+                "source": "user.libc_x64-unmapped/libc.so",
+                "dest": "dist/lib/unmapped-variant/ld.so.1",
+            },
+            {
+                "source": "user.libc_x64-unmapped/libc.so.debug",
+                "dest": "debug/unmapped-variant/libc.so",
+            },
+        ]
+        with self._sysroot_json_path.open("w") as f:
+            json.dump(sysroot_entries, f)
+
+        with self.assertRaisesRegex(
+            ValueError, "Unmapped sysroot variant 'unmapped-variant'"
+        ):
+            workspace_utils.generate_fuchsia_platform_sysroot_repository(
+                self._repository_dir,
+                "test_sysroot_repo_name",
+                self._sysroot_json_path,
+                "x64",
+                self._build_dir,
+            )
+
 
 class GenerateFuchsiaWorkspaceTest(unittest.TestCase):
     def setUp(self) -> None:

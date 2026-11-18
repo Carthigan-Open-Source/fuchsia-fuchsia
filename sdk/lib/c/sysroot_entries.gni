@@ -178,9 +178,13 @@ _optional_sysroot_variants = [
   "ubsan",
   "ubsan-sancov",
   "coverage",
+  "coverage-cts",
   "coverage-rust",
+  "heapdump",
   "profile",
   "profile-rust",
+  "profile-use",
+  "profile-use-rust",
 ]
 
 if (target_cpu == "arm64") {
@@ -236,6 +240,17 @@ foreach(variant, sysroot_variants) {
       # computation in //build/config/BUILDCONFIG.gni
       #
       _libprefix = ""
+      _libc_target = system_libc_target
+      _libc_stripped = system_libc_stripped
+      _libc_unstripped = system_libc_unstripped
+    } else if (variant == "heapdump") {
+      # The heapdump variant only links
+      # //src/performance/memory/heapdump/instrumentation:autobind into
+      # executables (via executable_deps) and adds no C/C++ compiler flags,
+      # while libc cannot link fdio/FIDL dependencies. Executables built under
+      # heapdump still request PT_INTERP "heapdump/ld.so.1", so install the
+      # uninstrumented system libc at dist/lib/heapdump/ld.so.1.
+      _libprefix = "heapdump/"
       _libc_target = system_libc_target
       _libc_stripped = system_libc_stripped
       _libc_unstripped = system_libc_unstripped
