@@ -1184,6 +1184,25 @@ def _extract_gn_groups(
                 refs.add(norm_dep)
                 if is_host_dep:
                     host_edges.add((norm_dep, glabel))
+        # Also resolve bare relative subdir deps (e.g. `deps = [ "tests" ]`) inside
+        # deps/public_deps/data_deps lists to `//<pkg>/<subdir>:<subdir>`.
+        for dep_block in re.findall(
+            r"\b(?:public_|data_)?deps\s*\+?=\s*\[(.*?)\]", body, re.S
+        ):
+            for raw_dep in re.findall(
+                r'"([^"$\n]+(?:\(\$host_toolchain\))?)"', dep_block
+            ):
+                is_host_dep = "($host_toolchain)" in raw_dep or (
+                    "(" in raw_dep and "host" in raw_dep.split("(", 1)[1]
+                )
+                dep_no_tc = raw_dep.split("(", 1)[0].strip()
+                if re.fullmatch(r"[A-Za-z0-9_.\-]+", dep_no_tc):
+                    joined = f"{pkg_clean}/{dep_no_tc}".strip("/")
+                    norm_dep = normalize_label(f"//{joined}")
+                    if norm_dep:
+                        refs.add(norm_dep)
+                        if is_host_dep:
+                            host_edges.add((norm_dep, glabel))
     return out, host_edges, host_guarded_groups
 
 
@@ -1205,6 +1224,7 @@ def resolve_highest_enclosing_groups(
     host_only_pkgs: set[str] = set()
     host_guarded_groups: set[str] = set()
     indexed_pkgs: set[str] = set()
+    pkg_gn_texts: dict[str, str] = {}
     refs_cache: dict[str, list[str]] = {}
     gn_refs_calls = 0
 
@@ -1215,7 +1235,9 @@ def resolve_highest_enclosing_groups(
         indexed_pkgs.add(clean_dir)
         if not gn_text:
             return
-        if re.search(r"\bassert\(\s*is_host\b", _blank_gn_comments(gn_text)):
+        clean_gn = _blank_gn_comments(gn_text)
+        pkg_gn_texts[clean_dir] = clean_gn
+        if re.search(r"\bassert\(\s*is_host\b", clean_gn):
             host_only_pkgs.add(f"//{clean_dir}" if clean_dir else "//")
         groups_map, pkg_host_edges, pkg_host_groups = _extract_gn_groups(
             gn_text, clean_dir
@@ -1273,16 +1295,52 @@ def resolve_highest_enclosing_groups(
         normalize_label(PRODUCT_HOST_ROOT),
     }
 
-    for tgt in uncovered_targets:
-        start_lbl = normalize_label(tgt["label"])
-        _ensure_pkg_and_ancestors_indexed(start_lbl)
-        start_is_host = bool(tgt.get("is_host"))
-        visited: set[tuple[str, bool]] = set()
-        frontier: list[tuple[str, bool]] = [(start_lbl, start_is_host)]
-        top_groups: set[tuple[str, bool]] = set()
-        reached_product_root = False
-        hit_non_buildbot_boundary = False
+    def _find_dynamic_parent_groups(start_lbl: str) -> list[str]:
+        pkg = package_of(start_lbl)
+        if not pkg:
+            return []
+        pkg_dir = pkg[2:].strip("/")
+        if not pkg_dir:
+            return []
+        tgt_name = start_lbl.split(":", 1)[-1]
+        cur_anc = os.path.dirname(pkg_dir)
+        while cur_anc:
+            anc_prefix = f"//{cur_anc}"
+            if anc_prefix.startswith(_STOP_CLIMB_PREFIXES):
+                break
+            if cur_anc not in indexed_pkgs and read_gn_fn is not None:
+                _index_pkg(cur_anc, read_gn_fn(cur_anc))
+            anc_clean = pkg_gn_texts.get(cur_anc, "")
+            if anc_clean:
+                anc_groups = sorted(
+                    g for g in known_groups if package_of(g) == anc_prefix
+                )
+                if anc_groups:
+                    rel_sub = os.path.relpath(pkg_dir, cur_anc)
+                    leaf = os.path.basename(pkg_dir)
+                    tokens = {rel_sub, leaf, tgt_name, f"//{pkg_dir}"}
+                    if any(
+                        f'"{tok}"' in anc_clean or f'"{tok}:' in anc_clean
+                        for tok in tokens
+                        if tok
+                    ):
+                        tests_grp = f"{anc_prefix}:tests"
+                        return (
+                            [tests_grp]
+                            if tests_grp in anc_groups
+                            else anc_groups
+                        )
+            cur_anc = os.path.dirname(cur_anc)
+        return []
 
+    def _climb_groups(
+        start_lbl: str,
+        initial_nodes: Sequence[tuple[str, bool]],
+    ) -> tuple[set[tuple[str, bool]], bool]:
+        visited: set[tuple[str, bool]] = set()
+        frontier = list(initial_nodes)
+        found_top: set[tuple[str, bool]] = set()
+        found_product = False
         while frontier and len(visited) < 200:
             cur, cur_is_host = frontier.pop(0)
             if (cur, cur_is_host) in visited:
@@ -1293,11 +1351,10 @@ def resolve_highest_enclosing_groups(
                 cur in product_root_labels
                 or package_of(cur) in product_root_pkgs
             ):
-                reached_product_root = True
+                found_product = True
                 continue
 
             if cur != start_lbl and cur.startswith(_STOP_CLIMB_PREFIXES):
-                hit_non_buildbot_boundary = True
                 continue
 
             parents_with_host: dict[str, bool] = {}
@@ -1329,10 +1386,9 @@ def resolve_highest_enclosing_groups(
             next_steps: list[tuple[str, bool]] = []
             for p, p_host in sorted(parents_with_host.items()):
                 if p.startswith("//bundles/buildbot/"):
-                    reached_product_root = True
+                    found_product = True
                     continue
                 if p.startswith(_STOP_CLIMB_PREFIXES):
-                    hit_non_buildbot_boundary = True
                     continue
                 if cur in known_groups:
                     p_pkg = package_of(p)[2:].strip("/")
@@ -1349,23 +1405,41 @@ def resolve_highest_enclosing_groups(
                 if (
                     cur in known_groups
                     and cur != start_lbl
-                    and not reached_product_root
+                    and not found_product
                 ):
-                    top_groups.add((cur, cur_is_host))
+                    found_top.add((cur, cur_is_host))
                 continue
             for parent, p_host in next_steps:
                 if (parent, p_host) not in visited:
                     frontier.append((parent, p_host))
                 elif parent in known_groups:
-                    top_groups.add((parent, p_host))
+                    found_top.add((parent, p_host))
+        return found_top, found_product
+
+    for tgt in uncovered_targets:
+        start_lbl = normalize_label(tgt["label"])
+        _ensure_pkg_and_ancestors_indexed(start_lbl)
+        start_is_host = bool(tgt.get("is_host"))
+        top_groups, reached_product_root = _climb_groups(
+            start_lbl, [(start_lbl, start_is_host)]
+        )
 
         if not top_groups and not reached_product_root:
-            # If the leaf has no enclosing group anywhere, root at the leaf's
-            # own `:tests` group if defined, otherwise at the target itself.
+            # If the leaf has no enclosing group anywhere, first look for an
+            # ancestor BUILD.gn test group packaging this leaf via `foreach`
+            # or a local `:tests` group before falling back to the target itself.
             pkg = package_of(start_lbl)
             local_tests = f"{pkg}:tests" if pkg else "//:tests"
-            chosen = local_tests if local_tests in known_groups else start_lbl
-            top_groups.add((chosen, start_is_host))
+            if local_tests in known_groups:
+                top_groups.add((local_tests, start_is_host))
+            else:
+                anc_groups = _find_dynamic_parent_groups(start_lbl)
+                if anc_groups:
+                    top_groups, reached_product_root = _climb_groups(
+                        start_lbl, [(g, start_is_host) for g in anc_groups]
+                    )
+                if not top_groups and not reached_product_root:
+                    top_groups.add((start_lbl, start_is_host))
 
         for root_lbl, root_is_host in top_groups:
             root_pkg = package_of(root_lbl)

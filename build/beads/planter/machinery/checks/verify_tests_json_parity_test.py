@@ -1844,6 +1844,57 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
         self.assertEqual(len(sev_errs), 1)
         self.assertEqual(sev_errs[0]["category"], "test_max_severity_changed")
 
+    def test_17_resolve_highest_enclosing_groups_foreach_parent_and_bare_subdir_dep(
+        self,
+    ) -> None:
+        # Leaf rustc_test packaged by a parent foreach loop (like
+        # //src/connectivity/network/tests/fidl/interfaces) must resolve via
+        # the enclosing parent `:tests` group and bare `"tests"` subdir dep,
+        # never falling back to the private leaf target itself.
+        gn_files = {
+            "src/net/tests/fidl/interfaces": (
+                'rustc_test("interfaces") {\n'
+                '  sources = [ "src/lib.rs" ]\n'
+                '  visibility = [ "//src/net/tests/fidl:*" ]\n'
+                "}\n"
+            ),
+            "src/net/tests/fidl": (
+                'non_sharded_tests = [{ label = "interfaces" }]\n'
+                "foreach(test, non_sharded_tests) {\n"
+                "  _label = test.label\n"
+                '  fuchsia_test_component("netstack-${_label}") {\n'
+                "    deps = [ _label ]\n"
+                "  }\n"
+                "}\n"
+                'group("tests") { deps = all_non_sharded }\n'
+            ),
+            "src/net/tests": 'group("tests") { deps = [ "fidl:tests" ] }\n',
+            "src/net": 'group("tests") { deps = [ "tests" ] }\n',
+        }
+        uncovered = [
+            {
+                "label": "//src/net/tests/fidl/interfaces:interfaces",
+                "is_host": False,
+            }
+        ]
+        # 1. Off-CQ tree climbs to highest enclosing group //src/net:tests.
+        host_roots, dev_roots = vtp.resolve_highest_enclosing_groups(
+            uncovered, lambda _lbl: [], gn_files
+        )
+        self.assertEqual(host_roots, [])
+        self.assertEqual(dev_roots, ["//src/net:tests"])
+
+        # 2. When wired under //bundles/buildbot/core, no scoped root is emitted.
+        cq_gn_files = dict(gn_files)
+        cq_gn_files[
+            "bundles/buildbot/core"
+        ] = 'group("no_e2e_dep") { deps = [ "//src/net:tests" ] }\n'
+        h2, d2 = vtp.resolve_highest_enclosing_groups(
+            uncovered, lambda _lbl: [], cq_gn_files
+        )
+        self.assertEqual(h2, [])
+        self.assertEqual(d2, [])
+
 
 def main() -> None:
     global _CHECKS_DIR
