@@ -4114,6 +4114,19 @@ expect_includes(
 }`,
 		},
 		{
+			name: "expect_includes omits required_package_components",
+			bazel: `expect_includes(
+	name = "includes",
+	includes = [":client.shard"],
+	required_package_components = ["//foo:server_component"],
+)`,
+			wantGN: `expect_includes("includes") {
+	includes = [
+		"client.shard.cml",
+	]
+}`,
+		},
+		{
 			name: "aspect_hints as only attribute mapping to deps",
 			bazel: `fx_cc_library(
 	name = "foo",

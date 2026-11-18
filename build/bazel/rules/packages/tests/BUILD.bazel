@@ -640,8 +640,13 @@ filegroup(
         ":example_expect_includes_package",
         ":example_expect_includes_unittest_package",
         ":example_gtest_unittest_package",
+        ":example_missing_required_package_component_failure_test",
+        ":example_missing_required_package_component_test_failure_test",
         ":example_multi_component_test",
         ":example_multi_unittest_package",
+        ":example_required_package_component_alias_package",
+        ":example_required_package_component_in_subpackage_failure_test",
+        ":example_required_package_component_package",
         ":example_resource_bin_dir_failure_test",
         ":example_resource_cc_binary_failure_test",
         ":example_resource_from_filegroup",
@@ -1027,6 +1032,129 @@ fx_package(
     package_name = "fx-expect-includes-package-example",
     testonly = True,
     components = [":example_expect_includes_component"],
+)
+
+# `expect_includes(required_package_components = ...)`: every package that
+# contains a component depending on this target must also contain
+# `:example_helper_component`, like the Realm Builder server for
+# `//src/lib/fuchsia-component-test`.
+expect_includes(
+    name = "example_requires_helper_includes",
+    enforce = False,
+    includes = ["meta/example_unenforced.shard.cml"],
+    required_package_components = [
+        "//build/bazel/rules/packages/tests:example_helper_component",
+    ],
+)
+
+fx_cc_binary(
+    name = "example_requires_helper_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    aspect_hints = [":example_requires_helper_includes"],
+    tags = ["manual"],
+)
+
+fx_packaged_binary(
+    name = "example_requires_helper_packaged_bin",
+    testonly = True,
+    binary = ":example_requires_helper_bin",
+    binary_name = "example_requires_helper",
+)
+
+fx_component_manifest(
+    name = "example_requires_helper_manifest",
+    testonly = True,
+    component_name = "example_requires_helper",
+    manifest = "meta/example_helper.cml",
+)
+
+fx_component(
+    name = "example_requires_helper_component",
+    testonly = True,
+    compiled_manifest = ":example_requires_helper_manifest",
+    deps = [":example_requires_helper_packaged_bin"],
+)
+
+alias(
+    name = "example_helper_component_alias",
+    actual = ":example_helper_component",
+)
+
+# Tests that a package containing the required component passes analysis, also
+# when the required component is listed through an `alias()`.
+fx_package(
+    name = "example_required_package_component_package",
+    testonly = True,
+    components = [
+        ":example_helper_component",
+        ":example_requires_helper_component",
+    ],
+)
+
+fx_package(
+    name = "example_required_package_component_alias_package",
+    testonly = True,
+    components = [
+        ":example_helper_component_alias",
+        ":example_requires_helper_component",
+    ],
+)
+
+# Tests that a package missing the required component fails analysis.
+fx_package(
+    name = "example_missing_required_package_component_package",
+    testonly = True,
+    components = [":example_requires_helper_component"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_missing_required_package_component_failure_test",
+    expected_message = "//build/bazel/rules/packages/tests:example_helper_component (required by //build/bazel/rules/packages/tests:example_requires_helper_component)",
+    target_under_test = ":example_missing_required_package_component_package",
+)
+
+# Tests that the required component in a subpackage does not satisfy the
+# requirement, because the requiring manifest refers to it by a relative URL.
+fx_package(
+    name = "example_required_package_component_subpackage",
+    testonly = True,
+    components = [":example_helper_component"],
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "example_required_package_component_in_subpackage_package",
+    testonly = True,
+    components = [":example_requires_helper_component"],
+    subpackages = [":example_required_package_component_subpackage"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_required_package_component_in_subpackage_failure_test",
+    expected_message = "is missing components required by its components",
+    target_under_test = ":example_required_package_component_in_subpackage_package",
+)
+
+# Tests that requirements also apply to `test_components`.
+fx_test_component(
+    name = "example_requires_helper_test_component",
+    compiled_manifest = ":example_requires_helper_manifest",
+    deps = [":example_requires_helper_packaged_bin"],
+)
+
+fx_package(
+    name = "example_missing_required_package_component_test_package",
+    tags = ["manual"],
+    test_components = [":example_requires_helper_test_component"],
+)
+
+analysis_failure_test(
+    name = "example_missing_required_package_component_test_failure_test",
+    expected_message = "(required by //build/bazel/rules/packages/tests:example_requires_helper_test_component)",
+    target_under_test = ":example_missing_required_package_component_test_package",
 )
 
 # Tests that an unenforced `expect_includes(enforce = False)` shard does not

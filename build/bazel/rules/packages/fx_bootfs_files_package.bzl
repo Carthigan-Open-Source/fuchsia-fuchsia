@@ -129,6 +129,7 @@ fx_bootfs_files_package = macro(
         "collected_resources": None,
         "package_repository_name": None,
         "processed_binaries": None,
+        "required_package_components_check": None,
         "subpackages": None,
         "test_components": None,
         "tools": None,

@@ -86,6 +86,12 @@ rustc_library(
 expect_includes(
     name = "includes",
     includes = ["//sdk/lib/sys/component:realm_builder.shard"],
+    # The shard starts the server from `#meta/realm_builder_server.cm`. In GN,
+    # the `fuchsia-component-test` group adds the server to the package through
+    # its deps instead.
+    required_package_components = [
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
     visibility = ["//sdk/lib/sys/component/cpp/testing:__pkg__"],
 )
 

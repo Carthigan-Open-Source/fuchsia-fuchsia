@@ -305,6 +305,9 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// wraps. GN has no such wrapper.
 	"host_go_test":    {"size": true, "binary_name": true},
 	"host_rustc_test": {"size": true, "binary_name": true},
+	// `required_package_components` is checked by Bazel `fx_package()` only. In
+	// GN, packages get these components through regular dependencies instead.
+	"expect_includes": {"required_package_components": true},
 	// `includes` lists `.cml` or `.json5` inputs needed in the Bazel action
 	// sandbox. GN discovers includes via depfiles instead, and the GN templates
 	// do not accept `includes`.

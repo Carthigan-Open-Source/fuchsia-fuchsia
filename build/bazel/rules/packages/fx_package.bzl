@@ -24,6 +24,11 @@ load(
     "fuchsia_find_all_package_resources",
 )
 load(
+    "//build/bazel/aspects:component_manifests.bzl",
+    "FuchsiaComponentRequiredPackageComponentsInfo",
+    "collect_component_manifests_aspect",
+)
+load(
     ":package_validations.bzl",
     "FuchsiaPackageValidationInfo",
     "validate_package_elf_binaries",
@@ -91,6 +96,64 @@ def _build_fuchsia_package_impl(ctx):
         ),
     ]
 
+def _format_label(label):
+    # Omit the `@@` of labels in the main repository.
+    if label.repo_name:
+        return str(label)
+    return "//{}:{}".format(label.package, label.name)
+
+def _fx_check_required_package_components_impl(ctx):
+    packaged = {component.label: True for component in ctx.attr.components}
+    missing = {}
+    for component in ctx.attr.components:
+        if FuchsiaComponentRequiredPackageComponentsInfo not in component:
+            continue
+        info = component[FuchsiaComponentRequiredPackageComponentsInfo]
+        for required in info.required_package_components.to_list():
+            if required not in packaged:
+                missing.setdefault(required, []).append(component.label)
+    if missing:
+        fail("\n".join([
+            "Package {} is missing components required by its components:".format(
+                _format_label(ctx.label.same_package_label(ctx.attr.package_name)),
+            ),
+        ] + [
+            "  {} (required by {})".format(
+                _format_label(required),
+                ", ".join([_format_label(label) for label in requirers]),
+            )
+            for required, requirers in missing.items()
+        ] + [
+            "Add them to the `components` of the package. These requirements come from " +
+            "`expect_includes(required_package_components = ...)` targets in the " +
+            "dependencies of the requiring components.",
+        ]))
+    return []
+
+_fx_check_required_package_components = rule(
+    doc = """Fails analysis if a package lacks components that its components require.
+
+    Applies `collect_component_manifests_aspect` to `components` to read each
+    component's `FuchsiaComponentRequiredPackageComponentsInfo`, which holds the
+    `required_package_components` of the `expect_includes()` targets in its
+    dependencies (e.g. the Realm Builder server for components that use
+    `//src/lib/fuchsia-component-test`). Each required component must be one of
+    `components`: a component in a subpackage does not satisfy the requirement,
+    because the requiring manifest refers to it by a relative URL.
+    """,
+    implementation = _fx_check_required_package_components_impl,
+    attrs = {
+        "components": attr.label_list(
+            doc = "The `components` and `test_components` of the package.",
+            aspects = [collect_component_manifests_aspect],
+        ),
+        "package_name": attr.string(
+            doc = "The target name of the package, for error messages.",
+            mandatory = True,
+        ),
+    },
+)
+
 build_fuchsia_package = rule(
     implementation = _build_fuchsia_package_impl,
     doc = """
@@ -113,6 +176,12 @@ build_fuchsia_package = rule(
             Corresponds to `!disable_elf_binaries_checks` on GN's
             `fuchsia_package()`.""",
             default = True,
+        ),
+        "required_package_components_check": attr.label(
+            doc = """An internal `_fx_check_required_package_components()` target.
+
+            Depending on it runs its analysis-time check whenever this package
+            is analyzed.""",
         ),
         "validate_structured_config": attr.bool(
             doc = """Set to False to skip the validation of the structured config of this package.
@@ -231,6 +300,15 @@ def fx_package_common_impl(
             tags = tags + ["manual"],
         )
 
+    required_package_components_check = "%s_fuchsia_package.required_package_components" % name
+    _fx_check_required_package_components(
+        name = required_package_components_check,
+        components = (components or []) + (test_components or []),
+        package_name = name,
+        testonly = testonly,
+        tags = tags + ["manual"],
+    )
+
     build_fuchsia_package(
         name = name,
         components = components,
@@ -238,6 +316,7 @@ def fx_package_common_impl(
         resources = resources,
         processed_binaries = ":" + processed_binaries,
         collected_resources = ":" + collected_resources,
+        required_package_components_check = ":" + required_package_components_check,
         tools = tools,
         subpackages = subpackages,
         package_name = package_name or name,
@@ -304,5 +383,6 @@ fx_package = macro(
         # Do not inherit implementation details passed to `_build_fuchsia_package()`.
         "collected_resources": None,
         "processed_binaries": None,
+        "required_package_components_check": None,
     },
 )
