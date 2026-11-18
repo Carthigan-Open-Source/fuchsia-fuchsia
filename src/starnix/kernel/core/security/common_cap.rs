@@ -286,8 +286,8 @@ pub(super) fn task_fix_setuid(
     //   SECBIT_NO_SETUID_FIXUP
     //          Setting this flag stops the kernel from adjusting the
     //          process's permitted, effective, and ambient capability sets
-    //          when the thread's effective and filesystem UIDs are switched
-    //          between zero and nonzero values.
+    //          when the thread's effective and filesystem UIDs are
+    //          switched between zero and nonzero values.
     if old_creds.securebits.contains(SecureBits::NO_SETUID_FIXUP) {
         return Ok(());
     }
@@ -296,23 +296,33 @@ pub(super) fn task_fix_setuid(
         SetuidFlags::Id | SetuidFlags::Re | SetuidFlags::Res => {
             // From <https://man7.org/linux/man-pages/man7/capabilities.7.html>:
             //
-            //   1. If one or more of the real, effective, or saved set user IDs
+            //   •  If one or more of the real, effective, or saved set user IDs
             //      was previously 0, and as a result of the UID changes all of
             //      these IDs have a nonzero value, then all capabilities are
             //      cleared from the permitted, effective, and ambient capability
             //      sets.
             //
+            //   ...
+            //
             //   SECBIT_KEEP_CAPS
             //          Setting this flag allows a thread that has one or more 0
             //          UIDs to retain capabilities in its permitted set when it
-            //          switches all of its UIDs to nonzero values.  If this flag is
-            //          not set, then switching all UIDs to nonzero values causes a
-            //          thread to lose all capabilities in its permitted set.  ...
-            //          Note that even if the SECBIT_KEEP_CAPS flag is set, the
+            //          switches all of its UIDs to nonzero values.  If this flag
+            //          is not set, then such a UID switch causes the thread to
+            //          lose all permitted capabilities.  This flag is always
+            //          cleared on an execve(2).
+            //
+            //          Note that even with the SECBIT_KEEP_CAPS flag set, the
             //          effective capabilities of a thread are cleared when it
-            //          switches its effective UID to a nonzero value.  ...
+            //          switches its effective UID to a nonzero value.  However, if
+            //          the thread has set this flag and its effective UID is
+            //          already nonzero, and the thread subsequently switches all
+            //          other UIDs to nonzero values, then the effective
+            //          capabilities will not be cleared.
+            //
             //          The setting of the SECBIT_KEEP_CAPS flag is ignored if the
-            //          SECBIT_NO_SETUID_FIXUP flag is set.
+            //          SECBIT_NO_SETUID_FIXUP flag is set.  (The latter flag
+            //          provides a superset of the effect of the former flag.)
             let was_any_zero =
                 old_creds.uid == 0 || old_creds.euid == 0 || old_creds.saved_uid == 0;
             let is_all_nonzero =
@@ -325,10 +335,11 @@ pub(super) fn task_fix_setuid(
                 new_creds.cap_ambient = Capabilities::empty();
             }
 
-            //   2. If the effective user ID is changed from 0 to nonzero, then
-            //      all capabilities are cleared from the effective set.
-            //   3. If the effective user ID is changed from nonzero to 0, then
-            //      the permitted set is copied to the effective set.
+            //   •  If the effective user ID is changed from 0 to nonzero, then all
+            //      capabilities are cleared from the effective set.
+            //
+            //   •  If the effective user ID is changed from nonzero to 0, then the
+            //      permitted set is copied to the effective set.
             if old_creds.euid == 0 && new_creds.euid != 0 {
                 new_creds.cap_effective = Capabilities::empty();
             } else if old_creds.euid != 0 && new_creds.euid == 0 {
@@ -336,12 +347,14 @@ pub(super) fn task_fix_setuid(
             }
         }
         SetuidFlags::Fs => {
-            //   4. If the filesystem user ID is changed from 0 to nonzero (see
+            // From <https://man7.org/linux/man-pages/man7/capabilities.7.html>:
+            //
+            //   •  If the filesystem user ID is changed from 0 to nonzero (see
             //      setfsuid(2)), then the following capabilities are cleared from
             //      the effective set: CAP_CHOWN, CAP_DAC_OVERRIDE,
             //      CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID,
-            //      CAP_LINUX_IMMUTABLE (since Linux 2.6.30), CAP_MAC_OVERRIDE,
-            //      and CAP_MKNOD (since Linux 2.6.30).  If the filesystem UID is
+            //      CAP_LINUX_IMMUTABLE (since Linux 2.6.30), CAP_MAC_OVERRIDE, and
+            //      CAP_MKNOD (since Linux 2.6.30).  If the filesystem UID is
             //      changed from nonzero to 0, then any of these capabilities that
             //      are enabled in the permitted set are enabled in the effective
             //      set.
