@@ -579,6 +579,79 @@ fuchsia_component("component") {
 }`,
 		},
 		{
+			name: "fx_unittest_package with parallel",
+			bazel: `fx_unittest_package(
+	name = "foo-test",
+	unit_tests = [":foo_bin"],
+	max_log_severity = "ERROR",
+	parallel = 4,
+)`,
+			wantGN: `fuchsia_unittest_package("foo-test") {
+	package_name = "foo-test-gn"
+	component_name = "foo-test"
+	deps = [
+		":foo_bin",
+	]
+	test_specs = {
+		log_settings = {
+			max_severity = "ERROR"
+		}
+		parallel = 4
+	}
+}`,
+		},
+		{
+			name: "fx_unittest_package with zero parallel",
+			bazel: `fx_unittest_package(
+	name = "foo-test",
+	unit_tests = [":foo_bin"],
+	parallel = 0,
+)`,
+			wantGN: `fuchsia_unittest_package("foo-test") {
+	package_name = "foo-test-gn"
+	component_name = "foo-test"
+	deps = [
+		":foo_bin",
+	]
+}`,
+		},
+		{
+			name: "fx_unittest_package with multiple unit tests and parallel",
+			bazel: `fx_unittest_package(
+	name = "foo-test",
+	package_name = "foo-tests",
+	unit_tests = [
+		":foo_test",
+		"//src/foo/bar:bar_test",
+	],
+	parallel = 2,
+)`,
+			wantGN: `fuchsia_unittest_component("foo-test.foo_test.component") {
+	component_name = "foo_test"
+	visibility = [ ":*" ]
+	deps = [
+		":foo_test",
+	]
+}
+fuchsia_unittest_component("foo-test.bar_test.component") {
+	component_name = "bar_test"
+	visibility = [ ":*" ]
+	deps = [
+		"//src/foo/bar:bar_test",
+	]
+}
+fuchsia_test_package("foo-test") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":foo-test.foo_test.component",
+		":foo-test.bar_test.component",
+	]
+	test_specs = {
+		parallel = 2
+	}
+}`,
+		},
+		{
 			name: "fx_unittest_package with multiple unit tests",
 			bazel: `fx_unittest_package(
 	name = "foo-test",
@@ -3168,6 +3241,22 @@ func TestUnsupportedTestAttributes(t *testing.T) {
 	name = "foo-test",
 	unit_tests = [":foo_bin"],
 	environments = ["//build/testing/environments:emu_env"],
+)`,
+		},
+		{
+			name: "fx_unittest_package with negative parallel",
+			bazel: `fx_unittest_package(
+	name = "foo-test",
+	unit_tests = [":foo_bin"],
+	parallel = -1,
+)`,
+		},
+		{
+			name: "fx_unittest_package with non-integer parallel",
+			bazel: `fx_unittest_package(
+	name = "foo-test",
+	unit_tests = [":foo_bin"],
+	parallel = "4",
 )`,
 		},
 	} {

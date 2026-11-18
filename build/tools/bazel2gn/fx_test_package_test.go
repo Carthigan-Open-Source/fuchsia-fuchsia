@@ -310,6 +310,67 @@ fuchsia_test_package("foo-tests") {
 }`,
 		},
 		{
+			name: "fx_test parallel",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	test_components = [":component"],
+)
+
+fx_test(
+	name = "foo-test",
+	environments = ["//build/testing/environments:emu_env"],
+	package = ":foo-tests",
+	parallel = 4,
+)`,
+			wantGN: `fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	test_specs = {
+		environments = [
+			emu_env,
+		]
+		parallel = 4
+	}
+}`,
+		},
+		{
+			name: "fx_test parallel zero is omitted",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	test_components = [":component"],
+)
+
+fx_test(
+	name = "foo-test",
+	package = ":foo-tests",
+	parallel = 0,
+)`,
+			wantGN: `fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+}`,
+		},
+		{
 			name: "fx_test test_type is set on test components",
 			bazel: `fx_test_component(
 	name = "component",
@@ -731,6 +792,44 @@ fx_test(
 	test_type = "system",
 )`,
 			wantErr: `has test component "//other/pkg:component" from another package`,
+		},
+		{
+			name: "fx_test negative parallel",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	test_components = [":component"],
+)
+
+fx_test(
+	name = "foo-test",
+	package = ":foo-tests",
+	parallel = -1,
+)`,
+			wantErr: "parallel must be non-negative",
+		},
+		{
+			name: "fx_test non-integer parallel",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	test_components = [":component"],
+)
+
+fx_test(
+	name = "foo-test",
+	package = ":foo-tests",
+	parallel = "4",
+)`,
+			wantErr: "expected an integer literal",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

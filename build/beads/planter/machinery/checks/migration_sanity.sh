@@ -31,8 +31,8 @@ set -euo pipefail
 # 3. gn_test_package_not_migrated / duplicate_gn_test_package (error): when the checkout has
 #    `//build/bazel/rules/testing:fx_test.bzl`, flags a GN `fuchsia_unittest_package` /
 #    `fuchsia_test_package` that packages C/C++ or Rust tests and uses nothing Bazel device
-#    tests cannot express yet (other test_specs than log_settings.{max,min}_severity, test_type,
-#    subpackages, data_deps, or an unmigrated `shared_library` / `sdk_shared_library` behind a
+#    tests cannot express yet (other test_specs than log_settings.{max,min}_severity, parallel,
+#    test_type, subpackages, data_deps, or an unmigrated `shared_library` / `sdk_shared_library` behind a
 #    `system_provided = True` `cc_link_stub_from_ifs_file` stub; excluding pre-existing pre-sentinel
 #    test packages in ancillary packages outside `PLANTER_TARGET_DIRS`), or that duplicates a Bazel
 #    `fx_package`. Rust device tests migrate the same way (explicit `.cml` with the Rust test
@@ -6312,6 +6312,7 @@ for pkg_dir in sorted(candidate_dirs):
             "package",
             "max_log_severity",
             "min_log_severity",
+            "parallel",
             "build_only",
             "environments",
             "test_type",
@@ -6352,7 +6353,7 @@ for pkg_dir in sorted(candidate_dirs):
                 log_m = re.search(r"\blog_settings\s*=\s*\{([^{}]*)\}", specs)
                 flat = re.sub(r"\{[^{}]*\}", "{}", specs)
                 keys = set(re.findall(r"\b([A-Za-z_]\w*)\s*=", flat))
-                if keys - {"log_settings"} or (
+                if keys - {"log_settings", "parallel"} or (
                     log_m
                     and set(re.findall(r"\b([A-Za-z_]\w*)\s*=", log_m.group(1)))
                     - {"max_severity", "min_severity"}
@@ -6820,7 +6821,7 @@ for pkg_dir in sorted(candidate_dirs):
                 log_m = re.search(r"\blog_settings\s*=\s*\{([^{}]*)\}", specs)
                 flat = re.sub(r"\{[^{}]*\}", "{}", specs)
                 keys = set(re.findall(r"\b([A-Za-z_]\w*)\s*=", flat))
-                if keys - {"log_settings"} or (
+                if keys - {"log_settings", "parallel"} or (
                     log_m
                     and set(re.findall(r"\b([A-Za-z_]\w*)\s*=", log_m.group(1)))
                     - {"max_severity", "min_severity"}

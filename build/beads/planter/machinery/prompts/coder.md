@@ -350,7 +350,8 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `//src/sys/test_runners/{rust/default,gtest/default,gtest/zxtest}.shard.cml` or
   `//sdk/lib/sys/testing/elf_test_runner.shard.cml`, plus `syslog/client.shard.cml`) +
   `fx_test_component` + `fx_package(test_components = [...])` + `fx_test` (`max_log_severity` /
-  `min_log_severity` from `log_settings.max_severity` / `log_settings.min_severity`).
+  `min_log_severity` from `log_settings.max_severity` / `log_settings.min_severity`, `parallel`
+  from `test_specs.parallel`).
 - **Host tests**: Use `host_rustc_test` (including `ffx_plugin` unit tests via `crate = ":<name>"`
   or `":<name>_args"`), `wrap_host_rust_test`, `host_cc_test` (host-only C++), `host_py_test`,
   or `host_go_test`; map GN `args` to `test_args`. Stage `host_test_data` with

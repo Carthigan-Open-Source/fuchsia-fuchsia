@@ -109,4 +109,7 @@ fuchsia_unittest_package("audio_consumer_tests") {
   package_name = "audio_consumer_tests-gn"
   component_name = "audio_consumer_tests"
   deps = [ ":audio_consumer_tests_bin" ]
+  test_specs = {
+    parallel = 4
+  }
 }

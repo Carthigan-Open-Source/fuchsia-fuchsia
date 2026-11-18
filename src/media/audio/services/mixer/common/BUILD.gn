@@ -74,4 +74,7 @@ fuchsia_unittest_package("audio_services_mixer_common_unittests") {
   package_name = "audio_services_mixer_common_unittests-gn"
   component_name = "audio_services_mixer_common_unittests"
   deps = [ ":common_unittests" ]
+  test_specs = {
+    parallel = 4
+  }
 }

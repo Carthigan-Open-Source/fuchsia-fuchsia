@@ -484,7 +484,8 @@ so `bazel2gn` translates test rules too:
     several `unit_tests`. The GN package name gets a `-gn` suffix so it doesn't
     collide with the Bazel package in the package repository. Only `name`,
     `package_name`, `unit_tests`, `resources`, `max_log_severity`,
-    `min_log_severity`, `tags`, `testonly`, and `visibility` are supported; any
+    `min_log_severity`, `parallel`, `tags`, `testonly`, and `visibility` are
+    supported (`parallel > 0` maps to `test_specs.parallel`, `0` omits it); any
     other attribute (such as `environments`) is an error.
 *   An `fx_package()` with un-skipped `test_components` maps to
     `fuchsia_test_package()`, with the same `-gn` suffix on the package name.
@@ -496,7 +497,8 @@ so `bazel2gn` translates test rules too:
     other attribute (such as `tools`) is an error. The
     `fx_test()` in the same `BUILD.bazel` whose `package` is the `fx_package()`
     (at most one) sets the GN `test_specs`: `max_log_severity` and `min_log_severity` map to
-    `log_settings.max_severity` and `log_settings.min_severity`, `build_only` is
+    `log_settings.max_severity` and `log_settings.min_severity`, `parallel > 0`
+    maps to `parallel` (`0` omits it), `build_only` is
     passed through, and `environments` must be a list of
     `//build/testing/environments:<env>` labels, which map to the `<env>`
     variables of `//build/testing/environments.gni`. GN only supports

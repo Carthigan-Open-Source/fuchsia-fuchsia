@@ -94,4 +94,7 @@ fuchsia_unittest_package("audio_lib_format2_unittests") {
   package_name = "audio_lib_format2_unittests-gn"
   component_name = "audio_lib_format2_unittests"
   deps = [ ":unittest-bin" ]
+  test_specs = {
+    parallel = 4
+  }
 }

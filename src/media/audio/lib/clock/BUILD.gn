@@ -121,4 +121,7 @@ fuchsia_unittest_package("audio_lib_clock_unittests") {
   package_name = "audio_lib_clock_unittests-gn"
   component_name = "audio_lib_clock_unittests"
   deps = [ ":unittest_bin" ]
+  test_specs = {
+    parallel = 4
+  }
 }

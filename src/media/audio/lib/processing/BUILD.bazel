@@ -161,8 +161,6 @@ fx_cc_test_binary(
 
 fx_unittest_package(
     name = "audio_lib_processing_unittests",
-    # TODO(https://fxbug.dev/570694755): Map fx_unittest_package parallel to GN test_specs in bazel2gn.
-    # @bazel2gn:skip
     parallel = 4,
     unit_tests = [":unittest-bin"],
 )
@@ -216,7 +214,5 @@ fx_test(
     name = "audio_lib_processing_death_unittests_test",
     max_log_severity = "FATAL",
     package = ":audio_lib_processing_death_unittests",
-    # TODO(https://fxbug.dev/570694755): Map fx_test parallel to GN test_specs in bazel2gn.
-    # @bazel2gn:skip
     parallel = 4,
 )

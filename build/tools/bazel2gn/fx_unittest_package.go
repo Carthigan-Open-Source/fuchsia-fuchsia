@@ -29,6 +29,7 @@ const gnTestPackageNameSuffix = "-gn"
 // hand-written GN copy.
 func fxUnittestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	var name, packageName, maxLogSeverity, minLogSeverity string
+	var parallel int64
 	var unitTests, resources *syntax.ListExpr
 	var visArg *syntax.BinaryExpr
 
@@ -69,6 +70,11 @@ func fxUnittestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 			minLogSeverity, err = stringLiteralValue(binaryExpr.Y)
 			if err != nil {
 				return nil, fmt.Errorf("fx_unittest_package min_log_severity: %v", err)
+			}
+		case "parallel":
+			parallel, err = parallelToGN(binaryExpr.Y)
+			if err != nil {
+				return nil, fmt.Errorf("fx_unittest_package parallel: %v; use # @bazel2gn:skip and write the GN copy by hand", err)
 			}
 		case "unit_tests":
 			listExpr, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.ListExpr)
@@ -188,11 +194,15 @@ func fxUnittestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	}
 	ret = append(ret, indent(packageBody, 1)...)
 
+	var specs []string
 	if maxLogSeverity != "" || minLogSeverity != "" {
-		specs := []string{"test_specs = {"}
-		specs = append(specs, indent(logSettingsToGN(maxLogSeverity, minLogSeverity), 1)...)
-		specs = append(specs, "}")
-		ret = append(ret, indent(specs, 1)...)
+		specs = append(specs, logSettingsToGN(maxLogSeverity, minLogSeverity)...)
+	}
+	if parallel > 0 {
+		specs = append(specs, fmt.Sprintf("parallel = %d", parallel))
+	}
+	if testSpecs := wrapTestSpecs(specs); len(testSpecs) > 0 {
+		ret = append(ret, indent(testSpecs, 1)...)
 	}
 
 	if visArg != nil {

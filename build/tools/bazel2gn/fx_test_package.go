@@ -7,6 +7,7 @@ package bazel2gn
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -430,6 +431,62 @@ func logSettingsToGN(maxSeverity, minSeverity string) []string {
 	return append(lines, "}")
 }
 
+// wrapTestSpecs wraps GN `test_specs` entries into a `test_specs = { ... }`
+// block, or returns nil when no entries are set.
+func wrapTestSpecs(specs []string) []string {
+	if len(specs) == 0 {
+		return nil
+	}
+	ret := []string{"test_specs = {"}
+	ret = append(ret, indent(specs, 1)...)
+	return append(ret, "}")
+}
+
+// intLiteralValue returns the int64 value of a Starlark integer literal,
+// supporting optional parentheses and unary `+` / `-` operators.
+func intLiteralValue(expr syntax.Expr) (int64, error) {
+	expr = unwrapParenExpr(expr)
+	if unary, ok := expr.(*syntax.UnaryExpr); ok && (unary.Op == syntax.PLUS || unary.Op == syntax.MINUS) {
+		val, err := intLiteralValue(unary.X)
+		if err != nil {
+			return 0, err
+		}
+		if unary.Op == syntax.MINUS {
+			if val == math.MinInt64 {
+				return 0, errors.New("integer literal overflows int64")
+			}
+			return -val, nil
+		}
+		return val, nil
+	}
+	lit, ok := expr.(*syntax.Literal)
+	if !ok {
+		return 0, fmt.Errorf("expected an integer literal, got %T", expr)
+	}
+	if lit.Token != syntax.INT {
+		return 0, fmt.Errorf("expected an integer literal, got %s", strings.TrimSpace(lit.Raw))
+	}
+	val, ok := lit.Value.(int64)
+	if !ok {
+		return 0, fmt.Errorf("integer literal %s overflows int64", strings.TrimSpace(lit.Raw))
+	}
+	return val, nil
+}
+
+// parallelToGN validates a Bazel `parallel` attribute value and returns it for
+// GN `test_specs.parallel`, or 0 when `parallel = 0` (Bazel default, omitted in
+// GN because `test_spec.gni` requires `parallel > 0` when defined).
+func parallelToGN(expr syntax.Expr) (int64, error) {
+	val, err := intLiteralValue(expr)
+	if err != nil {
+		return 0, err
+	}
+	if val < 0 {
+		return 0, fmt.Errorf("parallel must be non-negative, got %d", val)
+	}
+	return val, nil
+}
+
 // fxTestSpecsToGN converts the attributes of an `fx_test()` call to the
 // `test_specs` of a GN `fuchsia_test_package()`.
 func fxTestSpecsToGN(call *syntax.CallExpr) ([]string, error) {
@@ -470,6 +527,14 @@ func fxTestSpecsToGN(call *syntax.CallExpr) ([]string, error) {
 			if logSettingsIndex < 0 {
 				logSettingsIndex = len(specs)
 			}
+		case "parallel":
+			parallel, err := parallelToGN(binaryExpr.Y)
+			if err != nil {
+				return nil, fmt.Errorf("fx_test %q parallel: %v; use # @bazel2gn:skip on the fx_package and write the GN copy by hand", testName, err)
+			}
+			if parallel > 0 {
+				specs = append(specs, fmt.Sprintf("parallel = %d", parallel))
+			}
 		case "build_only":
 			rhs, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.Ident)
 			if !ok || (rhs.Name != "True" && rhs.Name != "False") {
@@ -502,13 +567,7 @@ func fxTestSpecsToGN(call *syntax.CallExpr) ([]string, error) {
 	if logSettingsIndex >= 0 {
 		specs = slices.Insert(specs, logSettingsIndex, logSettingsToGN(maxLogSeverity, minLogSeverity)...)
 	}
-	if len(specs) == 0 {
-		return nil, nil
-	}
-	ret := []string{"test_specs = {"}
-	ret = append(ret, indent(specs, 1)...)
-	ret = append(ret, "}")
-	return ret, nil
+	return wrapTestSpecs(specs), nil
 }
 
 // fxTestEnvironmentsToGN converts a list literal of
