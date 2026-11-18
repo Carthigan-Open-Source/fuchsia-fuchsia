@@ -187,13 +187,19 @@ func RunChecks(checks []FailureModeCheck, to *TestingOutputs, outputsDir string)
 						if attributedTestName != "" {
 							foundMatch = true
 						}
-						test.Cases = append(test.Cases, runtests.TestCaseResult{
-							DisplayName:   "tefmocheck: " + check.Name(),
-							SuiteName:     "tefmocheck",
-							CaseName:      check.Name(),
-							Status:        runtests.TestFailure,
-							FailureReason: runtests.FailureReasonFromMessage(check.FailureReason()),
-						})
+						// SkipPassedTest() uses runtests.IsFailure(), which treats TestExonerated
+						// as a failure so Block 1 still enriches FailureReason context on
+						// exonerated tests. Guard synthetic FAIL sub-case emission explicitly
+						// so we do not attach a failing case under an EXONERATED test suite.
+						if test.Status != runtests.TestExonerated {
+							test.Cases = append(test.Cases, runtests.TestCaseResult{
+								DisplayName:   "tefmocheck: " + check.Name(),
+								SuiteName:     "tefmocheck",
+								CaseName:      check.Name(),
+								Status:        runtests.TestFailure,
+								FailureReason: runtests.FailureReasonFromMessage(check.FailureReason()),
+							})
+						}
 					}
 				}
 			}

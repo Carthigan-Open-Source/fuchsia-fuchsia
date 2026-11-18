@@ -1101,4 +1101,67 @@ func TestRunChecks_Exoneration(t *testing.T) {
 			t.Errorf("summary.Tests[0].Cases[1].Status = %v, want %v", summary.Tests[0].Cases[1].Status, runtests.TestSuccess)
 		}
 	})
+	t.Run("synthetic_case_not_emitted_on_exonerated_test", func(t *testing.T) {
+		summary := runtests.TestSummary{
+			Tests: []runtests.TestDetails{
+				{
+					Name:   "exonerated_test",
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{
+								CaseName: "exonerated_case",
+								Status:   runtests.TestExonerated,
+							},
+						},
+					},
+				},
+				{
+					Name:   "failing_test",
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{
+								CaseName: "failed_case",
+								Status:   runtests.TestFailure,
+							},
+						},
+					},
+				},
+			},
+		}
+		to := TestingOutputs{TestSummary: &summary}
+		targeted := mockCheck{
+			name:                  "targeted_synth",
+			testName:              "exonerated_test",
+			failureReason:         "targeted reason",
+			emitSyntheticTestCase: true,
+		}
+		var buf bytes.Buffer
+		log.SetOutput(&buf)
+		defer log.SetOutput(os.Stderr)
+		if _, _, err := RunChecks([]FailureModeCheck{targeted}, &to, outputsDir); err != nil {
+			t.Fatalf("RunChecks() failed: %v", err)
+		}
+		if strings.Contains(buf.String(), "test not found in summary") {
+			t.Errorf("unexpected missing-test warning on exonerated test: %q", buf.String())
+		}
+		if got := len(summary.Tests[0].Cases); got != 1 {
+			t.Errorf("len(exonerated_test.Cases) = %d, want 1 (no synthetic FAIL case)", got)
+		}
+		global := mockCheck{
+			name:                  "global_synth",
+			failureReason:         "global reason",
+			emitSyntheticTestCase: true,
+		}
+		if _, _, err := RunChecks([]FailureModeCheck{global}, &to, outputsDir); err != nil {
+			t.Fatalf("RunChecks() failed: %v", err)
+		}
+		if got := len(summary.Tests[0].Cases); got != 1 {
+			t.Errorf("len(exonerated_test.Cases) after global check = %d, want 1", got)
+		}
+		if got := len(summary.Tests[1].Cases); got != 2 {
+			t.Errorf("len(failing_test.Cases) after global check = %d, want 2", got)
+		}
+	})
 }
