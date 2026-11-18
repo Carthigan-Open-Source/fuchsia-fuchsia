@@ -47,8 +47,43 @@ executable("bin") {
   deps = [ ":lib" ]
 }
 
+resource("loadbench_data") {
+  sources = [
+    "data/asymmetric_fair_starvation.json",
+    "data/deadline_spin_one_cpu.json",
+    "data/deadline_spin_one_cpu_fair_hog.json",
+    "data/deadline_test.json",
+    "data/example.json",
+    "data/port_test.json",
+  ]
+  outputs = [ "data/{{source_file_part}}" ]
+}
+
+fuchsia_component("loadbench_component") {
+  component_name = "loadbench"
+  manifest = "meta/loadbench.cml"
+  deps = [
+    ":bin",
+    ":loadbench_data",
+  ]
+}
+
+fuchsia_component("loadbench_cli") {
+  component_name = "loadbench_cli"
+  manifest = "meta/loadbench_cli.cml"
+  deps = [
+    ":bin",
+    ":loadbench_data",
+  ]
+}
+
 fuchsia_package("loadbench") {
-  deps = [ ":bin" ]
+  deps = [
+    ":bin",
+    ":loadbench_cli",
+    ":loadbench_component",
+    ":loadbench_data",
+  ]
 }
 
 cc_test_executable("loadbench_unittests") {
@@ -71,7 +106,10 @@ cc_test_executable("loadbench_unittests") {
 fuchsia_unittest_package("loadbench_tests") {
   component_name = "loadbench_unittests"
   manifest = "meta/loadbench_unittests.cml"
-  deps = [ ":loadbench_unittests" ]
+  deps = [
+    ":loadbench_data",
+    ":loadbench_unittests",
+  ]
   test_specs = {
     log_settings = {
       max_severity = "ERROR"
