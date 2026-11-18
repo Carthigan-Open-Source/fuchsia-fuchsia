@@ -272,6 +272,74 @@ Change-Id: I1234567890
             ]
             self.assertEqual(bad, [], findings)
 
+    def test_canonical_verify_bazel2gn_footer_without_fx_lint(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/foo/BUILD.gn": 'source_set("foo") {}\n',
+                },
+                "base",
+            )
+            with open(
+                os.path.join(tmpdir, "src/foo/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+                    'fx_cc_library(name = "foo", srcs = ["a.cc"])\n'
+                )
+            with open(
+                os.path.join(tmpdir, "src/foo/BUILD.gn"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n\n"
+                    'source_set("foo") {}\n'
+                )
+            _git(tmpdir, "add", "src/foo/BUILD.bazel", "src/foo/BUILD.gn")
+            msg = """[bazel_migration] //src/foo
+
+Migrate foo to BUILD.bazel and sync BUILD.gn via bazel2gn.
+
+Test: fx bazel build --config=fuchsia_platform @//src/foo
+Test: fx host-tool shac check --only verify_bazel2gn
+Bazel-Migration-Target: //src/foo:foo
+Change-Id: I1234567890
+"""
+            _git(tmpdir, "commit", "-q", "-m", msg)
+            findings = _run_commit_message_format(
+                tmpdir, base, ["src/foo/BUILD.bazel", "src/foo/BUILD.gn"]
+            )
+            bad = [
+                f
+                for f in findings
+                if f["category"] == "test_footer_bazel2gn_form"
+            ]
+            self.assertEqual(bad, [], findings)
+
+            bad_msg = """[bazel_migration] //src/foo
+
+Migrate foo to BUILD.bazel and sync BUILD.gn via bazel2gn.
+
+Test: fx bazel build --config=fuchsia_platform @//src/foo
+Test: fx host-tool shac check
+Bazel-Migration-Target: //src/foo:foo
+Change-Id: I1234567890
+"""
+            _git(tmpdir, "commit", "-q", "--amend", "-m", bad_msg)
+            findings2 = _run_commit_message_format(
+                tmpdir, base, ["src/foo/BUILD.bazel", "src/foo/BUILD.gn"]
+            )
+            bad2 = [
+                f
+                for f in findings2
+                if f["category"] == "test_footer_bazel2gn_form"
+            ]
+            self.assertEqual(len(bad2), 1, findings2)
+
 
 if __name__ == "__main__":
     unittest.main()

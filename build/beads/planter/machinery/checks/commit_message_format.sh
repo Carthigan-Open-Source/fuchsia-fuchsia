@@ -1056,9 +1056,6 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         "fx lint -- --fail-level warning",
         "fx lint -- --fail-level=warning",
     )
-    has_valid_fx_lint = any(
-        l[len("Test:") :].strip() in valid_fx_lint_cmds for _, l in test_lines
-    )
     orchestrator_verify_b2g_re = re.compile(
         r"^fx\s+(?:host-tool\s+)?shac\s+check\s+--only(?:=|\s+)verify_bazel2gn$"
     )
@@ -1081,12 +1078,10 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     add("test_footer_redundant_label", ln,
                         f"`Test:` footer label `@//{pkg}:{name}` repeats the package name.",
                         f"Write `@//{pkg}` instead of `@//{pkg}:{name}` (without repeating `:{name}`).")
-        # Allow the orchestrator-appended `fx host-tool shac check --only verify_bazel2gn`
-        # footer when a valid `Test: fx lint` line is already present in the commit message.
-        is_accompanied_verify_b2g = has_valid_fx_lint and bool(
-            orchestrator_verify_b2g_re.match(cmd)
-        )
-        if not is_accompanied_verify_b2g and (
+        # Allow the canonical orchestrator-managed `fx host-tool shac check --only verify_bazel2gn`
+        # footer even when Planter trailer refresh strips `Test: fx lint` on upload/remediation.
+        is_canonical_verify_b2g = bool(orchestrator_verify_b2g_re.match(cmd))
+        if not is_canonical_verify_b2g and (
             re.search(r"\bfx bazel2gn\b", cmd)
             or re.search(r"verify_bazel2gn", cmd)
             or re.search(r"\bshac\s+check\b", cmd)
