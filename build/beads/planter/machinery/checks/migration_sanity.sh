@@ -3269,7 +3269,7 @@ def _has_recorded_preexisting_gn_failure(pkg_dir):
 
 # Check whether an unmigrated BUILD.gn package is completely disconnected from the
 # repository build graph with zero callers and zero GN-only/test-group references.
-def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs):
+def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=False):
     if not (
         os.path.isfile(os.path.join(workdir, ".gn"))
         and os.path.isdir(os.path.join(workdir, "bundles"))
@@ -3277,17 +3277,18 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs):
         return False
     if (
         not pkg_dir
-        or f"{pkg_dir}/BUILD.gn" in changed
+        or (not ignore_changed and f"{pkg_dir}/BUILD.gn" in changed)
         or pkg_dir.startswith(
             ("bundles/", "products/", "boards/", "sdk/", "build/", "third_party/")
         )
     ):
         return False
-    try:
-        with open(gn_abs, encoding="utf-8") as gf:
-            gn_txt = gf.read()
-    except OSError:
-        return False
+    if gn_txt is None:
+        try:
+            with open(gn_abs, encoding="utf-8") as gf:
+                gn_txt = gf.read()
+        except OSError:
+            return False
     clean_gn = re.sub(r"#[^\n]*", "", gn_txt)
     if re.search(r"\b(?:sdk_[a-z0-9_]+\s*\(|sdk_category\s*=)", clean_gn):
         return False
@@ -3731,6 +3732,43 @@ for pkg_dir in sorted(candidate_dirs):
 
     bazel_targets = parse_bazel_targets(bazel_abs, pkg_dir)
     gn_info = parse_gn_file(gn_abs) if os.path.isfile(gn_abs) else None
+    # Guard against creating a new BUILD.bazel (or dual-building) for a GN package that was
+    # completely disconnected with zero callers across fuchsia.git and vendor/* at change_base.
+    if change_base:
+        try:
+            subprocess.check_output(
+                ["git", "-C", workdir, "cat-file", "-e", f"{change_base}:{bazel_rel}"],
+                stderr=subprocess.DEVNULL,
+            )
+            had_base_bazel = True
+        except Exception:
+            had_base_bazel = False
+        if not had_base_bazel:
+            try:
+                base_gn_raw = subprocess.check_output(
+                    ["git", "-C", workdir, "show", f"{change_base}:{gn_rel}"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+            except Exception:
+                base_gn_raw = ""
+            if base_gn_raw and _is_disconnected_dead_gn_pkg(
+                pkg_dir, gn_abs, gn_txt=base_gn_raw, ignore_changed=True
+            ):
+                _emit(
+                    findings,
+                    "disconnected_zero_rdep_package_migrated",
+                    "error",
+                    bazel_rel,
+                    1,
+                    f"Created '{bazel_rel}' for disconnected package '{pkg_dir}', whose base "
+                    f"'{gn_rel}' had zero callers in fuchsia.git/vendor/* and no "
+                    "parent/SDK/subpackage references (see "
+                    "//build/beads/references/migration/scoping_changelists.md Section 3.E).",
+                    "Do not migrate or dual-build disconnected zero-rdep GN packages. Revert "
+                    f"'{bazel_rel}' (and '{gn_rel}') and leave '{pkg_dir}' unmigrated so dead "
+                    "code can be deleted separately rather than ported to Bazel.",
+                )
     packaged_binaries = {
         t["binary_ref"]
         for t in bazel_targets

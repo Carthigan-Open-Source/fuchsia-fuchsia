@@ -28,10 +28,14 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
    the sentinel. Otherwise never partially migrate `<dir>`: if out-of-scope upstream deps, GN-only
    templates (e.g. `kernel_rust_mod`), or unsupported host/E2E test `environments`/`package_deps`
    block ANY non-dead target/test (`target_blocked_by_unmigrated_deps`),
-   or an unwired GN target already fails to compile at `$PLANTER_CHANGE_BASE` (never edit sources
-   or weaken `edition`/lints to mask bitrot), stop early, revert any partial edits, leave `<dir>`
-   unmigrated (`modified_files: []`, `disputed_findings: []` even on `empty_migration_diff` retries,
-   `test_footers: ["fx lint"]`), and list the blockers in `summary`. Co-migrate an unblocked direct
+   if `find_rdeps` shows zero callers across `fuchsia.git` and `vendor/*` (and no parent `BUILD.gn`,
+   `sdk_*`, or subpackage references) for a disconnected zero-rdep package/subpackage (dead GN
+   code), or if an unwired GN target already fails to compile at `$PLANTER_CHANGE_BASE` (never edit sources
+   or weaken `edition`/lints to mask bitrot), stop early (or leave that disconnected subpackage
+   unmigrated per `scoping_changelists.md` Section 3.E instead of creating a dead `BUILD.bazel`),
+   revert any partial edits, leave `<dir>` unmigrated (`modified_files: []`,
+   `disputed_findings: []` even on `empty_migration_diff` retries, `test_footers: ["fx lint"]`),
+   and list the blockers in `summary`. Co-migrate an unblocked direct
    child `<dir>/<child>` that `<dir>/BUILD.gn` depends on even if task notes split `<dir>/<child>`
    into a follow-up task (`<dir>` cannot build in Bazel without it).
 2. **Probe writability & draft `BUILD.bazel` immediately**: Before any edit, `fx bazel2gn`, or

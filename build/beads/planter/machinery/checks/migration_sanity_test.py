@@ -711,6 +711,70 @@ fx_cc_test_binary(
             ]
             self.assertEqual(kept2, [], findings2)
 
+    def test_disconnected_zero_rdep_package_migrated_flagged(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    "bundles/BUILD.gn": (
+                        'group("bundles") {\n  deps = ["//src/live"]\n}\n'
+                    ),
+                    "src/dead/BUILD.gn": 'source_set("dead") {\n  sources = ["a.cc"]\n}\n',
+                    "src/live/BUILD.gn": 'source_set("live") {\n  sources = ["b.cc"]\n}\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/dead/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+                + 'fx_cc_library(\n    name = "dead",\n    srcs = ["a.cc"],\n)\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/dead/BUILD.gn",
+                "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n",
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/dead",
+                ["src/dead/BUILD.bazel", "src/dead/BUILD.gn"],
+            )
+            hits = [
+                f
+                for f in findings
+                if f["category"] == "disconnected_zero_rdep_package_migrated"
+                and f["severity"] == "error"
+            ]
+            self.assertEqual(len(hits), 1, findings)
+
+            _write_file(
+                tmpdir,
+                "src/live/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+                + 'fx_cc_library(\n    name = "live",\n    srcs = ["b.cc"],\n    visibility = ["//bundles:__pkg__"],\n)\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/live/BUILD.gn",
+                "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n",
+            )
+            findings_live = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/live",
+                ["src/live/BUILD.bazel", "src/live/BUILD.gn"],
+            )
+            hits_live = [
+                f
+                for f in findings_live
+                if f["category"] == "disconnected_zero_rdep_package_migrated"
+            ]
+            self.assertEqual(hits_live, [], findings_live)
+
 
 if __name__ == "__main__":
     unittest.main()
