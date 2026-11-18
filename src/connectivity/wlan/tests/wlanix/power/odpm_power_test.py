@@ -107,6 +107,11 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.chip.destroy_all_sta_ifaces()
         self.iface = await self.chip.create_sta_iface()
         self.iface_name = self.iface.name
+        # Enforce power save ON (and suspend mode OFF) as the baseline for this
+        # suite, matching the driver default and product behavior.
+        (
+            await self.iface.supplicant_sta_iface.set_power_save(enable=True)
+        ).unwrap()
         self.wlanix_proxy = self.wlanix.proxy
         self.wifi_chip_proxy = self.chip.proxy
         self.nl80211_proxy = self.iface.nl80211.proxy
@@ -463,6 +468,82 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             iperf_server.stop()
 
         # Stop ODPM trace and process metrics
+        results = await odpm_utils.stop_trace_and_save_metrics(
+            tracing=self.dut.tracing,
+            test_case_path=self.current_test_info.output_path,
+            test_name=self.current_test_info.name,
+            rail=odpm_utils.ODPM_WLAN_RAIL,
+        )
+
+        self._assert_power_budget(results, BUDGET_SUSPEND_W)
+
+    async def test_fw_power_mode_off(self) -> None:
+        """Measure power impact when firmware power saving is explicitly
+        turned off during a connection.
+
+        Note: `setup_test()` configures power save enabled (matching the driver
+        default and product behavior), so `test_connected_no_traffic_power`
+        serves as the power-save-ON baseline. Power consumption in this test
+        (power save OFF) is expected to be equal to or higher than that
+        baseline idle connection test.
+        """
+
+        if not self.openwrt_ap and not self.access_point:
+            raise signals.TestSkip(
+                "No Access Point available in environment. Skipping FW power mode off test."
+            )
+
+        ssid, password = self._setup_ap_and_get_credentials()
+        await self._connect_via_wlanix(ssid, password)
+
+        # Instruct the Wlanix Supplicant to disable Power Save mode
+        _LOGGER.info("Disabling FW Power Save via Wlanix...")
+        (
+            await self.iface.supplicant_sta_iface.set_power_save(enable=False)
+        ).unwrap()
+
+        await odpm_utils.start_trace(self.dut.tracing)
+        _LOGGER.info(
+            "ODPM trace started, waiting for steady state power measurement..."
+        )
+        await asyncio.sleep(DURATION_ACTIVE_IDLE_SEC)
+
+        results = await odpm_utils.stop_trace_and_save_metrics(
+            tracing=self.dut.tracing,
+            test_case_path=self.current_test_info.output_path,
+            test_name=self.current_test_info.name,
+            rail=odpm_utils.ODPM_WLAN_RAIL,
+        )
+
+        self._assert_power_budget(results, BUDGET_ACTIVE_IDLE_W)
+
+    async def test_fw_power_mode_suspend(self) -> None:
+        """Measure power impact when Android explicitly sets suspend mode
+        during a connection (Ultra low power mode).
+        """
+
+        if not self.openwrt_ap and not self.access_point:
+            raise signals.TestSkip(
+                "No Access Point available in environment. Skipping FW power mode suspend test."
+            )
+
+        ssid, password = self._setup_ap_and_get_credentials()
+        await self._connect_via_wlanix(ssid, password)
+
+        # Instruct the Wlanix Supplicant to enable Android Suspend Mode
+        _LOGGER.info("Enabling Android Suspend Mode via Wlanix...")
+        (
+            await self.iface.supplicant_sta_iface.set_suspend_mode_enabled(
+                enable=True
+            )
+        ).unwrap()
+
+        await odpm_utils.start_trace(self.dut.tracing)
+        _LOGGER.info(
+            "ODPM trace started, waiting for steady state power measurement..."
+        )
+        await asyncio.sleep(DURATION_ACTIVE_IDLE_SEC)
+
         results = await odpm_utils.stop_trace_and_save_metrics(
             tracing=self.dut.tracing,
             test_case_path=self.current_test_info.output_path,
