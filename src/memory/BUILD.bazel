@@ -11,6 +11,7 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/memory/attribution/processing:tests",
+        "//src/memory/heapdump/collector:tests",
         "//src/memory/heapdump/instrumentation:rust-tests",
         "//src/memory/heapdump/instrumentation/tests",
         "//src/memory/heapdump/kernel-collector:tests",
