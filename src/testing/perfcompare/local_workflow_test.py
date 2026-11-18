@@ -19,7 +19,7 @@ import perfcompare
 
 Behavior = Union[
     str,
-    Callable[[List[str]], subprocess.CompletedProcess],
+    Callable[[List[str]], subprocess.CompletedProcess[str]],
     Exception,
 ]
 
@@ -77,8 +77,8 @@ class LocalWorkflowTest(TempDirTestCase):
     @staticmethod
     def _make_cas_download_fake(
         content: str,
-    ) -> Callable[[List[str]], subprocess.CompletedProcess]:
-        def handler(cmd: List[str]) -> subprocess.CompletedProcess:
+    ) -> Callable[[List[str]], subprocess.CompletedProcess[str]]:
+        def handler(cmd: List[str]) -> subprocess.CompletedProcess[str]:
             dir_index = cmd.index("-dir")
             target_dir = cmd[dir_index + 1]
             os.makedirs(target_dir, exist_ok=True)
@@ -91,12 +91,12 @@ class LocalWorkflowTest(TempDirTestCase):
     @staticmethod
     def _make_bb_cas_fake(
         mapping: Dict[Tuple[str, ...], Behavior]
-    ) -> Callable[[List[str]], subprocess.CompletedProcess]:
+    ) -> Callable[[List[str]], subprocess.CompletedProcess[str]]:
         lock = threading.Lock()
 
         def side_effect(
             cmd: List[str], **kwargs: Any
-        ) -> subprocess.CompletedProcess:
+        ) -> subprocess.CompletedProcess[str]:
             for patterns, behavior in mapping.items():
                 if all(p in cmd for p in patterns):
                     if callable(behavior):
@@ -141,10 +141,10 @@ class LocalWorkflowTest(TempDirTestCase):
     @staticmethod
     def _make_cas_tree_fake(
         trees: Dict[str, Dict[str, str]]
-    ) -> Callable[[List[str]], subprocess.CompletedProcess]:
+    ) -> Callable[[List[str]], subprocess.CompletedProcess[str]]:
         """Fakes `cas tree`, given {root digest: {path: file digest}}."""
 
-        def handler(cmd: List[str]) -> subprocess.CompletedProcess:
+        def handler(cmd: List[str]) -> subprocess.CompletedProcess[str]:
             digest = cmd[cmd.index("-digest") + 1]
             files = {
                 path: {"digest": file_digest, "size": 1}
@@ -158,11 +158,11 @@ class LocalWorkflowTest(TempDirTestCase):
 
     @staticmethod
     def _make_cas_file_download_fake() -> (
-        Callable[[List[str]], subprocess.CompletedProcess]
+        Callable[[List[str]], subprocess.CompletedProcess[str]]
     ):
         """Fakes `cas download -file` by writing '<instance>:<digest>'."""
 
-        def handler(cmd: List[str]) -> subprocess.CompletedProcess:
+        def handler(cmd: List[str]) -> subprocess.CompletedProcess[str]:
             instance = cmd[cmd.index("-cas-instance") + 1]
             digest = cmd[cmd.index("-digest") + 1]
             dest = cmd[cmd.index("-file") + 1]
@@ -473,7 +473,9 @@ class LocalWorkflowTest(TempDirTestCase):
 
     @unittest.mock.patch("subprocess.run")
     def test_download_metrics_fallback_cas_download_fails(self, mock_run):
-        def failing_download(cmd: List[str]) -> subprocess.CompletedProcess:
+        def failing_download(
+            cmd: List[str],
+        ) -> subprocess.CompletedProcess[str]:
             dest = cmd[cmd.index("-file") + 1]
             if cmd[cmd.index("-digest") + 1] == "a2/10":
                 raise subprocess.CalledProcessError(1, cmd)

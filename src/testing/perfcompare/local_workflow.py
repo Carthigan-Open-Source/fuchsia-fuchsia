@@ -77,7 +77,8 @@ def extract_metrics(args, out_fh: TextIO) -> None:
 # violation by changing the type specification of "subparsers" to whatever
 # publicly-available type is determined for it to have.
 def register_subparsers(
-    subparsers: argparse._SubParsersAction, out_fh: TextIO
+    subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]",
+    out_fh: TextIO,
 ) -> None:
     """Registers subparsers for workflow commands."""
     subparser = subparsers.add_parser(
