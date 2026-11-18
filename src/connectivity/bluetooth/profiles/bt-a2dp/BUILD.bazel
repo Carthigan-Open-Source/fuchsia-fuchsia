@@ -29,6 +29,11 @@ exports_files(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+exports_files(
+    ["meta/bt-a2dp.shard.cml"],
+    visibility = ["//src/connectivity/bluetooth/tests/bt-manifest-integration-tests:__pkg__"],
+)
+
 rustc_binary(
     name = "bin",
     srcs = [
