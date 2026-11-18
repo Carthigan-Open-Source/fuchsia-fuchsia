@@ -256,7 +256,7 @@ impl FsNodeInfo {
     }
 
     pub fn storage_size(&self) -> usize {
-        self.blksize.saturating_mul(self.blocks)
+        self.blocks.saturating_mul(DEFAULT_BYTES_PER_BLOCK)
     }
 
     pub fn chmod(&mut self, mode: FileMode) {

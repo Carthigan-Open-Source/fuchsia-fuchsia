@@ -24,7 +24,8 @@ use starnix_core::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
 use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::pseudo::stub_empty_file::StubEmptyFile;
 use starnix_core::vfs::{
-    CloseFreeSafe, FileObject, FileOps, NamespaceNode, fileops_impl_memory, fileops_impl_noop_sync,
+    CloseFreeSafe, DEFAULT_BYTES_PER_BLOCK, FileObject, FileOps, NamespaceNode,
+    fileops_impl_memory, fileops_impl_noop_sync,
 };
 use starnix_logging::{bug_ref, log_info, log_warn, track_stub};
 use starnix_sync::{
@@ -301,7 +302,7 @@ impl DeviceOps for FramebufferDevice {
         }
         node.entry.node.update_info(|info| {
             info.size = self.framebuffer.memory_len();
-            info.blocks = self.framebuffer.memory_size() / info.blksize;
+            info.blocks = self.framebuffer.memory_size() / DEFAULT_BYTES_PER_BLOCK;
             Ok(())
         })?;
         Ok(Box::new(Arc::clone(&self.framebuffer)))

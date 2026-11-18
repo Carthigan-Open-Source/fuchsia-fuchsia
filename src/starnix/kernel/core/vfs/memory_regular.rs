@@ -10,11 +10,11 @@ use crate::signals::{SignalInfo, send_standard_signal};
 use crate::task::{CurrentTask, Kernel};
 use crate::vfs::buffers::{InputBuffer, OutputBuffer, with_iovec_segments};
 use crate::vfs::{
-    Anon, AppendLockWriteGuard, DirEntry, FallocMode, FileHandle, FileObject, FileOps,
-    FileSystemHandle, FsNode, FsNodeFlags, FsNodeInfo, FsNodeLinkBehavior, FsNodeOps, FsString,
-    MAX_LFS_FILESIZE, MemoryXattrStorage, Mount, MountInfo, NamespaceNode, OpenAccessCheck,
-    WhatToMount, XattrStorage as _, anon_fs, fileops_impl_noop_sync, fs_node_impl_not_dir,
-    fs_node_impl_xattr_delegate,
+    Anon, AppendLockWriteGuard, DEFAULT_BYTES_PER_BLOCK, DirEntry, FallocMode, FileHandle,
+    FileObject, FileOps, FileSystemHandle, FsNode, FsNodeFlags, FsNodeInfo, FsNodeLinkBehavior,
+    FsNodeOps, FsString, MAX_LFS_FILESIZE, MemoryXattrStorage, Mount, MountInfo, NamespaceNode,
+    OpenAccessCheck, WhatToMount, XattrStorage as _, anon_fs, fileops_impl_noop_sync,
+    fs_node_impl_not_dir, fs_node_impl_xattr_delegate,
 };
 use linux_uapi::{ASHMEM_GET_SIZE, ASHMEM_SET_SIZE};
 use memory_pinning::PinnedMapping;
@@ -242,7 +242,7 @@ impl MemoryRegularNode {
 
                 let mut end = offset.checked_add(length).ok_or_else(|| errno!(EINVAL))? as usize;
 
-                let memory_size = info.blksize * info.blocks;
+                let memory_size = info.storage_size();
                 if offset as usize >= memory_size {
                     return Ok(());
                 }
@@ -898,7 +898,7 @@ fn update_memory_file_size(
         zx::Status::OUT_OF_RANGE => errno!(ENOMEM),
         _ => impossible_error(status),
     })?;
-    node_info.blocks = size / node_info.blksize;
+    node_info.blocks = size / DEFAULT_BYTES_PER_BLOCK;
     Ok(size)
 }
 
@@ -1521,6 +1521,20 @@ mod test {
             assert_eq!(file.node().info().size, page_size);
             assert_eq!(file.node().info().storage_size(), page_size);
             assert_eq!(read_file_at(current_task, &file, 0, page_size), pattern);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_st_blocks_uses_512_byte_units() {
+        spawn_kernel_and_run(async |current_task| {
+            let file =
+                new_memfd(current_task, b"st_blocks".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd");
+            assert_eq!(file.write(current_task, &mut VecInputBuffer::new(&[1u8; 100])), Ok(100));
+            let page_size = *PAGE_SIZE as usize;
+            assert_eq!(file.node().info().blocks, page_size / 512);
+            assert_eq!(file.node().info().storage_size(), page_size);
         })
         .await;
     }
