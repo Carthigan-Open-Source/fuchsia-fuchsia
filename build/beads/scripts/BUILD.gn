@@ -14,6 +14,7 @@ if (is_host) {
 
   python_library("path_normalizer") {
     sources = [ "path_normalizer.py" ]
+    library_deps = [ "//build/bazel/scripts:build_utils" ]
   }
 
   python_build_time_tests("path_normalizer_test") {

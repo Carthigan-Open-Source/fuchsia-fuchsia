@@ -183,6 +183,41 @@ _PREFIX_MAP_OPTIONS = {
     "--remap-path-prefix",
 }
 
+# Expected (FROM, TO) path-remapping pairs injected only on in-tree Bazel Clang
+# compile and assemble actions so execroot-relative paths ("src/foo/lib.cc")
+# match GN's build-dir-relative "../../<path>" DWARF and coverage conventions
+# (which GN gets implicitly by running two directory levels below $FUCHSIA_DIR
+# without prefix-map flags):
+# - `-fdebug-prefix-map` comes from `_IN_TREE_DEBUG_PREFIX_MAP_FLAGS` in
+#   `//build/config/BUILD.bazel` (`relative_paths`).
+# - `-fcoverage-prefix-map` comes from `_IN_TREE_COVERAGE_PREFIX_MAP_FLAGS` in
+#   `//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl`
+#   (`coverage`).
+# Stripping this exact canonical set during Bazel-vs-GN command comparison
+# avoids false-positive flag diffs while still surfacing unexpected remap flags
+# (or any remap flags mistakenly passed on link actions).
+_CANONICAL_BAZEL_CLANG_PREFIX_MAP_PAIRS = (
+    ("", "../../"),  # Fallback: prepend "../../" to checkout-relative paths.
+    (".", "."),  # Preserve "." (-ffile-compilation-dir=.) instead of "../../.".
+    ("./", "../../"),  # Strip "./" (from -iquote .) so "./foo" -> "../../foo".
+    ("../", "../"),  # Avoid doubling "../" on already-relative parent paths.
+    ("bazel-out/", "bazel-out/"),  # Keep generated outputs unprefixed.
+    ("external/", "external/"),  # Keep external repository files unprefixed.
+    (
+        "fuchsia_build_generated/",
+        "fuchsia_build_generated/",
+    ),  # Keep GN-bridged files.
+    ("/", "/"),  # Keep absolute sysroot/toolchain paths unchanged.
+)
+
+# Full `-fdebug-prefix-map=<old>=<new>` and `-fcoverage-prefix-map=<old>=<new>`
+# flag strings derived from `_CANONICAL_BAZEL_CLANG_PREFIX_MAP_PAIRS`.
+_CANONICAL_BAZEL_CLANG_PREFIX_MAP_FLAGS = frozenset(
+    f"{opt}={old}={new}"
+    for opt in ("-fdebug-prefix-map", "-fcoverage-prefix-map")
+    for old, new in _CANONICAL_BAZEL_CLANG_PREFIX_MAP_PAIRS
+)
+
 
 def normalize_prefix_map_flag(
     arg: str, normalizer: path_normalizer.PathNormalizer
@@ -286,6 +321,12 @@ def normalize_clang_arg(
 
     # Normalize prefix-map / determinism flags
     if arg.startswith("-"):
+        if (
+            isinstance(normalizer, path_normalizer.BazelPathNormalizer)
+            and action_type != ACTION_CPP_LINK
+            and arg in _CANONICAL_BAZEL_CLANG_PREFIX_MAP_FLAGS
+        ):
+            return ""
         changed, arg = normalize_prefix_map_flag(arg, normalizer)
         if changed:
             return arg
@@ -416,6 +457,8 @@ def normalize_clang_cmd(
         "--target": "--target=",
         "-Xclang": "-Xclang=",
         "-mllvm": "-mllvm=",
+        "-fdebug-prefix-map": "-fdebug-prefix-map=",
+        "-fcoverage-prefix-map": "-fcoverage-prefix-map=",
     }
 
     for i, token in enumerate(tokens):

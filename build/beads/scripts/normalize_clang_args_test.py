@@ -6,6 +6,7 @@ import pathlib
 import tempfile
 import unittest
 
+from build.bazel.scripts import build_utils
 from build.beads.scripts import normalize_clang_args, path_normalizer
 
 
@@ -267,6 +268,111 @@ class NormalizeClangArgsTest(unittest.TestCase):
         self.assertNotIn("-iquote{SOURCE_ROOT}", normalized)
         self.assertIn("-Isrc/my_lib", normalized)
         self.assertIn("-iquotesrc/my_quote", normalized)
+
+    def test_bazel_canonical_prefix_map_stripping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fuchsia_dir = pathlib.Path(tmp) / "fuchsia"
+            build_dir = fuchsia_dir / "out" / "default"
+            fuchsia_dir.mkdir(parents=True)
+            build_dir.mkdir(parents=True)
+            (fuchsia_dir / ".jiri_manifest").write_text("")
+            build_utils.BazelPaths.write_topdir_config_for_test(
+                fuchsia_dir, "gen/build/bazel"
+            )
+
+            bazel_norm = path_normalizer.BazelPathNormalizer(
+                build_utils.BazelPaths(fuchsia_dir, build_dir)
+            )
+            gn_norm = path_normalizer.GnPathNormalizer(fuchsia_dir, build_dir)
+            noop_norm = path_normalizer.MockPathNormalizer()
+
+            pairs = (
+                ("", "../../"),
+                (".", "."),
+                ("./", "../../"),
+                ("../", "../"),
+                ("bazel-out/", "bazel-out/"),
+                ("external/", "external/"),
+                ("fuchsia_build_generated/", "fuchsia_build_generated/"),
+                ("/", "/"),
+            )
+            canonical_flags = [
+                f"{opt}={old}={new}"
+                for opt in ("-fdebug-prefix-map", "-fcoverage-prefix-map")
+                for old, new in pairs
+            ]
+            cmd_tokens = (
+                ["clang++", "-c", "src/foo.cc"]
+                + canonical_flags
+                + [
+                    "-fdebug-prefix-map",
+                    "=../../",
+                    "-fcoverage-prefix-map",
+                    "=../../",
+                ]
+            )
+            cmd = " ".join(cmd_tokens)
+            for action in (
+                normalize_clang_args.ACTION_C_COMPILE,
+                normalize_clang_args.ACTION_CPP_COMPILE,
+                normalize_clang_args.ACTION_ASSEMBLE,
+            ):
+                normalized = normalize_clang_args.normalize_clang_cmd(
+                    cmd, bazel_norm, action_type=action
+                )
+                for flag in canonical_flags:
+                    self.assertNotIn(flag, normalized)
+                self.assertEqual(
+                    normalized, ["clang", "{SOURCE_ROOT}/src/foo.cc"]
+                )
+
+            # Link actions retain canonical prefix-map flags to surface leaks.
+            link_normalized = normalize_clang_args.normalize_clang_cmd(
+                "clang++ -fdebug-prefix-map==../../ -fcoverage-prefix-map==../../ -o out/bin",
+                bazel_norm,
+                action_type=normalize_clang_args.ACTION_CPP_LINK,
+            )
+            self.assertIn("-fdebug-prefix-map==../../", link_normalized)
+            self.assertIn("-fcoverage-prefix-map==../../", link_normalized)
+
+            # Unexpected target-local overrides remain unstripped on compile actions.
+            override_normalized = normalize_clang_args.normalize_clang_cmd(
+                "clang++ -fdebug-prefix-map=/custom=/other -fcoverage-prefix-map=/custom=/other -c src/foo.cc",
+                bazel_norm,
+                action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+            )
+            self.assertIn(
+                "-fdebug-prefix-map=/custom=/other", override_normalized
+            )
+            self.assertIn(
+                "-fcoverage-prefix-map=/custom=/other", override_normalized
+            )
+
+            # GN normalizer resolves "../.."; noop normalizer keeps verbatim.
+            self.assertEqual(
+                normalize_clang_args.normalize_clang_arg(
+                    "-fdebug-prefix-map==../../", gn_norm
+                ),
+                "-fdebug-prefix-map=={SOURCE_ROOT}/",
+            )
+            self.assertEqual(
+                normalize_clang_args.normalize_clang_arg(
+                    "-fcoverage-prefix-map==../../", gn_norm
+                ),
+                "-fcoverage-prefix-map=={SOURCE_ROOT}/",
+            )
+            self.assertEqual(
+                normalize_clang_args.normalize_clang_arg(
+                    "-fdebug-prefix-map==../../", noop_norm
+                ),
+                "-fdebug-prefix-map==../../",
+            )
+            self.assertEqual(
+                normalize_clang_args.normalize_clang_arg(
+                    "-fcoverage-prefix-map==../../", noop_norm
+                ),
+                "-fcoverage-prefix-map==../../",
+            )
 
 
 if __name__ == "__main__":
