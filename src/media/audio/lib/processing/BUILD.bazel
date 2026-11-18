@@ -104,6 +104,7 @@ fx_cc_library(
     name = "prebuilt_coefficient_tables",
     srcs = [":coefficient_table_data_prebuilt.cc"],
     implementation_deps = [":coefficient_table"],
+    visibility = ["//src/media/audio:__subpackages__"],
 )
 
 # Bazel-only counterpart of the GN `shared_library("empty_coefficient_tables")`,
