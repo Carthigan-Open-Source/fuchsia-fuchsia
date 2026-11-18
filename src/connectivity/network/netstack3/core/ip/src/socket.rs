@@ -1194,11 +1194,12 @@ where
 
             // The loopback packet will hit the egress hook. LOCAL_EGRESS hook
             // is not called again.
+            let mut loopback_packet = loopback_packet;
             IpSocketContext::send_ip_packet(
                 core_ctx,
                 bindings_ctx,
                 meta,
-                loopback_packet,
+                DynTransportSerializer::new(&mut loopback_packet),
                 packet_metadata,
             )
             .unwrap_or_else(|IpSendFrameError { serializer: _, error }| {

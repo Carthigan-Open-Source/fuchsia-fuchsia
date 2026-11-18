@@ -2542,6 +2542,61 @@ impl<I: FilterIpExt, B: BufferMut> MaybeIcmpErrorMut<I> for RawIpBody<I, B> {
     }
 }
 
+// The transport header and ICMP error views of a `RawIpBody` are parsed on
+// demand from its body, so they can't be handed out as references. Instead,
+// `RawIpBody` implements the dyn-compatible traits itself by reparsing the body
+// on every call.
+
+impl<I: IpExt, B: BufferMut> TransportPacketMut<I> for RawIpBody<I, B> {
+    fn set_src_port(&mut self, port: NonZeroU16) {
+        if let Some(mut packet) = self.transport_packet_mut() {
+            packet.set_src_port(port);
+        }
+    }
+
+    fn set_dst_port(&mut self, port: NonZeroU16) {
+        if let Some(mut packet) = self.transport_packet_mut() {
+            packet.set_dst_port(port);
+        }
+    }
+
+    fn update_pseudo_header_src_addr(&mut self, old: I::Addr, new: I::Addr) {
+        if let Some(mut packet) = self.transport_packet_mut() {
+            packet.update_pseudo_header_src_addr(old, new);
+        }
+    }
+
+    fn update_pseudo_header_dst_addr(&mut self, old: I::Addr, new: I::Addr) {
+        if let Some(mut packet) = self.transport_packet_mut() {
+            packet.update_pseudo_header_dst_addr(old, new);
+        }
+    }
+}
+
+impl<I: IpExt, B: BufferMut> DynamicMaybeTransportPacketMut<I> for RawIpBody<I, B> {
+    fn dyn_transport_packet_mut(&mut self) -> Option<&mut dyn TransportPacketMut<I>> {
+        if self.transport_packet_mut().is_some() { Some(self) } else { None }
+    }
+}
+
+impl<I: FilterIpExt, B: BufferMut> DynamicIcmpErrorMut<I> for RawIpBody<I, B> {
+    fn dyn_recalculate_checksum(&mut self) -> bool {
+        self.icmp_error_mut().is_some_and(|mut error| error.recalculate_checksum())
+    }
+
+    fn dyn_inner_packet(&mut self) -> Option<I::FilterIpPacketRaw<&mut [u8]>> {
+        self.icmp_error_mut()?.into_inner_packet()
+    }
+}
+
+impl<I: FilterIpExt, B: BufferMut> DynamicMaybeIcmpErrorMut<I> for RawIpBody<I, B> {
+    fn dyn_icmp_error_mut(&mut self) -> Option<&mut dyn DynamicIcmpErrorMut<I>> {
+        if self.icmp_error_mut().is_some() { Some(self) } else { None }
+    }
+}
+
+impl<I: IpExt, B: ParseBuffer> NotSegmentableTransportSerializer for RawIpBody<I, B> {}
+
 impl<I: IpExt, B: BufferMut + NetworkSerializer> Serializer<NetworkSerializationContext>
     for RawIpBody<I, B>
 {
@@ -3022,6 +3077,16 @@ impl<'a> ParsedIcmpErrorMut<'a, Ipv6> {
 }
 
 impl<'a, I: FilterIpExt> ParsedIcmpErrorMut<'a, I> {
+    /// Like [`IcmpErrorMut::inner_packet`], but consumes `self` so the returned
+    /// packet borrows from the original buffer.
+    fn into_inner_packet(self) -> Option<I::FilterIpPacketRaw<&'a mut [u8]>> {
+        let Self { src_ip: _, dst_ip: _, mut message } = self;
+        let body = core::mem::take(message.message_body_mut());
+        Some(I::as_filter_packet_raw_owned(
+            I::PacketRaw::parse_mut(SliceBufViewMut::new(body), ()).ok()?,
+        ))
+    }
+
     fn parse_in_ip_packet<BV: BufferViewMut<&'a mut [u8]>>(
         src_ip: I::Addr,
         dst_ip: I::Addr,
