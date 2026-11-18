@@ -43,12 +43,9 @@ class TestSection:
     # If the test runs on the device, this is the URL of the test to execute.
     package_url: str | None = None
 
-    # If the test runs on the host, this is the path of the binary to execute.
+    # If the test runs a host executable or script (including pure device
+    # tests), this is the path to execute.
     path: str | None = None
-
-    # Experimental host binary paths for test components
-    # TODO(https://fxbug.dev/555387345): remove references to new_path
-    new_path: str | None = None
 
     # If the test is a device tests, this is the argument to pass to
     # ffx test run --parallel
