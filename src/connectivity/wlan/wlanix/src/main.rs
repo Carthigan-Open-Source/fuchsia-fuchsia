@@ -3634,23 +3634,17 @@ async fn main() {
         None
     };
     let power_manager = Arc::new(DevicePowerManager::new(proxies));
-    let (suspend_blocker_lease, suspend_blocker_requests) = if config.power_framework_enabled {
-        let (suspend_blocker_client, suspend_blocker_requests) =
-            fidl::endpoints::create_request_stream::<fsystem::SuspendBlockerMarker>();
-        // The registration returns a wake lease, which we can hold until we're done with init
-        let lease = match power_manager
-            .register_suspend_blocker(suspend_blocker_client, "wlanix-suspend-blocker")
-            .await
-        {
-            Ok(lease) => Some(lease),
+    let init_suspend_blocker = if config.power_framework_enabled {
+        // The registration returns an InitSuspendBlocker, which holds a wake lease until init completes.
+        match power_manager.register_suspend_blocker("wlanix-suspend-blocker").await {
+            Ok(blocker) => Some(blocker),
             Err(e) => {
                 warn!("Failed to register suspend blocker: {:?}", e);
                 None
             }
-        };
-        (lease, Some(suspend_blocker_requests))
+        }
     } else {
-        (None, None)
+        None
     };
 
     let monitor_svc = client::connect_to_protocol::<fidl_device_service::DeviceMonitorMarker>()
@@ -3708,17 +3702,15 @@ async fn main() {
     ));
 
     let suspend_blocker_fut: future::BoxFuture<'static, Result<(), Error>> =
-        if let Some(requests) = suspend_blocker_requests {
+        if let Some(blocker) = init_suspend_blocker {
             Box::pin(serve_suspend_blocker(
                 Arc::clone(&wifi_state),
                 Arc::clone(&power_manager),
-                requests,
+                blocker.into_stream_dropping_init_lease(),
             ))
         } else {
             Box::pin(future::pending())
         };
-
-    drop(suspend_blocker_lease);
     let main_fut = {
         let wifi_state = Arc::clone(&wifi_state);
         let iface_manager = Arc::clone(&iface_manager);

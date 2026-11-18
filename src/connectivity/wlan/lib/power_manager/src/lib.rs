@@ -22,6 +22,7 @@ impl From<PowerLevel> for u8 {
     }
 }
 
+#[must_use = "a WakeLease keeps the system awake while held and must be retained or explicitly dropped"]
 #[derive(Debug)]
 pub struct WakeLease {
     _token: fsystem::LeaseToken,
@@ -46,7 +47,39 @@ impl WakeLease {
     }
 }
 
+/// A token representing the startup suspend blocker registration.
+///
+/// An InitSuspendBlocker holds a startup wake lease preventing system suspend
+/// until initialization finishes. The only way to obtain the underlying
+/// SuspendBlockerRequestStream to serve suspend blocker requests is to consume
+/// this struct via `into_stream_dropping_init_lease`, ensuring that the initial
+/// wake lease is not accidentally held across the FIDL serve loop.
+#[must_use = "an InitSuspendBlocker holds a startup wake lease that must be consumed via into_stream_dropping_init_lease"]
+pub struct InitSuspendBlocker {
+    lease: WakeLease,
+    stream: fsystem::SuspendBlockerRequestStream,
+}
+
+impl std::fmt::Debug for InitSuspendBlocker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InitSuspendBlocker").field("lease", &self.lease).finish()
+    }
+}
+
+impl InitSuspendBlocker {
+    pub fn new(lease: WakeLease, stream: fsystem::SuspendBlockerRequestStream) -> Self {
+        Self { lease, stream }
+    }
+
+    /// Consumes this struct, drops the startup wake lease, and returns the request stream.
+    pub fn into_stream_dropping_init_lease(self) -> fsystem::SuspendBlockerRequestStream {
+        drop(self.lease);
+        self.stream
+    }
+}
+
 pub trait SyncPowerManager: Send + Sync + std::fmt::Debug {
+    #[must_use = "a WakeLease keeps the system awake while held and must be retained or explicitly dropped"]
     fn take_wake_lease(&self, name: &str) -> Option<WakeLease>;
 }
 
@@ -89,6 +122,7 @@ impl SyncPowerManager for DeviceSyncPowerManager {
 
 #[async_trait]
 pub trait PowerManager: Send + Sync {
+    #[must_use = "a WakeLease keeps the system awake while held and must be retained or explicitly dropped"]
     async fn take_wake_lease(&self, name: &str) -> Option<WakeLease>;
     async fn power_element_lease(
         &self,
@@ -96,11 +130,7 @@ pub trait PowerManager: Send + Sync {
         dependency_token: fbroker::DependencyToken,
         dependency_level: PowerLevel,
     ) -> Result<fbroker::LeaseToken, Error>;
-    async fn register_suspend_blocker(
-        &self,
-        suspend_blocker: fidl::endpoints::ClientEnd<fsystem::SuspendBlockerMarker>,
-        name: &str,
-    ) -> Result<WakeLease, Error>;
+    async fn register_suspend_blocker(&self, name: &str) -> Result<InitSuspendBlocker, Error>;
 }
 
 pub struct DevicePowerManager {
@@ -158,22 +188,22 @@ impl PowerManager for DevicePowerManager {
         Ok(lease_token_local)
     }
 
-    async fn register_suspend_blocker(
-        &self,
-        suspend_blocker: fidl::endpoints::ClientEnd<fsystem::SuspendBlockerMarker>,
-        name: &str,
-    ) -> Result<WakeLease, Error> {
+    async fn register_suspend_blocker(&self, name: &str) -> Result<InitSuspendBlocker, Error> {
         let (activity_governor, _) = self
             .proxies
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Activity governor not available"))?;
+        let (suspend_blocker_client, suspend_blocker_requests) =
+            fidl::endpoints::create_request_stream::<fsystem::SuspendBlockerMarker>();
         let payload = fsystem::ActivityGovernorRegisterSuspendBlockerRequest {
-            suspend_blocker: Some(suspend_blocker),
+            suspend_blocker: Some(suspend_blocker_client),
             name: Some(name.to_string()),
             ..Default::default()
         };
         match activity_governor.register_suspend_blocker(payload).await {
-            Ok(Ok(token)) => Ok(WakeLease { _token: token }),
+            Ok(Ok(token)) => {
+                Ok(InitSuspendBlocker::new(WakeLease::from_token(token), suspend_blocker_requests))
+            }
             Ok(Err(e)) => Err(anyhow::anyhow!("RegisterSuspendBlocker error: {:?}", e)),
             Err(e) => Err(anyhow::anyhow!("FIDL error: {:?}", e)),
         }
@@ -203,8 +233,7 @@ mod tests {
     #[fasync::run_singlethreaded(test)]
     async fn test_power_manager_disabled_register_suspend_blocker() {
         let pm = DevicePowerManager::new(None);
-        let (client, _) = fidl::endpoints::create_endpoints::<fsystem::SuspendBlockerMarker>();
-        assert!(pm.register_suspend_blocker(client, "test-blocker").await.is_err());
+        assert!(pm.register_suspend_blocker("test-blocker").await.is_err());
     }
 
     #[fasync::run_singlethreaded(test)]
@@ -267,27 +296,76 @@ mod tests {
         let (topology_proxy, _topology_server) =
             fidl::endpoints::create_proxy::<fbroker::TopologyMarker>();
         let pm = DevicePowerManager::new(Some((proxy, topology_proxy)));
+        let server_token_and_proxy = std::sync::Arc::new(std::sync::Mutex::new(None));
 
-        let server_fut = async move {
-            while let Some(Ok(req)) = stream.next().await {
-                match req {
-                    fsystem::ActivityGovernorRequest::RegisterSuspendBlocker {
-                        payload,
-                        responder,
-                    } => {
-                        assert_eq!(payload.name.as_deref(), Some("test-blocker"));
-                        let (_server_token, client_token) = fsystem::LeaseToken::create();
-                        let _ = responder.send(Ok(client_token));
+        let server_fut = {
+            let server_token_and_proxy = server_token_and_proxy.clone();
+            async move {
+                while let Some(Ok(req)) = stream.next().await {
+                    match req {
+                        fsystem::ActivityGovernorRequest::RegisterSuspendBlocker {
+                            payload,
+                            responder,
+                        } => {
+                            assert_eq!(payload.name.as_deref(), Some("test-blocker"));
+                            let blocker_proxy = payload
+                                .suspend_blocker
+                                .expect("suspend blocker client end present")
+                                .into_proxy();
+                            let (server_token, client_token) = fsystem::LeaseToken::create();
+                            *server_token_and_proxy.lock().unwrap() =
+                                Some((server_token, blocker_proxy));
+                            let _ = responder.send(Ok(client_token));
+                        }
+                        other => panic!("Unexpected request: {:?}", other),
                     }
-                    other => panic!("Unexpected request: {:?}", other),
                 }
             }
         };
         let client_fut = async move {
-            let (client, _server) =
-                fidl::endpoints::create_endpoints::<fsystem::SuspendBlockerMarker>();
-            let lease = pm.register_suspend_blocker(client, "test-blocker").await;
-            assert_matches!(lease, Ok(_));
+            let blocker = pm
+                .register_suspend_blocker("test-blocker")
+                .await
+                .expect("register_suspend_blocker succeeds");
+            let (server_token, blocker_proxy) =
+                server_token_and_proxy.lock().unwrap().take().expect("server token was recorded");
+            // The wake lease is held while InitSuspendBlocker is alive.
+            assert_matches!(
+                server_token.wait_one(
+                    zx::Signals::EVENTPAIR_PEER_CLOSED,
+                    zx::MonotonicInstant::INFINITE_PAST
+                ),
+                zx::WaitResult::TimedOut(_)
+            );
+
+            // Consuming InitSuspendBlocker drops the wake lease immediately.
+            let mut stream = blocker.into_stream_dropping_init_lease();
+            assert_matches!(
+                server_token.wait_one(
+                    zx::Signals::EVENTPAIR_PEER_CLOSED,
+                    zx::MonotonicInstant::INFINITE_PAST
+                ),
+                zx::WaitResult::Ok(_)
+            );
+
+            // The returned request stream remains fully functional for suspend blocker requests.
+            let client_call_fut = async {
+                blocker_proxy.before_suspend().await.expect("before_suspend succeeds");
+            };
+            let stream_handler_fut = async {
+                let req = stream
+                    .next()
+                    .await
+                    .expect("stream receives request")
+                    .expect("valid FIDL request");
+                match req {
+                    fsystem::SuspendBlockerRequest::BeforeSuspend { responder } => {
+                        responder.send().expect("send before_suspend response");
+                    }
+                    other => panic!("Unexpected request on stream: {:?}", other),
+                }
+            };
+            futures::join!(client_call_fut, stream_handler_fut);
         };
         futures::join!(server_fut, client_fut);
     }
@@ -315,10 +393,8 @@ mod tests {
             }
         };
         let client_fut = async move {
-            let (client, _server) =
-                fidl::endpoints::create_endpoints::<fsystem::SuspendBlockerMarker>();
-            let lease = pm.register_suspend_blocker(client, "test-blocker").await;
-            assert_matches!(lease, Err(_));
+            let blocker = pm.register_suspend_blocker("test-blocker").await;
+            assert_matches!(blocker, Err(_));
         };
         futures::join!(server_fut, client_fut);
     }
