@@ -400,6 +400,11 @@ impl DirEntry {
         Ok(node)
     }
 
+    /// Looks up multiple path components in sequence starting from `self`.
+    ///
+    /// Traversal stops at the first lookup error, or after resolving a component that has a
+    /// submount in `mount` or is not a directory (so callers may receive fewer than `names.len()`
+    /// `Ok` entries, unlike [`FsNodeOps::lookup_pipelined`]).
     pub fn get_children_pipelined(
         self: &DirEntryHandle,
         current_task: &CurrentTask,
@@ -450,6 +455,12 @@ impl DirEntry {
             ) {
                 Ok((entry, _)) => {
                     results.push(Ok(entry.clone()));
+                    // Stop pipelined traversal at mountpoints and non-directories (such as
+                    // symlinks) so `NamespaceNode::lookup_children` can resolve the mount or
+                    // symlink before looking up remaining path components.
+                    if entry.has_submount(mount) || !entry.node.is_dir() {
+                        break;
+                    }
                     current_parent = entry;
                 }
                 Err(e) => {
@@ -1399,14 +1410,15 @@ impl DirEntry {
         }
     }
 
+    /// Returns true if this entry has a submount in `parent_mount`.
+    fn has_submount(self: &Arc<Self>, parent_mount: &MountInfo) -> bool {
+        self.has_mounts() && parent_mount.as_ref().is_some_and(|mount| mount.has_submount(self))
+    }
+
     /// Verifies this directory has nothing mounted on it.
     fn require_no_mounts(self: &Arc<Self>, parent_mount: &MountInfo) -> Result<(), Errno> {
-        if self.has_mounts() {
-            if let Some(mount) = parent_mount.as_ref() {
-                if mount.has_submount(self) {
-                    return error!(EBUSY);
-                }
-            }
+        if self.has_submount(parent_mount) {
+            return error!(EBUSY);
         }
         Ok(())
     }

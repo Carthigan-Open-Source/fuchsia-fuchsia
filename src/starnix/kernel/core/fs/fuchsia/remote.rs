@@ -2653,6 +2653,7 @@ fn will_dirty<'a, I: SyncIo, N: TryInto<&'a BaseNode<I>> + Copy, T>(
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::fs::tmpfs::TmpFs;
     use crate::mm::PAGE_SIZE;
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::*;
@@ -2660,7 +2661,7 @@ mod test {
     use crate::vfs::socket::{SocketFile, SocketMessageFlags};
     use crate::vfs::{
         DirectoryMode, EpollFileObject, LookupContext, Namespace, SymlinkMode, TimeUpdateType,
-        UnlinkKind,
+        UnlinkKind, WhatToMount,
     };
     use assert_matches::assert_matches;
     use fidl::endpoints::{ServerEnd, create_request_stream};
@@ -4699,6 +4700,32 @@ mod test {
                                         .handle_file_requests(stream, control_handle, query)
                                         .await;
                                 }));
+                            } else if path == "symlink" {
+                                sub_tasks.push(fasync::Task::spawn(async move {
+                                    let (mut stream, control_handle) =
+                                        ServerEnd::<fio::SymlinkMarker>::new(object)
+                                            .into_stream_and_control_handle();
+                                    let info = fio::SymlinkInfo {
+                                        attributes: Some(fio::NodeAttributes2 {
+                                            mutable_attributes: Default::default(),
+                                            immutable_attributes: fio::ImmutableNodeAttributes {
+                                                id: Some(3),
+                                                link_count: Some(1),
+                                                protocols: Some(fio::NodeProtocolKinds::SYMLINK),
+                                                ..Default::default()
+                                            },
+                                        }),
+                                        target: Some(b"dir2".to_vec()),
+                                        ..Default::default()
+                                    };
+                                    let _ = control_handle
+                                        .send_on_representation(fio::Representation::Symlink(info));
+                                    while let Some(Ok(request)) = stream.next().await {
+                                        if let fio::SymlinkRequest::Close { responder } = request {
+                                            responder.send(Ok(())).unwrap();
+                                        }
+                                    }
+                                }));
                             } else if path == "dir" || path == "dir2" || path == "sub" {
                                 let self_clone = Arc::clone(&self);
                                 sub_tasks.push(fasync::Task::spawn(async move {
@@ -5019,6 +5046,202 @@ mod test {
                 assert!(res.is_ok(), "expected Ok, got {res:?}");
             }
             assert_eq!(*state.open_paths.lock(), Vec::<String>::new());
+        })
+        .await;
+
+        server_task.await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_lookup_pipelined_stops_at_submount() {
+        let (client, stream) = create_request_stream::<fio::DirectoryMarker>();
+        let state = Arc::new(MockRemoteFs::default());
+
+        let server_task = fasync::Task::spawn(Arc::clone(&state).run(stream));
+
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let fs = RemoteFs::new_fs(
+                kernel,
+                client.into_channel(),
+                FileSystemOptions { source: FlyByteStr::new(b"."), ..Default::default() },
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .expect("failed to mount test remote FS");
+
+            let ns = Namespace::new(fs.clone());
+            let root = ns.root();
+            let other_ns = Namespace::new(fs);
+            let other_root = other_ns.root();
+
+            let dir = root
+                .lookup_child(current_task, &mut LookupContext::default(), "dir".into())
+                .expect("failed to lookup dir");
+
+            let submount_fs = TmpFs::new_fs(kernel);
+            dir.mount(WhatToMount::Fs(submount_fs), MountpointFlags::empty())
+                .expect("failed to mount tmpfs on dir");
+
+            let mounted_dir = root
+                .lookup_child(current_task, &mut LookupContext::default(), "dir".into())
+                .expect("failed to lookup mounted dir");
+            let mounted_file = mounted_dir
+                .create_node(
+                    current_task,
+                    "mounted_file".into(),
+                    mode!(IFREG, 0o644),
+                    DeviceId::NONE,
+                )
+                .expect("failed to create file in submount");
+
+            // In `ns` (where `dir` has a submount), `get_children_pipelined` stops at `dir`
+            // without querying `RemoteFs` for subsequent components.
+            state.open_paths.lock().clear();
+            let results = root.entry.get_children_pipelined(
+                current_task,
+                &root.mount,
+                &["dir".into(), "sub".into()],
+            );
+            assert_eq!(results.len(), 1);
+            assert!(results[0].is_ok());
+            assert!(state.open_paths.lock().is_empty());
+
+            // While `dir` is still searchable and `"mounted_file"` / `"sub"` are uncached on the
+            // shadowed `RemoteFs` directory, `lookup_children` through `root` must enter the
+            // TmpFs submount without sending leaked lookups to `RemoteFs`.
+            let resolved = root
+                .lookup_children(
+                    current_task,
+                    &mut LookupContext::default(),
+                    &["dir".into(), "mounted_file".into()],
+                )
+                .expect("lookup through submount should succeed");
+            assert!(Arc::ptr_eq(&resolved.entry, &mounted_file.entry));
+            assert!(state.open_paths.lock().is_empty());
+
+            assert_eq!(
+                root.lookup_children(
+                    current_task,
+                    &mut LookupContext::default(),
+                    &["dir".into(), "sub".into()],
+                )
+                .expect_err("shadowed child should not be visible through submount"),
+                errno!(ENOENT)
+            );
+            assert!(state.open_paths.lock().is_empty());
+
+            // In `other_ns` (where `dir` has no submount despite `HAS_MOUNTS` being set on the
+            // shared `DirEntry`), pipelined lookup continues past `dir`.
+            let other_results = other_root.entry.get_children_pipelined(
+                current_task,
+                &other_root.mount,
+                &["dir".into(), "sub".into()],
+            );
+            assert_eq!(other_results.len(), 2);
+            assert!(other_results.iter().all(Result::is_ok));
+            assert_eq!(*state.open_paths.lock(), vec!["sub"]);
+            state.open_paths.lock().clear();
+
+            // Pipelined lookup also stops at intermediate non-directory components (regular files
+            // and symlinks) rather than attempting to traverse into them.
+            let file_results = root.entry.get_children_pipelined(
+                current_task,
+                &root.mount,
+                &["file".into(), "sub".into()],
+            );
+            assert_eq!(file_results.len(), 1);
+            assert!(!file_results[0].as_ref().expect("file lookup should succeed").node.is_dir());
+            state.open_paths.lock().clear();
+
+            // Repeating the lookup once `"file"` is cached still stops at `"file"` without
+            // returning a trailing `Err(ENOTDIR)` or querying `RemoteFs`.
+            let cached_file_results = root.entry.get_children_pipelined(
+                current_task,
+                &root.mount,
+                &["file".into(), "sub".into()],
+            );
+            assert_eq!(cached_file_results.len(), 1);
+            assert!(cached_file_results[0].is_ok());
+            assert!(state.open_paths.lock().is_empty());
+            assert_eq!(
+                root.lookup_children(
+                    current_task,
+                    &mut LookupContext::default(),
+                    &["file".into(), "sub".into()],
+                )
+                .expect_err("traversing through a regular file should fail with ENOTDIR"),
+                errno!(ENOTDIR)
+            );
+
+            let symlink_results = root.entry.get_children_pipelined(
+                current_task,
+                &root.mount,
+                &["symlink".into(), "sub".into()],
+            );
+            assert_eq!(symlink_results.len(), 1);
+            assert!(
+                symlink_results[0].as_ref().expect("symlink lookup should succeed").node.is_lnk()
+            );
+            state.open_paths.lock().clear();
+
+            // Once `"symlink"` is cached, `get_children_pipelined` stops at `"symlink"` so
+            // `NamespaceNode::lookup_children` can follow the symlink to `"dir2"` and resolve
+            // `"sub"` there.
+            let cached_symlink_results = root.entry.get_children_pipelined(
+                current_task,
+                &root.mount,
+                &["symlink".into(), "sub".into()],
+            );
+            assert_eq!(cached_symlink_results.len(), 1);
+            assert!(cached_symlink_results[0].is_ok());
+            assert!(state.open_paths.lock().is_empty());
+
+            root.lookup_children(
+                current_task,
+                &mut LookupContext::default(),
+                &["symlink".into(), "sub".into()],
+            )
+            .expect("lookup through symlink to dir2/sub should succeed");
+            assert_eq!(*state.open_paths.lock(), vec!["dir2", "sub"]);
+            state.open_paths.lock().clear();
+
+            // Restrict permissions on the shadowed `RemoteFs` directory and drop CAP_DAC_OVERRIDE
+            // so searching the shadowed `dir` directly fails with EACCES.
+            dir.entry.node.update_info(|info| {
+                info.mode = mode!(IFDIR, 0o000);
+            });
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_eq!(
+                dir.entry
+                    .component_lookup(current_task, &root.mount, "sub".into())
+                    .expect_err("searching shadowed dir directly should fail with EACCES"),
+                errno!(EACCES)
+            );
+
+            // Multi-component lookup through `root` must enter the TmpFs submount rather than
+            // checking search access on or querying the shadowed `RemoteFs` directory.
+            let resolved = root
+                .lookup_children(
+                    current_task,
+                    &mut LookupContext::default(),
+                    &["dir".into(), "mounted_file".into()],
+                )
+                .expect("lookup through submount should succeed");
+            assert!(Arc::ptr_eq(&resolved.entry, &mounted_file.entry));
+            assert!(state.open_paths.lock().is_empty());
+
+            // Looking up a name that exists on the shadowed `RemoteFs` ("sub") but not in the
+            // TmpFs submount must return ENOENT without querying `RemoteFs` or failing with EACCES.
+            assert_eq!(
+                root.lookup_children(
+                    current_task,
+                    &mut LookupContext::default(),
+                    &["dir".into(), "sub".into()],
+                )
+                .expect_err("shadowed child should not be visible through submount"),
+                errno!(ENOENT)
+            );
+            assert!(state.open_paths.lock().is_empty());
         })
         .await;
 
