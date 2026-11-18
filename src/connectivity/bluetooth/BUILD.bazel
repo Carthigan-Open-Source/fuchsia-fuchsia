@@ -50,6 +50,7 @@ test_suite(
         "//src/connectivity/bluetooth/profiles/bt-peripheral-hub:tests",
         "//src/connectivity/bluetooth/profiles/bt-rfcomm:tests",
         "//src/connectivity/bluetooth/profiles/tests/bt-avrcp-integration-tests:tests",
+        "//src/connectivity/bluetooth/profiles/tests/bt-device-id-integration-tests:tests",
         "//src/connectivity/bluetooth/profiles/tests/bt-hfp-audio-gateway-integration-tests:tests",
         "//src/connectivity/bluetooth/profiles/tests/bt-rfcomm-integration-tests:tests",
         "//src/connectivity/bluetooth/sunstone/sunstone-fuchsia:sunstone-bt-host-tests",
