@@ -4613,6 +4613,48 @@ mod tests {
         assert_eq!(req.authentication.protocol, fidl_security::Protocol::Wpa2Personal);
     }
 
+    #[fuchsia::test]
+    fn test_connect_to_network_wpa3_auto_upgrade() {
+        let mut test_values = setup_test_manager_with_iface();
+
+        // AP supports WPA3 Personal only, while client saved as WPA2 with WPA3 auto-upgrade.
+        let bss_description = fake_fidl_bss_description!(
+            protection => FakeProtectionCfg::Wpa3,
+            ssid: Ssid::try_from("foo").unwrap(),
+            bssid: [1, 2, 3, 4, 5, 6],
+            rssi_dbm: -30,
+        );
+
+        test_values.iface.update_last_scan_results(vec![fidl_sme::ScanResult {
+            bss_description,
+            compatibility: fidl_sme::Compatibility::Compatible(fidl_sme::Compatible {
+                mutual_security_protocols: vec![fidl_security::Protocol::Wpa3Personal],
+            }),
+            timestamp_nanos: 1,
+        }]);
+
+        let key_mgmt = Some(
+            fidl_wlanix::KeyMgmtMask::WPA_PSK
+                | fidl_wlanix::KeyMgmtMask::WPA_PSK_SHA256
+                | fidl_wlanix::KeyMgmtMask::SAE,
+        );
+        let credential = Credential::PskAndSae {
+            psk_passphrase: b"password123".to_vec(),
+            sae_password: b"password123".to_vec(),
+        };
+
+        let mut connect_fut =
+            test_values.iface.connect_to_network(b"foo", credential, None, key_mgmt);
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+
+        let req = assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Connect { req, .. }))) => req
+        );
+
+        assert_eq!(req.authentication.protocol, fidl_security::Protocol::Wpa3Personal);
+    }
+
     #[test]
     fn test_scan_cache_merges_different_bss() {
         let mut cache = ScanCache::new();

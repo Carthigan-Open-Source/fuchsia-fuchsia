@@ -1507,13 +1507,13 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
             )
             .await?;
             if let Some(passphrase) = payload.passphrase {
-                sta_network_state.lock().credential = Credential::Password(passphrase);
+                sta_network_state.lock().credential.set_psk_passphrase(passphrase);
             }
         }
         fidl_wlanix::SupplicantStaNetworkRequest::SetSaePassword { payload, .. } => {
             info!("fidl_wlanix::SupplicantStaNetworkRequest::SetSaePassword");
             if let Some(password) = payload.password {
-                sta_network_state.lock().credential = Credential::SaePassword(password);
+                sta_network_state.lock().credential.set_sae_password(password);
             }
         }
         fidl_wlanix::SupplicantStaNetworkRequest::SetWepKey { payload, .. } => {
@@ -1535,7 +1535,9 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
 
                     sta_network_state.credential = Credential::WepKey(wep_keys);
                 }
-                Credential::Password(_) | Credential::SaePassword(_) => {
+                Credential::Password(_)
+                | Credential::SaePassword(_)
+                | Credential::PskAndSae { .. } => {
                     warn!(
                         "SetWepKey was called for a network that already has a passphrase; ignoring"
                     );
@@ -1567,7 +1569,9 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                 Credential::WepKey(ref mut wep_keys) => {
                     wep_keys.set_index(index as usize)?;
                 }
-                Credential::Password(_) | Credential::SaePassword(_) => {
+                Credential::Password(_)
+                | Credential::SaePassword(_)
+                | Credential::PskAndSae { .. } => {
                     warn!(
                         "SetWepTxKeyIdx was called when the credential has been set to Password; ignoring."
                     );
@@ -5187,6 +5191,78 @@ mod tests {
         assert_eq!(ssid, vec![b'f', b'o', b'o']);
         assert_eq!(credential, Credential::SaePassword(password));
         assert_eq!(bssid, None);
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
+        assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
+
+        let mcast_msg = test.run(&mut exec, next_mcast);
+        assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Connect);
+    }
+
+    #[fuchsia::test]
+    fn test_supplicant_sta_wpa3_auto_upgrade_connect_flow() {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "mlme");
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = test.add_supplicant_sta_network(&sta_iface);
+        test.run_daemon_until_stalled(&mut exec);
+
+        let mut next_mcast = pin!(next_mcast_message(&mut mcast_stream));
+        assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Pending);
+
+        let auto_upgrade_mask = fidl_wlanix::KeyMgmtMask::WPA_PSK
+            | fidl_wlanix::KeyMgmtMask::WPA_PSK_SHA256
+            | fidl_wlanix::KeyMgmtMask::SAE;
+        network
+            .set_key_mgmt(&fidl_wlanix::SupplicantStaNetworkSetKeyMgmtRequest {
+                key_mgmt_mask: Some(auto_upgrade_mask),
+                ..Default::default()
+            })
+            .unwrap();
+        network
+            .set_ssid(&fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+                ssid: Some(vec![b'f', b'o', b'o']),
+                ..Default::default()
+            })
+            .unwrap();
+        let password = b"password123".to_vec();
+        network
+            .set_sae_password(&fidl_wlanix::SupplicantStaNetworkSetSaePasswordRequest {
+                password: Some(password.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        network
+            .set_psk_passphrase(&fidl_wlanix::SupplicantStaNetworkSetPskPassphraseRequest {
+                passphrase: Some(password.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        network.clear_bssid().unwrap();
+
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
+
+        let iface_calls = test.iface_manager.get_iface_call_history();
+        let (ssid, credential, bssid, key_mgmt) = assert_matches!(
+            iface_calls.lock()[0].clone(),
+            ClientIfaceCall::ConnectToNetwork { ssid, credential, bssid, key_mgmt } => {
+                (ssid, credential, bssid, key_mgmt)
+            }
+        );
+        assert_eq!(ssid, vec![b'f', b'o', b'o']);
+        assert_eq!(
+            credential,
+            Credential::PskAndSae { psk_passphrase: password.clone(), sae_password: password }
+        );
+        assert_eq!(bssid, None);
+        assert_eq!(key_mgmt, Some(auto_upgrade_mask));
 
         let on_state_changed = assert_matches!(
             test.run(&mut exec, cb_stream.next()),
