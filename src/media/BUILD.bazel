@@ -33,6 +33,7 @@ test_suite(
         "//src/media/haptics:haptics_system_test",
         "//src/media/lib/blocking_mpsc_queue:blocking_mpsc_queue_unittests",
         "//src/media/lib/extend_bits/unit_tests:tests",
+        "//src/media/sessions:tests",
         "//src/media/stream_processors/test:stream_processor_lib_test",
     ],
 )
