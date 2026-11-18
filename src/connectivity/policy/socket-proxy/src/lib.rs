@@ -20,6 +20,7 @@ use log::error;
 use std::sync::Arc;
 
 mod default_network_watcher;
+mod network_token_watcher;
 mod socket_provider;
 mod socket_provider_connector;
 
@@ -109,7 +110,7 @@ impl std::fmt::Display for SocketMarks {
 struct SocketProxy {
     marks: Arc<Mutex<IValue<SocketMarks>>>,
     socket_provider: socket_provider::SocketProvider,
-    #[inspect(skip)]
+    #[inspect(rename = "watched_networks")]
     connector: socket_provider_connector::SocketProviderConnector,
 }
 
@@ -206,6 +207,7 @@ mod test {
             marks: {
                 has_mark: false,
             },
+            watched_networks: {},
         });
 
         let marks = SocketMarks {
@@ -241,6 +243,7 @@ mod test {
             marks: {
                 has_mark: false,
             },
+            watched_networks: {},
         });
     }
 }

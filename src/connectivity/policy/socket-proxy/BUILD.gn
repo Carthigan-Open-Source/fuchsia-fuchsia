@@ -24,6 +24,7 @@ rustc_library("lib") {
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-sync",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
@@ -39,6 +40,7 @@ rustc_library("lib") {
   sources = [
     "src/default_network_watcher.rs",
     "src/lib.rs",
+    "src/network_token_watcher.rs",
     "src/socket_provider.rs",
     "src/socket_provider_connector.rs",
   ]

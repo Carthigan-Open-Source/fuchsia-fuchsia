@@ -162,6 +162,17 @@ impl<C: ProtocolConnector<fposix_socket::ProviderMarker>> SocketProvider<C> {
         Self { marks, metrics: Default::default(), connect_inner_provider }
     }
 
+    pub(crate) fn with_marks(&self, marks: Arc<Mutex<IValue<crate::SocketMarks>>>) -> Self
+    where
+        C: Clone,
+    {
+        Self {
+            marks,
+            metrics: Arc::clone(&self.metrics),
+            connect_inner_provider: self.connect_inner_provider.clone(),
+        }
+    }
+
     /// Run an instance of fuchsia.posix.socket.Provider.
     pub(crate) async fn run(
         &self,

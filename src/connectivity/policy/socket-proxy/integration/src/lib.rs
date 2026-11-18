@@ -6,6 +6,8 @@
 
 use anyhow::{Context as _, Error, anyhow};
 use assert_matches::assert_matches;
+use diagnostics_assertions::assert_data_tree;
+use diagnostics_reader::{ArchiveReader, DiagnosticsHierarchy};
 use fidl::endpoints::create_endpoints;
 use fidl_fuchsia_net::{self as fnet, MarkDomain};
 use fidl_fuchsia_net_policy_properties as fnp_properties;
@@ -468,6 +470,71 @@ impl MockNetcfg {
         }
         self.sync(None).await;
     }
+
+    /// Replaces the default network with a fresh token (so watchers tied to the
+    /// prior default token see it disappear) and waits for socket-proxy to sync.
+    async fn switch_default_network(&self, mark: u32) {
+        {
+            let mut state = self.state.lock().await;
+            state.default_token = Some(zx::EventPair::create());
+            state.default_mark = Some(mark);
+        }
+        self.sync(None).await;
+    }
+
+    /// Returns a duplicated handle to the active default network's token,
+    /// simulating a client that obtained it via `Networks.WatchDefault`.
+    async fn default_network_token(&self) -> fnp_properties::NetworkToken {
+        let state = self.state.lock().await;
+        let (token, _peer) = state.default_token.as_ref().expect("default network must be active");
+        let handle =
+            token.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate default token");
+        fnp_properties::NetworkToken { value: handle }
+    }
+
+    /// Registers a non-default network with `mark`, holding its peer EventPair
+    /// open while active, and wakes waiting watchers.
+    async fn add_non_default_network(&self, mark: u32) -> (zx::Koid, fnp_properties::NetworkToken) {
+        let (token_handle, peer_token) = zx::EventPair::create();
+        let koid = token_handle.koid().expect("get token koid");
+        let mut state = self.state.lock().await;
+        assert_matches!(
+            state
+                .non_default_networks
+                .insert(koid, NonDefaultNetwork { _peer_token: peer_token, mark: Some(mark) }),
+            None
+        );
+        state.notify_waiters();
+        (koid, fnp_properties::NetworkToken { value: token_handle })
+    }
+
+    /// Updates a registered non-default network's mark and waits until its
+    /// `PropertyWatcher` polls again after consuming the update.
+    async fn set_non_default_network_mark(&self, koid: zx::Koid, mark: Option<u32>) {
+        {
+            let mut state = self.state.lock().await;
+            let network = state
+                .non_default_networks
+                .get_mut(&koid)
+                .unwrap_or_else(|| panic!("network {koid:?} must already be registered"));
+            network.mark = mark;
+        }
+        self.sync(Some(koid)).await;
+    }
+
+    /// Unregisters a non-default network and drops its peer token so watchers
+    /// observe `NetworkGone`.
+    async fn remove_non_default_network(&self, koid: zx::Koid) {
+        let mut state = self.state.lock().await;
+        let removed: Option<NonDefaultNetwork> = state.non_default_networks.remove(&koid);
+        assert!(removed.is_some(), "network {koid:?} must already be registered");
+        state.notify_waiters();
+    }
+
+    /// Returns how many `WatchProperties` RPCs socket-proxy issued for `koid`.
+    async fn watch_properties_count(&self, koid: zx::Koid) -> usize {
+        self.state.lock().await.watch_properties_counts.get(&koid).copied().unwrap_or(0)
+    }
 }
 
 enum NetcfgService {
@@ -734,6 +801,21 @@ impl TestRealm {
     fn connect_to_protocol<P: fclient::Connect>(&self) -> Result<P, Error> {
         self.realm.root.connect_to_protocol_at_exposed_dir::<P>().context("connect to protocol")
     }
+
+    async fn socket_proxy_inspect(&self) -> DiagnosticsHierarchy {
+        let mut results = ArchiveReader::inspect()
+            .select_all_for_component(format!(
+                "realm_builder:{}/socket_proxy",
+                self.realm.root.child_name()
+            ))
+            .snapshot()
+            .await
+            .expect("snapshot socket_proxy inspect")
+            .into_iter();
+        let data = results.next().expect("socket_proxy inspect entry");
+        assert!(results.next().is_none(), "expected single socket_proxy inspect entry");
+        data.payload.expect("socket_proxy inspect payload")
+    }
 }
 
 const DEFAULT_SOCKET_MARK: u32 = 123;
@@ -848,6 +930,12 @@ async fn integration() -> Result<(), Error> {
 
 #[fuchsia::test]
 async fn socket_provider_connector() {
+    const DEFAULT_MARK: u32 = 100;
+    const SWITCHED_DEFAULT_MARK: u32 = 101;
+    const NON_DEFAULT_MARK: u32 = 200;
+    const UPDATED_NON_DEFAULT_MARK: u32 = 202;
+    const CALLER_SUPPLIED_MARK: u32 = 999;
+
     let test_realm = TestRealm::new().await.expect("create test realm");
     let connector: fnp_socketproxy::SocketProviderConnectorProxy =
         test_realm.connect_to_protocol().expect("connect SocketProviderConnector");
@@ -880,23 +968,173 @@ async fn socket_provider_connector() {
         }
     };
 
-    // Passing a NetworkToken is not supported yet and closes the provider channel with
-    // NOT_SUPPORTED.
-    let (token_handle, _token_peer): (_, zx::EventPair) = zx::EventPair::create();
-    let token_provider =
-        connect_provider(Some(fnp_properties::NetworkToken { value: token_handle }));
-    assert_matches!(
-        token_provider.take_event_stream().next().await,
-        Some(Err(fidl::Error::ClientChannelClosed { epitaph, .. }))
-            if epitaph == fidl::Status::NOT_SUPPORTED
-    );
+    let duplicate_token = |token: &fnp_properties::NetworkToken| fnp_properties::NetworkToken {
+        value: token
+            .value
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .expect("duplicate network token"),
+    };
+
+    async fn assert_closed_with(provider: fposix_socket::ProviderProxy, expected: fidl::Status) {
+        assert_matches!(
+            provider.take_event_stream().next().await,
+            Some(Err(fidl::Error::ClientChannelClosed { epitaph, .. }))
+                if epitaph == expected
+        );
+    }
+
+    // An invalid NetworkToken closes the provider channel with NOT_FOUND.
+    let (invalid_handle, _invalid_peer): (_, zx::EventPair) = zx::EventPair::create();
+    let invalid_provider =
+        connect_provider(Some(fnp_properties::NetworkToken { value: invalid_handle }));
+    assert_closed_with(invalid_provider, fidl::Status::NOT_FOUND).await;
 
     // Omitting a NetworkToken follows the default network's socket marks, including when no
     // default network is active.
     let default_provider = connect_provider(None);
     assert_eq!(get_mark(&default_provider).await, OptionalUint32::Unset(fposix_socket::Empty));
-    test_realm.mock_netcfg.set_default_mark(Some(100)).await;
-    assert_eq!(get_mark(&default_provider).await, OptionalUint32::Value(100));
+    test_realm.mock_netcfg.set_default_mark(Some(DEFAULT_MARK)).await;
+    assert_eq!(get_mark(&default_provider).await, OptionalUint32::Value(DEFAULT_MARK));
+    assert_data_tree!(test_realm.socket_proxy_inspect().await, root: contains {
+        marks: {
+            mark_1: u64::from(DEFAULT_MARK),
+            has_mark: true,
+        },
+        watched_networks: {},
+    });
+
+    // A token from WatchDefault is tied to the current default network; the
+    // Provider closes with CANCELED once the default network changes.
+    let watch_default_token = test_realm.mock_netcfg.default_network_token().await;
+    let default_epoch_provider = connect_provider(Some(watch_default_token));
+    assert_eq!(get_mark(&default_epoch_provider).await, OptionalUint32::Value(DEFAULT_MARK));
+
+    // Providing a network-specific NetworkToken pins the vended Provider to that network's marks.
+    let (non_default_koid, non_default_token) =
+        test_realm.mock_netcfg.add_non_default_network(NON_DEFAULT_MARK).await;
+    let duplicate_non_default_token = duplicate_token(&non_default_token);
+    let removed_non_default_token = duplicate_token(&non_default_token);
+    let pinned_provider = connect_provider(Some(non_default_token));
+    assert_eq!(get_mark(&pinned_provider).await, OptionalUint32::Value(NON_DEFAULT_MARK));
+    assert_eq!(test_realm.mock_netcfg.watch_properties_count(non_default_koid).await, 1);
+
+    // Connecting a second Provider for the same network reuses the cached watcher and marks
+    // without issuing another WatchProperties round trip.
+    let second_pinned_provider = connect_provider(Some(duplicate_non_default_token));
+    assert_eq!(get_mark(&second_pinned_provider).await, OptionalUint32::Value(NON_DEFAULT_MARK));
+    assert_eq!(test_realm.mock_netcfg.watch_properties_count(non_default_koid).await, 1);
+    assert_data_tree!(test_realm.socket_proxy_inspect().await, root: contains {
+        marks: {
+            mark_1: u64::from(DEFAULT_MARK),
+            has_mark: true,
+        },
+        watched_networks: {
+            "0": {
+                mark_1: u64::from(DEFAULT_MARK),
+                has_mark: true,
+            },
+            "1": {
+                mark_1: u64::from(NON_DEFAULT_MARK),
+                has_mark: true,
+            },
+        },
+    });
+
+    // Caller-supplied SocketCreationOptions.marks on a token-bound Provider are overridden by
+    // the bound network's marks.
+    let overridden_socket = pinned_provider
+        .stream_socket_with_options(
+            fposix_socket::Domain::Ipv4,
+            fposix_socket::StreamSocketProtocol::Tcp,
+            fposix_socket::SocketCreationOptions {
+                marks: Some(fnet::Marks {
+                    mark_1: Some(CALLER_SUPPLIED_MARK),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("stream_socket_with_options fidl")
+        .expect("stream_socket_with_options")
+        .into_proxy();
+    assert_eq!(
+        overridden_socket.get_mark(MarkDomain::Mark1).await.expect("get_mark fidl"),
+        Ok(OptionalUint32::Value(NON_DEFAULT_MARK))
+    );
+
+    // Switching the default network updates the unbound default provider, cancels the
+    // WatchDefault-bound provider, and leaves the non-default-network-pinned providers untouched.
+    test_realm.mock_netcfg.switch_default_network(SWITCHED_DEFAULT_MARK).await;
+    assert_eq!(get_mark(&default_provider).await, OptionalUint32::Value(SWITCHED_DEFAULT_MARK));
+    assert_eq!(get_mark(&pinned_provider).await, OptionalUint32::Value(NON_DEFAULT_MARK));
+    assert_eq!(get_mark(&second_pinned_provider).await, OptionalUint32::Value(NON_DEFAULT_MARK));
+    assert_closed_with(default_epoch_provider, fidl::Status::CANCELED).await;
+
+    // Clearing the default network leaves the unbound default provider open and unmarked.
     test_realm.mock_netcfg.set_default_mark(None).await;
     assert_eq!(get_mark(&default_provider).await, OptionalUint32::Unset(fposix_socket::Empty));
+
+    // Updating or clearing the pinned network's mark updates future sockets vended by all
+    // providers bound to that network without closing them.
+    test_realm
+        .mock_netcfg
+        .set_non_default_network_mark(non_default_koid, Some(UPDATED_NON_DEFAULT_MARK))
+        .await;
+    assert_eq!(get_mark(&pinned_provider).await, OptionalUint32::Value(UPDATED_NON_DEFAULT_MARK));
+    assert_eq!(
+        get_mark(&second_pinned_provider).await,
+        OptionalUint32::Value(UPDATED_NON_DEFAULT_MARK)
+    );
+    assert_data_tree!(test_realm.socket_proxy_inspect().await, root: contains {
+        marks: {
+            has_mark: false,
+        },
+        watched_networks: {
+            "1": {
+                mark_1: u64::from(UPDATED_NON_DEFAULT_MARK),
+                has_mark: true,
+            },
+        },
+    });
+    test_realm.mock_netcfg.set_non_default_network_mark(non_default_koid, None).await;
+    assert_eq!(get_mark(&pinned_provider).await, OptionalUint32::Unset(fposix_socket::Empty));
+    assert_eq!(
+        get_mark(&second_pinned_provider).await,
+        OptionalUint32::Unset(fposix_socket::Empty)
+    );
+    assert_data_tree!(test_realm.socket_proxy_inspect().await, root: contains {
+        watched_networks: {
+            "1": {
+                has_mark: false,
+            },
+        },
+    });
+
+    // Removing the pinned network closes all bound provider channels with CANCELED and evicts the
+    // cached watcher so subsequent connections with a stale token fail with NOT_FOUND.
+    test_realm.mock_netcfg.remove_non_default_network(non_default_koid).await;
+    assert_closed_with(pinned_provider, fidl::Status::CANCELED).await;
+    assert_closed_with(second_pinned_provider, fidl::Status::CANCELED).await;
+    let post_removal_provider = connect_provider(Some(removed_non_default_token));
+    assert_closed_with(post_removal_provider, fidl::Status::NOT_FOUND).await;
+    assert_eq!(test_realm.mock_netcfg.watch_properties_count(non_default_koid).await, 2);
+    assert_data_tree!(test_realm.socket_proxy_inspect().await, root: contains {
+        watched_networks: {},
+    });
+
+    // Watching a new network after previous watchers are evicted allocates the next monotonic ID
+    // (skipping failed watches and never reusing evicted IDs).
+    let (_next_koid, next_token) =
+        test_realm.mock_netcfg.add_non_default_network(NON_DEFAULT_MARK).await;
+    let next_pinned_provider = connect_provider(Some(next_token));
+    assert_eq!(get_mark(&next_pinned_provider).await, OptionalUint32::Value(NON_DEFAULT_MARK));
+    assert_data_tree!(test_realm.socket_proxy_inspect().await, root: contains {
+        watched_networks: {
+            "2": {
+                mark_1: u64::from(NON_DEFAULT_MARK),
+                has_mark: true,
+            },
+        },
+    });
 }
