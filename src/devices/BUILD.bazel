@@ -54,6 +54,7 @@ test_suite(
         "//src/devices/testing/fake-object/test:fake-object-test",
         "//src/devices/testing/fake-resource/test:fake-resource-test",
         "//src/devices/testing/mock-mmio-reg/test:tests",
+        "//src/devices/thermal/bin/thermal-cli:tests",
         "//src/devices/usb/bin/lsusb:tests",
         "//src/devices/usb/bin/usb-cli:tests",
         "//src/devices/usb/lib/typec:tests",
