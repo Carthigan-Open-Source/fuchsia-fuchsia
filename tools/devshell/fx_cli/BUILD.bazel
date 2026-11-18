@@ -41,7 +41,6 @@ host_py_test(
     name = "registry_test",
     srcs = [
         "__init__.py",
-        "locator.py",
         "registry.py",
         "registry_test.py",
     ],
@@ -60,7 +59,6 @@ host_py_test(
         "locator_test.py",
         "registry.py",
     ],
-    data = [":registry"],
     imports = ["."],
     main = "locator_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
