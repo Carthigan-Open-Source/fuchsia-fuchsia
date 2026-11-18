@@ -15,13 +15,15 @@ use fidl_fuchsia_posix_socket::{self as fposix_socket, OptionalUint32};
 use fidl_fuchsia_posix_socket_raw as fposix_socket_raw;
 use fuchsia_async as fasync;
 use fuchsia_component::client as fclient;
-use fuchsia_component::server::ServiceFs;
+use fuchsia_component::server::{ServiceFs, ServiceFsDir};
 use fuchsia_component_test::{
     Capability, ChildOptions, LocalComponentHandles, RealmBuilder, RealmInstance, Ref, Route,
 };
+use futures::channel::oneshot;
 use futures::lock::Mutex;
 use futures::{StreamExt as _, TryStreamExt as _};
 use pretty_assertions::assert_eq;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 enum IncomingService {
@@ -185,7 +187,7 @@ async fn inner_provider_mock(
             match service {
                 IncomingService::Provider(stream) => stream
                     .map(|result| result.context("Result came with error"))
-                    .try_for_each(|request| {
+                    .try_for_each_concurrent(None, |request| {
                         let marks = marks.clone();
                         async move {
                             match request {
@@ -369,34 +371,84 @@ async fn inner_provider_mock(
     Ok(())
 }
 
+/// Pending `MockNetcfg::sync` waiter `(target, tx)`.
+///
+/// `target` selects which watcher must become idle (`None` for the default
+/// network watcher, `Some(koid)` for a non-default network watcher) before `tx`
+/// signals that socket-proxy has polled again after consuming pending updates.
+type PendingSync = (Option<zx::Koid>, oneshot::Sender<()>);
+
+#[derive(Debug)]
+struct NonDefaultNetwork {
+    // Held open while the network is registered so the NetworkToken's peer stays alive.
+    _peer_token: zx::EventPair,
+    mark: Option<u32>,
+}
+
 #[derive(Default)]
 struct MockNetcfgState {
     default_mark: Option<u32>,
-    notifier: Vec<futures::channel::oneshot::Sender<()>>,
-    sync_notify: Option<futures::channel::oneshot::Sender<()>>,
+    default_token: Option<(zx::EventPair, zx::EventPair)>,
+    non_default_networks: HashMap<zx::Koid, NonDefaultNetwork>,
+    watch_properties_counts: HashMap<zx::Koid, usize>,
+    notifier: Vec<oneshot::Sender<()>>,
+    sync_notify: Option<PendingSync>,
 }
 
 impl MockNetcfgState {
+    fn default_koid(&self) -> Option<zx::Koid> {
+        self.default_token.as_ref().map(|(t, _peer)| t.koid().expect("get default token koid"))
+    }
+
     fn notify_waiters(&mut self) {
         for sender in self.notifier.drain(..) {
             sender.send(()).expect("notify waiter");
         }
     }
+
+    fn notify_sync_if_pending(&mut self, target: Option<zx::Koid>) {
+        if let Some((_sync_target, tx)) =
+            self.sync_notify.take_if(|(sync_target, _tx)| *sync_target == target)
+        {
+            tx.send(()).expect("notify sync waiter");
+        }
+    }
+
+    fn register_waiter(&mut self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        self.notifier.push(tx);
+        rx
+    }
+}
+
+enum WatchStep<T> {
+    Respond(T),
+    Wait(oneshot::Receiver<()>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WatchedNetwork {
+    Default(zx::Koid),
+    NonDefault(zx::Koid),
 }
 
 /// Controller for mock Netcfg serving `fuchsia.net.policy.properties/Networks`.
 ///
-/// Updates default network marks and synchronizes with socket-proxy.
+/// Updates default and non-default network marks and synchronizes with
+/// socket-proxy.
 #[derive(Clone, Default)]
 struct MockNetcfg {
     state: Arc<Mutex<MockNetcfgState>>,
 }
 
 impl MockNetcfg {
-    async fn sync(&self) {
-        let (tx, rx) = futures::channel::oneshot::channel();
-        self.state.lock().await.sync_notify = Some(tx);
-        self.state.lock().await.notify_waiters();
+    async fn sync(&self, target: Option<zx::Koid>) {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut state = self.state.lock().await;
+            state.sync_notify = Some((target, tx));
+            state.notify_waiters();
+        }
         let () = rx.await.expect("wait for sync");
     }
 
@@ -404,20 +456,17 @@ impl MockNetcfg {
         {
             let mut state = self.state.lock().await;
             state.default_mark = mark;
+            match mark {
+                Some(_) if state.default_token.is_none() => {
+                    state.default_token = Some(zx::EventPair::create());
+                }
+                None => {
+                    state.default_token = None;
+                }
+                Some(_) => {}
+            }
         }
-        self.sync().await;
-    }
-
-    async fn wait_for_change(&self) {
-        let (tx, rx) = futures::channel::oneshot::channel();
-        self.state.lock().await.notifier.push(tx);
-        let () = rx.await.expect("wait for change notification");
-    }
-
-    async fn notify_sync_if_pending(&self) {
-        if let Some(tx) = self.state.lock().await.sync_notify.take() {
-            tx.send(()).expect("notify sync waiter");
-        }
+        self.sync(None).await;
     }
 }
 
@@ -427,61 +476,110 @@ enum NetcfgService {
 
 async fn handle_watch_default(
     mock_netcfg: &MockNetcfg,
-    last_reported_has_default: &mut Option<bool>,
+    last_reported_default_koid: &mut Option<Option<zx::Koid>>,
     responder: fnp_properties::NetworksWatchDefaultResponder,
 ) {
     loop {
-        let has_default = mock_netcfg.state.lock().await.default_mark.is_some();
-        if *last_reported_has_default != Some(has_default) {
-            *last_reported_has_default = Some(has_default);
-            let response = if has_default {
-                let (token_handle, _peer_token) = zx::EventPair::create();
-                fnp_properties::NetworksWatchDefaultResponse::Network(
-                    fnp_properties::NetworkToken { value: token_handle },
-                )
+        let step = {
+            let mut state = mock_netcfg.state.lock().await;
+            let current_koid = state.default_koid();
+            if *last_reported_default_koid != Some(current_koid) {
+                *last_reported_default_koid = Some(current_koid);
+                WatchStep::Respond(match &state.default_token {
+                    Some((token, _peer)) => fnp_properties::NetworksWatchDefaultResponse::Network(
+                        fnp_properties::NetworkToken {
+                            value: token
+                                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                                .expect("duplicate default token"),
+                        },
+                    ),
+                    None => fnp_properties::NetworksWatchDefaultResponse::NoDefaultNetwork(
+                        fnp_properties::Empty,
+                    ),
+                })
             } else {
-                fnp_properties::NetworksWatchDefaultResponse::NoDefaultNetwork(
-                    fnp_properties::Empty,
-                )
-            };
-            responder.send(response).expect("send response");
-            break;
+                if state.default_mark.is_none() {
+                    state.notify_sync_if_pending(None);
+                }
+                WatchStep::Wait(state.register_waiter())
+            }
+        };
+        match step {
+            WatchStep::Respond(response) => {
+                responder.send(response).expect("send response");
+                break;
+            }
+            WatchStep::Wait(rx) => {
+                let () = rx.await.expect("wait for change notification");
+            }
         }
-
-        if !has_default {
-            mock_netcfg.notify_sync_if_pending().await;
-        }
-        mock_netcfg.wait_for_change().await;
     }
 }
 
 fn spawn_property_watcher(
     scope: &fasync::Scope,
     mock_netcfg: MockNetcfg,
+    watched: WatchedNetwork,
     watcher: fidl::endpoints::ServerEnd<fnp_properties::PropertyWatcherMarker>,
 ) {
     let mut watcher_stream = watcher.into_stream();
-    let _watcher_task = scope.spawn(async move {
-        let mut last_reported_mark = None;
+    let sync_target = match watched {
+        WatchedNetwork::Default(_) => None,
+        WatchedNetwork::NonDefault(koid) => Some(koid),
+    };
+    let _: fasync::JoinHandle<()> = scope.spawn(async move {
+        let mut last_reported_mark: Option<Option<u32>> = None;
         while let Some(fnp_properties::PropertyWatcherRequest::Watch { responder }) =
             watcher_stream.try_next().await.expect("watcher request error")
         {
             loop {
-                let current = mock_netcfg.state.lock().await.default_mark;
-                if let Some(mark) = current {
-                    if last_reported_mark != Some(mark) {
-                        last_reported_mark = Some(mark);
-                        let marks = fnet::Marks { mark_1: Some(mark), ..Default::default() };
-                        let update = fnp_properties::PropertyUpdate {
-                            socket_marks: Some(marks),
-                            ..Default::default()
-                        };
-                        responder.send(Ok(&update)).expect("send response");
+                let step = {
+                    let mut state = mock_netcfg.state.lock().await;
+                    let registered = match watched {
+                        WatchedNetwork::NonDefault(koid) => {
+                            state.non_default_networks.get(&koid).map(|network| network.mark)
+                        }
+                        WatchedNetwork::Default(koid) => {
+                            (state.default_koid() == Some(koid)).then_some(state.default_mark)
+                        }
+                    };
+                    match registered {
+                        None => WatchStep::Respond(Err(
+                            fnp_properties::PropertyWatcherError::NetworkGone,
+                        )),
+                        Some(mark) if last_reported_mark != Some(mark) => {
+                            last_reported_mark = Some(mark);
+                            let marks = fnet::Marks { mark_1: mark, ..Default::default() };
+                            let update = fnp_properties::PropertyUpdate {
+                                socket_marks: Some(marks),
+                                ..Default::default()
+                            };
+                            WatchStep::Respond(Ok(update))
+                        }
+                        Some(_unchanged_mark) => {
+                            state.notify_sync_if_pending(sync_target);
+                            WatchStep::Wait(state.register_waiter())
+                        }
+                    }
+                };
+                match step {
+                    WatchStep::Respond(Ok(update)) => {
+                        if let Err(e) = responder.send(Ok(&update)) {
+                            log::info!("Failed to send property update: {e:?}");
+                            return;
+                        }
                         break;
                     }
-                    mock_netcfg.notify_sync_if_pending().await;
+                    WatchStep::Respond(Err(err)) => {
+                        if let Err(e) = responder.send(Err(err)) {
+                            log::info!("Failed to send property watcher error {err:?}: {e:?}");
+                        }
+                        return;
+                    }
+                    WatchStep::Wait(rx) => {
+                        let () = rx.await.expect("wait for change notification");
+                    }
                 }
-                mock_netcfg.wait_for_change().await;
             }
         }
     });
@@ -491,20 +589,20 @@ fn spawn_property_watcher(
 async fn netcfg_mock(handles: LocalComponentHandles, mock_netcfg: MockNetcfg) -> Result<(), Error> {
     let scope = fasync::Scope::new();
     let mut fs = ServiceFs::new();
-    let _svc_dir = fs.dir("svc").add_fidl_service(NetcfgService::Properties);
-    let _fs = fs.serve_connection(handles.outgoing_dir)?;
+    let _: &mut ServiceFsDir<'_, _> = fs.dir("svc").add_fidl_service(NetcfgService::Properties);
+    let _: &mut ServiceFs<_> = fs.serve_connection(handles.outgoing_dir)?;
 
     fs.map(Ok)
         .try_for_each_concurrent(0, |req| async {
             match req {
                 NetcfgService::Properties(mut stream) => {
-                    let mut last_reported_has_default = None;
+                    let mut last_reported_default_koid = None;
                     while let Some(req) = stream.try_next().await? {
                         match req {
                             fnp_properties::NetworksRequest::WatchDefault { responder } => {
                                 handle_watch_default(
                                     &mock_netcfg,
-                                    &mut last_reported_has_default,
+                                    &mut last_reported_default_koid,
                                     responder,
                                 )
                                 .await;
@@ -513,9 +611,35 @@ async fn netcfg_mock(handles: LocalComponentHandles, mock_netcfg: MockNetcfg) ->
                                 payload,
                                 responder,
                             } => {
+                                let token =
+                                    payload.network.expect("network token must be provided");
+                                let koid = token.value.koid().expect("token koid");
                                 let watcher = payload.watcher.expect("watcher must be provided");
-                                responder.send(Ok(())).expect("send response");
-                                spawn_property_watcher(&scope, mock_netcfg.clone(), watcher);
+                                let watched = {
+                                    let mut state = mock_netcfg.state.lock().await;
+                                    *state.watch_properties_counts.entry(koid).or_insert(0) += 1;
+                                    if state.default_koid() == Some(koid) {
+                                        Ok(WatchedNetwork::Default(koid))
+                                    } else if state.non_default_networks.contains_key(&koid) {
+                                        Ok(WatchedNetwork::NonDefault(koid))
+                                    } else {
+                                        Err(fnp_properties::WatchError::InvalidNetworkToken)
+                                    }
+                                };
+                                match watched {
+                                    Ok(watched) => {
+                                        responder.send(Ok(())).expect("send response");
+                                        spawn_property_watcher(
+                                            &scope,
+                                            mock_netcfg.clone(),
+                                            watched,
+                                            watcher,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        responder.send(Err(e)).expect("send response");
+                                    }
+                                }
                             }
                             fnp_properties::NetworksRequest::_UnknownMethod { .. } => {}
                         }
