@@ -6577,7 +6577,7 @@ pw_python_package will run if you directly build the target (e.g.
 lib_b.tests) OR if the pw_python_package is placed in a pw_python_group AND
 you build the group.tests target.
 
-This applies to mypy, pylint, ruff and tests.
+This applies to mypy, pylint, pyrefly, ruff and tests.
 
 While this defaults to true for compatibility reasons, it's strongly
 recommended to turn this off so you're not linting and testing all of your
