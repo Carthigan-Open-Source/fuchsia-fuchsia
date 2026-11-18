@@ -104,21 +104,31 @@ config_categories = [
       # Don't support %lc since it's not used anywhere in the internal uses,
       # and this implementation is not yet used for public printf.
       "LIBC_CONF_PRINTF_DISABLE_WIDE",
+
+      # Don't support bitint types yet since they are not used internally.
+      "LIBC_COPT_PRINTF_DISABLE_BITINT",
+
+      # Don't support %<n>$s et al POSIX syntax, not used internally.
+      "LIBC_CONF_PRINTF_DISABLE_INDEX_MODE",
     ]
     unset = [
-      "LIBC_CONF_PRINTF_DISABLE_FIXED_POINT",
-      "LIBC_CONF_PRINTF_DISABLE_INDEX_MODE",
       "LIBC_CONF_PRINTF_FLOAT_TO_STR_NO_SPECIALIZE_LD",
       "LIBC_CONF_PRINTF_FLOAT_TO_STR_USE_DYADIC_FLOAT",
       "LIBC_CONF_PRINTF_FLOAT_TO_STR_USE_FLOAT320",
       "LIBC_CONF_PRINTF_FLOAT_TO_STR_USE_MEGA_LONG_DOUBLE_TABLE",
       "LIBC_CONF_PRINTF_MODULAR",
       "LIBC_CONF_PRINTF_RUNTIME_DISPATCH",
-      "LIBC_COPT_PRINTF_DISABLE_BITINT",
     ]
 
-    # Don't support FP types if the toolchain doesn't.
-    if_no_fp = [ "LIBC_CONF_PRINTF_DISABLE_FLOAT" ]
+    # Don't support FP types if the toolchain doesn't.  Fixed-point is
+    # technically unrelated and could very plausibly be available when
+    # floating-point is not for ABI reasons.  But in our internal uses it's the
+    # same cases where floating-point is never used that certainly will never
+    # use fixed-point either.
+    if_no_fp = [
+      "LIBC_CONF_PRINTF_DISABLE_FLOAT",
+      "LIBC_CONF_PRINTF_DISABLE_FIXED_POINT",
+    ]
     if (no_floating_point) {
       set += if_no_fp
     } else {
