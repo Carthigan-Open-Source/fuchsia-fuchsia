@@ -309,6 +309,16 @@ impl<'a> TcpCountersRefs<'a> {
         cb(stack_wide).increment();
         cb(per_socket).increment();
     }
+
+    pub(crate) fn add<F: Fn(&TcpCountersWithSocketInner<Counter>) -> &Counter>(
+        &self,
+        value: u64,
+        cb: F,
+    ) {
+        let Self { stack_wide, per_socket } = self;
+        cb(stack_wide).add(value);
+        cb(per_socket).add(value);
+    }
 }
 
 /// Increments the stack-wide counters, and optionally the per-resouce counters.

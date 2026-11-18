@@ -455,9 +455,6 @@ pub(super) enum NewDataLimit {
     /// Clamp segments to one MSS.
     SingleMss,
     /// Allow segments up to the available congestion window.
-    // TODO(https://fxbug.dev/565891068): Use in SendInner::poll_send when GSO
-    // is enabled.
-    #[cfg_attr(not(test), expect(dead_code))]
     AvailableWindow,
 }
 
