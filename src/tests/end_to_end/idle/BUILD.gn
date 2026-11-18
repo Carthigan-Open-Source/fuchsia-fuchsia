@@ -5,6 +5,7 @@
 import("//build/components.gni")
 import("//build/go/go_library.gni")
 import("//build/go/go_test.gni")
+import("//build/testing/environments.gni")
 
 if (is_host) {
   go_library("idle_test_lib") {
@@ -20,9 +21,7 @@ if (is_host) {
 
     environments = [
       {
-        dimensions = {
-          device_type = "Vim3"
-        }
+        dimensions = vim3_env.dimensions
         tags = [ "power-measurement" ]
       },
     ]
