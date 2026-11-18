@@ -4,6 +4,7 @@
 
 //! Tests for the Starnix power residency sysfs files, as seen from userspace.
 
+use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -15,7 +16,13 @@ const CAP_SYSFS_DEVICE: &str = "cap_sysfs";
 const DEVICES: [(&str, &[&str]); 2] = [
     (
         RESIDENCY_DEVICE,
-        &["blockers_deep_sleep", "lpcm_gmc0", "platform_power_residency", "pwrblk_dpu"],
+        &[
+            "blockers_deep_sleep",
+            "lpcm_get_stats_calls",
+            "lpcm_gmc0",
+            "platform_power_residency",
+            "pwrblk_dpu",
+        ],
     ),
     (CAP_SYSFS_DEVICE, &["dvfs_stats_clk_dsu", "dvfs_stats_clk_lit", "power_state_stats"]),
 ];
@@ -72,6 +79,31 @@ fn perf_state_residency_is_reported() {
          pf_state: 0\npf_entry_count: 11\npf_time_in_state: 2200000 (us)\n\n\
          pf_state: 1\npf_entry_count: 4\npf_time_in_state: 7000 (us)\n\n"
     );
+}
+
+/// Returns the number of `GetStats` calls the fake provider had served when it sent the reply that
+/// this read was served from.
+fn get_stats_calls() -> u32 {
+    let contents = read(RESIDENCY_DEVICE, "lpcm_get_stats_calls");
+    contents
+        .lines()
+        .find_map(|line| line.strip_prefix("pf_entry_count: "))
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("no entry count in {contents:?}"))
+}
+
+#[test]
+fn back_to_back_reads_share_get_stats_replies() {
+    let calls: HashSet<_> = (0..10).map(|_| get_stats_calls()).collect();
+    assert!(calls.len() < 10, "each read was served from its own GetStats reply: {calls:?}");
+}
+
+#[test]
+fn reads_refresh_after_cached_reply_expires() {
+    let before = get_stats_calls();
+    // Wait well past the kernel's 50 ms reuse window for a `GetStats` reply.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(get_stats_calls() > before);
 }
 
 #[test]

@@ -418,6 +418,7 @@ lock_ordering! {
     Terminal(PortWaiterCallbacksLock),
     Terminal(PortWaiterWaitQueuesLock),
     Terminal(PowerMessageCountersLock),
+    Terminal(PowerStatsSnapshotCacheLock),
     Terminal(PowerSupplyStateLock),
     Terminal(PrefetchQueueStateLock),
     Terminal(PrefetchWorkerReceiversLock),

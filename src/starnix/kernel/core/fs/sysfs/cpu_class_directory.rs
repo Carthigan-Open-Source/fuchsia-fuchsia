@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use crate::fs::sysfs::build_device_directory;
+use crate::power::suspended_time;
 use crate::task::{CurrentTask, Kernel};
 use crate::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
 use crate::vfs::pseudo::simple_file::{
@@ -1014,18 +1015,6 @@ fn create_scaling_cur_freq_file(domain_id: u64) -> impl FsNodeOps {
 enum CpuIdleStatType {
     Time,
     Usage,
-}
-
-/// Returns the total time the system has spent suspended since boot.
-///
-/// The monotonic clock pauses while the system is suspended, whereas the boot clock keeps
-/// advancing, so the difference between the two is the accumulated suspended time. Reading the
-/// monotonic clock before the boot clock ensures that any execution delay or suspend between the
-/// two reads inflates (rather than reduces) `boot_ns - mono_ns`.
-fn suspended_time() -> zx::BootDuration {
-    let mono_ns = zx::MonotonicInstant::get().into_nanos();
-    let boot_ns = zx::BootInstant::get().into_nanos();
-    zx::BootDuration::from_nanos(boot_ns.saturating_sub(mono_ns))
 }
 
 /// Per-core firmware C2 residency, annotated with the portion accrued while the system was
