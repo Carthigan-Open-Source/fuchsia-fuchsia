@@ -51,7 +51,7 @@ def _make_fuchsia_component_providers(*, component_name, manifest, resources, is
         ]),
     ]
 
-def _fuchsia_component_common_impl(ctx):
+def _component_common_impl(ctx):
     # TODO(http://b/525461025): Also check for session components per the doc string.
     if ctx.attr.moniker and (ctx.attr.is_driver or ctx.attr.is_test):
         fail("`moniker` should not be set for driver or test components.")
@@ -96,14 +96,14 @@ def _fuchsia_component_common_impl(ctx):
         merge_debug_symbol_infos(ctx.attr.deps),
     ]
 
-fuchsia_component_common = rule(
+component_common = rule(
     doc = """Creates a Fuchsia component which can be added to a package
 
 This rule will take a component manifest and compile it into a form that
 is suitable to be included in a package. The component can include any
 number of dependencies which will be included in the final package.
 """,
-    implementation = _fuchsia_component_common_impl,
+    implementation = _component_common_impl,
     # Prefer mandatory attributes to ensure wrapping macros intentionally set them.
     attrs = {
         "deps": attr.label_list(

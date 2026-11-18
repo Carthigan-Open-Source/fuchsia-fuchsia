@@ -48,8 +48,8 @@ toolchain while the platform rule uses private `_tool` executable attributes),
 share the implementation through a helper function that takes `ctx`:
 
 * Name the helper `<target_or_action>_common_impl(ctx, *, ...)`.
-  * For example, see [`packages/package.bzl`][package-bzl] (currently named
-    `common_build_fuchsia_package_impl()`) for the structural pattern.
+  * For example, see `build_fuchsia_package_common_impl()` in
+    [`packages/package.bzl`][package-bzl] for the structural pattern.
 * Parameterize tool executables and environment differences rather than reading
   SDK toolchains directly.
 * When attributes are also shared between the two `rule()` definitions for that
@@ -86,8 +86,8 @@ symbolic macro, define it directly in `fuchsia_rules_common/`:
   If `@rules_fuchsia` exposes a shared rule as part of the public Bazel SDK
   API, rename it with a `fuchsia_` prefix when loading and re-exporting it in
   `@rules_fuchsia`.
-  * For example, see [`components/component.bzl`][component-bzl]
-    (currently named `fuchsia_component_common()`) for the structural pattern.
+  * For example, see `component_common()` in
+    [`components/component.bzl`][component-bzl] for the structural pattern.
 
 ### Providers
 

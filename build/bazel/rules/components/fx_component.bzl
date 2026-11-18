@@ -7,7 +7,7 @@
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load(
     "@fuchsia_rules_common//components:component.bzl",
-    "fuchsia_component_common",
+    "component_common",
 )
 load(
     "@fuchsia_rules_common//components:component_manifest.bzl",
@@ -435,7 +435,7 @@ _COMMON_COMPONENT_ATTRS = {
     "test_realm": None,
 
     # TODO(https://fxbug.dev/520207779): Determine whether we need these attributes for platform
-    # packages and update the implementation and `fuchsia_component_common()`'s documentation of
+    # packages and update the implementation and `component_common()`'s documentation of
     # these attributes as appropriate.
     "moniker": None,
     "is_driver": None,
@@ -471,7 +471,7 @@ def _fx_component_impl(
         )
         compiled_manifest = ":" + check_includes_name
 
-    fuchsia_component_common(
+    component_common(
         name = name,
         compiled_manifest = compiled_manifest,
         deps = deps,
@@ -509,7 +509,7 @@ is suitable to be included in a package. The component can include any
 number of dependencies which will be included in the final package.
 """,
     implementation = _fx_component_impl,
-    inherit_attrs = fuchsia_component_common,
+    inherit_attrs = component_common,
     attrs = _component_attrs(is_test_component = False),
 )
 
@@ -522,7 +522,7 @@ listed in the `test_components` attribute of `fx_package()` (and not in
 `components`).
 """,
     implementation = _fx_component_impl,
-    inherit_attrs = fuchsia_component_common,
+    inherit_attrs = component_common,
     attrs = _component_attrs(is_test_component = True) | {
         "test_type": attr.string(
             doc = """The non-hermetic test realm type to run the test component in (e.g. `"starnix"` or `"system"`).

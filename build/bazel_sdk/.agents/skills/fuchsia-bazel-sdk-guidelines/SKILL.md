@@ -28,14 +28,17 @@ and
 ## SDK repository layout and strict dependency boundaries
 
 The Bazel SDK comprises distinct repositories with strict one-way layering (see
-[build/bazel_sdk/README.md][sdk-readme] and
+[build/bazel_sdk/README.md][sdk-readme],
+[fuchsia_rules_common/README.md][rules-common-readme], and
 [bazel_rules_fuchsia/README.md][rules-fuchsia-readme]):
 
 1.  **`@fuchsia_rules_common` (`//build/bazel_sdk/fuchsia_rules_common/`):**
+    - Follow [fuchsia_rules_common/README.md][rules-common-readme] for naming
+      conventions, documentation requirements, and layering rules.
     - Holds shared providers, parameterized action implementations
-      (`common_*_impl`), shared attribute dictionaries (`COMMON_*_ATTRIBUTES`),
-      and helper scripts used by **both** `@rules_fuchsia` and in-tree platform
-      rules (`//build/bazel/rules/...`).
+      (`*_common_impl`), shared attribute dictionaries
+      (`<TARGET>_COMMON_ATTRS`), and helper scripts used by **both**
+      `@rules_fuchsia` and in-tree platform rules (`//build/bazel/rules/...`).
     - **Only place code here when genuinely shared with the SDK:** If a rule,
       helper, or provider is only used in-tree (not by `@rules_fuchsia`), place
       it under `//build/bazel/rules/<area>/` instead without a `Fuchsia` prefix
@@ -149,4 +152,5 @@ platform workspace via `toplevel.REPO.bazel`, so `fx bazel test
 [bazel-style]: /docs/development/languages/bazel/style/README.md
 [sdk-readme]: /build/bazel_sdk/README.md
 [sdk-tests-readme]: /build/bazel_sdk/tests/README.md
+[rules-common-readme]: /build/bazel_sdk/fuchsia_rules_common/README.md
 [rules-fuchsia-readme]: /build/bazel_sdk/bazel_rules_fuchsia/README.md

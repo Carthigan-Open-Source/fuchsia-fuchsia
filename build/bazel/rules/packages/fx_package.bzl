@@ -16,8 +16,8 @@ load(
 )
 load(
     "@fuchsia_rules_common//packages:package.bzl",
-    "COMMON_BUILD_FUCHSIA_PACKAGE_ATTRIBUTES",
-    "common_build_fuchsia_package_impl",
+    "BUILD_FUCHSIA_PACKAGE_COMMON_ATTRS",
+    "build_fuchsia_package_common_impl",
 )
 load(
     "@fuchsia_rules_common//packages:resources.bzl",
@@ -77,7 +77,7 @@ def _build_fuchsia_package_impl(ctx):
             ))
         return validations
 
-    return common_build_fuchsia_package_impl(
+    return build_fuchsia_package_common_impl(
         ctx,
         ffx_package = ctx.executable._package_tool,
         ffx_package_is_ffx = False,
@@ -103,7 +103,7 @@ build_fuchsia_package = rule(
     validates its structured config. These run as Bazel validation actions,
     in parallel with the actions that consume the package.
     """,
-    attrs = COMMON_BUILD_FUCHSIA_PACKAGE_ATTRIBUTES | {
+    attrs = BUILD_FUCHSIA_PACKAGE_COMMON_ATTRS | {
         "validate_elf_binaries": attr.bool(
             doc = """Set to False to skip the verification of the ELF binaries in this package.
 

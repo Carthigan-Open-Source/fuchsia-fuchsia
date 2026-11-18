@@ -5,8 +5,8 @@
 load("@fuchsia_rules_common//assembly:json_utils.bzl", "extract_labels")
 load(
     "@fuchsia_rules_common//assembly:product_configuration.bzl",
-    "COMMON_PRODUCT_ASSEMBLY_ATTRIBUTES",
-    "common_product_configuration_impl",
+    "PRODUCT_CONFIGURATION_COMMON_ATTRS",
+    "product_configuration_common_impl",
 )
 load("@fuchsia_rules_common//assembly:providers.bzl", "FuchsiaProductConfigInfo")
 load("@fuchsia_rules_common//packages:providers.bzl", "FuchsiaPackageInfo")
@@ -14,7 +14,7 @@ load("@fuchsia_rules_common//packages:providers.bzl", "FuchsiaPackageInfo")
 def _product_configuration_impl(ctx):
     assembly_config_binary = ctx.attr._assembly_config[DefaultInfo].files.to_list()[0]
 
-    return common_product_configuration_impl(
+    return product_configuration_common_impl(
         ctx,
         assembly_config_binary,
         bootfs_files_package = ctx.attr.bootfs_files_package,
@@ -26,7 +26,7 @@ _product_configuration = rule(
     provides = [FuchsiaProductConfigInfo],
     # Use the common attributes for product assembly, but add the following in-tree-only attributes
     # and the file for the assembly_config binary from the GN portion of the build.
-    attrs = COMMON_PRODUCT_ASSEMBLY_ATTRIBUTES | {
+    attrs = PRODUCT_CONFIGURATION_COMMON_ATTRS | {
         "bootfs_files_package": attr.label(
             doc = "A package of files to include in the bootfs of the zbi.",
             providers = [FuchsiaPackageInfo],

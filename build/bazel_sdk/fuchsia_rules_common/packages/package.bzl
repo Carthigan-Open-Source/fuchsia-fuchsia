@@ -31,7 +31,8 @@ load(
     "FuchsiaStructuredConfigInfo",
 )
 
-COMMON_BUILD_FUCHSIA_PACKAGE_ATTRIBUTES = {
+# Attributes required by `build_fuchsia_package_common_impl()`.
+BUILD_FUCHSIA_PACKAGE_COMMON_ATTRS = {
     "package_name": attr.string(
         doc = "The name of the package",
         mandatory = True,
@@ -93,7 +94,7 @@ COMMON_BUILD_FUCHSIA_PACKAGE_ATTRIBUTES = {
     ),
 }
 
-def common_build_fuchsia_package_impl(
+def build_fuchsia_package_common_impl(
         ctx,
         ffx_package,
         ffx_package_is_ffx,
@@ -106,11 +107,13 @@ def common_build_fuchsia_package_impl(
     This function generates actions to build and archive a Fuchsia package
     containing components, resources, tools, and subpackages.
 
+    Calling rules must include `BUILD_FUCHSIA_PACKAGE_COMMON_ATTRS` in `attrs`.
+
     The function will declare files for the package manifest json, meta/package
     descriptor, meta.far file, and the final package archive (.far).
 
     Args:
-        ctx: The rule context.
+        ctx: The rule context for a rule with `BUILD_FUCHSIA_PACKAGE_COMMON_ATTRS`.
         ffx_package: The ffx package or package-tool executable.
         ffx_package_is_ffx: A boolean. If True, creates FFX isolated
           directories and uses the ffx CLI interface.

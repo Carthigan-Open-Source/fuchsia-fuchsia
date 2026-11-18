@@ -125,7 +125,7 @@ fx_bootfs_files_package = macro(
             Only set this when it differs from `name`.""",
             configurable = False,
         ),
-        # Hide internal or non-applicable `COMMON_BUILD_FUCHSIA_PACKAGE_ATTRIBUTES` attributes.
+        # Hide internal or non-applicable `BUILD_FUCHSIA_PACKAGE_COMMON_ATTRS` attributes.
         "collected_resources": None,
         "package_repository_name": None,
         "processed_binaries": None,

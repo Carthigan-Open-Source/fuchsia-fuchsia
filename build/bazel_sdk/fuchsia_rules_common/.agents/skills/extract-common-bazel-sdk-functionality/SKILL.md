@@ -38,6 +38,11 @@ Creating an in-tree, non-SDK version of an existing SDK rule involves the
 following phases:
 
 ### Step 1: Move & Parameterize Core Implementation in `fuchsia_rules_common`
+
+Follow
+[build/bazel_sdk/fuchsia_rules_common/README.md](/build/bazel_sdk/fuchsia_rules_common/README.md)
+for repository conventions, naming patterns, and documentation requirements.
+
 To ensure identical interfaces and avoid duplication, both providers and
 implementation logic must be shared:
 
@@ -108,7 +113,7 @@ Update the original SDK-facing rule definition:
 
     ```starlark
     def _unpack_prebuilt_package_impl(ctx):
-        return unpack_prebuilt_package_impl(
+        return unpack_prebuilt_package_common_impl(
             ctx,
             package_tool = sdk.ffx_package,
             package_tool_is_ffx = True,
@@ -152,7 +157,7 @@ Define the new in-tree rule in the Fuchsia repository (typically under
 
     ```starlark
     def _prebuilt_package_impl(ctx):
-        return unpack_prebuilt_package_impl(
+        return unpack_prebuilt_package_common_impl(
             ctx,
             package_tool = ctx.executable._package_tool,
         )
