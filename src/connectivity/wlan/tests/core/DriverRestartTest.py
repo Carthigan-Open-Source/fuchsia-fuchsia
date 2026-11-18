@@ -68,7 +68,7 @@ class DriverRestartTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 self.dut.ffx.run_ssh_cmd(f'killall "{wlan_driver_process}*"')
             elif "driver-host-#wlan" in processes:
                 logger.info(
-                    "Detected legacy DFv1 driver host. Killing via SSH..."
+                    "Detected named DFv2 driver host: driver-host-#wlan. Killing via SSH..."
                 )
                 self.dut.ffx.run_ssh_cmd("killall driver-host-#wlan")
             else:
