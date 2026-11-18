@@ -152,6 +152,8 @@ filegroup(
         "//build/bazel/rules/devicetree/tests:analysis_tests",
         "//build/bazel/rules/python/tests:analysis_tests",
         "//build/bazel/rules/rust/tests",
+        "//build/bazel/rules/rust/tests/rules_rust_flags:analysis_tests",
+        "//build/bazel/rules/rust/tests/rules_rust_flags:build_only_tests",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
@@ -273,6 +275,7 @@ test_suite(
         "//build/bazel/rules/devicetree/tests:host_tests",
         "//build/bazel/rules/host_tests/tests:host_tests",
         "//build/bazel/rules/python/tests:host_tests",
+        "//build/bazel/rules/rust/tests/rules_rust_flags:host_tests",
         "//src/lib/fostr/build/tests:host_tests",
     ],
     visibility = ["//build/tools:__pkg__"],

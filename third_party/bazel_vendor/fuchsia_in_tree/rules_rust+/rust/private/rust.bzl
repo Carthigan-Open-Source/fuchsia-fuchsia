@@ -514,25 +514,36 @@ def _rust_test_impl(ctx):
         self_disable_extra_rustc_flags = is_extra_rustc_flags_disabled(ctx, toolchain)
         extra_flags_feature = getattr(toolchain, "extra_rustc_flags_feature", "")
         target_explicitly_disables_extra_flags = bool(extra_flags_feature) and ("-" + extra_flags_feature) in getattr(ctx.attr, "features", [])
-        replace_default_rustc_flags_files = self_disable_extra_rustc_flags and (
-            bool(ctx.files.default_rustc_flags_files) or target_explicitly_disables_extra_flags
+        replace_crate_rustc_flags_files = getattr(ctx.attr, "replace_crate_rustc_flags_files", False)
+        replace_default_rustc_flags_files = replace_crate_rustc_flags_files or (
+            self_disable_extra_rustc_flags and (
+                bool(ctx.files.default_rustc_flags_files) or target_explicitly_disables_extra_flags
+            )
         )
         own_default_rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.default_rustc_flags_files)
         own_rustc_flags_cfgs = _collect_flags_files_cfgs(ctx, ctx.attr.rustc_flags_files)
-        if replace_default_rustc_flags_files:
+        if replace_crate_rustc_flags_files:
             default_rustc_flags_files = ctx.files.default_rustc_flags_files
             default_rustc_flags_cfgs = own_default_rustc_flags_cfgs
-            inherited_cfgs = crate_rustc_flags_cfgs
+            rustc_flags_files = ctx.files.rustc_flags_files
+            rustc_flags_cfgs = own_rustc_flags_cfgs
+            inherited_cfgs = []
+            rustc_env_files = ctx.files.rustc_env_files
         else:
-            default_rustc_flags_files = [f for f in crate_default_rustc_flags_files if f not in ctx.files.default_rustc_flags_files] + ctx.files.default_rustc_flags_files
-            default_rustc_flags_cfgs = [c for c in crate_default_rustc_flags_cfgs if c not in own_default_rustc_flags_cfgs] + own_default_rustc_flags_cfgs
-            inherited_cfgs = crate_default_rustc_flags_cfgs + [c for c in crate_rustc_flags_cfgs if c not in crate_default_rustc_flags_cfgs]
-        rustc_flags_files = [f for f in crate_rustc_flags_files if f not in ctx.files.rustc_flags_files] + ctx.files.rustc_flags_files
-        rustc_flags_cfgs = [c for c in crate_rustc_flags_cfgs if c not in own_rustc_flags_cfgs] + own_rustc_flags_cfgs
+            if replace_default_rustc_flags_files:
+                default_rustc_flags_files = ctx.files.default_rustc_flags_files
+                default_rustc_flags_cfgs = own_default_rustc_flags_cfgs
+                inherited_cfgs = crate_rustc_flags_cfgs
+            else:
+                default_rustc_flags_files = [f for f in crate_default_rustc_flags_files if f not in ctx.files.default_rustc_flags_files] + ctx.files.default_rustc_flags_files
+                default_rustc_flags_cfgs = [c for c in crate_default_rustc_flags_cfgs if c not in own_default_rustc_flags_cfgs] + own_default_rustc_flags_cfgs
+                inherited_cfgs = crate_default_rustc_flags_cfgs + [c for c in crate_rustc_flags_cfgs if c not in crate_default_rustc_flags_cfgs]
+            rustc_flags_files = [f for f in crate_rustc_flags_files if f not in ctx.files.rustc_flags_files] + ctx.files.rustc_flags_files
+            rustc_flags_cfgs = [c for c in crate_rustc_flags_cfgs if c not in own_rustc_flags_cfgs] + own_rustc_flags_cfgs
 
-        # Append test env files after crate env files so test values override
-        # in process_wrapper's sequential env_from_files lookup, matching rustc_env.
-        rustc_env_files = [f for f in crate_rustc_env_files if f not in ctx.files.rustc_env_files] + ctx.files.rustc_env_files
+            # Append test env files after crate env files so test values override
+            # in process_wrapper's sequential env_from_files lookup, matching rustc_env.
+            rustc_env_files = [f for f in crate_rustc_env_files if f not in ctx.files.rustc_env_files] + ctx.files.rustc_env_files
         disable_extra_rustc_flags = self_disable_extra_rustc_flags or crate_disable_extra_rustc_flags
 
         # crate.rustc_env is already expanded upstream in rust_library rule implementation
@@ -1111,6 +1122,18 @@ _RUST_TEST_ATTRS = {
             Flag to dynamically link the standard library as a Rust dylib .so object when building this test.
 
             Default is false. This is often required when testing a target that depends on a Rust ABI dylib.
+        """),
+    ),
+    "replace_crate_rustc_flags_files": attr.bool(
+        mandatory = False,
+        default = False,
+        doc = dedent("""\
+            When true on `rust_test(crate = ...)`, do not inherit `default_rustc_flags_files`,
+            `rustc_flags_files`, `rustc_env_files`, or their `--cfg` entries from `crate`;
+            use only the response and environment files configured on this `rust_test` target.
+
+            Useful for wrapper macros that merge and filter the wrapped crate's flags into
+            dedicated test response/env files so opted-out crate flags do not leak back in.
         """),
     ),
     "use_libtest_harness": attr.bool(

@@ -1643,8 +1643,9 @@ def is_extra_rustc_flags_disabled(ctx, toolchain):
     """Returns True if toolchain-level extra flags and `env` are disabled via `ctx.disabled_features`.
 
     Note: This only gates `toolchain.extra_rustc_flags`, `toolchain.extra_exec_rustc_flags`,
-    `toolchain.extra_rustc_flags_for_crate_types`, and `toolchain.env`, not command-line
-    `//rust/settings:extra_rustc_flags` build settings.
+    `toolchain.extra_rustc_flags_for_crate_types`,
+    `toolchain.extra_exec_rustc_flags_for_crate_types`, and `toolchain.env`, not
+    command-line `//rust/settings:extra_rustc_flags` build settings.
     """
     feature = getattr(toolchain, "extra_rustc_flags_feature", "")
     return bool(feature) and feature in ctx.disabled_features
@@ -1669,8 +1670,13 @@ def collect_extra_rustc_flags(ctx, toolchain, crate_root, crate_type, disable_ex
 
     is_exec = is_exec_configuration(ctx)
     if _use_toolchain_extra_flags(ctx, toolchain, disable_extra_rustc_flags):
-        if not is_exec and crate_type in toolchain.extra_rustc_flags_for_crate_types.keys():
-            flags.extend(toolchain.extra_rustc_flags_for_crate_types[crate_type])
+        crate_type_flags_map = (
+            getattr(toolchain, "extra_exec_rustc_flags_for_crate_types", {})
+            if is_exec
+            else toolchain.extra_rustc_flags_for_crate_types
+        )
+        if crate_type in crate_type_flags_map:
+            flags.extend(crate_type_flags_map[crate_type])
         flags.extend(toolchain.extra_exec_rustc_flags if is_exec else toolchain.extra_rustc_flags)
 
     if hasattr(ctx.attr, "_extra_rustc_flags") and not is_exec:
