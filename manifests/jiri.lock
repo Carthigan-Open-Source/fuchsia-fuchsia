@@ -321,13 +321,13 @@
     },
     {
         "package": "fuchsia/third_party/3pp/ruff/linux-amd64",
-        "version": "version:2@0.17.1.2",
-        "instance_id": "H0F1UH6xCaiMywwlTQPDi2444ssVtEwMgXrG2K2yNiEC"
+        "version": "version:2@0.17.5.2",
+        "instance_id": "AxdP5rBgu-fbD1nMkukkcb96x9Ljw8_iai34SwgfhNgC"
     },
     {
         "package": "fuchsia/third_party/3pp/ruff/linux-arm64",
-        "version": "version:2@0.17.1.2",
-        "instance_id": "WGh3PHMCk-RiLE2GNfMoTtvhU6FdjpkLEYEJLHaK7MgC"
+        "version": "version:2@0.17.5.2",
+        "instance_id": "8n9B42WX5ugeG0_aaWPFfrU2mdo9IutwxYXvsXmRmpIC"
     },
     {
         "package": "fuchsia/third_party/android/adb/linux-amd64",
