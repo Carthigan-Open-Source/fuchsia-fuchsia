@@ -5,6 +5,6 @@
     include: [ "//src/tests/fidl/compatibility/meta/impl.shard.cml" ],
     program: {
         runner: "elf",
-        binary: "bin/llcpp-impl",
+        binary: "bin/cpp-wire-impl",
     },
 }

@@ -22,7 +22,7 @@ fx_cc_binary(
     name = "bin",
     testonly = True,
     srcs = ["main.cc"],
-    gn_output_name = "llcpp-impl",
+    gn_output_name = "cpp-wire-impl",
     deps = [
         "//sdk/lib/async-default",
         "//sdk/lib/async-loop",
@@ -38,7 +38,7 @@ fx_packaged_binary(
     name = "bin_packaged",
     testonly = True,
     binary = ":bin",
-    binary_name = "llcpp-impl",
+    binary_name = "cpp-wire-impl",
 )
 
 fx_component_manifest(
@@ -57,10 +57,21 @@ fx_component(
 )
 
 # `fuchsia_prebuilt_package` wraps the GN-built package for Bazel product
-# assembly while `fuchsia_package("llcpp")` remains in `BUILD.gn`.
+# assembly while `fuchsia_package("cpp_wire")` remains in `BUILD.gn`.
 # @bazel2gn:skip
 fuchsia_prebuilt_package(
-    name = "llcpp",
-    archive = "@gn_targets//src/tests/fidl/compatibility/llcpp",
+    name = "cpp_wire",
+    archive = "@gn_targets//src/tests/fidl/compatibility/cpp_wire",
+    visibility = ["//products/terminal:__pkg__"],
+)
+
+# The same implementation under its previous package name, which the terminal
+# product also publishes; see `fuchsia_package("legacy_llcpp_package")` in
+# `BUILD.gn`.
+# TODO(https://fxbug.dev/585933898): Remove together with the GN package.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "legacy_llcpp_package",
+    archive = "@gn_targets//src/tests/fidl/compatibility/cpp_wire:legacy_llcpp_package",
     visibility = ["//products/terminal:__pkg__"],
 )

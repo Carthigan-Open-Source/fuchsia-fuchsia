@@ -34,7 +34,11 @@ common_bazel_inputs = [
   "//src/tests/fidl/compatibility:fidl-compatibility-vector-harness_pkg.bazel_input",
   "//src/tests/fidl/compatibility/cpp:cpp.bazel_input",
   "//src/tests/fidl/compatibility/hlcpp:hlcpp.bazel_input",
-  "//src/tests/fidl/compatibility/llcpp:llcpp.bazel_input",
+  "//src/tests/fidl/compatibility/cpp_wire:cpp_wire.bazel_input",
+
+  # TODO(https://fxbug.dev/585933898): Remove once out-of-tree tests resolve
+  # fidl-compatibility-test-cpp_wire instead of fidl-compatibility-test-llcpp.
+  "//src/tests/fidl/compatibility/cpp_wire:legacy_llcpp_package.bazel_input",
   "//src/tests/fidl/compatibility/rust:rust.bazel_input",
 ]
 if (target_cpu == "riscv64") {

@@ -5,15 +5,32 @@
 import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 import("//build/components.gni")
 
-fuchsia_package("llcpp") {
+fuchsia_package("cpp_wire") {
+  package_name = "fidl-compatibility-test-cpp_wire"
+  testonly = true
+  deps = [ ":impl" ]
+}
+
+export_fuchsia_package_to_bazel("cpp_wire.bazel_input") {
+  testonly = true
+  package = ":cpp_wire"
+}
+
+# The same implementation under its previous package name. The terminal product
+# publishes both names, because out-of-tree tests still resolve this
+# implementation as fidl-compatibility-test-llcpp.
+#
+# TODO(https://fxbug.dev/585933898): Remove once those tests resolve
+# fidl-compatibility-test-cpp_wire instead.
+fuchsia_package("legacy_llcpp_package") {
   package_name = "fidl-compatibility-test-llcpp"
   testonly = true
   deps = [ ":impl" ]
 }
 
-export_fuchsia_package_to_bazel("llcpp.bazel_input") {
+export_fuchsia_package_to_bazel("legacy_llcpp_package.bazel_input") {
   testonly = true
-  package = ":llcpp"
+  package = ":legacy_llcpp_package"
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -44,7 +61,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 executable("bin") {
   testonly = true
   sources = [ "main.cc" ]
-  output_name = "llcpp-impl"
+  output_name = "cpp-wire-impl"
   deps = [
     "//sdk/lib/async-default",
     "//sdk/lib/async-loop",

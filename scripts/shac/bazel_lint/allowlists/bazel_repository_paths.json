@@ -395,17 +395,18 @@
             ]
         },
         {
+            "path": "src/tests/fidl/compatibility/cpp_wire/BUILD.bazel",
+            "bug": "https://fxbug.dev/570203009",
+            "targets": [
+                "cpp_wire",
+                "legacy_llcpp_package"
+            ]
+        },
+        {
             "path": "src/tests/fidl/compatibility/hlcpp/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [
                 "hlcpp"
-            ]
-        },
-        {
-            "path": "src/tests/fidl/compatibility/llcpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "llcpp"
             ]
         },
         {
