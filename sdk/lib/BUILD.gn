@@ -38,7 +38,6 @@ group("tests") {
     "scheduler:tests",
     "stdcompat:tests",
     "sys/component:tests",
-    "sys/cpp:tests",
     "sys/service/cpp:tests",
     "syslog:tests",
     "ui/scenic/cpp/tests:scenic_cpp_tests",

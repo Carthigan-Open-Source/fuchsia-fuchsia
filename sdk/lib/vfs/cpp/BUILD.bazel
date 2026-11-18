@@ -27,22 +27,7 @@ idk_cc_source_library(
     ],
     stable = True,
     target_compatible_with = ["@platforms//os:fuchsia"],
-    # Widely used in GN, so GN visibility stays open via raw_overwrite; Bazel
-    # visibility is limited to actual Bazel dependents.
-    visibility = [
-        "//sdk/lib/component/testing/cpp:__pkg__",
-        "//sdk/lib/sys/cpp:__pkg__",
-        "//sdk/lib/sys/cpp/testing:__pkg__",
-        "//sdk/lib/sys/service/cpp:__pkg__",
-        "//src/developer/build_info:__pkg__",
-        "//src/lib/metrics_buffer:__pkg__",
-        "//src/lib/vulkan/vulkan-validation-pkg:__pkg__",
-        "//src/storage/conformance/conformance_harness/sdkcpp:__pkg__",
-        "//src/sys/early_boot_instrumentation:__pkg__",
-        "//src/sys/early_boot_instrumentation/test:__pkg__",
-        "//src/ui/a11y/lib/configuration/tests:__pkg__",
-        "//vendor/google:__subpackages__",
-    ],  # @bazel2gn:raw_overwrite:[ "//*" ]
+    visibility = ["//:__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
         "//sdk/fidl/fuchsia.io:fuchsia.io_hlcpp",
