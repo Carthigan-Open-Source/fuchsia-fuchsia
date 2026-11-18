@@ -4,10 +4,9 @@
 
 import("//build/components.gni")
 
-# Kept in GN because there are no in-tree
-# `fuchsia_structured_config_cpp_elf_lib` or `fuchsia_structured_config_values`
-# Bazel rules for `:params` and `:config` (`:bin` and `:load_generator` depend
-# on `:params` and `:config`).
+# Kept in GN because there is no in-tree
+# `fuchsia_structured_config_cpp_elf_lib` Bazel rule for `:params` (`:bin`
+# depends on `:params`).
 executable("bin") {
   output_name = "load_generator"
 
@@ -31,17 +30,7 @@ fuchsia_structured_config_cpp_elf_lib("params") {
   cm_label = ":manifest"
 }
 
-fuchsia_structured_config_values("config") {
-  cm_label = ":manifest"
-  values = {
-    load_pattern = []
-  }
-}
-
 fuchsia_package_with_single_component("load_generator") {
   cm_label = ":manifest"
-  deps = [
-    ":bin",
-    ":config",
-  ]
+  deps = [ ":bin" ]
 }
