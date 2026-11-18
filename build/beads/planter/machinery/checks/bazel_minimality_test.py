@@ -31,7 +31,7 @@ def _git(repo: str, *args: str) -> str:
 
 def _init_repo(tmpdir: str, files: dict[str, str]) -> str:
     _git(tmpdir, "init", "-q")
-    _git(tmpdir, "config", "user.email", "test@example.com")
+    _git(tmpdir, "config", "user.email", "test")
     _git(tmpdir, "config", "user.name", "Test User")
     for rel_path, content in files.items():
         full_path = os.path.join(tmpdir, rel_path)
@@ -2167,7 +2167,7 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                     ["src/leaf/BUILD.bazel"],
                 )
 
-            # Commit target migration with cross-host Depends-on: fuchsia-internal:I...
+            # Commit target migration with cross-host Depends-on: other-host:I...
             _git(tmpdir, "add", "src/leaf/BUILD.bazel")
             _git(
                 tmpdir,
@@ -2175,7 +2175,7 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                 "-q",
                 "-m",
                 "[bazel_migration] //src/leaf\n\n"
-                "Depends-on: fuchsia-internal:I1111111111111111111111111111111111111111\n"
+                "Depends-on: other-host:I1111111111111111111111111111111111111111\n"
                 "Depends-on: I2222222222222222222222222222222222222222\n"
                 "Change-Id: I3333333333333333333333333333333333333333",
             )
