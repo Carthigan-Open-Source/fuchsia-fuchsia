@@ -17,5 +17,6 @@ cml_shard(
     visibility = [
         "//src/lib/diagnostics/hierarchy/rust/bench:__pkg__",
         "//src/lib/diagnostics/inspect/rust/bench:__subpackages__",
+        "//src/lib/trace/rust/bench:__pkg__",
     ],
 )
