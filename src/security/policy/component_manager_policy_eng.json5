@@ -675,7 +675,6 @@
                 "/core/fastboot-tcp",
                 "/core/fastboot-usb",
                 "/core/fdomain-uart-driver",
-                "/core/gumshoe",
                 "/core/remote-control",
                 "/core/sshd-host",
                 "/core/stressor",
