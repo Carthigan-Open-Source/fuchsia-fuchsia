@@ -5,6 +5,7 @@
 use crate::{DeliveryHandler, PageRequest};
 use delivery_blob::compression::{ChunkedArchiveError, DataBuffer};
 use fuchsia_sync::{Condvar, Mutex};
+use std::num::NonZero;
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::Arc;
 use storage_ptr_slice::MutPtrByteSlice;
@@ -196,7 +197,7 @@ impl PageRequest for TestVecBuffer {
     fn prepare(
         &mut self,
         read_range: Range<u64>,
-        _read_alignment: usize,
+        _flush_alignment: Option<NonZero<usize>>,
     ) -> Result<(), ChunkedArchiveError> {
         let size = (read_range.end - read_range.start) as usize;
         if self.data.len() < size {

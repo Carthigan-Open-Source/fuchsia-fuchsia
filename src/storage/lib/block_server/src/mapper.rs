@@ -17,6 +17,7 @@ use mapping::{
     process_mapping_command,
 };
 use std::collections::HashMap;
+use std::num::NonZero;
 use std::ops::Range;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -260,7 +261,7 @@ impl PageRequest for DirectPageRequest {
     fn prepare(
         &mut self,
         read_range: Range<u64>,
-        _read_alignment: usize,
+        _flush_alignment: Option<NonZero<usize>>,
     ) -> Result<(), ChunkedArchiveError> {
         assert_eq!(self.vaddr, 0, "prepare must only be called once");
         self.read_range = read_range;
@@ -684,7 +685,7 @@ mod tests {
         let (key, vmo) = direct_pager.create_vmo(8192, fblock::CreateVmoOptions::empty()).unwrap();
 
         let mut request = direct_pager.get_page_request(key, 0..8192);
-        request.prepare(0..8192, 128 * 1024).expect("prepare");
+        request.prepare(0..8192, None).expect("prepare");
 
         let page1 = vec![0xAAu8; 4096];
         request.mut_ptr_slice().subslice_mut(0..4096).copy_from_slice(&page1);
@@ -721,7 +722,7 @@ mod tests {
         assert_eq!(packet.key(), key);
 
         let mut request = direct_pager.get_page_request(key, 0..8192);
-        request.prepare(0..8192, 128 * 1024).expect("prepare");
+        request.prepare(0..8192, None).expect("prepare");
         drop(request);
 
         assert_eq!(reader_thread.join().unwrap(), Err(zx::Status::IO));
@@ -755,7 +756,7 @@ mod tests {
         assert_eq!(packet.key(), key);
 
         let mut request = direct_pager.get_page_request(key, 0..8192);
-        request.prepare(0..8192, 128 * 1024).expect("prepare");
+        request.prepare(0..8192, None).expect("prepare");
         drop(request);
 
         let buf = reader_thread.join().unwrap();

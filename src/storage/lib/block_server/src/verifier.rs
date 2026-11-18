@@ -9,6 +9,7 @@ use mapping::{
     DeliveryCommand, DeliveryHandler, PENDING_DELIVERY_COMMANDS_CAPACITY, PagePrecommit,
     PageRequest, RawDeliveryCommand,
 };
+use std::num::NonZero;
 use std::ops::Range;
 use std::sync::Arc;
 use storage_ptr_slice::MutPtrByteSlice;
@@ -20,10 +21,11 @@ use vmo_fifo::{OwnedPayloadBuffer, SyncSender};
 // page-in reservations.
 const REGISTER_BLOB_HEADROOM_BYTES: usize = 512 * 1024;
 const MIN_CAPACITY_FOR_HEADROOM_BYTES: usize = 1024 * 1024;
-// Flush decompressed data to the verifier queue every 32 KiB (rounded up to a multiple of
-// `read_alignment`) so Merkle verification overlaps with decompressing the remainder of a 128 KiB
-// readahead window, while keeping per-chunk FIFO overhead low and allowing the verifier to coalesce
-// contiguous chunks into a single `zx_pager_supply_pages` syscall.
+// When incremental flushing is enabled (`flush_alignment == Some(align)`), flush decompressed data
+// to the verifier queue every 32 KiB (rounded up to a multiple of `align`) so Merkle verification
+// overlaps with decompressing the remainder of a 128 KiB readahead window, while keeping per-chunk
+// FIFO overhead low and allowing the verifier to coalesce contiguous chunks into a single
+// `zx_pager_supply_pages` syscall.
 const VERIFICATION_FLUSH_THRESHOLD: usize = 32 * 1024;
 
 /// Manages data verification and page supply via the delivery queue VMO.
@@ -222,11 +224,12 @@ pub struct Buffer {
     key: u64,
     read_range: Range<u64>,
     total_len: usize,
-    // Alignment boundary (matching the blob's `read_alignment`) at which data is flushed to the
-    // verifier queue.
+    // Alignment boundary at which intermediate chunks are flushed to the verifier queue (`0` when
+    // intermediate flushing is disabled).
     read_alignment: usize,
     // Precomputed byte threshold at which intermediate `read_alignment` chunks are flushed to the
-    // verifier queue (`usize::MAX` if `read_alignment` is not a multiple of `page_size`).
+    // verifier queue (`usize::MAX` if intermediate flushing is disabled or `read_alignment` is not
+    // a multiple of `page_size`).
     flush_threshold: usize,
     // Bytes committed into `self.payload` so far via calls to [`DataBuffer::commit`].
     committed_len: usize,
@@ -350,22 +353,24 @@ impl PageRequest for Buffer {
     fn prepare(
         &mut self,
         read_range: Range<u64>,
-        read_alignment: usize,
+        flush_alignment: Option<NonZero<usize>>,
     ) -> Result<(), ChunkedArchiveError> {
         assert!(self.payload.is_none(), "prepare must only be called once");
-        assert!(read_alignment > 0, "read_alignment must be non-zero");
         self.read_range = read_range;
-        self.read_alignment = read_alignment;
         let total_len = (self.read_range.end - self.read_range.start) as usize;
         self.total_len = total_len;
         // Intermediate prefix flushes via `OwnedPayloadBuffer::commit_prefix` and
         // `DeliveryCommand::Data` must be page-aligned; only the final chunk of a request may have
         // an unaligned tail that gets zero-padded to a page boundary.
-        self.flush_threshold = if page_size().is_aligned(read_alignment as u64) {
-            VERIFICATION_FLUSH_THRESHOLD.next_multiple_of(read_alignment)
+        if let Some(align) = flush_alignment.map(NonZero::get)
+            && page_size().is_aligned(align as u64)
+        {
+            self.read_alignment = align;
+            self.flush_threshold = VERIFICATION_FLUSH_THRESHOLD.next_multiple_of(align);
         } else {
-            usize::MAX
-        };
+            self.read_alignment = 0;
+            self.flush_threshold = usize::MAX;
+        }
         self.payload = Some(self.verifier.reserve_payload(total_len)?);
         Ok(())
     }
@@ -413,7 +418,7 @@ impl PageRequest for Buffer {
             key: self.key,
             read_range: head_range,
             read_alignment: 0,
-            flush_threshold: 0,
+            flush_threshold: usize::MAX,
             total_len: 0,
             committed_len: 0,
             delivered_len: 0,
@@ -443,7 +448,7 @@ mod tests {
         let key = 42u64;
 
         let mut request = verifier.get_page_request(key, 0..8192);
-        request.prepare(0..8192, TARGET_READ_AHEAD_SIZE as usize).expect("prepare");
+        request.prepare(0..8192, None).expect("prepare");
 
         // Fill first page (4096 bytes) with 0xAA
         let page1_data = vec![0xAAu8; 4096];
@@ -489,7 +494,7 @@ mod tests {
         let key = 43u64;
 
         let mut request = verifier.get_page_request(key, 0..5000);
-        request.prepare(0..5000, TARGET_READ_AHEAD_SIZE as usize).expect("prepare");
+        request.prepare(0..5000, None).expect("prepare");
 
         let data = vec![0xCCu8; 5000];
 
@@ -534,7 +539,7 @@ mod tests {
         let key = 44u64;
 
         let mut request = verifier.get_page_request(key, 0..total_size as u64);
-        request.prepare(0..total_size as u64, read_alignment).expect("prepare");
+        request.prepare(0..total_size as u64, NonZero::new(read_alignment)).expect("prepare");
 
         let chunk = vec![0x55u8; zstd_chunk_size];
         let chunks_per_read = read_alignment / zstd_chunk_size;
@@ -577,8 +582,8 @@ mod tests {
 
         let key = 46u64;
         let mut request = verifier.get_page_request(key, 0..8192);
-        request.prepare(0..4096, TARGET_READ_AHEAD_SIZE as usize).expect("first prepare");
-        let _ = request.prepare(0..8192, TARGET_READ_AHEAD_SIZE as usize);
+        request.prepare(0..4096, None).expect("first prepare");
+        let _ = request.prepare(0..8192, None);
     }
 
     #[fuchsia::test]
@@ -609,7 +614,7 @@ mod tests {
 
         let verifier = Arc::new(Verifier::new(delivery_queue).unwrap());
         let mut request = verifier.get_page_request(key, 0..8192);
-        request.prepare(0..8192, TARGET_READ_AHEAD_SIZE as usize).expect("prepare");
+        request.prepare(0..8192, None).expect("prepare");
 
         let page1_data = vec![0xAAu8; 4096];
         request.mut_ptr_slice().subslice_mut(0..4096).copy_from_slice(&page1_data);
@@ -668,9 +673,9 @@ mod tests {
         let key = 45u64;
 
         let mut request = verifier.get_page_request(key, 0..total_size as u64);
-        // With `read_alignment == 16 KiB`, `flush_threshold` rounds up to 32 KiB
+        // With `flush_alignment == NonZero::new(16 KiB)`, `flush_threshold` rounds up to 32 KiB
         // (`VERIFICATION_FLUSH_THRESHOLD`).
-        request.prepare(0..total_size as u64, sub_chunk_size).expect("prepare");
+        request.prepare(0..total_size as u64, NonZero::new(sub_chunk_size)).expect("prepare");
 
         let sub_chunk = vec![0x55u8; sub_chunk_size];
         let mut base_payload_offset = None;
@@ -695,6 +700,45 @@ mod tests {
     }
 
     #[fuchsia::test]
+    fn test_verifier_buffer_no_incremental_flush_when_disabled() {
+        let total_size = TARGET_READ_AHEAD_SIZE as usize;
+        let chunk_size = 32 * 1024;
+        let delivery_queue = zx::Vmo::create(total_size as u64 * 2 + 65536).unwrap();
+        let mut receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
+            delivery_queue.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .unwrap();
+
+        let verifier = Arc::new(Verifier::new(delivery_queue).unwrap());
+        let key = 47u64;
+
+        let mut request =
+            verifier.get_page_request(key, 0..total_size as u64).with_trace_flow_id(999);
+        request.prepare(0..total_size as u64, None).expect("prepare");
+
+        // Committing the first three 32 KiB chunks must not wake the verifier early when
+        // `flush_alignment` is `None`.
+        for i in 0..3 {
+            request.mut_ptr_slice().subslice_mut(0..chunk_size).fill(i as u8 + 1);
+            request.commit(chunk_size).expect("commit intermediate chunk");
+            assert!(receiver.is_empty());
+        }
+
+        // Committing the final 32 KiB chunk delivers the full 128 KiB window in a single message.
+        request.mut_ptr_slice().subslice_mut(0..chunk_size).fill(4);
+        request.commit(chunk_size).expect("commit final chunk");
+
+        let msg = receiver.peek().expect("msg");
+        assert_eq!(msg.opcode, DELIVERY_DATA_COMMAND);
+        assert_eq!(msg.key, key);
+        assert_eq!(msg.target_offset, 0);
+        assert_eq!(msg.length, total_size as u32);
+        assert_eq!(msg.trace_flow_id, 999);
+        msg.pop().expect("pop msg");
+    }
+
+    #[fuchsia::test]
     fn test_verifier_concurrent_out_of_order_buffers_and_precommit() {
         let page = zx::system_get_page_size() as usize;
         // 13 pages header/slots (53,248 bytes) + 8 pages payload (two 4-page buddy blocks).
@@ -711,8 +755,8 @@ mod tests {
         // both.
         let mut req_a = verifier.get_page_request(100, 0..(3 * page) as u64);
         let mut req_b = verifier.get_page_request(200, 0..(3 * page) as u64);
-        req_a.prepare(0..(3 * page) as u64, 3 * page).expect("prepare req_a");
-        req_b.prepare(0..(3 * page) as u64, 3 * page).expect("prepare req_b");
+        req_a.prepare(0..(3 * page) as u64, NonZero::new(3 * page)).expect("prepare req_a");
+        req_b.prepare(0..(3 * page) as u64, NonZero::new(3 * page)).expect("prepare req_b");
         req_a.precommit().run();
         req_b.precommit().run();
 
@@ -726,7 +770,7 @@ mod tests {
 
         // Prepare `req_c` in the freed 3 pages, write to it, then drop `req_c` uncommitted.
         let mut req_c = verifier.get_page_request(300, 0..(3 * page) as u64);
-        req_c.prepare(0..(3 * page) as u64, 3 * page).expect("prepare req_c");
+        req_c.prepare(0..(3 * page) as u64, NonZero::new(3 * page)).expect("prepare req_c");
         req_c.mut_ptr_slice().fill(0xCC);
         drop(req_c);
 
@@ -760,7 +804,7 @@ mod tests {
         let len = 1024 * 1024usize;
         let read_alignment = 128 * 1024usize;
         let mut req = verifier.get_page_request(601, 0..len as u64);
-        req.prepare(0..len as u64, read_alignment).expect("prepare 1 MiB request");
+        req.prepare(0..len as u64, None).expect("prepare 1 MiB request");
         req.precommit().run();
 
         let leaves = [[0xABu8; 32]; 4];
@@ -828,7 +872,7 @@ mod tests {
         // carries the page-fault flow ID (`1003`).
         let mut child_req =
             verifier.get_child_page_request(child_key, 4096, 8192..45056).with_trace_flow_id(1003);
-        child_req.prepare(0..65536, 32768).expect("prepare child_req");
+        child_req.prepare(0..65536, NonZero::new(32768)).expect("prepare child_req");
         child_req.mut_ptr_slice().subslice_mut(0..32768).fill(0xEE);
         child_req.commit(32768).expect("commit child_req chunk 0");
         child_req.mut_ptr_slice().fill(0xEE);

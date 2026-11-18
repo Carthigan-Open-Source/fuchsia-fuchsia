@@ -13,13 +13,16 @@ use crate::{
 use anyhow::{Error, anyhow, bail};
 use blob_metadata::{BlobMetadata, BlobMetadataV53, MerkleLeaves};
 use byteorder::{LittleEndian, ReadBytesExt};
-use delivery_blob::compression::{CompressionInfo, DataBuffer, StreamingDecompressor};
+use delivery_blob::compression::{
+    CompressionAlgorithm, CompressionInfo, DataBuffer, StreamingDecompressor,
+};
 use fuchsia_sync::Mutex;
 use futures::channel::oneshot;
 use fxfs_crypto::{Cipher, FxfsCipher, UnwrappedKey};
 use std::borrow::Borrow;
 use std::cmp::min;
 use std::collections::hash_map::{Entry, HashMap};
+use std::num::NonZero;
 use std::ops::{ControlFlow, Range};
 use std::sync::{Arc, OnceLock};
 use storage_profile::{FileMessage, Message as _};
@@ -246,7 +249,7 @@ impl File {
     }
 
     /// Streams and decodes the uncompressed range requested by `page_request`, aligning the read
-    /// window to `window_alignment` and delivering chunks at `self.verification_alignment()`.
+    /// window to `window_alignment` rounded up to a multiple of `self.verification_alignment()`.
     ///
     /// Unlike [`Self::read_range`] (which expands the read window to `self.read_ahead_size()`),
     /// this allows a caller (such as a child file mapping) to bound the read window to a smaller
@@ -322,34 +325,12 @@ impl File {
             "len" => read_range.end - read_range.start
         );
 
-        let chunk_size = self.verification_alignment();
-        if page_request.prepare(read_range.clone(), chunk_size as usize).is_err() {
-            return;
-        }
-
-        for offset in (read_range.start..read_range.end).step_by(window_alignment as usize) {
-            record_offset(offset);
-        }
-
-        if read_range.start >= self.uncompressed_size {
-            let len = (read_range.end - read_range.start) as usize;
-            page_request.mut_ptr_slice().subslice_mut(0..len).fill(0);
-            let _ = page_request.commit(len);
-            return;
-        }
-
-        // Obtain the deferred VMAR pre-commit handle before moving `page_request` into the
-        // completion closure. `read_aligned_range_with_precommit` executes `precommit.run()` on
-        // this thread right after the first asynchronous block read is submitted to overlap
-        // `zx::VmarOp::COMMIT` with storage DMA.
-        let precommit = page_request.precommit();
-        let forwards_trace_flow = page_request.forwards_trace_flow();
         enum ReadMode<'a> {
             Raw(u64),
             Decompress,
             Decrypt(&'a Arc<dyn Cipher>),
         }
-        let mode = match &self.transform {
+        let mode = (read_range.start < self.uncompressed_size).then(|| match &self.transform {
             Transform::None => ReadMode::Raw(read_range.start),
             Transform::Compressed(info) => {
                 match info.raw_offset_for_uncompressed_range(&read_range, BLOCK_SIZE) {
@@ -358,7 +339,41 @@ impl File {
                 }
             }
             Transform::Encrypted(cipher) => ReadMode::Decrypt(cipher),
+        });
+        // Only flush intermediate 32 KiB chunks when decompressing LZ4, where decompressing a
+        // chunk is faster than SHA-256 verification so `pkg-cache` verifies chunks in one
+        // continuous wake cycle. For ZSTD (where decompression is much slower than SHA-256) and
+        // raw/encrypted reads, wait until the full window is ready to avoid repeated wake/sleep
+        // cycles and partial-window supplies that trigger duplicate readahead faults.
+        let flush_alignment = match (&self.transform, &mode) {
+            (Transform::Compressed(info), Some(ReadMode::Decompress))
+                if info.compression_algorithm() == CompressionAlgorithm::Lz4 =>
+            {
+                NonZero::new(info.chunk_size() as usize)
+            }
+            _ => None,
         };
+        if page_request.prepare(read_range.clone(), flush_alignment).is_err() {
+            return;
+        }
+
+        for offset in (read_range.start..read_range.end).step_by(window_alignment as usize) {
+            record_offset(offset);
+        }
+
+        let Some(mode) = mode else {
+            let len = (read_range.end - read_range.start) as usize;
+            page_request.mut_ptr_slice().subslice_mut(0..len).fill(0);
+            let _ = page_request.commit(len);
+            return;
+        };
+
+        // Obtain the deferred VMAR pre-commit handle before moving `page_request` into the
+        // completion closure. `read_aligned_range_with_precommit` executes `precommit.run()` on
+        // this thread right after the first asynchronous block read is submitted to overlap
+        // `zx::VmarOp::COMMIT` with storage DMA.
+        let precommit = page_request.precommit();
+        let forwards_trace_flow = page_request.forwards_trace_flow();
         // Wrap `service` so every submitted `read_blocks` sub-request holds `Arc<File>` (and any
         // attached `SlotGuard`) until its physical read callback finishes, even if
         // `SplittableBuffer` or `ReadContext` aborts early on a sibling extent or chunk error.
@@ -1659,7 +1674,7 @@ mod tests {
     use bincode::Options;
     use blob_metadata::BlobFormat;
     use byteorder::WriteBytesExt;
-    use delivery_blob::compression::{ChunkedArchive, ChunkedArchiveOptions, CompressionAlgorithm};
+    use delivery_blob::compression::{ChunkedArchive, ChunkedArchiveError, ChunkedArchiveOptions};
     use fuchsia_async as fasync;
     use fxfs_crypto::{Cipher, FxfsCipher, UnwrappedKey};
     use std::collections::VecDeque;
@@ -2501,7 +2516,6 @@ mod tests {
 
     #[fuchsia::test]
     fn test_loading_page_request_buffer_dropped_on_failure() {
-        use delivery_blob::compression::{ChunkedArchiveError, DataBuffer};
         use std::sync::atomic::{AtomicBool, Ordering};
         use storage_ptr_slice::MutPtrByteSlice;
 
@@ -2530,7 +2544,7 @@ mod tests {
             fn prepare(
                 &mut self,
                 _range: Range<u64>,
-                _read_alignment: usize,
+                _flush_alignment: Option<NonZero<usize>>,
             ) -> Result<(), ChunkedArchiveError> {
                 Ok(())
             }
@@ -3634,7 +3648,6 @@ mod tests {
     #[fuchsia::test]
     fn test_read_range_runs_precommit_only_when_io_is_in_flight() {
         use crate::PagePrecommit;
-        use delivery_blob::compression::{ChunkedArchiveError, DataBuffer};
 
         struct VmarBackedRequest {
             range: Range<u64>,
@@ -3666,7 +3679,7 @@ mod tests {
             fn prepare(
                 &mut self,
                 read_range: Range<u64>,
-                _read_alignment: usize,
+                _flush_alignment: Option<NonZero<usize>>,
             ) -> Result<(), ChunkedArchiveError> {
                 self.range = read_range;
                 Ok(())
@@ -3714,8 +3727,6 @@ mod tests {
 
     #[fuchsia::test]
     fn test_files_splits_large_page_request_into_1mib_windows() {
-        use delivery_blob::compression::ChunkedArchiveError;
-
         struct RecordingRequest {
             range: Range<u64>,
             buf: Vec<u8>,
@@ -3738,7 +3749,7 @@ mod tests {
             fn prepare(
                 &mut self,
                 read_range: Range<u64>,
-                _read_alignment: usize,
+                _flush_alignment: Option<NonZero<usize>>,
             ) -> Result<(), ChunkedArchiveError> {
                 let len = (read_range.end - read_range.start) as usize;
                 assert!(len <= MAX_READ_BUFFER_SIZE, "prepared range {len} > 1 MiB");
@@ -3784,8 +3795,6 @@ mod tests {
 
     #[fuchsia::test]
     fn test_child_files_splits_large_page_requests_and_handles_deferred_loading() {
-        use delivery_blob::compression::ChunkedArchiveError;
-
         #[derive(Clone, Debug, PartialEq)]
         struct RecordedChildSlice {
             child_key: u64,
@@ -3818,7 +3827,7 @@ mod tests {
             fn prepare(
                 &mut self,
                 read_range: Range<u64>,
-                _read_alignment: usize,
+                _flush_alignment: Option<NonZero<usize>>,
             ) -> Result<(), ChunkedArchiveError> {
                 let len = (read_range.end - read_range.start) as usize;
                 assert!(len <= MAX_READ_BUFFER_SIZE, "prepared child parent range {len} > 1 MiB");
@@ -5716,5 +5725,91 @@ mod tests {
         assert_eq!(files.delivery_handler.prepared_registrations.load(Ordering::SeqCst), 1);
         assert!(files.delivery_handler.registered_alignments.lock().is_empty());
         assert_eq!(files.delivery_handler.unregister_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[fuchsia::test]
+    fn test_read_range_flush_alignment_only_for_lz4() {
+        struct FlushAlignmentRecorder {
+            range: Range<u64>,
+            buf: Vec<u8>,
+            flush_alignment: Arc<Mutex<Option<Option<NonZero<usize>>>>>,
+        }
+
+        impl DataBuffer for FlushAlignmentRecorder {
+            fn range(&self) -> Range<u64> {
+                self.range.clone()
+            }
+            fn mut_ptr_slice(&mut self) -> MutPtrByteSlice<'_> {
+                MutPtrByteSlice::from(&mut self.buf[..])
+            }
+            fn commit(&mut self, _size: usize) -> Result<(), ChunkedArchiveError> {
+                Ok(())
+            }
+        }
+
+        impl PageRequest for FlushAlignmentRecorder {
+            fn prepare(
+                &mut self,
+                read_range: Range<u64>,
+                flush_alignment: Option<NonZero<usize>>,
+            ) -> Result<(), ChunkedArchiveError> {
+                self.buf = vec![0u8; (read_range.end - read_range.start) as usize];
+                self.range = read_range;
+                *self.flush_alignment.lock() = Some(flush_alignment);
+                Ok(())
+            }
+            fn split_at(&mut self, _mid: u64) -> Self {
+                unreachable!()
+            }
+        }
+
+        let uncompressed = vec![0x42u8; 65536];
+        let check_transform = |transform: Transform, data: &[u8]| {
+            let aligned_len = data.len().next_multiple_of(BLOCK_SIZE as usize);
+            let mut disk = vec![0u8; aligned_len];
+            disk[..data.len()].copy_from_slice(data);
+            let service = FakeBlockService::new(disk);
+            let extents = Extents::try_new([Extent::new(0..(aligned_len as u64), Some(0))], 0)
+                .expect("extents");
+            let file = Arc::new(File::new(extents, uncompressed.len() as u64, transform));
+            let recorded = Arc::new(Mutex::new(None));
+            file.read_range(
+                &service,
+                FlushAlignmentRecorder {
+                    range: 0..4096,
+                    buf: Vec::new(),
+                    flush_alignment: recorded.clone(),
+                },
+            );
+            recorded.lock().expect("prepare was not called")
+        };
+
+        assert_eq!(check_transform(Transform::None, &uncompressed), None);
+
+        // Raw LZ4 chunks (`ReadMode::Raw`) perform no decompression and should also wait for the
+        // full window.
+        let raw_lz4 =
+            CompressionInfo::new_lz4_with_raw_chunks(32768, 65536, 65536, &[0, 32768]).unwrap();
+        assert_eq!(check_transform(Transform::Compressed(raw_lz4), &uncompressed), None);
+
+        for (alg, expected) in
+            [(CompressionAlgorithm::Zstd, None), (CompressionAlgorithm::Lz4, NonZero::new(32768))]
+        {
+            let archive = ChunkedArchive::new(
+                &uncompressed,
+                ChunkedArchiveOptions::V3 { compression_algorithm: alg },
+            )
+            .expect("archive");
+            let chunk_size = archive.chunk_size() as u64;
+            let mut compressed = Vec::new();
+            let mut offsets = Vec::new();
+            for chunk in archive.chunks() {
+                offsets.push(compressed.len() as u64);
+                compressed.extend_from_slice(&chunk.compressed_data);
+            }
+            let info =
+                CompressionInfo::new(chunk_size, compressed.len() as u64, &offsets, alg).unwrap();
+            assert_eq!(check_transform(Transform::Compressed(info), &compressed), expected);
+        }
     }
 }
