@@ -236,8 +236,7 @@ impl<M: Mmio> UfsRpmbServer<M> {
         // Hold one transaction guard across the entire SECURITY PROTOCOL OUT + IN sequence: UFS
         // 4.0 section 12.4 stages the response to OUT in volatile RPMB state until IN reads it
         // back, so suspend/PowerDown must wait for IN to finish rather than splitting the pair.
-        let _tx_guard =
-            self.processor.begin_client_transaction().await.map_err(zx::Status::from)?;
+        let tx_guard = self.processor.begin_client_transaction().await.map_err(zx::Status::from)?;
 
         // 1. Transmit tx_frames via SCSI SECURITY PROTOCOL OUT (0xB5) in chunks of up to
         //    max_frames_per_transfer frames (2 frames = 1 KiB).
@@ -260,7 +259,7 @@ impl<M: Mmio> UfsRpmbServer<M> {
 
             let cdb =
                 ScsiOpcode::build_security_protocol_cdb(DataDirection::HostToDevice, chunk_size);
-            self.processor
+            tx_guard
                 .send_scsi_command(
                     RPMB_LUN,
                     cdb,
@@ -280,7 +279,7 @@ impl<M: Mmio> UfsRpmbServer<M> {
             let rx_bytes = rx_frames.size as u32;
             let cdb =
                 ScsiOpcode::build_security_protocol_cdb(DataDirection::DeviceToHost, rx_bytes);
-            self.processor
+            tx_guard
                 .send_scsi_command(
                     RPMB_LUN,
                     cdb,

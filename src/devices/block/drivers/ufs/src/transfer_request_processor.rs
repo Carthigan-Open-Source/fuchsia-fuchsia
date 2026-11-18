@@ -411,12 +411,35 @@ struct AdminSlotGuard<'a, M: Mmio> {
 /// counted in `active_client_transactions` so [`TransferRequestProcessor::drain_inflight`] waits
 /// before suspending. Created by [`TransferRequestProcessor::begin_client_transaction`] once
 /// admission passes. Dropping it releases its inner [`CountGuard`], decrementing the count.
+///
+/// Client queries and SCSI commands are sent through this guard, so a client path cannot send
+/// one without waiting for admission.
 #[must_use = "dropping the guard ends the active client transaction"]
-pub struct ClientTransactionGuard<'a> {
+pub struct ClientTransactionGuard<'a, M: Mmio> {
+    processor: &'a TransferRequestProcessor<M>,
     _count: CountGuard<'a>,
 }
 
-impl fmt::Debug for ClientTransactionGuard<'_> {
+impl<M: Mmio> ClientTransactionGuard<'_, M> {
+    /// Sends a client QUERY REQUEST UPIU on the admin slot and returns the QUERY RESPONSE UPIU.
+    /// The `Query Response` code is not checked; callers interpret it.
+    pub async fn send_query_upiu(&self, query_request: &QueryUpiu) -> Result<QueryUpiu, UfsError> {
+        self.processor.send_query_upiu(query_request).await
+    }
+
+    /// Sends a client SCSI command to `lun` and awaits its completion, transferring `data` (if
+    /// any) to or from the device.
+    pub async fn send_scsi_command(
+        &self,
+        lun: u8,
+        cdb: [u8; 16],
+        data: Option<DataTransfer<'_>>,
+    ) -> Result<(), UfsError> {
+        self.processor.send_scsi_command(lun, cdb, data).await
+    }
+}
+
+impl<M: Mmio> fmt::Debug for ClientTransactionGuard<'_, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientTransactionGuard").finish_non_exhaustive()
     }
@@ -878,8 +901,9 @@ impl<M: Mmio> TransferRequestProcessor<M> {
 
     /// Reserves a data slot (`0..ADMIN_SLOT`) for an async request, waiting until one is free.
     ///
-    /// Does not check client IO admission; callers hold a [`Self::begin_client_transaction`]
-    /// guard.
+    /// Does not check client IO admission directly: client callers go through
+    /// [`ClientTransactionGuard`]; bring-up calls [`Self::send_test_unit_ready`] before client IO
+    /// starts.
     async fn reserve_io_slot(&self) -> Result<ReservedSlot<'_, M>, UfsError> {
         poll_fn(|cx| {
             let mut list = self.request_list.lock();
@@ -899,7 +923,9 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     ///
     /// Holds [`Self::drain_inflight`] open until the returned guard drops so system suspend cannot
     /// split a multi-command sequence.
-    pub async fn begin_client_transaction(&self) -> Result<ClientTransactionGuard<'_>, UfsError> {
+    pub async fn begin_client_transaction(
+        &self,
+    ) -> Result<ClientTransactionGuard<'_, M>, UfsError> {
         let mut waiting: Option<CountGuard<'_>> = None;
         poll_fn(|cx| {
             let mut list = self.request_list.lock();
@@ -908,7 +934,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             }
             if list.power().allows_client_io() {
                 let _count = CountGuard::new(&self.active_client_transactions);
-                return Poll::Ready(Ok(ClientTransactionGuard { _count }));
+                return Poll::Ready(Ok(ClientTransactionGuard { processor: self, _count }));
             }
             if waiting.is_none() {
                 waiting = Some(CountGuard::new(&self.blocked_on_admission));
@@ -1725,9 +1751,11 @@ impl<M: Mmio> TransferRequestProcessor<M> {
 
     /// Sends a QUERY REQUEST UPIU on the admin slot and returns the QUERY RESPONSE UPIU.
     ///
-    /// Bypasses client IO admission so power transitions can query device flags and
-    /// attributes. External callers wait upfront when paused. The response's `Query Response`
-    /// code is not checked; callers interpret it.
+    /// Bypasses client IO admission, for the driver's own queries at bring-up and in power
+    /// transitions. A transition runs with client IO paused, so it cannot wait for a
+    /// [`ClientTransactionGuard`]. Client queries go through
+    /// [`ClientTransactionGuard::send_query_upiu`]. The response's `Query Response` code is not
+    /// checked; callers interpret it.
     pub async fn send_query_upiu(&self, query_request: &QueryUpiu) -> Result<QueryUpiu, UfsError> {
         let admin = self.reserve_admin_slot().await?;
         let mut request = *query_request;
@@ -1823,7 +1851,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     /// Sends a SCSI command to `lun` and awaits its completion, transferring `data` (if any) to or
     /// from the device. Retries up to [`SCSI_RETRIES`] times on UNIT ATTENTION, NOT READY, BUSY,
     /// and TASK SET FULL. For block I/O use [`Self::submit_io`] instead.
-    pub async fn send_scsi_command(
+    async fn send_scsi_command(
         &self,
         lun: u8,
         cdb: [u8; 16],
@@ -3045,8 +3073,8 @@ mod tests {
 
         // Normal client IO blocks before reserving a slot.
         let mut client_req = Box::pin(async {
-            let _tx = processor.begin_client_transaction().await?;
-            processor.send_scsi_command(0, cdb, None).await
+            let tx = processor.begin_client_transaction().await?;
+            tx.send_scsi_command(0, cdb, None).await
         });
         assert!(poll!(client_req.as_mut()).is_pending());
         assert_eq!(utp.doorbell(), 0);

@@ -78,7 +78,8 @@
 //!   list. One decision reads one view.
 //! - `CountGuard` counts a waiter or a client transaction for as long as it lives.
 //!   `ClientTransactionGuard` holds one across a multi-command client sequence, so a transition
-//!   does not start between its commands.
+//!   does not start between its commands. Client queries and SCSI commands are sent through it,
+//!   so a client path cannot skip admission.
 //! - `ReservedSlot` owns a reserved transfer slot until it is scheduled. `AdminSlotGuard` adds
 //!   the lock that allows one administrative command at a time.
 //! - `UicBusyGuard` owns the UIC command registers for one command. `AutoHibernateHoldGuard`

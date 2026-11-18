@@ -14,7 +14,9 @@ use crate::inspect::DeviceFlags;
 use crate::query::{QueryOpcode, QueryUpiu};
 use crate::request_list::DataDirection;
 use crate::scsi::{self, ScsiOpcode};
-use crate::transfer_request_processor::{DataTransfer, TransferRequestProcessor};
+use crate::transfer_request_processor::{
+    ClientTransactionGuard, DataTransfer, TransferRequestProcessor,
+};
 use crate::{DriverMmio, UfsError};
 use fidl_fuchsia_hardware_scsi as fscsi;
 use fidl_fuchsia_hardware_ufs as fufs;
@@ -92,8 +94,11 @@ impl<M: Mmio> UfsServer<M> {
     }
 
     /// Sends a query and maps a non-zero `Query Response` to the matching `QueryErrorCode`.
-    async fn send_query(&self, req: &QueryUpiu) -> Result<QueryUpiu, fufs::QueryErrorCode> {
-        let resp = self.processor.send_query_upiu(req).await.map_err(|err| {
+    async fn send_query(
+        tx_guard: &ClientTransactionGuard<'_, M>,
+        req: &QueryUpiu,
+    ) -> Result<QueryUpiu, fufs::QueryErrorCode> {
+        let resp = tx_guard.send_query_upiu(req).await.map_err(|err| {
             warn!(opcode = req.opcode, idn = req.idn, err:?; "FIDL query request transport failed");
             fufs::QueryErrorCode::GeneralFailure
         })?;
@@ -125,17 +130,17 @@ impl<M: Mmio> UfsServer<M> {
         }
         let (index, selector) = Self::index_and_selector(flag.identifier.as_ref());
         let req = QueryUpiu::new(opcode, flag_type.into_primitive(), index, selector);
-        let _tx_guard = self
+        let tx_guard = self
             .processor
             .begin_client_transaction()
             .await
             .map_err(|_| fufs::QueryErrorCode::GeneralFailure)?;
         if opcode == QueryOpcode::ReadFlag {
-            let resp = self.send_query(&req).await?;
+            let resp = Self::send_query(&tx_guard, &req).await?;
             return Ok(resp.flag_value() as u8);
         }
         let _write = self.write_lock.lock().await;
-        let resp = self.send_query(&req).await?;
+        let resp = Self::send_query(&tx_guard, &req).await?;
         let value = resp.flag_value();
         self.flags.set_from_query(flag_type, index, value);
         Ok(value as u8)
@@ -162,12 +167,12 @@ impl<M: Mmio> UfsServer<M> {
         let length = descriptor.length.unwrap_or(MAX_DESCRIPTOR_LENGTH);
         let req =
             QueryUpiu::read_descriptor_raw(desc_type.into_primitive(), index, selector, length);
-        let _tx_guard = self
+        let tx_guard = self
             .processor
             .begin_client_transaction()
             .await
             .map_err(|_| fufs::QueryErrorCode::GeneralFailure)?;
-        let resp = self.send_query(&req).await?;
+        let resp = Self::send_query(&tx_guard, &req).await?;
         let actual_length = resp.length.get().min(length) as usize;
         Ok(resp.command_data[..actual_length].to_vec())
     }
@@ -177,12 +182,12 @@ impl<M: Mmio> UfsServer<M> {
         let (index, selector) = Self::index_and_selector(attr.identifier.as_ref());
         let req =
             QueryUpiu::new(QueryOpcode::ReadAttribute, attr_type.into_primitive(), index, selector);
-        let _tx_guard = self
+        let tx_guard = self
             .processor
             .begin_client_transaction()
             .await
             .map_err(|_| fufs::QueryErrorCode::GeneralFailure)?;
-        self.send_query(&req).await.map(|resp| resp.value())
+        Self::send_query(&tx_guard, &req).await.map(|resp| resp.value())
     }
 
     /// Writes an attribute. Only `bBootLunEn` may be written, to prevent persistent configuration
@@ -200,13 +205,13 @@ impl<M: Mmio> UfsServer<M> {
         let (index, selector) = Self::index_and_selector(attr.identifier.as_ref());
         let req =
             QueryUpiu::write_attribute_raw(attr_type.into_primitive(), index, selector, value);
-        let _tx_guard = self
+        let tx_guard = self
             .processor
             .begin_client_transaction()
             .await
             .map_err(|_| fufs::QueryErrorCode::GeneralFailure)?;
         let _write = self.write_lock.lock().await;
-        self.send_query(&req).await?;
+        Self::send_query(&tx_guard, &req).await?;
         self.flags.set_boot_lun_en(value);
         Ok(())
     }
@@ -256,9 +261,8 @@ impl<M: Mmio> UfsServer<M> {
                 DataTransfer::read(data, 0, length)
             }
         };
-        let _tx_guard =
-            self.processor.begin_client_transaction().await.map_err(zx::Status::from)?;
-        self.processor.send_scsi_command(lun, cdb, Some(transfer)).await.map_err(|e| {
+        let tx_guard = self.processor.begin_client_transaction().await.map_err(zx::Status::from)?;
+        tx_guard.send_scsi_command(lun, cdb, Some(transfer)).await.map_err(|e| {
             warn!(lun, mode, buffer_id, length, err:% = e; "transfer_buffer SCSI command failed");
             zx::Status::from(e)
         })?;
