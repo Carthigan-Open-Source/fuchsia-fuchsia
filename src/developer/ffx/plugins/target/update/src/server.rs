@@ -434,7 +434,7 @@ async fn try_rcs_proxy_connection(
 pub(crate) mod tests {
     use super::*;
     use ffx_config::TestEnv;
-    use ffx_target::{DirectConnector, TargetInfoQuery};
+    use ffx_target::{TargetConnector, TargetInfoQuery};
     use fho::{FhoEnvironment, TryFromEnv as _};
     use fidl::endpoints::DiscoverableProtocolMarker;
     use fidl_fuchsia_developer_remotecontrol::{ConnectCapabilityError, RemoteControlRequest};
@@ -495,7 +495,7 @@ pub(crate) mod tests {
             let fdomain_client = setup_fake_client();
             let fho_env = FhoEnvironment::new_with_args(&test_env.context, &["some", "test"]);
             let target_env = target_interface(&fho_env);
-            let connector = DirectConnector::fake_with_fdomain_client(fdomain_client.clone()).await;
+            let connector = TargetConnector::fake_with_fdomain_client(fdomain_client.clone()).await;
             target_env.set_connector_for_test(connector);
 
             let rcs_proxy_connector =

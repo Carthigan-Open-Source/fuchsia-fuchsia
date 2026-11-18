@@ -29,13 +29,13 @@ pub mod usb_connector;
 pub mod vsock_connector;
 
 mod cache;
-mod direct_connector;
 mod error;
 mod fdomain_transport;
 mod fidl_pipe;
 mod registry;
 mod resolve;
 mod store;
+mod target_connector;
 mod transport_connector;
 
 pub use cache::{
@@ -43,9 +43,6 @@ pub use cache::{
     get_discovery_cache_recheck_time, remove_target_cache,
 };
 pub use connection::{Connection, ConnectionError};
-pub use direct_connector::{
-    DirectConnectError, DirectConnector, TargetResolutionError, setup_fake_resolution,
-};
 pub use discovery::desc::{Description, FastbootInterface};
 pub use discovery::query::TargetInfoQuery;
 pub use error::FfxTargetCrateError;
@@ -57,6 +54,9 @@ pub use resolve::{
     DefaultTargetResolver, Resolution, TargetResolver, build_discovery,
     build_discovery_builder_common, build_discovery_from_config, discover_single_default_target,
     get_discovered_targets, get_discovery_stream, resolve_target_address,
+};
+pub use target_connector::{
+    TargetConnectError, TargetConnector, TargetResolutionError, setup_fake_resolution,
 };
 pub use transport_connector::{
     FDomainConnection, OvernetConnection, TargetConnection, TargetConnectionError,

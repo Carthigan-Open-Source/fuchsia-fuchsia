@@ -3,37 +3,37 @@
 // found in the LICENSE file.
 
 use ffx_config::EnvironmentContext;
-use ffx_target::DirectConnector;
+use ffx_target::TargetConnector;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-/// FHO environment interface holding the lazily initialized [`DirectConnector`] for a subtool
+/// FHO environment interface holding the lazily initialized [`TargetConnector`] for a subtool
 /// invocation and wrapping subtool errors with target connection diagnostics.
 #[derive(Clone, Default)]
-pub struct FhoTargetEnvironment(Arc<OnceLock<DirectConnector>>);
+pub struct FhoTargetEnvironment(Arc<OnceLock<TargetConnector>>);
 
 impl FhoTargetEnvironment {
     /// Sets the target connector for test use. Panics if a connector is already initialized.
-    pub fn set_connector_for_test(&self, connector: DirectConnector) {
+    pub fn set_connector_for_test(&self, connector: TargetConnector) {
         self.0.set(connector).expect("OnceLock::set(connector)")
     }
 
-    /// Returns the shared [`DirectConnector`], initializing it with the discovery timeout from
+    /// Returns the shared [`TargetConnector`], initializing it with the discovery timeout from
     /// `context` if not already initialized. If a connector has already been initialized, the
     /// existing instance is returned without updating its timeout.
-    pub fn init(&self, context: &EnvironmentContext) -> &DirectConnector {
-        self.0.get_or_init(|| DirectConnector::new(context))
+    pub fn init(&self, context: &EnvironmentContext) -> &TargetConnector {
+        self.0.get_or_init(|| TargetConnector::new(context))
     }
 
-    /// Returns the shared [`DirectConnector`], initializing it with `timeout` (`None` for
+    /// Returns the shared [`TargetConnector`], initializing it with `timeout` (`None` for
     /// indefinite) if not already initialized. If a connector has already been initialized, the
     /// existing instance is returned without updating its timeout.
     pub fn init_with_timeout(
         &self,
         context: &EnvironmentContext,
         timeout: Option<Duration>,
-    ) -> &DirectConnector {
-        self.0.get_or_init(|| DirectConnector::new_with_timeout(context, timeout))
+    ) -> &TargetConnector {
+        self.0.get_or_init(|| TargetConnector::new_with_timeout(context, timeout))
     }
 
     /// This attempts to wrap errors around a potential failure in the underlying connection being
@@ -116,9 +116,9 @@ mod tests {
         assert_eq!(target_env.init(&env.context).discovery_timeout().await, None);
     }
 
-    // Tests that `FhoTargetEnvironment` can initialize a `DirectConnector`
+    // Tests that `FhoTargetEnvironment` can initialize a `TargetConnector`
     // with an explicit indefinite discovery timeout (`timeout: None`), and that `set_discovery_timeout`
-    // can be called on the resulting `DirectConnector` to update its resolver's discovery timeout.
+    // can be called on the resulting `TargetConnector` to update its resolver's discovery timeout.
     #[fuchsia::test]
     async fn test_init_with_timeout() {
         let env = test_env().build().unwrap();

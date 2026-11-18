@@ -307,7 +307,7 @@ mod test {
     use ffx_command::FfxCommandLine;
     use ffx_config::environment::ExecutableKind;
     use ffx_list_args::AddressTypes;
-    use ffx_target::DirectConnector;
+    use ffx_target::TargetConnector;
     use ffx_target::info::{RemoteControlState, TargetState};
     use ffx_writer::TestBuffers;
 
@@ -365,7 +365,7 @@ mod test {
 
         let resolution =
             ffx_target::Resolution::mock(|| Err(anyhow::anyhow!("MockConnectionError")));
-        let connector = DirectConnector::from_resolution_for_test(resolution);
+        let connector = TargetConnector::from_resolution_for_test(resolution);
 
         let target_env = target_interface(&fho_env);
         target_env.set_connector_for_test(connector);
@@ -392,7 +392,7 @@ mod test {
         let fho_env = fho::FhoEnvironment::new(&env.context, &ffx_cmd_line);
 
         let connector =
-            DirectConnector::from_resolution_for_test(ffx_target::Resolution::mock_async(|| {
+            TargetConnector::from_resolution_for_test(ffx_target::Resolution::mock_async(|| {
                 std::future::pending()
             }));
         let target_env = target_interface(&fho_env);
@@ -417,7 +417,7 @@ mod test {
         let fho_env = fho::FhoEnvironment::new(&env.context, &ffx_cmd_line);
 
         let connector =
-            DirectConnector::from_resolution_for_test(ffx_target::Resolution::mock(|| {
+            TargetConnector::from_resolution_for_test(ffx_target::Resolution::mock(|| {
                 panic!("Resolution should not be called when no_probe is true");
             }));
         let target_env = target_interface(&fho_env);
@@ -442,7 +442,7 @@ mod test {
         let fho_env = fho::FhoEnvironment::new(&env.context, &ffx_cmd_line);
 
         let connector =
-            DirectConnector::from_resolution_for_test(ffx_target::Resolution::mock(|| {
+            TargetConnector::from_resolution_for_test(ffx_target::Resolution::mock(|| {
                 panic!("Resolution should not be called when format is Addresses");
             }));
         let target_env = target_interface(&fho_env);
@@ -538,7 +538,7 @@ mod test {
 
         let resolution =
             ffx_target::Resolution::mock(|| Err(anyhow::anyhow!("MockConnectionError")));
-        let connector = DirectConnector::from_resolution_for_test(resolution);
+        let connector = TargetConnector::from_resolution_for_test(resolution);
 
         let target_env = target_interface(&fho_env);
         target_env.set_connector_for_test(connector);

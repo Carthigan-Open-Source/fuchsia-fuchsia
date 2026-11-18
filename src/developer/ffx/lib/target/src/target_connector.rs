@@ -13,7 +13,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-struct DirectConnectorInner {
+struct TargetConnectorInner {
     context: EnvironmentContext,
     resolution: futures::lock::Mutex<Option<Arc<Resolution>>>,
     resolver: futures::lock::Mutex<DefaultTargetResolver>,
@@ -33,10 +33,10 @@ impl TargetResolutionError {
     }
 }
 
-/// An error from [`DirectConnector::connect`], distinguishing failures to resolve a target from
+/// An error from [`TargetConnector::connect`], distinguishing failures to resolve a target from
 /// failures to connect to a resolved target, since callers retry the two differently.
 #[derive(Debug, thiserror::Error)]
-pub enum DirectConnectError {
+pub enum TargetConnectError {
     #[error(transparent)]
     Resolution(#[from] TargetResolutionError),
     #[error("Failed to connect to target {target_spec}: {err}")]
@@ -47,61 +47,59 @@ pub enum DirectConnectError {
     },
 }
 
-impl From<DirectConnectError> for ffx_command_error::Error {
-    fn from(err: DirectConnectError) -> Self {
+impl From<TargetConnectError> for ffx_command_error::Error {
+    fn from(err: TargetConnectError) -> Self {
         match err {
-            DirectConnectError::Resolution(e) => e.into_command_error(),
-            DirectConnectError::Connection { err, .. } => (*err).into_command_error(),
+            TargetConnectError::Resolution(e) => e.into_command_error(),
+            TargetConnectError::Connection { err, .. } => (*err).into_command_error(),
         }
     }
 }
 
-// TODO(b/540442481): Clean up naming (e.g. "Direct", "DirectConnector") in a
-// follow-up CL now that direct connection is the only mechanism.
-/// Resolves a target from the environment and establishes a direct connection to it, caching the
+/// Resolves a target from the environment and establishes a connection to it, caching the
 /// resolved target across uses and re-resolving when a connection fails or terminates.
 #[derive(Clone)]
-pub struct DirectConnector(Arc<DirectConnectorInner>);
+pub struct TargetConnector(Arc<TargetConnectorInner>);
 
 // Manually implement Debug because DefaultTargetResolver inside
-// DirectConnectorInner does not implement Debug.
-impl fmt::Debug for DirectConnector {
+// TargetConnectorInner does not implement Debug.
+impl fmt::Debug for TargetConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DirectConnector").finish_non_exhaustive()
+        f.debug_struct("TargetConnector").finish_non_exhaustive()
     }
 }
 
-impl DirectConnector {
+impl TargetConnector {
     fn from_resolver(context: &EnvironmentContext, resolver: DefaultTargetResolver) -> Self {
-        DirectConnector(Arc::new(DirectConnectorInner {
+        TargetConnector(Arc::new(TargetConnectorInner {
             context: context.clone(),
             resolution: futures::lock::Mutex::new(None),
             resolver: futures::lock::Mutex::new(resolver),
         }))
     }
 
-    /// Creates a `DirectConnector` using the discovery timeout configured in `context`.
+    /// Creates a `TargetConnector` using the discovery timeout configured in `context`.
     pub fn new(context: &EnvironmentContext) -> Self {
-        log::info!("Initializing DirectConnector");
+        log::info!("Initializing TargetConnector");
         let discovery = build_discovery_from_config(context);
         Self::from_resolver(context, DefaultTargetResolver::new(discovery))
     }
 
-    /// Creates a `DirectConnector` with an explicit discovery timeout (`None` for indefinite).
+    /// Creates a `TargetConnector` with an explicit discovery timeout (`None` for indefinite).
     pub fn new_with_timeout(context: &EnvironmentContext, timeout: Option<Duration>) -> Self {
-        log::info!("Initializing DirectConnector with timeout {:?}", timeout);
+        log::info!("Initializing TargetConnector with timeout {:?}", timeout);
         let mut discovery = build_discovery_from_config(context);
         discovery.set_timeout(timeout);
         Self::from_resolver(context, DefaultTargetResolver::new(discovery))
     }
 
-    /// Creates a `DirectConnector` from a target resolution for test use.
+    /// Creates a `TargetConnector` from a target resolution for test use.
     pub fn from_resolution_for_test(resolution: Resolution) -> Self {
         let context =
             EnvironmentContext::no_context(ExecutableKind::Test, Default::default(), None, true)
                 .expect("no_context test EnvironmentContext");
         let discovery = build_discovery(DiscoverySources::empty(), &context);
-        DirectConnector(Arc::new(DirectConnectorInner {
+        TargetConnector(Arc::new(TargetConnectorInner {
             context,
             resolution: futures::lock::Mutex::new(Some(Arc::new(resolution))),
             resolver: futures::lock::Mutex::new(DefaultTargetResolver::new(discovery)),
@@ -163,7 +161,7 @@ impl DirectConnector {
     pub async fn connect(
         &self,
         context: &EnvironmentContext,
-    ) -> Result<(Arc<Resolution>, Arc<Connection>), DirectConnectError> {
+    ) -> Result<(Arc<Resolution>, Arc<Connection>), TargetConnectError> {
         let mut resolution = self.resolution().await?;
         let mut conn_res = resolution.get_connection(context).await;
         if conn_res.is_err() && resolution.from_cache() {
@@ -189,7 +187,7 @@ impl DirectConnector {
         // On failure, `get_connection` marks the resolution unusable, so the next
         // `self.resolution()` call re-resolves without the cache.
         conn_res.map(|conn| (Arc::clone(&resolution), conn)).map_err(|err| {
-            DirectConnectError::Connection {
+            TargetConnectError::Connection {
                 target_spec: resolution.target_spec(),
                 err: Box::new(err),
             }
@@ -202,7 +200,7 @@ impl DirectConnector {
         self.0.resolution.try_lock()?.as_ref()?.get_connection_if_already_established()
     }
 
-    /// Creates a `DirectConnector` backed by a fake `fdomain_client::Client` for test use.
+    /// Creates a `TargetConnector` backed by a fake `fdomain_client::Client` for test use.
     pub async fn fake_with_fdomain_client(client: std::sync::Arc<fdomain_client::Client>) -> Self {
         let socket_addr = std::net::SocketAddr::new(
             std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
@@ -296,7 +294,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_direct_connector_initial_resolution_uses_cache() {
+    async fn test_target_connector_initial_resolution_uses_cache() {
         let mut builder = test_env();
         let cache_dir = builder.isolate_root().join("cache");
         let env = builder
@@ -309,7 +307,7 @@ mod tests {
 
         let discovery = build_discovery(DiscoverySources::all(), &env.context);
         let connector =
-            DirectConnector::from_resolver(&env.context, DefaultTargetResolver::new(discovery));
+            TargetConnector::from_resolver(&env.context, DefaultTargetResolver::new(discovery));
 
         let res = connector.resolution().await;
         assert!(res.is_ok(), "Expected resolution to succeed using cache, got {:?}", res);
@@ -318,7 +316,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_direct_connector_reconnect_bypasses_cache() {
+    async fn test_target_connector_reconnect_bypasses_cache() {
         let mut builder = test_env();
         let cache_dir = builder.isolate_root().join("cache");
         let env = builder
@@ -339,7 +337,7 @@ mod tests {
 
         let discovery = build_discovery(DiscoverySources::all(), &env.context);
         let resolver = DefaultTargetResolver::new(discovery);
-        let connector = DirectConnector(Arc::new(DirectConnectorInner {
+        let connector = TargetConnector(Arc::new(TargetConnectorInner {
             context: env.context.clone(),
             resolution: futures::lock::Mutex::new(Some(Arc::new(resolution))),
             resolver: futures::lock::Mutex::new(resolver),
@@ -354,7 +352,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_direct_connector_reresolves_on_terminated_connection() {
+    async fn test_target_connector_reresolves_on_terminated_connection() {
         let env = test_env().runtime_config(TARGET_DEFAULT_KEY, "127.0.0.1:8082").build().unwrap();
 
         let conn = Connection::new(InvalidConnector).await.unwrap();
@@ -372,7 +370,7 @@ mod tests {
 
         let discovery = build_discovery(DiscoverySources::all(), &env.context);
         let resolver = DefaultTargetResolver::new(discovery);
-        let connector = DirectConnector(Arc::new(DirectConnectorInner {
+        let connector = TargetConnector(Arc::new(TargetConnectorInner {
             context: env.context.clone(),
             resolution: futures::lock::Mutex::new(Some(Arc::new(initial_resolution))),
             resolver: futures::lock::Mutex::new(resolver),
@@ -390,7 +388,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_direct_connector_failed_connection_bypasses_cache() {
+    async fn test_target_connector_failed_connection_bypasses_cache() {
         let mut builder = test_env();
         let cache_dir = builder.isolate_root().join("cache");
         let env = builder
@@ -409,7 +407,7 @@ mod tests {
         // 2. Put it in the connector
         let discovery = build_discovery(DiscoverySources::all(), &env.context);
         let resolver = DefaultTargetResolver::new(discovery);
-        let connector = DirectConnector(Arc::new(DirectConnectorInner {
+        let connector = TargetConnector(Arc::new(TargetConnectorInner {
             context: env.context.clone(),
             resolution: futures::lock::Mutex::new(Some(Arc::new(resolution))),
             resolver: futures::lock::Mutex::new(resolver),
@@ -428,7 +426,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_direct_connector_reconnect_re_resolves_to_new_address() {
+    async fn test_target_connector_reconnect_re_resolves_to_new_address() {
         let mut builder = test_env();
         let cache_dir = builder.isolate_root().join("cache");
         let env = builder
@@ -464,7 +462,7 @@ mod tests {
         drop(tx1); // Close the stream so discovery terminates immediately
         let discovery1 = DiscoveryBuilder::default().build_with_stream(&env.context, rx1);
         let connector =
-            DirectConnector::from_resolver(&env.context, DefaultTargetResolver::new(discovery1));
+            TargetConnector::from_resolver(&env.context, DefaultTargetResolver::new(discovery1));
 
         // Resolve first time - should find Address 1
         let res1 = connector.resolution().await;
@@ -504,7 +502,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_direct_connector_strict_mode_reconnect_reloads_targets_json() {
+    async fn test_target_connector_strict_mode_reconnect_reloads_targets_json() {
         let mut builder = test_env();
         let temp_dir = builder.isolate_root();
         let fake_key = temp_dir.join("fake_ssh_key");
@@ -530,7 +528,7 @@ mod tests {
         target_v1.addresses = vec![addr::TargetAddr::from_str("127.0.0.1:8082").unwrap()];
         register_targets(&strict_ctx, &[target_v1]).unwrap();
 
-        let connector = DirectConnector::new(&strict_ctx);
+        let connector = TargetConnector::new(&strict_ctx);
 
         // 1. Initial resolution resolves to 127.0.0.1:8082 from $SHARED_DATA/targets.json.
         let res1 = connector.resolution().await.unwrap();
@@ -555,7 +553,7 @@ mod tests {
 
     fn setup_stale_cache_connector(
         live_addr: Option<&str>,
-    ) -> (ffx_config::TestEnv, DirectConnector) {
+    ) -> (ffx_config::TestEnv, TargetConnector) {
         let mut builder = test_env();
         let cache_dir = builder.isolate_root().join("cache");
         let fake_key = builder.isolate_root().join("fake_ssh_key");
@@ -584,37 +582,37 @@ mod tests {
         drop(tx);
         let discovery = DiscoveryBuilder::default().build_with_stream(&env.context, rx);
         let connector =
-            DirectConnector::from_resolver(&env.context, DefaultTargetResolver::new(discovery));
+            TargetConnector::from_resolver(&env.context, DefaultTargetResolver::new(discovery));
         (env, connector)
     }
 
     #[fuchsia::test]
-    async fn test_direct_connector_connect_falls_back_from_stale_cache_to_active_discovery() {
+    async fn test_target_connector_connect_falls_back_from_stale_cache_to_active_discovery() {
         let (env, connector) = setup_stale_cache_connector(Some("127.0.0.1:8083"));
 
         // `connect()` tries cached 127.0.0.1:8082, fails with a non-fatal SSH error, and
         // automatically re-resolves via active discovery to 127.0.0.1:8083.
         let err = connector.connect(&env.context).await.unwrap_err();
-        let DirectConnectError::Connection { target_spec, .. } = err else {
-            panic!("expected DirectConnectError::Connection, got {err:?}");
+        let TargetConnectError::Connection { target_spec, .. } = err else {
+            panic!("expected TargetConnectError::Connection, got {err:?}");
         };
         assert_eq!(target_spec, "127.0.0.1:8083");
         assert!(connector.has_resolved_target().await);
     }
 
     #[fuchsia::test]
-    async fn test_direct_connector_connect_stale_cache_when_offline_clears_resolved_target() {
+    async fn test_target_connector_connect_stale_cache_when_offline_clears_resolved_target() {
         let (env, connector) = setup_stale_cache_connector(None);
 
         // `connect()` tries cached 127.0.0.1:8082, fails, falls back to active discovery which
         // returns `TargetNotFound`, and clears `has_resolved_target()` to `false`.
         let err = connector.connect(&env.context).await.unwrap_err();
-        assert!(matches!(err, DirectConnectError::Resolution(_)), "got {err:?}");
+        assert!(matches!(err, TargetConnectError::Resolution(_)), "got {err:?}");
         assert!(!connector.has_resolved_target().await);
     }
 
     #[fuchsia::test]
-    async fn test_direct_connector_terminated_non_cache_offline_keeps_resolved_target() {
+    async fn test_target_connector_terminated_non_cache_offline_keeps_resolved_target() {
         let env = test_env().runtime_config(TARGET_DEFAULT_KEY, "test-target").build().unwrap();
 
         let addr = addr::TargetAddr::from_str("127.0.0.1:8082").unwrap();
@@ -628,7 +626,7 @@ mod tests {
         drop(tx1);
         let discovery1 = DiscoveryBuilder::default().build_with_stream(&env.context, rx1);
         let connector =
-            DirectConnector::from_resolver(&env.context, DefaultTargetResolver::new(discovery1));
+            TargetConnector::from_resolver(&env.context, DefaultTargetResolver::new(discovery1));
 
         // 1. Initial non-cache resolution succeeds and establishes a connection that terminates.
         let res1 = connector.resolution().await.unwrap();
@@ -647,7 +645,7 @@ mod tests {
         // 3. Re-resolution fails with `TargetNotFound`, but `has_resolved_target()` stays `true`
         // so `Connector::try_connect` continues waiting for the target to come back.
         let err = connector.connect(&env.context).await.unwrap_err();
-        assert!(matches!(err, DirectConnectError::Resolution(_)), "got {err:?}");
+        assert!(matches!(err, TargetConnectError::Resolution(_)), "got {err:?}");
         assert!(connector.has_resolved_target().await);
     }
 }

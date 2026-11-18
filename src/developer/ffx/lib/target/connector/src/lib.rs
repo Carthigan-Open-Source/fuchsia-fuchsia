@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use ffx_command_error::{Error, Result};
-use ffx_target::{DirectConnectError, DirectConnector, TargetResolutionError};
+use ffx_target::{TargetConnectError, TargetConnector, TargetResolutionError};
 use fho::{FhoEnvironment, TryFromEnv};
 use std::time::Duration;
 use target_holders::{FhoTargetEnvironment, target_interface};
@@ -59,7 +59,7 @@ where
         mut log_target_wait: impl FnMut(&Option<String>, &Option<Error>) -> Result<()>,
     ) -> Result<T> {
         let connector = self.target_env.init(self.env.environment_context());
-        direct_connector_try_connect::<T>(
+        target_connector_try_connect::<T>(
             &self.env,
             connector,
             &mut log_target_wait,
@@ -79,7 +79,7 @@ where
         mut log_target_wait: impl FnMut(&Option<String>, &Option<Error>) -> Result<()>,
     ) -> Result<T> {
         let connector = self.target_env.init_with_timeout(self.env.environment_context(), None);
-        direct_connector_try_connect::<T>(
+        target_connector_try_connect::<T>(
             &self.env,
             connector,
             &mut log_target_wait,
@@ -115,7 +115,7 @@ fn check_connection_retry(
 /// and should be retried, or `Err` with the error if the command should fail.
 async fn check_resolution_retry(
     err: TargetResolutionError,
-    connector: &DirectConnector,
+    connector: &TargetConnector,
     retry_mode: DiscoveryRetryMode,
 ) -> Result<(Option<String>, ffx_command_error::Error)> {
     let err = err.into_command_error();
@@ -132,7 +132,7 @@ async fn check_resolution_retry(
 /// Repeatedly resolves and connects to the target until `T::try_from_env` succeeds or a fatal
 /// error occurs.
 ///
-/// Each attempt calls [`DirectConnector::connect`], which resolves from `$SHARED_DATA/targets.json`
+/// Each attempt calls [`TargetConnector::connect`], which resolves from `$SHARED_DATA/targets.json`
 /// (in strict mode) or the discovery cache / live discovery (in non-strict mode) and re-resolves
 /// whenever a previous `Resolution` was invalidated by a failed or timed-out connection attempt.
 ///
@@ -140,9 +140,9 @@ async fn check_resolution_retry(
 /// failures are retried only on `TargetNotFound`, and only when `retry_mode` is
 /// `DiscoveryRetryMode::RetryIndefinitely` or when `connector.has_resolved_target()` is `true`
 /// (meaning a target was previously resolved and may be temporarily offline across a reboot).
-async fn direct_connector_try_connect<T>(
+async fn target_connector_try_connect<T>(
     env: &FhoEnvironment,
-    connector: &DirectConnector,
+    connector: &TargetConnector,
     log_target_wait: &mut impl FnMut(&Option<String>, &Option<Error>) -> Result<()>,
     retry_mode: DiscoveryRetryMode,
 ) -> Result<T>
@@ -156,10 +156,10 @@ where
                 Ok(val) => return Ok(val),
                 Err(err) => check_connection_retry(resolution.target_spec(), err)?,
             },
-            Err(DirectConnectError::Connection { target_spec, err }) => {
+            Err(TargetConnectError::Connection { target_spec, err }) => {
                 check_connection_retry(target_spec, (*err).into_command_error())?
             }
-            Err(DirectConnectError::Resolution(err)) => {
+            Err(TargetConnectError::Resolution(err)) => {
                 check_resolution_retry(err, connector, retry_mode).await?
             }
         };
@@ -203,7 +203,7 @@ mod tests {
 
     // Tests that `Connector<T>` can successfully connect via `try_connect` (using default
     // discovery timeout) and `try_connect_indefinitely` (using indefinite discovery timeout)
-    // without errors when a valid direct connection behavior and target environment are configured.
+    // without errors when a valid target connector and target environment are configured.
     #[fuchsia::test]
     async fn test_connector_try_connect_and_try_connect_indefinitely() {
         let env = test_env().build().unwrap();
@@ -213,7 +213,7 @@ mod tests {
         let resolution = ffx_target::Resolution::mock(|| unreachable!());
         let conn = ffx_target::Connection::new(PlaceholderConnector).await.unwrap();
         resolution.set_connection_for_test(Some(conn)).await;
-        let connector = DirectConnector::from_resolution_for_test(resolution);
+        let connector = TargetConnector::from_resolution_for_test(resolution);
         target_env.set_connector_for_test(connector);
 
         let connector =
@@ -288,7 +288,7 @@ mod tests {
             }
             .into())
         });
-        let connector = DirectConnector::from_resolution_for_test(resolution);
+        let connector = TargetConnector::from_resolution_for_test(resolution);
         target_env.set_connector_for_test(connector);
 
         let connector = Connector::<DummyHolder>::try_from_env(&fho_env).await.unwrap();
@@ -323,7 +323,7 @@ mod tests {
             }
             .into())
         });
-        let connector = DirectConnector::from_resolution_for_test(resolution);
+        let connector = TargetConnector::from_resolution_for_test(resolution);
         target_env.set_connector_for_test(connector);
 
         let connector = Connector::<DummyHolder>::try_from_env(&fho_env).await.unwrap();

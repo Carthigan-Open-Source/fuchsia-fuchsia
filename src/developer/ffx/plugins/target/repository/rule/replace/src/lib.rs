@@ -145,7 +145,7 @@ mod test {
     };
 
     use ffx_config::keys::TARGET_DEFAULT_KEY;
-    use ffx_target::{DirectConnector, setup_fake_resolution};
+    use ffx_target::{TargetConnector, setup_fake_resolution};
     use ffx_writer::TestBuffers;
 
     use futures::TryStreamExt;
@@ -256,7 +256,7 @@ mod test {
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "repo", "test"]);
         let target_env = target_interface(&fho_env);
         let resolution = setup_fake_resolution(Some("1.2.3.4".to_string())).await;
-        target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(resolution));
+        target_env.set_connector_for_test(TargetConnector::from_resolution_for_test(resolution));
 
         let engine_proxy = setup_fake_engine_proxy(Arc::clone(&client), None).await;
 
@@ -282,7 +282,7 @@ mod test {
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "repo", "test"]);
         let target_env = target_interface(&fho_env);
         let resolution = setup_fake_resolution(Some("1.2.3.4".to_string())).await;
-        target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(resolution));
+        target_env.set_connector_for_test(TargetConnector::from_resolution_for_test(resolution));
 
         let engine_proxy = setup_fake_engine_proxy(Arc::clone(&client), None).await;
 
@@ -313,7 +313,7 @@ mod test {
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "repo", "test"]);
         let target_env = target_interface(&fho_env);
         let resolution = setup_fake_resolution(Some("1.2.3.4".to_string())).await;
-        target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(resolution));
+        target_env.set_connector_for_test(TargetConnector::from_resolution_for_test(resolution));
 
         let engine_proxy = setup_fake_engine_proxy(Arc::clone(&client), None).await;
 
@@ -339,7 +339,7 @@ mod test {
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "repo", "test"]);
         let target_env = target_interface(&fho_env);
         let resolution = setup_fake_resolution(Some("1.2.3.4".to_string())).await;
-        target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(resolution));
+        target_env.set_connector_for_test(TargetConnector::from_resolution_for_test(resolution));
 
         let engine_proxy = setup_fake_engine_proxy(Arc::clone(&client), None).await;
 
@@ -368,7 +368,7 @@ mod test {
         let fho_env = FhoEnvironment::new_with_args(&env.context, &["some", "repo", "test"]);
         let target_env = target_interface(&fho_env);
         let resolution = setup_fake_resolution(Some("1.2.3.4".to_string())).await;
-        target_env.set_connector_for_test(DirectConnector::from_resolution_for_test(resolution));
+        target_env.set_connector_for_test(TargetConnector::from_resolution_for_test(resolution));
 
         let engine_proxy = setup_fake_engine_proxy(Arc::clone(&client), None).await;
 

@@ -761,7 +761,7 @@ mod test {
     use ffx_command_error::bug;
     use ffx_config::TestEnv;
     use ffx_config::keys::TARGET_DEFAULT_KEY;
-    use ffx_target::DirectConnector;
+    use ffx_target::TargetConnector;
     use ffx_target_net_testutil::FakeNetstack;
     use ffx_writer::{Format, TestBuffers, VerifiedMachineWriter};
     use fho::{FfxMain, FhoEnvironment, TryFromEnv, user_error};
@@ -1077,11 +1077,11 @@ mod test {
             .runtime_config("connectivity.enable_network", false)
     }
 
-    fn make_direct_connector(client: Arc<fdomain_client::Client>) -> DirectConnector {
+    fn make_target_connector(client: Arc<fdomain_client::Client>) -> TargetConnector {
         let resolution = ffx_target::Resolution::mock(move || {
             Ok(ffx_target::Connection::from_fdomain_client(client.clone()))
         });
-        DirectConnector::from_resolution_for_test(resolution)
+        TargetConnector::from_resolution_for_test(resolution)
     }
 
     async fn make_fake_rcs_proxy_connector(
@@ -1091,7 +1091,7 @@ mod test {
         let (fake_engine, _content) = FakeEngine::new();
         let (fdomain_client, _) = setup_fake_target(fake_repo, fake_engine);
 
-        let connector = make_direct_connector(fdomain_client);
+        let connector = make_target_connector(fdomain_client);
 
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
@@ -1109,7 +1109,7 @@ mod test {
             target_source: None,
         };
         let resolution = ffx_target::Resolution::mock(move || Err(anyhow::anyhow!(err.clone())));
-        let connector = DirectConnector::from_resolution_for_test(resolution);
+        let connector = TargetConnector::from_resolution_for_test(resolution);
 
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
@@ -1127,7 +1127,7 @@ mod test {
             target_source: None,
         };
         let resolution = ffx_target::Resolution::mock(move || Err(anyhow::anyhow!(err.clone())));
-        let connector = DirectConnector::from_resolution_for_test(resolution);
+        let connector = TargetConnector::from_resolution_for_test(resolution);
 
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
@@ -1645,7 +1645,7 @@ mod test {
 
         let (fdomain_client, _) = setup_fake_target(fake_repo.clone(), fake_engine.clone());
 
-        let connector = make_direct_connector(fdomain_client);
+        let connector = make_target_connector(fdomain_client);
 
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
@@ -1787,12 +1787,12 @@ mod test {
         // In this test, target discovery is disabled (NETWORK_ENABLED and USB_ENABLED are false).
         // Consequently, the daemonless knocker (which resolves the target spec via discovery) will
         // fail on every knock and report `TargetNotFound`, simulating a lost connection.
-        // Meanwhile, the mocked DirectConnector behavior bypasses resolution and successfully returns a
+        // Meanwhile, the mocked TargetConnector behavior bypasses resolution and successfully returns a
         // connection to the target, allowing the loop to reconnect and testing the auto-reconnect logic.
 
         let (fdomain_client, _) = setup_fake_target(fake_repo.clone(), fake_engine.clone());
 
-        let connector = make_direct_connector(fdomain_client);
+        let connector = make_target_connector(fdomain_client);
 
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
@@ -2096,7 +2096,7 @@ mod test {
             setup_fake_target(fake_repo.clone(), fake_engine.clone());
         let socket_provider = fake_netstack.new_socket_provider();
 
-        let connector = make_direct_connector(fdomain_client);
+        let connector = make_target_connector(fdomain_client);
 
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
@@ -2294,7 +2294,7 @@ mod test {
 
         let (fdomain_client, _) = setup_fake_target(fake_repo.clone(), fake_engine.clone());
 
-        let connector = make_direct_connector(fdomain_client);
+        let connector = make_target_connector(fdomain_client);
 
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
@@ -2363,7 +2363,7 @@ mod test {
 
         let (fdomain_client, _) = setup_fake_target(fake_repo.clone(), fake_engine.clone());
 
-        let connector = make_direct_connector(fdomain_client);
+        let connector = make_target_connector(fdomain_client);
 
         let env =
             FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
