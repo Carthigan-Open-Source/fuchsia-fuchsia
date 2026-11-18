@@ -6,6 +6,15 @@ import("//build/python/python_host_test.gni")
 import("//build/python/python_library.gni")
 
 if (is_host) {
+  python_library("architecture_check") {
+    testonly = true
+    library_name = "wlan_architecture_check"
+    sources = [
+      "__init__.py",
+      "architecture_check.py",
+    ]
+  }
+
   python_library("wlan_test_utils") {
     testonly = true
     sources = [

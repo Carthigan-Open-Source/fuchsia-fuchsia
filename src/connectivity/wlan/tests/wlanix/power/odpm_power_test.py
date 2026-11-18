@@ -28,7 +28,7 @@ from legacy_access_point.ap_lib.hostapd_security import (
     Security as DeprecatedSecurity,
 )
 from mobly import signals, test_runner
-from mobly.asserts import abort_class, assert_equal, assert_less, assert_true
+from mobly.asserts import assert_equal, assert_less, assert_true
 from openwrt_access_point import OpenWrtAP
 from openwrt_access_point.lib.access_point_config import (
     AccessPointConfig,
@@ -92,7 +92,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await super().setup_class()
 
         if not hasattr(self.dut, "tracing"):
-            abort_class(
+            raise signals.TestError(
                 "Tracing affordance is missing; required for ODPM power metrics."
             )
         self.wlanix = wlanix_testing.Wlanix(self.dut)
@@ -235,7 +235,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 ),
             )
         else:
-            raise signals.TestSkip("Unknown AP type.")
+            raise signals.TestError("Unknown AP type.")
         return ssid, password
 
     async def test_wifi_off_power(self) -> None:
@@ -288,9 +288,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         """Measure power impact when Wi-Fi is connected but idle (no traffic moving across the
         connection)."""
         if not self.openwrt_ap and not self.access_point:
-            raise signals.TestSkip(
-                "No Access Point available in environment. Skipping Connected idle test."
-            )
+            raise signals.TestError("No Access Point available in environment.")
 
         # Connect to the AP using the wlanix Supplicant interface
         ssid, password = self._setup_ap_and_get_credentials()
@@ -318,9 +316,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         """Measure power impact of heavy WLAN Tx traffic via wlanix."""
 
         if not self.openwrt_ap and not self.access_point:
-            raise signals.TestSkip(
-                "No Access Point available in environment. Skipping Tx test."
-            )
+            raise signals.TestError("No Access Point available in environment.")
 
         # Connect to the AP using the wlanix Supplicant interface
         ssid, password = self._setup_ap_and_get_credentials()
@@ -359,9 +355,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         """Measure power impact of connected (associated) suspend with no traffic."""
 
         if not self.openwrt_ap and not self.access_point:
-            raise signals.TestSkip(
-                "No Access Point available in environment. Skipping connected suspend test."
-            )
+            raise signals.TestError("No Access Point available in environment.")
 
         # Connect to the AP using the wlanix Supplicant interface
         ssid, password = self._setup_ap_and_get_credentials()
@@ -410,9 +404,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         """Measure power impact of connected (associated) suspend with active background traffic."""
 
         if not self.openwrt_ap and not self.access_point:
-            raise signals.TestSkip(
-                "No Access Point available in environment. Skipping connected suspend test."
-            )
+            raise signals.TestError("No Access Point available in environment.")
 
         # Connect to the AP using the wlanix Supplicant interface
         ssid, password = self._setup_ap_and_get_credentials()
@@ -489,9 +481,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         """
 
         if not self.openwrt_ap and not self.access_point:
-            raise signals.TestSkip(
-                "No Access Point available in environment. Skipping FW power mode off test."
-            )
+            raise signals.TestError("No Access Point available in environment.")
 
         ssid, password = self._setup_ap_and_get_credentials()
         await self._connect_via_wlanix(ssid, password)
@@ -523,9 +513,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         """
 
         if not self.openwrt_ap and not self.access_point:
-            raise signals.TestSkip(
-                "No Access Point available in environment. Skipping FW power mode suspend test."
-            )
+            raise signals.TestError("No Access Point available in environment.")
 
         ssid, password = self._setup_ap_and_get_credentials()
         await self._connect_via_wlanix(ssid, password)
