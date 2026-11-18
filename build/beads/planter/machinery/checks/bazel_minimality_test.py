@@ -5968,6 +5968,86 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
             ]
             self.assertEqual(len(subs2), 1, subs2)
 
+    def test_redundant_panic_abort_rustc_flags(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/foo/BUILD.gn": (
+                        'rustc_staticlib("wlansoftmac-c") {\n  sources = ["src/lib.rs"]\n}\n'
+                        'rustc_library("new_lib") {\n  sources = ["src/a.rs"]\n}\n'
+                    ),
+                    "src/foo/BUILD.bazel": (
+                        HEADER
+                        + 'load("@rules_rust//rust:defs.bzl", "rust_static_library")\n'
+                        + 'load("//build/bazel/rules/rust:rustc_staticlib.bzl", "rustc_staticlib")\n\n'
+                        + "rust_static_library(\n"
+                        + '    name = "wlansoftmac-c",\n'
+                        + '    srcs = ["src/lib.rs"],\n'
+                        + '    rustc_flags = ["-Cpanic=abort"],\n'
+                        + ")\n\n"
+                        + "rustc_staticlib(\n"
+                        + '    name = "untouched_existing",\n'
+                        + '    srcs = ["src/u.rs"],\n'
+                        + '    rustc_flags = ["-Cpanic=abort"],\n'
+                        + ")\n"
+                    ),
+                },
+            )
+            bz_rel = "src/foo/BUILD.bazel"
+            with open(os.path.join(tmpdir, bz_rel), "w", encoding="utf-8") as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/rules/rust:rustc_staticlib.bzl", "rustc_staticlib")\n'
+                    + 'load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")\n'
+                    + 'load("//build/bazel/rules/host:defs.bzl", "rustc_binary_host_tool")\n'
+                    + 'load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")\n\n'
+                    + "rustc_staticlib(\n"
+                    + '    name = "wlansoftmac-c",\n'
+                    + '    srcs = ["src/lib.rs"],\n'
+                    + '    rustc_flags = ["-Cpanic=abort"],\n'
+                    + ")\n\n"
+                    + "rustc_staticlib(\n"
+                    + '    name = "untouched_existing",\n'
+                    + '    srcs = ["src/u.rs"],\n'
+                    + '    rustc_flags = ["-Cpanic=abort"],\n'
+                    + ")\n\n"
+                    + "rustc_library(\n"
+                    + '    name = "new_lib",\n'
+                    + '    srcs = ["src/a.rs"],\n'
+                    + '    rustc_flags = ["-Cpanic=abort"],\n'
+                    + ")\n\n"
+                    + "rustc_binary_host_tool(\n"
+                    + '    name = "host_tool",\n'
+                    + '    srcs = ["src/h.rs"],\n'
+                    + '    rustc_flags = ["-Cpanic=abort"],\n'
+                    + ")\n\n"
+                    + "rustc_library(\n"
+                    + '    name = "host_lib",\n'
+                    + '    srcs = ["src/hl.rs"],\n'
+                    + '    rustc_flags = ["-Cpanic=abort"],\n'
+                    + "    target_compatible_with = HOST_OS_CONSTRAINTS,\n"
+                    + ")\n"
+                )
+            findings = self._run_check(
+                "bazel_minimality.sh",
+                tmpdir,
+                base,
+                "src/foo",
+                [bz_rel],
+            )
+            panic_msgs = [
+                f["message"]
+                for f in findings
+                if f["category"] == "redundant_default_attribute"
+                and "-Cpanic=abort" in f["message"]
+            ]
+            self.assertEqual(len(panic_msgs), 2, panic_msgs)
+            self.assertTrue(
+                any("wlansoftmac-c" in m for m in panic_msgs), panic_msgs
+            )
+            self.assertTrue(any("new_lib" in m for m in panic_msgs), panic_msgs)
+
 
 if __name__ == "__main__":
     unittest.main()

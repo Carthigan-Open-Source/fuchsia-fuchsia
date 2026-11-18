@@ -6179,6 +6179,47 @@ for rel_path, full_path in bazel_files:
                     "from BUILD.bazel and re-run `fx bazel2gn` if dual-building.",
                 )
 
+        # 3a2. Redundant `"-Cpanic=abort"` in `rustc_flags` on Fuchsia Rust targets
+        #      (already enabled by default via `//build/config/rust:panic_abort`).
+        if (
+            rule_name.startswith("rustc_")
+            and rule_name not in ("rustc_binary_host_tool", "idk_rustc_binary_host_tool")
+            and "-Cpanic=abort" not in base_gn_text
+            and not is_preexisting_target_attr(rule_name, target_name, '"-Cpanic=abort"')
+        ):
+            tcw_kw = next((kw for kw in node.keywords if kw.arg == "target_compatible_with"), None)
+            tcw_seg = (ast.get_source_segment(source, tcw_kw) or "") if tcw_kw else ""
+            is_host_only_tcw = any(
+                h in tcw_seg
+                for h in ("HOST_OS_CONSTRAINTS", "is_host_os", "@platforms//os:linux", "@platforms//os:macos")
+            )
+            if not is_host_only_tcw:
+                for kw in node.keywords:
+                    if kw.arg != "rustc_flags":
+                        continue
+                    panic_lineno = next(
+                        (
+                            getattr(sub, "lineno", kw.lineno)
+                            for sub in ast.walk(kw.value)
+                            if isinstance(sub, ast.Constant) and sub.value == "-Cpanic=abort"
+                        ),
+                        None,
+                    )
+                    if panic_lineno is not None:
+                        _emit(
+                            findings,
+                            "redundant_default_attribute",
+                            "error",
+                            rel_path,
+                            panic_lineno,
+                            f"Target '{target_name}' ({rule_name}) specifies redundant "
+                            '`"-Cpanic=abort"` in `rustc_flags`, which Fuchsia\'s Rust toolchain '
+                            "already applies by default (`//build/config/rust:panic_abort`).",
+                            "Remove `\"-Cpanic=abort\"` from `rustc_flags` (and drop `rustc_flags` "
+                            f"if empty) on `{target_name}` in '{rel_path}' and re-run "
+                            f"`fx bazel2gn -d {pkg_dir}` if dual-building.",
+                        )
+
         # 3b. Redundant output_name / gn_output_name / out matching name (or unsupported output_name on go_binary / fx_cc_*)
         for out_attr in ("output_name", "gn_output_name", "out"):
             if out_attr not in kw_map:
