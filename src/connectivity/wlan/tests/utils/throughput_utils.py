@@ -42,7 +42,12 @@ logger = logging.getLogger(__name__)
 IPERF_DURATION: timedelta = timedelta(seconds=10)
 FUCHSIAPERF_SUITE_NAME: str = "fuchsia.wlan.throughput_test"
 EXPECTED_METRICS_FILENAME: str = "throughput_expected_metrics.txt"
-PHY_RATE_TARGET_RATIO: float = 0.8
+# Require at least 72% of the theoretical max PHY rate (b/573545021, b/573502794):
+# - 80% fails on HE80 MCS9 (iw reports 960.7 Mbps vs 960.8 target) and leaves
+#   no margin around VHT80 MCS7 (75.0%, dipping to ~73-74% on minor MCS6 drops).
+# - 72% clears those false failures while still catching 1SS fallbacks (~50%)
+#   and degraded RF paths.
+PHY_RATE_TARGET_RATIO: float = 0.72
 
 
 class PhyGen(enum.IntEnum):
@@ -60,11 +65,12 @@ class WlanPhyCaps:
 
 # Max PHY rate per 1 SS at top MCS + shortest GI. Store unrounded values and
 # round only the final result (e.g. VHT80 2SS = 866.7, not 2 x 433.3 = 866.6).
-# HT: MCS7 400ns; VHT: MCS9 400ns (MCS8 @20); HE: MCS11 0.8us; EHT: MCS13 0.8us.
+# HT: MCS7 400ns; VHT: MCS9 400ns (MCS7 @20, since MCS8 @20 is optional and not
+# supported on our VHT DUTs); HE: MCS11 0.8us; EHT: MCS13 0.8us.
 _MAX_PHY_RATE_1SS_MBPS: dict[tuple[PhyGen, int], float] = {
     (PhyGen.HT, 20): 72.2222,
     (PhyGen.HT, 40): 150.0,
-    (PhyGen.VHT, 20): 86.6667,
+    (PhyGen.VHT, 20): 72.2222,
     (PhyGen.VHT, 40): 200.0,
     (PhyGen.VHT, 80): 433.3333,
     (PhyGen.VHT, 160): 866.6667,
