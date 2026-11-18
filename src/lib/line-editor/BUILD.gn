@@ -58,6 +58,7 @@ rustc_library("line-editor") {
     ":*",
     "//src/connectivity/bluetooth/lib/bt-repl:*",
     "//src/zircon/bin/zxsh:*",
+    "//vendor/google/*",
   ]
   deps = [
     "//third_party/rust_crates:bstr",
