@@ -457,7 +457,10 @@ template("zx_library") {
       deps = lib_deps
       public_deps = lib_public_deps
 
-      if (sdkable && sdk_category == "partner") {
+      # Unstable atoms do not require modification acknowledgement, so they
+      # have no `.api` file.
+      if (sdkable && sdk_category == "partner" &&
+          (!defined(invoker.stable) || invoker.stable)) {
         target_path = get_label_info(target_name, "label_no_toolchain")
         is_in_sdk_dir = target_path ==
                         "//sdk/" + string_replace(target_path, "//sdk/", "", 1)

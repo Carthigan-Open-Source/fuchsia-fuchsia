@@ -777,6 +777,9 @@ sdk_molecule("core_cc_source_libraries") {
     "//sdk/lib/vfs/cpp:cpp_sdk",
     "//sdk/lib/virtgralloc:virtgralloc_headers_sdk",
     "//sdk/lib/zbi-format:zbi-format_sdk",
+
+    # TODO(https://fxbug.dev/444521390): Remove `fbl` from the IDK.
+    "//zircon/system/ulib/fbl:fbl_sdk",
     "//zircon/system/ulib/hwreg:hwreg_public_sdk",
     "//zircon/system/ulib/inspect:inspect_sdk",
     "//zircon/system/ulib/trace:trace_sdk",
@@ -954,9 +957,6 @@ if (current_toolchain == default_toolchain) {
       "//src/devices/registers/testing/mock-registers:mock-registers_sdk",
       "//src/devices/testing/fake-mmio-reg:fake-mmio-reg_sdk",
       "//src/devices/testing/mock-mmio-reg:mock-mmio-reg_sdk",
-
-      # TODO(https://fxbug.dev/444521390): Eliminate vendor dependencies on fbl.
-      "//zircon/system/ulib/fbl:fbl_sdk",
     ]
   }
 
