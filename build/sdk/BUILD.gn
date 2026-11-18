@@ -142,6 +142,9 @@ _partner_idk_unstable_source_sets_list = [
   # TODO(https://fxbug.dev/444521390): Remove `fbl` from the IDK.
   "//zircon/system/ulib/fbl:fbl",
 
+  # TODO(https://fxbug.dev/444521390): Stabilize or remove `fzl`.
+  "//zircon/system/ulib/fzl:fzl",
+
   # keep-sorted: end
 ]
 
