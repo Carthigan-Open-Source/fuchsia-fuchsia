@@ -4,30 +4,29 @@ description: >
   Fuchsia Starlark rules, symbolic and legacy macros, configurable select
   attributes, depset and action performance, macro visibility, and AI
   antipattern rules for .bzl files. Use when authoring, modifying, or code-
-  reviewing rules, macros, providers, or helper functions in non-SDK .bzl
-  files (including //build/bazel/rules/... and
-  //build/bazel_sdk/fuchsia_rules_common/...). Do NOT use for out-of-tree
-  Fuchsia Bazel SDK surface files under bazel_rules_fuchsia (use fuchsia-
-  bazel-sdk-guidelines instead), BUILD.bazel-only changes without .bzl edits,
-  or as a standalone review orchestrator (use /review instead).
+  reviewing rules, macros, providers, or helper functions in .bzl files in the
+  Fuchsia platform build (including //build/bazel/rules/... and
+  //build/bazel_sdk/fuchsia_rules_common/...). Do NOT use for BUILD.bazel-only
+  changes without .bzl edits, vendored or upstream third-party Bazel files, or
+  as a standalone review orchestrator (use /review). For //build/bazel_sdk/,
+  see build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md.
 ---
 
 # Fuchsia Bazel rules, macros, and Starlark functions
 
 Apply these rules when authoring, modifying, or reviewing Starlark `rule()`,
 `macro()`, `provider()`, legacy `def` macros, and helper functions in `.bzl`
-files (especially under `//build/bazel/rules/...` and shared implementations in
-`//build/bazel_sdk/fuchsia_rules_common/...`). This skill distills [Defining
-Bazel rules, macros, and functions][rules-macros] alongside official Bazel
-`.bzl` style and performance rules, and complements
+files in the Fuchsia platform build (especially under `//build/bazel/rules/...`
+and shared implementations in `//build/bazel_sdk/fuchsia_rules_common/...`).
+This skill distills [Defining Bazel rules, macros, and functions][rules-macros]
+alongside official Bazel `.bzl` style and performance rules, and complements
 [fuchsia-bazel-guidelines](/build/bazel/.agents/skills/fuchsia-bazel-guidelines/SKILL.md)
 and
 [fuchsia-bzl-file-guidelines](/build/bazel/.agents/skills/fuchsia-bzl-file-guidelines/SKILL.md).
 
-When extracting common functionality from a Fuchsia Bazel SDK rule, macro,
-and/or provider for shared use in platform Bazel rules via
-`@fuchsia_rules_common`, also follow
-[extract-common-bazel-sdk-functionality](/build/bazel_sdk/fuchsia_rules_common/.agents/skills/extract-common-bazel-sdk-functionality/SKILL.md).
+- Files under `//build/bazel_sdk/` (outside `fuchsia_rules_common/`) follow
+  separate SDK conventions covered by
+  [fuchsia-bazel-sdk-guidelines](/build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md).
 
 ## Scope, directory layout, and dependency boundaries
 
@@ -52,7 +51,8 @@ and/or provider for shared use in platform Bazel rules via
     `//build/bazel_sdk/fuchsia_rules_common/` when they are genuinely shared
     with `@rules_fuchsia` (the SDK). Keep in-tree-only providers under
     `//build/bazel/rules/<area>/` without a `Fuchsia` or `Fx` prefix unless
-    colliding with a common Bazel name (`Fuchsia*` implies SDK membership).
+    colliding with a common Bazel name or literally referring to the `fx` tool
+    (such as `FxHostToolInfo`). (`Fuchsia*` implies SDK membership.)
 
 ## Symbolic macros, inherit_attrs, and native.*
 
@@ -159,17 +159,19 @@ fx_example = macro(
 - **Identifier casing:** Name providers in `UpperCamelCase` ending with `Info`
   (such as `BindLibraryInfo`), constants in `UPPER_SNAKE_CASE`, and rules,
   macros, functions, and variables in `lower_snake_case`.
-- **Standard attribute names and `allow_files = True`:** Use `deps`, `srcs` (or
-  `src`), `data`, and `tools` rather than GNisms like `public_deps` or `source`
-  (or custom names like `rust_deps`, `images`, `scripts`) so aspects traverse
-  all dependencies (`bazel2gn` maps `deps` -> `public_deps` where needed). Set
-  `allow_files = True` on `attr.label` and `attr.label_list` attributes that
-  accept source files or single-file outputs from multi-output rules.
-- **Keyword-only functions and explicit macro parameters:** Place arguments on
-  public functions and legacy `def` macros (and always all boolean or defaulted
-  arguments) after `*,`. Declare used macro arguments explicitly in the
-  signature rather than calling `kwargs.get("testonly", False)`, and forward
-  declared common attributes to inner targets when removed from `**kwargs`.
+- **Standard attribute names and file-allowing parameters:** Use `deps`, `srcs`
+  (or `src`), `data`, and `tools` rather than GNisms like `public_deps` or
+  `source`, or custom names like `rust_deps`, `images`, or `scripts`. Use
+  `allow_single_file = True` (or `[".ext"]`) on `attr.label()` when reading
+  `ctx.file.<attr>`, and `allow_files = True` (or `[".ext"]`) on
+  `attr.label_list()` when reading `ctx.files.<attr>`.
+- **Keyword-only functions and explicit macro parameters:** Generally place
+  arguments on public functions and legacy `def` macros after `*,` (short
+  functions with a few unambiguous positional arguments may omit `*`, while all
+  boolean or defaulted arguments must always follow `*,`). Declare used macro
+  arguments explicitly in the signature rather than calling
+  `kwargs.get("testonly", False)`, and forward declared common attributes to
+  inner targets when removed from `**kwargs`.
 - **Bind sibling target names to variables:** Store intermediate target names in
   a local variable passed to both `name =` and `deps = [":" + var]`.
 - **Prefix platform wrappers with `fx_`:** Wrap built-in or upstream symbols
@@ -227,10 +229,6 @@ fx build
   are **not executed by `fx test`**. Always invoke `fx bazel test` (adding
   `--config=host` for host-only rule tests) directly to verify rule and macro
   changes.
-- Delegate pre-commit code self-review to
-  [review](/.agents/skills/review/SKILL.md) (`deep` mode) and commit message
-  formatting to `fuchsia-commit-message-auditor`. Confirm with the user before
-  running `git push` or `jiri upload` unless the prompt explicitly requested it.
 
 [rules-macros]: /docs/development/languages/bazel/style/rules_macros.md
 [disk-cache]: /docs/development/build/bazel_disk_cache.md#avoiding-caching-large-artifacts

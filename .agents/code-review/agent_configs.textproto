@@ -5,7 +5,7 @@
 # Gerrit CL Review Agent configuration exposing Fuchsia in-tree skills via the
 # Code Review Agent Configuration Service (CRACS).
 #
-# Skills referenced without a "/" resolve under .agents/skills/<name>/SKILL.md.
+# Skills referenced without a "/" resolve under //.agents/skills/<name>/SKILL.md.
 # Skills containing a "/" resolve relative to the fuchsia repository root.
 #
 # Entries invoked automatically by the Gerrit CL Review Agent must carry the
@@ -202,8 +202,17 @@ configs: {
     path_regex: ".*\\.(bazel|bzl)"
   }
   exclude_filters: {
+    # TODO(https://fxbug.dev/585597432): Remove this exception after tuning.
     path_regex: "build/bazel_sdk/.*"
-    path_regex: "(.*/)?third_party/.*"
+    # Vendored upstream repositories and sources.
+    path_regex: "third_party/bazel_vendor/.*"
+    path_regex: "third_party/bazel_registries/.*"
+    path_regex: "third_party/(rust_crates|golibs)/vendor/.*"
+    path_regex: "third_party/.*/src/.*"
+    # In-tree generated files that do not yet conform to the style guide.
+    # TODO(https://fxbug.dev/587131950): Clean up generated files and remove these exclusions.
+    path_regex: "third_party/rust_crates/(ask2patch|empty|forks|intree)/.*"
+    path_regex: "third_party/boringssl/BUILD\\.generated.*\\.bzl"
   }
 }
 
@@ -220,8 +229,17 @@ configs: {
     path_regex: ".*\\.bzl"
   }
   exclude_filters: {
+    # TODO(https://fxbug.dev/585597432): Remove this exception after tuning.
     path_regex: "build/bazel_sdk/.*"
-    path_regex: "(.*/)?third_party/.*"
+    # Vendored upstream repositories and sources.
+    path_regex: "third_party/bazel_vendor/.*"
+    path_regex: "third_party/bazel_registries/.*"
+    path_regex: "third_party/(rust_crates|golibs)/vendor/.*"
+    path_regex: "third_party/.*/src/.*"
+    # In-tree generated files that do not yet conform to the style guide.
+    # TODO(https://fxbug.dev/587131950): Clean up generated files and remove these exclusions.
+    path_regex: "third_party/rust_crates/(ask2patch|empty|forks|intree)/.*"
+    path_regex: "third_party/boringssl/BUILD\\.generated.*\\.bzl"
   }
 }
 
@@ -238,8 +256,17 @@ configs: {
     path_regex: ".*\\.bzl"
   }
   exclude_filters: {
-    path_regex: "build/bazel_sdk/(bazel_rules_fuchsia|tests|e2e)/.*"
-    path_regex: "(.*/)?third_party/.*"
+    # TODO(https://fxbug.dev/585597432): Remove this exception after tuning.
+    path_regex: "build/bazel_sdk/(bazel_rules_fuchsia|tests)/.*"
+    # Vendored upstream repositories and sources.
+    path_regex: "third_party/bazel_vendor/.*"
+    path_regex: "third_party/bazel_registries/.*"
+    path_regex: "third_party/(rust_crates|golibs)/vendor/.*"
+    path_regex: "third_party/.*/src/.*"
+    # In-tree generated files that do not yet conform to the style guide.
+    # TODO(https://fxbug.dev/587131950): Clean up generated files and remove these exclusions.
+    path_regex: "third_party/rust_crates/(ask2patch|empty|forks|intree)/.*"
+    path_regex: "third_party/boringssl/BUILD\\.generated.*\\.bzl"
   }
 }
 
@@ -252,9 +279,6 @@ configs: {
   include_filters: {
     project: "fuchsia"
     path_regex: "build/bazel_sdk/.*\\.(bazel|bzl|BUILD\\.template)"
-  }
-  exclude_filters: {
-    path_regex: "(.*/)?third_party/.*"
   }
 }
 

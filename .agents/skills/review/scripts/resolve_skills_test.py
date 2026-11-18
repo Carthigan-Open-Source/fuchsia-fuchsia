@@ -348,8 +348,14 @@ configs: {
             "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/defs.bzl",
             "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/workspace/"
             "sdk_templates/package.BUILD.template",
-            "third_party/foo/BUILD.bazel",
-            "third_party/foo/defs.bzl",
+            "third_party/rust_crates/BUILD.bazel",
+            "third_party/mini_chromium/buildflags.bzl",
+            "third_party/bazel_vendor/rules_cc/BUILD.bazel",
+            "third_party/bazel_registries/bcr/defs.bzl",
+            "third_party/rust_crates/vendor/serde/BUILD.bazel",
+            "third_party/rust_crates/empty/foo/BUILD.bazel",
+            "third_party/boringssl/BUILD.generated.bzl",
+            "third_party/foo/src/defs.bzl",
         ]
         bazel_resolved = {
             os.path.relpath(r["skill_path"], root): r["files"]
@@ -367,6 +373,8 @@ configs: {
                 "build/bazel/rules/cc/fx_cc_library.bzl",
                 "src/connectivity/bluetooth/BUILD.bazel",
                 "src/foo/helper.bzl",
+                "third_party/mini_chromium/buildflags.bzl",
+                "third_party/rust_crates/BUILD.bazel",
             ],
         )
         self.assertEqual(
@@ -378,6 +386,7 @@ configs: {
                 "build/bazel/bazel_sdk/rules.bzl",
                 "build/bazel/rules/cc/fx_cc_library.bzl",
                 "src/foo/helper.bzl",
+                "third_party/mini_chromium/buildflags.bzl",
             ],
         )
         self.assertEqual(
@@ -390,6 +399,7 @@ configs: {
                 "build/bazel/rules/cc/fx_cc_library.bzl",
                 "build/bazel_sdk/fuchsia_rules_common/bind/providers.bzl",
                 "src/foo/helper.bzl",
+                "third_party/mini_chromium/buildflags.bzl",
             ],
         )
         self.assertEqual(

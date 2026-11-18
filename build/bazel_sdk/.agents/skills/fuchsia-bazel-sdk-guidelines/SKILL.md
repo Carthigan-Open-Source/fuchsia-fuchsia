@@ -2,22 +2,20 @@
 name: fuchsia-bazel-sdk-guidelines
 description: >
   Conventions, repository boundaries, and intentional platform-style
-  exceptions for the Fuchsia Bazel SDK. Use when authoring, modifying, or
-  code-reviewing Bazel SDK files under build/bazel_sdk (including
-  //build/bazel_sdk/bazel_rules_fuchsia,
-  //build/bazel_sdk/fuchsia_rules_common, and //build/bazel_sdk/tests). Do NOT
-  use for non-SDK platform BUILD.bazel or .bzl files outside build/bazel_sdk
-  (use fuchsia-bazel-guidelines, fuchsia-bzl-file-guidelines, and fuchsia-
-  bazel-rules-and-macros-guidelines instead), or as a standalone review
-  orchestrator (use /review instead).
+  exceptions for the Fuchsia Bazel SDK under //build/bazel_sdk/ (including
+  bazel_rules_fuchsia, fuchsia_rules_common, and tests). Use when authoring,
+  modifying, or code-reviewing Bazel SDK files under //build/bazel_sdk/. Do
+  NOT use for platform packages outside //build/bazel_sdk/ or as a standalone
+  review orchestrator (use /review).
 ---
 
 # Fuchsia Bazel SDK guidelines
 
 Apply these rules when authoring, modifying, or reviewing files under
 `//build/bazel_sdk/`. As noted in the [Fuchsia Bazel style guide][bazel-style],
-the Fuchsia Bazel SDK ships to out-of-tree (OOT) Bazel workspaces and
-intentionally diverges from several in-tree platform Bazel conventions.
+the Fuchsia Bazel SDK ships to out-of-tree (OOT) Bazel workspaces and diverges
+from some in-tree platform Bazel style and best practices for intentional and/or
+historical reasons.
 
 When sharing functionality between SDK rules and non-SDK platform rules
 (`//build/bazel/rules/...`) via `@fuchsia_rules_common`, follow
@@ -144,10 +142,6 @@ platform workspace via `toplevel.REPO.bazel`, so `fx bazel test
 
 - For OOT consumer validation on a Gerrit CL, use `fx lsc <cl_url> bazel_sdk`
   per [build/bazel_sdk/README.md][sdk-readme].
-- Delegate pre-commit code self-review to
-  [review](/.agents/skills/review/SKILL.md) (`deep` mode) and commit message
-  formatting to `fuchsia-commit-message-auditor`. Confirm with the user before
-  running `git push` or `jiri upload` unless the prompt explicitly requested it.
 
 [bazel-style]: /docs/development/languages/bazel/style/README.md
 [sdk-readme]: /build/bazel_sdk/README.md

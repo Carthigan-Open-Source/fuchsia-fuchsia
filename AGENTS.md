@@ -159,11 +159,10 @@ skill and the
     and
     [`docs/development/languages/bazel/style/rules_macros.md`](docs/development/languages/bazel/style/rules_macros.md).
     Keep changes to shared `.bzl` rules/macros in dedicated CLs separate from
-    target migrations.
-*   **Fuchsia Bazel SDK (`//build/bazel_sdk/*`)**: Files in the Fuchsia Bazel
+    production target definitions.
+*   **Fuchsia Bazel SDK (`//build/bazel_sdk/`)**: Files in the Fuchsia Bazel
     SDK follow separate out-of-tree SDK conventions; read and follow
-    [`fuchsia-bazel-sdk-guidelines`](build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md)
-    instead of applying non-SDK platform restrictions.
+    [`fuchsia-bazel-sdk-guidelines`](build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md).
 *   **Static checks and rule tests**: Run `fx format-code` and
     `fx host-tool shac check` locally before committing, and run
     `fx bazel test` directly on platform rule/analysis test targets (which do

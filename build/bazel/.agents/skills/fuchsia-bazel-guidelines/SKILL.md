@@ -4,15 +4,15 @@ description: >
   Fuchsia platform Bazel formatting, target visibility, platform-SDK
   dependency boundaries, language wrapper rules, host constraints, and three-
   layer test_suite conventions. Use when authoring, modifying, or code-
-  reviewing non-SDK BUILD.bazel, .bazel, and .bzl files across fuchsia.git and
-  vendor/google. Do NOT use for Fuchsia Bazel SDK files under build/bazel_sdk
-  (use fuchsia-bazel-sdk-guidelines instead), third_party upstream packages,
-  or as a standalone review orchestrator (use /review instead).
+  reviewing BUILD.bazel, .bazel, and .bzl files in the Fuchsia platform build.
+  Do NOT use for vendored or upstream third-party Bazel files, or as a
+  standalone review orchestrator (use /review). For //build/bazel_sdk/, see
+  build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md.
 ---
 
 # Fuchsia Bazel guidelines
 
-Apply these rules when authoring, modifying, or reviewing non-SDK `BUILD.bazel`,
+Apply these rules when authoring, modifying, or reviewing `BUILD.bazel`,
 `.bazel`, and `.bzl` files in the Fuchsia platform build. These conventions
 distill the [Fuchsia Bazel style guide][bazel-style] ([common][bazel-common],
 [BUILD.bazel files][bazel-build], and [tests and test suites][bazel-tests]).
@@ -22,7 +22,7 @@ distill the [Fuchsia Bazel style guide][bazel-style] ([common][bazel-common],
   and apply
   [fuchsia-bazel-rules-and-macros-guidelines](/build/bazel/rules/.agents/skills/fuchsia-bazel-rules-and-macros-guidelines/SKILL.md)
   when defining or modifying Starlark rules, macros, providers, or functions.
-- Files under `//build/bazel_sdk/` follow separate conventions covered by
+- Files under `//build/bazel_sdk/` follow separate SDK conventions covered by
   [fuchsia-bazel-sdk-guidelines](/build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md).
 
 ## File structure, source lists, and globs
@@ -56,8 +56,7 @@ distill the [Fuchsia Bazel style guide][bazel-style] ([common][bazel-common],
 - **Never use public visibility:** Do not use `"//visibility:public"` outside
   `//build/bazel_sdk/*rules*/...` (SHAC error).
 - **Describe the target's audience, not a caller allowlist:** Follow
-  [determining-bazel-visibility][determining-visibility] when scoping
-  `visibility`:
+  [common.md][bazel-visibility] when scoping `visibility`:
   - If 5+ packages within a subsystem consume a target, group to that
     subsystem's lowest common ancestor (such as
     `["//src/storage:__subpackages__"]`) rather than enumerating individual
@@ -112,8 +111,8 @@ distill the [Fuchsia Bazel style guide][bazel-style] ([common][bazel-common],
     `rust_*` from `@rules_rust//`.
   - **Go and Python:** Fuchsia has no custom wrappers; load directly from
     `@io_bazel_rules_go//go...` and `@rules_python//python...`.
-- **Platform and CPU constraints (`target_compatible_with`):** See
-  [target_compatible_with.md][target-compat] for full details:
+- **Platform and CPU constraints (`target_compatible_with`):** See [BUILD.bazel
+  files][bazel-target-compat] for full details:
   - **Host targets:** Host tools, host tests, and host-only libraries must set
     `target_compatible_with = HOST_OS_CONSTRAINTS` from
     `//build/bazel/platforms:constraints.bzl`. Never use `HOST_CONSTRAINTS` from
@@ -131,10 +130,12 @@ distill the [Fuchsia Bazel style guide][bazel-style] ([common][bazel-common],
 - **Permitted and prohibited label forms:**
   - Use `:target` only for targets/files in the same package, and `//path:name`
     (or `@platforms//...`, `@bazel_skylib//...`) across packages.
-  - Never use workspace-root package labels (`//:foo`) **except**
-    `package(default_applicable_licenses = ["//:license"])` (and rare
-    allowlisted Build-team or third-party mappings), and never place slashes
-    after the colon (`//pkg:subdir/name`) (SHAC error).
+  - `//:` labels are valid for targets and files defined directly in the
+    workspace root package (`//`), such as `package(default_applicable_licenses
+    = ["//:license"])`. Never use workspace-root-relative package or
+    subdirectory labels (`//:dir/foo`) -- except `"//:prebuilt/..."` for CIPD
+    prebuilts -- and never place slashes after the colon (`//pkg:subdir/name`)
+    (SHAC error).
 
 ## Tests and test_suite organization
 
@@ -201,24 +202,23 @@ fx build
 - Run affected test targets via `fx test` (and run `fx bazel test
   //path/to/tests:...` directly for Starlark rule/analysis tests, which do not
   fail `fx build` or run under `fx test`).
-- Delegate pre-commit code self-review to
-  [review](/.agents/skills/review/SKILL.md) (`deep` mode) and commit message
-  formatting to `fuchsia-commit-message-auditor`. Confirm with the user before
-  running `git push` or `jiri upload` unless the prompt explicitly requested it.
 
 ## Quick review checklist
 
 - [ ] `package(default_applicable_licenses = ["//:license"])` follows `load()`;
-  no `glob()`, recursive `**` globs, top-level comprehensions, non-license
-  `//:root` labels, or `//pkg:a/b` colon-slash labels.
+  no `glob()`, recursive `**` globs, top-level comprehensions,
+  workspace-root-relative `//:dir/foo` labels (except `"//:prebuilt/..."`), or
+  `//pkg:a/b` colon-slash labels.
 - [ ] No `"//visibility:public"`, broad `default_visibility`, or vendor
   subpaths; visibility describes an audience (subsystem LCA or `package_group`
   rather than long caller lists); `config_setting()` and `exports_files()` set
   explicit visibility.
 - [ ] No `@fuchsia_sdk//`, `@internal_sdk//`, `@rules_fuchsia//`, or `fuchsia_*`
   definitions in non-SDK platform packages.
-- [ ] C/C++ and Rust targets use `fx_cc_*` and `rustc_*` wrappers; host targets
-  use `HOST_OS_CONSTRAINTS`.
+- [ ] C/C++ and Rust targets use `fx_cc_*` and `rustc_*` wrappers.
+- [ ] Host tools and host-only libraries use `HOST_OS_CONSTRAINTS` (not
+  `HOST_CONSTRAINTS` or `@platforms//os:linux`), and `target_compatible_with`
+  does not accidentally narrow multi-platform libraries.
 - [ ] `*_test` targets are package-private; `test_suite()` (`tests` /
   `host_tests`) appears first, does not mix platforms with `tests = []`, does
   not recurse into subpackages, and connects via `bazel_test_suite()` wired into
@@ -226,8 +226,8 @@ fx build
 
 [bazel-style]: /docs/development/languages/bazel/style/README.md
 [bazel-common]: /docs/development/languages/bazel/style/common.md
+[bazel-visibility]: /docs/development/languages/bazel/style/common.md#visibility
 [bazel-build]: /docs/development/languages/bazel/style/build_files.md
+[bazel-target-compat]: /docs/development/languages/bazel/style/build_files.md#target-compatible-with
 [bazel-tests]: /docs/development/languages/bazel/style/tests.md
 [header-template]: /build/bazel/references/build_bazel_header_template.md
-[determining-visibility]: /build/beads/.agent/skills/determining_bazel_visibility/SKILL.md
-[target-compat]: /build/beads/references/target_compatible_with.md

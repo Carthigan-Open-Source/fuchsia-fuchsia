@@ -3,22 +3,25 @@ name: fuchsia-bzl-file-guidelines
 description: >
   Fuchsia Starlark .bzl file load visibility, private symbol naming, vendor
   visibility restrictions, and file naming conventions. Use when authoring,
-  modifying, or code-reviewing non-SDK .bzl files across fuchsia.git and
-  vendor/google. Do NOT use for BUILD.bazel-only changes without .bzl files,
-  Fuchsia Bazel SDK files under build/bazel_sdk (use fuchsia-bazel-sdk-
-  guidelines instead), third_party upstream packages, or as a standalone
-  review orchestrator (use /review instead).
+  modifying, or code-reviewing .bzl files in the Fuchsia platform build. Do
+  NOT use for BUILD.bazel-only changes without .bzl files, vendored or
+  upstream third-party Bazel files, or as a standalone review orchestrator
+  (use /review). For //build/bazel_sdk/, see
+  build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md.
 ---
 
 # Fuchsia .bzl file guidelines
 
-Apply these rules when authoring, modifying, or reviewing non-SDK `.bzl` files
-in the Fuchsia platform build. This skill distills the [.bzl files style
+Apply these rules when authoring, modifying, or reviewing `.bzl` files in the
+Fuchsia platform build. This skill distills the [.bzl files style
 guide][bazel-bzl] and complements
 [fuchsia-bazel-guidelines](/build/bazel/.agents/skills/fuchsia-bazel-guidelines/SKILL.md)
 (common Bazel conventions) and
 [fuchsia-bazel-rules-and-macros-guidelines](/build/bazel/rules/.agents/skills/fuchsia-bazel-rules-and-macros-guidelines/SKILL.md)
 (defining rules, macros, providers, and functions).
+
+- Files under `//build/bazel_sdk/` follow separate SDK conventions covered by
+  [fuchsia-bazel-sdk-guidelines](/build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md).
 
 ## Load visibility
 
@@ -67,10 +70,5 @@ fx format-code
 fx host-tool shac check
 fx build
 ```
-
-Delegate pre-commit code self-review to
-[review](/.agents/skills/review/SKILL.md) (`deep` mode) and commit message
-formatting to `fuchsia-commit-message-auditor`. Confirm with the user before
-running `git push` or `jiri upload` unless the prompt explicitly requested it.
 
 [bazel-bzl]: /docs/development/languages/bazel/style/bzl_files.md
