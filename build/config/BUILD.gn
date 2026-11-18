@@ -281,6 +281,7 @@ config("embed_bitcode") {
 
 # LINT.ThenChange(BUILD.bazel:embed_bitcode)
 
+# LINT.IfChange(fast-math)
 # -ffast-math enables 4 sets of optimizations:
 #     no-math-errno, no-rounding-math, unsafe-math-optimizations, finite-math-only
 # This config sets the first 3. Use one of the subsequent configs to disable/enable the last one.
@@ -315,6 +316,8 @@ config("fast-math-no-inf-nan") {
     "-ffinite-math-only",  # Implies no-honor-infinities and no-honor-nans.
   ]
 }
+
+# LINT.ThenChange(BUILD.bazel:fast-math)
 
 # LINT.IfChange(ffp_contract)
 config("ffp_contract") {

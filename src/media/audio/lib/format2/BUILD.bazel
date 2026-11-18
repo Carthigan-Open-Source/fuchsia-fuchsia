@@ -23,8 +23,6 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# TODO(https://fxbug.dev/570694755): Add a //build/config:fast-math build_flags() target.
-# @bazel2gn:raw_attribute:configs += ["//build/config:fast-math"]
 fx_cc_library(
     name = "format2",
     srcs = [
@@ -37,19 +35,14 @@ fx_cc_library(
         "sample_converter.h",
         "stream_converter.h",
     ],
-    # Building without optimizations causes significant slowdowns for these
-    # components; the additional CPU load may lead to audio glitches on debug
-    # builds. These config settings enable the needed code optimization while
-    # maintaining other 'debug' aspects (e.g. DCHECK is still enabled).
-    build_flags = ["//build/config:optimize_speed"],
-    # Allow some of our loops to be vectorized by the compiler.
-    # These flags match //build/config:fast-math in GN.
-    # @bazel2gn:skip
-    copts = [
-        "-fno-math-errno",
-        "-fno-rounding-math",
-        "-funsafe-math-optimizations",
-        "-fno-finite-math-only",
+    build_flags = [
+        # Building without optimizations causes significant slowdowns for these
+        # components; the additional CPU load may lead to audio glitches on debug
+        # builds. These config settings enable the needed code optimization while
+        # maintaining other 'debug' aspects (e.g. DCHECK is still enabled).
+        "//build/config:optimize_speed",
+        # Allow some of our loops to be vectorized by the compiler.
+        "//build/config:fast-math",
     ],
     implementation_deps = ["//sdk/lib/syslog/cpp"],
     visibility = ["//src/media/audio:__subpackages__"],

@@ -86,7 +86,10 @@ source_set("processing") {
     "sampler.h",
     "sinc_sampler.h",
   ]
-  configs += [ "//build/config:optimize_speed" ]
+  configs += [
+    "//build/config:optimize_speed",
+    "//build/config:fast-math",
+  ]
   configs -= [ "//build/config:default_optimize" ]
   deps = [
     ":coefficient_table",
@@ -102,7 +105,6 @@ source_set("processing") {
     "//src/lib/fxl",
     "//src/media/audio/lib/format2",
   ]
-  configs += [ "//build/config:fast-math" ]
 }
 
 executable("gen_audio_filter_coefficient_tables") {
