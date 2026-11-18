@@ -428,10 +428,12 @@ var ccCommonAttrMap = map[string]string{
 }
 
 // ccBinAttrMap maps from attribute names in Bazel CC binary rules to GN parameter names.
-// Unlike `cc_library` (where Bazel's `linkopts` propagates publicly to dependents while GN's
-// `ldflags` does not), binary targets have no downstream linkers, so `linkopts` maps directly to
-// `ldflags`.
+// Unlike `cc_library` (where Bazel's `linkopts` and `includes` propagate publicly to dependents
+// while GN's `ldflags` and `include_dirs` do not), binary targets have no downstream linkers or
+// C++ compilation dependents, so `linkopts` maps directly to `ldflags` and `includes` maps
+// directly to `include_dirs`.
 var ccBinAttrMap = mustMergeMaps(ccCommonAttrMap, map[string]string{
+	"includes": "include_dirs",
 	"linkopts": "ldflags",
 })
 

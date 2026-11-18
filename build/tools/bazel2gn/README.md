@@ -371,8 +371,10 @@ standard binary rules (`fx_cc_binary()`, `fx_cc_test_binary()`, `cc_binary()`,
 
 *   On C++ binary rules (`fx_cc_binary()`, `cc_binary()`,
     `cc_binary_host_tool()`, and `idk_cc_binary_host_tool()`), `linkopts` maps
-    to GN `ldflags`, and `linkshared = True` on `fx_cc_binary()` / `cc_binary()`
-    maps to GN `loadable_module()`. `gn_output_name` on `fx_cc_binary()`
+    to GN `ldflags`, `includes` maps to GN `include_dirs` (unlike C++ library
+    rules, binaries have no downstream compilation dependents), and
+    `linkshared = True` on `fx_cc_binary()` / `cc_binary()` maps to GN
+    `loadable_module()`. `gn_output_name` on `fx_cc_binary()`
     / `fx_cc_test_binary()` is only used by GN: it maps to the GN `output_name` (the
     Bazel binary is always named after the target).
 *   When a `linux_resource()` references a binary target in the same

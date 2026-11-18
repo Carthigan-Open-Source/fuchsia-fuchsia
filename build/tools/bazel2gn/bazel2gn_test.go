@@ -2565,6 +2565,91 @@ fuchsia_unittest_package("foo-test-pkg") {
 	]
 }`,
 		},
+		{
+			name: "C++ binary includes conversion and library includes omission",
+			bazel: `cc_binary(
+	name = "cc_bin",
+	srcs = ["main.cc"],
+	includes = select({
+		"@platforms//os:fuchsia": ["fuchsia_inc"],
+		"//conditions:default": ["default_inc"],
+	}),
+)
+
+fx_cc_binary(
+	name = "fx_bin",
+	srcs = ["main.cc"],
+	includes = ["..", "include"],
+)
+
+# @bazel2gn:raw_attribute:include_dirs = [ target_gen_dir ]
+fx_cc_binary(
+	name = "gen_hdr_bin",
+	srcs = ["main.cc"],
+	# @bazel2gn:skip
+	includes = ["."],
+)
+
+fx_cc_test_binary(
+	name = "test_bin",
+	srcs = ["test/foo_test.cc"],
+	includes = ["."],
+)
+
+fx_cc_library(
+	name = "lib",
+	srcs = ["lib.cc"],
+	hdrs = ["lib.h"],
+	includes = ["."],
+)`,
+			wantGN: `executable("cc_bin") {
+	sources = [
+		"main.cc",
+	]
+	if (is_fuchsia) {
+		include_dirs = [
+			"fuchsia_inc",
+		]
+	} else {
+		include_dirs = [
+			"default_inc",
+		]
+	}
+}
+executable("fx_bin") {
+	sources = [
+		"main.cc",
+	]
+	include_dirs = [
+		"..",
+		"include",
+	]
+}
+executable("gen_hdr_bin") {
+	sources = [
+		"main.cc",
+	]
+	include_dirs = [ target_gen_dir ]
+}
+cc_test_executable("test_bin") {
+	sources = [
+		"test/foo_test.cc",
+	]
+	include_dirs = [
+		".",
+	]
+	testonly = true
+	emit_tool_path = false
+}
+static_library("lib") {
+	sources = [
+		"lib.cc",
+	]
+	public = [
+		"lib.h",
+	]
+}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := toSyntaxFile(t, tc.bazel)
