@@ -12,5 +12,6 @@ test_suite(
     tests = [
         "//src/connectivity/openthread/tests/ot-rcp-fuchsia:tests",
         "//src/connectivity/openthread/tests/ot-rcp-fuchsia/tests/mock-spinel-host:tests",
+        "//src/connectivity/openthread/tests/rf_medium_dispatcher:tests",
     ],
 )
