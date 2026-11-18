@@ -23,6 +23,7 @@ test_suite(
         "//src/power/cpu-manager/energy_model_config/parser:energy-model-config-parser-tests",
         "//src/power/metrics-logger:tests",
         "//src/power/shutdown-shim/tests",
+        "//src/power/testing/fake-activity-governor:tests",
         "//src/power/testing/thermal-test-control:tests",
         "//src/power/tools/cli:tests",
     ],
