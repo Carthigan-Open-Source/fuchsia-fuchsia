@@ -95,8 +95,6 @@ const TCP_GSO_MAX_PAYLOAD: u32 = u16::MAX as u32
 /// outgoing segments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Gso {
-    // TODO(https://fxbug.dev/565891068): Enable GSO in the socket layer.
-    #[cfg_attr(not(test), expect(dead_code))]
     Enabled,
     Disabled,
 }

@@ -57,7 +57,7 @@ use netstack3_base::{
     EitherDeviceId, ExistsError, HandleableTimer, IcmpErrorCode, Inspector, InspectorDeviceExt,
     InspectorExt, InstantBindingsTypes, InstantContext, IpDeviceAddr, IpExt,
     IpSocketPropertiesMatcher, LocalAddressError, Mark, MarkDomain, Marks, MatcherBindingsTypes,
-    Mss, OwnedOrRefsBidirectionalConverter, PortAllocImpl, ReferenceNotifiers,
+    Mss, OwnedOrRefsBidirectionalConverter, Payload, PortAllocImpl, ReferenceNotifiers,
     ReferenceNotifiersExt as _, RemoveResourceResultWithContext, ResourceCounterContext as _,
     RngContext, Segment, SeqNum, SettingsContext, SocketDiagnosticsSeed, StrongDeviceIdentifier,
     TimerBindingsTypes, TimerContext, TxMetadataBindingsTypes, WeakDeviceIdentifier,
@@ -67,7 +67,7 @@ use netstack3_filter::{FilterIpExt, SocketOpsFilterBindingContext, TransportTupl
 use netstack3_hashmap::{HashMap, hash_map};
 use netstack3_ip::socket::{
     DeviceIpSocketHandler, IpSock, IpSockCreateAndSendError, IpSockCreationError, IpSocketArgs,
-    IpSocketHandler,
+    IpSocketHandler, TransportGsoInfo,
 };
 use netstack3_ip::{
     self as ip, BaseTransportIpContext, IpLayerIpExt, MarksBindingsContext, SocketMetadata,
@@ -3384,6 +3384,7 @@ where
                                 addr.ip,
                                 ack.into_empty(),
                                 &socket_options.ip_options,
+                                None,
                             )
                         }
                     }
@@ -3399,6 +3400,7 @@ where
                                         addr.ip,
                                         ack.into_empty(),
                                         &socket_options.ip_options,
+                                        None,
                                     )
                                 }
                             }
@@ -3412,6 +3414,7 @@ where
                                         addr.ip,
                                         ack.into_empty(),
                                         &socket_options.ip_options,
+                                        None,
                                     )
                                 }
                             }
@@ -4955,6 +4958,7 @@ fn abort_socket<WireI, SockI, DC, BC>(
             *ip,
             reset.into_empty(),
             &socket_options.ip_options,
+            None,
         );
     }
 }
@@ -5027,19 +5031,26 @@ where
     BC: TcpBindingsContext<CC::DeviceId>,
     CC: TransportIpContext<WireI, BC> + TcpSocketContext<SockI, CC::WeakDeviceId, BC>,
 {
+    let gso = match limit {
+        DoSendLimit::OneSegment => Gso::Disabled,
+        DoSendLimit::MultipleSegments => {
+            if SettingsContext::<TcpSettings>::settings(bindings_ctx).gso_enabled {
+                Gso::Enabled
+            } else {
+                Gso::Disabled
+            }
+        }
+    };
     let newly_closed = loop {
         match conn.state.poll_send(
             &conn_id.either(),
             &TcpCountersRefs::from_ctx(core_ctx, conn_id),
             bindings_ctx.now(),
             socket_options,
-            // TODO(https://fxbug.dev/565891068): Enable GSO when configured.
-            Gso::Disabled,
+            gso,
         ) {
-            Ok(TxSegment { segment, gso_size }) => {
-                // TODO(https://fxbug.dev/565891068): Remove this assertion once
-                // GSO is wired up in the socket layer.
-                assert_eq!(gso_size, None);
+            Ok(tx_segment) => {
+                let (segment, gso_info) = tx_segment.into_segment_and_gso_info();
                 send_tcp_segment(
                     core_ctx,
                     bindings_ctx,
@@ -5048,6 +5059,7 @@ where
                     addr.ip.clone(),
                     segment,
                     &socket_options.ip_options,
+                    gso_info,
                 );
                 match limit {
                     DoSendLimit::OneSegment => break NewlyClosed::No,
@@ -5631,6 +5643,7 @@ where
             conn_addr.ip,
             syn.into_empty(),
             &socket_options.ip_options,
+            None,
         );
 
         let mut timer = bindings_ctx.new_timer(convert_timer(sock_id.downgrade()));
@@ -5751,13 +5764,40 @@ where
     }
 }
 
+impl<P: Payload> TxSegment<P> {
+    /// Splits this [`TxSegment`] into its segment and the GSO metadata to send
+    /// it with, if any.
+    ///
+    /// GSO metadata is only returned when the payload exceeds `gso_size` (and
+    /// therefore splits into at least 2 segments). The state machine bounds
+    /// the payload by `TCP_GSO_MAX_PAYLOAD`, so the segment count fits in a
+    /// `NonZeroU16`.
+    fn into_segment_and_gso_info(self) -> (Segment<P>, Option<TransportGsoInfo>) {
+        let Self { segment, gso_size } = self;
+        let len = segment.data().len();
+        let gso_info =
+            gso_size.filter(|gso_size| len > usize::from(gso_size.get())).map(|gso_size| {
+                let gso_segs = u16::try_from(len.div_ceil(usize::from(gso_size.get())))
+                    .ok()
+                    .and_then(NonZeroU16::new)
+                    .expect("GSO segment count must be in [2, u16::MAX]");
+                TransportGsoInfo { gso_size, gso_segs }
+            });
+        (segment, gso_info)
+    }
+}
+
 /// Send the given TCP Segment.
 ///
 /// A centralized send path for TCP segments that increments counters and logs
 /// errors.
 ///
 /// When `ip_sock` is some, it is used to send the segment, otherwise, one is
-/// constructed on demand to send a oneshot segment.
+/// constructed on demand to send a oneshot segment (`gso_info` must be `None`).
+///
+/// When `gso_info` is `Some`, the IP layer splits the segment into
+/// `gso_info.gso_segs` segments on egress (see
+/// [`TxSegment::into_segment_and_gso_info`]).
 fn send_tcp_segment<'a, WireI, SockI, CC, BC, D>(
     core_ctx: &mut CC,
     bindings_ctx: &mut BC,
@@ -5766,6 +5806,7 @@ fn send_tcp_segment<'a, WireI, SockI, CC, BC, D>(
     conn_addr: ConnIpAddr<WireI::Addr, NonZeroU16, NonZeroU16>,
     segment: Segment<<BC::SendBuffer as SendBuffer>::Payload<'a>>,
     ip_sock_options: &TcpIpSockOptions,
+    gso_info: Option<TransportGsoInfo>,
 ) where
     WireI: IpExt + FilterIpExt,
     SockI: IpExt + DualStackIpExt,
@@ -5787,16 +5828,20 @@ fn send_tcp_segment<'a, WireI, SockI, CC, BC, D>(
 
     let (header, data) = segment.into_parts();
     let control = header.control;
+    let num_segments =
+        gso_info.map_or(1, |TransportGsoInfo { gso_size: _, gso_segs }| gso_segs.get());
     let result = match ip_sock {
         Some(ip_sock) => {
             let body = tcp_serialize_segment(&header, data, conn_addr);
-            // TODO(https://fxbug.dev/565891068): Support TCP GSO by providing
-            // GSO metadata when segment offloading is enabled for the socket.
             core_ctx
-                .send_ip_packet(bindings_ctx, ip_sock, body, None, ip_sock_options, tx_metadata)
+                .send_ip_packet(bindings_ctx, ip_sock, body, gso_info, ip_sock_options, tx_metadata)
                 .map_err(|err| IpSockCreateAndSendError::Send(err))
         }
         None => {
+            // The only segments sent without an IP socket are RSTs in reply to
+            // segments that match no socket, which carry no payload.
+            // `send_oneshot_ip_packet` doesn't accept GSO metadata.
+            debug_assert_eq!(gso_info, None);
             let ConnIpAddr { local: (local_ip, _), remote: (remote_ip, _) } = conn_addr;
             core_ctx.send_oneshot_ip_packet(
                 bindings_ctx,
@@ -5814,9 +5859,12 @@ fn send_tcp_segment<'a, WireI, SockI, CC, BC, D>(
     };
     match result {
         Ok(()) => {
-            counters::increment_counter_with_optional_socket_id(core_ctx, socket_id, |counters| {
-                &counters.segments_sent
-            });
+            counters::add_counter_with_optional_socket_id(
+                core_ctx,
+                socket_id,
+                num_segments.into(),
+                |counters| &counters.segments_sent,
+            );
             if let Some(control) = control {
                 counters::increment_counter_with_optional_socket_id(
                     core_ctx,
@@ -5830,9 +5878,12 @@ fn send_tcp_segment<'a, WireI, SockI, CC, BC, D>(
             }
         }
         Err(err) => {
-            counters::increment_counter_with_optional_socket_id(core_ctx, socket_id, |counters| {
-                &counters.segment_send_errors
-            });
+            counters::add_counter_with_optional_socket_id(
+                core_ctx,
+                socket_id,
+                num_segments.into(),
+                |counters| &counters.segment_send_errors,
+            );
             match socket_id {
                 Some(socket_id) => debug!("{:?}: failed to send segment: {:?}", socket_id, err),
                 None => debug!("TCP: failed to send segment: {:?}", err),
@@ -5876,17 +5927,18 @@ mod tests {
     use net_types::{LinkLocalAddr, Witness};
     use netstack3_base::sync::DynDebugReferences;
     use netstack3_base::testutil::{
-        AlwaysDefaultsSettingsContext, FakeAtomicInstant, FakeCoreCtx, FakeCryptoRng, FakeDeviceId,
-        FakeInstant, FakeNetwork, FakeNetworkSpec, FakeStrongDeviceId, FakeTimerCtx, FakeTimerId,
-        FakeTxMetadata, FakeWeakDeviceId, InstantAndData, MultipleDevicesId, PendingFrameData,
-        StepResult, TestIpExt, WithFakeFrameContext, WithFakeTimerContext, new_rng,
-        run_with_many_seeds, set_logger_for_test,
+        FakeAtomicInstant, FakeCoreCtx, FakeCryptoRng, FakeDeviceId, FakeInstant, FakeNetwork,
+        FakeNetworkSpec, FakeStrongDeviceId, FakeTimerCtx, FakeTimerId, FakeTxMetadata,
+        FakeWeakDeviceId, InstantAndData, MultipleDevicesId, PendingFrameData, StepResult,
+        TestIpExt, WithFakeFrameContext, WithFakeTimerContext, new_rng, run_with_many_seeds,
+        set_logger_for_test,
     };
     use netstack3_base::{
-        ContextProvider, CounterCollection, CounterContext, IcmpIpExt, Icmpv4ErrorCode,
-        Icmpv6ErrorCode, Instant as _, InstantContext, LinkDevice, Mark, MarkDomain,
-        MatcherBindingsTypes, Mms, NetworkSerializationContext, ReferenceNotifiers,
-        ResourceCounterContext, StrongDeviceIdentifier, Uninstantiable, UninstantiableWrapper,
+        ContextProvider, CounterCollection, CounterContext, EffectiveMss, IcmpIpExt,
+        Icmpv4ErrorCode, Icmpv6ErrorCode, Instant as _, InstantContext, LinkDevice, Mark,
+        MarkDomain, MatcherBindingsTypes, Mms, MssSizeLimiters, NetworkSerializationContext,
+        ReferenceNotifiers, ResourceCounterContext, StrongDeviceIdentifier, Uninstantiable,
+        UninstantiableWrapper,
     };
     use netstack3_filter::testutil::NoOpSocketOpsFilter;
     use netstack3_filter::{SocketOpsFilter, TransportPacketSerializer, Tuple};
@@ -6007,6 +6059,7 @@ mod tests {
         ip_socket_ctx: InnerCoreCtx<D>,
         // Marks to attach for incoming packets.
         recv_packet_marks: netstack3_base::Marks,
+        sent_gso_info: Vec<Option<TransportGsoInfo>>,
     }
 
     impl<D: FakeStrongDeviceId, BT: TcpBindingsTypes> ContextProvider for TcpCoreCtx<D, BT> {
@@ -6132,6 +6185,7 @@ mod tests {
     pub(crate) struct TcpBindingsCtx<D: FakeStrongDeviceId> {
         rng: FakeCryptoRng,
         timers: FakeTimerCtx<TcpTimerId<D::Weak, Self>>,
+        settings: TcpSettings,
     }
 
     type Mutex<T> = netstack3_base::sync::Mutex<T, netstack3_base::sync::lock_impl::RawMutex>;
@@ -6277,7 +6331,11 @@ mod tests {
         }
     }
 
-    impl<D: FakeStrongDeviceId> AlwaysDefaultsSettingsContext for TcpBindingsCtx<D> {}
+    impl<D: FakeStrongDeviceId> SettingsContext<TcpSettings> for TcpBindingsCtx<D> {
+        fn settings(&self) -> impl Deref<Target = TcpSettings> + '_ {
+            &self.settings
+        }
+    }
 
     impl<D: FakeStrongDeviceId> TcpSocketDestructionContext for TcpBindingsCtx<D> {
         fn defer_tcp_socket_destruction<I, S>(
@@ -6379,6 +6437,7 @@ mod tests {
             S::Buffer: BufferMut,
             O: SendOptions<I> + RouteResolutionOptions<I>,
         {
+            self.sent_gso_info.push(gso_info);
             self.ip_socket_ctx.send_ip_packet(
                 bindings_ctx,
                 socket,
@@ -6688,6 +6747,7 @@ mod tests {
                 tcp: Default::default(),
                 ip_socket_ctx: FakeCoreCtx::with_state(state),
                 recv_packet_marks: Default::default(),
+                sent_gso_info: Default::default(),
             }
         }
     }
@@ -10839,5 +10899,141 @@ mod tests {
                 assert_eq!(accept_queue.pending_len(), 0);
             }
         );
+    }
+
+    #[ip_test(I)]
+    fn send_with_gso<I: TcpTestIpExt>()
+    where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
+                I,
+                TcpBindingsCtx<FakeDeviceId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            >,
+    {
+        set_logger_for_test();
+        let (mut net, client, client_snd_end, _accepted) = bind_listen_connect_accept_inner::<I>(
+            I::UNSPECIFIED_ADDRESS,
+            BindConfig {
+                client_port: None,
+                server_port: PORT_1,
+                client_reuse_addr: false,
+                send_test_data: false,
+            },
+            0,
+            0.0,
+        );
+
+        let mss = EffectiveMss::from_mss(
+            Mss::from_mms(Mms::from_mtu::<I>(LINK_MTU, 0).unwrap()).unwrap(),
+            MssSizeLimiters { timestamp_enabled: true },
+        );
+        let mss_usize = usize::from(mss.get());
+
+        // `bind_listen_connect_accept_inner` creates `net` internally, so enable
+        // GSO now and reset handshake tracking before sending payload data.
+        let (init_stack_sent, init_sock_sent, init_stack_fins, init_sock_fins) =
+            net.with_context(LOCAL, |ctx| {
+                ctx.bindings_ctx.settings.gso_enabled = true;
+                ctx.core_ctx.sent_gso_info.clear();
+                let stack = CounterContext::<TcpCountersWithSocket<I>>::counters(&ctx.core_ctx);
+                let sock = client.counters();
+                (
+                    stack.as_ref().segments_sent.get(),
+                    sock.as_ref().segments_sent.get(),
+                    stack.as_ref().fins_sent.get(),
+                    sock.as_ref().fins_sent.get(),
+                )
+            });
+
+        // Write `2 * MSS + 10` bytes with Nagle enabled (default): `do_send`
+        // emits a 2-segment GSO burst and holds back the 10-byte partial tail.
+        client_snd_end.lock().extend(vec![0xaa; 2 * mss_usize + 10]);
+        net.with_context(LOCAL, |ctx| {
+            ctx.tcp_api::<I>().do_send(&client);
+            assert_eq!(
+                ctx.core_ctx.sent_gso_info,
+                [Some(TransportGsoInfo {
+                    gso_size: NonZeroU16::new(mss.get()).unwrap(),
+                    gso_segs: NonZeroU16::new(2).unwrap(),
+                })]
+            );
+            let stack = CounterContext::<TcpCountersWithSocket<I>>::counters(&ctx.core_ctx);
+            let sock = client.counters();
+            assert_eq!(stack.as_ref().segments_sent.get(), init_stack_sent + 2);
+            assert_eq!(sock.as_ref().segments_sent.get(), init_sock_sent + 2);
+            assert_eq!(stack.as_ref().fins_sent.get(), init_stack_fins);
+            assert_eq!(sock.as_ref().fins_sent.get(), init_sock_fins);
+        });
+
+        // Deliver the burst and receive the peer's ACK, which flushes the
+        // held-back 10-byte partial tail as a single non-GSO segment.
+        net.run_until_idle();
+        net.with_context(LOCAL, |ctx| {
+            assert_eq!(
+                ctx.core_ctx.sent_gso_info,
+                [
+                    Some(TransportGsoInfo {
+                        gso_size: NonZeroU16::new(mss.get()).unwrap(),
+                        gso_segs: NonZeroU16::new(2).unwrap(),
+                    }),
+                    None,
+                ]
+            );
+            let stack = CounterContext::<TcpCountersWithSocket<I>>::counters(&ctx.core_ctx);
+            let sock = client.counters();
+            assert_eq!(stack.as_ref().segments_sent.get(), init_stack_sent + 3);
+            assert_eq!(sock.as_ref().segments_sent.get(), init_sock_sent + 3);
+        });
+
+        // Enqueue `2 * MSS + 10` bytes and shut down the send side: `FIN`
+        // allows the trailing 10-byte partial segment to go out immediately in
+        // a 3-segment GSO burst, counting 3 segments sent and 1 FIN sent.
+        client_snd_end.lock().extend(vec![0xbb; 2 * mss_usize + 10]);
+        net.with_context(LOCAL, |ctx| {
+            ctx.core_ctx.sent_gso_info.clear();
+            assert_eq!(ctx.tcp_api::<I>().shutdown(&client, ShutdownType::Send), Ok(true));
+            assert_eq!(
+                ctx.core_ctx.sent_gso_info,
+                [Some(TransportGsoInfo {
+                    gso_size: NonZeroU16::new(mss.get()).unwrap(),
+                    gso_segs: NonZeroU16::new(3).unwrap(),
+                })]
+            );
+            let stack = CounterContext::<TcpCountersWithSocket<I>>::counters(&ctx.core_ctx);
+            let sock = client.counters();
+            assert_eq!(stack.as_ref().segments_sent.get(), init_stack_sent + 6);
+            assert_eq!(sock.as_ref().segments_sent.get(), init_sock_sent + 6);
+            assert_eq!(stack.as_ref().fins_sent.get(), init_stack_fins + 1);
+            assert_eq!(sock.as_ref().fins_sent.get(), init_sock_fins + 1);
+        });
+    }
+
+    #[test_case(0 => None; "empty")]
+    #[test_case(100 => None; "single segment")]
+    #[test_case(101 => Some(2); "partial final segment")]
+    #[test_case(300 => Some(3); "full final segment")]
+    fn tx_segment_into_segment_and_gso_info(payload_len: usize) -> Option<u16> {
+        let gso_size = NonZeroU16::new(100).unwrap();
+        let payload = vec![0xaa; payload_len];
+        let (segment, discarded) = Segment::new(
+            netstack3_base::SegmentHeader {
+                seq: SeqNum::new(1),
+                ack: Some(SeqNum::new(1)),
+                wnd: netstack3_base::UnscaledWindowSize::from(u16::MAX),
+                control: None,
+                options: netstack3_base::Options::Segment(netstack3_base::SegmentOptions::default()),
+                push: false,
+            },
+            &payload[..],
+        );
+        assert_eq!(discarded, 0);
+        let (segment, gso_info) =
+            TxSegment { segment, gso_size: Some(gso_size) }.into_segment_and_gso_info();
+        assert_eq!(segment.data().len(), payload_len);
+        gso_info.map(|TransportGsoInfo { gso_size: info_gso_size, gso_segs }| {
+            assert_eq!(info_gso_size, gso_size);
+            gso_segs.get()
+        })
     }
 }

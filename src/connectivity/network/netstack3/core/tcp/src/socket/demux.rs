@@ -540,6 +540,7 @@ fn handle_incoming_packet<WireI, BC, CC, H>(
                     conn_addr,
                     seg.into_empty(),
                     &TcpIpSockOptions { marks: *marks, ..Default::default() },
+                    None,
                 );
             }
             None
@@ -881,6 +882,7 @@ where
             conn_addr.ip,
             seg.into_empty(),
             &socket_options.ip_options,
+            None,
         );
     }
 
@@ -1303,6 +1305,7 @@ where
             incoming_addrs,
             seg.into_empty(),
             &socket_options.ip_options,
+            None,
         );
     }
 

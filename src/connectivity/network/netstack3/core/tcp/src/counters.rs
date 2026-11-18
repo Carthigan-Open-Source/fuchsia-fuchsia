@@ -342,6 +342,29 @@ pub(crate) fn increment_counter_with_optional_socket_id<I, CC, BT, D, F>(
     }
 }
 
+/// Adds `value` to the stack-wide counters, and optionally the per-resource
+/// counters.
+///
+/// Like [`increment_counter_with_optional_socket_id`], but adds an arbitrary
+/// value.
+pub(crate) fn add_counter_with_optional_socket_id<I, CC, BT, D, F>(
+    core_ctx: &CC,
+    socket_id: Option<&TcpSocketId<I, D, BT>>,
+    value: u64,
+    cb: F,
+) where
+    I: DualStackIpExt,
+    CC: TcpCounterContext<I, D, BT>,
+    D: WeakDeviceIdentifier,
+    BT: TcpBindingsTypes,
+    F: Fn(&TcpCountersWithSocket<I>) -> &Counter,
+{
+    match socket_id {
+        Some(id) => core_ctx.add_both(id, value, cb),
+        None => cb(core_ctx.counters()).add(value),
+    }
+}
+
 /// Increments the stack-wide counters, and optionally the per-resouce counters.
 ///
 /// Used to increment counters that can, but are not required to, have an
