@@ -18,21 +18,95 @@ use fuchsia_async::Task;
 use fuchsia_component::server::ServiceFs;
 use futures::prelude::*;
 use futures::stream::SelectAll;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// The threshold of recorded stack traces to trigger a partial
-/// report. Measured on production profiles (mean depth ~27 frames),
-/// each unique stack trace costs ~300 B; keeping this at 3000 keeps
-/// the residual memory *for a single profiled process* roughly
+/// Upper bound on the reclaimable stack traces buffered for a single process
+/// before flushing a partial profile. Measured on production profiles (mean
+/// depth ~27 frames), each unique stack trace costs ~300 B; keeping this at
+/// 3000 keeps the residual memory *for a single profiled process* roughly
 /// under ~1 MiB.
 const RECLAIMABLE_STACK_TRACES_PROFILE_THRESHOLD: usize = 3000;
 
-/// Upper bound on the number of concurrent connections served.
-const MAX_CONCURRENT_REQUESTS: usize = 10;
+/// Shared upper bound on the total reclaimable stack traces held across all
+/// active connections before partial profiles are flushed (~10 MiB).
+const TOTAL_RECLAIMABLE_STACK_TRACES_BUDGET: usize =
+    10 * RECLAIMABLE_STACK_TRACES_PROFILE_THRESHOLD;
 
 /// Upper bound on the elapsed time between producing two partial
 /// profiles.
 const MAX_DURATION_BETWEEN_PARTIAL_PROFILES: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// Aggregates buffered reclaimable stack-trace counts across all open sessions.
+#[derive(Clone, Copy, Debug, Default)]
+struct TotalBudget {
+    /// Number of sessions currently holding `reclaimable_stack_traces > 0`.
+    contributing_sessions: usize,
+    /// Total number of unique dead-allocation and deallocation stack traces
+    /// buffered across all sessions (entries that building a partial profile
+    /// reclaims from [`ProfileBuilder`]).
+    reclaimable_stack_traces: usize,
+}
+
+/// Shared tracker bounding the total reclaimable stack traces buffered across
+/// all concurrently profiled processes.
+#[derive(Clone, Debug, Default)]
+struct StackTraceBudget {
+    total: Rc<Cell<TotalBudget>>,
+}
+
+impl StackTraceBudget {
+    fn enter(&self) -> SessionStackTraceBudget {
+        SessionStackTraceBudget { total: self.total.clone(), previous_reclaimable_stack_traces: 0 }
+    }
+}
+
+/// RAII handle tracking one connection's contribution to [`StackTraceBudget`].
+struct SessionStackTraceBudget {
+    total: Rc<Cell<TotalBudget>>,
+    /// Memorizes this session's previous contribution to [`TotalBudget`] so the
+    /// shared totals can be updated incrementally and subtracted on drop.
+    previous_reclaimable_stack_traces: usize,
+}
+
+impl SessionStackTraceBudget {
+    /// Updates this session's reclaimable stack-trace count in the shared
+    /// budget and returns whether the session should flush a partial profile.
+    fn update(&mut self, current_reclaimable: usize) -> bool {
+        self.total.update(|mut total| {
+            total.contributing_sessions = total.contributing_sessions
+                - usize::from(self.previous_reclaimable_stack_traces > 0)
+                + usize::from(current_reclaimable > 0);
+            total.reclaimable_stack_traces = total.reclaimable_stack_traces
+                - self.previous_reclaimable_stack_traces
+                + current_reclaimable;
+            total
+        });
+        self.previous_reclaimable_stack_traces = current_reclaimable;
+        let total = self.total.get();
+
+        if current_reclaimable >= RECLAIMABLE_STACK_TRACES_PROFILE_THRESHOLD {
+            return true;
+        }
+        let fair_share =
+            (TOTAL_RECLAIMABLE_STACK_TRACES_BUDGET / total.contributing_sessions.max(1)).max(1);
+        total.reclaimable_stack_traces >= TOTAL_RECLAIMABLE_STACK_TRACES_BUDGET
+            && current_reclaimable >= fair_share
+    }
+}
+
+impl Drop for SessionStackTraceBudget {
+    fn drop(&mut self) {
+        if self.previous_reclaimable_stack_traces > 0 {
+            self.total.update(|mut total| {
+                total.contributing_sessions -= 1;
+                total.reclaimable_stack_traces -= self.previous_reclaimable_stack_traces;
+                total
+            });
+        }
+    }
+}
 
 /// Marks `builder` lossy if the client has signalled that it dropped datagrams
 /// because the shared socket's buffer was saturated. The signal latches on the
@@ -56,16 +130,16 @@ fn check_lossy_signal(socket: &Option<zx::Socket>, builder: &mut ProfileBuilder)
 fn maybe_emit_partial_profile(
     builder: &mut ProfileBuilder,
     tx: &ProfileSender,
+    budget: &mut SessionStackTraceBudget,
     time_of_last_profile: Instant,
     shared_socket: &Option<zx::Socket>,
 ) -> Result<Option<Instant>, Error> {
     let now = Instant::now();
-    if (now - time_of_last_profile >= MAX_DURATION_BETWEEN_PARTIAL_PROFILES)
-        || (builder.get_approximate_reclaimable_stack_traces_count()
-            >= RECLAIMABLE_STACK_TRACES_PROFILE_THRESHOLD)
-    {
+    let should_flush = budget.update(builder.get_approximate_reclaimable_stack_traces_count());
+    if (now - time_of_last_profile >= MAX_DURATION_BETWEEN_PARTIAL_PROFILES) || should_flush {
         check_lossy_signal(shared_socket, builder);
         let profile = builder.build_partial_profile()?;
+        let _ = budget.update(builder.get_approximate_reclaimable_stack_traces_count());
         let res = tx.try_send(profile);
         if let Err(ref e) = res
             && e.is_full()
@@ -147,6 +221,7 @@ impl From<SamplerRequest> for ClientEvent {
 async fn process_sampler_requests(
     stream: SamplerRequestStream,
     tx: &ProfileSender,
+    mut budget: SessionStackTraceBudget,
 ) -> Result<Option<ProfileReport>, Error> {
     let mut profile_builder = ProfileBuilder::default();
     let mut time_of_last_profile = Instant::now();
@@ -253,6 +328,7 @@ async fn process_sampler_requests(
         let Some(new_time) = maybe_emit_partial_profile(
             &mut profile_builder,
             tx,
+            &mut budget,
             time_of_last_profile,
             &shared_socket,
         )?
@@ -275,8 +351,12 @@ async fn process_sampler_requests(
 /// Note: this function does not retry pushing profiles through the
 /// channel. Failure to handle profile reports in a timely manner will
 /// cause this component to shut down.
-async fn run_sampler_service(stream: SamplerRequestStream, tx: ProfileSender) -> Result<(), Error> {
-    let Some(profile) = process_sampler_requests(stream, &tx).await? else {
+async fn run_sampler_service(
+    stream: SamplerRequestStream,
+    tx: ProfileSender,
+    budget: SessionStackTraceBudget,
+) -> Result<(), Error> {
+    let Some(profile) = process_sampler_requests(stream, &tx, budget).await? else {
         return Ok(());
     };
     let process_name = profile.process_name().to_string();
@@ -296,6 +376,20 @@ enum IncomingServiceRequest {
     Sampler(SamplerRequestStream),
 }
 
+async fn serve_sampler_requests(
+    requests: impl Stream<Item = IncomingServiceRequest>,
+    tx: ProfileSender,
+) -> Result<(), Error> {
+    let budget = StackTraceBudget::default();
+    requests
+        .map(Ok)
+        .try_for_each_concurrent(None, move |IncomingServiceRequest::Sampler(stream)| {
+            run_sampler_service(stream, tx.clone(), budget.enter())
+        })
+        .inspect_err(|e| log::error!("fuchsia.memory.sampler/Sampler protocol: {}", e))
+        .await
+}
+
 /// Returns a task that serves the `fuchsia.memory.sampler/Sampler`
 /// protocol.
 ///
@@ -304,17 +398,7 @@ pub fn setup_sampler_service(tx: ProfileSender) -> Result<Task<Result<(), Error>
     let mut service_fs = ServiceFs::new();
     service_fs.dir("svc").add_fidl_service(IncomingServiceRequest::Sampler);
     service_fs.take_and_serve_directory_handle()?;
-    Ok(Task::local(
-        service_fs
-            .map(Ok)
-            .try_for_each_concurrent(
-                MAX_CONCURRENT_REQUESTS,
-                move |IncomingServiceRequest::Sampler(stream)| {
-                    run_sampler_service(stream, tx.clone())
-                },
-            )
-            .inspect_err(|e| log::error!("fuchsia.memory.sampler/Sampler protocol: {}", e)),
-    ))
+    Ok(Task::local(serve_sampler_requests(service_fs, tx)))
 }
 
 #[cfg(test)]
@@ -348,7 +432,8 @@ mod test {
     async fn test_process_sampler_requests_full_profile() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
         let (tx, _rx) = ProfileSender::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &tx);
+        let profile_future =
+            process_sampler_requests(request_stream, &tx, StackTraceBudget::default().enter());
 
         let module_map = vec![
             ModuleMap {
@@ -449,7 +534,9 @@ mod test {
             10,
             None,
         );
-        let new_time = maybe_emit_partial_profile(&mut builder, &tx, Instant::now(), &None)?;
+        let mut budget = StackTraceBudget::default().enter();
+        let new_time =
+            maybe_emit_partial_profile(&mut builder, &tx, &mut budget, Instant::now(), &None)?;
         assert!(new_time.is_some());
         let _ = request_stream; // Silence unused variable warning
         let report = rx.next().await.unwrap();
@@ -476,9 +563,11 @@ mod test {
 
         let stack_trace = StackTrace { stack_frames: Some(vec![1000, 1500]), ..Default::default() };
         builder.allocate(1, stack_trace.stack_frames.unwrap(), 10, None);
+        let mut budget = StackTraceBudget::default().enter();
         let new_time = maybe_emit_partial_profile(
             &mut builder,
             &tx,
+            &mut budget,
             Instant::now() - MAX_DURATION_BETWEEN_PARTIAL_PROFILES,
             &None,
         )?;
@@ -502,7 +591,8 @@ mod test {
     async fn test_process_sampler_requests_set_process_info() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
         let (tx, _rx) = ProfileSender::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &tx);
+        let profile_future =
+            process_sampler_requests(request_stream, &tx, StackTraceBudget::default().enter());
 
         let module_map = vec![
             ModuleMap {
@@ -559,7 +649,8 @@ mod test {
     async fn test_process_sampler_requests_multiple_set_process_info() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
         let (tx, _rx) = ProfileSender::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &tx);
+        let profile_future =
+            process_sampler_requests(request_stream, &tx, StackTraceBudget::default().enter());
 
         let module_map = vec![
             ModuleMap {
@@ -622,7 +713,8 @@ mod test {
     async fn test_process_sampler_requests_allocate() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
         let (tx, _rx) = ProfileSender::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &tx);
+        let profile_future =
+            process_sampler_requests(request_stream, &tx, StackTraceBudget::default().enter());
 
         let allocation_stack_trace =
             StackTrace { stack_frames: Some(vec![1000, 1500]), ..Default::default() };
@@ -652,7 +744,8 @@ mod test {
     async fn test_process_sampler_requests_deallocate() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
         let (tx, _rx) = ProfileSender::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &tx);
+        let profile_future =
+            process_sampler_requests(request_stream, &tx, StackTraceBudget::default().enter());
 
         let stack_trace = StackTrace { stack_frames: Some(vec![3000, 3001]), ..Default::default() };
 
@@ -681,7 +774,8 @@ mod test {
     async fn test_process_sampler_requests_shared_socket() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
         let (tx, _rx) = ProfileSender::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &tx);
+        let profile_future =
+            process_sampler_requests(request_stream, &tx, StackTraceBudget::default().enter());
 
         let (client_sock, server_sock) = zx::Socket::create_datagram();
         client.set_shared_socket(server_sock)?;
@@ -754,7 +848,8 @@ mod test {
     async fn test_process_sampler_requests_shared_socket_lossy() -> Result<(), Error> {
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
         let (tx, _rx) = ProfileSender::channel(1);
-        let profile_future = process_sampler_requests(request_stream, &tx);
+        let profile_future =
+            process_sampler_requests(request_stream, &tx, StackTraceBudget::default().enter());
 
         let (client_sock, server_sock) = zx::Socket::create_datagram();
         client.set_shared_socket(server_sock)?;
@@ -792,7 +887,11 @@ mod test {
 
         let (client, request_stream) = create_proxy_and_stream::<SamplerMarker>();
         let (tx, _rx) = ProfileSender::channel(1);
-        let mut profile_future = Box::pin(process_sampler_requests(request_stream, &tx));
+        let mut profile_future = Box::pin(process_sampler_requests(
+            request_stream,
+            &tx,
+            StackTraceBudget::default().enter(),
+        ));
 
         let (client_sock, server_sock) = zx::Socket::create_datagram();
         client.set_shared_socket(server_sock)?;
@@ -858,7 +957,8 @@ mod test {
             })?;
             drop(client);
 
-            run_sampler_service(request_stream, tx.clone()).await?;
+            run_sampler_service(request_stream, tx.clone(), StackTraceBudget::default().enter())
+                .await?;
         }
         drop(tx);
 
@@ -892,7 +992,11 @@ mod test {
             ..Default::default()
         })?;
 
-        let service_task = Task::local(run_sampler_service(request_stream, tx.clone()));
+        let service_task = Task::local(run_sampler_service(
+            request_stream,
+            tx.clone(),
+            StackTraceBudget::default().enter(),
+        ));
         drop(tx);
 
         // Send unique alloc/dealloc pairs until `RECLAIMABLE_STACK_TRACES_PROFILE_THRESHOLD`
@@ -958,6 +1062,161 @@ mod test {
         let queued = rx.next().await.expect("Expected pre-filled report");
         assert_eq!("occupying_proc", queued.process_name());
         assert!(rx.next().await.is_none());
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_serve_sampler_requests_profiles_many_concurrent_connections_without_starvation()
+    -> Result<(), Error> {
+        let (tx, mut rx) = ProfileSender::channel(MAX_CONCURRENT_PROFILES);
+        let (conn_tx, conn_rx) = futures::channel::mpsc::unbounded();
+        let server_task = Task::local(serve_sampler_requests(conn_rx, tx));
+
+        // Open 15 long-lived idle connections first (exceeding the former 10-connection cap).
+        let mut idle_clients = Vec::new();
+        for i in 0..15 {
+            let (client, stream) = create_proxy_and_stream::<SamplerMarker>();
+            let (client_sock, server_sock) = zx::Socket::create_datagram();
+            client.set_shared_socket(server_sock)?;
+            client.set_process_info(&SamplerSetProcessInfoRequest {
+                process_name: Some(format!("idle_proc_{i}")),
+                module_map: Some(vec![]),
+                ..Default::default()
+            })?;
+            conn_tx.unbounded_send(IncomingServiceRequest::Sampler(stream))?;
+            idle_clients.push((client, client_sock));
+        }
+
+        // Open 5 active connections after the 15 idle ones; they must be drained and emit
+        // their final profiles while all 15 idle connections remain open.
+        for i in 0..5 {
+            let (client, stream) = create_proxy_and_stream::<SamplerMarker>();
+            let (client_sock, server_sock) = zx::Socket::create_datagram();
+            client.set_shared_socket(server_sock)?;
+            client.set_process_info(&SamplerSetProcessInfoRequest {
+                process_name: Some(format!("active_proc_{i}")),
+                module_map: Some(vec![]),
+                ..Default::default()
+            })?;
+            conn_tx.unbounded_send(IncomingServiceRequest::Sampler(stream))?;
+
+            let alloc = fidl_fuchsia_memory_sampler::SamplerDatagram::RecordAllocation(
+                RecordAllocationEvent {
+                    address: Some(0x1000 + i),
+                    size: Some(128),
+                    stack_trace: Some(StackTrace {
+                        stack_frames: Some(vec![0xdead, 0xbeef]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+            client_sock.write(&fidl::persist(&alloc)?)?;
+            drop(client_sock);
+            drop(client);
+        }
+
+        let mut active_names = Vec::new();
+        for _ in 0..5 {
+            let report = rx.next().await.expect("Expected active connection report");
+            active_names.push(report.process_name().to_string());
+        }
+        active_names.sort();
+        assert_eq!(
+            vec![
+                "active_proc_0",
+                "active_proc_1",
+                "active_proc_2",
+                "active_proc_3",
+                "active_proc_4",
+            ],
+            active_names
+        );
+
+        drop(idle_clients);
+        drop(conn_tx);
+        server_task.await?;
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_shared_stack_trace_budget_flushes_fair_share_and_ignores_idle_sessions()
+    -> Result<(), Error> {
+        let shared_budget = StackTraceBudget::default();
+        let (tx, mut rx) = ProfileSender::channel(4);
+
+        // 19 contributing peer sessions plus 80 completely idle (0-trace) sessions:
+        // idle sessions must not dilute `fair_share` (`30_000 / 20 = 1_500`, NOT `30_000 / 100 = 300`),
+        // even when `total_reclaimable >= TOTAL_RECLAIMABLE_STACK_TRACES_BUDGET`.
+        let idle_sessions: Vec<SessionStackTraceBudget> =
+            (0..80).map(|_| shared_budget.enter()).collect();
+        let mut peer_sessions: Vec<SessionStackTraceBudget> =
+            (0..19).map(|_| shared_budget.enter()).collect();
+        let mut active_session = shared_budget.enter();
+
+        let fair_share = TOTAL_RECLAIMABLE_STACK_TRACES_BUDGET / 20;
+        let mut builder = ProfileBuilder::default();
+        builder.set_process_info(Some("active_proc".to_string()), std::iter::empty());
+        // Record `fair_share - 2` stack traces (`1_498`, well above `30_000 / 100 = 300`
+        // but just below `fair_share = 1_500`).
+        for i in 0..((fair_share / 2) - 1) as u64 {
+            builder.allocate(i, vec![i, i + 1], 32, None);
+            builder.deallocate(i, vec![i + 10_000, i + 10_001]);
+        }
+        assert_eq!(fair_share - 2, builder.get_approximate_reclaimable_stack_traces_count());
+
+        let now = Instant::now();
+        maybe_emit_partial_profile(&mut builder, &tx, &mut active_session, now, &None)?;
+        assert!(
+            rx.try_recv().is_err(),
+            "Session below threshold must not flush while global budget has headroom"
+        );
+
+        // Push the 19 contributing peers slightly above `fair_share` so global total reaches
+        // `TOTAL_RECLAIMABLE_STACK_TRACES_BUDGET` (`30_000`) while `active_session` is still
+        // at `fair_share - 2` (`1_498 < 1_500`). Because the 80 0-trace `idle_sessions` are
+        // excluded from `contributing_sessions` (`20`), `active_session` still does NOT flush!
+        for (idx, peer) in peer_sessions.iter_mut().enumerate() {
+            let count = if idx < 2 { fair_share + 1 } else { fair_share };
+            let _ = peer.update(count);
+        }
+        assert_eq!(20, shared_budget.total.get().contributing_sessions);
+        assert_eq!(
+            TOTAL_RECLAIMABLE_STACK_TRACES_BUDGET,
+            shared_budget.total.get().reclaimable_stack_traces
+        );
+        maybe_emit_partial_profile(&mut builder, &tx, &mut active_session, now, &None)?;
+        assert!(
+            rx.try_recv().is_err(),
+            "0-trace idle sessions must not dilute fair_share under global budget pressure"
+        );
+
+        // One more alloc + dealloc brings `active_session` to `fair_share` (`1_500`),
+        // triggering a partial profile flush that reclaims its stack traces and decrements
+        // `contributing_sessions` from 20 to 19.
+        let last = (fair_share / 2) as u64;
+        builder.allocate(last, vec![last, last + 1], 32, None);
+        builder.deallocate(last, vec![last + 10_000, last + 10_001]);
+        assert_eq!(fair_share, builder.get_approximate_reclaimable_stack_traces_count());
+
+        maybe_emit_partial_profile(&mut builder, &tx, &mut active_session, now, &None)?;
+        let flushed = rx.next().await.expect("Expected partial profile flush under shared budget");
+        assert!(matches!(flushed, ProfileReport::Partial { .. }));
+        assert_eq!(0, builder.get_approximate_reclaimable_stack_traces_count());
+        assert_eq!(19, shared_budget.total.get().contributing_sessions);
+        assert_eq!(
+            TOTAL_RECLAIMABLE_STACK_TRACES_BUDGET + 2 - fair_share,
+            shared_budget.total.get().reclaimable_stack_traces
+        );
+
+        // Dropping sessions releases all remaining tracked counts and contributing session slots.
+        drop(active_session);
+        drop(peer_sessions);
+        drop(idle_sessions);
+        assert_eq!(0, shared_budget.total.get().contributing_sessions);
+        assert_eq!(0, shared_budget.total.get().reclaimable_stack_traces);
 
         Ok(())
     }
