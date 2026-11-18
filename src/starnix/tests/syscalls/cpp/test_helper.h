@@ -10,9 +10,11 @@
 #include <stdint.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <set>
@@ -288,6 +290,35 @@ class ScopedSigAction {
   struct sigaction oldact_ = {};
   bool active_ = false;
 };
+
+// RAII container for a pair of connected sockets created with `socketpair()`.
+class ScopedSocketPair {
+ public:
+  explicit ScopedSocketPair(int type = SOCK_STREAM);
+  static fit::result<int, ScopedSocketPair> Create(int domain, int type, int protocol = 0);
+
+  ScopedSocketPair(ScopedSocketPair &&) noexcept = default;
+  ScopedSocketPair &operator=(ScopedSocketPair &&) noexcept = default;
+  ScopedSocketPair(const ScopedSocketPair &) = delete;
+  ScopedSocketPair &operator=(const ScopedSocketPair &) = delete;
+
+  bool is_valid() const { return fds_[0].is_valid() && fds_[1].is_valid(); }
+  explicit operator bool() const { return is_valid(); }
+
+  int client_fd() const { return fds_[0].get(); }
+  int server_fd() const { return fds_[1].get(); }
+  fbl::unique_fd &operator[](size_t i) { return fds_.at(i); }
+  const fbl::unique_fd &operator[](size_t i) const { return fds_.at(i); }
+
+  auto begin() const { return fds_.begin(); }
+  auto end() const { return fds_.end(); }
+
+ private:
+  ScopedSocketPair(fbl::unique_fd fd0, fbl::unique_fd fd1) : fds_{std::move(fd0), std::move(fd1)} {}
+
+  std::array<fbl::unique_fd, 2> fds_;
+};
+
 #define HANDLE_EINTR(x)                                     \
   ({                                                        \
     decltype(x) eintr_wrapper_result;                       \

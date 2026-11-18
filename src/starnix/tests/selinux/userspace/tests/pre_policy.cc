@@ -131,11 +131,8 @@ extern void DoPrePolicyLoadWork() {
 
   // 6. Query `SO_PEERSEC` on connected Unix-domain sockets created before policy load.
   for (int type : {SOCK_STREAM, SOCK_SEQPACKET}) {
-    int fds[2] = {-1, -1};
-    EXPECT_THAT(socketpair(AF_UNIX, type, 0, fds), SyscallSucceeds());
-    fbl::unique_fd fd1(fds[0]);
-    fbl::unique_fd fd2(fds[1]);
-    g_pre_policy_peersec.emplace_back(type, GetPeerSec(fd1.get()));
+    test_helper::ScopedSocketPair sockets(type);
+    g_pre_policy_peersec.emplace_back(type, GetPeerSec(sockets.client_fd()));
   }
 
   // 7. Verify that `security.selinux` skips `CAP_SYS_ADMIN` before policy load while other

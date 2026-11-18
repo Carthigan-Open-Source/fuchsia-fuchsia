@@ -576,24 +576,21 @@ TEST_F(IoctlTest, FIONREAD_StreamSocket_Success) {
 }
 
 TEST_F(IoctlTest, FIONREAD_StreamSocket_DataAvailable) {
-  int fds[2];
-  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0) << strerror(errno);
+  test_helper::ScopedSocketPair fds;
+  ASSERT_TRUE(fds);
 
   const char data[] = "hello";
-  ASSERT_EQ(write(fds[0], data, sizeof(data)), static_cast<ssize_t>(sizeof(data)))
+  ASSERT_EQ(write(fds[0].get(), data, sizeof(data)), static_cast<ssize_t>(sizeof(data)))
       << strerror(errno);
 
   struct pollfd pfd = {};
-  pfd.fd = fds[1];
+  pfd.fd = fds[1].get();
   pfd.events = POLLIN;
   ASSERT_EQ(poll(&pfd, 1, -1), 1) << strerror(errno);
 
   int available = -1;
-  ASSERT_EQ(ioctl(fds[1], FIONREAD, &available), 0) << strerror(errno);
+  ASSERT_EQ(ioctl(fds[1].get(), FIONREAD, &available), 0) << strerror(errno);
   EXPECT_EQ(available, static_cast<int>(sizeof(data)));
-
-  close(fds[0]);
-  close(fds[1]);
 }
 
 }  // namespace

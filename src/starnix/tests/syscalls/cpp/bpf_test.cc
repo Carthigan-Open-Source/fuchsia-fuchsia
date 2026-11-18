@@ -458,13 +458,10 @@ class BpfMapTest : public BpfTestBase {
   // Run the given bpf program.
   void Run(const bpf_insn* program, size_t len) {
     fbl::unique_fd prog_fd = LoadProgram(program, len, BPF_PROG_TYPE_SOCKET_FILTER, 0);
-    int sk[2];
-    SAFE_SYSCALL(socketpair(AF_UNIX, SOCK_DGRAM, 0, sk));
-    fbl::unique_fd sk0(sk[0]);
-    fbl::unique_fd sk1(sk[1]);
+    test_helper::ScopedSocketPair sk(SOCK_DGRAM);
     int fd = prog_fd.get();
-    SAFE_SYSCALL(setsockopt(sk1.get(), SOL_SOCKET, SO_ATTACH_BPF, &fd, sizeof(int)));
-    SAFE_SYSCALL(write(sk0.get(), "", 1));
+    SAFE_SYSCALL(setsockopt(sk[1].get(), SOL_SOCKET, SO_ATTACH_BPF, &fd, sizeof(int)));
+    SAFE_SYSCALL(write(sk[0].get(), "", 1));
   }
 
   void WriteToRingBuffer(char v, uint32_t submit_flag = 0) {

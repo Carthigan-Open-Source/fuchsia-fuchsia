@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -387,6 +388,39 @@ TEST(TestHelperTest, SignalMaskHelperWaitsForSpecificPendingSignal) {
 
   EXPECT_EQ(mask_helper.timedWaitForSignal(SIGUSR1, 100), SIGUSR1);
   EXPECT_THAT(mask_helper.timedWaitForSignal(SIGUSR1, 1), SyscallFailsWithErrno(EAGAIN));
+}
+
+TEST(TestHelperTest, ScopedSocketPairLifecycleAndAccessors) {
+  int closed_client_fd = -1;
+  int closed_server_fd = -1;
+  {
+    test_helper::ScopedSocketPair pair;
+    ASSERT_TRUE(pair.is_valid());
+    ASSERT_TRUE(static_cast<bool>(pair));
+    EXPECT_EQ(pair[0].get(), pair.client_fd());
+    EXPECT_EQ(pair[1].get(), pair.server_fd());
+
+    const char kMessage[] = "ping";
+    ASSERT_EQ(write(pair.client_fd(), kMessage, sizeof(kMessage)),
+              static_cast<ssize_t>(sizeof(kMessage)));
+    char buf[sizeof(kMessage)] = {};
+    ASSERT_EQ(read(pair.server_fd(), buf, sizeof(buf)), static_cast<ssize_t>(sizeof(buf)));
+    EXPECT_STREQ(buf, kMessage);
+
+    test_helper::ScopedSocketPair moved(std::move(pair));
+    EXPECT_TRUE(moved.is_valid());
+    EXPECT_FALSE(pair.is_valid());
+    closed_client_fd = moved.client_fd();
+    closed_server_fd = moved.server_fd();
+  }
+  EXPECT_THAT(fcntl(closed_client_fd, F_GETFD), SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(fcntl(closed_server_fd, F_GETFD), SyscallFailsWithErrno(EBADF));
+
+  auto dgram =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedSocketPair::Create(AF_UNIX, SOCK_DGRAM));
+  EXPECT_TRUE(dgram.is_valid());
+  EXPECT_THAT(test_helper::ScopedSocketPair::Create(-1, SOCK_STREAM),
+              SyscallResultIsErrno(EAFNOSUPPORT));
 }
 
 TEST(TestHelperTest, ScopedMMapDefaultAndSelfMove) {

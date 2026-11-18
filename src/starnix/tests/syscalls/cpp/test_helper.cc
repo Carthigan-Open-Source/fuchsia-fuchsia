@@ -571,6 +571,22 @@ ScopedSigAction::~ScopedSigAction() {
   }
 }
 
+ScopedSocketPair::ScopedSocketPair(int type) {
+  auto result = Create(AF_UNIX, type, 0);
+  EXPECT_THAT(result, SyscallResultIsOk());
+  if (result.is_ok()) {
+    *this = std::move(result.value());
+  }
+}
+
+fit::result<int, ScopedSocketPair> ScopedSocketPair::Create(int domain, int type, int protocol) {
+  int raw_fds[2] = {-1, -1};
+  if (socketpair(domain, type, protocol, raw_fds) != 0) {
+    return fit::error(errno);
+  }
+  return fit::ok(ScopedSocketPair(fbl::unique_fd(raw_fds[0]), fbl::unique_fd(raw_fds[1])));
+}
+
 void waitForChildSucceeds(unsigned int waitFlag, int cloneFlags, int (*childRunFunction)(void *),
                           int (*parentRunFunction)(void *)) {
   CloneHelper cloneHelper;
