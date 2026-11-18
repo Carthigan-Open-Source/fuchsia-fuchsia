@@ -16,7 +16,6 @@ group("tests") {
     ":bazel_tests",
     "assembly:tests",
     "coverage:tests",
-    "diagnostics:tests",
     "disable_shell:tests",
     "disable_syscalls:tests",
     "dlog:tests",

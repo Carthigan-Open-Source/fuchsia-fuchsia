@@ -10,6 +10,7 @@ test_suite(
     name = "tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
+        "//src/tests/diagnostics:tests",
         # Emulator network isolation tests, for emulators with and without opt-in
         # internet access.
         "//src/tests/emulator_internet:tests",
