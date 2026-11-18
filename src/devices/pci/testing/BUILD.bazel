@@ -21,7 +21,6 @@ fx_cc_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//src/devices/pci/lib/cpp:headers",
-        "//zircon/system/ulib/fbl",
         "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp_testing",
         "@fuchsia_sdk//pkg/async-cpp",
         "@fuchsia_sdk//pkg/async-loop-cpp",
@@ -29,6 +28,7 @@ fx_cc_library(
         "@fuchsia_sdk//pkg/driver_fake_bti_cpp",
         "@fuchsia_sdk//pkg/driver_fake_resource_cpp",
         "@fuchsia_sdk//pkg/driver_pci_cpp",
+        "@fuchsia_sdk//pkg/fbl_deprecated",
         "@fuchsia_sdk//pkg/stdcompat",
         "@fuchsia_sdk//pkg/sync",
         "@fuchsia_sdk//pkg/zx",

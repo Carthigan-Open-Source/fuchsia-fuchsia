@@ -113,10 +113,10 @@ fuchsia_cc_test(
         ":common",
         "//src/lib/testing/predicates",
         "//zircon/system/ulib/ddk-platform-defs",
-        "//zircon/system/ulib/fzl",
         "@com_google_googletest//:gtest_main",
         "@fuchsia_sdk//pkg/driver_testing_cpp",
         "@fuchsia_sdk//pkg/fit-promise",
+        "@fuchsia_sdk//pkg/fzl",
         "@internal_sdk//pkg/mock-mmio-reg",
     ],
 )

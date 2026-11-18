@@ -23,15 +23,16 @@ cc_library(
     deps = [
         "//src/storage/lib/block_protocol:block_fifo",
         "//src/storage/lib/buffer",
-        "//zircon/system/ulib/fzl",
         "//zircon/third_party/ulib/safemath",
         "@fuchsia_sdk//pkg/zx",
     ] + select({
         "//build/bazel/platforms:is_fuchsia_platform": [
             "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+            "//zircon/system/ulib/fzl",
         ],
         "//conditions:default": [
             "@fuchsia_sdk//fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+            "@fuchsia_sdk//pkg/fzl",
         ],
     }),
 )

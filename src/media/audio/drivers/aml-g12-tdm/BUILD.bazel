@@ -109,7 +109,6 @@ fuchsia_cc_test(
         ":common",
         "//src/lib/testing/predicates",
         "//zircon/system/ulib/ddk-platform-defs",
-        "//zircon/system/ulib/fzl",
         "@com_google_googletest//:gtest_main",
         "@fuchsia_sdk//fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
         "@fuchsia_sdk//fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
@@ -119,6 +118,7 @@ fuchsia_cc_test(
         "@fuchsia_sdk//pkg/driver_fake_pin_cpp",
         "@fuchsia_sdk//pkg/driver_fake_platform_device_cpp",
         "@fuchsia_sdk//pkg/driver_testing_cpp",
+        "@fuchsia_sdk//pkg/fzl",
     ],
 )
 

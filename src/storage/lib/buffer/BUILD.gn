@@ -88,8 +88,12 @@ source_set("buffer") {
   if (is_fuchsia) {
     public_deps += [
       "//src/storage/lib/operation",
-      "//zircon/system/ulib/fzl",
       "//zircon/system/ulib/zx",
     ]
+  }
+  if (is_fuchsia) {
+    public_deps += [ "//zircon/system/ulib/fzl" ]
+  } else if (false) {
+    public_deps += []
   }
 }
