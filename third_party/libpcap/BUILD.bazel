@@ -5,11 +5,18 @@
 # The definitions in BUILD.gn are too complex for bazel2gn (due to the
 # copy() target, target(default_library_type, ...), and package-local configs).
 # Keep these files manually synchronized.
+#
+# GN builds `libpcap` as `default_library_type`: a shared library (libpcap.so)
+# on Fuchsia and a static library on Linux. `:libpcap` mirrors this by
+# resolving to `:libpcap_import` (wrapping `:libpcap_shared`) on Fuchsia and
+# to `:libpcap_static` on Linux.
 
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_license//rules:license.bzl", "license")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 
 package(default_applicable_licenses = [":license"])
 
@@ -27,8 +34,23 @@ _FUCHSIA_OR_LINUX_ONLY = select({
     "//conditions:default": ["@platforms//:incompatible"],
 })
 
-fx_cc_library(
+alias(
     name = "libpcap",
+    actual = select({
+        "@platforms//os:fuchsia": ":libpcap_import",
+        "//conditions:default": ":libpcap_static",
+    }),
+    target_compatible_with = _FUCHSIA_OR_LINUX_ONLY,
+    # Scoped to the current GN dependents of //third_party/libpcap.
+    visibility = [
+        "//src/connectivity/network/lib/pcap:__pkg__",
+        "//third_party/libpcap/tests:__pkg__",
+        "//third_party/tcpdump:__pkg__",
+    ],
+)
+
+fx_cc_library(
+    name = "libpcap_static",
     srcs = [
         "src/bpf_dump.c",
         "src/bpf_filter.c",
@@ -85,13 +107,33 @@ fx_cc_library(
         "//conditions:default": [],
     }),
     target_compatible_with = _FUCHSIA_OR_LINUX_ONLY,
-    # Scoped to the current GN dependents of //third_party/libpcap.
-    visibility = [
-        "//src/connectivity/network/lib/pcap:__pkg__",
-        "//third_party/libpcap/tests:__pkg__",
-        "//third_party/tcpdump:__pkg__",
-    ],
+    visibility = ["//visibility:private"],
     implementation_deps = ["//sdk/lib/fit"],
+    deps = [":headers"],
+    # Link every object into :libpcap_shared on Fuchsia; keep a plain static
+    # library on Linux.
+    alwayslink = select({
+        "@platforms//os:fuchsia": True,
+        "//conditions:default": False,
+    }),
+)
+
+fx_cc_shared_library(
+    name = "libpcap_shared",
+    shared_lib_name = "libpcap.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//visibility:private"],
+    deps = [":libpcap_static"],
+)
+
+# rules_cc and rules_rust `deps` / `link_deps` require `CcInfo`, which
+# `cc_shared_library()` doesn't provide, so `:libpcap` uses this wrapper on
+# Fuchsia.
+cc_import(
+    name = "libpcap_import",
+    shared_library = ":libpcap_shared",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//visibility:private"],
     deps = [":headers"],
 )
 
