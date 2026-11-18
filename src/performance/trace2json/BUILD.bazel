@@ -4,9 +4,9 @@
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/host:defs.bzl", "cc_binary_host_tool")
 load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
 load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
+load("//build/bazel/rules/idk:idk_host_tool.bzl", "idk_cc_binary_host_tool")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -40,9 +40,13 @@ fx_cc_library(
 
 # Host binary is provided to GN via bazel_host_tool("bin") in BUILD.gn.
 # @bazel2gn:skip
-cc_binary_host_tool(
+idk_cc_binary_host_tool(
     name = "bin",
     srcs = ["main.cc"],
+    api_area = "Diagnostics",
+    category = "partner",
+    idk_name = "trace2json",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":lib",
         "//src/lib/fxl:cli",

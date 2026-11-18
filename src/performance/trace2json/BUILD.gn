@@ -13,14 +13,14 @@ if (is_host) {
     output_name = "trace2json"
     install_host_tool = true
   }
-}
 
-# TODO(https://fxbug.dev/438572714): Remove once trace2json has a Bazel IDK
-# atom and the IDK uses it.
-sdk_host_tool("bin_sdk") {
-  category = "partner"
-  output_name = "trace2json"
-  deps = [ ":bin" ]
+  # TODO(https://fxbug.dev/438572714): Remove once the IDK uses the Bazel atom.
+  sdk_host_tool("bin_sdk") {
+    category = "partner"
+    output_name = "trace2json"
+    sdk_area = "Diagnostics"
+    deps = [ ":bin" ]
+  }
 }
 
 group("trace2json") {
