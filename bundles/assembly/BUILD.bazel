@@ -1195,7 +1195,7 @@ assembly_input_bundle(
         "standard::eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/ui/bin/devscreen",
+        "//src/ui/bin/devscreen:package",
     ],
     core_shards = [
         "//src/ui/bin/devscreen:meta/devscreen.core_shard.cml",

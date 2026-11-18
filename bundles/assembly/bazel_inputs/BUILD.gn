@@ -587,7 +587,7 @@ group("virtcon") {
 }
 
 group("devscreen") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/ui/bin/devscreen" ]
+  deps = []
 }
 
 group("netsvc") {

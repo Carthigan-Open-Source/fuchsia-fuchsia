@@ -9,6 +9,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -71,28 +72,22 @@ fx_packaged_binary(
     binary_name = "devscreen",
 )
 
-# bazel2gn does not translate cipd_prebuilt_file(), and resource() targets
-# using cipd_prebuilt_file() inputs stay above the sentinel in BUILD.gn.
-# @bazel2gn:skip
 cipd_prebuilt_file(
     name = "prebuilt_font",
     path = "//prebuilt/third_party/fonts/robotoslab/RobotoSlab-Regular.ttf",
 )
 
-# @bazel2gn:skip
 resource(
     name = "font",
     src = ":prebuilt_font",
     dest = "data/fonts/RobotoSlab-Regular.ttf",
 )
 
-# @bazel2gn:skip
 cipd_prebuilt_file(
     name = "prebuilt_mono_font",
     path = "//prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf",
 )
 
-# @bazel2gn:skip
 resource(
     name = "mono_font",
     src = ":prebuilt_mono_font",
@@ -117,4 +112,11 @@ fx_component(
         ":font",
         ":mono_font",
     ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "devscreen",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
