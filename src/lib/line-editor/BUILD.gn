@@ -57,6 +57,7 @@ rustc_library("line-editor") {
   visibility = [
     ":*",
     "//src/connectivity/bluetooth/lib/bt-repl:*",
+    "//src/connectivity/lowpan/tools/lowpanctl:*",
     "//src/zircon/bin/zxsh:*",
     "//vendor/google/*",
   ]
