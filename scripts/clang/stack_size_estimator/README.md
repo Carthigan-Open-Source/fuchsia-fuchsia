@@ -24,13 +24,15 @@ The `stack_estimator.py` accepts an optional configuration JSON file. The schema
 {
   "entry_functions": ["main", {"name": "task_entry", "address": 4096}],
   "exclude_functions": ["panic"],
-  "call_frame_overhead": 8
+  "call_frame_overhead": 8,
+  "external_stack_usage": 512
 }
 ```
 
 *   `entry_functions`: (Optional) A list of entry point functions to analyze. Each is a function name, or a dictionary with an `address` (and optional `name`). Local functions in different translation units can have the same name; such functions must be given by address. If omitted, the entry points are the ones the linked file declares itself: the ELF header entry point (`ElfHeader.Entry`) if it is non-zero, and the defined function symbols of the dynamic symbol table (`DynamicSymbols`), e.g. the functions that a shared library exports. It is an error if that set is empty.
 *   `exclude_functions`: (Optional) A list of functions to leave out of the analysis, each a function name, or a dictionary with an `address` (and a `name`, for the reader), as for `entry_functions`; a local function whose name is not unique is given by address. An excluded function is treated as using no stack, and calls to it are ignored, so excluding a function asserts that it is never reached in this configuration, for example a panic handler that never returns.
 *   `call_frame_overhead`: (Optional) The number of bytes that a call instruction pushes onto the stack, which is not included in the `.stack_sizes` frame size. Defaults to 8 for x86_64, 4 for i386, and 0 for other architectures, which pass the return address in a register.
+*   `external_stack_usage`: (Optional) The most stack, in bytes, that a call to a function outside the file uses, including the return address that the call pushes, such as the stack usage contract of the shared library that provides the function. With it, a call out of the file (callee address 0) counts as that much, on the path as an `<external>` frame, instead of making the estimate a lower bound; the functions that make such calls are listed in `external_callers`.
 
 ## Output
 
@@ -88,7 +90,7 @@ The standard output will be a JSON object containing the global graph nodes, det
 
 *   is recursive (`cycles`, `has_cycles`). Each function of a recursive cycle is counted once.
 *   has no stack size entry (`unknown_stack_sizes`), and is counted as 0. Clang omits stack sizes for functions with dynamically sized stack objects. A function's entry is the one at its address.
-*   calls a function that has no call graph information (`uninstrumented_callees`). Calls to functions in other modules have callee address 0.
+*   calls a function that has no call graph information (`uninstrumented_callees`). Calls to functions in other modules have callee address 0, unless `external_stack_usage` gives them a cost.
 *   makes an indirect call of a type that no function in the file has (`unmatched_indirect_calls`, each with the `caller` and the `type_id`). Unless the call graph is incomplete, such a call is dead code that the compiler could not fold away, for example a call through a function pointer that is always null behind a runtime check. `dead_unmatched_indirect_calls` in the configuration declares such calls dead, so that they count as no call: `true` for the whole file, or a list of functions in the form of `exclude_functions` for the unmatched indirect calls of those functions only.
 *   makes an indirect call of unknown type (`untyped_indirect_calls`, the callers), or makes an indirect call while there are potential indirect call targets of unknown type (`unknown_type_indirect_targets`), which any indirect call might reach.
 

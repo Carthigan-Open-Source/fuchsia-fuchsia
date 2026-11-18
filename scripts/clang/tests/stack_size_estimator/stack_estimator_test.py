@@ -632,6 +632,75 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
         )
         self.assertEqual(res["nodes"][0x1000]["uninstrumented"], [0x9000])
 
+    def test_external_stack_usage(self) -> None:
+        """Tests the budget for calls out of the file (callee address 0)."""
+        # entry (16) calls either f (32), which calls out of the file, or
+        # g (40), a leaf. Without a budget the external call is an unknown;
+        # with one it is a frame of that size, and the deeper path wins or
+        # loses on the number.
+        records = [
+            _func(0x1000, "entry", callees=[0x1010, 0x1020]),
+            _func(0x1010, "f", callees=[0]),
+            _func(0x1020, "g"),
+        ]
+        sizes = [("entry", 16), ("f", 32), ("g", 40)]
+        config = {"entry_functions": ["entry"]}
+
+        res = self.estimate(config, records, sizes)
+        entry = res["entry_functions"][0]
+        self.assertEqual(entry["max_stack_usage"], 56)
+        self.assertEqual(
+            entry["stack_usage_expression"], "max(56, 48 + calls(<external>))"
+        )
+        self.assertTrue(entry["is_lower_bound"])
+        self.assertNotIn("external_callers", entry)
+        self.assertNotIn("external_stack_usage", res)
+
+        res = self.estimate(
+            dict(config, external_stack_usage=512), records, sizes
+        )
+        entry = res["entry_functions"][0]
+        self.assertEqual(entry["max_stack_usage"], 16 + 32 + 512)
+        self.assertEqual(entry["stack_usage_expression"], "560")
+        self.assertFalse(entry["is_lower_bound"])
+        self.assertEqual(entry["uninstrumented_callees"], [])
+        self.assertEqual(entry["external_callers"], [0x1010])
+        self.assertEqual(res["external_stack_usage"], 512)
+        # The path ends with the call out of the file, as a frame of the
+        # budget, which has no address.
+        self.assertEqual(
+            entry["max_stack_path"],
+            [
+                {"address": 0x1000, "name": "entry", "stack": 16},
+                {"address": 0x1010, "name": "f", "stack": 32},
+                {"address": 0, "name": "<external>", "stack": 512},
+            ],
+        )
+        text = stack_estimator.format_text_report(res)
+        self.assertIn(
+            "  calls out of the file from 1 function(s), 512 bytes each as "
+            "configured",
+            text,
+        )
+        self.assertIn("\n        512  <external>\n", text + "\n")
+
+        # A small budget leaves the leaf path as the maximum, and the budget
+        # counts the return address the call pushes, so none is added.
+        res = self.estimate(
+            dict(config, external_stack_usage=4), records, sizes, "x86_64"
+        )
+        entry = res["entry_functions"][0]
+        # entry 16+8, g 40+8+128 (red zone) = 200, versus f 32+8 + 4 = 68.
+        self.assertEqual(entry["max_stack_usage"], 200)
+        self.assertEqual(entry["stack_usage_expression"], "200")
+        self.assertEqual(entry["max_stack_path"][-1]["name"], "g")
+        self.assertFalse(entry["is_lower_bound"])
+
+        with self.assertRaisesRegex(ValueError, "external_stack_usage"):
+            self.estimate(
+                dict(config, external_stack_usage="512"), records, sizes
+            )
+
     def estimate(
         self,
         config: dict[str, Any],

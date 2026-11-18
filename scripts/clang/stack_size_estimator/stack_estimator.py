@@ -56,10 +56,21 @@ def _compute_local_scc_stack_usage(
 
 
 def _calculate_max_paths(
-    scc_dag: Graph, scc_stack_usage: dict[int, int]
-) -> tuple[dict[int, int], dict[int, int | None]]:
+    scc_dag: Graph,
+    scc_stack_usage: dict[int, int],
+    external_sccs: set[int],
+    external_stack_usage: int | None,
+) -> tuple[dict[int, int], dict[int, int | None], set[int]]:
+    """
+    Returns the maximum stack usage from each SCC, the successor SCC on the
+    path that reaches it, and the SCCs whose maximum path ends with a call
+    out of the file instead, which costs external_stack_usage. external_sccs
+    are the SCCs with such a call; without a budget for it, the call is not
+    counted here and the result is a lower bound.
+    """
     max_stack_per_scc: dict[int, int] = {}
     scc_next_hop: dict[int, int | None] = {}
+    ends_with_external_call: set[int] = set()
 
     sorted_sccs = scc_dag.topological_sort()
     for scc_id in reversed(sorted_sccs):
@@ -72,13 +83,21 @@ def _calculate_max_paths(
                 successors, key=lambda succ: max_stack_per_scc.get(succ, 0)
             )
             max_downstream_usage = max_stack_per_scc.get(best_next_scc, 0)
+        if (
+            external_stack_usage is not None
+            and scc_id in external_sccs
+            and external_stack_usage > max_downstream_usage
+        ):
+            best_next_scc = None
+            max_downstream_usage = external_stack_usage
+            ends_with_external_call.add(scc_id)
 
         max_stack_per_scc[scc_id] = (
             scc_stack_usage.get(scc_id, 0) + max_downstream_usage
         )
         scc_next_hop[scc_id] = best_next_scc
 
-    return max_stack_per_scc, scc_next_hop
+    return max_stack_per_scc, scc_next_hop, ends_with_external_call
 
 
 def _format_scc_results(
@@ -86,6 +105,7 @@ def _format_scc_results(
     function_info_map: FunctionInfoByAddr,
     max_stack_per_scc: dict[int, int],
     scc_next_hop: dict[int, int | None],
+    ends_with_external_call: set[int],
 ) -> SccResults:
     results: SccResults = {}
     for scc_id, scc_nodes in enumerate(sccs):
@@ -105,6 +125,7 @@ def _format_scc_results(
             "max_stack_usage": max_stack_per_scc.get(scc_id, 0),
             "functions": functions_in_scc,
             "next_scc_on_max_path": scc_next_hop.get(scc_id),
+            "ends_with_external_call": scc_id in ends_with_external_call,
         }
     return results
 
@@ -114,6 +135,8 @@ def calculate_max_stack_usage(
     function_info_map: FunctionInfoByAddr,
     sccs: list[list[int]],
     call_frame_overhead: int = 0,
+    external_callers: set[int] = set(),
+    external_stack_usage: int | None = None,
 ) -> SccResults:
     """
     Calculates max stack usage and tracks the path for each Strongly Connected Component (SCC).
@@ -126,16 +149,31 @@ def calculate_max_stack_usage(
     3. Performs a bottom-up traversal (reverse topological sort) of the Condensation
        DAG to calculate the maximum cumulative stack usage:
        `MaxStack(SCC) = LocalStack(SCC) + Max(MaxStack(SuccessorSCCs))`
+       A call out of the file, from one of external_callers, is a further
+       successor that uses external_stack_usage when that is known.
     """
     scc_dag, _ = _build_condensation_graph(cg, sccs)
     scc_local_usage = _compute_local_scc_stack_usage(
         function_info_map, sccs, call_frame_overhead
     )
-    max_stack_per_scc, scc_next_hop = _calculate_max_paths(
-        scc_dag, scc_local_usage
+    external_sccs = {
+        scc_id
+        for scc_id, scc in enumerate(sccs)
+        if not external_callers.isdisjoint(scc)
+    }
+    (
+        max_stack_per_scc,
+        scc_next_hop,
+        ends_with_external_call,
+    ) = _calculate_max_paths(
+        scc_dag, scc_local_usage, external_sccs, external_stack_usage
     )
     return _format_scc_results(
-        sccs, function_info_map, max_stack_per_scc, scc_next_hop
+        sccs,
+        function_info_map,
+        max_stack_per_scc,
+        scc_next_hop,
+        ends_with_external_call,
     )
 
 
@@ -203,6 +241,7 @@ def _calculate_algebraic_stack_usage(
     display_names: dict[int, list[str]],
     has_unknown_type_targets: bool,
     call_frame_overhead: int,
+    external_stack_usage: int | None = None,
 ) -> dict[int, str]:
     """
     Computes an algebraic stack usage expression for each SCC.
@@ -213,7 +252,8 @@ def _calculate_algebraic_stack_usage(
       - frame(<name>): a function in the call graph with no .stack_sizes entry
         (e.g. a function with a VLA or alloca).
       - calls(<name>): a call to an uninstrumented callee (with address 0
-        represented as <external>).
+        represented as <external>). A call out of the file is instead the
+        constant external_stack_usage when that is known.
       - cycle(<members>): additional recursive invocations of a cyclic SCC.
       - indirect(<function>): an indirect call from <function> whose targets
         are not all known, because no function has its type, its type is
@@ -253,6 +293,9 @@ def _calculate_algebraic_stack_usage(
         for addr in scc_nodes:
             adj = adj_list.get(addr, {})
             for callee_addr in adj.get("uninstrumented", []):
+                if callee_addr == 0 and external_stack_usage is not None:
+                    continuations.append((external_stack_usage, frozenset()))
+                    continue
                 callee_name = _uninstrumented_callee_name(
                     callee_addr, display_names
                 )
@@ -313,13 +356,17 @@ def _calculate_algebraic_stack_usage(
 
 
 def _max_stack_path(
-    results: SccResults, scc_id: int | None
+    results: SccResults,
+    scc_id: int | None,
+    external_stack_usage: int | None = None,
 ) -> list[dict[str, Any]]:
     """
     Returns the functions on the path with the maximum stack usage from the
     given SCC, in call order, each with its stack size. All functions of a
     recursive SCC on the path are listed, since all of their stack sizes are
-    counted. The condensation graph is acyclic, so the path is finite.
+    counted. The condensation graph is acyclic, so the path is finite. A
+    path that ends with a call out of the file ends with an <external> frame
+    of external_stack_usage, which is the whole cost of that call.
     """
     # TODO(https://fxbug.dev/581031215): Mark the frames that make the
     # estimate a lower bound on the path itself, where a call enters a
@@ -333,6 +380,14 @@ def _max_stack_path(
                     "address": function["address"],
                     "name": function["name"],
                     "stack": function["stack_usage"],
+                }
+            )
+        if result["ends_with_external_call"]:
+            path.append(
+                {
+                    "address": 0,
+                    "name": "<external>",
+                    "stack": external_stack_usage,
                 }
             )
         scc_id = result["next_scc_on_max_path"]
@@ -350,6 +405,7 @@ def _generate_output_json(
     display_names: dict[int, list[str]],
     unknown_type_targets: list[int],
     call_frame_overhead: int,
+    external_stack_usage: int | None = None,
 ) -> dict[str, Any]:
     all_nodes = {}
 
@@ -494,6 +550,12 @@ def _generate_output_json(
 
             queue.extend(call_graph.callees(curr_adj))
 
+        # With a budget for calls out of the file, those calls are counted
+        # rather than left unknown, so they do not make the estimate a lower
+        # bound. The functions that make them are still reported.
+        external_callers = []
+        if external_stack_usage is not None and 0 in uninstrumented_by_addr:
+            external_callers = uninstrumented_by_addr.pop(0)["callers"]
         uninstrumented_list = list(uninstrumented_by_addr.values())
         expr = (
             algebraic_by_scc.get(entry_scc_id, str(max_stack))
@@ -506,7 +568,9 @@ def _generate_output_json(
             "scc_id": entry_scc_id,
             "max_stack_usage": max_stack,
             "stack_usage_expression": expr,
-            "max_stack_path": _max_stack_path(results, entry_scc_id),
+            "max_stack_path": _max_stack_path(
+                results, entry_scc_id, external_stack_usage
+            ),
             "is_lower_bound": bool(
                 reachable_cycles
                 or unknown_stack_sizes
@@ -521,18 +585,23 @@ def _generate_output_json(
             "unmatched_indirect_calls": unmatched_indirect_calls,
             "untyped_indirect_calls": untyped_indirect_calls,
         }
+        if external_callers:
+            entry_output["external_callers"] = external_callers
         # Functions whose type is unknown could be called by any indirect call.
         if has_indirect_calls and unknown_type_targets:
             entry_output["unknown_type_indirect_targets"] = unknown_type_targets
             entry_output["is_lower_bound"] = True
         entry_funcs_output.append(entry_output)
 
-    return {
+    output = {
         "nodes": all_nodes,
         "cycles": all_cycles,
         "entry_functions": entry_funcs_output,
         "call_frame_overhead": call_frame_overhead,
     }
+    if external_stack_usage is not None:
+        output["external_stack_usage"] = external_stack_usage
+    return output
 
 
 def estimate(
@@ -574,6 +643,17 @@ def estimate(
     call_frame_overhead = config.get("call_frame_overhead")
     if call_frame_overhead is None:
         call_frame_overhead = call_graph.default_call_frame_overhead(data)
+    external_stack_usage = config.get("external_stack_usage")
+    if external_stack_usage is not None:
+        call_graph.check_shape(
+            external_stack_usage, int, "external_stack_usage"
+        )
+    # The functions that call out of the file, where the callee address is 0.
+    external_callers = {
+        addr
+        for addr, adj in adj_list.items()
+        if 0 in adj.get("uninstrumented", [])
+    }
 
     # --- Analysis Logic ---
     addr_to_scc_id = {}
@@ -585,7 +665,12 @@ def estimate(
     cyclic_scc_ids = {i for i, scc in enumerate(sccs) if cg.is_cycle(scc)}
 
     results = calculate_max_stack_usage(
-        cg, func_info, sccs, call_frame_overhead
+        cg,
+        func_info,
+        sccs,
+        call_frame_overhead,
+        external_callers,
+        external_stack_usage,
     )
 
     excluded = call_graph.get_exclusions(config)
@@ -600,6 +685,7 @@ def estimate(
         display_names,
         bool(unknown_type_targets),
         call_frame_overhead,
+        external_stack_usage,
     )
     return _generate_output_json(
         func_info,
@@ -612,6 +698,7 @@ def estimate(
         display_names,
         unknown_type_targets,
         call_frame_overhead,
+        external_stack_usage,
     )
 
 
@@ -661,6 +748,12 @@ def format_text_report(
                     sorted(node_name(a) for a in cycles[scc_id]["nodes"])
                 )
                 lines.append(f"  recursion: {members}")
+        if entry.get("external_callers"):
+            lines.append(
+                "  calls out of the file from "
+                f"{len(entry['external_callers'])} function(s), "
+                f"{output['external_stack_usage']} bytes each as configured"
+            )
         for callee in entry.get("uninstrumented_callees", []):
             callee_addr = callee["address"]
             callee_label = callee.get(
@@ -708,9 +801,14 @@ def format_text_report(
         )
         lines.append(f"  max stack path{overhead_note}{bound_note}:")
         for frame in path:
-            pc = call_graph.markup_pc(frame["address"])
+            # The <external> frame of a call out of the file has no address.
+            pc = (
+                call_graph.markup_pc(frame["address"])
+                if frame["address"] != 0
+                else ""
+            )
             size = "unknown" if frame["stack"] is None else frame["stack"]
-            lines.append(f"    {size!s:>7}  {frame['name']} {pc}")
+            lines.append(f"    {size!s:>7}  {frame['name']} {pc}".rstrip())
     return "\n".join(lines)
 
 
