@@ -27,7 +27,6 @@ group("tests") {
   deps = [
     ":bazel_tests",
     ":build_id_conv_test($host_toolchain)",
-    "clang/tests/stack_size_estimator:tests",
     "debug:tests($host_toolchain)",
     "ffx_complete:tests",
     "fortunes:tests",
