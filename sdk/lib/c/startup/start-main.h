@@ -32,7 +32,7 @@ PageRoundedSize InitialStackSize()
 // must use asm linkage to be called across that hermetic boundary.  It takes
 // ownership of these handles by storing them in libc global state that can't
 // be accessed directly from hermetic (phase one proper) code.
-void SetStartHandles(zx::process process_self, zx::vmar allocation_vmar, zx::thread thread_self)
+void SetStartHandles(zx::process process_self, zx::vmar allocation_vmar)
     LIBC_ASM_LINKAGE_DECLARE(SetStartHandles);
 
 // This is called by startup-trampoline.S (the public __libc_start_main) after
