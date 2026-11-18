@@ -368,6 +368,13 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
+            "path": "src/sysmem/format_costs/arm_mali/BUILD.bazel",
+            "targets": [
+                "arm_mali"
+            ]
+        },
+        {
+            "bug": "https://fxbug.dev/584376026",
             "path": "src/sysmem/format_costs/powervr/BUILD.bazel",
             "targets": [
                 "powervr"
