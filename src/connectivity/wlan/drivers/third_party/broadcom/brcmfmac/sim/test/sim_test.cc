@@ -319,6 +319,7 @@ void SimInterface::OnChannelSwitch(OnChannelSwitchRequestView request,
 
 void SimInterface::OnMichaelMicFailure(OnMichaelMicFailureRequestView request,
                                        OnMichaelMicFailureCompleter::Sync& completer) {
+  stats_.mic_failure_indications.push_back(fidl::ToNatural(*request));
   completer.Reply();
 }
 

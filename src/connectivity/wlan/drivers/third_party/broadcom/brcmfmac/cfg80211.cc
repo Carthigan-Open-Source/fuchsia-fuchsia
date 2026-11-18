@@ -7905,18 +7905,46 @@ static zx_status_t brcmf_notify_roaming_status(struct brcmf_if* ifp,
 
 static zx_status_t brcmf_notify_mic_status(struct brcmf_if* ifp, const struct brcmf_event_msg* e,
                                            void* data) {
-  uint16_t flags = e->flags;
-  enum nl80211_key_type key_type;
-
   BRCMF_DBG_EVENT(ifp, e, "%d", [](uint32_t reason) { return reason; });
 
-  if (flags & BRCMF_EVENT_MSG_GROUP) {
-    key_type = NL80211_KEYTYPE_GROUP;
-  } else {
-    key_type = NL80211_KEYTYPE_PAIRWISE;
+  if (ifp->vif == nullptr || brcmf_is_apmode(ifp->vif) ||
+      !brcmf_test_bit(brcmf_vif_status_bit_t::CONNECTED, &ifp->vif->sme_state)) {
+    BRCMF_DBG(CONN, "Ignoring MIC error: not connected as client");
+    return ZX_OK;
   }
 
-  cfg80211_michael_mic_failure(ifp->ndev, (uint8_t*)&e->addr, key_type, -1, nullptr);
+  struct net_device* ndev = ifp->ndev;
+  std::shared_lock<std::shared_mutex> guard(ndev->if_proto_lock);
+  if (!ndev->if_proto.is_valid()) {
+    BRCMF_IFDBG(WLANIF, ndev, "interface stopped -- skipping Michael MIC failure callback");
+    return ZX_OK;
+  }
+
+  const bool is_group = (e->flags & BRCMF_EVENT_MSG_GROUP) != 0;
+  const fuchsia_wlan_ieee80211::wire::KeyType key_type =
+      is_group ? fuchsia_wlan_ieee80211::wire::KeyType::kGroup
+               : fuchsia_wlan_ieee80211::wire::KeyType::kPairwise;
+
+  // Report the connected BSSID: the firmware event's address can be the frame's source rather than
+  // the AP. SME runs the TKIP countermeasures (IEEE 802.11-2020 12.5.2.4).
+  fidl::Array<uint8_t, ETH_ALEN> peer_sta_address;
+  memcpy(peer_sta_address.data(), ifp->vif->profile.bssid, ETH_ALEN);
+
+  BRCMF_WARN_THROTTLE("Michael MIC failure on %s key, reporting to SME",
+                      is_group ? "group" : "pairwise");
+
+  fdf::Arena arena('BRCM');
+
+  auto req =
+      fuchsia_wlan_fullmac::wire::WlanFullmacImplIfcOnMichaelMicFailureRequest::Builder(arena)
+          .peer_sta_address(peer_sta_address)
+          .key_type(key_type)
+          .Build();
+
+  if (auto result = ndev->if_proto.buffer(arena)->OnMichaelMicFailure(req); !result.ok()) {
+    BRCMF_ERR("Failed to send Michael MIC failure ind: %s", result.status_string());
+    return result.status();
+  }
 
   return ZX_OK;
 }
