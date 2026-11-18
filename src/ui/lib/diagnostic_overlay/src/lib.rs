@@ -11,49 +11,75 @@
 //! `FlatlandConfig { use_flatland2: Some(true), ..Default::default() }`, and route the protocols
 //! declared in `meta/client.shard.cml`.
 //!
-//! 1. **Initialization:** Call [`OverlayController::new`] once with the host's `FlatlandProxy`,
+//! 1. **Initialization:** Call [`OverlayController::new()`] once with the host's `FlatlandProxy`,
 //!    shared [`IdGenerator`], initial logical display size, `enabled` flag (see
-//!    [`is_overlay_enabled`]), and an `UnboundedSender<OverlayEvent>`. When `enabled` is `true`,
-//!    attach [`OverlayController::overlay_transform_id`] once to the host root or container
+//!    [`is_overlay_enabled()`]), and an `UnboundedSender<OverlayEvent>`. When `enabled` is `true`,
+//!    attach [`OverlayController::overlay_transform_id()`] once to the host root or container
 //!    transform above client window transforms. When `enabled` is `false`, zero Flatland
 //!    commands, background tasks, or protocol connections are created.
-//! 2. **Event loop:** Forward incoming [`OverlayEvent`]s to [`OverlayController::handle_event`].
-//!    Whenever `handle_event` returns `Ok(PresentNeeded::Yes)`, Flatland2 commands were enqueued
-//!    on `flatland`, so the host should schedule a `Flatland::Present`.
+//! 2. **Event loop:** Forward incoming [`OverlayEvent`]s to [`OverlayController::handle_event()`].
+//!    Whenever `handle_event()` returns `Ok(PresentNeeded::Yes)`, Flatland2 commands were enqueued
+//!    on `flatland`, so the host should schedule a `Flatland::Present()`.
 //! 3. **Present-credit deferral (`b/549201450`):** Until Flatland present credits are deprecated,
-//!    pass `has_present_credit` to [`OverlayController::handle_event`] and
-//!    [`OverlayController::set_display_size`]. When `has_present_credit` is `false`, visible
-//!    updates are marked dirty and return `Ok(PresentNeeded::No)` (do not call `Present`); once the
-//!    host receives `Flatland::OnNextFrameBegin` credits, call [`OverlayController::flush_pending`]
-//!    and `Present` if it returns `Ok(PresentNeeded::Yes)`.
-//! 4. **Display resize:** Call [`OverlayController::set_display_size`] whenever the logical
-//!    display size changes, and `Present` if it returns `Ok(PresentNeeded::Yes)`.
+//!    pass `has_present_credit` to [`OverlayController::handle_event()`] and
+//!    [`OverlayController::set_display_size()`]. When `has_present_credit` is `false`, visible
+//!    updates are marked dirty and return `Ok(PresentNeeded::No)` (do not call `Present()`); once
+//!    the host receives `Flatland::OnNextFrameBegin` credits, call
+//!    [`OverlayController::flush_pending()`] and `Present()` if it returns
+//!    `Ok(PresentNeeded::Yes)`.
+//! 4. **Display resize:** Call [`OverlayController::set_display_size()`] whenever the logical
+//!    display size changes, and `Present()` if it returns `Ok(PresentNeeded::Yes)`.
 
 mod debug_font;
 mod overlay;
 mod renderer;
+mod swapchain;
+mod vulkan;
 
-use anyhow::{Context, Error};
+use anyhow::{Context, Error, anyhow};
+use fidl::endpoints::{ClientEnd, Proxy, create_endpoints, create_request_stream};
 use fidl_fuchsia_math as fmath;
+use fidl_fuchsia_sysmem2 as fsysmem2;
 use fidl_fuchsia_ui_composition as ui_comp;
 use fidl_fuchsia_ui_input::MediaButtonsEvent;
+use fidl_fuchsia_ui_policy::{
+    DeviceListenerRegistryMarker, DeviceListenerRegistryProxy, MediaButtonsListenerRequest,
+};
 use fuchsia_async as fasync;
+use fuchsia_component::client::connect_to_protocol;
 use fuchsia_scenic::flatland::IdGenerator;
+use fuchsia_scenic::{
+    BufferCollectionTokenPair, duplicate_buffer_collection_import_token,
+    duplicate_buffer_collection_token,
+};
+use fuchsia_trace as ftrace;
+use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
 use futures::future::LocalBoxFuture;
 use log::{info, warn};
+use std::rc::Rc;
 
 pub use overlay::{
     DIAGNOSTIC_LINE_COUNT, HudLine, MAX_DIAGNOSTIC_LINE_CHARS, MAX_PRESS_INTERVAL_NS,
     OVERLAY_VISIBLE_PRESS_COUNT, OverlayDisplayMode, REQUIRED_PRESS_COUNT, ShortcutTracker,
-    default_hud_lines, spawn_media_buttons_listener, spawn_media_buttons_listener_with_registry,
+    default_hud_lines,
 };
 pub use renderer::{
     DEFAULT_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY, MIN_OVERLAY_OPACITY, OVERLAY_BUFFER_HEIGHT,
     OVERLAY_BUFFER_WIDTH, compute_overlay_placement,
 };
 
-use renderer::{FlatlandOverlayRenderer, OverlayRenderParams, OverlayRenderer, RenderOutcome};
+use debug_font::{ATLAS_FORMAT, ATLAS_FORMAT_FEATURES};
+use renderer::{HudRenderer, OverlayRenderParams, RenderedFrameKey, sanitize_opacity_pct};
+use swapchain::{
+    AcquireOutcome, AcquiredSlot, RenderedSlot, SWAPCHAIN_FORMAT, SWAPCHAIN_FORMAT_FEATURES,
+    Swapchain,
+};
+use vulkan::VulkanDevice;
+
+/// Triple-buffered sysmem image count: one buffer displayed by Scenic, one in flight in a pending
+/// `Flatland::Present()`, and one free for the next render.
+const IMAGE_COUNT: usize = 3;
 
 /// Events processed by [`OverlayController`].
 #[derive(Debug, PartialEq)]
@@ -67,13 +93,13 @@ pub enum OverlayEvent {
     ReleaseFenceSignaled,
 }
 
-/// Whether Flatland commands were enqueued and the host must call `Flatland::Present`.
+/// Whether Flatland commands were enqueued and the host must call `Flatland::Present()`.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentNeeded {
     /// No Flatland commands were enqueued.
     No,
-    /// Flatland commands were enqueued; the host should call `Flatland::Present`.
+    /// Flatland commands were enqueued; the host should call `Flatland::Present()`.
     Yes,
 }
 
@@ -92,11 +118,83 @@ pub fn is_overlay_enabled(enable_debug_shortcut: bool, visual_debugging_level: u
     enable_debug_shortcut || visual_debugging_level > 0
 }
 
-pub(crate) trait OverlayRendererFactory {
+/// Connects to `fuchsia.ui.policy.DeviceListenerRegistry` and returns the background listener task
+/// forwarding `MediaButtonsEvent`s as [`OverlayEvent::MediaButtons`].
+pub fn spawn_media_buttons_listener(
+    sender: UnboundedSender<OverlayEvent>,
+) -> Option<fasync::Task<()>> {
+    let Ok(registry) = connect_to_protocol::<DeviceListenerRegistryMarker>() else {
+        warn!("fuchsia.ui.policy.DeviceListenerRegistry not available for diagnostic_overlay");
+        return None;
+    };
+    Some(spawn_media_buttons_listener_with_registry(registry, sender))
+}
+
+/// Registers a media-buttons listener on an explicit `registry` proxy and forwards incoming
+/// events to `sender`.
+pub fn spawn_media_buttons_listener_with_registry(
+    registry: DeviceListenerRegistryProxy,
+    sender: UnboundedSender<OverlayEvent>,
+) -> fasync::Task<()> {
+    fasync::Task::spawn(async move {
+        let (listener_client, mut listener_stream) = create_request_stream();
+        match registry.register_listener(listener_client).await {
+            Ok(()) => info!("Registered diagnostic_overlay media buttons listener."),
+            Err(e) => {
+                warn!("Failed to register diagnostic_overlay media buttons listener: {:?}", e);
+                return;
+            }
+        }
+        drop(registry);
+
+        while let Some(item) = listener_stream.next().await {
+            let request = match item {
+                Ok(request) => request,
+                Err(e) => {
+                    warn!("MediaButtonsListener stream error: {:?}", e);
+                    break;
+                }
+            };
+            if let MediaButtonsListenerRequest::OnEvent { mut event, responder } = request {
+                let _ = event.wake_lease.take();
+                let _ = responder.send();
+                if sender.unbounded_send(OverlayEvent::MediaButtons(event)).is_err() {
+                    break;
+                }
+            }
+        }
+    })
+}
+
+/// Outcome of a renderer frame update attempt.
+enum RenderOutcome {
+    /// Rendering completed (or was skipped because cached pixels were up to date);
+    /// `present_needed` indicates whether Flatland commands were enqueued and require a
+    /// `Flatland::Present()`.
+    Rendered { present_needed: PresentNeeded },
+    /// The next framebuffer's Scenic release fence has not signaled yet; caller should wait
+    /// asynchronously on `release_fence` and retry once signaled.
+    Deferred { release_fence: zx::Event },
+}
+
+/// Presenter abstraction implemented by [`FlatlandOverlayRenderer`] and test fakes.
+trait OverlayRenderer {
+    fn render_and_attach(
+        &mut self,
+        flatland: &ui_comp::FlatlandProxy,
+        params: &OverlayRenderParams<'_>,
+    ) -> Result<RenderOutcome, Error>;
+
+    fn release(self: Box<Self>, flatland: &ui_comp::FlatlandProxy) -> Result<(), Error>;
+}
+
+trait OverlayRendererFactory {
     fn create<'a>(
         &'a mut self,
         flatland: &'a ui_comp::FlatlandProxy,
         id_generator: &'a mut IdGenerator,
+        transform_id: ui_comp::TransformId,
+        layer_id: ui_comp::LayerId,
     ) -> LocalBoxFuture<'a, Result<Box<dyn OverlayRenderer>, Error>>;
 }
 
@@ -107,11 +205,349 @@ impl OverlayRendererFactory for VulkanRendererFactory {
         &'a mut self,
         flatland: &'a ui_comp::FlatlandProxy,
         id_generator: &'a mut IdGenerator,
+        transform_id: ui_comp::TransformId,
+        layer_id: ui_comp::LayerId,
     ) -> LocalBoxFuture<'a, Result<Box<dyn OverlayRenderer>, Error>> {
         Box::pin(async move {
-            let renderer = FlatlandOverlayRenderer::new(flatland, id_generator).await?;
+            let renderer =
+                FlatlandOverlayRenderer::new(flatland, id_generator, transform_id, layer_id)
+                    .await?;
             Ok(Box::new(renderer) as Box<dyn OverlayRenderer>)
         })
+    }
+}
+
+#[derive(Default)]
+struct LayerState {
+    layer_configured: bool,
+    last_dest_size: Option<(u32, u32)>,
+    last_translation: Option<(i32, i32)>,
+    last_applied_opacity: Option<u8>,
+    last_blend_is_opaque: Option<bool>,
+}
+
+impl LayerState {
+    fn apply(
+        &mut self,
+        flatland: &ui_comp::FlatlandProxy,
+        transform_id: &ui_comp::TransformId,
+        layer_id: &ui_comp::LayerId,
+        display_size: fmath::SizeU,
+        custom_origin: Option<(i32, i32)>,
+        opacity_pct: u8,
+    ) -> Result<PresentNeeded, Error> {
+        let (x, y, dest_w, dest_h) = compute_overlay_placement(display_size, custom_origin);
+
+        let is_opaque = opacity_pct >= 100;
+        let applied_opacity = f32::from(opacity_pct) / 100.0;
+        let mut layer_props = ui_comp::LayerProperties::default();
+        let mut update_layer_props = false;
+        if !self.layer_configured {
+            layer_props.composition_mode = Some(ui_comp::CompositionMode::Image);
+            update_layer_props = true;
+        }
+        if self.last_dest_size != Some((dest_w, dest_h)) {
+            layer_props.display_rect =
+                Some(fmath::RectU { x: 0, y: 0, width: dest_w, height: dest_h });
+            update_layer_props = true;
+        }
+        if self.last_applied_opacity != Some(opacity_pct) {
+            layer_props.opacity = Some(applied_opacity);
+            update_layer_props = true;
+        }
+        if self.last_blend_is_opaque != Some(is_opaque) {
+            layer_props.blend_mode = Some(if is_opaque {
+                ui_comp::BlendMode2::Replace
+            } else {
+                ui_comp::BlendMode2::StraightAlpha
+            });
+            update_layer_props = true;
+        }
+
+        let mut present_needed = PresentNeeded::No;
+        if update_layer_props {
+            flatland
+                .set_layer_properties(layer_id, &layer_props)
+                .context("set diagnostic overlay layer properties")?;
+            self.layer_configured = true;
+            self.last_dest_size = Some((dest_w, dest_h));
+            self.last_applied_opacity = Some(opacity_pct);
+            self.last_blend_is_opaque = Some(is_opaque);
+            present_needed = PresentNeeded::Yes;
+        }
+
+        if self.last_translation != Some((x, y)) {
+            flatland
+                .set_translation(transform_id, &fmath::Vec_ { x, y })
+                .context("set diagnostic overlay translation")?;
+            self.last_translation = Some((x, y));
+            present_needed = PresentNeeded::Yes;
+        }
+        Ok(present_needed)
+    }
+}
+
+fn create_flatland_images<const N: usize>(
+    flatland: &ui_comp::FlatlandProxy,
+    id_generator: &mut IdGenerator,
+    collection_import_token: &ui_comp::BufferCollectionImportToken,
+    width: u32,
+    height: u32,
+) -> Result<[ui_comp::ImageId; N], Error> {
+    let image_ids: [ui_comp::ImageId; N] =
+        std::array::from_fn(|_| ui_comp::ImageId { value: id_generator.next_content_id().value });
+    let image_props = ui_comp::ImageProperties {
+        size: Some(fmath::SizeU { width, height }),
+        ..Default::default()
+    };
+    for (idx, image_id) in image_ids.iter().enumerate() {
+        let create_res = (|| -> Result<(), Error> {
+            let import_token = duplicate_buffer_collection_import_token(collection_import_token)?;
+            flatland
+                .create_image2(image_id, import_token, idx as u32, &image_props)
+                .context("Flatland::CreateImage2")
+        })();
+        if let Err(e) = create_res {
+            for prev_id in &image_ids[..idx] {
+                let _ = flatland.release_image2(prev_id);
+            }
+            return Err(e);
+        }
+    }
+    Ok(image_ids)
+}
+
+fn release_flatland_images(
+    flatland: &ui_comp::FlatlandProxy,
+    image_ids: &[ui_comp::ImageId],
+) -> Result<(), Error> {
+    let mut first_err: Option<Error> = None;
+    for image_id in image_ids {
+        if let Err(e) =
+            flatland.release_image2(image_id).context("release diagnostic overlay image")
+        {
+            first_err.get_or_insert(e);
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Internal seam allowing [`FlatlandOverlayRenderer`] to be unit-tested without a live Vulkan ICD.
+trait OverlaySwapchain {
+    type Renderer;
+
+    fn acquire_next(&mut self) -> Result<AcquireOutcome, Error>;
+
+    fn render_frame(
+        &mut self,
+        renderer: &mut Self::Renderer,
+        slot: AcquiredSlot,
+        params: &OverlayRenderParams<'_>,
+    ) -> Result<RenderedSlot, Error>;
+}
+
+impl OverlaySwapchain for Swapchain<IMAGE_COUNT> {
+    type Renderer = HudRenderer;
+
+    fn acquire_next(&mut self) -> Result<AcquireOutcome, Error> {
+        Swapchain::acquire_next(self)
+    }
+
+    fn render_frame(
+        &mut self,
+        renderer: &mut HudRenderer,
+        slot: AcquiredSlot,
+        params: &OverlayRenderParams<'_>,
+    ) -> Result<RenderedSlot, Error> {
+        self.render_slot(slot, |ctx| renderer.draw_frame(ctx, params))
+    }
+}
+
+/// Presents the GPU-rendered diagnostic overlay onto a single Flatland2 layer by coordinating
+/// [`Swapchain`], [`HudRenderer`], and [`LayerState`].
+///
+/// # Drop Order Invariant
+///
+/// `swapchain` is declared before `renderer` so in-flight swapchain fences finish before
+/// [`crate::debug_font::DebugFont`] drops.
+struct FlatlandOverlayRenderer<S: OverlaySwapchain = Swapchain<IMAGE_COUNT>> {
+    swapchain: S,
+    renderer: S::Renderer,
+    image_ids: [ui_comp::ImageId; IMAGE_COUNT],
+    transform_id: ui_comp::TransformId,
+    layer_id: ui_comp::LayerId,
+    layer_state: LayerState,
+    last_rendered_frame: Option<(RenderedFrameKey, u8)>,
+}
+
+impl<S: OverlaySwapchain> OverlayRenderer for FlatlandOverlayRenderer<S> {
+    fn render_and_attach(
+        &mut self,
+        flatland: &ui_comp::FlatlandProxy,
+        params: &OverlayRenderParams<'_>,
+    ) -> Result<RenderOutcome, Error> {
+        FlatlandOverlayRenderer::render_and_attach(self, flatland, params)
+    }
+
+    fn release(self: Box<Self>, flatland: &ui_comp::FlatlandProxy) -> Result<(), Error> {
+        FlatlandOverlayRenderer::release(*self, flatland)
+    }
+}
+
+impl FlatlandOverlayRenderer<Swapchain<IMAGE_COUNT>> {
+    /// Initializes a Vulkan instance/device, allocates a triple-buffered sysmem2 swapchain shared
+    /// with Scenic, registers the Flatland2 images, and uploads the [`HudRenderer`] font atlas.
+    async fn new(
+        flatland: &ui_comp::FlatlandProxy,
+        id_generator: &mut IdGenerator,
+        transform_id: ui_comp::TransformId,
+        layer_id: ui_comp::LayerId,
+    ) -> Result<Self, Error> {
+        let _trace =
+            ftrace::async_enter!(ftrace::Id::new(), c"gfx", c"FlatlandOverlayRenderer::new");
+
+        let sysmem_allocator = connect_to_protocol::<fsysmem2::AllocatorMarker>()
+            .context("connect to fuchsia.sysmem2.Allocator")?;
+        let _ =
+            sysmem_allocator.set_debug_client_info(&fsysmem2::AllocatorSetDebugClientInfoRequest {
+                name: Some("diagnostic_overlay_vk".to_string()),
+                id: Some(fuchsia_runtime::process_self().koid()?.raw_koid()),
+                ..Default::default()
+            });
+        let (token_client, token_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        sysmem_allocator.allocate_shared_collection(
+            fsysmem2::AllocatorAllocateSharedCollectionRequest {
+                token_request: Some(token_server),
+                ..Default::default()
+            },
+        )?;
+
+        let mut token_proxy = token_client.into_proxy();
+        let vulkan_token = duplicate_buffer_collection_token(&mut token_proxy)
+            .await
+            .context("duplicate sysmem token for Vulkan")?;
+        let scenic_token = ClientEnd::<fsysmem2::BufferCollectionTokenMarker>::new(
+            token_proxy
+                .into_channel()
+                .map_err(|_| anyhow!("into_channel() failed"))?
+                .into_zx_channel(),
+        );
+
+        let import_export_tokens = BufferCollectionTokenPair::new();
+        let scenic_allocator = connect_to_protocol::<ui_comp::AllocatorMarker>()
+            .context("connect to fuchsia.ui.composition.Allocator")?;
+        scenic_allocator
+            .register_buffer_collection(ui_comp::RegisterBufferCollectionArgs {
+                export_token: Some(import_export_tokens.export_token),
+                buffer_collection_token2: Some(scenic_token),
+                ..Default::default()
+            })
+            .await
+            .context("register_buffer_collection() FIDL")?
+            .map_err(|e| anyhow!("register_buffer_collection() failed: {e:?}"))?;
+
+        const {
+            assert!(SWAPCHAIN_FORMAT.as_raw() == ATLAS_FORMAT.as_raw());
+        }
+        let vulkan = VulkanDevice::new(
+            c"diagnostic_overlay",
+            SWAPCHAIN_FORMAT,
+            SWAPCHAIN_FORMAT_FEATURES | ATLAS_FORMAT_FEATURES,
+        )
+        .context("initialize Vulkan device")?;
+        let swapchain = Swapchain::<IMAGE_COUNT>::new(
+            Rc::clone(&vulkan),
+            vulkan_token,
+            OVERLAY_BUFFER_WIDTH,
+            OVERLAY_BUFFER_HEIGHT,
+        )?;
+        let renderer = HudRenderer::new(vulkan)?;
+        let image_ids = create_flatland_images::<IMAGE_COUNT>(
+            flatland,
+            id_generator,
+            &import_export_tokens.import_token,
+            OVERLAY_BUFFER_WIDTH,
+            OVERLAY_BUFFER_HEIGHT,
+        )?;
+
+        Ok(Self {
+            swapchain,
+            renderer,
+            image_ids,
+            transform_id,
+            layer_id,
+            layer_state: LayerState::default(),
+            last_rendered_frame: None,
+        })
+    }
+}
+
+impl<S: OverlaySwapchain> FlatlandOverlayRenderer<S> {
+    /// Releases all Flatland2 `ImageId`s owned by this presenter so `Self` can be dropped when the
+    /// overlay is dismissed, freeing all sysmem VMOs and Vulkan resources.
+    ///
+    /// Live-session callers must also unbind the layer (via `Flatland::ResetLayer()`,
+    /// `Flatland::ResetLayerImage()`, or `Flatland::ReleaseLayer()`) before presenting so Scenic
+    /// releases the currently displayed buffer.
+    fn release(self, flatland: &ui_comp::FlatlandProxy) -> Result<(), Error> {
+        release_flatland_images(flatland, &self.image_ids)
+    }
+
+    /// Renders the overlay frame on the GPU into the next triple-buffered sysmem `vk::Image` via
+    /// [`Swapchain`] when the HUD content or opacity changes, and updates [`LayerState`] and
+    /// `SetLayerImage()` on `self.layer_id`.
+    fn render_and_attach(
+        &mut self,
+        flatland: &ui_comp::FlatlandProxy,
+        params: &OverlayRenderParams<'_>,
+    ) -> Result<RenderOutcome, Error> {
+        ftrace::duration!(c"gfx", c"FlatlandOverlayRenderer::render_and_attach");
+        let opacity_pct = sanitize_opacity_pct(params.opacity);
+        let current_frame = (RenderedFrameKey::from_params(params), opacity_pct);
+
+        if self.last_rendered_frame == Some(current_frame) {
+            let present_needed = self.layer_state.apply(
+                flatland,
+                &self.transform_id,
+                &self.layer_id,
+                params.display_size,
+                params.custom_origin,
+                opacity_pct,
+            )?;
+            return Ok(RenderOutcome::Rendered { present_needed });
+        }
+
+        let slot = match self.swapchain.acquire_next()? {
+            AcquireOutcome::Deferred { release_fence } => {
+                return Ok(RenderOutcome::Deferred { release_fence });
+            }
+            AcquireOutcome::Ready(slot) => slot,
+        };
+
+        let rendered = self.swapchain.render_frame(&mut self.renderer, slot, params)?;
+
+        let _ = self.layer_state.apply(
+            flatland,
+            &self.transform_id,
+            &self.layer_id,
+            params.display_size,
+            params.custom_origin,
+            opacity_pct,
+        )?;
+        flatland
+            .set_layer_image(
+                &self.layer_id,
+                &self.image_ids[rendered.slot_index],
+                Some(ui_comp::WaitFence::Basic(rendered.acquire_fence.into_handle())),
+                Some(ui_comp::SignalFence::Basic(rendered.release_fence.into_handle())),
+            )
+            .context("set diagnostic overlay layer image")?;
+        self.last_rendered_frame = Some(current_frame);
+        Ok(RenderOutcome::Rendered { present_needed: PresentNeeded::Yes })
     }
 }
 
@@ -259,7 +695,7 @@ impl OverlayController {
     /// overlay is currently visible.
     ///
     /// Returns `Ok(PresentNeeded::Yes)` if Flatland2 commands were enqueued on `flatland` and the
-    /// host should call `Flatland::Present`.
+    /// host should call `Flatland::Present()`.
     ///
     /// # Errors
     ///
@@ -283,11 +719,12 @@ impl OverlayController {
     }
 
     /// Processes an [`OverlayEvent`] and returns `Ok(PresentNeeded::Yes)` if Flatland2 commands
-    /// were enqueued on `flatland` so the caller should schedule a `Flatland::Present`.
+    /// were enqueued on `flatland` so the caller should schedule a `Flatland::Present()`.
     ///
     /// When `has_present_credit` is `false` (until present credits are deprecated in
     /// `b/549201450`), visible updates are marked dirty and `Ok(PresentNeeded::No)` is returned;
-    /// call [`OverlayController::flush_pending`] once `Flatland::OnNextFrameBegin` grants credits.
+    /// call [`OverlayController::flush_pending()`] once `Flatland::OnNextFrameBegin` grants
+    /// credits.
     ///
     /// # Errors
     ///
@@ -348,7 +785,7 @@ impl OverlayController {
     /// present credits (needed until present credits are deprecated in `b/549201450`).
     ///
     /// Returns `Ok(PresentNeeded::Yes)` if Flatland2 commands were enqueued on `flatland` so the
-    /// caller should schedule a `Flatland::Present`.
+    /// caller should schedule a `Flatland::Present()`.
     ///
     /// # Errors
     ///
@@ -367,7 +804,7 @@ impl OverlayController {
 
     /// Syncs overlay rendering and Flatland layer state when present credits are available, or
     /// marks the overlay dirty and returns `Ok(PresentNeeded::No)` to defer until
-    /// [`Self::flush_pending`].
+    /// [`Self::flush_pending()`].
     async fn request_sync_overlay(
         &mut self,
         flatland: &ui_comp::FlatlandProxy,
@@ -387,7 +824,7 @@ impl OverlayController {
 
     /// Synchronizes Vulkan rendering and Flatland2 layer commands with the current overlay state,
     /// returning `Ok(PresentNeeded::Yes)` when Flatland commands were enqueued and require a
-    /// `Flatland::Present`.
+    /// `Flatland::Present()`.
     async fn sync_overlay(
         &mut self,
         flatland: &ui_comp::FlatlandProxy,
@@ -416,7 +853,11 @@ impl OverlayController {
         }
 
         if self.renderer.is_none() && !self.renderer_init_failed {
-            match self.renderer_factory.create(flatland, id_generator).await {
+            match self
+                .renderer_factory
+                .create(flatland, id_generator, self.overlay_transform_id, self.overlay_layer_id)
+                .await
+            {
                 Ok(renderer) => self.renderer = Some(renderer),
                 Err(e) => {
                     warn!("Failed to initialize Flatland diagnostic overlay renderer: {:?}", e);
@@ -446,12 +887,7 @@ impl OverlayController {
             hud_generation: 0,
             hud_lines: &hud_lines,
         };
-        let render_outcome = match renderer.render_and_attach(
-            flatland,
-            &self.overlay_transform_id,
-            &self.overlay_layer_id,
-            &params,
-        ) {
+        let render_outcome = match renderer.render_and_attach(flatland, &params) {
             Ok(outcome) => outcome,
             Err(e) => {
                 // Treat per-frame render/submit failures as fatal for this renderer instance so the
@@ -509,23 +945,22 @@ impl OverlayController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::anyhow;
-    use fidl::endpoints::create_proxy_and_stream;
+    use fidl::endpoints::{create_proxy, create_proxy_and_stream};
+    use fidl_fuchsia_ui_policy::DeviceListenerRegistryRequest;
     use futures::channel::mpsc::{UnboundedReceiver, unbounded};
-    use futures::{FutureExt, StreamExt, TryStreamExt};
+    use futures::{FutureExt, TryStreamExt};
     use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::collections::VecDeque;
     use std::task::Poll;
 
-    /// Connects a `FlatlandProxy` via `FlatlandFactory::CreateFlatland` with
+    /// Connects a `FlatlandProxy` via `FlatlandFactory::CreateFlatland()` with
     /// `FlatlandConfig { use_flatland2: Some(true), ..Default::default() }`, verifying the
     /// Flatland2 session opt-in handshake while returning the server `FlatlandRequestStream`.
     async fn create_flatland2_proxy_and_stream()
     -> (ui_comp::FlatlandProxy, ui_comp::FlatlandRequestStream) {
         let (factory_proxy, mut factory_stream) =
             create_proxy_and_stream::<ui_comp::FlatlandFactoryMarker>();
-        let (flatland_proxy, flatland_server_end) =
-            fidl::endpoints::create_proxy::<ui_comp::FlatlandMarker>();
+        let (flatland_proxy, flatland_server_end) = create_proxy::<ui_comp::FlatlandMarker>();
         let (res, stream) = futures::join!(
             factory_proxy.create_flatland(
                 flatland_server_end,
@@ -561,6 +996,7 @@ mod tests {
     #[derive(Default)]
     struct FakeRendererState {
         create_calls: usize,
+        last_transform_id: Option<ui_comp::TransformId>,
         fail_create: bool,
         create_delay: Option<zx::BootDuration>,
         fail_render: bool,
@@ -579,12 +1015,15 @@ mod tests {
             &'a mut self,
             flatland: &'a ui_comp::FlatlandProxy,
             id_generator: &'a mut IdGenerator,
+            transform_id: ui_comp::TransformId,
+            layer_id: ui_comp::LayerId,
         ) -> LocalBoxFuture<'a, Result<Box<dyn OverlayRenderer>, Error>> {
             let state = self.state.clone();
             Box::pin(async move {
                 let delay = {
                     let mut st = state.borrow_mut();
                     st.create_calls += 1;
+                    st.last_transform_id = Some(transform_id);
                     if st.fail_create {
                         return Err(anyhow!("simulated renderer init failure"));
                     }
@@ -601,7 +1040,7 @@ mod tests {
                     0,
                     &ui_comp::ImageProperties::default(),
                 )?;
-                Ok(Box::new(FakeRenderer { state: state.clone(), image_id })
+                Ok(Box::new(FakeRenderer { state: state.clone(), image_id, layer_id })
                     as Box<dyn OverlayRenderer>)
             })
         }
@@ -610,14 +1049,13 @@ mod tests {
     struct FakeRenderer {
         state: Rc<RefCell<FakeRendererState>>,
         image_id: ui_comp::ImageId,
+        layer_id: ui_comp::LayerId,
     }
 
     impl OverlayRenderer for FakeRenderer {
         fn render_and_attach(
             &mut self,
             flatland: &ui_comp::FlatlandProxy,
-            _overlay_transform_id: &ui_comp::TransformId,
-            overlay_layer_id: &ui_comp::LayerId,
             params: &OverlayRenderParams<'_>,
         ) -> Result<RenderOutcome, Error> {
             let mut st = self.state.borrow_mut();
@@ -638,13 +1076,13 @@ mod tests {
                 st.deferred_fence = None;
             }
             flatland.set_layer_properties(
-                overlay_layer_id,
+                &self.layer_id,
                 &ui_comp::LayerProperties {
                     composition_mode: Some(ui_comp::CompositionMode::Image),
                     ..Default::default()
                 },
             )?;
-            flatland.set_layer_image(overlay_layer_id, &self.image_id, None, None)?;
+            flatland.set_layer_image(&self.layer_id, &self.image_id, None, None)?;
             Ok(RenderOutcome::Rendered { present_needed: PresentNeeded::Yes })
         }
 
@@ -801,6 +1239,301 @@ mod tests {
         assert!(is_overlay_enabled(true, 0));
         assert!(is_overlay_enabled(false, 1));
         assert!(is_overlay_enabled(true, 2));
+    }
+
+    #[fuchsia::test]
+    async fn test_create_and_release_flatland_images() {
+        let (flatland, mut stream) = create_proxy_and_stream::<ui_comp::FlatlandMarker>();
+        let mut id_gen = IdGenerator::new();
+        let (token_a, _token_b) = zx::EventPair::create();
+        let import_token = ui_comp::BufferCollectionImportToken { value: token_a };
+
+        let image_ids = create_flatland_images::<IMAGE_COUNT>(
+            &flatland,
+            &mut id_gen,
+            &import_token,
+            OVERLAY_BUFFER_WIDTH,
+            OVERLAY_BUFFER_HEIGHT,
+        )
+        .expect("create_flatland_images");
+
+        for (expected_vmo_idx, expected_id) in image_ids.iter().enumerate() {
+            let Some(ui_comp::FlatlandRequest::CreateImage2 {
+                image_id,
+                vmo_index,
+                properties,
+                ..
+            }) = stream.try_next().await.expect("CreateImage2")
+            else {
+                panic!("Expected CreateImage2");
+            };
+            assert_eq!(image_id, *expected_id);
+            assert_eq!(vmo_index, expected_vmo_idx as u32);
+            assert_eq!(
+                properties.size,
+                Some(fmath::SizeU { width: OVERLAY_BUFFER_WIDTH, height: OVERLAY_BUFFER_HEIGHT })
+            );
+        }
+
+        release_flatland_images(&flatland, &image_ids).expect("release_flatland_images");
+        for expected_id in &image_ids {
+            let Some(ui_comp::FlatlandRequest::ReleaseImage2 { image_id, .. }) =
+                stream.try_next().await.expect("ReleaseImage2")
+            else {
+                panic!("Expected ReleaseImage2");
+            };
+            assert_eq!(image_id, *expected_id);
+        }
+
+        // Token without `DUPLICATE` right fails cleanly.
+        let (no_dup_token, _peer) = zx::EventPair::create();
+        let no_dup_token = no_dup_token.replace_handle(zx::Rights::WAIT).unwrap();
+        let bad_import = ui_comp::BufferCollectionImportToken { value: no_dup_token };
+        assert!(
+            create_flatland_images::<IMAGE_COUNT>(
+                &flatland,
+                &mut id_gen,
+                &bad_import,
+                OVERLAY_BUFFER_WIDTH,
+                OVERLAY_BUFFER_HEIGHT,
+            )
+            .is_err()
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_layer_state_flatland2_properties_and_placement_state_machine() {
+        let (flatland, mut stream) = create_proxy_and_stream::<ui_comp::FlatlandMarker>();
+        let transform_id = ui_comp::TransformId { value: 2 };
+        let layer_id = ui_comp::LayerId { value: 3 };
+        let mut layer_state = LayerState::default();
+
+        // Initial `apply()` sets `composition_mode`, `display_rect`, `opacity`,
+        // `BlendMode2::Replace`, and `SetTranslation()`.
+        assert_eq!(
+            layer_state
+                .apply(
+                    &flatland,
+                    &transform_id,
+                    &layer_id,
+                    fmath::SizeU { width: 480, height: 800 },
+                    None,
+                    100,
+                )
+                .unwrap(),
+            PresentNeeded::Yes,
+        );
+        let Some(ui_comp::FlatlandRequest::SetLayerProperties {
+            layer_id: req_layer,
+            properties,
+            ..
+        }) = stream.try_next().await.expect("initial SetLayerProperties")
+        else {
+            panic!("Expected SetLayerProperties");
+        };
+        assert_eq!(req_layer, layer_id);
+        assert_eq!(properties.composition_mode, Some(ui_comp::CompositionMode::Image));
+        assert_eq!(
+            properties.display_rect,
+            Some(fmath::RectU { x: 0, y: 0, width: 420, height: 241 })
+        );
+        assert_eq!(properties.opacity, Some(1.0));
+        assert_eq!(properties.blend_mode, Some(ui_comp::BlendMode2::Replace));
+
+        let Some(ui_comp::FlatlandRequest::SetTranslation {
+            transform_id: req_transform,
+            translation,
+            ..
+        }) = stream.try_next().await.expect("initial SetTranslation")
+        else {
+            panic!("Expected SetTranslation");
+        };
+        assert_eq!(req_transform, transform_id);
+        assert_eq!(translation, fmath::Vec_ { x: 30, y: 66 });
+
+        // Unchanged inputs deduplicate to `PresentNeeded::No` with zero FIDL commands emitted.
+        assert_eq!(
+            layer_state
+                .apply(
+                    &flatland,
+                    &transform_id,
+                    &layer_id,
+                    fmath::SizeU { width: 480, height: 800 },
+                    None,
+                    100,
+                )
+                .unwrap(),
+            PresentNeeded::No,
+        );
+        assert!(stream.next().now_or_never().is_none());
+
+        // Dropping opacity below 100% transitions `blend_mode` to `StraightAlpha` without
+        // re-sending `composition_mode`, `display_rect`, or `SetTranslation()`.
+        assert_eq!(
+            layer_state
+                .apply(
+                    &flatland,
+                    &transform_id,
+                    &layer_id,
+                    fmath::SizeU { width: 480, height: 800 },
+                    None,
+                    60,
+                )
+                .unwrap(),
+            PresentNeeded::Yes,
+        );
+        let Some(ui_comp::FlatlandRequest::SetLayerProperties { properties, .. }) =
+            stream.try_next().await.expect("translucent SetLayerProperties")
+        else {
+            panic!("Expected SetLayerProperties");
+        };
+        assert_eq!(properties.composition_mode, None);
+        assert_eq!(properties.display_rect, None);
+        assert_eq!(properties.opacity, Some(0.60));
+        assert_eq!(properties.blend_mode, Some(ui_comp::BlendMode2::StraightAlpha));
+        assert!(stream.next().now_or_never().is_none());
+
+        // Subsequent translucent opacity change omits redundant `blend_mode`.
+        assert_eq!(
+            layer_state
+                .apply(
+                    &flatland,
+                    &transform_id,
+                    &layer_id,
+                    fmath::SizeU { width: 480, height: 800 },
+                    None,
+                    40,
+                )
+                .unwrap(),
+            PresentNeeded::Yes,
+        );
+        let Some(ui_comp::FlatlandRequest::SetLayerProperties { properties, .. }) =
+            stream.try_next().await.expect("second translucent SetLayerProperties")
+        else {
+            panic!("Expected SetLayerProperties");
+        };
+        assert_eq!(properties.opacity, Some(0.40));
+        assert_eq!(properties.blend_mode, None);
+        assert!(stream.next().now_or_never().is_none());
+
+        // Returning to 100% opacity transitions `blend_mode` back to `Replace`.
+        assert_eq!(
+            layer_state
+                .apply(
+                    &flatland,
+                    &transform_id,
+                    &layer_id,
+                    fmath::SizeU { width: 480, height: 800 },
+                    None,
+                    100,
+                )
+                .unwrap(),
+            PresentNeeded::Yes,
+        );
+        let Some(ui_comp::FlatlandRequest::SetLayerProperties { properties, .. }) =
+            stream.try_next().await.expect("opaque SetLayerProperties")
+        else {
+            panic!("Expected SetLayerProperties");
+        };
+        assert_eq!(properties.opacity, Some(1.0));
+        assert_eq!(properties.blend_mode, Some(ui_comp::BlendMode2::Replace));
+        assert!(stream.next().now_or_never().is_none());
+
+        // Display resize updates `display_rect` and `SetTranslation()` only.
+        assert_eq!(
+            layer_state
+                .apply(
+                    &flatland,
+                    &transform_id,
+                    &layer_id,
+                    fmath::SizeU { width: 800, height: 480 },
+                    None,
+                    100,
+                )
+                .unwrap(),
+            PresentNeeded::Yes,
+        );
+        let Some(ui_comp::FlatlandRequest::SetLayerProperties { properties, .. }) =
+            stream.try_next().await.expect("resize SetLayerProperties")
+        else {
+            panic!("Expected SetLayerProperties");
+        };
+        assert_eq!(properties.composition_mode, None);
+        assert_eq!(
+            properties.display_rect,
+            Some(fmath::RectU { x: 0, y: 0, width: 700, height: 402 })
+        );
+        assert_eq!(properties.opacity, None);
+        assert_eq!(properties.blend_mode, None);
+
+        let Some(ui_comp::FlatlandRequest::SetTranslation { translation, .. }) =
+            stream.try_next().await.expect("resize SetTranslation")
+        else {
+            panic!("Expected SetTranslation");
+        };
+        assert_eq!(translation, fmath::Vec_ { x: 50, y: 39 });
+
+        // Changing `custom_origin` without resizing emits `SetTranslation()` only.
+        assert_eq!(
+            layer_state
+                .apply(
+                    &flatland,
+                    &transform_id,
+                    &layer_id,
+                    fmath::SizeU { width: 800, height: 480 },
+                    Some((12, 34)),
+                    100,
+                )
+                .unwrap(),
+            PresentNeeded::Yes,
+        );
+        let Some(ui_comp::FlatlandRequest::SetTranslation { translation, .. }) =
+            stream.try_next().await.expect("custom_origin SetTranslation")
+        else {
+            panic!("Expected SetTranslation");
+        };
+        assert_eq!(translation, fmath::Vec_ { x: 12, y: 34 });
+        assert!(stream.next().now_or_never().is_none());
+
+        // Channel write error on `set_layer_properties()` or `set_translation()` preserves
+        // previously committed `LayerState`.
+        let (bad_client, _bad_server) = create_endpoints::<ui_comp::FlatlandMarker>();
+        let no_write_channel = bad_client.into_channel().replace_handle(zx::Rights::WAIT).unwrap();
+        let failing_flatland =
+            ui_comp::FlatlandProxy::new(fasync::Channel::from_channel(no_write_channel));
+        assert!(
+            layer_state
+                .apply(
+                    &failing_flatland,
+                    &transform_id,
+                    &layer_id,
+                    fmath::SizeU { width: 1024, height: 768 },
+                    Some((0, 0)),
+                    50,
+                )
+                .is_err()
+        );
+        assert_eq!(layer_state.last_dest_size, Some((700, 402)));
+        assert_eq!(layer_state.last_translation, Some((12, 34)));
+        assert_eq!(layer_state.last_applied_opacity, Some(100));
+        assert_eq!(layer_state.last_blend_is_opaque, Some(true));
+
+        // Second `apply()` with unchanged `display_size` (`800x480`) and `opacity_pct` (`100`)
+        // skips `set_layer_properties()` and fails directly on `set_translation()`, leaving
+        // `last_translation` at `Some((12, 34))`.
+        assert!(
+            layer_state
+                .apply(
+                    &failing_flatland,
+                    &transform_id,
+                    &layer_id,
+                    fmath::SizeU { width: 800, height: 480 },
+                    Some((0, 0)),
+                    100,
+                )
+                .is_err()
+        );
+        assert_eq!(layer_state.last_translation, Some((12, 34)));
     }
 
     #[fuchsia::test]
@@ -967,7 +1700,7 @@ mod tests {
         assert!(stream.try_next().now_or_never().is_none());
 
         // 2. Three presses without present credit defer rendering (`PresentNeeded::No`), then
-        // flush once `flush_pending` is called, and a second `flush_pending()` is a clean no-op.
+        // flush once `flush_pending()` is called, and a second `flush_pending()` is a clean no-op.
         assert_eq!(
             press_chords(&mut controller, &flatland, &mut id_gen, false, 3).await,
             PresentNeeded::No
@@ -977,6 +1710,7 @@ mod tests {
             PresentNeeded::Yes
         );
         assert_eq!(state.borrow().create_calls, 1);
+        assert_eq!(state.borrow().last_transform_id, Some(controller.overlay_transform_id()));
         assert_eq!(state.borrow().render_calls, 1);
         assert_flatland2_image_attach(&mut stream, 2).await;
 
@@ -1009,8 +1743,8 @@ mod tests {
         let _ = stream.try_next().await.expect("SetLayerProperties on resize");
         let _ = stream.try_next().await.expect("SetLayerImage on resize");
 
-        // 4. Power dismiss with `has_present_credit = false` after attach defers `ResetLayer` and
-        // `ReleaseImage2` until `flush_pending()`.
+        // 4. Power dismiss with `has_present_credit = false` after attach defers `ResetLayer()` and
+        // `ReleaseImage2()` until `flush_pending()`.
         assert_eq!(
             press_power(&mut controller, &flatland, &mut id_gen, false).await,
             PresentNeeded::No
@@ -1098,7 +1832,7 @@ mod tests {
         assert_eq!(state.borrow().render_calls, 2);
         assert_flatland2_image_attach(&mut stream, 2).await;
 
-        // Hiding after attach sends `ResetLayer` then `ReleaseImage2` (via `renderer.release()`).
+        // Hiding after attach sends `ResetLayer()` then `ReleaseImage2()` (via `renderer.release()`).
         assert_eq!(
             press_power(&mut controller, &flatland, &mut id_gen, true).await,
             PresentNeeded::Yes
@@ -1311,7 +2045,7 @@ mod tests {
         let _ = stream.try_next().await.expect("SetLayerImage on resize");
 
         // Simulate a render error: controller drops the broken renderer, latches
-        // `renderer_init_failed`, emits `ResetLayer` + `ReleaseImage2`, and returns
+        // `renderer_init_failed`, emits `ResetLayer()` + `ReleaseImage2()`, and returns
         // `PresentNeeded::Yes`.
         state.borrow_mut().fail_render = true;
         assert_eq!(
@@ -1331,7 +2065,7 @@ mod tests {
         assert_eq!(state.borrow().release_calls, 1);
         assert_flatland2_layer_teardown(&mut stream, 2).await;
 
-        // Hide and re-show creates a new renderer and attaches cleanly without `AddChild`.
+        // Hide and re-show creates a new renderer and attaches cleanly without `AddChild()`.
         state.borrow_mut().fail_render = false;
         assert_eq!(
             press_power(&mut controller, &flatland, &mut id_gen, true).await,
@@ -1342,7 +2076,408 @@ mod tests {
             PresentNeeded::Yes
         );
         assert_eq!(state.borrow().create_calls, 2);
+        assert_eq!(state.borrow().last_transform_id, Some(controller.overlay_transform_id()));
         assert!(controller.renderer.is_some());
         assert_flatland2_image_attach(&mut stream, 2).await;
+    }
+
+    struct FakeSwapchainEntry {
+        outcome: AcquireOutcome,
+        acquire_fence: Option<zx::Event>,
+        release_fence: Option<zx::Event>,
+        fail_render: bool,
+    }
+
+    struct FakeOverlaySwapchain {
+        entries: VecDeque<FakeSwapchainEntry>,
+        render_calls: usize,
+    }
+
+    impl OverlaySwapchain for FakeOverlaySwapchain {
+        type Renderer = ();
+
+        fn acquire_next(&mut self) -> Result<AcquireOutcome, Error> {
+            let entry = self.entries.front().ok_or_else(|| anyhow!("no fake swapchain entry"))?;
+            match &entry.outcome {
+                AcquireOutcome::Ready(slot) => {
+                    Ok(AcquireOutcome::Ready(AcquiredSlot::new_for_testing(slot.index())))
+                }
+                AcquireOutcome::Deferred { release_fence } => {
+                    let dup = release_fence.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
+                    self.entries.pop_front();
+                    Ok(AcquireOutcome::Deferred { release_fence: dup })
+                }
+            }
+        }
+
+        fn render_frame(
+            &mut self,
+            _renderer: &mut (),
+            slot: AcquiredSlot,
+            _params: &OverlayRenderParams<'_>,
+        ) -> Result<RenderedSlot, Error> {
+            self.render_calls += 1;
+            let entry =
+                self.entries.pop_front().ok_or_else(|| anyhow!("no fake swapchain entry"))?;
+            if entry.fail_render {
+                return Err(anyhow!("simulated render_frame failure"));
+            }
+            Ok(RenderedSlot {
+                slot_index: slot.index(),
+                acquire_fence: entry.acquire_fence.expect("acquire_fence"),
+                release_fence: entry.release_fence.expect("release_fence"),
+            })
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_flatland_overlay_renderer_render_and_attach_and_release() {
+        let (flatland, mut stream) = create_proxy_and_stream::<ui_comp::FlatlandMarker>();
+        let image_ids = [
+            ui_comp::ImageId { value: 10 },
+            ui_comp::ImageId { value: 11 },
+            ui_comp::ImageId { value: 12 },
+        ];
+        let transform_id = ui_comp::TransformId { value: 20 };
+        let layer_id = ui_comp::LayerId { value: 30 };
+
+        let acq0 = zx::Event::create();
+        let acq0_koid = acq0.koid().unwrap();
+        let rel0 = zx::Event::create();
+        let rel0_koid = rel0.koid().unwrap();
+
+        let acq_op = zx::Event::create();
+        let acq_op_koid = acq_op.koid().unwrap();
+        let rel_op = zx::Event::create();
+        let rel_op_koid = rel_op.koid().unwrap();
+
+        let acq_fail_attach = zx::Event::create();
+        let rel_fail_attach = zx::Event::create();
+
+        let acq1 = zx::Event::create();
+        let acq1_koid = acq1.koid().unwrap();
+        let rel1 = zx::Event::create();
+        let rel1_koid = rel1.koid().unwrap();
+
+        let deferred_fence = zx::Event::create();
+        let deferred_koid = deferred_fence.koid().unwrap();
+
+        let mut entries = VecDeque::new();
+        entries.push_back(FakeSwapchainEntry {
+            outcome: AcquireOutcome::Ready(AcquiredSlot::new_for_testing(1)),
+            acquire_fence: Some(acq0),
+            release_fence: Some(rel0),
+            fail_render: false,
+        });
+        entries.push_back(FakeSwapchainEntry {
+            outcome: AcquireOutcome::Ready(AcquiredSlot::new_for_testing(0)),
+            acquire_fence: Some(acq_op),
+            release_fence: Some(rel_op),
+            fail_render: false,
+        });
+        entries.push_back(FakeSwapchainEntry {
+            outcome: AcquireOutcome::Deferred { release_fence: deferred_fence },
+            acquire_fence: None,
+            release_fence: None,
+            fail_render: false,
+        });
+        entries.push_back(FakeSwapchainEntry {
+            outcome: AcquireOutcome::Ready(AcquiredSlot::new_for_testing(2)),
+            acquire_fence: None,
+            release_fence: None,
+            fail_render: true,
+        });
+        entries.push_back(FakeSwapchainEntry {
+            outcome: AcquireOutcome::Ready(AcquiredSlot::new_for_testing(2)),
+            acquire_fence: Some(acq_fail_attach),
+            release_fence: Some(rel_fail_attach),
+            fail_render: false,
+        });
+        entries.push_back(FakeSwapchainEntry {
+            outcome: AcquireOutcome::Ready(AcquiredSlot::new_for_testing(2)),
+            acquire_fence: Some(acq1),
+            release_fence: Some(rel1),
+            fail_render: false,
+        });
+
+        let mut presenter = FlatlandOverlayRenderer {
+            swapchain: FakeOverlaySwapchain { entries, render_calls: 0 },
+            renderer: (),
+            image_ids,
+            transform_id,
+            layer_id,
+            layer_state: LayerState::default(),
+            last_rendered_frame: None,
+        };
+
+        let hud_lines = default_hud_lines();
+        let params = OverlayRenderParams {
+            display_size: fmath::SizeU { width: 480, height: 800 },
+            custom_origin: None,
+            mode: OverlayDisplayMode::DiagnosticsIdle,
+            confirm_close: false,
+            opacity: 1.0,
+            hud_generation: 1,
+            hud_lines: &hud_lines,
+        };
+
+        // 1. Initial `OverlayRenderer::render_and_attach()` renders into slot 1, configures
+        // `LayerState`, and calls `SetLayerImage()` with `image_ids[1]` and the expected
+        // wait/signal fence koids.
+        let RenderOutcome::Rendered { present_needed } =
+            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &params).unwrap()
+        else {
+            panic!("Expected Rendered on initial frame");
+        };
+        assert_eq!(present_needed, PresentNeeded::Yes);
+        assert_eq!(presenter.swapchain.render_calls, 1);
+
+        let Some(ui_comp::FlatlandRequest::SetLayerProperties { layer_id: req_layer, .. }) =
+            stream.try_next().await.expect("SetLayerProperties")
+        else {
+            panic!("Expected SetLayerProperties");
+        };
+        assert_eq!(req_layer, layer_id);
+        let Some(ui_comp::FlatlandRequest::SetTranslation { transform_id: req_transform, .. }) =
+            stream.try_next().await.expect("SetTranslation")
+        else {
+            panic!("Expected SetTranslation");
+        };
+        assert_eq!(req_transform, transform_id);
+        let Some(ui_comp::FlatlandRequest::SetLayerImage {
+            layer_id: img_layer,
+            image_id,
+            acquire_fence,
+            release_fence,
+            ..
+        }) = stream.try_next().await.expect("SetLayerImage")
+        else {
+            panic!("Expected SetLayerImage");
+        };
+        assert_eq!(img_layer, layer_id);
+        assert_eq!(image_id, image_ids[1]);
+        let Some(ui_comp::WaitFence::Basic(wait_handle)) = acquire_fence.as_deref() else {
+            panic!("Expected WaitFence::Basic");
+        };
+        assert_eq!(wait_handle.koid().unwrap(), acq0_koid);
+        let Some(ui_comp::SignalFence::Basic(sig_handle)) = release_fence.as_deref() else {
+            panic!("Expected SignalFence::Basic");
+        };
+        assert_eq!(sig_handle.koid().unwrap(), rel0_koid);
+        assert!(stream.next().now_or_never().is_none());
+
+        // 2. Placement-only skip and opacity updates:
+        //    a) Unchanged content and placement returns `PresentNeeded::No` with zero FIDL calls.
+        let RenderOutcome::Rendered { present_needed } =
+            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &params).unwrap()
+        else {
+            panic!("Expected Rendered on unchanged frame");
+        };
+        assert_eq!(present_needed, PresentNeeded::No);
+        assert_eq!(presenter.swapchain.render_calls, 1);
+        assert!(stream.next().now_or_never().is_none());
+
+        //    b) Resize or origin change with unchanged content skips swapchain rendering (no
+        //       `SetLayerImage()`) and returns `PresentNeeded::Yes`.
+        let resized_params = OverlayRenderParams {
+            display_size: fmath::SizeU { width: 800, height: 480 },
+            custom_origin: Some((15, 25)),
+            ..params
+        };
+        let RenderOutcome::Rendered { present_needed } =
+            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &resized_params).unwrap()
+        else {
+            panic!("Expected Rendered on placement-only update");
+        };
+        assert_eq!(present_needed, PresentNeeded::Yes);
+        assert_eq!(presenter.swapchain.render_calls, 1);
+        let Some(ui_comp::FlatlandRequest::SetLayerProperties { .. }) =
+            stream.try_next().await.expect("resize SetLayerProperties")
+        else {
+            panic!("Expected SetLayerProperties on resize");
+        };
+        let Some(ui_comp::FlatlandRequest::SetTranslation { translation, .. }) =
+            stream.try_next().await.expect("origin SetTranslation")
+        else {
+            panic!("Expected SetTranslation on origin change");
+        };
+        assert_eq!(translation, fmath::Vec_ { x: 15, y: 25 });
+        assert!(
+            stream.next().now_or_never().is_none(),
+            "placement-only update must not call SetLayerImage()"
+        );
+
+        //    c) Changing `opacity` from `1.0` to `0.55` at unchanged `hud_generation` triggers a
+        //       new swapchain render (for the HUD slider), updates `SetLayerProperties` with
+        //       `opacity: Some(0.55)` and `BlendMode2::StraightAlpha`, and attaches slot 0.
+        let opacity_params = OverlayRenderParams { opacity: 0.55, ..resized_params };
+        let RenderOutcome::Rendered { present_needed } =
+            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &opacity_params).unwrap()
+        else {
+            panic!("Expected Rendered on opacity change");
+        };
+        assert_eq!(present_needed, PresentNeeded::Yes);
+        assert_eq!(presenter.swapchain.render_calls, 2);
+        let Some(ui_comp::FlatlandRequest::SetLayerProperties { properties, .. }) =
+            stream.try_next().await.expect("opacity SetLayerProperties")
+        else {
+            panic!("Expected SetLayerProperties on opacity change");
+        };
+        assert_eq!(properties.opacity, Some(0.55));
+        assert_eq!(properties.blend_mode, Some(ui_comp::BlendMode2::StraightAlpha));
+        let Some(ui_comp::FlatlandRequest::SetLayerImage {
+            image_id,
+            acquire_fence,
+            release_fence,
+            ..
+        }) = stream.try_next().await.expect("opacity SetLayerImage")
+        else {
+            panic!("Expected SetLayerImage on opacity change");
+        };
+        assert_eq!(image_id, image_ids[0]);
+        let Some(ui_comp::WaitFence::Basic(wait_handle)) = acquire_fence.as_deref() else {
+            panic!("Expected WaitFence::Basic");
+        };
+        assert_eq!(wait_handle.koid().unwrap(), acq_op_koid);
+        let Some(ui_comp::SignalFence::Basic(sig_handle)) = release_fence.as_deref() else {
+            panic!("Expected SignalFence::Basic");
+        };
+        assert_eq!(sig_handle.koid().unwrap(), rel_op_koid);
+        assert!(stream.next().now_or_never().is_none());
+
+        //    d) Passing `opacity: 0.554` (`55%` after rounding) skips rendering and emits zero FIDL
+        //       calls.
+        let rounded_same_opacity_params = OverlayRenderParams { opacity: 0.554, ..resized_params };
+        let RenderOutcome::Rendered { present_needed } = OverlayRenderer::render_and_attach(
+            &mut presenter,
+            &flatland,
+            &rounded_same_opacity_params,
+        )
+        .unwrap() else {
+            panic!("Expected Rendered on rounded-identical opacity");
+        };
+        assert_eq!(present_needed, PresentNeeded::No);
+        assert_eq!(presenter.swapchain.render_calls, 2);
+        assert!(stream.next().now_or_never().is_none());
+
+        // 3. `AcquireOutcome::Deferred`, `render_frame()` failure, and `set_layer_image()` channel
+        // failure all leave `last_rendered_frame` unchanged so a subsequent retry still renders.
+        let prev_rendered_frame = presenter.last_rendered_frame;
+        let updated_content_params = OverlayRenderParams { hud_generation: 2, ..opacity_params };
+        let RenderOutcome::Deferred { release_fence } =
+            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &updated_content_params)
+                .unwrap()
+        else {
+            panic!("Expected Deferred when swapchain returns Deferred");
+        };
+        assert_eq!(release_fence.koid().unwrap(), deferred_koid);
+        assert_eq!(presenter.last_rendered_frame, prev_rendered_frame);
+        assert_eq!(presenter.swapchain.render_calls, 2);
+        assert!(stream.next().now_or_never().is_none());
+
+        assert!(
+            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &updated_content_params)
+                .is_err()
+        );
+        assert_eq!(presenter.swapchain.render_calls, 3);
+        assert_eq!(presenter.last_rendered_frame, prev_rendered_frame);
+        assert!(stream.next().now_or_never().is_none());
+
+        let (bad_client, _bad_server) = create_endpoints::<ui_comp::FlatlandMarker>();
+        let no_write_channel = bad_client.into_channel().replace_handle(zx::Rights::WAIT).unwrap();
+        let failing_flatland =
+            ui_comp::FlatlandProxy::new(fasync::Channel::from_channel(no_write_channel));
+        assert!(
+            OverlayRenderer::render_and_attach(
+                &mut presenter,
+                &failing_flatland,
+                &updated_content_params,
+            )
+            .is_err()
+        );
+        assert_eq!(presenter.swapchain.render_calls, 4);
+        assert_eq!(presenter.last_rendered_frame, prev_rendered_frame);
+
+        // 4. Retrying the content update with unchanged `LayerState` renders into slot 2, calls
+        // `SetLayerImage()` only (no redundant `SetLayerProperties()` or `SetTranslation()`), and
+        // returns `PresentNeeded::Yes`.
+        let RenderOutcome::Rendered { present_needed } =
+            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &updated_content_params)
+                .unwrap()
+        else {
+            panic!("Expected Rendered after Deferred and transient errors clear");
+        };
+        assert_eq!(present_needed, PresentNeeded::Yes);
+        assert_eq!(presenter.swapchain.render_calls, 5);
+        let Some(ui_comp::FlatlandRequest::SetLayerImage {
+            image_id,
+            acquire_fence,
+            release_fence,
+            ..
+        }) = stream.try_next().await.expect("SetLayerImage on content update")
+        else {
+            panic!("Expected SetLayerImage on content update");
+        };
+        assert_eq!(image_id, image_ids[2]);
+        let Some(ui_comp::WaitFence::Basic(wait_handle)) = acquire_fence.as_deref() else {
+            panic!("Expected WaitFence::Basic");
+        };
+        assert_eq!(wait_handle.koid().unwrap(), acq1_koid);
+        let Some(ui_comp::SignalFence::Basic(sig_handle)) = release_fence.as_deref() else {
+            panic!("Expected SignalFence::Basic");
+        };
+        assert_eq!(sig_handle.koid().unwrap(), rel1_koid);
+        assert!(stream.next().now_or_never().is_none());
+
+        // 5. `OverlayRenderer::release(Box::new(presenter), &flatland)` emits `ReleaseImage2` for
+        // every image ID, and fails on an unwritable channel.
+        OverlayRenderer::release(Box::new(presenter), &flatland).expect("release presenter images");
+        for expected_id in &image_ids {
+            let Some(ui_comp::FlatlandRequest::ReleaseImage2 { image_id, .. }) =
+                stream.try_next().await.expect("ReleaseImage2")
+            else {
+                panic!("Expected ReleaseImage2");
+            };
+            assert_eq!(image_id, *expected_id);
+        }
+
+        let failing_presenter = FlatlandOverlayRenderer {
+            swapchain: FakeOverlaySwapchain { entries: VecDeque::new(), render_calls: 0 },
+            renderer: (),
+            image_ids,
+            transform_id,
+            layer_id,
+            layer_state: LayerState::default(),
+            last_rendered_frame: None,
+        };
+        assert!(OverlayRenderer::release(Box::new(failing_presenter), &failing_flatland).is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_media_buttons_listener_forwards_events() {
+        let (registry_proxy, mut registry_stream) =
+            create_proxy_and_stream::<DeviceListenerRegistryMarker>();
+        let (sender, mut receiver) = unbounded();
+        let _task = spawn_media_buttons_listener_with_registry(registry_proxy, sender);
+
+        let Some(DeviceListenerRegistryRequest::RegisterListener { listener, responder }) =
+            registry_stream.try_next().await.expect("register request")
+        else {
+            panic!("Expected RegisterListener request");
+        };
+        responder.send().expect("ack register");
+
+        let listener_proxy = listener.into_proxy();
+        let (lease_a, _lease_b) = fidl::EventPair::create();
+        let mut event = press_event();
+        event.wake_lease = Some(lease_a);
+        listener_proxy.on_event(event).await.expect("send media button event");
+
+        let Some(OverlayEvent::MediaButtons(ev)) = receiver.next().await else {
+            panic!("Expected OverlayEvent::MediaButtons");
+        };
+        assert_eq!(ev.volume_up, Some(true));
+        assert_eq!(ev.volume_down, Some(true));
+        assert!(ev.wake_lease.is_none());
     }
 }

@@ -12,15 +12,23 @@
 //! `VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL`, requiring zero shaders, zero render passes, and zero
 //! per-frame CPU pixel writes.
 
-use anyhow::{Error, anyhow};
-use ash::prelude::VkResult;
-use ash::{Device, Instance, RawPtr, vk};
+use anyhow::{Error, anyhow, ensure};
+use ash::vk;
 use fuchsia_trace as ftrace;
+use std::rc::Rc;
 
-/// Upper bound in nanoseconds (`10 s`) for blocking Vulkan fence waits during initialization,
-/// per-frame command-buffer submission, and teardown so stalled GPU work fails rather than hanging
-/// the host event loop indefinitely.
-pub(crate) const FENCE_WAIT_TIMEOUT_NS: u64 = 10_000_000_000;
+use crate::vulkan::{VulkanDevice, find_memory_type_index};
+
+/// Vulkan image format used for the `DebugFont` GPU atlas.
+pub(crate) const ATLAS_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+
+/// Required optimal-tiling format features on [`ATLAS_FORMAT`] for staging upload (`TRANSFER_DST`)
+/// and `vkCmdBlitImage()` source sampling (`TRANSFER_SRC | BLIT_SRC`).
+pub(crate) const ATLAS_FORMAT_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
+    vk::FormatFeatureFlags::TRANSFER_DST.as_raw()
+        | vk::FormatFeatureFlags::TRANSFER_SRC.as_raw()
+        | vk::FormatFeatureFlags::BLIT_SRC.as_raw(),
+);
 
 /// Width of each glyph cell in the atlas (5px inner glyph + 1px padding on left and right),
 /// matching `escher::DebugFont::kGlyphWidth`.
@@ -217,14 +225,67 @@ pub(crate) fn image_barrier(
         .subresource_range(COLOR_SUBRESOURCE_RANGE)
 }
 
+struct StagingBuffer {
+    vulkan: Rc<VulkanDevice>,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+}
+
+impl Drop for StagingBuffer {
+    fn drop(&mut self) {
+        if self.vulkan.is_abandoned() {
+            return;
+        }
+        let device = self.vulkan.device();
+        // SAFETY: `StagingBuffer` is dropped only after `VulkanDevice::run_one_shot()` waits for
+        // the upload fence (or fails prior to submission); if the wait timed out,
+        // `self.vulkan.is_abandoned()` is `true` and destruction is skipped.
+        unsafe {
+            if self.buffer != vk::Buffer::null() {
+                device.destroy_buffer(self.buffer, None);
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
 /// Rust port of `escher::DebugFont` (`//src/ui/lib/escher/debug/debug_font.h`).
 ///
 /// Holds a device-local `vk::Image` in `VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL` containing the
 /// monospace 7x7 bitmap font atlas and solid-color swatches, and blits glyphs and rectangles into
-/// a destination `vk::Image` in `VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL` via `vkCmdBlitImage`.
+/// a destination `vk::Image` in `VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL` via `vkCmdBlitImage()`.
+///
+/// # Drop Order Contract
+///
+/// `Rc<VulkanDevice>` orders only logical device teardown. Any [`crate::swapchain::Swapchain`]
+/// whose recorded command buffers reference this [`DebugFont`] atlas image must be dropped (waiting
+/// for its in-flight submissions) *before* [`DebugFont`] drops.
 pub(crate) struct DebugFont {
+    vulkan: Rc<VulkanDevice>,
     image: vk::Image,
     device_memory: vk::DeviceMemory,
+}
+
+impl Drop for DebugFont {
+    fn drop(&mut self) {
+        if self.vulkan.is_abandoned() {
+            return;
+        }
+        let device = self.vulkan.device();
+        // SAFETY: Any `Swapchain` referencing `self.image` drops before `DebugFont`, waiting for
+        // all in-flight command buffers to complete (or marking `self.vulkan` abandoned) before
+        // `self` drops.
+        unsafe {
+            if self.image != vk::Image::null() {
+                device.destroy_image(self.image, None);
+            }
+            if self.device_memory != vk::DeviceMemory::null() {
+                device.free_memory(self.device_memory, None);
+            }
+        }
+    }
 }
 
 impl DebugFont {
@@ -274,17 +335,17 @@ impl DebugFont {
     }
 
     /// Creates and uploads the `DebugFont` GPU image (`VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL`),
-    /// matching `escher::DebugFont::New` in `debug_font.cc`.
-    pub(crate) fn new(
-        device: &Device,
-        mem_props: &vk::PhysicalDeviceMemoryProperties,
-        queue: vk::Queue,
-        command_buffer: vk::CommandBuffer,
-        fence: vk::Fence,
-    ) -> Result<Self, Error> {
+    /// matching `escher::DebugFont::New()` in `debug_font.cc`.
+    ///
+    /// `vulkan` must not be abandoned and must support [`ATLAS_FORMAT`] with
+    /// [`ATLAS_FORMAT_FEATURES`].
+    pub(crate) fn new(vulkan: Rc<VulkanDevice>) -> Result<Self, Error> {
+        ensure!(!vulkan.is_abandoned(), "Vulkan device is abandoned");
         ftrace::duration!(c"gfx", c"DebugFont::new");
         let pixels = Self::atlas_pixels();
         let buffer_size = pixels.len() as vk::DeviceSize;
+        let device = vulkan.device();
+        let mem_props = vulkan.physical_device_memory_properties();
 
         let buffer_info = vk::BufferCreateInfo::default()
             .size(buffer_size)
@@ -292,84 +353,42 @@ impl DebugFont {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: `device` is a live `ash::Device` and `buffer_info` has non-zero `size` and no
         // `p_next` chain.
-        let staging_buffer = unsafe { device.create_buffer(&buffer_info, None) }
+        let buffer = unsafe { device.create_buffer(&buffer_info, None) }
             .map_err(|e| anyhow!("create staging buffer failed: {e:?}"))?;
-        // SAFETY: `staging_buffer` was just created on `device` and is still alive.
-        let buf_reqs = unsafe { device.get_buffer_memory_requirements(staging_buffer) };
+        let mut staging =
+            StagingBuffer { vulkan: Rc::clone(&vulkan), buffer, memory: vk::DeviceMemory::null() };
+
+        // SAFETY: `staging.buffer` was just created on `device` and is still alive.
+        let buf_reqs = unsafe { device.get_buffer_memory_requirements(staging.buffer) };
         let staging_mem_type = find_preferred_memory_type(
-            mem_props,
+            &mem_props,
             buf_reqs.memory_type_bits,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             vk::MemoryPropertyFlags::HOST_VISIBLE,
         )
-        .ok_or_else(|| {
-            // SAFETY: `staging_buffer` was never bound or submitted to a queue.
-            unsafe { device.destroy_buffer(staging_buffer, None) };
-            anyhow!("no host-visible memory type for DebugFont staging buffer")
-        })?;
+        .ok_or_else(|| anyhow!("no host-visible memory type for DebugFont staging buffer"))?;
 
         let staging_alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(buf_reqs.size)
             .memory_type_index(staging_mem_type);
         // SAFETY: `staging_alloc_info` uses a valid memory type index from `mem_props` and the
         // non-zero `buf_reqs.size` returned by `device`.
-        let staging_memory =
-            unsafe { device.allocate_memory(&staging_alloc_info, None) }.map_err(|e| {
-                // SAFETY: `staging_buffer` was never bound or submitted to a queue.
-                unsafe { device.destroy_buffer(staging_buffer, None) };
-                anyhow!("allocate staging memory failed: {e:?}")
-            })?;
+        staging.memory = unsafe { device.allocate_memory(&staging_alloc_info, None) }
+            .map_err(|e| anyhow!("allocate staging memory failed: {e:?}"))?;
 
-        let mut upload_submitted = false;
-        let result = Self::upload_from_staging(
-            device,
-            queue,
-            command_buffer,
-            fence,
-            mem_props,
-            staging_buffer,
-            staging_memory,
-            &pixels,
-            &mut upload_submitted,
-        );
-        // SAFETY: If `upload_submitted` is false, no GPU work was submitted against
-        // `staging_buffer`/`staging_memory`; if `upload_submitted` is true and `result` is `Ok`,
-        // `wait_for_fences` observed completion. If `wait_for_fences` failed/timed out after
-        // submission, we skip destroying in-flight staging handles (matching `Drop`).
-        if result.is_ok() || !upload_submitted {
-            unsafe {
-                device.destroy_buffer(staging_buffer, None);
-                device.free_memory(staging_memory, None);
-            }
-        }
-        result
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn upload_from_staging(
-        device: &Device,
-        queue: vk::Queue,
-        command_buffer: vk::CommandBuffer,
-        fence: vk::Fence,
-        mem_props: &vk::PhysicalDeviceMemoryProperties,
-        staging_buffer: vk::Buffer,
-        staging_memory: vk::DeviceMemory,
-        pixels: &[u8],
-        upload_submitted: &mut bool,
-    ) -> Result<Self, Error> {
-        // SAFETY: `staging_buffer` and `staging_memory` are valid, unbound handles on `device`,
-        // and `staging_memory` was allocated with `buf_reqs.size >= pixels.len()`.
+        // SAFETY: `staging.buffer` and `staging.memory` are valid, unbound handles on `device`,
+        // and `staging.memory` was allocated with `buf_reqs.size >= pixels.len()`.
         unsafe {
             device
-                .bind_buffer_memory(staging_buffer, staging_memory, 0)
+                .bind_buffer_memory(staging.buffer, staging.memory, 0)
                 .map_err(|e| anyhow!("bind staging buffer memory failed: {e:?}"))?;
         }
-        // SAFETY: `staging_memory` is host-visible, not currently mapped, and `buf_reqs.size >=
+        // SAFETY: `staging.memory` is host-visible, not currently mapped, and `buf_reqs.size >=
         // pixels.len()`. Mapping `vk::WHOLE_SIZE` ensures the full `buf_reqs.size` allocation is
         // mapped when flushing `vk::WHOLE_SIZE` below (satisfying `nonCoherentAtomSize` alignment).
         let mapped = unsafe {
             device
-                .map_memory(staging_memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                .map_memory(staging.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
                 .map_err(|e| anyhow!("map staging memory failed: {e:?}"))? as *mut u8
         };
         // SAFETY: `mapped` points to a valid host-mapped region of at least `pixels.len()` bytes
@@ -378,23 +397,23 @@ impl DebugFont {
             std::ptr::copy_nonoverlapping(pixels.as_ptr(), mapped, pixels.len());
         }
         let flush_range = [vk::MappedMemoryRange::default()
-            .memory(staging_memory)
+            .memory(staging.memory)
             .offset(0)
             .size(vk::WHOLE_SIZE)];
-        // SAFETY: `staging_memory` is currently mapped for the full range, and we unmap it
+        // SAFETY: `staging.memory` is currently mapped for the full range, and we unmap it
         // immediately after flushing.
         let flush_res = unsafe {
             let res = device
                 .flush_mapped_memory_ranges(&flush_range)
                 .map_err(|e| anyhow!("flush staging memory failed: {e:?}"));
-            device.unmap_memory(staging_memory);
+            device.unmap_memory(staging.memory);
             res
         };
         flush_res?;
 
         let image_create_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
+            .format(ATLAS_FORMAT)
             .extent(vk::Extent3D { width: ATLAS_WIDTH, height: ATLAS_HEIGHT, depth: 1 })
             .mip_levels(1)
             .array_layers(1)
@@ -408,43 +427,43 @@ impl DebugFont {
         // extent and no `p_next` chain.
         let image = unsafe { device.create_image(&image_create_info, None) }
             .map_err(|e| anyhow!("create DebugFont image failed: {e:?}"))?;
-        // SAFETY: `image` was just created on `device` and is still alive.
-        let img_reqs = unsafe { device.get_image_memory_requirements(image) };
+        let mut font = DebugFont {
+            vulkan: Rc::clone(&vulkan),
+            image,
+            device_memory: vk::DeviceMemory::null(),
+        };
+
+        // SAFETY: `font.image` was just created on `device` and is still alive.
+        let img_reqs = unsafe { device.get_image_memory_requirements(font.image) };
         let img_mem_type = find_preferred_memory_type(
-            mem_props,
+            &mem_props,
             img_reqs.memory_type_bits,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             vk::MemoryPropertyFlags::empty(),
         )
-        .ok_or_else(|| {
-            // SAFETY: `image` was never bound or submitted to a queue.
-            unsafe { device.destroy_image(image, None) };
-            anyhow!("no suitable memory type for DebugFont image")
-        })?;
+        .ok_or_else(|| anyhow!("no suitable memory type for DebugFont image"))?;
 
         let img_alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(img_reqs.size)
             .memory_type_index(img_mem_type);
         // SAFETY: `img_alloc_info` uses a valid memory type index from `mem_props` and
         // `img_reqs.size` returned by `device`.
-        let device_memory =
-            unsafe { device.allocate_memory(&img_alloc_info, None) }.map_err(|e| {
-                // SAFETY: `image` was never bound or submitted to a queue.
-                unsafe { device.destroy_image(image, None) };
-                anyhow!("allocate DebugFont image memory failed: {e:?}")
-            })?;
+        font.device_memory = unsafe { device.allocate_memory(&img_alloc_info, None) }
+            .map_err(|e| anyhow!("allocate DebugFont image memory failed: {e:?}"))?;
 
-        let upload_res = (|| -> Result<(), Error> {
-            // SAFETY: `image` and `device_memory` are valid, unbound handles on `device` with
-            // matching memory requirements.
-            unsafe {
-                device
-                    .bind_image_memory(image, device_memory, 0)
-                    .map_err(|e| anyhow!("bind DebugFont image memory failed: {e:?}"))?;
-            }
+        // SAFETY: `font.image` and `font.device_memory` are valid, unbound handles on `device`
+        // with matching memory requirements.
+        unsafe {
+            device
+                .bind_image_memory(font.image, font.device_memory, 0)
+                .map_err(|e| anyhow!("bind DebugFont image memory failed: {e:?}"))?;
+        }
 
+        // Construct `DebugFont` before submitting the staging copy so an upload fence timeout
+        // leaves both `staging` and `font` handles intact while `vulkan` is marked abandoned.
+        vulkan.run_one_shot(|device, cb| {
             let barrier_to_dst = image_barrier(
-                image,
+                font.image,
                 vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 vk::AccessFlags::empty(),
@@ -456,7 +475,7 @@ impl DebugFont {
                 .image_subresource(COLOR_SUBRESOURCE_LAYERS)
                 .image_extent(vk::Extent3D { width: ATLAS_WIDTH, height: ATLAS_HEIGHT, depth: 1 });
             let barrier_to_src = image_barrier(
-                image,
+                font.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 vk::AccessFlags::TRANSFER_WRITE,
@@ -465,20 +484,13 @@ impl DebugFont {
                 vk::QUEUE_FAMILY_IGNORED,
             );
 
-            let begin_info = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            let cbs = [command_buffer];
-            let submit_info = [vk::SubmitInfo::default().command_buffers(&cbs)];
-            // SAFETY: `command_buffer` is a valid primary command buffer in the initial/reset
-            // state on `device`, `staging_buffer` and `image` are valid and bound with size >=
-            // `ATLAS_WIDTH * ATLAS_HEIGHT * 4`, `queue` belongs to `device`, and `fence` is an
-            // unsignaled fence on `device`.
+            // SAFETY: `cb` is recording a one-time-submit primary command buffer on `device`,
+            // `staging.buffer` and `font.image` are valid and bound with size >=
+            // `ATLAS_WIDTH * ATLAS_HEIGHT * 4`, and `VulkanDevice::run_one_shot()` submits and
+            // waits on `cb` before returning.
             unsafe {
-                device
-                    .begin_command_buffer(command_buffer, &begin_info)
-                    .map_err(|e| anyhow!("begin upload command buffer failed: {e:?}"))?;
                 device.cmd_pipeline_barrier(
-                    command_buffer,
+                    cb,
                     vk::PipelineStageFlags::TOP_OF_PIPE,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
@@ -487,14 +499,14 @@ impl DebugFont {
                     &[barrier_to_dst],
                 );
                 device.cmd_copy_buffer_to_image(
-                    command_buffer,
-                    staging_buffer,
-                    image,
+                    cb,
+                    staging.buffer,
+                    font.image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &[copy_region],
                 );
                 device.cmd_pipeline_barrier(
-                    command_buffer,
+                    cb,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
@@ -502,53 +514,38 @@ impl DebugFont {
                     &[],
                     &[barrier_to_src],
                 );
-                device
-                    .end_command_buffer(command_buffer)
-                    .map_err(|e| anyhow!("end upload command buffer failed: {e:?}"))?;
-                device
-                    .queue_submit(queue, &submit_info, fence)
-                    .map_err(|e| anyhow!("submit DebugFont upload failed: {e:?}"))?;
-                *upload_submitted = true;
-                device
-                    .wait_for_fences(&[fence], true, FENCE_WAIT_TIMEOUT_NS)
-                    .map_err(|e| anyhow!("wait for DebugFont upload fence failed: {e:?}"))?;
-                device
-                    .reset_fences(&[fence])
-                    .map_err(|e| anyhow!("reset DebugFont upload fence failed: {e:?}"))?;
             }
             Ok(())
-        })();
+        })?;
 
-        if let Err(e) = upload_res {
-            // SAFETY: If `*upload_submitted` is false, `queue_submit` was never reached; if true,
-            // `wait_for_fences` timed out/failed while GPU work may still reference `image` and
-            // `device_memory`, so we only destroy pre-submission handles here (matching `Drop`).
-            if !*upload_submitted {
-                unsafe {
-                    device.destroy_image(image, None);
-                    device.free_memory(device_memory, None);
-                }
-            }
-            return Err(e);
-        }
-
-        Ok(Self { image, device_memory })
+        Ok(font)
     }
 
-    /// Issues a single `vkCmdBlitImage` (`VK_FILTER_NEAREST`) for all accumulated `regions`.
-    pub(crate) fn submit_blit_regions(
+    #[inline]
+    pub(crate) fn vulkan_device_handle(&self) -> vk::Device {
+        self.vulkan.device().handle()
+    }
+
+    /// Issues a single `vkCmdBlitImage()` (`VK_FILTER_NEAREST`) for all accumulated `regions`.
+    ///
+    /// # Safety
+    ///
+    /// `cb` must be a primary command buffer in the recording state on `self.vulkan.device()`,
+    /// `output_image` must belong to `self.vulkan.device()` and be in
+    /// `VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL`, and every destination rectangle in `regions` must
+    /// lie within `output_image`'s bounds.
+    pub(crate) unsafe fn submit_blit_regions(
         &self,
-        device: &Device,
         cb: vk::CommandBuffer,
         output_image: vk::Image,
         regions: &[vk::ImageBlit],
     ) {
         if !regions.is_empty() {
-            // SAFETY: `cb` is recording on `device`, `self.image` is in
-            // `TRANSFER_SRC_OPTIMAL`, `output_image` is in `TRANSFER_DST_OPTIMAL`, and callers
-            // ensure `regions` lie within their respective image bounds.
+            // SAFETY: Caller guarantees `cb` is recording on `self.vulkan.device()`,
+            // `output_image` is in `TRANSFER_DST_OPTIMAL` with `regions` in bounds, and
+            // `self.image` is a valid `TRANSFER_SRC_OPTIMAL` atlas image on `self.vulkan`.
             unsafe {
-                device.cmd_blit_image(
+                self.vulkan.device().cmd_blit_image(
                     cb,
                     self.image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -702,32 +699,6 @@ impl DebugFont {
             bg_color,
         );
     }
-
-    /// Destroys the device-local atlas image and frees its backing `vk::DeviceMemory`.
-    ///
-    /// # Safety
-    ///
-    /// All GPU work referencing `self.image` must have completed on `device` before calling this
-    /// method, and `destroy` must be called at most once.
-    pub(crate) unsafe fn destroy(&mut self, device: &Device) {
-        // SAFETY: Caller guarantees `device` is idle with respect to `self.image` and `destroy`
-        // is called at most once.
-        unsafe {
-            device.destroy_image(self.image, None);
-            device.free_memory(self.device_memory, None);
-        }
-    }
-}
-
-pub(crate) fn find_memory_type_index(
-    mem_props: &vk::PhysicalDeviceMemoryProperties,
-    type_bits: u32,
-    required_flags: vk::MemoryPropertyFlags,
-) -> Option<u32> {
-    (0..mem_props.memory_type_count).find(|&i| {
-        (type_bits & (1 << i)) != 0
-            && mem_props.memory_types[i as usize].property_flags.contains(required_flags)
-    })
 }
 
 fn find_preferred_memory_type(
@@ -738,142 +709,6 @@ fn find_preferred_memory_type(
 ) -> Option<u32> {
     find_memory_type_index(mem_props, type_bits, preferred_flags)
         .or_else(|| find_memory_type_index(mem_props, type_bits, fallback_flags))
-}
-
-/// Wrapper for the `VK_FUCHSIA_buffer_collection` device extension.
-#[derive(Clone)]
-pub(crate) struct FuchsiaBufferCollectionLoader {
-    handle: vk::Device,
-    fp: ash::fuchsia::buffer_collection::DeviceFn,
-}
-
-impl FuchsiaBufferCollectionLoader {
-    pub(crate) fn new(instance: &Instance, device: &Device) -> Self {
-        let ext = ash::fuchsia::buffer_collection::Device::new(instance, device);
-        Self { handle: ext.device(), fp: ext.fp().clone() }
-    }
-
-    /// # Safety
-    ///
-    /// `create_info` must contain a valid Zircon sysmem buffer collection token handle, and
-    /// `self.handle` must remain a live `vk::Device`.
-    pub(crate) unsafe fn create_buffer_collection(
-        &self,
-        create_info: &vk::BufferCollectionCreateInfoFUCHSIA<'_>,
-        allocation_callbacks: Option<&vk::AllocationCallbacks<'_>>,
-    ) -> VkResult<vk::BufferCollectionFUCHSIA> {
-        let mut collection = vk::BufferCollectionFUCHSIA::null();
-        let raw_callbacks = allocation_callbacks.as_raw_ptr();
-        // SAFETY: Caller guarantees `self.handle` is a live `vk::Device` and `create_info` holds a
-        // valid Zircon token handle that Vulkan consumes on success.
-        let res = unsafe {
-            (self.fp.create_buffer_collection_fuchsia)(
-                self.handle,
-                create_info,
-                raw_callbacks,
-                &mut collection,
-            )
-        };
-        res.result_with_success(collection)
-    }
-
-    /// # Safety
-    ///
-    /// `collection` must be a valid `vk::BufferCollectionFUCHSIA` created on `self.handle`.
-    pub(crate) unsafe fn set_buffer_collection_image_constraints(
-        &self,
-        collection: vk::BufferCollectionFUCHSIA,
-        info: &vk::ImageConstraintsInfoFUCHSIA<'_>,
-    ) -> VkResult<()> {
-        // SAFETY: Caller guarantees `collection` is a live collection handle created on
-        // `self.handle` and `info` has valid nested pointers for the duration of the call.
-        let res = unsafe {
-            (self.fp.set_buffer_collection_image_constraints_fuchsia)(
-                self.handle,
-                collection,
-                info as *const vk::ImageConstraintsInfoFUCHSIA<'_>,
-            )
-        };
-        res.result_with_success(())
-    }
-
-    /// # Safety
-    ///
-    /// `collection` must be a valid `vk::BufferCollectionFUCHSIA` created on `self.handle` and not
-    /// used after destruction.
-    pub(crate) unsafe fn destroy_buffer_collection(
-        &self,
-        collection: vk::BufferCollectionFUCHSIA,
-        allocation_callbacks: Option<&vk::AllocationCallbacks<'_>>,
-    ) {
-        let raw_callbacks = allocation_callbacks.as_raw_ptr();
-        // SAFETY: Caller guarantees `collection` is a valid, un-destroyed collection on
-        // `self.handle`.
-        unsafe {
-            (self.fp.destroy_buffer_collection_fuchsia)(self.handle, collection, raw_callbacks);
-        }
-    }
-
-    /// # Safety
-    ///
-    /// `collection` must be a valid `vk::BufferCollectionFUCHSIA` with image constraints already
-    /// set on `self.handle`.
-    pub(crate) unsafe fn get_buffer_collection_properties(
-        &self,
-        collection: vk::BufferCollectionFUCHSIA,
-    ) -> VkResult<vk::BufferCollectionPropertiesFUCHSIA<'_>> {
-        let mut props = vk::BufferCollectionPropertiesFUCHSIA::default();
-        // SAFETY: Caller guarantees `collection` is a valid collection on `self.handle` whose
-        // constraints have already been negotiated.
-        let res = unsafe {
-            (self.fp.get_buffer_collection_properties_fuchsia)(self.handle, collection, &mut props)
-        };
-        res.result_with_success(props)
-    }
-}
-
-/// Wrapper for the `VK_FUCHSIA_external_semaphore` device extension.
-#[derive(Clone)]
-pub(crate) struct FuchsiaExternalSemaphoreLoader {
-    handle: vk::Device,
-    fp: ash::fuchsia::external_semaphore::DeviceFn,
-}
-
-impl FuchsiaExternalSemaphoreLoader {
-    pub(crate) fn new(instance: &Instance, device: &Device) -> Self {
-        let ext = ash::fuchsia::external_semaphore::Device::new(instance, device);
-        Self { handle: ext.device(), fp: ext.fp().clone() }
-    }
-
-    /// # Safety
-    ///
-    /// `semaphore` must be a valid `vk::Semaphore` owned by `self.handle` that is not currently
-    /// waited on or signaled by in-flight GPU work.
-    pub(crate) unsafe fn import_event(
-        &self,
-        semaphore: vk::Semaphore,
-        event: zx::Event,
-    ) -> Result<(), Error> {
-        let raw_handle = event.into_raw();
-        let info = vk::ImportSemaphoreZirconHandleInfoFUCHSIA::default()
-            .semaphore(semaphore)
-            .flags(vk::SemaphoreImportFlags::TEMPORARY)
-            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::ZIRCON_EVENT_FUCHSIA)
-            .zircon_handle(raw_handle);
-        // SAFETY: Caller guarantees `semaphore` is an idle `vk::Semaphore` on `self.handle`, and
-        // `raw_handle` is a valid owned `zx::Event` handle whose ownership transfers to Vulkan on
-        // `VK_SUCCESS` (or is reclaimed below on error).
-        let import_res = unsafe {
-            (self.fp.import_semaphore_zircon_handle_fuchsia)(self.handle, &info).result()
-        };
-        if let Err(e) = import_res {
-            // SAFETY: Vulkan did not consume `raw_handle` because the import call failed, so we
-            // reclaim ownership to close the Zircon event handle cleanly.
-            let _ = unsafe { zx::NullableHandle::from_raw(raw_handle) };
-            return Err(anyhow!("import semaphore zircon handle failed: {e:?}"));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

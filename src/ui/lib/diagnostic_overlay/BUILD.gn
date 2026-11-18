@@ -72,6 +72,8 @@ rustc_library("diagnostic_overlay") {
     "src/lib.rs",
     "src/overlay.rs",
     "src/renderer.rs",
+    "src/swapchain.rs",
+    "src/vulkan.rs",
   ]
   edition = "2024"
   link_deps = [ ":libvulkan" ]
@@ -104,6 +106,8 @@ if (is_fuchsia) {
       "src/lib.rs",
       "src/overlay.rs",
       "src/renderer.rs",
+      "src/swapchain.rs",
+      "src/vulkan.rs",
     ]
     edition = "2024"
     link_deps = [ ":libvulkan" ]
@@ -134,6 +138,10 @@ if (is_fuchsia) {
   rustc_test("diagnostic_overlay_vulkan_test") {
     sources = [
       "src/debug_font.rs",
+      "src/overlay.rs",
+      "src/renderer.rs",
+      "src/swapchain.rs",
+      "src/vulkan.rs",
       "src/vulkan_tests.rs",
     ]
     source_root = "src/vulkan_tests.rs"
@@ -141,11 +149,18 @@ if (is_fuchsia) {
     link_deps = [ ":libvulkan" ]
     lint_config = "//build/config/rust/lints:clippy_warn_all"
     deps = [
+      "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+      "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+      "//sdk/fidl/fuchsia.ui.input:fuchsia.ui.input_rust",
       "//sdk/rust/zx",
+      "//src/lib/fidl/rust/fidl",
       "//src/lib/fuchsia",
+      "//src/lib/fuchsia-component",
       "//src/lib/trace/rust:trace",
       "//third_party/rust_crates:anyhow",
       "//third_party/rust_crates:ash",
+      "//third_party/rust_crates:log",
     ]
   }
 }

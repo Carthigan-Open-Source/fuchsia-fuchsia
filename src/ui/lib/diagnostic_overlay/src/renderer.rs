@@ -2,30 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use anyhow::{Context, Error, anyhow};
-use ash::vk;
-use fidl::endpoints::{ClientEnd, Proxy, create_endpoints};
-use fidl_fuchsia_images2 as fimages2;
-use fidl_fuchsia_math as fmath;
-use fidl_fuchsia_sysmem2 as fsysmem2;
-use fidl_fuchsia_ui_composition as ui_comp;
-use fuchsia_component::client::connect_to_protocol;
-use fuchsia_scenic::flatland::IdGenerator;
-use fuchsia_scenic::{
-    BufferCollectionTokenPair, duplicate_buffer_collection_import_token,
-    duplicate_buffer_collection_token,
-};
-use fuchsia_trace as ftrace;
-use std::ffi::c_char;
-use std::fmt::Write as _;
+//! Pure Vulkan HUD renderer (`DebugFont` + `BlitCache`) and overlay layout geometry.
 
-use crate::PresentNeeded;
-use crate::debug_font::{
-    COLOR_SUBRESOURCE_RANGE, Color, DebugFont, FENCE_WAIT_TIMEOUT_NS,
-    FuchsiaBufferCollectionLoader, FuchsiaExternalSemaphoreLoader, GLYPH_WIDTH,
-    find_memory_type_index, image_barrier,
-};
+use anyhow::{Context, Error, ensure};
+use ash::vk;
+use fidl_fuchsia_math as fmath;
+use fuchsia_trace as ftrace;
+use std::fmt::Write as _;
+use std::rc::Rc;
+
+use crate::debug_font::{COLOR_SUBRESOURCE_RANGE, Color, DebugFont, GLYPH_WIDTH, image_barrier};
 use crate::overlay::{DIAGNOSTIC_LINE_COUNT, HudLine, OverlayDisplayMode};
+use crate::vulkan::{RenderContext, VulkanDevice};
 
 /// Width in pixels of the offscreen overlay Vulkan framebuffer.
 pub const OVERLAY_BUFFER_WIDTH: u32 = 480;
@@ -46,32 +34,32 @@ const OVERLAY_BUFFER_WIDTH_I32: i32 = OVERLAY_BUFFER_WIDTH as i32;
 const OVERLAY_BUFFER_HEIGHT_I32: i32 = OVERLAY_BUFFER_HEIGHT as i32;
 
 /// Height of the top header bar inside the `480x276` overlay buffer.
-pub(crate) const HEADER_BUF_HEIGHT: i32 = 46;
+const HEADER_BUF_HEIGHT: i32 = 46;
 
 /// Visual rectangle of the `[X]` close button inside the `480x276` overlay buffer.
-pub(crate) const CLOSE_BUTTON_BUF_X: i32 = 434;
-pub(crate) const CLOSE_BUTTON_BUF_Y: i32 = 5;
-pub(crate) const CLOSE_BUTTON_BUF_W: i32 = 40;
-pub(crate) const CLOSE_BUTTON_BUF_H: i32 = 36;
+const CLOSE_BUTTON_BUF_X: i32 = 434;
+const CLOSE_BUTTON_BUF_Y: i32 = 5;
+const CLOSE_BUTTON_BUF_W: i32 = 40;
+const CLOSE_BUTTON_BUF_H: i32 = 36;
 
 /// Secondary close-confirmation dialog button rectangles inside the `480x276` overlay buffer.
-pub(crate) const CONFIRM_CLOSE_BTN_BUF_X: i32 = 64;
-pub(crate) const CONFIRM_CANCEL_BTN_BUF_X: i32 = 256;
-pub(crate) const CONFIRM_BTN_BUF_Y: i32 = 132;
-pub(crate) const CONFIRM_BTN_BUF_W: i32 = 160;
-pub(crate) const CONFIRM_BTN_BUF_H: i32 = 56;
+const CONFIRM_CLOSE_BTN_BUF_X: i32 = 64;
+const CONFIRM_CANCEL_BTN_BUF_X: i32 = 256;
+const CONFIRM_BTN_BUF_Y: i32 = 132;
+const CONFIRM_BTN_BUF_W: i32 = 160;
+const CONFIRM_BTN_BUF_H: i32 = 56;
 
 /// Bottom bar geometry inside the `480x276` overlay buffer.
-pub(crate) const BOTTOM_BAR_BUF_Y: i32 = 232;
-pub(crate) const BOTTOM_BAR_BUF_H: i32 = 44;
+const BOTTOM_BAR_BUF_Y: i32 = 232;
+const BOTTOM_BAR_BUF_H: i32 = 44;
 
 /// Visual slider track and thumb geometry inside the bottom bar.
-pub(crate) const SLIDER_TRACK_BUF_X: i32 = 92;
-pub(crate) const SLIDER_TRACK_BUF_Y: i32 = 250;
-pub(crate) const SLIDER_TRACK_BUF_W: i32 = 324;
-pub(crate) const SLIDER_TRACK_BUF_H: i32 = 8;
-pub(crate) const SLIDER_THUMB_BUF_W: i32 = 16;
-pub(crate) const SLIDER_THUMB_BUF_H: i32 = 24;
+const SLIDER_TRACK_BUF_X: i32 = 92;
+const SLIDER_TRACK_BUF_Y: i32 = 250;
+const SLIDER_TRACK_BUF_W: i32 = 324;
+const SLIDER_TRACK_BUF_H: i32 = 8;
+const SLIDER_THUMB_BUF_W: i32 = 16;
+const SLIDER_THUMB_BUF_H: i32 = 24;
 
 const HEADER_TEXT_X: i32 = 10;
 const HEADER_TITLE_Y: i32 = 6;
@@ -93,36 +81,11 @@ const BOTTOM_BAR_TEXT_OFFSET_Y: i32 = 15;
 
 const SLIDER_THUMB_OFFSET_Y: i32 = 10;
 const SLIDER_PCT_LABEL_X: i32 = 432;
-const SLIDER_PCT_LABEL_MAX_CHARS: i32 = 4;
-const SLIDER_STRIP_PAD_X: i32 = 4;
-const SLIDER_STRIP_PAD_Y: i32 = 2;
-
-/// Dirty strip cleared and redrawn on slider-only opacity updates, derived from the slider thumb's
-/// leftmost overhang (`SLIDER_TRACK_BUF_X - SLIDER_THUMB_BUF_W / 2`) and the `"100%"` percentage
-/// label's right edge (`SLIDER_PCT_LABEL_X + 4 * GLYPH_WIDTH`).
-const SLIDER_STRIP_BUF_X: i32 = SLIDER_TRACK_BUF_X - SLIDER_THUMB_BUF_W / 2 - SLIDER_STRIP_PAD_X;
-const SLIDER_STRIP_BUF_Y: i32 = BOTTOM_BAR_BUF_Y + SLIDER_THUMB_OFFSET_Y - SLIDER_STRIP_PAD_Y;
-const SLIDER_STRIP_BUF_W: i32 =
-    (SLIDER_PCT_LABEL_X + SLIDER_PCT_LABEL_MAX_CHARS * (GLYPH_WIDTH as i32) + 8)
-        - SLIDER_STRIP_BUF_X;
-const SLIDER_STRIP_BUF_H: i32 = SLIDER_THUMB_BUF_H + 2 * SLIDER_STRIP_PAD_Y;
-
-const _: () = assert!(SLIDER_STRIP_BUF_X == 80);
-const _: () = assert!(SLIDER_STRIP_BUF_Y == 240);
-const _: () = assert!(SLIDER_STRIP_BUF_W == 388);
-const _: () = assert!(SLIDER_STRIP_BUF_H == 28);
-const _: () = assert!(
-    SLIDER_STRIP_BUF_X <= SLIDER_TRACK_BUF_X - SLIDER_THUMB_BUF_W / 2
-        && SLIDER_STRIP_BUF_X + SLIDER_STRIP_BUF_W
-            >= SLIDER_TRACK_BUF_X + SLIDER_TRACK_BUF_W + SLIDER_THUMB_BUF_W / 2
-        && SLIDER_STRIP_BUF_X + SLIDER_STRIP_BUF_W
-            >= SLIDER_PCT_LABEL_X + SLIDER_PCT_LABEL_MAX_CHARS * (GLYPH_WIDTH as i32)
-);
 
 /// Clamps finite opacity values into `[MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY]`, falling back
 /// to [`DEFAULT_OVERLAY_OPACITY`] for non-finite inputs (`NaN` / infinity).
 #[inline]
-pub(crate) fn sanitize_opacity(opacity: f32) -> f32 {
+fn sanitize_opacity(opacity: f32) -> f32 {
     if opacity.is_finite() {
         opacity.clamp(MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY)
     } else {
@@ -130,1179 +93,41 @@ pub(crate) fn sanitize_opacity(opacity: f32) -> f32 {
     }
 }
 
-/// Triple-buffered sysmem image count: one buffer displayed by Scenic, one in flight in a pending
-/// `Flatland::Present`, and one free for the next render (e.g. during interactive opacity slider
-/// drags).
-const IMAGE_COUNT: usize = 3;
-const VK_API_VERSION: u32 = vk::make_api_version(0, 1, 1, 0);
-const FRAMEBUFFER_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+/// Converts `opacity` into an integer percentage in `[10, 100]` after clamping via
+/// `sanitize_opacity()`.
+#[inline]
+pub(crate) fn sanitize_opacity_pct(opacity: f32) -> u8 {
+    (sanitize_opacity(opacity) * 100.0).round() as u8
+}
 
+/// Cache key identifying the static HUD base frame (excluding the opacity slider percentage).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RenderedFrameKey {
-    pub mode: OverlayDisplayMode,
-    pub confirm_close: bool,
-    pub hud_generation: u64,
+    mode: OverlayDisplayMode,
+    confirm_close: bool,
+    hud_generation: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BufferSlotState {
-    pub rendered_frame: Option<RenderedFrameKey>,
-    pub rendered_opacity_pct: Option<u8>,
-    pub release_fence_pending: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BufferAction {
-    /// The currently bound buffer already holds the requested frame and opacity.
-    Skip { buf_idx: usize },
-    /// The next buffer already holds the requested frame and opacity (and its Scenic release fence
-    /// has signaled), so re-bind it without re-recording GPU commands.
-    Rebind { buf_idx: usize },
-    /// Redraw only the dynamic slider control strip in `buf_idx` (preserving existing contents).
-    SliderOnly { buf_idx: usize },
-    /// Clear and redraw the entire overlay into `buf_idx`.
-    Full { buf_idx: usize },
-    /// The next buffer's Scenic release fence has not signaled yet; defer rendering until it
-    /// signals.
-    Defer { buf_idx: usize },
-}
-
-/// Selects the target buffer and render action for `(frame_key, opacity_pct)`.
-///
-/// If the currently bound buffer already matches both `frame_key` and `opacity_pct`, it is reused
-/// as-is (`Skip`). Otherwise we advance to the next ring slot so we never overwrite a buffer
-/// Scenic may still be reading. If that slot's Scenic release fence has not signaled yet, rendering
-/// is deferred (`Defer`) until an async fence wait wakes the controller. Once free, a slot whose
-/// contents already match `frame_key` and `opacity_pct` is rebound directly (`Rebind`), a slot
-/// matching `frame_key` at a different opacity gets an in-place slider redraw (`SliderOnly`), and
-/// any other slot gets a full clear and redraw (`Full`).
-pub(crate) fn select_buffer<const N: usize>(
-    slots: &[BufferSlotState; N],
-    current_idx: usize,
-    is_bound: bool,
-    frame_key: RenderedFrameKey,
-    opacity_pct: u8,
-) -> BufferAction {
-    let cur = current_idx % N;
-    if is_bound
-        && slots[cur].rendered_frame == Some(frame_key)
-        && slots[cur].rendered_opacity_pct == Some(opacity_pct)
-    {
-        return BufferAction::Skip { buf_idx: cur };
-    }
-
-    let next = if is_bound { (cur + 1) % N } else { cur };
-    if slots[next].release_fence_pending {
-        return BufferAction::Defer { buf_idx: next };
-    }
-
-    if slots[next].rendered_frame == Some(frame_key) {
-        if slots[next].rendered_opacity_pct == Some(opacity_pct) {
-            BufferAction::Rebind { buf_idx: next }
-        } else {
-            BufferAction::SliderOnly { buf_idx: next }
-        }
-    } else {
-        BufferAction::Full { buf_idx: next }
-    }
-}
-
-/// Outcome of a renderer frame update attempt.
-pub(crate) enum RenderOutcome {
-    /// Rendering completed (or was skipped because cached pixels were up to date);
-    /// `present_needed` indicates whether Flatland commands were enqueued and require a
-    /// `Flatland::Present`.
-    Rendered { present_needed: PresentNeeded },
-    /// The next framebuffer's Scenic release fence has not signaled yet; caller should wait
-    /// asynchronously on `release_fence` and retry once signaled.
-    Deferred { release_fence: zx::Event },
-}
-
-/// Renderer abstraction implemented by [`FlatlandOverlayRenderer`] and test fakes.
-pub(crate) trait OverlayRenderer {
-    fn render_and_attach(
-        &mut self,
-        flatland: &ui_comp::FlatlandProxy,
-        overlay_transform_id: &ui_comp::TransformId,
-        overlay_layer_id: &ui_comp::LayerId,
-        params: &OverlayRenderParams<'_>,
-    ) -> Result<RenderOutcome, Error>;
-
-    fn release(self: Box<Self>, flatland: &ui_comp::FlatlandProxy) -> Result<(), Error>;
-}
-
-struct SysmemBufferCollection {
-    vulkan_token: ClientEnd<fsysmem2::BufferCollectionTokenMarker>,
-    import_token: ui_comp::BufferCollectionImportToken,
-}
-
-struct ImageMemory {
-    image: vk::Image,
-    device_memory: vk::DeviceMemory,
-    command_fence: vk::Fence,
-    fence_in_flight: bool,
-    signal_semaphore: vk::Semaphore,
-    acquire_fence: Option<zx::Event>,
-    scenic_release_fence: Option<zx::Event>,
-    rendered_frame: Option<RenderedFrameKey>,
-    rendered_opacity_pct: Option<u8>,
-}
-
-impl ImageMemory {
-    const fn null() -> Self {
-        Self {
-            image: vk::Image::null(),
-            device_memory: vk::DeviceMemory::null(),
-            command_fence: vk::Fence::null(),
-            fence_in_flight: false,
-            signal_semaphore: vk::Semaphore::null(),
-            acquire_fence: None,
-            scenic_release_fence: None,
-            rendered_frame: None,
-            rendered_opacity_pct: None,
-        }
-    }
-}
-
-/// Manages triple-buffered Vulkan sysmem-backed `vk::Image`s and renders the diagnostic overlay HUD
-/// on the GPU using `DebugFont` (`vkCmdClearColorImage` + `vkCmdBlitImage`).
-pub(crate) struct FlatlandOverlayRenderer {
-    _entry: ash::Entry,
-    instance: ash::Instance,
-    device: ash::Device,
-    queue: vk::Queue,
-    queue_family_index: u32,
-    semaphore_loader: FuchsiaExternalSemaphoreLoader,
-    command_pool: vk::CommandPool,
-    command_buffers: Vec<vk::CommandBuffer>,
-    framebuffers: Vec<ImageMemory>,
-    debug_font: DebugFont,
-    image_ids: [ui_comp::ImageId; IMAGE_COUNT],
-    current_buffer_index: usize,
-    cached_base_frame: Option<RenderedFrameKey>,
-    cached_base_blits: Vec<vk::ImageBlit>,
-    blit_scratch: Vec<vk::ImageBlit>,
-    layer_configured: bool,
-    last_dest_size: Option<(u32, u32)>,
-    last_translation: Option<(i32, i32)>,
-    last_applied_opacity: Option<u8>,
-    last_blend_is_opaque: Option<bool>,
-    last_bound_buffer_index: Option<usize>,
-}
-
-impl Drop for FlatlandOverlayRenderer {
-    fn drop(&mut self) {
-        let command_fences: Vec<vk::Fence> = self
-            .framebuffers
-            .iter()
-            .filter(|fb| fb.fence_in_flight && fb.command_fence != vk::Fence::null())
-            .map(|fb| fb.command_fence)
-            .collect();
-        if !command_fences.is_empty() {
-            // SAFETY: Every fence in `command_fences` is an in-flight `vk::Fence` created on
-            // `self.device` and not destroyed until `destroy_framebuffers` below. We use a
-            // bounded wait (`FENCE_WAIT_TIMEOUT_NS`) rather than unbounded `device_wait_idle()` so
-            // a stalled GPU never hangs the host event loop; on timeout we leak the Vulkan device
-            // rather than destroying in-use resources.
-            let wait_res = unsafe {
-                self.device.wait_for_fences(&command_fences, true, FENCE_WAIT_TIMEOUT_NS)
-            };
-            if let Err(e) = wait_res {
-                log::warn!(
-                    "Timed out or failed waiting for overlay command fences during drop ({e:?}); \
-                     skipping Vulkan resource destruction to avoid blocking or destroying live work"
-                );
-                return;
-            }
-        }
-        // SAFETY: All submitted GPU command buffers referencing `debug_font`, `framebuffers`, and
-        // `command_pool` have signaled their `command_fence`s above (or never submitted when
-        // `fence_in_flight` is false), and `Drop` runs at most once.
-        unsafe {
-            self.debug_font.destroy(&self.device);
-            Self::destroy_framebuffers(&self.device, &self.framebuffers);
-            if !self.command_buffers.is_empty() {
-                self.device.free_command_buffers(self.command_pool, &self.command_buffers);
-            }
-            self.device.destroy_command_pool(self.command_pool, None);
-            self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
-        }
-    }
-}
-
-impl OverlayRenderer for FlatlandOverlayRenderer {
-    fn render_and_attach(
-        &mut self,
-        flatland: &ui_comp::FlatlandProxy,
-        overlay_transform_id: &ui_comp::TransformId,
-        overlay_layer_id: &ui_comp::LayerId,
-        params: &OverlayRenderParams<'_>,
-    ) -> Result<RenderOutcome, Error> {
-        FlatlandOverlayRenderer::render_and_attach(
-            self,
-            flatland,
-            overlay_transform_id,
-            overlay_layer_id,
-            params,
-        )
-    }
-
-    fn release(self: Box<Self>, flatland: &ui_comp::FlatlandProxy) -> Result<(), Error> {
-        FlatlandOverlayRenderer::release(*self, flatland)
-    }
-}
-
-impl FlatlandOverlayRenderer {
-    /// Initializes a Vulkan instance/device, uploads the `DebugFont` atlas, allocates a
-    /// triple-buffered sysmem2 collection shared with Scenic, and registers the Flatland2 images.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `fuchsia.sysmem2.Allocator` / `fuchsia.ui.composition.Allocator`
-    /// buffer collection negotiation fails, Vulkan instance/device creation fails, no graphics
-    /// queue family supports blitting into `R8G8B8A8_UNORM`, `DebugFont` atlas upload fails, or
-    /// `Flatland::CreateImage2` fails.
-    pub(crate) async fn new(
-        flatland: &ui_comp::FlatlandProxy,
-        id_generator: &mut IdGenerator,
-    ) -> Result<Self, Error> {
-        ftrace::duration!(c"gfx", c"FlatlandOverlayRenderer::new");
-        // Negotiate the shared sysmem2 token with Scenic before creating bare Vulkan handles so
-        // dropping this future at an `.await` never leaks live Vulkan objects.
-        let sysmem_collection = Self::create_sysmem_buffer_collection(IMAGE_COUNT).await?;
-        // Fuchsia's `libvulkan.so` loader defers connecting to `fuchsia.vulkan.loader.Loader` and
-        // loading an ICD until `vkCreateInstance()` runs below.
-        let entry = ash::Entry::linked();
-        let instance = Self::create_instance(&entry)?;
-        let init_res =
-            Self::init_with_instance(entry, &instance, flatland, id_generator, sysmem_collection);
-        if init_res.is_err() {
-            // SAFETY: `init_with_instance` only constructs `Self` (which owns `instance`) on
-            // `Ok`, so on `Err` `instance` has no other owner and no live child `VkDevice`.
-            unsafe {
-                instance.destroy_instance(None);
-            }
-        }
-        init_res
-    }
-
-    fn init_with_instance(
-        entry: ash::Entry,
-        instance: &ash::Instance,
-        flatland: &ui_comp::FlatlandProxy,
-        id_generator: &mut IdGenerator,
-        sysmem_collection: SysmemBufferCollection,
-    ) -> Result<Self, Error> {
-        let (physical_device, queue_family_index) = Self::find_suitable_physical_device(instance)?;
-        let (device, queue) = Self::create_device(instance, physical_device, queue_family_index)?;
-        let device_res = Self::init_with_device(
-            entry,
-            instance.clone(),
-            device.clone(),
-            physical_device,
-            queue,
-            queue_family_index,
-            flatland,
-            id_generator,
-            sysmem_collection,
-        );
-        if device_res.is_err() {
-            // SAFETY: Pre-submit failures leave no in-flight GPU work on `device` (and
-            // `DebugFont::new` already waited for its upload fence or timed out after 10s), so we
-            // destroy `device` once without an unbounded `device_wait_idle()`.
-            unsafe {
-                device.destroy_device(None);
-            }
-        }
-        device_res
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn init_with_device(
-        entry: ash::Entry,
-        instance: ash::Instance,
-        device: ash::Device,
-        physical_device: vk::PhysicalDevice,
-        queue: vk::Queue,
-        queue_family_index: u32,
-        flatland: &ui_comp::FlatlandProxy,
-        id_generator: &mut IdGenerator,
-        sysmem_collection: SysmemBufferCollection,
-    ) -> Result<Self, Error> {
-        let semaphore_loader = FuchsiaExternalSemaphoreLoader::new(&instance, &device);
-        // SAFETY: `instance` and `physical_device` are valid handles from `create_instance` and
-        // `find_suitable_physical_device`.
-        let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
-        let (command_pool, command_buffers) =
-            Self::create_command_buffers(&device, queue_family_index, (IMAGE_COUNT + 1) as u32)?;
-
-        let cleanup_command_pool = |dev: &ash::Device| {
-            // SAFETY: No command buffers from `command_pool` are in flight when initialization
-            // fails before `Self` is returned.
-            unsafe {
-                dev.free_command_buffers(command_pool, &command_buffers);
-                dev.destroy_command_pool(command_pool, None);
-            }
-        };
-
-        let upload_fence_info = vk::FenceCreateInfo::default();
-        // SAFETY: `device` is a live `ash::Device` and `upload_fence_info` has no `p_next` chain.
-        let upload_fence = match unsafe { device.create_fence(&upload_fence_info, None) } {
-            Ok(fence) => fence,
-            Err(e) => {
-                cleanup_command_pool(&device);
-                return Err(anyhow!("create Vulkan upload fence failed: {e:?}"));
-            }
-        };
-
-        let debug_font_res =
-            DebugFont::new(&device, &mem_props, queue, command_buffers[IMAGE_COUNT], upload_fence);
-        let mut debug_font = match debug_font_res {
-            Ok(font) => {
-                // SAFETY: `DebugFont::new` waited for `upload_fence` to signal, and `upload_fence`
-                // is not used again.
-                unsafe {
-                    device.destroy_fence(upload_fence, None);
-                }
-                font
-            }
-            Err(e) => {
-                cleanup_command_pool(&device);
-                return Err(e.context("initialize Vulkan DebugFont atlas"));
-            }
-        };
-
-        let import_token = sysmem_collection.import_token;
-        let framebuffers = match Self::allocate_vulkan_framebuffers(
-            &instance,
-            &device,
-            &mem_props,
-            OVERLAY_BUFFER_WIDTH,
-            OVERLAY_BUFFER_HEIGHT,
-            IMAGE_COUNT,
-            sysmem_collection.vulkan_token,
-        ) {
-            Ok(fbs) => fbs,
-            Err(e) => {
-                // SAFETY: `debug_font` upload completed before `DebugFont::new` returned `Ok`, and
-                // no work has been submitted against it since.
-                unsafe {
-                    debug_font.destroy(&device);
-                }
-                cleanup_command_pool(&device);
-                return Err(e.context("allocate sysmem-backed Vulkan framebuffers"));
-            }
-        };
-
-        // Perform all fallible Flatland2 image creations before constructing `Self` so `Drop`
-        // never runs on a partially initialized renderer.
-        let image_ids: [ui_comp::ImageId; IMAGE_COUNT] = std::array::from_fn(|_| {
-            ui_comp::ImageId { value: id_generator.next_content_id().value }
-        });
-        let image_props = ui_comp::ImageProperties {
-            size: Some(fmath::SizeU { width: OVERLAY_BUFFER_WIDTH, height: OVERLAY_BUFFER_HEIGHT }),
-            ..Default::default()
-        };
-        for (idx, image_id) in image_ids.iter().enumerate() {
-            let create_res = (|| -> Result<(), Error> {
-                let dup_token = duplicate_buffer_collection_import_token(&import_token)?;
-                flatland
-                    .create_image2(image_id, dup_token, idx as u32, &image_props)
-                    .context("Flatland::CreateImage2")
-            })();
-            if let Err(e) = create_res {
-                for prev_id in &image_ids[..idx] {
-                    let _ = flatland.release_image2(prev_id);
-                }
-                Self::destroy_framebuffers(&device, &framebuffers);
-                // SAFETY: `debug_font` has no in-flight GPU work and `Self` will not be constructed.
-                unsafe {
-                    debug_font.destroy(&device);
-                }
-                cleanup_command_pool(&device);
-                return Err(e);
-            }
-        }
-
-        Ok(Self {
-            _entry: entry,
-            instance,
-            device,
-            queue,
-            queue_family_index,
-            semaphore_loader,
-            command_pool,
-            command_buffers,
-            framebuffers,
-            debug_font,
-            image_ids,
-            current_buffer_index: 0,
-            cached_base_frame: None,
-            cached_base_blits: Vec::with_capacity(512),
-            blit_scratch: Vec::with_capacity(512),
-            layer_configured: false,
-            last_dest_size: None,
-            last_translation: None,
-            last_applied_opacity: None,
-            last_blend_is_opaque: None,
-            last_bound_buffer_index: None,
-        })
-    }
-
-    fn create_instance(entry: &ash::Entry) -> Result<ash::Instance, Error> {
-        let app_info = vk::ApplicationInfo::default()
-            .application_name(c"diagnostic_overlay")
-            .application_version(vk::make_api_version(0, 1, 0, 0))
-            .engine_name(c"escher_debug_font_rs")
-            .engine_version(vk::make_api_version(0, 1, 0, 0))
-            .api_version(VK_API_VERSION);
-
-        let ext_names: [*const c_char; 2] = [
-            vk::KHR_EXTERNAL_MEMORY_CAPABILITIES_NAME.as_ptr(),
-            vk::KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_NAME.as_ptr(),
-        ];
-
-        let create_info = vk::InstanceCreateInfo::default()
-            .application_info(&app_info)
-            .enabled_extension_names(&ext_names);
-
-        // SAFETY: `app_info` and `ext_names` remain valid for the duration of `create_instance`,
-        // and all extension name pointers are valid static NUL-terminated C strings.
-        unsafe {
-            entry
-                .create_instance(&create_info, None)
-                .map_err(|e| anyhow!("vkCreateInstance failed: {e:?}"))
-        }
-    }
-
-    fn find_suitable_physical_device(
-        instance: &ash::Instance,
-    ) -> Result<(vk::PhysicalDevice, u32), Error> {
-        // SAFETY: `instance` is a live `ash::Instance` created by `create_instance`.
-        let physical_devices = unsafe {
-            instance
-                .enumerate_physical_devices()
-                .map_err(|e| anyhow!("vkEnumeratePhysicalDevices failed: {e:?}"))?
-        };
-
-        for &pd in &physical_devices {
-            // SAFETY: `pd` was returned by `enumerate_physical_devices` on `instance`.
-            let queue_families =
-                unsafe { instance.get_physical_device_queue_family_properties(pd) };
-            // `vkCmdBlitImage` requires a queue family with `VK_QUEUE_GRAPHICS_BIT`.
-            let Some(qfi) = queue_families
-                .iter()
-                .position(|qf| {
-                    qf.queue_count > 0 && qf.queue_flags.contains(vk::QueueFlags::GRAPHICS)
-                })
-                .map(|idx| idx as u32)
-            else {
-                continue;
-            };
-
-            // SAFETY: `pd` is a valid physical device on `instance`.
-            let fmt_props =
-                unsafe { instance.get_physical_device_format_properties(pd, FRAMEBUFFER_FORMAT) };
-            let required_features = vk::FormatFeatureFlags::TRANSFER_SRC
-                | vk::FormatFeatureFlags::BLIT_SRC
-                | vk::FormatFeatureFlags::TRANSFER_DST
-                | vk::FormatFeatureFlags::BLIT_DST;
-            if fmt_props.optimal_tiling_features.contains(required_features) {
-                return Ok((pd, qfi));
-            }
-        }
-
-        Err(anyhow!("No suitable Vulkan physical device found for diagnostic_overlay"))
-    }
-
-    fn create_device(
-        instance: &ash::Instance,
-        physical_device: vk::PhysicalDevice,
-        queue_family_index: u32,
-    ) -> Result<(ash::Device, vk::Queue), Error> {
-        let priorities = [1.0_f32];
-        let queue_info = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family_index)
-            .queue_priorities(&priorities)];
-
-        let ext_names: [*const c_char; 6] = [
-            vk::EXT_QUEUE_FAMILY_FOREIGN_NAME.as_ptr(),
-            vk::FUCHSIA_BUFFER_COLLECTION_NAME.as_ptr(),
-            vk::FUCHSIA_EXTERNAL_MEMORY_NAME.as_ptr(),
-            vk::FUCHSIA_EXTERNAL_SEMAPHORE_NAME.as_ptr(),
-            vk::KHR_EXTERNAL_MEMORY_NAME.as_ptr(),
-            vk::KHR_EXTERNAL_SEMAPHORE_NAME.as_ptr(),
-        ];
-
-        let create_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queue_info)
-            .enabled_extension_names(&ext_names);
-
-        // SAFETY: `physical_device` is a valid device on `instance`, `queue_family_index` was
-        // validated in `find_suitable_physical_device`, and `queue_info`/`ext_names` outlive the
-        // call.
-        let device = unsafe {
-            instance
-                .create_device(physical_device, &create_info, None)
-                .map_err(|e| anyhow!("vkCreateDevice failed: {e:?}"))?
-        };
-        // SAFETY: `device` was just created with 1 queue at `(queue_family_index, 0)`.
-        let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
-        Ok((device, queue))
-    }
-
-    fn create_command_buffers(
-        device: &ash::Device,
-        queue_family_index: u32,
-        count: u32,
-    ) -> Result<(vk::CommandPool, Vec<vk::CommandBuffer>), Error> {
-        let pool_info =
-            vk::CommandPoolCreateInfo::default().queue_family_index(queue_family_index).flags(
-                vk::CommandPoolCreateFlags::TRANSIENT
-                    | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
-            );
-        // SAFETY: `device` is a live `ash::Device` and `queue_family_index` is valid on `device`.
-        let pool = unsafe {
-            device
-                .create_command_pool(&pool_info, None)
-                .map_err(|e| anyhow!("vkCreateCommandPool failed: {e:?}"))?
-        };
-        let alloc_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(count);
-        // SAFETY: `pool` is a valid command pool on `device` and `count > 0`.
-        let cbs = match unsafe { device.allocate_command_buffers(&alloc_info) } {
-            Ok(cbs) => cbs,
-            Err(e) => {
-                // SAFETY: `pool` has no allocated command buffers because allocation failed.
-                unsafe {
-                    device.destroy_command_pool(pool, None);
-                }
-                return Err(anyhow!("vkAllocateCommandBuffers failed: {e:?}"));
-            }
-        };
-        Ok((pool, cbs))
-    }
-
-    async fn create_sysmem_buffer_collection(
-        image_count: usize,
-    ) -> Result<SysmemBufferCollection, Error> {
-        ftrace::duration!(c"gfx", c"FlatlandOverlayRenderer::create_sysmem_buffer_collection");
-        let _ = image_count;
-        let sysmem_allocator = connect_to_protocol::<fsysmem2::AllocatorMarker>()
-            .context("connect to fuchsia.sysmem2.Allocator")?;
-        let _ =
-            sysmem_allocator.set_debug_client_info(&fsysmem2::AllocatorSetDebugClientInfoRequest {
-                name: Some("diagnostic_overlay_vk".to_string()),
-                id: Some(fuchsia_runtime::process_self().koid()?.raw_koid()),
-                ..Default::default()
-            });
-
-        let (token_client, token_server) =
-            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
-        sysmem_allocator.allocate_shared_collection(
-            fsysmem2::AllocatorAllocateSharedCollectionRequest {
-                token_request: Some(token_server),
-                ..Default::default()
-            },
-        )?;
-
-        let mut token_proxy = token_client.into_proxy();
-        let vulkan_token = duplicate_buffer_collection_token(&mut token_proxy)
-            .await
-            .context("duplicate sysmem token for Vulkan")?;
-
-        let scenic_token = ClientEnd::<fsysmem2::BufferCollectionTokenMarker>::new(
-            token_proxy
-                .into_channel()
-                .map_err(|_| anyhow!("into_channel failed"))?
-                .into_zx_channel(),
-        );
-
-        let import_export_tokens = BufferCollectionTokenPair::new();
-        let scenic_allocator = connect_to_protocol::<ui_comp::AllocatorMarker>()
-            .context("connect to fuchsia.ui.composition.Allocator")?;
-        scenic_allocator
-            .register_buffer_collection(ui_comp::RegisterBufferCollectionArgs {
-                export_token: Some(import_export_tokens.export_token),
-                buffer_collection_token2: Some(scenic_token),
-                ..Default::default()
-            })
-            .await
-            .context("register_buffer_collection FIDL")?
-            .map_err(|e| anyhow!("register_buffer_collection failed: {e:?}"))?;
-
-        Ok(SysmemBufferCollection { vulkan_token, import_token: import_export_tokens.import_token })
-    }
-
-    fn allocate_vulkan_framebuffers(
-        instance: &ash::Instance,
-        device: &ash::Device,
-        mem_props: &vk::PhysicalDeviceMemoryProperties,
-        width: u32,
-        height: u32,
-        image_count: usize,
-        vulkan_token: ClientEnd<fsysmem2::BufferCollectionTokenMarker>,
-    ) -> Result<Vec<ImageMemory>, Error> {
-        ftrace::duration!(c"gfx", c"FlatlandOverlayRenderer::allocate_vulkan_framebuffers");
-        let vk_image_create_info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(FRAMEBUFFER_FORMAT)
-            .extent(vk::Extent3D { width, height, depth: 1 })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::TRANSFER_DST)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-
-        let color_spaces = [vk::SysmemColorSpaceFUCHSIA::default()
-            .color_space(fimages2::ColorSpace::Srgb.into_primitive())];
-
-        let format_constraints = [vk::ImageFormatConstraintsInfoFUCHSIA::default()
-            .image_create_info(vk_image_create_info)
-            .required_format_features(
-                vk::FormatFeatureFlags::TRANSFER_DST | vk::FormatFeatureFlags::BLIT_DST,
-            )
-            .sysmem_pixel_format(0)
-            .color_spaces(&color_spaces)];
-
-        // Omit `max_buffer_count` so sysmem can satisfy any additional camping buffers requested
-        // by Scenic or the display controller without failing collection allocation.
-        let image_constraints = vk::ImageConstraintsInfoFUCHSIA::default()
-            .format_constraints(&format_constraints)
-            .buffer_collection_constraints(
-                vk::BufferCollectionConstraintsInfoFUCHSIA::default()
-                    .min_buffer_count(image_count as u32),
-            );
-
-        let collection_create_info = vk::BufferCollectionCreateInfoFUCHSIA {
-            collection_token: vulkan_token.into_channel().into_raw(),
-            ..Default::default()
-        };
-
-        let loader = FuchsiaBufferCollectionLoader::new(instance, device);
-        // SAFETY: `device` is a live `ash::Device` and `collection_create_info` holds a valid
-        // Zircon sysmem2 token handle transferred from `vulkan_token`.
-        let vk_collection =
-            unsafe { loader.create_buffer_collection(&collection_create_info, None) }
-                .map_err(|e| anyhow!("vkCreateBufferCollectionFUCHSIA failed: {e:?}"))?;
-
-        let alloc_res = (|| -> Result<Vec<ImageMemory>, Error> {
-            // SAFETY: `vk_collection` is a valid buffer collection on `device` and
-            // `image_constraints` borrows `format_constraints` and `color_spaces` for this call.
-            unsafe {
-                loader.set_buffer_collection_image_constraints(vk_collection, &image_constraints)
-            }
-            .map_err(|e| anyhow!("vkSetBufferCollectionImageConstraintsFUCHSIA failed: {e:?}"))?;
-
-            // SAFETY: `vk_collection` is a valid collection with constraints set above.
-            let collection_props =
-                unsafe { loader.get_buffer_collection_properties(vk_collection) }
-                    .map_err(|e| anyhow!("vkGetBufferCollectionPropertiesFUCHSIA failed: {e:?}"))?;
-
-            let memory_type_index = find_memory_type_index(
-                mem_props,
-                collection_props.memory_type_bits,
-                vk::MemoryPropertyFlags::empty(),
-            )
-            .ok_or_else(|| anyhow!("no valid memory type for sysmem buffer collection"))?;
-
-            let mut framebuffers = Vec::with_capacity(image_count);
-            for index in 0..image_count as u32 {
-                // Push a null-initialized slot before populating handles so a single
-                // `destroy_framebuffers` call cleans up any partial failure cleanly.
-                framebuffers.push(ImageMemory::null());
-                let slot = framebuffers.last_mut().expect("just pushed framebuffer slot");
-
-                let mut collection_img_info = vk::BufferCollectionImageCreateInfoFUCHSIA::default()
-                    .collection(vk_collection)
-                    .index(index);
-                let img_info = vk_image_create_info.push_next(&mut collection_img_info);
-                // SAFETY: `device` is live and `img_info` borrows `collection_img_info` for a
-                // valid `vk_collection` and buffer `index`.
-                slot.image = match unsafe { device.create_image(&img_info, None) } {
-                    Ok(img) => img,
-                    Err(e) => {
-                        Self::destroy_framebuffers(device, &framebuffers);
-                        return Err(anyhow!(
-                            "vkCreateImage for sysmem buffer {index} failed: {e:?}"
-                        ));
-                    }
-                };
-                // SAFETY: `slot.image` was just created on `device`.
-                let alloc_size = unsafe { device.get_image_memory_requirements(slot.image).size };
-
-                let mut import_mem = vk::ImportMemoryBufferCollectionFUCHSIA::default()
-                    .collection(vk_collection)
-                    .index(index);
-                let alloc_info = vk::MemoryAllocateInfo::default()
-                    .push_next(&mut import_mem)
-                    .allocation_size(alloc_size)
-                    .memory_type_index(memory_type_index);
-                // SAFETY: `alloc_info` borrows `import_mem` for a valid `vk_collection` and
-                // `index`, and `memory_type_index` was validated against `collection_props`.
-                slot.device_memory = match unsafe { device.allocate_memory(&alloc_info, None) } {
-                    Ok(mem) => mem,
-                    Err(e) => {
-                        Self::destroy_framebuffers(device, &framebuffers);
-                        return Err(anyhow!(
-                            "vkAllocateMemory for sysmem buffer {index} failed: {e:?}"
-                        ));
-                    }
-                };
-                // SAFETY: `slot.image` and `slot.device_memory` are valid unbound handles
-                // imported from the same sysmem collection index.
-                if let Err(e) =
-                    unsafe { device.bind_image_memory(slot.image, slot.device_memory, 0) }
-                {
-                    Self::destroy_framebuffers(device, &framebuffers);
-                    return Err(anyhow!(
-                        "vkBindImageMemory for sysmem buffer {index} failed: {e:?}"
-                    ));
-                }
-                let fence_info = vk::FenceCreateInfo::default();
-                // SAFETY: `device` is a live `ash::Device`.
-                slot.command_fence = match unsafe { device.create_fence(&fence_info, None) } {
-                    Ok(f) => f,
-                    Err(e) => {
-                        Self::destroy_framebuffers(device, &framebuffers);
-                        return Err(anyhow!("vkCreateFence for buffer {index} failed: {e:?}"));
-                    }
-                };
-                let sem_info = vk::SemaphoreCreateInfo::default();
-                // SAFETY: `device` is a live `ash::Device`.
-                slot.signal_semaphore = match unsafe { device.create_semaphore(&sem_info, None) } {
-                    Ok(s) => s,
-                    Err(e) => {
-                        Self::destroy_framebuffers(device, &framebuffers);
-                        return Err(anyhow!("vkCreateSemaphore (signal) {index} failed: {e:?}"));
-                    }
-                };
-            }
-            Ok(framebuffers)
-        })();
-
-        // SAFETY: `vk_collection` is no longer needed once all images and memories are bound,
-        // and is destroyed exactly once here.
-        unsafe {
-            loader.destroy_buffer_collection(vk_collection, None);
-        }
-
-        alloc_res
-    }
-
-    fn destroy_framebuffers(device: &ash::Device, framebuffers: &[ImageMemory]) {
-        // SAFETY: Callers ensure all GPU work referencing `framebuffers` has completed (or
-        // failed before submission), and null handles are skipped so partially initialized slots
-        // clean up safely.
-        unsafe {
-            for fb in framebuffers {
-                if fb.signal_semaphore != vk::Semaphore::null() {
-                    device.destroy_semaphore(fb.signal_semaphore, None);
-                }
-                if fb.command_fence != vk::Fence::null() {
-                    device.destroy_fence(fb.command_fence, None);
-                }
-                if fb.image != vk::Image::null() {
-                    device.destroy_image(fb.image, None);
-                }
-                if fb.device_memory != vk::DeviceMemory::null() {
-                    device.free_memory(fb.device_memory, None);
-                }
-            }
-        }
-    }
-
-    /// Releases all Flatland2 `ImageId`s owned by this renderer so `Self` can be dropped when the
-    /// overlay is dismissed, freeing all sysmem VMOs and Vulkan resources.
-    pub(crate) fn release(self, flatland: &ui_comp::FlatlandProxy) -> Result<(), Error> {
-        for image_id in &self.image_ids {
-            flatland.release_image2(image_id).context("release diagnostic overlay image")?;
-        }
-        Ok(())
-    }
-
-    fn poll_slot_release_fence(fb: &mut ImageMemory, buf_idx: usize) -> Result<(), Error> {
-        if let Some(event) = &fb.scenic_release_fence {
-            match event.wait_one(zx::Signals::EVENT_SIGNALED, zx::MonotonicInstant::INFINITE_PAST) {
-                zx::WaitResult::Ok(_) => {
-                    fb.scenic_release_fence = None;
-                }
-                zx::WaitResult::TimedOut(_) => {}
-                zx::WaitResult::Canceled(_) => {
-                    return Err(anyhow!(
-                        "poll Scenic release fence for buffer {buf_idx}: handle canceled"
-                    ));
-                }
-                zx::WaitResult::Err(status) => {
-                    return Err(anyhow!(
-                        "poll Scenic release fence for buffer {buf_idx}: {status}"
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn take_unsignaled_wait_fence(
-        acquire_fence: &mut Option<zx::Event>,
-        buf_idx: usize,
-    ) -> Result<Option<ui_comp::WaitFence>, Error> {
-        let Some(event) = acquire_fence.as_ref() else {
-            return Ok(None);
-        };
-        match event.wait_one(zx::Signals::EVENT_SIGNALED, zx::MonotonicInstant::INFINITE_PAST) {
-            zx::WaitResult::Ok(_) => {
-                *acquire_fence = None;
-                Ok(None)
-            }
-            zx::WaitResult::TimedOut(_) => {
-                let dup = event
-                    .duplicate_handle(zx::Rights::SAME_RIGHTS)
-                    .context("duplicate acquire fence event")?;
-                Ok(Some(ui_comp::WaitFence::Basic(dup.into_handle())))
-            }
-            zx::WaitResult::Canceled(_) => {
-                Err(anyhow!("poll GPU acquire fence for buffer {buf_idx}: handle canceled"))
-            }
-            zx::WaitResult::Err(status) => {
-                Err(anyhow!("poll GPU acquire fence for buffer {buf_idx}: {status}"))
-            }
-        }
-    }
-
-    fn record_and_submit_frame(
-        &mut self,
-        buf_idx: usize,
-        frame_key: RenderedFrameKey,
-        clamped_opacity: f32,
-        hud_lines: &[HudLine; DIAGNOSTIC_LINE_COUNT],
-        slider_only: bool,
-    ) -> Result<(), Error> {
-        ftrace::duration!(c"gfx", c"FlatlandOverlayRenderer::record_and_submit_frame", "slider_only" => slider_only);
-        if slider_only {
-            build_slider_control_blit_regions(
-                &mut self.blit_scratch,
-                frame_key.mode,
-                clamped_opacity,
-            );
-        } else {
-            if self.cached_base_frame != Some(frame_key) {
-                let lines: &[HudLine] =
-                    if frame_key.confirm_close { &[] } else { hud_lines.as_slice() };
-                build_overlay_base_blit_regions(
-                    &mut self.cached_base_blits,
-                    frame_key.mode,
-                    frame_key.confirm_close,
-                    lines,
-                );
-                self.cached_base_frame = Some(frame_key);
-            }
-            self.blit_scratch.clear();
-            self.blit_scratch.extend_from_slice(&self.cached_base_blits);
-            append_slider_widgets_blits(
-                &mut self.blit_scratch,
-                BOTTOM_BAR_BUF_Y,
-                mode_accent(frame_key.mode),
-                clamped_opacity,
-            );
-        }
-
-        let cb = self.command_buffers[buf_idx];
-        let (image, command_fence, fence_in_flight, signal_semaphore) = {
-            let fb = &self.framebuffers[buf_idx];
-            (fb.image, fb.command_fence, fb.fence_in_flight, fb.signal_semaphore)
-        };
-
-        if fence_in_flight {
-            // SAFETY: `command_fence` is an in-flight fence on `self.device` from the prior
-            // submission into `buf_idx`.
-            unsafe {
-                self.device
-                    .wait_for_fences(&[command_fence], true, FENCE_WAIT_TIMEOUT_NS)
-                    .map_err(|e| anyhow!("vkWaitForFences failed: {e:?}"))?;
-            }
-            self.framebuffers[buf_idx].fence_in_flight = false;
-            self.framebuffers[buf_idx].acquire_fence = None;
-        }
-
-        // `release_barrier` transitions every rendered image to `GENERAL` before handing it to
-        // Scenic, so a `SliderOnly` update can start from `GENERAL` and preserve existing pixels
-        // outside the slider strip.
-        let old_layout =
-            if slider_only { vk::ImageLayout::GENERAL } else { vk::ImageLayout::UNDEFINED };
-        let acquire_barrier = image_barrier(
-            image,
-            old_layout,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::AccessFlags::empty(),
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::QUEUE_FAMILY_FOREIGN_EXT,
-            self.queue_family_index,
-        );
-        let release_barrier = image_barrier(
-            image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::GENERAL,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::AccessFlags::empty(),
-            self.queue_family_index,
-            vk::QUEUE_FAMILY_FOREIGN_EXT,
-        );
-
-        let clear_rgba = Color::BodyBg.rgba();
-        let clear_color = vk::ClearColorValue { float32: clear_rgba.map(|c| c as f32 / 255.0) };
-        let begin_info = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-
-        // SAFETY: Any prior submission into `buf_idx` completed above so `cb` and `image` are
-        // idle, `cb` was allocated with `RESET_COMMAND_BUFFER`, and `self.debug_font` holds a
-        // valid `TRANSFER_SRC_OPTIMAL` atlas image.
-        unsafe {
-            self.device
-                .begin_command_buffer(cb, &begin_info)
-                .map_err(|e| anyhow!("vkBeginCommandBuffer failed: {e:?}"))?;
-            self.device.cmd_pipeline_barrier(
-                cb,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[acquire_barrier],
-            );
-            if !slider_only {
-                self.device.cmd_clear_color_image(
-                    cb,
-                    image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &clear_color,
-                    &[COLOR_SUBRESOURCE_RANGE],
-                );
-            }
-            self.debug_font.submit_blit_regions(&self.device, cb, image, &self.blit_scratch);
-            self.device.cmd_pipeline_barrier(
-                cb,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[release_barrier],
-            );
-            self.device
-                .end_command_buffer(cb)
-                .map_err(|e| anyhow!("vkEndCommandBuffer failed: {e:?}"))?;
-        }
-
-        let acquire_event = zx::Event::create();
-        let sem_event = acquire_event
-            .duplicate_handle(zx::Rights::SAME_RIGHTS)
-            .context("duplicate acquire fence event")?;
-        // SAFETY: Any prior submission completed above so `signal_semaphore` is idle, and
-        // `sem_event` is a valid `zx::Event` handle consumed by `import_event`.
-        unsafe {
-            self.semaphore_loader.import_event(signal_semaphore, sem_event)?;
-        }
-
-        let cbs = [cb];
-        let sig_sems = [signal_semaphore];
-        let submit = vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sig_sems);
-
-        // SAFETY: `command_fence` is idle, `cb` is in the executable state, `signal_semaphore` is
-        // a valid semaphore on `self.device`, and `self.queue` is a graphics queue on
-        // `self.device`. Only set `fence_in_flight = true` after `queue_submit` succeeds so `Drop`
-        // never waits on a never-submitted fence.
-        unsafe {
-            self.device
-                .reset_fences(&[command_fence])
-                .map_err(|e| anyhow!("vkResetFences failed: {e:?}"))?;
-            if let Err(e) = self.device.queue_submit(self.queue, &[submit], command_fence) {
-                self.framebuffers[buf_idx].rendered_frame = None;
-                self.framebuffers[buf_idx].rendered_opacity_pct = None;
-                return Err(anyhow!("vkQueueSubmit failed: {e:?}"));
-            }
-        }
-        self.framebuffers[buf_idx].fence_in_flight = true;
-        self.framebuffers[buf_idx].acquire_fence = Some(acquire_event);
-
-        Ok(())
-    }
-
-    fn apply_placement(
-        &mut self,
-        flatland: &ui_comp::FlatlandProxy,
-        overlay_transform_id: &ui_comp::TransformId,
-        x: i32,
-        y: i32,
-    ) -> Result<PresentNeeded, Error> {
-        if self.last_translation != Some((x, y)) {
-            flatland
-                .set_translation(overlay_transform_id, &fmath::Vec_ { x, y })
-                .context("set diagnostic overlay translation")?;
-            self.last_translation = Some((x, y));
-            Ok(PresentNeeded::Yes)
-        } else {
-            Ok(PresentNeeded::No)
-        }
-    }
-
-    /// Renders the overlay frame on the GPU into the next triple-buffered sysmem `vk::Image` and
-    /// attaches it to `overlay_layer_id` via Flatland2 `SetLayerProperties` + `SetLayerImage`.
-    pub(crate) fn render_and_attach(
-        &mut self,
-        flatland: &ui_comp::FlatlandProxy,
-        overlay_transform_id: &ui_comp::TransformId,
-        overlay_layer_id: &ui_comp::LayerId,
-        params: &OverlayRenderParams<'_>,
-    ) -> Result<RenderOutcome, Error> {
-        ftrace::duration!(c"gfx", c"FlatlandOverlayRenderer::render_and_attach");
-        let clamped_opacity = sanitize_opacity(params.opacity);
-        let opacity_pct = (clamped_opacity * 100.0).round() as u8;
+impl RenderedFrameKey {
+    #[inline]
+    pub(crate) fn from_params(params: &OverlayRenderParams<'_>) -> Self {
+        // Close-confirmation renders a static prompt independent of `hud_lines`, so ignore
+        // `hud_generation` increments while `confirm_close` is active.
         let hud_generation = if params.confirm_close { 0 } else { params.hud_generation };
-        let frame_key = RenderedFrameKey {
-            mode: params.mode,
-            confirm_close: params.confirm_close,
-            hud_generation,
-        };
-
-        let is_bound = self.last_bound_buffer_index.is_some();
-        let cur = self.current_buffer_index % IMAGE_COUNT;
-        let cur_matches = is_bound
-            && self.framebuffers[cur].rendered_frame == Some(frame_key)
-            && self.framebuffers[cur].rendered_opacity_pct == Some(opacity_pct);
-        if !cur_matches {
-            let next = if is_bound { (cur + 1) % IMAGE_COUNT } else { cur };
-            Self::poll_slot_release_fence(&mut self.framebuffers[next], next)?;
-        }
-
-        let slots: [BufferSlotState; IMAGE_COUNT] = std::array::from_fn(|idx| BufferSlotState {
-            rendered_frame: self.framebuffers[idx].rendered_frame,
-            rendered_opacity_pct: self.framebuffers[idx].rendered_opacity_pct,
-            release_fence_pending: self.framebuffers[idx].scenic_release_fence.is_some(),
-        });
-
-        let action =
-            select_buffer(&slots, self.current_buffer_index, is_bound, frame_key, opacity_pct);
-        let (buf_idx, bind_image) = match action {
-            BufferAction::Defer { buf_idx } => {
-                let release_fence = self.framebuffers[buf_idx]
-                    .scenic_release_fence
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("missing release fence for deferred buffer {buf_idx}"))?
-                    .duplicate_handle(zx::Rights::SAME_RIGHTS)
-                    .context("duplicate Scenic release fence for async wait")?;
-                return Ok(RenderOutcome::Deferred { release_fence });
-            }
-            BufferAction::Skip { buf_idx } => (buf_idx, false),
-            BufferAction::Rebind { buf_idx } => (buf_idx, true),
-            BufferAction::SliderOnly { buf_idx } => {
-                self.record_and_submit_frame(
-                    buf_idx,
-                    frame_key,
-                    clamped_opacity,
-                    params.hud_lines,
-                    true,
-                )?;
-                self.framebuffers[buf_idx].rendered_frame = Some(frame_key);
-                self.framebuffers[buf_idx].rendered_opacity_pct = Some(opacity_pct);
-                (buf_idx, true)
-            }
-            BufferAction::Full { buf_idx } => {
-                self.record_and_submit_frame(
-                    buf_idx,
-                    frame_key,
-                    clamped_opacity,
-                    params.hud_lines,
-                    false,
-                )?;
-                self.framebuffers[buf_idx].rendered_frame = Some(frame_key);
-                self.framebuffers[buf_idx].rendered_opacity_pct = Some(opacity_pct);
-                (buf_idx, true)
-            }
-        };
-        self.current_buffer_index = buf_idx;
-
-        let mut present_needed = PresentNeeded::No;
-        let (x, y, dest_w, dest_h) =
-            compute_overlay_placement(params.display_size, params.custom_origin);
-
-        let is_opaque = opacity_pct >= 100;
-        let applied_opacity = f32::from(opacity_pct) / 100.0;
-        let mut layer_props = ui_comp::LayerProperties::default();
-        let mut update_layer_props = false;
-        if !self.layer_configured {
-            layer_props.composition_mode = Some(ui_comp::CompositionMode::Image);
-            self.layer_configured = true;
-            update_layer_props = true;
-        }
-        if self.last_dest_size != Some((dest_w, dest_h)) {
-            layer_props.display_rect =
-                Some(fmath::RectU { x: 0, y: 0, width: dest_w, height: dest_h });
-            self.last_dest_size = Some((dest_w, dest_h));
-            update_layer_props = true;
-        }
-        if self.last_applied_opacity != Some(opacity_pct) {
-            layer_props.opacity = Some(applied_opacity);
-            self.last_applied_opacity = Some(opacity_pct);
-            update_layer_props = true;
-        }
-        if self.last_blend_is_opaque != Some(is_opaque) {
-            layer_props.blend_mode = Some(if is_opaque {
-                ui_comp::BlendMode2::Replace
-            } else {
-                ui_comp::BlendMode2::StraightAlpha
-            });
-            self.last_blend_is_opaque = Some(is_opaque);
-            update_layer_props = true;
-        }
-        if update_layer_props {
-            flatland
-                .set_layer_properties(overlay_layer_id, &layer_props)
-                .context("set diagnostic overlay layer properties")?;
-            present_needed = PresentNeeded::Yes;
-        }
-
-        if bind_image {
-            let wait_fence = Self::take_unsignaled_wait_fence(
-                &mut self.framebuffers[buf_idx].acquire_fence,
-                buf_idx,
-            )?;
-            let release_event = zx::Event::create();
-            let for_scenic = release_event
-                .duplicate_handle(zx::Rights::SAME_RIGHTS)
-                .context("duplicate release fence event")?;
-            let signal_fence = Some(ui_comp::SignalFence::Basic(for_scenic.into_handle()));
-            flatland
-                .set_layer_image(
-                    overlay_layer_id,
-                    &self.image_ids[buf_idx],
-                    wait_fence,
-                    signal_fence,
-                )
-                .context("set diagnostic overlay layer image")?;
-            self.framebuffers[buf_idx].scenic_release_fence = Some(release_event);
-            self.last_bound_buffer_index = Some(buf_idx);
-            present_needed = PresentNeeded::Yes;
-        }
-
-        if self.apply_placement(flatland, overlay_transform_id, x, y)?.is_yes() {
-            present_needed = PresentNeeded::Yes;
-        }
-        Ok(RenderOutcome::Rendered { present_needed })
+        Self { mode: params.mode, confirm_close: params.confirm_close, hud_generation }
     }
 }
 
-/// Parameters describing the HUD frame state and placement for [`FlatlandOverlayRenderer`].
+/// Parameters describing the HUD frame state and placement for [`HudRenderer`] and the Flatland
+/// presenter.
 pub(crate) struct OverlayRenderParams<'a> {
-    /// Logical display size in pixels used to compute clamped overlay placement.
+    /// Logical display size in pixels used by the presenter's `LayerState` to compute clamped
+    /// Flatland layer placement; ignored by [`HudRenderer`], which always renders into the fixed
+    /// [`OVERLAY_BUFFER_WIDTH`] x [`OVERLAY_BUFFER_HEIGHT`] buffer.
     pub display_size: fmath::SizeU,
     /// Optional user-dragged top-left origin in logical display coordinates (`None` centers near
-    /// the top of the screen).
+    /// the top of the screen), used only by the presenter's `LayerState` and ignored by
+    /// [`HudRenderer`].
     pub custom_origin: Option<(i32, i32)>,
     /// Current [`OverlayDisplayMode`] controlling the header banner color, title, and subtitle.
     pub mode: OverlayDisplayMode,
@@ -1316,6 +141,174 @@ pub(crate) struct OverlayRenderParams<'a> {
     pub hud_generation: u64,
     /// Diagnostic text lines rendered in the card body when `confirm_close` is `false`.
     pub hud_lines: &'a [HudLine; DIAGNOSTIC_LINE_COUNT],
+}
+
+struct BlitCache {
+    cached_base_frame: Option<RenderedFrameKey>,
+    cached_base_blits: Vec<vk::ImageBlit>,
+    blit_scratch: Vec<vk::ImageBlit>,
+}
+
+impl BlitCache {
+    fn new() -> Self {
+        Self {
+            cached_base_frame: None,
+            cached_base_blits: Vec::with_capacity(512),
+            blit_scratch: Vec::with_capacity(512),
+        }
+    }
+
+    fn prepare(&mut self, params: &OverlayRenderParams<'_>) -> &[vk::ImageBlit] {
+        ftrace::duration!(c"gfx", c"BlitCache::prepare");
+        let frame_key = RenderedFrameKey::from_params(params);
+        let opacity_pct = sanitize_opacity_pct(params.opacity);
+        if self.cached_base_frame != Some(frame_key) {
+            let lines: &[HudLine] =
+                if frame_key.confirm_close { &[] } else { params.hud_lines.as_slice() };
+            build_overlay_base_blit_regions(
+                &mut self.cached_base_blits,
+                frame_key.mode,
+                frame_key.confirm_close,
+                lines,
+            );
+            self.cached_base_frame = Some(frame_key);
+        }
+        self.blit_scratch.clear();
+        self.blit_scratch.extend_from_slice(&self.cached_base_blits);
+        append_slider_widgets_blits(&mut self.blit_scratch, frame_key.mode, opacity_pct);
+        &self.blit_scratch
+    }
+}
+
+/// Pure Vulkan HUD renderer owning the [`DebugFont`] GPU atlas and CPU [`BlitCache`].
+///
+/// # Drop Order Contract
+///
+/// `Rc<VulkanDevice>` orders only logical device teardown. [`HudRenderer`] must be dropped *after*
+/// any [`crate::swapchain::Swapchain`] whose recorded command buffers reference its [`DebugFont`]
+/// atlas image (for example, by declaring `swapchain` before `renderer` in the presenter struct).
+pub(crate) struct HudRenderer {
+    debug_font: DebugFont,
+    blit_cache: BlitCache,
+}
+
+impl HudRenderer {
+    /// Uploads the [`DebugFont`] atlas to `vulkan` and initializes an empty [`BlitCache`].
+    ///
+    /// `vulkan` must not be abandoned and must have been created with
+    /// [`crate::debug_font::ATLAS_FORMAT`] supporting
+    /// [`crate::debug_font::ATLAS_FORMAT_FEATURES`].
+    pub(crate) fn new(vulkan: Rc<VulkanDevice>) -> Result<Self, Error> {
+        ftrace::duration!(c"gfx", c"HudRenderer::new");
+        let debug_font = DebugFont::new(vulkan).context("initialize Vulkan DebugFont atlas")?;
+        Ok(Self { debug_font, blit_cache: BlitCache::new() })
+    }
+
+    /// Records commands onto `ctx.command_buffer()` to transition `ctx.image()` from
+    /// `vk::ImageLayout::UNDEFINED` (`VK_QUEUE_FAMILY_FOREIGN_EXT` -> `ctx.queue_family_index()`)
+    /// to `vk::ImageLayout::TRANSFER_DST_OPTIMAL`, clear it with `vkCmdClearColorImage()`, blit all
+    /// HUD rectangles and text glyphs from [`DebugFont`], and release `ctx.image()` back from
+    /// `vk::ImageLayout::TRANSFER_DST_OPTIMAL` (`ctx.queue_family_index()` ->
+    /// `VK_QUEUE_FAMILY_FOREIGN_EXT`) to `vk::ImageLayout::GENERAL`.
+    ///
+    /// Returns an error without recording GPU commands if `ctx.device()` does not match this
+    /// renderer's [`VulkanDevice`] or if `ctx.extent()` is smaller than
+    /// [`OVERLAY_BUFFER_WIDTH`] x [`OVERLAY_BUFFER_HEIGHT`].
+    pub(crate) fn draw_frame(
+        &mut self,
+        ctx: RenderContext<'_>,
+        params: &OverlayRenderParams<'_>,
+    ) -> Result<(), Error> {
+        ftrace::duration!(c"gfx", c"HudRenderer::draw_frame");
+        ensure!(
+            ctx.device().handle() == self.debug_font.vulkan_device_handle(),
+            "RenderContext device does not match HudRenderer VulkanDevice"
+        );
+        let extent = ctx.extent();
+        ensure!(
+            extent.width >= OVERLAY_BUFFER_WIDTH && extent.height >= OVERLAY_BUFFER_HEIGHT,
+            "RenderContext extent {}x{} is smaller than required {}x{}",
+            extent.width,
+            extent.height,
+            OVERLAY_BUFFER_WIDTH,
+            OVERLAY_BUFFER_HEIGHT,
+        );
+
+        let blits = self.blit_cache.prepare(params);
+        let device = ctx.device();
+        let cb = ctx.command_buffer();
+        let image = ctx.image();
+        let qfi = ctx.queue_family_index();
+        let acquire_barrier = image_barrier(
+            image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::AccessFlags::empty(),
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::QUEUE_FAMILY_FOREIGN_EXT,
+            qfi,
+        );
+        let release_barrier = image_barrier(
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::empty(),
+            qfi,
+            vk::QUEUE_FAMILY_FOREIGN_EXT,
+        );
+        let clear_rgba = Color::BodyBg.rgba();
+        let clear_color = vk::ClearColorValue { float32: clear_rgba.map(|c| c as f32 / 255.0) };
+
+        // SAFETY: `RenderContext` guarantees `cb` is recording on `device` and `image` is an idle
+        // `TRANSFER_DST` image with dimensions `extent`; the checks above verified `device` matches
+        // `self.debug_font` and `extent >= OVERLAY_BUFFER_WIDTH x OVERLAY_BUFFER_HEIGHT` so every
+        // HUD blit region lies within `image`, and `self.debug_font` outlives the submission.
+        unsafe {
+            device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[acquire_barrier],
+            );
+            device.cmd_clear_color_image(
+                cb,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &clear_color,
+                &[COLOR_SUBRESOURCE_RANGE],
+            );
+            let clear_to_blit_barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[clear_to_blit_barrier],
+                &[],
+                &[],
+            );
+            // TODO(https://fxbug.dev/571154588): This single vkCmdBlitImage() call relies on
+            // in-order application of overlapping regions, which the Vulkan spec does not
+            // guarantee.
+            self.debug_font.submit_blit_regions(cb, image, blits);
+            device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[release_barrier],
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Computes the clamped logical placement `(x, y, dest_w, dest_h)` of the HUD card inside
@@ -1349,9 +342,9 @@ pub fn compute_overlay_placement(
 }
 
 #[inline]
-pub(crate) const fn mode_accent(mode: OverlayDisplayMode) -> Color {
+const fn mode_accent(mode: OverlayDisplayMode) -> Color {
     match mode {
-        OverlayDisplayMode::ActiveCountdown { remaining_presses: 1, .. } => Color::AccentRed,
+        OverlayDisplayMode::ActiveCountdown { remaining_presses: 1 } => Color::AccentRed,
         OverlayDisplayMode::ActiveCountdown { .. } => Color::AccentOrange,
         OverlayDisplayMode::Rebooting => Color::AccentReboot,
         OverlayDisplayMode::DiagnosticsIdle | OverlayDisplayMode::Hidden => Color::AccentIdle,
@@ -1361,7 +354,7 @@ pub(crate) const fn mode_accent(mode: OverlayDisplayMode) -> Color {
 /// Populates `regions` with all base `vk::ImageBlit` commands required to render the HUD card
 /// into the fixed `480x276` (`OVERLAY_BUFFER_WIDTH x OVERLAY_BUFFER_HEIGHT`) buffer, excluding the
 /// dynamic opacity slider widgets.
-pub(crate) fn build_overlay_base_blit_regions(
+fn build_overlay_base_blit_regions(
     regions: &mut Vec<vk::ImageBlit>,
     mode: OverlayDisplayMode,
     confirm_close: bool,
@@ -1512,25 +505,25 @@ pub(crate) fn build_overlay_base_blit_regions(
     );
 }
 
-pub(crate) fn append_slider_widgets_blits(
+fn append_slider_widgets_blits(
     regions: &mut Vec<vk::ImageBlit>,
-    bar_y: i32,
-    accent: Color,
-    clamped_opacity: f32,
+    mode: OverlayDisplayMode,
+    opacity_pct: u8,
 ) {
-    let pct = (clamped_opacity * 100.0).round().clamp(0.0, 100.0) as u32;
+    let pct = u32::from(opacity_pct).clamp(10, 100);
     let mut pct_line = HudLine::new();
     let _ = write!(&mut pct_line, "{pct:3}%");
     DebugFont::append_text_blit_regions(
         regions,
         pct_line.as_str(),
-        vk::Offset2D { x: SLIDER_PCT_LABEL_X, y: bar_y + BOTTOM_BAR_TEXT_OFFSET_Y },
+        vk::Offset2D { x: SLIDER_PCT_LABEL_X, y: BOTTOM_BAR_BUF_Y + BOTTOM_BAR_TEXT_OFFSET_Y },
         1,
         2,
         Color::White,
         Color::BottomBarBg,
     );
 
+    let clamped_opacity = (pct as f32 / 100.0).clamp(MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY);
     let norm_t = ((clamped_opacity - MIN_OVERLAY_OPACITY)
         / (MAX_OVERLAY_OPACITY - MIN_OVERLAY_OPACITY))
         .clamp(0.0, 1.0);
@@ -1556,43 +549,19 @@ pub(crate) fn append_slider_widgets_blits(
     DebugFont::append_bordered_box_blits(
         regions,
         thumb_x,
-        bar_y + SLIDER_THUMB_OFFSET_Y,
+        BOTTOM_BAR_BUF_Y + SLIDER_THUMB_OFFSET_Y,
         SLIDER_THUMB_BUF_W,
         SLIDER_THUMB_BUF_H,
         Color::SliderThumbBg,
-        accent,
+        mode_accent(mode),
     );
-}
-
-/// Populates `regions` with the at most 12 `vk::ImageBlit` commands needed to update the dynamic
-/// slider control strip (`SLIDER_STRIP_BUF_X..SLIDER_STRIP_BUF_X + SLIDER_STRIP_BUF_W`,
-/// `SLIDER_STRIP_BUF_Y..SLIDER_STRIP_BUF_Y + SLIDER_STRIP_BUF_H`) in-place inside the fixed
-/// `480x276` buffer when only the slider opacity percentage has changed.
-pub(crate) fn build_slider_control_blit_regions(
-    regions: &mut Vec<vk::ImageBlit>,
-    mode: OverlayDisplayMode,
-    opacity: f32,
-) {
-    regions.clear();
-    let clamped_opacity = sanitize_opacity(opacity);
-
-    DebugFont::append_rect_blit(
-        regions,
-        SLIDER_STRIP_BUF_X,
-        SLIDER_STRIP_BUF_Y,
-        SLIDER_STRIP_BUF_W,
-        SLIDER_STRIP_BUF_H,
-        Color::BottomBarBg,
-    );
-
-    append_slider_widgets_blits(regions, BOTTOM_BAR_BUF_Y, mode_accent(mode), clamped_opacity);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::debug_font::{ATLAS_HEIGHT, ATLAS_WIDTH};
-    use crate::overlay::MAX_DIAGNOSTIC_LINE_CHARS;
+    use crate::overlay::{MAX_DIAGNOSTIC_LINE_CHARS, default_hud_lines};
 
     /// Nearest-neighbor CPU reference blitter applying `regions` from `atlas_pixels`
     /// (`ATLAS_WIDTH x ATLAS_HEIGHT`) into `dst_pixels` (`OVERLAY_BUFFER_WIDTH x
@@ -1765,7 +734,7 @@ mod tests {
                 let case_name = format!("mode={mode:?}, confirm_close={confirm_close}");
                 let mut regions = Vec::new();
                 build_overlay_base_blit_regions(&mut regions, mode, confirm_close, &full_lines);
-                append_slider_widgets_blits(&mut regions, BOTTOM_BAR_BUF_Y, mode_accent(mode), 1.0);
+                append_slider_widgets_blits(&mut regions, mode, 100);
                 assert!(!regions.is_empty(), "{case_name}: expected non-empty blit regions");
                 assert_regions_in_bounds(&regions, &case_name);
 
@@ -1844,210 +813,195 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn test_slider_control_blit_regions_and_sanitize_opacity() {
-        assert_eq!(sanitize_opacity(0.25), 0.25);
-        assert_eq!(sanitize_opacity(f32::NAN), DEFAULT_OVERLAY_OPACITY);
-        assert_eq!(sanitize_opacity(f32::INFINITY), DEFAULT_OVERLAY_OPACITY);
-        assert_eq!(sanitize_opacity(f32::NEG_INFINITY), DEFAULT_OVERLAY_OPACITY);
-        assert_eq!(sanitize_opacity(-0.5), MIN_OVERLAY_OPACITY);
-        assert_eq!(sanitize_opacity(0.0), MIN_OVERLAY_OPACITY);
-        assert_eq!(sanitize_opacity(2.0), MAX_OVERLAY_OPACITY);
-
-        // At `MIN_OVERLAY_OPACITY` (`10%`), `fill_w == 0` omits the fill rect (10 blits); at `0.55`
-        // (`55%`), 3 glyphs + non-zero fill gives 11 blits; at `100%`, 4 glyphs gives 12 blits.
-        let cases = [
-            ("MIN_OVERLAY_OPACITY", MIN_OVERLAY_OPACITY, 10usize),
-            ("0.55", 0.55, 11usize),
-            ("MAX_OVERLAY_OPACITY", MAX_OVERLAY_OPACITY, 12usize),
-            ("f32::NAN", f32::NAN, 12usize),
-        ];
-        for (name, opacity, expected_count) in cases {
-            let mut regions = Vec::new();
-            build_slider_control_blit_regions(
-                &mut regions,
-                OverlayDisplayMode::DiagnosticsIdle,
-                opacity,
-            );
-            assert_eq!(regions.len(), expected_count, "slider blit count for {name} ({opacity})");
-            assert_regions_in_bounds(&regions, name);
-            for (idx, r) in regions.iter().enumerate() {
-                assert!(
-                    r.dst_offsets[0].x >= SLIDER_STRIP_BUF_X
-                        && r.dst_offsets[1].x <= SLIDER_STRIP_BUF_X + SLIDER_STRIP_BUF_W,
-                    "{name}: region {idx} dst x outside slider strip: ({}, {})..({}, {})",
-                    r.dst_offsets[0].x,
-                    r.dst_offsets[0].y,
-                    r.dst_offsets[1].x,
-                    r.dst_offsets[1].y
-                );
-                assert!(
-                    r.dst_offsets[0].y >= SLIDER_STRIP_BUF_Y
-                        && r.dst_offsets[1].y <= SLIDER_STRIP_BUF_Y + SLIDER_STRIP_BUF_H,
-                    "{name}: region {idx} dst y outside slider strip: ({}, {})..({}, {})",
-                    r.dst_offsets[0].x,
-                    r.dst_offsets[0].y,
-                    r.dst_offsets[1].x,
-                    r.dst_offsets[1].y
-                );
-            }
-        }
-
-        // Incremental slider update from `1.0` to `0.25` and `MIN_OVERLAY_OPACITY` must match a
-        // fresh full render pixel-for-pixel.
+    fn test_blit_cache_prepare_reuse_invalidation_and_confirm_close() {
         let atlas_pixels = DebugFont::atlas_pixels();
-        for target_opacity in [0.25_f32, MIN_OVERLAY_OPACITY] {
-            let mut base_plus_incr = Vec::new();
-            build_overlay_base_blit_regions(
-                &mut base_plus_incr,
-                OverlayDisplayMode::DiagnosticsIdle,
-                false,
-                &[],
-            );
-            append_slider_widgets_blits(
-                &mut base_plus_incr,
-                BOTTOM_BAR_BUF_Y,
-                mode_accent(OverlayDisplayMode::DiagnosticsIdle),
-                1.0,
-            );
-            let mut incr_dst = Color::BodyBg
-                .rgba()
-                .repeat((OVERLAY_BUFFER_WIDTH * OVERLAY_BUFFER_HEIGHT) as usize);
-            cpu_blit_nearest(&atlas_pixels, &mut incr_dst, &base_plus_incr);
+        let mut cache = BlitCache::new();
+        let render_with_cache =
+            |cache: &mut BlitCache, params: &OverlayRenderParams<'_>| -> Vec<u8> {
+                let blits = cache.prepare(params);
+                assert_regions_in_bounds(blits, "BlitCache::prepare");
+                let mut dst = Color::BodyBg
+                    .rgba()
+                    .repeat((OVERLAY_BUFFER_WIDTH * OVERLAY_BUFFER_HEIGHT) as usize);
+                cpu_blit_nearest(&atlas_pixels, &mut dst, blits);
+                dst
+            };
 
-            let mut slider_only = Vec::new();
-            build_slider_control_blit_regions(
-                &mut slider_only,
-                OverlayDisplayMode::DiagnosticsIdle,
-                target_opacity,
-            );
-            cpu_blit_nearest(&atlas_pixels, &mut incr_dst, &slider_only);
+        let mut lines = default_hud_lines();
+        let mut params = OverlayRenderParams {
+            display_size: fmath::SizeU { width: 480, height: 800 },
+            custom_origin: None,
+            mode: OverlayDisplayMode::DiagnosticsIdle,
+            confirm_close: false,
+            opacity: 1.0,
+            hud_generation: 1,
+            hud_lines: &lines,
+        };
 
-            let mut full_fresh = Vec::new();
-            build_overlay_base_blit_regions(
-                &mut full_fresh,
-                OverlayDisplayMode::DiagnosticsIdle,
-                false,
-                &[],
-            );
-            append_slider_widgets_blits(
-                &mut full_fresh,
-                BOTTOM_BAR_BUF_Y,
-                mode_accent(OverlayDisplayMode::DiagnosticsIdle),
-                target_opacity,
-            );
-            let mut fresh_dst = Color::BodyBg
-                .rgba()
-                .repeat((OVERLAY_BUFFER_WIDTH * OVERLAY_BUFFER_HEIGHT) as usize);
-            cpu_blit_nearest(&atlas_pixels, &mut fresh_dst, &full_fresh);
+        // 1. Initial render populates `cached_base_blits` and draws 100% slider track fill.
+        let dst_initial = render_with_cache(&mut cache, &params);
+        let initial_base_len = cache.cached_base_blits.len();
+        assert!(initial_base_len > 0);
+        // Right end of the slider track (`SLIDER_TRACK_BUF_X + SLIDER_TRACK_BUF_W - 20`) is filled
+        // at 100% opacity.
+        let left_track_x = SLIDER_TRACK_BUF_X + 20;
+        let mid_left_track_x = SLIDER_TRACK_BUF_X + SLIDER_TRACK_BUF_W / 4;
+        let right_track_x = SLIDER_TRACK_BUF_X + SLIDER_TRACK_BUF_W - 20;
+        let track_y = SLIDER_TRACK_BUF_Y + 2;
+        assert_eq!(
+            dst_pixel(&dst_initial, right_track_x, track_y),
+            Color::SliderTrackFill.rgba(),
+            "100% opacity should fill the right end of the slider track"
+        );
 
-            assert_eq!(
-                incr_dst, fresh_dst,
-                "incremental slider update to {target_opacity} must match full render"
-            );
-        }
+        // At 55% opacity (halfway along `[10%, 100%]`), the first quarter of the slider track is
+        // filled while the right end is unfilled.
+        let params_half_opacity = OverlayRenderParams { opacity: 0.55, ..params };
+        let dst_half = render_with_cache(&mut cache, &params_half_opacity);
+        assert_eq!(cache.cached_base_blits.len(), initial_base_len);
+        assert_eq!(
+            dst_pixel(&dst_half, mid_left_track_x, track_y),
+            Color::SliderTrackFill.rgba(),
+            "55% opacity should fill the left half of the slider track"
+        );
+        assert_eq!(
+            dst_pixel(&dst_half, right_track_x, track_y),
+            Color::SliderTrackBg.rgba(),
+            "55% opacity should leave the right half of the slider track unfilled"
+        );
+
+        // 2. Mutating `hud_lines` WITHOUT incrementing `hud_generation` while changing `opacity`
+        // to `0.10` (`10%`) reuses `cached_base_blits` without rebuilding, while updating the
+        // slider widgets in `blit_scratch`.
+        let empty_lines = [HudLine::new(); DIAGNOSTIC_LINE_COUNT];
+        let params_same_gen_new_opacity =
+            OverlayRenderParams { opacity: MIN_OVERLAY_OPACITY, hud_lines: &empty_lines, ..params };
+        let dst_reused = render_with_cache(&mut cache, &params_same_gen_new_opacity);
+        assert_eq!(
+            cache.cached_base_blits.len(),
+            initial_base_len,
+            "BlitCache::prepare() must reuse cached_base_blits when RenderedFrameKey matches"
+        );
+        assert_eq!(
+            dst_pixel(&dst_reused, left_track_x, track_y),
+            Color::SliderTrackBg.rgba(),
+            "10% opacity should leave the left end of the slider track outside the thumb unfilled"
+        );
+        assert_eq!(
+            dst_pixel(&dst_reused, right_track_x, track_y),
+            Color::SliderTrackBg.rgba(),
+            "10% opacity should leave the right end of the slider track unfilled"
+        );
+
+        // 3. Incrementing `hud_generation` invalidates `cached_base_frame` and rebuilds
+        // `cached_base_blits` from the new `empty_lines`.
+        let params_next_gen = OverlayRenderParams {
+            hud_generation: 2,
+            opacity: MIN_OVERLAY_OPACITY,
+            hud_lines: &empty_lines,
+            ..params
+        };
+        let dst_empty_body = render_with_cache(&mut cache, &params_next_gen);
+        assert!(
+            cache.cached_base_blits.len() < initial_base_len,
+            "rebuilding with empty hud_lines should emit fewer base blits"
+        );
+        assert_eq!(
+            dst_pixel(&dst_empty_body, BODY_TEXT_X + 2, BODY_TEXT_START_Y + 2),
+            Color::BodyBg.rgba()
+        );
+
+        // 4. Changing `mode` invalidates `cached_base_frame` and updates the header accent.
+        params.mode = OverlayDisplayMode::Rebooting;
+        params.hud_generation = 2;
+        let dst_reboot = render_with_cache(&mut cache, &params);
+        assert_eq!(dst_pixel(&dst_reboot, 4, 4), Color::AccentReboot.rgba());
+
+        // 5. Setting `confirm_close = true` suppresses non-empty `hud_lines` and normalizes
+        // `hud_generation` to 0 so telemetry generation increments do not rebuild base blits.
+        lines[0] = HudLine::new();
+        let _ = write!(lines[0], "Row0: {}", "Z".repeat(40));
+        let confirm_params_1 = OverlayRenderParams {
+            display_size: fmath::SizeU { width: 480, height: 800 },
+            custom_origin: None,
+            mode: OverlayDisplayMode::DiagnosticsIdle,
+            confirm_close: true,
+            opacity: 1.0,
+            hud_generation: 10,
+            hud_lines: &lines,
+        };
+        let dst_confirm_1 = render_with_cache(&mut cache, &confirm_params_1);
+        assert_eq!(
+            dst_pixel(&dst_confirm_1, BODY_TEXT_X + 2, BODY_TEXT_START_Y + 2),
+            Color::BodyBg.rgba(),
+            "confirm_close=true must suppress non-empty hud_lines"
+        );
+        assert_eq!(
+            dst_pixel(&dst_confirm_1, CONFIRM_CLOSE_BTN_BUF_X + 4, CONFIRM_BTN_BUF_Y + 4),
+            Color::ConfirmYesBg.rgba()
+        );
+
+        let confirm_base_len = cache.cached_base_blits.len();
+        DebugFont::append_rect_blit(
+            &mut cache.cached_base_blits,
+            BODY_TEXT_X,
+            BODY_TEXT_START_Y,
+            1,
+            1,
+            Color::BodyBg,
+        );
+        let confirm_params_2 = OverlayRenderParams { hud_generation: 99, ..confirm_params_1 };
+        let dst_confirm_2 = render_with_cache(&mut cache, &confirm_params_2);
+        assert_eq!(cache.cached_base_blits.len(), confirm_base_len + 1);
+        assert_eq!(dst_confirm_1, dst_confirm_2);
     }
 
     #[fuchsia::test]
-    fn test_select_buffer_table() {
-        let key_a = RenderedFrameKey {
-            mode: OverlayDisplayMode::ActiveCountdown { remaining_presses: 2 },
-            confirm_close: false,
-            hud_generation: 1,
-        };
-        let key_b = RenderedFrameKey {
-            mode: OverlayDisplayMode::ActiveCountdown { remaining_presses: 1 },
-            confirm_close: false,
-            hud_generation: 1,
-        };
-        let key_c = RenderedFrameKey {
+    fn test_sanitize_opacity_and_rendered_frame_key() {
+        assert_eq!(sanitize_opacity(0.25), 0.25);
+        assert_eq!(sanitize_opacity_pct(0.25), 25);
+        assert_eq!(sanitize_opacity(f32::NAN), DEFAULT_OVERLAY_OPACITY);
+        assert_eq!(sanitize_opacity_pct(f32::NAN), 100);
+        assert_eq!(sanitize_opacity(f32::INFINITY), DEFAULT_OVERLAY_OPACITY);
+        assert_eq!(sanitize_opacity(f32::NEG_INFINITY), DEFAULT_OVERLAY_OPACITY);
+        assert_eq!(sanitize_opacity(-0.5), MIN_OVERLAY_OPACITY);
+        assert_eq!(sanitize_opacity_pct(-0.5), 10);
+        assert_eq!(sanitize_opacity(0.0), MIN_OVERLAY_OPACITY);
+        assert_eq!(sanitize_opacity(2.0), MAX_OVERLAY_OPACITY);
+        assert_eq!(sanitize_opacity_pct(2.0), 100);
+
+        let hud_lines = default_hud_lines();
+        let base_params = OverlayRenderParams {
+            display_size: fmath::SizeU { width: 480, height: 800 },
+            custom_origin: None,
             mode: OverlayDisplayMode::DiagnosticsIdle,
             confirm_close: false,
-            hud_generation: 1,
+            opacity: 1.0,
+            hud_generation: 7,
+            hud_lines: &hud_lines,
         };
-        let empty = BufferSlotState {
-            rendered_frame: None,
-            rendered_opacity_pct: None,
-            release_fence_pending: false,
-        };
+        let key_a = RenderedFrameKey::from_params(&base_params);
+        let key_b =
+            RenderedFrameKey::from_params(&OverlayRenderParams { opacity: 0.55, ..base_params });
+        assert_eq!(key_a, key_b, "opacity change must not alter RenderedFrameKey");
 
-        // 1. Initial unbound buffer -> `Full` on slot 0.
-        assert_eq!(
-            select_buffer(&[empty; 3], 0, false, key_a, 100),
-            BufferAction::Full { buf_idx: 0 }
-        );
+        let key_next_gen = RenderedFrameKey::from_params(&OverlayRenderParams {
+            hud_generation: 8,
+            ..base_params
+        });
+        assert_ne!(key_a, key_next_gen);
 
-        // 2. Unchanged key and opacity on bound buffer -> `Skip`.
-        let slot_a_100 = BufferSlotState {
-            rendered_frame: Some(key_a),
-            rendered_opacity_pct: Some(100),
-            release_fence_pending: false,
-        };
-        assert_eq!(
-            select_buffer(&[slot_a_100, empty, empty], 0, true, key_a, 100),
-            BufferAction::Skip { buf_idx: 0 }
-        );
-
-        // 3. Mode change advances to next buffer -> `Full` on slot 1.
-        assert_eq!(
-            select_buffer(&[slot_a_100, empty, empty], 0, true, key_b, 100),
-            BufferAction::Full { buf_idx: 1 }
-        );
-
-        // 4. Opacity-only change where next buffer (`current_idx = 1 -> next = 2`) already holds
-        //    `key_a` -> `SliderOnly { buf_idx: 2 }`.
-        let slot_b_100 = BufferSlotState {
-            rendered_frame: Some(key_b),
-            rendered_opacity_pct: Some(100),
-            release_fence_pending: false,
-        };
-        assert_eq!(
-            select_buffer(&[empty, slot_b_100, slot_a_100], 1, true, key_a, 55),
-            BufferAction::SliderOnly { buf_idx: 2 }
-        );
-        // When `current_idx == 2`, next slot wraps around to 0 (`slot_a_100`) -> `SliderOnly`.
-        assert_eq!(
-            select_buffer(&[slot_a_100, slot_b_100, empty], 2, true, key_a, 55),
-            BufferAction::SliderOnly { buf_idx: 0 }
-        );
-
-        // 5. `A, B, C, A` cycle at constant opacity (100%):
-        //    - Call 1 (`A`): unbound -> `Full { buf_idx: 0 }`
-        //    - Call 2 (`B`): bound at 0 -> `Full { buf_idx: 1 }`
-        //    - Call 3 (`C`): bound at 1 -> `Full { buf_idx: 2 }`
-        //    - Call 4 (`A`): bound at 2, wraps to 0 (holding `A` at 100%, release fence signaled)
-        //      -> `Rebind { buf_idx: 0 }`.
-        let slot_c_100 = BufferSlotState {
-            rendered_frame: Some(key_c),
-            rendered_opacity_pct: Some(100),
-            release_fence_pending: false,
-        };
-        assert_eq!(
-            select_buffer(&[empty, empty, empty], 0, false, key_a, 100),
-            BufferAction::Full { buf_idx: 0 }
-        );
-        assert_eq!(
-            select_buffer(&[slot_a_100, empty, empty], 0, true, key_b, 100),
-            BufferAction::Full { buf_idx: 1 }
-        );
-        assert_eq!(
-            select_buffer(&[slot_a_100, slot_b_100, empty], 1, true, key_c, 100),
-            BufferAction::Full { buf_idx: 2 }
-        );
-        assert_eq!(
-            select_buffer(&[slot_a_100, slot_b_100, slot_c_100], 2, true, key_a, 100),
-            BufferAction::Rebind { buf_idx: 0 }
-        );
-
-        // 6. Pending unsignaled release fence on next slot -> `Defer`.
-        let slot_a_pending = BufferSlotState {
-            rendered_frame: Some(key_a),
-            rendered_opacity_pct: Some(100),
-            release_fence_pending: true,
-        };
-        assert_eq!(
-            select_buffer(&[slot_a_pending, slot_b_100, slot_c_100], 2, true, key_a, 100),
-            BufferAction::Defer { buf_idx: 0 }
-        );
+        let key_confirm_1 = RenderedFrameKey::from_params(&OverlayRenderParams {
+            confirm_close: true,
+            hud_generation: 8,
+            ..base_params
+        });
+        let key_confirm_2 = RenderedFrameKey::from_params(&OverlayRenderParams {
+            confirm_close: true,
+            hud_generation: 99,
+            ..base_params
+        });
+        assert_eq!(key_confirm_1, key_confirm_2);
     }
 
     #[fuchsia::test]
@@ -2094,25 +1048,5 @@ mod tests {
             compute_overlay_placement(fmath::SizeU { width: u32::MAX, height: u32::MAX }, None),
             (134_217_727, 178_956_970, 1_879_048_193, 1_080_452_710)
         );
-    }
-
-    #[fuchsia::test]
-    fn test_take_unsignaled_wait_fence_rebind_and_signaled() {
-        let ev = zx::Event::create();
-        let ev_signal = ev.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup event");
-        let mut acquire_fence = Some(ev);
-
-        // Unsignaled acquire fence produces a duplicated `WaitFence` while keeping `Some`.
-        let wait1 = FlatlandOverlayRenderer::take_unsignaled_wait_fence(&mut acquire_fence, 0)
-            .expect("poll unsignaled acquire fence");
-        assert!(matches!(wait1, Some(ui_comp::WaitFence::Basic(_))));
-        assert!(acquire_fence.is_some());
-
-        // Signaling clears `acquire_fence` to `None` and omits `WaitFence`.
-        ev_signal.signal(zx::Signals::NONE, zx::Signals::EVENT_SIGNALED).expect("signal event");
-        let wait2 = FlatlandOverlayRenderer::take_unsignaled_wait_fence(&mut acquire_fence, 0)
-            .expect("poll signaled acquire fence");
-        assert!(wait2.is_none());
-        assert!(acquire_fence.is_none());
     }
 }
