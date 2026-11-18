@@ -14,6 +14,7 @@ test_suite(
         "//src/bringup/bin/console:tests",
         "//src/bringup/bin/critical-services/storage-watchdog:tests",
         "//src/bringup/bin/ptysvc:tests",
+        "//src/bringup/bin/virtcon:tests",
     ],
 )
 
