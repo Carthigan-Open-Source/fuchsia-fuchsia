@@ -276,7 +276,7 @@
     "tools/devshell/lib/fx-cmd-locator.sh": 6,
     "tools/devshell/lib/fx-mkzedboot.sh": 1,
     "tools/devshell/lib/host_symbolizer.sh": 1,
-    "tools/devshell/lib/metrics.sh": 17,
+    "tools/devshell/lib/metrics.sh": 2,
     "tools/devshell/lib/platform.sh": 124,
     "tools/devshell/lib/vars.sh": 4,
     "tools/devshell/lint": 1,

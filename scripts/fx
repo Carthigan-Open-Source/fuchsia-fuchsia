@@ -343,7 +343,8 @@ elif [[ "${FX_PYTHON_CLI:-0}" != "0" ]]; then
     unset _fuchsia_out_dir
     export FUCHSIA_DIR="${fuchsia_dir}"
     export _FX_START_TIME_MICROS="${start_time}"
-    exec "${_py3_bin}" -S "${_main_py}" "$@"
+    _FX_BASH_VERSION="${BASH_VERSION:-}" _FX_ZSH_VERSION="${ZSH_VERSION:-}" \
+      exec "${_py3_bin}" -S "${_main_py}" "$@"
   fi
   unset _py3_bin _main_py
 fi
@@ -615,7 +616,13 @@ if [[ ${_find_status} -ne 0 || ${#command_path[@]} -eq 0 || ! -x "${command_path
   exit 1
 fi
 
+# LINT.IfChange(fx_command_metrics_dispatch)
 metrics-init "${command_name}" "$*"
+
+_has_batched_metrics=0
+if declare -F track-command-start >/dev/null 2>&1; then
+  _has_batched_metrics=1
+fi
 
 # For each optional feature, force the existence of the FUCHSIA_DISABLE_* env
 # variable. This is needed so that non-bash code can reliably use this
@@ -624,7 +631,9 @@ for f in $(list_optional_features); do
   _disabled_env_name="$(get_disable_feature_env_name "${f}")"
   is_feature_enabled "$f"
   export "${_disabled_env_name}"=$?
-  track-feature-status "${f}" "${_disabled_env_name}" &
+  if [[ "${_has_batched_metrics}" -eq 0 ]]; then
+    track-feature-status "${f}" "${_disabled_env_name}" &
+  fi
 done
 
 export FX_ENTRY_CMD="$command_name"
@@ -640,7 +649,13 @@ fi
 
 mkdir -p "${FX_CACHE_DIR}"
 
-track-command-execution "${metric_name}" "$@" &
+if [[ "${_has_batched_metrics}" -eq 1 ]]; then
+  if [[ "${METRICS_LEVEL:-0}" -ne 0 ]]; then
+    track-command-start "${command_name}" "$@" </dev/null >/dev/null 2>&1 &
+  fi
+else
+  track-command-execution "${metric_name}" "$@" &
+fi
 "${command_path[@]}" "$@"
 declare -r retval=$?
 
@@ -659,13 +674,16 @@ if [ -z "${iterative}" ]; then
     # is-remote-workflow-device returns 0 for true and 1 for false
     # analytics requires it to be the opposite
     local is_remote=0
-    if [[ "${METRICS_LEVEL}" -ne 0 ]] && is-remote-workflow-device; then
+    if [[ "${METRICS_LEVEL:-0}" -ne 0 ]] && is-remote-workflow-device; then
       is_remote=1
     fi
     track-command-finished "${start_time}" "${end_time}" "${retval}" "${command_name}" "${is_remote}" "$@"
   }
-  _track-command-finished-in-background "$@" </dev/null >/dev/null 2>&1 &
+  if [[ "${_has_batched_metrics}" -eq 0 || "${METRICS_LEVEL:-0}" -ne 0 ]]; then
+    _track-command-finished-in-background "$@" </dev/null >/dev/null 2>&1 &
+  fi
   exit ${retval}
+# LINT.ThenChange(//tools/devshell/fx_cli/metrics.py)
 elif which inotifywait >/dev/null; then
   monitor_source_changes() {
     # Watch everything except out/ and files/directories beginning with "."

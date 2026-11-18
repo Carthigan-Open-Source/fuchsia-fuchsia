@@ -24,6 +24,12 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn, TextIO
 
+_MODULE_PATH = Path(__file__).absolute()
+for _candidate_path in (_MODULE_PATH, _MODULE_PATH.resolve()):
+    _script_dir = _candidate_path.parent
+    if _script_dir.is_dir() and str(_script_dir) not in sys.path:
+        sys.path.insert(0, str(_script_dir))
+
 import registry
 
 _RUNTIME_DIR_SUFFIX = ".runtime_dir"

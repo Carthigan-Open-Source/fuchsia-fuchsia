@@ -22,6 +22,7 @@ if (is_host) {
       "builder.py",
       "fx_builtins.py",
       "locator.py",
+      "metadata.py",
       "registry.py",
     ]
     data_package_name = "data"
@@ -55,6 +56,8 @@ if (is_host) {
       "fx_builtins.py",
       "locator.py",
       "main.py",
+      "metadata.py",
+      "metrics.py",
       "registry.py",
     ]
     data_package_name = "data"
@@ -65,6 +68,21 @@ if (is_host) {
       "//tools/devshell/lib/platform.sh",
     ]
     test_data_deps = [ ":main_test_data" ]
+  }
+
+  python_host_test("metrics_test") {
+    main_source = "metrics_test.py"
+    sources = [
+      "__init__.py",
+      "metadata.py",
+      "metrics.py",
+    ]
+    data_package_name = "data"
+    data_sources = [
+      "//tools/devshell/lib/agent_session_ids.txt",
+      "//tools/devshell/lib/agents.txt",
+      "//tools/devshell/lib/fx-optional-features.sh",
+    ]
   }
 
   python_host_test("registry_test") {
@@ -83,6 +101,7 @@ group("tests") {
     ":fx_builtins_test($host_toolchain)",
     ":locator_test($host_toolchain)",
     ":main_test($host_toolchain)",
+    ":metrics_test($host_toolchain)",
     ":registry_test($host_toolchain)",
   ]
 }

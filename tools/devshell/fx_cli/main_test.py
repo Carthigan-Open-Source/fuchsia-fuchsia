@@ -16,20 +16,54 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
+from collections.abc import Sequence
+from typing import Any
 from unittest import mock
 
 import main as fx_main
 
 
+def _bound_arg(mock_fn: mock.MagicMock, index: int, name: str) -> Any:
+    assert mock_fn.call_args is not None
+    kwargs = mock_fn.call_args.kwargs
+    if name in kwargs:
+        return kwargs[name]
+    return mock_fn.call_args.args[index]
+
+
+class _RecordingStringIO(io.StringIO):
+    def __init__(self, trace_events: list[str], label: str) -> None:
+        super().__init__()
+        self._trace_events = trace_events
+        self._label = label
+
+    def write(self, s: str) -> int:
+        if not self._trace_events or self._trace_events[-1] != self._label:
+            self._trace_events.append(self._label)
+        return super().write(s)
+
+
 def _locate_scripts_fx() -> pathlib.Path | None:
-    resolved_file = pathlib.Path(__file__).resolve()
-    test_data_fx = resolved_file.parent.parent / "test_data" / "fx"
-    if test_data_fx.is_file():
-        return test_data_fx
-    for parent in resolved_file.parents:
-        candidate = parent / "scripts" / "fx"
-        if candidate.is_file():
-            return candidate
+    abs_file = pathlib.Path(__file__).absolute()
+    for base_file in (abs_file, abs_file.resolve()):
+        test_data_fx = base_file.parent.parent / "test_data" / "fx"
+        if test_data_fx.is_file():
+            return test_data_fx
+        for parent in base_file.parents:
+            candidate = parent / "scripts" / "fx"
+            if candidate.is_file():
+                return candidate
+    runfiles_dir = os.environ.get("RUNFILES_DIR")
+    if runfiles_dir:
+        rf_root = pathlib.Path(runfiles_dir)
+        for rel in (
+            pathlib.Path("_main") / "scripts" / "fx",
+            pathlib.Path("scripts") / "fx",
+        ):
+            candidate = rf_root / rel
+            if candidate.is_file():
+                return candidate
     env_fdir = os.environ.get("FUCHSIA_DIR")
     if env_fdir:
         candidate = pathlib.Path(env_fdir) / "scripts" / "fx"
@@ -40,9 +74,11 @@ def _locate_scripts_fx() -> pathlib.Path | None:
 
 class MainTest(unittest.TestCase):
     def setUp(self) -> None:
-        env_patcher = mock.patch.dict(os.environ, os.environ.copy(), clear=True)
+        env_patcher = mock.patch.dict(os.environ, {"HOME": ""}, clear=False)
         env_patcher.start()
         self.addCleanup(env_patcher.stop)
+        os.environ.pop("_FX_START_TIME_MICROS", None)
+        os.environ.pop("FUCHSIA_METRICS_CALL_STACK", None)
 
         self._tmp = tempfile.TemporaryDirectory()
         self.fuchsia_dir = pathlib.Path(self._tmp.name)
@@ -285,6 +321,513 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertEqual(mock_legacy2.call_count, 1)
 
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_finish_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_start_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(fx_main, "exec_legacy_fx", autospec=True, spec_set=True)
+    def test_direct_dispatch_with_metrics_config_present(
+        self,
+        mock_legacy: mock.MagicMock,
+        mock_start: mock.MagicMock,
+        mock_finish: mock.MagicMock,
+    ) -> None:
+        # Even when .fx/config/metrics exists, direct commands must execute in
+        # Python and report 2-phase metrics instead of calling exec_legacy_fx.
+        metrics_cfg = self.fuchsia_dir / ".fx" / "config" / "metrics"
+        metrics_cfg.parent.mkdir(parents=True, exist_ok=True)
+        metrics_cfg.write_text(
+            'METRICS_ENABLED=1\nMETRICS_UUID="test-uuid"\n', encoding="utf-8"
+        )
+
+        observed_stacks: list[str | None] = []
+        mock_start.side_effect = (
+            lambda *_args, **_kwargs: observed_stacks.append(
+                os.environ.get("FUCHSIA_METRICS_CALL_STACK")
+            )
+        )
+        mock_finish.side_effect = (
+            lambda *_args, **_kwargs: observed_stacks.append(
+                os.environ.get("FUCHSIA_METRICS_CALL_STACK")
+            )
+        )
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.fuchsia_dir),
+                "XDG_DATA_HOME": str(self.fuchsia_dir / "xdg"),
+                "HOSTNAME": "ext.example.com",
+            },
+            clear=False,
+        ):
+            rc = fx_main.main(
+                ["get-src-dir"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=stdout_buf,
+                stderr=stderr_buf,
+            )
+            self.assertEqual(os.environ.get("FUCHSIA_METRICS_CALL_STACK"), "fx")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_legacy.call_count, 0)
+        self.assertEqual(stdout_buf.getvalue().strip(), str(self.fuchsia_dir))
+        self.assertEqual(stderr_buf.getvalue(), "")
+        self.assertSequenceEqual(observed_stacks, ("fx", "fx"))
+
+        self.assertEqual(mock_start.call_count, 1)
+        self.assertEqual(
+            _bound_arg(mock_start, 0, "fuchsia_dir"), self.fuchsia_dir
+        )
+        self.assertEqual(
+            _bound_arg(mock_start, 1, "command_name"), "get-src-dir"
+        )
+        self.assertSequenceEqual(_bound_arg(mock_start, 2, "command_args"), ())
+        start_cfg = _bound_arg(mock_start, 3, "cfg")
+        self.assertEqual(start_cfg.level, 1)
+        self.assertEqual(start_cfg.enabled, 1)
+        self.assertEqual(start_cfg.uuid, "test-uuid")
+        self.assertFalse(start_cfg.is_internal)
+
+        self.assertEqual(mock_finish.call_count, 1)
+        self.assertEqual(
+            _bound_arg(mock_finish, 0, "fuchsia_dir"), self.fuchsia_dir
+        )
+        self.assertEqual(
+            _bound_arg(mock_finish, 1, "command_name"), "get-src-dir"
+        )
+        self.assertSequenceEqual(_bound_arg(mock_finish, 2, "command_args"), ())
+        self.assertLessEqual(
+            _bound_arg(mock_finish, 3, "start_time_micros"),
+            _bound_arg(mock_finish, 4, "end_time_micros"),
+        )
+        self.assertEqual(_bound_arg(mock_finish, 5, "exit_status"), 0)
+        self.assertEqual(_bound_arg(mock_finish, 6, "cfg"), start_cfg)
+
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_finish_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_start_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        fx_main.metrics, "init_command_metrics", autospec=True, spec_set=True
+    )
+    @mock.patch.object(fx_main, "exec_legacy_fx", autospec=True, spec_set=True)
+    def test_two_phase_metrics_before_execute_ordering(
+        self,
+        mock_legacy: mock.MagicMock,
+        mock_init: mock.MagicMock,
+        mock_start: mock.MagicMock,
+        mock_finish: mock.MagicMock,
+    ) -> None:
+        cfg = fx_main.metrics.MetricsConfig(
+            level=1,
+            enabled=1,
+            uuid="test-uuid",
+            debug_log_file="",
+            other_uuid="",
+            is_internal=False,
+        )
+
+        # 1. Built-in command: init -> start -> execute -> finish
+        builtin_events: list[str] = []
+
+        def _builtin_init(
+            fuchsia_dir: pathlib.Path,
+            command_name: str,
+            command_args: Sequence[str],
+            **_kwargs: Any,
+        ) -> Any:
+            del fuchsia_dir, command_name, command_args
+            builtin_events.append("init")
+            return cfg
+
+        def _builtin_start(*_args: Any, **_kwargs: Any) -> None:
+            builtin_events.append("start")
+
+        def _builtin_finish(*_args: Any, **_kwargs: Any) -> None:
+            builtin_events.append("finish")
+
+        mock_init.side_effect = _builtin_init
+        mock_start.side_effect = _builtin_start
+        mock_finish.side_effect = _builtin_finish
+
+        rec_stdout = _RecordingStringIO(builtin_events, "execute")
+        stderr_buf = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"FUCHSIA_METRICS_CALL_STACK": "parent"}, clear=False
+        ):
+            rc_builtin = fx_main.main(
+                ["get-src-dir"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=rec_stdout,
+                stderr=stderr_buf,
+            )
+            self.assertEqual(
+                os.environ.get("FUCHSIA_METRICS_CALL_STACK"), "parent fx"
+            )
+        self.assertEqual(rc_builtin, 0)
+        self.assertSequenceEqual(
+            builtin_events, ("init", "start", "execute", "finish")
+        )
+
+        # 2. Registered script: call stack updated after init and before child
+        trace_file = self.fuchsia_dir / "reg_trace.log"
+        reg_cmd_script = self.fuchsia_dir / "tools" / "my_reg_cmd.sh"
+        reg_cmd_script.write_text(
+            f'#!/bin/bash\necho "execute:${{FUCHSIA_METRICS_CALL_STACK:-}}" >> "{trace_file}"\nexit 7\n',
+            encoding="utf-8",
+        )
+        reg_cmd_script.chmod(0o755)
+
+        def _reg_init(*_args: Any, **_kwargs: Any) -> Any:
+            stack = os.environ.get("FUCHSIA_METRICS_CALL_STACK", "")
+            with trace_file.open("a", encoding="utf-8") as f:
+                f.write(f"init:{stack}\n")
+            return cfg
+
+        def _reg_start(*_args: Any, **_kwargs: Any) -> None:
+            stack = os.environ.get("FUCHSIA_METRICS_CALL_STACK", "")
+            with trace_file.open("a", encoding="utf-8") as f:
+                f.write(f"start:{stack}\n")
+
+        def _reg_finish(*args: Any, **kwargs: Any) -> None:
+            exit_code = kwargs.get("exit_status", args[5])
+            with trace_file.open("a", encoding="utf-8") as f:
+                f.write(f"finish:{exit_code}\n")
+
+        mock_init.side_effect = _reg_init
+        mock_start.side_effect = _reg_start
+        mock_finish.side_effect = _reg_finish
+        mock_init.reset_mock()
+        mock_start.reset_mock()
+        mock_finish.reset_mock()
+
+        stdout_buf = io.StringIO()
+        stderr_reg = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"FUCHSIA_METRICS_CALL_STACK": "caller"}, clear=False
+        ):
+            rc_reg = fx_main.main(
+                ["my-reg-cmd", "--flag", "arg1"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=stdout_buf,
+                stderr=stderr_reg,
+            )
+
+        self.assertEqual(rc_reg, 7)
+        self.assertEqual(mock_legacy.call_count, 0)
+        self.assertSequenceEqual(
+            trace_file.read_text(encoding="utf-8").splitlines(),
+            (
+                "init:caller",
+                "start:caller fx",
+                "execute:caller fx",
+                "finish:7",
+            ),
+        )
+        self.assertEqual(
+            _bound_arg(mock_start, 1, "command_name"), "my-reg-cmd"
+        )
+        self.assertSequenceEqual(
+            _bound_arg(mock_start, 2, "command_args"), ("--flag", "arg1")
+        )
+        self.assertSequenceEqual(
+            _bound_arg(mock_finish, 2, "command_args"), ("--flag", "arg1")
+        )
+        self.assertEqual(_bound_arg(mock_finish, 5, "exit_status"), 7)
+
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_finish_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_start_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        fx_main.metrics, "init_command_metrics", autospec=True, spec_set=True
+    )
+    @mock.patch.object(fx_main, "subprocess", autospec=True, spec_set=True)
+    @mock.patch.object(fx_main, "shutil", autospec=True, spec_set=True)
+    @mock.patch.object(fx_main, "exec_legacy_fx", autospec=True, spec_set=True)
+    def test_iterative_mode_starts_metrics_once_without_finish(
+        self,
+        mock_legacy: mock.MagicMock,
+        mock_shutil: mock.MagicMock,
+        mock_subprocess: mock.MagicMock,
+        mock_init: mock.MagicMock,
+        mock_start: mock.MagicMock,
+        mock_finish: mock.MagicMock,
+    ) -> None:
+        r_fd, w_fd = os.pipe()
+        self.addCleanup(lambda: os.close(r_fd))
+        os.write(w_fd, b"src/ MODIFY foo.cc\n")
+        os.close(w_fd)
+
+        fake_proc = mock.create_autospec(subprocess.Popen, instance=True)
+        fake_proc.stdout = mock.create_autospec(
+            io.BufferedReader, instance=True
+        )
+        fake_proc.stdout.fileno.return_value = r_fd
+        mock_shutil.which.return_value = "/usr/bin/inotifywait"
+        mock_subprocess.Popen.return_value = fake_proc
+        mock_subprocess.PIPE = subprocess.PIPE
+        mock_subprocess.TimeoutExpired = subprocess.TimeoutExpired
+
+        cfg = fx_main.metrics.MetricsConfig(
+            level=1,
+            enabled=1,
+            uuid="test-uuid",
+            debug_log_file="",
+            other_uuid="",
+            is_internal=False,
+        )
+        mock_init.return_value = cfg
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"FUCHSIA_METRICS_CALL_STACK": ""}, clear=False
+        ):
+            rc = fx_main.main(
+                ["-i", "get-src-dir"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=stdout_buf,
+                stderr=stderr_buf,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_legacy.call_count, 0)
+        out_lines = stdout_buf.getvalue().splitlines()
+        self.assertEqual(out_lines.count(str(self.fuchsia_dir)), 2)
+        self.assertEqual(mock_init.call_count, 1)
+        self.assertEqual(mock_start.call_count, 1)
+        self.assertEqual(mock_finish.call_count, 0)
+
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_finish_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_start_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        fx_main.metrics, "init_command_metrics", autospec=True, spec_set=True
+    )
+    @mock.patch.object(
+        fx_main.builder,
+        "ensure_registered_host_tool",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(fx_main, "exec_legacy_fx", autospec=True, spec_set=True)
+    def test_pre_dispatch_failures_emit_no_metrics(
+        self,
+        mock_legacy: mock.MagicMock,
+        mock_ensure_tool: mock.MagicMock,
+        mock_init: mock.MagicMock,
+        mock_start: mock.MagicMock,
+        mock_finish: mock.MagicMock,
+    ) -> None:
+        reg_path = (
+            self.fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json"
+        )
+
+        # 1. RegistryError -> exit code 2, no metrics initialized or emitted
+        reg_path.write_text("{malformed-json", encoding="utf-8")
+        stderr_reg = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"FUCHSIA_METRICS_CALL_STACK": "caller"}, clear=False
+        ):
+            rc_reg_err = fx_main.main(
+                ["my-reg-cmd"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=io.StringIO(),
+                stderr=stderr_reg,
+            )
+            self.assertEqual(
+                os.environ.get("FUCHSIA_METRICS_CALL_STACK"), "caller"
+            )
+        self.assertEqual(rc_reg_err, 2)
+
+        # 2. HostToolBuildError -> exit code 1, no metrics initialized or emitted
+        reg_path.write_text(
+            json.dumps(
+                {
+                    "my-target-cmd": {
+                        "category": "Build",
+                        "summary": "target tool",
+                        "target": "//tools/foo:bar",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        mock_ensure_tool.side_effect = fx_main.builder.HostToolBuildError(
+            "build failed"
+        )
+        stderr_build = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"FUCHSIA_METRICS_CALL_STACK": "caller"}, clear=False
+        ):
+            rc_build_err = fx_main.main(
+                ["my-target-cmd"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=io.StringIO(),
+                stderr=stderr_build,
+            )
+            self.assertEqual(
+                os.environ.get("FUCHSIA_METRICS_CALL_STACK"), "caller"
+            )
+        self.assertEqual(rc_build_err, 1)
+
+        # 3. Direct _dispatch_direct_command never invokes before_execute on
+        # pre-dispatch failures or legacy fallback (None).
+        callback_calls: list[str] = []
+
+        def _record_before() -> None:
+            callback_calls.append("called")
+
+        rc_direct_err = fx_main._dispatch_direct_command(
+            self.fuchsia_dir,
+            "my-target-cmd",
+            (),
+            before_execute=_record_before,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc_direct_err, 1)
+        rc_direct_none = fx_main._dispatch_direct_command(
+            self.fuchsia_dir,
+            "unregistered-legacy-cmd",
+            (),
+            before_execute=_record_before,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        self.assertIsNone(rc_direct_none)
+        self.assertSequenceEqual(callback_calls, ())
+
+        # 4. Agent sandbox block -> exit code 1, no metrics emitted
+        status_file = self.fuchsia_dir / "proc_status_block"
+        status_file.write_text("Name:\tfx\nSeccomp:\t2\n", encoding="utf-8")
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ANTIGRAVITY_AGENT": "1",
+                "_FX_PROC_STATUS": str(status_file),
+                "FUCHSIA_METRICS_CALL_STACK": "",
+            },
+            clear=False,
+        ):
+            rc_sandbox = fx_main.main(
+                ["get-src-dir"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+        self.assertEqual(rc_sandbox, 1)
+
+        self.assertEqual(mock_legacy.call_count, 0)
+        self.assertEqual(mock_init.call_count, 0)
+        self.assertEqual(mock_start.call_count, 0)
+        self.assertEqual(mock_finish.call_count, 0)
+
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_finish_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_start_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        fx_main.metrics, "init_command_metrics", autospec=True, spec_set=True
+    )
+    @mock.patch.object(fx_main, "exec_legacy_fx", autospec=True, spec_set=True)
+    def test_help_and_legacy_fallback_emit_no_metrics(
+        self,
+        mock_legacy: mock.MagicMock,
+        mock_init: mock.MagicMock,
+        mock_start: mock.MagicMock,
+        mock_finish: mock.MagicMock,
+    ) -> None:
+        mock_legacy.return_value = 0
+
+        rc_unknown_help = fx_main.main(
+            ["help", "nonexistent-command-xyz"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        rc_builtin_help = fx_main.main(
+            ["help", "get-src-dir"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        rc_dash_h = fx_main.main(
+            ["-h"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+
+        legacy_script = self.fuchsia_dir / "tools" / "devshell" / "legacy-cmd"
+        legacy_script.write_text("#!/bin/bash\n", encoding="utf-8")
+        legacy_script.chmod(0o755)
+        with mock.patch.dict(
+            os.environ, {"FUCHSIA_METRICS_CALL_STACK": "caller"}, clear=False
+        ):
+            rc_legacy = fx_main.main(
+                ["legacy-cmd"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(
+                os.environ.get("FUCHSIA_METRICS_CALL_STACK"), "caller"
+            )
+
+        self.assertEqual(rc_unknown_help, 0)
+        self.assertEqual(rc_builtin_help, 0)
+        self.assertEqual(rc_dash_h, 0)
+        self.assertEqual(rc_legacy, 0)
+        self.assertEqual(mock_init.call_count, 0)
+        self.assertEqual(mock_start.call_count, 0)
+        self.assertEqual(mock_finish.call_count, 0)
+
     @mock.patch.object(fx_main, "exec_legacy_fx", autospec=True, spec_set=True)
     def test_help_unknown_and_legacy_dispatched_directly(
         self, mock_legacy: mock.MagicMock
@@ -353,8 +896,10 @@ class MainTest(unittest.TestCase):
         py3_script: str,
     ) -> pathlib.Path:
         real_fx = _locate_scripts_fx()
-        if real_fx is None:
-            self.skipTest("Could not locate //scripts/fx in test environment")
+        self.assertIsNotNone(
+            real_fx, "Could not locate //scripts/fx in test environment"
+        )
+        assert real_fx is not None
         scripts_dir = self.fuchsia_dir / "scripts"
         scripts_dir.mkdir(parents=True, exist_ok=True)
         fx_copy = scripts_dir / "fx"
@@ -402,6 +947,8 @@ class MainTest(unittest.TestCase):
                 'echo "ran:python-main:$*"\n'
                 'echo "PATH=$PATH"\n'
                 'echo "PYCACHE=$PYTHONPYCACHEPREFIX"\n'
+                'echo "FX_BASH_VER=$(printenv _FX_BASH_VERSION || true)"\n'
+                'echo "EXPORTED_BASH_VER=$(printenv BASH_VERSION || true)"\n'
             ),
         )
         scripts_dir = fx_copy.parent
@@ -409,6 +956,8 @@ class MainTest(unittest.TestCase):
         base_env = os.environ | {"_FX_TEST_FUCHSIA_DIR": str(self.fuchsia_dir)}
         base_env.pop("PYTHONPYCACHEPREFIX", None)
         base_env.pop("FUCHSIA_OUT_DIR", None)
+        base_env.pop("BASH_VERSION", None)
+        base_env.pop("_FX_BASH_VERSION", None)
 
         env_off = base_env | {"FX_PYTHON_CLI": "0"}
         res_off = subprocess.run(
@@ -439,6 +988,14 @@ class MainTest(unittest.TestCase):
         )
         self.assertIn("ran:python-main:-S", res_on.stdout)
         self.assertIn("main.py get-src-dir", res_on.stdout)
+        fx_bash_ver_lines = [
+            line
+            for line in res_on.stdout.splitlines()
+            if line.startswith("FX_BASH_VER=")
+        ]
+        self.assertEqual(len(fx_bash_ver_lines), 1)
+        self.assertGreater(len(fx_bash_ver_lines[0]), len("FX_BASH_VER="))
+        self.assertIn("EXPORTED_BASH_VER=\n", res_on.stdout)
 
         # //out/... in .fx-build-dir resolves under fuchsia_dir for PYTHONPYCACHEPREFIX
         from_file_dir = self.fuchsia_dir / "out" / "from_file"
@@ -1335,6 +1892,133 @@ class MainTest(unittest.TestCase):
                 captured_env.get("_FX_START_TIME_MICROS"),
                 "1700000000123456",
             )
+
+    def test_entrypoint_under_isolated_site_and_safepath_without_pythonpath(
+        self,
+    ) -> None:
+        captured_env: dict[str, str] = {}
+
+        def _capture_legacy(_fdir: pathlib.Path, _argv: object) -> int:
+            captured_env.update(os.environ)
+            return 0
+
+        with mock.patch.dict(
+            os.environ,
+            {"PATH": os.environ.get("PATH", "")},
+            clear=True,
+        ):
+            with mock.patch.object(
+                fx_main,
+                "exec_legacy_fx",
+                autospec=True,
+                spec_set=True,
+                side_effect=_capture_legacy,
+            ):
+                rc = fx_main.main(
+                    ["unregistered-cmd"],
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+        self.assertEqual(rc, 0)
+        self.assertNotIn("PYTHONPATH", captured_env)
+
+        main_py_path = pathlib.Path(fx_main.__file__)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp).resolve()
+            fuchsia_dir = tmp_path / "fuchsia"
+            fuchsia_dir.mkdir(parents=True, exist_ok=True)
+            (fuchsia_dir / ".fx-root").write_text("", encoding="utf-8")
+            if main_py_path.is_file():
+                script_to_run = main_py_path
+            else:
+                archive_path = next(
+                    (p for p in main_py_path.parents if p.is_file()), None
+                )
+                if archive_path is None or not zipfile.is_zipfile(archive_path):
+                    self.skipTest(
+                        f"Could not locate standalone or zipapp main.py: {main_py_path}"
+                    )
+                extract_dir = tmp_path / "extracted"
+                with zipfile.ZipFile(archive_path) as zf:
+                    zf.extractall(extract_dir)
+                script_to_run = extract_dir / "main.py"
+            completed = subprocess.run(
+                [sys.executable, "-S", str(script_to_run), "get-src-dir"],
+                env={
+                    "FUCHSIA_DIR": str(fuchsia_dir),
+                    "PYTHONSAFEPATH": "1",
+                    "PATH": os.environ.get("PATH", ""),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+        self.assertEqual(completed.stdout.strip(), str(fuchsia_dir))
+
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_finish_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_start_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        fx_main.metrics,
+        "init_command_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    def test_metrics_hook_oserror_does_not_abort_fx(
+        self,
+        mock_init: mock.MagicMock,
+        mock_start: mock.MagicMock,
+        mock_finish: mock.MagicMock,
+    ) -> None:
+        mock_init.side_effect = PermissionError("read-only metrics config")
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        rc = fx_main.main(
+            ["get-src-dir"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=stdout_buf,
+            stderr=stderr_buf,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(stdout_buf.getvalue().strip(), str(self.fuchsia_dir))
+        self.assertEqual(os.environ.get("FUCHSIA_METRICS_CALL_STACK"), "fx")
+        mock_start.assert_not_called()
+        mock_finish.assert_not_called()
+
+        cfg = fx_main.metrics.MetricsConfig(
+            level=1,
+            enabled=1,
+            uuid="u-err",
+            debug_log_file="",
+            other_uuid="",
+            is_internal=False,
+        )
+        mock_init.side_effect = None
+        mock_init.return_value = cfg
+        mock_start.side_effect = OSError("spawn start failed")
+        mock_finish.side_effect = OSError("spawn finish failed")
+        stdout_buf2 = io.StringIO()
+        rc2 = fx_main.main(
+            ["get-src-dir"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=stdout_buf2,
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc2, 0)
+        self.assertEqual(stdout_buf2.getvalue().strip(), str(self.fuchsia_dir))
+        mock_start.assert_called_once()
+        mock_finish.assert_called_once()
 
 
 if __name__ == "__main__":

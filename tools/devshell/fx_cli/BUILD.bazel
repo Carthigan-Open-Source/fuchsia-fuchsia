@@ -16,6 +16,8 @@ filegroup(
         "fx_builtins.py",
         "locator.py",
         "main.py",
+        "metadata.py",
+        "metrics.py",
         "registry.py",
         "//tools/devshell/lib:agent_session_ids.txt",
         "//tools/devshell/lib:agents.txt",
@@ -80,6 +82,25 @@ host_py_test(
 )
 
 host_py_test(
+    name = "metrics_test",
+    srcs = [
+        "__init__.py",
+        "metadata.py",
+        "metrics.py",
+        "metrics_test.py",
+    ],
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+    ],
+    imports = ["."],
+    main = "metrics_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools:__subpackages__"],
+)
+
+host_py_test(
     name = "fx_builtins_test",
     srcs = [
         "__init__.py",
@@ -87,6 +108,7 @@ host_py_test(
         "fx_builtins.py",
         "fx_builtins_test.py",
         "locator.py",
+        "metadata.py",
         "registry.py",
     ],
     data = [
@@ -110,9 +132,12 @@ host_py_test(
         "locator.py",
         "main.py",
         "main_test.py",
+        "metadata.py",
+        "metrics.py",
         "registry.py",
     ],
     data = [
+        "//scripts:fx",
         "//tools/devshell/lib:agent_session_ids.txt",
         "//tools/devshell/lib:agents.txt",
         "//tools/devshell/lib:fx-optional-features.sh",

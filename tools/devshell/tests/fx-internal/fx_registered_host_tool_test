@@ -18,6 +18,8 @@ BT_FILE_DEPS=(
   "tools/devshell/fx_cli/fx_builtins.py"
   "tools/devshell/fx_cli/locator.py"
   "tools/devshell/fx_cli/main.py"
+  "tools/devshell/fx_cli/metadata.py"
+  "tools/devshell/fx_cli/metrics.py"
   "tools/devshell/fx_cli/registry.py"
   "tools/devshell/fx_host_tools.json"
   "tools/devshell/lib/bazel_utils.sh"

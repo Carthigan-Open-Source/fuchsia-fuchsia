@@ -11,8 +11,10 @@ import io
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
+import zipfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Self, TextIO
@@ -2095,6 +2097,33 @@ class BuilderHelpersTest(_BuilderTestBase):
             tool_bin,
         )
         self.assertIn("active fx build (PID 9999)", stderr_buf.getvalue())
+
+    def test_cli_help_under_isolated_site_and_safepath(self) -> None:
+        builder_py = Path(builder.__file__)
+        with tempfile.TemporaryDirectory() as tmp:
+            if builder_py.is_file():
+                script_to_run = builder_py
+            else:
+                archive_path = next(
+                    (p for p in builder_py.parents if p.is_file()), None
+                )
+                if archive_path is None or not zipfile.is_zipfile(archive_path):
+                    self.skipTest(
+                        f"Could not locate standalone or zipapp builder.py: {builder_py}"
+                    )
+                extract_dir = Path(tmp) / "extracted"
+                with zipfile.ZipFile(archive_path) as zf:
+                    zf.extractall(extract_dir)
+                script_to_run = extract_dir / "builder.py"
+            completed = subprocess.run(
+                [sys.executable, "-S", str(script_to_run), "--help"],
+                env={"PYTHONSAFEPATH": "1"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+        self.assertIn("usage:", completed.stdout.lower())
 
 
 if __name__ == "__main__":

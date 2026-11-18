@@ -7,26 +7,18 @@
 
 import contextlib
 import dataclasses
-import importlib
 import os
 import pathlib
 import platform
 import re
 import subprocess
 import sys
-import types
 from collections.abc import Callable, Sequence
-from importlib import resources
 from typing import TextIO
-
-data: types.ModuleType | None
-try:
-    data = importlib.import_module("data")
-except ImportError:
-    data = None
 
 import builder
 import locator
+import metadata
 import registry
 
 SHORT_USAGE = """\
@@ -94,14 +86,11 @@ online documentation
 
 _SHORT_USAGE = SHORT_USAGE
 
-
-@dataclasses.dataclass(frozen=True)
-class OptionalFeature:
-    """Metadata for an fx optional feature (--enable/--disable)."""
-
-    name: str
-    default_enabled: bool
-    description: tuple[str, ...]
+OptionalFeature = metadata.OptionalFeature
+_find_lib_file = metadata.find_lib_file
+_read_lib_text = metadata.read_lib_text
+load_agent_env_vars = metadata.load_agent_env_vars
+load_optional_features_meta = metadata.load_optional_features_meta
 
 
 @dataclasses.dataclass(frozen=True)
@@ -132,105 +121,6 @@ def builtin(
         return fn
 
     return _decorator
-
-
-def _find_lib_file(
-    fuchsia_dir: pathlib.Path | None, filename: str
-) -> pathlib.Path | None:
-    if fuchsia_dir is not None:
-        candidate = fuchsia_dir / "tools" / "devshell" / "lib" / filename
-        if candidate.is_file():
-            return candidate
-    rel_candidate = (
-        pathlib.Path(__file__).resolve().parent.parent / "lib" / filename
-    )
-    if rel_candidate.is_file():
-        return rel_candidate
-    return None
-
-
-def _read_lib_text(fuchsia_dir: pathlib.Path | None, filename: str) -> str:
-    path = _find_lib_file(fuchsia_dir, filename)
-    if path is not None:
-        try:
-            return path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            pass
-    if data is not None:
-        try:
-            with resources.files(data).joinpath(filename).open(
-                "r", encoding="utf-8"
-            ) as f:
-                return f.read()
-        except (FileNotFoundError, OSError, TypeError):
-            pass
-    return ""
-
-
-def load_agent_env_vars(
-    fuchsia_dir: pathlib.Path | None = None,
-) -> tuple[str, ...]:
-    """Read agent environment variable names from agents.txt and agent_session_ids.txt."""
-    seen: set[str] = set()
-    env_vars: list[str] = []
-    for filename in ("agents.txt", "agent_session_ids.txt"):
-        if (
-            fuchsia_dir is not None
-            and _find_lib_file(fuchsia_dir, filename) is None
-        ):
-            text = _read_lib_text(None, filename)
-        else:
-            text = _read_lib_text(fuchsia_dir, filename)
-        for raw_line in text.splitlines():
-            var = raw_line.strip()
-            if var and not var.startswith("#") and var not in seen:
-                seen.add(var)
-                env_vars.append(var)
-    return tuple(env_vars)
-
-
-_FEATURE_SPEC_LINE_RE = re.compile(r'^"([^"|]+)\|(enabled|disabled)\|(.*)"$')
-
-
-def load_optional_features_meta(
-    fuchsia_dir: pathlib.Path | None = None,
-) -> tuple[OptionalFeature, ...]:
-    """Parse optional features metadata from tools/devshell/lib/fx-optional-features.sh."""
-    if (
-        fuchsia_dir is not None
-        and _find_lib_file(fuchsia_dir, "fx-optional-features.sh") is None
-    ):
-        text = _read_lib_text(None, "fx-optional-features.sh")
-    else:
-        text = _read_lib_text(fuchsia_dir, "fx-optional-features.sh")
-    grouped: dict[str, tuple[bool, list[str]]] = {}
-    in_spec = False
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if line.startswith("_FX_OPTIONAL_FEATURES_SPEC=("):
-            grouped.clear()
-            in_spec = True
-            continue
-        if in_spec:
-            if line.startswith(")"):
-                in_spec = False
-                continue
-            m = _FEATURE_SPEC_LINE_RE.match(line)
-            if m:
-                name, state_str, desc_line = m.groups()
-                default_en = state_str == "enabled"
-                if name not in grouped:
-                    grouped[name] = (default_en, [desc_line])
-                else:
-                    grouped[name][1].append(desc_line)
-    return tuple(
-        OptionalFeature(
-            name=name,
-            default_enabled=default_en,
-            description=tuple(desc_lines),
-        )
-        for name, (default_en, desc_lines) in grouped.items()
-    )
 
 
 def _is_feature_enabled(feature: str, default_enabled: bool) -> bool:

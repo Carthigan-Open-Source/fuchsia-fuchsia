@@ -7,6 +7,11 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
+    ["fx"],
+    visibility = ["//tools/devshell/fx_cli:__pkg__"],
+)
+
+exports_files(
     [
         "third_party/d3_v3/LICENSE",
         "third_party/d3_v3/d3.js",

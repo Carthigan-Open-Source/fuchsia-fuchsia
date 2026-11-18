@@ -20,9 +20,14 @@ import time
 from collections.abc import Sequence
 from typing import Callable, TextIO
 
+_SCRIPT_DIR = pathlib.Path(__file__).absolute().parent
+if _SCRIPT_DIR.is_dir() and str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
 import builder
 import fx_builtins
 import locator
+import metrics
 import registry
 
 _DEBUGINFOD_PUBLIC_URL = "https://storage.googleapis.com/fuchsia-artifacts"
@@ -426,6 +431,7 @@ def _dispatch_direct_command(
     force_build: bool | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
+    before_execute: Callable[[], None] | None = None,
 ) -> int | None:
     """Attempt to execute cmd_name directly in Python.
 
@@ -444,6 +450,8 @@ def _dispatch_direct_command(
             cmd_args
         ):
             return None
+        if before_execute is not None:
+            before_execute()
         return builtin_cmd.handler(
             fuchsia_dir,
             cmd_args,
@@ -539,6 +547,9 @@ def _dispatch_direct_command(
 
     inject_flag = 1 if dispatch.inject_prebuilt_paths else 0
     _apply_registered_path(fuchsia_dir, inject_flag)
+
+    if before_execute is not None:
+        before_execute()
 
     cmd_argv = (
         (sys.executable, str(exec_path), *target_args)
@@ -786,6 +797,14 @@ def main(
     err = stderr if stderr is not None else sys.stderr
     raw_argv = tuple(sys.argv[1:] if argv is None else argv)
 
+    env_start = os.environ.pop("_FX_START_TIME_MICROS", "")
+    try:
+        start_time_micros = (
+            int(env_start) if env_start else int(time.time() * 1_000_000)
+        )
+    except ValueError:
+        start_time_micros = int(time.time() * 1_000_000)
+
     if fuchsia_dir is None:
         env_fdir = (
             os.environ.get("_FX_TEST_FUCHSIA_DIR")
@@ -813,7 +832,6 @@ def main(
     if synthesized_pycache:
         orig_env.pop("PYTHONPYCACHEPREFIX", None)
         os.environ.pop("PYTHONPYCACHEPREFIX", None)
-    os.environ.pop("_FX_START_TIME_MICROS", None)
     _apply_global_env(fuchsia_dir, parsed, raw_argv)
 
     if parsed.command_name == "fx-reentry":
@@ -821,13 +839,44 @@ def main(
             fuchsia_dir, parsed.command_args, stdout=out, stderr=err
         )
 
+    prior_call_stack = os.environ.get("FUCHSIA_METRICS_CALL_STACK", "")
     if parsed.command_name != "help":
         if not _check_running_on_supported_platform(stderr=err):
             return 1
         if not _check_running_in_agent_sandbox(stderr=err):
             return 1
 
-    def _invoke_direct() -> int | None:
+    metrics_state: metrics.MetricsConfig | None = None
+    executed_subcommand = False
+
+    def _on_before_execute() -> None:
+        nonlocal executed_subcommand, metrics_state
+        executed_subcommand = True
+        if parsed.command_name != "help":
+            try:
+                metrics_state = metrics.init_command_metrics(
+                    fuchsia_dir,
+                    parsed.command_name,
+                    parsed.command_args,
+                    stderr=err,
+                )
+            except (OSError, ValueError):
+                metrics_state = None
+            os.environ["FUCHSIA_METRICS_CALL_STACK"] = (
+                f"{prior_call_stack} fx" if prior_call_stack else "fx"
+            )
+            if metrics_state is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    metrics.spawn_command_start_metrics(
+                        fuchsia_dir,
+                        parsed.command_name,
+                        parsed.command_args,
+                        metrics_state,
+                    )
+
+    def _invoke_direct(
+        before_execute: Callable[[], None] | None = None,
+    ) -> int | None:
         return _dispatch_direct_command(
             fuchsia_dir,
             parsed.command_name,
@@ -837,9 +886,10 @@ def main(
             force_build=True if parsed.force_build else None,
             stdout=out,
             stderr=err,
+            before_execute=before_execute,
         )
 
-    rc = _invoke_direct()
+    rc = _invoke_direct(before_execute=_on_before_execute)
     if rc is not None:
         if parsed.iterative and rc != 130 and parsed.command_name != "help":
             display_name = " ".join((parsed.command_name, *parsed.command_args))
@@ -851,11 +901,28 @@ def main(
                 else 0,
                 stdout=out,
             )
+        if (
+            executed_subcommand
+            and parsed.command_name != "help"
+            and metrics_state is not None
+        ):
+            end_time_micros = int(time.time() * 1_000_000)
+            with contextlib.suppress(OSError, ValueError):
+                metrics.spawn_command_finish_metrics(
+                    fuchsia_dir,
+                    parsed.command_name,
+                    parsed.command_args,
+                    start_time_micros,
+                    end_time_micros,
+                    rc,
+                    metrics_state,
+                )
         return rc
 
     # Not a built-in or registered command: hand off to the bash dispatcher.
     os.environ.clear()
     os.environ.update(orig_env)
+    os.environ["_FX_START_TIME_MICROS"] = str(start_time_micros)
     return exec_legacy_fx(fuchsia_dir, raw_argv)
 
 
