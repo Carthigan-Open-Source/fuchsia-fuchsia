@@ -141,19 +141,19 @@
               "type": "string",
               "value": {
                 "kind": "literal",
-                "value": "hlcpp, llcpp, dart",
-                "expression": "\"hlcpp, llcpp, dart\"",
+                "value": "hlcpp, cpp, dart",
+                "expression": "\"hlcpp, cpp, dart\"",
                 "literal": {
                   "kind": "string",
-                  "value": "hlcpp, llcpp, dart",
-                  "expression": "\"hlcpp, llcpp, dart\""
+                  "value": "hlcpp, cpp, dart",
+                  "expression": "\"hlcpp, cpp, dart\""
                 }
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
                 "line": 15,
                 "column": 20,
-                "length": 20
+                "length": 18
               }
             }
           ],
@@ -161,7 +161,7 @@
             "filename": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
             "line": 15,
             "column": 1,
-            "length": 40
+            "length": 38
           }
         }
       ],
@@ -233,19 +233,19 @@
               "type": "string",
               "value": {
                 "kind": "literal",
-                "value": "hlcpp, llcpp, dart",
-                "expression": "\"hlcpp, llcpp, dart\"",
+                "value": "hlcpp, cpp, dart",
+                "expression": "\"hlcpp, cpp, dart\"",
                 "literal": {
                   "kind": "string",
-                  "value": "hlcpp, llcpp, dart",
-                  "expression": "\"hlcpp, llcpp, dart\""
+                  "value": "hlcpp, cpp, dart",
+                  "expression": "\"hlcpp, cpp, dart\""
                 }
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
                 "line": 19,
                 "column": 20,
-                "length": 20
+                "length": 18
               }
             }
           ],
@@ -253,7 +253,7 @@
             "filename": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
             "line": 19,
             "column": 1,
-            "length": 40
+            "length": 38
           }
         }
       ],

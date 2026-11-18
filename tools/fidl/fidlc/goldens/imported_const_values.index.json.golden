@@ -233,8 +233,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
         "data": "BITS_MEMBER_PRIMITIVE",
-        "start_offset": 475,
-        "end_offset": 496
+        "start_offset": 473,
+        "end_offset": 494
       },
       "value": {
         "type": "identifier",
@@ -243,8 +243,8 @@
           "is_virtual": false,
           "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
           "data": "test.dependent.MyBits.MEMBER",
-          "start_offset": 504,
-          "end_offset": 532
+          "start_offset": 502,
+          "end_offset": 530
         }
       }
     },
@@ -275,8 +275,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
         "data": "ENUM_MEMBER_PRIMITIVE",
-        "start_offset": 642,
-        "end_offset": 663
+        "start_offset": 638,
+        "end_offset": 659
       },
       "value": {
         "type": "identifier",
@@ -285,8 +285,8 @@
           "is_virtual": false,
           "file": "tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl",
           "data": "test.dependent.MyEnum.MEMBER",
-          "start_offset": 671,
-          "end_offset": 699
+          "start_offset": 667,
+          "end_offset": 695
         }
       }
     }

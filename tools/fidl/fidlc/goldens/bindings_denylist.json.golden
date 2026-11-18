@@ -73,19 +73,19 @@
               "type": "string",
               "value": {
                 "kind": "literal",
-                "value": "cpp, dart, hlcpp, llcpp, python, rust",
-                "expression": "\"cpp, dart, hlcpp, llcpp, python, rust\"",
+                "value": "cpp, dart, hlcpp, python, rust",
+                "expression": "\"cpp, dart, hlcpp, python, rust\"",
                 "literal": {
                   "kind": "string",
-                  "value": "cpp, dart, hlcpp, llcpp, python, rust",
-                  "expression": "\"cpp, dart, hlcpp, llcpp, python, rust\""
+                  "value": "cpp, dart, hlcpp, python, rust",
+                  "expression": "\"cpp, dart, hlcpp, python, rust\""
                 }
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 12,
                 "column": 20,
-                "length": 39
+                "length": 32
               }
             }
           ],
@@ -93,7 +93,7 @@
             "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 12,
             "column": 1,
-            "length": 59
+            "length": 52
           }
         }
       ],
@@ -226,19 +226,19 @@
               "type": "string",
               "value": {
                 "kind": "literal",
-                "value": "cpp, hlcpp, llcpp, python, rust, syzkaller",
-                "expression": "\"cpp, hlcpp, llcpp, python, rust, syzkaller\"",
+                "value": "cpp, hlcpp, python, rust, syzkaller",
+                "expression": "\"cpp, hlcpp, python, rust, syzkaller\"",
                 "literal": {
                   "kind": "string",
-                  "value": "cpp, hlcpp, llcpp, python, rust, syzkaller",
-                  "expression": "\"cpp, hlcpp, llcpp, python, rust, syzkaller\""
+                  "value": "cpp, hlcpp, python, rust, syzkaller",
+                  "expression": "\"cpp, hlcpp, python, rust, syzkaller\""
                 }
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 17,
                 "column": 20,
-                "length": 44
+                "length": 37
               }
             }
           ],
@@ -246,7 +246,7 @@
             "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 17,
             "column": 1,
-            "length": 64
+            "length": 57
           }
         }
       ],
@@ -312,19 +312,19 @@
                   "type": "string",
                   "value": {
                     "kind": "literal",
-                    "value": "cpp, dart, hlcpp, llcpp, python, rust, syzkaller",
-                    "expression": "\"cpp, dart, hlcpp, llcpp, python, rust, syzkaller\"",
+                    "value": "cpp, dart, hlcpp, python, rust, syzkaller",
+                    "expression": "\"cpp, dart, hlcpp, python, rust, syzkaller\"",
                     "literal": {
                       "kind": "string",
-                      "value": "cpp, dart, hlcpp, llcpp, python, rust, syzkaller",
-                      "expression": "\"cpp, dart, hlcpp, llcpp, python, rust, syzkaller\""
+                      "value": "cpp, dart, hlcpp, python, rust, syzkaller",
+                      "expression": "\"cpp, dart, hlcpp, python, rust, syzkaller\""
                     }
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                     "line": 99,
                     "column": 24,
-                    "length": 50
+                    "length": 43
                   }
                 }
               ],
@@ -332,7 +332,7 @@
                 "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 99,
                 "column": 5,
-                "length": 70
+                "length": 63
               }
             }
           ],
@@ -401,19 +401,19 @@
               "type": "string",
               "value": {
                 "kind": "literal",
-                "value": "cpp, dart, hlcpp, llcpp, python, rust, syzkaller",
-                "expression": "\"cpp, dart, hlcpp, llcpp, python, rust, syzkaller\"",
+                "value": "cpp, dart, hlcpp, python, rust, syzkaller",
+                "expression": "\"cpp, dart, hlcpp, python, rust, syzkaller\"",
                 "literal": {
                   "kind": "string",
-                  "value": "cpp, dart, hlcpp, llcpp, python, rust, syzkaller",
-                  "expression": "\"cpp, dart, hlcpp, llcpp, python, rust, syzkaller\""
+                  "value": "cpp, dart, hlcpp, python, rust, syzkaller",
+                  "expression": "\"cpp, dart, hlcpp, python, rust, syzkaller\""
                 }
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 129,
                 "column": 20,
-                "length": 50
+                "length": 43
               }
             }
           ],
@@ -421,7 +421,7 @@
             "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 129,
             "column": 1,
-            "length": 70
+            "length": 63
           }
         }
       ],
@@ -447,19 +447,19 @@
               "type": "string",
               "value": {
                 "kind": "literal",
-                "value": "cpp, dart, hlcpp, llcpp, python, rust, syzkaller",
-                "expression": "\"cpp, dart, hlcpp, llcpp, python, rust, syzkaller\"",
+                "value": "cpp, dart, hlcpp, python, rust, syzkaller",
+                "expression": "\"cpp, dart, hlcpp, python, rust, syzkaller\"",
                 "literal": {
                   "kind": "string",
-                  "value": "cpp, dart, hlcpp, llcpp, python, rust, syzkaller",
-                  "expression": "\"cpp, dart, hlcpp, llcpp, python, rust, syzkaller\""
+                  "value": "cpp, dart, hlcpp, python, rust, syzkaller",
+                  "expression": "\"cpp, dart, hlcpp, python, rust, syzkaller\""
                 }
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 83,
                 "column": 20,
-                "length": 50
+                "length": 43
               }
             }
           ],
@@ -467,7 +467,7 @@
             "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 83,
             "column": 1,
-            "length": 70
+            "length": 63
           }
         }
       ],
@@ -541,19 +541,19 @@
                   "type": "string",
                   "value": {
                     "kind": "literal",
-                    "value": "cpp, hlcpp, llcpp",
-                    "expression": "\"cpp, hlcpp, llcpp\"",
+                    "value": "cpp, hlcpp",
+                    "expression": "\"cpp, hlcpp\"",
                     "literal": {
                       "kind": "string",
-                      "value": "cpp, hlcpp, llcpp",
-                      "expression": "\"cpp, hlcpp, llcpp\""
+                      "value": "cpp, hlcpp",
+                      "expression": "\"cpp, hlcpp\""
                     }
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                     "line": 45,
                     "column": 24,
-                    "length": 19
+                    "length": 12
                   }
                 }
               ],
@@ -561,7 +561,7 @@
                 "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 45,
                 "column": 5,
-                "length": 39
+                "length": 32
               }
             }
           ],
@@ -1101,19 +1101,19 @@
                   "type": "string",
                   "value": {
                     "kind": "literal",
-                    "value": "cpp, dart, hlcpp, llcpp, python, rust, syzkaller",
-                    "expression": "\"cpp, dart, hlcpp, llcpp, python, rust, syzkaller\"",
+                    "value": "cpp, dart, hlcpp, python, rust, syzkaller",
+                    "expression": "\"cpp, dart, hlcpp, python, rust, syzkaller\"",
                     "literal": {
                       "kind": "string",
-                      "value": "cpp, dart, hlcpp, llcpp, python, rust, syzkaller",
-                      "expression": "\"cpp, dart, hlcpp, llcpp, python, rust, syzkaller\""
+                      "value": "cpp, dart, hlcpp, python, rust, syzkaller",
+                      "expression": "\"cpp, dart, hlcpp, python, rust, syzkaller\""
                     }
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
                     "line": 11,
                     "column": 24,
-                    "length": 50
+                    "length": 43
                   }
                 }
               ],
@@ -1121,7 +1121,7 @@
                 "filename": "tools/fidl/fidlc/testdata/bindings_denylist/dependent.test.fidl",
                 "line": 11,
                 "column": 5,
-                "length": 70
+                "length": 63
               }
             }
           ],
@@ -1245,19 +1245,19 @@
               "type": "string",
               "value": {
                 "kind": "literal",
-                "value": "cpp, dart, llcpp, python, rust, syzkaller",
-                "expression": "\"cpp, dart, llcpp, python, rust, syzkaller\"",
+                "value": "cpp, dart, python, rust, syzkaller",
+                "expression": "\"cpp, dart, python, rust, syzkaller\"",
                 "literal": {
                   "kind": "string",
-                  "value": "cpp, dart, llcpp, python, rust, syzkaller",
-                  "expression": "\"cpp, dart, llcpp, python, rust, syzkaller\""
+                  "value": "cpp, dart, python, rust, syzkaller",
+                  "expression": "\"cpp, dart, python, rust, syzkaller\""
                 }
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 39,
                 "column": 20,
-                "length": 43
+                "length": 36
               }
             }
           ],
@@ -1265,7 +1265,7 @@
             "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 39,
             "column": 1,
-            "length": 63
+            "length": 56
           }
         }
       ],
@@ -1407,19 +1407,19 @@
               "type": "string",
               "value": {
                 "kind": "literal",
-                "value": "cpp, dart, hlcpp, llcpp, python, rust, syzkaller",
-                "expression": "\"cpp, dart, hlcpp, llcpp, python, rust, syzkaller\"",
+                "value": "cpp, dart, hlcpp, python, rust, syzkaller",
+                "expression": "\"cpp, dart, hlcpp, python, rust, syzkaller\"",
                 "literal": {
                   "kind": "string",
-                  "value": "cpp, dart, hlcpp, llcpp, python, rust, syzkaller",
-                  "expression": "\"cpp, dart, hlcpp, llcpp, python, rust, syzkaller\""
+                  "value": "cpp, dart, hlcpp, python, rust, syzkaller",
+                  "expression": "\"cpp, dart, hlcpp, python, rust, syzkaller\""
                 }
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 113,
                 "column": 20,
-                "length": 50
+                "length": 43
               }
             }
           ],
@@ -1427,7 +1427,7 @@
             "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 113,
             "column": 1,
-            "length": 70
+            "length": 63
           }
         }
       ],
@@ -2552,19 +2552,19 @@
               "type": "string",
               "value": {
                 "kind": "literal",
-                "value": "cpp, dart, hlcpp, llcpp, rust, syzkaller",
-                "expression": "\"cpp, dart, hlcpp, llcpp, rust, syzkaller\"",
+                "value": "cpp, dart, hlcpp, rust, syzkaller",
+                "expression": "\"cpp, dart, hlcpp, rust, syzkaller\"",
                 "literal": {
                   "kind": "string",
-                  "value": "cpp, dart, hlcpp, llcpp, rust, syzkaller",
-                  "expression": "\"cpp, dart, hlcpp, llcpp, rust, syzkaller\""
+                  "value": "cpp, dart, hlcpp, rust, syzkaller",
+                  "expression": "\"cpp, dart, hlcpp, rust, syzkaller\""
                 }
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 22,
                 "column": 20,
-                "length": 42
+                "length": 35
               }
             }
           ],
@@ -2572,7 +2572,7 @@
             "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 22,
             "column": 1,
-            "length": 62
+            "length": 55
           }
         }
       ],
@@ -2610,19 +2610,19 @@
               "type": "string",
               "value": {
                 "kind": "literal",
-                "value": "cpp, dart, hlcpp, llcpp, python, syzkaller",
-                "expression": "\"cpp, dart, hlcpp, llcpp, python, syzkaller\"",
+                "value": "cpp, dart, hlcpp, python, syzkaller",
+                "expression": "\"cpp, dart, hlcpp, python, syzkaller\"",
                 "literal": {
                   "kind": "string",
-                  "value": "cpp, dart, hlcpp, llcpp, python, syzkaller",
-                  "expression": "\"cpp, dart, hlcpp, llcpp, python, syzkaller\""
+                  "value": "cpp, dart, hlcpp, python, syzkaller",
+                  "expression": "\"cpp, dart, hlcpp, python, syzkaller\""
                 }
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 25,
                 "column": 20,
-                "length": 44
+                "length": 37
               }
             }
           ],
@@ -2630,7 +2630,7 @@
             "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 25,
             "column": 1,
-            "length": 64
+            "length": 57
           }
         }
       ],
@@ -3276,15 +3276,15 @@
       }
     },
     {
-      "name": "test.bindingsdenylist/OnlyLlcpp",
+      "name": "test.bindingsdenylist/OnlyCpp",
       "naming_context": [
-        "OnlyLlcpp"
+        "OnlyCpp"
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
         "line": 29,
         "column": 6,
-        "length": 9
+        "length": 7
       },
       "deprecated": false,
       "maybe_attributes": [
@@ -3296,19 +3296,19 @@
               "type": "string",
               "value": {
                 "kind": "literal",
-                "value": "cpp, dart, hlcpp, python, rust, syzkaller",
-                "expression": "\"cpp, dart, hlcpp, python, rust, syzkaller\"",
+                "value": "dart, hlcpp, python, rust, syzkaller",
+                "expression": "\"dart, hlcpp, python, rust, syzkaller\"",
                 "literal": {
                   "kind": "string",
-                  "value": "cpp, dart, hlcpp, python, rust, syzkaller",
-                  "expression": "\"cpp, dart, hlcpp, python, rust, syzkaller\""
+                  "value": "dart, hlcpp, python, rust, syzkaller",
+                  "expression": "\"dart, hlcpp, python, rust, syzkaller\""
                 }
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
                 "line": 28,
                 "column": 20,
-                "length": 43
+                "length": 38
               }
             }
           ],
@@ -3316,7 +3316,7 @@
             "filename": "tools/fidl/fidlc/testdata/bindings_denylist/example.test.fidl",
             "line": 28,
             "column": 1,
-            "length": 63
+            "length": 58
           }
         }
       ],
@@ -3560,10 +3560,10 @@
     "test.bindingsdenylist/ImportsSameNameContext",
     "test.bindingsdenylist/MemberOnlyAppearsInImportingLibrary",
     "test.bindingsdenylist/OnlyAppearsInImportingLibrary",
+    "test.bindingsdenylist/OnlyCpp",
     "test.bindingsdenylist/OnlyCppAndDeps",
     "test.bindingsdenylist/OnlyDart",
     "test.bindingsdenylist/OnlyHlcpp",
-    "test.bindingsdenylist/OnlyLlcpp",
     "test.bindingsdenylist/OnlyPython",
     "test.bindingsdenylist/OnlyRust",
     "test.bindingsdenylist/OnlySyzkaller"
@@ -3608,7 +3608,7 @@
     "test.bindingsdenylist/DenyEachBinding_OnlyDenyPython_Result": "union",
     "test.bindingsdenylist/DenyEachBinding_OnlyDenyRust_Result": "union",
     "test.bindingsdenylist/DenyEachBinding_OnlyDenySyzkaller_Result": "union",
-    "test.bindingsdenylist/OnlyLlcpp": "union",
+    "test.bindingsdenylist/OnlyCpp": "union",
     "test.bindingsdenylist/ShouldNeverAppearInAnyBinding3": "union",
     "test.bindingsdenylist/ShouldNeverAppearInAnyBinding6": "union",
     "test.bindingsdenylist/ShouldNeverAppearInAnyBinding9": "union"
