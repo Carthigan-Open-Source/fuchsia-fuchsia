@@ -72,6 +72,7 @@ test_suite(
         "//src/developer/ffx/lib/fastboot/interface:lib_test",
         "//src/developer/ffx/lib/fastboot/transport/factory:lib_test",
         "//src/developer/ffx/lib/futures:lib_test",
+        "//src/developer/ffx/lib/gce:host_tests",
         "//src/developer/ffx/lib/isolate:lib_test",
         "//src/developer/ffx/lib/logging:lib_test",
         "//src/developer/ffx/lib/manual_targets:lib_test",
