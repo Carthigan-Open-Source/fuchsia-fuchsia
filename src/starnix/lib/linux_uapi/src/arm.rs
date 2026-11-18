@@ -21486,6 +21486,11 @@ pub const TUNSETIFF: __u32 = 1074025674;
 pub struct sched_param {
     pub sched_priority: crate::types::arch32::c_int,
 }
+pub const FUSE_DEV_IOC_BACKING_OPEN: __u32 = 1074849025;
+pub const FUSE_DEV_IOC_BACKING_CLOSE: __u32 = 1074062594;
+pub const FUSE_DEV_IOC_PASSTHROUGH_OPEN_V0: __u32 = 1074586881;
+pub const FUSE_DEV_IOC_PASSTHROUGH_OPEN_V1: __u32 = 1074587007;
+pub const FUSE_DEV_IOC_PASSTHROUGH_OPEN_V2: __u32 = 1074062718;
 pub const USBDEVFS_CONTROL: __u32 = 3222295808;
 pub const USBDEVFS_BULK: __u32 = 3222295810;
 pub const USBDEVFS_RESETEP: __u32 = 2147767555;

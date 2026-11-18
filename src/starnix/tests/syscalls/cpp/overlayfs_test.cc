@@ -759,6 +759,43 @@ TEST_F(OverlayFsTest, FallocateUpdatesTimestamps) {
   ASSERT_THAT(umount(upper_base_.c_str()), SyscallSucceeds());
 }
 
+TEST_F(OverlayFsTest, MaxStackDepth) {
+  ASSERT_THAT(mount(nullptr, lower_.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  ASSERT_THAT(mount(nullptr, upper_base_.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(InitUpperDirs());
+
+  // Mount a 1-level overlay at `overlay_`.
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  // Mounting a 2-level overlay over `overlay_` succeeds.
+  std::string overlay2 = temp_dir_.path() + "/overlay2";
+  ASSERT_THAT(mkdir(overlay2.c_str(), 0700), SyscallSucceeds());
+  std::string upper2 = upper_base_ + "/upper2";
+  ASSERT_THAT(mkdir(upper2.c_str(), 0700), SyscallSucceeds());
+  std::string work2 = upper_base_ + "/work2";
+  ASSERT_THAT(mkdir(work2.c_str(), 0700), SyscallSucceeds());
+  std::string options2 = fxl::StringPrintf("lowerdir=%s,upperdir=%s,workdir=%s", overlay_.c_str(),
+                                           upper2.c_str(), work2.c_str());
+  ASSERT_THAT(mount(nullptr, overlay2.c_str(), "overlay", 0, options2.c_str()), SyscallSucceeds());
+
+  // Mounting a 3-level overlay over `overlay2` exceeds FILESYSTEM_MAX_STACK_DEPTH (2) and fails
+  // with EINVAL.
+  std::string overlay3 = temp_dir_.path() + "/overlay3";
+  ASSERT_THAT(mkdir(overlay3.c_str(), 0700), SyscallSucceeds());
+  std::string upper3 = upper_base_ + "/upper3";
+  ASSERT_THAT(mkdir(upper3.c_str(), 0700), SyscallSucceeds());
+  std::string work3 = upper_base_ + "/work3";
+  ASSERT_THAT(mkdir(work3.c_str(), 0700), SyscallSucceeds());
+  std::string options3 = fxl::StringPrintf("lowerdir=%s,upperdir=%s,workdir=%s", overlay2.c_str(),
+                                           upper3.c_str(), work3.c_str());
+  EXPECT_THAT(mount(nullptr, overlay3.c_str(), "overlay", 0, options3.c_str()),
+              SyscallFailsWithErrno(EINVAL));
+
+  ASSERT_THAT(umount(overlay2.c_str()), SyscallSucceeds());
+  ASSERT_THAT(umount(lower_.c_str()), SyscallSucceeds());
+  ASSERT_THAT(umount(upper_base_.c_str()), SyscallSucceeds());
+}
+
 class OverlayFsAccessTest : public OverlayFsTest {
  protected:
   void SetUp() override {

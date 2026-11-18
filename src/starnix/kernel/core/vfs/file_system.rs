@@ -551,6 +551,11 @@ impl FileSystem {
         self.ops.sub_filesystems()
     }
 
+    /// Returns the filesystem stacking depth (equivalent to Linux `super_block::s_stack_depth`).
+    pub fn stack_depth(&self) -> u32 {
+        self.ops.stack_depth()
+    }
+
     pub(super) fn purge_dcache(&self) {
         if let DirEntryCache::Lru(l) = &self.dcache {
             let entries = std::mem::take(&mut *l.entries.lock());
@@ -566,6 +571,9 @@ impl FileSystem {
     }
 }
 
+/// Maximum allowed filesystem stacking depth (matches Linux `FILESYSTEM_MAX_STACK_DEPTH`).
+pub const FILESYSTEM_MAX_STACK_DEPTH: u32 = 2;
+
 /// The filesystem-implementation-specific data for FileSystem.
 pub trait FileSystemOps: AsAny + Send + Sync + 'static {
     /// Returns the `FsLockDepType` of this filesystem.
@@ -574,6 +582,11 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
     /// should override this to return `FsLockDepType::Recursive`.
     fn fs_lockdep_type(&self) -> FsLockDepType {
         FsLockDepType::Normal
+    }
+
+    /// Returns the stacking depth of this filesystem (equivalent to Linux `s_stack_depth`).
+    fn stack_depth(&self) -> u32 {
+        0
     }
 
     /// Return information about this filesystem.

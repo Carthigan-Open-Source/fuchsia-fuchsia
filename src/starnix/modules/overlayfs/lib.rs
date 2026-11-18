@@ -10,18 +10,18 @@ use rand::RngExt as _;
 use starnix_core::fs::tmpfs::TmpFs;
 use starnix_core::mm::memory::MemoryObject;
 use starnix_core::security::{self, PermissionFlags};
-use starnix_core::task::CurrentTask;
+use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::fs_args::MountParams;
 use starnix_core::vfs::pipe::Pipe;
 use starnix_core::vfs::rw_queue::{RwQueueReadGuard, RwQueueWriteGuard};
 use starnix_core::vfs::{
     AppendLockWriteGuard, CacheMode, CheckAccessReason, DirEntry, DirEntryHandle,
-    DirectoryEntryType, DirectoryMode, DirentSink, FallocMode, FileHandle, FileObject, FileOps,
-    FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsLockDepType, FsNode,
-    FsNodeFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, InputBuffer, MountInfo,
-    OutputBuffer, RenameContext, RenameFlags, SeekTarget, StatxFlags, SymlinkTarget, UnlinkKind,
-    ValueOrSize, VecInputBuffer, VecOutputBuffer, XattrOp, default_seek, emit_dotdot,
-    fileops_impl_directory, fileops_impl_seekable,
+    DirectoryEntryType, DirectoryMode, DirentSink, FILESYSTEM_MAX_STACK_DEPTH, FallocMode,
+    FileHandle, FileObject, FileOps, FileSystem, FileSystemHandle, FileSystemOps,
+    FileSystemOptions, FsLockDepType, FsNode, FsNodeFlags, FsNodeHandle, FsNodeInfo, FsNodeOps,
+    FsStr, FsString, InputBuffer, MountInfo, OutputBuffer, RenameContext, RenameFlags, SeekTarget,
+    StatxFlags, SymlinkTarget, UnlinkKind, ValueOrSize, VecInputBuffer, VecOutputBuffer, XattrOp,
+    default_seek, emit_dotdot, fileops_impl_directory, fileops_impl_seekable,
 };
 use starnix_logging::{log_error, log_warn, track_stub};
 use starnix_sync::{
@@ -1176,6 +1176,44 @@ pub struct OverlayStack {
 }
 
 impl OverlayStack {
+    fn stack_depth(&self) -> u32 {
+        std::cmp::max(self.lower_fs.stack_depth(), self.upper_fs.stack_depth()).saturating_add(1)
+    }
+
+    fn build_fs(
+        kernel: &Kernel,
+        lower: ActiveEntry,
+        upper: ActiveEntry,
+        work: ActiveEntry,
+        mounter: Arc<Credentials>,
+        options: FileSystemOptions,
+    ) -> Result<FileSystemHandle, Errno> {
+        let lower_fs = lower.entry().node.fs();
+        let upper_fs = upper.entry().node.fs();
+
+        if upper_fs.fs_lockdep_type() == FsLockDepType::Recursive {
+            // Recursive filesystems (like OverlayFS itself) are not supported as upper filesystems.
+            return error!(EINVAL);
+        }
+
+        let stack = Arc::new(OverlayStack { lower_fs, upper_fs, work, mounter });
+        if stack.stack_depth() > FILESYSTEM_MAX_STACK_DEPTH {
+            log_warn!(
+                "overlayfs: maximum fs stacking depth exceeded ({} > {})",
+                stack.stack_depth(),
+                FILESYSTEM_MAX_STACK_DEPTH
+            );
+            return error!(EINVAL);
+        }
+
+        let root_node = OverlayNode::new(stack.clone(), Some(lower), Some(upper), None);
+        let root_info = root_node.main_entry().entry().node.info().clone();
+        let fs = FileSystem::new(kernel, CacheMode::Uncached, OverlayFs { stack }, options)?;
+        let root_ino = fs.allocate_ino();
+        fs.create_root_with_info(root_ino, OverlayNodeOps { node: root_node }, root_info);
+        Ok(fs)
+    }
+
     fn new_fs(
         current_task: &CurrentTask,
         options: FileSystemOptions,
@@ -1193,28 +1231,19 @@ impl OverlayStack {
         let upper = resolve_dir_param(current_task, &options.params, "upperdir".into())?;
         let work = resolve_dir_param(current_task, &options.params, "workdir".into())?;
 
-        let lower_fs = lower.entry().node.fs();
-        let upper_fs = upper.entry().node.fs();
-
-        if upper_fs.fs_lockdep_type() == FsLockDepType::Recursive {
-            // Recursive filesystems (like OverlayFS itself) are not supported as upper filesystems.
-            return error!(EINVAL);
-        }
-
-        if !Arc::ptr_eq(&upper_fs, &work.entry().node.fs()) {
+        if !Arc::ptr_eq(&upper.entry().node.fs(), &work.entry().node.fs()) {
             log_error!("overlayfs: upperdir and workdir must be on the same FS");
             return error!(EINVAL);
         }
 
-        let kernel = current_task.kernel();
-        let mounter = current_task.current_creds().clone();
-        let stack = Arc::new(OverlayStack { lower_fs, upper_fs, work, mounter });
-        let root_node = OverlayNode::new(stack.clone(), Some(lower), Some(upper), None);
-        let root_info = root_node.main_entry().entry().node.info().clone();
-        let fs = FileSystem::new(kernel, CacheMode::Uncached, OverlayFs { stack }, options)?;
-        let root_ino = fs.allocate_ino();
-        fs.create_root_with_info(root_ino, OverlayNodeOps { node: root_node }, root_info);
-        Ok(fs)
+        Self::build_fs(
+            current_task.kernel(),
+            lower,
+            upper,
+            work,
+            current_task.current_creds().clone(),
+            options,
+        )
     }
 
     /// Given a filesystem, wraps it in a tmpfs-backed writable overlayfs.
@@ -1241,22 +1270,14 @@ impl OverlayStack {
         let upper = create_dir("upper".into(), lower_info.mode, lower_info.cred())?;
         let work = create_dir("work".into(), mode!(IFDIR, 0o700), FsCred::root())?;
 
-        let lower_fs = rootfs;
-        let upper_fs = invisible_tmp;
-
-        let mounter = Credentials::root();
-        let stack = Arc::new(OverlayStack { lower_fs, upper_fs, work, mounter });
-        let root_node = OverlayNode::new(stack.clone(), Some(lower), Some(upper), None);
-        let root_info = root_node.main_entry().entry().node.info().clone();
-        let fs = FileSystem::new(
+        Self::build_fs(
             kernel,
-            CacheMode::Uncached,
-            OverlayFs { stack },
+            lower,
+            upper,
+            work,
+            Credentials::root(),
             FileSystemOptions::default(),
-        )?;
-        let root_ino = fs.allocate_ino();
-        fs.create_root_with_info(root_ino, OverlayNodeOps { node: root_node }, root_info);
-        Ok(fs)
+        )
     }
 
     // Helper used to create new entry called `name` in `target_dir` in the upper FS.
@@ -1330,6 +1351,10 @@ struct OverlayFs {
 impl FileSystemOps for OverlayFs {
     fn fs_lockdep_type(&self) -> FsLockDepType {
         FsLockDepType::Recursive
+    }
+
+    fn stack_depth(&self) -> u32 {
+        self.stack.stack_depth()
     }
 
     fn statfs(&self, _fs: &FileSystem, current_task: &CurrentTask) -> Result<statfs, Errno> {
@@ -1624,6 +1649,29 @@ mod test {
             assert_eq!(refreshed.mode, mode!(IFDIR, 0o755));
             assert_eq!(refreshed.uid, 42);
             assert_eq!(refreshed.gid, 84);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_stack_depth() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let base = TmpFs::new_fs(kernel);
+            assert_eq!(base.stack_depth(), 0);
+
+            let overlay1 = OverlayStack::wrap_fs_in_writable_layer(current_task, base)
+                .expect("wrap first layer");
+            assert_eq!(overlay1.stack_depth(), 1);
+
+            let overlay2 = OverlayStack::wrap_fs_in_writable_layer(current_task, overlay1)
+                .expect("wrap second layer");
+            assert_eq!(overlay2.stack_depth(), 2);
+
+            assert_eq!(
+                OverlayStack::wrap_fs_in_writable_layer(current_task, overlay2).err(),
+                Some(errno!(EINVAL))
+            );
         })
         .await;
     }

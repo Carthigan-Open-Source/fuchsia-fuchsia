@@ -343,13 +343,11 @@ struct sched_param {
   int sched_priority;
 };
 
-#ifndef __arm__
-
+C(FUSE_DEV_IOC_BACKING_OPEN);
+C(FUSE_DEV_IOC_BACKING_CLOSE);
 C(FUSE_DEV_IOC_PASSTHROUGH_OPEN_V0);
 C(FUSE_DEV_IOC_PASSTHROUGH_OPEN_V1);
 C(FUSE_DEV_IOC_PASSTHROUGH_OPEN_V2);
-
-#endif  // #ifndef __arm__
 
 // USBDEVFS ioctl request constants (defined via _IO/_IOR/_IOW/_IOWR macros in
 // <linux/usbdevice_fs.h>).
