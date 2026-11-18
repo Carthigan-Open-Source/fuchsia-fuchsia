@@ -18,6 +18,7 @@ test_suite(
         "//src/starnix/lib/ebpf:starnix-ebpf-tests",
         "//src/starnix/lib/ebpf_api:tests",
         "//src/starnix/lib/ebpf_loader:tests",
+        "//src/starnix/lib/estimate_timeline:tests",
         "//src/starnix/lib/expando:starnix-expando-tests",
         "//src/starnix/lib/features:tests",
         "//src/starnix/lib/line_discipline:tests",

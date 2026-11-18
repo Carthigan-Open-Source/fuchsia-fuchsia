@@ -175,7 +175,6 @@ _ALLOWED_PACKAGES = {
     "src/starnix/lib/devicetree": True,
     "src/starnix/lib/ebpf": True,
     "src/starnix/lib/ebpf_loader": True,
-    "src/starnix/lib/estimate_timeline": True,
     "src/starnix/lib/expando": True,
     "src/starnix/lib/extended_pstate": True,
     "src/starnix/lib/features": True,
