@@ -1076,7 +1076,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 f"`Test:` footer `{cmd}` passes Bazel labels without a leading `@`.",
                 "Write Bazel labels as `@//<dir>:<target>` in `fx bazel ...` commands.")
         if re.search(r"\bfx bazel\b", cmd):
-            for pkg, name in re.findall(r"@?//([\w./\-]+):([\w.\-]+)", cmd):
+            for pkg, name in re.findall(r"@?//([\w./+\-]+):([\w.+\-]+)", cmd):
                 if pkg.rsplit("/", 1)[-1] == name:
                     add("test_footer_redundant_label", ln,
                         f"`Test:` footer label `@//{pkg}:{name}` repeats the package name.",
@@ -1120,7 +1120,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         # Check that `fx test` footers do not pass a GN `group("tests")` label (`//<dir>:tests`),
         # which is not a leaf test entry in `tests.json` and fails `fx test --dry`.
         if re.search(r"\bfx\s+(?:-t\s+\S+\s+)?test\b", cmd):
-            for pkg_d, t_name in re.findall(r"(?<![@\w])//([\w./\-]+):([\w.\-]+)", cmd):
+            for pkg_d, t_name in re.findall(r"(?<![@\w])//([\w./+\-]+):([\w.+\-]+)", cmd):
                 pkg_d = pkg_d.strip("/")
                 try:
                     with open(f"{workdir}/{pkg_d}/BUILD.gn") as fh:
@@ -1314,7 +1314,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         gn_actions, _ = collect_build_target_catalog(build_files)
         for ln_no, cmd_str in fx_cmds:
             for tok in extract_fx_test_tokens(cmd_str):
-                m_lbl = re.match(r"^@?//([\w./\-]+):([\w.\-]+)$", tok)
+                m_lbl = re.match(r"^@?//([\w./+\-]+):([\w.+\-]+)$", tok)
                 if m_lbl:
                     pkg_p, t_name = m_lbl.group(1).strip("/"), m_lbl.group(2)
                     pkg_files = [
@@ -1364,7 +1364,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                             "the ancestor `test_suite` / `bazel_test_suite`."
                         )
                         add("test_footer_unwired_fx_test_target", ln_no, msg_t, rem_t, severity="error")
-                elif re.match(r"^[A-Za-z0-9_.\-]+$", tok):
+                elif re.match(r"^[A-Za-z0-9_.+\-]+$", tok):
                     if tok in gn_actions:
                         pkg_p, r_name = gn_actions[tok]
                         msg_t = (
@@ -3097,7 +3097,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     "`Bazel-Migration-Target: //<dir>:<target>` line per "
                     f"migrated target, e.g. {example_bmt}.",
                 )
-            elif not re.match(r"^//[\w./\-]+(:[\w.\-]+)?$", val) or wrapped:
+            elif not re.match(r"^//[\w./+\-]+(:[\w.+\-]+)?$", val) or wrapped:
                 add(
                     "bazel_migration_target_footer_format",
                     ln,

@@ -213,6 +213,65 @@ Change-Id: I1234567890
             ]
             self.assertEqual(errs2, [], findings2)
 
+    def test_plus_sign_in_target_labels(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "sdk/lib/stdcompat/test/BUILD.gn": 'config("stdcompat-c++-17") {}\n',
+                },
+                "base",
+            )
+            with open(
+                os.path.join(tmpdir, "sdk/lib/stdcompat/test/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'load("//build/bazel/rules:build_flags.bzl", "build_flags")\n\n'
+                    'build_flags(name = "stdcompat-c++-17")\n'
+                )
+            with open(
+                os.path.join(tmpdir, "sdk/lib/stdcompat/test/BUILD.gn"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n\n"
+                    'config("stdcompat-c++-17") {}\n'
+                )
+            _git(
+                tmpdir,
+                "add",
+                "sdk/lib/stdcompat/test/BUILD.bazel",
+                "sdk/lib/stdcompat/test/BUILD.gn",
+            )
+            msg = """[bazel_migration][stdcompat] //sdk/lib/stdcompat/test
+
+Migrate stdcompat-c++-17 config to BUILD.bazel and sync BUILD.gn via
+bazel2gn.
+
+Test: fx bazel build --config=fuchsia_platform @//sdk/lib/stdcompat/test:stdcompat-c++-17
+Test: fx lint
+Bazel-Migration-Target: //sdk/lib/stdcompat/test:stdcompat-c++-17
+Change-Id: I1234567890
+"""
+            _git(tmpdir, "commit", "-q", "-m", msg)
+            findings = _run_commit_message_format(
+                tmpdir,
+                base,
+                [
+                    "sdk/lib/stdcompat/test/BUILD.bazel",
+                    "sdk/lib/stdcompat/test/BUILD.gn",
+                ],
+            )
+            bad = [
+                f
+                for f in findings
+                if f["category"] == "bazel_migration_target_footer_format"
+            ]
+            self.assertEqual(bad, [], findings)
+
 
 if __name__ == "__main__":
     unittest.main()
