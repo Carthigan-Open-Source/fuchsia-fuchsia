@@ -250,7 +250,10 @@ template("syscall_test") {
     test_label = ":${_test_binary_name}"
     test_binary = _test_binary_name
     manifest = _manifest_file
-    deps = [ ":${_manifest_label}" ]
+    deps = [
+      ":${_manifest_label}",
+      "//src/starnix/tests/syscalls/cpp:null_renderer_config",
+    ]
     if (_is_machina) {
       not_needed([
                    "_test_executables",
@@ -293,6 +296,7 @@ template("syscall_test") {
       deps = [
         ":${_manifest_label}",
         ":${_resource_from_executables_target_name_arch32}",
+        "//src/starnix/tests/syscalls/cpp:null_renderer_config",
       ]
       foreach(_resource, _test_resources) {
         deps += [ "${_resource}($target_linux_arch32_toolchain)" ]

@@ -699,6 +699,11 @@ foreach(test_def, syscall_tests_etc) {
   }
 }
 
+fuchsia_component("null_renderer_config") {
+  testonly = true
+  manifest = "meta/null_renderer_config.cml"
+}
+
 fuchsia_test_package("linux_syscalls_cpp_tests") {
   test_components = []
   deps = []
