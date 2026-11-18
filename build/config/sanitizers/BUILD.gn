@@ -255,7 +255,6 @@ sanitizer_extra_options("suppress-asan-stack-use-after-return") {
 # https://github.com/google/sanitizers/wiki/AddressSanitizerContainerOverflow.
 sanitizer_extra_options("suppress-asan-container-overflow") {
   visibility = [
-    "//sdk/lib/sys/component/cpp/testing:*",
     "//src/lib/llvm/fuchsia:*",
     "//src/lib/llvm/host:*",
   ]
