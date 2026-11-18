@@ -28,7 +28,6 @@ fx_cc_library(
         "include/lib/ddk/debug.h",
         "include/lib/ddk/device.h",
         "include/lib/ddk/driver.h",
-        "include/lib/ddk/hw/arch_ops.h",
         "include/lib/ddk/hw/inout.h",
         "include/lib/ddk/io-buffer.h",
         "include/lib/ddk/metadata.h",
@@ -216,12 +215,7 @@ fx_cc_library_headers(
 fx_cc_library_headers(
     name = "ddk-hw-headers",
     hdrs = [
-        "include/lib/ddk/hw/arch_ops.h",
         "include/lib/ddk/hw/inout.h",
     ],
-    visibility = [
-        "//src/devices/block/drivers/ufs:__pkg__",
-        "//src/graphics/display/drivers/intel-display:__pkg__",
-        "//src/graphics/magma/lib/magma/platform:__pkg__",
-    ],
+    visibility = ["//src/graphics/display/drivers/intel-display:__pkg__"],
 )

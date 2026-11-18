@@ -51,7 +51,6 @@ static_library("ddk") {
     "include/lib/ddk/debug.h",
     "include/lib/ddk/device.h",
     "include/lib/ddk/driver.h",
-    "include/lib/ddk/hw/arch_ops.h",
     "include/lib/ddk/hw/inout.h",
     "include/lib/ddk/io-buffer.h",
     "include/lib/ddk/metadata.h",
@@ -188,14 +187,9 @@ library_headers("ddk-deprecated-mmio-headers") {
 }
 
 library_headers("ddk-hw-headers") {
-  public = [
-    "include/lib/ddk/hw/arch_ops.h",
-    "include/lib/ddk/hw/inout.h",
-  ]
+  public = [ "include/lib/ddk/hw/inout.h" ]
   visibility = [
     ":*",
-    "//src/devices/block/drivers/ufs:*",
     "//src/graphics/display/drivers/intel-display:*",
-    "//src/graphics/magma/lib/magma/platform:*",
   ]
 }
