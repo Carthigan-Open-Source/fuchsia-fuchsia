@@ -35,6 +35,7 @@ use assert_matches::assert_matches;
 use fidl_fuchsia_io as fio;
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
+use futures::channel::oneshot;
 use futures::join;
 use fxfs_crypt_common::CryptBase;
 use fxfs_crypto::{Crypt, EncryptionKey, KeyPurpose, WrappingKeyId};
@@ -42,8 +43,9 @@ use fxfs_insecure_crypto::new_insecure_crypt;
 use mundane::hash::{Digest, Hasher, Sha256};
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use storage_device::DeviceHolder;
-use storage_device::fake_device::FakeDevice;
+use storage_device::fake_device::{FakeDevice, Op};
 use storage_units::BlockSize;
 use test_case::test_case;
 
@@ -314,6 +316,128 @@ async fn test_extra_allocation() {
     test.remount().await.expect("Remount failed");
     test.run(TestOptions::default()).await.expect_err("Fsck should fail");
     assert_matches!(test.errors()[..], [FsckIssue::Error(FsckError::ExtraAllocations(_)), ..]);
+}
+
+#[fuchsia::test]
+async fn test_fsck_before_open() {
+    let mut test = FsckTest::new().await;
+
+    let fs = test.filesystem.take().unwrap();
+    fs.close().await.expect("close failed");
+    let device = fs.take_device().await;
+    device.reopen(false);
+    let fs = FxFilesystemBuilder::new()
+        .fsck_before_open(true)
+        .open(device)
+        .await
+        .expect("open should succeed when fsck passes");
+
+    // Stage enough unqueued graveyard entries so that reaping them on a writable open fills a
+    // journal block (4 KiB) and triggers background device writes without calling sync/close.
+    let root_store = fs.root_store();
+    for _ in 0..16 {
+        let mut transaction = root_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        for _ in 0..16 {
+            let handle = ObjectStore::create_object(
+                &root_store,
+                &mut transaction,
+                HandleOptions::default(),
+                None,
+            )
+            .await
+            .expect("create_object failed");
+            root_store.add_to_graveyard(&mut transaction, handle.object_id());
+        }
+        transaction.commit().await.expect("commit failed");
+    }
+
+    {
+        let mut transaction = root_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let end = fs.block_size().align_down(TEST_DEVICE_BLOCK_SIZE * TEST_DEVICE_BLOCK_COUNT);
+        fs.allocator()
+            .mark_allocated(&mut transaction, 4, end - fs.block_size()..end)
+            .expect("mark_allocated failed");
+        transaction.commit().await.expect("commit failed");
+    }
+    fs.close().await.expect("close failed");
+    let device = fs.take_device().await;
+    device.reopen(false);
+    let image = read_device(&device).await;
+
+    // Writable opens flush and reap the graveyard (writing to the device), but neither writes nor
+    // flushes should happen if fsck fails.
+    for read_only in [false, true] {
+        let mut snapshot = FakeDevice::from_image(
+            &mut std::io::Cursor::new(&image),
+            TEST_DEVICE_BLOCK_SIZE.get() as u32,
+        )
+        .expect("from_image failed");
+        snapshot.set_op_callback(|op| {
+            assert!(!matches!(op, Op::Write | Op::Flush), "Unexpected device mutation");
+            Ok(())
+        });
+        let holder = DeviceHolder::new(snapshot);
+        let taken = holder.take_when_dropped();
+        let err = FxFilesystemBuilder::new()
+            .read_only(read_only)
+            .fsck_before_open(true)
+            .open(holder)
+            .await
+            .map(|_| ())
+            .expect_err("open should fail when fsck fails");
+        assert!(
+            err.to_string().contains("Fsck failed")
+                && format!("{err:#}").contains("Fsck encountered 1 errors"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(read_device(&taken.await).await, image);
+    }
+
+    // Control: opening the same image without `fsck_before_open` flushes and writes via the
+    // background graveyard reaper.
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let flushes_clone = flushes.clone();
+    let (wrote_tx, wrote_rx) = oneshot::channel();
+    let wrote_tx = Mutex::new(Some(wrote_tx));
+    let mut control = FakeDevice::from_image(
+        &mut std::io::Cursor::new(&image),
+        TEST_DEVICE_BLOCK_SIZE.get() as u32,
+    )
+    .expect("from_image failed");
+    control.set_op_callback(move |op| {
+        match op {
+            Op::Flush => {
+                flushes_clone.fetch_add(1, Ordering::Relaxed);
+            }
+            Op::Write => {
+                if let Some(tx) = wrote_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+            }
+            Op::Read => {}
+        }
+        Ok(())
+    });
+    let fs = FxFilesystemBuilder::new()
+        .open(DeviceHolder::new(control))
+        .await
+        .expect("open without fsck should succeed");
+    assert!(flushes.load(Ordering::Relaxed) > 0, "expected flush on writable open");
+    fs.graveyard().flush().await;
+    wrote_rx.await.expect("expected graveyard reap to write to device");
+    fs.close().await.expect("close failed");
+}
+
+async fn read_device(device: &DeviceHolder) -> Vec<u8> {
+    let mut buf = device.allocate_buffer(device.size() as usize).await;
+    device.read(0, buf.as_mut()).await.expect("read failed");
+    buf.as_ref().to_vec()
 }
 
 #[fuchsia::test]

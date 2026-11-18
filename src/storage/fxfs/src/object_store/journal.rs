@@ -142,7 +142,7 @@ pub enum JournalRecordV63 {
     /// We insert one of these records *after* a flush along with the *next* transaction to go
     /// through.  If that never comes (either due to graceful or hard shutdown), the journal reset
     /// on the next mount will serve the same purpose and count as a flush, although it is necessary
-    /// to defensively flush the device before replaying the journal (if possible, i.e. not
+    /// to defensively flush the device before writing anything after replay (if possible, i.e. not
     /// read-only) in case the block device connection was reused.
     DidFlushDevice(u64),
 

@@ -329,6 +329,7 @@ pub struct FxFilesystemBuilder {
     on_new_allocator: Option<Box<dyn Fn(Arc<Allocator>) + Send + Sync>>,
     on_new_store: Option<Box<dyn Fn(&ObjectStore) + Send + Sync>>,
     fsck_after_every_transaction: bool,
+    fsck_before_open: bool,
     layer_pager: Option<Arc<dyn LayerPager>>,
 }
 
@@ -341,6 +342,7 @@ impl FxFilesystemBuilder {
             on_new_allocator: None,
             on_new_store: None,
             fsck_after_every_transaction: false,
+            fsck_before_open: false,
             layer_pager: None,
         }
     }
@@ -418,6 +420,13 @@ impl FxFilesystemBuilder {
     /// Enables or disables running fsck after every transaction. Defaults to `false`.
     pub fn fsck_after_every_transaction(mut self, fsck_after_every_transaction: bool) -> Self {
         self.fsck_after_every_transaction = fsck_after_every_transaction;
+        self
+    }
+
+    /// If set, `open` checks the filesystem after replaying the journal and fails if the check
+    /// fails.  Nothing is written or flushed to the device before the check.  Defaults to `false`.
+    pub fn fsck_before_open(mut self, fsck_before_open: bool) -> Self {
+        self.fsck_before_open = fsck_before_open;
         self
     }
 
@@ -509,12 +518,6 @@ impl FxFilesystemBuilder {
                 Some(Box::new(move || Box::pin(instance.clone().run())));
         }
 
-        if !read_only && !format {
-            // See comment in JournalRecord::DidFlushDevice for why we need to flush the device
-            // before replay.
-            device.flush().await.context("Device flush failed")?;
-        }
-
         let filesystem = Arc::new_cyclic(|weak: &Weak<FxFilesystem>| {
             let weak = weak.clone();
             FxFilesystem {
@@ -588,6 +591,16 @@ impl FxFilesystemBuilder {
                 .context("Journal replay failed")?;
             filesystem.root_store().set_trace(self.trace);
 
+            if self.fsck_before_open {
+                // Replay doesn't write to or flush the device, so check here, before anything
+                // below touches it.  This leaves a filesystem that fails the check as it was
+                // found.
+                fsck_with_options(filesystem.clone(), &FsckOptions::default())
+                    .trace(trace_future_args!("fsck"))
+                    .await
+                    .context("Fsck failed")?;
+            }
+
             if !read_only {
                 filesystem.allocator().ensure_free_space()?;
 
@@ -597,7 +610,11 @@ impl FxFilesystemBuilder {
                     .init_metadata_reservation()
                     .context("Insufficient free space for metadata reservation.")?;
 
-                // The device was flushed before replay, so the replayed super-block is durable.
+                // See comment in JournalRecord::DidFlushDevice for why we need to flush the device
+                // before writing anything (including zeroing the journal before the checkpoint).
+                filesystem.device().flush().await.context("Device flush failed")?;
+
+                // The device has now been flushed, so the replayed super-block is durable.
                 filesystem.journal.zero_journal_before_checkpoint();
 
                 // Queue all purged entries for tombstoning.  Don't start the reaper yet because

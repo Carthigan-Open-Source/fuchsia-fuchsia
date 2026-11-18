@@ -1071,7 +1071,7 @@ impl Allocator {
     }
 
     pub async fn on_replay_complete(self: &Arc<Self>) -> Result<(), Error> {
-        // We can assume the device has been flushed.
+        // When opened writable, the device is flushed before any writes.
         {
             let mut inner = self.inner.lock();
             inner.volumes_deleted_pending_sync.clear();

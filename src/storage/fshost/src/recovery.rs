@@ -95,7 +95,7 @@ impl RecoveryOps {
         let mut container: Box<dyn Container> = if self.config.fxfs_blob {
             Box::new(FxfsContainer::new(
                 self.launcher
-                    .serve_fxblob(device, Box::new(Fxfs::dynamic_child()))
+                    .serve_fxblob(device, Fxfs::dynamic_child())
                     .await
                     .context("serving Fxblob")?,
             ))
