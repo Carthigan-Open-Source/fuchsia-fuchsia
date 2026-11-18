@@ -12,8 +12,6 @@
 //examples/drivers/simple/rust:driver
 //examples/drivers/skeleton:driver
 //examples/drivers/template:pkg.bazel_build
-//examples/drivers/transport:driver_transport_child_pkg.bazel_build
-//examples/drivers/transport:driver_transport_parent_pkg.bazel_build
 //examples/drivers/transport/banjo/v1:child_driver
 //examples/drivers/transport/banjo/v1:parent_driver
 //examples/drivers/transport/banjo/v2:child_driver
@@ -30,6 +28,8 @@
 //examples/drivers/transport/zircon/v1:parent_driver
 //examples/drivers/transport/zircon/v2:child_driver
 //examples/drivers/transport/zircon/v2:parent_driver
+//examples/drivers/transport:driver_transport_child_pkg.bazel_build
+//examples/drivers/transport:driver_transport_parent_pkg.bazel_build
 //sdk/lib/driver/devicetree/examples/example-board:bazel_package.bazel_build
 //sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_forwarder_test_driver:driver
 //sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_retriever_test_driver:driver
@@ -134,12 +134,12 @@
 //src/devices/clock/drivers/clock:clock-driver
 //src/devices/cpu/drivers/aml-cpu-legacy:aml-cpu-legacy-driver
 //src/devices/cpu/drivers/aml-cpu:aml-cpu-driver
-//src/devices/gpio/drivers/aml-gpio:bazel_package.bazel_build
-//src/devices/gpio/drivers/gpio:gpio-driver
-//src/devices/gpio/drivers/ti-tca6408a:ti-tca6408a-driver
 //src/devices/driver-lab/testing:driver
 //src/devices/driver-lab/testing:sample_driver
 //src/devices/driver-lab:driver
+//src/devices/gpio/drivers/aml-gpio:bazel_package.bazel_build
+//src/devices/gpio/drivers/gpio:gpio-driver
+//src/devices/gpio/drivers/ti-tca6408a:ti-tca6408a-driver
 //src/devices/hrtimer/drivers/aml-hrtimer:aml-hrtimer-driver
 //src/devices/i2c/drivers/aml-i2c:bazel_package.bazel_build
 //src/devices/i2c/drivers/i2c:i2c-driver
@@ -212,8 +212,8 @@
 //src/devices/tests/ddk-fallback-test-v2:ddk-fallback-test-driver-module
 //src/devices/tests/ddk-fallback-test:ddk-fallback-test-driver
 //src/devices/tests/ddk-fallback-test:ddk-not-fallback-test-driver
-//src/devices/tests/ddk-fidl-test:fidl-async-llcpp-driver-driver
-//src/devices/tests/ddk-fidl-test:fidl-llcpp-driver-driver
+//src/devices/tests/ddk-fidl-test:fidl-async-wire-driver-driver
+//src/devices/tests/ddk-fidl-test:fidl-wire-driver-driver
 //src/devices/tests/ddk-firmware-test:ddk-firmware-test
 //src/devices/tests/ddk-lifecycle:ddk-lifecycle-test-driver
 //src/devices/tests/ddk-topology-test:ddk-topology-test

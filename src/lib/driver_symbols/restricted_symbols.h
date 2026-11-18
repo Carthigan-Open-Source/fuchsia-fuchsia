@@ -68,7 +68,7 @@ inline constexpr std::string_view kCreateThreadSymbolsDriversAllowlist[] = {
     "#meta/dwmac.cm",
     "#meta/fake-ot-radio.cm",
     "#meta/fake-usb-cdc-acm.cm",
-    "#meta/fidl-async-llcpp-driver.cm",
+    "#meta/fidl-async-wire-driver.cm",
     "#meta/focaltech-sherlock.cm",
     "#meta/focaltech.cm",
     "#meta/ftdi-fake-usb.cm",

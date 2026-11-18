@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "src/devices/tests/ddk-fidl-test/fidl-async-llcpp-driver.h"
+#include "src/devices/tests/ddk-fidl-test/fidl-async-wire-driver.h"
 
 #include <lib/async/cpp/task.h>
 #include <lib/ddk/binding_driver.h>

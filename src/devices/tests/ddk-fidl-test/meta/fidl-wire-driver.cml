@@ -9,8 +9,8 @@
     ],
     program: {
         runner: "driver",
-        bind: "meta/bind/ddk-fidl-async-bind.bindbc",
-        compat: "driver/fidl-async-llcpp-driver.so",
+        bind: "meta/bind/ddk-fidl-bind.bindbc",
+        compat: "driver/fidl-wire-driver.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
     use: [],
