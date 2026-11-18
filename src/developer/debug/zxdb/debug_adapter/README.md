@@ -91,6 +91,8 @@ Callers and implementations must preserve these invariants:
 - `DebugAdapterContext` tracks and deletes only the breakpoints, tracepoints,
   and filters that it created, preserving user console breakpoints, tracepoints,
   and startup filters.
+- When `stack.empty()` is `true`, `DebugAdapterContext::GetElidedFrames`
+  returns an empty vector immediately.
 
 ## Side Effects
 
