@@ -18,10 +18,11 @@ use starnix_core::vfs::{
     AppendLockWriteGuard, CacheMode, CheckAccessReason, DirEntry, DirEntryHandle,
     DirectoryEntryType, DirectoryMode, DirentSink, FILESYSTEM_MAX_STACK_DEPTH, FallocMode,
     FileHandle, FileObject, FileOps, FileSystem, FileSystemHandle, FileSystemOps,
-    FileSystemOptions, FsLockDepType, FsNode, FsNodeFlags, FsNodeHandle, FsNodeInfo, FsNodeOps,
-    FsStr, FsString, InputBuffer, MountInfo, OutputBuffer, RenameContext, RenameFlags, SeekTarget,
-    StatxFlags, SymlinkTarget, UnlinkKind, ValueOrSize, VecInputBuffer, VecOutputBuffer, XattrOp,
-    default_seek, emit_dotdot, fileops_impl_directory, fileops_impl_seekable,
+    FileSystemOptions, FsLockDepType, FsNode, FsNodeAttrFlags, FsNodeFlags, FsNodeHandle,
+    FsNodeInfo, FsNodeOps, FsStr, FsString, InputBuffer, MountInfo, OutputBuffer, RenameContext,
+    RenameFlags, SeekTarget, StatxFlags, SymlinkTarget, UnlinkKind, ValueOrSize, VecInputBuffer,
+    VecOutputBuffer, XattrOp, default_seek, emit_dotdot, fileops_impl_directory,
+    fileops_impl_seekable,
 };
 use starnix_logging::{log_error, log_warn, track_stub};
 use starnix_sync::{
@@ -36,7 +37,6 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::{errno, error, ino_t, off_t, statfs};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use syncio::zxio_node_attr_has_t;
 
 // Name and value for the xattr used to mark opaque directories in the upper FS.
 // See https://docs.kernel.org/filesystems/overlayfs.html#whiteouts-and-opaque-directories
@@ -797,31 +797,35 @@ impl FsNodeOps for OverlayNodeOps {
         node: &FsNode,
         current_task: &CurrentTask,
         new_info: &FsNodeInfo,
-        has: zxio_node_attr_has_t,
+        has: FsNodeAttrFlags,
     ) -> Result<(), Errno> {
         self.node.as_mounter(current_task, || {
             let upper = self.node.ensure_upper(current_task, &node.fs())?.entry();
-            upper.node.update_attributes(current_task, /* force = */ true, |info| {
-                if has.modification_time {
-                    info.time_modify = new_info.time_modify;
-                }
-                if has.access_time {
-                    info.time_access = new_info.time_access;
-                }
-                if has.mode {
-                    info.mode = new_info.mode;
-                }
-                if has.uid {
-                    info.uid = new_info.uid;
-                }
-                if has.gid {
-                    info.gid = new_info.gid;
-                }
-                if has.rdev {
-                    info.rdev = new_info.rdev;
-                }
-                Ok(())
-            })
+            upper.node.update_attributes(
+                current_task,
+                has.contains(FsNodeAttrFlags::FORCE),
+                |info| {
+                    if has.contains(FsNodeAttrFlags::TIME_MODIFY) {
+                        info.time_modify = new_info.time_modify;
+                    }
+                    if has.contains(FsNodeAttrFlags::TIME_ACCESS) {
+                        info.time_access = new_info.time_access;
+                    }
+                    if has.contains(FsNodeAttrFlags::MODE) {
+                        info.mode = new_info.mode;
+                    }
+                    if has.contains(FsNodeAttrFlags::UID) {
+                        info.uid = new_info.uid;
+                    }
+                    if has.contains(FsNodeAttrFlags::GID) {
+                        info.gid = new_info.gid;
+                    }
+                    if has.contains(FsNodeAttrFlags::RDEV) {
+                        info.rdev = new_info.rdev;
+                    }
+                    Ok(())
+                },
+            )
         })
     }
 

@@ -23,8 +23,8 @@ use starnix_core::vfs::pseudo::vec_directory::{VecDirectory, VecDirectoryEntry};
 use starnix_core::vfs::{
     AppendLockWriteGuard, CacheMode, CheckAccessReason, DirEntry, DirEntryOps, DirectoryEntryType,
     DirentSink, FallocMode, FdNumber, FileObject, FileObjectState, FileOps, FileSystem,
-    FileSystemHandle, FileSystemOps, FileSystemOptions, FsLockDepType, FsNode, FsNodeFlags,
-    FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, NamespaceNode,
+    FileSystemHandle, FileSystemOps, FileSystemOptions, FsLockDepType, FsNode, FsNodeAttrFlags,
+    FsNodeFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, NamespaceNode,
     PeekBufferSegmentsCallback, RenameContext, SeekTarget, StatxFlags, SymlinkTarget, ValueOrSize,
     WeakFileHandle, XattrOp, default_eof_offset, default_fcntl, default_seek,
     fileops_impl_nonseekable, fileops_impl_noop_sync, fs_args, fs_node_impl_dir_readonly,
@@ -58,7 +58,6 @@ static FUSE_DEFAULT_MAX_WRITE: std::sync::LazyLock<u32> =
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use syncio::zxio_node_attr_has_t;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 const FUSE_ROOT_ID_U64: u64 = uapi::FUSE_ROOT_ID as u64;
@@ -1693,23 +1692,23 @@ impl FsNodeOps for FuseNode {
         _node: &FsNode,
         current_task: &CurrentTask,
         info: &FsNodeInfo,
-        has: zxio_node_attr_has_t,
+        has: FsNodeAttrFlags,
     ) -> Result<(), Errno> {
         let mut valid = 0u32;
         // Nb: We don't have a mechanism for 'FATTR_*TIME_NOW'.
-        if has.modification_time {
+        if has.contains(FsNodeAttrFlags::TIME_MODIFY) {
             valid |= uapi::FATTR_MTIME;
         }
-        if has.access_time {
+        if has.contains(FsNodeAttrFlags::TIME_ACCESS) {
             valid |= uapi::FATTR_ATIME;
         }
-        if has.mode {
+        if has.contains(FsNodeAttrFlags::MODE) {
             valid |= uapi::FATTR_MODE;
         }
-        if has.uid {
+        if has.contains(FsNodeAttrFlags::UID) {
             valid |= uapi::FATTR_UID;
         }
-        if has.gid {
+        if has.contains(FsNodeAttrFlags::GID) {
             valid |= uapi::FATTR_GID;
         }
 

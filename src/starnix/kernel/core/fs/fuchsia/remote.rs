@@ -20,11 +20,11 @@ use crate::vfs::socket::{Socket, SocketFile, SocketHandle, ZxioBackedSocket};
 use crate::vfs::{
     Anon, AppendLockWriteGuard, CacheMode, DEFAULT_BYTES_PER_BLOCK, DirEntry, DirectoryEntryType,
     DirentSink, FallocMode, FileHandle, FileObject, FileOps, FileSystem, FileSystemHandle,
-    FileSystemOps, FileSystemOptions, FsNode, FsNodeFlags, FsNodeHandle, FsNodeInfo, FsNodeOps,
-    FsStr, FsString, LookupVec, MemoryRegularFile, RenameContext, SeekTarget, StatxFlags,
-    SymlinkTarget, XattrOp, XattrStorage, default_seek, fileops_impl_directory,
-    fileops_impl_nonseekable, fileops_impl_noop_sync, fileops_impl_seekable, fs_node_impl_not_dir,
-    fs_node_impl_symlink, fs_node_impl_xattr_delegate,
+    FileSystemOps, FileSystemOptions, FsNode, FsNodeAttrFlags, FsNodeFlags, FsNodeHandle,
+    FsNodeInfo, FsNodeOps, FsStr, FsString, LookupVec, MemoryRegularFile, RenameContext,
+    SeekTarget, StatxFlags, SymlinkTarget, XattrOp, XattrStorage, default_seek,
+    fileops_impl_directory, fileops_impl_nonseekable, fileops_impl_noop_sync,
+    fileops_impl_seekable, fs_node_impl_not_dir, fs_node_impl_symlink, fs_node_impl_xattr_delegate,
 };
 use bstr::ByteSlice;
 use fidl::endpoints::DiscoverableProtocolMarker as _;
@@ -625,20 +625,22 @@ impl<I: SyncIo> BaseNode<I> {
         )
     }
 
-    fn update_attributes(&self, info: &FsNodeInfo, has: zxio_node_attr_has_t) -> Result<(), Errno> {
+    fn update_attributes(&self, info: &FsNodeInfo, has: FsNodeAttrFlags) -> Result<(), Errno> {
         // Omit updating creation_time. By definition, there shouldn't be a change in creation_time.
         will_dirty(&[self], || {
             let res = self.io.attr_set(fio::MutableNodeAttributes {
                 modification_time: has
-                    .modification_time
+                    .contains(FsNodeAttrFlags::TIME_MODIFY)
                     .then_some(info.time_modify.into_nanos() as u64),
-                access_time: has.access_time.then_some(info.time_access.into_nanos() as u64),
-                mode: has.mode.then_some(info.mode.bits()),
-                uid: has.uid.then_some(info.uid),
-                gid: has.gid.then_some(info.gid),
-                rdev: has.rdev.then_some(info.rdev.bits()),
-                casefold: has.casefold.then_some(info.casefold),
-                encryption_policy: if has.encryption_policy {
+                access_time: has
+                    .contains(FsNodeAttrFlags::TIME_ACCESS)
+                    .then_some(info.time_access.into_nanos() as u64),
+                mode: has.contains(FsNodeAttrFlags::MODE).then_some(info.mode.bits()),
+                uid: has.contains(FsNodeAttrFlags::UID).then_some(info.uid),
+                gid: has.contains(FsNodeAttrFlags::GID).then_some(info.gid),
+                rdev: has.contains(FsNodeAttrFlags::RDEV).then_some(info.rdev.bits()),
+                casefold: has.contains(FsNodeAttrFlags::CASEFOLD).then_some(info.casefold),
+                encryption_policy: if has.contains(FsNodeAttrFlags::ENCRYPTION_POLICY) {
                     info.encryption_policy.map(|p| fio::FscryptPolicy {
                         key_identifier: p.key_identifier,
                         flags: fio::FscryptPolicyFlags::from_bits_retain(p.flags.bits()),
@@ -1517,7 +1519,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         _node: &FsNode,
         _current_task: &CurrentTask,
         info: &FsNodeInfo,
-        has: zxio_node_attr_has_t,
+        has: FsNodeAttrFlags,
     ) -> Result<(), Errno> {
         // Attributes of regular remote nodes (files, directory) are valid to update.
         // Their metadata is stored and managed by the underlying Fuchsia filesystem.
@@ -1745,7 +1747,7 @@ impl<I: SyncIo> FsNodeOps for RemoteSpecialNode<I> {
         _node: &FsNode,
         _current_task: &CurrentTask,
         info: &FsNodeInfo,
-        has: zxio_node_attr_has_t,
+        has: FsNodeAttrFlags,
     ) -> Result<(), Errno> {
         // Attributes of special remote nodes (sockets, devices, etc.) are valid to update.
         // Their metadata is stored and managed by the underlying Fuchsia filesystem.

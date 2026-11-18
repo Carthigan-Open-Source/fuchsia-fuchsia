@@ -350,4 +350,44 @@ TEST_F(OverlayFsTest, FileIsInaccessibleIfMounterGetattrDenied) {
   }));
 }
 
+// Verify that `chmod()` on an upper file enforces `file { setattr }` against the mounter (`force`
+// is `false`), while privilege clearing on `write()` (`FORCE`) succeeds without mounter `setattr`.
+// Regression test for https://fxbug.dev/584299369 and https://fxbug.dev/584229686.
+TEST_F(OverlayFsTest, UpperSetattrChecksRespectForce) {
+  ASSERT_TRUE(files::WriteFile(upper_ + "/file", "upper_data"));
+  ASSERT_THAT(chmod((upper_ + "/file").c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
+  ASSERT_THAT(
+      SetLabel(upper_ + "/file", "test_u:object_r:test_overlay_mounter_no_setattr_file_t:s0"),
+      SyscallResultIsOk());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  // `chmod()` propagates `force = false`, so the mounter's lack of `setattr` denies it.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    EXPECT_THAT(chmod((overlay_ + "/file").c_str(), 0755), SyscallFailsWithErrno(EACCES));
+
+    struct stat st{};
+    ASSERT_THAT(stat((overlay_ + "/file").c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID | 0777),
+              static_cast<mode_t>(S_ISUID | S_ISGID | 0777));
+  }));
+
+  // Clearing `S_ISUID`/`S_ISGID` propagates `FORCE`, bypassing mounter `setattr` checks.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapability(CAP_FSETID);
+    EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+      fbl::unique_fd fd(open((overlay_ + "/file").c_str(), O_WRONLY));
+      ASSERT_THAT(fd.get(), SyscallSucceeds());
+      EXPECT_THAT(write(fd.get(), "X", 1), SyscallSucceedsWithValue(1));
+    }));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  struct stat st{};
+  ASSERT_THAT(stat((upper_ + "/file").c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID), 0u);
+}
+
 }  // namespace

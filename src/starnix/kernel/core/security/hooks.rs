@@ -53,7 +53,8 @@ use crate::vfs::socket::{
 };
 use crate::vfs::{
     DirEntryHandle, DowncastedFile, FileHandle, FileObject, FileSystem, FileSystemHandle,
-    FileSystemOps, FsNode, FsStr, FsString, Mount, NamespaceNode, ValueOrSize, XattrOp,
+    FileSystemOps, FsNode, FsNodeAttrFlags, FsStr, FsString, Mount, NamespaceNode, ValueOrSize,
+    XattrOp,
 };
 use ebpf::MapFlags;
 use linux_uapi::{
@@ -79,7 +80,6 @@ use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{bpf_cmd, error, rlimit};
 use std::ops::Range;
 use std::sync::Arc;
-use syncio::zxio_node_attr_has_t;
 use zerocopy::FromBytes;
 
 macro_rules! track_hook_duration {
@@ -1070,7 +1070,7 @@ pub fn check_file_fcntl_access(
 pub fn check_fs_node_setattr_access(
     current_task: &CurrentTask,
     node: &FsNode,
-    attributes: &zxio_node_attr_has_t,
+    attributes: FsNodeAttrFlags,
 ) -> Result<(), Errno> {
     track_hook_duration!("security.hooks.check_fs_node_setattr_access");
     let Some(node) = NonPrivateFsNode::new(node) else {

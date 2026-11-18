@@ -1526,6 +1526,12 @@
             ]
         },
         {
+            "name": "OverlayFsTest.UpperSetattrChecksRespectForce",
+            "audit_expectations": [
+                "avc:  denied  { setattr } for name=\"file\" dev=\"tmpfs\" ino=196 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_no_setattr_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
             "name": "PerfEventTest.MmapInvalidArgumentsCheckOrder",
             "audit_expectations": [
                 "avc:  denied  { read } for scontext=test_u:test_r:test_perf_event_no_read_t:s0 tcontext=test_u:test_r:test_perf_event_no_read_t:s0 tclass=perf_event permissive=0"

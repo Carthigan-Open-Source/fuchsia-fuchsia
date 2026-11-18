@@ -59,7 +59,6 @@ use starnix_uapi::{
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use syncio::zxio_node_attr_has_t;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsNodeLinkBehavior {
@@ -216,6 +215,24 @@ bitflags! {
 pub struct FscryptNodePolicy {
     pub key_identifier: [u8; 16],
     pub flags: FscryptPolicyFlags,
+}
+
+bitflags! {
+    /// Flags indicating which [`FsNodeInfo`] attributes are being updated in
+    /// [`FsNode::update_attributes`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct FsNodeAttrFlags: u16 {
+        const MODE = 1 << 0;
+        const UID = 1 << 1;
+        const GID = 1 << 2;
+        const RDEV = 1 << 3;
+        const TIME_ACCESS = 1 << 4;
+        const TIME_MODIFY = 1 << 5;
+        const CASEFOLD = 1 << 6;
+        const ENCRYPTION_POLICY = 1 << 7;
+        /// Bypasses `setattr` access checks.
+        const FORCE = 1 << 8;
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -841,7 +858,7 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
         _node: &FsNode,
         _current_task: &CurrentTask,
         _info: &FsNodeInfo,
-        _has: zxio_node_attr_has_t,
+        _has: FsNodeAttrFlags,
     ) -> Result<(), Errno> {
         Ok(())
     }
@@ -2061,33 +2078,29 @@ impl FsNode {
         }
         new_info.time_status_change = utc::utc_now();
 
-        let mut has = zxio_node_attr_has_t { ..Default::default() };
-        has.modification_time = info.time_modify != new_info.time_modify;
-        has.access_time = info.time_access != new_info.time_access;
-        has.mode = info.mode != new_info.mode;
-        has.uid = info.uid != new_info.uid;
-        has.gid = info.gid != new_info.gid;
-        has.rdev = info.rdev != new_info.rdev;
-        has.casefold = info.casefold != new_info.casefold;
-        has.encryption_policy = info.encryption_policy != new_info.encryption_policy;
+        let mut has = FsNodeAttrFlags::empty();
+        has.set(FsNodeAttrFlags::TIME_MODIFY, info.time_modify != new_info.time_modify);
+        has.set(FsNodeAttrFlags::TIME_ACCESS, info.time_access != new_info.time_access);
+        has.set(FsNodeAttrFlags::MODE, info.mode != new_info.mode);
+        has.set(FsNodeAttrFlags::UID, info.uid != new_info.uid);
+        has.set(FsNodeAttrFlags::GID, info.gid != new_info.gid);
+        has.set(FsNodeAttrFlags::RDEV, info.rdev != new_info.rdev);
+        has.set(FsNodeAttrFlags::CASEFOLD, info.casefold != new_info.casefold);
+        has.set(
+            FsNodeAttrFlags::ENCRYPTION_POLICY,
+            info.encryption_policy != new_info.encryption_policy,
+        );
 
-        if has.casefold && !self.fs().has_casefold_support() {
+        if has.contains(FsNodeAttrFlags::CASEFOLD) && !self.fs().has_casefold_support() {
             return error!(ENOTSUP);
         }
         if !force {
-            security::check_fs_node_setattr_access(current_task, &self, &has)?;
+            security::check_fs_node_setattr_access(current_task, &self, has)?;
         }
 
-        // Call `update_attributes(..)` to persist the changes for the following fields.
-        if has.modification_time
-            || has.access_time
-            || has.mode
-            || has.uid
-            || has.gid
-            || has.rdev
-            || has.casefold
-            || has.encryption_policy
-        {
+        // Call `update_attributes(..)` if any persisted attributes changed.
+        if !has.is_empty() {
+            has.set(FsNodeAttrFlags::FORCE, force);
             self.ops().update_attributes(self, current_task, &new_info, has)?;
         }
 
