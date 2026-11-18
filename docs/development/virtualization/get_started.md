@@ -12,7 +12,7 @@ above devices that boot into EL2. Virtualization is *not* available on AMD CPUs
 The following hardware will have the best availability:
 
 *   Pixelbook Go m3
-*   Intel NUC7 (NUC7i5DNHE)
+*   Intel NUC11 (NUC11TNHi5)
 *   x64 QEMU/Nested VMX
 
 Basic virtualization features will work when using the Fuchsia emulator with

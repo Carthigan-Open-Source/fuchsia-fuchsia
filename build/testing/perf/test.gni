@@ -12,7 +12,6 @@ performance_testing_environments = [
   astro_env,
   iris_env,
   nelson_env,
-  nuc7_env,
   nuc11_env,
   sherlock_env,
   sorrel_env,

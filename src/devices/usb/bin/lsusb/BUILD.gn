@@ -148,9 +148,6 @@ fuchsia_test_package("lsusb-test_package") {
   package_name = "lsusb-test-gn"
   test_components = [ ":lsusb-test_component" ]
   test_specs = {
-    environments = [
-      nuc7_env,
-      nuc11_env,
-    ]
+    environments = [ nuc11_env ]
   }
 }

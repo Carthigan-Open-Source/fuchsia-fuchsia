@@ -151,7 +151,6 @@ fx_package(
 fx_test(
     name = "lsusb-test",
     environments = [
-        "//build/testing/environments:nuc7_env",
         "//build/testing/environments:nuc11_env",
     ],
     package = ":lsusb-test_package",

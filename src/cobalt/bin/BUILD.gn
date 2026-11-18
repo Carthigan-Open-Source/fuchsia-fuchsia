@@ -200,12 +200,6 @@ fuchsia_test_package("cobalt_tests_do_not_run_manually") {
       },
       {
         dimensions = {
-          device_type = "Intel NUC Kit NUC7i5DNHE"
-        }
-        tags = [ "cobalt-prober" ]
-      },
-      {
-        dimensions = {
           device_type = "Intel NUC Kit NUC11TNHv5"
         }
         tags = [ "cobalt-prober" ]

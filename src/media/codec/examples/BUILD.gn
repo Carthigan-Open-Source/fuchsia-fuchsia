@@ -95,7 +95,6 @@ fuchsia_test_package("use_h264_decoder_tests") {
       nelson_env,
       sherlock_env,
       vim3_env,
-      nuc7_env,
       nuc11_env,
     ]
   }
@@ -135,7 +134,6 @@ fuchsia_test_package("use_h264_decoder_frame_num_gaps_tests") {
       nelson_env,
       sherlock_env,
       vim3_env,
-      nuc7_env,
       nuc11_env,
     ]
   }
@@ -204,7 +202,6 @@ fuchsia_test_package("use_h264_decoder_stream_switching_tests") {
       nelson_env,
       sherlock_env,
       vim3_env,
-      nuc7_env,
       nuc11_env,
     ]
   }
@@ -352,7 +349,6 @@ fuchsia_test_package("h264_decoder_fuzzer_tests") {
       astro_env,
       sherlock_env,
       vim3_env,
-      nuc7_env,
       nuc11_env,
     ]
   }
@@ -377,7 +373,6 @@ fuchsia_test_package("codec_description_tests") {
       astro_env,
       sherlock_env,
       vim3_env,
-      nuc7_env,
       nuc11_env,
     ]
   }
@@ -751,7 +746,6 @@ if (build_all_vp9_file_decoder_conformance_tests) {
         environments = [
           sherlock_env,
           vim3_env,
-          nuc7_env,
           nuc11_env,
           atlas_env,
         ]

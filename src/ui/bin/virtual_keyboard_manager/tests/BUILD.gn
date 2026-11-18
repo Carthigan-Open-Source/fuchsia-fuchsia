@@ -50,10 +50,7 @@ fuchsia_test_package("virtual_keyboard_tests_package") {
     ":focus_dispatcher_unittests",
   ]
   test_specs = {
-    environments = [
-      nuc7_env,
-      nuc11_env,
-    ]
+    environments = [ nuc11_env ]
     log_settings = {
       max_severity = "ERROR"
     }

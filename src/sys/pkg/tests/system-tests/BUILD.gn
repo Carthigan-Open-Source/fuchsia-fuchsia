@@ -105,7 +105,7 @@ if (is_linux) {
       # These are disabled on NUCs to preserve hardware capacity.
       #{
       #  dimensions = {
-      #    device_type = "Intel NUC Kit NUC7i5DNHE"
+      #    device_type = "Intel NUC Kit NUC11TNHv5"
       #  }
       #  tags = [ "e2e-isolated" ]
       #},
@@ -125,12 +125,6 @@ if (is_linux) {
     environments = [
       {
         dimensions = {
-          device_type = "Intel NUC Kit NUC7i5DNHE"
-        }
-        tags = [ "e2e-isolated-recovery" ]
-      },
-      {
-        dimensions = {
           device_type = "Intel NUC Kit NUC11TNHv5"
         }
         tags = [ "e2e-isolated-recovery" ]
@@ -143,12 +137,6 @@ if (is_linux) {
 
   system_test_reboot_suite("workstation-release-reboot-longevity") {
     environments = [
-      {
-        dimensions = {
-          device_type = "Intel NUC Kit NUC7i5DNHE"
-        }
-        tags = [ "e2e-isolated-longevity" ]
-      },
       {
         dimensions = {
           device_type = "Intel NUC Kit NUC11TNHv5"
@@ -169,7 +157,7 @@ if (is_linux) {
       # These are disabled on NUCs to preserve hardware capacity.
       #{
       #  dimensions = {
-      #    device_type = "Intel NUC Kit NUC7i5DNHE"
+      #    device_type = "Intel NUC Kit NUC11TNHv5"
       #  }
       #  tags = [ "e2e-isolated" ]
       #},
@@ -195,12 +183,6 @@ if (is_linux) {
     environments = [
       {
         dimensions = {
-          device_type = "Intel NUC Kit NUC7i5DNHE"
-        }
-        tags = [ "e2e-isolated-longevity" ]
-      },
-      {
-        dimensions = {
           device_type = "Intel NUC Kit NUC11TNHv5"
         }
         tags = [ "e2e-isolated-longevity" ]
@@ -217,12 +199,6 @@ if (is_linux) {
         "fuchsia/global.ci/workstation_eng.x64-release-e2e-isolated-omaha"
     installer = "omaha"
     environments = [
-      {
-        dimensions = {
-          device_type = "Intel NUC Kit NUC7i5DNHE"
-        }
-        tags = [ "e2e-isolated-omaha" ]
-      },
       {
         dimensions = {
           device_type = "Intel NUC Kit NUC11TNHv5"

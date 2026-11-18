@@ -119,9 +119,6 @@ fuchsia_test_with_expectations_package("rtc-periodic-interrupt-test") {
     # Tests use actual RTC driver, test its interrupts and enable and disable
     # interrupts. They might accidentally step on each other if run in parallel.
     parallel = 1
-    environments = [
-      nuc7_env,
-      nuc11_env,
-    ]
+    environments = [ nuc11_env ]
   }
 }

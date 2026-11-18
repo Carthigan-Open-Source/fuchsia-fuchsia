@@ -199,7 +199,6 @@ fuchsia_unittest_package(
                      astro_env,
                      sherlock_env,
                      vim3_env,
-                     nuc7_env,
                      nuc11_env,
                    ] + basic_envs
   }

@@ -84,7 +84,6 @@ host_test("ffx-e2e-with-target") {
   environments = [
     # XXX(https://fxbug.dev/42143551): support arm64 HTI tests
     # emu_env,
-    nuc7_env,
     nuc11_env,
   ]
 }

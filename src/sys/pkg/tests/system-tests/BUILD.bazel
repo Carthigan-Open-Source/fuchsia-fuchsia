@@ -84,7 +84,7 @@ system_test_reboot_suite(
         # These are disabled on NUCs to preserve hardware capacity.
         #{
         #  dimensions = {
-        #    device_type = "Intel NUC Kit NUC7i5DNHE"
+        #    device_type = "Intel NUC Kit NUC11TNHv5"
         #  }
         #  tags = [ "e2e-isolated" ]
         #},
@@ -105,12 +105,6 @@ system_test_recovery_suite(
     environments = [
         {
             "dimensions": {
-                "device_type": "Intel NUC Kit NUC7i5DNHE",
-            },
-            "tags": ["e2e-isolated-recovery"],
-        },
-        {
-            "dimensions": {
                 "device_type": "Intel NUC Kit NUC11TNHv5",
             },
             "tags": ["e2e-isolated-recovery"],
@@ -124,12 +118,6 @@ system_test_reboot_suite(
     cycle_count = "100",
     cycle_timeout = "2m",
     environments = [
-        {
-            "dimensions": {
-                "device_type": "Intel NUC Kit NUC7i5DNHE",
-            },
-            "tags": ["e2e-isolated-longevity"],
-        },
         {
             "dimensions": {
                 "device_type": "Intel NUC Kit NUC11TNHv5",
@@ -148,7 +136,7 @@ system_test_upgrade_suite(
         # These are disabled on NUCs to preserve hardware capacity.
         #{
         #  dimensions = {
-        #    device_type = "Intel NUC Kit NUC7i5DNHE"
+        #    device_type = "Intel NUC Kit NUC11TNHv5"
         #  }
         #  tags = [ "e2e-isolated" ]
         #},
@@ -173,12 +161,6 @@ system_test_upgrade_suite(
     environments = [
         {
             "dimensions": {
-                "device_type": "Intel NUC Kit NUC7i5DNHE",
-            },
-            "tags": ["e2e-isolated-longevity"],
-        },
-        {
-            "dimensions": {
                 "device_type": "Intel NUC Kit NUC11TNHv5",
             },
             "tags": ["e2e-isolated-longevity"],
@@ -193,12 +175,6 @@ system_test_upgrade_suite(
     cycle_timeout = "10m",
     downgrade_release_builder = "fuchsia/global.ci/workstation_eng.x64-release-e2e-isolated-omaha",
     environments = [
-        {
-            "dimensions": {
-                "device_type": "Intel NUC Kit NUC7i5DNHE",
-            },
-            "tags": ["e2e-isolated-omaha"],
-        },
         {
             "dimensions": {
                 "device_type": "Intel NUC Kit NUC11TNHv5",

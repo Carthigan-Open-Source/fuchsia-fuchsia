@@ -83,7 +83,6 @@ fx_test(
     name = "recovery_integration_test",
     environments = [
         "//build/testing/environments:nuc11_env",
-        "//build/testing/environments:nuc7_env",
     ],
     package = ":recovery_integration_test_package",
 )

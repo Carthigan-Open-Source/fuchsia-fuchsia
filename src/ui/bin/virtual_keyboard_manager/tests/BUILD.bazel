@@ -42,7 +42,6 @@ fx_package(
 fx_test(
     name = "virtual_keyboard_tests",
     environments = [
-        "//build/testing/environments:nuc7_env",
         "//build/testing/environments:nuc11_env",
     ],
     max_log_severity = "ERROR",

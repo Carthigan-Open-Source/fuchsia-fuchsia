@@ -221,7 +221,6 @@
                 "iris_env",
                 "nelson_env",
                 "nuc11_env",
-                "nuc7_env",
                 "qemu_env",
                 "sherlock_env",
                 "sorrel_env",

@@ -208,7 +208,6 @@ fuchsia_test_package("starnix_magma_tests") {
     }
     environments = [
       atlas_env,
-      nuc7_env,
       nuc11_env,
       sorrel_env,
       vim3_env,
