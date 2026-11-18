@@ -4057,6 +4057,17 @@ impl MemoryManager {
         })
     }
 
+    /// Transfers up to `len` bytes starting at `addr` by repeatedly invoking `transfer_fn(cur_addr,
+    /// offset)` (`cur_addr == addr + offset`, `offset < len`), returning the total number of bytes
+    /// transferred before stopping.
+    ///
+    /// `transfer_fn` should transfer as many contiguous accessible bytes in `cur_addr..(addr + len)`
+    /// as possible and return:
+    /// - `Ok(ControlFlow::Break(num_copied))` when a caller-defined stop condition is reached (such
+    ///   as a NUL terminator), ending the loop immediately with `offset + num_copied` bytes.
+    /// - `Ok(ControlFlow::Continue(num_copied))` otherwise. If `offset + num_copied < len`, the
+    ///   transfer stopped at a fault at `addr + offset + num_copied`; the loop attempts to resolve
+    ///   the fault and continue, or stops and returns the partial byte count if it cannot.
     fn unified_transfer_loop<F>(
         &self,
         addr: UserAddress,
@@ -4078,7 +4089,8 @@ impl MemoryManager {
         while copied < len {
             match transfer_fn((addr + copied)?, copied)? {
                 ControlFlow::Continue(num_copied) => {
-                    if num_copied == 0 {
+                    copied += num_copied;
+                    if copied < len {
                         let fault_addr = (addr + copied)?;
                         // If we successfully mapped a lazy mapping (or enabled write access to a
                         // writable private file mapping), retry the copy.
@@ -4122,7 +4134,6 @@ impl MemoryManager {
                         }
                         break;
                     }
-                    copied += num_copied;
                 }
                 ControlFlow::Break(num_copied) => {
                     copied += num_copied;
@@ -4167,6 +4178,14 @@ impl MemoryManager {
         if bytes_read.len() < total_len { error!(EFAULT) } else { Ok(bytes_read) }
     }
 
+    /// Transfers up to `len` bytes starting at `addr` against backing memory objects by repeatedly
+    /// invoking `transfer_fn(&state, cur_addr, offset)`, returning the total number of bytes
+    /// transferred.
+    ///
+    /// `transfer_fn` follows the same `ControlFlow` contract as [`Self::unified_transfer_loop`]:
+    /// `Break(num_copied)` ends the transfer immediately (e.g. on a NUL terminator), while
+    /// `Continue(num_copied)` with `offset + num_copied < len` indicates an unmapped or
+    /// inaccessible boundary at `addr + offset + num_copied`.
     fn syscall_transfer_loop<F>(
         &self,
         addr: UserAddress,
@@ -4230,8 +4249,10 @@ impl MemoryManager {
             };
             match flow {
                 ControlFlow::Continue(num_copied) => {
-                    if num_copied == 0 {
-                        match self.extend_growsdown_mapping_to_address(cur_addr, is_write) {
+                    copied += num_copied;
+                    if copied < len {
+                        let fault_addr = (addr + copied)?;
+                        match self.extend_growsdown_mapping_to_address(fault_addr, is_write) {
                             Ok(true) => continue,
                             Ok(false) => {}
                             Err(e) => {
@@ -4240,7 +4261,6 @@ impl MemoryManager {
                         }
                         break;
                     }
-                    copied += num_copied;
                 }
                 ControlFlow::Break(num_copied) => {
                     copied += num_copied;
