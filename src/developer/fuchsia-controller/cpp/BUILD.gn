@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/python/python_c_extension.gni")
-
 # LINT.IfChange(python_config)
 config("python_config") {
   defines = [
@@ -20,32 +18,6 @@ config("fuchsia_controller_abi_config") {
 }
 
 # LINT.ThenChange(BUILD.bazel:fuchsia_controller_abi_config)
-
-python_c_extension("fuchsia_controller_internal") {
-  sources = [
-    "fuchsia_controller_internal/error.cc",
-    "fuchsia_controller_internal/error.h",
-    "fuchsia_controller_internal/fuchsia_controller.h",
-    "fuchsia_controller_internal/fuchsia_controller_py.cc",
-    "fuchsia_controller_internal/macros.h",
-    "fuchsia_controller_internal/mod.cc",
-    "fuchsia_controller_internal/mod.h",
-  ]
-
-  stubs_root = "fuchsia_controller_internal"
-  stubs = [ "__init__.pyi" ]
-
-  deps = [
-    ":fuchsia_controller_abi",
-    "..:lib",
-    "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_cpp",
-    "//sdk/lib/zircon-assert",
-    "//src/lib/fidl/rust/fidl",
-    "//zircon/system/public",
-  ]
-
-  public_configs = [ ":python_config" ]
-}
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
@@ -89,4 +61,27 @@ static_library("fuchsia_controller_abi") {
     ":fuchsia_controller_abi_config",
     ":python_config",
   ]
+}
+if (is_host && is_linux) {
+  python_c_extension("fuchsia_controller_internal") {
+    sources = [
+      "fuchsia_controller_internal/error.cc",
+      "fuchsia_controller_internal/error.h",
+      "fuchsia_controller_internal/fuchsia_controller.h",
+      "fuchsia_controller_internal/fuchsia_controller_py.cc",
+      "fuchsia_controller_internal/macros.h",
+      "fuchsia_controller_internal/mod.cc",
+      "fuchsia_controller_internal/mod.h",
+    ]
+    stubs = [ "__init__.pyi" ]
+    stubs_root = "fuchsia_controller_internal"
+    visibility = [ "//*" ]
+    deps = [
+      ":fuchsia_controller_abi",
+      "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_cpp",
+      "//sdk/lib/zircon-assert",
+      "//src/developer/fuchsia-controller:lib",
+      "//zircon/system/public",
+    ]
+  }
 }

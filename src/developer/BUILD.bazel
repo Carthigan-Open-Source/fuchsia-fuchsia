@@ -10,6 +10,7 @@ test_suite(
     name = "developer_host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//src/developer/fuchsia-controller:lib_test",
         "//src/developer/lib/credentials:lib_test",
         "//src/developer/lib/uart_fpl:uart_fpl_host_test",
     ],

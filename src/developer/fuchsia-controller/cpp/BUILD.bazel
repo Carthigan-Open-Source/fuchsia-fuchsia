@@ -4,6 +4,7 @@
 
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/python:python_c_extension.bzl", "python_c_extension")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -46,5 +47,28 @@ fx_cc_library(
     public_configs = [
         ":fuchsia_controller_abi_config",
         ":python_config",
+    ],
+)
+
+python_c_extension(
+    name = "fuchsia_controller_internal",
+    srcs = [
+        "fuchsia_controller_internal/error.cc",
+        "fuchsia_controller_internal/error.h",
+        "fuchsia_controller_internal/fuchsia_controller.h",
+        "fuchsia_controller_internal/fuchsia_controller_py.cc",
+        "fuchsia_controller_internal/macros.h",
+        "fuchsia_controller_internal/mod.cc",
+        "fuchsia_controller_internal/mod.h",
+    ],
+    stubs = ["__init__.pyi"],
+    stubs_root = "fuchsia_controller_internal",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":fuchsia_controller_abi",
+        "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_cpp",
+        "//sdk/lib/zircon-assert",
+        "//src/developer/fuchsia-controller:lib",
+        "//zircon/system/public",
     ],
 )
