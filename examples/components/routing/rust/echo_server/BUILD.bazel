@@ -98,4 +98,5 @@ fx_component(
 fx_package(
     name = "echo_server",
     components = [":echo_server_component"],
+    visibility = ["//examples/components/routing:__subpackages__"],
 )
