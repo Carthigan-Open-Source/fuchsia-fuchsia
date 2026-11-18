@@ -238,6 +238,34 @@ def compute_clang_features(
     )
 
     # LINT.IfChange(coverage)
+    # The list of "-fcoverage-prefix-map={FROM}={TO}" flags below ensures that
+    # the source file paths embedded in coverage sections within instrumented
+    # binaries respect the GN-based convention of using a "../../" prefix for
+    # source files. By default, Bazel actions run relative to the execroot and
+    # would embed a source path like "src/foo/lib.cc" instead of
+    # "../../src/foo/lib.cc".
+    #
+    # Note that the following flags are matched in reverse order by Clang (the
+    # last matching entry wins), so specific guard prefixes must appear after
+    # the "" catch-all entry.
+    # TODO(https://fxbug.dev/582745291): On `@platforms//os:fuchsia` targets,
+    # `//build/config:relative_paths` still appends `-ffile-prefix-map==../../`
+    # after toolchain features (shadowing the five guard entries below) until
+    # the follow-up CL switches `relative_paths` to `-fdebug-prefix-map=`.
+    _IN_TREE_COVERAGE_PREFIX_MAP_FLAGS = [
+        "-fcoverage-prefix-map={}={}".format(old, new)
+        for old, new in (
+            ("", "../../"),  # Fallback: prepend "../../" to checkout-relative paths.
+            (".", "."),  # Preserve "." (-ffile-compilation-dir=.) instead of "../../.".
+            ("./", "../../"),  # Strip "./" (from -iquote .) so "./foo" -> "../../foo".
+            ("../", "../"),  # Avoid doubling "../" on already-relative parent paths.
+            ("bazel-out/", "bazel-out/"),  # Keep generated outputs unprefixed.
+            ("external/", "external/"),  # Keep external repository files unprefixed.
+            ("fuchsia_build_generated/", "fuchsia_build_generated/"),  # Keep GN-bridged files.
+            ("/", "/"),  # Keep absolute sysroot/toolchain paths unchanged.
+        )
+    ]
+
     coverage_feature = feature(
         name = "coverage",
         enabled = "coverage" in enabled_features,
@@ -267,10 +295,12 @@ def compute_clang_features(
                 ],
                 flag_groups = [
                     flag_group(
-                        flags = ([] if use_default_build_flags else ["-O1"]) + [
-                            # Rewrite relative source paths in coverage mappings so they
-                            # start with ../../ (matching GN and rustc's --remap-path-prefix=.=../..).
-                            "-fcoverage-prefix-map==../../",
+                        flags = ([] if use_default_build_flags else ["-O1"]) + (
+                            # For in-tree builds (use_default_build_flags=True), rewrite
+                            # checked-in source paths to ../../<path> while guarding
+                            # external/, bazel-out/, and fuchsia_build_generated/.
+                            _IN_TREE_COVERAGE_PREFIX_MAP_FLAGS if use_default_build_flags else []
+                        ) + [
                             # Enable binary profile correlation required by ffx coverage.
                             "-mllvm",
                             "-profile-correlate=binary",
@@ -979,7 +1009,7 @@ def generate_clang_cc_toolchain(
         name = name,
         all_files = ":" + all_files,
         ar_files = ":ar",
-        as_files = ":empty",
+        as_files = ":" + compiler_files,
         compiler_files = ":" + compiler_files,
         dwp_files = ":empty",
         linker_files = ":" + linker_files,
