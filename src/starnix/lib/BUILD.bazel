@@ -33,6 +33,7 @@ test_suite(
         "//src/starnix/lib/starnix_stack:starnix_stack-unittests",
         "//src/starnix/lib/starnix_task_command:starnix_task_command_tests",
         "//src/starnix/lib/third_party/rust_netlink/netlink_packet_core:tests",
+        "//src/starnix/lib/third_party/rust_netlink/netlink_packet_generic:tests",
         "//src/starnix/lib/third_party/rust_netlink/netlink_packet_route:tests",
         "//src/starnix/lib/third_party/rust_netlink/netlink_packet_sock_diag:tests",
         "//src/starnix/lib/third_party/rust_netlink/netlink_packet_utils:tests",
