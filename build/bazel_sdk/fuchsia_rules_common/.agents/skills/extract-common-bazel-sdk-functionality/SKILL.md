@@ -65,9 +65,10 @@ implementation logic must be shared:
 2.  Locate the SDK rule's implementation function (typically under
     `//build/bazel_sdk/bazel_rules_fuchsia/fuchsia/private/`).
 3.  Extract the core execution and action-declaration logic into a parameterized
-    helper function (e.g., `common_xxx_impl`) in a `.bzl` file within the
+    helper function (e.g., `xxx_common_impl`) in a `.bzl` file within the
     `fuchsia_rules_common` repository (e.g.,
-    `//build/bazel_sdk/fuchsia_rules_common/`).
+    `//build/bazel_sdk/fuchsia_rules_common/`). Document in its docstring that
+    calling rules must include `XXX_COMMON_ATTRS`.
 4.  Parameterize the execution tools (e.g., `package_tool` or
     `assembly_config_binary`) instead of referencing `sdk.ffx` directly. Use
     configuration flags (e.g., `package_tool_is_ffx = True/False`) to handle
@@ -79,8 +80,9 @@ implementation logic must be shared:
     location and re-export them so all other pre-existing usages in the SDK
     continue to work without modifications.
 6.  Group and export the rule's common attributes into a shared Starlark
-    dictionary (e.g., `COMMON_XXX_ATTRIBUTES = { ... }`) within the same
-    `fuchsia_rules_common` file.
+    dictionary (e.g., `XXX_COMMON_ATTRS = { ... }`) within the same
+    `fuchsia_rules_common` file, and document that these are the attributes
+    required by `xxx_common_impl()`.
 7.  Move any helper Python scripts required by the rule into the
     `fuchsia_rules_common` repository. These scripts should be referenced and
     used directly from `@fuchsia_rules_common` in the shared implementation
@@ -89,13 +91,13 @@ implementation logic must be shared:
 ### Step 2: Adapt the SDK Rule to Use the Common Implementation
 Update the original SDK-facing rule definition:
 
-1.  Load `COMMON_XXX_ATTRIBUTES` and the helper function `common_xxx_impl` from
+1.  Load `XXX_COMMON_ATTRS` and the helper function `xxx_common_impl` from
     `@fuchsia_rules_common`.
 2.  Implement the SDK rule's attributes by merging the common attributes with
     any SDK-specific attributes using Starlark's dictionary union:
 
     ```starlark
-    attrs = COMMON_XXX_ATTRIBUTES | {
+    attrs = XXX_COMMON_ATTRS | {
         # SDK-specific attributes go here
     }
     ```
@@ -118,7 +120,7 @@ Update the original SDK-facing rule definition:
 Define the new in-tree rule in the Fuchsia repository (typically under
 `//build/bazel/rules/`):
 
-1.  Load `COMMON_XXX_ATTRIBUTES` and the helper function `common_xxx_impl` from
+1.  Load `XXX_COMMON_ATTRS` and the helper function `xxx_common_impl` from
     `@fuchsia_rules_common`.
 2.  Declare the new rule, defining private implicit attributes (prefixed with
     `_`) that default to host tools:
@@ -134,7 +136,7 @@ Define the new in-tree rule in the Fuchsia repository (typically under
     ```starlark
     prebuilt_package = rule(
         implementation = _prebuilt_package_impl,
-        attrs = COMMON_XXX_ATTRIBUTES | {
+        attrs = XXX_COMMON_ATTRS | {
             "_package_tool": attr.label(
                 default = "@gn_targets//toolchain_host_x64/src/sys/pkg/bin/package-tool",
                 executable = True,
