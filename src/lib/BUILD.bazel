@@ -119,6 +119,7 @@ test_suite(
         "//src/lib/fuchsia-image-format:fuchsia-image-format-tests",
         "//src/lib/fuchsia-rcu:tests",
         "//src/lib/fuchsia-rcu-collections:tests",
+        "//src/lib/fuchsia-rcu/benchmarks:tests",
         "//src/lib/fuchsia-url:tests",
         "//src/lib/fuchsia/tests/log_return_value:log_return_value_tests",
         "//src/lib/fxl:tests",
