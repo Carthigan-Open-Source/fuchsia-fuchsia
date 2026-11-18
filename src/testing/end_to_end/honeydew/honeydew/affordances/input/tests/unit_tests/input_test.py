@@ -143,7 +143,7 @@ class InputTest(unittest.IsolatedAsyncioTestCase):
             self.mock_touch.swipe.assert_called_once_with(
                 start_location=ui_types.Coordinate(*start),
                 end_location=ui_types.Coordinate(*end),
-                move_event_count=59,
+                move_event_count=119,
                 duration_ms=500,
             )
             self.mock_touch.reset_mock()
@@ -151,7 +151,7 @@ class InputTest(unittest.IsolatedAsyncioTestCase):
             self.mock_touch.swipe.assert_called_once_with(
                 start_location=ui_types.Coordinate(*start),
                 end_location=ui_types.Coordinate(*end),
-                move_event_count=35,
+                move_event_count=71,
                 duration_ms=300,
             )
 
