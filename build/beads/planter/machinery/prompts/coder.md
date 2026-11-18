@@ -112,8 +112,9 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `deps`; never use `# @bazel2gn:skip` `fx_cc_library` or `linkshared = True`, which is only for
   standalone `dlopen()` test `.so` fixtures), system libraries to `fx_cc_shared_library_zx`, and
   drivers to `fuchsia_cc_driver`.
-- **Platform constraints**: Guarded `if (is_fuchsia)`/`assert(is_fuchsia)` targets or unguarded
-  Zircon/FIDL headers (comment why) set `target_compatible_with = ["@platforms//os:fuchsia"]`.
+- **Platform constraints**: Only `if (is_fuchsia)`/`assert(is_fuchsia)` targets, packaged device
+  `rustc_test`s, or unguarded Zircon/FIDL headers (comment why) set
+  `target_compatible_with = ["@platforms//os:fuchsia"]` (never unguarded dual-built libs/binaries).
   Guarded `if (is_host)`/`assert(is_host)` targets (including `{go,py}_binary_host_tool`, not
   `ffx_plugin`/`ffx_tool`/`idk_ffx_tool`/`{rustc,cc}_binary_host_tool`) set
   `target_compatible_with = HOST_OS_CONSTRAINTS` (`//build/bazel/platforms:constraints.bzl`).
@@ -237,12 +238,11 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `includes` (reuse the shard's existing `exports_files`/`cml_shard`, adding your package to its
   `visibility`; otherwise prefer a new `cml_shard`). Wrap binaries in
   `fx_packaged_binary(..., binary_name = "<elf>")` and pass to `fx_component(deps)` or
-  `fx_package(resources)` (`tools` is only for `fuchsia_driver_tool`). Never add `tags = ["manual"]`
-  to `fx_cc_binary`, `fx_cc_test_binary` or
-  package targets; only set it on binaries (`rustc_binary`, `rust_binary`,
-  `cc_binary`), an inner unpacked `rustc_test` wrapped in the same `BUILD.bazel`
-  (`fx_unittest_{package,component}`, `fx_packaged_binary`), or Bazel-only packages (no
-  `## BAZEL2GN SENTINEL` in `BUILD.gn`).
+  `fx_package(resources)` (`tools` is only for `fuchsia_driver_tool`). Set `tags = ["manual"]`
+  only on an inner unpacked `rustc_test` wrapped in the same `BUILD.bazel`
+  (`fx_unittest_{package,component}`, `fx_test_component`, `fx_packaged_binary`), or targets in
+  Bazel-only packages (no `## BAZEL2GN SENTINEL` in `BUILD.gn`); never on dual-built binaries or
+  package targets.
   Test helper components use `fx_component(testonly = True)`, never `fx_test_component`.
 - **`BUILD.gn`, assembly & size-creep fallback**: `bazel2gn` converts
   `fx_component`/`fx_component_manifest` and resources, not non-test `fx_package`. Keep
