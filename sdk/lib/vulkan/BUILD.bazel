@@ -14,6 +14,7 @@ cml_shard(
     ],
     shard = "client.shard.cml",
     visibility = [
+        "//src/chromium/web_engine/meta/shards:__pkg__",
         "//src/lib/ui/fuchsia-vulkan:__pkg__",
         "//src/sys/runners/dso:__pkg__",
     ],
