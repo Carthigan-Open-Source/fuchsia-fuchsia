@@ -136,6 +136,7 @@ if (is_host) {
       "commands/console:tests",
       "commands/list:tests",
       "commands/screenshot:tests",
+      "commands/show:tests",
       "configuration:tests",
       "engines:tests",
     ]
