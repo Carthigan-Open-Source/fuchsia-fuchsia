@@ -2081,7 +2081,7 @@ mod test {
         use crate::task::{RoleOverrides, SchedulerManager};
 
         let mut builder = RoleOverrides::new();
-        builder.add("renamed-thread", "renamed-thread", None, "test-role");
+        builder.add("test-role").process("renamed-thread").thread("renamed-thread");
         let overrides = builder.build().unwrap();
 
         let scheduler_manager = SchedulerManager::new_for_tests(None, overrides);
@@ -2140,8 +2140,8 @@ mod test {
         });
 
         let mut builder = RoleOverrides::new();
-        builder.add("my-app", "my-app", None, "leader-role");
-        builder.add("my-app", "RenderThread", None, "render-role");
+        builder.add("leader-role").process("my-app").thread("my-app");
+        builder.add("render-role").process("my-app").thread("RenderThread");
         let overrides = builder.build().unwrap();
         let scheduler_manager = SchedulerManager::new_for_tests(Some(role_manager), overrides);
 
@@ -2176,7 +2176,7 @@ mod test {
         use crate::task::{RoleOverrides, SchedulerManager};
 
         let mut builder = RoleOverrides::new();
-        builder.add("renamed-thread", "renamed-thread", None, "test-role");
+        builder.add("test-role").process("renamed-thread").thread("renamed-thread");
         let overrides = builder.build().unwrap();
 
         let scheduler_manager = SchedulerManager::new_for_tests(None, overrides);

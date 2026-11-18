@@ -209,7 +209,7 @@ mod tests {
 
     fn sample_overrides() -> RoleOverrides {
         let mut builder = RoleOverrides::new();
-        builder.add("^app$", "^RenderThread$", None, "custom.render");
+        builder.add("custom.render").process("^app$").thread("^RenderThread$");
         builder.build().expect("valid regexes")
     }
 

@@ -1194,7 +1194,7 @@ mod tests {
     async fn role_overrides_non_realtime() {
         spawn_kernel_and_run_sync(|current_task| {
             let mut builder = RoleOverrides::new();
-            builder.add("my_task", "my_task", None, "overridden_role");
+            builder.add("overridden_role").process("my_task").thread("my_task");
             let overrides = builder.build().unwrap();
             let manager = SchedulerManager::new_for_tests(None, overrides);
 
@@ -1239,19 +1239,13 @@ mod tests {
         });
 
         let mut builder = RoleOverrides::new();
-        builder.add_with_filters(
-            "app_proc",
-            "app_proc",
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("^(LAUNCH|LAUNCH_EXTEND)$".to_string()),
-            "launch_boost_role",
-        );
-        builder.add("app_proc", "app_proc", None, "default_app_role");
-        builder.add("static_proc", "static_proc", None, "default_app_role");
+        builder
+            .add("launch_boost_role")
+            .process("app_proc")
+            .thread("app_proc")
+            .system_mode("^(LAUNCH|LAUNCH_EXTEND)$");
+        builder.add("default_app_role").process("app_proc").thread("app_proc");
+        builder.add("default_app_role").process("static_proc").thread("static_proc");
         let overrides = builder.build().unwrap();
         let scheduler_manager = SchedulerManager::new_for_tests(Some(role_manager), overrides);
 
@@ -1407,18 +1401,12 @@ mod tests {
         });
 
         let mut builder = RoleOverrides::new();
-        builder.add_with_filters(
-            "app_proc",
-            "app_proc",
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("^LAUNCH$".to_string()),
-            "missing_launch_role",
-        );
-        builder.add("app_proc", "app_proc", None, "default_app_role");
+        builder
+            .add("missing_launch_role")
+            .process("app_proc")
+            .thread("app_proc")
+            .system_mode("^LAUNCH$");
+        builder.add("default_app_role").process("app_proc").thread("app_proc");
         let overrides = builder.build().unwrap();
         let scheduler_manager = SchedulerManager::new_for_tests(Some(role_manager), overrides);
 
@@ -1576,18 +1564,8 @@ mod tests {
         });
 
         let mut builder = RoleOverrides::new();
-        builder.add_with_filters(
-            "app_proc",
-            ".*",
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("^LAUNCH$".to_string()),
-            "launch_boost_role",
-        );
-        builder.add("app_proc", ".*", None, "default_app_role");
+        builder.add("launch_boost_role").process("app_proc").system_mode("^LAUNCH$");
+        builder.add("default_app_role").process("app_proc");
         let overrides = builder.build().unwrap();
         let scheduler_manager = SchedulerManager::new_for_tests(Some(role_manager), overrides);
 
@@ -2056,17 +2034,7 @@ mod tests {
     #[fuchsia::test]
     fn resolve_role_name_for_tests_enforces_leader_name_invariant() {
         let mut builder = RoleOverrides::new();
-        builder.add_with_filters(
-            "^app$",
-            "^app$",
-            None,
-            Some(true),
-            None,
-            None,
-            None,
-            None,
-            "app.leader",
-        );
+        builder.add("app.leader").process("^app$").thread("^app$").is_leader(true);
         let overrides = builder.build().expect("valid regexes");
         let state = SchedulerState::for_tests("SCHED_NORMAL", 0, 0, 0).expect("valid state");
 

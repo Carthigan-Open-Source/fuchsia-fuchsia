@@ -10371,18 +10371,13 @@ pub mod tests {
         let num_poppers = (num_cpus + 2).max(MIN_POPPERS);
 
         let mut role_overrides = RoleOverrides::new();
-        role_overrides.add(".*", "Blocking Thread", None, "fuchsia.memory-monitor.main");
-        role_overrides.add(".*", "RenderThread", None, "fuchsia.scenic.main");
-        role_overrides.add(
-            ".*",
-            "signaler_wave",
-            None,
-            "fuchsia.devices.usb.drivers.xhci.interrupter",
-        );
-        role_overrides.add(".*", "signaler_spin", None, "fuchsia.memory-monitor.main");
-        role_overrides.add(".*", "watchdog", None, "fuchsia.devices.usb.drivers.xhci.interrupter");
-        role_overrides.add(".*", "demoted", None, "fuchsia.cobalt.main");
-        role_overrides.add(".*", ".*", None, "fuchsia.async.loop");
+        role_overrides.add("fuchsia.memory-monitor.main").thread("Blocking Thread");
+        role_overrides.add("fuchsia.scenic.main").thread("RenderThread");
+        role_overrides.add("fuchsia.devices.usb.drivers.xhci.interrupter").thread("signaler_wave");
+        role_overrides.add("fuchsia.memory-monitor.main").thread("signaler_spin");
+        role_overrides.add("fuchsia.devices.usb.drivers.xhci.interrupter").thread("watchdog");
+        role_overrides.add("fuchsia.cobalt.main").thread("demoted");
+        role_overrides.add("fuchsia.async.loop");
         let scheduler =
             SchedulerManager::new(role_overrides.build().expect("build role overrides"));
 
