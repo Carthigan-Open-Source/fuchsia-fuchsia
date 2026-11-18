@@ -316,7 +316,7 @@ CRATE_ANNOTATIONS = {
     ],
     "pest_stack_guard": [
         crate.annotation(
-            version = "1.0.0",
+            version = "1.0.1",
             gen_build_script = False,
             rustc_flags = crate.select(
                 common = [],

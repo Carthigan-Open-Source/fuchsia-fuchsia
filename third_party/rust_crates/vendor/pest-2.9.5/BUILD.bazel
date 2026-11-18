@@ -80,7 +80,7 @@ rust_library(
     version = "2.9.5",
     deps = [
         "//third_party/rust_crates/ask2patch/memchr",
-        "//third_party/rust_crates/vendor/pest_stack_guard-1.0.0:pest_stack_guard",
+        "//third_party/rust_crates/vendor/pest_stack_guard-1.0.1:pest_stack_guard",
         "//third_party/rust_crates/vendor/ucd-trie-0.1.7:ucd_trie",
     ],
 )

@@ -952,13 +952,13 @@ rustflags = []
 [gn.package.paste."1.0.15"]
 rustflags = []
 
-[gn.package.pest_stack_guard."1.0.0"]
+[gn.package.pest_stack_guard."1.0.1"]
 # Mirrors build.rs, which enables native_stack_guard on Linux and macOS host targets.
 
-[gn.package.pest_stack_guard."1.0.0".platform."cfg(target_os = \"linux\")"]
+[gn.package.pest_stack_guard."1.0.1".platform."cfg(target_os = \"linux\")"]
 rustflags = ["--cfg=native_stack_guard"]
 
-[gn.package.pest_stack_guard."1.0.0".platform."cfg(target_os = \"macos\")"]
+[gn.package.pest_stack_guard."1.0.1".platform."cfg(target_os = \"macos\")"]
 rustflags = ["--cfg=native_stack_guard"]
 
 [gn.package.pin-init."0.3.0"]

@@ -15666,7 +15666,7 @@ rustc_library("pest-v2_9_5") {
 
   deps = []
   deps += [ ":memchr-v2_8_3" ]
-  deps += [ ":pest_stack_guard-v1_0_0" ]
+  deps += [ ":pest_stack_guard-v1_0_1" ]
   deps += [ ":ucd-trie-v0_1_7" ]
 
   rustenv = []
@@ -15794,19 +15794,19 @@ rustc_library("pest_meta-v2_9_5") {
   applicable_licenses = [ ":pest_meta-v2_9_5.license" ]
 }
 
-license("pest_stack_guard-v1_0_0.license") {
+license("pest_stack_guard-v1_0_1.license") {
   public_package_name = "pest_stack_guard"
   license_files = [
-    "//third_party/rust_crates/vendor/pest_stack_guard-1.0.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/pest_stack_guard-1.0.0/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/pest_stack_guard-1.0.1/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/pest_stack_guard-1.0.1/LICENSE-MIT",
   ]
 }
 
-rustc_library("pest_stack_guard-v1_0_0") {
+rustc_library("pest_stack_guard-v1_0_1") {
   crate_name = "pest_stack_guard"
   source_root =
-      "//third_party/rust_crates/vendor/pest_stack_guard-1.0.0/src/lib.rs"
-  output_name = "pest_stack_guard-e46625091c11e609"
+      "//third_party/rust_crates/vendor/pest_stack_guard-1.0.1/src/lib.rs"
+  output_name = "pest_stack_guard-448fe179a7f120de"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -15842,8 +15842,8 @@ rustc_library("pest_stack_guard-v1_0_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=e46625091c11e609",
-    "-Cextra-filename=-e46625091c11e609",
+    "-Cmetadata=448fe179a7f120de",
+    "-Cextra-filename=-448fe179a7f120de",
   ]
   if (current_os == "linux") {
     rustflags += [ "--cfg=native_stack_guard" ]
@@ -15854,7 +15854,7 @@ rustc_library("pest_stack_guard-v1_0_0") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":pest_stack_guard-v1_0_0.license" ]
+  applicable_licenses = [ ":pest_stack_guard-v1_0_1.license" ]
 }
 
 license("petgraph-v0_8_3.license") {

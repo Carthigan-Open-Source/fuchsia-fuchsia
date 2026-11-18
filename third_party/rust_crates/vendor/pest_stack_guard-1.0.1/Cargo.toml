@@ -13,8 +13,8 @@
 edition = "2021"
 rust-version = "1.83"
 name = "pest_stack_guard"
-version = "1.0.0"
-authors = ["DTomas Tauber <me@tomtau.be>"]
+version = "1.0.1"
+authors = ["Tomas Tauber <me@tomtau.be>"]
 build = "build.rs"
 autolib = false
 autobins = false
@@ -39,7 +39,7 @@ name = "pest_stack_guard"
 path = "src/lib.rs"
 
 [dependencies.psm]
-version = "=0.1.24"
+version = "0.1.24"
 optional = true
 
 [dependencies.stacker]
@@ -47,37 +47,37 @@ version = "0.1.25"
 optional = true
 
 [target.aarch64-apple-darwin.dependencies.psm]
-version = "=0.1.24"
+version = "0.1.24"
 
 [target.aarch64-apple-darwin.dependencies.stacker]
 version = "0.1.25"
 
 [target.aarch64-pc-windows-msvc.dependencies.psm]
-version = "=0.1.24"
+version = "0.1.24"
 
 [target.aarch64-pc-windows-msvc.dependencies.stacker]
 version = "0.1.25"
 
 [target.aarch64-unknown-linux-gnu.dependencies.psm]
-version = "=0.1.24"
+version = "0.1.24"
 
 [target.aarch64-unknown-linux-gnu.dependencies.stacker]
 version = "0.1.25"
 
 [target.x86_64-apple-darwin.dependencies.psm]
-version = "=0.1.24"
+version = "0.1.24"
 
 [target.x86_64-apple-darwin.dependencies.stacker]
 version = "0.1.25"
 
 [target.x86_64-pc-windows-msvc.dependencies.psm]
-version = "=0.1.24"
+version = "0.1.24"
 
 [target.x86_64-pc-windows-msvc.dependencies.stacker]
 version = "0.1.25"
 
 [target.x86_64-unknown-linux-gnu.dependencies.psm]
-version = "=0.1.24"
+version = "0.1.24"
 
 [target.x86_64-unknown-linux-gnu.dependencies.stacker]
 version = "0.1.25"
