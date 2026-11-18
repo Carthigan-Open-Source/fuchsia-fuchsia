@@ -24,6 +24,7 @@ idk_cc_source_library(
     # visibility is limited to actual Bazel dependents.
     visibility = [
         "//sdk/lib/async_patterns/cpp/tests:__pkg__",
+        "//src/developer/adb/bin/adb-shell:__pkg__",
         "//src/lib/testing/loop_fixture:__pkg__",
         "//src/media/audio/services/common:__pkg__",
         "//src/power/testing/system-integration/util:__pkg__",
