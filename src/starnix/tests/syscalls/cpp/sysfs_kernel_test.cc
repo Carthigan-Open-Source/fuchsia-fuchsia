@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <charconv>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -203,4 +204,42 @@ TEST_F(TracefsTest, TracePipeRawReadsPartialPage) {
     EXPECT_THAT(bytes_read, SyscallFailsWithErrno(EAGAIN)) << path;
   }
   EXPECT_TRUE(found) << "no trace_pipe_raw read returned the partial page with the marker";
+}
+
+TEST_F(TracefsTest, StubTracepointEventIds) {
+  struct TracepointIdTestCase {
+    std::string_view relative_path;
+    bool required_on_linux;
+  };
+  constexpr TracepointIdTestCase kTracepointIdCases[] = {
+      // Standard upstream Linux tracepoints expected whenever tracefs is mounted.
+      {"events/vmscan/mm_vmscan_direct_reclaim_begin/id", true},
+      {"events/vmscan/mm_vmscan_direct_reclaim_end/id", true},
+      {"events/vmscan/mm_vmscan_kswapd_wake/id", true},
+      {"events/vmscan/mm_vmscan_kswapd_sleep/id", true},
+      {"events/oom/mark_victim/id", true},
+      {"events/sched/sched_switch/id", true},
+      // Optional on Linux (requires CONFIG_FUNCTION_TRACER=y).
+      {"events/ftrace/function/id", false},
+      // Android GKI vendor hook and Android Common Kernel tracepoints absent on upstream Linux.
+      {"events/android_vendor_lmk/android_trigger_vendor_lmk_kill/id", false},
+      {"events/kmem/mm_calculate_totalreserve_pages/id", false},
+  };
+
+  std::set<std::string> seen_tracepoint_ids;
+  for (const TracepointIdTestCase& test_case : kTracepointIdCases) {
+    std::string full_path = Path(test_case.relative_path);
+    if (!test_helper::IsStarnix() && !test_case.required_on_linux &&
+        access(full_path.c_str(), F_OK) == -1) {
+      EXPECT_EQ(errno, ENOENT) << "Path: " << test_case.relative_path;
+      continue;
+    }
+
+    std::string content;
+    ASSERT_TRUE(files::ReadFileToString(full_path, &content))
+        << "Failed to read " << test_case.relative_path;
+    ASSERT_THAT(content, ContainsRegex("^[1-9][0-9]*\n$")) << "Path: " << test_case.relative_path;
+    EXPECT_TRUE(seen_tracepoint_ids.insert(content).second)
+        << "Duplicate tracepoint ID at " << test_case.relative_path << ": " << content;
+  }
 }
