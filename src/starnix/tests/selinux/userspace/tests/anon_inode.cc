@@ -6,6 +6,8 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
@@ -179,6 +181,31 @@ TEST(AnonInodeTest, MemfdSecretNotSupported) {
     GTEST_SKIP() << "memfd_secret(2) is supported on Linux";
   }
   EXPECT_THAT(syscall(SYS_memfd_secret, /* flags = */ 0), SyscallFailsWithErrno(ENOSYS));
+}
+
+// See https://fxbug.dev/398707804: Starnix doesn't support `userfaultfd(2)` without
+// `UFFD_FEATURE_SIGBUS` (i.e. event/read mode). Must pass if/when implemented.
+TEST(AnonInodeTest, UserfaultFdEventModeNotSupported) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "userfaultfd(2) event mode is supported on Linux";
+  }
+
+  fbl::unique_fd uffd(static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC)));
+  ASSERT_TRUE(uffd.is_valid()) << strerror(errno);
+
+  uffdio_api api = {.api = UFFD_API, .features = 0, .ioctls = 0};
+  ASSERT_THAT(ioctl(uffd.get(), UFFDIO_API, &api), SyscallSucceeds());
+
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+
+  uffdio_register reg = {
+      .range = {.start = reinterpret_cast<uintptr_t>(mapping.mapping()), .len = page_size},
+      .mode = UFFDIO_REGISTER_MODE_MISSING,
+      .ioctls = 0,
+  };
+  EXPECT_THAT(ioctl(uffd.get(), UFFDIO_REGISTER, &reg), SyscallFailsWithErrno(ENOTSUP));
 }
 
 }  // namespace
