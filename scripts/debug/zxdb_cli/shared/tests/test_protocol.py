@@ -13,10 +13,24 @@ import shared.protocol
 from pydantic import BaseModel, ValidationError
 from shared.protocol import (
     BaseRequest,
+    ConsoleRequest,
+    ContinueRequest,
+    EvaluateRequest,
+    FinishRequest,
+    MemReadRequest,
+    NextRequest,
+    PauseRequest,
     RequestType,
+    Response,
     ResponseType,
+    StackTraceRequest,
+    StepInRequest,
+    TracepointRequest,
+    VariablesRequest,
+    WatchRequest,
     deserialize_response,
     make_request,
+    serialize,
 )
 from shared.tests.helpers import ProtocolTestCase
 
@@ -126,6 +140,91 @@ class TestProtocolRegistryAndFraming(ProtocolTestCase):
         self.assertFalse(resp.success)
         self.assertIsNone(resp.body)
         self.assertEqual(resp.message, "Handler failed")
+
+    def test_thread_id_input_alias_across_requests(self) -> None:
+        cases: list[tuple[dict[str, Any], type[BaseRequest[Any]]]] = [
+            (
+                {"command": "console", "input": "bt", "threadId": 7},
+                ConsoleRequest,
+            ),
+            ({"command": "continue", "threadId": 7}, ContinueRequest),
+            (
+                {"command": "evaluate", "expression": "x", "threadId": 7},
+                EvaluateRequest,
+            ),
+            ({"command": "finish", "threadId": 7}, FinishRequest),
+            (
+                {"command": "mem-read", "address": "0x1000", "threadId": 7},
+                MemReadRequest,
+            ),
+            ({"command": "next", "threadId": 7}, NextRequest),
+            ({"command": "pause", "threadId": 7}, PauseRequest),
+            ({"command": "stack-trace", "threadId": 7}, StackTraceRequest),
+            ({"command": "step-in", "threadId": 7}, StepInRequest),
+            (
+                {"command": "tracepoint", "watch": "x", "threadId": 7},
+                TracepointRequest,
+            ),
+            ({"command": "variables", "threadId": 7}, VariablesRequest),
+            (
+                {
+                    "command": "watch",
+                    "name": "x",
+                    "access_type": "write",
+                    "threadId": 7,
+                },
+                WatchRequest,
+            ),
+        ]
+        for payload, expected_cls in cases:
+            with self.subTest(command=payload["command"]):
+                req = self.assert_request_parses(payload, expected_cls)
+                self.assertEqual(getattr(req, "thread_id"), 7)
+                wire_json = serialize(req)
+                self.assertIn('"thread_id":7', wire_json.replace(" ", ""))
+                self.assertNotIn('"threadId"', wire_json)
+
+    def test_response_events_normalize_thread_id_on_init_and_assignment(
+        self,
+    ) -> None:
+        raw_stopped_body = {"threadId": 3, "reason": "breakpoint"}
+        raw_stopped = {
+            "seq": 1,
+            "event": "stopped",
+            "body": raw_stopped_body,
+        }
+        raw_tracepoint = {
+            "seq": 2,
+            "event": "zxdb.Tracepoint",
+            "body": {"tracepointId": 1, "threadKoid": 9999},
+        }
+        resp = Response[None](
+            success=True, events=[raw_stopped, raw_tracepoint]
+        )
+        assert resp.events is not None
+        self.assertEqual(
+            resp.events[0]["body"], {"thread_id": 3, "reason": "breakpoint"}
+        )
+        self.assertEqual(resp.events[1]["body"]["threadKoid"], 9999)
+        self.assertNotIn("thread_id", resp.events[1]["body"])
+        self.assertEqual(raw_stopped_body["threadId"], 3)
+
+        assigned = Response[None](success=True)
+        assigned.events = [raw_stopped]
+        assert assigned.events is not None
+        self.assertEqual(
+            assigned.events[0]["body"], {"thread_id": 3, "reason": "breakpoint"}
+        )
+        self.assertIn('"thread_id":3', serialize(assigned).replace(" ", ""))
+        self.assertNotIn('"threadId"', serialize(assigned))
+
+        appended = Response[None](success=True)
+        appended.events = []
+        appended.events.append(raw_stopped)
+        serialized_appended = serialize(appended)
+        self.assertIn('"thread_id":3', serialized_appended.replace(" ", ""))
+        self.assertNotIn('"threadId"', serialized_appended)
+        self.assertEqual(raw_stopped_body["threadId"], 3)
 
 
 if __name__ == "__main__":

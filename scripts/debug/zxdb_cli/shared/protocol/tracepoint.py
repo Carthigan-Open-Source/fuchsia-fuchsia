@@ -5,7 +5,7 @@
 from typing import Any, ClassVar, Final, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from shared.protocol.base import BaseRequest
+from shared.protocol.base import THREAD_ID_ALIAS, BaseRequest
 from shared.protocol.watch_request import WatchAccessType
 
 COMMAND_NAME: Final = "tracepoint"
@@ -161,7 +161,9 @@ class TracepointRequest(BaseRequest[TracepointResponse]):
     watch: str | None = None
     size: int | None = None
     access_type: WatchAccessType = "write"
-    thread_id: int | None = None
+    thread_id: int | None = Field(
+        default=None, validation_alias=THREAD_ID_ALIAS
+    )
     frame_index: int = 0
     condition: str | None = None
     expressions: list[str] = Field(default_factory=list)

@@ -165,7 +165,7 @@ class TestSendCommand(CLITestCase):
         mock_writer = AsyncMock()
         mock_reader.readline.return_value = (
             b'{"success": true, "message": null, "events": null, "body": '
-            b'{"threads": [{"id": 1, "name": "t1"}], "processes": null, "breakpoints": null}}\n'
+            b'{"threads": [{"thread_id": 1, "name": "t1"}], "processes": null, "breakpoints": null}}\n'
         )
         mock_open_conn.return_value = (mock_reader, mock_writer)
 

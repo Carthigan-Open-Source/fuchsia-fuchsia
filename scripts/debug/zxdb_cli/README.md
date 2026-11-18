@@ -68,7 +68,7 @@ stopping the daemon.
    ```
    Output:
    ```
-   {"success": true, "body": {"threads": [{"id": 1, "name": "main"}, {"id": 2, "name": "worker"}]}}
+   {"success": true, "body": {"threads": [{"thread_id": 1, "name": "main", "process_id": 12345}, {"thread_id": 2, "name": "worker", "process_id": 12345}]}}
    ```
 
 4. **Pause a thread**:
@@ -221,7 +221,7 @@ For programmatic environments or agents, the same operations can be invoked via 
    ```
    Output:
    ```
-   {"success": true, "body": {"threads": [{"id": 1, "name": "main"}, {"id": 2, "name": "worker"}]}}
+   {"success": true, "body": {"threads": [{"thread_id": 1, "name": "main", "process_id": 12345}, {"thread_id": 2, "name": "worker", "process_id": 12345}]}}
    ```
 
 4. **Pause a thread**:
@@ -411,18 +411,15 @@ token-efficient.
 Example `get-state` Response:
 ```json
 {
-  "processes": [
+  "threads": [
     {
-      "id": "p1",
-      "name": "target_app",
-      "threads": [
-        {
-          "id": 1,
-          "name": "main"
-        }
-      ]
+      "thread_id": 1,
+      "name": "main"
     }
-  ]
+  ],
+  "processes": {
+    "12345": "target_app"
+  }
 }
 ```
 

@@ -37,6 +37,8 @@ class TestEventsIntegration(FakeDapServerMixin):
             events = resp.get("events", [])
             self.assertGreater(len(events), 0)
             self.assertEqual(events[0]["event"], "stopped")
+            self.assertEqual(events[0]["body"]["thread_id"], 1)
+            self.assertNotIn("threadId", events[0]["body"])
 
             # Stop via CLI
             exit_code = await main(["stop"])
