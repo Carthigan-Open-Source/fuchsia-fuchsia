@@ -29,8 +29,6 @@ namespace {
 #define SYS_memfd_secret 447
 #endif
 
-int g_before_policy_userfaultfd = -1;
-
 TEST(AnonInodeTest, EventFdIsUnlabeled) {
   fbl::unique_fd fd(eventfd(0, 0));
   ASSERT_TRUE(fd.is_valid());
@@ -168,12 +166,6 @@ TEST(AnonInodeTest, PerfEventFdIsUnlabeled) {
   EXPECT_THAT(GetLabel(fd.get()), SyscallResultIsErrno(ENOTSUP));
 }
 
-TEST(AnonInodeTest, EventFdBeforePolicy) {
-  // userfaultfd() created before policy load should have been labeled based on the "kernel" SID.
-  EXPECT_THAT(GetLabel(g_before_policy_userfaultfd),
-              SyscallResultIsOk("unlabeled_u:unlabeled_r:unlabeled_t:s0"));
-}
-
 // See https://fxbug.dev/398698182: Starnix doesn't support `memfd_secret(2)`. Must pass if/when
 // implemented.
 TEST(AnonInodeTest, MemfdSecretNotSupported) {
@@ -210,11 +202,4 @@ TEST(AnonInodeTest, UserfaultFdEventModeNotSupported) {
 
 }  // namespace
 
-extern std::string DoPrePolicyLoadWork() {
-  g_before_policy_userfaultfd = static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC));
-  EXPECT_NE(g_before_policy_userfaultfd, -1)
-      << "Failed pre-policy userfaultfd: " << strerror(errno);
-  EXPECT_THAT(GetLabel(g_before_policy_userfaultfd), SyscallResultIsErrno(ENOTSUP));
-
-  return "anon_inode_policy";
-}
+extern std::string GetTestPolicyName() { return "anon_inode_policy"; }

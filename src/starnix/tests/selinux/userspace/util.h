@@ -9,6 +9,8 @@
 #include <lib/fit/result.h>
 #include <sched.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 
 #include <string>
 
@@ -25,6 +27,18 @@ class ForkHelper;
 #include <array>
 #include <utility>
 
+/// Returns the name of the policy file under `data/policies/` to load for the test suite.
+extern std::string GetTestPolicyName();
+
+/// Optional hook invoked once prior to loading the initial policy.
+///
+/// Only test suites that verify pre-policy-load kernel state and have few enough tests to run in a
+/// single runner invocation (<= 50 tests) may define this hook.
+[[gnu::weak]] extern void DoPrePolicyLoadWork();
+
+/// Loads the binary policy file `name` from `data/policies/` into `/sys/fs/selinux/load`.
+void LoadPolicy(const std::string& name);
+
 /// Returns true if the kernel supports the specified policy capability.
 bool IsPolicyCapSupported(const char* capability);
 
@@ -33,6 +47,11 @@ bool IsPolicyCapEnabled(const char* capability);
 
 /// Writes `data` to the file at `path`, returning the `errno` if any part of that process fails.
 fit::result<int> WriteExistingFile(const std::string& path, std::string_view data);
+
+/// Ensures that a device node exists at `path` with the given `mode` (including file type bits such
+/// as `S_IFCHR` or `S_IFBLK` and permissions) and device number `dev`, creating any missing parent
+/// directories.
+fit::result<int> EnsureDeviceNode(std::string_view path, mode_t mode, dev_t dev);
 
 /// Reads the contents of the file at `path`.
 fit::result<int, std::string> ReadFile(const std::string& path);

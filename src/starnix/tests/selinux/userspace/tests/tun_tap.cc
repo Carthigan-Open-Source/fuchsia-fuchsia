@@ -33,9 +33,7 @@ class TunTapTestBase : public ::testing::TestWithParam<T> {
         "tmpfs", "/dev", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_STRICTATIME,
         "fscontext=system_u:object_r:devfs_t:s0"));
 
-    ASSERT_THAT(mkdir("/dev/net", 0755), SyscallSucceeds());
-    ASSERT_THAT(mknod(kTunPath, S_IFCHR | 0666, makedev(10, 200)), SyscallSucceeds());
-    ASSERT_THAT(chmod(kTunPath, 0666), SyscallSucceeds());
+    ASSERT_THAT(EnsureDeviceNode(kTunPath, S_IFCHR | 0666, makedev(10, 200)), SyscallResultIsOk());
   }
 };
 
@@ -219,4 +217,4 @@ TEST_P(TunTapRelabelTest, Relabel) {
 
 }  // namespace
 
-extern std::string DoPrePolicyLoadWork() { return "tun_policy"; }
+extern std::string GetTestPolicyName() { return "tun_policy"; }

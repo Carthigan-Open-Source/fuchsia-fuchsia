@@ -16,7 +16,7 @@
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
-extern std::string DoPrePolicyLoadWork() { return "pidfd_policy"; }
+extern std::string GetTestPolicyName() { return "pidfd_policy"; }
 
 namespace {
 

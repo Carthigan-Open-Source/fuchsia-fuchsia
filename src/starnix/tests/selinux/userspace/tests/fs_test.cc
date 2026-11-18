@@ -21,7 +21,7 @@
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
-extern std::string DoPrePolicyLoadWork() { return "fs_test_policy"; }
+extern std::string GetTestPolicyName() { return "fs_test_policy"; }
 
 namespace {
 constexpr char kDirLabel[] = "test_u:object_r:test_fs_readdir_dir_t:s0";

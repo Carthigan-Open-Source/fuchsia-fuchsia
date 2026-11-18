@@ -17,7 +17,7 @@
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
-extern std::string DoPrePolicyLoadWork() { return "capabilities_policy"; }
+extern std::string GetTestPolicyName() { return "capabilities_policy"; }
 
 namespace {
 

@@ -17,7 +17,7 @@
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 
-extern std::string DoPrePolicyLoadWork() { return "sched_policy"; }
+extern std::string GetTestPolicyName() { return "sched_policy"; }
 
 namespace {
 

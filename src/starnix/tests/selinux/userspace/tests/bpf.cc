@@ -513,4 +513,4 @@ TEST(BpfFlockTest, DoesNotRequireFileLock) {
 
 }  // namespace
 
-extern std::string DoPrePolicyLoadWork() { return "bpf_policy"; }
+extern std::string GetTestPolicyName() { return "bpf_policy"; }

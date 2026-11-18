@@ -22,7 +22,7 @@
 #include "src/starnix/tests/syscalls/cpp/io_uring_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 
-extern std::string DoPrePolicyLoadWork() { return "io_uring_policy"; }
+extern std::string GetTestPolicyName() { return "io_uring_policy"; }
 
 namespace {
 

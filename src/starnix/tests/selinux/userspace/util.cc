@@ -8,8 +8,10 @@
 #include <mntent.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/xattr.h>
 
+#include <filesystem>
 #include <string>
 
 #include <fbl/unique_fd.h>
@@ -22,6 +24,18 @@
 
 namespace {
 constexpr char kProcSelfAttrPath[] = "/proc/self/attr/";
+}
+
+void LoadPolicy(const std::string& name) {
+  auto policy_path = "data/policies/" + name;
+  auto binary_policy = ReadFile(policy_path);
+  ASSERT_THAT(binary_policy, SyscallResultIsOk()) << "Read of policy at " << policy_path;
+  auto result = WriteExistingFile("/sys/fs/selinux/load", binary_policy.value());
+  ASSERT_THAT(result, SyscallResultIsOk()) << "Load of policy from " << policy_path;
+
+  // Ensure that the binary policy is reported by the kernel as having been loaded.
+  auto loaded_policy = ReadFile("/sys/fs/selinux/policy");
+  ASSERT_THAT(loaded_policy, SyscallResultIsOk());
 }
 
 fit::result<int, std::string> ReadPolicyCap(const char* capability) {
@@ -53,6 +67,25 @@ fit::result<int> WriteExistingFile(const std::string& path, std::string_view dat
     return fit::error(errno);
   }
   if (!fxl::WriteFileDescriptor(fd.get(), data.data(), data.size())) {
+    return fit::error(errno);
+  }
+  return fit::ok();
+}
+
+fit::result<int> EnsureDeviceNode(std::string_view path, mode_t mode, dev_t dev) {
+  std::string path_str(path);
+  std::filesystem::path fs_path(path_str);
+  if (fs_path.has_parent_path()) {
+    std::error_code ec;
+    std::filesystem::create_directories(fs_path.parent_path(), ec);
+    if (ec) {
+      return fit::error(ec.value());
+    }
+  }
+  if (mknod(path_str.c_str(), mode, dev) != 0 && errno != EEXIST) {
+    return fit::error(errno);
+  }
+  if (chmod(path_str.c_str(), mode & 07777) != 0) {
     return fit::error(errno);
   }
   return fit::ok();

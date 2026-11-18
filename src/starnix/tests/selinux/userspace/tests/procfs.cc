@@ -11,7 +11,6 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
-#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -25,45 +24,9 @@
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 
-namespace {
-
-struct PrePolicyProcAttrs {
-  fit::result<int, std::string> current;
-  fit::result<int, std::string> exec;
-  fit::result<int, std::string> fscreate;
-  fit::result<int, std::string> keycreate;
-  fit::result<int, std::string> prev;
-  fit::result<int, std::string> sockcreate;
-};
-
-std::optional<PrePolicyProcAttrs> g_pre_policy_procattrs;
-
-}  // namespace
-
-extern std::string DoPrePolicyLoadWork() {
-  g_pre_policy_procattrs = PrePolicyProcAttrs{
-      .current = ReadTaskAttr("current"),
-      .exec = ReadTaskAttr("exec"),
-      .fscreate = ReadTaskAttr("fscreate"),
-      .keycreate = ReadTaskAttr("keycreate"),
-      .prev = ReadTaskAttr("prev"),
-      .sockcreate = ReadTaskAttr("sockcreate"),
-  };
-
-  return "procfs_policy";
-}
+extern std::string GetTestPolicyName() { return "procfs_policy"; }
 
 namespace {
-
-TEST(ProcAttrTest, PrePolicyAttrs) {
-  ASSERT_TRUE(g_pre_policy_procattrs.has_value());
-  EXPECT_THAT(g_pre_policy_procattrs->current, SyscallResultIsOk("kernel"));
-  EXPECT_THAT(g_pre_policy_procattrs->prev, SyscallResultIsOk("kernel"));
-  EXPECT_THAT(g_pre_policy_procattrs->exec, SyscallResultIsOk(""));
-  EXPECT_THAT(g_pre_policy_procattrs->fscreate, SyscallResultIsOk(""));
-  EXPECT_THAT(g_pre_policy_procattrs->keycreate, SyscallResultIsOk(""));
-  EXPECT_THAT(g_pre_policy_procattrs->sockcreate, SyscallResultIsOk(""));
-}
 
 // Attempting to read the process' current context should return a value.
 TEST(ProcAttrTest, Current) {
