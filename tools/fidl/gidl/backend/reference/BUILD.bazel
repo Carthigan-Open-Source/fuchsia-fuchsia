@@ -22,8 +22,8 @@ go_library(
     ],
     deps = [
         "//tools/fidl/gidl/lib/config",
+        "//tools/fidl/gidl/lib/cpp_wire",
         "//tools/fidl/gidl/lib/ir",
-        "//tools/fidl/gidl/lib/llcpp",
         "//tools/fidl/gidl/lib/mixer",
         "//tools/fidl/lib/fidlgen",
     ],

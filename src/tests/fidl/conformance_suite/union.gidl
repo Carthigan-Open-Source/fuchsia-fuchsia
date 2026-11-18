@@ -920,7 +920,7 @@ decode_failure("OptionalFlexibleResourceUnionZeroOrdinalWithPayload") {
 }
 
 encode_failure("RequiredStrictValueUnionDefaultInitialized") {
-    bindings_allowlist = [llcpp, hlcpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, rust_codec],
     value = TestStrictUnionInStruct{
         xu: SampleStrictUnion{},
     },
@@ -928,7 +928,7 @@ encode_failure("RequiredStrictValueUnionDefaultInitialized") {
 }
 
 encode_failure("RequiredStrictResourceUnionDefaultInitialized") {
-    bindings_allowlist = [llcpp, hlcpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, rust_codec],
     value = TestStrictResourceUnionInStruct{
         xu: SampleStrictResourceUnion{},
     },
@@ -936,7 +936,7 @@ encode_failure("RequiredStrictResourceUnionDefaultInitialized") {
 }
 
 encode_failure("RequiredFlexibleValueUnionDefaultInitialized") {
-    bindings_allowlist = [llcpp, hlcpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, rust_codec],
     value = TestFlexibleUnionInStruct{
         xu: SampleUnion{},
     },
@@ -944,7 +944,7 @@ encode_failure("RequiredFlexibleValueUnionDefaultInitialized") {
 }
 
 encode_failure("RequiredFlexibleResourceUnionDefaultInitialized") {
-    bindings_allowlist = [llcpp, hlcpp, rust_codec],
+    bindings_allowlist = [cpp_wire, hlcpp, rust_codec],
     value = TestFlexibleResourceUnionInStruct{
         xu: SampleResourceUnion{},
     },
@@ -1251,10 +1251,10 @@ decode_failure("OptionalFlexibleUnionKnownOrdinalAbsentEnvelope") {
 }
 
 decode_failure("RequiredFlexibleUnionUnknownOrdinalAbsentEnvelope") {
-    // TODO(https://fxbug.dev/579581622): Reject absent envelope on unknown union ordinal in llcpp.
+    // TODO(https://fxbug.dev/579581622): Reject absent envelope on unknown union ordinal in cpp_wire.
     // TODO(https://fxbug.dev/579581713): Reject absent envelope with non-zero ordinal in rust_codec.
     // TODO(https://fxbug.dev/579582163): Reject absent envelope with non-zero ordinal in rust_next.
-    bindings_denylist = [llcpp, rust_codec, rust_next],
+    bindings_denylist = [cpp_wire, rust_codec, rust_next],
     type = TestFlexibleUnionInStruct,
     bytes = {
         v2 = [
@@ -1266,10 +1266,10 @@ decode_failure("RequiredFlexibleUnionUnknownOrdinalAbsentEnvelope") {
 }
 
 decode_failure("OptionalFlexibleUnionUnknownOrdinalAbsentEnvelope") {
-    // TODO(https://fxbug.dev/579581622): Reject absent envelope on unknown union ordinal in llcpp.
+    // TODO(https://fxbug.dev/579581622): Reject absent envelope on unknown union ordinal in cpp_wire.
     // TODO(https://fxbug.dev/579581713): Reject absent envelope with non-zero ordinal in rust_codec.
     // TODO(https://fxbug.dev/579582163): Reject absent envelope with non-zero ordinal in rust_next.
-    bindings_denylist = [llcpp, rust_codec, rust_next],
+    bindings_denylist = [cpp_wire, rust_codec, rust_next],
     type = TestOptionalFlexibleUnionInStruct,
     bytes = {
         v2 = [
@@ -1313,10 +1313,10 @@ decode_failure("UnionKnownInlineHandleZeroHandlesInEnvelope") {
 }
 
 decode_failure("UnionUnknownInlineEnvelopeMoreThanOneHandle") {
-    // TODO(https://fxbug.dev/579637828): Validate unknown envelope byte/handle count in cpp, hlcpp, and llcpp.
+    // TODO(https://fxbug.dev/579637828): Validate unknown envelope byte/handle count in cpp, hlcpp, and cpp_wire.
     // TODO(https://fxbug.dev/579582741): Validate unknown envelope byte/handle count in rust and rust_codec.
     // TODO(https://fxbug.dev/579582163): Validate unknown envelope byte/handle count in rust_next.
-    bindings_denylist = [cpp, hlcpp, llcpp, rust, rust_codec, rust_next],
+    bindings_denylist = [cpp, hlcpp, cpp_wire, rust, rust_codec, rust_next],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -1335,10 +1335,10 @@ decode_failure("UnionUnknownInlineEnvelopeMoreThanOneHandle") {
 }
 
 decode_failure("UnionUnknownOutOfLineEnvelopeZeroBytesWithHandle") {
-    // TODO(https://fxbug.dev/579637828): Validate unknown envelope byte/handle count in cpp, hlcpp, and llcpp.
+    // TODO(https://fxbug.dev/579637828): Validate unknown envelope byte/handle count in cpp, hlcpp, and cpp_wire.
     // TODO(https://fxbug.dev/579582741): Validate unknown envelope byte/handle count in rust and rust_codec.
     // TODO(https://fxbug.dev/579582163): Validate unknown envelope byte/handle count in rust_next.
-    bindings_denylist = [cpp, hlcpp, llcpp, rust, rust_codec, rust_next],
+    bindings_denylist = [cpp, hlcpp, cpp_wire, rust, rust_codec, rust_next],
     handle_defs = {
         #0 = event(),
     },
@@ -1356,10 +1356,10 @@ decode_failure("UnionUnknownOutOfLineEnvelopeZeroBytesWithHandle") {
 }
 
 decode_failure("UnionUnknownOutOfLineEnvelopeMoreHandlesThanFitInBytes") {
-    // TODO(https://fxbug.dev/579637828): Validate unknown envelope byte/handle count in cpp, hlcpp, and llcpp.
+    // TODO(https://fxbug.dev/579637828): Validate unknown envelope byte/handle count in cpp, hlcpp, and cpp_wire.
     // TODO(https://fxbug.dev/579582741): Validate unknown envelope byte/handle count in rust and rust_codec.
     // TODO(https://fxbug.dev/579582163): Validate unknown envelope byte/handle count in rust_next.
-    bindings_denylist = [cpp, hlcpp, llcpp, rust, rust_codec, rust_next],
+    bindings_denylist = [cpp, hlcpp, cpp_wire, rust, rust_codec, rust_next],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -1852,7 +1852,7 @@ decode_success("OptionalEmptyFlexibleResourceUnionUnknownOutOfLineWithHandle") {
 }
 
 // Exercises zero-member resource union unknown envelope decoding across ALL
-// bindings (including llcpp and hlcpp) by triggering a later decode failure.
+// bindings (including cpp_wire and hlcpp) by triggering a later decode failure.
 decode_failure("EmptyFlexibleResourceUnionUnknownHandleBeforeInvalidBool") {
     handle_defs = {
         #0 = event(),
@@ -1908,7 +1908,7 @@ decode_success("EmptyFlexibleResourceUnionUnknownHandleThenKnownHandle") {
 // INCORRECT_HANDLE_TYPE (and closing #2 as well).
 decode_failure("EmptyFlexibleResourceUnionUnknownHandlesThenWrongHandleType") {
     // TODO(https://fxbug.dev/579572148): Validate handle subtype in rust_codec.
-    bindings_allowlist = [llcpp, hlcpp, cpp, rust, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, dart],
     handle_defs = {
         #0 = channel(),
         #1 = channel(),
@@ -2112,7 +2112,7 @@ decode_success("FlexibleUnionUnknown64BitOrdinalSameLow32AsKnown") {
 }
 
 // Exercises ordinal 0xffffffff in flexible union decoding across ALL bindings
-// (including llcpp and hlcpp) by failing on a subsequent struct field.
+// (including cpp_wire and hlcpp) by failing on a subsequent struct field.
 decode_failure("FlexibleUnionOrdinalUint32MaxBeforeInvalidBool") {
     type = FlexibleValueUnionThenBool,
     bytes = {
@@ -2730,7 +2730,7 @@ decode_success("VectorOfFlexibleResourceUnionMixedKnownAndUnknown") {
 }
 
 // Exercises flexible value union unknown OOL byte advancement and handle closing
-// across ALL bindings (including llcpp and hlcpp): xu's 8 unknown bytes are
+// across ALL bindings (including cpp_wire and hlcpp): xu's 8 unknown bytes are
 // valid ASCII, followed by invalid UTF-8 for s_after. If xu fails to advance the
 // OOL cursor by 8 bytes, s_after reads valid ASCII and misses STRING_NOT_UTF8;
 // if handle cleanup double-closes #1 or leaks #0/#2, handle checks fail.
@@ -2818,7 +2818,7 @@ decode_failure("UnionOuterEnvelopeByteMismatchOnInnerTableUnknownEnvelope") {
 // advance the handle cursor past all of them.
 decode_failure("FlexibleValueUnionUnknownHandlesThenWrongHandleType") {
     // TODO(https://fxbug.dev/579572148): Validate handle subtype in rust_codec.
-    bindings_allowlist = [llcpp, hlcpp, cpp, rust, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, dart],
     handle_defs = {
         #0 = channel(),
         #1 = channel(),

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-package llcpp
+package cpp_wire
 
 import (
 	"fmt"
@@ -84,7 +84,7 @@ func ConformanceType(gidlTypeString string) string {
 	return "test_conformance::wire::" + fidlgen.ToUpperCamelCase(gidlTypeString)
 }
 
-func LlcppErrorCode(code ir.ErrorCode) string {
+func CppWireErrorCode(code ir.ErrorCode) string {
 	if code == ir.TooFewBytesInPrimaryObject || code == ir.TooFewBytes || code == ir.EnvelopeBytesExceedMessageLength {
 		return "ZX_ERR_BUFFER_TOO_SMALL"
 	}

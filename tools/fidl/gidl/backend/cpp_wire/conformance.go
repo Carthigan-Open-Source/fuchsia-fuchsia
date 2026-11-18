@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-package llcpp
+package cpp_wire
 
 import (
 	"bytes"
@@ -12,9 +12,9 @@ import (
 	"text/template"
 
 	"go.fuchsia.dev/fuchsia/tools/fidl/gidl/lib/config"
+	"go.fuchsia.dev/fuchsia/tools/fidl/gidl/lib/cpp_wire"
 	"go.fuchsia.dev/fuchsia/tools/fidl/gidl/lib/hlcpp"
 	"go.fuchsia.dev/fuchsia/tools/fidl/gidl/lib/ir"
-	"go.fuchsia.dev/fuchsia/tools/fidl/gidl/lib/llcpp"
 	"go.fuchsia.dev/fuchsia/tools/fidl/gidl/lib/mixer"
 	"go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgen"
 )
@@ -42,7 +42,7 @@ type decodeSuccessCase struct {
 	Name, HandleDefs, HandleKoidVectorName string
 	WireFormatVersion                      string
 	ValueBuild, ValueVar, ValueType        string
-	Equality                               llcpp.EqualityCheck
+	Equality                               cpp_wire.EqualityCheck
 	Bytes, Handles                         string
 	FuchsiaOnly                            bool
 }
@@ -94,7 +94,7 @@ func encodeSuccessCases(gidlEncodeSuccesses []ir.EncodeSuccess, schema mixer.Sch
 			return nil, fmt.Errorf("encode success %s: %s", encodeSuccess.Name, err)
 		}
 		handleDefs := hlcpp.BuildHandleDefs(encodeSuccess.HandleDefs)
-		valueBuild, valueVar := llcpp.BuildValueAllocator("allocator", encodeSuccess.Value, decl, llcpp.HandleReprRaw)
+		valueBuild, valueVar := cpp_wire.BuildValueAllocator("allocator", encodeSuccess.Value, decl, cpp_wire.HandleReprRaw)
 		fuchsiaOnly := decl.IsResourceType() || len(encodeSuccess.HandleDefs) > 0
 		for _, encoding := range encodeSuccess.Encodings {
 			if !wireFormatSupported(encoding.WireFormat) {
@@ -126,7 +126,7 @@ func decodeSuccessCases(gidlDecodeSuccesses []ir.DecodeSuccess, schema mixer.Sch
 		handleDefs := hlcpp.BuildHandleInfoDefs(decodeSuccess.HandleDefs)
 		equalityInputVar := "actual"
 		handleKoidVectorName := "handle_koids"
-		equality := llcpp.BuildEqualityCheck(equalityInputVar, decodeSuccess.Value, decl, handleKoidVectorName)
+		equality := cpp_wire.BuildEqualityCheck(equalityInputVar, decodeSuccess.Value, decl, handleKoidVectorName)
 		fuchsiaOnly := decl.IsResourceType() || len(decodeSuccess.HandleDefs) > 0
 		for _, encoding := range decodeSuccess.Encodings {
 			if !wireFormatSupported(encoding.WireFormat) {
@@ -136,7 +136,7 @@ func decodeSuccessCases(gidlDecodeSuccesses []ir.DecodeSuccess, schema mixer.Sch
 				Name:                 testCaseName(decodeSuccess.Name, encoding.WireFormat),
 				WireFormatVersion:    wireFormatVersionName(encoding.WireFormat),
 				HandleDefs:           handleDefs,
-				ValueType:            llcpp.ConformanceType(ir.TypeFromValue(decodeSuccess.Value)),
+				ValueType:            cpp_wire.ConformanceType(ir.TypeFromValue(decodeSuccess.Value)),
 				Equality:             equality,
 				Bytes:                hlcpp.BuildBytes(encoding.Bytes),
 				Handles:              hlcpp.BuildRawHandleInfos(encoding.Handles),
@@ -156,8 +156,8 @@ func encodeFailureCases(gidlEncodeFailurees []ir.EncodeFailure, schema mixer.Sch
 			return nil, fmt.Errorf("encode failure %s: %s", encodeFailure.Name, err)
 		}
 		handleDefs := hlcpp.BuildHandleDefs(encodeFailure.HandleDefs)
-		valueBuild, valueVar := llcpp.BuildValueAllocator("allocator", encodeFailure.Value, decl, llcpp.HandleReprRaw)
-		errorCode := llcpp.LlcppErrorCode(encodeFailure.Err)
+		valueBuild, valueVar := cpp_wire.BuildValueAllocator("allocator", encodeFailure.Value, decl, cpp_wire.HandleReprRaw)
+		errorCode := cpp_wire.CppWireErrorCode(encodeFailure.Err)
 		fuchsiaOnly := decl.IsResourceType() || len(encodeFailure.HandleDefs) > 0
 		for _, wireFormat := range supportedEncodeFailureFormats {
 			encodeFailureCases = append(encodeFailureCases, encodeFailureCase{
@@ -182,8 +182,8 @@ func decodeFailureCases(gidlDecodeFailurees []ir.DecodeFailure, schema mixer.Sch
 			return nil, fmt.Errorf("decode failure %s: %s", decodeFailure.Name, err)
 		}
 		handleDefs := hlcpp.BuildHandleInfoDefs(decodeFailure.HandleDefs)
-		valueType := llcpp.ConformanceType(decodeFailure.Type)
-		errorCode := llcpp.LlcppErrorCode(decodeFailure.Err)
+		valueType := cpp_wire.ConformanceType(decodeFailure.Type)
+		errorCode := cpp_wire.CppWireErrorCode(decodeFailure.Err)
 		fuchsiaOnly := decl.IsResourceType() || len(decodeFailure.HandleDefs) > 0
 		for _, encoding := range decodeFailure.Encodings {
 			if !wireFormatSupported(encoding.WireFormat) {

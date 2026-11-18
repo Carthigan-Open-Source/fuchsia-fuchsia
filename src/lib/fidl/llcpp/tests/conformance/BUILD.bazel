@@ -12,7 +12,7 @@ load(
     "CONFORMANCE_SUITE_FIDL_TARGET",
     "CONFORMANCE_SUITE_GIDL_FILES",
 )
-load("//tools/fidl/gidl:gidl.bzl", "gidl_llcpp_conformance")
+load("//tools/fidl/gidl:gidl.bzl", "gidl_cpp_wire_conformance")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -27,7 +27,7 @@ _GIDL_DEPS = [
 ]
 
 [
-    gidl_llcpp_conformance(
+    gidl_cpp_wire_conformance(
         name = "%s%s" % (
             _GIDL_OUTPUT_PREFIX,
             gidl_file.rsplit(":", 1)[1].removesuffix(".gidl"),

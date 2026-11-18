@@ -8,26 +8,23 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 package(default_applicable_licenses = ["//:license"])
 
 go_library(
-    name = "llcpp",
+    name = "cpp_wire",
     srcs = [
-        "benchmarks.go",
-        "conformance.go",
+        "allocator_builder.go",
+        "common.go",
+        "equality_builder.go",
+        "unowned_builder.go",
     ],
-    embedsrcs = [
-        "benchmarks.tmpl",
-        "conformance.tmpl",
-    ],
-    importpath = "go.fuchsia.dev/fuchsia/tools/fidl/gidl/backend/llcpp",
+    importpath = "go.fuchsia.dev/fuchsia/tools/fidl/gidl/lib/cpp_wire",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//tools/fidl/gidl:__subpackages__",
     ],
     deps = [
-        "//tools/fidl/gidl/lib/config",
-        "//tools/fidl/gidl/lib/hlcpp",
+        "//tools/fidl/gidl/lib/cpp",
         "//tools/fidl/gidl/lib/ir",
-        "//tools/fidl/gidl/lib/llcpp",
         "//tools/fidl/gidl/lib/mixer",
+        "//tools/fidl/gidl/lib/util",
         "//tools/fidl/lib/fidlgen",
     ],
 )

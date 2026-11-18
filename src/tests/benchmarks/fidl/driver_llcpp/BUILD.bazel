@@ -15,7 +15,7 @@ load(
     "//src/tests/benchmarks/fidl/benchmark_suite:benchmark_suite.bzl",
     "BENCHMARK_SUITES",
 )
-load("//tools/fidl/gidl:gidl.bzl", "gidl_driver_llcpp_benchmarks")
+load("//tools/fidl/gidl:gidl.bzl", "gidl_driver_cpp_wire_benchmarks")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -47,7 +47,7 @@ _GIDL_DEPS = [
 ]
 
 [
-    gidl_driver_llcpp_benchmarks(
+    gidl_driver_cpp_wire_benchmarks(
         name = "benchmark_suite__%s" % suite["name"],
         testonly = True,
         extra_args = [

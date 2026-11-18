@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-package llcpp
+package cpp_wire
 
 import (
 	"bytes"
@@ -12,9 +12,9 @@ import (
 	"text/template"
 
 	"go.fuchsia.dev/fuchsia/tools/fidl/gidl/lib/config"
+	"go.fuchsia.dev/fuchsia/tools/fidl/gidl/lib/cpp_wire"
 	"go.fuchsia.dev/fuchsia/tools/fidl/gidl/lib/hlcpp"
 	"go.fuchsia.dev/fuchsia/tools/fidl/gidl/lib/ir"
-	"go.fuchsia.dev/fuchsia/tools/fidl/gidl/lib/llcpp"
 	"go.fuchsia.dev/fuchsia/tools/fidl/gidl/lib/mixer"
 	"go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgen"
 )
@@ -51,7 +51,7 @@ func GenerateBenchmarks(gidl ir.All, fidl fidlgen.Root, config config.GeneratorC
 		if err != nil {
 			return nil, fmt.Errorf("benchmark %s: %s", gidlBenchmark.Name, err)
 		}
-		valBuild, valVar := llcpp.BuildValueAllocator("allocator", gidlBenchmark.Value, decl, llcpp.HandleReprRaw)
+		valBuild, valVar := cpp_wire.BuildValueAllocator("allocator", gidlBenchmark.Value, decl, cpp_wire.HandleReprRaw)
 		tmplInput.Benchmarks = append(tmplInput.Benchmarks, benchmark{
 			Path:                     gidlBenchmark.Name,
 			Name:                     benchmarkName(gidlBenchmark.Name),

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-package llcpp
+package cpp_wire
 
 import (
 	"fmt"
@@ -167,7 +167,7 @@ func (a *allocatorBuilder) visitTable(value ir.Record, decl *mixer.TableDecl, is
 
 	for _, field := range value.Fields {
 		if field.Key.IsUnknown() {
-			panic(fmt.Sprintf("table %s: unknown ordinal %d: LLCPP cannot construct tables with unknown fields",
+			panic(fmt.Sprintf("table %s: unknown ordinal %d: C++ wire cannot construct tables with unknown fields",
 				decl.Name(), field.Key.UnknownOrdinal))
 		}
 		fieldDecl := decl.Field(field.Key.Name)
@@ -194,7 +194,7 @@ func (a *allocatorBuilder) visitUnion(value ir.Record, decl *mixer.UnionDecl, is
 	if len(value.Fields) == 1 {
 		field := value.Fields[0]
 		if field.Key.IsUnknown() {
-			panic(fmt.Sprintf("union %s: unknown ordinal %d: LLCPP cannot construct unions with unknown fields",
+			panic(fmt.Sprintf("union %s: unknown ordinal %d: C++ wire cannot construct unions with unknown fields",
 				decl.Name(), field.Key.UnknownOrdinal))
 		}
 		fieldDecl := decl.Field(field.Key.Name)

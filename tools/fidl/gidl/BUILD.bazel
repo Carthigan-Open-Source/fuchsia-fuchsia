@@ -24,7 +24,7 @@ _CONFORMANCE_GOLDEN_ITEMS = [
     },
     {
         "extension": "cc",
-        "language": "llcpp",
+        "language": "cpp_wire",
     },
     {
         "extension": "py",

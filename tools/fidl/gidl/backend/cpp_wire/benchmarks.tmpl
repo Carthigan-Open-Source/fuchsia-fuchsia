@@ -82,6 +82,7 @@ bool BenchmarkEchoCallSync{{ .Name }}(perftest::RepeatState* state) {
 {{ end }}
 
 void RegisterTests() {
+  // TODO(https://fxbug.dev/585695384): Migrate Chromeperf metric prefix from LLCPP to CPPWire.
   {{ range .Benchmarks }}
   perftest::RegisterTest("LLCPP/Builder/{{ .Path }}/Steps", BenchmarkBuilder{{ .Name }});
   perftest::RegisterTest("LLCPP/Encode/{{ .Path }}/Steps", BenchmarkEncode{{ .Name }});

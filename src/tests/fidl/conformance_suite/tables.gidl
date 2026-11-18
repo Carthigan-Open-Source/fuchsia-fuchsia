@@ -1695,10 +1695,10 @@ decode_failure("TableKnownInlineHandleZeroHandlesInEnvelope") {
 }
 
 decode_failure("TableUnknownOutOfLineEnvelopeZeroBytesWithHandle") {
-    // TODO(https://fxbug.dev/579637828): Validate unknown envelope byte/handle count in cpp, hlcpp, and llcpp.
+    // TODO(https://fxbug.dev/579637828): Validate unknown envelope byte/handle count in cpp, hlcpp, and cpp_wire.
     // TODO(https://fxbug.dev/579582741): Validate unknown envelope byte/handle count in rust and rust_codec.
     // TODO(https://fxbug.dev/579582163): Validate unknown envelope byte/handle count in rust_next.
-    bindings_denylist = [cpp, hlcpp, llcpp, rust, rust_codec, rust_next],
+    bindings_denylist = [cpp, hlcpp, cpp_wire, rust, rust_codec, rust_next],
     handle_defs = {
         #0 = channel(),
     },
@@ -1717,10 +1717,10 @@ decode_failure("TableUnknownOutOfLineEnvelopeZeroBytesWithHandle") {
 }
 
 decode_failure("TableUnknownOutOfLineEnvelopeMoreHandlesThanFitInBytes") {
-    // TODO(https://fxbug.dev/579637828): Validate unknown envelope byte/handle count in cpp, hlcpp, and llcpp.
+    // TODO(https://fxbug.dev/579637828): Validate unknown envelope byte/handle count in cpp, hlcpp, and cpp_wire.
     // TODO(https://fxbug.dev/579582741): Validate unknown envelope byte/handle count in rust and rust_codec.
     // TODO(https://fxbug.dev/579582163): Validate unknown envelope byte/handle count in rust_next.
-    bindings_denylist = [cpp, hlcpp, llcpp, rust, rust_codec, rust_next],
+    bindings_denylist = [cpp, hlcpp, cpp_wire, rust, rust_codec, rust_next],
     handle_defs = {
         #0 = channel(),
         #1 = channel(),
@@ -1742,10 +1742,10 @@ decode_failure("TableUnknownOutOfLineEnvelopeMoreHandlesThanFitInBytes") {
 }
 
 decode_failure("TableUnknownInlineEnvelopeMoreThanOneHandle") {
-    // TODO(https://fxbug.dev/579637828): Validate unknown envelope byte/handle count in cpp, hlcpp, and llcpp.
+    // TODO(https://fxbug.dev/579637828): Validate unknown envelope byte/handle count in cpp, hlcpp, and cpp_wire.
     // TODO(https://fxbug.dev/579582741): Validate unknown envelope byte/handle count in rust and rust_codec.
     // TODO(https://fxbug.dev/579582163): Validate unknown envelope byte/handle count in rust_next.
-    bindings_denylist = [cpp, hlcpp, llcpp, rust, rust_codec, rust_next],
+    bindings_denylist = [cpp, hlcpp, cpp_wire, rust, rust_codec, rust_next],
     handle_defs = {
         #0 = channel(),
         #1 = channel(),

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-package llcpp
+package cpp_wire
 
 import (
 	"fmt"
@@ -239,7 +239,7 @@ func (b *equalityCheckBuilder) visitTable(actualExpr fidlExpr, expectedValue ir.
 	expectedFieldValues := map[string]ir.Value{}
 	for _, field := range expectedValue.Fields {
 		if field.Key.IsUnknown() {
-			panic("LLCPP does not support constructing unknown fields")
+			panic("C++ wire does not support constructing unknown fields")
 		}
 		expectedFieldValues[field.Key.Name] = field.Value
 	}
@@ -266,7 +266,7 @@ func (b *equalityCheckBuilder) visitUnion(actualExpr fidlExpr, expectedValue ir.
 	}
 	field := expectedValue.Fields[0]
 	if field.Key.IsUnknown() {
-		panic("LLCPP does not support constructing unknown fields")
+		panic("C++ wire does not support constructing unknown fields")
 	}
 	op := "."
 	presenceCheck := ""

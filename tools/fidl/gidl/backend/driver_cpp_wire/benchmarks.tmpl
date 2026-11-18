@@ -49,6 +49,7 @@ bool BenchmarkEchoCallSync{{ .Name }}(perftest::RepeatState* state) {
 {{- end -}}
 
 void RegisterTests() {
+  // TODO(https://fxbug.dev/585695384): Migrate Chromeperf metric prefix from DriverLLCPP to DriverCPPWire.
   {{ range .Benchmarks }}
   perftest::RegisterTest("DriverLLCPP/EchoCall/{{ .Path }}/Steps", BenchmarkEchoCall{{ .Name }});
   perftest::RegisterTest("DriverLLCPP/EchoCallSync/{{ .Path }}/Steps", BenchmarkEchoCallSync{{ .Name }});

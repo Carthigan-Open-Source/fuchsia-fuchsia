@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-package llcpp
+package cpp_wire
 
 import (
 	"fmt"
@@ -165,7 +165,7 @@ func (b *unownedBuilder) visitTable(value ir.Record, decl *mixer.TableDecl) stri
 
 	for _, field := range value.Fields {
 		if field.Key.IsUnknown() {
-			panic("LLCPP does not support constructing unknown fields")
+			panic("C++ wire does not support constructing unknown fields")
 		}
 		fieldDecl := decl.Field(field.Key.Name)
 		fieldVar := b.visit(field.Value, fieldDecl)
@@ -188,7 +188,7 @@ func (b *unownedBuilder) visitUnion(value ir.Record, decl *mixer.UnionDecl) stri
 
 	for _, field := range value.Fields {
 		if field.Key.IsUnknown() {
-			panic("LLCPP does not support constructing unknown fields")
+			panic("C++ wire does not support constructing unknown fields")
 		}
 		fieldDecl := decl.Field(field.Key.Name)
 		fieldVar := b.visit(field.Value, fieldDecl)
