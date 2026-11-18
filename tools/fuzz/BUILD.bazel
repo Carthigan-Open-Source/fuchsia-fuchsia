@@ -32,6 +32,7 @@ go_library(
         "//third_party/golibs:github.com/kr/fs",
         "//third_party/golibs:github.com/pkg/sftp",
         "//third_party/golibs:golang.org/x/crypto/ssh",
+        "//tools/lib/productbundle",
         "//tools/qemu",
     ],
 )
