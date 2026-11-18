@@ -50,7 +50,6 @@ struct FieldAttrAnalysis {
     is_brwlock: bool,
     guarded_by: Vec<Ident>,
     is_pinned: bool,
-    is_unpinned: bool,
     custom_class: Option<Type>,
     custom_flags: Option<syn::Expr>,
     is_untracked: bool,
@@ -178,7 +177,6 @@ fn parse_field_attributes(
         is_brwlock: false,
         guarded_by: Vec::new(),
         is_pinned: false,
-        is_unpinned: false,
         custom_class: None,
         custom_flags: None,
         is_untracked: false,
@@ -281,17 +279,6 @@ fn parse_field_attributes(
             false
         } else if attr.path().is_ident("pin") {
             analysis.is_pinned = true;
-            true
-        } else if attr.path().is_ident("ksync") {
-            if let syn::Meta::List(meta_list) = &attr.meta
-                && let Ok(ident) = meta_list.parse_args::<Ident>()
-                && ident == "unpinned"
-            {
-                // TODO(https://fxbug.dev/536051491): Remove this workaround once
-                // WavlTree/region-alloc support safe pin projection.
-                analysis.is_unpinned = true;
-                return false;
-            }
             true
         } else {
             true
@@ -1433,6 +1420,13 @@ fn generate_pinned_guard_struct(
 ///     `guard.as_mut().fields_mut().field` (which projects the field as `&T` rather than `&mut T`).
 ///     Mutating the field requires holding *all* guarding locks simultaneously and passing the
 ///     remaining lock guards or tokens to `guard.as_mut().field_mut(&mut other_guard, ...)`.
+/// - `#[pin]` on a `#[guarded_by(...)]` field: Structurally pins the guarded value. Its mutable
+///   accessors (`guard.as_mut().field_mut()` and single-lock `guard.as_mut().fields_mut().field`)
+///   project it as `Pin<&mut T>` rather than `&mut T`, so `!Unpin` values (e.g. `fbl::WavlTree`)
+///   can only be mutated through their pin-aware APIs and never moved or swapped out. These
+///   projections assume the `#[guarded]` struct itself is pinned: a struct with `#[pin]` guarded
+///   fields must be constructed in place with `pin_init!` (initializing the field with
+///   `kcell_init(...)` / `KCell::pin_init(...)`) and never by value.
 ///
 /// # Generated Code Example (Multi-Lock Field)
 ///
@@ -1550,13 +1544,6 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
         for field in fields.named.iter_mut() {
             let analysis = parse_field_attributes(field, &mut errors);
 
-            if analysis.is_unpinned && !is_wavltree_type(&field.ty) {
-                errors.push(syn::Error::new(
-                    field.ty.span(),
-                    "The #[ksync(unpinned)] attribute is only allowed on WavlTree fields",
-                ));
-            }
-
             if (analysis.is_mutex || analysis.is_brwlock) && !analysis.guarded_by.is_empty() {
                 errors.push(syn::Error::new(
                     field.ident.as_ref().unwrap().span(),
@@ -1659,7 +1646,7 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                     mutex_idents: analysis.guarded_by,
                     ty: field.ty.clone(),
                     vis: field.vis.clone(),
-                    project_as_pin: analysis.is_pinned && !analysis.is_unpinned,
+                    project_as_pin: analysis.is_pinned,
                     is_konce_cell,
                     konce_cell_inner_ty,
                 });
@@ -3254,10 +3241,6 @@ fn mentions_any_ident(tokens: &proc_macro2::TokenStream, idents: &[&Ident]) -> b
     })
 }
 
-fn is_wavltree_type(ty: &Type) -> bool {
-    is_type_named(ty, "WavlTree")
-}
-
 fn is_kmutex_type(ty: &Type) -> bool {
     is_type_named(ty, "KMutex")
 }
@@ -4438,5 +4421,58 @@ mod tests {
                     .contains("untracked singleton locks cannot specify lockdep flags"),
             "unexpected output: {untracked_with_flags}"
         );
+    }
+
+    #[test]
+    fn test_pinned_guarded_field_projects_as_pin() {
+        let output = guarded_impl(quote! {
+            struct PinnedTree {
+                #[mutex]
+                mu: KMutex<RawMutex>,
+                #[pin]
+                #[guarded_by(mu)]
+                tree: Tree,
+                #[guarded_by(mu)]
+                n: u32,
+            }
+        })
+        .to_string();
+        assert!(!output.contains("compile_error"), "unexpected output: {output}");
+        // The `#[pin]` field is only ever handed out mutably as `Pin<&mut Tree>`, both by its
+        // `_mut` accessor and in the `FieldsMut` projection.
+        assert!(
+            output.contains("fn tree_mut")
+                && output.contains("-> :: core :: pin :: Pin < & 'f mut Tree >"),
+            "unexpected output: {output}"
+        );
+        assert!(
+            output.contains("tree : :: core :: pin :: Pin < & 'b mut Tree >"),
+            "unexpected output: {output}"
+        );
+        assert!(!output.contains(": & 'b mut Tree"), "unexpected output: {output}");
+        assert!(!output.contains("-> & 'f mut Tree"), "unexpected output: {output}");
+        // Unpinned guarded fields are still projected as plain mutable references.
+        assert!(output.contains("n : & 'b mut u32"), "unexpected output: {output}");
+
+        // `#[ksync(unpinned)]` is no longer recognized: it is passed through untouched (and so
+        // rejected by rustc as an unknown attribute) and no longer opts the field out of pin
+        // projection.
+        let output = guarded_impl(quote! {
+            struct FormerlyUnpinned {
+                #[mutex]
+                mu: KMutex<RawMutex>,
+                #[pin]
+                #[ksync(unpinned)]
+                #[guarded_by(mu)]
+                tree: Tree,
+            }
+        })
+        .to_string();
+        assert!(output.contains("ksync (unpinned)"), "unexpected output: {output}");
+        assert!(
+            output.contains("tree : :: core :: pin :: Pin < & 'b mut Tree >"),
+            "unexpected output: {output}"
+        );
+        assert!(!output.contains(": & 'b mut Tree"), "unexpected output: {output}");
     }
 }

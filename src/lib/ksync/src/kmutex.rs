@@ -3642,4 +3642,80 @@ mod tests {
         lock!(let mut a1 = s1.mu.lock_adoptable());
         lock!(let _g2 = s2.mu.adopt(a1.as_mut()));
     }
+
+    /// A `!Unpin` value with a method that requires a pinned receiver.
+    #[pin_init::pin_data]
+    struct NotUnpin {
+        #[pin]
+        _pin: core::marker::PhantomPinned,
+        v: u32,
+    }
+
+    impl NotUnpin {
+        fn new(v: u32) -> impl pin_init::PinInit<Self> {
+            pin_init!(Self { _pin: core::marker::PhantomPinned, v })
+        }
+
+        fn bump(self: Pin<&mut Self>) {
+            *self.project().v += 1;
+        }
+    }
+
+    #[guarded]
+    struct PinnedGuardedStruct {
+        #[mutex]
+        mu: KMutex<RawMutex>,
+        #[pin]
+        #[guarded_by(mu)]
+        cell: NotUnpin,
+        #[guarded_by(mu)]
+        plain: u32,
+    }
+
+    /// The lock accessors of `#[pin]` guarded fields hand them out mutably only as `Pin<&mut T>`,
+    /// so `!Unpin` values can be mutated through pin-aware APIs entirely in safe code.
+    #[test]
+    #[forbid(unsafe_code)]
+    fn test_pinned_guarded_field_projects_as_pin() {
+        // Autoref-specialization probe: the inherent `is_unpin` (returning `true`) only applies
+        // when `T: Unpin`; otherwise the trait method (returning `false`) is selected.
+        struct Probe<T>(core::marker::PhantomData<T>);
+        trait NotUnpinProbe {
+            fn is_unpin(&self) -> bool {
+                false
+            }
+        }
+        impl<T> NotUnpinProbe for Probe<T> {}
+        impl<T: Unpin> Probe<T> {
+            fn is_unpin(&self) -> bool {
+                true
+            }
+        }
+        assert!(!Probe::<NotUnpin>(core::marker::PhantomData).is_unpin());
+        assert!(Probe::<u32>(core::marker::PhantomData).is_unpin());
+
+        stack_pin_init!(let s = pin_init!(PinnedGuardedStruct {
+            mu <- KMutex::init(),
+            cell <- crate::kcell_init(NotUnpin::new(1)),
+            plain: 10.into(),
+        }));
+
+        {
+            lock!(let mut guard = s.lock_mu());
+            let cell: Pin<&mut NotUnpin> = guard.as_mut().cell_mut();
+            cell.bump();
+            assert_eq!(guard.cell().v, 2);
+
+            let mut fields = guard.as_mut().fields_mut();
+            let _: &mut Pin<&mut NotUnpin> = &mut fields.cell;
+            fields.cell.as_mut().bump();
+            fields.cell.as_mut().bump();
+            *fields.plain += 1;
+        }
+
+        lock!(let guard = s.lock_mu());
+        assert_eq!(guard.cell().v, 4);
+        assert_eq!(guard.fields().cell.v, 4);
+        assert_eq!(*guard.plain(), 11);
+    }
 }
