@@ -11,23 +11,35 @@
 
 [package]
 edition = "2021"
-name = "utf8_iter"
-version = "1.0.4"
+rust-version = "1.83"
+name = "utf_types"
+version = "1.0.0"
 authors = ["Henri Sivonen <hsivonen@hsivonen.fi>"]
-description = "Iterator by char over potentially-invalid UTF-8 in &[u8]"
-homepage = "https://docs.rs/utf8_iter/"
-documentation = "https://docs.rs/utf8_iter/"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Types for UTF-8 and UTF-16 code units and code unit sequences"
+homepage = "https://docs.rs/utf_types/"
+documentation = "https://docs.rs/utf_types/"
 readme = "README.md"
 keywords = [
     "encoding",
     "UTF-8",
-    "unicode",
-    "iterator",
+    "Unicode",
+    "UTF-16",
 ]
 categories = [
     "text-processing",
-    "encoding",
     "internationalization",
 ]
 license = "Apache-2.0 OR MIT"
-repository = "https://github.com/hsivonen/utf8_iter"
+repository = "https://github.com/hsivonen/utf_types"
+
+[lib]
+name = "utf_types"
+path = "src/lib.rs"
+
+[dependencies]

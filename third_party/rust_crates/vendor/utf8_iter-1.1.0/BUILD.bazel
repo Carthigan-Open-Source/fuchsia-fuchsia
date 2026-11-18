@@ -22,7 +22,7 @@ package_info(
     name = "package_info",
     package_name = "utf8_iter",
     package_url = "https://github.com/hsivonen/utf8_iter",
-    package_version = "1.0.4",
+    package_version = "1.1.0",
 )
 
 license(
@@ -72,5 +72,8 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "1.0.4",
+    version = "1.1.0",
+    deps = [
+        "//third_party/rust_crates/vendor/utf_types-1.0.0:utf_types",
+    ],
 )
