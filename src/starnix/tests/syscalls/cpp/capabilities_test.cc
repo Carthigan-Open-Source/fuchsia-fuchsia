@@ -2650,6 +2650,21 @@ TEST_F(FilePrivilegeClearTest, ReappliedFileCapabilitiesClearedOnWrite) {
               SyscallFailsWithErrno(ENODATA));
 }
 
+// Verifies that zero-length writes do not clear S_ISUID, S_ISGID, or
+// security.capability.
+TEST_F(FilePrivilegeClearTest, ZeroByteWriteRetainsSuidSgidAndFileCapabilities) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([this]() {
+    SwitchToUser1();
+    ASSERT_THAT(write(fd_.get(), "", 0), SyscallSucceedsWithValue(0));
+    ASSERT_THAT(pwrite(fd_.get(), "", 0, 0), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  EXPECT_THAT(SuidSgidBits(), SyscallResultIsOk(static_cast<mode_t>(S_ISUID | S_ISGID)));
+  EXPECT_THAT(getxattr(test_file_.c_str(), "security.capability", nullptr, 0), SyscallSucceeds());
+}
+
 // From <https://man7.org/linux/man-pages/man7/capabilities.7.html>:
 //
 //   The file capability sets are stored in an extended attribute (see

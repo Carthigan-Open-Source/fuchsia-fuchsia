@@ -57,7 +57,7 @@ use starnix_uapi::{
     STATX_GID, STATX_INO, STATX_MTIME, STATX_NLINK, STATX_SIZE, STATX_UID, XATTR_USER_PREFIX,
     errno, error, fsverity_descriptor, gid_t, ino_t, statx, statx_timestamp, timespec, uapi, uid_t,
 };
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use syncio::zxio_node_attr_has_t;
 
@@ -98,6 +98,11 @@ pub struct FsNode {
 
     /// Flags for this node.
     flags: AtomicFsNodeFlags,
+
+    /// Copy of `info.mode` that can be read without taking the `info` lock. Every path that
+    /// changes `info.mode` must update it through `sync_cached_mode`. Used for lock-free file type
+    /// checks.
+    cached_mode: AtomicU32,
 
     /// The FsNodeOps for this FsNode.
     ///
@@ -1280,6 +1285,7 @@ impl FsNode {
         }
 
         let is_blk = info.mode.is_blk();
+        let cached_mode = AtomicU32::new(info.mode.bits());
         let fs_lockdep_type =
             fs.upgrade().map(|fs| fs.fs_lockdep_type()).unwrap_or(FsLockDepType::Normal);
         let info_lock = match fs_lockdep_type {
@@ -1300,6 +1306,7 @@ impl FsNode {
         Self {
             ino,
             flags: flags.into(),
+            cached_mode,
             ops,
             fs,
             info: info_lock,
@@ -2086,6 +2093,7 @@ impl FsNode {
 
         *info = new_info;
         self.update_has_no_privileges(&info);
+        self.sync_cached_mode(info.mode);
         Ok(())
     }
 
@@ -2194,29 +2202,44 @@ impl FsNode {
         });
     }
 
+    #[inline]
+    fn cached_file_mode(&self) -> FileMode {
+        FileMode::from_bits(self.cached_mode.load(Ordering::Relaxed))
+    }
+
+    /// Updates the lock-free copy of the mode. `update_info` and `update_attributes` call this
+    /// already; `FsNodeOps` that write `info` directly must call it with the new `info.mode`.
+    #[inline]
+    pub fn sync_cached_mode(&self, mode: FileMode) {
+        let bits = mode.bits();
+        if self.cached_mode.load(Ordering::Relaxed) != bits {
+            self.cached_mode.store(bits, Ordering::Relaxed);
+        }
+    }
+
     /// Whether this node is a regular file.
     pub fn is_reg(&self) -> bool {
-        self.info().mode.is_reg()
+        self.cached_file_mode().is_reg()
     }
 
     /// Whether this node is a directory.
     pub fn is_dir(&self) -> bool {
-        self.info().mode.is_dir()
+        self.cached_file_mode().is_dir()
     }
 
     /// Whether this node is a socket.
     pub fn is_sock(&self) -> bool {
-        self.info().mode.is_sock()
+        self.cached_file_mode().is_sock()
     }
 
     /// Whether this node is a FIFO.
     pub fn is_fifo(&self) -> bool {
-        self.info().mode.is_fifo()
+        self.cached_file_mode().is_fifo()
     }
 
     /// Whether this node is a symbolic link.
     pub fn is_lnk(&self) -> bool {
-        self.info().mode.is_lnk()
+        self.cached_file_mode().is_lnk()
     }
 
     pub fn dev(&self) -> DeviceId {
@@ -2500,6 +2523,7 @@ impl FsNode {
     ) -> Result<LockDepReadGuard<'_, FsNodeInfo>, Errno> {
         let info = self.ops().fetch_and_refresh_info(self, current_task, &self.info, flags)?;
         self.update_has_no_privileges(&info);
+        self.sync_cached_mode(info.mode);
         Ok(info)
     }
 
@@ -2510,6 +2534,7 @@ impl FsNode {
         let mut info = self.info.write();
         let result = mutator(&mut info);
         self.update_has_no_privileges(&info);
+        self.sync_cached_mode(info.mode);
         result
     }
 
@@ -2845,13 +2870,14 @@ mod tests {
     async fn node_info_is_reflected_in_stat() {
         spawn_kernel_and_run(async |current_task| {
             // Create a node.
-            let node = &current_task
+            let created = current_task
                 .fs()
                 .root()
                 .create_node(&current_task, "zero".into(), FileMode::IFCHR, DeviceId::ZERO)
-                .expect("create_node")
-                .entry
-                .node;
+                .expect("create_node");
+            let node = &created.entry.node;
+            assert!(!node.is_sock());
+            assert!(!node.is_reg());
             node.update_info(|info| {
                 info.mode = FileMode::IFSOCK;
                 info.size = 1;
@@ -2865,6 +2891,8 @@ mod tests {
                 info.time_modify = UtcInstant::from_nanos(3);
                 info.rdev = DeviceId::new(13, 13);
             });
+            assert!(node.is_sock());
+            assert!(!node.is_reg());
             let stat = node.stat(&current_task).expect("stat");
 
             assert_eq!(stat.st_mode, FileMode::IFSOCK.bits());
@@ -2881,6 +2909,11 @@ mod tests {
             assert_eq!(stat.st_mtime, 0);
             assert_eq!(stat.st_mtime_nsec, 3);
             assert_eq!(stat.st_rdev, DeviceId::new(13, 13).bits());
+
+            node.chmod(&current_task, &created.mount, FileMode::from_bits(0o755)).expect("chmod");
+            assert_eq!(node.cached_file_mode(), FileMode::IFSOCK | FileMode::from_bits(0o755));
+            assert!(node.is_sock());
+            assert!(!node.is_reg());
         })
         .await;
     }

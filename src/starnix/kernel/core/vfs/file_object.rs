@@ -2015,7 +2015,12 @@ impl FileObject {
     }
 
     /// Common wrapper work for `write`, `write_at`, and `splice_write`.
-    fn write_fn<W>(&self, current_task: &CurrentTask, write: W) -> Result<usize, Errno>
+    fn write_fn<W>(
+        &self,
+        current_task: &CurrentTask,
+        available: usize,
+        write: W,
+    ) -> Result<usize, Errno>
     where
         W: FnOnce() -> Result<usize, Errno>,
     {
@@ -2023,7 +2028,9 @@ impl FileObject {
             return error!(EBADF);
         }
         security::file_permission(current_task, self, security::PermissionFlags::WRITE)?;
-        self.node().clear_privilege_bits(current_task)?;
+        if available > 0 {
+            self.node().clear_privilege_bits(current_task)?;
+        }
         let bytes_written = write()?;
         self.node().update_ctime_mtime();
 
@@ -2058,7 +2065,7 @@ impl FileObject {
             if !self.ops().is_seekable() {
                 return error!(ESPIPE);
             }
-            self.write_fn(current_task, || {
+            self.write_fn(current_task, available, || {
                 if self.flags().contains(OpenFlags::APPEND) {
                     let _guard = self.node().append_lock.write(current_task)?;
                     // According to LTP test pwrite04:
@@ -2077,7 +2084,7 @@ impl FileObject {
                 }
             })
         } else {
-            self.write_fn(current_task, || {
+            self.write_fn(current_task, available, || {
                 if !self.ops().has_persistent_offsets() {
                     return write_common(0);
                 }
@@ -2576,19 +2583,34 @@ where
 
 #[cfg(test)]
 mod tests {
+    use crate::device::mem::{DevNull, mem_device_init, new_null_file};
     use crate::fs::tmpfs::TmpFs;
     use crate::task::CurrentTask;
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::*;
-    use crate::vfs::MountInfo;
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
-    use starnix_uapi::auth::FsCred;
+    use crate::vfs::fs_registry::FsRegistry;
+    use crate::vfs::memory_regular::MemoryRegularFile;
+    use crate::vfs::pipe::{new_pipe, register_pipe_fs};
+    use crate::vfs::{Anon, MountInfo, XattrOp};
+    use linux_uapi::{
+        VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, XATTR_NAME_CAPS, vfs_cap_data,
+        vfs_cap_data__bindgen_ty_1,
+    };
+    use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW, FsCred};
     use starnix_uapi::device_id::DeviceId;
+    use starnix_uapi::errno;
     use starnix_uapi::file_mode::FileMode;
     use starnix_uapi::open_flags::OpenFlags;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use zerocopy::{FromBytes, IntoBytes, LE, U64};
+
+    const MODE_REGULAR_UNPRIVILEGED: u32 = 0o644;
+    const MODE_REGULAR_EXECUTABLE: u32 = 0o755;
+    const MODE_REGULAR_SUID: u32 = 0o4755;
+    const MODE_CHAR_DEVICE: u32 = 0o666;
+    const TEST_PAYLOAD: &[u8] = b"hello";
 
     #[::fuchsia::test]
     async fn test_append_truncate_race() {
@@ -2662,6 +2684,203 @@ mod tests {
 
             let _ = write_thread().unwrap();
             let _ = truncate_thread().unwrap();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn zero_byte_write_does_not_strip_suid_killpriv() {
+        spawn_kernel_and_run(async |current_task| {
+            let mut creds = (*current_task.current_creds()).as_ref().clone();
+            creds.cap_effective &= !CAP_FSETID;
+            current_task.set_creds(creds);
+
+            let entry = current_task
+                .fs()
+                .root()
+                .create_node(
+                    &current_task,
+                    "suid_test".into(),
+                    FileMode::IFREG | FileMode::from_bits(MODE_REGULAR_SUID),
+                    DeviceId::NONE,
+                )
+                .expect("create_node")
+                .entry;
+            let file = entry.open_anonymous(&current_task, OpenFlags::RDWR).expect("open");
+
+            assert!(!file.node().has_no_privileges());
+            assert!(file.node().info().mode.contains(FileMode::ISUID));
+
+            let mut empty = VecInputBuffer::new(&[]);
+            let written = file.write(&current_task, &mut empty).expect("write 0");
+            assert_eq!(written, 0);
+            assert!(file.node().info().mode.contains(FileMode::ISUID));
+
+            let mut non_empty = VecInputBuffer::new(TEST_PAYLOAD);
+            let written = file.write(&current_task, &mut non_empty).expect("write data");
+            assert_eq!(written, TEST_PAYLOAD.len());
+            assert!(!file.node().info().mode.contains(FileMode::ISUID));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn chmod_suid_after_open_strips_on_write_killpriv() {
+        spawn_kernel_and_run(async |current_task| {
+            let entry = current_task
+                .fs()
+                .root()
+                .create_node(
+                    &current_task,
+                    "chmod_after_open".into(),
+                    FileMode::IFREG | FileMode::from_bits(MODE_REGULAR_UNPRIVILEGED),
+                    DeviceId::NONE,
+                )
+                .expect("create_node")
+                .entry;
+            let file = entry.open_anonymous(&current_task, OpenFlags::RDWR).expect("open");
+
+            assert!(file.node().has_no_privileges());
+            assert!(!file.node().info().mode.contains(FileMode::ISUID));
+
+            let mount = file.name.to_passive().mount;
+            file.node()
+                .chmod(&current_task, &mount, FileMode::from_bits(MODE_REGULAR_SUID))
+                .expect("chmod");
+            assert!(!file.node().has_no_privileges());
+            assert!(file.node().info().mode.contains(FileMode::ISUID));
+
+            let mut creds = (*current_task.current_creds()).as_ref().clone();
+            creds.cap_effective &= !CAP_FSETID;
+            current_task.set_creds(creds);
+
+            let mut payload = VecInputBuffer::new(TEST_PAYLOAD);
+            let written = file.write(&current_task, &mut payload).expect("write data");
+            assert_eq!(written, TEST_PAYLOAD.len());
+            assert!(!file.node().info().mode.contains(FileMode::ISUID));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn write_clears_file_capabilities_without_suid_killpriv() {
+        spawn_kernel_and_run(async |current_task| {
+            let entry = current_task
+                .fs()
+                .root()
+                .create_node(
+                    &current_task,
+                    "file_caps".into(),
+                    FileMode::IFREG | FileMode::from_bits(MODE_REGULAR_EXECUTABLE),
+                    DeviceId::NONE,
+                )
+                .expect("create_node")
+                .entry;
+            let file = entry.open_anonymous(&current_task, OpenFlags::RDWR).expect("open");
+
+            assert!(file.node().has_no_privileges());
+            assert!(!file.node().info().mode.contains(FileMode::ISUID));
+            assert!(!file.node().info().mode.contains(FileMode::ISGID));
+
+            let (permitted_low, permitted_high) = CAP_NET_RAW.as_abi_v3();
+            let cap_data = vfs_cap_data {
+                magic_etc: (VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE).to_le(),
+                data: [
+                    vfs_cap_data__bindgen_ty_1 { permitted: permitted_low.to_le(), inheritable: 0 },
+                    vfs_cap_data__bindgen_ty_1 {
+                        permitted: permitted_high.to_le(),
+                        inheritable: 0,
+                    },
+                ],
+            };
+            let mount = file.name.to_passive().mount;
+            let cap_xattr = XATTR_NAME_CAPS.to_bytes().into();
+            file.node()
+                .set_xattr(&current_task, &mount, cap_xattr, cap_data.as_bytes(), XattrOp::Create)
+                .expect("set_xattr");
+            assert!(!file.node().has_no_privileges());
+            assert!(
+                file.node()
+                    .get_xattr(
+                        &current_task,
+                        &mount,
+                        cap_xattr,
+                        std::mem::size_of::<vfs_cap_data>()
+                    )
+                    .is_ok()
+            );
+
+            let mut empty = VecInputBuffer::new(&[]);
+            let written = file.write(&current_task, &mut empty).expect("write 0");
+            assert_eq!(written, 0);
+            assert!(
+                file.node()
+                    .get_xattr(
+                        &current_task,
+                        &mount,
+                        cap_xattr,
+                        std::mem::size_of::<vfs_cap_data>()
+                    )
+                    .is_ok()
+            );
+
+            let mut payload = VecInputBuffer::new(TEST_PAYLOAD);
+            let written = file.write(&current_task, &mut payload).expect("write data");
+            assert_eq!(written, TEST_PAYLOAD.len());
+            assert_eq!(
+                file.node().get_xattr(
+                    &current_task,
+                    &mount,
+                    cap_xattr,
+                    std::mem::size_of::<vfs_cap_data>(),
+                ),
+                Err(errno!(ENODATA)),
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn non_regular_and_private_files_skip_killpriv_check() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            register_pipe_fs(kernel.expando.get::<FsRegistry>().as_ref());
+            mem_device_init(&kernel).expect("mem_device_init");
+
+            let (_pipe_out, pipe_in) = new_pipe(&current_task).expect("new_pipe");
+            assert!(pipe_in.node().has_no_privileges());
+
+            let anon_file =
+                Anon::new_file(&current_task, Box::new(DevNull), OpenFlags::RDWR, "[null]")
+                    .expect("new_file");
+            assert!(anon_file.node().has_no_privileges());
+
+            let private_anon_file = new_null_file(&current_task, OpenFlags::RDWR);
+            assert!(private_anon_file.node().has_no_privileges());
+
+            let private_regular_file = MemoryRegularFile::new_private_file_with_ops(
+                &current_task,
+                Box::new(DevNull),
+                0,
+                OpenFlags::RDWR,
+                "[private_reg]",
+            );
+            assert!(private_regular_file.node().is_reg());
+            assert!(private_regular_file.node().is_private());
+            assert!(private_regular_file.node().has_no_privileges());
+
+            let chr_node = current_task
+                .fs()
+                .root()
+                .create_node(
+                    &current_task,
+                    "null_chr".into(),
+                    FileMode::IFCHR | FileMode::from_bits(MODE_CHAR_DEVICE),
+                    DeviceId::NULL,
+                )
+                .expect("create_node");
+            let chr_file = chr_node.open(&current_task, OpenFlags::RDWR).expect("open chr");
+            assert!(chr_file.node().has_no_privileges());
         })
         .await;
     }
