@@ -201,6 +201,24 @@ impl SbcCodecInfo {
         self.0.maxbitpoolval()
     }
 
+    /// Returns the number of PCM frames encoded in each SBC frame (`block_count * sub_bands`),
+    /// or `None` if multiple block counts or sub-band counts are selected.
+    pub fn pcm_frames_per_encoded_frame(&self) -> Option<usize> {
+        let blocks = match self.block_count() {
+            SbcBlockCount::FOUR => 4,
+            SbcBlockCount::EIGHT => 8,
+            SbcBlockCount::TWELVE => 12,
+            SbcBlockCount::SIXTEEN => 16,
+            _ => return None,
+        };
+        let subbands = match self.sub_bands() {
+            SbcSubBands::FOUR => 4,
+            SbcSubBands::EIGHT => 8,
+            _ => return None,
+        };
+        Some(blocks * subbands)
+    }
+
     /// Returns the sampling frequency selected, in hz.
     /// Returns Error::OutOfRange if multiple frequencies are selected.
     pub fn sampling_frequency(&self) -> avdtp::Result<u32> {
@@ -702,6 +720,32 @@ mod tests {
         )
         .expect("Couldn't create sbc media codec info.");
         assert_matches!(sbc_codec_info.channel_count(), Ok(2));
+        // Multiple block counts selected -> None
+        assert_eq!(sbc_codec_info.pcm_frames_per_encoded_frame(), None);
+
+        let sbc_16_8 = SbcCodecInfo::new(
+            SbcSamplingFrequency::FREQ48000HZ,
+            SbcChannelMode::JOINT_STEREO,
+            SbcBlockCount::SIXTEEN,
+            SbcSubBands::EIGHT,
+            SbcAllocation::LOUDNESS,
+            2,
+            53,
+        )
+        .expect("sbc 16x8");
+        assert_eq!(sbc_16_8.pcm_frames_per_encoded_frame(), Some(128));
+
+        let sbc_8_4 = SbcCodecInfo::new(
+            SbcSamplingFrequency::FREQ48000HZ,
+            SbcChannelMode::MONO,
+            SbcBlockCount::EIGHT,
+            SbcSubBands::FOUR,
+            SbcAllocation::SNR,
+            2,
+            53,
+        )
+        .expect("sbc 8x4");
+        assert_eq!(sbc_8_4.pcm_frames_per_encoded_frame(), Some(32));
     }
 
     #[test]
