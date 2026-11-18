@@ -2870,13 +2870,25 @@
             ]
         },
         {
-            "name": "XattrTest/CapabilityXattrTest.Remove/Denied",
+            "name": "XattrTest/CapabilityXattrTest.Remove/capsetfcap_nosetattr",
+            "audit_expectations": [
+                "avc:  denied  { setattr } for name=\"proc_test_file_xxdNoz\" dev=\"tmpfs\" ino=21 scontext=test_u:test_r:test_xattr_capsetfcap_nosetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "XattrTest/CapabilityXattrTest.Remove/nocapsetfcap",
             "audit_expectations": [
                 "avc:  denied  { setfcap } for capability=31  scontext=test_u:test_r:test_xattr_nocapsetfcap_t:s0 tcontext=test_u:test_r:test_xattr_nocapsetfcap_t:s0 tclass=capability permissive=0"
             ]
         },
         {
-            "name": "XattrTest/CapabilityXattrTest.Set/Denied",
+            "name": "XattrTest/CapabilityXattrTest.Set/capsetfcap_nosetattr",
+            "audit_expectations": [
+                "avc:  denied  { setattr } for name=\"proc_test_file_mlyehg\" dev=\"tmpfs\" ino=18 scontext=test_u:test_r:test_xattr_capsetfcap_nosetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "XattrTest/CapabilityXattrTest.Set/nocapsetfcap",
             "audit_expectations": [
                 "avc:  denied  { setfcap } for capability=31  scontext=test_u:test_r:test_xattr_nocapsetfcap_t:s0 tcontext=test_u:test_r:test_xattr_nocapsetfcap_t:s0 tclass=capability permissive=0"
             ]

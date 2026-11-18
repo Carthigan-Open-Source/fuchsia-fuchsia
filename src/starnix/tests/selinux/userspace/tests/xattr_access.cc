@@ -411,34 +411,38 @@ vfs_cap_data MakeV2FileCaps(uint64_t permitted, bool effective) {
   return cap_data;
 }
 
-class CapabilityXattrTest : public ::testing::TestWithParam<bool> {};
+std::string MakeXattrTestContext(std::string_view domain) {
+  return MakeTestSecurityContext(std::string("test_xattr_") + std::string(domain) + "_t");
+}
 
-/// Setting `security.capability` succeeds when `capability { setfcap }` is allowed and fails with
-/// `EPERM` when denied, without requiring `capability { sys_admin }`.
+struct CapabilityXattrCase {
+  const char* domain;
+  ::testing::Matcher<int> expected;
+};
+
+class CapabilityXattrTest : public ::testing::TestWithParam<CapabilityXattrCase> {};
+
+/// Setting `security.capability` requires `capability { setfcap }` (`EPERM` if denied) and
+/// `file { setattr }` (`EACCES` if denied), without requiring `capability { sys_admin }`.
 TEST_P(CapabilityXattrTest, Set) {
-  bool allowed = GetParam();
+  const auto& test_case = GetParam();
   auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
   test_helper::ScopedTempFD file;
   auto enforcing = ScopedEnforcement::SetEnforcing();
   vfs_cap_data cap_data = MakeV2FileCaps(1ULL << CAP_NET_RAW, /*effective=*/true);
 
-  EXPECT_TRUE(RunSubprocessAs(allowed ? "test_u:test_r:test_xattr_capsetfcap_t:s0"
-                                      : "test_u:test_r:test_xattr_nocapsetfcap_t:s0",
-                              [&]() {
-                                int result = setxattr(file.name().c_str(), "security.capability",
-                                                      &cap_data, sizeof(cap_data), 0);
-                                if (allowed) {
-                                  EXPECT_THAT(result, SyscallSucceeds());
-                                } else {
-                                  EXPECT_THAT(result, SyscallFailsWithErrno(EPERM));
-                                }
-                              }));
+  EXPECT_TRUE(RunSubprocessAs(MakeXattrTestContext(test_case.domain), [&]() {
+    ASSERT_TRUE(test_helper::HasCapability(CAP_SETFCAP));
+    EXPECT_THAT(
+        setxattr(file.name().c_str(), "security.capability", &cap_data, sizeof(cap_data), 0),
+        test_case.expected);
+  }));
 }
 
-/// Removing `security.capability` succeeds when `capability { setfcap }` is allowed and fails with
-/// `EPERM` when denied, without requiring `capability { sys_admin }`.
+/// Removing `security.capability` requires `capability { setfcap }` (`EPERM` if denied) and
+/// `file { setattr }` (`EACCES` if denied), without requiring `capability { sys_admin }`.
 TEST_P(CapabilityXattrTest, Remove) {
-  bool allowed = GetParam();
+  const auto& test_case = GetParam();
   auto scoped_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kTestFileLabel);
   test_helper::ScopedTempFD file;
   vfs_cap_data cap_data = MakeV2FileCaps(1ULL << CAP_NET_RAW, /*effective=*/true);
@@ -446,22 +450,28 @@ TEST_P(CapabilityXattrTest, Remove) {
               SyscallSucceeds());
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
-  EXPECT_TRUE(RunSubprocessAs(allowed ? "test_u:test_r:test_xattr_capsetfcap_t:s0"
-                                      : "test_u:test_r:test_xattr_nocapsetfcap_t:s0",
-                              [&]() {
-                                int result =
-                                    removexattr(file.name().c_str(), "security.capability");
-                                if (allowed) {
-                                  EXPECT_THAT(result, SyscallSucceeds());
-                                } else {
-                                  EXPECT_THAT(result, SyscallFailsWithErrno(EPERM));
-                                }
-                              }));
+  EXPECT_TRUE(RunSubprocessAs(MakeXattrTestContext(test_case.domain), [&]() {
+    ASSERT_TRUE(test_helper::HasCapability(CAP_SETFCAP));
+    EXPECT_THAT(removexattr(file.name().c_str(), "security.capability"), test_case.expected);
+  }));
 }
 
-INSTANTIATE_TEST_SUITE_P(XattrTest, CapabilityXattrTest, ::testing::Bool(),
-                         [](const ::testing::TestParamInfo<bool>& info) {
-                           return info.param ? "Allowed" : "Denied";
+INSTANTIATE_TEST_SUITE_P(XattrTest, CapabilityXattrTest,
+                         ::testing::Values(
+                             CapabilityXattrCase{
+                                 .domain = "capsetfcap",
+                                 .expected = SyscallSucceeds(),
+                             },
+                             CapabilityXattrCase{
+                                 .domain = "nocapsetfcap",
+                                 .expected = SyscallFailsWithErrno(EPERM),
+                             },
+                             CapabilityXattrCase{
+                                 .domain = "capsetfcap_nosetattr",
+                                 .expected = SyscallFailsWithErrno(EACCES),
+                             }),
+                         [](const ::testing::TestParamInfo<CapabilityXattrCase>& info) {
+                           return info.param.domain;
                          });
 
 }  // namespace
