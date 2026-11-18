@@ -16,6 +16,7 @@ test_suite(
         "//src/storage/conformance:tests",
         "//src/storage/crypt/starnix:tests",
         "//src/storage/crypt/zxcrypt:tests",
+        "//src/storage/erofs:tests",
         "//src/storage/erofs/component:tests",
         "//src/storage/erofs/serializer:tests",
         "//src/storage/ext4/lib/parser:tests",
