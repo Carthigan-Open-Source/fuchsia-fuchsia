@@ -6,13 +6,13 @@
 
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load(
+    "@fuchsia_rules_common//components:component.bzl",
+    "fuchsia_component_common",
+)
+load(
     "@fuchsia_rules_common//components:component_manifest.bzl",
     "compile_component_manifest",
     "merge_component_manifests",
-)
-load(
-    "@fuchsia_rules_common//components:fuchsia_component_common.bzl",
-    "fuchsia_component_common",
 )
 load(
     "@fuchsia_rules_common//components:providers.bzl",

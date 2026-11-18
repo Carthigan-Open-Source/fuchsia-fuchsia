@@ -5,7 +5,7 @@
 """Macros for defining Fuchsia components in the Bazel SDK."""
 
 load(
-    "@fuchsia_rules_common//components:fuchsia_component_common.bzl",
+    "@fuchsia_rules_common//components:component.bzl",
     "fuchsia_component_common",
 )
 load(":fuchsia_component_manifest.bzl", "ensure_compiled_component_manifest")
