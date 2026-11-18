@@ -1601,8 +1601,16 @@ impl MemoryManagerState {
             return error!(EFAULT);
         }
 
+        if new_range_in_place.end > mm.mapping_context.max_address() {
+            return Ok(None);
+        }
+
         let original_range = original_range.clone();
         let original_mapping = mapping.clone();
+
+        // If `old_range.end < original_range.end`, `original_range` would have overlapped
+        // `old_range.end..new_range_in_place.end` above and returned `Ok(None)`.
+        debug_assert_eq!(old_range.end, original_range.end);
 
         // Compute the new length of the entire mapping once it has grown.
         let final_length = (original_range.end - original_range.start) + (new_length - old_length);
@@ -1610,11 +1618,13 @@ impl MemoryManagerState {
         match self.get_mapping_backing(&original_mapping) {
             MappingBacking::Memory(backing) => {
                 // Re-map the original range, which may include pages before the requested range.
-                Ok(Some(self.add_memory_mapping(
+                let memory_offset = backing.address_to_offset(original_range.start);
+                memory_offset.checked_add(final_length as u64).ok_or_else(|| errno!(EINVAL))?;
+                self.add_memory_mapping(
                     mm,
                     DesiredAddress::FixedOverwrite(original_range.start),
                     backing.memory().clone(),
-                    backing.address_to_offset(original_range.start),
+                    memory_offset,
                     final_length,
                     original_mapping.flags(),
                     false,
@@ -1622,28 +1632,30 @@ impl MemoryManagerState {
                     original_mapping.name().to_owned(),
                     original_mapping.mapping_mode(),
                     released_mappings,
-                )?))
+                )?;
             }
             MappingBacking::PrivateAnonymous => {
                 let growth_start = original_range.end;
                 let growth_length = new_length - old_length;
                 let final_end = (original_range.start + final_length)?;
-                // Map new pages to back the growth.
-                mm.mapping_context.map_in_user_vmar(
-                    SelectedAddress::FixedOverwrite(growth_start),
-                    &mm.mapping_context.private_anonymous.backing,
-                    growth_start.ptr() as u64,
-                    growth_length,
-                    original_mapping.flags(),
-                    false,
-                )?;
+                if original_mapping.mapping_mode() == MappingMode::Eager {
+                    // Map new pages to back the growth.
+                    mm.mapping_context.map_in_user_vmar(
+                        SelectedAddress::FixedOverwrite(growth_start),
+                        &mm.mapping_context.private_anonymous.backing,
+                        growth_start.ptr() as u64,
+                        growth_length,
+                        original_mapping.vmar_flags(),
+                        false,
+                    )?;
+                }
                 // Overwrite the mapping entry with the new larger size.
                 released_mappings.extend(
-                    self.mappings.insert(original_range.start..final_end, original_mapping.clone()),
+                    self.mappings.insert(original_range.start..final_end, original_mapping),
                 );
-                Ok(Some(original_range.start))
             }
         }
+        Ok(Some(old_addr))
     }
 
     /// Grows or shrinks the mapping while moving it to a new destination.

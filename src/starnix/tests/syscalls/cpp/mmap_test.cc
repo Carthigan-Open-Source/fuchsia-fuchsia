@@ -16,12 +16,15 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <ostream>
+#include <ranges>
 #include <string>
 #include <thread>
 #include <vector>
@@ -3608,6 +3611,232 @@ TEST(MmapTest, SplitPrivateReadAndWriteFileMappingIsolatedAcrossFork) {
     ASSERT_TRUE(helper.WaitForChildren());
     EXPECT_EQ(read_page[0], 'c');
     EXPECT_EQ(write_page[0], 'b');
+  }
+}
+
+TEST(MmapTest, MremapGrowInPlaceMergedPrivateAnonymousSubrange) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  // Use 8 MiB PROT_NONE outer guards so ASLR neighbors cannot interfere and so post-fork user-mode
+  // faults in libc/TLS do not batch-materialize `[page1, page3)` before `mremap` runs.
+  constexpr size_t kGuardSize = size_t{8} * 1024 * 1024;
+  const size_t reserved_size = (2 * kGuardSize) + (3 * page_size);
+
+  auto reserved = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, reserved_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  auto* page1 = static_cast<uint8_t*>(reserved.mapping()) + kGuardSize;
+  uint8_t* page2 = page1 + page_size;
+  uint8_t* page3 = page1 + (2 * page_size);
+  SAFE_SYSCALL(munmap(page1, 3 * page_size));
+
+  ASSERT_EQ(mmap(page1, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                 -1, 0),
+            page1)
+      << strerror(errno);
+  memset(page1, 0x11, page_size);
+
+  ASSERT_EQ(mmap(page2, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                 -1, 0),
+            page2)
+      << strerror(errno);
+  memset(page2, 0x22, page_size);
+
+  // Verify a forked child whose coalesced [page1, page3) VMA has not yet been faulted in grows
+  // `page2` in place and returns `page2` rather than `page1`.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_EQ(mremap(page2, page_size, 2 * page_size, MREMAP_MAYMOVE), page2) << strerror(errno);
+    volatile uint8_t* child_page1 = page1;
+    volatile uint8_t* child_page2 = page2;
+    volatile uint8_t* child_page3 = page3;
+    EXPECT_EQ(child_page1[0], 0x11);
+    EXPECT_EQ(child_page2[0], 0x22);
+    EXPECT_EQ(child_page3[0], 0x00);
+    child_page1[0] = 0x44;
+    child_page3[0] = 0x33;
+    EXPECT_EQ(child_page1[0], 0x44);
+    EXPECT_EQ(child_page3[0], 0x33);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  EXPECT_FALSE(IsMapped(reinterpret_cast<uintptr_t>(page3)));
+
+  // Grow `page2` from 1 page to 2 pages in place in the parent (eagerly mapped).
+  ASSERT_EQ(mremap(page2, page_size, 2 * page_size, MREMAP_MAYMOVE), page2) << strerror(errno);
+  EXPECT_EQ(page1[0], 0x11);
+  EXPECT_EQ(page2[0], 0x22);
+  EXPECT_EQ(page3[0], 0x00);
+  EXPECT_EQ(page3[page_size - 1], 0x00);
+  memset(page3, 0x33, page_size);
+
+  // Growing [page2, page4) to 3 pages must relocate because page 4 is inside the upper PROT_NONE
+  // guard, leaving `page1` mapped and intact while moving `page2` and `page3`.
+  auto* relocated =
+      static_cast<uint8_t*>(mremap(page2, 2 * page_size, 3 * page_size, MREMAP_MAYMOVE));
+  ASSERT_NE(relocated, MAP_FAILED) << strerror(errno);
+  auto cleanup_relocated = fit::defer([&] { SAFE_SYSCALL(munmap(relocated, 3 * page_size)); });
+  EXPECT_NE(relocated, page2);
+  EXPECT_NE(relocated, page1);
+
+  EXPECT_TRUE(IsMapped(reinterpret_cast<uintptr_t>(page1)));
+  EXPECT_FALSE(IsMapped(reinterpret_cast<uintptr_t>(page2)));
+  EXPECT_FALSE(IsMapped(reinterpret_cast<uintptr_t>(page3)));
+  EXPECT_EQ(page1[0], 0x11);
+  EXPECT_EQ(relocated[0], 0x22);
+  EXPECT_EQ(relocated[page_size], 0x33);
+  EXPECT_EQ(relocated[2 * page_size], 0x00);
+}
+
+TEST(MmapTest, MremapGrowInPlaceFileSubrange) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  for (bool is_shared : {true, false}) {
+    SCOPED_TRACE(is_shared ? "MAP_SHARED" : "MAP_PRIVATE");
+
+    test_helper::ScopedTempFD temp_file;
+    ASSERT_TRUE(temp_file);
+    std::string contents(page_size, 'a');
+    contents.append(page_size, 'b');
+    contents.append(page_size, 'c');
+    ASSERT_THAT(pwrite(temp_file.fd(), contents.data(), contents.size(), 0),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(contents.size())));
+
+    auto reserved = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, 5 * page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    auto* page1 = static_cast<char*>(reserved.mapping()) + page_size;
+    char* page2 = page1 + page_size;
+    SAFE_SYSCALL(munmap(page1, 3 * page_size));
+
+    if (is_shared) {
+      ASSERT_EQ(
+          mmap(page1, page_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, temp_file.fd(), 0),
+          page1)
+          << strerror(errno);
+      ASSERT_EQ(mmap(page2, page_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                     temp_file.fd(), static_cast<off_t>(page_size)),
+                page2)
+          << strerror(errno);
+    } else {
+      ASSERT_EQ(mmap(page1, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
+                     temp_file.fd(), 0),
+                page1)
+          << strerror(errno);
+      page1[0] = '1';
+      page2[0] = '2';
+    }
+
+    ASSERT_EQ(mremap(page2, page_size, 2 * page_size, MREMAP_MAYMOVE), page2) << strerror(errno);
+
+    EXPECT_EQ(page1[0], is_shared ? 'a' : '1');
+    EXPECT_EQ(page1[1], 'a');
+    EXPECT_EQ(page2[0], is_shared ? 'b' : '2');
+    EXPECT_EQ(page2[1], 'b');
+    EXPECT_EQ(page2[page_size], 'c');
+
+    volatile char* vpage2 = page2;
+    vpage2[page_size] = '3';
+    char file_byte = 0;
+    ASSERT_THAT(pread(temp_file.fd(), &file_byte, 1, static_cast<off_t>(2 * page_size)),
+                SyscallSucceedsWithValue(1));
+    EXPECT_EQ(file_byte, is_shared ? '3' : 'c');
+    EXPECT_EQ(vpage2[page_size], '3');
+  }
+}
+
+uintptr_t FindHighestMappablePage(size_t page_size) {
+  auto in_address_space = [page_size](uintptr_t addr) {
+    if (msync(reinterpret_cast<void*>(addr), page_size, MS_ASYNC) == 0) {
+      return true;
+    }
+    void* mapped = mmap(reinterpret_cast<void*>(addr), page_size, PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (mapped != MAP_FAILED) {
+      SAFE_SYSCALL(munmap(mapped, page_size));
+      return true;
+    }
+    return errno == EEXIST;
+  };
+
+  // Pages from the stack up to the top of the address space are mappable, and none are above it.
+  int stack_var = 0;
+  auto pages = std::views::iota(reinterpret_cast<uintptr_t>(&stack_var) / page_size,
+                                std::numeric_limits<uintptr_t>::max() / page_size);
+  auto first_unmappable = std::ranges::partition_point(
+      pages, [&](uintptr_t page) { return in_address_space(page * page_size); });
+  return (*first_unmappable - 1) * page_size;
+}
+
+TEST(MmapTest, MremapGrowAtTopOfAddressSpace) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  const uintptr_t top_addr = FindHighestMappablePage(page_size);
+  ASSERT_NE(top_addr + page_size, uintptr_t{0});
+  void* top_page = reinterpret_cast<void*>(top_addr);
+
+  // Confirm the page immediately above `top_addr` is outside the user address space.
+  // Starnix arch32 reports EINVAL from the underlying VMAR bounds check, while Linux and 64-bit
+  // Starnix report ENOMEM.
+  ASSERT_EQ(mmap(reinterpret_cast<void*>(top_addr + page_size), page_size, PROT_NONE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0),
+            MAP_FAILED);
+  EXPECT_THAT(errno, testing::AnyOf(ENOMEM, EINVAL));
+
+  for (bool is_file : {false, true}) {
+    SCOPED_TRACE(is_file ? "MAP_SHARED file" : "MAP_PRIVATE | MAP_ANONYMOUS");
+
+    std::optional<test_helper::ScopedTempFD> temp_file;
+    int fd = -1;
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+    if (is_file) {
+      temp_file.emplace();
+      ASSERT_TRUE(*temp_file);
+      std::string contents(page_size, 'a');
+      contents.append(page_size, 'b');
+      ASSERT_THAT(pwrite(temp_file->fd(), contents.data(), contents.size(), 0),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(contents.size())));
+      fd = temp_file->fd();
+      flags = MAP_SHARED | MAP_FIXED_NOREPLACE;
+    }
+
+    void* mapped = mmap(top_page, page_size, PROT_READ | PROT_WRITE, flags, fd, 0);
+    if (!is_file && mapped == MAP_FAILED && errno == EEXIST) {
+      GTEST_SKIP() << "The highest mappable page is already mapped (e.g. stack ASLR offset 0).";
+    }
+    ASSERT_EQ(mapped, top_page) << strerror(errno);
+    auto cleanup_top = fit::defer([&] { SAFE_SYSCALL(munmap(top_page, page_size)); });
+
+    auto* bytes = static_cast<char*>(mapped);
+    if (!is_file) {
+      memset(bytes, 'a', page_size);
+    }
+
+    // Without MREMAP_MAYMOVE, expanding past the top of the address space must fail with ENOMEM
+    // and leave the original mapping intact.
+    EXPECT_EQ(mremap(top_page, page_size, 2 * page_size, 0), MAP_FAILED);
+    EXPECT_EQ(errno, ENOMEM);
+    EXPECT_TRUE(IsMapped(top_addr));
+    EXPECT_EQ(bytes[0], 'a');
+
+    // With MREMAP_MAYMOVE, expanding past the top of the address space must relocate instead of
+    // failing.
+    auto* relocated =
+        static_cast<char*>(mremap(top_page, page_size, 2 * page_size, MREMAP_MAYMOVE));
+    ASSERT_NE(relocated, MAP_FAILED) << strerror(errno);
+    cleanup_top.cancel();
+    auto cleanup_relocated = fit::defer([&] { SAFE_SYSCALL(munmap(relocated, 2 * page_size)); });
+    EXPECT_NE(relocated, top_page);
+    EXPECT_FALSE(IsMapped(top_addr));
+
+    EXPECT_EQ(relocated[0], 'a');
+    EXPECT_EQ(relocated[page_size - 1], 'a');
+    EXPECT_EQ(relocated[page_size], is_file ? 'b' : '\0');
+    EXPECT_EQ(relocated[(2 * page_size) - 1], is_file ? 'b' : '\0');
+
+    if (is_file) {
+      volatile char* vrelocated = relocated;
+      vrelocated[page_size] = 'c';
+      char file_byte = 0;
+      ASSERT_THAT(pread(temp_file->fd(), &file_byte, 1, static_cast<off_t>(page_size)),
+                  SyscallSucceedsWithValue(1));
+      EXPECT_EQ(file_byte, 'c');
+    }
   }
 }
 
