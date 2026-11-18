@@ -1054,6 +1054,7 @@ zx::result<> DeviceManager::ConfigureUicPowerMode() {
   if (zx_status_t status = controller_.WaitWithTimeout(
           wait_for_completion, zx::usec(kDeviceInitTimeoutUs), timeout_message);
       status != ZX_OK) {
+    controller_.DumpErrorRegisters();
     return zx::error(status);
   }
   // Clear 'Power Mode completion status'
@@ -1067,6 +1068,7 @@ zx::result<> DeviceManager::ConfigureUicPowerMode() {
   if (power_mode_status != HostControllerStatusReg::PowerModeStatus::kPowerLocal) {
     fdf::error("Failed to change power mode: power_mode_status = 0x{:x}",
                static_cast<uint32_t>(power_mode_status));
+    controller_.DumpErrorRegisters();
     return zx::error(ZX_ERR_BAD_STATE);
   }
 
