@@ -149,7 +149,6 @@ _ALLOWED_PACKAGES = {
     "src/lib/fuchsia-fs": True,
     "src/lib/fuchsia-hyper": True,
     "src/lib/fuchsia-lockfile": True,
-    "src/lib/fuchsia-rcu": True,
     "src/lib/fuchsia-rcu-collections": True,
     "src/lib/fuchsia-rseq": True,
     "src/lib/fuchsia-runtime": True,
