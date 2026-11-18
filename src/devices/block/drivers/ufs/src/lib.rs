@@ -160,13 +160,13 @@ use fidl_fuchsia_storage_block::BlockRequestStream;
 use fuchsia_async as fasync;
 use fuchsia_component::server::{ServiceFs, ServiceObj};
 use fuchsia_inspect::Inspector;
-use fuchsia_sync::Mutex;
 use futures::future::{FusedFuture, join_all};
 use futures::{FutureExt, StreamExt, TryStreamExt, select};
 use log::{debug, error, info, warn};
 use mmio::Mmio;
 use mmio::region::MmioRegion;
 use mmio::vmo::{VmoMapping, VmoMemory};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::mem::take;
@@ -1350,7 +1350,7 @@ driver_register!(Suspendable<UfsDriver>);
 #[derive(Default)]
 struct InterruptWorkers {
     /// Interrupt handles and worker thread join handles.
-    inner: Mutex<InterruptWorkersInner>,
+    inner: Cell<InterruptWorkersInner>,
     /// Set by [`InterruptWorkers::take_and_destroy`] to signal worker threads to exit cleanly.
     stop_requested: Arc<AtomicBool>,
     /// Interrupt gate stopped by [`InterruptWorkers::take_and_destroy`] so the parked interrupt
@@ -1374,7 +1374,7 @@ impl InterruptWorkers {
         if let Some(interrupt_gate) = &self.interrupt_gate {
             interrupt_gate.stop();
         }
-        let mut inner = self.inner.lock();
+        let mut inner = self.inner.take();
         for irq in inner.interrupts.drain(..) {
             if let Err(status) = irq.destroy() {
                 warn!(status:%; "Failed to destroy UFS interrupt on stop");
@@ -1457,7 +1457,7 @@ where
             DriverError::from(zx::Status::NO_RESOURCES)
         })?;
     Ok(InterruptWorkers {
-        inner: Mutex::new(InterruptWorkersInner {
+        inner: Cell::new(InterruptWorkersInner {
             interrupts: vec![irq_for_stop],
             threads: vec![handle],
         }),
@@ -1568,6 +1568,7 @@ mod tests {
     use crate::transfer_request_processor::DataTransfer;
     use crate::uic::UicCommandOpcode;
     use fidl::endpoints::create_proxy_and_stream;
+    use fuchsia_sync::Mutex;
     use futures::channel::oneshot;
     use mmio::{ReadableRegister, Register, WritableRegister};
     use std::sync::mpsc as sync_mpsc;
