@@ -4,6 +4,11 @@
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["magma.json"],
+    visibility = ["//src/graphics/lib/magma/include/virtio:__pkg__"],
+)
+
 # GN's action() sets `script` and `args` directly instead of running a shell `cmd`.
 # @bazel2gn:raw_attribute:script = "magma_h_gen.py"
 # @bazel2gn:raw_attribute:args = [ rebase_path("magma.json", root_build_dir), rebase_path("$target_gen_dir/magma.h", root_build_dir) ]
