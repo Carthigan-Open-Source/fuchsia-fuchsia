@@ -5,7 +5,7 @@
 //! Implements fuchsia.posix.socket.Provider and fuchsia.posix.socket.raw.Provider.
 
 use anyhow::{Context as _, Error};
-use fidl::endpoints::{ClientEnd, ProtocolMarker, Proxy as _};
+use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker, ProtocolMarker, Proxy as _};
 use fidl_fuchsia_net::{self as fnet, MarkDomain};
 use fidl_fuchsia_posix as fposix;
 use fidl_fuchsia_posix_socket::{
@@ -119,17 +119,47 @@ where
     }
 }
 
+pub(crate) trait ProtocolConnector<M: ProtocolMarker>: Send + Sync {
+    fn connect(&self) -> Result<M::Proxy, Error>;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NamespaceConnector;
+
+impl<M: DiscoverableProtocolMarker> ProtocolConnector<M> for NamespaceConnector {
+    fn connect(&self) -> Result<M::Proxy, Error> {
+        connect_to_protocol::<M>()
+            .with_context(|| format!("Failed to connect to {}", M::PROTOCOL_NAME))
+    }
+}
+
 #[derive(Inspect, Clone)]
-pub(crate) struct SocketProvider {
+pub(crate) struct SocketProvider<C = NamespaceConnector> {
     marks: Arc<Mutex<IValue<crate::SocketMarks>>>,
 
     #[inspect(forward)]
     metrics: Arc<Mutex<IValue<SocketProviderInspect>>>,
+
+    connect_inner_provider: C,
 }
 
 impl SocketProvider {
     pub(crate) fn new(mark: Arc<Mutex<IValue<crate::SocketMarks>>>) -> Self {
-        Self { marks: mark, metrics: Default::default() }
+        Self {
+            marks: mark,
+            metrics: Default::default(),
+            connect_inner_provider: NamespaceConnector,
+        }
+    }
+}
+
+impl<C: ProtocolConnector<fposix_socket::ProviderMarker>> SocketProvider<C> {
+    #[cfg(test)]
+    pub(crate) fn new_with_connector(
+        marks: Arc<Mutex<IValue<crate::SocketMarks>>>,
+        connect_inner_provider: C,
+    ) -> Self {
+        Self { marks, metrics: Default::default(), connect_inner_provider }
     }
 
     /// Run an instance of fuchsia.posix.socket.Provider.
@@ -137,8 +167,7 @@ impl SocketProvider {
         &self,
         stream: fposix_socket::ProviderRequestStream,
     ) -> Result<(), Error> {
-        let inner_provider = connect_to_protocol::<fposix_socket::ProviderMarker>()
-            .context("Failed to connect to inner server")?;
+        let inner_provider = self.connect_inner_provider.connect()?;
         stream
             .map(|result| result.context("failed request"))
             .try_for_each(|request| async {
@@ -290,14 +319,15 @@ impl SocketProvider {
             })
             .await
     }
+}
 
+impl<C: ProtocolConnector<fposix_socket_raw::ProviderMarker>> SocketProvider<C> {
     /// Run an instance of fuchsia.posix.socket.raw.Provider.
     pub(crate) async fn run_raw(
         &self,
         stream: fposix_socket_raw::ProviderRequestStream,
     ) -> Result<(), Error> {
-        let inner_provider = connect_to_protocol::<fposix_socket_raw::ProviderMarker>()
-            .context("Failed to connect to inner server")?;
+        let inner_provider = self.connect_inner_provider.connect()?;
         stream
             .map(|result| result.context("failed request"))
             .try_for_each(|request| async {

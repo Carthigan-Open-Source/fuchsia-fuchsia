@@ -45,9 +45,9 @@ impl WatcherState {
     }
 }
 
-/// Continuously watches network properties from
+/// Continuously watches the system default network's properties from
 /// `fuchsia.net.policy.properties.Networks`.
-pub(crate) async fn watch_properties(proxy: Arc<SocketProxy>) {
+pub(crate) async fn watch_default_network_properties(proxy: Arc<SocketProxy>) {
     let networks_proxy = match fuchsia_component::client::connect_to_protocol::<
         fnp_properties::NetworksMarker,
     >() {

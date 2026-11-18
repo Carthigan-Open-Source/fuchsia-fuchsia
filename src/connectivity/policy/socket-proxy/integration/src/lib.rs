@@ -9,6 +9,7 @@ use assert_matches::assert_matches;
 use fidl::endpoints::create_endpoints;
 use fidl_fuchsia_net::{self as fnet, MarkDomain};
 use fidl_fuchsia_net_policy_properties as fnp_properties;
+use fidl_fuchsia_net_policy_socketproxy as fnp_socketproxy;
 use fidl_fuchsia_posix as fposix;
 use fidl_fuchsia_posix_socket::{self as fposix_socket, OptionalUint32};
 use fidl_fuchsia_posix_socket_raw as fposix_socket_raw;
@@ -594,6 +595,9 @@ impl TestRealm {
                 Route::new()
                     .capability(Capability::protocol::<fposix_socket::ProviderMarker>())
                     .capability(Capability::protocol::<fposix_socket_raw::ProviderMarker>())
+                    .capability(Capability::protocol::<
+                        fnp_socketproxy::SocketProviderConnectorMarker,
+                    >())
                     .from(&socket_proxy)
                     .to(Ref::parent()),
             )
@@ -716,4 +720,59 @@ async fn integration() -> Result<(), Error> {
     .await?;
 
     Ok(())
+}
+
+#[fuchsia::test]
+async fn socket_provider_connector() {
+    let test_realm = TestRealm::new().await.expect("create test realm");
+    let connector: fnp_socketproxy::SocketProviderConnectorProxy =
+        test_realm.connect_to_protocol().expect("connect SocketProviderConnector");
+
+    let connect_provider = |network_token: Option<fnp_properties::NetworkToken>| {
+        let (provider, server_end) =
+            fidl::endpoints::create_proxy::<fposix_socket::ProviderMarker>();
+        connector
+            .connect(
+                fnp_socketproxy::SocketProviderOptions { network_token, ..Default::default() },
+                server_end,
+            )
+            .expect("connect provider");
+        provider
+    };
+
+    let get_mark = |provider: &fposix_socket::ProviderProxy| {
+        let provider = provider.clone();
+        async move {
+            let socket = provider
+                .stream_socket(
+                    fposix_socket::Domain::Ipv4,
+                    fposix_socket::StreamSocketProtocol::Tcp,
+                )
+                .await
+                .expect("stream_socket fidl")
+                .expect("stream_socket")
+                .into_proxy();
+            socket.get_mark(MarkDomain::Mark1).await.expect("get_mark fidl").expect("get_mark")
+        }
+    };
+
+    // Passing a NetworkToken is not supported yet and closes the provider channel with
+    // NOT_SUPPORTED.
+    let (token_handle, _token_peer): (_, zx::EventPair) = zx::EventPair::create();
+    let token_provider =
+        connect_provider(Some(fnp_properties::NetworkToken { value: token_handle }));
+    assert_matches!(
+        token_provider.take_event_stream().next().await,
+        Some(Err(fidl::Error::ClientChannelClosed { epitaph, .. }))
+            if epitaph == fidl::Status::NOT_SUPPORTED
+    );
+
+    // Omitting a NetworkToken follows the default network's socket marks, including when no
+    // default network is active.
+    let default_provider = connect_provider(None);
+    assert_eq!(get_mark(&default_provider).await, OptionalUint32::Unset(fposix_socket::Empty));
+    test_realm.mock_netcfg.set_default_mark(Some(100)).await;
+    assert_eq!(get_mark(&default_provider).await, OptionalUint32::Value(100));
+    test_realm.mock_netcfg.set_default_mark(None).await;
+    assert_eq!(get_mark(&default_provider).await, OptionalUint32::Unset(fposix_socket::Empty));
 }
