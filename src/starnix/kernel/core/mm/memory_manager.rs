@@ -144,6 +144,13 @@ pub unsafe fn zxio_maybe_faultable_copy_impl(
     count: usize,
     ret_dest: bool,
 ) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let faultable_addr = if ret_dest { dest as usize } else { src as usize };
+    if faultable_addr < RESTRICTED_ASPACE_BASE {
+        return false;
+    }
     // SAFETY: Only one of `src`/`dest` may be an address in user/restricted-mode by to our own
     // SAFETY guarantee.
     let ret = unsafe { usercopy().raw_hermetic_copy(dest, src, count, ret_dest) };

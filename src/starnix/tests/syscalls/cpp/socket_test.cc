@@ -1641,13 +1641,14 @@ class SocketFault : public FaultTest,
 };
 
 // Test sending a packet from invalid memory.
-TEST_P(SocketFault, Write) {
-  EXPECT_EQ(write(send_fd_.get(), faulting_ptr_, kFaultingSize_), -1);
-  EXPECT_EQ(errno, EFAULT);
+TEST_P(SocketFault, WriteFromInvalidAddressFails) {
+  for (void* ptr : {faulting_ptr_, reinterpret_cast<void*>(0x1000)}) {
+    EXPECT_THAT(write(send_fd_.get(), ptr, kFaultingSize_), SyscallFailsWithErrno(EFAULT));
+  }
 }
 
 // Test receiving a packet to invalid memory.
-TEST_P(SocketFault, Read) {
+TEST_P(SocketFault, ReadIntoInvalidAddressFails) {
   // First send a valid message that we can read.
   //
   // We send an ICMP message since this test is generic over UDP/TCP/ICMP.
@@ -1656,22 +1657,24 @@ TEST_P(SocketFault, Read) {
   constexpr icmphdr kSendIcmp = {
       .type = ICMP_ECHO,
   };
-  ASSERT_EQ(write(send_fd_.get(), &kSendIcmp, sizeof(kSendIcmp)),
-            static_cast<ssize_t>(sizeof(kSendIcmp)));
-
-  pollfd p = {
-      .fd = recv_fd_.get(),
-      .events = POLLIN,
-  };
-  ASSERT_EQ(poll(&p, 1, -1), 1);
-  ASSERT_EQ(p.revents, POLLIN);
-
   static_assert(kFaultingSize_ >= sizeof(kSendIcmp));
-  EXPECT_EQ(read(recv_fd_.get(), faulting_ptr_, sizeof(kSendIcmp)), -1);
-  EXPECT_EQ(errno, EFAULT);
+
+  for (void* ptr : {faulting_ptr_, reinterpret_cast<void*>(0x1000)}) {
+    ASSERT_EQ(write(send_fd_.get(), &kSendIcmp, sizeof(kSendIcmp)),
+              static_cast<ssize_t>(sizeof(kSendIcmp)));
+
+    pollfd p = {
+        .fd = recv_fd_.get(),
+        .events = POLLIN,
+    };
+    ASSERT_EQ(poll(&p, 1, -1), 1);
+    ASSERT_EQ(p.revents, POLLIN);
+
+    EXPECT_THAT(read(recv_fd_.get(), ptr, sizeof(kSendIcmp)), SyscallFailsWithErrno(EFAULT));
+  }
 }
 
-TEST_P(SocketFault, ReadV) {
+TEST_P(SocketFault, ReadVIntoInvalidAddressFails) {
   // First send a valid message that we can read.
   //
   // We send an ICMP message since this test is generic over UDP/TCP/ICMP.
@@ -1732,7 +1735,7 @@ TEST_P(SocketFault, ReadV) {
   }
 }
 
-TEST_P(SocketFault, WriteV) {
+TEST_P(SocketFault, WriteVFromInvalidAddressFails) {
   icmphdr kSendIcmp = {
       .type = ICMP_ECHO,
   };
