@@ -167,21 +167,21 @@ impl<'a> Device<'a> {
             self.print_extended_capabilities(f)?;
         }
 
-        if self.args.print_config {
+        if self.args.print_config || self.args.print_extended_config {
+            let bytes = if self.args.print_extended_config {
+                &self.device.config[..]
+            } else {
+                &self.device.config
+                    [..std::cmp::min(BASE_CONFIG_SIZE as usize, self.device.config.len())]
+            };
             write!(
                 f,
                 "{}",
-                Hexdumper {
-                    bytes: &self.device.config
-                        [..std::cmp::min(BASE_CONFIG_SIZE as usize, self.device.config.len())],
-                    show_header: true,
-                    show_ascii: false,
-                    offset: None
-                }
+                Hexdumper { bytes, show_header: true, show_ascii: false, offset: None }
             )?;
         }
 
-        if self.args.verbose || self.args.print_config {
+        if self.args.verbose || self.args.print_config || self.args.print_extended_config {
             writeln!(f)?;
         }
 
@@ -200,6 +200,7 @@ impl<'a> fmt::Display for Device<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use argh::FromArgs;
     use fidl_fuchsia_hardware_pci::Bdf;
 
     fn args() -> Args {
@@ -208,6 +209,7 @@ mod tests {
             verbose: true,
             quiet: true,
             print_config: false,
+            print_extended_config: false,
             print_numeric: true,
             only_print_numeric: false,
             command: None,
@@ -309,5 +311,25 @@ mod tests {
             "\tCapabilities: [0x100] Advanced Error Reporting\n\
              \tCapabilities: [0x200] Alternative Routing-ID Interpretation (ARI)\n\n"
         );
+    }
+
+    #[test]
+    fn test_print_config_base_vs_extended() {
+        let mut config = vec![0u8; 4096];
+        put32(&mut config, 0x100, 0x1122_3344);
+        put32(&mut config, 0xffc, 0xefbe_adde);
+        let snapshot = device(config, [0; 6]);
+
+        let base_args = Args::from_args(&["lspci"], &["-x"]).unwrap();
+        let base_out = format!("{}", Device::new(&snapshot, &None, &base_args).unwrap());
+        assert!(base_out.contains("  0000: "));
+        assert!(base_out.contains("  00f0: "));
+        assert!(!base_out.contains("  0100: "));
+
+        let ext_args = Args::from_args(&["lspci"], &["-X"]).unwrap();
+        let ext_out = format!("{}", Device::new(&snapshot, &None, &ext_args).unwrap());
+        assert!(ext_out.contains("  00f0: "));
+        assert!(ext_out.contains("  0100: 44 33 22 11 "));
+        assert!(ext_out.contains("  0ff0: 00 00 00 00 00 00 00 00  00 00 00 00 de ad be ef "));
     }
 }
