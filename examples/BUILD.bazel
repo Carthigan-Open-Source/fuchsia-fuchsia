@@ -16,6 +16,7 @@ test_suite(
         "//examples/components/dynamic:tests_test",
         "//examples/components/echo/cpp:tests",
         "//examples/components/echo/rust:tests",
+        "//examples/components/realm_builder:tests",
         "//examples/components/routing/integration_tests/cpp:tests",
         "//examples/components/routing/integration_tests/rust:tests",
         "//examples/components/runner/colocated:tests",
