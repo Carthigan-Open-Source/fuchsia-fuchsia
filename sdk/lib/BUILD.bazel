@@ -53,6 +53,7 @@ test_suite(
         "//sdk/lib/driver/mmio/testing/rust:tests",
         "//sdk/lib/driver/mock-mmio/rust:unittests",
         "//sdk/lib/driver/pci/cpp/tests",
+        "//sdk/lib/driver/platform-device/rust:tests",
         "//sdk/lib/driver/resource-vote/rust:tests",
         "//sdk/lib/driver/resource/rust:tests",
         "//sdk/lib/fdio/tests/getaddrinfo:getaddrinfo_tests",
