@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_TESTS_BENCHMARKS_FIDL_LLCPP_ENCODE_BENCHMARK_UTIL_H_
-#define SRC_TESTS_BENCHMARKS_FIDL_LLCPP_ENCODE_BENCHMARK_UTIL_H_
+#ifndef SRC_TESTS_BENCHMARKS_FIDL_CPP_WIRE_ENCODE_BENCHMARK_UTIL_H_
+#define SRC_TESTS_BENCHMARKS_FIDL_CPP_WIRE_ENCODE_BENCHMARK_UTIL_H_
 
 #include <lib/fidl/cpp/wire/arena.h>
 #include <lib/fidl/cpp/wire/message.h>
@@ -16,7 +16,7 @@
 
 #include <perftest/perftest.h>
 
-namespace llcpp_benchmarks {
+namespace cpp_wire_benchmarks {
 
 template <typename BuilderFunc>
 bool EncodeBenchmark(perftest::RepeatState* state, BuilderFunc builder) {
@@ -50,6 +50,6 @@ bool EncodeBenchmark(perftest::RepeatState* state, BuilderFunc builder) {
   return true;
 }
 
-}  // namespace llcpp_benchmarks
+}  // namespace cpp_wire_benchmarks
 
-#endif  // SRC_TESTS_BENCHMARKS_FIDL_LLCPP_ENCODE_BENCHMARK_UTIL_H_
+#endif  // SRC_TESTS_BENCHMARKS_FIDL_CPP_WIRE_ENCODE_BENCHMARK_UTIL_H_

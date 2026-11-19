@@ -83,7 +83,7 @@ fx_packaged_binary(
     name = "bin_packaged",
     testonly = True,
     binary = ":bin",
-    binary_name = "llcpp_fidl_microbenchmarks",
+    binary_name = "cpp_wire_fidl_microbenchmarks",
     visibility = ["//visibility:private"],
 )
 
@@ -105,7 +105,7 @@ fx_component(
 )
 
 fx_package(
-    name = "fidl_microbenchmarks_llcpp",
+    name = "fidl_microbenchmarks_cpp_wire",
     testonly = True,
     components = [":benchmark"],
     visibility = ["//src/tests/benchmarks:__subpackages__"],

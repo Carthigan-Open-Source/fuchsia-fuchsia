@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_TESTS_BENCHMARKS_FIDL_DRIVER_LLCPP_ECHO_CALL_SYNC_BENCHMARK_UTIL_H_
-#define SRC_TESTS_BENCHMARKS_FIDL_DRIVER_LLCPP_ECHO_CALL_SYNC_BENCHMARK_UTIL_H_
+#ifndef SRC_TESTS_BENCHMARKS_FIDL_DRIVER_CPP_WIRE_ECHO_CALL_SYNC_BENCHMARK_UTIL_H_
+#define SRC_TESTS_BENCHMARKS_FIDL_DRIVER_CPP_WIRE_ECHO_CALL_SYNC_BENCHMARK_UTIL_H_
 
 #include <lib/async/cpp/task.h>
 #include <lib/fdf/cpp/dispatcher.h>
@@ -100,4 +100,4 @@ bool EchoCallSyncBenchmark(perftest::RepeatState* state, BuilderFunc builder) {
 
 }  // namespace driver_benchmarks
 
-#endif  // SRC_TESTS_BENCHMARKS_FIDL_DRIVER_LLCPP_ECHO_CALL_SYNC_BENCHMARK_UTIL_H_
+#endif  // SRC_TESTS_BENCHMARKS_FIDL_DRIVER_CPP_WIRE_ECHO_CALL_SYNC_BENCHMARK_UTIL_H_

@@ -4,6 +4,6 @@
 {
     include: [ "//src/tests/benchmarks/fidl/meta/benchmark.shard.cml" ],
     program: {
-        binary: "bin/llcpp_fidl_microbenchmarks",
+        binary: "bin/cpp_wire_fidl_microbenchmarks",
     },
 }

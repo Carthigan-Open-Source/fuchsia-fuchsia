@@ -105,7 +105,7 @@ fx_cc_library(
         ":__subpackages__",
         "//sdk/lib/fidl_driver/tests:__subpackages__",
         "//src/tests/benchmarks/fidl/driver_cpp:__pkg__",
-        "//src/tests/benchmarks/fidl/driver_llcpp:__pkg__",
+        "//src/tests/benchmarks/fidl/driver_cpp_wire:__pkg__",
     ],
     deps = [
         "//sdk/lib/async-loop:async-loop-cpp",

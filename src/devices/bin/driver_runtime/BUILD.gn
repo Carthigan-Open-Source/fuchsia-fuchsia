@@ -108,7 +108,7 @@ if (is_fuchsia) {
       "./*",
       "//sdk/lib/fidl_driver/tests/*",
       "//src/tests/benchmarks/fidl/driver_cpp:*",
-      "//src/tests/benchmarks/fidl/driver_llcpp:*",
+      "//src/tests/benchmarks/fidl/driver_cpp_wire:*",
     ]
     public_deps = [
       "//sdk/lib/async-loop:async-loop-cpp",

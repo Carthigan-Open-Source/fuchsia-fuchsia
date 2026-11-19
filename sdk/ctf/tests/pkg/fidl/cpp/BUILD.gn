@@ -96,10 +96,10 @@ if (is_fuchsia) {
       ":*",
       "//src/lib/fidl/llcpp/tests/conformance:*",
       "//src/tests/benchmarks/fidl/cpp:*",
+      "//src/tests/benchmarks/fidl/cpp_wire:*",
       "//src/tests/benchmarks/fidl/driver_cpp:*",
-      "//src/tests/benchmarks/fidl/driver_llcpp:*",
+      "//src/tests/benchmarks/fidl/driver_cpp_wire:*",
       "//src/tests/benchmarks/fidl/hlcpp:*",
-      "//src/tests/benchmarks/fidl/llcpp:*",
     ]
     public_deps = [ "//zircon/system/ulib/zx" ]
   }

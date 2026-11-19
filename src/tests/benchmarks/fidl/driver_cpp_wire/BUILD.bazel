@@ -84,12 +84,12 @@ fx_packaged_binary(
     name = "bin_packaged",
     testonly = True,
     binary = ":bin",
-    binary_name = "driver_llcpp_fidl_microbenchmarks",
+    binary_name = "driver_cpp_wire_fidl_microbenchmarks",
     visibility = ["//visibility:private"],
 )
 
 fx_package(
-    name = "driver_llcpp",
+    name = "driver_cpp_wire",
     testonly = True,
     resources = [":bin_packaged"],
     visibility = ["//src/tests/benchmarks:__subpackages__"],
@@ -113,7 +113,7 @@ fx_component(
 )
 
 fx_package(
-    name = "fidl_microbenchmarks_driver_llcpp",
+    name = "fidl_microbenchmarks_driver_cpp_wire",
     testonly = True,
     components = [":benchmark"],
     visibility = ["//src/tests/benchmarks:__subpackages__"],

@@ -8,10 +8,10 @@ import("//build/testing/perf/test.gni")
 _tests = [
   "cpp",
   "driver_cpp",
-  "driver_llcpp",
+  "driver_cpp_wire",
   "hlcpp",
   "libfidl",
-  "llcpp",
+  "cpp_wire",
   "reference",
   "rust",
 ]

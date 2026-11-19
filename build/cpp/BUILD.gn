@@ -309,11 +309,11 @@ config("fidl-wire-deprecated-mutable-tables") {
 
     #------------------
     #------------------
-    "//src/tests/benchmarks/fidl/driver_llcpp:*",
+    "//src/tests/benchmarks/fidl/driver_cpp_wire:*",
 
     #------------------
     #------------------
-    "//src/tests/benchmarks/fidl/llcpp:*",
+    "//src/tests/benchmarks/fidl/cpp_wire:*",
 
     #------------------
     #------------------

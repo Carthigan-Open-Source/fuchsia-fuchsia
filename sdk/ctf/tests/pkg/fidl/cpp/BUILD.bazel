@@ -70,10 +70,10 @@ fx_cc_library(
     visibility = [
         "//src/lib/fidl/llcpp/tests/conformance:__pkg__",
         "//src/tests/benchmarks/fidl/cpp:__pkg__",
+        "//src/tests/benchmarks/fidl/cpp_wire:__pkg__",
         "//src/tests/benchmarks/fidl/driver_cpp:__pkg__",
-        "//src/tests/benchmarks/fidl/driver_llcpp:__pkg__",
+        "//src/tests/benchmarks/fidl/driver_cpp_wire:__pkg__",
         "//src/tests/benchmarks/fidl/hlcpp:__pkg__",
-        "//src/tests/benchmarks/fidl/llcpp:__pkg__",
     ],
     deps = ["//zircon/system/ulib/zx"],
     alwayslink = True,

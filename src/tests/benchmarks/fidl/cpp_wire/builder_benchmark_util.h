@@ -2,10 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_TESTS_BENCHMARKS_FIDL_LLCPP_BUILDER_BENCHMARK_UTIL_H_
-#define SRC_TESTS_BENCHMARKS_FIDL_LLCPP_BUILDER_BENCHMARK_UTIL_H_
+#ifndef SRC_TESTS_BENCHMARKS_FIDL_CPP_WIRE_BUILDER_BENCHMARK_UTIL_H_
+#define SRC_TESTS_BENCHMARKS_FIDL_CPP_WIRE_BUILDER_BENCHMARK_UTIL_H_
 
-namespace llcpp_benchmarks {
+namespace cpp_wire_benchmarks {
 
 template <typename BuilderFunc, typename SetupFunc>
 bool BuilderBenchmark(perftest::RepeatState* state, BuilderFunc builder, SetupFunc setup) {
@@ -28,6 +28,6 @@ bool BuilderBenchmark(perftest::RepeatState* state, BuilderFunc builder, SetupFu
   return true;
 }
 
-}  // namespace llcpp_benchmarks
+}  // namespace cpp_wire_benchmarks
 
-#endif  // SRC_TESTS_BENCHMARKS_FIDL_LLCPP_BUILDER_BENCHMARK_UTIL_H_
+#endif  // SRC_TESTS_BENCHMARKS_FIDL_CPP_WIRE_BUILDER_BENCHMARK_UTIL_H_
