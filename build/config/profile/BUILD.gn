@@ -155,7 +155,7 @@ group("runtime-deps") {
 
 variant("coverage") {
   # Note: In-tree Bazel coverage matches GN's ../../<path> contract via
-  # use_default_build_flags-gated 8-entry -fcoverage-prefix-map in
+  # use_default_build_flags-gated 11-entry -fcoverage-prefix-map in
   # toolchain_utils.bzl in C/C++ compiles.
   configs = [ ":variant-libprefix" ]
 

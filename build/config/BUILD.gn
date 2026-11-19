@@ -349,6 +349,12 @@ config("toolchain_version_stamp") {
 # LINT.ThenChange(BUILD.bazel:toolchain_version_stamp)
 
 # LINT.IfChange(relative_paths)
+
+# GN compiles natively from $BUILD_DIR (two levels below $FUCHSIA_DIR), so it
+# already emits ../../<path> with DW_AT_comp_dir=".". Bazel's matching
+# BUILD.bazel:relative_paths adds compile-only -fdebug-prefix-map and
+# -fmacro-prefix-map=./= flags to match this ../../<path> contract for C, C++,
+# and assembly.
 compiler_config("relative_paths") {
   if (is_gcc) {
     # Relativize paths without leaking the build output directory in debug info.

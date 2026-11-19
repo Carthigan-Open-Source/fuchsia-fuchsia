@@ -128,8 +128,9 @@ filegroup(
         # Build tests for libraries that support next-generation FIDL bindings for Rust.
         "//src/lib/fidl/rust_next:tests",
         "//tools/fidl/fidlgen_rust_next/benchmark:bin",
-        # Build-time out-of-tree DWARF and .rodata path verification.
-        "//build/bazel/debug_symbols/tests:verify_oot_debug_binaries_from_fuchsia",
+        # Build-time DWARF, .rodata, and source path remapping verification.
+        "//build/bazel/debug_symbols/tests:verify_fuchsia_debug_binaries",
+        "//build/bazel/debug_symbols/tests:verify_host_and_oot_debug_binaries_from_fuchsia",
     ],
     # This target is only intended to be built in Fuchsia configurations.
     # Individual test groups can use a transition to build targets in host

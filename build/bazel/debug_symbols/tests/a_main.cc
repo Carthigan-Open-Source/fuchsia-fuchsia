@@ -10,11 +10,19 @@
 #include "build/bazel/debug_symbols/tests/a_library.h"
 #include "build/bazel/debug_symbols/tests/generated_header.h"
 
+// Defined in a_asm.S and a_raw_asm.s. main() calls them so that the linker
+// pulls in both assembly objects, whose DWARF CUs check_debug_binaries.py
+// verifies.
+extern "C" void a_asm_func();
+extern "C" void a_raw_asm_func();
+
 int main() {
   char buffer[16] = "Hello world!";
   for (char& ch : buffer) {
     ch = static_cast<char>(::toupper(static_cast<unsigned char>(ch)));
   }
+  a_asm_func();
+  a_raw_asm_func();
   std::vector<int> values = {
       a_function(),
       a_header_offset(static_cast<unsigned char>(buffer[1])),

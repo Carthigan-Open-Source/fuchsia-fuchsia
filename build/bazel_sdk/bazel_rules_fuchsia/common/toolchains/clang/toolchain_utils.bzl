@@ -237,7 +237,7 @@ def compute_clang_features(
         ],
     )
 
-    # LINT.IfChange(coverage)
+    # LINT.IfChange(in_tree_clang_prefix_map)
     # The list of "-fcoverage-prefix-map={FROM}={TO}" flags below ensures that
     # the source file paths embedded in coverage sections within instrumented
     # binaries respect the GN-based convention of using a "../../" prefix for
@@ -248,16 +248,15 @@ def compute_clang_features(
     # Note that the following flags are matched in reverse order by Clang (the
     # last matching entry wins), so specific guard prefixes must appear after
     # the "" catch-all entry.
-    # TODO(https://fxbug.dev/582745291): On `@platforms//os:fuchsia` targets,
-    # `//build/config:relative_paths` still appends `-ffile-prefix-map==../../`
-    # after toolchain features (shadowing the five guard entries below) until
-    # the follow-up CL switches `relative_paths` to `-fdebug-prefix-map=`.
     _IN_TREE_COVERAGE_PREFIX_MAP_FLAGS = [
         "-fcoverage-prefix-map={}={}".format(old, new)
         for old, new in (
             ("", "../../"),  # Fallback: prepend "../../" to checkout-relative paths.
             (".", "."),  # Preserve "." (-ffile-compilation-dir=.) instead of "../../.".
             ("./", "../../"),  # Strip "./" (from -iquote .) so "./foo" -> "../../foo".
+            ("./bazel-out/", "bazel-out/"),  # Guard -iquote . ./bazel-out/ lookups.
+            ("./external/", "external/"),  # Guard -iquote . ./external/ lookups.
+            ("./fuchsia_build_generated/", "fuchsia_build_generated/"),  # Guard -iquote . GN-bridged lookups.
             ("../", "../"),  # Avoid doubling "../" on already-relative parent paths.
             ("bazel-out/", "bazel-out/"),  # Keep generated outputs unprefixed.
             ("external/", "external/"),  # Keep external repository files unprefixed.
@@ -265,7 +264,13 @@ def compute_clang_features(
             ("/", "/"),  # Keep absolute sysroot/toolchain paths unchanged.
         )
     ]
+    # LINT.ThenChange(
+    #   //build/beads/scripts/normalize_clang_args.py:in_tree_clang_prefix_map,
+    #   //build/beads/scripts/normalize_clang_args_test.py:in_tree_clang_prefix_map,
+    #   //build/config/BUILD.bazel:in_tree_clang_prefix_map,
+    # )
 
+    # LINT.IfChange(coverage)
     coverage_feature = feature(
         name = "coverage",
         enabled = "coverage" in enabled_features,

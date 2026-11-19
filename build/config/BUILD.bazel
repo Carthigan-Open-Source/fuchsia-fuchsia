@@ -13,7 +13,6 @@ load(
     "enable_frame_pointers",
     "experimental_cxx_version",
     "rustc_version_string",
-    "source_root_from_build_dir",
     "stack_clash_protection",
     "time_trace",
     "use_ccache",
@@ -37,15 +36,44 @@ load(":dwarf_version.bzl", "dwarf_version_build_flags")
 
 package(default_applicable_licenses = ["//:license"])
 
-# The source root relative to the Ninja build directory, with a trailing
-# separator (e.g. "../../").
-_source_root_prefix = source_root_from_build_dir.removesuffix("/") + "/"
+# LINT.IfChange(in_tree_clang_prefix_map)
+# The list of "-fdebug-prefix-map={FROM}={TO}" flags below ensures that the
+# source file paths embedded in DWARF debug sections within compiled binaries
+# respect the GN-based convention of using a "../../" prefix for checked-in
+# source files. By default, Bazel actions run relative to the execroot and
+# would embed a source path like "src/foo/lib.cc" instead of
+# "../../src/foo/lib.cc".
+#
+# Note that the following flags are matched in reverse order by Clang (the last
+# matching entry wins), so specific guard prefixes must appear after the ""
+# catch-all entry.
+_IN_TREE_DEBUG_PREFIX_MAP_FLAGS = [
+    "-fdebug-prefix-map={}={}".format(old, new)
+    for old, new in (
+        ("", "../../"),  # Fallback: prepend "../../" to checkout-relative paths.
+        (".", "."),  # Preserve "." (-ffile-compilation-dir=.) instead of "../../.".
+        ("./", "../../"),  # Strip "./" (from -iquote .) so "./foo" -> "../../foo".
+        ("./bazel-out/", "bazel-out/"),  # Guard -iquote . ./bazel-out/ lookups.
+        ("./external/", "external/"),  # Guard -iquote . ./external/ lookups.
+        ("./fuchsia_build_generated/", "fuchsia_build_generated/"),  # Guard -iquote . GN-bridged lookups.
+        ("../", "../"),  # Avoid doubling "../" on already-relative parent paths.
+        ("bazel-out/", "bazel-out/"),  # Keep generated outputs unprefixed.
+        ("external/", "external/"),  # Keep external repository files unprefixed.
+        ("fuchsia_build_generated/", "fuchsia_build_generated/"),  # Keep GN-bridged files.
+        ("/", "/"),  # Keep absolute sysroot/toolchain paths unchanged.
+    )
+]
+# LINT.ThenChange(
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:in_tree_clang_prefix_map,
+#   //build/beads/scripts/normalize_clang_args.py:in_tree_clang_prefix_map,
+#   //build/beads/scripts/normalize_clang_args_test.py:in_tree_clang_prefix_map,
+# )
 
 # LINT.IfChange(relative_paths)
 # NOTE: This assumes is_gcc=false && is_pecoff=false in Bazel.
-compiler_build_flags(
+build_flags(
     name = "relative_paths",
-    c_family_flags = [
+    cflags = [
         # Make builds independent of the absolute file path. -ffile-prefix-map= can
         # be used to the same effect, but it requires putting the absolute path to
         # the build directory in the compile command, thus making it dependent on
@@ -63,26 +91,17 @@ compiler_build_flags(
         # `relative_path` in the debugging information, so this should actually be
         # superfluous for purposes of the debugging information.
         "-no-canonical-prefixes",
-    ] + select({
-        # Bazel runs the compiler in its execroot, whose layout mirrors the
-        # source tree, while GN runs it in the Ninja build directory. Make the
-        # paths embedded in Fuchsia binaries (debug info, __FILE__, coverage
-        # mappings) relative to the Ninja build directory, as in GN, so that
-        # symbolizers and debuggers, which resolve them against the Ninja build
-        # directory (see `build_dir` in .symbol-index.json), find the sources,
-        # and so that Bazel-built and GN-built binaries are consistent.
-        #
-        # With multiple prefix maps, the last matching one wins. The result is:
-        #   "sdk/lib/foo.cc"  -> "../../sdk/lib/foo.cc"  (empty prefix)
-        #   "."               -> "."                      (compilation dir)
-        #   "./sdk/lib"       -> "../../sdk/lib"          (include directories)
-        "@platforms//os:fuchsia": [
-            "-ffile-prefix-map=={}".format(_source_root_prefix),
-            "-ffile-prefix-map=.=.",
-            "-ffile-prefix-map=./={}".format(_source_root_prefix),
-        ],
-        "//conditions:default": [],
-    }),
+
+        # Strip the leading "./" added when Clang resolves quoted headers via
+        # @rules_cc's `-iquote .` so header and main-file `__FILE__` strings
+        # both expand to `<path>` (fuchsia_logging::StripDots strips "../" but
+        # not "./") without prefixing bazel-out/ or external/ with "../../".
+        "-fmacro-prefix-map=./=",
+    ] + _IN_TREE_DEBUG_PREFIX_MAP_FLAGS,
+    ldflags = [
+        "-ffile-compilation-dir=.",
+        "-no-canonical-prefixes",
+    ],
     # `-Zremap-cwd-prefix` ensures that absolute paths do not leak into
     # outputs for universal reproducibility while keeping the command line
     # free of absolute paths for remote caching benefit.

@@ -272,21 +272,6 @@ generated_file("gn_build_variables_for_bazel") {
 
   # LINT.ThenChange(//build/rust/config.gni)
 
-  # The path to the source root, relative to the Ninja build directory (e.g.
-  # "../.."). Used to make paths embedded by the Bazel C/C++ compiler (debug
-  # info, __FILE__, coverage mappings) match those of the GN build, which runs
-  # the compiler in the Ninja build directory. See
-  # //build/config:relative_paths.
-  declaration = "//build/config/BUILDCONFIG.gn"
-  contents += [
-    {
-      name = "source_root_from_build_dir"
-      value = rebase_path("//", root_build_dir)
-      type = "string"
-      location = declaration
-    },
-  ]
-
   declaration = "//build/config/compilation_modes.gni"
   import(declaration)
 

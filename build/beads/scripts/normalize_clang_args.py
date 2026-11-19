@@ -183,16 +183,17 @@ _PREFIX_MAP_OPTIONS = {
     "--remap-path-prefix",
 }
 
+# LINT.IfChange(in_tree_clang_prefix_map)
 # Expected (FROM, TO) path-remapping pairs injected only on in-tree Bazel Clang
 # compile and assemble actions so execroot-relative paths ("src/foo/lib.cc")
 # match GN's build-dir-relative "../../<path>" DWARF and coverage conventions
 # (which GN gets implicitly by running two directory levels below $FUCHSIA_DIR
 # without prefix-map flags):
 # - `-fdebug-prefix-map` comes from `_IN_TREE_DEBUG_PREFIX_MAP_FLAGS` in
-#   `//build/config/BUILD.bazel` (`relative_paths`).
+#   `//build/config/BUILD.bazel` (`in_tree_clang_prefix_map`).
 # - `-fcoverage-prefix-map` comes from `_IN_TREE_COVERAGE_PREFIX_MAP_FLAGS` in
 #   `//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl`
-#   (`coverage`).
+#   (`in_tree_clang_prefix_map`).
 # Stripping this exact canonical set during Bazel-vs-GN command comparison
 # avoids false-positive flag diffs while still surfacing unexpected remap flags
 # (or any remap flags mistakenly passed on link actions).
@@ -200,6 +201,12 @@ _CANONICAL_BAZEL_CLANG_PREFIX_MAP_PAIRS = (
     ("", "../../"),  # Fallback: prepend "../../" to checkout-relative paths.
     (".", "."),  # Preserve "." (-ffile-compilation-dir=.) instead of "../../.".
     ("./", "../../"),  # Strip "./" (from -iquote .) so "./foo" -> "../../foo".
+    ("./bazel-out/", "bazel-out/"),  # Guard -iquote . ./bazel-out/ lookups.
+    ("./external/", "external/"),  # Guard -iquote . ./external/ lookups.
+    (
+        "./fuchsia_build_generated/",
+        "fuchsia_build_generated/",
+    ),  # Guard -iquote . GN-bridged lookups.
     ("../", "../"),  # Avoid doubling "../" on already-relative parent paths.
     ("bazel-out/", "bazel-out/"),  # Keep generated outputs unprefixed.
     ("external/", "external/"),  # Keep external repository files unprefixed.
@@ -209,13 +216,27 @@ _CANONICAL_BAZEL_CLANG_PREFIX_MAP_PAIRS = (
     ),  # Keep GN-bridged files.
     ("/", "/"),  # Keep absolute sysroot/toolchain paths unchanged.
 )
+# LINT.ThenChange(
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:in_tree_clang_prefix_map,
+#   //build/beads/scripts/normalize_clang_args_test.py:in_tree_clang_prefix_map,
+#   //build/config/BUILD.bazel:in_tree_clang_prefix_map,
+# )
 
-# Full `-fdebug-prefix-map=<old>=<new>` and `-fcoverage-prefix-map=<old>=<new>`
-# flag strings derived from `_CANONICAL_BAZEL_CLANG_PREFIX_MAP_PAIRS`.
+# Canonical `-fmacro-prefix-map` flag from `//build/config:relative_paths`
+# stripping `-iquote .`'s leading `./` from header `__FILE__` expansions.
+_CANONICAL_BAZEL_CLANG_MACRO_PREFIX_MAP_FLAG = "-fmacro-prefix-map=./="
+
+# Full `-fdebug-prefix-map=<old>=<new>`, `-fcoverage-prefix-map=<old>=<new>`,
+# and `-fmacro-prefix-map=./=` flag strings stripped on Bazel non-link actions.
 _CANONICAL_BAZEL_CLANG_PREFIX_MAP_FLAGS = frozenset(
-    f"{opt}={old}={new}"
-    for opt in ("-fdebug-prefix-map", "-fcoverage-prefix-map")
-    for old, new in _CANONICAL_BAZEL_CLANG_PREFIX_MAP_PAIRS
+    [
+        *(
+            f"{opt}={old}={new}"
+            for opt in ("-fdebug-prefix-map", "-fcoverage-prefix-map")
+            for old, new in _CANONICAL_BAZEL_CLANG_PREFIX_MAP_PAIRS
+        ),
+        _CANONICAL_BAZEL_CLANG_MACRO_PREFIX_MAP_FLAG,
+    ]
 )
 
 
@@ -458,6 +479,7 @@ def normalize_clang_cmd(
         "-Xclang": "-Xclang=",
         "-mllvm": "-mllvm=",
         "-fdebug-prefix-map": "-fdebug-prefix-map=",
+        "-fmacro-prefix-map": "-fmacro-prefix-map=",
         "-fcoverage-prefix-map": "-fcoverage-prefix-map=",
     }
 

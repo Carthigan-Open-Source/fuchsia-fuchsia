@@ -26,10 +26,16 @@ import elf
 # Workspace-relative directory of the test fixtures verified in this package.
 _TEST_PKG_PREFIX = "build/bazel/debug_symbols/tests/"
 
-# Matches any path-character prefix immediately preceding _TEST_PKG_PREFIX in
-# raw .rodata bytes (e.g. "../../", "./", "/abs/path/", or "bazel-out/.../").
+# Expected in-tree "../../"-remapped test package prefix, forbidden in OOT DWARF
+# and expected in in-tree C++/assembly DWARF.
+_IN_TREE_TEST_PKG_PREFIX = f"../../{_TEST_PKG_PREFIX}"
+
+# Matches any path prefix ending in a directory separator immediately preceding
+# _TEST_PKG_PREFIX in raw .rodata bytes (e.g. "../../", "./", "/abs/path/", or
+# "bazel-out/.../"), without false-matching non-NUL-terminated .rodata.cst*
+# constants that end in ASCII characters (e.g. "Hello wo" before "build/...").
 _PREFIXED_TEST_PKG_RODATA_RE = re.compile(
-    rb"[A-Za-z0-9_./\\-]+" + re.escape(_TEST_PKG_PREFIX.encode("utf-8"))
+    rb"[A-Za-z0-9_./\\-]*[/\\]" + re.escape(_TEST_PKG_PREFIX.encode("utf-8"))
 )
 
 # Bazel sandbox and output-base path components whose presence in DWARF or
@@ -37,17 +43,29 @@ _PREFIXED_TEST_PKG_RODATA_RE = re.compile(
 _FORBIDDEN_SANDBOX_MARKERS = ("execroot", "output_base")
 _FORBIDDEN_SANDBOX_BYTES = (b"execroot", b"output_base")
 
+# Relative DWARF prefixes that indicate unguarded, double-remapped, or
+# unremapped (`-iquote .`) paths in in_tree mode.
+_FORBIDDEN_IN_TREE_DWARF_PREFIXES = (
+    "../../external/",
+    "../../bazel-out/",
+    "../../fuchsia_build_generated/",
+    "../.././",
+    "../../../../",
+    f"./{_TEST_PKG_PREFIX}",
+)
+
 # Relative ../llvm-llvm-project paths embedded in statically linked prebuilt
 # LLVM runtime archives (libc++, libc++abi, libunwind).
 _PREBUILT_LLVM_RUNTIME_RE = re.compile(r"^(?:\.\./)+llvm-llvm-project(?:/|$)")
 
-# LUCI builder absolute paths (/b/s/w/ir/x/w/...) pre-baked into statically
-# linked prebuilt LLVM runtime archives and sysroot headers. Do not widen this
-# to all of /b/s/w/ir/: Fuchsia's own LUCI CQ checkouts run under /b/s/w/ir/,
-# so a broader prefix would mask real workspace path leaks on CQ. Update this
-# allowlist if prebuilt toolchain builder layouts change.
+# LUCI builder absolute paths (/b/s/w/ir/...) pre-baked into statically linked
+# prebuilt LLVM runtime archives, sysroot headers, and Rust stdlib/third-party
+# crates (pulled in via transitive exec host tools in Fuchsia manifests). Do
+# not widen this to all of /b/s/w/ir/: Fuchsia's own LUCI CQ checkouts run
+# under /b/s/w/ir/, so a broader prefix would mask real workspace path leaks on
+# CQ. Update this allowlist if prebuilt builder layouts change.
 _PREBUILT_TOOLCHAIN_ABS_RE = re.compile(
-    r"^/b/s/w/ir/x/w/(?:llvm-llvm-project|llvm_build|cipd|sdk)(?:/|$)"
+    r"^/b/s/w/ir/(?:x/w(?:$|/(?:llvm-llvm-project|llvm_build|cipd|sdk|rust-rust|fuchsia-third_party-rust)(?:/|$))|(?:x/t/\.cargo|k/rust)(?:/|$))"
 )
 
 # Regexes matching `llvm-dwarfdump --debug-info --debug-line` output across
@@ -68,9 +86,18 @@ _HEX_DUMP_LINE_RE = re.compile(
     r"^\s*0x[0-9a-fA-F]+((?: (?:[0-9a-fA-F]{2}){1,4}){1,4})"
 )
 
-# Base target names in //build/bazel/debug_symbols/tests compiled from a_main.cc
-# and verified in Wave 1 out-of-tree checks.
-_CPP_MAIN_BASE_TARGETS = frozenset(("a_cc_binary",))
+# Base target names in //build/bazel/debug_symbols/tests compiled from a_main.cc.
+_CPP_MAIN_BASE_TARGETS = frozenset(
+    (
+        "a_cc_binary",
+        "a_cc_test",
+        "a_fuchsia_cc_binary",
+        "a_fuchsia_cc_test",
+        "an_fx_cc_binary",
+        "an_fx_cc_binary_dwarf4",
+        "an_fx_cc_binary_thinlto",
+    )
+)
 
 
 @dataclasses.dataclass
@@ -91,9 +118,21 @@ class _DwarfDumpResult:
     line_files: Sequence[str]
 
 
+def _is_forbidden_in_tree_dwarf_prefix(path: str) -> bool:
+    """Return True if path uses a disallowed relative DWARF prefix in in_tree mode."""
+    if _PREBUILT_LLVM_RUNTIME_RE.match(path) is not None:
+        return False
+    return any(
+        path == prefix.rstrip("/") or path.startswith(prefix)
+        for prefix in _FORBIDDEN_IN_TREE_DWARF_PREFIXES
+    )
+
+
 def _is_disallowed_abs_path(path: str) -> bool:
     """Return True if path is a non-prebuilt leading-'/' absolute path leak."""
-    return path.startswith("/") and not _PREBUILT_TOOLCHAIN_ABS_RE.match(path)
+    return (
+        path.startswith("/") and _PREBUILT_TOOLCHAIN_ABS_RE.match(path) is None
+    )
 
 
 def _check_debug_binary_path(path: pathlib.Path) -> str | None:
@@ -306,22 +345,22 @@ def _run_readelf_rodata(
 
 
 def _has_exact_unprefixed_cstr(rodata: bytes, expected_str: str) -> bool:
-    """Check for an exact NUL-terminated string literal without a leading prefix.
+    """Check for an exact NUL-terminated string literal without a path prefix.
 
     Used to verify unprefixed __FILE__ strings in .rodata even when adjacent
-    non-NUL-terminated constant data precedes them in merged .rodata output.
+    non-NUL-terminated .rodata.cst* constant data (including ASCII bytes such
+    as "Hello wo") immediately precedes .rodata.str1.1 in merged .rodata output.
 
     Args:
         rodata: Raw .rodata section bytes.
-        expected_str: Exact source path string expected at a C-string boundary.
+        expected_str: Exact source path string expected without a leading '/'
+            or '\\' directory separator.
 
     Returns:
-        True if expected_str appears delimited by a non-path character and NUL.
+        True if expected_str appears NUL-terminated without a preceding slash.
     """
     pattern = (
-        rb"(?<![A-Za-z0-9_./\\-])"
-        + re.escape(expected_str.encode("utf-8"))
-        + rb"\x00"
+        rb"(?<![/\\])" + re.escape(expected_str.encode("utf-8")) + rb"\x00"
     )
     return re.search(pattern, rodata) is not None
 
@@ -434,7 +473,7 @@ def _check_cpp_rodata(
             "utf-8", errors="replace"
         )
         errors.append(
-            f"{label} ({binary_path}): unexpected prefixed test path {leaked_prefix!r} in OOT .rodata"
+            f"{label} ({binary_path}): unexpected prefixed test path {leaked_prefix!r} in C++ .rodata"
         )
     return errors
 
@@ -445,21 +484,23 @@ def _check_binary_dwarf_and_rodata(
     mode: str,
     dwarfdump_bin: pathlib.Path,
     readelf_bin: pathlib.Path,
+    default_dwarf_version: int,
 ) -> Sequence[str]:
     """Verify DWARF, .debug_line, and .rodata path invariants for one binary.
 
     Args:
         entry: Manifest dictionary containing at least `"label"` and `"debug"`.
         binary_path: Resolved filesystem path to the unstripped ELF binary.
-        mode: Path remapping mode (currently unused; Wave 1 validates OOT only).
+        mode: Path remapping mode to validate ("in_tree" or "oot").
         dwarfdump_bin: Path to the llvm-dwarfdump executable.
         readelf_bin: Path to the llvm-readelf executable.
+        default_dwarf_version: Expected DWARF version for test CUs without a
+            per-target override.
 
     Returns:
         Sequence of diagnostic strings for any DWARF, .debug_line, or .rodata
         checks that failed for this binary.
     """
-    del mode  # Wave 1 supports only oot mode.
     errors = []
     label = entry.get("label", "")
     target_name = _target_name_from_label(label)
@@ -496,59 +537,93 @@ def _check_binary_dwarf_and_rodata(
                     errors.append(
                         f"{label} ({binary_path}): sandbox marker {marker!r} leaked in CU metadata {val!r}"
                     )
+            if mode == "in_tree":
+                if _is_forbidden_in_tree_dwarf_prefix(val):
+                    errors.append(
+                        f"{label} ({binary_path}): forbidden DWARF CU prefix in {val!r}"
+                    )
+            elif (
+                val.startswith("../../")
+                and _PREBUILT_LLVM_RUNTIME_RE.match(val) is None
+            ):
+                errors.append(
+                    f"{label} ({binary_path}): unexpected '../../' DWARF CU prefix in {val!r}"
+                )
 
         if cu.name and _TEST_PKG_PREFIX in cu.name:
             matched_test_cus += 1
-            if cu.version != 5:
+            if mode == "in_tree" and base_name.endswith("_dwarf4"):
+                expected_cu_version = 4
+            elif mode == "in_tree" and base_name.endswith("_thinlto"):
+                expected_cu_version = 5
+            else:
+                expected_cu_version = default_dwarf_version
+            if cu.version != expected_cu_version:
                 errors.append(
-                    f"{label} ({binary_path}): expected DWARF v5 for test CU {cu.name!r}, got {cu.version!r}"
+                    f"{label} ({binary_path}): expected DWARF v{expected_cu_version} for test CU {cu.name!r}, got {cu.version!r}"
                 )
             if cu.comp_dir != ".":
                 errors.append(
                     f"{label} ({binary_path}): expected DW_AT_comp_dir='.' for test CU {cu.name!r}, got {cu.comp_dir!r}"
                 )
-            if not cu.name.startswith(_TEST_PKG_PREFIX) or cu.name.startswith(
-                "../../"
-            ):
-                errors.append(
-                    f"{label} ({binary_path}): expected OOT DW_AT_name starting with {_TEST_PKG_PREFIX!r} without '../../', got {cu.name!r}"
-                )
+            if mode == "in_tree":
+                if not cu.name.startswith(_IN_TREE_TEST_PKG_PREFIX):
+                    errors.append(
+                        f"{label} ({binary_path}): expected in-tree DW_AT_name starting with {_IN_TREE_TEST_PKG_PREFIX!r}, got {cu.name!r}"
+                    )
+            else:
+                if not cu.name.startswith(
+                    _TEST_PKG_PREFIX
+                ) or cu.name.startswith("../../"):
+                    errors.append(
+                        f"{label} ({binary_path}): expected OOT DW_AT_name starting with {_TEST_PKG_PREFIX!r} without '../../', got {cu.name!r}"
+                    )
 
     for inc_dir in dump.include_dirs:
-        if inc_dir == "../../.":
-            errors.append(
-                f"{label} ({binary_path}): forbidden include_directory '../../.' (rewritten '.' entry)"
-            )
         if _is_disallowed_abs_path(inc_dir):
             errors.append(
                 f"{label} ({binary_path}): unexpected absolute include_dir {inc_dir!r}"
-            )
-        if inc_dir.startswith("../../") and not _PREBUILT_LLVM_RUNTIME_RE.match(
-            inc_dir
-        ):
-            errors.append(
-                f"{label} ({binary_path}): unexpected '../../' include_dir prefix in {inc_dir!r}"
             )
         for marker in _FORBIDDEN_SANDBOX_MARKERS:
             if marker in inc_dir:
                 errors.append(
                     f"{label} ({binary_path}): sandbox marker {marker!r} leaked in include_dir {inc_dir!r}"
                 )
+        if mode == "in_tree":
+            if _is_forbidden_in_tree_dwarf_prefix(inc_dir):
+                errors.append(
+                    f"{label} ({binary_path}): forbidden DWARF include_dir prefix in {inc_dir!r}"
+                )
+        elif (
+            inc_dir.startswith("../../")
+            and _PREBUILT_LLVM_RUNTIME_RE.match(inc_dir) is None
+        ):
+            errors.append(
+                f"{label} ({binary_path}): unexpected '../../' include_dir prefix in {inc_dir!r}"
+            )
 
     for lf in dump.line_files:
         if _is_disallowed_abs_path(lf):
             errors.append(
                 f"{label} ({binary_path}): unexpected absolute .debug_line path {lf!r}"
             )
-        if lf.startswith("../../") and not _PREBUILT_LLVM_RUNTIME_RE.match(lf):
-            errors.append(
-                f"{label} ({binary_path}): unexpected '../../' .debug_line prefix in {lf!r}"
-            )
         for marker in _FORBIDDEN_SANDBOX_MARKERS:
             if marker in lf:
                 errors.append(
                     f"{label} ({binary_path}): sandbox marker {marker!r} leaked in .debug_line path {lf!r}"
                 )
+        if mode == "in_tree":
+            if _is_forbidden_in_tree_dwarf_prefix(lf):
+                errors.append(
+                    f"{label} ({binary_path}): forbidden .debug_line prefix in {lf!r}"
+                )
+        elif (
+            lf.startswith("../../")
+            and _PREBUILT_LLVM_RUNTIME_RE.match(lf) is None
+        ):
+            errors.append(
+                f"{label} ({binary_path}): unexpected '../../' .debug_line prefix in {lf!r}"
+            )
 
     for marker_bytes in _FORBIDDEN_SANDBOX_BYTES:
         if marker_bytes in rodata:
@@ -565,21 +640,31 @@ def _check_binary_dwarf_and_rodata(
             f"{label} ({binary_path}): expected at least one test CU containing {_TEST_PKG_PREFIX!r}, saw {cu_names!r}"
         )
 
-    expected_prefix = _TEST_PKG_PREFIX
-    normalized_line_files = tuple(
-        lf.removeprefix("./") for lf in dump.line_files
+    expected_prefix = (
+        _IN_TREE_TEST_PKG_PREFIX if mode == "in_tree" else _TEST_PKG_PREFIX
+    )
+    normalized_line_files = (
+        dump.line_files
+        if mode == "in_tree"
+        else tuple(lf.removeprefix("./") for lf in dump.line_files)
     )
 
     # Per-target checks for //build/bazel/debug_symbols/tests targets.
     cu_name_set = {cu.name for cu in dump.compile_units if cu.name is not None}
     if base_name in _CPP_MAIN_BASE_TARGETS:
-        for fname in ("a_main.cc", "a_library.cc"):
+        for fname in ("a_main.cc", "a_library.cc", "a_asm.S", "a_raw_asm.s"):
             expected_cu = f"{expected_prefix}{fname}"
             if expected_cu not in cu_name_set:
                 errors.append(
                     f"{label} ({binary_path}): missing expected test CU {expected_cu!r} (saw {sorted(cu_name_set)!r})"
                 )
-        for fname in ("a_main.cc", "a_library.cc", "a_library.h"):
+        for fname in (
+            "a_main.cc",
+            "a_library.cc",
+            "a_library.h",
+            "a_asm.S",
+            "a_raw_asm.s",
+        ):
             expected_path = f"{expected_prefix}{fname}"
             if not any(lf == expected_path for lf in normalized_line_files):
                 errors.append(
@@ -650,9 +735,16 @@ def main() -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=("oot",),
+        choices=("in_tree", "oot"),
         default="oot",
         help="Path remapping mode to verify.",
+    )
+    parser.add_argument(
+        "--default-dwarf-version",
+        type=int,
+        choices=(2, 3, 4, 5),
+        default=5,
+        help="Default DWARF version expected for test CUs without an explicit per-target override.",
     )
     parser.add_argument(
         "--llvm-dwarfdump",
@@ -729,6 +821,7 @@ def main() -> int:
                     mode=args.mode,
                     dwarfdump_bin=args.llvm_dwarfdump,
                     readelf_bin=args.llvm_readelf,
+                    default_dwarf_version=args.default_dwarf_version,
                 )
             )
 

@@ -4,6 +4,7 @@
 
 """Starlark rules and transitions for debug symbol tests."""
 
+load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load("@fuchsia_build_config//:defs.bzl", "build_config")
 load("//build/bazel/debug_symbols:aspects.bzl", _generate_manifest_aspect = "generate_manifest")
 
@@ -163,9 +164,13 @@ oot_mode_filegroup = rule(
 
 def _verify_debug_symbols_manifest_impl(ctx):
     manifest_file = ctx.file.dep
+    default_dwarf_version = (
+        ctx.attr._dwarf_version[BuildSettingInfo].value if ctx.attr.mode == "in_tree" else 5
+    )
     args = ctx.actions.args()
     args.add("--manifest", manifest_file)
     args.add("--mode", ctx.attr.mode)
+    args.add("--default-dwarf-version", default_dwarf_version)
     args.add("--llvm-dwarfdump", ctx.executable._llvm_dwarfdump)
     args.add("--llvm-readelf", ctx.executable._llvm_readelf)
     args.add_all(ctx.attr.expected_targets, before_each = "--expect-target")
@@ -203,8 +208,8 @@ verify_debug_symbols_manifest = rule(
             default = [],
         ),
         "mode": attr.string(
-            doc = "Set of path invariants to check; only out-of-tree (oot) is supported.",
-            values = ["oot"],
+            doc = "Set of path invariants to check (in_tree or oot).",
+            values = ["in_tree", "oot"],
             mandatory = True,
         ),
         "stamp": attr.output(
@@ -215,6 +220,10 @@ verify_debug_symbols_manifest = rule(
             default = ":check_debug_binaries",
             executable = True,
             cfg = "exec",
+        ),
+        "_dwarf_version": attr.label(
+            default = "//build/bazel/config/variables:dwarf_version",
+            providers = [BuildSettingInfo],
         ),
         "_llvm_dwarfdump": attr.label(
             default = "@prebuilt_clang//:bin/llvm-dwarfdump",
