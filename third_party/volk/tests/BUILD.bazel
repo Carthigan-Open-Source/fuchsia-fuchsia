@@ -1,0 +1,209 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@fuchsia_build_info//:args.bzl", "target_cpu")
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# @bazel2gn:skip
+selects.config_setting_group(
+    name = "is_x64_non_coverage",
+    match_all = [
+        "//build/bazel/platforms:is_fuchsia_x64",
+        "//build/bazel/config/select/is_coverage:false",
+    ],
+)
+
+# Matches `vulkan_envs` in //src/lib/vulkan/vulkan.gni: AEMU, hardware GPU envs,
+# plus QEMU (Lavapipe) on x64 when coverage is disabled.
+# GN copies above the sentinel use `vulkan_envs` directly.
+# @bazel2gn:skip
+_VULKAN_ENVS = [
+    "//build/testing/environments:aemu_env",
+    "//build/testing/environments:astro_env",
+    "//build/testing/environments:nelson_env",
+    "//build/testing/environments:sherlock_env",
+    "//build/testing/environments:sorrel_env",
+    "//build/testing/environments:vim3_env",
+] + select({
+    ":is_x64_non_coverage": ["//build/testing/environments:qemu_env"],
+    "//conditions:default": [],
+})
+
+# TODO(https://fxbug.dev/584843931): Switch back to //src/lib/vulkan once
+# //third_party/Vulkan-Loader:libvulkan is a shared library on Fuchsia rather
+# than a static archive (which causes duplicate symbols with volk).
+# @bazel2gn:skip
+cc_import(
+    name = "libvulkan",
+    interface_library = "@fuchsia_in_tree_idk//arch/" + target_cpu + ":lib/libvulkan.so",
+    shared_library = "@fuchsia_in_tree_idk//arch/" + target_cpu + ":debug/libvulkan.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":volk-test",
+        ":volk-test-headers-only",
+        ":volk-test-without-vulkan-loader_test",
+    ],
+    visibility = ["//third_party/volk:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "volk-test-without-vulkan-loader-bin",
+    srcs = ["volk-test-without-vulkan-loader.cc"],
+    gn_output_name = "volk-test-without-vulkan-loader",
+    deps = [
+        "//src/lib/fxl/test:gtest_main",
+        "//third_party/Vulkan-Headers:vulkan_headers",
+        "//third_party/volk",
+    ],
+)
+
+fx_unittest_component(
+    name = "volk-test-without-vulkan-loader-component",
+    binary = ":volk-test-without-vulkan-loader-bin",
+    component_name = "volk-test-without-vulkan-loader",
+)
+
+fx_package(
+    name = "volk-test-without-vulkan-loader",
+    test_components = [":volk-test-without-vulkan-loader-component"],
+)
+
+fx_test(
+    name = "volk-test-without-vulkan-loader_test",
+    package = ":volk-test-without-vulkan-loader",
+)
+
+# GN copy is hand-written above the sentinel because Bazel links `:libvulkan`
+# (`cc_import`) instead of `//src/lib/vulkan` until https://fxbug.dev/584843931
+# is resolved.
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "volk-test-bin",
+    srcs = ["volk-test.cc"],
+    gn_output_name = "volk-test",
+    deps = [
+        ":libvulkan",
+        "//src/lib/fxl/test:gtest_main",
+        "//third_party/volk",
+    ],
+)
+
+fx_packaged_binary(
+    name = "volk-test-bin_packaged",
+    testonly = True,
+    binary = ":volk-test-bin",
+    binary_name = "volk-test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "volk-test-manifest",
+    testonly = True,
+    component_name = "volk-test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/vulkan:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/volk-test.cml",
+)
+
+fx_test_component(
+    name = "volk-test-component",
+    compiled_manifest = ":volk-test-manifest",
+    test_type = "vulkan",
+    deps = [":volk-test-bin_packaged"],
+)
+
+# GN copy is hand-written above the sentinel because it uses `vulkan_envs` (which conditionally includes `qemu_env` via `select()`).
+# @bazel2gn:skip
+fx_package(
+    name = "volk-test-package",
+    package_name = "volk-test",
+    test_components = [":volk-test-component"],
+)
+
+fx_test(
+    name = "volk-test",
+    environments = _VULKAN_ENVS,
+    package = ":volk-test-package",
+    test_type = "vulkan",
+)
+
+# GN copy is hand-written above the sentinel because Bazel links `:libvulkan`
+# (`cc_import`) instead of `//src/lib/vulkan` until https://fxbug.dev/584843931
+# is resolved.
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "volk-test-headers-only-bin",
+    srcs = ["volk-test.cc"],
+    gn_output_name = "volk-test-headers-only",
+    deps = [
+        ":libvulkan",
+        "//src/lib/fxl/test:gtest_main",
+        "//third_party/volk:volk_headers_only",
+    ],
+)
+
+fx_packaged_binary(
+    name = "volk-test-headers-only-bin_packaged",
+    testonly = True,
+    binary = ":volk-test-headers-only-bin",
+    binary_name = "volk-test-headers-only",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "volk-test-headers-only-manifest",
+    testonly = True,
+    component_name = "volk-test-headers-only",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/vulkan:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/volk-test-headers-only.cml",
+)
+
+fx_test_component(
+    name = "volk-test-headers-only-component",
+    compiled_manifest = ":volk-test-headers-only-manifest",
+    test_type = "vulkan",
+    deps = [":volk-test-headers-only-bin_packaged"],
+)
+
+# GN copy is hand-written above the sentinel because it uses `vulkan_envs` (which conditionally includes `qemu_env` via `select()`).
+# @bazel2gn:skip
+fx_package(
+    name = "volk-test-headers-only-package",
+    package_name = "volk-test-headers-only",
+    test_components = [":volk-test-headers-only-component"],
+)
+
+fx_test(
+    name = "volk-test-headers-only",
+    environments = _VULKAN_ENVS,
+    package = ":volk-test-headers-only-package",
+    test_type = "vulkan",
+)
