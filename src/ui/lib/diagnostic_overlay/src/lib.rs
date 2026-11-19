@@ -13,8 +13,9 @@
 //!
 //! 1. **Initialization:** Call [`OverlayController::new()`] once with the host's `FlatlandProxy`,
 //!    shared [`IdGenerator`], initial logical display size, `enabled` flag (see
-//!    [`is_overlay_enabled()`]), and an `UnboundedSender<OverlayEvent>`. When `enabled` is `true`,
-//!    attach [`OverlayController::overlay_transform_id()`] once to the host root or container
+//!    [`is_overlay_enabled()`]), an optional `fuchsia.ui.pointer.TouchSource` proxy, and an
+//!    `UnboundedSender<OverlayEvent>`. When `enabled` is `true`, attach
+//!    [`OverlayController::overlay_transform_id()`] once to the host root or container
 //!    transform above client window transforms. When `enabled` is `false`, zero Flatland
 //!    commands, background tasks, or protocol connections are created.
 //! 2. **Event loop:** Forward incoming [`OverlayEvent`]s to [`OverlayController::handle_event()`].
@@ -34,6 +35,7 @@ mod debug_font;
 mod overlay;
 mod renderer;
 mod swapchain;
+mod touch;
 mod vulkan;
 
 use anyhow::{Context, Error, anyhow};
@@ -42,6 +44,7 @@ use fidl_fuchsia_math as fmath;
 use fidl_fuchsia_sysmem2 as fsysmem2;
 use fidl_fuchsia_ui_composition as ui_comp;
 use fidl_fuchsia_ui_input::MediaButtonsEvent;
+use fidl_fuchsia_ui_pointer as fptr;
 use fidl_fuchsia_ui_policy::{
     DeviceListenerRegistryMarker, DeviceListenerRegistryProxy, MediaButtonsListenerRequest,
 };
@@ -68,6 +71,10 @@ pub use renderer::{
     DEFAULT_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY, MIN_OVERLAY_OPACITY, OVERLAY_BUFFER_HEIGHT,
     OVERLAY_BUFFER_WIDTH, compute_overlay_placement,
 };
+pub use touch::{
+    OverlayHitTargets, OverlayLayout, SharedOverlayHitTargets, compute_overlay_layout,
+    new_overlay_hit_targets, spawn_touch_source_watcher,
+};
 
 use debug_font::{ATLAS_FORMAT, ATLAS_FORMAT_FEATURES};
 use renderer::{HudRenderer, OverlayRenderParams, RenderedFrameKey, sanitize_opacity_pct};
@@ -91,6 +98,16 @@ pub enum OverlayEvent {
     /// A previously busy framebuffer's Scenic release fence signaled, allowing a deferred render
     /// to proceed.
     ReleaseFenceSignaled,
+    /// User tapped the `[X]` close button on the HUD header.
+    CloseRequested,
+    /// User tapped `[Close]` on the close confirmation prompt.
+    CloseConfirmed,
+    /// User tapped `[Cancel]` on the close confirmation prompt.
+    CloseCancelled,
+    /// User dragged the HUD header bar to `(x, y)` in logical view coordinates.
+    MoveRequested { x: i32, y: i32 },
+    /// User adjusted the HUD opacity slider to `opacity`.
+    SetOpacity { opacity: f32 },
 }
 
 /// Whether Flatland commands were enqueued and the host must call `Flatland::Present()`.
@@ -182,8 +199,16 @@ trait OverlayRenderer {
     fn render_and_attach(
         &mut self,
         flatland: &ui_comp::FlatlandProxy,
+        hit_targets: &SharedOverlayHitTargets,
         params: &OverlayRenderParams<'_>,
     ) -> Result<RenderOutcome, Error>;
+
+    fn update_position(
+        &mut self,
+        flatland: &ui_comp::FlatlandProxy,
+        layout: &OverlayLayout,
+        hit_targets: &SharedOverlayHitTargets,
+    ) -> Result<PresentNeeded, Error>;
 
     fn release(self: Box<Self>, flatland: &ui_comp::FlatlandProxy) -> Result<(), Error>;
 }
@@ -222,6 +247,7 @@ struct LayerState {
     layer_configured: bool,
     last_dest_size: Option<(u32, u32)>,
     last_translation: Option<(i32, i32)>,
+    last_hit_regions_key: Option<(u32, u32, bool)>,
     last_applied_opacity: Option<u8>,
     last_blend_is_opaque: Option<bool>,
 }
@@ -232,36 +258,36 @@ impl LayerState {
         flatland: &ui_comp::FlatlandProxy,
         transform_id: &ui_comp::TransformId,
         layer_id: &ui_comp::LayerId,
-        display_size: fmath::SizeU,
-        custom_origin: Option<(i32, i32)>,
-        opacity_pct: u8,
+        layout: &OverlayLayout,
+        hit_targets: &SharedOverlayHitTargets,
+        opacity_pct: Option<u8>,
     ) -> Result<PresentNeeded, Error> {
-        let (x, y, dest_w, dest_h) = compute_overlay_placement(display_size, custom_origin);
-
-        let is_opaque = opacity_pct >= 100;
-        let applied_opacity = f32::from(opacity_pct) / 100.0;
         let mut layer_props = ui_comp::LayerProperties::default();
         let mut update_layer_props = false;
         if !self.layer_configured {
             layer_props.composition_mode = Some(ui_comp::CompositionMode::Image);
             update_layer_props = true;
         }
-        if self.last_dest_size != Some((dest_w, dest_h)) {
+        if self.last_dest_size != Some((layout.dest_w, layout.dest_h)) {
             layer_props.display_rect =
-                Some(fmath::RectU { x: 0, y: 0, width: dest_w, height: dest_h });
+                Some(fmath::RectU { x: 0, y: 0, width: layout.dest_w, height: layout.dest_h });
             update_layer_props = true;
         }
-        if self.last_applied_opacity != Some(opacity_pct) {
-            layer_props.opacity = Some(applied_opacity);
-            update_layer_props = true;
-        }
-        if self.last_blend_is_opaque != Some(is_opaque) {
-            layer_props.blend_mode = Some(if is_opaque {
-                ui_comp::BlendMode2::Replace
-            } else {
-                ui_comp::BlendMode2::StraightAlpha
-            });
-            update_layer_props = true;
+        if let Some(pct) = opacity_pct {
+            let is_opaque = pct >= 100;
+            let applied_opacity = f32::from(pct) / 100.0;
+            if self.last_applied_opacity != Some(pct) {
+                layer_props.opacity = Some(applied_opacity);
+                update_layer_props = true;
+            }
+            if self.last_blend_is_opaque != Some(is_opaque) {
+                layer_props.blend_mode = Some(if is_opaque {
+                    ui_comp::BlendMode2::Replace
+                } else {
+                    ui_comp::BlendMode2::StraightAlpha
+                });
+                update_layer_props = true;
+            }
         }
 
         let mut present_needed = PresentNeeded::No;
@@ -270,19 +296,32 @@ impl LayerState {
                 .set_layer_properties(layer_id, &layer_props)
                 .context("set diagnostic overlay layer properties")?;
             self.layer_configured = true;
-            self.last_dest_size = Some((dest_w, dest_h));
-            self.last_applied_opacity = Some(opacity_pct);
-            self.last_blend_is_opaque = Some(is_opaque);
+            self.last_dest_size = Some((layout.dest_w, layout.dest_h));
+            if let Some(pct) = opacity_pct {
+                self.last_applied_opacity = Some(pct);
+                self.last_blend_is_opaque = Some(pct >= 100);
+            }
             present_needed = PresentNeeded::Yes;
         }
 
-        if self.last_translation != Some((x, y)) {
+        if self.last_translation != Some((layout.x, layout.y)) {
             flatland
-                .set_translation(transform_id, &fmath::Vec_ { x, y })
+                .set_translation(transform_id, &fmath::Vec_ { x: layout.x, y: layout.y })
                 .context("set diagnostic overlay translation")?;
-            self.last_translation = Some((x, y));
+            self.last_translation = Some((layout.x, layout.y));
             present_needed = PresentNeeded::Yes;
         }
+
+        let hit_key = (layout.dest_w, layout.dest_h, layout.confirm_close);
+        if self.last_hit_regions_key != Some(hit_key) {
+            flatland
+                .set_hit_regions(transform_id, &layout.local_hit_regions)
+                .context("set diagnostic overlay hit regions")?;
+            self.last_hit_regions_key = Some(hit_key);
+            present_needed = PresentNeeded::Yes;
+        }
+
+        *hit_targets.lock() = Some(layout.targets);
         Ok(present_needed)
     }
 }
@@ -387,9 +426,19 @@ impl<S: OverlaySwapchain> OverlayRenderer for FlatlandOverlayRenderer<S> {
     fn render_and_attach(
         &mut self,
         flatland: &ui_comp::FlatlandProxy,
+        hit_targets: &SharedOverlayHitTargets,
         params: &OverlayRenderParams<'_>,
     ) -> Result<RenderOutcome, Error> {
-        FlatlandOverlayRenderer::render_and_attach(self, flatland, params)
+        FlatlandOverlayRenderer::render_and_attach(self, flatland, hit_targets, params)
+    }
+
+    fn update_position(
+        &mut self,
+        flatland: &ui_comp::FlatlandProxy,
+        layout: &OverlayLayout,
+        hit_targets: &SharedOverlayHitTargets,
+    ) -> Result<PresentNeeded, Error> {
+        FlatlandOverlayRenderer::update_position(self, flatland, layout, hit_targets)
     }
 
     fn release(self: Box<Self>, flatland: &ui_comp::FlatlandProxy) -> Result<(), Error> {
@@ -487,6 +536,24 @@ impl FlatlandOverlayRenderer<Swapchain<IMAGE_COUNT>> {
 }
 
 impl<S: OverlaySwapchain> FlatlandOverlayRenderer<S> {
+    /// Updates Flatland2 layer geometry, translation, hit-test regions, and shared view-space
+    /// [`OverlayHitTargets`] during a header drag without re-rendering Vulkan framebuffers.
+    pub(crate) fn update_position(
+        &mut self,
+        flatland: &ui_comp::FlatlandProxy,
+        layout: &OverlayLayout,
+        hit_targets: &SharedOverlayHitTargets,
+    ) -> Result<PresentNeeded, Error> {
+        self.layer_state.apply(
+            flatland,
+            &self.transform_id,
+            &self.layer_id,
+            layout,
+            hit_targets,
+            None,
+        )
+    }
+
     /// Releases all Flatland2 `ImageId`s owned by this presenter so `Self` can be dropped when the
     /// overlay is dismissed, freeing all sysmem VMOs and Vulkan resources.
     ///
@@ -503,20 +570,23 @@ impl<S: OverlaySwapchain> FlatlandOverlayRenderer<S> {
     fn render_and_attach(
         &mut self,
         flatland: &ui_comp::FlatlandProxy,
+        hit_targets: &SharedOverlayHitTargets,
         params: &OverlayRenderParams<'_>,
     ) -> Result<RenderOutcome, Error> {
         ftrace::duration!(c"gfx", c"FlatlandOverlayRenderer::render_and_attach");
         let opacity_pct = sanitize_opacity_pct(params.opacity);
         let current_frame = (RenderedFrameKey::from_params(params), opacity_pct);
+        let layout =
+            compute_overlay_layout(params.display_size, params.custom_origin, params.confirm_close);
 
         if self.last_rendered_frame == Some(current_frame) {
             let present_needed = self.layer_state.apply(
                 flatland,
                 &self.transform_id,
                 &self.layer_id,
-                params.display_size,
-                params.custom_origin,
-                opacity_pct,
+                &layout,
+                hit_targets,
+                Some(opacity_pct),
             )?;
             return Ok(RenderOutcome::Rendered { present_needed });
         }
@@ -534,9 +604,9 @@ impl<S: OverlaySwapchain> FlatlandOverlayRenderer<S> {
             flatland,
             &self.transform_id,
             &self.layer_id,
-            params.display_size,
-            params.custom_origin,
-            opacity_pct,
+            &layout,
+            hit_targets,
+            Some(opacity_pct),
         )?;
         flatland
             .set_layer_image(
@@ -551,7 +621,8 @@ impl<S: OverlaySwapchain> FlatlandOverlayRenderer<S> {
     }
 }
 
-/// Manages the diagnostic overlay transform and Flatland2 layer on a host session.
+/// Manages the diagnostic overlay transform, Flatland2 layer, and touch controls on a host
+/// session.
 ///
 /// See the crate-level documentation for the host call sequence.
 pub struct OverlayController {
@@ -559,11 +630,11 @@ pub struct OverlayController {
     overlay_transform_id: ui_comp::TransformId,
     overlay_layer_id: ui_comp::LayerId,
     display_size: fmath::SizeU,
-    // TODO(https://fxbug.dev/571154588): Drive `custom_origin` from top-bar drag gestures.
     custom_origin: Option<(i32, i32)>,
-    // TODO(https://fxbug.dev/571154588): Drive `opacity` from bottom-bar slider gestures.
     opacity: f32,
     render_dirty: bool,
+    position_dirty: bool,
+    hit_targets: SharedOverlayHitTargets,
     shortcut_tracker: ShortcutTracker,
     renderer: Option<Box<dyn OverlayRenderer>>,
     renderer_factory: Box<dyn OverlayRendererFactory>,
@@ -573,6 +644,7 @@ pub struct OverlayController {
     release_fence_wait_task: Option<fasync::Task<()>>,
     waiting_release_fence_koid: Option<zx::Koid>,
     _media_listener_task: Option<fasync::Task<()>>,
+    _touch_watcher_task: Option<fasync::Task<()>>,
 }
 
 impl std::fmt::Debug for OverlayController {
@@ -586,6 +658,7 @@ impl std::fmt::Debug for OverlayController {
             .field("mode", &self.shortcut_tracker.mode())
             .field("confirm_close", &self.shortcut_tracker.confirm_close())
             .field("render_dirty", &self.render_dirty)
+            .field("position_dirty", &self.position_dirty)
             .field("has_renderer", &self.renderer.is_some())
             .field("renderer_init_failed", &self.renderer_init_failed)
             .finish_non_exhaustive()
@@ -608,9 +681,11 @@ impl OverlayController {
         id_generator: &mut IdGenerator,
         display_size: fmath::SizeU,
         enabled: bool,
+        touch_source: Option<fptr::TouchSourceProxy>,
         event_sender: UnboundedSender<OverlayEvent>,
     ) -> Result<Self, Error> {
-        Self::new_with_factory(
+        let touch_sender = enabled.then(|| event_sender.clone());
+        let mut controller = Self::new_with_factory(
             flatland,
             id_generator,
             display_size,
@@ -618,7 +693,13 @@ impl OverlayController {
             enabled,
             event_sender,
             Box::new(VulkanRendererFactory),
-        )
+        )?;
+        if let (Some(ts), Some(sender)) = (touch_source, touch_sender) {
+            info!("Enabling diagnostic_overlay touch source watcher.");
+            controller._touch_watcher_task =
+                Some(spawn_touch_source_watcher(ts, controller.hit_targets.clone(), sender));
+        }
+        Ok(controller)
     }
 
     fn new_with_factory(
@@ -633,8 +714,7 @@ impl OverlayController {
         let (overlay_transform_id, overlay_layer_id) = if enabled {
             let transform_id = id_generator.next_transform_id();
             flatland.create_transform(&transform_id)?;
-            // Pointer hit-testing is not wired yet; clear hit regions once at initialization so
-            // the overlay never intercepts pointer input underneath it.
+            // Clear hit regions initially so the overlay never intercepts pointer input while hidden.
             flatland.set_hit_regions(&transform_id, &[])?;
 
             let layer_id = ui_comp::LayerId { value: id_generator.next_content_id().value };
@@ -652,6 +732,7 @@ impl OverlayController {
             (ui_comp::TransformId { value: 0 }, ui_comp::LayerId { value: 0 })
         };
 
+        let hit_targets = new_overlay_hit_targets();
         let media_listener_task = if enabled && spawn_listener {
             info!("Enabling diagnostic_overlay media buttons listener.");
             spawn_media_buttons_listener(event_sender.clone())
@@ -667,6 +748,8 @@ impl OverlayController {
             custom_origin: None,
             opacity: DEFAULT_OVERLAY_OPACITY,
             render_dirty: false,
+            position_dirty: false,
+            hit_targets,
             shortcut_tracker: ShortcutTracker::new(),
             renderer: None,
             renderer_factory,
@@ -676,6 +759,7 @@ impl OverlayController {
             release_fence_wait_task: None,
             waiting_release_fence_koid: None,
             _media_listener_task: media_listener_task,
+            _touch_watcher_task: None,
         })
     }
 
@@ -691,8 +775,8 @@ impl OverlayController {
         self.shortcut_tracker.mode()
     }
 
-    /// Updates the logical display size used for HUD placement and triggers a re-render if the
-    /// overlay is currently visible.
+    /// Updates the logical display size used for HUD placement and hit regions, triggering a
+    /// re-render if the overlay is currently visible.
     ///
     /// Returns `Ok(PresentNeeded::Yes)` if Flatland2 commands were enqueued on `flatland` and the
     /// host should call `Flatland::Present()`.
@@ -712,6 +796,15 @@ impl OverlayController {
         }
         self.display_size = display_size;
         if self.shortcut_tracker.mode().is_visible() {
+            if !self.renderer_init_failed {
+                let layout = compute_overlay_layout(
+                    self.display_size,
+                    self.custom_origin,
+                    self.shortcut_tracker.confirm_close(),
+                );
+                *self.hit_targets.lock() = Some(layout.targets);
+                self.position_dirty = true;
+            }
             self.request_sync_overlay(flatland, id_generator, has_present_credit).await
         } else {
             Ok(PresentNeeded::No)
@@ -778,11 +871,87 @@ impl OverlayController {
                     Ok(PresentNeeded::No)
                 }
             }
+            OverlayEvent::CloseRequested => {
+                let prev_mode = self.shortcut_tracker.mode();
+                let prev_confirm = self.shortcut_tracker.confirm_close();
+                self.shortcut_tracker.request_close();
+                self.sync_if_display_changed(
+                    flatland,
+                    id_generator,
+                    has_present_credit,
+                    prev_mode,
+                    prev_confirm,
+                )
+                .await
+            }
+            OverlayEvent::CloseConfirmed => {
+                let prev_mode = self.shortcut_tracker.mode();
+                let prev_confirm = self.shortcut_tracker.confirm_close();
+                self.shortcut_tracker.dismiss();
+                self.sync_if_display_changed(
+                    flatland,
+                    id_generator,
+                    has_present_credit,
+                    prev_mode,
+                    prev_confirm,
+                )
+                .await
+            }
+            OverlayEvent::CloseCancelled => {
+                let prev_mode = self.shortcut_tracker.mode();
+                let prev_confirm = self.shortcut_tracker.confirm_close();
+                self.shortcut_tracker.cancel_close();
+                self.sync_if_display_changed(
+                    flatland,
+                    id_generator,
+                    has_present_credit,
+                    prev_mode,
+                    prev_confirm,
+                )
+                .await
+            }
+            OverlayEvent::MoveRequested { x, y } => {
+                let (clamped_x, clamped_y, _, _) =
+                    compute_overlay_placement(self.display_size, Some((x, y)));
+                if self.custom_origin != Some((clamped_x, clamped_y)) {
+                    self.custom_origin = Some((clamped_x, clamped_y));
+                    if self.shortcut_tracker.mode().is_visible() && !self.renderer_init_failed {
+                        let layout = compute_overlay_layout(
+                            self.display_size,
+                            self.custom_origin,
+                            self.shortcut_tracker.confirm_close(),
+                        );
+                        if has_present_credit
+                            && !self.render_dirty
+                            && let Some(renderer) = &mut self.renderer
+                        {
+                            self.position_dirty = false;
+                            return renderer.update_position(flatland, &layout, &self.hit_targets);
+                        }
+                        *self.hit_targets.lock() = Some(layout.targets);
+                        self.position_dirty = true;
+                    }
+                }
+                Ok(PresentNeeded::No)
+            }
+            OverlayEvent::SetOpacity { opacity } => {
+                let clamped = renderer::sanitize_opacity(opacity);
+                let quantized = (clamped * 100.0).round() / 100.0;
+                if (self.opacity - quantized).abs() >= 0.005 {
+                    self.opacity = quantized;
+                    if self.shortcut_tracker.mode().is_visible() {
+                        return self
+                            .request_sync_overlay(flatland, id_generator, has_present_credit)
+                            .await;
+                    }
+                }
+                Ok(PresentNeeded::No)
+            }
         }
     }
 
-    /// Flushes any deferred overlay render once the host receives `Flatland::OnNextFrameBegin`
-    /// present credits (needed until present credits are deprecated in `b/549201450`).
+    /// Flushes any deferred overlay render or drag position update once the host receives
+    /// `Flatland::OnNextFrameBegin` present credits.
     ///
     /// Returns `Ok(PresentNeeded::Yes)` if Flatland2 commands were enqueued on `flatland` so the
     /// caller should schedule a `Flatland::Present()`.
@@ -795,8 +964,50 @@ impl OverlayController {
         flatland: &ui_comp::FlatlandProxy,
         id_generator: &mut IdGenerator,
     ) -> Result<PresentNeeded, Error> {
-        if self.enabled && self.render_dirty {
+        if !self.enabled {
+            return Ok(PresentNeeded::No);
+        }
+        if self.render_dirty {
             self.sync_overlay(flatland, id_generator).await
+        } else if self.position_dirty {
+            self.flush_position(flatland)
+        } else {
+            Ok(PresentNeeded::No)
+        }
+    }
+
+    async fn sync_if_display_changed(
+        &mut self,
+        flatland: &ui_comp::FlatlandProxy,
+        id_generator: &mut IdGenerator,
+        has_present_credit: bool,
+        prev_mode: OverlayDisplayMode,
+        prev_confirm: bool,
+    ) -> Result<PresentNeeded, Error> {
+        if self.shortcut_tracker.mode() != prev_mode
+            || self.shortcut_tracker.confirm_close() != prev_confirm
+        {
+            self.request_sync_overlay(flatland, id_generator, has_present_credit).await
+        } else {
+            Ok(PresentNeeded::No)
+        }
+    }
+
+    fn flush_position(
+        &mut self,
+        flatland: &ui_comp::FlatlandProxy,
+    ) -> Result<PresentNeeded, Error> {
+        self.position_dirty = false;
+        if self.shortcut_tracker.mode().is_visible()
+            && !self.renderer_init_failed
+            && let Some(renderer) = &mut self.renderer
+        {
+            let layout = compute_overlay_layout(
+                self.display_size,
+                self.custom_origin,
+                self.shortcut_tracker.confirm_close(),
+            );
+            renderer.update_position(flatland, &layout, &self.hit_targets)
         } else {
             Ok(PresentNeeded::No)
         }
@@ -812,6 +1023,9 @@ impl OverlayController {
         has_present_credit: bool,
     ) -> Result<PresentNeeded, Error> {
         let mode = self.shortcut_tracker.mode();
+        if !mode.is_visible() {
+            *self.hit_targets.lock() = None;
+        }
         // A no-op hide when no renderer or layer image is allocated enqueues zero Flatland
         // commands, so it can clear pending latches immediately without waiting for a credit.
         if has_present_credit || (!mode.is_visible() && self.renderer.is_none()) {
@@ -837,10 +1051,15 @@ impl OverlayController {
             // `CompositionMode::Invisible` (which unbinds its image without mutating the transform
             // or layer-stack graph), release the Flatland2 image IDs, and drop the Vulkan renderer.
             self.render_dirty = false;
+            self.position_dirty = false;
             self.renderer_init_failed = false;
             self.release_fence_wait_task = None;
             self.waiting_release_fence_koid = None;
+            *self.hit_targets.lock() = None;
             if let Some(renderer) = self.renderer.take() {
+                flatland
+                    .set_hit_regions(&self.overlay_transform_id, &[])
+                    .context("clear diagnostic overlay hit regions")?;
                 flatland
                     .reset_layer(&self.overlay_layer_id)
                     .context("reset diagnostic overlay layer")?;
@@ -862,14 +1081,16 @@ impl OverlayController {
                 Err(e) => {
                     warn!("Failed to initialize Flatland diagnostic overlay renderer: {:?}", e);
                     self.render_dirty = false;
+                    self.position_dirty = false;
                     self.renderer_init_failed = true;
                     return Ok(PresentNeeded::No);
                 }
             }
         }
-        // Clear `render_dirty` after async initialization succeeds so canceling the future at
-        // `.await` preserves the pending show for `flush_pending()`.
+        // Clear pending latches after async initialization succeeds so canceling the future at
+        // `.await` preserves the pending update for `flush_pending()`.
         self.render_dirty = false;
+        self.position_dirty = false;
 
         let Some(renderer) = &mut self.renderer else {
             return Ok(PresentNeeded::No);
@@ -887,7 +1108,8 @@ impl OverlayController {
             hud_generation: 0,
             hud_lines: &hud_lines,
         };
-        let render_outcome = match renderer.render_and_attach(flatland, &params) {
+        let render_outcome = match renderer.render_and_attach(flatland, &self.hit_targets, &params)
+        {
             Ok(outcome) => outcome,
             Err(e) => {
                 // Treat per-frame render/submit failures as fatal for this renderer instance so the
@@ -898,6 +1120,9 @@ impl OverlayController {
                 self.waiting_release_fence_koid = None;
                 self.renderer_init_failed = true;
                 let broken_renderer = self.renderer.take();
+                flatland
+                    .set_hit_regions(&self.overlay_transform_id, &[])
+                    .context("clear diagnostic overlay hit regions after render failure")?;
                 flatland
                     .reset_layer(&self.overlay_layer_id)
                     .context("reset diagnostic overlay layer after render failure")?;
@@ -1001,6 +1226,7 @@ mod tests {
         create_delay: Option<zx::BootDuration>,
         fail_render: bool,
         render_calls: usize,
+        update_position_calls: usize,
         last_display_size: Option<fmath::SizeU>,
         release_calls: usize,
         deferred_fence: Option<zx::Event>,
@@ -1040,8 +1266,14 @@ mod tests {
                     0,
                     &ui_comp::ImageProperties::default(),
                 )?;
-                Ok(Box::new(FakeRenderer { state: state.clone(), image_id, layer_id })
-                    as Box<dyn OverlayRenderer>)
+                Ok(
+                    Box::new(FakeRenderer {
+                        state: state.clone(),
+                        image_id,
+                        transform_id,
+                        layer_id,
+                    }) as Box<dyn OverlayRenderer>,
+                )
             })
         }
     }
@@ -1049,6 +1281,7 @@ mod tests {
     struct FakeRenderer {
         state: Rc<RefCell<FakeRendererState>>,
         image_id: ui_comp::ImageId,
+        transform_id: ui_comp::TransformId,
         layer_id: ui_comp::LayerId,
     }
 
@@ -1056,6 +1289,7 @@ mod tests {
         fn render_and_attach(
             &mut self,
             flatland: &ui_comp::FlatlandProxy,
+            hit_targets: &SharedOverlayHitTargets,
             params: &OverlayRenderParams<'_>,
         ) -> Result<RenderOutcome, Error> {
             let mut st = self.state.borrow_mut();
@@ -1075,15 +1309,43 @@ mod tests {
                 }
                 st.deferred_fence = None;
             }
+            let layout = compute_overlay_layout(
+                params.display_size,
+                params.custom_origin,
+                params.confirm_close,
+            );
             flatland.set_layer_properties(
                 &self.layer_id,
                 &ui_comp::LayerProperties {
                     composition_mode: Some(ui_comp::CompositionMode::Image),
+                    display_rect: Some(fmath::RectU {
+                        x: 0,
+                        y: 0,
+                        width: layout.dest_w,
+                        height: layout.dest_h,
+                    }),
                     ..Default::default()
                 },
             )?;
+            flatland
+                .set_translation(&self.transform_id, &fmath::Vec_ { x: layout.x, y: layout.y })?;
+            flatland.set_hit_regions(&self.transform_id, &layout.local_hit_regions)?;
             flatland.set_layer_image(&self.layer_id, &self.image_id, None, None)?;
+            *hit_targets.lock() = Some(layout.targets);
             Ok(RenderOutcome::Rendered { present_needed: PresentNeeded::Yes })
+        }
+
+        fn update_position(
+            &mut self,
+            flatland: &ui_comp::FlatlandProxy,
+            layout: &OverlayLayout,
+            hit_targets: &SharedOverlayHitTargets,
+        ) -> Result<PresentNeeded, Error> {
+            self.state.borrow_mut().update_position_calls += 1;
+            flatland
+                .set_translation(&self.transform_id, &fmath::Vec_ { x: layout.x, y: layout.y })?;
+            *hit_targets.lock() = Some(layout.targets);
+            Ok(PresentNeeded::Yes)
         }
 
         fn release(self: Box<Self>, flatland: &ui_comp::FlatlandProxy) -> Result<(), Error> {
@@ -1188,15 +1450,10 @@ mod tests {
         }
     }
 
-    async fn assert_flatland2_image_attach(
+    async fn assert_flatland2_image_update(
         stream: &mut ui_comp::FlatlandRequestStream,
         expected_layer_id: u64,
     ) {
-        let Some(ui_comp::FlatlandRequest::CreateImage2 { .. }) =
-            stream.try_next().await.expect("CreateImage2")
-        else {
-            panic!("Expected CreateImage2");
-        };
         let Some(ui_comp::FlatlandRequest::SetLayerProperties { layer_id, properties, .. }) =
             stream.try_next().await.expect("SetLayerProperties")
         else {
@@ -1204,6 +1461,17 @@ mod tests {
         };
         assert_eq!(layer_id.value, expected_layer_id);
         assert_eq!(properties.composition_mode, Some(ui_comp::CompositionMode::Image));
+        let Some(ui_comp::FlatlandRequest::SetTranslation { .. }) =
+            stream.try_next().await.expect("SetTranslation")
+        else {
+            panic!("Expected SetTranslation");
+        };
+        let Some(ui_comp::FlatlandRequest::SetHitRegions { regions, .. }) =
+            stream.try_next().await.expect("SetHitRegions")
+        else {
+            panic!("Expected SetHitRegions");
+        };
+        assert_eq!(regions.len(), 3);
         let Some(ui_comp::FlatlandRequest::SetLayerImage { layer_id, .. }) =
             stream.try_next().await.expect("SetLayerImage")
         else {
@@ -1216,10 +1484,28 @@ mod tests {
         );
     }
 
+    async fn assert_flatland2_image_attach(
+        stream: &mut ui_comp::FlatlandRequestStream,
+        expected_layer_id: u64,
+    ) {
+        let Some(ui_comp::FlatlandRequest::CreateImage2 { .. }) =
+            stream.try_next().await.expect("CreateImage2")
+        else {
+            panic!("Expected CreateImage2");
+        };
+        assert_flatland2_image_update(stream, expected_layer_id).await;
+    }
+
     async fn assert_flatland2_layer_teardown(
         stream: &mut ui_comp::FlatlandRequestStream,
         expected_layer_id: u64,
     ) {
+        let Some(ui_comp::FlatlandRequest::SetHitRegions { regions, .. }) =
+            stream.try_next().await.expect("SetHitRegions")
+        else {
+            panic!("Expected SetHitRegions");
+        };
+        assert!(regions.is_empty());
         let Some(ui_comp::FlatlandRequest::ResetLayer { layer_id, .. }) =
             stream.try_next().await.expect("ResetLayer")
         else {
@@ -1306,20 +1592,17 @@ mod tests {
         let (flatland, mut stream) = create_proxy_and_stream::<ui_comp::FlatlandMarker>();
         let transform_id = ui_comp::TransformId { value: 2 };
         let layer_id = ui_comp::LayerId { value: 3 };
+        let hit_targets = new_overlay_hit_targets();
         let mut layer_state = LayerState::default();
 
         // Initial `apply()` sets `composition_mode`, `display_rect`, `opacity`,
-        // `BlendMode2::Replace`, and `SetTranslation()`.
+        // `BlendMode2::Replace`, `SetTranslation()`, `SetHitRegions()`, and populates
+        // `hit_targets`.
+        let layout_480 =
+            compute_overlay_layout(fmath::SizeU { width: 480, height: 800 }, None, false);
         assert_eq!(
             layer_state
-                .apply(
-                    &flatland,
-                    &transform_id,
-                    &layer_id,
-                    fmath::SizeU { width: 480, height: 800 },
-                    None,
-                    100,
-                )
+                .apply(&flatland, &transform_id, &layer_id, &layout_480, &hit_targets, Some(100))
                 .unwrap(),
             PresentNeeded::Yes,
         );
@@ -1351,34 +1634,33 @@ mod tests {
         assert_eq!(req_transform, transform_id);
         assert_eq!(translation, fmath::Vec_ { x: 30, y: 66 });
 
+        let Some(ui_comp::FlatlandRequest::SetHitRegions {
+            transform_id: hit_transform,
+            regions,
+            ..
+        }) = stream.try_next().await.expect("initial SetHitRegions")
+        else {
+            panic!("Expected SetHitRegions");
+        };
+        assert_eq!(hit_transform, transform_id);
+        assert_eq!(regions.len(), 3);
+        assert_eq!(*hit_targets.lock(), Some(layout_480.targets));
+
         // Unchanged inputs deduplicate to `PresentNeeded::No` with zero FIDL commands emitted.
         assert_eq!(
             layer_state
-                .apply(
-                    &flatland,
-                    &transform_id,
-                    &layer_id,
-                    fmath::SizeU { width: 480, height: 800 },
-                    None,
-                    100,
-                )
+                .apply(&flatland, &transform_id, &layer_id, &layout_480, &hit_targets, Some(100))
                 .unwrap(),
             PresentNeeded::No,
         );
         assert!(stream.next().now_or_never().is_none());
 
         // Dropping opacity below 100% transitions `blend_mode` to `StraightAlpha` without
-        // re-sending `composition_mode`, `display_rect`, or `SetTranslation()`.
+        // re-sending `composition_mode`, `display_rect`, `SetTranslation()`, or
+        // `SetHitRegions()`.
         assert_eq!(
             layer_state
-                .apply(
-                    &flatland,
-                    &transform_id,
-                    &layer_id,
-                    fmath::SizeU { width: 480, height: 800 },
-                    None,
-                    60,
-                )
+                .apply(&flatland, &transform_id, &layer_id, &layout_480, &hit_targets, Some(60))
                 .unwrap(),
             PresentNeeded::Yes,
         );
@@ -1396,14 +1678,7 @@ mod tests {
         // Subsequent translucent opacity change omits redundant `blend_mode`.
         assert_eq!(
             layer_state
-                .apply(
-                    &flatland,
-                    &transform_id,
-                    &layer_id,
-                    fmath::SizeU { width: 480, height: 800 },
-                    None,
-                    40,
-                )
+                .apply(&flatland, &transform_id, &layer_id, &layout_480, &hit_targets, Some(40))
                 .unwrap(),
             PresentNeeded::Yes,
         );
@@ -1419,14 +1694,7 @@ mod tests {
         // Returning to 100% opacity transitions `blend_mode` back to `Replace`.
         assert_eq!(
             layer_state
-                .apply(
-                    &flatland,
-                    &transform_id,
-                    &layer_id,
-                    fmath::SizeU { width: 480, height: 800 },
-                    None,
-                    100,
-                )
+                .apply(&flatland, &transform_id, &layer_id, &layout_480, &hit_targets, Some(100))
                 .unwrap(),
             PresentNeeded::Yes,
         );
@@ -1439,17 +1707,12 @@ mod tests {
         assert_eq!(properties.blend_mode, Some(ui_comp::BlendMode2::Replace));
         assert!(stream.next().now_or_never().is_none());
 
-        // Display resize updates `display_rect` and `SetTranslation()` only.
+        // Display resize updates `display_rect`, `SetTranslation()`, and `SetHitRegions()`.
+        let layout_800 =
+            compute_overlay_layout(fmath::SizeU { width: 800, height: 480 }, None, false);
         assert_eq!(
             layer_state
-                .apply(
-                    &flatland,
-                    &transform_id,
-                    &layer_id,
-                    fmath::SizeU { width: 800, height: 480 },
-                    None,
-                    100,
-                )
+                .apply(&flatland, &transform_id, &layer_id, &layout_800, &hit_targets, None)
                 .unwrap(),
             PresentNeeded::Yes,
         );
@@ -1473,17 +1736,21 @@ mod tests {
         };
         assert_eq!(translation, fmath::Vec_ { x: 50, y: 39 });
 
-        // Changing `custom_origin` without resizing emits `SetTranslation()` only.
+        let Some(ui_comp::FlatlandRequest::SetHitRegions { regions, .. }) =
+            stream.try_next().await.expect("resize SetHitRegions")
+        else {
+            panic!("Expected SetHitRegions");
+        };
+        assert_eq!(regions.len(), 3);
+        assert!(stream.next().now_or_never().is_none());
+
+        // Changing `custom_origin` without resizing emits `SetTranslation()` only (local hit
+        // regions are transform-relative, while view-space `hit_targets` updates).
+        let layout_dragged =
+            compute_overlay_layout(fmath::SizeU { width: 800, height: 480 }, Some((12, 34)), false);
         assert_eq!(
             layer_state
-                .apply(
-                    &flatland,
-                    &transform_id,
-                    &layer_id,
-                    fmath::SizeU { width: 800, height: 480 },
-                    Some((12, 34)),
-                    100,
-                )
+                .apply(&flatland, &transform_id, &layer_id, &layout_dragged, &hit_targets, None)
                 .unwrap(),
             PresentNeeded::Yes,
         );
@@ -1494,46 +1761,70 @@ mod tests {
         };
         assert_eq!(translation, fmath::Vec_ { x: 12, y: 34 });
         assert!(stream.next().now_or_never().is_none());
+        assert_eq!(*hit_targets.lock(), Some(layout_dragged.targets));
 
-        // Channel write error on `set_layer_properties()` or `set_translation()` preserves
-        // previously committed `LayerState`.
+        // Enabling `confirm_close` expands `SetHitRegions()` from 3 to 5 regions.
+        let layout_confirm =
+            compute_overlay_layout(fmath::SizeU { width: 800, height: 480 }, Some((12, 34)), true);
+        assert_eq!(
+            layer_state
+                .apply(&flatland, &transform_id, &layer_id, &layout_confirm, &hit_targets, None)
+                .unwrap(),
+            PresentNeeded::Yes,
+        );
+        let Some(ui_comp::FlatlandRequest::SetHitRegions { regions, .. }) =
+            stream.try_next().await.expect("confirm_close SetHitRegions")
+        else {
+            panic!("Expected SetHitRegions");
+        };
+        assert_eq!(regions.len(), 5);
+        assert!(stream.next().now_or_never().is_none());
+
+        // Channel write error preserves previously committed `LayerState` and `hit_targets`.
         let (bad_client, _bad_server) = create_endpoints::<ui_comp::FlatlandMarker>();
         let no_write_channel = bad_client.into_channel().replace_handle(zx::Rights::WAIT).unwrap();
         let failing_flatland =
             ui_comp::FlatlandProxy::new(fasync::Channel::from_channel(no_write_channel));
+        let layout_1024 =
+            compute_overlay_layout(fmath::SizeU { width: 1024, height: 768 }, Some((0, 0)), false);
         assert!(
             layer_state
                 .apply(
                     &failing_flatland,
                     &transform_id,
                     &layer_id,
-                    fmath::SizeU { width: 1024, height: 768 },
-                    Some((0, 0)),
-                    50,
+                    &layout_1024,
+                    &hit_targets,
+                    Some(50),
                 )
                 .is_err()
         );
         assert_eq!(layer_state.last_dest_size, Some((700, 402)));
         assert_eq!(layer_state.last_translation, Some((12, 34)));
+        assert_eq!(layer_state.last_hit_regions_key, Some((700, 402, true)));
         assert_eq!(layer_state.last_applied_opacity, Some(100));
         assert_eq!(layer_state.last_blend_is_opaque, Some(true));
+        assert_eq!(*hit_targets.lock(), Some(layout_confirm.targets));
 
-        // Second `apply()` with unchanged `display_size` (`800x480`) and `opacity_pct` (`100`)
+        // Second `apply()` with unchanged `display_size` (`800x480`) and `opacity_pct` (`None`)
         // skips `set_layer_properties()` and fails directly on `set_translation()`, leaving
-        // `last_translation` at `Some((12, 34))`.
+        // `last_translation` at `Some((12, 34))` and `hit_targets` unchanged.
+        let layout_800_new_pos =
+            compute_overlay_layout(fmath::SizeU { width: 800, height: 480 }, Some((0, 0)), true);
         assert!(
             layer_state
                 .apply(
                     &failing_flatland,
                     &transform_id,
                     &layer_id,
-                    fmath::SizeU { width: 800, height: 480 },
-                    Some((0, 0)),
-                    100,
+                    &layout_800_new_pos,
+                    &hit_targets,
+                    None,
                 )
                 .is_err()
         );
         assert_eq!(layer_state.last_translation, Some((12, 34)));
+        assert_eq!(*hit_targets.lock(), Some(layout_confirm.targets));
     }
 
     #[fuchsia::test]
@@ -1547,6 +1838,7 @@ mod tests {
             &mut id_gen_disabled,
             fmath::SizeU { width: 480, height: 800 },
             false,
+            None,
             tx_disabled,
         )
         .expect("create disabled controller");
@@ -1587,6 +1879,7 @@ mod tests {
             &mut id_gen,
             fmath::SizeU { width: 480, height: 800 },
             true,
+            None,
             tx,
         )
         .expect("create enabled controller");
@@ -1607,6 +1900,7 @@ mod tests {
                 &mut id_gen,
                 fmath::SizeU { width: 480, height: 800 },
                 true,
+                None,
                 unbounded().0,
             )
             .is_err()
@@ -1632,6 +1926,7 @@ mod tests {
         assert_eq!(controller.overlay_transform_id().value, 1);
         assert_eq!(controller.overlay_layer_id.value, 2);
         assert_eq!(controller.mode(), OverlayDisplayMode::Hidden);
+        assert!(controller.hit_targets.lock().is_none());
 
         // Verify Flatland2 initialization sequence on `stream`.
         let Some(ui_comp::FlatlandRequest::CreateTransform { transform_id, .. }) =
@@ -1699,12 +1994,31 @@ mod tests {
         assert_eq!(state.borrow().create_calls, 0);
         assert!(stream.try_next().now_or_never().is_none());
 
-        // 2. Three presses without present credit defer rendering (`PresentNeeded::No`), then
-        // flush once `flush_pending()` is called, and a second `flush_pending()` is a clean no-op.
+        // 2. Three presses without present credit defer rendering (`PresentNeeded::No`), and
+        // `MoveRequested` while deferred clamps coordinates, updates `hit_targets`, and marks
+        // position dirty without enqueuing FIDL commands until `flush_pending()`.
         assert_eq!(
             press_chords(&mut controller, &flatland, &mut id_gen, false, 3).await,
             PresentNeeded::No
         );
+        assert_eq!(
+            controller
+                .handle_event(
+                    &flatland,
+                    &mut id_gen,
+                    false,
+                    OverlayEvent::MoveRequested { x: -50, y: 9_999 },
+                )
+                .await
+                .unwrap(),
+            PresentNeeded::No
+        );
+        let expected_clamped =
+            compute_overlay_placement(fmath::SizeU { width: 480, height: 800 }, Some((-50, 9_999)));
+        assert_eq!(controller.custom_origin, Some((expected_clamped.0, expected_clamped.1)));
+        assert!(controller.hit_targets.lock().is_some());
+        assert!(stream.try_next().now_or_never().is_none());
+
         assert_eq!(
             controller.flush_pending(&flatland, &mut id_gen).await.unwrap(),
             PresentNeeded::Yes
@@ -1740,8 +2054,7 @@ mod tests {
             PresentNeeded::Yes
         );
         assert_eq!(state.borrow().render_calls, 2);
-        let _ = stream.try_next().await.expect("SetLayerProperties on resize");
-        let _ = stream.try_next().await.expect("SetLayerImage on resize");
+        assert_flatland2_image_update(&mut stream, 2).await;
 
         // 4. Power dismiss with `has_present_credit = false` after attach defers `ResetLayer()` and
         // `ReleaseImage2()` until `flush_pending()`.
@@ -1759,6 +2072,109 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn test_overlay_controller_touch_controls_drag_clamping_and_close_flow() {
+        let (mut controller, flatland, _stream, mut id_gen, _rx, state) =
+            setup_test_controller().await;
+
+        // Duplicate `CloseRequested` while hidden is a no-op without arming the press timer.
+        assert_eq!(
+            controller
+                .handle_event(&flatland, &mut id_gen, true, OverlayEvent::CloseRequested)
+                .await
+                .unwrap(),
+            PresentNeeded::No
+        );
+        assert!(controller.timer_task.is_none());
+
+        // Show overlay with present credit.
+        assert_eq!(
+            press_chords(&mut controller, &flatland, &mut id_gen, true, 3).await,
+            PresentNeeded::Yes
+        );
+        assert!(controller.mode().is_visible());
+        assert_eq!(state.borrow().render_calls, 1);
+        assert!(controller.hit_targets.lock().is_some());
+
+        // Clamped `MoveRequested` calls `update_position` once and deduplicates subsequent
+        // out-of-bounds drags that clamp to the same origin.
+        assert_eq!(
+            controller
+                .handle_event(
+                    &flatland,
+                    &mut id_gen,
+                    true,
+                    OverlayEvent::MoveRequested { x: 9_999, y: -100 },
+                )
+                .await
+                .unwrap(),
+            PresentNeeded::Yes
+        );
+        assert_eq!(state.borrow().update_position_calls, 1);
+        assert_eq!(
+            controller
+                .handle_event(
+                    &flatland,
+                    &mut id_gen,
+                    true,
+                    OverlayEvent::MoveRequested { x: 12_345, y: -200 },
+                )
+                .await
+                .unwrap(),
+            PresentNeeded::No
+        );
+        assert_eq!(state.borrow().update_position_calls, 1);
+
+        // Opacity change triggers re-render.
+        assert_eq!(
+            controller
+                .handle_event(
+                    &flatland,
+                    &mut id_gen,
+                    true,
+                    OverlayEvent::SetOpacity { opacity: 0.75 },
+                )
+                .await
+                .unwrap(),
+            PresentNeeded::Yes
+        );
+        assert_eq!(state.borrow().render_calls, 2);
+
+        // `CloseRequested` -> `CloseCancelled` -> `CloseConfirmed` transitions without
+        // arming or rearming the shortcut timer.
+        controller.timer_task = None;
+        assert_eq!(
+            controller
+                .handle_event(&flatland, &mut id_gen, true, OverlayEvent::CloseRequested)
+                .await
+                .unwrap(),
+            PresentNeeded::Yes
+        );
+        assert!(controller.shortcut_tracker.confirm_close());
+        assert!(controller.timer_task.is_none());
+
+        assert_eq!(
+            controller
+                .handle_event(&flatland, &mut id_gen, true, OverlayEvent::CloseCancelled)
+                .await
+                .unwrap(),
+            PresentNeeded::Yes
+        );
+        assert!(!controller.shortcut_tracker.confirm_close());
+        assert!(controller.timer_task.is_none());
+
+        assert_eq!(
+            controller
+                .handle_event(&flatland, &mut id_gen, true, OverlayEvent::CloseConfirmed)
+                .await
+                .unwrap(),
+            PresentNeeded::Yes
+        );
+        assert_eq!(controller.mode(), OverlayDisplayMode::Hidden);
+        assert!(controller.hit_targets.lock().is_none());
+        assert!(controller.timer_task.is_none());
+    }
+
+    #[fuchsia::test]
     async fn test_overlay_controller_async_release_fence_hide_and_failure_latch() {
         let (mut controller, flatland, mut stream, mut id_gen, mut rx, state) =
             setup_test_controller().await;
@@ -1771,7 +2187,19 @@ mod tests {
         );
         assert_eq!(state.borrow().create_calls, 1);
 
-        // Press 4 while visible does not retry the failed factory.
+        // Touch/press inputs while visible do not retry the failed factory.
+        assert_eq!(
+            controller
+                .handle_event(
+                    &flatland,
+                    &mut id_gen,
+                    true,
+                    OverlayEvent::MoveRequested { x: 10, y: 20 },
+                )
+                .await
+                .unwrap(),
+            PresentNeeded::No
+        );
         assert_eq!(
             press_chords(&mut controller, &flatland, &mut id_gen, true, 1).await,
             PresentNeeded::No
@@ -1783,7 +2211,6 @@ mod tests {
             press_power(&mut controller, &flatland, &mut id_gen, true).await,
             PresentNeeded::No
         );
-        assert_eq!(controller.mode(), OverlayDisplayMode::Hidden);
 
         // Allow factory creation, but gate the first render behind an unsignaled release fence.
         let release_fence = zx::Event::create();
@@ -1832,7 +2259,8 @@ mod tests {
         assert_eq!(state.borrow().render_calls, 2);
         assert_flatland2_image_attach(&mut stream, 2).await;
 
-        // Hiding after attach sends `ResetLayer()` then `ReleaseImage2()` (via `renderer.release()`).
+        // Hiding after attach clears `SetHitRegions()`, sends `ResetLayer()`, then
+        // `ReleaseImage2()`.
         assert_eq!(
             press_power(&mut controller, &flatland, &mut id_gen, true).await,
             PresentNeeded::Yes
@@ -2041,8 +2469,7 @@ mod tests {
             state.borrow().last_display_size,
             Some(fmath::SizeU { width: 800, height: 480 })
         );
-        let _ = stream.try_next().await.expect("SetLayerProperties on resize");
-        let _ = stream.try_next().await.expect("SetLayerImage on resize");
+        assert_flatland2_image_update(&mut stream, 2).await;
 
         // Simulate a render error: controller drops the broken renderer, latches
         // `renderer_init_failed`, emits `ResetLayer()` + `ReleaseImage2()`, and returns
@@ -2211,6 +2638,7 @@ mod tests {
         };
 
         let hud_lines = default_hud_lines();
+        let hit_targets = new_overlay_hit_targets();
         let params = OverlayRenderParams {
             display_size: fmath::SizeU { width: 480, height: 800 },
             custom_origin: None,
@@ -2225,7 +2653,8 @@ mod tests {
         // `LayerState`, and calls `SetLayerImage()` with `image_ids[1]` and the expected
         // wait/signal fence koids.
         let RenderOutcome::Rendered { present_needed } =
-            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &params).unwrap()
+            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &hit_targets, &params)
+                .unwrap()
         else {
             panic!("Expected Rendered on initial frame");
         };
@@ -2244,6 +2673,12 @@ mod tests {
             panic!("Expected SetTranslation");
         };
         assert_eq!(req_transform, transform_id);
+        let Some(ui_comp::FlatlandRequest::SetHitRegions { transform_id: hit_transform, .. }) =
+            stream.try_next().await.expect("SetHitRegions")
+        else {
+            panic!("Expected SetHitRegions");
+        };
+        assert_eq!(hit_transform, transform_id);
         let Some(ui_comp::FlatlandRequest::SetLayerImage {
             layer_id: img_layer,
             image_id,
@@ -2269,7 +2704,8 @@ mod tests {
         // 2. Placement-only skip and opacity updates:
         //    a) Unchanged content and placement returns `PresentNeeded::No` with zero FIDL calls.
         let RenderOutcome::Rendered { present_needed } =
-            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &params).unwrap()
+            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &hit_targets, &params)
+                .unwrap()
         else {
             panic!("Expected Rendered on unchanged frame");
         };
@@ -2284,9 +2720,13 @@ mod tests {
             custom_origin: Some((15, 25)),
             ..params
         };
-        let RenderOutcome::Rendered { present_needed } =
-            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &resized_params).unwrap()
-        else {
+        let RenderOutcome::Rendered { present_needed } = OverlayRenderer::render_and_attach(
+            &mut presenter,
+            &flatland,
+            &hit_targets,
+            &resized_params,
+        )
+        .unwrap() else {
             panic!("Expected Rendered on placement-only update");
         };
         assert_eq!(present_needed, PresentNeeded::Yes);
@@ -2302,6 +2742,11 @@ mod tests {
             panic!("Expected SetTranslation on origin change");
         };
         assert_eq!(translation, fmath::Vec_ { x: 15, y: 25 });
+        let Some(ui_comp::FlatlandRequest::SetHitRegions { .. }) =
+            stream.try_next().await.expect("resize SetHitRegions")
+        else {
+            panic!("Expected SetHitRegions on resize");
+        };
         assert!(
             stream.next().now_or_never().is_none(),
             "placement-only update must not call SetLayerImage()"
@@ -2311,9 +2756,13 @@ mod tests {
         //       new swapchain render (for the HUD slider), updates `SetLayerProperties` with
         //       `opacity: Some(0.55)` and `BlendMode2::StraightAlpha`, and attaches slot 0.
         let opacity_params = OverlayRenderParams { opacity: 0.55, ..resized_params };
-        let RenderOutcome::Rendered { present_needed } =
-            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &opacity_params).unwrap()
-        else {
+        let RenderOutcome::Rendered { present_needed } = OverlayRenderer::render_and_attach(
+            &mut presenter,
+            &flatland,
+            &hit_targets,
+            &opacity_params,
+        )
+        .unwrap() else {
             panic!("Expected Rendered on opacity change");
         };
         assert_eq!(present_needed, PresentNeeded::Yes);
@@ -2351,6 +2800,7 @@ mod tests {
         let RenderOutcome::Rendered { present_needed } = OverlayRenderer::render_and_attach(
             &mut presenter,
             &flatland,
+            &hit_targets,
             &rounded_same_opacity_params,
         )
         .unwrap() else {
@@ -2364,10 +2814,13 @@ mod tests {
         // failure all leave `last_rendered_frame` unchanged so a subsequent retry still renders.
         let prev_rendered_frame = presenter.last_rendered_frame;
         let updated_content_params = OverlayRenderParams { hud_generation: 2, ..opacity_params };
-        let RenderOutcome::Deferred { release_fence } =
-            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &updated_content_params)
-                .unwrap()
-        else {
+        let RenderOutcome::Deferred { release_fence } = OverlayRenderer::render_and_attach(
+            &mut presenter,
+            &flatland,
+            &hit_targets,
+            &updated_content_params,
+        )
+        .unwrap() else {
             panic!("Expected Deferred when swapchain returns Deferred");
         };
         assert_eq!(release_fence.koid().unwrap(), deferred_koid);
@@ -2376,8 +2829,13 @@ mod tests {
         assert!(stream.next().now_or_never().is_none());
 
         assert!(
-            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &updated_content_params)
-                .is_err()
+            OverlayRenderer::render_and_attach(
+                &mut presenter,
+                &flatland,
+                &hit_targets,
+                &updated_content_params,
+            )
+            .is_err()
         );
         assert_eq!(presenter.swapchain.render_calls, 3);
         assert_eq!(presenter.last_rendered_frame, prev_rendered_frame);
@@ -2391,6 +2849,7 @@ mod tests {
             OverlayRenderer::render_and_attach(
                 &mut presenter,
                 &failing_flatland,
+                &hit_targets,
                 &updated_content_params,
             )
             .is_err()
@@ -2401,10 +2860,13 @@ mod tests {
         // 4. Retrying the content update with unchanged `LayerState` renders into slot 2, calls
         // `SetLayerImage()` only (no redundant `SetLayerProperties()` or `SetTranslation()`), and
         // returns `PresentNeeded::Yes`.
-        let RenderOutcome::Rendered { present_needed } =
-            OverlayRenderer::render_and_attach(&mut presenter, &flatland, &updated_content_params)
-                .unwrap()
-        else {
+        let RenderOutcome::Rendered { present_needed } = OverlayRenderer::render_and_attach(
+            &mut presenter,
+            &flatland,
+            &hit_targets,
+            &updated_content_params,
+        )
+        .unwrap() else {
             panic!("Expected Rendered after Deferred and transient errors clear");
         };
         assert_eq!(present_needed, PresentNeeded::Yes);

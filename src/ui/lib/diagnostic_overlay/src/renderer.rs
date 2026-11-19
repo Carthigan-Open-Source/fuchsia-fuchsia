@@ -27,37 +27,38 @@ pub const MIN_OVERLAY_OPACITY: f32 = 0.10;
 /// Maximum allowed overlay opacity (`100%`, fully opaque).
 pub const MAX_OVERLAY_OPACITY: f32 = 1.00;
 
-/// Default overlay opacity (`100%`, fully opaque) when first shown.
-pub const DEFAULT_OVERLAY_OPACITY: f32 = 1.00;
+/// Default overlay opacity (`80%`, translucent) when first shown so underlying UI remains visible
+/// and interactive through non-control regions of the card.
+pub const DEFAULT_OVERLAY_OPACITY: f32 = 0.80;
 
 const OVERLAY_BUFFER_WIDTH_I32: i32 = OVERLAY_BUFFER_WIDTH as i32;
 const OVERLAY_BUFFER_HEIGHT_I32: i32 = OVERLAY_BUFFER_HEIGHT as i32;
 
 /// Height of the top header bar inside the `480x276` overlay buffer.
-const HEADER_BUF_HEIGHT: i32 = 46;
+pub(crate) const HEADER_BUF_HEIGHT: i32 = 46;
 
 /// Visual rectangle of the `[X]` close button inside the `480x276` overlay buffer.
-const CLOSE_BUTTON_BUF_X: i32 = 434;
-const CLOSE_BUTTON_BUF_Y: i32 = 5;
-const CLOSE_BUTTON_BUF_W: i32 = 40;
-const CLOSE_BUTTON_BUF_H: i32 = 36;
+pub(crate) const CLOSE_BUTTON_BUF_X: i32 = 434;
+pub(crate) const CLOSE_BUTTON_BUF_Y: i32 = 5;
+pub(crate) const CLOSE_BUTTON_BUF_W: i32 = 40;
+pub(crate) const CLOSE_BUTTON_BUF_H: i32 = 36;
 
 /// Secondary close-confirmation dialog button rectangles inside the `480x276` overlay buffer.
-const CONFIRM_CLOSE_BTN_BUF_X: i32 = 64;
-const CONFIRM_CANCEL_BTN_BUF_X: i32 = 256;
-const CONFIRM_BTN_BUF_Y: i32 = 132;
-const CONFIRM_BTN_BUF_W: i32 = 160;
-const CONFIRM_BTN_BUF_H: i32 = 56;
+pub(crate) const CONFIRM_CLOSE_BTN_BUF_X: i32 = 64;
+pub(crate) const CONFIRM_CANCEL_BTN_BUF_X: i32 = 256;
+pub(crate) const CONFIRM_BTN_BUF_Y: i32 = 132;
+pub(crate) const CONFIRM_BTN_BUF_W: i32 = 160;
+pub(crate) const CONFIRM_BTN_BUF_H: i32 = 56;
 
 /// Bottom bar geometry inside the `480x276` overlay buffer.
-const BOTTOM_BAR_BUF_Y: i32 = 232;
-const BOTTOM_BAR_BUF_H: i32 = 44;
+pub(crate) const BOTTOM_BAR_BUF_Y: i32 = 232;
+pub(crate) const BOTTOM_BAR_BUF_H: i32 = 44;
 
 /// Visual slider track and thumb geometry inside the bottom bar.
-const SLIDER_TRACK_BUF_X: i32 = 92;
-const SLIDER_TRACK_BUF_Y: i32 = 250;
-const SLIDER_TRACK_BUF_W: i32 = 324;
-const SLIDER_TRACK_BUF_H: i32 = 8;
+pub(crate) const SLIDER_TRACK_BUF_X: i32 = 92;
+pub(crate) const SLIDER_TRACK_BUF_Y: i32 = 250;
+pub(crate) const SLIDER_TRACK_BUF_W: i32 = 324;
+pub(crate) const SLIDER_TRACK_BUF_H: i32 = 8;
 const SLIDER_THUMB_BUF_W: i32 = 16;
 const SLIDER_THUMB_BUF_H: i32 = 24;
 
@@ -85,7 +86,7 @@ const SLIDER_PCT_LABEL_X: i32 = 432;
 /// Clamps finite opacity values into `[MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY]`, falling back
 /// to [`DEFAULT_OVERLAY_OPACITY`] for non-finite inputs (`NaN` / infinity).
 #[inline]
-fn sanitize_opacity(opacity: f32) -> f32 {
+pub(crate) fn sanitize_opacity(opacity: f32) -> f32 {
     if opacity.is_finite() {
         opacity.clamp(MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY)
     } else {
@@ -961,7 +962,7 @@ mod tests {
         assert_eq!(sanitize_opacity(0.25), 0.25);
         assert_eq!(sanitize_opacity_pct(0.25), 25);
         assert_eq!(sanitize_opacity(f32::NAN), DEFAULT_OVERLAY_OPACITY);
-        assert_eq!(sanitize_opacity_pct(f32::NAN), 100);
+        assert_eq!(sanitize_opacity_pct(f32::NAN), 80);
         assert_eq!(sanitize_opacity(f32::INFINITY), DEFAULT_OVERLAY_OPACITY);
         assert_eq!(sanitize_opacity(f32::NEG_INFINITY), DEFAULT_OVERLAY_OPACITY);
         assert_eq!(sanitize_opacity(-0.5), MIN_OVERLAY_OPACITY);
