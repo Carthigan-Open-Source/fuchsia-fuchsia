@@ -138,6 +138,7 @@ if (is_host) {
       "commands/screenshot:tests",
       "commands/show:tests",
       "commands/snapshot:tests",
+      "commands/start:tests",
       "configuration:tests",
       "engines:tests",
     ]

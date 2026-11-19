@@ -107,6 +107,7 @@ package_group(
         "//src/developer/ffx/lib/trace",
         "//src/developer/ffx/playground",
         "//src/developer/ffx/plugins/doctor",
+        "//src/developer/ffx/plugins/emulator/commands/start",
         "//src/developer/ffx/plugins/forward",
         "//src/developer/ffx/plugins/fuzz",
         "//src/developer/ffx/plugins/platform/preflight",

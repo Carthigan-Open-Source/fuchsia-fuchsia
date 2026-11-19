@@ -131,6 +131,7 @@ test_suite(
         "//src/developer/ffx/plugins/emulator/commands/screenshot:host_tests",
         "//src/developer/ffx/plugins/emulator/commands/show:host_tests",
         "//src/developer/ffx/plugins/emulator/commands/snapshot:host_tests",
+        "//src/developer/ffx/plugins/emulator/commands/start:host_tests",
         "//src/developer/ffx/plugins/emulator/common:ffx_emulator_common_test",
         "//src/developer/ffx/plugins/emulator/configuration:ffx_emulator_config_test",
         "//src/developer/ffx/plugins/emulator/engines:tests",
