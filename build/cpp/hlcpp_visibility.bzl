@@ -136,7 +136,6 @@ hlcpp_visibility = [
     "//src/lib/intl/intl_property_provider_impl:__pkg__",
     "//src/lib/intl/lookup/rust:__pkg__",
     "//src/lib/intl/time_zone_info:__pkg__",
-    "//src/lib/metrics_buffer:__pkg__",
     "//src/lib/test-suite:__pkg__",
     "//src/media/audio/audio_core:__pkg__",
     "//src/media/audio/audio_core/mixer:__pkg__",
