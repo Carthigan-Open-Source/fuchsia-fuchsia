@@ -2008,14 +2008,14 @@ alias(
 )
 
 alias(
-    name = "petgraph-0.6.2",
-    actual = "//third_party/rust_crates/vendor/petgraph-0.6.2:petgraph",
+    name = "petgraph-0.8.3",
+    actual = "//third_party/rust_crates/forks/petgraph-0.8.3:petgraph",
     tags = ["manual"],
 )
 
 alias(
     name = "petgraph",
-    actual = "//third_party/rust_crates/vendor/petgraph-0.6.2:petgraph",
+    actual = "//third_party/rust_crates/forks/petgraph-0.8.3:petgraph",
     tags = ["manual"],
 )
 

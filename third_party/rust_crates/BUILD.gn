@@ -1497,13 +1497,13 @@ group("pest_derive-2.9.5") {
 
 if (!(current_os == "fuchsia")) {
   group("petgraph") {
-    public_deps = [ ":petgraph-v0_6_2" ]
+    public_deps = [ ":petgraph-v0_8_3" ]
   }
 }
 
 if (!(current_os == "fuchsia")) {
-  group("petgraph-0.6.2") {
-    public_deps = [ ":petgraph-v0_6_2" ]
+  group("petgraph-0.8.3") {
+    public_deps = [ ":petgraph-v0_8_3" ]
   }
 }
 
@@ -9197,38 +9197,6 @@ rustc_library("filetime-v0_2_29") {
   applicable_licenses = [ ":filetime-v0_2_29.license" ]
 }
 
-license("fixedbitset-v0_4_2.license") {
-  public_package_name = "fixedbitset"
-  license_files = [
-    "//third_party/rust_crates/vendor/fixedbitset-0.4.2/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/fixedbitset-0.4.2/LICENSE-MIT",
-  ]
-}
-
-rustc_library("fixedbitset-v0_4_2") {
-  crate_name = "fixedbitset"
-  source_root = "//third_party/rust_crates/vendor/fixedbitset-0.4.2/src/lib.rs"
-  output_name = "fixedbitset-bdfd7022a8b37cb5"
-  edition = "2015"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=bdfd7022a8b37cb5",
-    "-Cextra-filename=-bdfd7022a8b37cb5",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ ":fixedbitset-v0_4_2.license" ]
-}
-
 license("fixedbitset-v0_5_7.license") {
   public_package_name = "fixedbitset"
   license_files = [
@@ -10734,39 +10702,6 @@ rustc_library("handlebars-v6_4_4") {
   applicable_licenses = [ ":handlebars-v6_4_4.license" ]
 }
 
-license("hashbrown-v0_12_3.license") {
-  public_package_name = "hashbrown"
-  license_files = [
-    "//third_party/rust_crates/vendor/hashbrown-0.12.3/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/hashbrown-0.12.3/LICENSE-MIT",
-  ]
-}
-
-rustc_library("hashbrown-v0_12_3") {
-  crate_name = "hashbrown"
-  source_root = "//third_party/rust_crates/vendor/hashbrown-0.12.3/src/lib.rs"
-  output_name = "hashbrown-159c93b40eceb50a"
-  edition = "2021"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=159c93b40eceb50a",
-    "-Cextra-filename=-159c93b40eceb50a",
-    "--cfg=feature=\"raw\"",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ ":hashbrown-v0_12_3.license" ]
-}
-
 license("hashbrown-v0_15_5.license") {
   public_package_name = "hashbrown"
   license_files = [
@@ -12161,40 +12096,6 @@ rustc_library("idna_adapter-v1_2_2") {
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":idna_adapter-v1_2_2.license" ]
-}
-
-license("indexmap-v1_9_3.license") {
-  public_package_name = "indexmap"
-  license_files = [
-    "//third_party/rust_crates/vendor/indexmap-1.9.3/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/indexmap-1.9.3/LICENSE-MIT",
-  ]
-}
-
-rustc_library("indexmap-v1_9_3") {
-  crate_name = "indexmap"
-  source_root = "//third_party/rust_crates/vendor/indexmap-1.9.3/src/lib.rs"
-  output_name = "indexmap-b55d0b7703314264"
-  edition = "2021"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-  deps += [ ":hashbrown-v0_12_3" ]
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=b55d0b7703314264",
-    "-Cextra-filename=-b55d0b7703314264",
-    "--cfg=has_std",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ ":indexmap-v1_9_3.license" ]
 }
 
 license("indexmap-v2_14_2.license") {
@@ -15878,6 +15779,7 @@ rustc_library("petgraph-v0_8_3") {
   deps += [ ":fixedbitset-v0_5_7" ]
   deps += [ ":hashbrown-v0_15_5" ]
   deps += [ ":indexmap-v2_14_2" ]
+  deps += [ ":serde-v1_0_229" ]
 
   rustenv = []
 
@@ -15885,50 +15787,16 @@ rustc_library("petgraph-v0_8_3") {
     "--cap-lints=allow",
     "-Cmetadata=4d5dd37ae7770fc8",
     "-Cextra-filename=-4d5dd37ae7770fc8",
+    "--cfg=feature=\"default\"",
+    "--cfg=feature=\"graphmap\"",
+    "--cfg=feature=\"matrix_graph\"",
+    "--cfg=feature=\"stable_graph\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":petgraph-v0_8_3.license" ]
-}
-
-license("petgraph-v0_6_2.license") {
-  public_package_name = "petgraph"
-  license_files = [
-    "//third_party/rust_crates/vendor/petgraph-0.6.2/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/petgraph-0.6.2/LICENSE-MIT",
-  ]
-}
-
-rustc_library("petgraph-v0_6_2") {
-  crate_name = "petgraph"
-  source_root = "//third_party/rust_crates/vendor/petgraph-0.6.2/src/lib.rs"
-  output_name = "petgraph-10ec43366d8813bd"
-  edition = "2018"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-  deps += [ ":fixedbitset-v0_4_2" ]
-  deps += [ ":indexmap-v1_9_3" ]
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=10ec43366d8813bd",
-    "-Cextra-filename=-10ec43366d8813bd",
-    "--cfg=feature=\"default\"",
-    "--cfg=feature=\"graphmap\"",
-    "--cfg=feature=\"matrix_graph\"",
-    "--cfg=feature=\"stable_graph\"",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ ":petgraph-v0_6_2.license" ]
 }
 
 license("phf-v0_14_0.license") {
