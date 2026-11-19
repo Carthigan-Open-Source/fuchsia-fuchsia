@@ -9054,6 +9054,8 @@ TEST(Sysmem, TiledMaxBytesPerRowBelowFormatRequirementFails) {
     std::optional<fuchsia_math::SizeU> required_max_size = std::nullopt;
     std::vector<fuchsia_math::SizeU> required_max_size_list = {};
     std::optional<uint32_t> expected_max_bytes_per_row = std::nullopt;
+    std::optional<uint32_t> expected_min_bytes_per_row = std::nullopt;
+    std::optional<uint64_t> expected_size_bytes = std::nullopt;
   };
   const Case kCases[] = {
       {fuchsia_images2::PixelFormatModifier::kIntelI915XTiled, {1, 1}, kXTileRowBytes - 1, false},
@@ -9112,6 +9114,43 @@ TEST(Sysmem, TiledMaxBytesPerRowBelowFormatRequirementFails) {
        .expect_ok = true,
        .pixel_format = fuchsia_images2::PixelFormat::kNv12,
        .color_space = fuchsia_images2::ColorSpace::kRec709},
+      // GOOGLE_GOLDFISH_OPTIMAL uses linear minimum row bytes and image size for RGBA and NV12.
+      {.modifier = fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal,
+       .min_size = {100, 64},
+       .max_bytes_per_row = 399,
+       .expect_ok = false},
+      {.modifier = fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal,
+       .min_size = {100, 64},
+       .max_bytes_per_row = 400,
+       .expect_ok = false,
+       .required_max_size_list = {{200, 64}}},
+      {.modifier = fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal,
+       .min_size = {100, 64},
+       .max_bytes_per_row = 400,
+       .expect_ok = true,
+       .expected_min_bytes_per_row = 400,
+       .expected_size_bytes = 400u * 64u},
+      {.modifier = fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal,
+       .min_size = {64, 64},
+       .max_bytes_per_row = 63,
+       .expect_ok = false,
+       .pixel_format = fuchsia_images2::PixelFormat::kNv12,
+       .color_space = fuchsia_images2::ColorSpace::kRec709},
+      {.modifier = fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal,
+       .min_size = {64, 64},
+       .max_bytes_per_row = 64,
+       .expect_ok = false,
+       .pixel_format = fuchsia_images2::PixelFormat::kNv12,
+       .color_space = fuchsia_images2::ColorSpace::kRec709,
+       .required_max_size_list = {{128, 64}}},
+      {.modifier = fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal,
+       .min_size = {64, 64},
+       .max_bytes_per_row = 64,
+       .expect_ok = true,
+       .pixel_format = fuchsia_images2::PixelFormat::kNv12,
+       .color_space = fuchsia_images2::ColorSpace::kRec709,
+       .expected_min_bytes_per_row = 64,
+       .expected_size_bytes = 64u * 64u * 3u / 2u},
   };
 
   for (size_t i = 0; i < std::size(kCases); ++i) {
@@ -9142,15 +9181,33 @@ TEST(Sysmem, TiledMaxBytesPerRowBelowFormatRequirementFails) {
               "case %zu: format=%u modifier=0x%" PRIx64 " min_size={%u, %u} max_bytes_per_row=%u",
               i, fidl::ToUnderlying(test_case.pixel_format), fidl::ToUnderlying(test_case.modifier),
               test_case.min_size.width(), test_case.min_size.height(), test_case.max_bytes_per_row);
-    if (test_case.expect_ok && test_case.expected_max_bytes_per_row.has_value()) {
+    if (test_case.expect_ok && (test_case.expected_max_bytes_per_row.has_value() ||
+                                test_case.expected_min_bytes_per_row.has_value() ||
+                                test_case.expected_size_bytes.has_value())) {
       ASSERT_TRUE(wait_result->buffer_collection_info().has_value(), "case %zu", i);
       ASSERT_TRUE(wait_result->buffer_collection_info()->settings().has_value(), "case %zu", i);
       const auto& settings = *wait_result->buffer_collection_info()->settings();
-      ASSERT_TRUE(settings.image_format_constraints().has_value(), "case %zu", i);
-      const auto& allocated_ifc = *settings.image_format_constraints();
-      ASSERT_TRUE(allocated_ifc.max_bytes_per_row().has_value(), "case %zu", i);
-      ASSERT_EQ(*test_case.expected_max_bytes_per_row, *allocated_ifc.max_bytes_per_row(),
-                "case %zu", i);
+      if (test_case.expected_max_bytes_per_row.has_value() ||
+          test_case.expected_min_bytes_per_row.has_value()) {
+        ASSERT_TRUE(settings.image_format_constraints().has_value(), "case %zu", i);
+        const auto& allocated_ifc = *settings.image_format_constraints();
+        if (test_case.expected_max_bytes_per_row.has_value()) {
+          ASSERT_TRUE(allocated_ifc.max_bytes_per_row().has_value(), "case %zu", i);
+          ASSERT_EQ(*test_case.expected_max_bytes_per_row, *allocated_ifc.max_bytes_per_row(),
+                    "case %zu", i);
+        }
+        if (test_case.expected_min_bytes_per_row.has_value()) {
+          ASSERT_TRUE(allocated_ifc.min_bytes_per_row().has_value(), "case %zu", i);
+          ASSERT_EQ(*test_case.expected_min_bytes_per_row, *allocated_ifc.min_bytes_per_row(),
+                    "case %zu", i);
+        }
+      }
+      if (test_case.expected_size_bytes.has_value()) {
+        ASSERT_TRUE(settings.buffer_settings().has_value(), "case %zu", i);
+        ASSERT_TRUE(settings.buffer_settings()->size_bytes().has_value(), "case %zu", i);
+        ASSERT_EQ(*test_case.expected_size_bytes, *settings.buffer_settings()->size_bytes(),
+                  "case %zu", i);
+      }
     }
   }
 }

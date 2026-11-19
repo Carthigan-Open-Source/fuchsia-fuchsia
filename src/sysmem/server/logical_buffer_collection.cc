@@ -307,22 +307,6 @@ fit::result<zx_status_t, bool> IsColorSpaceArrayDoNotCare(
   return LeastCommonMultiple(a, b);
 }
 
-[[nodiscard]] safemath::CheckedNumeric<uint32_t> MinimumRowBytesForConstraints(
-    const fuchsia_sysmem2::ImageFormatConstraints& constraints,
-    safemath::CheckedNumeric<uint32_t> width) {
-  // Until fxr/1937457 updates GoldfishFormats::ImageFormatMinimumRowBytes(), compute
-  // GOOGLE_GOLDFISH_OPTIMAL row bytes using linear rules (matching
-  // GoldfishFormats::ImageFormatImageSize()).
-  if (constraints.pixel_format_modifier().has_value() &&
-      *constraints.pixel_format_modifier() ==
-          fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal) {
-    auto linear_constraints = constraints;
-    linear_constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kLinear;
-    return ImageFormatMinimumRowBytesChecked(linear_constraints, width);
-  }
-  return ImageFormatMinimumRowBytesChecked(constraints, width);
-}
-
 [[nodiscard]] bool IsPixelFormatAndModifierCombineable(const PixelFormatAndModifier& a,
                                                        const PixelFormatAndModifier& b) {
   bool is_pixel_format_combineable = a.pixel_format == b.pixel_format ||
@@ -3441,7 +3425,7 @@ bool LogicalBufferCollection::CheckSanitizeImageFormatConstraints(
   if (!is_format_do_not_care) {
     ZX_DEBUG_ASSERT(constraints.min_size()->width() > 0);
     uint32_t minimum_row_bytes = 0;
-    if (!MinimumRowBytesForConstraints(constraints, constraints.min_size()->width())
+    if (!ImageFormatMinimumRowBytesChecked(constraints, constraints.min_size()->width())
              .AssignIfValid(&minimum_row_bytes)) {
       LogError(FROM_HERE,
                "ImageFormatMinimumRowBytesChecked() failed for min_size.width=%u (e.g. > "
@@ -3550,7 +3534,7 @@ bool LogicalBufferCollection::CheckSanitizeImageFormatConstraints(
     if (constraints.required_max_size()->width() > 0) {
       const uint32_t effective_width =
           std::max(constraints.min_size()->width(), constraints.required_max_size()->width());
-      if (!MinimumRowBytesForConstraints(constraints, effective_width).IsValid()) {
+      if (!ImageFormatMinimumRowBytesChecked(constraints, effective_width).IsValid()) {
         LogError(FROM_HERE,
                  "ImageFormatMinimumRowBytesChecked() failed for "
                  "required_max_size.width=%u (effective_width=%u, max_bytes_per_row=%u)",
@@ -3562,7 +3546,7 @@ bool LogicalBufferCollection::CheckSanitizeImageFormatConstraints(
     for (const auto& required_max_size : *constraints.required_max_size_list()) {
       const uint32_t effective_width =
           std::max(constraints.min_size()->width(), required_max_size.width());
-      if (!MinimumRowBytesForConstraints(constraints, effective_width).IsValid()) {
+      if (!ImageFormatMinimumRowBytesChecked(constraints, effective_width).IsValid()) {
         LogError(FROM_HERE,
                  "ImageFormatMinimumRowBytesChecked() failed for "
                  "required_max_size_list[n].width=%u (effective_width=%u, "
@@ -4425,7 +4409,7 @@ LogicalBufferCollection::GenerateUnpopulatedBufferCollectionInfo(
       }
 
       uint32_t bytes_per_row = 0;
-      if (!MinimumRowBytesForConstraints(image_format_constraints, min_image.size()->width())
+      if (!ImageFormatMinimumRowBytesChecked(image_format_constraints, min_image.size()->width())
                .AssignIfValid(&bytes_per_row)) {
         LogError(FROM_HERE,
                  "ImageFormatMinimumRowBytesChecked() failed for min_image.size.width=%u "
