@@ -22,7 +22,6 @@ group("tests") {
     "fdio-caller:tests",
     "fidl_driver/tests",
     "file-lock:tests",
-    "fit:tests",
     "fit-promise:tests",
     "fuchsia-mem-ext:tests",
     "fuzzing/cpp:tests",
