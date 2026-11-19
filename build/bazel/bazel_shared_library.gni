@@ -249,23 +249,41 @@ template("bazel_shared_library_import") {
 
   _label = get_label_info(":${target_name}", "label_with_toolchain")
 
-  # GN only places the outputs of shared_library() targets in `{{solibs}}`,
-  # in dependency order. The `libs` below come after all `{{solibs}}` on the
-  # link line instead, which changes the order of DT_NEEDED entries in linked
-  # binaries. This matters because the dynamic linker resolves each symbol to
-  # its first definition in load order, and e.g. libc.so defines weak stubs for
-  # many libfdio.so functions, so libfdio.so must come before libc.so.
+  # The link stub must reach the same links as the output of a GN
+  # shared_library() would:
   #
-  # To ensure a deterministic order, also pass the link stub through `ldflags`,
-  # which come before all other link inputs, to every linking target that
-  # depends on this one. This makes the library the first DT_NEEDED entry for
-  # these binaries. The `libs` entry is still needed so that Ninja relinks
-  # dependents when the link stub changes (the linker ignores the duplicate).
+  #   * Through non-linkable targets (source_set() and static_library()
+  #     targets), up to the first linkable target. The `libs` of the source_set()
+  #     below provide this, like `{{solibs}}` do for shared_library().
+  #
+  #   * Across linkable targets, along `public_deps` (e.g. to the dependents of a
+  #     Rust dylib that has the library in its `public_deps`). The `libs` of a
+  #     source_set() stop at the first linkable target, so the link stub is also
+  #     passed through a public config, which follows the same path.
+  #
+  # Neither goes through other target types, such as actions or packages. In
+  # particular, `all_dependent_configs` must not be used: it reaches every
+  # dependent, including host binaries that depend on Fuchsia packages for
+  # test data, which would then link against Fuchsia link stubs.
+  #
+  # The config also passes the link stub in `ldflags`, to control the link
+  # order. GN only places the outputs of shared_library() targets in
+  # `{{solibs}}`, in dependency order. The `libs` come after all `{{solibs}}` on
+  # the link line instead, which changes the order of DT_NEEDED entries in
+  # linked binaries. This matters because the dynamic linker resolves each
+  # symbol to its first definition in load order, and e.g. libc.so defines weak
+  # stubs for many libfdio.so functions, so libfdio.so must come before libc.so.
+  # `ldflags` come before all other link inputs, which makes the library the
+  # first DT_NEEDED entry for C/C++ binaries that get the config, such as
+  # executables, which depend on //sdk/lib/fdio directly. The `libs` entries are
+  # still needed so that Ninja relinks dependents when the link stub changes
+  # (the linker ignores the duplicate).
   # NOTE: ldflags are not used by Rust targets, which only use `libs`.
-  _link_order_config = "${target_name}.link_order"
+  _link_config = "${target_name}.link"
 
-  config(_link_order_config) {
+  config(_link_config) {
     visibility = [ ":${_main_target}" ]
+    libs = [ _link_stub_file ]
     ldflags = [ rebase_path(_link_stub_file, root_build_dir) ]
   }
 
@@ -290,9 +308,13 @@ template("bazel_shared_library_import") {
       visibility += [ ":${target_name}" ]
     }
 
-    # Link against the link stub, as GN does for its own shared libraries.
+    # Link against the link stub, as GN does for its own shared libraries. See
+    # the comment above `_link_config`.
     libs = [ _link_stub_file ]
-    all_dependent_configs = [ ":${_link_order_config}" ]
+    if (!defined(public_configs)) {
+      public_configs = []
+    }
+    public_configs += [ ":${_link_config}" ]
 
     # These are public so that targets that depend on this one can use the
     # library's files as inputs (e.g. SDK atoms), as with shared_library().
