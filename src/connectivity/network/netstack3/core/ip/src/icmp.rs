@@ -8,13 +8,13 @@ pub mod counters;
 
 use alloc::boxed::Box;
 use core::fmt::Debug;
-use core::num::{NonZeroU8, NonZeroU16, NonZeroU32};
+use core::num::NonZeroU8;
 
 use lock_order::lock::{OrderedLockAccess, OrderedLockRef};
 use log::{debug, error, trace};
 use net_types::ip::{
-    GenericOverIp, Ip, IpMarked, Ipv4, Ipv4Addr, Ipv4SourceAddr, Ipv6, Ipv6Addr, Ipv6Mtu,
-    Ipv6SourceAddr, Mtu, SubnetError,
+    GenericOverIp, Ip, IpMarked, Ipv4, Ipv4Addr, Ipv4SourceAddr, Ipv6, Ipv6Addr, Ipv6SourceAddr,
+    Mtu, SubnetError,
 };
 use net_types::{
     LinkLocalAddress, LinkLocalUnicastAddr, MulticastAddr, MulticastAddress, SpecifiedAddr,
@@ -66,7 +66,7 @@ use crate::internal::device::{
 };
 use crate::internal::icmp::counters::{IcmpCountersIpExt, IcmpRxCounters, IcmpTxCounters};
 use crate::internal::local_delivery::{IpHeaderInfo, LocalDeliveryPacketInfo, ReceiveIpPacketMeta};
-use crate::internal::path_mtu::{self, PmtuDstAddr, PmtuHandler, PmtuSrcAddr};
+use crate::internal::path_mtu::{PmtuDstAddr, PmtuSrcAddr};
 use crate::internal::socket::{
     DelegatedRouteResolutionOptions, DelegatedSendOptions, IpSocketArgs, IpSocketHandler,
     OptionDelegationMarker, RouteResolutionOptions, SendOptions,
@@ -930,7 +930,6 @@ fn receive_ip_transport_icmp_error<
 impl<
     BC: IcmpBindingsContext,
     CC: InnerIcmpv4Context<BC>
-        + PmtuHandler<Ipv4, BC>
         + IpDeviceIngressStateContext<Ipv4>
         + CounterContext<IcmpRxCounters<Ipv4>>
         + CounterContext<IcmpTxCounters<Ipv4>>,
@@ -1140,45 +1139,22 @@ impl<
                 dest_unreachable.with_original_packet(|res| match res {
                     Ok(original_packet) => {
                         let code = dest_unreachable.code();
-                        let message = if code == Icmpv4DestUnreachableCode::FragmentationRequired {
+                        if code == Icmpv4DestUnreachableCode::FragmentationRequired {
                             // PMTUD applies to the path between the source and
-                            // destination of the original packet. Ignore the
-                            // source of the ICMP packet, which may well be an
-                            // intermediate router.
-                            let Some((src_ip, dst_ip)) = pmtu_path_from_original_packet::<Ipv4, _>(
+                            // destination of the original packet. Verify the path
+                            // before dispatching the error to the transport layer.
+                            if !is_pmtu_path_valid::<Ipv4, _>(
                                 core_ctx,
                                 device,
                                 original_packet.src_ip(),
                                 original_packet.dst_ip(),
-                            ) else {
-                                return;
-                            };
-                            let mtu = match path_mtu::pmtu_from_icmpv4_fragmentation_required(
-                                dest_unreachable.message(),
-                                original_packet.total_len(),
                             ) {
-                                Some(new_mtu) => core_ctx.update_pmtu_if_less(
-                                    bindings_ctx,
-                                    src_ip,
-                                    dst_ip,
-                                    new_mtu,
-                                ),
-                                None => {
-                                    let Some(mtu) = core_ctx.get_pmtu(src_ip, dst_ip) else {
-                                        return;
-                                    };
-                                    mtu
-                                }
-                            };
-                            let mtu = NonZeroU16::try_from(NonZeroU32::from(mtu))
-                                .unwrap_or(NonZeroU16::MAX);
-                            IcmpDestUnreachable::new_for_frag_req(mtu)
-                        } else {
-                            *dest_unreachable.message()
-                        };
+                                return;
+                            }
+                        }
                         let error = Icmpv4ErrorCode::DestUnreachable {
                             code,
-                            message,
+                            message: *dest_unreachable.message(),
                             original_packet_length: original_packet.total_len(),
                         };
                         receive_icmpv4_error(
@@ -1910,7 +1886,6 @@ impl<
         + Ipv6DeviceHandler<BC>
         + IpDeviceHandler<Ipv6, BC>
         + IpDeviceIngressStateContext<Ipv6>
-        + PmtuHandler<Ipv6, BC>
         + NudIpHandler<Ipv6, BC>
         + IpLayerHandler<Ipv6, BC>
         + CounterContext<IcmpRxCounters<Ipv6>>
@@ -2062,46 +2037,31 @@ impl<
                 trace!(
                     "<IcmpIpTransportContext as IpTransportContext<Ipv6>>::receive_ip_packet: Received a Packet Too Big message"
                 );
-                // PMTUD applies to the path between the source and
-                // destination of the original packet. Ignore the source
-                // of the ICMP packet, which may well be an intermediate
-                // router.
-                let mtu = packet_too_big.with_original_packet(|res| match res {
+                packet_too_big.with_original_packet(|res| match res {
                     Ok(original_packet) => {
-                        let (src_ip, dst_ip) = pmtu_path_from_original_packet::<Ipv6, _>(
+                        // PMTUD applies to the path between the source and
+                        // destination of the original packet. Verify the path
+                        // before dispatching the error to the transport layer.
+                        if !is_pmtu_path_valid::<Ipv6, _>(
                             core_ctx,
                             device,
                             original_packet.src_ip(),
                             original_packet.dst_ip(),
-                        )?;
-                        // MTUs smaller than the IPv6 minimum link MTU (which
-                        // is required by RFC 8200) are not applied to the
-                        // cache. Still deliver the error with the current
-                        // PMTU for the path, if any.
-                        match Ipv6Mtu::new(Mtu::new(packet_too_big.message().mtu())) {
-                            Some(new_mtu) => Some(core_ctx.update_pmtu_if_less(
-                                bindings_ctx,
-                                src_ip,
-                                dst_ip,
-                                new_mtu,
-                            )),
-                            None => core_ctx.get_pmtu(src_ip, dst_ip),
+                        ) {
+                            return;
                         }
+                        receive_icmpv6_error(
+                            core_ctx,
+                            bindings_ctx,
+                            device,
+                            &packet_too_big,
+                            Icmpv6ErrorCode::PacketTooBig(Mtu::new(packet_too_big.message().mtu())),
+                        );
                     }
                     Err(_) => {
                         debug!("Ignoring Packet Too Big with an unparseable original IPv6 packet");
-                        None
                     }
                 });
-                if let Some(mtu) = mtu {
-                    receive_icmpv6_error(
-                        core_ctx,
-                        bindings_ctx,
-                        device,
-                        &packet_too_big,
-                        Icmpv6ErrorCode::PacketTooBig(mtu.get()),
-                    );
-                }
             }
             Icmpv6Packet::Mld(packet) => {
                 core_ctx.receive_mld_packet(
@@ -2224,9 +2184,9 @@ fn send_icmp_reply<I, BC, CC, S, F, O>(
         })
 }
 
-/// Validates the addresses of the original packet included in a PMTU error
-/// (IPv4 Fragmentation Required or IPv6 Packet Too Big) received on `device`,
-/// returning the path they identify.
+/// Returns whether the addresses of the original packet included in a PMTU
+/// error (IPv4 Fragmentation Required or IPv6 Packet Too Big) received on
+/// `device` identify a valid PMTU path.
 ///
 /// The original packet must have been sent by this node for the error to be
 /// meaningful, so its source must be a unicast address assigned to `device`.
@@ -2234,23 +2194,23 @@ fn send_icmp_reply<I, BC, CC, S, F, O>(
 /// and may be multicast: PMTUD applies to multicast as well as unicast
 /// destinations (RFC 8201 section 1).
 ///
-/// Returns `None` if the addresses do not meet these requirements, in which
+/// Returns `false` if the addresses do not meet these requirements, in which
 /// case the error should be ignored.
-fn pmtu_path_from_original_packet<I: IpLayerIpExt, CC: IpDeviceIngressStateContext<I>>(
+fn is_pmtu_path_valid<I: IpLayerIpExt, CC: IpDeviceIngressStateContext<I>>(
     core_ctx: &mut CC,
     device: &CC::DeviceId,
     original_src_ip: I::Addr,
     original_dst_ip: I::Addr,
-) -> Option<(PmtuSrcAddr<I::Addr>, PmtuDstAddr<I::Addr>)> {
+) -> bool {
     let Some(src_ip) = PmtuSrcAddr::new(original_src_ip) else {
         debug!("ignoring PMTU error for original packet with invalid source {original_src_ip}");
-        return None;
+        return false;
     };
     let Some(dst_ip) = PmtuDstAddr::new(original_dst_ip) else {
         debug!(
             "ignoring PMTU error for original packet with invalid destination {original_dst_ip}"
         );
-        return None;
+        return false;
     };
     let assigned = match core_ctx.address_status_for_device(src_ip.into(), device) {
         AddressStatus::Present(status) => crate::internal::base::is_unicast_assigned::<I>(&status),
@@ -2261,9 +2221,9 @@ fn pmtu_path_from_original_packet<I: IpLayerIpExt, CC: IpDeviceIngressStateConte
             "ignoring PMTU error for path {src_ip} -> {dst_ip}: source is not assigned to \
             {device:?}"
         );
-        return None;
+        return false;
     }
-    Some((src_ip, dst_ip))
+    true
 }
 
 /// Receive an ICMP(v4) error message.
@@ -3130,8 +3090,6 @@ mod tests {
             false
         }
     }
-    impl_pmtu_handler!(FakeIcmpCoreCtx<Ipv4>, FakeIcmpBindingsCtx<Ipv4>, Ipv4);
-    impl_pmtu_handler!(FakeIcmpCoreCtx<Ipv6>, FakeIcmpBindingsCtx<Ipv6>, Ipv6);
 
     impl<I: IcmpTestIpExt> IpSocketHandler<I, FakeIcmpBindingsCtx<I>> for FakeIcmpCoreCtx<I> {
         fn new_ip_socket<O>(

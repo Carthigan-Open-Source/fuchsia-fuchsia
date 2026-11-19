@@ -81,14 +81,6 @@ impl<I: Ip, BC, P> PmtuHandler<I, BC> for UninstantiableWrapper<P> {
     ) -> I::Mtu {
         self.uninstantiable_unreachable()
     }
-
-    fn get_pmtu(
-        &mut self,
-        _src_ip: PmtuSrcAddr<I::Addr>,
-        _dst_ip: PmtuDstAddr<I::Addr>,
-    ) -> Option<I::Mtu> {
-        self.uninstantiable_unreachable()
-    }
 }
 
 impl<I: IpLayerIpExt, C, P: DeviceIpSocketHandler<I, C>> DeviceIpSocketHandler<I, C>

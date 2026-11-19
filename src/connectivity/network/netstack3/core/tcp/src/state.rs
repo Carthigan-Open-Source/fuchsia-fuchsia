@@ -18,10 +18,10 @@ use assert_matches::assert_matches;
 use derivative::Derivative;
 use explicit::ResultExt as _;
 use netstack3_base::{
-    Control, EffectiveMss, HandshakeOptions, IcmpErrorCode, Instant, Milliseconds, Mss,
-    MssSizeLimiters, Options, Payload, PayloadLen as _, ResetOptions, RxTimestampOption,
-    SackBlocks, Segment, SegmentHeader, SegmentOptions, SeqNum, Timestamp, TimestampOption,
-    TxTimestampOption, UnscaledWindowSize, WindowScale, WindowSize,
+    Control, EffectiveMss, HandshakeOptions, Instant, Milliseconds, Mss, MssSizeLimiters, Options,
+    Payload, PayloadLen as _, ResetOptions, RxTimestampOption, SackBlocks, Segment, SegmentHeader,
+    SegmentOptions, SeqNum, Timestamp, TimestampOption, TxTimestampOption, UnscaledWindowSize,
+    WindowScale, WindowSize,
 };
 use netstack3_trace::{TraceResourceId, trace_instant};
 use packet_formats::utils::NonZeroDuration;
@@ -2290,7 +2290,11 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
         //    paths to the destination, each with a different PMTU.
         //
         // [RFC 8201 section 5.4]: https://datatracker.ietf.org/doc/html/rfc8201#section-5.4
-        if mss >= *self.congestion_control.mss().mss() {
+        let current_mss = *self.congestion_control.mss().mss();
+        if mss >= current_mss {
+            log::debug!(
+                "ignoring PMTU update: MSS {mss:?} does not reduce the current MSS {current_mss:?}"
+            );
             return ShouldRetransmit::No;
         }
 
@@ -4211,15 +4215,12 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
     pub(super) fn on_icmp_error(
         &mut self,
         counters: &TcpCountersRefs<'_>,
-        err: IcmpErrorCode,
+        result: IcmpErrorResult,
         seq: SeqNum,
     ) -> (Option<ConnectionError>, NewlyClosed, ShouldRetransmit) {
-        let Some(result) = IcmpErrorResult::try_from_icmp_error(err) else {
-            return (None, NewlyClosed::No, ShouldRetransmit::No);
-        };
         let err = match result {
             IcmpErrorResult::ConnectionError(err) => err,
-            IcmpErrorResult::PmtuUpdate(mms) => {
+            IcmpErrorResult::PmtuUpdate { mtu: _, mms } => {
                 // Clamp the PMTU Update to the minimum allowed MSS.
                 let mss = Mss::from_mms(mms).unwrap_or(Mss::MIN);
                 let should_send = self.on_pmtu_update(mss, seq);

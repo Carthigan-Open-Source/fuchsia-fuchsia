@@ -10,13 +10,13 @@ use core::time::Duration;
 
 use log::{debug, trace};
 use lru::LruCache;
-use net_types::ip::{GenericOverIp, Ip, IpAddress, IpVersionMarker, Ipv4Mtu, Mtu};
+use net_types::ip::{GenericOverIp, Ip, IpAddress, IpVersionMarker, Ipv4Mtu, Ipv6Mtu, Mtu};
 use netstack3_base::socket::SocketIpAddr;
 use netstack3_base::{
-    CoreTimerContext, HandleableTimer, Instant, InstantBindingsTypes, IpDeviceAddr,
-    TimerBindingsTypes, TimerContext,
+    CoreTimerContext, HandleableTimer, IcmpIpExt, Icmpv4ErrorCode, Icmpv6ErrorCode, Instant,
+    InstantBindingsTypes, IpDeviceAddr, TimerBindingsTypes, TimerContext,
 };
-use packet_formats::icmp::IcmpDestUnreachable;
+use packet_formats::icmp::{IcmpDestUnreachable, Icmpv4DestUnreachableCode};
 
 /// The source address of a path.
 ///
@@ -86,14 +86,6 @@ pub trait PmtuHandler<I: Ip, BC> {
         dst_ip: PmtuDstAddr<I::Addr>,
         new_mtu: I::Mtu,
     ) -> I::Mtu;
-
-    /// Returns the current PMTU between `src_ip` and `dst_ip`, if one is
-    /// cached.
-    fn get_pmtu(
-        &mut self,
-        src_ip: PmtuSrcAddr<I::Addr>,
-        dst_ip: PmtuDstAddr<I::Addr>,
-    ) -> Option<I::Mtu>;
 }
 
 fn maybe_schedule_timer<BC: PmtuBindingsContext>(
@@ -144,14 +136,6 @@ impl<I: Ip, BC: PmtuBindingsContext, CC: PmtuContext<I, BC> + UsePmtuHandlerBlan
             maybe_schedule_timer(bindings_ctx, &mut cache.timer, is_empty);
             mtu
         })
-    }
-
-    fn get_pmtu(
-        &mut self,
-        src_ip: PmtuSrcAddr<I::Addr>,
-        dst_ip: PmtuDstAddr<I::Addr>,
-    ) -> Option<I::Mtu> {
-        self.with_state_mut(|cache| cache.get_pmtu(src_ip, dst_ip))
     }
 }
 
@@ -291,6 +275,34 @@ impl<I: Ip, BT: PmtuBindingsTypes> PmtuCache<I, BT> {
     }
 }
 
+/// Returns the PMTU reported by the ICMP error `err`.
+///
+/// Returns `None` if `err` is not a PMTU error (i.e. neither an ICMPv4
+/// Destination Unreachable (Fragmentation Required) nor an ICMPv6 Packet Too
+/// Big error), or if no valid PMTU can be determined from it.
+pub fn pmtu_from_icmp_error<I: IcmpIpExt>(err: I::ErrorCode) -> Option<I::Mtu> {
+    I::map_ip(
+        err,
+        |err| match err {
+            Icmpv4ErrorCode::DestUnreachable {
+                code: Icmpv4DestUnreachableCode::FragmentationRequired,
+                message,
+                original_packet_length,
+            } => pmtu_from_icmpv4_fragmentation_required(&message, original_packet_length),
+            Icmpv4ErrorCode::DestUnreachable { code: _, message: _, original_packet_length: _ }
+            | Icmpv4ErrorCode::Redirect(_)
+            | Icmpv4ErrorCode::TimeExceeded(_)
+            | Icmpv4ErrorCode::ParameterProblem(_) => None,
+        },
+        |err| match err {
+            Icmpv6ErrorCode::PacketTooBig(mtu) => Ipv6Mtu::new(mtu),
+            Icmpv6ErrorCode::DestUnreachable(_)
+            | Icmpv6ErrorCode::TimeExceeded(_)
+            | Icmpv6ErrorCode::ParameterProblem(_) => None,
+        },
+    )
+}
+
 /// Returns the PMTU reported by an ICMPv4 Destination Unreachable
 /// (Fragmentation Required) `message` for an original packet of total length
 /// `original_packet_len`.
@@ -363,40 +375,36 @@ fn next_lower_pmtu_plateau(start_mtu: Mtu) -> Option<Mtu> {
     None
 }
 
-#[cfg(test)]
-#[macro_use]
+#[cfg(any(test, feature = "testutils"))]
 pub(crate) mod testutil {
-    /// Implement the `PmtuHandler<$ip_version>` trait by just panicking.
-    macro_rules! impl_pmtu_handler {
-        ($ty:ty, $ctx:ty, $ip_version:ident) => {
-            impl PmtuHandler<net_types::ip::$ip_version, $ctx> for $ty {
-                fn update_pmtu_if_less(
-                    &mut self,
-                    _ctx: &mut $ctx,
-                    _src_ip: $crate::internal::path_mtu::PmtuSrcAddr<
-                        <net_types::ip::$ip_version as net_types::ip::Ip>::Addr,
-                    >,
-                    _dst_ip: $crate::internal::path_mtu::PmtuDstAddr<
-                        <net_types::ip::$ip_version as net_types::ip::Ip>::Addr,
-                    >,
-                    _new_mtu: <net_types::ip::$ip_version as net_types::ip::Ip>::Mtu,
-                ) -> <net_types::ip::$ip_version as net_types::ip::Ip>::Mtu {
-                    unimplemented!()
-                }
+    use core::num::NonZeroU16;
 
-                fn get_pmtu(
-                    &mut self,
-                    _src_ip: $crate::internal::path_mtu::PmtuSrcAddr<
-                        <net_types::ip::$ip_version as net_types::ip::Ip>::Addr,
-                    >,
-                    _dst_ip: $crate::internal::path_mtu::PmtuDstAddr<
-                        <net_types::ip::$ip_version as net_types::ip::Ip>::Addr,
-                    >,
-                ) -> Option<<net_types::ip::$ip_version as net_types::ip::Ip>::Mtu> {
-                    unimplemented!()
+    use net_types::ip::Mtu;
+    use netstack3_base::{IcmpIpExt, Icmpv4ErrorCode, Icmpv6ErrorCode};
+    use packet_formats::icmp::{IcmpDestUnreachable, Icmpv4DestUnreachableCode};
+
+    /// Constructs an ICMP PMTU error (ICMPv4 Destination Unreachable
+    /// (Fragmentation Required) or ICMPv6 Packet Too Big) reporting `mtu` as it
+    /// would appear on the wire.
+    ///
+    /// For IPv4, `mtu` is clamped to `u16::MAX` and the original packet length
+    /// is left unset, so that a Next-Hop MTU of 0 does not resolve to a PMTU
+    /// plateau.
+    pub fn new_pmtu_error<I: IcmpIpExt>(mtu: Mtu) -> I::ErrorCode {
+        I::map_ip_out(
+            mtu,
+            |mtu| {
+                let next_hop_mtu = u16::try_from(mtu.get()).unwrap_or(u16::MAX);
+                Icmpv4ErrorCode::DestUnreachable {
+                    code: Icmpv4DestUnreachableCode::FragmentationRequired,
+                    message: NonZeroU16::new(next_hop_mtu)
+                        .map(IcmpDestUnreachable::new_for_frag_req)
+                        .unwrap_or_default(),
+                    original_packet_length: 0,
                 }
-            }
-        };
+            },
+            |mtu| Icmpv6ErrorCode::PacketTooBig(mtu),
+        )
     }
 }
 
@@ -407,12 +415,13 @@ mod tests {
     use core::num::NonZeroU16;
 
     use ip_test_macro::ip_test;
-    use net_types::ip::IpMtu as _;
+    use net_types::ip::{IpMtu as _, Ipv4, Ipv6};
     use net_types::{SpecifiedAddr, Witness as _};
     use netstack3_base::testutil::{
         FakeBindingsCtx, FakeInstant, FakeTimerCtxExt, TestIpExt, assert_empty,
     };
     use netstack3_base::{CtxPair, InstantContext, IntoCoreTimerCtx};
+    use packet_formats::icmp::Icmpv6DestUnreachableCode;
     use test_case::test_case;
 
     struct FakePmtuContext<I: Ip> {
@@ -499,6 +508,35 @@ mod tests {
             .unwrap_or_default();
         pmtu_from_icmpv4_fragmentation_required(&message, orig_total_len)
             .map(|mtu| u16::try_from(mtu.get().get()).unwrap())
+    }
+
+    #[test_case(Icmpv4ErrorCode::DestUnreachable {
+            code: Icmpv4DestUnreachableCode::FragmentationRequired,
+            message: IcmpDestUnreachable::new_for_frag_req(NonZeroU16::new(1500).unwrap()),
+            original_packet_length: 1520,
+        } => Ipv4Mtu::new(Mtu::new(1500)); "fragmentation required")]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable {
+            code: Icmpv4DestUnreachableCode::FragmentationRequired,
+            message: IcmpDestUnreachable::new_for_frag_req(NonZeroU16::new(67).unwrap()),
+            original_packet_length: 1520,
+        } => None; "fragmentation required below min mtu")]
+    #[test_case(Icmpv4ErrorCode::DestUnreachable {
+            code: Icmpv4DestUnreachableCode::DestHostUnreachable,
+            message: IcmpDestUnreachable::default(),
+            original_packet_length: 520,
+        } => None; "dest host unreachable")]
+    fn test_pmtu_from_icmpv4_error(err: Icmpv4ErrorCode) -> Option<Ipv4Mtu> {
+        pmtu_from_icmp_error::<Ipv4>(err)
+    }
+
+    #[test_case(Icmpv6ErrorCode::PacketTooBig(Mtu::new(1500)) => Ipv6Mtu::new(Mtu::new(1500));
+        "packet too big")]
+    #[test_case(Icmpv6ErrorCode::PacketTooBig(Mtu::new(1279)) => None;
+        "packet too big below min mtu")]
+    #[test_case(Icmpv6ErrorCode::DestUnreachable(Icmpv6DestUnreachableCode::AddrUnreachable)
+        => None; "dest unreachable")]
+    fn test_pmtu_from_icmpv6_error(err: Icmpv6ErrorCode) -> Option<Ipv6Mtu> {
+        pmtu_from_icmp_error::<Ipv6>(err)
     }
 
     fn get_pmtu<I: Ip>(

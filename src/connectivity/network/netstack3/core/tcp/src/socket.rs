@@ -33,8 +33,8 @@ use derivative::Derivative;
 use lock_order::lock::{OrderedLockAccess, OrderedLockRef};
 use log::{debug, error};
 use net_types::ip::{
-    GenericOverIp, Ip, IpAddr, IpAddress, IpVersion, IpVersionMarker, Ipv4, Ipv4Addr, Ipv6,
-    Ipv6Addr,
+    GenericOverIp, Ip, IpAddr, IpAddress, IpMtu as _, IpVersion, IpVersionMarker, Ipv4, Ipv4Addr,
+    Ipv6, Ipv6Addr,
 };
 use net_types::{
     AddrAndPortFormatter, AddrAndZone, MulticastAddress as _, SpecifiedAddr, ZonedAddr,
@@ -70,8 +70,8 @@ use netstack3_ip::socket::{
     IpSocketHandler, TransportGsoInfo,
 };
 use netstack3_ip::{
-    self as ip, BaseTransportIpContext, IpLayerIpExt, MarksBindingsContext, SocketMetadata,
-    TransportIpContext,
+    self as ip, BaseTransportIpContext, IpLayerIpExt, MarksBindingsContext, PmtuHandler,
+    SocketMetadata, TransportIpContext,
 };
 use netstack3_trace::{TraceResourceId, trace_duration};
 use packet_formats::ip::{DscpAndEcn, IpProto, Ipv4Proto, Ipv6Proto};
@@ -79,7 +79,7 @@ use smallvec::{SmallVec, smallvec};
 use thiserror::Error;
 
 use crate::internal::base::{
-    BufferSizes, BuffersRefMut, ConnectionError, SocketOptions, TcpIpSockOptions,
+    BufferSizes, BuffersRefMut, ConnectionError, IcmpErrorResult, SocketOptions, TcpIpSockOptions,
     TcpSocketTxMetadata,
 };
 use crate::internal::buffer::{Buffer, IntoBuffers, ReceiveBuffer, SendBuffer};
@@ -1786,17 +1786,40 @@ impl<SockI: DualStackIpExt, WireI: DualStackIpExt, D: WeakDeviceIdentifier, BT: 
     /// Updates this connection's state to reflect the error.
     ///
     /// The connection's soft error, if previously unoccupied, holds the error.
-    fn on_icmp_error<CC: TcpCounterContext<SockI, D, BT>>(
+    fn on_icmp_error<CC: TcpCounterContext<SockI, D, BT> + PmtuHandler<WireI, BT>>(
         &mut self,
         core_ctx: &mut CC,
+        bindings_ctx: &mut BT,
         id: &TcpSocketId<SockI, D, BT>,
         seq: SeqNum,
         error: IcmpErrorCode,
     ) -> (NewlyClosed, ShouldRetransmit) {
-        let Connection { soft_error, state, .. } = self;
+        let Some(result) = IcmpErrorResult::try_from_icmp_error(error) else {
+            return (NewlyClosed::No, ShouldRetransmit::No);
+        };
+        let pmtu_update = match result {
+            IcmpErrorResult::ConnectionError(_) => None,
+            IcmpErrorResult::PmtuUpdate { mtu, mms: _ } => Some(mtu),
+        };
+        let Connection { soft_error, state, ip_sock, .. } = self;
         let (new_soft_error, newly_closed, should_send) =
-            state.on_icmp_error(&TcpCountersRefs::from_ctx(core_ctx, id), error, seq);
+            state.on_icmp_error(&TcpCountersRefs::from_ctx(core_ctx, id), result, seq);
         *soft_error = soft_error.or(new_soft_error);
+        // Only update the PMTU cache once the connection has accepted the PMTU
+        // update and reduced its MSS.
+        match should_send {
+            ShouldRetransmit::No => {}
+            ShouldRetransmit::Yes => {
+                if let Some(mtu) = pmtu_update.and_then(WireI::Mtu::new) {
+                    let _: WireI::Mtu = core_ctx.update_pmtu_if_less(
+                        bindings_ctx,
+                        *ip_sock.local_ip(),
+                        *ip_sock.remote_ip(),
+                        mtu,
+                    );
+                }
+            }
+        }
         (newly_closed, should_send)
     }
 }
@@ -4139,7 +4162,8 @@ where
             ) = match core_ctx {
                 MaybeDualStack::NotDualStack((core_ctx, converter)) => {
                     let (conn, addr) = converter.convert(conn_and_addr);
-                    let (newly_closed, should_send) = conn.on_icmp_error(core_ctx, &id, seq, error);
+                    let (newly_closed, should_send) =
+                        conn.on_icmp_error(core_ctx, bindings_ctx, &id, seq, error);
                     let core_ctx = core_ctx.as_this_stack();
                     let demux_id = I::into_demux_socket_id(id.clone());
 
@@ -4171,7 +4195,7 @@ where
                     match converter.convert(conn_and_addr) {
                         EitherStack::ThisStack((conn, addr)) => {
                             let (newly_closed, should_send) =
-                                conn.on_icmp_error(core_ctx, &id, seq, error);
+                                conn.on_icmp_error(core_ctx, bindings_ctx, &id, seq, error);
                             let core_ctx = core_ctx.as_this_stack();
                             let demux_id = I::into_demux_socket_id(id.clone());
 
@@ -4203,7 +4227,7 @@ where
                         }
                         EitherStack::OtherStack((conn, addr)) => {
                             let (newly_closed, should_send) =
-                                conn.on_icmp_error(core_ctx, &id, seq, error);
+                                conn.on_icmp_error(core_ctx, bindings_ctx, &id, seq, error);
                             let demux_id = core_ctx.into_other_demux_socket_id(id.clone());
 
                             match should_send {
@@ -5952,7 +5976,7 @@ mod tests {
     use netstack3_ip::testutil::DualStackSendIpPacketMeta;
     use netstack3_ip::{
         BaseTransportIpContext, HopLimits, IpTransportContext, LocalDeliveryPacketInfo,
-        MaybeSegmentableTransportSerializer, PmtuDstAddr, PmtuHandler, PmtuSrcAddr,
+        MaybeSegmentableTransportSerializer, PmtuDstAddr, PmtuSrcAddr,
     };
     use packet::{Buf, BufferMut, NestablePacketBuilder as _, ParseBuffer as _, Serializer as _};
     use packet_formats::icmp::{
@@ -6475,14 +6499,6 @@ mod tests {
                 dst_ip,
                 new_mtu,
             )
-        }
-
-        fn get_pmtu(
-            &mut self,
-            src_ip: PmtuSrcAddr<I::Addr>,
-            dst_ip: PmtuDstAddr<I::Addr>,
-        ) -> Option<I::Mtu> {
-            PmtuHandler::<I, BC>::get_pmtu(&mut self.ip_socket_ctx, src_ip, dst_ip)
         }
     }
 
@@ -10626,14 +10642,16 @@ mod tests {
     #[derive(PartialEq)]
     enum MssUpdate {
         Decrease,
-        DecreaseBelowMin,
+        DecreaseBelowMinMss,
+        DecreaseBelowMinIpMtu,
         Same,
         Increase,
     }
 
     #[ip_test(I)]
     #[test_case(MssUpdate::Decrease; "update if decrease")]
-    #[test_case(MssUpdate::DecreaseBelowMin; "update to min if decreased below min")]
+    #[test_case(MssUpdate::DecreaseBelowMinMss; "update to min if decreased below min")]
+    #[test_case(MssUpdate::DecreaseBelowMinIpMtu; "ignore if below min IP MTU")]
     #[test_case(MssUpdate::Same; "ignore if same")]
     #[test_case(MssUpdate::Increase; "ignore if increase")]
     fn pmtu_update_mss<I: TcpTestIpExt + IcmpIpExt>(mss_update: MssUpdate)
@@ -10671,41 +10689,82 @@ mod tests {
         let initial_mss = client.mss();
 
         // The minimum link MTU needed to support TCP connections.
-        let min_mtu = u32::from(Mss::MIN)
-            + I::IP_HEADER_LENGTH.get()
-            + packet_formats::tcp::HDR_PREFIX_LEN as u32;
+        let tcp_min_mtu = Mtu::new(
+            u32::from(Mss::MIN)
+                + I::IP_HEADER_LENGTH.get()
+                + packet_formats::tcp::HDR_PREFIX_LEN as u32,
+        );
+        let ip_min_mtu = I::MINIMUM_LINK_MTU.get();
 
         let pmtu_update = match mss_update {
-            MssUpdate::DecreaseBelowMin => Mtu::new(min_mtu - 1),
-            MssUpdate::Decrease => Mtu::new(min_mtu),
+            MssUpdate::DecreaseBelowMinMss => Mtu::new(tcp_min_mtu.get() - 1),
+            MssUpdate::DecreaseBelowMinIpMtu => Mtu::new(ip_min_mtu.get() - 1),
+            MssUpdate::Decrease => tcp_min_mtu.max(ip_min_mtu),
             MssUpdate::Same => LINK_MTU,
-            MssUpdate::Increase => Mtu::max(),
+            MssUpdate::Increase => Mtu::new(u32::from(u16::MAX)),
         };
-        let icmp_error = I::map_ip(
-            (),
-            |()| {
-                let mtu = u16::try_from(pmtu_update.get()).unwrap_or(u16::MAX);
-                let mtu = NonZeroU16::new(mtu).unwrap();
-                Icmpv4ErrorCode::DestUnreachable {
-                    code: Icmpv4DestUnreachableCode::FragmentationRequired,
-                    message: IcmpDestUnreachable::new_for_frag_req(mtu),
-                    original_packet_length: 0,
+        // Whether or not the `pmtu_update` constitutes a valid IP layer MTU.
+        let valid_pmtu = I::Mtu::new(pmtu_update);
+        if matches!(mss_update, MssUpdate::DecreaseBelowMinMss) {
+            match I::VERSION {
+                IpVersion::V4 => assert_matches!(valid_pmtu, Some(_)),
+                IpVersion::V6 => {
+                    assert_matches!(valid_pmtu, None);
+                    // NB: IPv6's minimum MTU is greater than TCP's minimum MSS.
+                    // This case is effectively a repeat of
+                    // `MssUpdate::DecreaseBelowMinIpMtu`.
+                    return;
                 }
-            },
-            |()| Icmpv6ErrorCode::PacketTooBig(pmtu_update),
-        );
+            }
+        }
+        let icmp_error = netstack3_ip::path_mtu::testutil::new_pmtu_error::<I>(pmtu_update);
+        let pmtu_src = PmtuSrcAddr::new(I::TEST_ADDRS.local_ip.get()).unwrap();
+        let pmtu_dst = PmtuDstAddr::try_from(I::TEST_ADDRS.remote_ip).unwrap();
 
         // Send a payload that is large enough that it will need to be re-segmented if
         // the PMTU decreases, and deliver a PMTU update.
         let ClientBuffers { send: client_snd_end, receive: _ } =
             client_buffers.0.as_ref().lock().take().unwrap();
-        let payload = vec![0xFF; min_mtu.try_into().unwrap()];
+        let payload = vec![0xFF; usize::from(initial_mss)];
         client_snd_end.lock().extend_from_slice(&payload);
         net.with_context(LOCAL, |ctx| {
             ctx.tcp_api().do_send(&client);
             let (core_ctx, bindings_ctx) = ctx.contexts();
             let frames = core_ctx.ip_socket_ctx.take_frames();
             let frame = assert_matches!(&frames[..], [(_meta, frame)] => frame);
+
+            // An error for a non-existent connection must not update the PMTU
+            // cache.
+            let mut wrong_port = frame[0..8].to_vec();
+            wrong_port[2..4].copy_from_slice(&PORT_2.get().to_be_bytes());
+            deliver_icmp_error::<I, _, _>(
+                core_ctx,
+                bindings_ctx,
+                I::TEST_ADDRS.local_ip,
+                I::TEST_ADDRS.remote_ip,
+                &wrong_port,
+                icmp_error,
+            );
+            assert_eq!(core_ctx.ip_socket_ctx.state.get_pmtu::<I>(pmtu_src, pmtu_dst), None);
+            assert_eq!(client.mss(), initial_mss);
+            assert!(core_ctx.ip_socket_ctx.frames().is_empty());
+
+            // An error whose sequence number does not correspond to an
+            // in-flight segment must not update the PMTU cache or MSS.
+            let mut out_of_window = frame[0..8].to_vec();
+            let seq = u32::from_be_bytes(out_of_window[4..8].try_into().unwrap());
+            out_of_window[4..8].copy_from_slice(&seq.wrapping_sub(1).to_be_bytes());
+            deliver_icmp_error::<I, _, _>(
+                core_ctx,
+                bindings_ctx,
+                I::TEST_ADDRS.local_ip,
+                I::TEST_ADDRS.remote_ip,
+                &out_of_window,
+                icmp_error,
+            );
+            assert_eq!(core_ctx.ip_socket_ctx.state.get_pmtu::<I>(pmtu_src, pmtu_dst), None);
+            assert_eq!(client.mss(), initial_mss);
+            assert!(core_ctx.ip_socket_ctx.frames().is_empty());
 
             deliver_icmp_error::<I, _, _>(
                 core_ctx,
@@ -10720,9 +10779,13 @@ mod tests {
         let requested_mms = Mms::from_mtu::<I>(pmtu_update, 0 /* no IP options */).unwrap();
         let requested_mss = Mss::from_mms(requested_mms);
         match mss_update {
-            MssUpdate::DecreaseBelowMin => {
+            MssUpdate::DecreaseBelowMinMss => {
                 // NB: The requested MSS is invalid.
                 assert_eq!(requested_mss, None);
+            }
+            MssUpdate::DecreaseBelowMinIpMtu => {
+                // NB: The requested MTU is invalid at the IP layer.
+                assert_eq!(valid_pmtu, None);
             }
             MssUpdate::Decrease => {
                 assert_matches!(requested_mss, Some(mss) if mss < initial_mss);
@@ -10735,12 +10798,22 @@ mod tests {
             }
         };
 
-        // The socket should only update its MSS if the new MSS is a decrease.
-        match mss_update {
-            MssUpdate::Decrease | MssUpdate::DecreaseBelowMin => {}
-            MssUpdate::Same | MssUpdate::Increase => {
+        // The socket should only update its MSS and the PMTU cache if the error
+        // reported a valid PMTU and the new MSS is a decrease.
+        let cached_pmtu = net.with_context(LOCAL, |ctx| {
+            ctx.core_ctx().ip_socket_ctx.state.get_pmtu::<I>(pmtu_src, pmtu_dst)
+        });
+        match (valid_pmtu, mss_update) {
+            (Some(_), MssUpdate::Decrease | MssUpdate::DecreaseBelowMinMss) => {
+                assert_eq!(cached_pmtu, valid_pmtu);
+            }
+            (None, _) | (Some(_), MssUpdate::Same | MssUpdate::Increase) => {
+                assert_eq!(cached_pmtu, None);
                 assert_eq!(client.mss(), initial_mss);
                 return;
+            }
+            (Some(_), MssUpdate::DecreaseBelowMinIpMtu) => {
+                unreachable!("DecreaseBelowMinIpMtu cannot have a valid_pmtu");
             }
         }
 

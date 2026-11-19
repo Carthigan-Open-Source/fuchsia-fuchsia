@@ -1874,14 +1874,6 @@ pub(crate) mod testutil {
             }
             *entry
         }
-
-        fn get_pmtu(
-            &mut self,
-            src_ip: PmtuSrcAddr<I::Addr>,
-            dst_ip: PmtuDstAddr<I::Addr>,
-        ) -> Option<I::Mtu> {
-            self.pmtu_cache.get(&(src_ip, dst_ip)).copied()
-        }
     }
 
     impl<I: Ip, BC, D: FakeStrongDeviceId, State: InnerFakeIpSocketCtx<I, D>, Meta>
@@ -1901,14 +1893,6 @@ pub(crate) mod testutil {
                 dst_ip,
                 new_mtu,
             )
-        }
-
-        fn get_pmtu(
-            &mut self,
-            src_ip: PmtuSrcAddr<I::Addr>,
-            dst_ip: PmtuDstAddr<I::Addr>,
-        ) -> Option<I::Mtu> {
-            PmtuHandler::<I, BC>::get_pmtu(self.state.fake_ip_socket_ctx_mut(), src_ip, dst_ip)
         }
     }
 
