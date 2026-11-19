@@ -794,6 +794,11 @@ func TestApplyModifiers(t *testing.T) {
 		return s
 	}
 
+	perfShard := func(s *Shard) *Shard {
+		s.IsPerf = true
+		return s
+	}
+
 	testCases := []struct {
 		name      string
 		shards    []*Shard
@@ -856,6 +861,45 @@ func TestApplyModifiers(t *testing.T) {
 					),
 				),
 				shardWithModify(shard(env2, "linux", 1, 2, 3), makeModifyDetails(2, StopOnSuccess, false, 0, 1, 2)),
+			},
+		},
+		{
+			name: "default max attempts doesn't affect perf shard",
+			shards: []*Shard{
+				perfShard(shard(env1, "fuchsia", 1, 2, 3)),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			modifiers: []ModifierMatch{
+				{Modifier: TestModifier{Name: "*", TotalRuns: -1, MaxAttempts: 2}},
+			},
+			expected: []*Shard{
+				perfShard(
+					shardWithModify(
+						shard(env1, "fuchsia", 1, 2, 3), makeModifyDetails(1, StopOnSuccess, false, 0, 1, 2),
+					),
+				),
+				shardWithModify(shard(env2, "linux", 1, 2, 3), makeModifyDetails(2, StopOnSuccess, false, 0, 1, 2)),
+			},
+		},
+		{
+			name: "explicit max attempts doesn't affect perf shard but total runs does",
+			shards: []*Shard{
+				perfShard(shard(env1, "fuchsia", 1, 2, 3)),
+			},
+			modifiers: []ModifierMatch{
+				makeModifierMatch(1, env1, false, 3, -1),
+				makeModifierMatch(2, env1, false, 0, 5),
+			},
+			expected: []*Shard{
+				perfShard(
+					shardWithModify(
+						shard(env1, "fuchsia", 1, 2, 3),
+						append(
+							makeModifyDetails(1, StopOnSuccess, false, 0),
+							makeModifyDetails(5, StopOnFailure, false, 1)...,
+						),
+					),
+				),
 			},
 		},
 		{

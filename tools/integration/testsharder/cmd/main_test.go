@@ -925,6 +925,185 @@ func TestRandomizeTestOrder(t *testing.T) {
 	}
 }
 
+func TestPerfShards(t *testing.T) {
+	// A default modifier like the one the recipes pass, which allows up to 3
+	// attempts per test within a shard.
+	defaultModifier := testsharder.TestModifier{Name: "*", TotalRuns: -1, MaxAttempts: 3}
+
+	type testInfo struct {
+		Shard  string
+		IsPerf bool
+		Runs   int
+	}
+	// Runs testsharder and returns where each test ended up.
+	run := func(t *testing.T, tc testCase) map[string]testInfo {
+		t.Helper()
+		shards, _ := runTestsharder(t, tc)
+		got := map[string]testInfo{}
+		for _, s := range shards {
+			for _, test := range s.Tests {
+				got[test.Name] = testInfo{Shard: s.Name, IsPerf: s.IsPerf, Runs: test.Runs}
+			}
+		}
+		return got
+	}
+
+	perfTest := hostTestSpec("perf_test")
+	perfTest.ProducesPerfResults = true
+	otherTest := hostTestSpec("other_test")
+	testSpecs := []build.TestSpec{perfTest, otherTest}
+
+	disabled := &proto.Params{DisableSeparatePerfShards: true}
+
+	// The name of the shard that the non-perf test is put in.
+	shardName := run(t, testCase{testSpecs: testSpecs})[otherTest.Name].Shard
+	perfShardName := testsharder.PerfShardPrefix + shardName
+
+	t.Run("disable_separate_perf_shards", func(t *testing.T) {
+		// Both tests are put in the same shard.
+		got := run(t, testCase{
+			params:    disabled,
+			testSpecs: testSpecs,
+			modifiers: []testsharder.TestModifier{defaultModifier},
+		})
+		want := map[string]testInfo{
+			perfTest.Name:  {Shard: shardName, Runs: 3},
+			otherTest.Name: {Shard: shardName, Runs: 3},
+		}
+		if diff := cmp.Diff(got, want); diff != "" {
+			t.Errorf("mismatch (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("separate perf shards by default", func(t *testing.T) {
+		got := run(t, testCase{
+			testSpecs: testSpecs,
+			modifiers: []testsharder.TestModifier{defaultModifier},
+		})
+		// The perf test is run only once within its shard.
+		want := map[string]testInfo{
+			perfTest.Name:  {Shard: perfShardName, IsPerf: true, Runs: 1},
+			otherTest.Name: {Shard: shardName, Runs: 3},
+		}
+		if diff := cmp.Diff(got, want); diff != "" {
+			t.Errorf("mismatch (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("multiplied perf test is in multiplied perf shard", func(t *testing.T) {
+		got := run(t, testCase{
+			testSpecs: testSpecs,
+			modifiers: []testsharder.TestModifier{
+				defaultModifier,
+				{Name: perfTest.Name, TotalRuns: 5},
+			},
+		})
+		// The multiplied perf test is in a multiplied perf shard.
+		want := map[string]testInfo{
+			perfTest.Name:  {Shard: testsharder.MultipliedShardPrefix + perfShardName, IsPerf: true, Runs: 5},
+			otherTest.Name: {Shard: shardName, Runs: 3},
+		}
+		if diff := cmp.Diff(got, want); diff != "" {
+			t.Errorf("mismatch (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("affected hermetic perf test goes in affected perf shard", func(t *testing.T) {
+		tc := testCase{
+			testSpecs: testSpecs,
+			testList: []build.TestListEntry{
+				{Name: perfTest.Name, Tags: []build.TestTag{{Key: "hermetic", Value: "true"}}},
+			},
+			affectedTests: []string{perfTest.Name},
+		}
+		want := map[string]testInfo{
+			perfTest.Name:  {Shard: testsharder.AffectedShardPrefix + perfShardName, IsPerf: true, Runs: 1},
+			otherTest.Name: {Shard: shardName, Runs: 1},
+		}
+		if diff := cmp.Diff(run(t, tc), want); diff != "" {
+			t.Errorf("mismatch (-got +want):\n%s", diff)
+		}
+		// With disable_separate_perf_shards, this test goes in an "affected:" shard.
+		tc.params = disabled
+		want = map[string]testInfo{
+			perfTest.Name:  {Shard: testsharder.AffectedShardPrefix + shardName, Runs: 1},
+			otherTest.Name: {Shard: shardName, Runs: 1},
+		}
+		if diff := cmp.Diff(run(t, tc), want); diff != "" {
+			t.Errorf("with disable_separate_perf_shards: mismatch (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("affected perf test is run only once", func(t *testing.T) {
+		got := run(t, testCase{
+			flags:         testsharderFlags{affectedTestsMaxAttempts: 3},
+			testSpecs:     testSpecs,
+			affectedTests: []string{perfTest.Name, otherTest.Name},
+		})
+		want := map[string]testInfo{
+			perfTest.Name:  {Shard: perfShardName, IsPerf: true, Runs: 1},
+			otherTest.Name: {Shard: shardName, Runs: 3},
+		}
+		if diff := cmp.Diff(got, want); diff != "" {
+			t.Errorf("mismatch (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("affected multiplied perf test is in affected perf shard", func(t *testing.T) {
+		got := run(t, testCase{
+			params:        &proto.Params{AffectedTestsMultiplyThreshold: 5, TargetTestCount: 5},
+			testSpecs:     testSpecs,
+			affectedTests: []string{perfTest.Name},
+		})
+		// The test isn't hermetic, so it's only in an "affected:" shard
+		// because it was multiplied. Unlike isolated tests, its multiplied
+		// runs are all in the same shard.
+		want := map[string]testInfo{
+			perfTest.Name:  {Shard: testsharder.AffectedShardPrefix + perfShardName, IsPerf: true, Runs: 5},
+			otherTest.Name: {Shard: shardName, Runs: 1},
+		}
+		if diff := cmp.Diff(got, want); diff != "" {
+			t.Errorf("mismatch (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("not applied with preserve order", func(t *testing.T) {
+		got := run(t, testCase{
+			flags:     testsharderFlags{affectedOnly: true, skipUnaffected: true, preserveTestOrder: true},
+			testSpecs: testSpecs,
+			modifiers: []testsharder.TestModifier{
+				{Name: perfTest.Name, TotalRuns: -1, Affected: true},
+				{Name: otherTest.Name, TotalRuns: -1, Affected: true},
+			},
+		})
+		// Both tests are put in the same non-perf shard.
+		want := map[string]testInfo{
+			perfTest.Name:  {Shard: shardName, Runs: 1},
+			otherTest.Name: {Shard: shardName, Runs: 1},
+		}
+		if diff := cmp.Diff(got, want); diff != "" {
+			t.Errorf("mismatch (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("affected only", func(t *testing.T) {
+		affectedPerfTest := hostTestSpec("affected_perf_test")
+		affectedPerfTest.ProducesPerfResults = true
+		got := run(t, testCase{
+			flags:         testsharderFlags{affectedOnly: true, skipUnaffected: true},
+			testSpecs:     append([]build.TestSpec{affectedPerfTest}, testSpecs...),
+			affectedTests: []string{affectedPerfTest.Name},
+		})
+		// Only the affected perf test is run.
+		want := map[string]testInfo{
+			affectedPerfTest.Name: {Shard: perfShardName, IsPerf: true, Runs: 1},
+		}
+		if diff := cmp.Diff(got, want); diff != "" {
+			t.Errorf("mismatch (-got +want):\n%s", diff)
+		}
+	})
+}
+
 type fakeModules struct {
 	testSpecs           []build.TestSpec
 	testList            string

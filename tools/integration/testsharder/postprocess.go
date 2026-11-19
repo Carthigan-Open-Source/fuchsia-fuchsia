@@ -53,6 +53,10 @@ const (
 	// The prefix added to the names of shards that run multiplied tests.
 	MultipliedShardPrefix = runtests.MultipliedShardPrefix
 
+	// The prefix added to the names of shards that run tests that produce
+	// performance results.
+	PerfShardPrefix = "perf:"
+
 	// The name of the key of the expected duration test tag.
 	expectedDurationTagKey = "expected_duration_milliseconds"
 )
