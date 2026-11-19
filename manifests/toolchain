@@ -69,7 +69,7 @@
          https://chrome-infra-packages.appspot.com/p/infra/rbe/client/
     -->
     <package name="infra/rbe/client/${platform}"
-             version="re_client_version:0.189.0.88741ec3-gomaip"
+             version="re_client_version:0.190.0.ce62fc8d-gomaip"
              platforms="linux-amd64"
              path="prebuilt/third_party/reclient/{{.OS}}-{{.Arch}}"/>
 

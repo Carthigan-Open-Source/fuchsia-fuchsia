@@ -841,8 +841,8 @@
     },
     {
         "package": "infra/rbe/client/linux-amd64",
-        "version": "re_client_version:0.189.0.88741ec3-gomaip",
-        "instance_id": "95M5B4R2LGGzEB-QCVJep4kkj8iNmMJCgWuarXbiK_UC"
+        "version": "re_client_version:0.190.0.ce62fc8d-gomaip",
+        "instance_id": "LpLOHgMwOEyWzz3M1KEZY01sm_Xy79aj7S6Zdxa5dasC"
     },
     {
         "package": "infra/tools/bb/linux-amd64",
