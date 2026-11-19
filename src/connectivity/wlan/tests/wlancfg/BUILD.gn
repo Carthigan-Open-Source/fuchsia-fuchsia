@@ -270,7 +270,11 @@ group("tests_for_release_testing") {
     # RoamRequestTest is the stable alternative.
     # See b/540853000 for details.
     ":policy_initiated_roam_test",
-    ":wmm_test",
+
+    # WmmTest requires manual wmm_test_params configuration, and
+    # wmm_two_station_test additionally requires two DUTs.
+    ":wmm_single_station_test",
+    ":wmm_two_station_test",
   ]
 }
 
@@ -284,22 +288,41 @@ python_mobly_test("suspend_resume_test") {
   ]
 }
 
-python_mobly_test("wmm_test") {
-  main_source = "//src/connectivity/wlan/tests/wlancfg/WmmTest.py"
+_wmm_common_libraries = [
+  "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+  "//src/connectivity/wlan/tests/wlancfg/wmm_testing",
+  "//src/testing/end_to_end/honeydew",
+  "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+  "//src/testing/end_to_end/mobly_controller/iperf",
+  "//src/testing/end_to_end/mobly_controller/legacy_access_point",
+  "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+]
 
-  # Requires a second station and custom configuration. There are no available
-  # testbeds to support this topology. This will remain an at-desk test until an
-  # infra-hosted testbed matching this topology is supported.
+_wmm_two_station_test_cases = [
+  "test_wfa_traffic_diff_two_stations_staut_BE_secondary_VI_BE",
+  "test_wfa_traffic_diff_two_stations_staut_VI_secondary_BE",
+  "test_wfa_traffic_diff_two_stations_staut_BK_secondary_BE_BK",
+  "test_wfa_traffic_diff_two_stations_staut_VI_secondary_VO_VI",
+  "test_wfa_acm_bit_on_VI",
+  "test_wfa_ac_param_degrade_VI",
+]
+
+python_mobly_test("wmm_single_station_test") {
+  main_source = "//src/connectivity/wlan/tests/wlancfg/WmmTest.py"
   package_deps = [ "//third_party/iperf:iperf3_pkg" ]
-  libraries = [
-    "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
-    "//src/connectivity/wlan/tests/wlancfg/wmm_testing",
-    "//src/testing/end_to_end/honeydew",
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//src/testing/end_to_end/mobly_controller/iperf",
-    "//src/testing/end_to_end/mobly_controller/legacy_access_point",
-    "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
-  ]
+  libraries = _wmm_common_libraries
+  test_cases =
+      [ "re:(?!(" + string_join("|", _wmm_two_station_test_cases) + ")\$).*" ]
+}
+
+# Requires a second station and custom configuration. There are no available
+# testbeds to support this topology. This will remain an at-desk test until an
+# infra-hosted testbed matching this topology is supported.
+python_mobly_test("wmm_two_station_test") {
+  main_source = "//src/connectivity/wlan/tests/wlancfg/WmmTest.py"
+  package_deps = [ "//third_party/iperf:iperf3_pkg" ]
+  libraries = _wmm_common_libraries
+  test_cases = _wmm_two_station_test_cases
 }
 
 python_mobly_test("security_type_test") {

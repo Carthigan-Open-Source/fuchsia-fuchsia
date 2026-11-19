@@ -1012,7 +1012,7 @@ class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     async def test_wfa_traffic_diff_two_stations_staut_BE_secondary_VI_BE(
         self,
     ) -> None:
-        asserts.skip_if(not self.secondary_sta, "No secondary station.")
+        asserts.assert_is_not_none(self.secondary_sta, "No secondary station.")
         await self.run_wmm_test(
             wmm_test_cases.test_wfa_traffic_diff_two_stations_staut_BE_secondary_VI_BE
         )
@@ -1020,7 +1020,7 @@ class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     async def test_wfa_traffic_diff_two_stations_staut_VI_secondary_BE(
         self,
     ) -> None:
-        asserts.skip_if(not self.secondary_sta, "No secondary station.")
+        asserts.assert_is_not_none(self.secondary_sta, "No secondary station.")
         await self.run_wmm_test(
             wmm_test_cases.test_wfa_traffic_diff_two_stations_staut_VI_secondary_BE
         )
@@ -1028,7 +1028,7 @@ class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     async def test_wfa_traffic_diff_two_stations_staut_BK_secondary_BE_BK(
         self,
     ) -> None:
-        asserts.skip_if(not self.secondary_sta, "No secondary station.")
+        asserts.assert_is_not_none(self.secondary_sta, "No secondary station.")
         await self.run_wmm_test(
             wmm_test_cases.test_wfa_traffic_diff_two_stations_staut_BK_secondary_BE_BK
         )
@@ -1036,7 +1036,7 @@ class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     async def test_wfa_traffic_diff_two_stations_staut_VI_secondary_VO_VI(
         self,
     ) -> None:
-        asserts.skip_if(not self.secondary_sta, "No secondary station.")
+        asserts.assert_is_not_none(self.secondary_sta, "No secondary station.")
         await self.run_wmm_test(
             wmm_test_cases.test_wfa_traffic_diff_two_stations_staut_VI_secondary_VO_VI
         )
@@ -1044,7 +1044,7 @@ class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """Test ACM Bit Conformance (Two Stations)"""
 
     async def test_wfa_acm_bit_on_VI(self) -> None:
-        asserts.skip_if(not self.secondary_sta, "No secondary station.")
+        asserts.assert_is_not_none(self.secondary_sta, "No secondary station.")
         wmm_params_VI_ACM = (
             WmmParams.DEFAULT_PHYS_11A_11G_11N_11AC_DEFAULT_PARAMS | WmmAcm.VI
         )
@@ -1056,7 +1056,7 @@ class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """Test the AC Parameter Modification"""
 
     async def test_wfa_ac_param_degrade_VI(self) -> None:
-        asserts.skip_if(not self.secondary_sta, "No secondary station.")
+        asserts.assert_is_not_none(self.secondary_sta, "No secondary station.")
         await self.run_wmm_test(
             wmm_test_cases.test_wfa_ac_param_degrade_VI,
             wmm_parameters=WmmParams.DEGRADED_VI,

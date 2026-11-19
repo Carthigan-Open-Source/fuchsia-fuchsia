@@ -28,34 +28,6 @@ _RUNTIME_SKIP_ALLOWLIST = frozenset(
             "src/connectivity/wlan/tests/wlancfg/RebootTest.py",
             "RebootTest.run_reboot_test",
         ),
-        (
-            "src/connectivity/wlan/tests/wlancfg/WmmTest.py",
-            "WmmTest.test_wfa_ac_param_degrade_VI",
-        ),
-        (
-            "src/connectivity/wlan/tests/wlancfg/WmmTest.py",
-            "WmmTest.test_wfa_acm_bit_on_VI",
-        ),
-        (
-            "src/connectivity/wlan/tests/wlancfg/WmmTest.py",
-            "WmmTest.test_wfa_traffic_diff_two_stations_staut_BE_secondary_VI_BE",
-        ),
-        (
-            "src/connectivity/wlan/tests/wlancfg/WmmTest.py",
-            "WmmTest.test_wfa_traffic_diff_two_stations_staut_BK_secondary_BE_BK",
-        ),
-        (
-            "src/connectivity/wlan/tests/wlancfg/WmmTest.py",
-            "WmmTest.test_wfa_traffic_diff_two_stations_staut_VI_secondary_BE",
-        ),
-        (
-            "src/connectivity/wlan/tests/wlancfg/WmmTest.py",
-            "WmmTest.test_wfa_traffic_diff_two_stations_staut_VI_secondary_VO_VI",
-        ),
-        (
-            "src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/wlan/wlan_policy/tests/functional_tests.py",
-            "WlanPolicyTests.test_ap_auto_connect",
-        ),
     }
 )
 
