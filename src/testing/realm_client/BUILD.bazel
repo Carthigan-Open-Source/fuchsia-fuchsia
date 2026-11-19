@@ -7,7 +7,7 @@ package(default_applicable_licenses = ["//:license"])
 exports_files(
     ["meta/realm_client.shard.cml"],
     visibility = [
-        "//sdk/ctf/tests/examples/fidl/fuchsia.examples/cc:__pkg__",
+        "//sdk/ctf/tests:__subpackages__",
         "//src/diagnostics/archivist/tests/integration/test_cases:__pkg__",
         "//src/diagnostics/detect/integration/test_cases:__pkg__",
         "//src/hwinfo/mock/integration/tests:__pkg__",
