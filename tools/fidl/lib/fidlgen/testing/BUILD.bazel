@@ -4,6 +4,7 @@
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "go_binary_host_tool")
+load(":roundtrip_tests.bzl", "fidlgen_roundtrip_tests")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -15,4 +16,9 @@ go_binary_host_tool(
     deps = [
         "//tools/fidl/lib/fidlgen",
     ],
+)
+
+fidlgen_roundtrip_tests(
+    name = "roundtrip_tests",
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
 )

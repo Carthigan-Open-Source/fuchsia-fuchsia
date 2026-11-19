@@ -4,7 +4,6 @@
 
 import("//build/bazel/bazel_host_tool.gni")
 import("//build/fidl/toolchain.gni")
-import("//build/host.gni")
 import("//build/rust/fidl_rust.gni")
 import("//build/testing/golden_files.gni")
 import("//tools/fidl/fidlc/testdata/info.gni")
@@ -16,6 +15,7 @@ if (is_host) {
     install_host_tool = true
   }
 
+  # LINT.IfChange(golden_tests)
   golden_files("fidlgen_rust_golden_tests") {
     testonly = true
 
@@ -51,6 +51,8 @@ if (is_host) {
       }
     }
   }
+
+  # LINT.ThenChange(golden_tests.bzl:golden_tests)
 }
 
 # LINT.IfChange(goldens)

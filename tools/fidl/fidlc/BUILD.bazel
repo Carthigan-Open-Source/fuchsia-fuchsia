@@ -202,7 +202,10 @@ idk_cc_binary_host_tool(
 
 exports_files(
     ["schema.json"],
-    visibility = ["//build/bazel/rules/fidl:__subpackages__"],
+    visibility = [
+        "//build/bazel/rules/fidl:__subpackages__",
+        "//tools/fidl/lib/fidlgen/testing:__pkg__",
+    ],
 )
 
 # bazel2gn does not translate golden_test(), and the checked-in goldens use

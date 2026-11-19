@@ -8,13 +8,24 @@ load("//tools/fidl/lib/fidlgentest:fidlgentest_go_test.bzl", "fidlgentest_go_tes
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "host_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tests = [":fidlgentest_lib_test"],
+    visibility = ["//tools:__pkg__"],
+)
+
 go_library(
     name = "fidlgentest",
     srcs = [
         "endtoendtest.go",
     ],
     importpath = "go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgentest",
-    visibility = ["//visibility:public"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//tools/fidl:__subpackages__",
+        "//zircon/tools:__subpackages__",
+    ],
     deps = [
         "//tools/fidl/lib/fidlgen",
     ],

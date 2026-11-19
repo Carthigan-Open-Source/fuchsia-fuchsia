@@ -5,6 +5,7 @@
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/idk:idk_host_tool.bzl", "idk_go_binary_host_tool")
 load("//tools/fidl/fidlc/testdata:info.bzl", "fidl_testdata_info")
+load(":golden_tests.bzl", "fidlgen_hlcpp_golden_tests")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -22,6 +23,14 @@ idk_go_binary_host_tool(
         "//tools/fidl/fidlgen_hlcpp/codegen",
         "//tools/fidl/fidlgen_hlcpp/coding_tables",
         "//tools/fidl/lib/fidlgen_cpp",
+    ],
+)
+
+fidlgen_hlcpp_golden_tests(
+    name = "fidlgen_hlcpp_golden_tests",
+    visibility = [
+        "//build/bazel/rules/tests:__pkg__",
+        "//tools/fidl:__subpackages__",
     ],
 )
 

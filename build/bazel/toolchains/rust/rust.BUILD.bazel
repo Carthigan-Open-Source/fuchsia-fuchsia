@@ -57,9 +57,11 @@ exports_files(
         "bin/cargo",
         "bin/clippy-driver",
         "bin/rustc",
+        "bin/rustfmt",
     ],
     visibility = [
         "@//tools/cargo-gnaw/tests:__pkg__",
+        "@//tools/fidl:__subpackages__",
         "@//tools/shush:__pkg__",
     ],
 )
@@ -158,6 +160,7 @@ filegroup(
     ),
     visibility = [
         "@//tools/cargo-gnaw/tests:__pkg__",
+        "@//tools/fidl:__subpackages__",
         "@//tools/shush:__pkg__",
     ],
 )
