@@ -16,12 +16,13 @@ load(
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load("//build/component:config.bzl", "component_config")
+load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "tests",
-    tests = [":realm_integration_tests"],
+    tests = [":realm_integration_tests_test"],
     visibility = ["//src/sys/component_manager:__pkg__"],
 )
 
@@ -80,10 +81,14 @@ fx_component_manifest(
     manifest = "meta/no_program.cml",
 )
 
+# `no_program` is in both test packages, so it also carries the package's
+# `data/placeholder_config` resource: `ctf_fx_package()` has no `resources`
+# that bazel2gn can translate.
 fx_component(
     name = "no_program",
     testonly = True,
     compiled_manifest = ":no_program-manifest",
+    deps = [":placeholder_data"],
 )
 
 # Retained in BUILD.gn above the sentinel because bazel2gn does not translate
@@ -131,19 +136,14 @@ fx_test_component(
     deps = [":realm_namespace_test_packaged_bin"],
 )
 
-# GN copy is hand-written in BUILD.gn because bazel2gn doesn't translate
-# `resources` on an fx_package with test_components.
-# @bazel2gn:skip
 fx_package(
-    name = "realm_integration_tests_package",
-    package_name = "realm_integration_tests",
+    name = "realm_integration_tests",
     components = [
         ":no_program",
         # https://fxbug.dev/42052321: Dep included for affected tests presubmit
         "//src/sys/component_manager:component-manager-realm-builder-cmp",
         "//src/sys/component_manager/testing/echo_server",
     ],
-    resources = [":placeholder_data"],
     test_components = [
         ":realm_integration_test",
         ":realm_namespace_test",
@@ -151,12 +151,31 @@ fx_package(
 )
 
 fx_test(
-    name = "realm_integration_tests",
+    name = "realm_integration_tests_test",
     # TODO(https://fxbug.dev/485919246): Flaky test disabled on coverage.
     # Please fix the flake and remove the condition below.
+    # bazel2gn doesn't translate a `select()` here; GN's `tests` group in
+    # BUILD.gn leaves out the package on coverage builds instead.
+    # @bazel2gn:skip
     build_only = select({
         "//build/bazel/config/select/is_coverage:true": True,
         "//conditions:default": False,
     }),
-    package = ":realm_integration_tests_package",
+    package = ":realm_integration_tests",
+)
+
+ctf_fx_package(
+    name = "realm_integration_tests-ctf",
+    components = [
+        ":no_program",
+        "//src/sys/component_manager/testing/echo_server",
+    ],
+    test_component_names = [
+        "realm_integration_test",
+        "realm_namespace_test",
+    ],
+    test_components = [
+        ":realm_integration_test",
+        ":realm_namespace_test",
+    ],
 )
