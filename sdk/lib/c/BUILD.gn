@@ -821,6 +821,8 @@ group("experimental-libc-opt-in-tests") {
   deps = [
     "//src/lib/ffl:ffl-rust-test-pkg",
     "//src/lib/trivial-allocator:stub-delete-tests",
+    "//src/starnix/kernel:starnix_kernel_bin-tests",
+    "//src/starnix/tests",
   ]
 }
 
