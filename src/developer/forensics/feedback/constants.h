@@ -111,6 +111,8 @@ constexpr size_t kRedactionIdCacheCapacity = 1500;
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 // Feedback no longer writes these files, but older versions may have left them behind.
+// TODO(https://fxbug.dev/587513818): Remove once it's guaranteed these files no longer exist.
+constexpr char kLegacyBuildVersionPath[] = "/data/build_version.txt";
 constexpr char kLegacyDiskBackedLogsMetadataPath[] = "/cache/disk_backed_logs_metadata.json";
 constexpr char kLegacySystemTimePath[] = "/cache/system_time.json";
 

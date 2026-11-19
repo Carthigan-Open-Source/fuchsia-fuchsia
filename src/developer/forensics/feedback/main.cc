@@ -97,6 +97,7 @@ int main() {
     MoveFile(/*from=*/kCurrentGracefulShutdownInfoFile, /*to=*/kPreviousGracefulShutdownInfoFile);
     MoveFile(/*from=*/feedback_data::kCurrentUtcBootDifferencePath,
              /*to=*/feedback_data::kPreviousUtcBootDifferencePath);
+    files::DeletePath(kLegacyBuildVersionPath, /*recursive=*/false);
     files::DeletePath(kLegacyDiskBackedLogsMetadataPath, /*recursive=*/false);
     files::DeletePath(kLegacySystemTimePath, /*recursive=*/false);
     MoveAndRecordBootId(uuid::Generate());
