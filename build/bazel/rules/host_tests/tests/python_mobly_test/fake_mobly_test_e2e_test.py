@@ -26,11 +26,16 @@ _PACKAGE_RLOCATION = (
 )
 _ALL_OPTIONS_TEST = f"{_PACKAGE_RLOCATION}/fake_mobly_test_all_options"
 _CUSTOM_TEST = f"{_PACKAGE_RLOCATION}/fake_mobly_test_custom"
+_TIMEOUT_TEST = f"{_PACKAGE_RLOCATION}/fake_mobly_timeout_test"
 
 
 class FakeMoblyTestE2eTest(unittest.TestCase):
     def _run_host_test(
-        self, rlocation: str, *args: str
+        self,
+        rlocation: str,
+        *args: str,
+        test_outdir: str | None = None,
+        expect_success: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         r = runfiles.Create()
         assert r is not None, "Cannot find runfiles"
@@ -45,18 +50,19 @@ class FakeMoblyTestE2eTest(unittest.TestCase):
             # `--config-yaml-path` and look for real devices.
             env.pop("FUCHSIA_TESTBED_CONFIG", None)
             # Set by Fuchsia test runners, required by the Mobly driver.
-            env["FUCHSIA_TEST_OUTDIR"] = tmp_dir
+            env["FUCHSIA_TEST_OUTDIR"] = test_outdir or tmp_dir
             result = subprocess.run(
                 [test_script, *args],
                 env=env,
                 text=True,
                 capture_output=True,
             )
-        self.assertEqual(
-            result.returncode,
-            0,
-            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
-        )
+        if expect_success:
+            self.assertEqual(
+                result.returncode,
+                0,
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+            )
         return result
 
     def test_list_mobly_tests(self) -> None:
@@ -84,3 +90,26 @@ class FakeMoblyTestE2eTest(unittest.TestCase):
         output = result.stdout + result.stderr
         self.assertIn("[Test] test_helper PASS", output)
         self.assertIn("Executed 1, Failed 0, Passed 1", output)
+
+    def test_timeout_sends_sigterm_to_mobly_test(self) -> None:
+        # The test outlives its timeout. mobly_driver must send SIGTERM to the
+        # Mobly test process itself (not only to its py_binary() launcher)
+        # and give it its cleanup period, which is longer than the 1s given
+        # to leftover processes before SIGKILL.
+        with tempfile.TemporaryDirectory() as test_outdir:
+            result = self._run_host_test(
+                _TIMEOUT_TEST, test_outdir=test_outdir, expect_success=False
+            )
+            output = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("Sending SIGTERM to begin cleanup period.", output)
+            # Logged by Mobly in the test process when it gets the SIGTERM.
+            self.assertIn(
+                "Test received a SIGTERM. Aborting all tests.", output
+            )
+            # Written by teardown_test, which takes longer than the 1s given
+            # to leftover processes before SIGKILL.
+            self.assertTrue(
+                os.path.exists(os.path.join(test_outdir, "cleanup_done")),
+                f"Missing cleanup_done marker.\n{output}",
+            )

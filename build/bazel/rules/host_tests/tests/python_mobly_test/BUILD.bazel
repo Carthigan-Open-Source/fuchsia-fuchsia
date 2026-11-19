@@ -27,6 +27,7 @@ host_py_test(
     test_data = [
         ":fake_mobly_test_all_options",
         ":fake_mobly_test_custom",
+        ":fake_mobly_timeout_test",
     ],
     deps = ["@rules_python//python/runfiles"],
 )
@@ -99,4 +100,20 @@ python_mobly_test(
     main_callable = "custom_main",
     tags = ["manual"],
     test_data_deps = ["testdata/extra_test_data.txt"],
+)
+
+# Outlives its timeout, to check that the Mobly test gets SIGTERM and its
+# cleanup period. The main test timeout of mobly_driver is
+# `timeout_secs - cleanup_period_secs - 40s` (its final grace period), so 12s.
+# This leaves headroom under CI load for the py_binary() launcher, Python
+# startup and importing Mobly before Mobly installs its SIGTERM handler, and
+# for the 2s teardown_test within the cleanup period. The test only takes
+# about 14s, since teardown_test exits right after its 2s.
+python_mobly_test(
+    name = "fake_mobly_timeout_test",
+    cleanup_period_secs = 8,
+    local_config_source = "testdata/config.yaml",
+    main = "fake_mobly_timeout_test.py",
+    tags = ["manual"],
+    timeout_secs = 60,
 )
