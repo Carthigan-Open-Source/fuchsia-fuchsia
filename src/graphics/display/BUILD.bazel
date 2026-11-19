@@ -15,6 +15,7 @@ test_suite(
         "//src/graphics/display/lib/designware-dsi:tests",
         "//src/graphics/display/lib/driver-framework-migration-utils/logging:tests",
         "//src/graphics/display/lib/driver-utils:tests",
+        "//src/graphics/display/lib/edid:tests",
         "//src/graphics/display/lib/virtio-driver:tests",
         "//src/graphics/display/testing/globally-ordered-mock-mmio:globally-ordered-mock-mmio-unittests",
         "//src/graphics/display/testing/software-compositor:tests",
