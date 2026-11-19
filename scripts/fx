@@ -282,9 +282,11 @@ if [[ -n "${_FX_TEST_FUCHSIA_DIR:-}" ]]; then
 fi
 
 # If `fx` is run in a plain OSS fuchsia.git clone without a Jiri checkout,
-# synchronize local dependencies via `fx sync`.
-if [[ "${_FX_LEGACY_FALLBACK:-0}" != "1" ]] && [[ -e "${fuchsia_dir}/.git" ]] && [[ ! -e "${fuchsia_dir}/.jiri_root" || -d "${fuchsia_dir}/.fxsync" ]] && [[ -x "${fuchsia_dir}/tools/devshell/sync" ]]; then
+# synchronize local dependencies via `fx sync`. _FX_SYNC_RAN lets nested fx
+# invocations and the `fx sync` subcommand itself skip a redundant second run.
+if [[ "${_FX_LEGACY_FALLBACK:-0}" != "1" ]] && [[ -z "${_FX_SYNC_RAN:-}" ]] && [[ -e "${fuchsia_dir}/.git" ]] && [[ ! -e "${fuchsia_dir}/.jiri_root" || -d "${fuchsia_dir}/.fxsync" ]] && [[ -x "${fuchsia_dir}/tools/devshell/sync" ]]; then
   "${fuchsia_dir}/tools/devshell/sync" || exit $?
+  export _FX_SYNC_RAN=1
 fi
 
 # This line allows commands to find other scripts even if they have not

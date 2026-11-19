@@ -6,11 +6,18 @@
 #### CATEGORY=Source tree
 ### Bootstrap and synchronize local dependencies for a Fuchsia git checkout
 
-## usage: fx sync
+## usage: fx sync [--force]
+##
+##   --force   Re-run the sync even if the pinned state has not changed.
 ##
 ## If run in a plain OSS fuchsia.git clone without an existing Jiri checkout,
 ## initializes an untracked stub integration directory and synchronizes Jiri
 ## projects and prebuilt packages to match the current HEAD.
+##
+## In an internal checkout, where internal sources have been added at
+## //vendor/google as a git repository, the dependencies declared by that
+## repository are synchronized as well. fx sync never moves the fuchsia.git or
+## //vendor/google HEADs; it only brings the rest of the tree in line with them.
 ##
 ## A standard Jiri checkout is detected when .jiri_root or integration already
 ## exists without a .fxsync directory; in that case, fx sync exits without
@@ -22,6 +29,11 @@ fx-standard-switches "$@"
 set -- "${FX_ARGV[@]}"
 set -o pipefail
 
+force=false
+if [[ "$1" == "--force" ]]; then
+  force=true
+  shift
+fi
 if [[ $# -gt 0 ]]; then
   fx-error "Unknown argument: $1"
   fx-command-help
@@ -29,6 +41,12 @@ if [[ $# -gt 0 ]]; then
 fi
 
 declare -r fxsync_dir="${FUCHSIA_DIR}/.fxsync"
+
+# `fx` already ran this script before dispatching to the `fx sync` subcommand,
+# so there is nothing left to do unless --force was given.
+if [[ -n "${_FX_SYNC_RAN}" && "${force}" == false ]]; then
+  exit 0
+fi
 
 # Distinguish between three checkout states:
 # 1. Standard Jiri checkout: .jiri_root or integration exists, but .fxsync does
@@ -50,6 +68,18 @@ fi
 # invoked from a subdirectory/subproject or from the fx self-test harness).
 cd "${FUCHSIA_DIR}" || exit $?
 
+# In an internal checkout, internal sources live in a git repository at
+# //vendor/google, managed directly with git by the developer. Everything about
+# its dependencies is declared by the manifest inside that repository.
+# TODO(https://fxbug.dev/575842598): Import this from manifests/platform_internal
+# instead once it imports //vendor/google.
+declare -r vendor_google_path="vendor/google"
+declare -r vendor_google_manifest="${vendor_google_path}/manifests/platform_internal"
+vendor_google=false
+if [[ -e "${vendor_google_path}/.git" && -f "${vendor_google_manifest}" ]]; then
+  vendor_google=true
+fi
+
 # Detect whether the repo state is clean: the manifest_state_file should have
 # the current values of all pinned repos.
 declare -r manifest_state_file="${fxsync_dir}/manifest_state"
@@ -59,7 +89,47 @@ manifest_state="$(
     HEAD:third_party/cobalt \
     HEAD:third_party/cobalt_config
 )" || exit $?
-if [[ -f "${manifest_state_file}" && "$(<"${manifest_state_file}")" == "${manifest_state}" ]]; then
+if [[ "${vendor_google}" == true ]]; then
+  # Include vendor/google's manifests so that moving vendor/google (or adding
+  # or removing it) triggers a re-sync.
+  vendor_google_state="$(git -C "${vendor_google_path}" rev-parse HEAD:manifests)" || exit $?
+  manifest_state+=$'\n'"${vendor_google_path}:${vendor_google_state}"
+fi
+
+# Internal checkouts need internal CIPD packages. Jiri silently skips them when
+# the user is not logged in to CIPD, and records that in prebuilt.json (read by
+# the build as `internal_access`), which makes internal builds fail in
+# confusing ways. So in an internal checkout, being logged in to CIPD is
+# required: fail with the command to run (never prompt, since fx is often run
+# by agents and scripts). Since the manifest state is only recorded after a
+# successful sync, the next fx command retries automatically.
+declare -r cipd_bin="${FUCHSIA_DIR}/.jiri_root/bin/cipd"
+
+# Returns 0 if the user is logged in to CIPD.
+cipd_logged_in() {
+  "${cipd_bin}" auth-info >/dev/null 2>&1
+}
+
+# Returns 0 if Jiri skipped internal packages.
+cipd_packages_skipped() {
+  local -r prebuilt_json="${FUCHSIA_DIR}/.jiri_root/prebuilt.json"
+  [[ -f "${prebuilt_json}" && "$(<"${prebuilt_json}")" == *'"internal_access": false'* ]]
+}
+
+# Prints why internal packages are missing and how to fix it, then exits.
+fail_internal_packages_missing() {
+  if cipd_logged_in; then
+    fx-error "Some internal packages could not be fetched even though you are logged in to CIPD."
+    fx-error "Make sure your account has access to them."
+  else
+    fx-error "Internal checkouts require you to be logged in to CIPD to fetch internal packages."
+    fx-error "To fix, run:"
+    fx-error "  ${cipd_bin} auth-login"
+  fi
+  exit 1
+}
+
+if [[ "${force}" == false && -f "${manifest_state_file}" && "$(<"${manifest_state_file}")" == "${manifest_state}" ]]; then
   exit 0
 fi
 
@@ -107,6 +177,26 @@ echo "${head_rev}" > "${FUCHSIA_DIR}/.git/JIRI_HEAD"
 # git (e.g. local branches or `git checkout`).
 "${jiri_bin}" project-config -no-update=true || exit $?
 
+vendor_google_import=""
+if [[ "${vendor_google}" == true ]]; then
+  # As for fuchsia.git above, register the existing vendor/google clone as a
+  # Jiri project. The imported manifest declares vendor/google itself as a
+  # project, and without this metadata Jiri tries to create it and fails
+  # because the directory already exists. Configuring it as no-update keeps
+  # Jiri from resetting it. Jiri keeps project metadata in the common git dir,
+  # which also handles submodules/worktrees.
+  vendor_google_git_dir="$(git -C "${vendor_google_path}" rev-parse --path-format=absolute --git-common-dir)" || exit $?
+  vendor_google_rev="$(git -C "${vendor_google_path}" rev-parse HEAD)" || exit $?
+  vendor_google_remote="$(git -C "${vendor_google_path}" remote get-url origin)" || exit $?
+  mkdir -p "${vendor_google_git_dir}/jiri"
+  printf '<project name="%s" path="%s" remote="%s" revision="%s"/>\n' \
+    "${vendor_google_path}" "${vendor_google_path}" "${vendor_google_remote}" "${vendor_google_rev}" \
+    > "${vendor_google_git_dir}/jiri/metadata.v2"
+  echo "${vendor_google_rev}" > "${vendor_google_git_dir}/JIRI_HEAD"
+  (cd "${vendor_google_path}" && "${jiri_bin}" project-config -no-update=true) || exit $?
+  vendor_google_import="    <localimport file=\"${vendor_google_manifest}\"/>"
+fi
+
 # Generate the top-level .jiri_manifest importing manifests/platform and
 # pinning third_party/cobalt and third_party/cobalt_config to the revisions
 # recorded in the current fuchsia.git commit's gitlinks.
@@ -114,6 +204,7 @@ cat > "${FUCHSIA_DIR}/.jiri_manifest" <<EOF
 <manifest>
   <imports>
     <localimport file="manifests/platform"/>
+${vendor_google_import}
   </imports>
   <projects>
     <project name="cobalt"
@@ -130,5 +221,18 @@ cat > "${FUCHSIA_DIR}/.jiri_manifest" <<EOF
 </manifest>
 EOF
 
+# Fail early if CIPD is already bootstrapped and the user is not logged in. On
+# the very first sync, Jiri bootstraps cipd during `jiri update`, so the check
+# after the update covers that case.
+if [[ "${vendor_google}" == true && -x "${cipd_bin}" ]] && ! cipd_logged_in; then
+  fail_internal_packages_missing
+fi
+
 "${jiri_bin}" update || exit $?
+
+# Check before recording the manifest state, so that the next fx command
+# retries the sync.
+if [[ "${vendor_google}" == true ]] && cipd_packages_skipped; then
+  fail_internal_packages_missing
+fi
 echo "${manifest_state}" > "${manifest_state_file}"

@@ -22,6 +22,8 @@ BT_FILE_DEPS=(
 declare fx
 
 BT_SET_UP() {
+  # Don't inherit the state of an outer fx invocation that already synced.
+  unset _FX_SYNC_RAN
   source "${BT_TEMP_DIR}/tools/devshell/tests/lib/fuchsia-mock.sh"
   fx="$(btf::setup_fx)"
 }
@@ -122,6 +124,129 @@ EOF
   BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.git/jiri/metadata.v2" "head_rev_new"
   BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.git/JIRI_HEAD" "head_rev_new"
   BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" "update"
+}
+
+TEST_sync_imports_vendor_google_checkout() {
+  rm -rf "${BT_TEMP_DIR}/.jiri_root"
+  mkdir -p "${BT_TEMP_DIR}/.git" "${BT_TEMP_DIR}/manifests"
+  touch "${BT_TEMP_DIR}/manifests/platform"
+
+  local curl_mock
+  curl_mock="$(btf::make_mock_binary curl)"
+  cat >"${curl_mock}.mock_side_effects" <<EOF
+cat <<'EOS' | base64
+mkdir -p "\$1/.jiri_root/bin"
+cat >"\$1/.jiri_root/bin/jiri" <<'EOJ'
+#!/bin/bash
+echo "\${PWD}: \$@" >> "${BT_TEMP_DIR}/jiri_calls.txt"
+# Emulate Jiri recording whether internal packages could be fetched.
+if [[ "\$1" == "update" && -n "\${MOCK_CIPD_LOGGED_IN}" ]]; then
+  if [[ -n "\${MOCK_NO_INTERNAL_ACCESS}" ]]; then
+    echo '{"internal_access": false}' > "${BT_TEMP_DIR}/.jiri_root/prebuilt.json"
+  else
+    echo '{"internal_access": true}' > "${BT_TEMP_DIR}/.jiri_root/prebuilt.json"
+  fi
+fi
+EOJ
+chmod +x "\$1/.jiri_root/bin/jiri"
+EOS
+EOF
+  btf::add_binary_to_path "${curl_mock}"
+
+  local git_mock
+  git_mock="$(btf::make_mock_binary git)"
+  cat >"${git_mock}.mock_side_effects" <<EOF
+if [[ "\$*" == "-C vendor/google rev-parse HEAD:manifests" ]]; then
+  echo "\${MOCK_VENDOR_MANIFEST_TREE:-vendor_manifests_tree_1}"
+elif [[ "\$*" == "-C vendor/google rev-parse --path-format=absolute --git-common-dir" ]]; then
+  echo "${BT_TEMP_DIR}/vendor/google/.git"
+elif [[ "\$*" == "-C vendor/google rev-parse HEAD" ]]; then
+  echo "vendor_head_rev_1"
+elif [[ "\$*" == "-C vendor/google remote get-url origin" ]]; then
+  echo "vendor_remote_url"
+elif [[ "\$*" == *"HEAD:manifests"* ]]; then
+  printf "%s\\ncobalt_rev_123\\ncobalt_config_rev_456\\n" "manifests_tree_1"
+elif [[ "\$*" == *"HEAD:third_party/cobalt_config"* ]]; then
+  echo "cobalt_config_rev_456"
+elif [[ "\$*" == *"HEAD:third_party/cobalt"* ]]; then
+  echo "cobalt_rev_123"
+elif [[ "\$*" == *"rev-parse HEAD"* ]]; then
+  echo "head_rev_789"
+fi
+EOF
+  btf::add_binary_to_path "${git_mock}"
+
+  # Without vendor/google: only the public manifest is imported.
+  BT_EXPECT _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/.jiri_manifest" "vendor/google"
+
+  # Adding a vendor/google checkout triggers a re-sync that imports its
+  # manifest and registers it as a no-update Jiri project.
+  mkdir -p "${BT_TEMP_DIR}/vendor/google/.git" "${BT_TEMP_DIR}/vendor/google/manifests"
+  touch "${BT_TEMP_DIR}/vendor/google/manifests/platform_internal"
+  rm -f "${BT_TEMP_DIR}/jiri_calls.txt"
+  BT_EXPECT _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.jiri_manifest" \
+    '<localimport file="vendor/google/manifests/platform_internal"/>'
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/vendor/google/.git/jiri/metadata.v2" \
+    '<project name="vendor/google" path="vendor/google" remote="vendor_remote_url" revision="vendor_head_rev_1"/>'
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/vendor/google/.git/JIRI_HEAD" "vendor_head_rev_1"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" \
+    "${BT_TEMP_DIR}/vendor/google: project-config -no-update=true"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.fxsync/manifest_state" \
+    "vendor/google:vendor_manifests_tree_1"
+
+  # Unchanged vendor/google manifests: no re-sync.
+  rm -f "${BT_TEMP_DIR}/jiri_calls.txt"
+  BT_EXPECT _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/jiri_calls.txt"
+
+  # Changed vendor/google manifests: re-sync.
+  BT_EXPECT MOCK_VENDOR_MANIFEST_TREE=vendor_manifests_tree_2 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" "update"
+
+  # In an internal checkout, being logged in to CIPD is required. When CIPD is
+  # bootstrapped and the user is not logged in, a sync fails before updating
+  # and prints the command to run (never prompting or running auth-login
+  # itself).
+  cat > "${BT_TEMP_DIR}/.jiri_root/bin/cipd" <<EOF
+#!/bin/bash
+echo "\$@" >> "${BT_TEMP_DIR}/cipd_calls.txt"
+[[ "\$1" != "auth-info" || -n "\${MOCK_CIPD_LOGGED_IN}" ]]
+EOF
+  chmod +x "${BT_TEMP_DIR}/.jiri_root/bin/cipd"
+  rm -f "${BT_TEMP_DIR}/jiri_calls.txt"
+  local out="${BT_TEMP_DIR}/sync_logged_out.out"
+  BT_EXPECT_FAIL MOCK_VENDOR_MANIFEST_TREE=vendor_manifests_tree_3 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync > "${out}" 2>&1 < /dev/null
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" ": update"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/cipd_calls.txt" "auth-login"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "cipd auth-login"
+  # The failed sync does not record the new state...
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/.fxsync/manifest_state" "vendor_manifests_tree_3"
+
+  # ...so the next invocation retries, and fails again while still logged out.
+  BT_EXPECT_FAIL MOCK_VENDOR_MANIFEST_TREE=vendor_manifests_tree_3 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync > "${out}" 2>&1 < /dev/null
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "cipd auth-login"
+
+  # Once the user has logged in, the next invocation syncs and records the
+  # state.
+  rm -f "${BT_TEMP_DIR}/jiri_calls.txt"
+  BT_EXPECT MOCK_CIPD_LOGGED_IN=1 MOCK_VENDOR_MANIFEST_TREE=vendor_manifests_tree_3 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync < /dev/null
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" ": update"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.fxsync/manifest_state" "vendor_manifests_tree_3"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/cipd_calls.txt" "auth-login"
+
+  # Logged in, but Jiri still could not fetch internal packages: fails after
+  # the update with a different message, without recording the state.
+  out="${BT_TEMP_DIR}/sync_no_access.out"
+  BT_EXPECT_FAIL MOCK_CIPD_LOGGED_IN=1 MOCK_NO_INTERNAL_ACCESS=1 MOCK_VENDOR_MANIFEST_TREE=vendor_manifests_tree_4 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync > "${out}" 2>&1 < /dev/null
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "even though you are logged in to CIPD"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/.fxsync/manifest_state" "vendor_manifests_tree_4"
+
+  # --force re-syncs even if nothing changed.
+  rm -f "${BT_TEMP_DIR}/jiri_calls.txt"
+  BT_EXPECT MOCK_CIPD_LOGGED_IN=1 MOCK_VENDOR_MANIFEST_TREE=vendor_manifests_tree_3 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync --force < /dev/null
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" ": update"
 }
 
 BT_RUN_TESTS "$@"
