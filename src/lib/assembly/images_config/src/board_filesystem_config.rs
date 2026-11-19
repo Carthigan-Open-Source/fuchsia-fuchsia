@@ -53,12 +53,6 @@ pub struct BoardFilesystemConfig {
     #[serde(default)]
     pub block_devices: Vec<BlockDeviceConfig>,
 
-    /// DEPRECATED. Do not use.
-    /// TODO(https://fxbug.dev/394968352): Remove once prebuilt board configs
-    /// have rolled and no longer contain this field.
-    #[serde(default, skip_serializing_if = "crate::is_default")]
-    pub watch_deprecated_v1_drivers: bool,
-
     /// DEPRECATED.  Use GptMode::AllowMultiple.
     #[serde(default)]
     pub gpt_all: bool,
