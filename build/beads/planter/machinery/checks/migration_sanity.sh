@@ -3463,6 +3463,12 @@ def _is_missing_assigned_target_dir(pkg_dir):
             or any(p == sec_pkg or p.startswith(sec_pkg + "/") for p in changed)
         ):
             return False
+    if _pcl_ext is not None and hasattr(_pcl_ext, "resolve_relocated_target_dir"):
+        reloc_dir = _pcl_ext.resolve_relocated_target_dir(workdir, pkg_dir)
+        if reloc_dir and any(
+            p == reloc_dir or p.startswith(reloc_dir + "/") for p in changed
+        ):
+            return False
     if any(p == pkg_dir or p.startswith(pkg_dir + "/") for p in changed):
         return False
     return True

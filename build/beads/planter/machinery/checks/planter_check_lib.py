@@ -283,6 +283,118 @@ def _is_ancestor(workdir, anc, desc):
         return False
 
 
+def with_overlaid_target_dirs(tdirs):
+    """Appends `<dir>` for each GN-overlay `build/secondary/<dir>` target dir.
+
+    A `build/secondary/<dir>` task migrates its code to `//<dir>`, so its commit
+    subject, `Bazel-Migration-Target:` footer, and committed files name `<dir>`.
+    """
+    out = list(tdirs or [])
+    for td in list(out):
+        if td.startswith("build/secondary/"):
+            stripped = td[len("build/secondary/") :]
+            if stripped and stripped not in out:
+                out.append(stripped)
+    return out
+
+
+# Cache upstream directory rename lookups keyed by (workdir, HEAD SHA, old_dir).
+_relocated_target_dir_cache = {}
+
+
+# Follow git history renames when an assigned target directory was moved upstream.
+def resolve_relocated_target_dir(workdir, td):
+    """Returns the relocated checkout-relative package path if `td` moved upstream, else ''."""
+    cur = normalize_target_dir(td, workdir=workdir)
+    if (
+        not workdir
+        or not cur
+        or not os.path.isdir(workdir)
+        or cur.startswith("build/secondary/")
+        or os.path.exists(os.path.join(workdir, cur))
+    ):
+        return ""
+    abs_wdir = os.path.abspath(workdir)
+    head_sha = _git_out(
+        workdir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
+    )
+    cache_key = (abs_wdir, head_sha, cur)
+    if cache_key in _relocated_target_dir_cache:
+        return _relocated_target_dir_cache[cache_key]
+    resolved = ""
+    probe = cur
+    for _ in range(3):
+        del_sha = _git_out(
+            workdir,
+            [
+                "log",
+                "-n",
+                "1",
+                "--format=%H",
+                "--diff-filter=D",
+                "HEAD",
+                "--",
+                f"{probe}/BUILD.gn",
+                f"{probe}/BUILD.bazel",
+            ],
+        )
+        if not del_sha:
+            break
+        ren_out = _git_out(
+            workdir,
+            [
+                "-c",
+                "diff.renameLimit=5000",
+                "diff-tree",
+                "-r",
+                "-M",
+                "--diff-filter=R",
+                "--name-status",
+                f"{del_sha}^",
+                del_sha,
+            ],
+        )
+        exact_cand = ""
+        fallback_cand = ""
+        for line in ren_out.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3 or not parts[0].startswith("R"):
+                continue
+            old_p = parts[1].strip("/")
+            new_p = parts[2].strip("/")
+            if old_p in (f"{probe}/BUILD.gn", f"{probe}/BUILD.bazel") and (
+                os.path.basename(new_p) in ("BUILD.gn", "BUILD.bazel")
+            ):
+                exact_cand = os.path.dirname(new_p).strip("/")
+                break
+            if not fallback_cand and old_p.startswith(probe + "/"):
+                rel_sub = old_p[len(probe) + 1 :]
+                if rel_sub and new_p.endswith("/" + rel_sub):
+                    fallback_cand = new_p[: -(len(rel_sub) + 1)].strip("/")
+        next_dir = exact_cand or fallback_cand
+        if not next_dir or next_dir == probe:
+            break
+        probe = next_dir
+        if os.path.isdir(os.path.join(workdir, probe)):
+            resolved = probe
+            break
+    _relocated_target_dir_cache[cache_key] = resolved
+    return resolved
+
+
+# Expand target directories with both `build/secondary/` overlays and upstream git renames.
+def with_relocated_target_dirs(workdir, tdirs):
+    """Appends overlaid and upstream-relocated target directories to `tdirs`."""
+    out = with_overlaid_target_dirs(tdirs)
+    if not workdir or not os.path.isdir(workdir):
+        return out
+    for td in list(out):
+        reloc = resolve_relocated_target_dir(workdir, td)
+        if reloc and reloc not in out:
+            out.append(reloc)
+    return out
+
+
 def _resolve_active_target_dirs(workdir, target_dirs=None):
     """Normalizes explicit `target_dirs` or `$PLANTER_TARGET_DIRS` / `$PLANTER_TARGET_DIR`."""
     if target_dirs is None:
@@ -298,28 +410,7 @@ def _resolve_active_target_dirs(workdir, target_dirs=None):
         raw_dir = os.environ.get("PLANTER_TARGET_DIR", "").strip()
         target_dirs = f"{raw_dirs} {raw_dir}".strip()
     parsed = parse_target_dirs(target_dirs, workdir)
-    expanded = list(parsed)
-    for td in parsed:
-        if td.startswith("build/secondary/"):
-            sec = td[len("build/secondary/") :].strip("/")
-            if sec and sec not in expanded:
-                expanded.append(sec)
-    return expanded
-
-
-def with_overlaid_target_dirs(tdirs):
-    """Appends `<dir>` for each GN-overlay `build/secondary/<dir>` target dir.
-
-    A `build/secondary/<dir>` task migrates its code to `//<dir>`, so its commit
-    subject, `Bazel-Migration-Target:` footer, and committed files name `<dir>`.
-    """
-    out = list(tdirs or [])
-    for td in list(out):
-        if td.startswith("build/secondary/"):
-            stripped = td[len("build/secondary/") :]
-            if stripped and stripped not in out:
-                out.append(stripped)
-    return out
+    return with_relocated_target_dirs(workdir, parsed)
 
 
 _SHARED_INFRA_PREFIXES = (

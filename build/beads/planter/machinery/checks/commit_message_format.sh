@@ -16,15 +16,18 @@
 # Validates HEAD when it is the task's commit (or @ in .jj checkouts); leaves uncommitted
 # pre-upload Git working-tree migrations unflagged so Planter creates the commit on upload.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
 BASE="${PLANTER_RESOLVED_CHANGE_BASE:-${PLANTER_CHANGE_BASE:-HEAD}}"
 
-python3 - "$WORKDIR" "$TARGET_DIRS" "$BASE" <<'PYEOF'
+python3 - "$WORKDIR" "$TARGET_DIRS" "$BASE" "$SCRIPT_DIR" <<'PYEOF'
 import collections, json, os, re, subprocess, sys, tempfile
 
 workdir, target_dir, base = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, sys.argv[4])
+import planter_check_lib as pcl
 
 def git(*args):
     try:
@@ -73,10 +76,17 @@ raw_dirs = [
     for d in re.split(r"[\s,]+", target_dir)
     if d.strip().strip("/")
 ]
-# build/secondary/<dir> is GN's overlay for //<dir> and must not get Bazel files
-# (gn_secondary_tree): its code migrates to //<dir> (e.g. //third_party/<name>).
-dirs = [d[len("build/secondary/"):] if d.startswith("build/secondary/") else d for d in raw_dirs]
-check_dirs = list(dict.fromkeys(raw_dirs + dirs))
+
+
+# Map GN-only build/secondary/<dir> overlays and upstream-relocated package paths.
+def _map_effective_target_dir(d):
+    mapped = d[len("build/secondary/"):] if d.startswith("build/secondary/") else d
+    reloc = pcl.resolve_relocated_target_dir(workdir, mapped)
+    return reloc or mapped
+
+
+dirs = list(dict.fromkeys(_map_effective_target_dir(d) for d in raw_dirs))
+check_dirs = pcl.with_relocated_target_dirs(workdir, raw_dirs)
 
 # Match a package path against the //dir or //.../<suffix> path in a commit subject,
 # including parent/child subdirectories belonging to the same multi-directory task.
@@ -2049,17 +2059,33 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         has_targets_suffix = bool(m_subj.group(2))
         subj_dir = resolve_subject_dir(raw_spec)
         if active_mig_dirs and subj_dir and not is_dir_migrated_in_commit(subj_dir):
-            msg_text = (
-                f"Commit subject `{subj_str}` names `//{subj_dir}`, which was already "
-                f"migrated before this commit (no targets in `//{subj_dir}` are newly "
-                f"migrated against base), whereas this change migrates `//{first}`."
-            )
-            rem_text = (
-                f"Update the commit subject to name `//{first}` (the directory actually "
-                f"migrated in this change), remove already-migrated directories from "
-                "`Also migrated in this change:`, and revert any leftover rebase edits in "
-                f"`{subj_dir}/`."
-            )
+            relocated_to = pcl.resolve_relocated_target_dir(workdir, subj_dir)
+            if relocated_to and relocated_to == first:
+                msg_text = (
+                    f"Commit subject `{subj_str}` names `//{subj_dir}`, which was "
+                    f"relocated upstream to `//{first}` before this commit, whereas "
+                    f"this change migrates `//{first}`."
+                )
+                rem_text = (
+                    f"Update the commit subject with `git commit --amend` to name "
+                    f"`//{first}` (or `//{first} targets` when `{first}/BUILD.gn` "
+                    "retains unmigrated non-test targets), and replace any stale "
+                    f"`Bazel-Migration-Target: //{subj_dir}:...` footers with "
+                    f"`//{first}:...`; check base resolution tracks upstream "
+                    "directory renames automatically."
+                )
+            else:
+                msg_text = (
+                    f"Commit subject `{subj_str}` names `//{subj_dir}`, which was already "
+                    f"migrated before this commit (no targets in `//{subj_dir}` are newly "
+                    f"migrated against base), whereas this change migrates `//{first}`."
+                )
+                rem_text = (
+                    f"Update the commit subject to name `//{first}` (the directory actually "
+                    f"migrated in this change), remove already-migrated directories from "
+                    "`Also migrated in this change:`, and revert any leftover rebase edits in "
+                    f"`{subj_dir}/`."
+                )
             add(
                 "commit_subject_already_migrated_directory",
                 1,

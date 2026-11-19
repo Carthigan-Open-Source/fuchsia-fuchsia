@@ -261,6 +261,25 @@ resolved_changed_files = pcl.changed_files(
 os.environ["PLANTER_RESOLVED_CHANGE_BASE"] = change_base
 os.environ["PLANTER_CHANGED_FILES"] = "\n".join(resolved_changed_files)
 
+# Map upstream-relocated target directories to their relocated path when the active
+# change already modifies the relocated package (for example after rebasing a CL).
+if target_dirs and resolved_changed_files:
+    remapped_dirs = []
+    for td in target_dirs:
+        reloc = pcl.resolve_relocated_target_dir(workdir, td)
+        mapped = (
+            reloc
+            if reloc
+            and any(
+                f == reloc or f.startswith(reloc + "/")
+                for f in resolved_changed_files
+            )
+            else td
+        )
+        if mapped not in remapped_dirs:
+            remapped_dirs.append(mapped)
+    target_dirs = remapped_dirs
+
 signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
 
 

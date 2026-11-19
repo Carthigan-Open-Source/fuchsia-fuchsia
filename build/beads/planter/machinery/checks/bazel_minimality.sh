@@ -110,12 +110,16 @@ def _with_overlaid_target_dirs(dirs):
 workdir = os.path.abspath(sys.argv[1])
 raw_dirs = sys.argv[2]
 change_base = sys.argv[3].strip() or "HEAD"
-target_dirs = _with_overlaid_target_dirs(
-    [
-        norm_d
-        for d in re.split(r"[\s,]+", raw_dirs)
-        if (norm_d := _normalize_target_dir(d))
-    ]
+# Include both GN-overlay paths and upstream-relocated package directories in scope.
+target_dirs = pcl.with_relocated_target_dirs(
+    workdir,
+    _with_overlaid_target_dirs(
+        [
+            norm_d
+            for d in re.split(r"[\s,]+", raw_dirs)
+            if (norm_d := _normalize_target_dir(d))
+        ]
+    ),
 )
 
 # IMPORTANT: Agents must NEVER modify this list. Changes require explicit human

@@ -2720,6 +2720,61 @@ rustc_library(
                 findings,
             )
 
+    def test_resolve_relocated_target_dir(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(*args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", tmpdir, *args], text=True
+                ).strip()
+
+            git("init", "-q")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test User")
+            old_dir = os.path.join(tmpdir, "src", "old", "pkg")
+            del_dir = os.path.join(tmpdir, "src", "deleted", "pkg")
+            os.makedirs(old_dir, exist_ok=True)
+            os.makedirs(del_dir, exist_ok=True)
+            with open(os.path.join(old_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    '# Copyright\nsource_set("pkg") {\n  sources = [ "a.cc" ]\n}\n'
+                )
+            with open(os.path.join(old_dir, "a.cc"), "w") as f:
+                f.write(
+                    "// source file for rename detection\nint f() { return 0; }\n"
+                )
+            with open(os.path.join(del_dir, "BUILD.gn"), "w") as f:
+                f.write('group("dead") {}\n')
+            git("add", ".")
+            git("commit", "-q", "-m", "initial")
+
+            os.makedirs(os.path.join(tmpdir, "src", "mid"), exist_ok=True)
+            git("mv", "src/old/pkg", "src/mid/pkg")
+            git("commit", "-q", "-m", "move 1")
+            os.makedirs(os.path.join(tmpdir, "src", "new"), exist_ok=True)
+            git("mv", "src/mid/pkg", "src/new/pkg")
+            git("commit", "-q", "-m", "move 2")
+            git("rm", "-r", "-q", "src/deleted/pkg")
+            git("commit", "-q", "-m", "delete dead")
+
+            pcl._relocated_target_dir_cache.clear()
+            self.assertEqual(
+                pcl.resolve_relocated_target_dir(tmpdir, "src/old/pkg"),
+                "src/new/pkg",
+            )
+            self.assertEqual(
+                pcl.resolve_relocated_target_dir(tmpdir, "src/new/pkg"),
+                "",
+            )
+            self.assertEqual(
+                pcl.resolve_relocated_target_dir(tmpdir, "src/deleted/pkg"),
+                "",
+            )
+            self.assertEqual(
+                pcl.with_relocated_target_dirs(tmpdir, ["src/old/pkg"]),
+                ["src/old/pkg", "src/new/pkg"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
