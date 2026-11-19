@@ -17,6 +17,7 @@ test_suite(
     tests = [
         ":protocol_test",
         ":schema_golden_check",
+        ":session_test",
         ":test_attach_detach_schemas",
         ":test_breakpoint_schemas",
         ":test_evaluate_and_console_schemas",
@@ -82,6 +83,23 @@ py_library(
     ],
 )
 
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "session_lib",
+    srcs = [
+        "__init__.py",
+        "session.py",
+    ],
+    imports = [".."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//scripts/debug/zxdb_cli/cli:__pkg__",
+        "//scripts/debug/zxdb_cli/daemon:__pkg__",
+        "//scripts/debug/zxdb_cli/daemon_manager:__pkg__",
+        "//scripts/debug/zxdb_cli/tests:__pkg__",
+    ],
+)
+
 py_library(
     name = "test_helpers",
     testonly = True,
@@ -109,6 +127,14 @@ host_py_test(
         ":protocol_lib",
         ":test_helpers",
     ],
+)
+
+host_py_test(
+    name = "session_test",
+    testonly = True,
+    srcs = ["tests/test_session.py"],
+    main = "tests/test_session.py",
+    deps = [":session_lib"],
 )
 
 host_py_test(
