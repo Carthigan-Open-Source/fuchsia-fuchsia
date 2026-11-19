@@ -96,7 +96,7 @@ dynamic SIDs so lookups operate on a realistically sized table.
 | `compute_access_decision_{simple, c0_c255, constraints}` | Uncached `compute_access_decision_raw` evaluation, separating baseline rule lookup (`simple`), MLS category comparison (`c0_c255`), and constraint evaluation (`constraints`). | Shared `AccessVectorCache` misses only | **Diagnostic signal** |
 | `compute_create_sid_{simple, c0_c255}` | Uncached nameless `process` transition calculation and `SidTable` lookup (`c0_c255` adds MLS range handling). | Shared `AccessVectorCache` misses only | **Diagnostic signal** |
 | `compute_create_sid_filename_{match, no_match, no_target_rules, nameless}` | Uncached `compute_create_sid_raw` across filename-transition rule match (`match`), hash miss (`no_match`), target-type bitmap rejection (`no_target_rules`), and empty name (`nameless`). | Named object creation (`nameless`: shared `AccessVectorCache` misses only) | **Diagnostic signal** |
-| `cached_create_sid_filename_{match, no_match, no_target_rules, nameless}` | `PermissionCheck::compute_create_sid` across the same four cases; only `nameless` hits `AccessVectorCache`, while non-empty names bypass caching. | `nameless`: process transitions and unnamed object creation; named: named object creation | **Hot-path regression signal** (`nameless`) / **Diagnostic signal** (named) |
+| `cached_create_sid_filename_nameless` | `PermissionCheck::compute_create_sid` with an empty name, hitting `AccessVectorCache` (paired with `compute_create_sid_filename_nameless`). | Process transitions and unnamed object creation | **Hot-path regression signal** |
 
 #### Shared Cache & Multi-Threaded Contention
 

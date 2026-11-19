@@ -19,9 +19,6 @@ fuchsia.sestarnix: compute_create_sid_filename_no_match
 fuchsia.sestarnix: compute_create_sid_filename_no_target_rules
 fuchsia.sestarnix: compute_create_sid_filename_nameless
 fuchsia.sestarnix: compute_create_sid_filename_read_contended
-fuchsia.sestarnix: cached_create_sid_filename_match
-fuchsia.sestarnix: cached_create_sid_filename_no_match
-fuchsia.sestarnix: cached_create_sid_filename_no_target_rules
 fuchsia.sestarnix: cached_create_sid_filename_nameless
 fuchsia.sestarnix: concurrent_access_cache_get
 fuchsia.sestarnix: concurrent_access_cache_get_contended

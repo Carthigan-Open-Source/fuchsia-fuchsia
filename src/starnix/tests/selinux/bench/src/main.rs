@@ -219,45 +219,37 @@ fn compute_create_sid_bench(
     });
 }
 
-fn cached_create_sid_filename_bench(
+fn cached_create_sid_filename_nameless_bench(
     group: &mut criterion::BenchmarkGroup<'_, WallTime>,
-    bench_name: &'static str,
     source_context: &'static [u8],
     target_context: &'static [u8],
     target_class: KernelClass,
-    filename: &'static [u8],
 ) {
     let server = new_populated_security_server();
     let source_sid = server.security_context_to_sid(source_context.into()).unwrap();
     let target_sid = server.security_context_to_sid(target_context.into()).unwrap();
     let local_cache = PerThreadCache::default();
     let permission_check = server.as_permission_check(&local_cache);
-    let nameless_sid = permission_check
+    assert_eq!(server.avc_cache_stats().lookups, 0);
+    let _ = permission_check
         .compute_create_sid(source_sid, target_sid, target_class, /* name = */ &[])
         .unwrap();
-    let created_sid = permission_check
-        .compute_create_sid(source_sid, target_sid, target_class, filename)
+    assert_eq!(server.avc_cache_stats().misses, 1);
+    let _ = permission_check
+        .compute_create_sid(source_sid, target_sid, target_class, /* name = */ &[])
         .unwrap();
-    if bench_name == "match" {
-        assert_ne!(created_sid, nameless_sid, "`match` must hit a filename transition rule");
-    } else {
-        assert_eq!(
-            created_sid, nameless_sid,
-            "`{bench_name}` must not hit a filename transition rule"
-        );
-    }
+    assert_eq!(server.avc_cache_stats().hits, 1);
 
-    let _ =
-        group.bench_function(format!("cached_create_sid_filename_{bench_name}"), move |bench| {
-            let permission_check = server.as_permission_check(&local_cache);
-            bench.iter(|| {
-                let _ = black_box(
-                    permission_check
-                        .compute_create_sid(source_sid, target_sid, target_class, filename)
-                        .unwrap(),
-                );
-            })
-        });
+    let _ = group.bench_function("cached_create_sid_filename_nameless", move |bench| {
+        let permission_check = server.as_permission_check(&local_cache);
+        bench.iter(|| {
+            let _ = black_box(
+                permission_check
+                    .compute_create_sid(source_sid, target_sid, target_class, /* name = */ &[])
+                    .unwrap(),
+            );
+        })
+    });
 }
 
 fn compute_create_sid_filename_bench(
@@ -569,6 +561,8 @@ fn main() {
         );
         // `system_data_file` has filename transition rules (`ndebugsocket` on `sock_file`), while
         // `tmpfs` has no filename transition rules (`no_target_rules`).
+        const NAMELESS_CASE: (&str, &[u8], &[u8], KernelClass, &[u8]) =
+            ("nameless", b"u:r:init:s0", b"u:object_r:tmpfs:s0", KernelClass::File, b"");
         let filename_transition_cases: &[(&str, &[u8], &[u8], KernelClass, &[u8])] = &[
             (
                 "match",
@@ -591,7 +585,7 @@ fn main() {
                 KernelClass::File,
                 b"unlikely_filename_1234",
             ),
-            ("nameless", b"u:r:init:s0", b"u:object_r:tmpfs:s0", KernelClass::File, b""),
+            NAMELESS_CASE,
         ];
         for &(bench_name, source, target, target_class, filename) in filename_transition_cases {
             compute_create_sid_filename_bench(
@@ -602,15 +596,9 @@ fn main() {
                 target_class,
                 filename,
             );
-            cached_create_sid_filename_bench(
-                &mut group,
-                bench_name,
-                source,
-                target,
-                target_class,
-                filename,
-            );
         }
+        let (_, source, target, target_class, _) = NAMELESS_CASE;
+        cached_create_sid_filename_nameless_bench(&mut group, source, target, target_class);
         concurrent_access_cache_get_bench(&mut group);
         contention::register_benchmarks(&mut group);
         file_permission_bench(&mut group, current_task);
