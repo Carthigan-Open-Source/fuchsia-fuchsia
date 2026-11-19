@@ -238,6 +238,30 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             raise signals.TestError("Unknown AP type.")
         return ssid, password
 
+    async def test_idle_not_connected_power(self) -> None:
+        """Measure power impact when Wi-Fi is on but not connected."""
+
+        self._set_display_power(power_on=False)
+
+        # Start tracing
+        await odpm_utils.start_trace(self.dut.tracing)
+        _LOGGER.info(
+            "ODPM trace started, waiting for steady state power measurement..."
+        )
+
+        # Spend enough time in the state to get power ODPM data
+        await asyncio.sleep(DURATION_ACTIVE_IDLE_SEC)
+
+        # Stop ODPM trace and process metrics
+        results = await odpm_utils.stop_trace_and_save_metrics(
+            tracing=self.dut.tracing,
+            test_case_path=self.current_test_info.output_path,
+            test_name=self.current_test_info.name,
+            rail=odpm_utils.ODPM_WLAN_RAIL,
+        )
+
+        self._assert_power_budget(results, BUDGET_ACTIVE_IDLE_W)
+
     async def test_wifi_off_power(self) -> None:
         """Measure power impact when Wi-Fi is completely powered down.
 
